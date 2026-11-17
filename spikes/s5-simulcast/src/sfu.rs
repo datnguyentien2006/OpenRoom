@@ -524,6 +524,54 @@ impl Sfu {
         self.clients.len()
     }
 
+    /// Force the layer of every route of one subscriber (by label): the
+    /// controlled version of what `apply_policy` does on a rank tick, used by
+    /// the browser test to switch a real Chrome encoder mid-stream. Same
+    /// semantics as a policy switch: mark `waiting_kf`, ask the publisher for a
+    /// keyframe on the new rid, and count both.
+    pub fn force_layer(&mut self, sub_label: &str, want: Layer) -> Result<usize, String> {
+        self.refresh_pub_ids();
+        let mut jobs: Vec<(u64, Rid)> = Vec::new();
+        let mut changed = 0usize;
+        for c in self.clients.iter_mut() {
+            if c.role != Role::Sub || c.label != sub_label {
+                continue;
+            }
+            for r in c.routes.iter_mut() {
+                if r.layer == want {
+                    continue;
+                }
+                r.layer = want;
+                r.waiting_kf = true;
+                r.switches += 1;
+                self.switches_total += 1;
+                changed += 1;
+                jobs.push((r.pub_id, want.rid()));
+            }
+        }
+        if changed == 0 {
+            return Err(format!(
+                "no route changed for sub {sub_label:?}: no routes, or already on {:?}",
+                want.name()
+            ));
+        }
+        for (pub_id, rid) in jobs {
+            if let Some(pi) = self.clients.iter().position(|c| c.id == pub_id) {
+                if let Some(mid) = self.clients[pi].pub_video {
+                    if let Some(mut w) = self.clients[pi].rtc.writer(mid) {
+                        if w.request_keyframe(Some(rid), KeyframeRequestKind::Pli).is_ok() {
+                            self.keyframe_requests += 1;
+                            // The PLI is queued inside the session; it only
+                            // leaves on the next poll.
+                            self.clients[pi].dirty = true;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(changed)
+    }
+
     fn refresh_pub_ids(&mut self) {
         if !self.dirty_map {
             return;

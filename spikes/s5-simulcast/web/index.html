@@ -1,0 +1,227 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>S5 simulcast spike</title>
+<style>
+  body { font: 14px/1.45 ui-monospace, Consolas, monospace; background:#111; color:#ddd; margin:0; padding:18px; }
+  h1 { font-size: 16px; letter-spacing:.02em; margin:0 0 12px; color:#fff; }
+  .row { display:flex; gap:18px; flex-wrap:wrap; }
+  video { background:#000; border:1px solid #333; width:480px; aspect-ratio:16/9; }
+  pre { background:#1a1a1a; border:1px solid #333; padding:10px; margin:0; max-height:60vh; overflow:auto; }
+  .k { color:#8ab4f8; }
+  .ok { color:#7ee787; }
+  .bad { color:#ff7b72; }
+  #meta { margin-bottom:10px; }
+</style>
+</head>
+<body>
+<h1>S5 simulcast spike — role: <span id="role"></span> / <span id="label"></span></h1>
+<div id="meta">
+  <span class="k">ice</span> <span id="ice">new</span> ·
+  <span class="k">codec</span> <span id="codec">-</span> ·
+  <span class="k">reports</span> <span id="nreports">0</span>
+</div>
+<div class="row">
+  <div>
+    <div class="k">local</div>
+    <video id="local" autoplay muted playsinline></video>
+  </div>
+  <div>
+    <div class="k">remote (as received)</div>
+    <video id="remote" autoplay muted playsinline></video>
+  </div>
+  <div style="flex:1; min-width:360px">
+    <div class="k">stats</div>
+    <pre id="stats">waiting…</pre>
+  </div>
+</div>
+
+<script>
+// Publisher: one video m-line carrying TWO simulcast layers (rid `q` ~250 kbps,
+// rid `h` ~700 kbps) plus Opus — the shape the SFU's layer policy selects from.
+// Subscriber: one recvonly video+audio pair per subscribed publisher.
+//
+// The page is a measurement instrument: it keeps a per-second history of the
+// counters the verdict needs (frames decoded, keyframes decoded, freezes) and
+// posts it to /report every second. It decides nothing itself.
+const qs = new URLSearchParams(location.search);
+const role = qs.get('role') || 'pub';
+const label = qs.get('label') || role;
+const subs = (qs.get('subs') || '').split(',').filter(Boolean);
+
+document.getElementById('role').textContent = role;
+document.getElementById('label').textContent = label;
+
+const log = (m) => { document.getElementById('stats').textContent = m; };
+const pc = new RTCPeerConnection({ iceServers: [] });
+let outbound = [];
+const history = [];
+let codecName = '-';
+
+pc.oniceconnectionstatechange = () => {
+  document.getElementById('ice').textContent = pc.iceConnectionState;
+};
+pc.onconnectionstatechange = () => {
+  if (pc.connectionState === 'failed') document.getElementById('ice').className = 'bad';
+};
+
+pc.ontrack = (e) => {
+  document.getElementById('remote').srcObject = e.streams[0] || new MediaStream([e.track]);
+};
+
+// D4: H.264 only. Preference set before the offer, so the payload-type order
+// in the answer reflects it.
+function preferH264(t) {
+  try {
+    const caps = RTCRtpSender.getCapabilities('video');
+    const h264 = caps.codecs.filter(c => c.mimeType.toLowerCase() === 'video/h264');
+    if (h264.length) t.setCodecPreferences([...h264, ...caps.codecs]);
+  } catch (e) { console.warn('codec prefs', e); }
+}
+
+function waitIceGathering(timeoutMs = 3000) {
+  if (pc.iceGatheringState === 'complete') return Promise.resolve();
+  return new Promise((resolve) => {
+    const done = () => { pc.removeEventListener('icegatheringstatechange', check); resolve(); };
+    const check = () => { if (pc.iceGatheringState === 'complete') done(); };
+    pc.addEventListener('icegatheringstatechange', check);
+    setTimeout(done, timeoutMs);
+  });
+}
+
+async function start() {
+  if (role === 'pub') {
+    const enc = [
+      { rid: 'q', maxBitrate: 250000, scaleResolutionDownBy: 4, active: true },
+      { rid: 'h', maxBitrate: 700000, scaleResolutionDownBy: 1, active: true },
+    ];
+    var vt = pc.addTransceiver('video', { direction: 'sendrecv', sendEncodings: enc });
+    var at = pc.addTransceiver('audio', { direction: 'sendrecv' });
+    preferH264(vt);
+
+    const stream = await navigator.mediaDevices.getUserMedia({
+      video: { width: 1280, height: 720, frameRate: 30 },
+      audio: { echoCancellation: false, noiseSuppression: false }
+    });
+    await vt.sender.replaceTrack(stream.getVideoTracks()[0]);
+    await at.sender.replaceTrack(stream.getAudioTracks()[0]);
+    document.getElementById('local').srcObject = stream;
+  } else {
+    // One recvonly video+audio pair per subscribed publisher, in the order the
+    // SFU maps routes: k-th video media <- k-th wanted label.
+    for (let i = 0; i < Math.max(1, subs.length); i++) {
+      pc.addTransceiver('video', { direction: 'recvonly' });
+      pc.addTransceiver('audio', { direction: 'recvonly' });
+    }
+  }
+
+  const offer = await pc.createOffer();
+  await pc.setLocalDescription(offer);
+  await waitIceGathering();
+
+  const q = new URLSearchParams({ label, role });
+  if (role === 'sub' && subs.length) q.set('subs', subs.join(','));
+  const res = await fetch('/offer?' + q.toString(), {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ type: 'offer', sdp: pc.localDescription.sdp })
+  });
+  if (!res.ok) {
+    log('offer rejected: ' + res.status + ' ' + await res.text());
+    return;
+  }
+  await pc.setRemoteDescription(await res.json());
+
+  // What actually got negotiated, by payload type actually in use.
+  const codecs = pc.getTransceivers()
+    .map(t => (t.receiver.getParameters().codecs || [])
+      .filter(c => c.mimeType && c.mimeType.toLowerCase().startsWith('video/'))
+      .map(c => c.mimeType.replace('video/', ''))
+      .join(','))
+    .filter(Boolean);
+  codecName = codecs.join('|') || 'video?';
+  document.getElementById('codec').textContent = codecName;
+
+  setInterval(reportStats, 1000);
+}
+
+async function reportStats() {
+  const stats = await pc.getStats();
+  const lines = [];
+  const payload = {
+    role, label, ice: pc.iceConnectionState,
+    conn: pc.connectionState, at: Date.now(), codec: codecName,
+    out_video: [], in_video: [], in_audio: [], hist: history,
+  };
+
+  stats.forEach(rep => {
+    if (rep.type === 'outbound-rtp' && rep.kind === 'video') {
+      // With simulcast Chrome reports one outbound-rtp per encoding.
+      const o = {
+        rid: rep.rid ?? null,
+        id: rep.id,
+        frames: rep.framesEncoded ?? 0,
+        keyFrames: rep.keyFramesEncoded ?? null,
+        bytes: rep.bytesSent ?? 0,
+        fps: rep.framesPerSecond ?? null,
+        active: rep.active ?? null,
+        qlimit: rep.qualityLimitationReason ?? null,
+      };
+      payload.out_video.push(o);
+      lines.push(`out rid=${o.rid ?? '-'} frames=${o.frames} key=${o.keyFrames} fps=${o.fps ?? '-'} active=${o.active} q=${o.qlimit ?? '-'}`);
+    }
+    if (rep.type === 'inbound-rtp') {
+      const s = {
+        kind: rep.kind,
+        frames: rep.framesDecoded ?? null,
+        keyFrames: rep.keyFramesDecoded ?? null,
+        dropped: rep.framesDropped ?? null,
+        freezeCount: rep.freezeCount ?? null,
+        frozenMs: rep.totalFreezesDuration ?? null,
+        lost: rep.packetsLost ?? 0,
+        packets: rep.packetsReceived ?? 0,
+        bytes: rep.bytesReceived ?? 0,
+        fps: rep.framesPerSecond ?? null,
+        jitDelay: rep.jitterBufferDelay ?? null,
+        codec: rep.codecId ?? null,
+      };
+      if (rep.kind === 'video') payload.in_video.push(s);
+      else payload.in_audio.push(s);
+      lines.push(`in  ${rep.kind} frames=${s.frames} key=${s.keyFrames} lost=${s.lost} fps=${s.fps ?? '-'} freeze=${s.freezeCount}/${s.frozenMs}ms`);
+    }
+    if (rep.type === 'codec') {
+      payload['codec_' + rep.id] = rep.mimeType;
+      if (rep.mimeType && rep.mimeType.toLowerCase().startsWith('video/')) codecName = rep.mimeType;
+    }
+    if (rep.type === 'candidate-pair' && rep.nominated) {
+      payload.rtt_ms = rep.currentRoundTripTime ? rep.currentRoundTripTime * 1000 : null;
+    }
+  });
+
+  // The verdict's timeline: one entry per second, capped so a long run cannot
+  // grow without bound.
+  history.push({
+    t: Date.now(),
+    frames: payload.in_video[0]?.frames ?? null,
+    keyFrames: payload.in_video[0]?.keyFrames ?? null,
+    frozenMs: payload.in_video[0]?.frozenMs ?? null,
+    out: payload.out_video.map(o => ({ rid: o.rid, frames: o.frames, active: o.active })),
+  });
+  if (history.length > 900) history.shift();
+
+  const now = new Date().toISOString().slice(11, 19);
+  log(`${now}\n` + lines.join('\n'));
+  document.getElementById('nreports').textContent = history.length;
+  try {
+    await fetch('/report?label=' + encodeURIComponent(label), {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+  } catch (e) { /* reporting is best-effort; the page keeps working */ }
+}
+
+start().catch(e => log('ERROR: ' + e.message + '\n' + e.stack));
+</script>
+</body>
+</html>
