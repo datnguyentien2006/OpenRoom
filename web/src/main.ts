@@ -12,11 +12,55 @@
 declare global {
   interface Window {
     __zr: {
-      tiles: () => Array<{ ready: number; w: number; h: number }>;
+      tiles: () => Array<{ id: string; ready: number; w: number; h: number }>;
       roster: () => RosterEntry[];
-      pubStats: () => Promise<Array<{ rid: string | null; frames: number; bytes: number }> | null>;
+      capture: () => { error: string | null; video: boolean; audio: boolean };
+      audioStats: () => Promise<{
+        outbound: Array<{
+          packetsSent: number;
+          bytesSent: number;
+          audioLevel: number | null;
+        }>;
+        inbound: Array<{
+          packetsReceived: number;
+          bytesReceived: number;
+          totalAudioEnergy: number;
+          totalSamplesReceived: number;
+          concealedSamples: number;
+          audioLevel: number | null;
+          ssrc: number | null;
+        }>;
+        elements: Array<{
+          id: string;
+          tag: string;
+          muted: boolean;
+          paused: boolean;
+          volume: number;
+          readyState: number;
+          kinds: string[];
+          live: number;
+        }>;
+        receivers: Array<{
+          kind: string;
+          mid: string | null;
+          enabled: boolean;
+          muted: boolean;
+          readyState: string;
+        }>;
+      } | null>;
+      pubStats: () => Promise<Array<{ rid: string | null; frames: number; keyFrames: number; bytes: number }> | null>;
       subStats: () => Promise<{
-        video: Array<{ frames: number; keyFrames: number; lost: number; packets: number; fps: number | null }>;
+        video: Array<{
+          frames: number;
+          dropped: number;
+          keyFrames: number;
+          lost: number;
+          packets: number;
+          fps: number | null;
+          w: number | null;
+          h: number | null;
+          ssrc: number | null;
+        }>;
         rtt: number | null;
       } | null>;
     };
@@ -47,6 +91,10 @@ let roster: RosterEntry[] = [];
 let localStream: MediaStream | null = null;
 let pubpc: RTCPeerConnection | null = null;
 let subpc: RTCPeerConnection | null = null;
+/// Why `getUserMedia` failed in this window, if it did. Surfaced in the room
+/// view and through `__zr.capture()` — a silent capture failure used to be
+/// indistinguishable from "the other side is not sending anything".
+let captureError: string | null = null;
 
 // -- tiny DOM helpers ---------------------------------------------------------
 
@@ -163,10 +211,21 @@ async function enterRoom(id: string, passcode: string): Promise<void> {
 }
 
 async function startMedia(): Promise<void> {
-  localStream = await navigator.mediaDevices.getUserMedia({
-    video: { width: 1280, height: 720, frameRate: 30 },
-    audio: { echoCancellation: true, noiseSuppression: true },
-  });
+  try {
+    localStream = await navigator.mediaDevices.getUserMedia({
+      video: { width: 1280, height: 720, frameRate: 30 },
+      audio: { echoCancellation: true, noiseSuppression: true },
+    });
+  } catch (e) {
+    // A busy/denied/absent device (the real-hardware case: two windows, one
+    // camera). Dying inside this promise leaves the room view open with no
+    // explanation and no way to tell "camera refused" from "peer is not
+    // sending". Say it on screen and stay in the room as a receiver.
+    captureError = `${(e as Error).name}: ${(e as Error).message}`;
+    err("room-error", `no local capture (${captureError}) - you can still see and hear others`);
+    return;
+  }
+  captureError = null;
   addTile("local", localStream, me?.display_name ?? "");
   await negotiatePub();
 }
@@ -194,28 +253,50 @@ async function negotiatePub(): Promise<void> {
 // Subscriber: one recvonly video+audio pair per remote member. The server
 // decides the mapping (roster order minus me); a new member means a new
 // offer. Phase 1 keeps this simple: rebuild the subscriber from scratch.
+/// The remote member ids the current subscriber session was built for. Roster
+/// messages that do not change this set (a display-name or mute-flag update)
+/// must not rebuild the session: a rebuild is a new ICE session and a new SFU
+/// client, which costs a media gap and leaves a lingering session behind.
+let subKey = "";
+
 async function negotiateSub(): Promise<void> {
+  const remotes = roster.filter((p) => p.user_id !== me?.user_id);
+  const key = remotes.map((p) => p.user_id).join(",");
+  if (key === subKey && subpc) return;
+  subKey = key;
   if (subpc) {
     subpc.close();
     subpc = null;
   }
-  // Rebuilt subscriber = new track ids: clear the old remote tiles so the
-  // gallery doesn't accumulate dead video elements.
-  for (const el of [...document.querySelectorAll("#tiles > div")]) {
-    if (el.id.startsWith("tile-remote-")) el.remove();
+  // Rebuilt subscriber = new track ids: clear the old remote tiles (and their
+  // audio elements) so the gallery doesn't accumulate dead media.
+  for (const el of [...document.querySelectorAll("#tiles > div, #tiles > audio")]) {
+    if (el.id.startsWith("tile-remote-") || el.id.startsWith("audio-")) el.remove();
   }
-  const remotes = roster.filter((p) => p.user_id !== me?.user_id);
   if (remotes.length === 0) return;
   const pc = new RTCPeerConnection({ iceServers: [] });
   subpc = pc;
   pc.ontrack = (e) => {
-    // Audio tracks get no tile of their own: they ride the member's stream
-    // (tiles are keyed by the video track; e.streams[0] groups both).
-    if (e.track.kind !== "video") return;
+    if (e.track.kind === "audio") {
+      // Remote audio needs an element of its own. The subscriber's offer adds
+      // one recvonly transceiver per track with no stream id, so the answer
+      // carries no msid: `e.streams` is empty and the video tile's MediaStream
+      // never contains the audio track. Attaching only video therefore left the
+      // call silent in both directions while every video assertion passed.
+      const a = document.createElement("audio");
+      a.id = `audio-${e.track.id}`;
+      a.autoplay = true;
+      a.srcObject = new MediaStream([e.track]);
+      $("#tiles").append(a);
+      void a.play().catch((err2) => {
+        err("room-error", `audio playback blocked: ${(err2 as Error).message}`);
+      });
+      return;
+    }
     // The SFU answers with one media line per remote member; the mid indexes
     // the remotes array in the same order the offer listed them.
     const mid = e.transceiver.mid !== null ? Number(e.transceiver.mid) : 0;
-    const label = remotes[mid]?.name ?? "remote";
+    const label = remotes[Math.floor(mid / 2)]?.name ?? "remote";
     addTile(`remote-${e.track.id}`, e.streams[0] ?? new MediaStream([e.track]), label);
   };
   for (let i = 0; i < remotes.length; i++) {
@@ -374,8 +455,10 @@ $("#b-leave").addEventListener("click", () => {
   pubpc = null;
   subpc?.close();
   subpc = null;
+  subKey = "";
   localStream?.getTracks().forEach((t) => t.stop());
   localStream = null;
+  captureError = null;
   room = null;
   roster = [];
   $("#tiles").replaceChildren();
@@ -388,34 +471,146 @@ $("#b-leave").addEventListener("click", () => {
 window.__zr = {
   tiles: () =>
     [...document.querySelectorAll<HTMLVideoElement>("#tiles video")].map((v) => ({
+      // The wrapper's id tells local from remote ("tile-local" / "tile-remote-…"):
+      // a drill that watched the wrong tile would happily measure the camera.
+      id: v.closest("div")?.id ?? "",
       ready: v.readyState,
       w: v.videoWidth,
       h: v.videoHeight,
     })),
   roster: () => roster,
+  capture: () => ({
+    error: captureError,
+    video: (localStream?.getVideoTracks().length ?? 0) > 0,
+    audio: (localStream?.getAudioTracks().length ?? 0) > 0,
+  }),
+  audioStats: async () => {
+    const pub = await pubpc?.getStats();
+    const sub = await subpc?.getStats();
+    if (!pub && !sub) return null;
+    const out = {
+      outbound: [] as Array<{ packetsSent: number; bytesSent: number; audioLevel: number | null }>,
+      inbound: [] as Array<{
+        packetsReceived: number;
+        bytesReceived: number;
+        totalAudioEnergy: number;
+        totalSamplesReceived: number;
+        concealedSamples: number;
+        audioLevel: number | null;
+        ssrc: number | null;
+      }>,
+      elements: [] as Array<{
+        id: string;
+        tag: string;
+        muted: boolean;
+        paused: boolean;
+        volume: number;
+        readyState: number;
+        kinds: string[];
+        live: number;
+      }>,
+      receivers: [] as Array<{
+        kind: string;
+        mid: string | null;
+        enabled: boolean;
+        muted: boolean;
+        readyState: string;
+      }>,
+    };
+    pub?.forEach((r) => {
+      if (r.type === "outbound-rtp" && r.kind === "audio")
+        out.outbound.push({
+          packetsSent: r.packetsSent ?? 0,
+          bytesSent: r.bytesSent ?? 0,
+          audioLevel: r.audioLevel ?? null,
+        });
+    });
+    sub?.forEach((r) => {
+      if (r.type === "inbound-rtp" && r.kind === "audio")
+        out.inbound.push({
+          packetsReceived: r.packetsReceived ?? 0,
+          bytesReceived: r.bytesReceived ?? 0,
+          // The real decode evidence: energy is accumulated from decoded
+          // samples, so it cannot move without audio actually arriving.
+          totalAudioEnergy: r.totalAudioEnergy ?? 0,
+          totalSamplesReceived: r.totalSamplesReceived ?? 0,
+          concealedSamples: r.concealedSamples ?? 0,
+          audioLevel: r.audioLevel ?? null,
+          ssrc: r.ssrc ?? null,
+        });
+    });
+    for (const el of document.querySelectorAll<HTMLMediaElement>("#tiles audio, #tiles video")) {
+      const s = el.srcObject as MediaStream | null;
+      const tracks = s?.getTracks() ?? [];
+      out.elements.push({
+        // Tiles report their wrapper's id; the audio element reports its own.
+        id: el.tagName === "AUDIO" ? el.id : (el.closest("div")?.id ?? el.id),
+        tag: el.tagName.toLowerCase(),
+        muted: el.muted,
+        paused: el.paused,
+        volume: el.volume,
+        readyState: el.readyState,
+        kinds: tracks.map((t) => t.kind),
+        live: tracks.filter((t) => t.readyState === "live").length,
+      });
+    }
+    subpc?.getTransceivers().forEach((t) => {
+      out.receivers.push({
+        kind: t.receiver.track.kind,
+        mid: t.mid,
+        enabled: t.receiver.track.enabled,
+        muted: t.receiver.track.muted,
+        readyState: t.receiver.track.readyState,
+      });
+    });
+    return out;
+  },
   pubStats: async () => {
     const stats = await pubpc?.getStats();
     if (!stats) return null;
-    const out: Array<{ rid: string | null; frames: number; bytes: number }> = [];
+    const out: Array<{ rid: string | null; frames: number; keyFrames: number; bytes: number }> = [];
     stats.forEach((r) => {
       if (r.type === "outbound-rtp" && r.kind === "video")
-        out.push({ rid: r.rid ?? null, frames: r.framesEncoded ?? 0, bytes: r.bytesSent ?? 0 });
+        out.push({
+          rid: r.rid ?? null,
+          frames: r.framesEncoded ?? 0,
+          // Keyframes actually produced by the encoder: the far end of a PLI.
+          keyFrames: r.keyFramesEncoded ?? 0,
+          bytes: r.bytesSent ?? 0,
+        });
     });
     return out;
   },
   subStats: async () => {
     const stats = await subpc?.getStats();
     if (!stats) return null;
-    const vid: Array<{ frames: number; keyFrames: number; lost: number; packets: number; fps: number | null }> = [];
+    const vid: Array<{
+      frames: number;
+      dropped: number;
+      keyFrames: number;
+      lost: number;
+      packets: number;
+      fps: number | null;
+      w: number | null;
+      h: number | null;
+      ssrc: number | null;
+    }> = [];
     let rtt: number | null = null;
     stats.forEach((r) => {
       if (r.type === "inbound-rtp" && r.kind === "video")
         vid.push({
           frames: r.framesDecoded ?? 0,
+          // Frames the jitter buffer threw away (vs. lost on the wire): the
+          // difference between "never arrived" and "arrived and was dropped".
+          dropped: r.framesDropped ?? 0,
           keyFrames: r.keyFramesDecoded ?? 0,
           lost: r.packetsLost ?? 0,
           packets: r.packetsReceived ?? 0,
           fps: r.framesPerSecond ?? null,
+          // What the decoder is actually decoding (vs. what the <video> reports).
+          w: r.frameWidth ?? null,
+          h: r.frameHeight ?? null,
+          ssrc: r.ssrc ?? null,
         });
       if (r.type === "candidate-pair" && r.nominated && r.currentRoundTripTime != null)
         rtt = r.currentRoundTripTime * 1000;
