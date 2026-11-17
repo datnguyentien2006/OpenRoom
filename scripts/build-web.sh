@@ -4,9 +4,8 @@ export NVM_DIR="$HOME/.nvm"
 [ -s "$NVM_DIR/nvm.sh" ] && . "$NVM_DIR/nvm.sh"
 cd /mnt/c/Zoom-Rust/web
 [ -d node_modules ] || npm install --no-fund --no-audit
+# typecheck depends on build: the bundle imports the identity module, which the
+# build generates from IDENTITY.toml.
 npm run typecheck || exit 1
 npm run build || exit 1
-# dist is exactly what zoomd serves: bundle + shell + styles.
-mkdir -p dist
-cp index.html main.css dist/
-ls -la dist
+npm run size || exit 1

@@ -1,9 +1,13 @@
 # Product identity — the single place the product's names are defined.
 #
 # Everything user-visible about the product's naming derives from this file.
-# `crates/zoom-cli/src/identity.rs` mirrors the display name and the binary
-# names as compile-time constants that the binaries print; this file is the
-# record those constants must agree with.
+# Two readers consume it today:
+#   - `web/scripts/identity.mjs` (via the web build) writes the generated
+#     `web/src/identity.gen.ts` module the UI bundle imports;
+#   - the rename checklist below is the hand-maintained list of every other
+#     place the names appear.
+# A rename is an edit to this file plus that checklist — nothing should hardcode
+# the display name.
 
 [product]
 # The display name shown to users, in UI, titles and packaging.
@@ -19,23 +23,19 @@ codename = "Zoom-Rust"
 # protocol compatibility.
 
 [binaries]
-# The two user-facing programs built from crates/zoom-cli.
+# The user-facing program built from crates/zoomd.
 server = "zoomd"
-client = "zoom"
 
 [packages]
-# Crate names under crates/, and the name prefix new crates must use.
+# Crate names under crates/, and the name prefix new crates must use. `zoomd`
+# is the binary crate and is deliberately unprefixed.
 prefix = "zoom-"
 crates = [
-    "zoom-json",
-    "zoom-crypto",
-    "zoom-core",
-    "zoom-proto",
-    "zoom-transport",
-    "zoom-store",
-    "zoom-server",
-    "zoom-client",
-    "zoom-cli",
+    "zoom-domain",
+    "zoom-app",
+    "zoom-media",
+    "zoom-http",
+    "zoomd",
 ]
 
 # A rename touches, at minimum, every place below. Cargo cannot parametrise
@@ -44,11 +44,13 @@ crates = [
 files = [
     "IDENTITY.toml",                              # this file
     "Cargo.toml",                                 # members + workspace.dependencies
-    "crates/*/Cargo.toml",                        # package name, lib name, [[bin]] names
-    "crates/zoom-cli/src/identity.rs",            # DISPLAY_NAME, SERVER_BIN, CLIENT_BIN
+    "crates/*/Cargo.toml",                        # package name, [[bin]] names
     "README.md",                                  # prose, binary names, examples
     "docs/architecture.md",                       # crate map
     "docs/adr/*.md",                              # prose references
-    "scripts/*.sh",                               # binary paths in demo scripts
-    "crates/zoom-store/src/persist.rs",           # error text naming the store document
+    "web/package.json",                           # name + description
+    "web/index.html",                             # {{PRODUCT_NAME}} placeholders
+    "scripts/*.sh", "scripts/*.ps1",              # binary paths in scripts
+    # nothing name-shaped today; kept here so a future key is not missed
+    "zoomd.toml.example",
 ]
