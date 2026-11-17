@@ -17,9 +17,12 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+// Re-exports: the signalling adapter speaks in these types without needing
+// str0m itself on its dependency list.
+pub use str0m::change::{SdpAnswer, SdpOffer};
+
 use serde::Serialize;
 use str0m::bwe::{BweKind, Bitrate};
-use str0m::change::{SdpAnswer, SdpOffer};
 use str0m::media::{KeyframeRequestKind, MediaData, Mid, Rid};
 use str0m::net::{Protocol, Receive};
 use str0m::format::CodecExtra;

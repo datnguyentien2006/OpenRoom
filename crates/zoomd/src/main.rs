@@ -1,8 +1,217 @@
-//! zoomd — the Zoom Rust meeting server (Phase 1).
+//! zoomd — the product binary: one process hosting HTTP/WS + the media
+//! thread, wired from a TOML configuration file.
 //!
-//! Wiring only: load configuration, build the services, serve. All policy is
-//! in zoom-domain/zoom-app; all transport is in zoom-http/zoom-media.
+//! Phase 1 shape (ADR-0010/0011): shards = 1, so one media thread inside the
+//! same process as the axum server. Everything config-shaped — listen
+//! address, session policy, entitlement plans, media policy — comes from the
+//! file named on the command line (default `zoomd.toml`). No limit value in
+//! this binary: a missing config entry is a startup error, not a default.
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde::Deserialize;
+use zoom_app::auth::{AuthConfig, AuthService, JsonAccountStore, MemoryAccountStore};
+use zoom_app::entitle::EntitlementService;
+use zoom_app::hub::Hub;
+use zoom_app::rooms::RoomService;
+use zoom_domain::entitle::{Entitlements, Limits, Plan, PlanId};
+use zoom_http::App;
 
 fn main() {
-    println!("zoomd: Phase 1 wiring lands next (workspace scaffold commit)");
+    let args: Vec<String> = std::env::args().collect();
+    let cfg_path = args.get(1).map(String::as_str).unwrap_or("zoomd.toml");
+
+    tracing_subscriber::fmt()
+        .with_target(false)
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .init();
+
+    let raw = match std::fs::read_to_string(cfg_path) {
+        Ok(raw) => raw,
+        Err(e) => {
+            eprintln!("zoomd: cannot read {cfg_path}: {e}");
+            std::process::exit(2);
+        }
+    };
+    let cfg: FileConfig = match toml::from_str(&raw) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("zoomd: {cfg_path} is not valid configuration: {e}");
+            std::process::exit(2);
+        }
+    };
+
+    let runtime = match tokio::runtime::Runtime::new() {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("zoomd: cannot start tokio: {e}");
+            std::process::exit(2);
+        }
+    };
+    if let Err(e) = runtime.block_on(serve(cfg)) {
+        eprintln!("zoomd: {e}");
+        std::process::exit(1);
+    }
+}
+
+// -- config file shapes -------------------------------------------------------
+
+#[derive(Deserialize)]
+struct FileConfig {
+    http: HttpCfg,
+    auth: AuthCfg,
+    entitlements: EntitlementsCfg,
+    media: MediaCfg,
+    /// Where account records live. Absent or "memory" = in-memory (restarts
+    /// forget accounts); a path = the JSON file store.
+    #[serde(default)]
+    accounts: String,
+}
+
+#[derive(Deserialize)]
+struct HttpCfg {
+    listen: String,
+    /// Directory the built TS shell is served from.
+    web_dir: String,
+    /// The address handed to browsers in SDP answers. Dev: the WSL eth0
+    /// address; prod: the public address (ADR-0011).
+    advertise: String,
+}
+
+#[derive(Deserialize)]
+struct AuthCfg {
+    session_ttl_secs: u64,
+    password_min_len: usize,
+    password_max_len: usize,
+    user_id_min_len: usize,
+    user_id_max_len: usize,
+}
+
+#[derive(Deserialize)]
+struct EntitlementsCfg {
+    default_plan: String,
+    plans: Vec<PlanCfg>,
+    /// user id → plan id. Every entry is validated at startup.
+    #[serde(default)]
+    grants: std::collections::HashMap<String, String>,
+}
+
+#[derive(Deserialize)]
+struct PlanCfg {
+    id: String,
+    max_room_participants: u32,
+    max_live_rooms_per_user: u32,
+    /// Seconds; 0 = no server-enforced cap.
+    max_meeting_duration_secs: u64,
+}
+
+#[derive(Deserialize)]
+struct MediaCfg {
+    port: u16,
+    // Policy overrides on top of the documented defaults (zoom-media::Config).
+    // Absent keys keep the default; nothing here is a product limit.
+    #[serde(default)]
+    cap_bps: Option<u64>,
+    #[serde(default)]
+    budget_bps: Option<u64>,
+    #[serde(default)]
+    rank_period_ms: Option<u64>,
+}
+
+async fn serve(cfg: FileConfig) -> Result<(), String> {
+    let listen: SocketAddr = cfg
+        .http
+        .listen
+        .parse()
+        .map_err(|e| format!("http.listen: {e}"))?;
+    let advertise: SocketAddr = cfg
+        .http
+        .advertise
+        .parse()
+        .map_err(|e| format!("http.advertise: {e}"))?;
+    let web_dir = std::path::PathBuf::from(&cfg.http.web_dir);
+    if !web_dir.is_dir() {
+        return Err(format!("http.web_dir {:?} does not exist (build the TS shell first)", web_dir));
+    }
+
+    // Entitlements: constructed, therefore validated — an unknown default or
+    // grant fails the start.
+    let plans: Vec<Plan> = cfg
+        .entitlements
+        .plans
+        .iter()
+        .map(|p| Plan {
+            id: PlanId::new(p.id.clone()),
+            limits: Limits {
+                max_room_participants: p.max_room_participants,
+                max_live_rooms_per_user: p.max_live_rooms_per_user,
+                max_meeting_duration: match p.max_meeting_duration_secs {
+                    0 => None,
+                    s => Some(Duration::from_secs(s)),
+                },
+            },
+        })
+        .collect();
+    let table = Entitlements::new(plans, PlanId::new(cfg.entitlements.default_plan.clone()))
+        .map_err(|e| format!("entitlements: {e}"))?;
+    let entitle = EntitlementService::new(table, cfg.entitlements.grants.clone())
+        .map_err(|e| format!("entitlements: {e}"))?;
+
+    // Accounts: file store when configured, memory otherwise (a dev choice,
+    // spelled out in the config, not a silent default).
+    let auth = match cfg.accounts.as_str() {
+        "" | "memory" => AuthService::new(MemoryAccountStore::new(), auth_config(&cfg.auth)),
+        path => {
+            let store = JsonAccountStore::load(std::path::Path::new(path))
+                .map_err(|e| format!("accounts {path:?}: {e}"))?;
+            AuthService::new(store, auth_config(&cfg.auth))
+        }
+    };
+
+    // Media thread (ADR-0010: Phase 1 = one shard).
+    let mut media_cfg = zoom_media::Config::default();
+    if let Some(v) = cfg.media.cap_bps {
+        media_cfg.cap_bps = v;
+    }
+    if let Some(v) = cfg.media.budget_bps {
+        media_cfg.budget_bps = v;
+    }
+    if let Some(ms) = cfg.media.rank_period_ms {
+        media_cfg.rank_period = Duration::from_millis(ms);
+    }
+    let media = zoom_media::spawn(advertise, cfg.media.port, media_cfg)
+        .map_err(|e| format!("media bind :{}: {e}", cfg.media.port))?;
+
+    let app = Arc::new(App {
+        auth: Arc::new(auth),
+        entitle: Arc::new(entitle),
+        rooms: Arc::new(RoomService::new()),
+        hub: Hub::new(),
+        media,
+        web_dir,
+    });
+
+    tracing::info!(%listen, "zoomd up (http + ws + media)");
+    let listener = tokio::net::TcpListener::bind(listen)
+        .await
+        .map_err(|e| format!("bind {listen}: {e}"))?;
+    axum::serve(listener, zoom_http::api::router(app))
+        .await
+        .map_err(|e| format!("server: {e}"))?;
+    Ok(())
+}
+
+fn auth_config(c: &AuthCfg) -> AuthConfig {
+    AuthConfig {
+        session_ttl: Duration::from_secs(c.session_ttl_secs),
+        password_min_len: c.password_min_len,
+        password_max_len: c.password_max_len,
+        user_id_min_len: c.user_id_min_len,
+        user_id_max_len: c.user_id_max_len,
+    }
 }

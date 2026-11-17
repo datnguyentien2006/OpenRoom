@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Zoom Rust</title>
+<link rel="stylesheet" href="/main.css">
+</head>
+<body>
+  <!-- Auth view: register toggles to login; both reply with the session cookie. -->
+  <section id="view-auth" class="view">
+    <form id="auth-form" autocomplete="off">
+      <h1>Zoom Rust</h1>
+      <label>user id <input id="f-user" required pattern="[a-z0-9._-]+" autocomplete="username"></label>
+      <label>display name <input id="f-name" placeholder="optional" autocomplete="nickname"></label>
+      <label>password <input id="f-pass" type="password" required autocomplete="current-password"></label>
+      <div class="row">
+        <button type="submit" id="b-login">Sign in</button>
+        <button type="button" id="b-register">Create account</button>
+      </div>
+      <p id="auth-error" class="error" hidden></p>
+    </form>
+  </section>
+
+  <!-- Lobby: create a room or paste an id + passcode. -->
+  <section id="view-lobby" class="view" hidden>
+    <h1>Zoom Rust — <span id="who"></span></h1>
+    <form id="create-form">
+      <label>passcode (optional) <input id="f-passcode"></label>
+      <button type="submit">New room</button>
+    </form>
+    <form id="join-form">
+      <label>room id <input id="f-room" required></label>
+      <label>passcode <input id="f-join-passcode"></label>
+      <button type="submit">Join</button>
+    </form>
+    <p id="lobby-error" class="error" hidden></p>
+  </section>
+
+  <!-- Room: local tile, remote tiles as they arrive, roster, controls. -->
+  <section id="view-room" class="view" hidden>
+    <header>
+      <span id="room-id"></span>
+      <span id="conn"></span>
+      <button id="b-mic">Mic on</button>
+      <button id="b-cam">Cam on</button>
+      <button id="b-leave">Leave</button>
+    </header>
+    <div id="tiles"></div>
+    <ul id="roster"></ul>
+    <p id="room-error" class="error" hidden></p>
+  </section>
+
+  <script src="/main.js"></script>
+</body>
+</html>

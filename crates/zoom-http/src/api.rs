@@ -1,1 +1,350 @@
-//! HTTP + WS API.
+//! REST: registration, login, room management, and the SDP exchange.
+//!
+//! Phase 1's signalling shape (proven in the S2a browser gate): the roster
+//! and presence events travel over the WebSocket (`ws.rs`); the SDP offer /
+//! answer exchange rides HTTP POST, where the browser's RTCPeerConnection
+//! creates the offer and the media thread answers.
+
+use axum::extract::{Path, State};
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde::{Deserialize, Serialize};
+use zoom_app::auth::AuthError;
+use zoom_app::hub::RosterEntry;
+use zoom_app::rooms::RoomServiceError;
+use zoom_domain::room::{MediaState, Role};
+use zoom_domain::user::DisplayName;
+
+use zoom_media::sfu::Role as MediaRole;
+
+use crate::{AppShared, COOKIE_NAME};
+
+pub fn router(app: AppShared) -> Router {
+    Router::new()
+        .route("/api/register", post(register))
+        .route("/api/login", post(login))
+        .route("/api/logout", post(logout))
+        .route("/api/me", get(me))
+        .route("/api/rooms", post(create_room))
+        .route("/api/rooms/{room_id}/ws", get(crate::ws::ws_handler))
+        .route("/api/rooms/{room_id}/offer", post(offer))
+        .route("/api/media/stats", get(media_stats))
+        .route("/healthz", get(|| async { "ok" }))
+        .fallback(get(static_fallback))
+        .with_state(app)
+}
+
+async fn static_fallback(State(app): State<AppShared>, uri: axum::http::Uri) -> Response {
+    crate::staticfiles::serve_from(&app.web_dir, uri.path())
+}
+
+// -- helpers -----------------------------------------------------------------
+
+/// Extract this request's session token from the cookie header.
+pub(crate) fn token_of(headers: &HeaderMap) -> Option<String> {
+    let raw = headers.get(header::COOKIE)?.to_str().ok()?;
+    for pair in raw.split(';') {
+        let pair = pair.trim();
+        if let Some(value) = pair.strip_prefix(COOKIE_NAME) {
+            let value = value.strip_prefix('=')?;
+            return Some(value.to_string());
+        }
+    }
+    None
+}
+
+fn now() -> std::time::SystemTime {
+    std::time::SystemTime::now()
+}
+
+/// RFC 6265 cookie. `Secure` unconditionally: Phase 1 deployments are TLS
+/// (mkcert dev CA, docs/adr/0012) — a cookie that works over plain HTTP is a
+/// deployment bug this server refuses to bake in.
+fn session_cookie(token: &str, max_age_secs: u64) -> String {
+    format!("{COOKIE_NAME}={token}; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age={max_age_secs}")
+}
+
+fn clear_cookie() -> String {
+    format!("{COOKIE_NAME}=; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=0")
+}
+
+fn auth_error_status(e: &AuthError) -> StatusCode {
+    match e {
+        AuthError::LoginRefused
+        | AuthError::UserExists
+        | AuthError::BadUserId(_)
+        | AuthError::BadPassword(_)
+        | AuthError::BadDisplayName(_) => StatusCode::UNPROCESSABLE_ENTITY,
+        AuthError::Hash(_) | AuthError::Store(_) => StatusCode::INTERNAL_SERVER_ERROR,
+    }
+}
+
+fn room_error_status(e: &RoomServiceError) -> StatusCode {
+    match e {
+        RoomServiceError::Domain(_) | RoomServiceError::NoSuchRoom | RoomServiceError::PasscodeRequired => {
+            StatusCode::FORBIDDEN
+        }
+        RoomServiceError::RoomLimit { .. } => StatusCode::UNPROCESSABLE_ENTITY,
+        RoomServiceError::Store(_) => StatusCode::INTERNAL_SERVER_ERROR,
+    }
+}
+
+// -- auth --------------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct Credentials {
+    user_id: String,
+    password: String,
+    #[serde(default)]
+    display_name: String,
+}
+
+#[derive(Serialize)]
+struct Me {
+    user_id: String,
+    display_name: String,
+    plan: String,
+    limits: LimitsDto,
+}
+
+#[derive(Serialize)]
+struct LimitsDto {
+    max_room_participants: u32,
+    max_live_rooms_per_user: u32,
+}
+
+async fn register(
+    State(app): State<AppShared>,
+    Json(c): Json<Credentials>,
+) -> axum::response::Response {
+    let name = if c.display_name.is_empty() { &c.user_id } else { &c.display_name };
+    match app.auth.register(&c.user_id, name, &c.password, now()) {
+        Ok(session) => {
+            let account = app.auth.account(&session.user);
+            reply_session(&session, account.ok().flatten().as_ref())
+        }
+        Err(e) => {
+            let status = auth_error_status(&e);
+            (status, Json(serde_json::json!({ "error": e.to_string() }))).into_response()
+        }
+    }
+}
+
+async fn login(State(app): State<AppShared>, Json(c): Json<Credentials>) -> axum::response::Response {
+    match app.auth.login(&c.user_id, &c.password, now()) {
+        Ok(session) => {
+            let account = app.auth.account(&session.user);
+            reply_session(&session, account.ok().flatten().as_ref())
+        }
+        Err(e) => {
+            let status = auth_error_status(&e);
+            (status, Json(serde_json::json!({ "error": e.to_string() }))).into_response()
+        }
+    }
+}
+
+use axum::response::{IntoResponse, Response};
+
+fn reply_session(
+    session: &zoom_domain::session::Session,
+    account: Option<&zoom_domain::user::Account>,
+) -> Response {
+    let ttl = session.ttl_left(now()).max(std::time::Duration::from_secs(60)).as_secs();
+    let mut headers = HeaderMap::new();
+    headers.insert(header::SET_COOKIE, session_cookie(session.token.as_str(), ttl).parse().unwrap());
+    match account {
+        Some(account) => (
+            StatusCode::OK,
+            headers,
+            Json(serde_json::json!({
+                "user_id": account.id.as_str(),
+                "display_name": account.name.as_str(),
+            })),
+        )
+            .into_response(),
+        None => (StatusCode::OK, headers).into_response(),
+    }
+}
+
+async fn logout(State(app): State<AppShared>, headers: HeaderMap) -> Response {
+    if let Some(token) = token_of(&headers) {
+        app.auth.logout(&token);
+    }
+    let mut headers = HeaderMap::new();
+    headers.insert(header::SET_COOKIE, clear_cookie().parse().unwrap());
+    (StatusCode::OK, headers).into_response()
+}
+
+async fn me(State(app): State<AppShared>, headers: HeaderMap) -> Response {
+    let Some(token) = token_of(&headers) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let Some(session) = app.auth.resolve(&token, now()) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let Ok(Some(account)) = app.auth.account(&session.user) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let plan = app.entitle.plan_for(&session.user);
+    let me = Me {
+        user_id: account.id.as_str().to_string(),
+        display_name: account.name.as_str().to_string(),
+        plan: plan.id.as_str().to_string(),
+        limits: LimitsDto {
+            max_room_participants: plan.limits.max_room_participants,
+            max_live_rooms_per_user: plan.limits.max_live_rooms_per_user,
+        },
+    };
+    Json(me).into_response()
+}
+
+// -- rooms -------------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct CreateRoom {
+    #[serde(default)]
+    passcode: String,
+}
+
+#[derive(Serialize)]
+struct RoomCreated {
+    room_id: String,
+    has_passcode: bool,
+}
+
+async fn create_room(
+    State(app): State<AppShared>,
+    headers: HeaderMap,
+    Json(c): Json<CreateRoom>,
+) -> Response {
+    let Some(token) = token_of(&headers) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let Some(session) = app.auth.resolve(&token, now()) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    if app.auth.account(&session.user).ok().flatten().is_none() {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let limits = app.entitle.limits_for(&session.user);
+    match app.rooms.create(
+        session.user.clone(),
+        if c.passcode.is_empty() { None } else { Some(&c.passcode) },
+        &limits,
+        now(),
+    ) {
+        Ok((id, _event)) => Json(RoomCreated {
+            room_id: id.as_str().to_string(),
+            has_passcode: !c.passcode.is_empty(),
+        })
+        .into_response(),
+        Err(e) => (room_error_status(&e), Json(serde_json::json!({ "error": e.to_string() })))
+            .into_response(),
+    }
+}
+
+// -- media -------------------------------------------------------------------
+
+/// The browser's SDP offer. `kind` picks the session shape: one browser has
+/// one publisher session ("pub") and one subscriber session ("sub"), the
+/// layout the S2a gate validated.
+#[derive(Deserialize)]
+struct OfferBody {
+    kind: String,
+    /// str0m's SdpOffer, as produced by `RTCPeerConnection.createOffer`.
+    sdp: serde_json::Value,
+}
+
+#[derive(Serialize)]
+struct OfferReply {
+    sdp: serde_json::Value,
+}
+
+async fn offer(
+    State(app): State<AppShared>,
+    Path(room_id): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<OfferBody>,
+) -> Response {
+    let Some(token) = token_of(&headers) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let Some(session) = app.auth.resolve(&token, now()) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    // Membership is the authorisation for media: no roster entry, no SDP.
+    let Some((state, roster)) = app.rooms.roster(&room_id) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if state != zoom_domain::room::RoomState::Active {
+        return (StatusCode::FORBIDDEN, "room ended").into_response();
+    }
+    let members: Vec<String> =
+        roster.iter().map(|p| p.user.as_str().to_string()).collect();
+    if !members.contains(&session.user.as_str().to_string()) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+
+    let Ok(offer) = serde_json::from_value::<zoom_media::sfu::SdpOffer>(body.sdp.clone()) else {
+        return (StatusCode::BAD_REQUEST, "unparseable SDP offer").into_response();
+    };
+    let label = session.user.as_str().to_string();
+    // str0m serialises SdpAnswer as {type:"answer", sdp} — a valid
+    // RTCSessionDescriptionInit, so the browser passes it straight into
+    // setRemoteDescription. No wrapper around it.
+    match body.kind.as_str() {
+        "pub" => match app.media.accept(offer, MediaRole::Pub, label, vec![]).await {
+            Ok(answer) => Json(answer).into_response(),
+            Err(e) => (StatusCode::BAD_REQUEST, e).into_response(),
+        },
+        "sub" => {
+            // The server decides what the subscriber receives: every *other*
+            // member's stream, in roster order. A client cannot subscribe to
+            // a member it should not see.
+            let wanted: Vec<String> =
+                members.into_iter().filter(|u| *u != session.user.as_str()).collect();
+            if wanted.is_empty() {
+                return (StatusCode::UNPROCESSABLE_ENTITY, "nobody to subscribe to").into_response();
+            }
+            match app.media.accept(offer, MediaRole::Sub, label, wanted).await {
+                Ok(answer) => Json(answer).into_response(),
+                Err(e) => (StatusCode::BAD_REQUEST, e).into_response(),
+            }
+        }
+        other => (
+            StatusCode::BAD_REQUEST,
+            format!("kind must be pub or sub, got {other:?}"),
+        )
+            .into_response(),
+    }
+}
+
+async fn media_stats(State(app): State<AppShared>, headers: HeaderMap) -> Response {
+    let Some(token) = token_of(&headers) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    if app.auth.resolve(&token, now()).is_none() {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    Json(app.media.stats()).into_response()
+}
+
+/// The roster line for one participant (shared with the WS handler).
+pub(crate) fn roster_entry(
+    user_id: &str,
+    name: &DisplayName,
+    role: Role,
+    media: MediaState,
+) -> RosterEntry {
+    RosterEntry {
+        user_id: user_id.to_string(),
+        name: name.as_str().to_string(),
+        role: match role {
+            Role::Host => "host".to_string(),
+            Role::Guest => "guest".to_string(),
+        },
+        mic_muted: media.mic_muted,
+        camera_off: media.camera_off,
+    }
+}
