@@ -1,0 +1,1275 @@
+﻿use std::collections::{HashMap, HashSet};
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use serde::Serialize;
+use str0m::bwe::{BweKind, Bitrate};
+use str0m::change::{SdpAnswer, SdpOffer};
+use str0m::media::{KeyframeRequestKind, MediaData, Mid, Rid};
+use str0m::net::{Protocol, Receive};
+use str0m::format::CodecExtra;
+use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc};
+
+/// The two spatial layers a publisher sends. The policy picks between them per
+/// receiver; nothing here transcodes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize)]
+pub enum Layer {
+    /// ~180p, the always-on layer.
+    Low,
+    /// ~360p, the promoted layer.
+    High,
+}
+
+impl Layer {
+    pub const RID_LOW: &'static str = "q";
+    pub const RID_HIGH: &'static str = "h";
+
+    pub fn rid(self) -> Rid {
+        match self {
+            Layer::Low => Rid::from(Self::RID_LOW),
+            Layer::High => Rid::from(Self::RID_HIGH),
+        }
+    }
+
+    pub fn of_rid(rid: Rid) -> Option<Layer> {
+        let s: &str = &rid;
+        match s {
+            Self::RID_LOW => Some(Layer::Low),
+            Self::RID_HIGH => Some(Layer::High),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Layer::Low => Self::RID_LOW,
+            Layer::High => Self::RID_HIGH,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize)]
+pub enum Role {
+    Pub,
+    Sub,
+}
+
+#[derive(Clone, Debug)]
+pub struct Config {
+    pub ice_lite: bool,
+    pub prefer_h264: bool,
+    /// How many of a subscriber's streams get the promoted layer.
+    pub top_h: usize,
+    /// How often the policy re-ranks. Each tick reshuffles the ranking, i.e.
+    /// worst-case churn rather than a realistic speaker history.
+    pub rank_period: Duration,
+    /// Artificial per-subscriber egress cap in bit/s. 0 = off. A test
+    /// instrument: loopback has no congestion, so the estimator needs a limit
+    /// to react to.
+    pub cap_bps: u64,
+    /// After the estimator revokes the promoted layer, how long to stay down
+    /// before probing it again. Without this the policy flaps: the estimate
+    /// when sending low is low, which would read as "room for high".
+    pub recover_hold: Duration,
+    /// How long the estimate must stay short before the layer is actually
+    /// revoked. The estimator lags a ramp-up by seconds, so a single reading is
+    /// not evidence.
+    pub demote_hold: Duration,
+    /// Revoke when the delivered estimate drops below this fraction of the
+    /// budget while the subscriber is already being served near that budget.
+    pub demote_ratio: f64,
+    /// Per-subscriber egress budget in bit/s. 0 = off: the layer mix comes from
+    /// `top_h` alone. When set, the number of promoted streams is derived from
+    /// the budget instead, so a 25-stream gallery stays inside a fixed downlink.
+    pub budget_bps: u64,
+    /// How close to the budget the measured egress must be for the estimate to
+    /// count as evidence about the link rather than about our own send rate.
+    pub pushing_ratio: f64,
+    /// Nominal layer rates, used only to size the policy budget.
+    pub low_bps: u64,
+    pub high_bps: u64,
+    pub audio_bps: u64,
+    /// str0m keeps a 1000-packet ring buffer per sending stream by default;
+    /// at 2,500 receiver-streams that is ~3 GB of RSS on its own.
+    pub send_buffer_video: usize,
+    pub send_buffer_audio: usize,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            ice_lite: true,
+            prefer_h264: true,
+            top_h: 6,
+            rank_period: Duration::from_secs(5),
+            cap_bps: 0,
+            recover_hold: Duration::from_secs(10),
+            demote_hold: Duration::from_secs(10),
+            budget_bps: 0,
+            demote_ratio: 0.75,
+            pushing_ratio: 0.80,
+            low_bps: 250_000,
+            high_bps: 700_000,
+            audio_bps: 32_000,
+            send_buffer_video: 1000,
+            send_buffer_audio: 50,
+        }
+    }
+}
+
+/// Token bucket over the artificial cap. Returns true if the packet may go.
+pub struct Bucket {
+    tokens: f64,
+    last: Instant,
+}
+
+impl Bucket {
+    fn new(now: Instant) -> Self {
+        Self {
+            tokens: 0.0,
+            last: now,
+        }
+    }
+
+    fn take(&mut self, bytes: usize, cap_bps: u64, now: Instant) -> bool {
+        let dt = now.saturating_duration_since(self.last).as_secs_f64();
+        self.last = now;
+        // The bucket must be able to refill across a poll gap, otherwise the
+        // burst ceiling, not the rate, is what binds: at a 22 ms poll interval a
+        // 50 ms burst leaks 2.2x the nominal rate. 250 ms is long enough that the
+        // sustained rate is the limit and short enough that a video frame at the
+        // cap still fits.
+        let burst = (cap_bps as f64 / 8.0) * 0.25;
+        self.tokens = (self.tokens + dt * cap_bps as f64 / 8.0).min(burst);
+        if self.tokens >= bytes as f64 {
+            self.tokens -= bytes as f64;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+pub struct Route {
+    pub pub_label: String,
+    pub pub_id: u64,
+    pub video_mid: Mid,
+    pub audio_mid: Option<Mid>,
+    pub layer: Layer,
+    /// Set when the layer changed: nothing is forwarded until a keyframe on the
+    /// new layer arrives, otherwise the receiver decodes garbage.
+    pub waiting_kf: bool,
+    pub sent_frames: u64,
+    pub sent_bytes: u64,
+    pub recv_frames: u64,
+    pub recv_bytes: u64,
+    pub recv_gaps: u64,
+    pub switches: u64,
+    pub stalls: u64,
+}
+
+impl Route {
+    fn new(pub_label: String, pub_id: u64, video_mid: Mid) -> Self {
+        Self {
+            pub_label,
+            pub_id,
+            video_mid,
+            audio_mid: None,
+            layer: Layer::Low,
+            waiting_kf: true,
+            sent_frames: 0,
+            sent_bytes: 0,
+            recv_frames: 0,
+            recv_bytes: 0,
+            recv_gaps: 0,
+            switches: 0,
+            stalls: 0,
+        }
+    }
+}
+
+pub struct Client {
+    pub id: u64,
+    pub label: String,
+    pub role: Role,
+    pub rtc: Rtc,
+    pub connected: bool,
+
+    // Publisher side.
+    pub pub_video: Option<Mid>,
+    pub pub_audio: Option<Mid>,
+    pub pub_frames_in: u64,
+    pub pub_bytes_in: u64,
+    pub pub_gaps_in: u64,
+    pub pub_video_frames: u64,
+    pub pub_audio_frames: u64,
+    pub pub_unmatched_frames: u64,
+
+    // Subscriber side.
+    pub routes: Vec<Route>,
+    /// Publisher labels this subscriber asked for, in m-line order.
+    pub wanted: Vec<String>,
+    pub video_ords: usize,
+    pub audio_ords: usize,
+    pub bwe_bps: u64,
+    pub bwe_events: u64,
+    pub egress_bps: u64,
+    /// What the policy decided this subscriber's layer mix should cost.
+    pub budget_bps: u64,
+    pub degraded: bool,
+    /// No promotion before this instant. Set when the estimator revokes.
+    pub degrade_until: Instant,
+    /// First tick of the current run of short readings, if any.
+    pub short_since: Option<Instant>,
+    pub demotions: u64,
+    pub promotions: u64,
+    pub cap_drops: u64,
+    pub sent_audio: u64,
+    last_route_bytes: u64,
+    last_measure: Instant,
+    /// When this session next needs any attention. str0m reports it through
+    /// `Output::Timeout`; polling before it is pure waste.
+    pub next_poll: Instant,
+    /// Something happened to this session since the last poll: input arrived or
+    /// media was written to it.
+    pub dirty: bool,
+
+    pub bucket: Bucket,
+    disconnected_at: Option<Instant>,
+}
+
+impl Client {
+    fn route_by_mid(&mut self, mid: Mid) -> Option<&mut Route> {
+        self.routes
+            .iter_mut()
+            .find(|r| r.video_mid == mid || r.audio_mid == Some(mid))
+    }
+}
+
+#[derive(Serialize, Clone, Default)]
+pub struct PubStat {
+    pub id: u64,
+    pub label: String,
+    pub connected: bool,
+    pub frames_in: u64,
+    pub video_frames: u64,
+    pub audio_frames: u64,
+    pub unmatched_frames: u64,
+    pub bytes_in: u64,
+    pub gaps_in: u64,
+}
+
+#[derive(Serialize, Clone, Default)]
+pub struct SubStat {
+    pub id: u64,
+    pub label: String,
+    pub connected: bool,
+    pub streams: usize,
+    pub high_streams: usize,
+    pub recv_frames: u64,
+    pub recv_bytes: u64,
+    pub recv_gaps: u64,
+    pub sent_frames: u64,
+    pub sent_audio: u64,
+    pub switches: u64,
+    pub bwe_bps: u64,
+    pub egress_bps: u64,
+    pub budget_bps: u64,
+    pub bwe_events: u64,
+    pub degraded: bool,
+    pub demotions: u64,
+    pub promotions: u64,
+    pub cap_drops: u64,
+}
+
+#[derive(Serialize, Clone, Default)]
+pub struct Skip {
+    pub no_rid: u64,
+    pub other_layer: u64,
+    pub stalled: u64,
+    pub no_writer: u64,
+    pub no_pt: u64,
+    pub write_err: u64,
+    pub audio_no_mid: u64,
+}
+
+#[derive(Serialize, Clone, Default)]
+pub struct Stats {
+    pub uptime_s: f64,
+    pub publishers: usize,
+    pub subscribers: usize,
+    pub clients: usize,
+    pub receiver_streams: usize,
+    pub high_streams: usize,
+    pub datagrams_in: u64,
+    pub datagrams_out: u64,
+    pub pps_in: f64,
+    pub pps_out: f64,
+    pub bytes_in: u64,
+    pub bytes_out: u64,
+    pub mbps_out: f64,
+    pub frames_in: u64,
+    pub writes_forwarded: u64,
+    pub write_errors: u64,
+    pub send_drops: u64,
+    pub cap_drops: u64,
+    pub unaccepted_datagrams: u64,
+    pub keyframe_requests: u64,
+    pub skips: Skip,
+    pub video_no_rid: u64,
+    pub policy_ticks: u64,
+    pub switches_total: u64,
+    pub degrade_transitions: u64,
+    pub degraded_now: usize,
+    /// Configured per-subscriber budget (0 = policy driven by `top_h`).
+    pub budget_kbps: u64,
+    /// Subscribers whose mandatory layers alone exceed the configured budget.
+    pub subs_over_budget: usize,
+    /// Media-thread loop instrumentation.
+    pub loop_iters: u64,
+    pub full_batches: u64,
+    pub max_batch: u64,
+    /// Mean time spent inside the poll sweep, in microseconds.
+    pub poll_avg_us: f64,
+    /// Share of the poll sweep spent inside `send_to`.
+    pub send_share: f64,
+    /// Rounds per client per sweep (each round payloads one AU per media).
+    pub rounds_per_client: f64,
+    /// Microseconds per transmitted datagram, send side only.
+    pub send_us_per_pkt: f64,
+    pub bwe_events_total: u64,
+    pub rss_kb: u64,
+    pub rss_hwm_kb: u64,
+    pub cpu_ticks: u64,
+    pub per_pub: Vec<PubStat>,
+    pub per_sub: Vec<SubStat>,
+}
+
+pub struct Sfu {
+    socket: Arc<std::net::UdpSocket>,
+    advertise: SocketAddr,
+    clients: Vec<Client>,
+    /// Source address -> client id. Each synthetic peer and each browser uses
+    /// its own UDP socket, so this is a stable key and keeps the per-datagram
+    /// cost O(1) instead of O(clients).
+    by_addr: HashMap<SocketAddr, u64>,
+    pub cfg: Config,
+    next_id: u64,
+    started: Instant,
+    datagrams_in: u64,
+    datagrams_out: u64,
+    bytes_in: u64,
+    bytes_out: u64,
+    frames_in: u64,
+    writes_forwarded: u64,
+    write_errors: u64,
+    send_drops: u64,
+    cap_drops: u64,
+    unaccepted: u64,
+    keyframe_requests: u64,
+    skips: Skip,
+    video_no_rid: u64,
+    policy_ticks: u64,
+    switches_total: u64,
+    degrade_transitions: u64,
+    bwe_events_total: u64,
+    epoch: u64,
+    next_rank: Instant,
+    /// Loop instrumentation: how often the media thread cycles, how long the
+    /// poll sweep takes, and how often the receive batch hit its cap.
+    loop_iters: u64,
+    poll_ns_total: u64,
+    full_batches: u64,
+    max_batch: u64,
+    send_ns_total: u64,
+    rounds_total: u64,
+    transmits_total: u64,
+    /// Publisher label -> id, refreshed whenever the client set changes.
+    pub_ids: HashMap<String, u64>,
+    dirty_map: bool,
+}
+
+impl Sfu {
+    pub fn new(socket: Arc<std::net::UdpSocket>, advertise: SocketAddr, cfg: Config) -> Self {
+        Self {
+            socket,
+            advertise,
+            clients: Vec::new(),
+            by_addr: HashMap::new(),
+            cfg,
+            next_id: 0,
+            started: Instant::now(),
+            datagrams_in: 0,
+            datagrams_out: 0,
+            bytes_in: 0,
+            bytes_out: 0,
+            frames_in: 0,
+            writes_forwarded: 0,
+            write_errors: 0,
+            send_drops: 0,
+            cap_drops: 0,
+            unaccepted: 0,
+            keyframe_requests: 0,
+            skips: Skip::default(),
+            video_no_rid: 0,
+            policy_ticks: 0,
+            switches_total: 0,
+            degrade_transitions: 0,
+            bwe_events_total: 0,
+            epoch: 0,
+            next_rank: Instant::now(),
+            loop_iters: 0,
+            poll_ns_total: 0,
+            full_batches: 0,
+            max_batch: 0,
+            send_ns_total: 0,
+            rounds_total: 0,
+            transmits_total: 0,
+            pub_ids: HashMap::new(),
+            dirty_map: true,
+        }
+    }
+
+    pub fn note_loop(&mut self, iter_ns: u64, batch: usize) {
+        self.loop_iters += 1;
+        self.poll_ns_total += iter_ns;
+        if batch >= 512 {
+            self.full_batches += 1;
+        }
+        if batch as u64 > self.max_batch {
+            self.max_batch = batch as u64;
+        }
+    }
+
+    fn build_rtc(&self, role: Role) -> Rtc {
+        let mut cfg = Rtc::builder()
+            .set_ice_lite(self.cfg.ice_lite)
+            .set_send_buffer_video(self.cfg.send_buffer_video)
+            .set_send_buffer_audio(self.cfg.send_buffer_audio);
+        if self.cfg.prefer_h264 {
+            // Payload-type order in the answer decides what the sender encodes;
+            // this is the S1 finding, carried over.
+            cfg = cfg.clear_codecs();
+            cfg = cfg.enable_h264(true);
+            cfg = cfg.enable_opus(true);
+            cfg = cfg.enable_vp8(true);
+        }
+        if role == Role::Sub {
+            // Only the sending side needs an estimate.
+            cfg = cfg.enable_bwe(Some(Bitrate::mbps(100)));
+        }
+        cfg.build()
+    }
+
+    pub fn accept_offer(
+        &mut self,
+        offer: SdpOffer,
+        role: Role,
+        label: String,
+        wanted: Vec<String>,
+    ) -> Result<(u64, SdpAnswer), String> {
+        let mut rtc = self.build_rtc(role);
+        let cand = Candidate::host(self.advertise, "udp")
+            .map_err(|e| format!("bad advertise addr {:?}: {e}", self.advertise))?;
+        rtc.add_local_candidate(cand);
+        let answer = rtc
+            .sdp_api()
+            .accept_offer(offer)
+            .map_err(|e| format!("accept_offer: {e:?}"))?;
+
+        self.next_id += 1;
+        let id = self.next_id;
+        self.clients.push(Client {
+            id,
+            label,
+            role,
+            rtc,
+            connected: false,
+            pub_video: None,
+            pub_audio: None,
+            pub_frames_in: 0,
+            pub_bytes_in: 0,
+            pub_gaps_in: 0,
+            pub_video_frames: 0,
+            pub_audio_frames: 0,
+            pub_unmatched_frames: 0,
+            routes: Vec::with_capacity(wanted.len()),
+            wanted,
+            video_ords: 0,
+            audio_ords: 0,
+            bwe_bps: 0,
+            bwe_events: 0,
+            egress_bps: 0,
+            budget_bps: 0,
+            degraded: false,
+            degrade_until: Instant::now(),
+            short_since: None,
+            demotions: 0,
+            promotions: 0,
+            cap_drops: 0,
+            sent_audio: 0,
+            last_route_bytes: 0,
+            last_measure: Instant::now(),
+            next_poll: Instant::now(),
+            dirty: true,
+            bucket: Bucket::new(Instant::now()),
+            disconnected_at: None,
+        });
+        self.dirty_map = true;
+        Ok((id, answer))
+    }
+
+    pub fn client_count(&self) -> usize {
+        self.clients.len()
+    }
+
+    fn refresh_pub_ids(&mut self) {
+        if !self.dirty_map {
+            return;
+        }
+        self.pub_ids.clear();
+        for c in self.clients.iter().filter(|c| c.role == Role::Pub) {
+            self.pub_ids.insert(c.label.clone(), c.id);
+        }
+        for c in self.clients.iter_mut().filter(|c| c.role == Role::Sub) {
+            for r in c.routes.iter_mut() {
+                if let Some(id) = self.pub_ids.get(&r.pub_label) {
+                    r.pub_id = *id;
+                }
+            }
+        }
+        self.dirty_map = false;
+    }
+
+    pub fn handle_datagram(&mut self, data: &[u8], source: SocketAddr) {
+        self.datagrams_in += 1;
+        self.bytes_in += data.len() as u64;
+
+        let idx = match self.by_addr.get(&source) {
+            Some(id) => self.clients.iter().position(|c| c.id == *id),
+            None => None,
+        };
+
+        let idx = match idx {
+            Some(i) => Some(i),
+            None => {
+                let Ok(contents) = data.try_into() else {
+                    self.unaccepted += 1;
+                    return;
+                };
+                let input = Input::Receive(
+                    Instant::now(),
+                    Receive {
+                        proto: Protocol::Udp,
+                        source,
+                        destination: self.advertise,
+                        contents,
+                    },
+                );
+                let found = self.clients.iter().position(|c| c.rtc.accepts(&input));
+                if let Some(i) = found {
+                    self.by_addr.insert(source, self.clients[i].id);
+                    self.clients[i].dirty = true;
+                    if let Err(e) = self.clients[i].rtc.handle_input(input) {
+                        tracing::debug!(client = self.clients[i].id, "input error: {e:?}");
+                    }
+                } else {
+                    // Normal at startup: the first STUN check can beat the Rtc
+                    // registration. ICE retransmits and recovers.
+                    self.unaccepted += 1;
+                }
+                return;
+            }
+        };
+
+        let Some(i) = idx else { return };
+        let Ok(contents) = data.try_into() else {
+            self.unaccepted += 1;
+            return;
+        };
+        let input = Input::Receive(
+            Instant::now(),
+            Receive {
+                proto: Protocol::Udp,
+                source,
+                destination: self.advertise,
+                contents,
+            },
+        );
+        if let Err(e) = self.clients[i].rtc.handle_input(input) {
+            tracing::debug!(client = self.clients[i].id, "input error: {e:?}");
+            self.clients[i].rtc.disconnect();
+        } else {
+            self.clients[i].dirty = true;
+        }
+    }
+
+    /// Drive every session forward, then fan out whatever arrived. Returns the
+    /// instant str0m next needs attention.
+    pub fn poll_all(&mut self) -> Instant {
+        let now = Instant::now();
+        self.refresh_pub_ids();
+
+        let mut deadline = now + Duration::from_millis(5);
+        let mut inbox: Vec<(u64, MediaData)> = Vec::new();
+        let sock = self.socket.clone();
+        let cap_bps = self.cfg.cap_bps;
+        let pub_ids = &self.pub_ids;
+        let (mut dg_out, mut b_out, mut drops, mut capped) = (0u64, 0u64, 0u64, 0u64);
+        let mut bwe_events = 0u64;
+        let mut send_ns = 0u64;
+        let mut rounds_total = 0u64;
+        let mut transmits = 0u64;
+
+        for c in self.clients.iter_mut() {
+            if !c.rtc.is_alive() {
+                continue;
+            }
+            let due = c.dirty || now >= c.next_poll;
+            if !due {
+                if c.next_poll < deadline {
+                    deadline = c.next_poll;
+                }
+                continue;
+            }
+            c.dirty = false;
+            // str0m payloads at most one queued access unit per media per
+            // `Input::Timeout`. When more than one frame is pending it reports a
+            // timeout that has already passed — the documented signal to advance
+            // the clock again. Without this loop a 50 pps audio m-line fed from a
+            // 30 fps forward loop backs up to str0m's 100-AU cap and starts
+            // failing writes.
+            let mut rounds = 0u32;
+            loop {
+                if c.rtc.handle_input(Input::Timeout(now)).is_err() {
+                    c.rtc.disconnect();
+                    break;
+                }
+                rounds += 1;
+                let mut next = None;
+                loop {
+                    match c.rtc.poll_output() {
+                        Ok(Output::Timeout(t)) => {
+                            next = Some(t);
+                            break;
+                        }
+                        Ok(Output::Transmit(t)) => {
+                        // Only RTP is subject to the artificial cap: dropping
+                        // STUN/DTLS/RTCP would break the session instead of
+                        // congesting it. RTP's payload type is 0..=127, RTCP's
+                        // is 192..=223, so the second byte tells them apart.
+                        let is_rtp = t.contents.len() >= 12
+                            && (t.contents[0] >> 6) == 2
+                            && t.contents[1] < 128;
+                        let allow = if cap_bps == 0 || !is_rtp || c.role != Role::Sub {
+                            true
+                        } else {
+                            c.bucket.take(t.contents.len(), cap_bps, now)
+                        };
+                        if !allow {
+                            c.cap_drops += 1;
+                            capped += 1;
+                            continue;
+                        }
+                        let t_send = Instant::now();
+                        let sent = sock.send_to(&t.contents, t.destination);
+                        send_ns += t_send.elapsed().as_nanos() as u64;
+                        match sent {
+                            Ok(n) => {
+                                dg_out += 1;
+                                b_out += n as u64;
+                                transmits += 1;
+                            }
+                            Err(_) => drops += 1,
+                        }
+                    }
+                    Ok(Output::Event(e)) => match e {
+                        Event::MediaAdded(m) => {
+                            if c.role == Role::Pub {
+                                if m.kind.is_video() {
+                                    c.pub_video = Some(m.mid);
+                                } else {
+                                    c.pub_audio = Some(m.mid);
+                                }
+                                tracing::info!(
+                                    client = c.id,
+                                    label = %c.label,
+                                    mid = %m.mid,
+                                    video = m.kind.is_video(),
+                                    "publisher media added"
+                                );
+                            } else if m.kind.is_video() {
+                                let k = c.video_ords;
+                                c.video_ords += 1;
+                                let wanted = c.wanted.get(k).cloned().unwrap_or_default();
+                                let pub_id = pub_ids.get(&wanted).copied().unwrap_or(0);
+                                c.routes.push(Route::new(wanted, pub_id, m.mid));
+                            } else {
+                                let k = c.audio_ords;
+                                c.audio_ords += 1;
+                                if let Some(r) = c.routes.get_mut(k) {
+                                    r.audio_mid = Some(m.mid);
+                                }
+                            }
+                        }
+                        Event::MediaData(d) => {
+                            if c.role == Role::Pub {
+                                if !d.contiguous {
+                                    c.pub_gaps_in += 1;
+                                }
+                                if c.pub_video == Some(d.mid) {
+                                    c.pub_video_frames += 1;
+                                } else if c.pub_audio == Some(d.mid) {
+                                    c.pub_audio_frames += 1;
+                                } else {
+                                    c.pub_unmatched_frames += 1;
+                                }
+                                c.pub_frames_in += 1;
+                                c.pub_bytes_in += d.data.len() as u64;
+                                inbox.push((c.id, d));
+                            } else if let Some(r) = c.route_by_mid(d.mid) {
+                                // What the receiver actually got.
+                                if d.mid == r.video_mid {
+                                    if !d.contiguous {
+                                        r.recv_gaps += 1;
+                                    }
+                                    r.recv_frames += 1;
+                                    r.recv_bytes += d.data.len() as u64;
+                                }
+                            }
+                        }
+                        Event::Connected => {
+                            c.connected = true;
+                            c.disconnected_at = None;
+                        }
+                        Event::EgressBitrateEstimate(kind) => {
+                            let bps = match kind {
+                                BweKind::Twcc(b) => b.as_u64(),
+                                BweKind::Remb(_, b) => b.as_u64(),
+                            };
+                            c.bwe_bps = bps;
+                            c.bwe_events += 1;
+                            bwe_events += 1;
+                        }
+                        Event::IceConnectionStateChange(s) => {
+                            if s == IceConnectionState::Connected {
+                                c.disconnected_at = None;
+                            } else if s == IceConnectionState::Disconnected
+                                && c.disconnected_at.is_none()
+                            {
+                                c.disconnected_at = Some(Instant::now());
+                            }
+                        }
+                        _ => {}
+                    },
+                    Err(e) => {
+                        tracing::debug!(client = c.id, "poll_output error: {e:?}");
+                        c.rtc.disconnect();
+                        break;
+                    }
+                    }
+                }
+                // A deadline in the past means str0m still has queued work (a
+                // payload backlog). Any real deadline ends this client's turn.
+                let Some(t) = next else { break };
+                if t <= now && rounds < 64 {
+                    continue;
+                }
+                c.next_poll = t;
+                if t < deadline {
+                    deadline = t;
+                }
+                break;
+            }
+            rounds_total += rounds as u64;
+        }
+
+        self.datagrams_out += dg_out;
+        self.bytes_out += b_out;
+        self.send_drops += drops;
+        self.cap_drops += capped;
+        self.bwe_events_total += bwe_events;
+        self.send_ns_total += send_ns;
+        self.rounds_total += rounds_total;
+        self.transmits_total += transmits;
+
+        for (from, data) in inbox {
+            self.forward(from, &data);
+        }
+
+        self.apply_policy(now);
+        self.expire(now);
+        self.reap();
+        deadline
+    }
+
+    /// Copy one publisher frame to every subscriber that asked for that
+    /// publisher, if and only if the frame belongs to the layer they chose.
+    /// No transcode: the depayloaded frame is re-payloaded for each receiver.
+    fn forward(&mut self, from: u64, data: &MediaData) {
+        let Some(pi) = self.clients.iter().position(|c| c.id == from) else {
+            return;
+        };
+        let is_video = self.clients[pi].pub_video == Some(data.mid);
+        let is_audio = self.clients[pi].pub_audio == Some(data.mid);
+        if !is_video && !is_audio {
+            return;
+        }
+        let rid = data.rid;
+        if is_video && rid.is_none() {
+            self.video_no_rid += 1;
+        }
+        let keyframe = is_video && is_keyframe(data);
+        let n = self.clients.len();
+        let mut writes = 0u64;
+        let mut errors = 0u64;
+
+        for si in 0..n {
+            if self.clients[si].role != Role::Sub {
+                continue;
+            }
+            let c = &mut self.clients[si];
+            for r in c.routes.iter_mut() {
+                if r.pub_id != from {
+                    continue;
+                }
+                let mid = if is_video {
+                    // Layer selection is downstream: the receiver gets one
+                    // stream per subscription, with no RID of its own.
+                    match rid.and_then(Layer::of_rid) {
+                        None => {
+                            self.skips.no_rid += 1;
+                            continue;
+                        }
+                        Some(l) if l != r.layer => {
+                            self.skips.other_layer += 1;
+                            continue;
+                        }
+                        Some(_) => {}
+                    }
+                    if r.waiting_kf {
+                        if !keyframe {
+                            r.stalls += 1;
+                            self.skips.stalled += 1;
+                            continue;
+                        }
+                        r.waiting_kf = false;
+                    }
+                    r.video_mid
+                } else {
+                    match r.audio_mid {
+                        Some(m) => m,
+                        None => {
+                            self.skips.audio_no_mid += 1;
+                            continue;
+                        }
+                    }
+                };
+                let Some(w) = c.rtc.writer(mid) else {
+                    self.skips.no_writer += 1;
+                    continue;
+                };
+                let Some(pt) = w.match_params(data.params.clone()) else {
+                    self.skips.no_pt += 1;
+                    continue;
+                };
+                if w.write(pt, data.network_time, data.time, data.data.clone()).is_ok() {
+                    c.dirty = true;
+                    if is_video {
+                        r.sent_frames += 1;
+                        r.sent_bytes += data.data.len() as u64;
+                    } else {
+                        c.sent_audio += 1;
+                    }
+                    writes += 1;
+                } else {
+                    errors += 1;
+                }
+            }
+        }
+
+        self.writes_forwarded += writes;
+        self.write_errors += errors;
+        self.frames_in += 1;
+    }
+
+    /// Re-rank every subscriber, decide the layer per stream, request a
+    /// keyframe from the publisher wherever a layer actually changed.
+    fn apply_policy(&mut self, now: Instant) {
+        if now < self.next_rank {
+            return;
+        }
+        // The first tick lands as soon as the loop starts, which is before any
+        // subscriber has a route. Consuming it there would leave a long
+        // `rank_period` with nothing promoted, so hold the tick until there is
+        // something to rank.
+        if !self
+            .clients
+            .iter()
+            .any(|c| c.role == Role::Sub && !c.routes.is_empty())
+        {
+            return;
+        }
+        self.next_rank = now + self.cfg.rank_period;
+        self.epoch = self.epoch.wrapping_add(1);
+        self.policy_ticks += 1;
+
+        let (epoch, top_h, h, l, a) = (
+            self.epoch,
+            self.cfg.top_h,
+            self.cfg.high_bps,
+            self.cfg.low_bps,
+            self.cfg.audio_bps,
+        );
+        let (hold, demote_hold, demote_ratio, pushing_ratio) = (
+            self.cfg.recover_hold,
+            self.cfg.demote_hold,
+            self.cfg.demote_ratio,
+            self.cfg.pushing_ratio,
+        );
+        let mut jobs: HashSet<(u64, Rid)> = HashSet::new();
+        let mut switches = 0u64;
+        let mut transitions = 0u64;
+        let n = self.clients.len();
+
+        for si in 0..n {
+            if self.clients[si].role != Role::Sub {
+                continue;
+            }
+            let sub_id = self.clients[si].id;
+            let c = &mut self.clients[si];
+            let k = c.routes.len();
+            if k == 0 {
+                continue;
+            }
+            // What the budget affords: audio and the low layer are mandatory, and only
+            // spare bits can promote a stream to high. Without a budget the
+            // configured `top_h` is the answer.
+            let hi_n = if self.cfg.budget_bps > 0 {
+                let base = k as u64 * (l + a);
+                let extra = h.saturating_sub(l).max(1);
+                let spare = self.cfg.budget_bps.saturating_sub(base);
+                ((spare / extra).min(top_h as u64).min(k as u64)) as usize
+            } else {
+                top_h.min(k)
+            };
+            let budget = hi_n as u64 * h + (k - hi_n) as u64 * l + k as u64 * a;
+            c.budget_bps = budget;
+
+            // Measured egress, and an honest view for the estimator of what we
+            // are actually sending.
+            let bytes: u64 = c.routes.iter().map(|r| r.sent_bytes).sum();
+            let dt = now
+                .saturating_duration_since(c.last_measure)
+                .as_secs_f64()
+                .max(1e-3);
+            c.egress_bps = ((bytes.saturating_sub(c.last_route_bytes)) as f64 * 8.0 / dt) as u64;
+            c.last_route_bytes = bytes;
+            c.last_measure = now;
+            c.rtc.bwe().set_current_bitrate(Bitrate::bps(c.egress_bps));
+            c.rtc.bwe().set_desired_bitrate(Bitrate::bps(budget + budget / 4));
+
+            // str0m's estimate is a delivery-rate estimate: it can only report what
+            // the link actually carried, plus whatever padding probing adds. With
+            // no RTX negotiated there is no probing, so the estimate sits at the
+            // current send rate and "estimate < budget" while sending low means
+            // nothing. Treat it strictly as a revocation signal:
+            //
+            //  * demote only while already pushing ~budget and the estimate still
+            //    falls short (that is a real shortfall, not our own send rate);
+            //  * after a revocation, hold the low layer for `recover_hold`, then
+            //    probe high again — otherwise the low estimate would keep the
+            //    subscriber pinned down forever.
+            let observed = c.bwe_events > 0;
+            let pushing = (c.egress_bps as f64) >= budget as f64 * pushing_ratio;
+            let short_now = observed && pushing && (c.bwe_bps as f64) < budget as f64 * demote_ratio;
+            if short_now {
+                let since = *c.short_since.get_or_insert(now);
+                if now.saturating_duration_since(since) >= demote_hold {
+                    c.degrade_until = now + hold;
+                    c.short_since = None;
+                }
+            } else {
+                c.short_since = None;
+            }
+            let allow_h = now >= c.degrade_until;
+            let degraded = !allow_h;
+            if c.degraded != degraded {
+                c.degraded = degraded;
+                transitions += 1;
+                if degraded {
+                    c.demotions += 1;
+                } else {
+                    c.promotions += 1;
+                }
+                tracing::info!(
+                    sub = %c.label,
+                    bwe_kbps = c.bwe_bps / 1000,
+                    egress_kbps = c.egress_bps / 1000,
+                    budget_kbps = budget / 1000,
+                    degraded,
+                    "bandwidth policy changed"
+                );
+            }
+
+            let mut order: Vec<usize> = (0..k).collect();
+            order.sort_by_key(|i| rank_key(c.routes[*i].pub_id, epoch, sub_id));
+            for (pos, ri) in order.into_iter().enumerate() {
+                let want = if pos < hi_n && allow_h {
+                    Layer::High
+                } else {
+                    Layer::Low
+                };
+                let r = &mut c.routes[ri];
+                if r.layer != want {
+                    r.layer = want;
+                    r.waiting_kf = true;
+                    r.switches += 1;
+                    switches += 1;
+                    jobs.insert((r.pub_id, want.rid()));
+                }
+            }
+        }
+
+        self.switches_total += switches;
+        self.degrade_transitions += transitions;
+
+        for (pub_id, rid) in jobs {
+            if let Some(pi) = self.clients.iter().position(|c| c.id == pub_id) {
+                if let Some(mid) = self.clients[pi].pub_video {
+                    if let Some(mut w) = self.clients[pi].rtc.writer(mid) {
+                        if w.request_keyframe(Some(rid), KeyframeRequestKind::Pli)
+                            .is_ok()
+                        {
+                            self.keyframe_requests += 1;
+                            // The PLI is queued inside the session; it only
+                            // leaves on the next poll.
+                            self.clients[pi].dirty = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn expire(&mut self, now: Instant) {
+        for c in self.clients.iter_mut() {
+            let Some(since) = c.disconnected_at else {
+                continue;
+            };
+            // A Disconnected state is normal before the first peer binding
+            // request arrives (ICE-lite prunes the pair); after a real drop it
+            // is terminal. Only the latter should cost the session.
+            let grace = if c.connected { 30 } else { 15 };
+            if now.duration_since(since) > Duration::from_secs(grace) {
+                c.rtc.disconnect();
+            }
+        }
+    }
+
+    fn reap(&mut self) {
+        if self.clients.iter().all(|c| c.rtc.is_alive()) {
+            return;
+        }
+        let dead: HashSet<u64> = self
+            .clients
+            .iter()
+            .filter(|c| !c.rtc.is_alive())
+            .map(|c| c.id)
+            .collect();
+        for id in &dead {
+            if let Some(c) = self.clients.iter().find(|c| c.id == *id) {
+                tracing::info!(client = id, label = %c.label, "client removed");
+            }
+        }
+        self.clients.retain(|c| c.rtc.is_alive());
+        if !dead.is_empty() {
+            for c in self.clients.iter_mut().filter(|c| c.role == Role::Sub) {
+                c.routes.retain(|r| !dead.contains(&r.pub_id));
+            }
+        }
+        self.dirty_map = true;
+    }
+
+    pub fn snapshot(&self) -> Stats {
+        let uptime = self.started.elapsed().as_secs_f64();
+        let mut s = Stats {
+            uptime_s: uptime,
+            datagrams_in: self.datagrams_in,
+            datagrams_out: self.datagrams_out,
+            pps_in: self.datagrams_in as f64 / uptime.max(1e-3),
+            pps_out: self.datagrams_out as f64 / uptime.max(1e-3),
+            bytes_in: self.bytes_in,
+            bytes_out: self.bytes_out,
+            mbps_out: self.bytes_out as f64 * 8.0 / uptime.max(1e-3) / 1e6,
+            frames_in: self.frames_in,
+            writes_forwarded: self.writes_forwarded,
+            write_errors: self.write_errors,
+            send_drops: self.send_drops,
+            cap_drops: self.cap_drops,
+            unaccepted_datagrams: self.unaccepted,
+            keyframe_requests: self.keyframe_requests,
+            skips: self.skips.clone(),
+            video_no_rid: self.video_no_rid,
+            budget_kbps: self.cfg.budget_bps / 1000,
+            loop_iters: self.loop_iters,
+            full_batches: self.full_batches,
+            max_batch: self.max_batch,
+            poll_avg_us: if self.loop_iters > 0 {
+                self.poll_ns_total as f64 / self.loop_iters as f64 / 1000.0
+            } else {
+                0.0
+            },
+            send_share: if self.poll_ns_total > 0 {
+                self.send_ns_total as f64 / self.poll_ns_total as f64
+            } else {
+                0.0
+            },
+            rounds_per_client: if self.loop_iters > 0 && !self.clients.is_empty() {
+                self.rounds_total as f64 / self.loop_iters as f64 / self.clients.len() as f64
+            } else {
+                0.0
+            },
+            send_us_per_pkt: if self.transmits_total > 0 {
+                self.send_ns_total as f64 / self.transmits_total as f64 / 1000.0
+            } else {
+                0.0
+            },
+            policy_ticks: self.policy_ticks,
+            switches_total: self.switches_total,
+            degrade_transitions: self.degrade_transitions,
+            bwe_events_total: self.bwe_events_total,
+            rss_kb: proc_kb("VmRSS:"),
+            rss_hwm_kb: proc_kb("VmHWM:"),
+            cpu_ticks: cpu_ticks(),
+            clients: self.clients.len(),
+            ..Default::default()
+        };
+
+        for c in &self.clients {
+            match c.role {
+                Role::Pub => {
+                    s.publishers += 1;
+                    s.per_pub.push(PubStat {
+                        id: c.id,
+                        label: c.label.clone(),
+                        connected: c.connected,
+                        frames_in: c.pub_frames_in,
+                        video_frames: c.pub_video_frames,
+                        audio_frames: c.pub_audio_frames,
+                        unmatched_frames: c.pub_unmatched_frames,
+                        bytes_in: c.pub_bytes_in,
+                        gaps_in: c.pub_gaps_in,
+                    });
+                }
+                Role::Sub => {
+                    s.subscribers += 1;
+                    s.receiver_streams += c.routes.len();
+                    s.high_streams += c.routes.iter().filter(|r| r.layer == Layer::High).count();
+                    if c.degraded {
+                        s.degraded_now += 1;
+                    }
+                    if self.cfg.budget_bps > 0 && c.budget_bps > self.cfg.budget_bps {
+                        s.subs_over_budget += 1;
+                    }
+                    s.per_sub.push(SubStat {
+                        id: c.id,
+                        label: c.label.clone(),
+                        connected: c.connected,
+                        streams: c.routes.len(),
+                        high_streams: c
+                            .routes
+                            .iter()
+                            .filter(|r| r.layer == Layer::High)
+                            .count(),
+                        recv_frames: c.routes.iter().map(|r| r.recv_frames).sum(),
+                        recv_bytes: c.routes.iter().map(|r| r.recv_bytes).sum(),
+                        recv_gaps: c.routes.iter().map(|r| r.recv_gaps).sum(),
+                        sent_frames: c.routes.iter().map(|r| r.sent_frames).sum(),
+                        sent_audio: c.sent_audio,
+                        switches: c.routes.iter().map(|r| r.switches).sum(),
+                        bwe_bps: c.bwe_bps,
+                        egress_bps: c.egress_bps,
+                        budget_bps: c.budget_bps,
+                        bwe_events: c.bwe_events,
+                        degraded: c.degraded,
+                        demotions: c.demotions,
+                        promotions: c.promotions,
+                        cap_drops: c.cap_drops,
+                    });
+                }
+            }
+        }
+        s
+    }
+}
+
+/// True for an H.264 access unit that carries a keyframe. str0m reports this
+/// directly; the NAL sniff is a fallback for other codecs.
+fn is_keyframe(d: &MediaData) -> bool {
+    match &d.codec_extra {
+        CodecExtra::H264(e) => e.is_keyframe,
+        _ => looks_like_keyframe(&d.data),
+    }
+}
+
+pub fn looks_like_keyframe(d: &[u8]) -> bool {
+    fn nal(b: u8) -> u8 {
+        b & 0x1f
+    }
+    if d.len() < 4 {
+        return false;
+    }
+    if d[0] == 0 && d[1] == 0 && d[2] == 0 && d[3] == 1 {
+        return d.len() > 4 && matches!(nal(d[4]), 7 | 5);
+    }
+    if d[0] == 0 && d[1] == 0 && d[2] == 1 {
+        return d.len() > 3 && matches!(nal(d[3]), 7 | 5);
+    }
+    let len = u32::from_be_bytes([d[0], d[1], d[2], d[3]]) as usize;
+    if len > 0 && len <= d.len().saturating_sub(4) {
+        return matches!(nal(d[4]), 7 | 5);
+    }
+    matches!(nal(d[0]), 7 | 5)
+}
+
+/// Deterministic ranking, so two runs with the same inputs are comparable.
+fn rank_key(pub_id: u64, epoch: u64, sub_id: u64) -> u64 {
+    let mut x = pub_id
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        .wrapping_add(epoch.wrapping_mul(0xBF58_476D_1CE4_E5B9))
+        .wrapping_add(sub_id.wrapping_mul(0x94D0_49BB_1331_11EB));
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^= x >> 31;
+    x
+}
+
+pub fn proc_kb(field: &str) -> u64 {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find(|l| l.starts_with(field))
+                .and_then(|l| l.split_whitespace().nth(1).map(|v| v.to_string()))
+        })
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0)
+}
+
+pub fn cpu_ticks() -> u64 {
+    // utime + stime in USER_HZ (100 on Linux/x86_64), where this runs.
+    let Ok(s) = std::fs::read_to_string("/proc/self/stat") else {
+        return 0;
+    };
+    let Some(rest) = s.rsplit(')').next() else {
+        return 0;
+    };
+    let f: Vec<&str> = rest.split_whitespace().collect();
+    let utime: u64 = f.get(11).and_then(|v| v.parse().ok()).unwrap_or(0);
+    let stime: u64 = f.get(12).and_then(|v| v.parse().ok()).unwrap_or(0);
+    utime + stime
+}
