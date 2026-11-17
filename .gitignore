@@ -12,6 +12,9 @@ node_modules/
 /test-results/
 /playwright-report/
 
+# Python bytecode from the maintenance scripts
+__pycache__/
+
 # zoomd's local run configuration (advertise IP is machine-specific).
 /zoomd.toml
 
