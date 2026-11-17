@@ -29,6 +29,7 @@ pub fn router(app: AppShared) -> Router {
         .route("/api/rooms", post(create_room))
         .route("/api/rooms/{room_id}/ws", get(crate::ws::ws_handler))
         .route("/api/rooms/{room_id}/state", get(room_state))
+        .route("/api/rooms/{room_id}/roster", get(room_roster))
         .route("/api/rooms/{room_id}/offer", post(offer))
         .route("/api/rooms/{room_id}/switch", post(switch_layer))
         .route("/api/rooms/{room_id}/lock", post(lock_room))
@@ -62,7 +63,7 @@ pub(crate) fn token_of(headers: &HeaderMap) -> Option<String> {
 }
 
 fn now() -> std::time::SystemTime {
-    std::time::SystemTime::now()
+    crate::clock::now()
 }
 
 /// RFC 6265 cookie. `Secure` unconditionally: Phase 1 deployments are TLS
@@ -336,6 +337,35 @@ async fn room_state(
             zoom_domain::room::EndReason::Expired => "expired",
         }),
     })
+    .into_response()
+}
+
+/// The seated members and their roles, for a reconnecting client (and the
+/// restart proof): the first thing a member needs after a drop is who is in
+/// and with what role, without re-deriving it from WS frames.
+async fn room_roster(
+    State(app): State<AppShared>,
+    Path(room_id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(user) = session_user(&app, &headers) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let Some((state, members)) = app.rooms.roster(&room_id) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if !members.iter().any(|p| p.user == user) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    if state == zoom_domain::room::RoomState::Ended {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    Json(serde_json::json!({
+        "members": members
+            .iter()
+            .map(|p| roster_entry(p.user.as_str(), &p.name, p.role, p.media))
+            .collect::<Vec<_>>(),
+    }))
     .into_response()
 }
 

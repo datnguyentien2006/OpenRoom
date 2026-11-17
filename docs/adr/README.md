@@ -16,6 +16,7 @@ crate docs already cite).
 | [0013](0013-ui-shell-typescript-native-dom.md) | UI shell: TypeScript over native DOM, no framework | accepted (evidence: S2b) |
 | [0014](0014-icons-owned-set.md) | Icons: an owned 24×24 stroke set | accepted |
 | [0015](0015-meeting-capacity-fixed-at-creation.md) | Meeting capacity: a property of the meeting, fixed at creation | accepted |
+| [0016](0016-seat-is-membership-restart-reattach.md) | A seat is the membership: crash restarts re-attach, leaves give up | accepted |
 
 Evidence: the SFU numbers behind 0009 are in
 [`../perf/s1-sfu-spike.md`](../perf/s1-sfu-spike.md); the per-packet cost and the

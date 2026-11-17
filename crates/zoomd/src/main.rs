@@ -93,6 +93,11 @@ struct MeetingsCfg {
     /// a path = the JSON store, restored at start.
     #[serde(default)]
     rooms: String,
+    /// Seconds added to the wall clock everywhere the server reads it. A
+    /// test instrument (docs/adr/0016's restart proof uses it to jump past a
+    /// 30-hour deadline without waiting); production leaves it unset.
+    #[serde(default)]
+    clock_offset_secs: i64,
 }
 
 #[derive(Deserialize)]
@@ -243,6 +248,9 @@ async fn serve(cfg: FileConfig) -> Result<(), String> {
         web_dir,
     });
 
+    // The test-instrument clock offset, before anything reads the time.
+    zoom_http::clock::set_offset(cfg.meetings.clock_offset_secs);
+
     spawn_meeting_clock(&app, &cfg.meetings);
 
     tracing::info!(%listen, "zoomd up (http + ws + media)");
@@ -310,7 +318,7 @@ fn spawn_meeting_clock(app: &Arc<App>, cfg: &MeetingsCfg) {
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             ticker.tick().await;
-            for event in app.rooms.tick(std::time::SystemTime::now(), warning) {
+            for event in app.rooms.tick(zoom_http::clock::now(), warning) {
                 match event {
                     RoomEvent::Ended { room_id, reason } => {
                         tracing::info!(%room_id, ?reason, "meeting ended by the server clock");
