@@ -105,3 +105,17 @@ per receiver — is codec-independent.
    amortised (e.g. with `sendmmsg`/GSO) — then the str0m API change moves up.
 3. A single room's subscriber count forces the shard count past one process'
    worth of threads.
+
+## Measurement protocol (binding for the sharded-build validation)
+
+S5's generator and SFU shared whatever cores the scheduler gave them, so at
+saturation the two can steal cycles from each other and a per-packet cost could
+be inflated or deflated by the harness. The sharded-build validation that this
+ADR's triggers depend on must therefore:
+
+1. **Pin the load generator and the SFU to disjoint CPU sets** (`taskset`/affinity),
+   so neither can skew the other's measurement.
+2. **Report the SFU's CPU separately from the generator's** — per-process ticks
+   (S5's method) plus, where available, per-core occupancy of the pinned sets.
+3. State the measured numbers and the cause if the 100 × 25 budget is still not
+   reached; a shortfall attributed to the harness is not a result.

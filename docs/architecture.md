@@ -143,7 +143,8 @@ These are scope decisions, not omissions by accident:
 - **No media plane.** The rebuild carries signalling only. Audio and video would
   need `libviper`/`libzVideoApp` equivalents and an RTP stack; `Participant`
   records the *state* of a microphone, camera and screen share, which is what a
-  controller needs, without pretending to move frames.
+  controller needs, without pretending to move frames. The media plane has since
+  been measured in spikes and is designed in ADR-0010; §7 records its cost.
 - **No web-view layer.** Finding 6 describes 13 HTML bundles for calendar,
   billing and pairing. Those are product surfaces around the core, and
   reproducing them would mean reproducing product, not architecture.
@@ -157,14 +158,14 @@ These are scope decisions, not omissions by accident:
 
 ## 6. Verification
 
-- **118 tests**, `cargo test --workspace`, all green:
+- **119 tests**, `cargo test --workspace`, all green:
   domain rules and state machines (`zoom-core`, 36), JSON round-trips and
   malformed input (`zoom-json`, 5), published PBKDF2 vectors and password
   behaviour (`zoom-crypto`, 15), frame and method round-trips and error mapping
   (`zoom-proto`, 10), line framing and a real socket (`zoom-transport`, 6),
   store indexing and file round-trip (`zoom-store`, 9), client event stashing
   (`zoom-client`, 2), CLI tokenizer, options, rendering and current-meeting
-  handling (`zoom-cli`, 24), and 11 end-to-end tests that drive a real `Client`
+  handling (`zoom-cli`, 25), and 11 end-to-end tests that drive a real `Client`
   against a real `Server` (`zoom-server/tests/end_to_end.rs`).
 - **Clippy clean**: `cargo clippy --workspace --all-targets` reports nothing, as
   does a fresh `cargo build --release`.
@@ -178,3 +179,43 @@ Two bugs were found by that verification and fixed rather than papered over: the
 end-of-meeting event was broadcast after membership was cleared (so nobody
 received it), and a re-joining participant who had left kept a stale roster
 entry.
+
+## 7. The media plane, and what a full meeting costs to serve
+
+The signalling workspace above carries no media. The media plane has since been
+spiked and measured end to end (`docs/perf/s1-sfu-spike.md`,
+`docs/perf/s5-simulcast.md`); this section records the number that drives
+infrastructure cost, because it is a product decision, not an implementation
+detail.
+
+**A full 100-person meeting costs the server ~1 Gbps of egress.** The per-layer
+bitrates are fixed by the codec decision (ADR-0009): an active speaker at the
+`h` layer is ~700 kbps of video, every participant's base layer is ~250 kbps,
+audio is 32 kbps. With the per-receiver policy of S5 (6 high streams maximum,
+everything else at base), a receiver in a 100-person meeting pulls:
+
+| What | Rate |
+|---|---|
+| 6 promoted video streams (`h`) | 6 × 700 kbps = 4.2 Mbps |
+| 94 base video streams (`q`) | 94 × 250 kbps = 23.5 Mbps |
+| 99 audio streams | 99 × 32 kbps ≈ 3.2 Mbps |
+| **per receiver, total** | **~10 Mbps** (measured: 9.96 Mbps, S5 run 4) |
+| **× 100 receivers** | **~1 Gbps server egress** (plus ~25 Mbps of publisher ingress) |
+
+The measured per-subscriber egress was 9.96 Mbps at the 20,000 kbps budget —
+the budget knob sits above what a 100-person gallery needs, so **~10 Mbps per
+receiver is the real number, and the server figure is `receivers × 10 Mbps`**.
+That is the cost line a meeting product runs on, and it is why ADR-0010 exists:
+one media thread forwards at most 110–135 kpps (~430–620 Mbps), so a full room
+needs the sharded design before the egress bill is even reachable.
+
+For scale, one hour of such a meeting moves ~450 GB of egress (1 Gbps × 3600 s);
+at a representative $0.08/GB that is ~$36 per meeting-hour — an assumption to
+replace with your actual cloud pricing, but the volume is arithmetic, not a
+guess. Everything downstream of it (per-room caps, "active speaker" gallery
+sizes, simulcast layer counts) is a lever on that number: capping the gallery at
+4 promoted streams instead of 6 saves ~1.4 Mbps per receiver, ~140 Mbps per
+100-person meeting.
+
+The media plane is not yet part of this workspace (§5, first bullet); it lives
+in the spikes until the sharded build from ADR-0010 lands.
