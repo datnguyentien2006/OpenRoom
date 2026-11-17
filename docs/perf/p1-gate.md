@@ -1,0 +1,337 @@
+# Phase-1 gate record — TLS, drill on the product SFU, tool gate
+
+Run on 2026-11-17 on the dev machine (Windows 11 + WSL2 `Ubuntu-24.04`, real
+Chrome via Playwright). Every number below is copied from a command that was
+actually executed in this session; nothing here is projected.
+
+Gate items (the list from the Phase-1 definition):
+
+| # | Item | Verdict |
+|---|---|---|
+| 1 | TLS via local mkcert CA, login from a non-localhost origin | **PASS** (`https://172.19.217.76:8443`) |
+| 2 | Second LAN device | **BLOCKED** — options in `docs/network/second-device.md` |
+| 3 | `fmt` / `clippy` / `test` / `deny` + `audit` | **PASS**, warning detail below |
+| 4 | Playwright fake-media gate as a repo test with a PowerShell entry point | **PASS** (`scripts/e2e.ps1`, 5 specs in `web/e2e/`; audio gate = §3b) |
+| 5 | rid-switch + PLI drill against the product SFU | **PASS**, 10/10 repeats plain, 3/3 over TLS |
+| 6 | Manual checklist for real camera/mic | written: `docs/phase1-manual-checklist.md` |
+| 7 | Audio decoded and played in both directions (added after the manual pass) | **PASS** — but the manual re-run is still owed |
+
+---
+
+## 1. TLS — mkcert CA, dev machine only, keys outside the repo
+
+**Certificate** (generated with the machine's `mkcert`, never inside the tree):
+
+```
+C:\Users\USER\AppData\Local\mkcert\zoomrs\dev.pem
+C:\Users\USER\AppData\Local\mkcert\zoomrs\dev-key.pem
+
+subject = O=mkcert development certificate, OU=MSI\USER@MSI (Tien Dat)
+issuer  = CN=mkcert MSI\USER@MSI (Tien Dat)   (local mkcert CA)
+SAN     = DNS:localhost, IP:172.19.217.76, IP:127.0.0.1, IP:::1
+dates   = 2026-11-17 .. 2029-02-17
+SPKI sha256 (base64) = m7tv0UNXvH/EjvH8YatLkxGqXHCAbIQTQR/3GiGwaaA=
+```
+
+`zoomd` reads it from the optional `[tls]` section (`cert`, `key`); absent section
+= plain HTTP. TLS is `rustls` + `ring` through `axum-server`, so no openssl and
+no `aws-lc-sys` in the build. `scripts/e2e.ps1 -Tls` writes that section into the
+ephemeral config in `%TEMP%`, so the key path never moves into the repo.
+
+The CA that signed it lives next to it, also outside the repo:
+`%LOCALAPPDATA%\mkcert\rootCA.pem` (+ `rootCA-key.pem`, `rootCA.cer`). Note that
+the `mkcert` binary is **not on PATH** on this machine right now — regenerating a
+certificate needs it again, or the existing CA can be reused; nothing in the gate
+depends on the binary being present.
+
+**Trust:** the mkcert CA is *not* in this machine's Windows root store (installing
+it needs an elevated, interactive consent this session cannot give). The gate
+therefore pins exactly one public key — the dev leaf's — with
+`--ignore-certificate-errors-spki-list=<spki>` (computed by `scripts/spki.sh`),
+not `--ignore-certificate-errors`. Every other certificate error still fails the
+run. If you want a normal browser to trust the origin without flags, either run
+`mkcert -install` once from an elevated prompt, or import
+`%LOCALAPPDATA%\mkcert\rootCA.cer` into *Trusted Root Certification Authorities*
+for your user — `scripts/install-ca.ps1 -Path <rootCA.cer>` does that import via
+Crypt32 without the consent dialog. **It has not been run**: adding a CA to your
+trust store is your decision, so ask and I will, or do it yourself. That is the
+intended, permanent step, and it is not something done on your behalf here.
+
+**Command and result:**
+
+```
+PS> .\scripts\e2e.ps1 -Tls -Repeat 3
+base url: https://172.19.217.76:8443   (media advertised at 172.19.217.76:7000)
+chrome trusts the dev cert by SPKI: m7tv0UNXvH/EjvH8YatLkxGqXHCAbIQTQR/3GiGwaaA=
+...
+9 passed (1.2m)
+```
+
+Nine tests = `tls.spec.ts` ×3, `room.spec.ts` ×3, `ridswitch.spec.ts` ×3 — so the
+media path and the drill are green over TLS, not just the login probe.
+
+`tls.spec.ts` asserts, from a **non-loopback** origin:
+
+1. `POST /api/auth/register` → `200`, and `GET /api/me` → `200` with the same
+   user id: the `Secure` cookie was stored by the browser and sent back;
+2. the cookie in the browser jar has `secure: true`, `httpOnly: true`,
+   `sameSite: "Lax"`;
+3. `document.cookie` does not contain the token (HttpOnly is real);
+4. the signalling socket upgrades on the same origin — a room is created and the
+   `wss://` roster arrives with that participant.
+
+The premise is real, and it is measured rather than assumed:
+`web/e2e/http-cookie.spec.ts`, run as `scripts/e2e.ps1 -Lan
+-Spec http-cookie.spec.ts` against the same address over plain HTTP —
+
+```
+PASS: http://172.19.217.76:8080 — register 200, Set-Cookie dropped
+      (no zr_session in the jar), /api/me 401; this is why the gate runs over TLS
+```
+
+So the same credentials get `200` from `POST /api/login` on that origin while
+`GET /api/me` is `401` — the failure is transport, not auth. That contrast is
+the reason the TLS origin is a gate and not a nicety.
+
+Not done (deliberately): HTTP→HTTPS redirect, HSTS, OCSP stapling, rotation,
+client certificates, and install the CA for you.
+
+## 2. rid-switch + PLI drill against the product SFU
+
+`web/e2e/ridswitch.spec.ts`, run by `scripts/e2e.ps1 -Drill`. Two real Chrome
+pages (fake *devices*, real encoders/decoders) through the real UI against live
+`zoomd` with the shipped policy (rank tick 5 s, budget from config), forced with
+the host action `POST /api/rooms/:id/switch`.
+
+Each run proves all five legs: the SFU route switched, a rid-scoped PLI left for
+the encoder, the encoder produced keyframes on that rid, the decoder's picture
+changed resolution and kept decoding, and the pinned layer survived a full rank
+tick (6.5 s) before switching back.
+
+```
+PS> .\scripts\e2e.ps1 -Drill -Repeat 10
+10 passed (3.1m)
+```
+
+The entry point's three modes, all run in this session:
+
+| command | result |
+|---|---|
+| `.\scripts\e2e.ps1` (localhost http) | `2 passed, 2 skipped` (19.6 s) — TLS and LAN specs self-skip |
+| `.\scripts\e2e.ps1 -Tls -Repeat 3` | `9 passed` (1.2 m) |
+| `.\scripts\e2e.ps1 -Lan -Spec http-cookie.spec.ts` | `1 passed` (1.6 s) |
+
+Representative numbers (repeat 1 → repeat 10):
+
+| leg | value |
+|---|---|
+| baseline picture | 1280 px, ~40-100 frames already decoded |
+| after forced `q` | 320×180 at 20-39 fps, +21…+95 frames forwarded by the SFU |
+| PLIs per run | 4-6 |
+| encoder keyframes, rid q | 3→4, 4→5, 3→5 (increased in every run) |
+| encoder keyframes, rid h | 2→4, 3→7, 4→8 on the switch back |
+| hold (6.5 s, one rank tick) | picture stayed 320×180; per-subscriber `switches` unchanged |
+| switch back | 1280×720 again, decoding continues, packets lost < 50 |
+
+### Two real bugs the drill found (both fixed)
+
+1. **A keyframe request was fire-and-forget.** `waiting_kf` gates the route, so a
+   PLI that is lost, or that reaches Chrome before the new rid is ready, means the
+   receiver gets *nothing* — permanently. Reproduced as 1 failure in 6: packets
+   still arriving, `framesDecoded` frozen at 45, picture stuck at 1280 px.
+   Fix: while a route is `waiting_kf`, re-issue the PLI every 300 ms
+   (`Sfu::retry_keyframes`). Observed effect: the same 1-in-6 stall disappeared
+   (10/10 after the fix).
+2. **Subscriber keyframe requests were counted but never relayed.** The
+   `Event::KeyframeRequest` arm was empty, so a decoder asking for a keyframe
+   (rather than the host switching layers) never reached the publisher. Now
+   relayed to the route's current rid, throttled to 250 ms per route, and counted
+   in `keyframe_relayed`.
+
+### Measurement honesty — what is *not* asserted, and why
+
+- **`keyFramesDecoded` from Chrome's `getStats` is not a gate signal.** One clean
+  run switched 1280→320 px and decoded 553 frames at 18 fps while that counter
+  stayed frozen at 3. The gate instead uses (a) the SFU's own per-route
+  `sent_frames` resuming only after the awaited keyframe and (b) the resolution
+  change actually rendering. The browser counter is logged for the record.
+- **`stalls` is not asserted.** When Chrome answers the PLI before its next frame,
+  the first frame after the switch is already a keyframe and the route withholds
+  nothing (0 stalls, the good case). It is logged.
+- **Global `switches_total` is not used for the pin assertion.** It is a
+  process-wide counter and sessions reaped late from earlier tests flip their own
+  routes during the hold. The assertion uses the per-subscriber `switches`
+  counter, which is the route under test.
+- Still loopback (172.19.x is not a LAN address), one machine, fake devices. No
+  claim about loss/congestion behaviour — that is Phase 2 (ADR-0010).
+
+## 3. Static and dependency gate — real output
+
+Run in WSL2 through `scripts/gate.sh` (same flags the gate names):
+
+| command | result |
+|---|---|
+| `cargo fmt --all -- --check` | `RC=0`, no output |
+| `cargo clippy --workspace --all-targets -- -D warnings` | `RC=0`, `Finished dev profile … in 0.44s` |
+| `cargo test --workspace` | `RC=0` — **38 tests**: 23 `zoom-app`, 13 `zoom-domain`, 2 `zoom-http` integration; 0 failed, 0 ignored |
+| `cargo deny --workspace check` | `RC=0` — `advisories ok, bans ok, licenses ok, sources ok` |
+| `cargo audit` | `RC=0` — 1509 advisories loaded, **222 crate dependencies scanned, no vulnerabilities reported** |
+
+Both tools are present; neither was skipped. `cargo-deny` still prints, by
+design:
+
+- 7 `duplicate` warnings (`base64`, `getrandom`, `rand_core`, `socket2`, `syn`,
+  `windows-sys`, `winnow`) — the policy is `multiple-versions = "warn"`; the
+  duplicates come from the ecosystem, not from two versions we chose;
+- 16 `wildcard` warnings, all `workspace = true` path dependencies. Those carry
+  no version by construction; `deny.toml` documents that they are the only
+  accepted kind, and keeps the setting at `warn` so a real wildcard (git dep,
+  `"*"`) shows up as growth in this count.
+
+`deny.toml` previously allowed three licences nothing in the tree uses
+(`MIT-0`, `Zlib`, `CDLA-Permissive-2.0`); they were removed so the allowance
+list stays exactly the set in use (`MIT`, `Apache-2.0`, `Apache-2.0 WITH
+LLVM-exception`, `BSD-2-Clause`, `BSD-3-Clause`, `ISC`, `Unicode-3.0`). A future
+dependency outside that set fails the gate until someone adds a deliberate entry.
+
+## 3b. Audio — the bug the manual pass found, and the gate that now covers it
+
+**The manual run on real hardware: no audio in either direction.** Video, tile
+counts, roster, refusals and camera on/off were all fine. The call was silent.
+
+### Root cause (measured, not inferred)
+
+The subscriber's offer adds one `recvonly` transceiver per track with **no stream
+id**, so the answer carries no `msid` and `RTCTrackEvent.streams` is empty for
+every track. The shell's `ontrack` handled only video, and gave the video tile
+`e.streams[0] ?? new MediaStream([e.track])` — a stream that contains the video
+track and nothing else (measured: `kinds: ["video"]`). **The remote audio track
+was received and then dropped: no element ever held it.**
+
+Controlled experiment, identical build except that the audio attach is removed
+(the pre-fix behaviour):
+
+| observation | audio dropped (before) | audio attached (after) |
+|---|---|---|
+| publisher `outbound-rtp` audio | 1485 / 1482 packets sent | sending |
+| SFU `per_pub.audio_frames` | 1470 / 1466 | receives both |
+| SFU `per_sub.sent_audio` | 1469 / 1466 | forwards to both |
+| subscriber receiver track | `{kind: audio, mid: "1", muted: false, readyState: "live"}` | same |
+| subscriber `inbound-rtp` `packetsReceived` | > 0 (RTP arriving) | > 0 |
+| subscriber `totalSamplesReceived` | **0** | +40 800 in 0.8 s |
+| subscriber `totalAudioEnergy` | **0.00e+0** | 9.7e-2 / 1.6e-1 |
+| element playing the audio | **none** (only the muted local tile and a video-only remote tile) | `audio-<trackid>`, live, unmuted, playing |
+
+So the transport was correct end to end the whole time — publisher → SFU →
+subscriber receiver — and the failure was purely local playback wiring. Extra
+fact worth recording: **with no element holding the track, Chrome does not decode
+at all** (samples and energy stay at exactly 0 while packets keep arriving), so
+"packets received" is not evidence of audio and only energy is.
+
+### Why the old gate was blind to it
+
+`room.spec.ts` and `ridswitch.spec.ts` asserted video only — encoded rids,
+decoded frames, tile geometry — plus the SFU's own counters. The Phase-1 report's
+"Opus flowing" line was the SFU's `sent_audio`, which was true and irrelevant: the
+server was handing audio to the browser correctly. No assertion touched the
+receiver's audio stats, and none could: the page had no audio hook to read. The
+new gate exists because the assertion set, not the product, was the gap.
+
+### The gate
+
+`web/e2e/audio.spec.ts`, run by `scripts/e2e.ps1 -Audio`. Chrome's fake capture
+device plays a checked-in 440 Hz tone (`web/e2e/fixtures/tone.wav`, regenerated by
+`fixtures/make-tone.mjs`) via `--use-file-for-fake-audio-capture`. Both windows run
+the real UI against live `zoomd`, and both directions are asserted:
+
+1. **publisher** — `outbound-rtp` audio `packetsSent > 0`;
+2. **SFU** — `per_pub.audio_frames > 0` for both publishers and `per_sub.sent_audio`
+   growing for both subscribers (summed per label: a rebuilt subscriber leaves a
+   stale SFU session behind, so reading the first match can measure a corpse — that
+   false failure is why the gate settles before it baselines);
+3. **subscriber** — `inbound-rtp` audio `packetsReceived > 0`,
+   `totalSamplesReceived` growing by ≥ 0.5 s, `totalAudioEnergy` strictly growing,
+   concealed-sample share < 25 %;
+4. **playback** — a live, unmuted, unpaused, non-zero-volume element holding the
+   remote audio track, and every audio receiver track `live` and not muted.
+
+```
+PS> .\scripts\e2e.ps1 -Audio -Repeat 5
+5 passed (24.8s)
+
+PASS: both directions — alice decoded 41280 samples (0.9s) with energy 1.10e-1,
+      bob decoded 41280 samples with energy 3.02e-1; SFU wrote +25 / +25 audio
+      frames; both play via a live unmuted element
+```
+
+### Fixes that came with it
+
+- Remote audio gets its own `<audio autoplay>` element (the video element keeps
+  the video track). A `play()` rejection is surfaced in the room view instead of
+  being swallowed.
+- The **subscriber session is no longer rebuilt on every roster message** — only
+  when the set of remote member ids actually changes. Each rebuild was a new ICE
+  session and a new SFU client (leaving a lingering one behind); a mute-flag or
+  display-name update no longer costs a media gap.
+- `getUserMedia` failure is no longer a silent unhandled rejection: the window
+  says `no local capture (...)`, stays in the room as a receiver, and
+  `__zr.capture()` reports the error (see gate 6b below).
+
+## 3c. The "guest sees fewer tiles" question
+
+`room.spec.ts` already asserted `tiles.length === 2` on both sides under fake
+devices, and it passes — so the tile gallery logic is not the cause. On real
+hardware the asymmetry is a **capture** question: two windows on one machine, one
+physical camera. Chrome fails the second `getUserMedia` with `NotReadableError`,
+and that used to be invisible (see below). What the code did with a failed
+capture is now covered by a test:
+
+`room.spec.ts` test 2 injects exactly that failure (`getUserMedia` rejects with
+`NotReadableError`) and asserts the degraded window says `no local capture
+(NotReadableError: …)`, keeps a usable room, still shows the peer's video and
+still decodes the peer's audio, while the peer sees its own picture plus an empty
+placeholder for the silent m-line (a recvonly m-line has a live track even when
+the peer publishes nothing — the invariant is that no *picture* appears).
+
+```
+PS> .\scripts\e2e.ps1 -Spec room.spec.ts
+PASS: degraded window reports "NotReadableError: Could not start video source",
+      keeps 1 remote tile, decodes alice's audio; alice sees her own picture and
+      bob's empty placeholder
+```
+
+Which of the two windows lost its tile in your run is therefore still **open**: the
+manual report left that field blank, and the automated gate cannot reproduce a
+one-camera machine. The next manual run answers it in one look — the window that
+failed capture now prints the reason on screen, and `__zr.capture()` reports
+`{error, video, audio}`.
+
+## 4. Second device — BLOCKED
+Full analysis in `docs/network/second-device.md`. Summary of the trade-offs:
+
+| option | gets signalling | gets UDP media | needs | verdict |
+|---|---|---|---|---|
+| A. WSL mirrored networking | yes | yes | `.wslconfig` edit + firewall rule, WSL restart | recommended, needs your approval |
+| B. `netsh portproxy` | yes | **no** (TCP only) | admin | insufficient, demo only |
+| C. native Windows `zoomd` (MSVC) | yes | yes | VS Build Tools (you deferred) | the real packaging path |
+| D. userspace UDP relay on host | yes | yes | admin rule + unverified relay | wrong shape; Phase 2 is TURN |
+
+Nothing was changed: `.wslconfig` is untouched, no firewall rule was added.
+Unblocking needs one of: your OK for A, un-deferring VS Build Tools for C, or
+accepting B as a reachability-only demo.
+
+## 5. What this gate does **not** claim
+
+- **"Audio works" is now a gate claim, not a report claim — with one gap.**
+  §3b asserts the full path (publisher → SFU → subscriber decode → playing
+  element) with Chrome's *fake* capture device playing a tone. Real microphones,
+  real speakers, echo/artefacts, and the manual re-run of the checklist are
+  still yours to run; until then the honest line is "audio is gated in the
+  automated path, real-hardware re-run owed".
+- Real hardware capture, real speakers, two physical machines, and network
+  conditions are untested here — that is `docs/phase1-manual-checklist.md`
+  (yours to run) and Phase 2.
+- The browser E2E has no CI story yet; it needs a desktop session with Chrome
+  installed and WSL2 running.
+- `Secure` is unconditional and there is no insecure-cookie switch: plain HTTP
+  outside loopback is a supported *failure*, not a mode.

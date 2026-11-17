@@ -36,9 +36,16 @@ zoomd log across all runs: no warnings, no errors, clean client add/remove.
 
 - **No PLI/rid-switch coverage here** — that was S2a's gate against the SFU
   (docs/perf/s2-ui.md §S2a); the product SFU is the same code lineage.
-- **Audio asserted only transitively**: Opus negotiated and the audio
-  transceiver flows (the audio tile bug proved audio tracks arrive); the
-  driver cannot hear, so no audio-quality claim is made.
+- **Audio was NOT verified here, and the earlier "Opus flowing" reading was
+  wrong as a claim about hearing.** This run asserted only that Opus negotiated
+  and that the SFU's own `sent_audio` counter moved — a statement about the
+  server, not about anyone hearing anything. The manual pass on real hardware
+  then found the call silent in both directions (remote audio was received and
+  never attached to a playing element), while this gate stayed green. Audio is
+  now covered end to end by `web/e2e/audio.spec.ts`, which asserts the
+  receiver's decoded `totalSamplesReceived` / `totalAudioEnergy`; see
+  `docs/perf/p1-gate.md` §3b. No audio-quality claim (echo, artefacts, codec
+  tuning) is made here.
 - **Two participants, one machine** — loopback network, fake device (a test
   pattern). Real-network behaviour (loss, congestion, the layer policy's
   estimator) is Phase-2 work, on the ADR-0010 plan.
