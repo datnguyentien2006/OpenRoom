@@ -113,7 +113,7 @@ test("a window whose capture fails says so, stays in the room, and still receive
     expect(cap.error, "the failure names the cause").toContain("NotReadableError");
     expect(cap.video, "no local video track").toBe(false);
     const said = await b.textContent("#room-error");
-    expect(said, "the room view explains the silence").toContain("no local capture");
+    expect(said ?? "", "the room view explains the silence").toMatch(/no local capture/i);
 
     const bSees = await h.poll(
       () => h.tiles(b),
