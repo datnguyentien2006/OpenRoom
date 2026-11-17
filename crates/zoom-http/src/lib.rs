@@ -6,6 +6,7 @@
 //! crate never decides policy itself.
 
 pub mod api;
+pub mod clock;
 pub mod staticfiles;
 pub mod ws;
 

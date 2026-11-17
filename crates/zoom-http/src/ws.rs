@@ -38,7 +38,7 @@ pub async fn ws_handler(
     let Some(token) = token_of(&headers) else {
         return (StatusCode::UNAUTHORIZED, "no session cookie").into_response();
     };
-    let now = std::time::SystemTime::now();
+    let now = crate::clock::now();
     let Some(session) = app.auth.resolve(&token, now) else {
         return (StatusCode::UNAUTHORIZED, "session expired").into_response();
     };

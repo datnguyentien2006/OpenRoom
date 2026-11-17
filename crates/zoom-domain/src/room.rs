@@ -293,8 +293,16 @@ impl Room {
         if self.state == RoomState::Ended {
             return Err(RoomError::RoomEnded);
         }
-        if self.participant(&user).is_some() {
-            return Err(RoomError::AlreadyJoined);
+        // Already seated: re-attach to the existing seat, untouched. The seat
+        // is the membership, not the socket — a normal disconnect runs
+        // `leave` and gives it up, so this branch is the seat that outlived
+        // its socket: a crashed-and-restarted server restoring members from
+        // the store (their roles, media and host-mute survive with it), or a
+        // second view onto the same seat. It is not a dupe and not a fresh
+        // join: the lock below is about *new* people, and this person is not
+        // new.
+        if let Some(i) = self.participants.iter().position(|p| &p.user == &user) {
+            return Ok(&mut self.participants[i]);
         }
         // A lock is about *new* people. The host keeps the key to their own
         // room, which is what makes lock-then-reconnect survivable.
@@ -701,25 +709,56 @@ mod tests {
     }
 
     #[test]
-    fn join_twice_is_an_error_not_a_dupe() {
+    fn join_twice_re_attaches_to_the_untouched_seat() {
         let mut r = room();
-        r.join(
-            UserId::new("a"),
-            DisplayName::new("a").unwrap(),
-            PasscodeVerified,
-            t(1),
-        )
-        .unwrap();
-        assert!(matches!(
-            r.join(
+        join(&mut r, "host", 101).unwrap();
+        join(&mut r, "a", 102).unwrap();
+        // The seat changes after the first join: muted by the host, appointed
+        // co-host.
+        r.mute(&UserId::new("host"), &UserId::new("a")).unwrap();
+        r.set_co_host(&UserId::new("host"), &UserId::new("a"), true).unwrap();
+
+        // The second join is a re-attach: no dupe seat, and none of that
+        // changed.
+        let again = r
+            .join(
                 UserId::new("a"),
-                DisplayName::new("a2").unwrap(),
+                DisplayName::new("a").unwrap(),
                 PasscodeVerified,
-                t(2)
-            ),
-            Err(RoomError::AlreadyJoined)
-        ));
-        assert_eq!(r.participants().len(), 1);
+                t(103),
+            )
+            .unwrap();
+        let role = again.role;
+        let mic = again.media.mic_muted;
+        let host_muted = again.host_muted;
+        let joined_at = again.joined_at;
+        assert_eq!(r.participants().len(), 2, "no dupe seat");
+        assert_eq!(role, Role::CoHost, "the appointment survives");
+        assert!(mic, "the host mute survives");
+        assert!(host_muted);
+        assert_eq!(joined_at, t(102), "the seat is the original, not a fresh join");
+    }
+
+    #[test]
+    fn a_re_join_after_leave_is_a_fresh_guest_seat() {
+        // Leaving gives the seat up: a member who left and came back is not
+        // re-attaching — the appointment and the host mute ended with the
+        // leave.
+        let mut r = room();
+        join(&mut r, "host", 101).unwrap();
+        join(&mut r, "a", 102).unwrap();
+        r.set_co_host(&UserId::new("host"), &UserId::new("a"), true).unwrap();
+        r.leave(&UserId::new("a")).unwrap();
+        let back = r
+            .join(
+                UserId::new("a"),
+                DisplayName::new("a").unwrap(),
+                PasscodeVerified,
+                t(103),
+            )
+            .unwrap();
+        assert_eq!(back.role, Role::Guest, "a real leave ends the appointment");
+        assert_eq!(back.joined_at, t(103));
     }
 
     #[test]

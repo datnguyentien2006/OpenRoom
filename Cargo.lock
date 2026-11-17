@@ -2143,8 +2143,12 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "axum-server",
+ "futures-util",
+ "reqwest",
  "serde",
+ "serde_json",
  "tokio",
+ "tokio-tungstenite 0.28.0",
  "toml",
  "tracing",
  "tracing-subscriber",
