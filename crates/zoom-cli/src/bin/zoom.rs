@@ -35,6 +35,10 @@ fn main() -> ExitCode {
         println!("\ncommands:\n{}", zoom_cli::HELP);
         return ExitCode::SUCCESS;
     }
+    if args.has("version") {
+        println!("{}", zoom_cli::version("zoom"));
+        return ExitCode::SUCCESS;
+    }
 
     let quiet = args.has("quiet");
     let transport: Box<dyn Transport> = match (args.flag("addr"), args.has("local")) {

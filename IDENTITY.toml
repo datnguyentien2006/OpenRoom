@@ -1,0 +1,54 @@
+# Product identity — the single place the product's names are defined.
+#
+# Everything user-visible about the product's naming derives from this file.
+# `crates/zoom-cli/src/identity.rs` mirrors the display name and the binary
+# names as compile-time constants that the binaries print; this file is the
+# record those constants must agree with.
+
+[product]
+# The display name shown to users, in UI, titles and packaging.
+display_name = "Zoom Rust"
+
+# Internal codename used in paths and early docs. Not user-visible.
+codename = "Zoom-Rust"
+
+# What the product is and is not (clean-room rules apply to every artefact):
+# a clean-room Rust rebuild of the architecture studied in zoom.cany/ — it
+# speaks its own protocol, keeps its own data, and never contacts Zoom's
+# servers. No Zoom logos, assets, copyright strings, decompiled code, or
+# protocol compatibility.
+
+[binaries]
+# The two user-facing programs built from crates/zoom-cli.
+server = "zoomd"
+client = "zoom"
+
+[packages]
+# Crate names under crates/, and the name prefix new crates must use.
+prefix = "zoom-"
+crates = [
+    "zoom-json",
+    "zoom-crypto",
+    "zoom-core",
+    "zoom-proto",
+    "zoom-transport",
+    "zoom-store",
+    "zoom-server",
+    "zoom-client",
+    "zoom-cli",
+]
+
+# A rename touches, at minimum, every place below. Cargo cannot parametrise
+# package or binary names, so these are string changes by hand.
+[rename-checklist]
+files = [
+    "IDENTITY.toml",                              # this file
+    "Cargo.toml",                                 # members + workspace.dependencies
+    "crates/*/Cargo.toml",                        # package name, lib name, [[bin]] names
+    "crates/zoom-cli/src/identity.rs",            # DISPLAY_NAME, SERVER_BIN, CLIENT_BIN
+    "README.md",                                  # prose, binary names, examples
+    "docs/architecture.md",                       # crate map
+    "docs/adr/*.md",                              # prose references
+    "scripts/*.sh",                               # binary paths in demo scripts
+    "crates/zoom-store/src/persist.rs",           # error text naming the store document
+]
