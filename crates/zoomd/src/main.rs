@@ -138,6 +138,10 @@ async fn serve(cfg: FileConfig) -> Result<(), String> {
     if !web_dir.is_dir() {
         return Err(format!("http.web_dir {:?} does not exist (build the TS shell first)", web_dir));
     }
+    // Absolute, symlink-resolved: the static handler guards traversal by
+    // prefix-checking canonicalised request paths against this, and a
+    // canonicalised path never sits under a relative one.
+    let web_dir = web_dir.canonicalize().map_err(|e| format!("http.web_dir: {e}"))?;
 
     // Entitlements: constructed, therefore validated — an unknown default or
     // grant fails the start.

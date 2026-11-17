@@ -8,6 +8,21 @@
 //
 // Wire shapes are pinned by zoom-app's serde (tag = "type", snake_case).
 
+// The E2E driver reads state through this hook; it never drives behaviour.
+declare global {
+  interface Window {
+    __zr: {
+      tiles: () => Array<{ ready: number; w: number; h: number }>;
+      roster: () => RosterEntry[];
+      pubStats: () => Promise<Array<{ rid: string | null; frames: number; bytes: number }> | null>;
+      subStats: () => Promise<{
+        video: Array<{ frames: number; keyFrames: number; lost: number; packets: number; fps: number | null }>;
+        rtt: number | null;
+      } | null>;
+    };
+  }
+}
+
 type RosterEntry = {
   user_id: string;
   name: string;
@@ -35,7 +50,9 @@ let subpc: RTCPeerConnection | null = null;
 
 // -- tiny DOM helpers ---------------------------------------------------------
 
-const $ = <T extends HTMLElement>(id: string): T => {
+// Call sites use selector syntax $("#id"); the DOM lookup wants the bare id.
+const $ = <T extends HTMLElement>(selector: string): T => {
+  const id = selector.startsWith("#") ? selector.slice(1) : selector;
   const el = document.getElementById(id);
   if (!el) throw new Error(`missing #${id}`);
   return el as T;
@@ -182,11 +199,19 @@ async function negotiateSub(): Promise<void> {
     subpc.close();
     subpc = null;
   }
+  // Rebuilt subscriber = new track ids: clear the old remote tiles so the
+  // gallery doesn't accumulate dead video elements.
+  for (const el of [...document.querySelectorAll("#tiles > div")]) {
+    if (el.id.startsWith("tile-remote-")) el.remove();
+  }
   const remotes = roster.filter((p) => p.user_id !== me?.user_id);
   if (remotes.length === 0) return;
   const pc = new RTCPeerConnection({ iceServers: [] });
   subpc = pc;
   pc.ontrack = (e) => {
+    // Audio tracks get no tile of their own: they ride the member's stream
+    // (tiles are keyed by the video track; e.streams[0] groups both).
+    if (e.track.kind !== "video") return;
     // The SFU answers with one media line per remote member; the mid indexes
     // the remotes array in the same order the offer listed them.
     const mid = e.transceiver.mid !== null ? Number(e.transceiver.mid) : 0;
@@ -339,6 +364,9 @@ function sendMediaState(mic_muted: boolean, camera_off: boolean): void {
   ws?.send(JSON.stringify({ type: "media_state", mic_muted, camera_off }));
 }
 
+// A module, so the `declare global` above merges into Window.
+export {};
+
 $("#b-leave").addEventListener("click", () => {
   ws?.close();
   ws = null;
@@ -353,3 +381,45 @@ $("#b-leave").addEventListener("click", () => {
   $("#tiles").replaceChildren();
   enterLobby();
 });
+
+// E2E driver hook: a read-only window into what this page actually did —
+// the same numbers the S2a gate judged encoder/decoder health by. Nothing
+// here changes behaviour; it exists so a test can report facts, not hopes.
+window.__zr = {
+  tiles: () =>
+    [...document.querySelectorAll<HTMLVideoElement>("#tiles video")].map((v) => ({
+      ready: v.readyState,
+      w: v.videoWidth,
+      h: v.videoHeight,
+    })),
+  roster: () => roster,
+  pubStats: async () => {
+    const stats = await pubpc?.getStats();
+    if (!stats) return null;
+    const out: Array<{ rid: string | null; frames: number; bytes: number }> = [];
+    stats.forEach((r) => {
+      if (r.type === "outbound-rtp" && r.kind === "video")
+        out.push({ rid: r.rid ?? null, frames: r.framesEncoded ?? 0, bytes: r.bytesSent ?? 0 });
+    });
+    return out;
+  },
+  subStats: async () => {
+    const stats = await subpc?.getStats();
+    if (!stats) return null;
+    const vid: Array<{ frames: number; keyFrames: number; lost: number; packets: number; fps: number | null }> = [];
+    let rtt: number | null = null;
+    stats.forEach((r) => {
+      if (r.type === "inbound-rtp" && r.kind === "video")
+        vid.push({
+          frames: r.framesDecoded ?? 0,
+          keyFrames: r.keyFramesDecoded ?? 0,
+          lost: r.packetsLost ?? 0,
+          packets: r.packetsReceived ?? 0,
+          fps: r.framesPerSecond ?? null,
+        });
+      if (r.type === "candidate-pair" && r.nominated && r.currentRoundTripTime != null)
+        rtt = r.currentRoundTripTime * 1000;
+    });
+    return { video: vid, rtt };
+  },
+};
