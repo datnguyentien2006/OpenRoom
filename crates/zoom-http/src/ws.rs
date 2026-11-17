@@ -45,18 +45,19 @@ pub async fn ws_handler(
     let Ok(Some(account)) = app.auth.account(&session.user) else {
         return (StatusCode::UNAUTHORIZED, "account gone").into_response();
     };
-    let limits = app.entitle.limits_for(&session.user);
     let passcode = if q.passcode.is_empty() {
         None
     } else {
         Some(q.passcode.as_str())
     };
+    // Note what is absent: the joiner's entitlements. The room's cap was fixed
+    // when the host created it (ADR-0015); a caller with a bigger plan cannot
+    // argue themselves into a smaller room.
     if let Err(e) = app.rooms.join(
         &room_id,
         session.user.clone(),
         account.name.clone(),
         passcode,
-        &limits,
         now,
     ) {
         return (StatusCode::FORBIDDEN, format!("join refused: {e}")).into_response();
