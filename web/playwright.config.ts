@@ -34,6 +34,9 @@ if (spki) args.push(`--ignore-certificate-errors-spki-list=${spki}`);
 
 export default defineConfig({
   testDir: "./e2e",
+  // The audit harness (screenshots, axe, render cost) has its own config so it
+  // never slows or fails the media gate: npx playwright test --config playwright.audit.config.ts
+  testIgnore: ["audit/**"],
   outputDir: "./test-results",
   // Serial by construction: the drill measures a real encoder under load, and
   // two concurrent media sessions on one machine muddy those numbers.
