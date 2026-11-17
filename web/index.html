@@ -206,6 +206,7 @@
       </span>
       <span class="badge" id="conn" aria-live="polite"></span>
       <span class="badge" id="p-count"></span>
+      <span class="badge warn" id="lock-badge" hidden data-i18n="room.locked"></span>
       <span class="spacer"></span>
       <button type="button" id="b-layout" class="icon-btn" aria-pressed="false"
               data-i18n-aria-label="room.layout">
@@ -234,6 +235,9 @@
       <aside id="panel-people" class="panel" hidden aria-labelledby="panel-people-title">
         <div class="panel-head">
           <span id="panel-people-title" data-i18n="room.people"></span>
+          <button type="button" class="icon-btn" id="b-lock" hidden>
+            <span data-icon="lock"></span>
+          </button>
           <button type="button" class="icon-btn" id="b-close-people" data-i18n-aria-label="common.close">
             <span data-icon="close"></span>
           </button>
@@ -342,6 +346,18 @@
     <div class="row end">
       <button type="button" id="b-leave-cancel" class="btn btn-secondary" data-i18n="common.cancel"></button>
       <button type="button" id="b-leave-confirm" class="btn btn-danger" data-i18n="room.leaveConfirm"></button>
+    </div>
+  </div>
+</dialog>
+
+<!-- Remove confirmation: destructive to the target, so it asks first. -->
+<dialog id="dlg-remove" class="overlay" aria-labelledby="dlg-remove-title">
+  <div class="dialog-card">
+    <h2 id="dlg-remove-title"></h2>
+    <p class="muted" data-i18n="room.removeBody"></p>
+    <div class="row end">
+      <button type="button" id="b-remove-cancel" class="btn btn-secondary" data-i18n="common.cancel"></button>
+      <button type="button" id="b-remove-confirm" class="btn btn-danger" data-i18n="room.removeConfirm"></button>
     </div>
   </div>
 </dialog>

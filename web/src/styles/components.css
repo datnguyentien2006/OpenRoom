@@ -94,6 +94,22 @@
   height: 20px;
 }
 
+/* The compact variant: per-member actions inside a roster row. */
+.icon-btn.mini {
+  width: 28px;
+  height: 28px;
+}
+
+.icon-btn.mini svg {
+  width: 16px;
+  height: 16px;
+}
+
+.row-actions {
+  display: inline-flex;
+  gap: 2px;
+}
+
 /* -- fields ----------------------------------------------------------------- */
 
 .field {
