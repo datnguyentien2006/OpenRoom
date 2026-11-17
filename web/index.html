@@ -281,10 +281,15 @@
       <div class="settings-list">
         <div class="setting">
           <span class="label">
-            <strong data-i18n="settings.theme"></strong>
-            <small data-i18n="settings.theme.note"></small>
+            <strong id="set-theme-label" data-i18n="settings.theme"></strong>
+            <small id="set-theme-note" data-i18n="settings.theme.note"></small>
           </span>
-          <select id="set-theme" aria-labelledby="settings-title" style="width: 180px">
+          <select
+            id="set-theme"
+            aria-labelledby="set-theme-label"
+            aria-describedby="set-theme-note"
+            style="width: 180px"
+          >
             <option value="system" data-i18n="theme.system"></option>
             <option value="light" data-i18n="theme.light"></option>
             <option value="dark" data-i18n="theme.dark"></option>
@@ -292,27 +297,27 @@
         </div>
         <div class="setting">
           <span class="label">
-            <strong data-i18n="settings.language"></strong>
-            <small data-i18n="settings.language.note"></small>
+            <strong id="set-lang-label" data-i18n="settings.language"></strong>
+            <small id="set-lang-note" data-i18n="settings.language.note"></small>
           </span>
-          <select id="set-lang" style="width: 180px">
+          <select id="set-lang" aria-labelledby="set-lang-label" aria-describedby="set-lang-note" style="width: 180px">
             <option value="en">English</option>
             <option value="vi">Tiếng Việt</option>
           </select>
         </div>
         <div class="setting">
           <span class="label">
-            <strong data-i18n="settings.mic"></strong>
-            <small data-i18n="settings.mic.note"></small>
+            <strong id="set-mic-label" data-i18n="settings.mic"></strong>
+            <small id="set-mic-note" data-i18n="settings.mic.note"></small>
           </span>
-          <select id="set-mic" style="width: 220px"></select>
+          <select id="set-mic" aria-labelledby="set-mic-label" aria-describedby="set-mic-note" style="width: 220px"></select>
         </div>
         <div class="setting">
           <span class="label">
-            <strong data-i18n="settings.camera"></strong>
-            <small data-i18n="settings.camera.note"></small>
+            <strong id="set-cam-label" data-i18n="settings.camera"></strong>
+            <small id="set-cam-note" data-i18n="settings.camera.note"></small>
           </span>
-          <select id="set-cam" style="width: 220px"></select>
+          <select id="set-cam" aria-labelledby="set-cam-label" aria-describedby="set-cam-note" style="width: 220px"></select>
         </div>
         <div class="setting">
           <span class="label">
