@@ -27,6 +27,7 @@ function row(page: import("@playwright/test").Page, userId: string) {
   return page.locator(`#roster li [data-target="${userId}"]`).locator("xpath=ancestor::li");
 }
 
+/** A host and a guest in one room, sockets included. */
 async function pairOf(browser: Browser): Promise<Pair> {
   return h.twoPersonRoom(browser);
 }
@@ -38,7 +39,9 @@ test("the host mutes a guest from the roster, and both windows see it", async ({
     await pair.alice.click(`[data-action="mute"][data-target="${pair.bobUser}"]`);
 
     // The flag is the room's shared truth: it flips on the muter's window
-    // first, then everywhere (media_state fan-out).
+    // first, then everywhere — and the muted guest's own stale local state
+    // (a media_state re-send from a join still in flight) cannot talk the
+    // room out of a host mute; the server broadcasts the enforced truth.
     await h.poll(
       () => h.roster(pair.alice),
       (ros) => ros.find((r) => r.user_id === pair.bobUser)?.mic_muted === true,

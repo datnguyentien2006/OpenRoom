@@ -9,7 +9,7 @@
 use std::time::Duration;
 
 use axum::http::header::SET_COOKIE;
-use futures_util::StreamExt;
+use futures_util::{SinkExt, StreamExt};
 use serde_json::json;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -282,6 +282,28 @@ async fn moderation_is_enforced_over_http_and_fans_out() {
     assert_eq!(muted.status(), 200);
     let frame = next_of_type(&mut guest_ws, "media_state").await;
     assert_eq!(frame["user_id"], "guestuser");
+    assert_eq!(frame["mic_muted"], true);
+
+    // The muted guest's own client cannot talk the room out of it: it claims
+    // its mic is open, and every window hears the enforced truth, not the
+    // claim (the claim is what a stale local state send would look like).
+    guest_ws
+        .send(Message::text(
+            json!({ "type": "media_state", "mic_muted": false, "camera_off": false }).to_string(),
+        ))
+        .await
+        .unwrap();
+    let frame = next_of_type(&mut guest_ws, "media_state").await;
+    assert_eq!(frame["user_id"], "guestuser");
+    assert_eq!(
+        frame["mic_muted"], true,
+        "the fan-out must carry the stored state, not the muted guest's claim"
+    );
+    // The host's queue holds the mute POST's frame, then the corrected echo;
+    // both say muted.
+    let frame = next_of_type(&mut host_ws, "media_state").await;
+    assert_eq!(frame["mic_muted"], true);
+    let frame = next_of_type(&mut host_ws, "media_state").await;
     assert_eq!(frame["mic_muted"], true);
 
     // Host transfer: the old host becomes a co-host and loses host-only power.
