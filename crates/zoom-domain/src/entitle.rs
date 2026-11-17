@@ -88,7 +88,9 @@ impl Entitlements {
     pub fn default_plan(&self) -> &Plan {
         // Construction guarantees the id exists; unwrap is a documented
         // invariant, not a guess.
-        self.plans.get(&self.default_plan).expect("default plan exists by construction")
+        self.plans
+            .get(&self.default_plan)
+            .expect("default plan exists by construction")
     }
 
     pub fn default_plan_id(&self) -> &PlanId {

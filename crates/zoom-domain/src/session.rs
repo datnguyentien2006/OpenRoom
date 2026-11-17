@@ -60,7 +60,9 @@ impl Session {
 
     /// Seconds left, or 0 if expired (for cookie max-age).
     pub fn ttl_left(&self, now: SystemTime) -> Duration {
-        self.expires_at.duration_since(now).unwrap_or(Duration::ZERO)
+        self.expires_at
+            .duration_since(now)
+            .unwrap_or(Duration::ZERO)
     }
 }
 
@@ -74,7 +76,12 @@ mod tests {
 
     #[test]
     fn expiry_is_exact_and_injective() {
-        let s = Session::new(SessionToken::from_random("ab"), UserId::new("u"), t(1000), Duration::from_secs(60));
+        let s = Session::new(
+            SessionToken::from_random("ab"),
+            UserId::new("u"),
+            t(1000),
+            Duration::from_secs(60),
+        );
         assert!(!s.expired(t(1000)));
         assert!(!s.expired(t(1059)));
         // "now >= expiry": the session is dead at its expiry second, not after

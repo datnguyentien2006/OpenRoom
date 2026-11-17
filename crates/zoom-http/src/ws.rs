@@ -17,8 +17,8 @@ use zoom_app::hub::{ClientMsg, ServerMsg};
 use zoom_domain::room::MediaState;
 use zoom_domain::user::{DisplayName, UserId};
 
-use crate::api::{roster_entry, token_of};
 use crate::AppShared;
+use crate::api::{roster_entry, token_of};
 
 #[derive(Deserialize)]
 pub struct WsQuery {
@@ -46,7 +46,11 @@ pub async fn ws_handler(
         return (StatusCode::UNAUTHORIZED, "account gone").into_response();
     };
     let limits = app.entitle.limits_for(&session.user);
-    let passcode = if q.passcode.is_empty() { None } else { Some(q.passcode.as_str()) };
+    let passcode = if q.passcode.is_empty() {
+        None
+    } else {
+        Some(q.passcode.as_str())
+    };
     if let Err(e) = app.rooms.join(
         &room_id,
         session.user.clone(),
@@ -61,7 +65,13 @@ pub async fn ws_handler(
     ws.on_upgrade(move |socket| member_loop(app, room_id, session.user, account.name, socket))
 }
 
-async fn member_loop(app: AppShared, room_id: String, user: UserId, name: DisplayName, socket: WebSocket) {
+async fn member_loop(
+    app: AppShared,
+    room_id: String,
+    user: UserId,
+    name: DisplayName,
+    socket: WebSocket,
+) {
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<ServerMsg>();
     app.hub.register(&room_id, user.as_str(), out_tx);
 
@@ -72,7 +82,7 @@ async fn member_loop(app: AppShared, room_id: String, user: UserId, name: Displa
         return;
     };
     let _ = room_state;
-    let Some(me) = roster.iter().find(|p| &p.user == &user) else {
+    let Some(me) = roster.iter().find(|p| p.user == user) else {
         app.hub.unregister(&room_id, user.as_str());
         return;
     };
@@ -91,7 +101,11 @@ async fn member_loop(app: AppShared, room_id: String, user: UserId, name: Displa
         app.hub.unregister(&room_id, user.as_str());
         return;
     }
-    app.hub.broadcast(&room_id, Some(user.as_str()), ServerMsg::PeerJoined { entry });
+    app.hub.broadcast(
+        &room_id,
+        Some(user.as_str()),
+        ServerMsg::PeerJoined { entry },
+    );
 
     // The select loop: hub events out, client messages in, whichever first.
     loop {
@@ -147,9 +161,13 @@ async fn member_loop(app: AppShared, room_id: String, user: UserId, name: Displa
     // Disconnection = leave. Order matters: membership first (the roster is
     // the source of truth), then the hub, then the media session.
     if app.rooms.leave(&room_id, &user).is_ok() {
-        app.hub.broadcast(&room_id, Some(user.as_str()), ServerMsg::PeerLeft {
-            user_id: user.as_str().to_string(),
-        });
+        app.hub.broadcast(
+            &room_id,
+            Some(user.as_str()),
+            ServerMsg::PeerLeft {
+                user_id: user.as_str().to_string(),
+            },
+        );
     }
     app.hub.unregister(&room_id, user.as_str());
     app.media.drop_label(user.as_str());
@@ -157,6 +175,8 @@ async fn member_loop(app: AppShared, room_id: String, user: UserId, name: Displa
 
 fn to_ws(msg: &ServerMsg) -> Message {
     Message::Text(
-        serde_json::to_string(msg).expect("ServerMsg is JSON-serialisable").into(),
+        serde_json::to_string(msg)
+            .expect("ServerMsg is JSON-serialisable")
+            .into(),
     )
 }
