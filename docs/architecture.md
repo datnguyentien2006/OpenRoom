@@ -216,3 +216,47 @@ guess. Everything downstream of it (per-room caps, "active speaker" gallery
 sizes, simulcast layer counts) is a lever on that number: capping the gallery at
 4 promoted streams instead of 6 saves ~1.4 Mbps per receiver, ~140 Mbps per
 100-person meeting.
+## 10. Meeting rules the server owns (Phase 2a)
+
+Three rules decide what happens inside a meeting. They live in `zoom-domain`
+(`room`) and `zoom-app` (`rooms`); the adapters only authenticate, call, and map
+the answer to a status. Every number below is configuration, never a constant in
+code.
+
+**Capacity is entitlement-driven.** A join takes its seat limit from the
+*joiner's* plan (`max_room_participants`), so the same room admits 100 people on
+the default plan and more for a holder of the large-meeting add-on. An add-on is
+a grant naming another configured plan (`grants = { "alice" = "large-meeting-300" }`),
+not a code path: the shipped default is 100 and the code knows neither number.
+Tests: a 100-seat room refuses the 101st and admits the same person after the
+grant.
+
+**A meeting has a deadline the server enforces.** The creator's plan sets
+`max_meeting_duration` (30 hours in the shipped configuration); the deadline is
+fixed at creation and never recomputed, so a plan change mid-meeting cannot
+retroactively shorten or extend it. A ticker (`[meetings] tick_period_secs`)
+warns the room once (`expiry_warning_secs`), then ends it; the admission path
+checks the deadline too, so a join arriving between ticks cannot slip into an
+overdue room. `now` is a parameter throughout, which is why the rule is tested
+with a fake clock rather than by waiting. When `[meetings] rooms` names a file,
+room state (including `created_at`) is restored at start, so a meeting that ran
+out while the process was down is ended by the first tick instead of silently
+restarting its clock.
+
+**Moderation is a matrix, not a set of flags.** Roles are host (one), co-host
+(any), guest. The permission rule is in one function in the domain:
+
+| actor \ target | host | co-host | guest |
+|---|---|---|---|
+| host | no (self) | yes | yes |
+| co-host | no | no | yes |
+| guest | no | no | no |
+
+Lock, mute and remove use it; host transfer and co-host appointment are host-only
+on top of it. Transferring the meeting demotes the previous host to co-host, so
+there is always exactly one host and no one loses their controls mid-handover.
+The HTTP surface (`/lock`, `/mute`, `/remove`, `/host`, `/co-host`,
+`/state`) delegates, so the refusal a browser sees is the domain's own
+`not permitted: <action>`; the integration test drives each allowed and each
+forbidden case through real HTTP and a real WebSocket, including the removed
+member's socket closing.
