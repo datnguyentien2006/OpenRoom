@@ -1,0 +1,23 @@
+[workspace]
+
+[package]
+name = "w0-preflight"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# Two bins, on purpose:
+#   hello - no dependencies at all, so a failure isolates the toolchain/policy
+#   http  - axum + reqwest over loopback, which is the shape every later phase needs
+[[bin]]
+name = "hello"
+path = "src/bin/hello.rs"
+
+[[bin]]
+name = "http"
+path = "src/bin/http.rs"
+
+[dependencies]
+axum = "0.8"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }

@@ -1,0 +1,172 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>S1 SFU spike</title>
+<style>
+  body { font: 14px/1.45 ui-monospace, Consolas, monospace; background:#111; color:#ddd; margin:0; padding:18px; }
+  h1 { font-size: 16px; letter-spacing:.02em; margin:0 0 12px; color:#fff; }
+  .row { display:flex; gap:18px; flex-wrap:wrap; }
+  video { background:#000; border:1px solid #333; width:480px; aspect-ratio:16/9; }
+  pre { background:#1a1a1a; border:1px solid #333; padding:10px; margin:0; max-height:60vh; overflow:auto; }
+  .k { color:#8ab4f8; }
+  .ok { color:#7ee787; }
+  .bad { color:#ff7b72; }
+  #meta { margin-bottom:10px; }
+</style>
+</head>
+<body>
+<h1>S1 SFU spike — role: <span id="role"></span> / <span id="label"></span></h1>
+<div id="meta">
+  <span class="k">ice</span> <span id="ice">new</span> ·
+  <span class="k">client id</span> <span id="cid">-</span> ·
+  <span class="k">codec</span> <span id="codec">-</span>
+</div>
+<div class="row">
+  <div>
+    <div class="k">local</div>
+    <video id="local" autoplay muted playsinline></video>
+  </div>
+  <div>
+    <div class="k">remote (as received)</div>
+    <video id="remote" autoplay muted playsinline></video>
+  </div>
+  <div style="flex:1; min-width:360px">
+    <div class="k">stats</div>
+    <pre id="stats">waiting…</pre>
+  </div>
+</div>
+
+<script>
+const qs = new URLSearchParams(location.search);
+const role = qs.get('role') || 'pub';
+const label = qs.get('label') || role;
+const maxBitrate = Number(qs.get('bitrate') || 1500000);
+
+document.getElementById('role').textContent = role;
+document.getElementById('label').textContent = label;
+
+const log = (m) => { document.getElementById('stats').textContent = m; };
+const pc = new RTCPeerConnection({ iceServers: [] });
+let inbound = null, outbound = null;
+
+pc.oniceconnectionstatechange = () => {
+  document.getElementById('ice').textContent = pc.iceConnectionState;
+};
+pc.onconnectionstatechange = () => {
+  if (pc.connectionState === 'failed') document.getElementById('ice').className = 'bad';
+};
+
+pc.ontrack = (e) => {
+  document.getElementById('remote').srcObject = e.streams[0] || new MediaStream([e.track]);
+};
+
+function preferH264(t) {
+  try {
+    const caps = RTCRtpSender.getCapabilities('video');
+    const h264 = caps.codecs.filter(c => c.mimeType.toLowerCase() === 'video/h264');
+    if (h264.length) t.setCodecPreferences([...h264, ...caps.codecs]);
+  } catch (e) { console.warn('codec prefs', e); }
+}
+
+function waitIceGathering(timeoutMs = 3000) {
+  if (pc.iceGatheringState === 'complete') return Promise.resolve();
+  return new Promise((resolve) => {
+    const done = () => { pc.removeEventListener('icegatheringstatechange', check); resolve(); };
+    const check = () => { if (pc.iceGatheringState === 'complete') done(); };
+    pc.addEventListener('icegatheringstatechange', check);
+    setTimeout(done, timeoutMs);
+  });
+}
+
+async function start() {
+  // Fixed slot order, identical for every role: video first, then audio.
+  // This is the spike's stand-in for a real track model.
+  const vt = pc.addTransceiver('video', { direction: 'sendrecv' });
+  const at = pc.addTransceiver('audio', { direction: 'sendrecv' });
+  preferH264(vt);
+
+  if (role === 'pub') {
+    const stream = await navigator.mediaDevices.getUserMedia({
+      video: { width: 1280, height: 720, frameRate: 30 },
+      audio: { echoCancellation: false, noiseSuppression: false }
+    });
+    await vt.sender.replaceTrack(stream.getVideoTracks()[0]);
+    await at.sender.replaceTrack(stream.getAudioTracks()[0]);
+    try {
+      const p = vt.sender.getParameters();
+      p.encodings = [{ maxBitrate }];
+      await vt.sender.setParameters(p);
+    } catch (e) { console.warn('setParameters', e); }
+    document.getElementById('local').srcObject = stream;
+  }
+
+  const offer = await pc.createOffer();
+  await pc.setLocalDescription(offer);
+  await waitIceGathering();
+
+  const res = await fetch('/offer?label=' + encodeURIComponent(label), {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    // Non-trickle: one complete offer, one answer. Same shape str0m's own
+    // examples use, so no extra dialect to get wrong.
+    body: JSON.stringify({ type: 'offer', sdp: pc.localDescription.sdp })
+  });
+  if (!res.ok) {
+    log('offer rejected: ' + res.status + ' ' + await res.text());
+    return;
+  }
+  document.getElementById('cid').textContent = res.headers.get('x-client-id') || '?';
+  await pc.setRemoteDescription(await res.json());
+
+  const codecs = pc.getTransceivers()
+    .map(t => (t.receiver.getParameters().codecs || []).map(c => c.mimeType).join(','))
+    .join(' | ');
+  document.getElementById('codec').textContent = codecs || '-';
+
+  setInterval(reportStats, 1000);
+}
+
+async function reportStats() {
+  const stats = await pc.getStats();
+  const lines = [];
+  const payload = { role, ice: pc.iceConnectionState, at: Date.now() };
+  stats.forEach(rep => {
+    if (rep.type === 'inbound-rtp') {
+      lines.push(`in  ${rep.kind.padEnd(5)} bytes=${rep.bytesReceived} frames=${rep.framesDecoded ?? '-'} lost=${rep.packetsLost} jitter=${(rep.jitter||0).toFixed(4)}`);
+      payload['in_' + rep.kind] = {
+        bytes: rep.bytesReceived, frames: rep.framesDecoded ?? null,
+        packets: rep.packetsReceived, lost: rep.packetsLost,
+        jitter: rep.jitter, codec: rep.codecId
+      };
+    }
+    if (rep.type === 'outbound-rtp') {
+      lines.push(`out ${rep.kind.padEnd(5)} bytes=${rep.bytesSent} frames=${rep.framesEncoded ?? '-'}`);
+      payload['out_' + rep.kind] = { bytes: rep.bytesSent, frames: rep.framesEncoded ?? null };
+    }
+    if (rep.type === 'candidate-pair' && rep.nominated) {
+      lines.push(`pair rtt=${(rep.currentRoundTripTime*1000).toFixed(1)}ms`);
+      payload.rtt_ms = rep.currentRoundTripTime * 1000;
+    }
+    if (rep.type === 'remote-inbound-rtp') {
+      lines.push(`rfb ${rep.kind.padEnd(5)} lost=${rep.packetsLost} rtt=${((rep.roundTripTime||0)*1000).toFixed(1)}ms`);
+      payload['rfb_' + rep.kind] = { lost: rep.packetsLost, rtt_ms: (rep.roundTripTime||0)*1000 };
+    }
+    if (rep.type === 'codec') {
+      payload['codec_' + rep.id] = rep.mimeType;
+    }
+  });
+  const now = new Date().toISOString().slice(11, 19);
+  log(`${now}\n` + lines.join('\n'));
+  try {
+    await fetch('/report?label=' + encodeURIComponent(label), {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+  } catch (e) { /* reporting is best-effort; the page keeps working */ }
+}
+
+start().catch(e => log('ERROR: ' + e.message + '\n' + e.stack));
+</script>
+</body>
+</html>

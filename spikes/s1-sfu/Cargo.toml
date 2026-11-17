@@ -1,0 +1,23 @@
+[package]
+name = "s1-sfu"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# Throwaway spike: deliberately outside the product workspace.
+[workspace]
+
+[dependencies]
+axum = { version = "0.8", features = ["ws"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal", "io-util"] }
+# rust-crypto is the provider str0m's own test suite runs on; it keeps the
+# build free of C toolchain deps (cmake is absent in this WSL image).
+str0m = { version = "0.15", default-features = false, features = ["rust-crypto"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+socket2 = "0.5"
+
+[profile.release]
+debug = 1

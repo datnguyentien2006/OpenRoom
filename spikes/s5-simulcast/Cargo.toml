@@ -1,0 +1,29 @@
+[package]
+name = "s5-simulcast"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# Throwaway spike: deliberately outside the product workspace.
+[workspace]
+
+[dependencies]
+axum = { version = "0.8", features = ["ws"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal", "io-util"] }
+# The crypto provider is a measurement variable, not a preference: `rust-crypto`
+# is pure-Rust AES (no AES-NI), `openssl` uses the system libcrypto. Build both and
+# the same load tells you whether per-packet cost is crypto or syscall.
+str0m = { version = "0.15", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+socket2 = "0.5"
+
+[features]
+default = ["openssl"]
+openssl = ["str0m/openssl"]
+rust-crypto = ["str0m/rust-crypto"]
+
+[profile.release]
+debug = 1
