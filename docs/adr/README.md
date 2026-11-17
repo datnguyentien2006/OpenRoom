@@ -10,6 +10,7 @@ were written when the decisions were made.
 | [0002](0002-desktop-shell-pwa-vs-tauri.md) | Desktop shell: Tauri vs installable PWA | proposed (PWA interim accepted) |
 | [0009](0009-media-codec.md) | Media codec: H.264 + Opus, one codec per room | accepted (evidence: S1) |
 | [0010](0010-media-plane-sharding.md) | Media plane: shard by subscriber, separate ingest | proposed (evidence: S5) |
+| [0012](0012-tls-dev-ca.md) | TLS for the dev deployment: local mkcert CA, key outside the repo | accepted (dev only) |
 
 Evidence: the SFU numbers behind 0009 are in
 [`../perf/s1-sfu-spike.md`](../perf/s1-sfu-spike.md); the per-packet cost and the
