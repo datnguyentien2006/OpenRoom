@@ -1,0 +1,179 @@
+{
+  "id": "ev_8bc4a07dbf7d58e0f692a01b173609fd2e814565138688533e074dd221af9b6a",
+  "subject": {
+    "kind": "apk",
+    "sha256": "cf02c3f65de432ddced6a67125c0cb82452e6869cc58757ea5e6a181217b0cb2",
+    "name": "base.apk"
+  },
+  "operation": "android_classes_find",
+  "params": {
+    "limit": 25,
+    "offset": 0,
+    "path": "C:\\Zoom-Rust\\Zoom-APK\\base.apk",
+    "query": "ControlBar"
+  },
+  "result": {
+    "classes": [
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/meeting/inperson/ui/ZmDefaultBottomControlbarElementUIKt;",
+        "dex": "classes4.dex",
+        "fields": 0,
+        "methods": 51,
+        "name": "us.zoom.meeting.inperson.ui.ZmDefaultBottomControlbarElementUIKt",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/meeting/inperson/ui/ZmDefaultBottomControlbarElementUIKt$DefaultControlBar$$inlined$ConstraintLayout$1;",
+        "dex": "classes4.dex",
+        "fields": 7,
+        "methods": 3,
+        "name": "us.zoom.meeting.inperson.ui.ZmDefaultBottomControlbarElementUIKt$DefaultControlBar$$inlined$ConstraintLayout$1",
+        "superclass": "kotlin.jvm.internal.Lambda"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/meeting/inperson/ui/ZmDefaultBottomControlbarElementUIKt$DefaultControlBar$$inlined$ConstraintLayout$1$1;",
+        "dex": "classes4.dex",
+        "fields": 4,
+        "methods": 3,
+        "name": "us.zoom.meeting.inperson.ui.ZmDefaultBottomControlbarElementUIKt$DefaultControlBar$$inlined$ConstraintLayout$1$1",
+        "superclass": "kotlin.jvm.internal.Lambda"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/meeting/inperson/ui/ZmDefaultBottomControlbarElementUIKt$DefaultControlBar$$inlined$ConstraintLayout$2;",
+        "dex": "classes4.dex",
+        "fields": 5,
+        "methods": 2,
+        "name": "us.zoom.meeting.inperson.ui.ZmDefaultBottomControlbarElementUIKt$DefaultControlBar$$inlined$ConstraintLayout$2",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/meeting/inperson/ui/ZmDefaultBottomControlbarElementUIKt$DefaultControlBar$$inlined$ConstraintLayout$2$1;",
+        "dex": "classes4.dex",
+        "fields": 3,
+        "methods": 3,
+        "name": "us.zoom.meeting.inperson.ui.ZmDefaultBottomControlbarElementUIKt$DefaultControlBar$$inlined$ConstraintLayout$2$1",
+        "superclass": "kotlin.jvm.internal.Lambda"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/meeting/inperson/ui/ZmDefaultBottomControlbarElementUIKt$DefaultControlBar$$inlined$ConstraintLayout$3;",
+        "dex": "classes4.dex",
+        "fields": 2,
+        "methods": 3,
+        "name": "us.zoom.meeting.inperson.ui.ZmDefaultBottomControlbarElementUIKt$DefaultControlBar$$inlined$ConstraintLayout$3",
+        "superclass": "kotlin.jvm.internal.Lambda"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/meeting/inperson/ui/ZmDefaultBottomControlbarElementUIKt$DefaultControlBar$$inlined$ConstraintLayout$4;",
+        "dex": "classes4.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "us.zoom.meeting.inperson.ui.ZmDefaultBottomControlbarElementUIKt$DefaultControlBar$$inlined$ConstraintLayout$4",
+        "superclass": "kotlin.jvm.internal.Lambda"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/meeting/inperson/ui/ZmDefaultBottomControlbarElementUIKt$DefaultControlBar$$inlined$ConstraintLayout$5;",
+        "dex": "classes4.dex",
+        "fields": 4,
+        "methods": 3,
+        "name": "us.zoom.meeting.inperson.ui.ZmDefaultBottomControlbarElementUIKt$DefaultControlBar$$inlined$ConstraintLayout$5",
+        "superclass": "kotlin.jvm.internal.Lambda"
+      },
+      {
+        "access": [
+          "final"
+        ],
+        "descriptor": "Lus/zoom/meeting/inperson/ui/ZmDefaultBottomControlbarElementUIKt$a;",
+        "dex": "classes4.dex",
+        "fields": 1,
+        "methods": 4,
+        "name": "us.zoom.meeting.inperson.ui.ZmDefaultBottomControlbarElementUIKt$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "final"
+        ],
+        "descriptor": "Lus/zoom/meeting/inperson/ui/ZmDefaultBottomControlbarElementUIKt$b;",
+        "dex": "classes4.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "us.zoom.meeting.inperson.ui.ZmDefaultBottomControlbarElementUIKt$b",
+        "superclass": "java.lang.Object"
+      }
+    ],
+    "classes_total": 107609,
+    "dex_files": [
+      "classes.dex",
+      "classes2.dex",
+      "classes3.dex",
+      "classes4.dex",
+      "classes5.dex",
+      "classes6.dex",
+      "classes7.dex",
+      "classes8.dex",
+      "classes9.dex",
+      "classes10.dex",
+      "classes11.dex",
+      "classes12.dex",
+      "classes13.dex",
+      "classes14.dex",
+      "classes15.dex"
+    ],
+    "matches": 10,
+    "query": "ControlBar"
+  },
+  "summary": "10 of 107609 classes match \"ControlBar\" in 15 DEX file(s); showing 10.",
+  "confidence": "observed",
+  "authority": "original-files",
+  "environment": {
+    "clean_room": false,
+    "engine": "builtin",
+    "engine_version": "0.5.0",
+    "host": "windows-x86_64"
+  },
+  "limitations": [],
+  "coverage": {
+    "status": "complete",
+    "examined": 10,
+    "total": 10
+  },
+  "locations": [
+    {
+      "kind": "path",
+      "value": "C:\\Zoom-Rust\\Zoom-APK\\base.apk"
+    }
+  ],
+  "links": []
+}

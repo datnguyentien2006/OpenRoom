@@ -1,0 +1,530 @@
+{
+  "id": "ev_314864abf7d9f36bbfd06d315f2d15c03fa7d43b624f17b89b2b3b1a2fc3f9e9",
+  "subject": {
+    "kind": "apk",
+    "sha256": "cf02c3f65de432ddced6a67125c0cb82452e6869cc58757ea5e6a181217b0cb2",
+    "name": "base.apk"
+  },
+  "operation": "android_classes_find",
+  "params": {
+    "limit": 40,
+    "offset": 0,
+    "path": "C:\\Zoom-Rust\\Zoom-APK\\base.apk",
+    "query": "WaitingRoom"
+  },
+  "result": {
+    "classes": [
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/videobox/confapp/ConfAppProtos$CmmWaitingRoomSplashData;",
+        "dex": "classes14.dex",
+        "fields": 25,
+        "methods": 107,
+        "name": "com.zipow.videobox.confapp.ConfAppProtos$CmmWaitingRoomSplashData",
+        "superclass": "com.google.protobuf.GeneratedMessageLite"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/videobox/confapp/ConfAppProtos$CmmWaitingRoomSplashData$Builder;",
+        "dex": "classes14.dex",
+        "fields": 0,
+        "methods": 60,
+        "name": "com.zipow.videobox.confapp.ConfAppProtos$CmmWaitingRoomSplashData$Builder",
+        "superclass": "com.google.protobuf.GeneratedMessageLite$Builder"
+      },
+      {
+        "access": [
+          "public",
+          "interface",
+          "abstract"
+        ],
+        "descriptor": "Lcom/zipow/videobox/confapp/ConfAppProtos$CmmWaitingRoomSplashDataOrBuilder;",
+        "dex": "classes14.dex",
+        "fields": 0,
+        "methods": 29,
+        "name": "com.zipow.videobox.confapp.ConfAppProtos$CmmWaitingRoomSplashDataOrBuilder",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lcom/zipow/videobox/confapp/WaitingRoomStatusChangeMgrOnPT;",
+        "dex": "classes14.dex",
+        "fields": 9,
+        "methods": 11,
+        "name": "com.zipow.videobox.confapp.WaitingRoomStatusChangeMgrOnPT",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/confapp/WaitingRoomStatusChangeMgrOnPT$1;",
+        "dex": "classes14.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "com.zipow.videobox.confapp.WaitingRoomStatusChangeMgrOnPT$1",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/videobox/confapp/joinflow/waitingroom/ZmWaitingRoomAVPreviewDataSourceOld;",
+        "dex": "classes14.dex",
+        "fields": 2,
+        "methods": 10,
+        "name": "com.zipow.videobox.confapp.joinflow.waitingroom.ZmWaitingRoomAVPreviewDataSourceOld",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/videobox/confapp/joinflow/waitingroom/ZmWaitingRoomApiImplOld;",
+        "dex": "classes14.dex",
+        "fields": 7,
+        "methods": 30,
+        "name": "com.zipow.videobox.confapp.joinflow.waitingroom.ZmWaitingRoomApiImplOld",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/videobox/confapp/joinflow/waitingroom/ZmWaitingRoomApiImplOld$Companion;",
+        "dex": "classes14.dex",
+        "fields": 0,
+        "methods": 3,
+        "name": "com.zipow.videobox.confapp.joinflow.waitingroom.ZmWaitingRoomApiImplOld$Companion",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/ConfChatListViewForWaitingRoom;",
+        "dex": "classes15.dex",
+        "fields": 7,
+        "methods": 17,
+        "name": "com.zipow.videobox.view.ConfChatListViewForWaitingRoom",
+        "superclass": "android.widget.ListView"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/view/ConfChatListViewForWaitingRoom$a;",
+        "dex": "classes15.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "com.zipow.videobox.view.ConfChatListViewForWaitingRoom$a",
+        "superclass": "android.os.Handler"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/view/ConfChatListViewForWaitingRoom$b;",
+        "dex": "classes15.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "com.zipow.videobox.view.ConfChatListViewForWaitingRoom$b",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/view/ConfChatListViewForWaitingRoom$c;",
+        "dex": "classes15.dex",
+        "fields": 2,
+        "methods": 2,
+        "name": "com.zipow.videobox.view.ConfChatListViewForWaitingRoom$c",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/view/ConfChatListViewForWaitingRoom$d;",
+        "dex": "classes15.dex",
+        "fields": 3,
+        "methods": 11,
+        "name": "com.zipow.videobox.view.ConfChatListViewForWaitingRoom$d",
+        "superclass": "android.widget.BaseAdapter"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/view/ConfChatListViewForWaitingRoom$d$a;",
+        "dex": "classes15.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "com.zipow.videobox.view.ConfChatListViewForWaitingRoom$d$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/component/businessline/meeting/feature/hosttools/controller/ZmHostToolsSecurityPageController$getWaitingRoomItem$1;",
+        "dex": "classes3.dex",
+        "fields": 0,
+        "methods": 3,
+        "name": "us.zoom.component.businessline.meeting.feature.hosttools.controller.ZmHostToolsSecurityPageController$getWaitingRoomItem$1",
+        "superclass": "kotlin.jvm.internal.FunctionReferenceImpl"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/component/businessline/meeting/feature/joinflow/waitingroom/ZmWaitingRoomCallback;",
+        "dex": "classes3.dex",
+        "fields": 9,
+        "methods": 30,
+        "name": "us.zoom.component.businessline.meeting.feature.joinflow.waitingroom.ZmWaitingRoomCallback",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/component/businessline/meeting/feature/joinflow/waitingroom/ZmWaitingRoomCallback$a;",
+        "dex": "classes3.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.component.businessline.meeting.feature.joinflow.waitingroom.ZmWaitingRoomCallback$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "final"
+        ],
+        "descriptor": "Lus/zoom/component/businessline/meeting/feature/joinflow/waitingroom/ZmWaitingRoomCallback$listenToCustomEvents$1;",
+        "dex": "classes3.dex",
+        "fields": 3,
+        "methods": 5,
+        "name": "us.zoom.component.businessline.meeting.feature.joinflow.waitingroom.ZmWaitingRoomCallback$listenToCustomEvents$1",
+        "superclass": "kotlin.coroutines.jvm.internal.SuspendLambda"
+      },
+      {
+        "access": [
+          "final"
+        ],
+        "descriptor": "Lus/zoom/component/businessline/meeting/feature/joinflow/waitingroom/ZmWaitingRoomCallback$startListening$1;",
+        "dex": "classes3.dex",
+        "fields": 3,
+        "methods": 5,
+        "name": "us.zoom.component.businessline.meeting.feature.joinflow.waitingroom.ZmWaitingRoomCallback$startListening$1",
+        "superclass": "kotlin.coroutines.jvm.internal.SuspendLambda"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/component/businessline/meeting/feature/joinflow/waitingroom/a;",
+        "dex": "classes3.dex",
+        "fields": 2,
+        "methods": 10,
+        "name": "us.zoom.component.businessline.meeting.feature.joinflow.waitingroom.a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/component/businessline/meeting/feature/joinflow/waitingroom/b;",
+        "dex": "classes3.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.component.businessline.meeting.feature.joinflow.waitingroom.b",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/component/businessline/meeting/feature/joinflow/waitingroom/c;",
+        "dex": "classes3.dex",
+        "fields": 8,
+        "methods": 31,
+        "name": "us.zoom.component.businessline.meeting.feature.joinflow.waitingroom.c",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/component/businessline/meeting/feature/joinflow/waitingroom/c$a;",
+        "dex": "classes3.dex",
+        "fields": 0,
+        "methods": 3,
+        "name": "us.zoom.component.businessline.meeting.feature.joinflow.waitingroom.c$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/component/features/joinflow/waitingroom/controller/a;",
+        "dex": "classes3.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.component.features.joinflow.waitingroom.controller.a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/component/features/joinflow/waitingroom/controller/b;",
+        "dex": "classes3.dex",
+        "fields": 12,
+        "methods": 49,
+        "name": "us.zoom.component.features.joinflow.waitingroom.controller.b",
+        "superclass": "us.zoom.component.clientbase.uicore.compose.ZmAbsComposePageController"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/component/features/joinflow/waitingroom/controller/b$a;",
+        "dex": "classes3.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.component.features.joinflow.waitingroom.controller.b$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "enum"
+        ],
+        "descriptor": "Lus/zoom/component/features/joinflow/waitingroom/data/WaitingRoomLayoutType;",
+        "dex": "classes3.dex",
+        "fields": 6,
+        "methods": 6,
+        "name": "us.zoom.component.features.joinflow.waitingroom.data.WaitingRoomLayoutType",
+        "superclass": "java.lang.Enum"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/component/features/joinflow/waitingroom/page/ZmWaitingRoomPage;",
+        "dex": "classes3.dex",
+        "fields": 6,
+        "methods": 41,
+        "name": "us.zoom.component.features.joinflow.waitingroom.page.ZmWaitingRoomPage",
+        "superclass": "us.zoom.component.clientbase.uicore.compose.ZmAbsComposePage"
+      },
+      {
+        "access": [
+          "final"
+        ],
+        "descriptor": "Lus/zoom/component/features/joinflow/waitingroom/page/ZmWaitingRoomPage$MainPage$16$1;",
+        "dex": "classes3.dex",
+        "fields": 2,
+        "methods": 5,
+        "name": "us.zoom.component.features.joinflow.waitingroom.page.ZmWaitingRoomPage$MainPage$16$1",
+        "superclass": "kotlin.coroutines.jvm.internal.SuspendLambda"
+      },
+      {
+        "access": [
+          "final"
+        ],
+        "descriptor": "Lus/zoom/component/features/joinflow/waitingroom/page/ZmWaitingRoomPage$MainPage$16$1$a;",
+        "dex": "classes3.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "us.zoom.component.features.joinflow.waitingroom.page.ZmWaitingRoomPage$MainPage$16$1$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/component/features/joinflow/waitingroom/page/ZmWaitingRoomPage$a;",
+        "dex": "classes3.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.component.features.joinflow.waitingroom.page.ZmWaitingRoomPage$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/component/features/joinflow/waitingroom/page/a;",
+        "dex": "classes3.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.component.features.joinflow.waitingroom.page.a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/component/features/joinflow/waitingroom/page/a0;",
+        "dex": "classes3.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.component.features.joinflow.waitingroom.page.a0",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/component/features/joinflow/waitingroom/page/b;",
+        "dex": "classes3.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.component.features.joinflow.waitingroom.page.b",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/component/features/joinflow/waitingroom/page/b0;",
+        "dex": "classes3.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.component.features.joinflow.waitingroom.page.b0",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/component/features/joinflow/waitingroom/page/c;",
+        "dex": "classes3.dex",
+        "fields": 3,
+        "methods": 8,
+        "name": "us.zoom.component.features.joinflow.waitingroom.page.c",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/component/features/joinflow/waitingroom/page/c0;",
+        "dex": "classes3.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.component.features.joinflow.waitingroom.page.c0",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/component/features/joinflow/waitingroom/page/d;",
+        "dex": "classes3.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.component.features.joinflow.waitingroom.page.d",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/component/features/joinflow/waitingroom/page/d0;",
+        "dex": "classes3.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.component.features.joinflow.waitingroom.page.d0",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/component/features/joinflow/waitingroom/page/e;",
+        "dex": "classes3.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.component.features.joinflow.waitingroom.page.e",
+        "superclass": "java.lang.Object"
+      }
+    ],
+    "classes_total": 107609,
+    "dex_files": [
+      "classes.dex",
+      "classes2.dex",
+      "classes3.dex",
+      "classes4.dex",
+      "classes5.dex",
+      "classes6.dex",
+      "classes7.dex",
+      "classes8.dex",
+      "classes9.dex",
+      "classes10.dex",
+      "classes11.dex",
+      "classes12.dex",
+      "classes13.dex",
+      "classes14.dex",
+      "classes15.dex"
+    ],
+    "matches": 65,
+    "query": "WaitingRoom"
+  },
+  "summary": "65 of 107609 classes match \"WaitingRoom\" in 15 DEX file(s); showing 40.",
+  "confidence": "observed",
+  "authority": "original-files",
+  "environment": {
+    "clean_room": false,
+    "engine": "builtin",
+    "engine_version": "0.5.0",
+    "host": "windows-x86_64"
+  },
+  "limitations": [],
+  "coverage": {
+    "status": "partial",
+    "examined": 40,
+    "total": 65,
+    "next_offset": 40
+  },
+  "locations": [
+    {
+      "kind": "path",
+      "value": "C:\\Zoom-Rust\\Zoom-APK\\base.apk"
+    }
+  ],
+  "links": []
+}

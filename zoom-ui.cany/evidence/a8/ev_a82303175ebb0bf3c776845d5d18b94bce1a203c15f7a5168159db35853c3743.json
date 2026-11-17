@@ -1,0 +1,121 @@
+{
+  "id": "ev_a82303175ebb0bf3c776845d5d18b94bce1a203c15f7a5168159db35853c3743",
+  "subject": {
+    "kind": "apk",
+    "sha256": "cf02c3f65de432ddced6a67125c0cb82452e6869cc58757ea5e6a181217b0cb2",
+    "name": "base.apk"
+  },
+  "operation": "android_classes_find",
+  "params": {
+    "limit": 40,
+    "offset": 0,
+    "path": "C:\\Zoom-Rust\\Zoom-APK\\base.apk",
+    "query": "HomeTab"
+  },
+  "result": {
+    "classes": [
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lcom/zipow/videobox/fragment/tablet/HomeTabFragment;",
+        "dex": "classes11.dex",
+        "fields": 1,
+        "methods": 5,
+        "name": "com.zipow.videobox.fragment.tablet.HomeTabFragment",
+        "superclass": "com.zipow.videobox.fragment.tablet.TabletBaseFragment"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/videobox/ptapp/PTAppProtos$HomeTabInteractInfo;",
+        "dex": "classes7.dex",
+        "fields": 19,
+        "methods": 68,
+        "name": "com.zipow.videobox.ptapp.PTAppProtos$HomeTabInteractInfo",
+        "superclass": "com.google.protobuf.GeneratedMessageLite"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/videobox/ptapp/PTAppProtos$HomeTabInteractInfo$Builder;",
+        "dex": "classes7.dex",
+        "fields": 0,
+        "methods": 34,
+        "name": "com.zipow.videobox.ptapp.PTAppProtos$HomeTabInteractInfo$Builder",
+        "superclass": "com.google.protobuf.GeneratedMessageLite$Builder"
+      },
+      {
+        "access": [
+          "public",
+          "interface",
+          "abstract"
+        ],
+        "descriptor": "Lcom/zipow/videobox/ptapp/PTAppProtos$HomeTabInteractInfoOrBuilder;",
+        "dex": "classes7.dex",
+        "fields": 0,
+        "methods": 16,
+        "name": "com.zipow.videobox.ptapp.PTAppProtos$HomeTabInteractInfoOrBuilder",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "abstract"
+        ],
+        "descriptor": "Lus/zoom/zmsg/home/MMHomeTabFragment;",
+        "dex": "classes5.dex",
+        "fields": 3,
+        "methods": 12,
+        "name": "us.zoom.zmsg.home.MMHomeTabFragment",
+        "superclass": "us.zoom.zmsg.list.MMListFragment"
+      }
+    ],
+    "classes_total": 107609,
+    "dex_files": [
+      "classes.dex",
+      "classes2.dex",
+      "classes3.dex",
+      "classes4.dex",
+      "classes5.dex",
+      "classes6.dex",
+      "classes7.dex",
+      "classes8.dex",
+      "classes9.dex",
+      "classes10.dex",
+      "classes11.dex",
+      "classes12.dex",
+      "classes13.dex",
+      "classes14.dex",
+      "classes15.dex"
+    ],
+    "matches": 5,
+    "query": "HomeTab"
+  },
+  "summary": "5 of 107609 classes match \"HomeTab\" in 15 DEX file(s); showing 5.",
+  "confidence": "observed",
+  "authority": "original-files",
+  "environment": {
+    "clean_room": false,
+    "engine": "builtin",
+    "engine_version": "0.5.0",
+    "host": "windows-x86_64"
+  },
+  "limitations": [],
+  "coverage": {
+    "status": "complete",
+    "examined": 5,
+    "total": 5
+  },
+  "locations": [
+    {
+      "kind": "path",
+      "value": "C:\\Zoom-Rust\\Zoom-APK\\base.apk"
+    }
+  ],
+  "links": []
+}

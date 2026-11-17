@@ -1,0 +1,168 @@
+{
+  "id": "ev_ef93d6c2d0624b23825173accebb53a9754136d562cf2bfda5554743fd02b272",
+  "subject": {
+    "kind": "apk",
+    "sha256": "cf02c3f65de432ddced6a67125c0cb82452e6869cc58757ea5e6a181217b0cb2",
+    "name": "base.apk"
+  },
+  "operation": "android_classes_find",
+  "params": {
+    "limit": 25,
+    "offset": 0,
+    "path": "C:\\Zoom-Rust\\Zoom-APK\\base.apk",
+    "query": "LeaveMeeting"
+  },
+  "result": {
+    "classes": [
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lcom/zipow/videobox/conference/ui/tip/ZmLeaveMeetingTip;",
+        "dex": "classes14.dex",
+        "fields": 7,
+        "methods": 20,
+        "name": "com.zipow.videobox.conference.ui.tip.ZmLeaveMeetingTip",
+        "superclass": "us.zoom.uicommon.fragment.ZMTipFragment"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/conference/ui/tip/ZmLeaveMeetingTip$a;",
+        "dex": "classes14.dex",
+        "fields": 2,
+        "methods": 2,
+        "name": "com.zipow.videobox.conference.ui.tip.ZmLeaveMeetingTip$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/conference/ui/tip/ZmLeaveMeetingTip$b;",
+        "dex": "classes14.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "com.zipow.videobox.conference.ui.tip.ZmLeaveMeetingTip$b",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/conference/ui/tip/ZmLeaveMeetingTip$c;",
+        "dex": "classes14.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "com.zipow.videobox.conference.ui.tip.ZmLeaveMeetingTip$c",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/conference/ui/tip/ZmLeaveMeetingTip$d;",
+        "dex": "classes14.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "com.zipow.videobox.conference.ui.tip.ZmLeaveMeetingTip$d",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "enum"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/panel/LeaveMeetingType;",
+        "dex": "classes15.dex",
+        "fields": 6,
+        "methods": 5,
+        "name": "com.zipow.videobox.view.panel.LeaveMeetingType",
+        "superclass": "java.lang.Enum"
+      },
+      {
+        "access": [
+          "final"
+        ],
+        "descriptor": "Lus/zoom/component/businessline/meeting/feature/bar/tool/controller/ZmToolbarPageController$onRequestLeaveMeeting$1;",
+        "dex": "classes3.dex",
+        "fields": 2,
+        "methods": 5,
+        "name": "us.zoom.component.businessline.meeting.feature.bar.tool.controller.ZmToolbarPageController$onRequestLeaveMeeting$1",
+        "superclass": "kotlin.coroutines.jvm.internal.SuspendLambda"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/videomeetings/videobox/databinding/ZmFragmentGrLeaveMeetingBinding;",
+        "dex": "classes13.dex",
+        "fields": 4,
+        "methods": 6,
+        "name": "us.zoom.videomeetings.videobox.databinding.ZmFragmentGrLeaveMeetingBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/videomeetings/videobox/databinding/ZmFragmentLeaveMeetingBinding;",
+        "dex": "classes13.dex",
+        "fields": 8,
+        "methods": 6,
+        "name": "us.zoom.videomeetings.videobox.databinding.ZmFragmentLeaveMeetingBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/videomeetings/videobox/databinding/ZmLeaveMeetingTitleBinding;",
+        "dex": "classes13.dex",
+        "fields": 3,
+        "methods": 6,
+        "name": "us.zoom.videomeetings.videobox.databinding.ZmLeaveMeetingTitleBinding",
+        "superclass": "java.lang.Object"
+      }
+    ],
+    "classes_total": 107609,
+    "dex_files": [
+      "classes.dex",
+      "classes2.dex",
+      "classes3.dex",
+      "classes4.dex",
+      "classes5.dex",
+      "classes6.dex",
+      "classes7.dex",
+      "classes8.dex",
+      "classes9.dex",
+      "classes10.dex",
+      "classes11.dex",
+      "classes12.dex",
+      "classes13.dex",
+      "classes14.dex",
+      "classes15.dex"
+    ],
+    "matches": 10,
+    "query": "LeaveMeeting"
+  },
+  "summary": "10 of 107609 classes match \"LeaveMeeting\" in 15 DEX file(s); showing 10.",
+  "confidence": "observed",
+  "authority": "original-files",
+  "environment": {
+    "clean_room": false,
+    "engine": "builtin",
+    "engine_version": "0.5.0",
+    "host": "windows-x86_64"
+  },
+  "limitations": [],
+  "coverage": {
+    "status": "complete",
+    "examined": 10,
+    "total": 10
+  },
+  "locations": [
+    {
+      "kind": "path",
+      "value": "C:\\Zoom-Rust\\Zoom-APK\\base.apk"
+    }
+  ],
+  "links": []
+}

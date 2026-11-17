@@ -1,0 +1,369 @@
+{
+  "id": "ev_1dbf8c5ecbf47946a04745447fec45f0d240fd7e75cd1c0f85b160949ae3ab9f",
+  "subject": {
+    "kind": "apk",
+    "sha256": "cf02c3f65de432ddced6a67125c0cb82452e6869cc58757ea5e6a181217b0cb2",
+    "name": "base.apk"
+  },
+  "operation": "android_classes_find",
+  "params": {
+    "limit": 25,
+    "offset": 0,
+    "path": "C:\\Zoom-Rust\\Zoom-APK\\base.apk",
+    "query": "joinflow"
+  },
+  "result": {
+    "classes": [
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/videobox/confapp/joinflow/ZmJoinFlowDependencyMgrOld;",
+        "dex": "classes14.dex",
+        "fields": 22,
+        "methods": 31,
+        "name": "com.zipow.videobox.confapp.joinflow.ZmJoinFlowDependencyMgrOld",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/videobox/confapp/joinflow/ZmJoinFlowDependencyMgrOld$Companion;",
+        "dex": "classes14.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "com.zipow.videobox.confapp.joinflow.ZmJoinFlowDependencyMgrOld$Companion",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lcom/zipow/videobox/confapp/joinflow/ZmJoinFlowDependencyMgrOld$WhenMappings;",
+        "dex": "classes14.dex",
+        "fields": 1,
+        "methods": 1,
+        "name": "com.zipow.videobox.confapp.joinflow.ZmJoinFlowDependencyMgrOld$WhenMappings",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/videobox/confapp/joinflow/ZmJoinFlowDependencyMgrOld$api$1;",
+        "dex": "classes14.dex",
+        "fields": 5,
+        "methods": 11,
+        "name": "com.zipow.videobox.confapp.joinflow.ZmJoinFlowDependencyMgrOld$api$1",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/videobox/confapp/joinflow/ZmJoinFlowDependencyMgrOld$callBackConfUIEventHandler$1;",
+        "dex": "classes14.dex",
+        "fields": 1,
+        "methods": 6,
+        "name": "com.zipow.videobox.confapp.joinflow.ZmJoinFlowDependencyMgrOld$callBackConfUIEventHandler$1",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/videobox/confapp/joinflow/ZmJoinFlowHelperOld;",
+        "dex": "classes14.dex",
+        "fields": 3,
+        "methods": 8,
+        "name": "com.zipow.videobox.confapp.joinflow.ZmJoinFlowHelperOld",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lcom/zipow/videobox/confapp/joinflow/a;",
+        "dex": "classes14.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "com.zipow.videobox.confapp.joinflow.a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lcom/zipow/videobox/confapp/joinflow/avpreview/ZmAVPreviewApiOldImpl;",
+        "dex": "classes14.dex",
+        "fields": 1,
+        "methods": 19,
+        "name": "com.zipow.videobox.confapp.joinflow.avpreview.ZmAVPreviewApiOldImpl",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lcom/zipow/videobox/confapp/joinflow/avpreview/ZmConfVideoPreviewCameraRenderUnit;",
+        "dex": "classes14.dex",
+        "fields": 1,
+        "methods": 4,
+        "name": "com.zipow.videobox.confapp.joinflow.avpreview.ZmConfVideoPreviewCameraRenderUnit",
+        "superclass": "us.zoom.common.meeting.render.units.a"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lcom/zipow/videobox/confapp/joinflow/b;",
+        "dex": "classes14.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "com.zipow.videobox.confapp.joinflow.b",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lcom/zipow/videobox/confapp/joinflow/c;",
+        "dex": "classes14.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "com.zipow.videobox.confapp.joinflow.c",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/videobox/confapp/joinflow/callIn/ZmCallInApiImplOld;",
+        "dex": "classes14.dex",
+        "fields": 2,
+        "methods": 3,
+        "name": "com.zipow.videobox.confapp.joinflow.callIn.ZmCallInApiImplOld",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/videobox/confapp/joinflow/callout/ZmCallOutApiImplOld;",
+        "dex": "classes14.dex",
+        "fields": 2,
+        "methods": 3,
+        "name": "com.zipow.videobox.confapp.joinflow.callout.ZmCallOutApiImplOld",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lcom/zipow/videobox/confapp/joinflow/d;",
+        "dex": "classes14.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "com.zipow.videobox.confapp.joinflow.d",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lcom/zipow/videobox/confapp/joinflow/e;",
+        "dex": "classes14.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "com.zipow.videobox.confapp.joinflow.e",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lcom/zipow/videobox/confapp/joinflow/f;",
+        "dex": "classes14.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "com.zipow.videobox.confapp.joinflow.f",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/videobox/confapp/joinflow/videopreview/ZmVideoPreviewApiImplOld;",
+        "dex": "classes14.dex",
+        "fields": 4,
+        "methods": 33,
+        "name": "com.zipow.videobox.confapp.joinflow.videopreview.ZmVideoPreviewApiImplOld",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/videobox/confapp/joinflow/waitingroom/ZmWaitingRoomAVPreviewDataSourceOld;",
+        "dex": "classes14.dex",
+        "fields": 2,
+        "methods": 10,
+        "name": "com.zipow.videobox.confapp.joinflow.waitingroom.ZmWaitingRoomAVPreviewDataSourceOld",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/videobox/confapp/joinflow/waitingroom/ZmWaitingRoomApiImplOld;",
+        "dex": "classes14.dex",
+        "fields": 7,
+        "methods": 30,
+        "name": "com.zipow.videobox.confapp.joinflow.waitingroom.ZmWaitingRoomApiImplOld",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/videobox/confapp/joinflow/waitingroom/ZmWaitingRoomApiImplOld$Companion;",
+        "dex": "classes14.dex",
+        "fields": 0,
+        "methods": 3,
+        "name": "com.zipow.videobox.confapp.joinflow.waitingroom.ZmWaitingRoomApiImplOld$Companion",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lcom/zipow/videobox/newjoinflow/previewdialog/newui/a;",
+        "dex": "classes13.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "com.zipow.videobox.newjoinflow.previewdialog.newui.a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lcom/zipow/videobox/newjoinflow/previewdialog/newui/b;",
+        "dex": "classes13.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "com.zipow.videobox.newjoinflow.previewdialog.newui.b",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lcom/zipow/videobox/newjoinflow/previewdialog/newui/c;",
+        "dex": "classes13.dex",
+        "fields": 2,
+        "methods": 2,
+        "name": "com.zipow.videobox.newjoinflow.previewdialog.newui.c",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lcom/zipow/videobox/newjoinflow/previewdialog/newui/d;",
+        "dex": "classes13.dex",
+        "fields": 4,
+        "methods": 21,
+        "name": "com.zipow.videobox.newjoinflow.previewdialog.newui.d",
+        "superclass": "us.zoom.uicommon.fragment.j"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/videobox/newjoinflow/previewdialog/newui/d$a;",
+        "dex": "classes13.dex",
+        "fields": 0,
+        "methods": 5,
+        "name": "com.zipow.videobox.newjoinflow.previewdialog.newui.d$a",
+        "superclass": "java.lang.Object"
+      }
+    ],
+    "classes_total": 107609,
+    "dex_files": [
+      "classes.dex",
+      "classes2.dex",
+      "classes3.dex",
+      "classes4.dex",
+      "classes5.dex",
+      "classes6.dex",
+      "classes7.dex",
+      "classes8.dex",
+      "classes9.dex",
+      "classes10.dex",
+      "classes11.dex",
+      "classes12.dex",
+      "classes13.dex",
+      "classes14.dex",
+      "classes15.dex"
+    ],
+    "matches": 211,
+    "query": "joinflow"
+  },
+  "summary": "211 of 107609 classes match \"joinflow\" in 15 DEX file(s); showing 25.",
+  "confidence": "observed",
+  "authority": "original-files",
+  "environment": {
+    "clean_room": false,
+    "engine": "builtin",
+    "engine_version": "0.5.0",
+    "host": "windows-x86_64"
+  },
+  "limitations": [],
+  "coverage": {
+    "status": "partial",
+    "examined": 25,
+    "total": 211,
+    "next_offset": 25
+  },
+  "locations": [
+    {
+      "kind": "path",
+      "value": "C:\\Zoom-Rust\\Zoom-APK\\base.apk"
+    }
+  ],
+  "links": []
+}
