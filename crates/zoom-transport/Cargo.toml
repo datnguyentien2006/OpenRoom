@@ -1,0 +1,15 @@
+[package]
+name = "zoom-transport"
+description = "Zoom-Rust message transport: newline-delimited JSON frames over TCP or an in-memory pair."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+zoom-json.workspace = true
+zoom-proto.workspace = true
+
+[lib]
+name = "zoom_transport"
+path = "src/lib.rs"

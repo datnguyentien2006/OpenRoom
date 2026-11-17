@@ -1,0 +1,15 @@
+[package]
+name = "zoom-store"
+description = "Zoom-Rust persistence: the in-memory repository and its JSON file format."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+zoom-json.workspace = true
+zoom-core.workspace = true
+
+[lib]
+name = "zoom_store"
+path = "src/lib.rs"

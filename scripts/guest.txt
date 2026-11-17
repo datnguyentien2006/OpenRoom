@@ -1,0 +1,7 @@
+# Guest: join the meeting the host opened, say something, and leave.
+register guest@example.com "batterystaple" --name Guest
+join @NUMBER@ --name Guest
+roster @NUMBER@
+say @NUMBER@ "hello from the guest"
+hand @NUMBER@
+leave @NUMBER@

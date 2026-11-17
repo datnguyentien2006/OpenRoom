@@ -1,0 +1,9 @@
+# Host, second session: sign back in, rejoin, read the history the guest left,
+# then close the meeting.
+login host@example.com "hunter2hunter2"
+join @NUMBER@
+chat @NUMBER@
+roster @NUMBER@
+note "ask about the roadmap" --meeting @NUMBER@
+clip "daily sync" --meeting @NUMBER@
+end @NUMBER@

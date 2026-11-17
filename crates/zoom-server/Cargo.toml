@@ -1,0 +1,22 @@
+[package]
+name = "zoom-server"
+description = "Zoom-Rust server: meetings, in-meeting chat, phone, notes and clips behind the wire protocol."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+zoom-json.workspace = true
+zoom-crypto.workspace = true
+zoom-core.workspace = true
+zoom-proto.workspace = true
+zoom-store.workspace = true
+zoom-transport.workspace = true
+
+[dev-dependencies]
+zoom-client.workspace = true
+
+[lib]
+name = "zoom_server"
+path = "src/lib.rs"

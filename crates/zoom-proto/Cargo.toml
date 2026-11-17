@@ -1,0 +1,15 @@
+[package]
+name = "zoom-proto"
+description = "Zoom-Rust wire protocol: request/reply envelopes, the method set and server-pushed events."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+zoom-json.workspace = true
+zoom-core.workspace = true
+
+[lib]
+name = "zoom_proto"
+path = "src/lib.rs"

@@ -1,0 +1,11 @@
+[package]
+name = "zoom-crypto"
+description = "SHA-256, HMAC, PBKDF2 password hashing, base64 and OS entropy for Zoom-Rust. No third-party crates."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+name = "zoom_crypto"
+path = "src/lib.rs"
