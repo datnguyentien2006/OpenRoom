@@ -1,5 +1,6 @@
 ﻿//! S5 SFU server: HTTP signalling, one media thread, `/stats` for the harness.
 
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -24,10 +25,19 @@ struct Job {
     reply: oneshot::Sender<Result<(u64, str0m::change::SdpAnswer), String>>,
 }
 
+/// A forced layer change for one subscriber, from `/switch`.
+struct Switch {
+    sub: String,
+    layer: String,
+    reply: oneshot::Sender<Result<usize, String>>,
+}
+
 #[derive(Clone)]
 struct AppState {
     jobs: mpsc::UnboundedSender<Job>,
+    switches: mpsc::UnboundedSender<Switch>,
     stats: Shared,
+    reports: Arc<Mutex<HashMap<String, serde_json::Value>>>,
 }
 
 #[derive(Deserialize)]
@@ -105,21 +115,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let sfu = Sfu::new(sock.clone(), advertise, cfg.clone());
     let stats: Shared = Arc::new(Mutex::new(Stats::default()));
     let (job_tx, job_rx) = mpsc::unbounded_channel::<Job>();
+    let (switch_tx, switch_rx) = mpsc::unbounded_channel::<Switch>();
 
     // Media runs on its own OS thread: the hot path is blocking recv + no async
     // overhead, and it keeps the measurement honest.
     let media_stats = stats.clone();
     std::thread::Builder::new()
         .name("media".into())
-        .spawn(move || media_loop(sock, sfu, job_rx, media_stats))?;
+        .spawn(move || media_loop(sock, sfu, job_rx, switch_rx, media_stats))?;
 
     let state = AppState {
         jobs: job_tx,
+        switches: switch_tx,
         stats,
+        reports: Arc::new(Mutex::new(HashMap::new())),
     };
     let app = Router::new()
+        .route("/", get(root))
         .route("/offer", post(offer))
         .route("/stats", get(get_stats))
+        .route("/report", post(report))
+        .route("/reports", get(reports_handler))
+        .route("/switch", post(switch_layer))
         .route("/healthz", get(|| async { "ok" }))
         .with_state(state);
 
@@ -134,6 +151,7 @@ fn media_loop(
     sock: Arc<std::net::UdpSocket>,
     mut sfu: Sfu,
     mut rx: mpsc::UnboundedReceiver<Job>,
+    mut switches: mpsc::UnboundedReceiver<Switch>,
     stats: Shared,
 ) {
     let mut buf = vec![0u8; 2048];
@@ -153,6 +171,17 @@ fn media_loop(
                 tracing::warn!("accept_offer failed: {e}");
             }
             let _ = job.reply.send(res);
+        }
+
+        while let Ok(sw) = switches.try_recv() {
+            let res = match s5_simulcast::sfu::Layer::of_rid(sw.layer.as_str().into()) {
+                Some(layer) => sfu.force_layer(&sw.sub, layer),
+                None => Err(format!("unknown layer name {:?}", sw.layer)),
+            };
+            if let Err(e) = &res {
+                tracing::warn!("switch failed: {e}");
+            }
+            let _ = sw.reply.send(res);
         }
 
         let now = Instant::now();
@@ -254,5 +283,81 @@ async fn offer(
 async fn get_stats(State(state): State<AppState>) -> impl IntoResponse {
     let s = state.stats.lock().unwrap().clone();
     Json(s).into_response()
+}
+
+async fn root() -> impl IntoResponse {
+    (
+        [(axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8")],
+        include_str!("../../web/index.html"),
+    )
+}
+
+async fn report(
+    State(state): State<AppState>,
+    Query(q): Query<ReportQuery>,
+    Json(v): Json<serde_json::Value>,
+) -> impl IntoResponse {
+    state
+        .reports
+        .lock()
+        .unwrap()
+        .insert(q.label, v);
+    StatusCode::OK
+}
+
+async fn reports_handler(State(state): State<AppState>) -> impl IntoResponse {
+    let r = state.reports.lock().unwrap().clone();
+    Json(r).into_response()
+}
+
+#[derive(Deserialize)]
+struct ReportQuery {
+    label: String,
+}
+
+#[derive(Deserialize)]
+struct SwitchQuery {
+    sub: String,
+    /// Target layer: `q` (low) or `h` (high).
+    to: String,
+}
+
+async fn switch_layer(
+    State(state): State<AppState>,
+    Query(q): Query<SwitchQuery>,
+) -> impl IntoResponse {
+    if q.to != "q" && q.to != "h" {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": format!("to must be q or h, got {:?}", q.to) })),
+        )
+            .into_response();
+    }
+    let (tx, rx) = oneshot::channel();
+    let sw = Switch {
+        sub: q.sub,
+        layer: q.to.clone(),
+        reply: tx,
+    };
+    if state.switches.send(sw).is_err() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({ "error": "media loop gone" })),
+        )
+            .into_response();
+    }
+    match rx.await {
+        Ok(Ok(changed)) => Json(serde_json::json!({ "changed": changed, "layer": q.to })).into_response(),
+        Ok(Err(e)) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e })),
+        )
+            .into_response(),
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": "no reply" })),
+        )
+            .into_response(),
+    }
 }
 
