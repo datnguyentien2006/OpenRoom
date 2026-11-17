@@ -1,33 +1,36 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/zoom-json",
-    "crates/zoom-crypto",
-    "crates/zoom-core",
-    "crates/zoom-proto",
-    "crates/zoom-transport",
-    "crates/zoom-store",
-    "crates/zoom-server",
-    "crates/zoom-client",
-    "crates/zoom-cli",
+    "crates/zoom-domain",
+    "crates/zoom-app",
+    "crates/zoom-media",
+    "crates/zoom-http",
+    "crates/zoomd",
 ]
 
 [workspace.package]
 version = "0.1.0"
-edition = "2021"
-rust-version = "1.70"
+edition = "2024"
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
-zoom-json = { path = "crates/zoom-json" }
-zoom-crypto = { path = "crates/zoom-crypto" }
-zoom-core = { path = "crates/zoom-core" }
-zoom-proto = { path = "crates/zoom-proto" }
-zoom-transport = { path = "crates/zoom-transport" }
-zoom-store = { path = "crates/zoom-store" }
-zoom-server = { path = "crates/zoom-server" }
-zoom-client = { path = "crates/zoom-client" }
-zoom-cli = { path = "crates/zoom-cli" }
+zoom-domain = { path = "crates/zoom-domain" }
+zoom-app = { path = "crates/zoom-app" }
+zoom-media = { path = "crates/zoom-media" }
+zoom-http = { path = "crates/zoom-http" }
+
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal", "io-util"] }
+axum = { version = "0.8", features = ["ws"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+str0m = { version = "0.15", default-features = false }
+argon2 = "0.5"
+getrandom = "0.3"
+subtle = "2"
+toml = "0.9"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+socket2 = "0.5"
 
 [profile.release]
 lto = "thin"

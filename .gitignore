@@ -1,6 +1,16 @@
 /target
 **/*.rs.bk
 /spikes/**/target/
+/legacy/target/
+
+# Development TLS material: mkcert certificates and ANY private key stay on
+# the dev machine, never in version control (docs/adr/0012).
+/certs/
+
+# Node/Playwright working files
+node_modules/
+/test-results/
+/playwright-report/
 
 # Study inputs: the APKs are third-party binaries, ~286 MB, and are evidence,
 # not product. They stay on disk, out of version control.

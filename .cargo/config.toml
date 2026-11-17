@@ -1,0 +1,14 @@
+# Workspace build configuration.
+#
+# The WSL2 dev image has OpenSSL's runtime library but no pkg-config, so
+# openssl-sys (pulled in by str0m's `openssl` crypto feature, ADR-0009/0010)
+# cannot discover libssl by itself. Point it at the system library directly.
+#
+# Note: this is a top-level [env] and not [target.<triple>.env] because
+# target-scoped env does not reach build-script processes (openssl-sys's
+# detection runs in one). On Windows the variable is harmless — no product
+# build happens there until Phase 5 (MSVC, ADR-0001), which will revisit
+# crypto-provider selection per platform.
+[env]
+OPENSSL_LIB_DIR = "/usr/lib/x86_64-linux-gnu"
+OPENSSL_INCLUDE_DIR = "/usr/include"
