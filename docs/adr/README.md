@@ -1,8 +1,9 @@
 # ADR index
 
 Numbers are stable identifiers, not an ordering of importance. `0009` keeps the
-number used in the phase plan so cross-references there stay valid; the other two
-were written when the decisions were made.
+number used in the phase plan so cross-references there stay valid; the rest were
+written when the decisions were made (0011 is recorded from the layering the
+crate docs already cite).
 
 | ADR | Title | Status |
 |---|---|---|
@@ -10,11 +11,16 @@ were written when the decisions were made.
 | [0002](0002-desktop-shell-pwa-vs-tauri.md) | Desktop shell: Tauri vs installable PWA | proposed (PWA interim accepted) |
 | [0009](0009-media-codec.md) | Media codec: H.264 + Opus, one codec per room | accepted (evidence: S1) |
 | [0010](0010-media-plane-sharding.md) | Media plane: shard by subscriber, separate ingest | proposed (evidence: S5) |
+| [0011](0011-workspace-layering.md) | Workspace layering: domain ← app ← adapters ← binaries | accepted |
 | [0012](0012-tls-dev-ca.md) | TLS for the dev deployment: local mkcert CA, key outside the repo | accepted (dev only) |
+| [0013](0013-ui-shell-typescript-native-dom.md) | UI shell: TypeScript over native DOM, no framework | accepted (evidence: S2b) |
+| [0014](0014-icons-owned-set.md) | Icons: an owned 24×24 stroke set | accepted |
 
 Evidence: the SFU numbers behind 0009 are in
 [`../perf/s1-sfu-spike.md`](../perf/s1-sfu-spike.md); the per-packet cost and the
 single-thread ceiling behind 0010 are in
 [`../perf/s5-simulcast.md`](../perf/s5-simulcast.md); the Windows-launch finding
 behind the 0001/0002 proposals is in
-[`../perf/w0-preflight.md`](../perf/w0-preflight.md).
+[`../perf/w0-preflight.md`](../perf/w0-preflight.md); the WASM-vs-JS UI numbers
+behind 0013 are in [`../perf/s2-ui.md`](../perf/s2-ui.md); the screen structure
+0002 and 0013 assume is in [`../ui/apk-ui-study.md`](../ui/apk-ui-study.md).
