@@ -384,8 +384,11 @@ async fn mute_member(
     let target = UserId::new(body.user_id.clone());
     match app.rooms.mute(&room_id, &user, &target) {
         Ok(_) => {
-            // Echo the roster's real state, not just "muted": the muted
-            // participant's own client uses this frame to switch its control.
+            // Enforcement is two layers, deliberately: the roster message
+            // asks the client to mute itself (it switches the control), and
+            // the media-plane gate drops the muted publisher's audio on the
+            // media thread whether or not the client complied.
+            app.media.set_audio_muted(&body.user_id, true);
             if let Some((_state, roster)) = app.rooms.roster(&room_id)
                 && let Some(p) = roster.iter().find(|p| p.user == target)
             {

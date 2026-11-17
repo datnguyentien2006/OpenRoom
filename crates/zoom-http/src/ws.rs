@@ -87,6 +87,10 @@ async fn member_loop(
         app.hub.unregister(&room_id, user.as_str());
         return;
     };
+    // Sync the audio gate with the roster: a rejoining participant comes back
+    // with whatever the room last knew (a fresh join is un-muted; a host mute
+    // that survived is still enforced).
+    app.media.set_audio_muted(user.as_str(), me.media.mic_muted);
     let joined = ServerMsg::Joined {
         room_id: room_id.clone(),
         you: roster_entry(user.as_str(), &name, me.role, me.media),

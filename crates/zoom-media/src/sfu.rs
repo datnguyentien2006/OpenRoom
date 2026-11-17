@@ -360,6 +360,9 @@ pub struct Stats {
     pub keyframe_relayed: u64,
     pub skips: Skip,
     pub video_no_rid: u64,
+    /// Audio access units from a host-muted publisher, dropped by the SFU
+    /// itself (the client's cooperation is not required).
+    pub muted_audio_drops: u64,
     pub policy_ticks: u64,
     pub switches_total: u64,
     pub degrade_transitions: u64,
@@ -431,6 +434,11 @@ pub struct Sfu {
     /// Publisher label -> id, refreshed whenever the client set changes.
     pub_ids: HashMap<String, u64>,
     dirty_map: bool,
+    /// Publisher labels the room has host-muted. Their audio access units are
+    /// dropped here, on the media thread, whether or not the client obeyed
+    /// the mute message.
+    audio_gated: HashSet<String>,
+    muted_audio_drops: u64,
 }
 
 impl Sfu {
@@ -472,6 +480,8 @@ impl Sfu {
             transmits_total: 0,
             pub_ids: HashMap::new(),
             dirty_map: true,
+            audio_gated: HashSet::new(),
+            muted_audio_drops: 0,
         }
     }
 
@@ -575,6 +585,19 @@ impl Sfu {
             tracing::info!(client = c.id, label = %c.label, "dropping on request");
             c.rtc.disconnect();
         }
+    }
+
+    /// Host-mute enforcement at the media plane: when `muted`, every audio
+    /// access unit from publisher `label` is dropped on the media thread
+    /// instead of forwarded. The roster message asks the client to mute
+    /// itself; this is what makes obedience optional.
+    pub fn gate_audio(&mut self, label: &str, muted: bool) {
+        if muted {
+            self.audio_gated.insert(label.to_string());
+        } else {
+            self.audio_gated.remove(label);
+        }
+        tracing::info!(label = %label, %muted, "audio gate");
     }
 
     /// Force the layer of every route of one subscriber (by label) and pin it:
@@ -1002,6 +1025,13 @@ impl Sfu {
         if !is_video && !is_audio {
             return;
         }
+        // Host-mute enforcement: the muted publisher's audio never leaves the
+        // SFU, whether or not their client honoured the mute message. Video is
+        // untouched — the product rule here is the microphone, not the camera.
+        if is_audio && self.audio_gated.contains(&self.clients[pi].label) {
+            self.muted_audio_drops += 1;
+            return;
+        }
         let rid = data.rid;
         if is_video && rid.is_none() {
             self.video_no_rid += 1;
@@ -1298,6 +1328,7 @@ impl Sfu {
             keyframe_relayed: self.keyframe_relayed,
             skips: self.skips.clone(),
             video_no_rid: self.video_no_rid,
+            muted_audio_drops: self.muted_audio_drops,
             budget_kbps: self.cfg.budget_bps / 1000,
             loop_iters: self.loop_iters,
             full_batches: self.full_batches,
@@ -1480,6 +1511,9 @@ pub enum MediaJob {
     /// Disconnect every session carrying `label` (a participant left the
     /// room). ICE teardown happens on the media thread.
     Drop { label: String },
+    /// Host-mute enforcement at the media plane: drop (or release) the audio
+    /// of publisher `label`, regardless of client cooperation.
+    GateAudio { label: String, muted: bool },
     /// Force one subscriber's layer (`to`), as `apply_policy` would but on
     /// demand: the drill/gate path that swaps a real Chrome encoder
     /// mid-stream and watches the PLI round-trip.
@@ -1522,6 +1556,15 @@ impl MediaHandle {
     pub fn drop_label(&self, label: &str) {
         let _ = self.jobs.send(MediaJob::Drop {
             label: label.to_string(),
+        });
+    }
+
+    /// Host-mute enforcement: gate (or release) the audio of publisher
+    /// `label` at the media plane. Fire-and-forget, like [`Self::drop_label`].
+    pub fn set_audio_muted(&self, label: &str, muted: bool) {
+        let _ = self.jobs.send(MediaJob::GateAudio {
+            label: label.to_string(),
+            muted,
         });
     }
 
@@ -1612,6 +1655,9 @@ fn media_loop(
                 }
                 MediaJob::Drop { label } => {
                     sfu.drop_label(&label);
+                }
+                MediaJob::GateAudio { label, muted } => {
+                    sfu.gate_audio(&label, muted);
                 }
                 MediaJob::Switch {
                     sub_label,
