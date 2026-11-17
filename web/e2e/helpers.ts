@@ -100,12 +100,25 @@ export async function register(page: Page, user: string, pass: string): Promise<
   await expect(page.locator("#view-lobby")).toBeVisible();
 }
 
+/**
+ * The pre-join step, which is now a real screen rather than an automatic
+ * hand-off: the preview attempt finishes (successfully or not), then the click
+ * that finally joins. Returns the meeting id the screen was showing.
+ */
+async function enterFromPrejoin(page: Page): Promise<string> {
+  await expect(page.locator("#view-prejoin")).toBeVisible();
+  await expect(page.locator("#b-join-now")).toBeEnabled();
+  const id = (await page.textContent("#prejoin-room"))?.trim() ?? "";
+  await page.click("#b-join-now");
+  await expect(page.locator("#view-room")).toBeVisible();
+  return id;
+}
+
 export async function createRoom(page: Page, passcode = ""): Promise<string> {
   if (passcode) await page.fill("#f-passcode", passcode);
   await page.click("#create-form button");
-  await expect(page.locator("#view-room")).toBeVisible();
-  const id = (await page.textContent("#room-id"))?.trim() ?? "";
-  if (!id) throw new Error("room view opened with an empty room id");
+  const id = await enterFromPrejoin(page);
+  if (!id) throw new Error("pre-join opened with an empty room id");
   return id;
 }
 
@@ -113,7 +126,7 @@ export async function joinRoom(page: Page, id: string, passcode = ""): Promise<v
   await page.fill("#f-room", id);
   if (passcode) await page.fill("#f-join-passcode", passcode);
   await page.click("#join-form button");
-  await expect(page.locator("#view-room")).toBeVisible();
+  await enterFromPrejoin(page);
 }
 
 export async function tiles(page: Page): Promise<Tile[]> {
