@@ -1,0 +1,2479 @@
+{
+  "id": "ev_86115437aa999852f761e6188e8fdfb8dc66603fff910bd1e47d2d7c2ec2a36c",
+  "subject": {
+    "kind": "apk",
+    "sha256": "cf02c3f65de432ddced6a67125c0cb82452e6869cc58757ea5e6a181217b0cb2",
+    "name": "base.apk"
+  },
+  "operation": "android_classes_find",
+  "params": {
+    "limit": 200,
+    "offset": 0,
+    "path": "C:\\Zoom-Rust\\Zoom-APK\\base.apk",
+    "query": "com.zipow"
+  },
+  "result": {
+    "classes": [
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos;",
+        "dex": "classes13.dex",
+        "fields": 0,
+        "methods": 3,
+        "name": "com.zipow.annotate.protos.AnnotationProtos",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "synthetic"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$1;",
+        "dex": "classes13.dex",
+        "fields": 1,
+        "methods": 1,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$1",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$AnnoEventInfo;",
+        "dex": "classes13.dex",
+        "fields": 15,
+        "methods": 56,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$AnnoEventInfo",
+        "superclass": "com.google.protobuf.GeneratedMessageLite"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$AnnoEventInfo$Builder;",
+        "dex": "classes13.dex",
+        "fields": 0,
+        "methods": 26,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$AnnoEventInfo$Builder",
+        "superclass": "com.google.protobuf.GeneratedMessageLite$Builder"
+      },
+      {
+        "access": [
+          "public",
+          "interface",
+          "abstract"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$AnnoEventInfoOrBuilder;",
+        "dex": "classes13.dex",
+        "fields": 0,
+        "methods": 12,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$AnnoEventInfoOrBuilder",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$AnnoSaveInfo;",
+        "dex": "classes13.dex",
+        "fields": 17,
+        "methods": 68,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$AnnoSaveInfo",
+        "superclass": "com.google.protobuf.GeneratedMessageLite"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$AnnoSaveInfo$Builder;",
+        "dex": "classes13.dex",
+        "fields": 0,
+        "methods": 34,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$AnnoSaveInfo$Builder",
+        "superclass": "com.google.protobuf.GeneratedMessageLite$Builder"
+      },
+      {
+        "access": [
+          "public",
+          "interface",
+          "abstract"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$AnnoSaveInfoOrBuilder;",
+        "dex": "classes13.dex",
+        "fields": 0,
+        "methods": 16,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$AnnoSaveInfoOrBuilder",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$AnnoTextDataInfo;",
+        "dex": "classes13.dex",
+        "fields": 35,
+        "methods": 119,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$AnnoTextDataInfo",
+        "superclass": "com.google.protobuf.GeneratedMessageLite"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$AnnoTextDataInfo$Builder;",
+        "dex": "classes13.dex",
+        "fields": 0,
+        "methods": 68,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$AnnoTextDataInfo$Builder",
+        "superclass": "com.google.protobuf.GeneratedMessageLite$Builder"
+      },
+      {
+        "access": [
+          "public",
+          "interface",
+          "abstract"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$AnnoTextDataInfoOrBuilder;",
+        "dex": "classes13.dex",
+        "fields": 0,
+        "methods": 33,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$AnnoTextDataInfoOrBuilder",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$AnnoTextMenuInfo;",
+        "dex": "classes13.dex",
+        "fields": 11,
+        "methods": 44,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$AnnoTextMenuInfo",
+        "superclass": "com.google.protobuf.GeneratedMessageLite"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$AnnoTextMenuInfo$Builder;",
+        "dex": "classes13.dex",
+        "fields": 0,
+        "methods": 18,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$AnnoTextMenuInfo$Builder",
+        "superclass": "com.google.protobuf.GeneratedMessageLite$Builder"
+      },
+      {
+        "access": [
+          "public",
+          "interface",
+          "abstract"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$AnnoTextMenuInfoOrBuilder;",
+        "dex": "classes13.dex",
+        "fields": 0,
+        "methods": 8,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$AnnoTextMenuInfoOrBuilder",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$AnnoUserInfo;",
+        "dex": "classes13.dex",
+        "fields": 23,
+        "methods": 94,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$AnnoUserInfo",
+        "superclass": "com.google.protobuf.GeneratedMessageLite"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$AnnoUserInfo$Builder;",
+        "dex": "classes13.dex",
+        "fields": 0,
+        "methods": 52,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$AnnoUserInfo$Builder",
+        "superclass": "com.google.protobuf.GeneratedMessageLite$Builder"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$AnnoUserInfoList;",
+        "dex": "classes13.dex",
+        "fields": 7,
+        "methods": 44,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$AnnoUserInfoList",
+        "superclass": "com.google.protobuf.GeneratedMessageLite"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$AnnoUserInfoList$Builder;",
+        "dex": "classes13.dex",
+        "fields": 0,
+        "methods": 18,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$AnnoUserInfoList$Builder",
+        "superclass": "com.google.protobuf.GeneratedMessageLite$Builder"
+      },
+      {
+        "access": [
+          "public",
+          "interface",
+          "abstract"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$AnnoUserInfoListOrBuilder;",
+        "dex": "classes13.dex",
+        "fields": 0,
+        "methods": 5,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$AnnoUserInfoListOrBuilder",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "interface",
+          "abstract"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$AnnoUserInfoOrBuilder;",
+        "dex": "classes13.dex",
+        "fields": 0,
+        "methods": 24,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$AnnoUserInfoOrBuilder",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$AnnoWbPageInfo;",
+        "dex": "classes13.dex",
+        "fields": 7,
+        "methods": 32,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$AnnoWbPageInfo",
+        "superclass": "com.google.protobuf.GeneratedMessageLite"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$AnnoWbPageInfo$Builder;",
+        "dex": "classes13.dex",
+        "fields": 0,
+        "methods": 10,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$AnnoWbPageInfo$Builder",
+        "superclass": "com.google.protobuf.GeneratedMessageLite$Builder"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$AnnoWbPageInfoList;",
+        "dex": "classes13.dex",
+        "fields": 4,
+        "methods": 38,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$AnnoWbPageInfoList",
+        "superclass": "com.google.protobuf.GeneratedMessageLite"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$AnnoWbPageInfoList$Builder;",
+        "dex": "classes13.dex",
+        "fields": 0,
+        "methods": 14,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$AnnoWbPageInfoList$Builder",
+        "superclass": "com.google.protobuf.GeneratedMessageLite$Builder"
+      },
+      {
+        "access": [
+          "public",
+          "interface",
+          "abstract"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$AnnoWbPageInfoListOrBuilder;",
+        "dex": "classes13.dex",
+        "fields": 0,
+        "methods": 3,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$AnnoWbPageInfoListOrBuilder",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "interface",
+          "abstract"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$AnnoWbPageInfoOrBuilder;",
+        "dex": "classes13.dex",
+        "fields": 0,
+        "methods": 4,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$AnnoWbPageInfoOrBuilder",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$AvatarResponse;",
+        "dex": "classes13.dex",
+        "fields": 9,
+        "methods": 44,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$AvatarResponse",
+        "superclass": "com.google.protobuf.GeneratedMessageLite"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$AvatarResponse$Builder;",
+        "dex": "classes13.dex",
+        "fields": 0,
+        "methods": 18,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$AvatarResponse$Builder",
+        "superclass": "com.google.protobuf.GeneratedMessageLite$Builder"
+      },
+      {
+        "access": [
+          "public",
+          "interface",
+          "abstract"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$AvatarResponseOrBuilder;",
+        "dex": "classes13.dex",
+        "fields": 0,
+        "methods": 8,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$AvatarResponseOrBuilder",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$CDCTextInfo;",
+        "dex": "classes13.dex",
+        "fields": 41,
+        "methods": 149,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$CDCTextInfo",
+        "superclass": "com.google.protobuf.GeneratedMessageLite"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$CDCTextInfo$Builder;",
+        "dex": "classes13.dex",
+        "fields": 0,
+        "methods": 88,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$CDCTextInfo$Builder",
+        "superclass": "com.google.protobuf.GeneratedMessageLite$Builder"
+      },
+      {
+        "access": [
+          "public",
+          "interface",
+          "abstract"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$CDCTextInfoOrBuilder;",
+        "dex": "classes13.dex",
+        "fields": 0,
+        "methods": 40,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$CDCTextInfoOrBuilder",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$CDCTextItem;",
+        "dex": "classes13.dex",
+        "fields": 19,
+        "methods": 77,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$CDCTextItem",
+        "superclass": "com.google.protobuf.GeneratedMessageLite"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$CDCTextItem$Builder;",
+        "dex": "classes13.dex",
+        "fields": 0,
+        "methods": 40,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$CDCTextItem$Builder",
+        "superclass": "com.google.protobuf.GeneratedMessageLite$Builder"
+      },
+      {
+        "access": [
+          "public",
+          "interface",
+          "abstract"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$CDCTextItemOrBuilder;",
+        "dex": "classes13.dex",
+        "fields": 0,
+        "methods": 19,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$CDCTextItemOrBuilder",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$CDCTextSelStyles;",
+        "dex": "classes13.dex",
+        "fields": 25,
+        "methods": 86,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$CDCTextSelStyles",
+        "superclass": "com.google.protobuf.GeneratedMessageLite"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$CDCTextSelStyles$Builder;",
+        "dex": "classes13.dex",
+        "fields": 0,
+        "methods": 46,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$CDCTextSelStyles$Builder",
+        "superclass": "com.google.protobuf.GeneratedMessageLite$Builder"
+      },
+      {
+        "access": [
+          "public",
+          "interface",
+          "abstract"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$CDCTextSelStylesOrBuilder;",
+        "dex": "classes13.dex",
+        "fields": 0,
+        "methods": 22,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$CDCTextSelStylesOrBuilder",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$CanvasParams;",
+        "dex": "classes13.dex",
+        "fields": 13,
+        "methods": 50,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$CanvasParams",
+        "superclass": "com.google.protobuf.GeneratedMessageLite"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$CanvasParams$Builder;",
+        "dex": "classes13.dex",
+        "fields": 0,
+        "methods": 22,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$CanvasParams$Builder",
+        "superclass": "com.google.protobuf.GeneratedMessageLite$Builder"
+      },
+      {
+        "access": [
+          "public",
+          "interface",
+          "abstract"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$CanvasParamsOrBuilder;",
+        "dex": "classes13.dex",
+        "fields": 0,
+        "methods": 10,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$CanvasParamsOrBuilder",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$ChangeDASUserRoleResponse;",
+        "dex": "classes13.dex",
+        "fields": 7,
+        "methods": 44,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$ChangeDASUserRoleResponse",
+        "superclass": "com.google.protobuf.GeneratedMessageLite"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$ChangeDASUserRoleResponse$Builder;",
+        "dex": "classes13.dex",
+        "fields": 0,
+        "methods": 18,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$ChangeDASUserRoleResponse$Builder",
+        "superclass": "com.google.protobuf.GeneratedMessageLite$Builder"
+      },
+      {
+        "access": [
+          "public",
+          "interface",
+          "abstract"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$ChangeDASUserRoleResponseOrBuilder;",
+        "dex": "classes13.dex",
+        "fields": 0,
+        "methods": 5,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$ChangeDASUserRoleResponseOrBuilder",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$ClearBasicDrawInfo;",
+        "dex": "classes13.dex",
+        "fields": 7,
+        "methods": 32,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$ClearBasicDrawInfo",
+        "superclass": "com.google.protobuf.GeneratedMessageLite"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$ClearBasicDrawInfo$Builder;",
+        "dex": "classes13.dex",
+        "fields": 0,
+        "methods": 10,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$ClearBasicDrawInfo$Builder",
+        "superclass": "com.google.protobuf.GeneratedMessageLite$Builder"
+      },
+      {
+        "access": [
+          "public",
+          "interface",
+          "abstract"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$ClearBasicDrawInfoOrBuilder;",
+        "dex": "classes13.dex",
+        "fields": 0,
+        "methods": 4,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$ClearBasicDrawInfoOrBuilder",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$ClearDrawInfo;",
+        "dex": "classes13.dex",
+        "fields": 7,
+        "methods": 36,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$ClearDrawInfo",
+        "superclass": "com.google.protobuf.GeneratedMessageLite"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$ClearDrawInfo$Builder;",
+        "dex": "classes13.dex",
+        "fields": 0,
+        "methods": 14,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$ClearDrawInfo$Builder",
+        "superclass": "com.google.protobuf.GeneratedMessageLite$Builder"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$ClearDrawInfoList;",
+        "dex": "classes13.dex",
+        "fields": 4,
+        "methods": 38,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$ClearDrawInfoList",
+        "superclass": "com.google.protobuf.GeneratedMessageLite"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$ClearDrawInfoList$Builder;",
+        "dex": "classes13.dex",
+        "fields": 0,
+        "methods": 14,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$ClearDrawInfoList$Builder",
+        "superclass": "com.google.protobuf.GeneratedMessageLite$Builder"
+      },
+      {
+        "access": [
+          "public",
+          "interface",
+          "abstract"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$ClearDrawInfoListOrBuilder;",
+        "dex": "classes13.dex",
+        "fields": 0,
+        "methods": 3,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$ClearDrawInfoListOrBuilder",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "interface",
+          "abstract"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$ClearDrawInfoOrBuilder;",
+        "dex": "classes13.dex",
+        "fields": 0,
+        "methods": 4,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$ClearDrawInfoOrBuilder",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$ClearRectDrawInfo;",
+        "dex": "classes13.dex",
+        "fields": 15,
+        "methods": 56,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$ClearRectDrawInfo",
+        "superclass": "com.google.protobuf.GeneratedMessageLite"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$ClearRectDrawInfo$Builder;",
+        "dex": "classes13.dex",
+        "fields": 0,
+        "methods": 26,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$ClearRectDrawInfo$Builder",
+        "superclass": "com.google.protobuf.GeneratedMessageLite$Builder"
+      },
+      {
+        "access": [
+          "public",
+          "interface",
+          "abstract"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$ClearRectDrawInfoOrBuilder;",
+        "dex": "classes13.dex",
+        "fields": 0,
+        "methods": 12,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$ClearRectDrawInfoOrBuilder",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$CloudWBBeginDrawInfo;",
+        "dex": "classes13.dex",
+        "fields": 2,
+        "methods": 20,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$CloudWBBeginDrawInfo",
+        "superclass": "com.google.protobuf.GeneratedMessageLite"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$CloudWBBeginDrawInfo$Builder;",
+        "dex": "classes13.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$CloudWBBeginDrawInfo$Builder",
+        "superclass": "com.google.protobuf.GeneratedMessageLite$Builder"
+      },
+      {
+        "access": [
+          "public",
+          "interface",
+          "abstract"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$CloudWBBeginDrawInfoOrBuilder;",
+        "dex": "classes13.dex",
+        "fields": 0,
+        "methods": 0,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$CloudWBBeginDrawInfoOrBuilder",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$CloudWBContact;",
+        "dex": "classes13.dex",
+        "fields": 15,
+        "methods": 65,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$CloudWBContact",
+        "superclass": "com.google.protobuf.GeneratedMessageLite"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$CloudWBContact$Builder;",
+        "dex": "classes13.dex",
+        "fields": 0,
+        "methods": 32,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$CloudWBContact$Builder",
+        "superclass": "com.google.protobuf.GeneratedMessageLite$Builder"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$CloudWBContactList;",
+        "dex": "classes13.dex",
+        "fields": 4,
+        "methods": 38,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$CloudWBContactList",
+        "superclass": "com.google.protobuf.GeneratedMessageLite"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$CloudWBContactList$Builder;",
+        "dex": "classes13.dex",
+        "fields": 0,
+        "methods": 14,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$CloudWBContactList$Builder",
+        "superclass": "com.google.protobuf.GeneratedMessageLite$Builder"
+      },
+      {
+        "access": [
+          "public",
+          "interface",
+          "abstract"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$CloudWBContactListOrBuilder;",
+        "dex": "classes13.dex",
+        "fields": 0,
+        "methods": 3,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$CloudWBContactListOrBuilder",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "interface",
+          "abstract"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$CloudWBContactOrBuilder;",
+        "dex": "classes13.dex",
+        "fields": 0,
+        "methods": 15,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$CloudWBContactOrBuilder",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$CloudWBEndDrawInfo;",
+        "dex": "classes13.dex",
+        "fields": 2,
+        "methods": 20,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$CloudWBEndDrawInfo",
+        "superclass": "com.google.protobuf.GeneratedMessageLite"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$CloudWBEndDrawInfo$Builder;",
+        "dex": "classes13.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$CloudWBEndDrawInfo$Builder",
+        "superclass": "com.google.protobuf.GeneratedMessageLite$Builder"
+      },
+      {
+        "access": [
+          "public",
+          "interface",
+          "abstract"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$CloudWBEndDrawInfoOrBuilder;",
+        "dex": "classes13.dex",
+        "fields": 0,
+        "methods": 0,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$CloudWBEndDrawInfoOrBuilder",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$CloudWBTransform;",
+        "dex": "classes13.dex",
+        "fields": 15,
+        "methods": 56,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$CloudWBTransform",
+        "superclass": "com.google.protobuf.GeneratedMessageLite"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$CloudWBTransform$Builder;",
+        "dex": "classes13.dex",
+        "fields": 0,
+        "methods": 26,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$CloudWBTransform$Builder",
+        "superclass": "com.google.protobuf.GeneratedMessageLite$Builder"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$CloudWBTransformList;",
+        "dex": "classes13.dex",
+        "fields": 4,
+        "methods": 38,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$CloudWBTransformList",
+        "superclass": "com.google.protobuf.GeneratedMessageLite"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$CloudWBTransformList$Builder;",
+        "dex": "classes13.dex",
+        "fields": 0,
+        "methods": 14,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$CloudWBTransformList$Builder",
+        "superclass": "com.google.protobuf.GeneratedMessageLite$Builder"
+      },
+      {
+        "access": [
+          "public",
+          "interface",
+          "abstract"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$CloudWBTransformListOrBuilder;",
+        "dex": "classes13.dex",
+        "fields": 0,
+        "methods": 3,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$CloudWBTransformListOrBuilder",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "interface",
+          "abstract"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$CloudWBTransformOrBuilder;",
+        "dex": "classes13.dex",
+        "fields": 0,
+        "methods": 12,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$CloudWBTransformOrBuilder",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$CloudWBUser;",
+        "dex": "classes13.dex",
+        "fields": 15,
+        "methods": 68,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$CloudWBUser",
+        "superclass": "com.google.protobuf.GeneratedMessageLite"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$CloudWBUser$Builder;",
+        "dex": "classes13.dex",
+        "fields": 0,
+        "methods": 34,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$CloudWBUser$Builder",
+        "superclass": "com.google.protobuf.GeneratedMessageLite$Builder"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$CloudWBUserList;",
+        "dex": "classes13.dex",
+        "fields": 4,
+        "methods": 38,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$CloudWBUserList",
+        "superclass": "com.google.protobuf.GeneratedMessageLite"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$CloudWBUserList$Builder;",
+        "dex": "classes13.dex",
+        "fields": 0,
+        "methods": 14,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$CloudWBUserList$Builder",
+        "superclass": "com.google.protobuf.GeneratedMessageLite$Builder"
+      },
+      {
+        "access": [
+          "public",
+          "interface",
+          "abstract"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$CloudWBUserListOrBuilder;",
+        "dex": "classes13.dex",
+        "fields": 0,
+        "methods": 3,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$CloudWBUserListOrBuilder",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "interface",
+          "abstract"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$CloudWBUserOrBuilder;",
+        "dex": "classes13.dex",
+        "fields": 0,
+        "methods": 16,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$CloudWBUserOrBuilder",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$ContentMenuBase;",
+        "dex": "classes13.dex",
+        "fields": 13,
+        "methods": 50,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$ContentMenuBase",
+        "superclass": "com.google.protobuf.GeneratedMessageLite"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$ContentMenuBase$Builder;",
+        "dex": "classes13.dex",
+        "fields": 0,
+        "methods": 22,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$ContentMenuBase$Builder",
+        "superclass": "com.google.protobuf.GeneratedMessageLite$Builder"
+      },
+      {
+        "access": [
+          "public",
+          "interface",
+          "abstract"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$ContentMenuBaseOrBuilder;",
+        "dex": "classes13.dex",
+        "fields": 0,
+        "methods": 10,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$ContentMenuBaseOrBuilder",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$ContentMenuScribble;",
+        "dex": "classes13.dex",
+        "fields": 7,
+        "methods": 34,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$ContentMenuScribble",
+        "superclass": "com.google.protobuf.GeneratedMessageLite"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$ContentMenuScribble$Builder;",
+        "dex": "classes13.dex",
+        "fields": 0,
+        "methods": 12,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$ContentMenuScribble$Builder",
+        "superclass": "com.google.protobuf.GeneratedMessageLite$Builder"
+      },
+      {
+        "access": [
+          "public",
+          "interface",
+          "abstract"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$ContentMenuScribbleOrBuilder;",
+        "dex": "classes13.dex",
+        "fields": 0,
+        "methods": 4,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$ContentMenuScribbleOrBuilder",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$ContextualMenuLine;",
+        "dex": "classes13.dex",
+        "fields": 15,
+        "methods": 58,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$ContextualMenuLine",
+        "superclass": "com.google.protobuf.GeneratedMessageLite"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$ContextualMenuLine$Builder;",
+        "dex": "classes13.dex",
+        "fields": 0,
+        "methods": 28,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$ContextualMenuLine$Builder",
+        "superclass": "com.google.protobuf.GeneratedMessageLite$Builder"
+      },
+      {
+        "access": [
+          "public",
+          "interface",
+          "abstract"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$ContextualMenuLineOrBuilder;",
+        "dex": "classes13.dex",
+        "fields": 0,
+        "methods": 12,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$ContextualMenuLineOrBuilder",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$ContextualMenuMulti;",
+        "dex": "classes13.dex",
+        "fields": 15,
+        "methods": 58,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$ContextualMenuMulti",
+        "superclass": "com.google.protobuf.GeneratedMessageLite"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$ContextualMenuMulti$Builder;",
+        "dex": "classes13.dex",
+        "fields": 0,
+        "methods": 28,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$ContextualMenuMulti$Builder",
+        "superclass": "com.google.protobuf.GeneratedMessageLite$Builder"
+      },
+      {
+        "access": [
+          "public",
+          "interface",
+          "abstract"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$ContextualMenuMultiOrBuilder;",
+        "dex": "classes13.dex",
+        "fields": 0,
+        "methods": 12,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$ContextualMenuMultiOrBuilder",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$ContextualMenuShape;",
+        "dex": "classes13.dex",
+        "fields": 17,
+        "methods": 64,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$ContextualMenuShape",
+        "superclass": "com.google.protobuf.GeneratedMessageLite"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$ContextualMenuShape$Builder;",
+        "dex": "classes13.dex",
+        "fields": 0,
+        "methods": 32,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$ContextualMenuShape$Builder",
+        "superclass": "com.google.protobuf.GeneratedMessageLite$Builder"
+      },
+      {
+        "access": [
+          "public",
+          "interface",
+          "abstract"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$ContextualMenuShapeOrBuilder;",
+        "dex": "classes13.dex",
+        "fields": 0,
+        "methods": 14,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$ContextualMenuShapeOrBuilder",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$ContextualMenuText;",
+        "dex": "classes13.dex",
+        "fields": 17,
+        "methods": 67,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$ContextualMenuText",
+        "superclass": "com.google.protobuf.GeneratedMessageLite"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$ContextualMenuText$Builder;",
+        "dex": "classes13.dex",
+        "fields": 0,
+        "methods": 34,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$ContextualMenuText$Builder",
+        "superclass": "com.google.protobuf.GeneratedMessageLite$Builder"
+      },
+      {
+        "access": [
+          "public",
+          "interface",
+          "abstract"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$ContextualMenuTextOrBuilder;",
+        "dex": "classes13.dex",
+        "fields": 0,
+        "methods": 15,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$ContextualMenuTextOrBuilder",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$DASUserListResponse;",
+        "dex": "classes13.dex",
+        "fields": 9,
+        "methods": 53,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$DASUserListResponse",
+        "superclass": "com.google.protobuf.GeneratedMessageLite"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$DASUserListResponse$Builder;",
+        "dex": "classes13.dex",
+        "fields": 0,
+        "methods": 24,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$DASUserListResponse$Builder",
+        "superclass": "com.google.protobuf.GeneratedMessageLite$Builder"
+      },
+      {
+        "access": [
+          "public",
+          "interface",
+          "abstract"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$DASUserListResponseOrBuilder;",
+        "dex": "classes13.dex",
+        "fields": 0,
+        "methods": 8,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$DASUserListResponseOrBuilder",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$DrawAnnoGradientBrush;",
+        "dex": "classes13.dex",
+        "fields": 25,
+        "methods": 92,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$DrawAnnoGradientBrush",
+        "superclass": "com.google.protobuf.GeneratedMessageLite"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$DrawAnnoGradientBrush$Builder;",
+        "dex": "classes13.dex",
+        "fields": 0,
+        "methods": 48,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$DrawAnnoGradientBrush$Builder",
+        "superclass": "com.google.protobuf.GeneratedMessageLite$Builder"
+      },
+      {
+        "access": [
+          "public",
+          "interface",
+          "abstract"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$DrawAnnoGradientBrushOrBuilder;",
+        "dex": "classes13.dex",
+        "fields": 0,
+        "methods": 22,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$DrawAnnoGradientBrushOrBuilder",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$DrawAnnoPath;",
+        "dex": "classes13.dex",
+        "fields": 17,
+        "methods": 62,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$DrawAnnoPath",
+        "superclass": "com.google.protobuf.GeneratedMessageLite"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$DrawAnnoPath$Builder;",
+        "dex": "classes13.dex",
+        "fields": 0,
+        "methods": 30,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$DrawAnnoPath$Builder",
+        "superclass": "com.google.protobuf.GeneratedMessageLite$Builder"
+      },
+      {
+        "access": [
+          "public",
+          "interface",
+          "abstract"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$DrawAnnoPathOrBuilder;",
+        "dex": "classes13.dex",
+        "fields": 0,
+        "methods": 14,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$DrawAnnoPathOrBuilder",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$DrawEllipseInfo;",
+        "dex": "classes13.dex",
+        "fields": 25,
+        "methods": 86,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$DrawEllipseInfo",
+        "superclass": "com.google.protobuf.GeneratedMessageLite"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$DrawEllipseInfo$Builder;",
+        "dex": "classes13.dex",
+        "fields": 0,
+        "methods": 46,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$DrawEllipseInfo$Builder",
+        "superclass": "com.google.protobuf.GeneratedMessageLite$Builder"
+      },
+      {
+        "access": [
+          "public",
+          "interface",
+          "abstract"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$DrawEllipseInfoOrBuilder;",
+        "dex": "classes13.dex",
+        "fields": 0,
+        "methods": 22,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$DrawEllipseInfoOrBuilder",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$DrawGradientPathInfo;",
+        "dex": "classes13.dex",
+        "fields": 7,
+        "methods": 46,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$DrawGradientPathInfo",
+        "superclass": "com.google.protobuf.GeneratedMessageLite"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$DrawGradientPathInfo$Builder;",
+        "dex": "classes13.dex",
+        "fields": 0,
+        "methods": 20,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$DrawGradientPathInfo$Builder",
+        "superclass": "com.google.protobuf.GeneratedMessageLite$Builder"
+      },
+      {
+        "access": [
+          "public",
+          "interface",
+          "abstract"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$DrawGradientPathInfoOrBuilder;",
+        "dex": "classes13.dex",
+        "fields": 0,
+        "methods": 5,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$DrawGradientPathInfoOrBuilder",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$DrawImageInfo;",
+        "dex": "classes13.dex",
+        "fields": 13,
+        "methods": 53,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$DrawImageInfo",
+        "superclass": "com.google.protobuf.GeneratedMessageLite"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$DrawImageInfo$Builder;",
+        "dex": "classes13.dex",
+        "fields": 0,
+        "methods": 24,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$DrawImageInfo$Builder",
+        "superclass": "com.google.protobuf.GeneratedMessageLite$Builder"
+      },
+      {
+        "access": [
+          "public",
+          "interface",
+          "abstract"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$DrawImageInfoOrBuilder;",
+        "dex": "classes13.dex",
+        "fields": 0,
+        "methods": 11,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$DrawImageInfoOrBuilder",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$DrawInfo;",
+        "dex": "classes13.dex",
+        "fields": 25,
+        "methods": 108,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$DrawInfo",
+        "superclass": "com.google.protobuf.GeneratedMessageLite"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$DrawInfo$Builder;",
+        "dex": "classes13.dex",
+        "fields": 0,
+        "methods": 68,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$DrawInfo$Builder",
+        "superclass": "com.google.protobuf.GeneratedMessageLite$Builder"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$DrawInfoList;",
+        "dex": "classes13.dex",
+        "fields": 4,
+        "methods": 38,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$DrawInfoList",
+        "superclass": "com.google.protobuf.GeneratedMessageLite"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$DrawInfoList$Builder;",
+        "dex": "classes13.dex",
+        "fields": 0,
+        "methods": 14,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$DrawInfoList$Builder",
+        "superclass": "com.google.protobuf.GeneratedMessageLite$Builder"
+      },
+      {
+        "access": [
+          "public",
+          "interface",
+          "abstract"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$DrawInfoListOrBuilder;",
+        "dex": "classes13.dex",
+        "fields": 0,
+        "methods": 3,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$DrawInfoListOrBuilder",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "interface",
+          "abstract"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$DrawInfoOrBuilder;",
+        "dex": "classes13.dex",
+        "fields": 0,
+        "methods": 22,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$DrawInfoOrBuilder",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$DrawPathInfo;",
+        "dex": "classes13.dex",
+        "fields": 19,
+        "methods": 80,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$DrawPathInfo",
+        "superclass": "com.google.protobuf.GeneratedMessageLite"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$DrawPathInfo$Builder;",
+        "dex": "classes13.dex",
+        "fields": 0,
+        "methods": 42,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$DrawPathInfo$Builder",
+        "superclass": "com.google.protobuf.GeneratedMessageLite$Builder"
+      },
+      {
+        "access": [
+          "public",
+          "interface",
+          "abstract"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$DrawPathInfoOrBuilder;",
+        "dex": "classes13.dex",
+        "fields": 0,
+        "methods": 17,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$DrawPathInfoOrBuilder",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$DrawRectangleInfo;",
+        "dex": "classes13.dex",
+        "fields": 25,
+        "methods": 86,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$DrawRectangleInfo",
+        "superclass": "com.google.protobuf.GeneratedMessageLite"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$DrawRectangleInfo$Builder;",
+        "dex": "classes13.dex",
+        "fields": 0,
+        "methods": 46,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$DrawRectangleInfo$Builder",
+        "superclass": "com.google.protobuf.GeneratedMessageLite$Builder"
+      },
+      {
+        "access": [
+          "public",
+          "interface",
+          "abstract"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$DrawRectangleInfoOrBuilder;",
+        "dex": "classes13.dex",
+        "fields": 0,
+        "methods": 22,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$DrawRectangleInfoOrBuilder",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$DrawTextInfo;",
+        "dex": "classes13.dex",
+        "fields": 31,
+        "methods": 107,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$DrawTextInfo",
+        "superclass": "com.google.protobuf.GeneratedMessageLite"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$DrawTextInfo$Builder;",
+        "dex": "classes13.dex",
+        "fields": 0,
+        "methods": 60,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$DrawTextInfo$Builder",
+        "superclass": "com.google.protobuf.GeneratedMessageLite$Builder"
+      },
+      {
+        "access": [
+          "public",
+          "interface",
+          "abstract"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$DrawTextInfoOrBuilder;",
+        "dex": "classes13.dex",
+        "fields": 0,
+        "methods": 29,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$DrawTextInfoOrBuilder",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$FollowStatusUpdatedInfo;",
+        "dex": "classes13.dex",
+        "fields": 9,
+        "methods": 38,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$FollowStatusUpdatedInfo",
+        "superclass": "com.google.protobuf.GeneratedMessageLite"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$FollowStatusUpdatedInfo$Builder;",
+        "dex": "classes13.dex",
+        "fields": 0,
+        "methods": 14,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$FollowStatusUpdatedInfo$Builder",
+        "superclass": "com.google.protobuf.GeneratedMessageLite$Builder"
+      },
+      {
+        "access": [
+          "public",
+          "interface",
+          "abstract"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$FollowStatusUpdatedInfoOrBuilder;",
+        "dex": "classes13.dex",
+        "fields": 0,
+        "methods": 6,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$FollowStatusUpdatedInfoOrBuilder",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$RequestAvatarParams;",
+        "dex": "classes13.dex",
+        "fields": 7,
+        "methods": 38,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$RequestAvatarParams",
+        "superclass": "com.google.protobuf.GeneratedMessageLite"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$RequestAvatarParams$Builder;",
+        "dex": "classes13.dex",
+        "fields": 0,
+        "methods": 14,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$RequestAvatarParams$Builder",
+        "superclass": "com.google.protobuf.GeneratedMessageLite$Builder"
+      },
+      {
+        "access": [
+          "public",
+          "interface",
+          "abstract"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$RequestAvatarParamsOrBuilder;",
+        "dex": "classes13.dex",
+        "fields": 0,
+        "methods": 6,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$RequestAvatarParamsOrBuilder",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$RequestChangingDASUserRoleParams;",
+        "dex": "classes13.dex",
+        "fields": 4,
+        "methods": 38,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$RequestChangingDASUserRoleParams",
+        "superclass": "com.google.protobuf.GeneratedMessageLite"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$RequestChangingDASUserRoleParams$Builder;",
+        "dex": "classes13.dex",
+        "fields": 0,
+        "methods": 14,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$RequestChangingDASUserRoleParams$Builder",
+        "superclass": "com.google.protobuf.GeneratedMessageLite$Builder"
+      },
+      {
+        "access": [
+          "public",
+          "interface",
+          "abstract"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$RequestChangingDASUserRoleParamsOrBuilder;",
+        "dex": "classes13.dex",
+        "fields": 0,
+        "methods": 3,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$RequestChangingDASUserRoleParamsOrBuilder",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$RequestDASUserRemoveParams;",
+        "dex": "classes13.dex",
+        "fields": 4,
+        "methods": 38,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$RequestDASUserRemoveParams",
+        "superclass": "com.google.protobuf.GeneratedMessageLite"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$RequestDASUserRemoveParams$Builder;",
+        "dex": "classes13.dex",
+        "fields": 0,
+        "methods": 14,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$RequestDASUserRemoveParams$Builder",
+        "superclass": "com.google.protobuf.GeneratedMessageLite$Builder"
+      },
+      {
+        "access": [
+          "public",
+          "interface",
+          "abstract"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$RequestDASUserRemoveParamsOrBuilder;",
+        "dex": "classes13.dex",
+        "fields": 0,
+        "methods": 3,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$RequestDASUserRemoveParamsOrBuilder",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$RequestShareLinkParams;",
+        "dex": "classes13.dex",
+        "fields": 7,
+        "methods": 32,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$RequestShareLinkParams",
+        "superclass": "com.google.protobuf.GeneratedMessageLite"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$RequestShareLinkParams$Builder;",
+        "dex": "classes13.dex",
+        "fields": 0,
+        "methods": 10,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$RequestShareLinkParams$Builder",
+        "superclass": "com.google.protobuf.GeneratedMessageLite$Builder"
+      },
+      {
+        "access": [
+          "public",
+          "interface",
+          "abstract"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$RequestShareLinkParamsOrBuilder;",
+        "dex": "classes13.dex",
+        "fields": 0,
+        "methods": 4,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$RequestShareLinkParamsOrBuilder",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$RequestShareParams;",
+        "dex": "classes13.dex",
+        "fields": 4,
+        "methods": 38,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$RequestShareParams",
+        "superclass": "com.google.protobuf.GeneratedMessageLite"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$RequestShareParams$Builder;",
+        "dex": "classes13.dex",
+        "fields": 0,
+        "methods": 14,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$RequestShareParams$Builder",
+        "superclass": "com.google.protobuf.GeneratedMessageLite$Builder"
+      },
+      {
+        "access": [
+          "public",
+          "interface",
+          "abstract"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$RequestShareParamsOrBuilder;",
+        "dex": "classes13.dex",
+        "fields": 0,
+        "methods": 3,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$RequestShareParamsOrBuilder",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$ShareLinkResponse;",
+        "dex": "classes13.dex",
+        "fields": 11,
+        "methods": 47,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$ShareLinkResponse",
+        "superclass": "com.google.protobuf.GeneratedMessageLite"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$ShareLinkResponse$Builder;",
+        "dex": "classes13.dex",
+        "fields": 0,
+        "methods": 20,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$ShareLinkResponse$Builder",
+        "superclass": "com.google.protobuf.GeneratedMessageLite$Builder"
+      },
+      {
+        "access": [
+          "public",
+          "interface",
+          "abstract"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$ShareLinkResponseOrBuilder;",
+        "dex": "classes13.dex",
+        "fields": 0,
+        "methods": 9,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$ShareLinkResponseOrBuilder",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$StrokeLineInfo;",
+        "dex": "classes13.dex",
+        "fields": 23,
+        "methods": 80,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$StrokeLineInfo",
+        "superclass": "com.google.protobuf.GeneratedMessageLite"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$StrokeLineInfo$Builder;",
+        "dex": "classes13.dex",
+        "fields": 0,
+        "methods": 42,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$StrokeLineInfo$Builder",
+        "superclass": "com.google.protobuf.GeneratedMessageLite$Builder"
+      },
+      {
+        "access": [
+          "public",
+          "interface",
+          "abstract"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$StrokeLineInfoOrBuilder;",
+        "dex": "classes13.dex",
+        "fields": 0,
+        "methods": 20,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$StrokeLineInfoOrBuilder",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$UserInfoAndPrivilege;",
+        "dex": "classes13.dex",
+        "fields": 39,
+        "methods": 131,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$UserInfoAndPrivilege",
+        "superclass": "com.google.protobuf.GeneratedMessageLite"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$UserInfoAndPrivilege$Builder;",
+        "dex": "classes13.dex",
+        "fields": 0,
+        "methods": 76,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$UserInfoAndPrivilege$Builder",
+        "superclass": "com.google.protobuf.GeneratedMessageLite$Builder"
+      },
+      {
+        "access": [
+          "public",
+          "interface",
+          "abstract"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$UserInfoAndPrivilegeOrBuilder;",
+        "dex": "classes13.dex",
+        "fields": 0,
+        "methods": 37,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$UserInfoAndPrivilegeOrBuilder",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$UserPermission;",
+        "dex": "classes13.dex",
+        "fields": 19,
+        "methods": 68,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$UserPermission",
+        "superclass": "com.google.protobuf.GeneratedMessageLite"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$UserPermission$Builder;",
+        "dex": "classes13.dex",
+        "fields": 0,
+        "methods": 34,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$UserPermission$Builder",
+        "superclass": "com.google.protobuf.GeneratedMessageLite$Builder"
+      },
+      {
+        "access": [
+          "public",
+          "interface",
+          "abstract"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$UserPermissionOrBuilder;",
+        "dex": "classes13.dex",
+        "fields": 0,
+        "methods": 16,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$UserPermissionOrBuilder",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$WbContentCapturedParams;",
+        "dex": "classes13.dex",
+        "fields": 7,
+        "methods": 32,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$WbContentCapturedParams",
+        "superclass": "com.google.protobuf.GeneratedMessageLite"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$WbContentCapturedParams$Builder;",
+        "dex": "classes13.dex",
+        "fields": 0,
+        "methods": 10,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$WbContentCapturedParams$Builder",
+        "superclass": "com.google.protobuf.GeneratedMessageLite$Builder"
+      },
+      {
+        "access": [
+          "public",
+          "interface",
+          "abstract"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/AnnotationProtos$WbContentCapturedParamsOrBuilder;",
+        "dex": "classes13.dex",
+        "fields": 0,
+        "methods": 4,
+        "name": "com.zipow.annotate.protos.AnnotationProtos$WbContentCapturedParamsOrBuilder",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lcom/zipow/annotate/protos/a;",
+        "dex": "classes13.dex",
+        "fields": 0,
+        "methods": 0,
+        "name": "com.zipow.annotate.protos.a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lcom/zipow/base/boost/RegexSearchResult;",
+        "dex": "classes13.dex",
+        "fields": 2,
+        "methods": 6,
+        "name": "com.zipow.base.boost.RegexSearchResult",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/base/boost/RegexUtil;",
+        "dex": "classes13.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "com.zipow.base.boost.RegexUtil",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lcom/zipow/cmmlib/AppContext;",
+        "dex": "classes.dex",
+        "fields": 6,
+        "methods": 13,
+        "name": "com.zipow.cmmlib.AppContext",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lcom/zipow/cmmlib/AppContextImpl;",
+        "dex": "classes.dex",
+        "fields": 13,
+        "methods": 15,
+        "name": "com.zipow.cmmlib.AppContextImpl",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/cmmlib/AppContextImpl$1;",
+        "dex": "classes.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "com.zipow.cmmlib.AppContextImpl$1",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/cmmlib/AppContextImpl$2;",
+        "dex": "classes13.dex",
+        "fields": 4,
+        "methods": 2,
+        "name": "com.zipow.cmmlib.AppContextImpl$2",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lcom/zipow/cmmlib/AppUtil;",
+        "dex": "classes.dex",
+        "fields": 3,
+        "methods": 24,
+        "name": "com.zipow.cmmlib.AppUtil",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lcom/zipow/cmmlib/CmmHelper;",
+        "dex": "classes13.dex",
+        "fields": 0,
+        "methods": 25,
+        "name": "com.zipow.cmmlib.CmmHelper",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lcom/zipow/cmmlib/CmmProxySettings;",
+        "dex": "classes.dex",
+        "fields": 3,
+        "methods": 5,
+        "name": "com.zipow.cmmlib.CmmProxySettings",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lcom/zipow/cmmlib/CmmTimer;",
+        "dex": "classes13.dex",
+        "fields": 6,
+        "methods": 9,
+        "name": "com.zipow.cmmlib.CmmTimer",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/cmmlib/CmmTimer$1;",
+        "dex": "classes13.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "com.zipow.cmmlib.CmmTimer$1",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "interface",
+          "abstract"
+        ],
+        "descriptor": "Lcom/zipow/cmmlib/IZmKVStorageProvider;",
+        "dex": "classes.dex",
+        "fields": 0,
+        "methods": 10,
+        "name": "com.zipow.cmmlib.IZmKVStorageProvider",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "abstract"
+        ],
+        "descriptor": "Lcom/zipow/cmmlib/Logger;",
+        "dex": "classes.dex",
+        "fields": 5,
+        "methods": 13,
+        "name": "com.zipow.cmmlib.Logger",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lcom/zipow/cmmlib/MemLogEx;",
+        "dex": "classes.dex",
+        "fields": 3,
+        "methods": 7,
+        "name": "com.zipow.cmmlib.MemLogEx",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/cmmlib/MemLogEx$LogInfo;",
+        "dex": "classes.dex",
+        "fields": 5,
+        "methods": 1,
+        "name": "com.zipow.cmmlib.MemLogEx$LogInfo",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lcom/zipow/cmmlib/ZMLoggerImpl;",
+        "dex": "classes.dex",
+        "fields": 2,
+        "methods": 11,
+        "name": "com.zipow.cmmlib.ZMLoggerImpl",
+        "superclass": "com.zipow.cmmlib.Logger"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/cmmlib/ZMLoggerImpl$CachedLog;",
+        "dex": "classes.dex",
+        "fields": 4,
+        "methods": 5,
+        "name": "com.zipow.cmmlib.ZMLoggerImpl$CachedLog",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lcom/zipow/cmmlib/ZMPhoneNumberHelper;",
+        "dex": "classes.dex",
+        "fields": 4,
+        "methods": 31,
+        "name": "com.zipow.cmmlib.ZMPhoneNumberHelper",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/cmmlib/ZMPhoneNumberHelper$PhoneNumberCountryInfo;",
+        "dex": "classes13.dex",
+        "fields": 3,
+        "methods": 5,
+        "name": "com.zipow.cmmlib.ZMPhoneNumberHelper$PhoneNumberCountryInfo",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lcom/zipow/cmmlib/ZRLoggerImpl;",
+        "dex": "classes13.dex",
+        "fields": 2,
+        "methods": 11,
+        "name": "com.zipow.cmmlib.ZRLoggerImpl",
+        "superclass": "com.zipow.cmmlib.Logger"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lcom/zipow/cmmlib/ZoomAppPropData;",
+        "dex": "classes.dex",
+        "fields": 6,
+        "methods": 37,
+        "name": "com.zipow.cmmlib.ZoomAppPropData",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lcom/zipow/cmmlib/a;",
+        "dex": "classes13.dex",
+        "fields": 0,
+        "methods": 0,
+        "name": "com.zipow.cmmlib.a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "interface",
+          "abstract"
+        ],
+        "descriptor": "Lcom/zipow/cmmlib/cplusenum/MLogModule;",
+        "dex": "classes13.dex",
+        "fields": 74,
+        "methods": 0,
+        "name": "com.zipow.cmmlib.cplusenum.MLogModule",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lcom/zipow/cmmlib/crash/ZmJavaCrashHandler;",
+        "dex": "classes13.dex",
+        "fields": 4,
+        "methods": 6,
+        "name": "com.zipow.cmmlib.crash.ZmJavaCrashHandler",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lcom/zipow/cmmlib/eventlogger/EventLogConstants;",
+        "dex": "classes13.dex",
+        "fields": 8,
+        "methods": 1,
+        "name": "com.zipow.cmmlib.eventlogger.EventLogConstants",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lcom/zipow/cmmlib/eventlogger/EventLogHelper;",
+        "dex": "classes13.dex",
+        "fields": 2,
+        "methods": 5,
+        "name": "com.zipow.cmmlib.eventlogger.EventLogHelper",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lcom/zipow/cmmlib/eventlogger/EventLogger;",
+        "dex": "classes13.dex",
+        "fields": 1,
+        "methods": 4,
+        "name": "com.zipow.cmmlib.eventlogger.EventLogger",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/nydus/DeviceFilter;",
+        "dex": "classes13.dex",
+        "fields": 12,
+        "methods": 16,
+        "name": "com.zipow.nydus.DeviceFilter",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lcom/zipow/nydus/NydusUtil;",
+        "dex": "classes.dex",
+        "fields": 2,
+        "methods": 10,
+        "name": "com.zipow.nydus.NydusUtil",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lcom/zipow/nydus/USBDeviceInfo;",
+        "dex": "classes13.dex",
+        "fields": 5,
+        "methods": 1,
+        "name": "com.zipow.nydus.USBDeviceInfo",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lcom/zipow/nydus/UVCDevice;",
+        "dex": "classes.dex",
+        "fields": 3,
+        "methods": 10,
+        "name": "com.zipow.nydus.UVCDevice",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lcom/zipow/nydus/VideoCapCapability;",
+        "dex": "classes.dex",
+        "fields": 6,
+        "methods": 2,
+        "name": "com.zipow.nydus.VideoCapCapability",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lcom/zipow/nydus/VideoCapDevicesNotifier;",
+        "dex": "classes.dex",
+        "fields": 2,
+        "methods": 6,
+        "name": "com.zipow.nydus.VideoCapDevicesNotifier",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lcom/zipow/nydus/VideoCapturer;",
+        "dex": "classes.dex",
+        "fields": 21,
+        "methods": 63,
+        "name": "com.zipow.nydus.VideoCapturer",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/nydus/VideoCapturer$1;",
+        "dex": "classes13.dex",
+        "fields": 1,
+        "methods": 5,
+        "name": "com.zipow.nydus.VideoCapturer$1",
+        "superclass": "java.lang.Object"
+      }
+    ],
+    "classes_total": 107609,
+    "dex_files": [
+      "classes.dex",
+      "classes2.dex",
+      "classes3.dex",
+      "classes4.dex",
+      "classes5.dex",
+      "classes6.dex",
+      "classes7.dex",
+      "classes8.dex",
+      "classes9.dex",
+      "classes10.dex",
+      "classes11.dex",
+      "classes12.dex",
+      "classes13.dex",
+      "classes14.dex",
+      "classes15.dex"
+    ],
+    "matches": 15340,
+    "query": "com.zipow"
+  },
+  "summary": "15340 of 107609 classes match \"com.zipow\" in 15 DEX file(s); showing 200.",
+  "confidence": "observed",
+  "authority": "original-files",
+  "environment": {
+    "clean_room": false,
+    "engine": "builtin",
+    "engine_version": "0.5.0",
+    "host": "windows-x86_64"
+  },
+  "limitations": [],
+  "coverage": {
+    "status": "partial",
+    "examined": 200,
+    "total": 15340,
+    "next_offset": 200
+  },
+  "locations": [
+    {
+      "kind": "path",
+      "value": "C:\\Zoom-Rust\\Zoom-APK\\base.apk"
+    }
+  ],
+  "links": []
+}

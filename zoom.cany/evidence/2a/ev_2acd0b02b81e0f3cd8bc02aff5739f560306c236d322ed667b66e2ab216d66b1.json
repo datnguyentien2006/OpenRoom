@@ -1,0 +1,1663 @@
+{
+  "id": "ev_2acd0b02b81e0f3cd8bc02aff5739f560306c236d322ed667b66e2ab216d66b1",
+  "subject": {
+    "kind": "apk",
+    "sha256": "cf02c3f65de432ddced6a67125c0cb82452e6869cc58757ea5e6a181217b0cb2",
+    "name": "base.apk"
+  },
+  "operation": "android_classes_find",
+  "params": {
+    "limit": 150,
+    "offset": 0,
+    "path": "C:\\Zoom-Rust\\Zoom-APK\\base.apk",
+    "query": "us.zoom.zim"
+  },
+  "result": {
+    "classes": [
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zimmsg/IMImageEditorActivity;",
+        "dex": "classes4.dex",
+        "fields": 1,
+        "methods": 5,
+        "name": "us.zoom.zimmsg.IMImageEditorActivity",
+        "superclass": "us.zoom.zmsg.imageeditor.ui.ImageEditorActivity"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zimmsg/IMImageEditorCropActivity;",
+        "dex": "classes4.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zimmsg.IMImageEditorCropActivity",
+        "superclass": "us.zoom.zmsg.imageeditor.ui.ImageEditorCropActivity"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/zimmsg/IMImageListActivity;",
+        "dex": "classes4.dex",
+        "fields": 0,
+        "methods": 4,
+        "name": "us.zoom.zimmsg.IMImageListActivity",
+        "superclass": "us.zoom.zmsg.MMImageListActivity"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/zimmsg/IMPhotoPickerActivity;",
+        "dex": "classes4.dex",
+        "fields": 0,
+        "methods": 4,
+        "name": "us.zoom.zimmsg.IMPhotoPickerActivity",
+        "superclass": "us.zoom.zmsg.photopicker.PhotoPickerActivity"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/zimmsg/MMChatActivity;",
+        "dex": "classes4.dex",
+        "fields": 2,
+        "methods": 19,
+        "name": "us.zoom.zimmsg.MMChatActivity",
+        "superclass": "us.zoom.zmsg.ZmBaseChatActivity"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zimmsg/MMChatActivity$a;",
+        "dex": "classes4.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zimmsg.MMChatActivity$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zimmsg/MMChatActivity$a$a;",
+        "dex": "classes4.dex",
+        "fields": 2,
+        "methods": 2,
+        "name": "us.zoom.zimmsg.MMChatActivity$a$a",
+        "superclass": "s10.a"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/zimmsg/MMChatInfoActivity;",
+        "dex": "classes4.dex",
+        "fields": 3,
+        "methods": 17,
+        "name": "us.zoom.zimmsg.MMChatInfoActivity",
+        "superclass": "us.zoom.uicommon.activity.ZMActivity"
+      },
+      {
+        "access": [
+          "public",
+          "interface",
+          "abstract"
+        ],
+        "descriptor": "Lus/zoom/zimmsg/MMChatInfoActivity$a;",
+        "dex": "classes4.dex",
+        "fields": 0,
+        "methods": 1,
+        "name": "us.zoom.zimmsg.MMChatInfoActivity$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/zimmsg/MMCommentActivity;",
+        "dex": "classes4.dex",
+        "fields": 2,
+        "methods": 16,
+        "name": "us.zoom.zimmsg.MMCommentActivity",
+        "superclass": "us.zoom.zmsg.ZmBaseCommentActivity"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zimmsg/MMCommentActivity$a;",
+        "dex": "classes4.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zimmsg.MMCommentActivity$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zimmsg/MMCommentActivity$a$a;",
+        "dex": "classes4.dex",
+        "fields": 2,
+        "methods": 2,
+        "name": "us.zoom.zimmsg.MMCommentActivity$a$a",
+        "superclass": "s10.a"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zimmsg/a;",
+        "dex": "classes4.dex",
+        "fields": 4,
+        "methods": 15,
+        "name": "us.zoom.zimmsg.a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zimmsg/adapter/a;",
+        "dex": "classes4.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.zimmsg.adapter.a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zimmsg/adapter/b;",
+        "dex": "classes4.dex",
+        "fields": 2,
+        "methods": 2,
+        "name": "us.zoom.zimmsg.adapter.b",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zimmsg/adapter/c;",
+        "dex": "classes4.dex",
+        "fields": 2,
+        "methods": 2,
+        "name": "us.zoom.zimmsg.adapter.c",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zimmsg/adapter/d;",
+        "dex": "classes4.dex",
+        "fields": 3,
+        "methods": 2,
+        "name": "us.zoom.zimmsg.adapter.d",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zimmsg/adapter/e;",
+        "dex": "classes4.dex",
+        "fields": 1,
+        "methods": 23,
+        "name": "us.zoom.zimmsg.adapter.e",
+        "superclass": "us.zoom.zmsg.view.adapter.i"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/zimmsg/adapter/f;",
+        "dex": "classes4.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.zimmsg.adapter.f",
+        "superclass": "us.zoom.zmsg.view.mm.t6"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zimmsg/b;",
+        "dex": "classes9.dex",
+        "fields": 3,
+        "methods": 4,
+        "name": "us.zoom.zimmsg.b",
+        "superclass": "us.zoom.zmsg.ptapp.callback.EmbeddedFileIntegrationUICallback"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zimmsg/b$a;",
+        "dex": "classes9.dex",
+        "fields": 0,
+        "methods": 4,
+        "name": "us.zoom.zimmsg.b$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zimmsg/c;",
+        "dex": "classes4.dex",
+        "fields": 3,
+        "methods": 2,
+        "name": "us.zoom.zimmsg.c",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/zimmsg/chatlist/module/a;",
+        "dex": "classes4.dex",
+        "fields": 4,
+        "methods": 25,
+        "name": "us.zoom.zimmsg.chatlist.module.a",
+        "superclass": "us.zoom.zimmsg.module.i"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zimmsg/chatlist/module/a$a;",
+        "dex": "classes4.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zimmsg.chatlist.module.a$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zimmsg/chatlist/module/a$b;",
+        "dex": "classes4.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zimmsg.chatlist.module.a$b",
+        "superclass": "us.zoom.uicommon.adapter.a"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zimmsg/chatlist/module/a$c;",
+        "dex": "classes4.dex",
+        "fields": 3,
+        "methods": 2,
+        "name": "us.zoom.zimmsg.chatlist.module.a$c",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "interface",
+          "abstract"
+        ],
+        "descriptor": "Lus/zoom/zimmsg/chatlist/module/a$d;",
+        "dex": "classes4.dex",
+        "fields": 0,
+        "methods": 1,
+        "name": "us.zoom.zimmsg.chatlist.module.a$d",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zimmsg/chats/ChatObserversExtensionKt;",
+        "dex": "classes3.dex",
+        "fields": 0,
+        "methods": 7,
+        "name": "us.zoom.zimmsg.chats.ChatObserversExtensionKt",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zimmsg/chats/ChatObserversExtensionKt$registerSessionCommunicationObservers$1$1;",
+        "dex": "classes3.dex",
+        "fields": 0,
+        "methods": 3,
+        "name": "us.zoom.zimmsg.chats.ChatObserversExtensionKt$registerSessionCommunicationObservers$1$1",
+        "superclass": "kotlin.jvm.internal.FunctionReferenceImpl"
+      },
+      {
+        "access": [
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zimmsg/chats/ChatObserversExtensionKt$registerSessionCommunicationObservers$1$2;",
+        "dex": "classes3.dex",
+        "fields": 0,
+        "methods": 3,
+        "name": "us.zoom.zimmsg.chats.ChatObserversExtensionKt$registerSessionCommunicationObservers$1$2",
+        "superclass": "kotlin.jvm.internal.FunctionReferenceImpl"
+      },
+      {
+        "access": [
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zimmsg/chats/ChatObserversExtensionKt$registerVoicemailObservers$1$1;",
+        "dex": "classes3.dex",
+        "fields": 4,
+        "methods": 5,
+        "name": "us.zoom.zimmsg.chats.ChatObserversExtensionKt$registerVoicemailObservers$1$1",
+        "superclass": "kotlin.coroutines.jvm.internal.SuspendLambda"
+      },
+      {
+        "access": [
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zimmsg/chats/ChatObserversExtensionKt$registerVoicemailObservers$1$1$a;",
+        "dex": "classes3.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "us.zoom.zimmsg.chats.ChatObserversExtensionKt$registerVoicemailObservers$1$1$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zimmsg/chats/ChatObserversExtensionKt$registerVoicemailObservers$1$2;",
+        "dex": "classes3.dex",
+        "fields": 4,
+        "methods": 5,
+        "name": "us.zoom.zimmsg.chats.ChatObserversExtensionKt$registerVoicemailObservers$1$2",
+        "superclass": "kotlin.coroutines.jvm.internal.SuspendLambda"
+      },
+      {
+        "access": [
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zimmsg/chats/ChatObserversExtensionKt$registerVoicemailObservers$1$2$a;",
+        "dex": "classes3.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "us.zoom.zimmsg.chats.ChatObserversExtensionKt$registerVoicemailObservers$1$2$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zimmsg/chats/ChatObserversExtensionKt$registerVoicemailObservers$1$3;",
+        "dex": "classes3.dex",
+        "fields": 4,
+        "methods": 5,
+        "name": "us.zoom.zimmsg.chats.ChatObserversExtensionKt$registerVoicemailObservers$1$3",
+        "superclass": "kotlin.coroutines.jvm.internal.SuspendLambda"
+      },
+      {
+        "access": [
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zimmsg/chats/ChatObserversExtensionKt$registerVoicemailObservers$1$3$a;",
+        "dex": "classes3.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "us.zoom.zimmsg.chats.ChatObserversExtensionKt$registerVoicemailObservers$1$3$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zimmsg/chats/ChatObserversExtensionKt$registerVoicemailObservers$1$4;",
+        "dex": "classes3.dex",
+        "fields": 4,
+        "methods": 5,
+        "name": "us.zoom.zimmsg.chats.ChatObserversExtensionKt$registerVoicemailObservers$1$4",
+        "superclass": "kotlin.coroutines.jvm.internal.SuspendLambda"
+      },
+      {
+        "access": [
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zimmsg/chats/ChatObserversExtensionKt$registerVoicemailObservers$1$4$a;",
+        "dex": "classes3.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "us.zoom.zimmsg.chats.ChatObserversExtensionKt$registerVoicemailObservers$1$4$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zimmsg/chats/ChatObserversExtensionKt$registerVoicemailObservers$1$5;",
+        "dex": "classes3.dex",
+        "fields": 3,
+        "methods": 5,
+        "name": "us.zoom.zimmsg.chats.ChatObserversExtensionKt$registerVoicemailObservers$1$5",
+        "superclass": "kotlin.coroutines.jvm.internal.SuspendLambda"
+      },
+      {
+        "access": [
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zimmsg/chats/ChatObserversExtensionKt$registerVoicemailObservers$1$5$a;",
+        "dex": "classes3.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "us.zoom.zimmsg.chats.ChatObserversExtensionKt$registerVoicemailObservers$1$5$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zimmsg/chats/ChatObserversExtensionKt$registerVoicemailObservers$1$6;",
+        "dex": "classes3.dex",
+        "fields": 4,
+        "methods": 5,
+        "name": "us.zoom.zimmsg.chats.ChatObserversExtensionKt$registerVoicemailObservers$1$6",
+        "superclass": "kotlin.coroutines.jvm.internal.SuspendLambda"
+      },
+      {
+        "access": [
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zimmsg/chats/ChatObserversExtensionKt$registerVoicemailObservers$1$6$a;",
+        "dex": "classes3.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "us.zoom.zimmsg.chats.ChatObserversExtensionKt$registerVoicemailObservers$1$6$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/zimmsg/chats/IMThreadsFragment;",
+        "dex": "classes3.dex",
+        "fields": 61,
+        "methods": 262,
+        "name": "us.zoom.zimmsg.chats.IMThreadsFragment",
+        "superclass": "us.zoom.zmsg.fragment.MMThreadsFragment"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/zimmsg/chats/IMThreadsFragment$IMThreadsPathReplaceService;",
+        "dex": "classes9.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.zimmsg.chats.IMThreadsFragment$IMThreadsPathReplaceService",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zimmsg/chats/IMThreadsFragment$IMThreadsPathReplaceService$1;",
+        "dex": "classes9.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "us.zoom.zimmsg.chats.IMThreadsFragment$IMThreadsPathReplaceService$1",
+        "superclass": "kf.c"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zimmsg/chats/IMThreadsFragment$a;",
+        "dex": "classes3.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zimmsg.chats.IMThreadsFragment$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zimmsg/chats/IMThreadsFragment$b;",
+        "dex": "classes3.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zimmsg.chats.IMThreadsFragment$b",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zimmsg/chats/IMThreadsFragment$c;",
+        "dex": "classes3.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "us.zoom.zimmsg.chats.IMThreadsFragment$c",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zimmsg/chats/IMThreadsFragment$d;",
+        "dex": "classes3.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "us.zoom.zimmsg.chats.IMThreadsFragment$d",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zimmsg/chats/IMThreadsFragment$e;",
+        "dex": "classes3.dex",
+        "fields": 2,
+        "methods": 2,
+        "name": "us.zoom.zimmsg.chats.IMThreadsFragment$e",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zimmsg/chats/IMThreadsFragment$f;",
+        "dex": "classes3.dex",
+        "fields": 1,
+        "methods": 4,
+        "name": "us.zoom.zimmsg.chats.IMThreadsFragment$f",
+        "superclass": "us.zoom.zmsg.ptapp.callback.ZoomMessengerE2EUI$SimpleZoomMessengerE2EUIListener"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zimmsg/chats/IMThreadsFragment$g;",
+        "dex": "classes3.dex",
+        "fields": 1,
+        "methods": 5,
+        "name": "us.zoom.zimmsg.chats.IMThreadsFragment$g",
+        "superclass": "us.zoom.zmsg.ptapp.callback.ScheduleChannelMeetingUICallback$SimpleScheduleChannelMeetingUIListener"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zimmsg/chats/IMThreadsFragment$h;",
+        "dex": "classes3.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zimmsg.chats.IMThreadsFragment$h",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zimmsg/chats/IMThreadsFragment$i;",
+        "dex": "classes3.dex",
+        "fields": 2,
+        "methods": 2,
+        "name": "us.zoom.zimmsg.chats.IMThreadsFragment$i",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zimmsg/chats/IMThreadsFragment$j;",
+        "dex": "classes3.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zimmsg.chats.IMThreadsFragment$j",
+        "superclass": "android.text.style.ClickableSpan"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zimmsg/chats/IMThreadsFragment$k;",
+        "dex": "classes3.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zimmsg.chats.IMThreadsFragment$k",
+        "superclass": "androidx.activity.OnBackPressedCallback"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zimmsg/chats/IMThreadsFragment$l;",
+        "dex": "classes3.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "us.zoom.zimmsg.chats.IMThreadsFragment$l",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zimmsg/chats/IMThreadsFragment$m;",
+        "dex": "classes3.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "us.zoom.zimmsg.chats.IMThreadsFragment$m",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zimmsg/chats/IMThreadsFragment$n;",
+        "dex": "classes3.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zimmsg.chats.IMThreadsFragment$n",
+        "superclass": "sf.u0"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zimmsg/chats/IMThreadsFragment$o;",
+        "dex": "classes3.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "us.zoom.zimmsg.chats.IMThreadsFragment$o",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zimmsg/chats/IMThreadsFragment$p;",
+        "dex": "classes3.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zimmsg.chats.IMThreadsFragment$p",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zimmsg/chats/IMThreadsFragment$q;",
+        "dex": "classes3.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zimmsg.chats.IMThreadsFragment$q",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zimmsg/chats/IMThreadsFragment$r;",
+        "dex": "classes3.dex",
+        "fields": 1,
+        "methods": 4,
+        "name": "us.zoom.zimmsg.chats.IMThreadsFragment$r",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zimmsg/chats/IMThreadsFragment$s;",
+        "dex": "classes3.dex",
+        "fields": 2,
+        "methods": 2,
+        "name": "us.zoom.zimmsg.chats.IMThreadsFragment$s",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zimmsg/chats/IMThreadsFragment$t;",
+        "dex": "classes3.dex",
+        "fields": 1,
+        "methods": 5,
+        "name": "us.zoom.zimmsg.chats.IMThreadsFragment$t",
+        "superclass": "us.zoom.zmsg.ptapp.NotificationSettingUI$SimpleNotificationSettingUIListener"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zimmsg/chats/IMThreadsFragment$u;",
+        "dex": "classes3.dex",
+        "fields": 1,
+        "methods": 6,
+        "name": "us.zoom.zimmsg.chats.IMThreadsFragment$u",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zimmsg/chats/IMThreadsFragment$v;",
+        "dex": "classes3.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zimmsg.chats.IMThreadsFragment$v",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zimmsg/chats/IMThreadsFragment$v$a;",
+        "dex": "classes3.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "us.zoom.zimmsg.chats.IMThreadsFragment$v$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zimmsg/chats/IMThreadsFragment$w;",
+        "dex": "classes3.dex",
+        "fields": 1,
+        "methods": 7,
+        "name": "us.zoom.zimmsg.chats.IMThreadsFragment$w",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/zimmsg/chats/MMBookmarkFragment;",
+        "dex": "classes3.dex",
+        "fields": 16,
+        "methods": 50,
+        "name": "us.zoom.zimmsg.chats.MMBookmarkFragment",
+        "superclass": "us.zoom.zmsg.fragment.comm.MMCommMsgListFragment"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zimmsg/chats/MMBookmarkFragment$a;",
+        "dex": "classes3.dex",
+        "fields": 0,
+        "methods": 3,
+        "name": "us.zoom.zimmsg.chats.MMBookmarkFragment$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zimmsg/chats/MMBookmarkFragment$b;",
+        "dex": "classes3.dex",
+        "fields": 5,
+        "methods": 2,
+        "name": "us.zoom.zimmsg.chats.MMBookmarkFragment$b",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zimmsg/chats/MMBookmarkFragment$c;",
+        "dex": "classes3.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zimmsg.chats.MMBookmarkFragment$c",
+        "superclass": "android.os.Handler"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zimmsg/chats/MMBookmarkFragment$d;",
+        "dex": "classes3.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "us.zoom.zimmsg.chats.MMBookmarkFragment$d",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zimmsg/chats/MMBookmarkFragment$initListView$1$1;",
+        "dex": "classes3.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.zimmsg.chats.MMBookmarkFragment$initListView$1$1",
+        "superclass": "androidx.recyclerview.widget.LinearLayoutManager"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zimmsg/chats/MMBookmarkFragment$messengerUIListener$1;",
+        "dex": "classes3.dex",
+        "fields": 1,
+        "methods": 10,
+        "name": "us.zoom.zimmsg.chats.MMBookmarkFragment$messengerUIListener$1",
+        "superclass": "us.zoom.zmsg.ptapp.SimpleZoomMessengerUIListener"
+      },
+      {
+        "access": [
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zimmsg/chats/MMBookmarkFragment$messengerUIListener$1$Notify_RemovedSessionForOutdatedMsgCheck$1;",
+        "dex": "classes3.dex",
+        "fields": 0,
+        "methods": 3,
+        "name": "us.zoom.zimmsg.chats.MMBookmarkFragment$messengerUIListener$1$Notify_RemovedSessionForOutdatedMsgCheck$1",
+        "superclass": "kotlin.jvm.internal.FunctionReferenceImpl"
+      },
+      {
+        "access": [
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zimmsg/chats/MMBookmarkFragment$messengerUIListener$1$notify_StarMessageDataUpdate$1;",
+        "dex": "classes3.dex",
+        "fields": 0,
+        "methods": 3,
+        "name": "us.zoom.zimmsg.chats.MMBookmarkFragment$messengerUIListener$1$notify_StarMessageDataUpdate$1",
+        "superclass": "kotlin.jvm.internal.FunctionReferenceImpl"
+      },
+      {
+        "access": [
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zimmsg/chats/MMBookmarkFragment$onActivityCreated$1;",
+        "dex": "classes3.dex",
+        "fields": 0,
+        "methods": 3,
+        "name": "us.zoom.zimmsg.chats.MMBookmarkFragment$onActivityCreated$1",
+        "superclass": "kotlin.jvm.internal.FunctionReferenceImpl"
+      },
+      {
+        "access": [
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zimmsg/chats/MMBookmarkFragment$onGroupAction$1;",
+        "dex": "classes3.dex",
+        "fields": 0,
+        "methods": 3,
+        "name": "us.zoom.zimmsg.chats.MMBookmarkFragment$onGroupAction$1",
+        "superclass": "kotlin.jvm.internal.FunctionReferenceImpl"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/zimmsg/chats/ShareDocsFileFragment;",
+        "dex": "classes3.dex",
+        "fields": 5,
+        "methods": 15,
+        "name": "us.zoom.zimmsg.chats.ShareDocsFileFragment",
+        "superclass": "us.zoom.uicommon.fragment.ZMFragment"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zimmsg/chats/ShareDocsFileFragment$a;",
+        "dex": "classes3.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zimmsg.chats.ShareDocsFileFragment$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/zimmsg/chats/ShareTextFragment;",
+        "dex": "classes3.dex",
+        "fields": 5,
+        "methods": 18,
+        "name": "us.zoom.zimmsg.chats.ShareTextFragment",
+        "superclass": "us.zoom.uicommon.fragment.ZMFragment"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zimmsg/chats/ShareTextFragment$a;",
+        "dex": "classes3.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zimmsg.chats.ShareTextFragment$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/zimmsg/chats/ZmChatAppContextMenuFragment;",
+        "dex": "classes3.dex",
+        "fields": 13,
+        "methods": 19,
+        "name": "us.zoom.zimmsg.chats.ZmChatAppContextMenuFragment",
+        "superclass": "us.zoom.uicommon.fragment.ZMFragment"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zimmsg/chats/ZmChatAppContextMenuFragment$a;",
+        "dex": "classes3.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zimmsg.chats.ZmChatAppContextMenuFragment$a",
+        "superclass": "us.zoom.uicommon.adapter.a"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zimmsg/chats/ZmChatAppContextMenuFragment$b;",
+        "dex": "classes3.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zimmsg.chats.ZmChatAppContextMenuFragment$b",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zimmsg/chats/ZmNewStyleThreadInfoPopup;",
+        "dex": "classes3.dex",
+        "fields": 10,
+        "methods": 64,
+        "name": "us.zoom.zimmsg.chats.ZmNewStyleThreadInfoPopup",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "enum"
+        ],
+        "descriptor": "Lus/zoom/zimmsg/chats/ZmNewStyleThreadInfoPopup$Action;",
+        "dex": "classes3.dex",
+        "fields": 15,
+        "methods": 6,
+        "name": "us.zoom.zimmsg.chats.ZmNewStyleThreadInfoPopup$Action",
+        "superclass": "java.lang.Enum"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zimmsg/chats/ZmNewStyleThreadInfoPopup$a;",
+        "dex": "classes3.dex",
+        "fields": 4,
+        "methods": 15,
+        "name": "us.zoom.zimmsg.chats.ZmNewStyleThreadInfoPopup$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zimmsg/chats/ZmNewStyleThreadInfoPopup$b;",
+        "dex": "classes3.dex",
+        "fields": 3,
+        "methods": 11,
+        "name": "us.zoom.zimmsg.chats.ZmNewStyleThreadInfoPopup$b",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "interface",
+          "abstract"
+        ],
+        "descriptor": "Lus/zoom/zimmsg/chats/ZmNewStyleThreadInfoPopup$c;",
+        "dex": "classes3.dex",
+        "fields": 0,
+        "methods": 12,
+        "name": "us.zoom.zimmsg.chats.ZmNewStyleThreadInfoPopup$c",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zimmsg/chats/ZmNewStyleThreadInfoPopup$d;",
+        "dex": "classes3.dex",
+        "fields": 6,
+        "methods": 18,
+        "name": "us.zoom.zimmsg.chats.ZmNewStyleThreadInfoPopup$d",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/zimmsg/chats/ZmVideoAppContextMenuFragment;",
+        "dex": "classes3.dex",
+        "fields": 3,
+        "methods": 16,
+        "name": "us.zoom.zimmsg.chats.ZmVideoAppContextMenuFragment",
+        "superclass": "us.zoom.uicommon.fragment.ZMFragment"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zimmsg/chats/ZmVideoAppContextMenuFragment$a;",
+        "dex": "classes3.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zimmsg.chats.ZmVideoAppContextMenuFragment$a",
+        "superclass": "us.zoom.uicommon.adapter.a"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zimmsg/chats/ZmVideoAppContextMenuFragment$b;",
+        "dex": "classes3.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zimmsg.chats.ZmVideoAppContextMenuFragment$b",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zimmsg/chats/a;",
+        "dex": "classes3.dex",
+        "fields": 2,
+        "methods": 5,
+        "name": "us.zoom.zimmsg.chats.a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zimmsg/chats/a0;",
+        "dex": "classes3.dex",
+        "fields": 3,
+        "methods": 2,
+        "name": "us.zoom.zimmsg.chats.a0",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zimmsg/chats/a1;",
+        "dex": "classes3.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zimmsg.chats.a1",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zimmsg/chats/a2;",
+        "dex": "classes3.dex",
+        "fields": 2,
+        "methods": 2,
+        "name": "us.zoom.zimmsg.chats.a2",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zimmsg/chats/b;",
+        "dex": "classes3.dex",
+        "fields": 2,
+        "methods": 5,
+        "name": "us.zoom.zimmsg.chats.b",
+        "superclass": "us.zoom.zmsg.fragment.comm.business.b"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zimmsg/chats/b0;",
+        "dex": "classes3.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zimmsg.chats.b0",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zimmsg/chats/b1;",
+        "dex": "classes3.dex",
+        "fields": 5,
+        "methods": 2,
+        "name": "us.zoom.zimmsg.chats.b1",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zimmsg/chats/b2;",
+        "dex": "classes3.dex",
+        "fields": 2,
+        "methods": 2,
+        "name": "us.zoom.zimmsg.chats.b2",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/zimmsg/chats/c;",
+        "dex": "classes3.dex",
+        "fields": 1,
+        "methods": 6,
+        "name": "us.zoom.zimmsg.chats.c",
+        "superclass": "us.zoom.zmsg.fragment.MMCustomizeComposeShortcutsFragment"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zimmsg/chats/c$a;",
+        "dex": "classes3.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.zimmsg.chats.c$a",
+        "superclass": "us.zoom.uicommon.adapter.a"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zimmsg/chats/c0;",
+        "dex": "classes3.dex",
+        "fields": 2,
+        "methods": 2,
+        "name": "us.zoom.zimmsg.chats.c0",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zimmsg/chats/c1;",
+        "dex": "classes3.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zimmsg.chats.c1",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zimmsg/chats/c2;",
+        "dex": "classes3.dex",
+        "fields": 2,
+        "methods": 2,
+        "name": "us.zoom.zimmsg.chats.c2",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/zimmsg/chats/chatinfo/MMChatInfoFragment;",
+        "dex": "classes3.dex",
+        "fields": 130,
+        "methods": 188,
+        "name": "us.zoom.zimmsg.chats.chatinfo.MMChatInfoFragment",
+        "superclass": "us.zoom.uicommon.fragment.j"
+      },
+      {
+        "access": [
+          "final",
+          "enum"
+        ],
+        "descriptor": "Lus/zoom/zimmsg/chats/chatinfo/MMChatInfoFragment$ShareInviteLinkUIType;",
+        "dex": "classes3.dex",
+        "fields": 5,
+        "methods": 5,
+        "name": "us.zoom.zimmsg.chats.chatinfo.MMChatInfoFragment$ShareInviteLinkUIType",
+        "superclass": "java.lang.Enum"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zimmsg/chats/chatinfo/MMChatInfoFragment$a;",
+        "dex": "classes3.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zimmsg.chats.chatinfo.MMChatInfoFragment$a",
+        "superclass": "s10.a"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zimmsg/chats/chatinfo/MMChatInfoFragment$b;",
+        "dex": "classes3.dex",
+        "fields": 3,
+        "methods": 2,
+        "name": "us.zoom.zimmsg.chats.chatinfo.MMChatInfoFragment$b",
+        "superclass": "s10.a"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zimmsg/chats/chatinfo/MMChatInfoFragment$c;",
+        "dex": "classes3.dex",
+        "fields": 3,
+        "methods": 2,
+        "name": "us.zoom.zimmsg.chats.chatinfo.MMChatInfoFragment$c",
+        "superclass": "s10.a"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zimmsg/chats/chatinfo/MMChatInfoFragment$d;",
+        "dex": "classes3.dex",
+        "fields": 3,
+        "methods": 2,
+        "name": "us.zoom.zimmsg.chats.chatinfo.MMChatInfoFragment$d",
+        "superclass": "s10.a"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zimmsg/chats/chatinfo/MMChatInfoFragment$e;",
+        "dex": "classes3.dex",
+        "fields": 3,
+        "methods": 2,
+        "name": "us.zoom.zimmsg.chats.chatinfo.MMChatInfoFragment$e",
+        "superclass": "s10.a"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zimmsg/chats/chatinfo/MMChatInfoFragment$f;",
+        "dex": "classes3.dex",
+        "fields": 3,
+        "methods": 2,
+        "name": "us.zoom.zimmsg.chats.chatinfo.MMChatInfoFragment$f",
+        "superclass": "s10.a"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zimmsg/chats/chatinfo/MMChatInfoFragment$g;",
+        "dex": "classes3.dex",
+        "fields": 2,
+        "methods": 2,
+        "name": "us.zoom.zimmsg.chats.chatinfo.MMChatInfoFragment$g",
+        "superclass": "s10.a"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zimmsg/chats/chatinfo/MMChatInfoFragment$h;",
+        "dex": "classes3.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zimmsg.chats.chatinfo.MMChatInfoFragment$h",
+        "superclass": "s10.a"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zimmsg/chats/chatinfo/MMChatInfoFragment$i;",
+        "dex": "classes3.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zimmsg.chats.chatinfo.MMChatInfoFragment$i",
+        "superclass": "s10.a"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zimmsg/chats/chatinfo/MMChatInfoFragment$j;",
+        "dex": "classes3.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zimmsg.chats.chatinfo.MMChatInfoFragment$j",
+        "superclass": "s10.a"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zimmsg/chats/chatinfo/MMChatInfoFragment$k;",
+        "dex": "classes3.dex",
+        "fields": 1,
+        "methods": 21,
+        "name": "us.zoom.zimmsg.chats.chatinfo.MMChatInfoFragment$k",
+        "superclass": "us.zoom.zmsg.ptapp.SimpleZoomMessengerUIListener"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zimmsg/chats/chatinfo/MMChatInfoFragment$l;",
+        "dex": "classes3.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zimmsg.chats.chatinfo.MMChatInfoFragment$l",
+        "superclass": "us.zoom.uicommon.adapter.a"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zimmsg/chats/chatinfo/MMChatInfoFragment$m;",
+        "dex": "classes3.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "us.zoom.zimmsg.chats.chatinfo.MMChatInfoFragment$m",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zimmsg/chats/chatinfo/MMChatInfoFragment$n;",
+        "dex": "classes3.dex",
+        "fields": 2,
+        "methods": 2,
+        "name": "us.zoom.zimmsg.chats.chatinfo.MMChatInfoFragment$n",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zimmsg/chats/chatinfo/MMChatInfoFragment$o;",
+        "dex": "classes3.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zimmsg.chats.chatinfo.MMChatInfoFragment$o",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zimmsg/chats/chatinfo/MMChatInfoFragment$p;",
+        "dex": "classes3.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zimmsg.chats.chatinfo.MMChatInfoFragment$p",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zimmsg/chats/chatinfo/MMChatInfoFragment$q;",
+        "dex": "classes3.dex",
+        "fields": 1,
+        "methods": 5,
+        "name": "us.zoom.zimmsg.chats.chatinfo.MMChatInfoFragment$q",
+        "superclass": "us.zoom.zmsg.ptapp.NotificationSettingUI$SimpleNotificationSettingUIListener"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zimmsg/chats/chatinfo/MMChatInfoFragment$r;",
+        "dex": "classes3.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zimmsg.chats.chatinfo.MMChatInfoFragment$r",
+        "superclass": "us.zoom.zmsg.ptapp.callback.SharedSpaceHelperUI$SharedSpacesUICallback"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zimmsg/chats/chatinfo/MMChatInfoFragment$s;",
+        "dex": "classes3.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "us.zoom.zimmsg.chats.chatinfo.MMChatInfoFragment$s",
+        "superclass": "us.zoom.zmsg.ptapp.callback.ZoomPersonalFolderUI$SimpleZoomPersonalFolderUIListener"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zimmsg/chats/chatinfo/MMChatInfoFragment$t;",
+        "dex": "classes3.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "us.zoom.zimmsg.chats.chatinfo.MMChatInfoFragment$t",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zimmsg/chats/chatinfo/MMChatInfoFragment$u;",
+        "dex": "classes3.dex",
+        "fields": 2,
+        "methods": 2,
+        "name": "us.zoom.zimmsg.chats.chatinfo.MMChatInfoFragment$u",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zimmsg/chats/chatinfo/MMChatInfoFragment$v;",
+        "dex": "classes3.dex",
+        "fields": 2,
+        "methods": 3,
+        "name": "us.zoom.zimmsg.chats.chatinfo.MMChatInfoFragment$v",
+        "superclass": "android.text.style.ClickableSpan"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zimmsg/chats/chatinfo/MMChatInfoFragment$w;",
+        "dex": "classes3.dex",
+        "fields": 3,
+        "methods": 2,
+        "name": "us.zoom.zimmsg.chats.chatinfo.MMChatInfoFragment$w",
+        "superclass": "s10.a"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zimmsg/chats/chatinfo/MMChatInfoFragment$x;",
+        "dex": "classes3.dex",
+        "fields": 3,
+        "methods": 2,
+        "name": "us.zoom.zimmsg.chats.chatinfo.MMChatInfoFragment$x",
+        "superclass": "s10.a"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/zimmsg/chats/chatinfo/MMChatInfoFragment$y;",
+        "dex": "classes3.dex",
+        "fields": 5,
+        "methods": 3,
+        "name": "us.zoom.zimmsg.chats.chatinfo.MMChatInfoFragment$y",
+        "superclass": "us.zoom.uicommon.model.s"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/zimmsg/chats/chatinfo/a;",
+        "dex": "classes3.dex",
+        "fields": 3,
+        "methods": 3,
+        "name": "us.zoom.zimmsg.chats.chatinfo.a",
+        "superclass": "us.zoom.uicommon.fragment.j"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zimmsg/chats/chatinfo/a$a;",
+        "dex": "classes3.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zimmsg.chats.chatinfo.a$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zimmsg/chats/chatinfo/b;",
+        "dex": "classes3.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zimmsg.chats.chatinfo.b",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zimmsg/chats/chatinfo/c;",
+        "dex": "classes3.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zimmsg.chats.chatinfo.c",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zimmsg/chats/chatinfo/d;",
+        "dex": "classes3.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zimmsg.chats.chatinfo.d",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zimmsg/chats/chatinfo/e;",
+        "dex": "classes3.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zimmsg.chats.chatinfo.e",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zimmsg/chats/chatinfo/f;",
+        "dex": "classes3.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zimmsg.chats.chatinfo.f",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zimmsg/chats/chatinfo/g;",
+        "dex": "classes3.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zimmsg.chats.chatinfo.g",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zimmsg/chats/chatinfo/h;",
+        "dex": "classes3.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zimmsg.chats.chatinfo.h",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zimmsg/chats/chatinfo/i;",
+        "dex": "classes3.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zimmsg.chats.chatinfo.i",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zimmsg/chats/chatinfo/j;",
+        "dex": "classes3.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zimmsg.chats.chatinfo.j",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/zimmsg/chats/chatinfo/k;",
+        "dex": "classes3.dex",
+        "fields": 6,
+        "methods": 33,
+        "name": "us.zoom.zimmsg.chats.chatinfo.k",
+        "superclass": "us.zoom.uicommon.fragment.g"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zimmsg/chats/chatinfo/k$a;",
+        "dex": "classes3.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zimmsg.chats.chatinfo.k$a",
+        "superclass": "us.zoom.uicommon.adapter.a"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zimmsg/chats/chatinfo/k$b;",
+        "dex": "classes3.dex",
+        "fields": 2,
+        "methods": 2,
+        "name": "us.zoom.zimmsg.chats.chatinfo.k$b",
+        "superclass": "java.lang.Object"
+      }
+    ],
+    "classes_total": 107609,
+    "dex_files": [
+      "classes.dex",
+      "classes2.dex",
+      "classes3.dex",
+      "classes4.dex",
+      "classes5.dex",
+      "classes6.dex",
+      "classes7.dex",
+      "classes8.dex",
+      "classes9.dex",
+      "classes10.dex",
+      "classes11.dex",
+      "classes12.dex",
+      "classes13.dex",
+      "classes14.dex",
+      "classes15.dex"
+    ],
+    "matches": 5719,
+    "query": "us.zoom.zim"
+  },
+  "summary": "5719 of 107609 classes match \"us.zoom.zim\" in 15 DEX file(s); showing 150.",
+  "confidence": "observed",
+  "authority": "original-files",
+  "environment": {
+    "clean_room": false,
+    "engine": "builtin",
+    "engine_version": "0.5.0",
+    "host": "windows-x86_64"
+  },
+  "limitations": [],
+  "coverage": {
+    "status": "partial",
+    "examined": 150,
+    "total": 5719,
+    "next_offset": 150
+  },
+  "locations": [
+    {
+      "kind": "path",
+      "value": "C:\\Zoom-Rust\\Zoom-APK\\base.apk"
+    }
+  ],
+  "links": []
+}

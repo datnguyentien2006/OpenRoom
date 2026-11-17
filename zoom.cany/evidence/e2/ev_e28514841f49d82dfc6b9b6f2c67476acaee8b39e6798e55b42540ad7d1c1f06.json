@@ -1,0 +1,2183 @@
+{
+  "id": "ev_e28514841f49d82dfc6b9b6f2c67476acaee8b39e6798e55b42540ad7d1c1f06",
+  "subject": {
+    "kind": "apk",
+    "sha256": "cf02c3f65de432ddced6a67125c0cb82452e6869cc58757ea5e6a181217b0cb2",
+    "name": "base.apk"
+  },
+  "operation": "android_classes_find",
+  "params": {
+    "limit": 200,
+    "offset": 0,
+    "path": "C:\\Zoom-Rust\\Zoom-APK\\base.apk",
+    "query": "us.zoom.zmeetingmsg"
+  },
+  "result": {
+    "classes": [
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/zmeetingmsg/MeetPhotoPickerActivity;",
+        "dex": "classes5.dex",
+        "fields": 0,
+        "methods": 6,
+        "name": "us.zoom.zmeetingmsg.MeetPhotoPickerActivity",
+        "superclass": "us.zoom.zmsg.photopicker.PhotoPickerActivity"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/zmeetingmsg/MeetingChatActivity;",
+        "dex": "classes5.dex",
+        "fields": 1,
+        "methods": 9,
+        "name": "us.zoom.zmeetingmsg.MeetingChatActivity",
+        "superclass": "us.zoom.zmsg.ZmBaseChatActivity"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/zmeetingmsg/MeetingCommentActivity;",
+        "dex": "classes5.dex",
+        "fields": 2,
+        "methods": 21,
+        "name": "us.zoom.zmeetingmsg.MeetingCommentActivity",
+        "superclass": "us.zoom.zmsg.ZmBaseCommentActivity"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zmeetingmsg/MeetingImageEditorActivity;",
+        "dex": "classes5.dex",
+        "fields": 1,
+        "methods": 5,
+        "name": "us.zoom.zmeetingmsg.MeetingImageEditorActivity",
+        "superclass": "us.zoom.zmsg.imageeditor.ui.ImageEditorActivity"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zmeetingmsg/MeetingImageEditorCropActivity;",
+        "dex": "classes5.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zmeetingmsg.MeetingImageEditorCropActivity",
+        "superclass": "us.zoom.zmsg.imageeditor.ui.ImageEditorCropActivity"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/zmeetingmsg/MeetingImageListActivity;",
+        "dex": "classes5.dex",
+        "fields": 0,
+        "methods": 6,
+        "name": "us.zoom.zmeetingmsg.MeetingImageListActivity",
+        "superclass": "us.zoom.zmsg.MMImageListActivity"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/zmeetingmsg/ZmMeetChatServiceImpl;",
+        "dex": "classes9.dex",
+        "fields": 2,
+        "methods": 29,
+        "name": "us.zoom.zmeetingmsg.ZmMeetChatServiceImpl",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "interface",
+          "abstract"
+        ],
+        "descriptor": "Lus/zoom/zmeetingmsg/a;",
+        "dex": "classes5.dex",
+        "fields": 20,
+        "methods": 0,
+        "name": "us.zoom.zmeetingmsg.a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/zmeetingmsg/adapter/SubgroupAllListAdapter;",
+        "dex": "classes5.dex",
+        "fields": 7,
+        "methods": 23,
+        "name": "us.zoom.zmeetingmsg.adapter.SubgroupAllListAdapter",
+        "superclass": "us.zoom.uicommon.widget.listview.QuickSearchListView$QuickSearchListDataAdapter"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/zmeetingmsg/adapter/SubgroupBuddyListAdapter;",
+        "dex": "classes5.dex",
+        "fields": 7,
+        "methods": 27,
+        "name": "us.zoom.zmeetingmsg.adapter.SubgroupBuddyListAdapter",
+        "superclass": "us.zoom.uicommon.widget.listview.QuickSearchListView$QuickSearchListDataAdapter"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/zmeetingmsg/adapter/a;",
+        "dex": "classes5.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.zmeetingmsg.adapter.a",
+        "superclass": "us.zoom.zmsg.view.mm.t6"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/zmeetingmsg/adapter/b;",
+        "dex": "classes5.dex",
+        "fields": 10,
+        "methods": 33,
+        "name": "us.zoom.zmeetingmsg.adapter.b",
+        "superclass": "androidx.recyclerview.widget.RecyclerView$Adapter"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zmeetingmsg/adapter/b$a;",
+        "dex": "classes5.dex",
+        "fields": 3,
+        "methods": 2,
+        "name": "us.zoom.zmeetingmsg.adapter.b$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zmeetingmsg/adapter/c;",
+        "dex": "classes5.dex",
+        "fields": 0,
+        "methods": 0,
+        "name": "us.zoom.zmeetingmsg.adapter.c",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/zmeetingmsg/adapter/d;",
+        "dex": "classes5.dex",
+        "fields": 17,
+        "methods": 29,
+        "name": "us.zoom.zmeetingmsg.adapter.d",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "abstract"
+        ],
+        "descriptor": "Lus/zoom/zmeetingmsg/adapter/e;",
+        "dex": "classes5.dex",
+        "fields": 18,
+        "methods": 15,
+        "name": "us.zoom.zmeetingmsg.adapter.e",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/zmeetingmsg/adapter/f;",
+        "dex": "classes5.dex",
+        "fields": 1,
+        "methods": 4,
+        "name": "us.zoom.zmeetingmsg.adapter.f",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/zmeetingmsg/adapter/g;",
+        "dex": "classes5.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "us.zoom.zmeetingmsg.adapter.g",
+        "superclass": "us.zoom.videomeetings.richtext.spans.b"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/zmeetingmsg/adapter/h;",
+        "dex": "classes5.dex",
+        "fields": 1,
+        "methods": 4,
+        "name": "us.zoom.zmeetingmsg.adapter.h",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/zmeetingmsg/adapter/i;",
+        "dex": "classes5.dex",
+        "fields": 1,
+        "methods": 4,
+        "name": "us.zoom.zmeetingmsg.adapter.i",
+        "superclass": "us.zoom.videomeetings.richtext.spans.b"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zmeetingmsg/b;",
+        "dex": "classes5.dex",
+        "fields": 2,
+        "methods": 4,
+        "name": "us.zoom.zmeetingmsg.b",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zmeetingmsg/c;",
+        "dex": "classes5.dex",
+        "fields": 3,
+        "methods": 2,
+        "name": "us.zoom.zmeetingmsg.c",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zmeetingmsg/d;",
+        "dex": "classes5.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.zmeetingmsg.d",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/zmeetingmsg/dialog/a;",
+        "dex": "classes5.dex",
+        "fields": 0,
+        "methods": 12,
+        "name": "us.zoom.zmeetingmsg.dialog.a",
+        "superclass": "us.zoom.zmsg.view.mm.w6"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zmeetingmsg/dialog/a$a;",
+        "dex": "classes5.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zmeetingmsg.dialog.a$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/zmeetingmsg/e;",
+        "dex": "classes5.dex",
+        "fields": 1,
+        "methods": 22,
+        "name": "us.zoom.zmeetingmsg.e",
+        "superclass": "us.zoom.zmsg.chat.s"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/zmeetingmsg/emoji/ZmMeetChatEmojiPanelView;",
+        "dex": "classes5.dex",
+        "fields": 0,
+        "methods": 10,
+        "name": "us.zoom.zmeetingmsg.emoji.ZmMeetChatEmojiPanelView",
+        "superclass": "us.zoom.zmeetingmsg.emoji.ZmMeetEmojiPanelView"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/zmeetingmsg/emoji/ZmMeetEmojiEditText;",
+        "dex": "classes5.dex",
+        "fields": 0,
+        "methods": 4,
+        "name": "us.zoom.zmeetingmsg.emoji.ZmMeetEmojiEditText",
+        "superclass": "us.zoom.zmsg.view.EmojiEditText"
+      },
+      {
+        "access": [
+          "public",
+          "abstract"
+        ],
+        "descriptor": "Lus/zoom/zmeetingmsg/emoji/ZmMeetEmojiPanelView;",
+        "dex": "classes5.dex",
+        "fields": 1,
+        "methods": 8,
+        "name": "us.zoom.zmeetingmsg.emoji.ZmMeetEmojiPanelView",
+        "superclass": "us.zoom.zmsg.view.emoji.CommonIEmojiPanelView"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/zmeetingmsg/emoji/ZmMeetTabletEmojiPanelView;",
+        "dex": "classes5.dex",
+        "fields": 1,
+        "methods": 11,
+        "name": "us.zoom.zmeetingmsg.emoji.ZmMeetTabletEmojiPanelView",
+        "superclass": "us.zoom.zmeetingmsg.emoji.ZmMeetEmojiPanelView"
+      },
+      {
+        "access": [
+          "public",
+          "interface",
+          "abstract"
+        ],
+        "descriptor": "Lus/zoom/zmeetingmsg/emoji/ZmMeetTabletEmojiPanelView$a;",
+        "dex": "classes5.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.zmeetingmsg.emoji.ZmMeetTabletEmojiPanelView$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/zmeetingmsg/emoji/a;",
+        "dex": "classes5.dex",
+        "fields": 2,
+        "methods": 11,
+        "name": "us.zoom.zmeetingmsg.emoji.a",
+        "superclass": "com.zipow.videobox.emoji.c"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zmeetingmsg/emoji/a$a;",
+        "dex": "classes5.dex",
+        "fields": 1,
+        "methods": 6,
+        "name": "us.zoom.zmeetingmsg.emoji.a$a",
+        "superclass": "us.zoom.zmsg.ptapp.callback.PrivateStickerUICallBack$SimpleZoomPrivateStickerUIListener"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/zmeetingmsg/f;",
+        "dex": "classes5.dex",
+        "fields": 1,
+        "methods": 6,
+        "name": "us.zoom.zmeetingmsg.f",
+        "superclass": "us.zoom.zmsg.chat.i"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/MeetPhotoPickerFragment;",
+        "dex": "classes5.dex",
+        "fields": 0,
+        "methods": 4,
+        "name": "us.zoom.zmeetingmsg.fragment.MeetPhotoPickerFragment",
+        "superclass": "us.zoom.zmsg.photopicker.PhotoPickerFragment"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/MeetingSubgroupOptFragment;",
+        "dex": "classes5.dex",
+        "fields": 10,
+        "methods": 24,
+        "name": "us.zoom.zmeetingmsg.fragment.MeetingSubgroupOptFragment",
+        "superclass": "us.zoom.uicommon.fragment.ZMTipFragment"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/SubgroupAllListFragment;",
+        "dex": "classes5.dex",
+        "fields": 10,
+        "methods": 30,
+        "name": "us.zoom.zmeetingmsg.fragment.SubgroupAllListFragment",
+        "superclass": "us.zoom.uicommon.fragment.ZMTipFragment"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/SubgroupAllListFragment$a;",
+        "dex": "classes5.dex",
+        "fields": 1,
+        "methods": 4,
+        "name": "us.zoom.zmeetingmsg.fragment.SubgroupAllListFragment$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/SubgroupAllListFragment$a$a;",
+        "dex": "classes5.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zmeetingmsg.fragment.SubgroupAllListFragment$a$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/SubgroupAllListFragment$b;",
+        "dex": "classes5.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zmeetingmsg.fragment.SubgroupAllListFragment$b",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/SubgroupAllListFragment$c;",
+        "dex": "classes5.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zmeetingmsg.fragment.SubgroupAllListFragment$c",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/SubgroupAllListFragment$d;",
+        "dex": "classes5.dex",
+        "fields": 0,
+        "methods": 4,
+        "name": "us.zoom.zmeetingmsg.fragment.SubgroupAllListFragment$d",
+        "superclass": "com.zipow.videobox.conference.model.handler.e"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/SubgroupAllListFragment$e;",
+        "dex": "classes5.dex",
+        "fields": 2,
+        "methods": 4,
+        "name": "us.zoom.zmeetingmsg.fragment.SubgroupAllListFragment$e",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "abstract"
+        ],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/SubgroupBuddyFragment;",
+        "dex": "classes5.dex",
+        "fields": 29,
+        "methods": 54,
+        "name": "us.zoom.zmeetingmsg.fragment.SubgroupBuddyFragment",
+        "superclass": "us.zoom.uicommon.fragment.ZMTipFragment"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/SubgroupBuddyFragment$a;",
+        "dex": "classes5.dex",
+        "fields": 1,
+        "methods": 5,
+        "name": "us.zoom.zmeetingmsg.fragment.SubgroupBuddyFragment$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/SubgroupBuddyFragment$b;",
+        "dex": "classes5.dex",
+        "fields": 1,
+        "methods": 8,
+        "name": "us.zoom.zmeetingmsg.fragment.SubgroupBuddyFragment$b",
+        "superclass": "com.zipow.videobox.confapp.SimpleSubChatGroupUIListener"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/SubgroupBuddyFragment$c;",
+        "dex": "classes5.dex",
+        "fields": 1,
+        "methods": 4,
+        "name": "us.zoom.zmeetingmsg.fragment.SubgroupBuddyFragment$c",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/SubgroupBuddyFragment$c$a;",
+        "dex": "classes5.dex",
+        "fields": 2,
+        "methods": 2,
+        "name": "us.zoom.zmeetingmsg.fragment.SubgroupBuddyFragment$c$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/SubgroupBuddyFragment$c$b;",
+        "dex": "classes5.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zmeetingmsg.fragment.SubgroupBuddyFragment$c$b",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/SubgroupBuddyFragment$d;",
+        "dex": "classes5.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zmeetingmsg.fragment.SubgroupBuddyFragment$d",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/SubgroupBuddyFragment$e;",
+        "dex": "classes5.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zmeetingmsg.fragment.SubgroupBuddyFragment$e",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/SubgroupBuddyFragment$f;",
+        "dex": "classes5.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.zmeetingmsg.fragment.SubgroupBuddyFragment$f",
+        "superclass": "com.zipow.videobox.conference.model.handler.e"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/SubgroupBuddyFragment$g;",
+        "dex": "classes5.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zmeetingmsg.fragment.SubgroupBuddyFragment$g",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/SubgroupBuddyFragment$h;",
+        "dex": "classes5.dex",
+        "fields": 2,
+        "methods": 4,
+        "name": "us.zoom.zmeetingmsg.fragment.SubgroupBuddyFragment$h",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/SubgroupInviteBuddyFragment;",
+        "dex": "classes5.dex",
+        "fields": 0,
+        "methods": 16,
+        "name": "us.zoom.zmeetingmsg.fragment.SubgroupInviteBuddyFragment",
+        "superclass": "us.zoom.zmeetingmsg.fragment.SubgroupBuddyFragment"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/SubgroupMemberInfoFragment;",
+        "dex": "classes5.dex",
+        "fields": 0,
+        "methods": 8,
+        "name": "us.zoom.zmeetingmsg.fragment.SubgroupMemberInfoFragment",
+        "superclass": "us.zoom.zmeetingmsg.fragment.SubgroupBuddyFragment"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/ZmChatMultitaskingTopbar;",
+        "dex": "classes5.dex",
+        "fields": 1,
+        "methods": 22,
+        "name": "us.zoom.zmeetingmsg.fragment.ZmChatMultitaskingTopbar",
+        "superclass": "com.zipow.videobox.view.AbsMultitaskingTopbar"
+      },
+      {
+        "access": [
+          "public",
+          "abstract"
+        ],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/ZmMeetingChatInputFragment;",
+        "dex": "classes5.dex",
+        "fields": 22,
+        "methods": 185,
+        "name": "us.zoom.zmeetingmsg.fragment.ZmMeetingChatInputFragment",
+        "superclass": "us.zoom.zmsg.fragment.MMChatInputFragment"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "enum"
+        ],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/ZmMeetingChatInputFragment$CHAT_ENABLE_STATE;",
+        "dex": "classes5.dex",
+        "fields": 24,
+        "methods": 8,
+        "name": "us.zoom.zmeetingmsg.fragment.ZmMeetingChatInputFragment$CHAT_ENABLE_STATE",
+        "superclass": "java.lang.Enum"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "enum"
+        ],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/ZmMeetingChatInputFragment$CHAT_ENABLE_STATE$Category;",
+        "dex": "classes5.dex",
+        "fields": 3,
+        "methods": 5,
+        "name": "us.zoom.zmeetingmsg.fragment.ZmMeetingChatInputFragment$CHAT_ENABLE_STATE$Category",
+        "superclass": "java.lang.Enum"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/ZmMeetingChatInputFragment$a;",
+        "dex": "classes5.dex",
+        "fields": 2,
+        "methods": 4,
+        "name": "us.zoom.zmeetingmsg.fragment.ZmMeetingChatInputFragment$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/ZmMeetingChatInputFragment$a$a;",
+        "dex": "classes5.dex",
+        "fields": 1,
+        "methods": 7,
+        "name": "us.zoom.zmeetingmsg.fragment.ZmMeetingChatInputFragment$a$a",
+        "superclass": "us.zoom.zmsg.message.send.listeners.a"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/ZmMeetingChatInputFragment$b;",
+        "dex": "classes5.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zmeetingmsg.fragment.ZmMeetingChatInputFragment$b",
+        "superclass": "s10.a"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/ZmMeetingChatInputFragment$c;",
+        "dex": "classes5.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zmeetingmsg.fragment.ZmMeetingChatInputFragment$c",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/ZmMeetingChatInputFragment$d;",
+        "dex": "classes5.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zmeetingmsg.fragment.ZmMeetingChatInputFragment$d",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/ZmMeetingChatInputFragment$e;",
+        "dex": "classes5.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zmeetingmsg.fragment.ZmMeetingChatInputFragment$e",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/ZmMeetingChatInputFragment$f;",
+        "dex": "classes5.dex",
+        "fields": 3,
+        "methods": 2,
+        "name": "us.zoom.zmeetingmsg.fragment.ZmMeetingChatInputFragment$f",
+        "superclass": "s10.a"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/ZmMeetingChatInputFragment$g;",
+        "dex": "classes5.dex",
+        "fields": 2,
+        "methods": 2,
+        "name": "us.zoom.zmeetingmsg.fragment.ZmMeetingChatInputFragment$g",
+        "superclass": "s10.a"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/ZmMeetingChatInputFragment$h;",
+        "dex": "classes5.dex",
+        "fields": 2,
+        "methods": 2,
+        "name": "us.zoom.zmeetingmsg.fragment.ZmMeetingChatInputFragment$h",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/ZmMeetingChatInputFragment$i;",
+        "dex": "classes5.dex",
+        "fields": 2,
+        "methods": 2,
+        "name": "us.zoom.zmeetingmsg.fragment.ZmMeetingChatInputFragment$i",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/ZmMeetingChatInputFragment$j;",
+        "dex": "classes5.dex",
+        "fields": 2,
+        "methods": 2,
+        "name": "us.zoom.zmeetingmsg.fragment.ZmMeetingChatInputFragment$j",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/ZmMeetingChatInputFragment$k;",
+        "dex": "classes5.dex",
+        "fields": 1,
+        "methods": 1,
+        "name": "us.zoom.zmeetingmsg.fragment.ZmMeetingChatInputFragment$k",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/ZmMeetingChatInputFragment$l;",
+        "dex": "classes5.dex",
+        "fields": 8,
+        "methods": 5,
+        "name": "us.zoom.zmeetingmsg.fragment.ZmMeetingChatInputFragment$l",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/ZmMeetingChatInputFragment$m;",
+        "dex": "classes5.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zmeetingmsg.fragment.ZmMeetingChatInputFragment$m",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/ZmMeetingChatInputFragment$n;",
+        "dex": "classes5.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zmeetingmsg.fragment.ZmMeetingChatInputFragment$n",
+        "superclass": "java.util.TimerTask"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/ZmMeetingChatInputFragment$o;",
+        "dex": "classes5.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zmeetingmsg.fragment.ZmMeetingChatInputFragment$o",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/ZmMeetingChatInputFragment$p;",
+        "dex": "classes5.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zmeetingmsg.fragment.ZmMeetingChatInputFragment$p",
+        "superclass": "us.zoom.uicommon.adapter.a"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/ZmMeetingChatInputFragment$q;",
+        "dex": "classes5.dex",
+        "fields": 2,
+        "methods": 2,
+        "name": "us.zoom.zmeetingmsg.fragment.ZmMeetingChatInputFragment$q",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/ZmMeetingChatInputFragment$r;",
+        "dex": "classes5.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zmeetingmsg.fragment.ZmMeetingChatInputFragment$r",
+        "superclass": "s10.a"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/ZmMeetingChatInputFragment$s;",
+        "dex": "classes5.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zmeetingmsg.fragment.ZmMeetingChatInputFragment$s",
+        "superclass": "s10.a"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/ZmMeetingChatInputFragment$t;",
+        "dex": "classes5.dex",
+        "fields": 0,
+        "methods": 5,
+        "name": "us.zoom.zmeetingmsg.fragment.ZmMeetingChatInputFragment$t",
+        "superclass": "com.zipow.videobox.conference.model.handler.e"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/ZmMeetingChatTipInMultiTaskFragment;",
+        "dex": "classes5.dex",
+        "fields": 11,
+        "methods": 10,
+        "name": "us.zoom.zmeetingmsg.fragment.ZmMeetingChatTipInMultiTaskFragment",
+        "superclass": "us.zoom.uicommon.fragment.ZMTipFragment"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/ZmSubchatMultitaskingTopbar;",
+        "dex": "classes5.dex",
+        "fields": 9,
+        "methods": 28,
+        "name": "us.zoom.zmeetingmsg.fragment.ZmSubchatMultitaskingTopbar",
+        "superclass": "us.zoom.zmeetingmsg.fragment.ZmChatMultitaskingTopbar"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/a;",
+        "dex": "classes5.dex",
+        "fields": 0,
+        "methods": 4,
+        "name": "us.zoom.zmeetingmsg.fragment.a",
+        "superclass": "us.zoom.zmsg.fragment.tablet.chats.a"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/a0;",
+        "dex": "classes5.dex",
+        "fields": 0,
+        "methods": 6,
+        "name": "us.zoom.zmeetingmsg.fragment.a0",
+        "superclass": "us.zoom.zmsg.fragment.f"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/a1;",
+        "dex": "classes5.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zmeetingmsg.fragment.a1",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/b;",
+        "dex": "classes5.dex",
+        "fields": 0,
+        "methods": 4,
+        "name": "us.zoom.zmeetingmsg.fragment.b",
+        "superclass": "us.zoom.zmsg.fragment.c1"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/b0;",
+        "dex": "classes5.dex",
+        "fields": 0,
+        "methods": 4,
+        "name": "us.zoom.zmeetingmsg.fragment.b0",
+        "superclass": "us.zoom.zmsg.fragment.b1"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/b1;",
+        "dex": "classes5.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.zmeetingmsg.fragment.b1",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/c;",
+        "dex": "classes5.dex",
+        "fields": 0,
+        "methods": 4,
+        "name": "us.zoom.zmeetingmsg.fragment.c",
+        "superclass": "us.zoom.zmsg.view.mm.sticker.b"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/c0;",
+        "dex": "classes5.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zmeetingmsg.fragment.c0",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/c1;",
+        "dex": "classes5.dex",
+        "fields": 0,
+        "methods": 4,
+        "name": "us.zoom.zmeetingmsg.fragment.c1",
+        "superclass": "us.zoom.zmsg.dialog.a"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/d;",
+        "dex": "classes5.dex",
+        "fields": 0,
+        "methods": 6,
+        "name": "us.zoom.zmeetingmsg.fragment.d",
+        "superclass": "us.zoom.zmsg.fragment.tablet.chats.b"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/d0;",
+        "dex": "classes5.dex",
+        "fields": 1,
+        "methods": 9,
+        "name": "us.zoom.zmeetingmsg.fragment.d0",
+        "superclass": "us.zoom.zmsg.view.mm.message.x2"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/d1;",
+        "dex": "classes5.dex",
+        "fields": 0,
+        "methods": 4,
+        "name": "us.zoom.zmeetingmsg.fragment.d1",
+        "superclass": "us.zoom.zmsg.fragment.g"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/e;",
+        "dex": "classes5.dex",
+        "fields": 0,
+        "methods": 6,
+        "name": "us.zoom.zmeetingmsg.fragment.e",
+        "superclass": "us.zoom.zmsg.view.mm.k5"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/e0;",
+        "dex": "classes5.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zmeetingmsg.fragment.e0",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/e1;",
+        "dex": "classes5.dex",
+        "fields": 0,
+        "methods": 3,
+        "name": "us.zoom.zmeetingmsg.fragment.e1",
+        "superclass": "us.zoom.zmsg.view.mm.m7"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/f;",
+        "dex": "classes5.dex",
+        "fields": 0,
+        "methods": 4,
+        "name": "us.zoom.zmeetingmsg.fragment.f",
+        "superclass": "us.zoom.zmsg.fragment.t3"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/f0;",
+        "dex": "classes5.dex",
+        "fields": 1,
+        "methods": 9,
+        "name": "us.zoom.zmeetingmsg.fragment.f0",
+        "superclass": "us.zoom.zmsg.view.mm.message.f3"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/f1;",
+        "dex": "classes5.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.zmeetingmsg.fragment.f1",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/g;",
+        "dex": "classes5.dex",
+        "fields": 0,
+        "methods": 4,
+        "name": "us.zoom.zmeetingmsg.fragment.g",
+        "superclass": "us.zoom.zmsg.fragment.v3"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/g0;",
+        "dex": "classes5.dex",
+        "fields": 8,
+        "methods": 40,
+        "name": "us.zoom.zmeetingmsg.fragment.g0",
+        "superclass": "us.zoom.zmeetingmsg.fragment.o1"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/g0$a;",
+        "dex": "classes5.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zmeetingmsg.fragment.g0$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/g0$b;",
+        "dex": "classes5.dex",
+        "fields": 1,
+        "methods": 1,
+        "name": "us.zoom.zmeetingmsg.fragment.g0$b",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/g1;",
+        "dex": "classes5.dex",
+        "fields": 6,
+        "methods": 2,
+        "name": "us.zoom.zmeetingmsg.fragment.g1",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/h;",
+        "dex": "classes5.dex",
+        "fields": 0,
+        "methods": 4,
+        "name": "us.zoom.zmeetingmsg.fragment.h",
+        "superclass": "us.zoom.zmsg.fragment.z3"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/h0;",
+        "dex": "classes5.dex",
+        "fields": 2,
+        "methods": 13,
+        "name": "us.zoom.zmeetingmsg.fragment.h0",
+        "superclass": "us.zoom.zmeetingmsg.fragment.w"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/h0$a;",
+        "dex": "classes5.dex",
+        "fields": 1,
+        "methods": 4,
+        "name": "us.zoom.zmeetingmsg.fragment.h0$a",
+        "superclass": "com.zipow.videobox.confapp.SimpleSubChatGroupUIListener"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/h0$b;",
+        "dex": "classes5.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zmeetingmsg.fragment.h0$b",
+        "superclass": "us.zoom.zmsg.message.handler.impl.base.c"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/h1;",
+        "dex": "classes5.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.zmeetingmsg.fragment.h1",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/i;",
+        "dex": "classes5.dex",
+        "fields": 0,
+        "methods": 4,
+        "name": "us.zoom.zmeetingmsg.fragment.i",
+        "superclass": "oi0.a"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/i0;",
+        "dex": "classes5.dex",
+        "fields": 9,
+        "methods": 45,
+        "name": "us.zoom.zmeetingmsg.fragment.i0",
+        "superclass": "us.zoom.zmeetingmsg.fragment.k0"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/i0$a;",
+        "dex": "classes5.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "us.zoom.zmeetingmsg.fragment.i0$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/i0$b;",
+        "dex": "classes5.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "us.zoom.zmeetingmsg.fragment.i0$b",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/i0$c;",
+        "dex": "classes5.dex",
+        "fields": 2,
+        "methods": 2,
+        "name": "us.zoom.zmeetingmsg.fragment.i0$c",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/i0$d;",
+        "dex": "classes5.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zmeetingmsg.fragment.i0$d",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/i0$e;",
+        "dex": "classes5.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zmeetingmsg.fragment.i0$e",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/i0$f;",
+        "dex": "classes5.dex",
+        "fields": 1,
+        "methods": 4,
+        "name": "us.zoom.zmeetingmsg.fragment.i0$f",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/i0$g;",
+        "dex": "classes5.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "us.zoom.zmeetingmsg.fragment.i0$g",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/i1;",
+        "dex": "classes5.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zmeetingmsg.fragment.i1",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/j;",
+        "dex": "classes5.dex",
+        "fields": 0,
+        "methods": 5,
+        "name": "us.zoom.zmeetingmsg.fragment.j",
+        "superclass": "us.zoom.zmsg.photopicker.PhotoPagerFragment"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/j0;",
+        "dex": "classes5.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.zmeetingmsg.fragment.j0",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/j1;",
+        "dex": "classes5.dex",
+        "fields": 2,
+        "methods": 2,
+        "name": "us.zoom.zmeetingmsg.fragment.j1",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/k;",
+        "dex": "classes5.dex",
+        "fields": 0,
+        "methods": 6,
+        "name": "us.zoom.zmeetingmsg.fragment.k",
+        "superclass": "us.zoom.zmsg.pinhistory.MMPinHistoryFragment"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/k0;",
+        "dex": "classes5.dex",
+        "fields": 22,
+        "methods": 75,
+        "name": "us.zoom.zmeetingmsg.fragment.k0",
+        "superclass": "us.zoom.zmeetingmsg.fragment.v0"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/k0$a;",
+        "dex": "classes5.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "us.zoom.zmeetingmsg.fragment.k0$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/k0$b;",
+        "dex": "classes5.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "us.zoom.zmeetingmsg.fragment.k0$b",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/k0$c;",
+        "dex": "classes5.dex",
+        "fields": 3,
+        "methods": 2,
+        "name": "us.zoom.zmeetingmsg.fragment.k0$c",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/k0$d;",
+        "dex": "classes5.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zmeetingmsg.fragment.k0$d",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/k0$e;",
+        "dex": "classes5.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zmeetingmsg.fragment.k0$e",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/k0$f;",
+        "dex": "classes5.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zmeetingmsg.fragment.k0$f",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/k0$g;",
+        "dex": "classes5.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zmeetingmsg.fragment.k0$g",
+        "superclass": "us.zoom.zmsg.message.handler.impl.base.c"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/k0$h;",
+        "dex": "classes5.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "us.zoom.zmeetingmsg.fragment.k0$h",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/k0$i;",
+        "dex": "classes5.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "us.zoom.zmeetingmsg.fragment.k0$i",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/k0$j;",
+        "dex": "classes5.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "us.zoom.zmeetingmsg.fragment.k0$j",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/k0$k;",
+        "dex": "classes5.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "us.zoom.zmeetingmsg.fragment.k0$k",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/k0$l;",
+        "dex": "classes5.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "us.zoom.zmeetingmsg.fragment.k0$l",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/k1;",
+        "dex": "classes5.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zmeetingmsg.fragment.k1",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/l;",
+        "dex": "classes5.dex",
+        "fields": 0,
+        "methods": 7,
+        "name": "us.zoom.zmeetingmsg.fragment.l",
+        "superclass": "us.zoom.zmsg.view.mm.message.r2"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/l$a;",
+        "dex": "classes5.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zmeetingmsg.fragment.l$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/l0;",
+        "dex": "classes5.dex",
+        "fields": 0,
+        "methods": 1,
+        "name": "us.zoom.zmeetingmsg.fragment.l0",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/l1;",
+        "dex": "classes5.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.zmeetingmsg.fragment.l1",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/m;",
+        "dex": "classes5.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.zmeetingmsg.fragment.m",
+        "superclass": "us.zoom.zmsg.view.mm.q6"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/m0;",
+        "dex": "classes5.dex",
+        "fields": 3,
+        "methods": 2,
+        "name": "us.zoom.zmeetingmsg.fragment.m0",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/m1;",
+        "dex": "classes5.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.zmeetingmsg.fragment.m1",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/n;",
+        "dex": "classes5.dex",
+        "fields": 0,
+        "methods": 7,
+        "name": "us.zoom.zmeetingmsg.fragment.n",
+        "superclass": "us.zoom.zmsg.view.mm.s6"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/n0;",
+        "dex": "classes5.dex",
+        "fields": 2,
+        "methods": 2,
+        "name": "us.zoom.zmeetingmsg.fragment.n0",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/n1;",
+        "dex": "classes5.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zmeetingmsg.fragment.n1",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/o;",
+        "dex": "classes5.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zmeetingmsg.fragment.o",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/o0;",
+        "dex": "classes5.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zmeetingmsg.fragment.o0",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/o1;",
+        "dex": "classes5.dex",
+        "fields": 1,
+        "methods": 22,
+        "name": "us.zoom.zmeetingmsg.fragment.o1",
+        "superclass": "us.zoom.zmeetingmsg.fragment.ZmMeetingChatInputFragment"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/o1$a;",
+        "dex": "classes5.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zmeetingmsg.fragment.o1$a",
+        "superclass": "s10.a"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/o1$b;",
+        "dex": "classes5.dex",
+        "fields": 2,
+        "methods": 2,
+        "name": "us.zoom.zmeetingmsg.fragment.o1$b",
+        "superclass": "s10.a"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/o1$c;",
+        "dex": "classes5.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zmeetingmsg.fragment.o1$c",
+        "superclass": "s10.a"
+      },
+      {
+        "access": [
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/o1$d;",
+        "dex": "classes5.dex",
+        "fields": 1,
+        "methods": 1,
+        "name": "us.zoom.zmeetingmsg.fragment.o1$d",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/p;",
+        "dex": "classes5.dex",
+        "fields": 2,
+        "methods": 10,
+        "name": "us.zoom.zmeetingmsg.fragment.p",
+        "superclass": "us.zoom.zmsg.fragment.b4"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/p$a;",
+        "dex": "classes5.dex",
+        "fields": 0,
+        "methods": 3,
+        "name": "us.zoom.zmeetingmsg.fragment.p$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/p0;",
+        "dex": "classes5.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.zmeetingmsg.fragment.p0",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/p1;",
+        "dex": "classes5.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zmeetingmsg.fragment.p1",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/q;",
+        "dex": "classes5.dex",
+        "fields": 10,
+        "methods": 16,
+        "name": "us.zoom.zmeetingmsg.fragment.q",
+        "superclass": "us.zoom.uicommon.fragment.j"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/q$a;",
+        "dex": "classes5.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zmeetingmsg.fragment.q$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/q$b;",
+        "dex": "classes5.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zmeetingmsg.fragment.q$b",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/q$c;",
+        "dex": "classes5.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zmeetingmsg.fragment.q$c",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/q0;",
+        "dex": "classes5.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zmeetingmsg.fragment.q0",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/q1;",
+        "dex": "classes5.dex",
+        "fields": 4,
+        "methods": 19,
+        "name": "us.zoom.zmeetingmsg.fragment.q1",
+        "superclass": "us.zoom.zmeetingmsg.fragment.o1"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/q1$a;",
+        "dex": "classes5.dex",
+        "fields": 1,
+        "methods": 5,
+        "name": "us.zoom.zmeetingmsg.fragment.q1$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/q1$b;",
+        "dex": "classes5.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "us.zoom.zmeetingmsg.fragment.q1$b",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/q1$c;",
+        "dex": "classes5.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "us.zoom.zmeetingmsg.fragment.q1$c",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/q1$d;",
+        "dex": "classes5.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "us.zoom.zmeetingmsg.fragment.q1$d",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/q1$e;",
+        "dex": "classes5.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zmeetingmsg.fragment.q1$e",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/r;",
+        "dex": "classes5.dex",
+        "fields": 0,
+        "methods": 4,
+        "name": "us.zoom.zmeetingmsg.fragment.r",
+        "superclass": "us.zoom.zmsg.fragment.q3"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/r0;",
+        "dex": "classes5.dex",
+        "fields": 2,
+        "methods": 2,
+        "name": "us.zoom.zmeetingmsg.fragment.r0",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/r1;",
+        "dex": "classes5.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zmeetingmsg.fragment.r1",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/s;",
+        "dex": "classes5.dex",
+        "fields": 0,
+        "methods": 4,
+        "name": "us.zoom.zmeetingmsg.fragment.s",
+        "superclass": "us.zoom.zmsg.fragment.r3"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/s0;",
+        "dex": "classes5.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zmeetingmsg.fragment.s0",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/s1;",
+        "dex": "classes5.dex",
+        "fields": 3,
+        "methods": 18,
+        "name": "us.zoom.zmeetingmsg.fragment.s1",
+        "superclass": "us.zoom.zmeetingmsg.fragment.g0"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/s1$a;",
+        "dex": "classes5.dex",
+        "fields": 1,
+        "methods": 5,
+        "name": "us.zoom.zmeetingmsg.fragment.s1$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/s1$b;",
+        "dex": "classes5.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "us.zoom.zmeetingmsg.fragment.s1$b",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/s1$c;",
+        "dex": "classes5.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "us.zoom.zmeetingmsg.fragment.s1$c",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/s1$d;",
+        "dex": "classes5.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "us.zoom.zmeetingmsg.fragment.s1$d",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/s1$e;",
+        "dex": "classes5.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zmeetingmsg.fragment.s1$e",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/t;",
+        "dex": "classes5.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.zmeetingmsg.fragment.t",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/t0;",
+        "dex": "classes5.dex",
+        "fields": 2,
+        "methods": 2,
+        "name": "us.zoom.zmeetingmsg.fragment.t0",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/t1;",
+        "dex": "classes5.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zmeetingmsg.fragment.t1",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/u;",
+        "dex": "classes5.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.zmeetingmsg.fragment.u",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/u0;",
+        "dex": "classes5.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zmeetingmsg.fragment.u0",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/u1;",
+        "dex": "classes5.dex",
+        "fields": 2,
+        "methods": 52,
+        "name": "us.zoom.zmeetingmsg.fragment.u1",
+        "superclass": "us.zoom.zmeetingmsg.fragment.ZmMeetingChatInputFragment"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/u1$a;",
+        "dex": "classes5.dex",
+        "fields": 2,
+        "methods": 2,
+        "name": "us.zoom.zmeetingmsg.fragment.u1$a",
+        "superclass": "s10.a"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/u1$b;",
+        "dex": "classes5.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zmeetingmsg.fragment.u1$b",
+        "superclass": "s10.a"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/u1$c;",
+        "dex": "classes5.dex",
+        "fields": 2,
+        "methods": 2,
+        "name": "us.zoom.zmeetingmsg.fragment.u1$c",
+        "superclass": "s10.a"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/u1$d;",
+        "dex": "classes5.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zmeetingmsg.fragment.u1$d",
+        "superclass": "s10.a"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/u1$e;",
+        "dex": "classes5.dex",
+        "fields": 2,
+        "methods": 2,
+        "name": "us.zoom.zmeetingmsg.fragment.u1$e",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/u1$f;",
+        "dex": "classes5.dex",
+        "fields": 1,
+        "methods": 1,
+        "name": "us.zoom.zmeetingmsg.fragment.u1$f",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/v;",
+        "dex": "classes5.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.zmeetingmsg.fragment.v",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/v0;",
+        "dex": "classes5.dex",
+        "fields": 24,
+        "methods": 162,
+        "name": "us.zoom.zmeetingmsg.fragment.v0",
+        "superclass": "us.zoom.zmsg.fragment.MMThreadsFragment"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/v0$a;",
+        "dex": "classes5.dex",
+        "fields": 1,
+        "methods": 5,
+        "name": "us.zoom.zmeetingmsg.fragment.v0$a",
+        "superclass": "us.zoom.zmsg.message.handler.impl.base.d"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/v0$b;",
+        "dex": "classes5.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zmeetingmsg.fragment.v0$b",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/v0$c;",
+        "dex": "classes5.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zmeetingmsg.fragment.v0$c",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zmeetingmsg/fragment/v0$d;",
+        "dex": "classes5.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "us.zoom.zmeetingmsg.fragment.v0$d",
+        "superclass": "us.zoom.zmeetingmsg.menu.c"
+      }
+    ],
+    "classes_total": 107609,
+    "dex_files": [
+      "classes.dex",
+      "classes2.dex",
+      "classes3.dex",
+      "classes4.dex",
+      "classes5.dex",
+      "classes6.dex",
+      "classes7.dex",
+      "classes8.dex",
+      "classes9.dex",
+      "classes10.dex",
+      "classes11.dex",
+      "classes12.dex",
+      "classes13.dex",
+      "classes14.dex",
+      "classes15.dex"
+    ],
+    "matches": 431,
+    "query": "us.zoom.zmeetingmsg"
+  },
+  "summary": "431 of 107609 classes match \"us.zoom.zmeetingmsg\" in 15 DEX file(s); showing 200.",
+  "confidence": "observed",
+  "authority": "original-files",
+  "environment": {
+    "clean_room": false,
+    "engine": "builtin",
+    "engine_version": "0.5.0",
+    "host": "windows-x86_64"
+  },
+  "limitations": [],
+  "coverage": {
+    "status": "partial",
+    "examined": 200,
+    "total": 431,
+    "next_offset": 200
+  },
+  "locations": [
+    {
+      "kind": "path",
+      "value": "C:\\Zoom-Rust\\Zoom-APK\\base.apk"
+    }
+  ],
+  "links": []
+}

@@ -1,0 +1,280 @@
+{
+  "id": "ev_e71e55a4a1ab9092a722d8a39548cab168bacb88559f6d08377d78a4cbd14bb3",
+  "subject": {
+    "kind": "apk",
+    "sha256": "cf02c3f65de432ddced6a67125c0cb82452e6869cc58757ea5e6a181217b0cb2",
+    "name": "base.apk"
+  },
+  "operation": "android_app_graph_build",
+  "params": {
+    "content_id": "inv_802f72ae67616049755ea25ca0eb591849895d631a0358647d00fb04719ddaab"
+  },
+  "result": {
+    "code": [
+      "classes.dex",
+      "classes10.dex",
+      "classes11.dex",
+      "classes12.dex",
+      "classes13.dex",
+      "classes14.dex",
+      "classes15.dex",
+      "classes2.dex",
+      "classes3.dex",
+      "classes4.dex",
+      "classes5.dex",
+      "classes6.dex",
+      "classes7.dex",
+      "classes8.dex",
+      "classes9.dex"
+    ],
+    "graph": {
+      "edges": [
+        {
+          "from": "app:base.apk",
+          "kind": "contains",
+          "to": "manifest:AndroidManifest.xml"
+        },
+        {
+          "from": "app:base.apk",
+          "kind": "contains",
+          "to": "manifest:main/AndroidManifest.xml"
+        },
+        {
+          "from": "app:base.apk",
+          "kind": "contains",
+          "to": "dex:classes.dex"
+        },
+        {
+          "from": "app:base.apk",
+          "kind": "contains",
+          "to": "dex:classes10.dex"
+        },
+        {
+          "from": "app:base.apk",
+          "kind": "contains",
+          "to": "dex:classes11.dex"
+        },
+        {
+          "from": "app:base.apk",
+          "kind": "contains",
+          "to": "dex:classes12.dex"
+        },
+        {
+          "from": "app:base.apk",
+          "kind": "contains",
+          "to": "dex:classes13.dex"
+        },
+        {
+          "from": "app:base.apk",
+          "kind": "contains",
+          "to": "dex:classes14.dex"
+        },
+        {
+          "from": "app:base.apk",
+          "kind": "contains",
+          "to": "dex:classes15.dex"
+        },
+        {
+          "from": "app:base.apk",
+          "kind": "contains",
+          "to": "dex:classes2.dex"
+        },
+        {
+          "from": "app:base.apk",
+          "kind": "contains",
+          "to": "dex:classes3.dex"
+        },
+        {
+          "from": "app:base.apk",
+          "kind": "contains",
+          "to": "dex:classes4.dex"
+        },
+        {
+          "from": "app:base.apk",
+          "kind": "contains",
+          "to": "dex:classes5.dex"
+        },
+        {
+          "from": "app:base.apk",
+          "kind": "contains",
+          "to": "dex:classes6.dex"
+        },
+        {
+          "from": "app:base.apk",
+          "kind": "contains",
+          "to": "dex:classes7.dex"
+        },
+        {
+          "from": "app:base.apk",
+          "kind": "contains",
+          "to": "dex:classes8.dex"
+        },
+        {
+          "from": "app:base.apk",
+          "kind": "contains",
+          "to": "dex:classes9.dex"
+        }
+      ],
+      "nodes": [
+        {
+          "id": "app:base.apk",
+          "kind": "application",
+          "label": "base.apk"
+        },
+        {
+          "id": "manifest:AndroidManifest.xml",
+          "kind": "manifest",
+          "label": "AndroidManifest.xml"
+        },
+        {
+          "id": "manifest:main/AndroidManifest.xml",
+          "kind": "manifest",
+          "label": "main/AndroidManifest.xml"
+        },
+        {
+          "id": "dex:classes.dex",
+          "kind": "code",
+          "label": "classes.dex"
+        },
+        {
+          "id": "dex:classes10.dex",
+          "kind": "code",
+          "label": "classes10.dex"
+        },
+        {
+          "id": "dex:classes11.dex",
+          "kind": "code",
+          "label": "classes11.dex"
+        },
+        {
+          "id": "dex:classes12.dex",
+          "kind": "code",
+          "label": "classes12.dex"
+        },
+        {
+          "id": "dex:classes13.dex",
+          "kind": "code",
+          "label": "classes13.dex"
+        },
+        {
+          "id": "dex:classes14.dex",
+          "kind": "code",
+          "label": "classes14.dex"
+        },
+        {
+          "id": "dex:classes15.dex",
+          "kind": "code",
+          "label": "classes15.dex"
+        },
+        {
+          "id": "dex:classes2.dex",
+          "kind": "code",
+          "label": "classes2.dex"
+        },
+        {
+          "id": "dex:classes3.dex",
+          "kind": "code",
+          "label": "classes3.dex"
+        },
+        {
+          "id": "dex:classes4.dex",
+          "kind": "code",
+          "label": "classes4.dex"
+        },
+        {
+          "id": "dex:classes5.dex",
+          "kind": "code",
+          "label": "classes5.dex"
+        },
+        {
+          "id": "dex:classes6.dex",
+          "kind": "code",
+          "label": "classes6.dex"
+        },
+        {
+          "id": "dex:classes7.dex",
+          "kind": "code",
+          "label": "classes7.dex"
+        },
+        {
+          "id": "dex:classes8.dex",
+          "kind": "code",
+          "label": "classes8.dex"
+        },
+        {
+          "id": "dex:classes9.dex",
+          "kind": "code",
+          "label": "classes9.dex"
+        }
+      ]
+    },
+    "limitations": [
+      "AndroidManifest.xml is binary XML; components, permissions and the package name are not decoded by this projection."
+    ],
+    "manifests": [
+      "AndroidManifest.xml",
+      "main/AndroidManifest.xml"
+    ],
+    "native_libraries": {},
+    "next_steps": [],
+    "platform": "android",
+    "recognised": true,
+    "resources": {
+      "arsc": true,
+      "asset_files": 171,
+      "res_files": 8080
+    },
+    "runtimes": [
+      {
+        "confidence": "inferred",
+        "evidence": [
+          "META-INF/ReactAndroid_release.kotlin_module",
+          "META-INF/aanrtms_release.kotlin_module",
+          "META-INF/activity-compose_release.kotlin_module",
+          "META-INF/activity_release.kotlin_module",
+          "META-INF/adaptive-api_release.kotlin_module",
+          "META-INF/adaptive-interop_release.kotlin_module",
+          "META-INF/adaptive-layout.kotlin_module",
+          "META-INF/adaptive-navigation.kotlin_module"
+        ],
+        "runtime": "kotlin"
+      },
+      {
+        "confidence": "inferred",
+        "evidence": [
+          "assets/calendar/package/dist/index.html",
+          "assets/calendar/package/dist/upgrade.html",
+          "assets/diagnostic_data/package/dist/index.html",
+          "assets/diagnostic_data/package/dist/upgrade.html",
+          "assets/diagnostic_network/package/dist/index.html",
+          "assets/diagnostic_network/package/dist/upgrade.html",
+          "assets/email/package/dist/index.html",
+          "assets/email/package/dist/upgrade.html"
+        ],
+        "runtime": "webview-content"
+      }
+    ],
+    "signing": [],
+    "split_apks": []
+  },
+  "summary": "base.apk looks like a Android app (hints: kotlin, webview-content).",
+  "confidence": "inferred",
+  "authority": "original-files",
+  "environment": {
+    "clean_room": false,
+    "engine": "builtin",
+    "engine_version": "0.5.0",
+    "host": "windows-x86_64"
+  },
+  "limitations": [
+    {
+      "code": "projection",
+      "message": "AndroidManifest.xml is binary XML; components, permissions and the package name are not decoded by this projection."
+    }
+  ],
+  "coverage": {
+    "status": "unknown"
+  },
+  "locations": [],
+  "links": []
+}

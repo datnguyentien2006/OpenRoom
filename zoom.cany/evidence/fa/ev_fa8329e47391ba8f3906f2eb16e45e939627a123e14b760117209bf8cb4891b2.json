@@ -1,0 +1,2519 @@
+{
+  "id": "ev_fa8329e47391ba8f3906f2eb16e45e939627a123e14b760117209bf8cb4891b2",
+  "subject": {
+    "kind": "apk",
+    "sha256": "cf02c3f65de432ddced6a67125c0cb82452e6869cc58757ea5e6a181217b0cb2",
+    "name": "base.apk"
+  },
+  "operation": "android_classes_find",
+  "params": {
+    "limit": 200,
+    "offset": 0,
+    "path": "C:\\Zoom-Rust\\Zoom-APK\\base.apk",
+    "query": "us.zoom"
+  },
+  "result": {
+    "classes": [
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/CommonFunctionsKt;",
+        "dex": "classes2.dex",
+        "fields": 0,
+        "methods": 5,
+        "name": "us.zoom.CommonFunctionsKt",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/CommonFunctionsKt$launchAndRepeatWithViewLifecycle$1;",
+        "dex": "classes2.dex",
+        "fields": 4,
+        "methods": 6,
+        "name": "us.zoom.CommonFunctionsKt$launchAndRepeatWithViewLifecycle$1",
+        "superclass": "kotlin.coroutines.jvm.internal.SuspendLambda"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/CommonFunctionsKt$launchAndRepeatWithViewLifecycle$1$1;",
+        "dex": "classes2.dex",
+        "fields": 3,
+        "methods": 6,
+        "name": "us.zoom.CommonFunctionsKt$launchAndRepeatWithViewLifecycle$1$1",
+        "superclass": "kotlin.coroutines.jvm.internal.SuspendLambda"
+      },
+      {
+        "access": [
+          "public",
+          "interface",
+          "abstract"
+        ],
+        "descriptor": "Lus/zoom/IUnifyHybridLogOwner;",
+        "dex": "classes8.dex",
+        "fields": 0,
+        "methods": 8,
+        "name": "us.zoom.IUnifyHybridLogOwner",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/IUnifyHybridLogOwner$UnifyHybridLog_d$1;",
+        "dex": "classes2.dex",
+        "fields": 1,
+        "methods": 4,
+        "name": "us.zoom.IUnifyHybridLogOwner$UnifyHybridLog_d$1",
+        "superclass": "kotlin.jvm.internal.AdaptedFunctionReference"
+      },
+      {
+        "access": [
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/IUnifyHybridLogOwner$UnifyHybridLog_e$1;",
+        "dex": "classes2.dex",
+        "fields": 1,
+        "methods": 4,
+        "name": "us.zoom.IUnifyHybridLogOwner$UnifyHybridLog_e$1",
+        "superclass": "kotlin.jvm.internal.AdaptedFunctionReference"
+      },
+      {
+        "access": [
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/IUnifyHybridLogOwner$UnifyHybridLog_i$1;",
+        "dex": "classes8.dex",
+        "fields": 1,
+        "methods": 4,
+        "name": "us.zoom.IUnifyHybridLogOwner$UnifyHybridLog_i$1",
+        "superclass": "kotlin.jvm.internal.AdaptedFunctionReference"
+      },
+      {
+        "access": [
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/IUnifyHybridLogOwner$UnifyHybridLog_w$1;",
+        "dex": "classes2.dex",
+        "fields": 1,
+        "methods": 4,
+        "name": "us.zoom.IUnifyHybridLogOwner$UnifyHybridLog_w$1",
+        "superclass": "kotlin.jvm.internal.AdaptedFunctionReference"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/ZoomHybridSDK/android/proto/ZoomHybridSDKProtos;",
+        "dex": "classes2.dex",
+        "fields": 0,
+        "methods": 3,
+        "name": "us.zoom.ZoomHybridSDK.android.proto.ZoomHybridSDKProtos",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/ZoomHybridSDK/android/proto/ZoomHybridSDKProtos$1;",
+        "dex": "classes2.dex",
+        "fields": 1,
+        "methods": 1,
+        "name": "us.zoom.ZoomHybridSDK.android.proto.ZoomHybridSDKProtos$1",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/ZoomHybridSDK/android/proto/ZoomHybridSDKProtos$ZMHybridSDKSplitModeInitParams;",
+        "dex": "classes2.dex",
+        "fields": 11,
+        "methods": 49,
+        "name": "us.zoom.ZoomHybridSDK.android.proto.ZoomHybridSDKProtos$ZMHybridSDKSplitModeInitParams",
+        "superclass": "com.google.protobuf.GeneratedMessageLite"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/ZoomHybridSDK/android/proto/ZoomHybridSDKProtos$ZMHybridSDKSplitModeInitParams$Builder;",
+        "dex": "classes2.dex",
+        "fields": 0,
+        "methods": 22,
+        "name": "us.zoom.ZoomHybridSDK.android.proto.ZoomHybridSDKProtos$ZMHybridSDKSplitModeInitParams$Builder",
+        "superclass": "com.google.protobuf.GeneratedMessageLite$Builder"
+      },
+      {
+        "access": [
+          "public",
+          "interface",
+          "abstract"
+        ],
+        "descriptor": "Lus/zoom/ZoomHybridSDK/android/proto/ZoomHybridSDKProtos$ZMHybridSDKSplitModeInitParamsOrBuilder;",
+        "dex": "classes2.dex",
+        "fields": 0,
+        "methods": 9,
+        "name": "us.zoom.ZoomHybridSDK.android.proto.ZoomHybridSDKProtos$ZMHybridSDKSplitModeInitParamsOrBuilder",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/ZoomHybridSDK/android/proto/ZoomHybridSDKProtos$ZMHybridSDKUnifiedModeInitParams;",
+        "dex": "classes2.dex",
+        "fields": 5,
+        "methods": 29,
+        "name": "us.zoom.ZoomHybridSDK.android.proto.ZoomHybridSDKProtos$ZMHybridSDKUnifiedModeInitParams",
+        "superclass": "com.google.protobuf.GeneratedMessageLite"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/ZoomHybridSDK/android/proto/ZoomHybridSDKProtos$ZMHybridSDKUnifiedModeInitParams$Builder;",
+        "dex": "classes2.dex",
+        "fields": 0,
+        "methods": 8,
+        "name": "us.zoom.ZoomHybridSDK.android.proto.ZoomHybridSDKProtos$ZMHybridSDKUnifiedModeInitParams$Builder",
+        "superclass": "com.google.protobuf.GeneratedMessageLite$Builder"
+      },
+      {
+        "access": [
+          "public",
+          "interface",
+          "abstract"
+        ],
+        "descriptor": "Lus/zoom/ZoomHybridSDK/android/proto/ZoomHybridSDKProtos$ZMHybridSDKUnifiedModeInitParamsOrBuilder;",
+        "dex": "classes2.dex",
+        "fields": 0,
+        "methods": 3,
+        "name": "us.zoom.ZoomHybridSDK.android.proto.ZoomHybridSDKProtos$ZMHybridSDKUnifiedModeInitParamsOrBuilder",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/ZoomHybridSDK/android/proto/ZoomHybridSDKProtos$ZoomHybridSDKDefaultConfJoinParam;",
+        "dex": "classes2.dex",
+        "fields": 9,
+        "methods": 47,
+        "name": "us.zoom.ZoomHybridSDK.android.proto.ZoomHybridSDKProtos$ZoomHybridSDKDefaultConfJoinParam",
+        "superclass": "com.google.protobuf.GeneratedMessageLite"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/ZoomHybridSDK/android/proto/ZoomHybridSDKProtos$ZoomHybridSDKDefaultConfJoinParam$Builder;",
+        "dex": "classes2.dex",
+        "fields": 0,
+        "methods": 20,
+        "name": "us.zoom.ZoomHybridSDK.android.proto.ZoomHybridSDKProtos$ZoomHybridSDKDefaultConfJoinParam$Builder",
+        "superclass": "com.google.protobuf.GeneratedMessageLite$Builder"
+      },
+      {
+        "access": [
+          "public",
+          "interface",
+          "abstract"
+        ],
+        "descriptor": "Lus/zoom/ZoomHybridSDK/android/proto/ZoomHybridSDKProtos$ZoomHybridSDKDefaultConfJoinParamOrBuilder;",
+        "dex": "classes2.dex",
+        "fields": 0,
+        "methods": 9,
+        "name": "us.zoom.ZoomHybridSDK.android.proto.ZoomHybridSDKProtos$ZoomHybridSDKDefaultConfJoinParamOrBuilder",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/ZoomHybridSDK/android/proto/ZoomHybridSDKProtos$ZoomHybridSDKSplitConfUIModuleContext;",
+        "dex": "classes2.dex",
+        "fields": 7,
+        "methods": 38,
+        "name": "us.zoom.ZoomHybridSDK.android.proto.ZoomHybridSDKProtos$ZoomHybridSDKSplitConfUIModuleContext",
+        "superclass": "com.google.protobuf.GeneratedMessageLite"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/ZoomHybridSDK/android/proto/ZoomHybridSDKProtos$ZoomHybridSDKSplitConfUIModuleContext$Builder;",
+        "dex": "classes2.dex",
+        "fields": 0,
+        "methods": 14,
+        "name": "us.zoom.ZoomHybridSDK.android.proto.ZoomHybridSDKProtos$ZoomHybridSDKSplitConfUIModuleContext$Builder",
+        "superclass": "com.google.protobuf.GeneratedMessageLite$Builder"
+      },
+      {
+        "access": [
+          "public",
+          "interface",
+          "abstract"
+        ],
+        "descriptor": "Lus/zoom/ZoomHybridSDK/android/proto/ZoomHybridSDKProtos$ZoomHybridSDKSplitConfUIModuleContextOrBuilder;",
+        "dex": "classes2.dex",
+        "fields": 0,
+        "methods": 6,
+        "name": "us.zoom.ZoomHybridSDK.android.proto.ZoomHybridSDKProtos$ZoomHybridSDKSplitConfUIModuleContextOrBuilder",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/ZoomHybridSDK/android/proto/ZoomHybridSDKProtos$ZoomHybridVideoSDKConfJoinParam;",
+        "dex": "classes2.dex",
+        "fields": 13,
+        "methods": 62,
+        "name": "us.zoom.ZoomHybridSDK.android.proto.ZoomHybridSDKProtos$ZoomHybridVideoSDKConfJoinParam",
+        "superclass": "com.google.protobuf.GeneratedMessageLite"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/ZoomHybridSDK/android/proto/ZoomHybridSDKProtos$ZoomHybridVideoSDKConfJoinParam$Builder;",
+        "dex": "classes2.dex",
+        "fields": 0,
+        "methods": 30,
+        "name": "us.zoom.ZoomHybridSDK.android.proto.ZoomHybridSDKProtos$ZoomHybridVideoSDKConfJoinParam$Builder",
+        "superclass": "com.google.protobuf.GeneratedMessageLite$Builder"
+      },
+      {
+        "access": [
+          "public",
+          "interface",
+          "abstract"
+        ],
+        "descriptor": "Lus/zoom/ZoomHybridSDK/android/proto/ZoomHybridSDKProtos$ZoomHybridVideoSDKConfJoinParamOrBuilder;",
+        "dex": "classes2.dex",
+        "fields": 0,
+        "methods": 14,
+        "name": "us.zoom.ZoomHybridSDK.android.proto.ZoomHybridSDKProtos$ZoomHybridVideoSDKConfJoinParamOrBuilder",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/ZoomHybridSDK/android/proto/a;",
+        "dex": "classes2.dex",
+        "fields": 0,
+        "methods": 0,
+        "name": "us.zoom.ZoomHybridSDK.android.proto.a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/ZoomHybridSDK/media/proto/ZoomHybridMediaProtos;",
+        "dex": "classes2.dex",
+        "fields": 0,
+        "methods": 3,
+        "name": "us.zoom.ZoomHybridSDK.media.proto.ZoomHybridMediaProtos",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/ZoomHybridSDK/media/proto/ZoomHybridMediaProtos$1;",
+        "dex": "classes2.dex",
+        "fields": 1,
+        "methods": 1,
+        "name": "us.zoom.ZoomHybridSDK.media.proto.ZoomHybridMediaProtos$1",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/ZoomHybridSDK/media/proto/ZoomHybridMediaProtos$Rect;",
+        "dex": "classes2.dex",
+        "fields": 11,
+        "methods": 44,
+        "name": "us.zoom.ZoomHybridSDK.media.proto.ZoomHybridMediaProtos$Rect",
+        "superclass": "com.google.protobuf.GeneratedMessageLite"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/ZoomHybridSDK/media/proto/ZoomHybridMediaProtos$Rect$Builder;",
+        "dex": "classes2.dex",
+        "fields": 0,
+        "methods": 18,
+        "name": "us.zoom.ZoomHybridSDK.media.proto.ZoomHybridMediaProtos$Rect$Builder",
+        "superclass": "com.google.protobuf.GeneratedMessageLite$Builder"
+      },
+      {
+        "access": [
+          "public",
+          "interface",
+          "abstract"
+        ],
+        "descriptor": "Lus/zoom/ZoomHybridSDK/media/proto/ZoomHybridMediaProtos$RectOrBuilder;",
+        "dex": "classes2.dex",
+        "fields": 0,
+        "methods": 8,
+        "name": "us.zoom.ZoomHybridSDK.media.proto.ZoomHybridMediaProtos$RectOrBuilder",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/ZoomHybridSDK/media/proto/ZoomHybridMediaProtos$ZoomHybridSDKRenderInfo;",
+        "dex": "classes2.dex",
+        "fields": 11,
+        "methods": 48,
+        "name": "us.zoom.ZoomHybridSDK.media.proto.ZoomHybridMediaProtos$ZoomHybridSDKRenderInfo",
+        "superclass": "com.google.protobuf.GeneratedMessageLite"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/ZoomHybridSDK/media/proto/ZoomHybridMediaProtos$ZoomHybridSDKRenderInfo$Builder;",
+        "dex": "classes2.dex",
+        "fields": 0,
+        "methods": 22,
+        "name": "us.zoom.ZoomHybridSDK.media.proto.ZoomHybridMediaProtos$ZoomHybridSDKRenderInfo$Builder",
+        "superclass": "com.google.protobuf.GeneratedMessageLite$Builder"
+      },
+      {
+        "access": [
+          "public",
+          "interface",
+          "abstract"
+        ],
+        "descriptor": "Lus/zoom/ZoomHybridSDK/media/proto/ZoomHybridMediaProtos$ZoomHybridSDKRenderInfoOrBuilder;",
+        "dex": "classes2.dex",
+        "fields": 0,
+        "methods": 8,
+        "name": "us.zoom.ZoomHybridSDK.media.proto.ZoomHybridMediaProtos$ZoomHybridSDKRenderInfoOrBuilder",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/ZoomHybridSDK/media/proto/ZoomHybridMediaProtos$ZoomInteractiveRectList;",
+        "dex": "classes2.dex",
+        "fields": 4,
+        "methods": 38,
+        "name": "us.zoom.ZoomHybridSDK.media.proto.ZoomHybridMediaProtos$ZoomInteractiveRectList",
+        "superclass": "com.google.protobuf.GeneratedMessageLite"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/ZoomHybridSDK/media/proto/ZoomHybridMediaProtos$ZoomInteractiveRectList$Builder;",
+        "dex": "classes2.dex",
+        "fields": 0,
+        "methods": 14,
+        "name": "us.zoom.ZoomHybridSDK.media.proto.ZoomHybridMediaProtos$ZoomInteractiveRectList$Builder",
+        "superclass": "com.google.protobuf.GeneratedMessageLite$Builder"
+      },
+      {
+        "access": [
+          "public",
+          "interface",
+          "abstract"
+        ],
+        "descriptor": "Lus/zoom/ZoomHybridSDK/media/proto/ZoomHybridMediaProtos$ZoomInteractiveRectListOrBuilder;",
+        "dex": "classes2.dex",
+        "fields": 0,
+        "methods": 3,
+        "name": "us.zoom.ZoomHybridSDK.media.proto.ZoomHybridMediaProtos$ZoomInteractiveRectListOrBuilder",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/ZoomHybridSDK/media/proto/a;",
+        "dex": "classes2.dex",
+        "fields": 0,
+        "methods": 0,
+        "name": "us.zoom.ZoomHybridSDK.media.proto.a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/activitycenter/fragment/ZmActivityCenterContainerActivity;",
+        "dex": "classes2.dex",
+        "fields": 1,
+        "methods": 5,
+        "name": "us.zoom.activitycenter.fragment.ZmActivityCenterContainerActivity",
+        "superclass": "com.zipow.videobox.SimpleActivity"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/activitycenter/fragment/ZmActivityCenterFragment;",
+        "dex": "classes2.dex",
+        "fields": 5,
+        "methods": 10,
+        "name": "us.zoom.activitycenter.fragment.ZmActivityCenterFragment",
+        "superclass": "us.zoom.uicommon.fragment.ZMILazyLoadFragment"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/activitycenter/fragment/ZmActivityCenterFragment$a;",
+        "dex": "classes2.dex",
+        "fields": 0,
+        "methods": 3,
+        "name": "us.zoom.activitycenter.fragment.ZmActivityCenterFragment$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/activitycenter/fragment/a;",
+        "dex": "classes2.dex",
+        "fields": 2,
+        "methods": 2,
+        "name": "us.zoom.activitycenter.fragment.a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/activitycenter/fragment/b;",
+        "dex": "classes2.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.activitycenter.fragment.b",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/activitycenter/fragment/c;",
+        "dex": "classes2.dex",
+        "fields": 5,
+        "methods": 19,
+        "name": "us.zoom.activitycenter.fragment.c",
+        "superclass": "us.zoom.apps.framework.internal.d"
+      },
+      {
+        "access": [
+          "final"
+        ],
+        "descriptor": "Lus/zoom/activitycenter/fragment/c$a;",
+        "dex": "classes2.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.activitycenter.fragment.c$a",
+        "superclass": "us.zoom.apps.framework.internal.d$a"
+      },
+      {
+        "access": [
+          "final"
+        ],
+        "descriptor": "Lus/zoom/activitycenter/fragment/c$b;",
+        "dex": "classes2.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.activitycenter.fragment.c$b",
+        "superclass": "us.zoom.unite.logic.b$d"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/activitycenter/fragment/c$c;",
+        "dex": "classes2.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.activitycenter.fragment.c$c",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/activitycenter/fragment/d;",
+        "dex": "classes2.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.activitycenter.fragment.d",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/activitycenter/fragment/e;",
+        "dex": "classes2.dex",
+        "fields": 2,
+        "methods": 11,
+        "name": "us.zoom.activitycenter.fragment.e",
+        "superclass": "us.zoom.unite.logic.p1"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/activitycenter/fragment/e$a;",
+        "dex": "classes2.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.activitycenter.fragment.e$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/aicplus/base/ui/a;",
+        "dex": "classes2.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.aicplus.base.ui.a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "abstract"
+        ],
+        "descriptor": "Lus/zoom/aicplus/base/ui/b;",
+        "dex": "classes2.dex",
+        "fields": 4,
+        "methods": 23,
+        "name": "us.zoom.aicplus.base.ui.b",
+        "superclass": "us.zoom.apps.framework.internal.d"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/aicplus/base/ui/b$a;",
+        "dex": "classes2.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.aicplus.base.ui.b$a",
+        "superclass": "us.zoom.unite.logic.b$d"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/aicplus/base/ui/b$b;",
+        "dex": "classes2.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "us.zoom.aicplus.base.ui.b$b",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/aicplus/base/ui/b$c;",
+        "dex": "classes2.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "us.zoom.aicplus.base.ui.b$c",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/aicplus/base/ui/c;",
+        "dex": "classes2.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.aicplus.base.ui.c",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/aicplus/base/ui/d;",
+        "dex": "classes2.dex",
+        "fields": 2,
+        "methods": 2,
+        "name": "us.zoom.aicplus.base.ui.d",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/aicplus/base/ui/e;",
+        "dex": "classes2.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.aicplus.base.ui.e",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/aicplus/base/ui/f;",
+        "dex": "classes2.dex",
+        "fields": 2,
+        "methods": 14,
+        "name": "us.zoom.aicplus.base.ui.f",
+        "superclass": "us.zoom.unite.logic.p1"
+      },
+      {
+        "access": [
+          "public",
+          "interface",
+          "abstract"
+        ],
+        "descriptor": "Lus/zoom/aicplus/base/ui/f$a;",
+        "dex": "classes2.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.aicplus.base.ui.f$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "abstract"
+        ],
+        "descriptor": "Lus/zoom/aicplus/base/viewmodel/a;",
+        "dex": "classes8.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "us.zoom.aicplus.base.viewmodel.a",
+        "superclass": "androidx.lifecycle.ViewModel"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/aicplus/base/viewmodel/b;",
+        "dex": "classes8.dex",
+        "fields": 1,
+        "methods": 5,
+        "name": "us.zoom.aicplus.base.viewmodel.b",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/aicplus/base/viewmodel/b$a;",
+        "dex": "classes8.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "us.zoom.aicplus.base.viewmodel.b$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/aicplus/base/viewmodel/c;",
+        "dex": "classes8.dex",
+        "fields": 0,
+        "methods": 0,
+        "name": "us.zoom.aicplus.base.viewmodel.c",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/ZmAicPlusPageRouter;",
+        "dex": "classes2.dex",
+        "fields": 4,
+        "methods": 8,
+        "name": "us.zoom.aicplus.conf.ZmAicPlusPageRouter",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "enum"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/ZmAicPlusPageRouter$AICButtonOwner;",
+        "dex": "classes2.dex",
+        "fields": 5,
+        "methods": 6,
+        "name": "us.zoom.aicplus.conf.ZmAicPlusPageRouter$AICButtonOwner",
+        "superclass": "java.lang.Enum"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "enum"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/ZmAicPlusPageRouter$AICSettingEntrySource;",
+        "dex": "classes2.dex",
+        "fields": 5,
+        "methods": 6,
+        "name": "us.zoom.aicplus.conf.ZmAicPlusPageRouter$AICSettingEntrySource",
+        "superclass": "java.lang.Enum"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "enum"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/ZmAicPlusPageRouter$Page;",
+        "dex": "classes2.dex",
+        "fields": 6,
+        "methods": 6,
+        "name": "us.zoom.aicplus.conf.ZmAicPlusPageRouter$Page",
+        "superclass": "java.lang.Enum"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "enum"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/data/AicDialogFragmentType;",
+        "dex": "classes2.dex",
+        "fields": 29,
+        "methods": 5,
+        "name": "us.zoom.aicplus.conf.data.AicDialogFragmentType",
+        "superclass": "java.lang.Enum"
+      },
+      {
+        "access": [
+          "public",
+          "interface",
+          "abstract"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/dialog/a;",
+        "dex": "classes2.dex",
+        "fields": 12,
+        "methods": 0,
+        "name": "us.zoom.aicplus.conf.dialog.a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/dialog/b;",
+        "dex": "classes2.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.aicplus.conf.dialog.b",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/dialog/bottomsheet/ZmAicPlusNoticePanelBottomSheet;",
+        "dex": "classes2.dex",
+        "fields": 10,
+        "methods": 30,
+        "name": "us.zoom.aicplus.conf.dialog.bottomsheet.ZmAicPlusNoticePanelBottomSheet",
+        "superclass": "us.zoom.uicommon.fragment.g"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/dialog/bottomsheet/ZmAicPlusNoticePanelBottomSheet$a;",
+        "dex": "classes2.dex",
+        "fields": 0,
+        "methods": 5,
+        "name": "us.zoom.aicplus.conf.dialog.bottomsheet.ZmAicPlusNoticePanelBottomSheet$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/dialog/bottomsheet/ZmAicPlusNoticePanelBottomSheet$b;",
+        "dex": "classes2.dex",
+        "fields": 6,
+        "methods": 4,
+        "name": "us.zoom.aicplus.conf.dialog.bottomsheet.ZmAicPlusNoticePanelBottomSheet$b",
+        "superclass": "us.zoom.uicommon.widget.recyclerview.a$c"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/dialog/bottomsheet/ZmAicPlusNoticePanelBottomSheet$c;",
+        "dex": "classes2.dex",
+        "fields": 1,
+        "methods": 5,
+        "name": "us.zoom.aicplus.conf.dialog.bottomsheet.ZmAicPlusNoticePanelBottomSheet$c",
+        "superclass": "us.zoom.uicommon.widget.recyclerview.a"
+      },
+      {
+        "access": [
+          "final"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/dialog/bottomsheet/ZmAicPlusNoticePanelBottomSheet$d;",
+        "dex": "classes2.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "us.zoom.aicplus.conf.dialog.bottomsheet.ZmAicPlusNoticePanelBottomSheet$d",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "final"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/dialog/bottomsheet/ZmAicPlusNoticePanelBottomSheet$e;",
+        "dex": "classes2.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "us.zoom.aicplus.conf.dialog.bottomsheet.ZmAicPlusNoticePanelBottomSheet$e",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/dialog/bottomsheet/ZmAicPlusNoticePanelBottomSheet$f;",
+        "dex": "classes2.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "us.zoom.aicplus.conf.dialog.bottomsheet.ZmAicPlusNoticePanelBottomSheet$f",
+        "superclass": "android.text.style.ClickableSpan"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/dialog/bottomsheet/ZmAicPlusNoticePanelBottomSheet$onCreate$$inlined$launchAndRepeatWithLifecycle$default$1;",
+        "dex": "classes2.dex",
+        "fields": 5,
+        "methods": 5,
+        "name": "us.zoom.aicplus.conf.dialog.bottomsheet.ZmAicPlusNoticePanelBottomSheet$onCreate$$inlined$launchAndRepeatWithLifecycle$default$1",
+        "superclass": "kotlin.coroutines.jvm.internal.SuspendLambda"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/dialog/bottomsheet/ZmAicPlusNoticePanelBottomSheet$onCreate$$inlined$launchAndRepeatWithLifecycle$default$1$1;",
+        "dex": "classes2.dex",
+        "fields": 7,
+        "methods": 5,
+        "name": "us.zoom.aicplus.conf.dialog.bottomsheet.ZmAicPlusNoticePanelBottomSheet$onCreate$$inlined$launchAndRepeatWithLifecycle$default$1$1",
+        "superclass": "kotlin.coroutines.jvm.internal.SuspendLambda"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/dialog/bottomsheet/ZmAicPlusNoticePanelBottomSheet$onCreate$$inlined$launchAndRepeatWithLifecycle$default$2;",
+        "dex": "classes2.dex",
+        "fields": 5,
+        "methods": 5,
+        "name": "us.zoom.aicplus.conf.dialog.bottomsheet.ZmAicPlusNoticePanelBottomSheet$onCreate$$inlined$launchAndRepeatWithLifecycle$default$2",
+        "superclass": "kotlin.coroutines.jvm.internal.SuspendLambda"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/dialog/bottomsheet/ZmAicPlusNoticePanelBottomSheet$onCreate$$inlined$launchAndRepeatWithLifecycle$default$2$1;",
+        "dex": "classes2.dex",
+        "fields": 7,
+        "methods": 5,
+        "name": "us.zoom.aicplus.conf.dialog.bottomsheet.ZmAicPlusNoticePanelBottomSheet$onCreate$$inlined$launchAndRepeatWithLifecycle$default$2$1",
+        "superclass": "kotlin.coroutines.jvm.internal.SuspendLambda"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/dialog/bottomsheet/a;",
+        "dex": "classes2.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.aicplus.conf.dialog.bottomsheet.a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/dialog/bottomsheet/b;",
+        "dex": "classes2.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.aicplus.conf.dialog.bottomsheet.b",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/dialog/bottomsheet/c;",
+        "dex": "classes2.dex",
+        "fields": 2,
+        "methods": 2,
+        "name": "us.zoom.aicplus.conf.dialog.bottomsheet.c",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "abstract"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/dialog/c;",
+        "dex": "classes2.dex",
+        "fields": 1,
+        "methods": 8,
+        "name": "us.zoom.aicplus.conf.dialog.c",
+        "superclass": "us.zoom.uicommon.fragment.j"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/dialog/internal/a;",
+        "dex": "classes2.dex",
+        "fields": 0,
+        "methods": 3,
+        "name": "us.zoom.aicplus.conf.dialog.internal.a",
+        "superclass": "us.zoom.aicplus.conf.dialog.receive.m0"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/dialog/ohter/ZmAicPlusCustomizedDisclaimerDialogFragment;",
+        "dex": "classes2.dex",
+        "fields": 6,
+        "methods": 25,
+        "name": "us.zoom.aicplus.conf.dialog.ohter.ZmAicPlusCustomizedDisclaimerDialogFragment",
+        "superclass": "us.zoom.uicommon.fragment.j"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "enum"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/dialog/ohter/ZmAicPlusCustomizedDisclaimerDialogFragment$BizType;",
+        "dex": "classes2.dex",
+        "fields": 6,
+        "methods": 6,
+        "name": "us.zoom.aicplus.conf.dialog.ohter.ZmAicPlusCustomizedDisclaimerDialogFragment$BizType",
+        "superclass": "java.lang.Enum"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/dialog/ohter/ZmAicPlusCustomizedDisclaimerDialogFragment$BizType$a;",
+        "dex": "classes2.dex",
+        "fields": 0,
+        "methods": 3,
+        "name": "us.zoom.aicplus.conf.dialog.ohter.ZmAicPlusCustomizedDisclaimerDialogFragment$BizType$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/dialog/ohter/ZmAicPlusCustomizedDisclaimerDialogFragment$a;",
+        "dex": "classes2.dex",
+        "fields": 0,
+        "methods": 7,
+        "name": "us.zoom.aicplus.conf.dialog.ohter.ZmAicPlusCustomizedDisclaimerDialogFragment$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/dialog/ohter/ZmAicPlusCustomizedDisclaimerDialogFragment$b;",
+        "dex": "classes2.dex",
+        "fields": 2,
+        "methods": 3,
+        "name": "us.zoom.aicplus.conf.dialog.ohter.ZmAicPlusCustomizedDisclaimerDialogFragment$b",
+        "superclass": "android.text.style.ClickableSpan"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/dialog/ohter/a;",
+        "dex": "classes2.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.aicplus.conf.dialog.ohter.a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/dialog/ohter/b;",
+        "dex": "classes2.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.aicplus.conf.dialog.ohter.b",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/dialog/ohter/c;",
+        "dex": "classes2.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.aicplus.conf.dialog.ohter.c",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/dialog/ohter/d;",
+        "dex": "classes2.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.aicplus.conf.dialog.ohter.d",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/dialog/ohter/e;",
+        "dex": "classes2.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.aicplus.conf.dialog.ohter.e",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/dialog/ohter/f;",
+        "dex": "classes2.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.aicplus.conf.dialog.ohter.f",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/dialog/ohter/g;",
+        "dex": "classes2.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.aicplus.conf.dialog.ohter.g",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/dialog/ohter/h;",
+        "dex": "classes2.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.aicplus.conf.dialog.ohter.h",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/dialog/ohter/i;",
+        "dex": "classes2.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.aicplus.conf.dialog.ohter.i",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/dialog/ohter/j;",
+        "dex": "classes2.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.aicplus.conf.dialog.ohter.j",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/dialog/ohter/k;",
+        "dex": "classes2.dex",
+        "fields": 0,
+        "methods": 1,
+        "name": "us.zoom.aicplus.conf.dialog.ohter.k",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/dialog/ohter/l;",
+        "dex": "classes2.dex",
+        "fields": 0,
+        "methods": 13,
+        "name": "us.zoom.aicplus.conf.dialog.ohter.l",
+        "superclass": "us.zoom.aicplus.conf.dialog.c"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/dialog/receive/a;",
+        "dex": "classes2.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.aicplus.conf.dialog.receive.a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/dialog/receive/a0;",
+        "dex": "classes2.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.aicplus.conf.dialog.receive.a0",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/dialog/receive/b;",
+        "dex": "classes2.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.aicplus.conf.dialog.receive.b",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/dialog/receive/b0;",
+        "dex": "classes2.dex",
+        "fields": 8,
+        "methods": 17,
+        "name": "us.zoom.aicplus.conf.dialog.receive.b0",
+        "superclass": "us.zoom.aicplus.conf.dialog.c"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/dialog/receive/c;",
+        "dex": "classes2.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.aicplus.conf.dialog.receive.c",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/dialog/receive/c0;",
+        "dex": "classes2.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.aicplus.conf.dialog.receive.c0",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/dialog/receive/d;",
+        "dex": "classes2.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.aicplus.conf.dialog.receive.d",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/dialog/receive/d0;",
+        "dex": "classes2.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.aicplus.conf.dialog.receive.d0",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/dialog/receive/e;",
+        "dex": "classes2.dex",
+        "fields": 0,
+        "methods": 1,
+        "name": "us.zoom.aicplus.conf.dialog.receive.e",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/dialog/receive/e0;",
+        "dex": "classes2.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.aicplus.conf.dialog.receive.e0",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/dialog/receive/f;",
+        "dex": "classes2.dex",
+        "fields": 0,
+        "methods": 1,
+        "name": "us.zoom.aicplus.conf.dialog.receive.f",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/dialog/receive/f0;",
+        "dex": "classes2.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.aicplus.conf.dialog.receive.f0",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/dialog/receive/g;",
+        "dex": "classes2.dex",
+        "fields": 3,
+        "methods": 16,
+        "name": "us.zoom.aicplus.conf.dialog.receive.g",
+        "superclass": "us.zoom.aicplus.conf.dialog.c"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/dialog/receive/g0;",
+        "dex": "classes2.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.aicplus.conf.dialog.receive.g0",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/dialog/receive/h;",
+        "dex": "classes2.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.aicplus.conf.dialog.receive.h",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/dialog/receive/h0;",
+        "dex": "classes2.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.aicplus.conf.dialog.receive.h0",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/dialog/receive/i;",
+        "dex": "classes2.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.aicplus.conf.dialog.receive.i",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/dialog/receive/i0;",
+        "dex": "classes2.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.aicplus.conf.dialog.receive.i0",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/dialog/receive/j;",
+        "dex": "classes2.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.aicplus.conf.dialog.receive.j",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/dialog/receive/j0;",
+        "dex": "classes2.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.aicplus.conf.dialog.receive.j0",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/dialog/receive/k;",
+        "dex": "classes2.dex",
+        "fields": 6,
+        "methods": 13,
+        "name": "us.zoom.aicplus.conf.dialog.receive.k",
+        "superclass": "us.zoom.aicplus.conf.dialog.c"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/dialog/receive/k0;",
+        "dex": "classes2.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.aicplus.conf.dialog.receive.k0",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/dialog/receive/l;",
+        "dex": "classes2.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.aicplus.conf.dialog.receive.l",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/dialog/receive/l0;",
+        "dex": "classes2.dex",
+        "fields": 7,
+        "methods": 30,
+        "name": "us.zoom.aicplus.conf.dialog.receive.l0",
+        "superclass": "us.zoom.aicplus.conf.dialog.c"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/dialog/receive/m;",
+        "dex": "classes2.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.aicplus.conf.dialog.receive.m",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/dialog/receive/m0;",
+        "dex": "classes2.dex",
+        "fields": 0,
+        "methods": 5,
+        "name": "us.zoom.aicplus.conf.dialog.receive.m0",
+        "superclass": "us.zoom.aicplus.conf.dialog.turnoff.m"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/dialog/receive/n;",
+        "dex": "classes2.dex",
+        "fields": 5,
+        "methods": 11,
+        "name": "us.zoom.aicplus.conf.dialog.receive.n",
+        "superclass": "us.zoom.aicplus.conf.dialog.c"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/dialog/receive/o;",
+        "dex": "classes2.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.aicplus.conf.dialog.receive.o",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/dialog/receive/p;",
+        "dex": "classes2.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.aicplus.conf.dialog.receive.p",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/dialog/receive/q;",
+        "dex": "classes2.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.aicplus.conf.dialog.receive.q",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/dialog/receive/r;",
+        "dex": "classes2.dex",
+        "fields": 5,
+        "methods": 13,
+        "name": "us.zoom.aicplus.conf.dialog.receive.r",
+        "superclass": "us.zoom.aicplus.conf.dialog.c"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/dialog/receive/s;",
+        "dex": "classes2.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.aicplus.conf.dialog.receive.s",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/dialog/receive/t;",
+        "dex": "classes2.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.aicplus.conf.dialog.receive.t",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/dialog/receive/u;",
+        "dex": "classes2.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.aicplus.conf.dialog.receive.u",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/dialog/receive/v;",
+        "dex": "classes2.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.aicplus.conf.dialog.receive.v",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/dialog/receive/w;",
+        "dex": "classes2.dex",
+        "fields": 7,
+        "methods": 16,
+        "name": "us.zoom.aicplus.conf.dialog.receive.w",
+        "superclass": "us.zoom.aicplus.conf.dialog.c"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/dialog/receive/x;",
+        "dex": "classes2.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.aicplus.conf.dialog.receive.x",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/dialog/receive/y;",
+        "dex": "classes2.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.aicplus.conf.dialog.receive.y",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/dialog/receive/z;",
+        "dex": "classes2.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.aicplus.conf.dialog.receive.z",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/dialog/regulated/ZmAicPlusRegulatedUserDisclaimerDialogFragment;",
+        "dex": "classes2.dex",
+        "fields": 7,
+        "methods": 21,
+        "name": "us.zoom.aicplus.conf.dialog.regulated.ZmAicPlusRegulatedUserDisclaimerDialogFragment",
+        "superclass": "us.zoom.uicommon.fragment.j"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/dialog/regulated/ZmAicPlusRegulatedUserDisclaimerDialogFragment$a;",
+        "dex": "classes2.dex",
+        "fields": 0,
+        "methods": 4,
+        "name": "us.zoom.aicplus.conf.dialog.regulated.ZmAicPlusRegulatedUserDisclaimerDialogFragment$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "final"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/dialog/regulated/ZmAicPlusRegulatedUserDisclaimerDialogFragment$b;",
+        "dex": "classes2.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "us.zoom.aicplus.conf.dialog.regulated.ZmAicPlusRegulatedUserDisclaimerDialogFragment$b",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "final"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/dialog/regulated/ZmAicPlusRegulatedUserDisclaimerDialogFragment$c;",
+        "dex": "classes2.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "us.zoom.aicplus.conf.dialog.regulated.ZmAicPlusRegulatedUserDisclaimerDialogFragment$c",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/dialog/regulated/ZmAicPlusRegulatedUserDisclaimerDialogFragment$onCreate$$inlined$launchAndRepeatWithLifecycle$default$1;",
+        "dex": "classes2.dex",
+        "fields": 5,
+        "methods": 5,
+        "name": "us.zoom.aicplus.conf.dialog.regulated.ZmAicPlusRegulatedUserDisclaimerDialogFragment$onCreate$$inlined$launchAndRepeatWithLifecycle$default$1",
+        "superclass": "kotlin.coroutines.jvm.internal.SuspendLambda"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/dialog/regulated/ZmAicPlusRegulatedUserDisclaimerDialogFragment$onCreate$$inlined$launchAndRepeatWithLifecycle$default$1$1;",
+        "dex": "classes2.dex",
+        "fields": 7,
+        "methods": 5,
+        "name": "us.zoom.aicplus.conf.dialog.regulated.ZmAicPlusRegulatedUserDisclaimerDialogFragment$onCreate$$inlined$launchAndRepeatWithLifecycle$default$1$1",
+        "superclass": "kotlin.coroutines.jvm.internal.SuspendLambda"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/dialog/regulated/ZmAicPlusRegulatedUserDisclaimerDialogFragment$onCreate$$inlined$launchAndRepeatWithLifecycle$default$2;",
+        "dex": "classes2.dex",
+        "fields": 5,
+        "methods": 5,
+        "name": "us.zoom.aicplus.conf.dialog.regulated.ZmAicPlusRegulatedUserDisclaimerDialogFragment$onCreate$$inlined$launchAndRepeatWithLifecycle$default$2",
+        "superclass": "kotlin.coroutines.jvm.internal.SuspendLambda"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/dialog/regulated/ZmAicPlusRegulatedUserDisclaimerDialogFragment$onCreate$$inlined$launchAndRepeatWithLifecycle$default$2$1;",
+        "dex": "classes2.dex",
+        "fields": 7,
+        "methods": 5,
+        "name": "us.zoom.aicplus.conf.dialog.regulated.ZmAicPlusRegulatedUserDisclaimerDialogFragment$onCreate$$inlined$launchAndRepeatWithLifecycle$default$2$1",
+        "superclass": "kotlin.coroutines.jvm.internal.SuspendLambda"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/dialog/regulated/a;",
+        "dex": "classes2.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.aicplus.conf.dialog.regulated.a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/dialog/regulated/b;",
+        "dex": "classes2.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.aicplus.conf.dialog.regulated.b",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/dialog/regulated/c;",
+        "dex": "classes2.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.aicplus.conf.dialog.regulated.c",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/dialog/regulated/d;",
+        "dex": "classes2.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.aicplus.conf.dialog.regulated.d",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/dialog/regulated/e;",
+        "dex": "classes2.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.aicplus.conf.dialog.regulated.e",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/dialog/regulated/f;",
+        "dex": "classes2.dex",
+        "fields": 4,
+        "methods": 9,
+        "name": "us.zoom.aicplus.conf.dialog.regulated.f",
+        "superclass": "us.zoom.aicplus.conf.dialog.c"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/dialog/regulated/f$a;",
+        "dex": "classes2.dex",
+        "fields": 0,
+        "methods": 3,
+        "name": "us.zoom.aicplus.conf.dialog.regulated.f$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/dialog/request/a;",
+        "dex": "classes2.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.aicplus.conf.dialog.request.a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/dialog/request/b;",
+        "dex": "classes2.dex",
+        "fields": 4,
+        "methods": 8,
+        "name": "us.zoom.aicplus.conf.dialog.request.b",
+        "superclass": "us.zoom.aicplus.conf.dialog.c"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/dialog/request/c;",
+        "dex": "classes2.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.aicplus.conf.dialog.request.c",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/dialog/request/d;",
+        "dex": "classes2.dex",
+        "fields": 0,
+        "methods": 7,
+        "name": "us.zoom.aicplus.conf.dialog.request.d",
+        "superclass": "us.zoom.aicplus.conf.dialog.c"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/dialog/request/e;",
+        "dex": "classes2.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.aicplus.conf.dialog.request.e",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/dialog/request/f;",
+        "dex": "classes2.dex",
+        "fields": 1,
+        "methods": 8,
+        "name": "us.zoom.aicplus.conf.dialog.request.f",
+        "superclass": "us.zoom.aicplus.conf.dialog.c"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/dialog/request/g;",
+        "dex": "classes2.dex",
+        "fields": 0,
+        "methods": 5,
+        "name": "us.zoom.aicplus.conf.dialog.request.g",
+        "superclass": "us.zoom.aicplus.conf.dialog.c"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/dialog/request/h;",
+        "dex": "classes2.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.aicplus.conf.dialog.request.h",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/dialog/request/i;",
+        "dex": "classes2.dex",
+        "fields": 0,
+        "methods": 5,
+        "name": "us.zoom.aicplus.conf.dialog.request.i",
+        "superclass": "us.zoom.aicplus.conf.dialog.c"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/dialog/request/j;",
+        "dex": "classes2.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.aicplus.conf.dialog.request.j",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/dialog/request/k;",
+        "dex": "classes2.dex",
+        "fields": 0,
+        "methods": 5,
+        "name": "us.zoom.aicplus.conf.dialog.request.k",
+        "superclass": "us.zoom.aicplus.conf.dialog.c"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/dialog/request/l;",
+        "dex": "classes2.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.aicplus.conf.dialog.request.l",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/dialog/request/m;",
+        "dex": "classes2.dex",
+        "fields": 0,
+        "methods": 5,
+        "name": "us.zoom.aicplus.conf.dialog.request.m",
+        "superclass": "us.zoom.aicplus.conf.dialog.c"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/dialog/request/n;",
+        "dex": "classes2.dex",
+        "fields": 2,
+        "methods": 2,
+        "name": "us.zoom.aicplus.conf.dialog.request.n",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/dialog/request/o;",
+        "dex": "classes2.dex",
+        "fields": 0,
+        "methods": 8,
+        "name": "us.zoom.aicplus.conf.dialog.request.o",
+        "superclass": "us.zoom.aicplus.conf.dialog.c"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/dialog/tips/a;",
+        "dex": "classes2.dex",
+        "fields": 0,
+        "methods": 4,
+        "name": "us.zoom.aicplus.conf.dialog.tips.a",
+        "superclass": "us.zoom.aicplus.conf.dialog.c"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/dialog/turnoff/a;",
+        "dex": "classes2.dex",
+        "fields": 2,
+        "methods": 2,
+        "name": "us.zoom.aicplus.conf.dialog.turnoff.a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/dialog/turnoff/b;",
+        "dex": "classes2.dex",
+        "fields": 2,
+        "methods": 7,
+        "name": "us.zoom.aicplus.conf.dialog.turnoff.b",
+        "superclass": "us.zoom.aicplus.conf.dialog.c"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/dialog/turnoff/c;",
+        "dex": "classes2.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.aicplus.conf.dialog.turnoff.c",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/dialog/turnoff/d;",
+        "dex": "classes2.dex",
+        "fields": 2,
+        "methods": 7,
+        "name": "us.zoom.aicplus.conf.dialog.turnoff.d",
+        "superclass": "us.zoom.aicplus.conf.dialog.c"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/dialog/turnoff/e;",
+        "dex": "classes2.dex",
+        "fields": 0,
+        "methods": 4,
+        "name": "us.zoom.aicplus.conf.dialog.turnoff.e",
+        "superclass": "us.zoom.aicplus.conf.dialog.turnoff.m"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/dialog/turnoff/f;",
+        "dex": "classes2.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.aicplus.conf.dialog.turnoff.f",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/dialog/turnoff/g;",
+        "dex": "classes2.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.aicplus.conf.dialog.turnoff.g",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/dialog/turnoff/h;",
+        "dex": "classes2.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.aicplus.conf.dialog.turnoff.h",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/dialog/turnoff/i;",
+        "dex": "classes2.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.aicplus.conf.dialog.turnoff.i",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/dialog/turnoff/j;",
+        "dex": "classes2.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.aicplus.conf.dialog.turnoff.j",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/dialog/turnoff/k;",
+        "dex": "classes2.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.aicplus.conf.dialog.turnoff.k",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/dialog/turnoff/l;",
+        "dex": "classes2.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.aicplus.conf.dialog.turnoff.l",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "abstract"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/dialog/turnoff/m;",
+        "dex": "classes2.dex",
+        "fields": 16,
+        "methods": 34,
+        "name": "us.zoom.aicplus.conf.dialog.turnoff.m",
+        "superclass": "us.zoom.aicplus.conf.dialog.c"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/dialog/turnoff/n;",
+        "dex": "classes2.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.aicplus.conf.dialog.turnoff.n",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/dialog/turnoff/o;",
+        "dex": "classes2.dex",
+        "fields": 3,
+        "methods": 8,
+        "name": "us.zoom.aicplus.conf.dialog.turnoff.o",
+        "superclass": "us.zoom.aicplus.conf.dialog.c"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/dialog/turnoff/p;",
+        "dex": "classes2.dex",
+        "fields": 4,
+        "methods": 2,
+        "name": "us.zoom.aicplus.conf.dialog.turnoff.p",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/dialog/turnoff/q;",
+        "dex": "classes2.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.aicplus.conf.dialog.turnoff.q",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/dialog/turnoff/r;",
+        "dex": "classes2.dex",
+        "fields": 3,
+        "methods": 11,
+        "name": "us.zoom.aicplus.conf.dialog.turnoff.r",
+        "superclass": "us.zoom.aicplus.conf.dialog.c"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/dialog/turnoff/s;",
+        "dex": "classes2.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.aicplus.conf.dialog.turnoff.s",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/dialog/turnoff/t;",
+        "dex": "classes2.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.aicplus.conf.dialog.turnoff.t",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/dialog/turnoff/u;",
+        "dex": "classes2.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.aicplus.conf.dialog.turnoff.u",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/dialog/turnoff/v;",
+        "dex": "classes2.dex",
+        "fields": 1,
+        "methods": 14,
+        "name": "us.zoom.aicplus.conf.dialog.turnoff.v",
+        "superclass": "us.zoom.aicplus.conf.dialog.c"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/mgr/ZmAicConfMeetingStatusManager;",
+        "dex": "classes2.dex",
+        "fields": 2,
+        "methods": 9,
+        "name": "us.zoom.aicplus.conf.mgr.ZmAicConfMeetingStatusManager",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "final"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/mgr/ZmAicConfMeetingStatusManager$a;",
+        "dex": "classes2.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "us.zoom.aicplus.conf.mgr.ZmAicConfMeetingStatusManager$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "final"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/mgr/ZmAicConfMeetingStatusManager$b;",
+        "dex": "classes2.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "us.zoom.aicplus.conf.mgr.ZmAicConfMeetingStatusManager$b",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "final"
+        ],
+        "descriptor": "Lus/zoom/aicplus/conf/mgr/ZmAicConfMeetingStatusManager$c;",
+        "dex": "classes2.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "us.zoom.aicplus.conf.mgr.ZmAicConfMeetingStatusManager$c",
+        "superclass": "java.lang.Object"
+      }
+    ],
+    "classes_total": 107609,
+    "dex_files": [
+      "classes.dex",
+      "classes2.dex",
+      "classes3.dex",
+      "classes4.dex",
+      "classes5.dex",
+      "classes6.dex",
+      "classes7.dex",
+      "classes8.dex",
+      "classes9.dex",
+      "classes10.dex",
+      "classes11.dex",
+      "classes12.dex",
+      "classes13.dex",
+      "classes14.dex",
+      "classes15.dex"
+    ],
+    "matches": 39778,
+    "query": "us.zoom"
+  },
+  "summary": "39778 of 107609 classes match \"us.zoom\" in 15 DEX file(s); showing 200.",
+  "confidence": "observed",
+  "authority": "original-files",
+  "environment": {
+    "clean_room": false,
+    "engine": "builtin",
+    "engine_version": "0.5.0",
+    "host": "windows-x86_64"
+  },
+  "limitations": [],
+  "coverage": {
+    "status": "partial",
+    "examined": 200,
+    "total": 39778,
+    "next_offset": 200
+  },
+  "locations": [
+    {
+      "kind": "path",
+      "value": "C:\\Zoom-Rust\\Zoom-APK\\base.apk"
+    }
+  ],
+  "links": []
+}

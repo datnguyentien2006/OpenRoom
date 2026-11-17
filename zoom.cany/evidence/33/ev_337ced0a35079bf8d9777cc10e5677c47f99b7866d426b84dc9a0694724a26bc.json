@@ -1,0 +1,1496 @@
+{
+  "id": "ev_337ced0a35079bf8d9777cc10e5677c47f99b7866d426b84dc9a0694724a26bc",
+  "subject": {
+    "kind": "apk",
+    "sha256": "cf02c3f65de432ddced6a67125c0cb82452e6869cc58757ea5e6a181217b0cb2",
+    "name": "base.apk"
+  },
+  "operation": "android_classes_find",
+  "params": {
+    "limit": 150,
+    "offset": 0,
+    "path": "C:\\Zoom-Rust\\Zoom-APK\\base.apk",
+    "query": "com.zipow.videobox."
+  },
+  "result": {
+    "classes": [
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lcom/zipow/videobox/AddrBookItemDetailsActivity;",
+        "dex": "classes13.dex",
+        "fields": 11,
+        "methods": 19,
+        "name": "com.zipow.videobox.AddrBookItemDetailsActivity",
+        "superclass": "us.zoom.uicommon.activity.ZMActivity"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lcom/zipow/videobox/AddrBookSetNumberActivity;",
+        "dex": "classes13.dex",
+        "fields": 2,
+        "methods": 7,
+        "name": "com.zipow.videobox.AddrBookSetNumberActivity",
+        "superclass": "us.zoom.uicommon.activity.ZMActivity"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lcom/zipow/videobox/AddrBookSettingActivity;",
+        "dex": "classes13.dex",
+        "fields": 6,
+        "methods": 7,
+        "name": "com.zipow.videobox.AddrBookSettingActivity",
+        "superclass": "us.zoom.uicommon.activity.ZMActivity"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lcom/zipow/videobox/AddrBookVerifyNumberActivity;",
+        "dex": "classes13.dex",
+        "fields": 3,
+        "methods": 4,
+        "name": "com.zipow.videobox.AddrBookVerifyNumberActivity",
+        "superclass": "us.zoom.uicommon.activity.ZMActivity"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lcom/zipow/videobox/ApproveOrBlockRegionsOptionActivity;",
+        "dex": "classes13.dex",
+        "fields": 3,
+        "methods": 6,
+        "name": "com.zipow.videobox.ApproveOrBlockRegionsOptionActivity",
+        "superclass": "us.zoom.uicommon.activity.ZMActivity"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lcom/zipow/videobox/AudioOptionActivity;",
+        "dex": "classes13.dex",
+        "fields": 2,
+        "methods": 6,
+        "name": "com.zipow.videobox.AudioOptionActivity",
+        "superclass": "us.zoom.uicommon.activity.ZMActivity"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lcom/zipow/videobox/AuthenticatorService;",
+        "dex": "classes13.dex",
+        "fields": 1,
+        "methods": 4,
+        "name": "com.zipow.videobox.AuthenticatorService",
+        "superclass": "android.app.Service"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/AuthenticatorService$a;",
+        "dex": "classes13.dex",
+        "fields": 0,
+        "methods": 9,
+        "name": "com.zipow.videobox.AuthenticatorService$a",
+        "superclass": "android.accounts.AbstractAccountAuthenticator"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lcom/zipow/videobox/BlankActivity;",
+        "dex": "classes13.dex",
+        "fields": 1,
+        "methods": 8,
+        "name": "com.zipow.videobox.BlankActivity",
+        "superclass": "android.app.Activity"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lcom/zipow/videobox/CallInActivity;",
+        "dex": "classes13.dex",
+        "fields": 0,
+        "methods": 6,
+        "name": "com.zipow.videobox.CallInActivity",
+        "superclass": "us.zoom.uicommon.activity.ZMActivity"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lcom/zipow/videobox/CallRoomActivity;",
+        "dex": "classes13.dex",
+        "fields": 2,
+        "methods": 7,
+        "name": "com.zipow.videobox.CallRoomActivity",
+        "superclass": "us.zoom.uicommon.activity.ZMActivity"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lcom/zipow/videobox/CallingActivity;",
+        "dex": "classes13.dex",
+        "fields": 31,
+        "methods": 64,
+        "name": "com.zipow.videobox.CallingActivity",
+        "superclass": "us.zoom.uicommon.activity.ZMActivity"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/CallingActivity$a;",
+        "dex": "classes13.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "com.zipow.videobox.CallingActivity$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/CallingActivity$b;",
+        "dex": "classes13.dex",
+        "fields": 1,
+        "methods": 4,
+        "name": "com.zipow.videobox.CallingActivity$b",
+        "superclass": "us.zoom.zmsg.ptapp.SimpleZoomMessengerUIListener"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/CallingActivity$c;",
+        "dex": "classes13.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "com.zipow.videobox.CallingActivity$c",
+        "superclass": "us.zoom.zphone.zpbx.server.ISIPCallControlSinkUI$b"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/CallingActivity$c$a;",
+        "dex": "classes13.dex",
+        "fields": 2,
+        "methods": 2,
+        "name": "com.zipow.videobox.CallingActivity$c$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/CallingActivity$d;",
+        "dex": "classes13.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "com.zipow.videobox.CallingActivity$d",
+        "superclass": "us.zoom.zphone.server.ICallServiceListenerUI$c"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/CallingActivity$e;",
+        "dex": "classes13.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "com.zipow.videobox.CallingActivity$e",
+        "superclass": "us.zoom.zphone.zpbx.server.IMeetingIntegrationServiceListenerUI$c"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/CallingActivity$f;",
+        "dex": "classes13.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "com.zipow.videobox.CallingActivity$f",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/CallingActivity$f$a;",
+        "dex": "classes13.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "com.zipow.videobox.CallingActivity$f$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/CallingActivity$f$b;",
+        "dex": "classes13.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "com.zipow.videobox.CallingActivity$f$b",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/CallingActivity$g;",
+        "dex": "classes13.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "com.zipow.videobox.CallingActivity$g",
+        "superclass": "java.util.TimerTask"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/CallingActivity$h;",
+        "dex": "classes13.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "com.zipow.videobox.CallingActivity$h",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/CallingActivity$i;",
+        "dex": "classes13.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "com.zipow.videobox.CallingActivity$i",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/CallingActivity$j;",
+        "dex": "classes13.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "com.zipow.videobox.CallingActivity$j",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lcom/zipow/videobox/CameraActivity;",
+        "dex": "classes13.dex",
+        "fields": 50,
+        "methods": 76,
+        "name": "com.zipow.videobox.CameraActivity",
+        "superclass": "us.zoom.uicommon.activity.ZMActivity"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/CameraActivity$a;",
+        "dex": "classes13.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "com.zipow.videobox.CameraActivity$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/CameraActivity$a$a;",
+        "dex": "classes13.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "com.zipow.videobox.CameraActivity$a$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/CameraActivity$b;",
+        "dex": "classes13.dex",
+        "fields": 1,
+        "methods": 5,
+        "name": "com.zipow.videobox.CameraActivity$b",
+        "superclass": "android.hardware.camera2.CameraDevice$StateCallback"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/CameraActivity$b$a;",
+        "dex": "classes13.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "com.zipow.videobox.CameraActivity$b$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/CameraActivity$b$b;",
+        "dex": "classes13.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "com.zipow.videobox.CameraActivity$b$b",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/CameraActivity$c;",
+        "dex": "classes13.dex",
+        "fields": 1,
+        "methods": 4,
+        "name": "com.zipow.videobox.CameraActivity$c",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/CameraActivity$d;",
+        "dex": "classes13.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "com.zipow.videobox.CameraActivity$d",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/CameraActivity$e;",
+        "dex": "classes13.dex",
+        "fields": 1,
+        "methods": 4,
+        "name": "com.zipow.videobox.CameraActivity$e",
+        "superclass": "android.view.ScaleGestureDetector$SimpleOnScaleGestureListener"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/CameraActivity$f;",
+        "dex": "classes13.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "com.zipow.videobox.CameraActivity$f",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/CameraActivity$f$a;",
+        "dex": "classes13.dex",
+        "fields": 2,
+        "methods": 2,
+        "name": "com.zipow.videobox.CameraActivity$f$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/CameraActivity$f$b;",
+        "dex": "classes13.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "com.zipow.videobox.CameraActivity$f$b",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/CameraActivity$g;",
+        "dex": "classes13.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "com.zipow.videobox.CameraActivity$g",
+        "superclass": "android.hardware.camera2.CameraCaptureSession$CaptureCallback"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/CameraActivity$h;",
+        "dex": "classes13.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "com.zipow.videobox.CameraActivity$h",
+        "superclass": "android.hardware.camera2.CameraCaptureSession$StateCallback"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/CameraActivity$i;",
+        "dex": "classes13.dex",
+        "fields": 2,
+        "methods": 3,
+        "name": "com.zipow.videobox.CameraActivity$i",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/CameraActivity$j;",
+        "dex": "classes13.dex",
+        "fields": 8,
+        "methods": 12,
+        "name": "com.zipow.videobox.CameraActivity$j",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lcom/zipow/videobox/CmcUserTypeActivity;",
+        "dex": "classes13.dex",
+        "fields": 4,
+        "methods": 6,
+        "name": "com.zipow.videobox.CmcUserTypeActivity",
+        "superclass": "us.zoom.uicommon.activity.ZMActivity"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lcom/zipow/videobox/CmmSavedMeeting;",
+        "dex": "classes13.dex",
+        "fields": 3,
+        "methods": 7,
+        "name": "com.zipow.videobox.CmmSavedMeeting",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/CmmSavedMeeting$a;",
+        "dex": "classes13.dex",
+        "fields": 0,
+        "methods": 5,
+        "name": "com.zipow.videobox.CmmSavedMeeting$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lcom/zipow/videobox/CompanionPrivilegeOptionActivity;",
+        "dex": "classes13.dex",
+        "fields": 2,
+        "methods": 6,
+        "name": "com.zipow.videobox.CompanionPrivilegeOptionActivity",
+        "superclass": "us.zoom.uicommon.activity.ZMActivity"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lcom/zipow/videobox/ConfService;",
+        "dex": "classes.dex",
+        "fields": 22,
+        "methods": 21,
+        "name": "com.zipow.videobox.ConfService",
+        "superclass": "com.zipow.videobox.ZMBaseService"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lcom/zipow/videobox/ConfirmAgeActivity;",
+        "dex": "classes13.dex",
+        "fields": 0,
+        "methods": 7,
+        "name": "com.zipow.videobox.ConfirmAgeActivity",
+        "superclass": "us.zoom.uicommon.activity.ZMActivity"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lcom/zipow/videobox/ContactsSyncService;",
+        "dex": "classes13.dex",
+        "fields": 1,
+        "methods": 4,
+        "name": "com.zipow.videobox.ContactsSyncService",
+        "superclass": "android.app.Service"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/ContactsSyncService$a;",
+        "dex": "classes13.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "com.zipow.videobox.ContactsSyncService$a",
+        "superclass": "android.content.AbstractThreadedSyncAdapter"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lcom/zipow/videobox/ContextServiceImpl;",
+        "dex": "classes.dex",
+        "fields": 0,
+        "methods": 3,
+        "name": "com.zipow.videobox.ContextServiceImpl",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lcom/zipow/videobox/CountryCodeItem;",
+        "dex": "classes13.dex",
+        "fields": 8,
+        "methods": 8,
+        "name": "com.zipow.videobox.CountryCodeItem",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lcom/zipow/videobox/CreateAccountActivity;",
+        "dex": "classes13.dex",
+        "fields": 2,
+        "methods": 9,
+        "name": "com.zipow.videobox.CreateAccountActivity",
+        "superclass": "us.zoom.uicommon.activity.ZMActivity"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lcom/zipow/videobox/DataRegionsOptionActivity;",
+        "dex": "classes13.dex",
+        "fields": 3,
+        "methods": 6,
+        "name": "com.zipow.videobox.DataRegionsOptionActivity",
+        "superclass": "us.zoom.uicommon.activity.ZMActivity"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lcom/zipow/videobox/E2EOptionActivity;",
+        "dex": "classes13.dex",
+        "fields": 3,
+        "methods": 6,
+        "name": "com.zipow.videobox.E2EOptionActivity",
+        "superclass": "us.zoom.uicommon.activity.ZMActivity"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lcom/zipow/videobox/FeedbackActivity;",
+        "dex": "classes13.dex",
+        "fields": 0,
+        "methods": 4,
+        "name": "com.zipow.videobox.FeedbackActivity",
+        "superclass": "us.zoom.uicommon.activity.ZMActivity"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lcom/zipow/videobox/ForgetPasswordActivity;",
+        "dex": "classes13.dex",
+        "fields": 0,
+        "methods": 5,
+        "name": "com.zipow.videobox.ForgetPasswordActivity",
+        "superclass": "us.zoom.uicommon.activity.ZMActivity"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lcom/zipow/videobox/FreeMeetingEndActivity;",
+        "dex": "classes13.dex",
+        "fields": 4,
+        "methods": 5,
+        "name": "com.zipow.videobox.FreeMeetingEndActivity",
+        "superclass": "us.zoom.uicommon.activity.ZMActivity"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/FreeMeetingEndActivity$a;",
+        "dex": "classes13.dex",
+        "fields": 2,
+        "methods": 2,
+        "name": "com.zipow.videobox.FreeMeetingEndActivity$a",
+        "superclass": "s10.a"
+      },
+      {
+        "access": [
+          "public",
+          "interface",
+          "abstract"
+        ],
+        "descriptor": "Lcom/zipow/videobox/I420/intent/II420Intent;",
+        "dex": "classes13.dex",
+        "fields": 0,
+        "methods": 0,
+        "name": "com.zipow.videobox.I420.intent.II420Intent",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lcom/zipow/videobox/IMActivity;",
+        "dex": "classes.dex",
+        "fields": 154,
+        "methods": 316,
+        "name": "com.zipow.videobox.IMActivity",
+        "superclass": "us.zoom.uicommon.activity.ZMActivity"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/IMActivity$a;",
+        "dex": "classes.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "com.zipow.videobox.IMActivity$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/IMActivity$a0;",
+        "dex": "classes13.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "com.zipow.videobox.IMActivity$a0",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/IMActivity$a0$a;",
+        "dex": "classes13.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "com.zipow.videobox.IMActivity$a0$a",
+        "superclass": "s10.a"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/IMActivity$a1;",
+        "dex": "classes13.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "com.zipow.videobox.IMActivity$a1",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/IMActivity$b;",
+        "dex": "classes.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "com.zipow.videobox.IMActivity$b",
+        "superclass": "us.zoom.zphone.server.ICallServiceListenerUI$c"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/IMActivity$b0;",
+        "dex": "classes13.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "com.zipow.videobox.IMActivity$b0",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/IMActivity$b1;",
+        "dex": "classes13.dex",
+        "fields": 2,
+        "methods": 2,
+        "name": "com.zipow.videobox.IMActivity$b1",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/IMActivity$c;",
+        "dex": "classes.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "com.zipow.videobox.IMActivity$c",
+        "superclass": "us.zoom.zphone.server.IModuleBaseListenerUI$c"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/IMActivity$c0;",
+        "dex": "classes13.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "com.zipow.videobox.IMActivity$c0",
+        "superclass": "lb0.o"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/IMActivity$c1;",
+        "dex": "classes.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "com.zipow.videobox.IMActivity$c1",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/IMActivity$d;",
+        "dex": "classes.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "com.zipow.videobox.IMActivity$d",
+        "superclass": "us.zoom.zphone.zpbx.server.IPBXModuleListenerUI$c"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/IMActivity$d0;",
+        "dex": "classes13.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "com.zipow.videobox.IMActivity$d0",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/IMActivity$d1;",
+        "dex": "classes13.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "com.zipow.videobox.IMActivity$d1",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/IMActivity$e;",
+        "dex": "classes.dex",
+        "fields": 1,
+        "methods": 5,
+        "name": "com.zipow.videobox.IMActivity$e",
+        "superclass": "us.zoom.zphone.zpbx.server.IDataServiceListenerUI$c"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/IMActivity$e0;",
+        "dex": "classes13.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "com.zipow.videobox.IMActivity$e0",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/IMActivity$e1;",
+        "dex": "classes13.dex",
+        "fields": 7,
+        "methods": 2,
+        "name": "com.zipow.videobox.IMActivity$e1",
+        "superclass": "s10.a"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/IMActivity$f;",
+        "dex": "classes.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "com.zipow.videobox.IMActivity$f",
+        "superclass": "us.zoom.zphone.zpbx.ptt.CmmPttManager$b"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/IMActivity$f0;",
+        "dex": "classes13.dex",
+        "fields": 4,
+        "methods": 2,
+        "name": "com.zipow.videobox.IMActivity$f0",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/IMActivity$f0$a;",
+        "dex": "classes13.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "com.zipow.videobox.IMActivity$f0$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/IMActivity$f1;",
+        "dex": "classes13.dex",
+        "fields": 2,
+        "methods": 2,
+        "name": "com.zipow.videobox.IMActivity$f1",
+        "superclass": "s10.a"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/IMActivity$g;",
+        "dex": "classes.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "com.zipow.videobox.IMActivity$g",
+        "superclass": "us.zoom.zphone.zpbx.server.ISIPLineMgrEventSinkUI$b"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/IMActivity$g0;",
+        "dex": "classes.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "com.zipow.videobox.IMActivity$g0",
+        "superclass": "android.os.Handler"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/IMActivity$g1;",
+        "dex": "classes13.dex",
+        "fields": 4,
+        "methods": 2,
+        "name": "com.zipow.videobox.IMActivity$g1",
+        "superclass": "s10.a"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/IMActivity$h;",
+        "dex": "classes.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "com.zipow.videobox.IMActivity$h",
+        "superclass": "us.zoom.zphone.zpbx.ui.cellular.IPBXCellularCompanionServiceEventSinkUI$c"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/IMActivity$h0;",
+        "dex": "classes13.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "com.zipow.videobox.IMActivity$h0",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/IMActivity$h1;",
+        "dex": "classes13.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "com.zipow.videobox.IMActivity$h1",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/IMActivity$h1$a;",
+        "dex": "classes13.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "com.zipow.videobox.IMActivity$h1$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/IMActivity$i;",
+        "dex": "classes.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "com.zipow.videobox.IMActivity$i",
+        "superclass": "yl0.c"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/IMActivity$i0;",
+        "dex": "classes13.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "com.zipow.videobox.IMActivity$i0",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "synthetic"
+        ],
+        "descriptor": "Lcom/zipow/videobox/IMActivity$i1;",
+        "dex": "classes13.dex",
+        "fields": 3,
+        "methods": 1,
+        "name": "com.zipow.videobox.IMActivity$i1",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/IMActivity$j;",
+        "dex": "classes.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "com.zipow.videobox.IMActivity$j",
+        "superclass": "us.zoom.zphone.zpbx.server.IPBXMessageDataStorageSinkUI$b"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/IMActivity$j0;",
+        "dex": "classes13.dex",
+        "fields": 2,
+        "methods": 2,
+        "name": "com.zipow.videobox.IMActivity$j0",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/IMActivity$j1;",
+        "dex": "classes.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "com.zipow.videobox.IMActivity$j1",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/IMActivity$k;",
+        "dex": "classes.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "com.zipow.videobox.IMActivity$k",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/IMActivity$k0;",
+        "dex": "classes.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "com.zipow.videobox.IMActivity$k0",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/IMActivity$k1;",
+        "dex": "classes.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "com.zipow.videobox.IMActivity$k1",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/IMActivity$k1$a;",
+        "dex": "classes13.dex",
+        "fields": 2,
+        "methods": 2,
+        "name": "com.zipow.videobox.IMActivity$k1$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/IMActivity$l;",
+        "dex": "classes.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "com.zipow.videobox.IMActivity$l",
+        "superclass": "us.zoom.libtools.receiver.NetworkStatusReceiver$e"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/IMActivity$l0;",
+        "dex": "classes13.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "com.zipow.videobox.IMActivity$l0",
+        "superclass": "us.zoom.zmsg.ptapp.SimpleZoomMessengerUIListener"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/IMActivity$l1;",
+        "dex": "classes.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "com.zipow.videobox.IMActivity$l1",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/IMActivity$m;",
+        "dex": "classes.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "com.zipow.videobox.IMActivity$m",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/IMActivity$m0;",
+        "dex": "classes13.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "com.zipow.videobox.IMActivity$m0",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/IMActivity$m1;",
+        "dex": "classes.dex",
+        "fields": 1,
+        "methods": 5,
+        "name": "com.zipow.videobox.IMActivity$m1",
+        "superclass": "us.zoom.zmsg.ptapp.SimpleZoomMessengerUIListener"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/IMActivity$n;",
+        "dex": "classes.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "com.zipow.videobox.IMActivity$n",
+        "superclass": "com.zipow.videobox.ptapp.PTUI$SimpleProfileListener"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/IMActivity$n0;",
+        "dex": "classes13.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "com.zipow.videobox.IMActivity$n0",
+        "superclass": "s10.a"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lcom/zipow/videobox/IMActivity$n1;",
+        "dex": "classes.dex",
+        "fields": 4,
+        "methods": 14,
+        "name": "com.zipow.videobox.IMActivity$n1",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/IMActivity$o;",
+        "dex": "classes.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "com.zipow.videobox.IMActivity$o",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/IMActivity$o0;",
+        "dex": "classes13.dex",
+        "fields": 2,
+        "methods": 2,
+        "name": "com.zipow.videobox.IMActivity$o0",
+        "superclass": "s10.a"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/IMActivity$p;",
+        "dex": "classes13.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "com.zipow.videobox.IMActivity$p",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/IMActivity$p0;",
+        "dex": "classes13.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "com.zipow.videobox.IMActivity$p0",
+        "superclass": "s10.a"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/IMActivity$q;",
+        "dex": "classes13.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "com.zipow.videobox.IMActivity$q",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/IMActivity$q0;",
+        "dex": "classes13.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "com.zipow.videobox.IMActivity$q0",
+        "superclass": "s10.a"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/IMActivity$r;",
+        "dex": "classes.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "com.zipow.videobox.IMActivity$r",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/IMActivity$r0;",
+        "dex": "classes.dex",
+        "fields": 1,
+        "methods": 7,
+        "name": "com.zipow.videobox.IMActivity$r0",
+        "superclass": "com.zipow.videobox.ptapp.PTUI$UpdateFromMailNotify"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/IMActivity$s;",
+        "dex": "classes13.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "com.zipow.videobox.IMActivity$s",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/IMActivity$s0;",
+        "dex": "classes13.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "com.zipow.videobox.IMActivity$s0",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/IMActivity$t;",
+        "dex": "classes13.dex",
+        "fields": 4,
+        "methods": 2,
+        "name": "com.zipow.videobox.IMActivity$t",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/IMActivity$t0;",
+        "dex": "classes13.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "com.zipow.videobox.IMActivity$t0",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/IMActivity$u;",
+        "dex": "classes13.dex",
+        "fields": 3,
+        "methods": 2,
+        "name": "com.zipow.videobox.IMActivity$u",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/IMActivity$u0;",
+        "dex": "classes13.dex",
+        "fields": 3,
+        "methods": 2,
+        "name": "com.zipow.videobox.IMActivity$u0",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/IMActivity$v;",
+        "dex": "classes.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "com.zipow.videobox.IMActivity$v",
+        "superclass": "us.zoom.zmsg.ptapp.callback.ZoomMessengerExternalBuddyGroupUI$ZoomMessengerExternalBuddyGroupUICallback"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/IMActivity$v0;",
+        "dex": "classes13.dex",
+        "fields": 3,
+        "methods": 2,
+        "name": "com.zipow.videobox.IMActivity$v0",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/IMActivity$w;",
+        "dex": "classes13.dex",
+        "fields": 2,
+        "methods": 2,
+        "name": "com.zipow.videobox.IMActivity$w",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/IMActivity$w0;",
+        "dex": "classes13.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "com.zipow.videobox.IMActivity$w0",
+        "superclass": "lb0.o"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/IMActivity$x;",
+        "dex": "classes13.dex",
+        "fields": 3,
+        "methods": 2,
+        "name": "com.zipow.videobox.IMActivity$x",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/IMActivity$x0;",
+        "dex": "classes13.dex",
+        "fields": 3,
+        "methods": 2,
+        "name": "com.zipow.videobox.IMActivity$x0",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/IMActivity$y;",
+        "dex": "classes13.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "com.zipow.videobox.IMActivity$y",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/IMActivity$y0;",
+        "dex": "classes13.dex",
+        "fields": 3,
+        "methods": 2,
+        "name": "com.zipow.videobox.IMActivity$y0",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/IMActivity$z;",
+        "dex": "classes13.dex",
+        "fields": 2,
+        "methods": 2,
+        "name": "com.zipow.videobox.IMActivity$z",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/IMActivity$z0;",
+        "dex": "classes13.dex",
+        "fields": 2,
+        "methods": 2,
+        "name": "com.zipow.videobox.IMActivity$z0",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lcom/zipow/videobox/InMeetingSettingsActivity;",
+        "dex": "classes13.dex",
+        "fields": 5,
+        "methods": 17,
+        "name": "com.zipow.videobox.InMeetingSettingsActivity",
+        "superclass": "us.zoom.uicommon.activity.ZMActivity"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lcom/zipow/videobox/IntegrationActivity;",
+        "dex": "classes13.dex",
+        "fields": 81,
+        "methods": 136,
+        "name": "com.zipow.videobox.IntegrationActivity",
+        "superclass": "us.zoom.uicommon.activity.ZMActivity"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/IntegrationActivity$a;",
+        "dex": "classes13.dex",
+        "fields": 3,
+        "methods": 3,
+        "name": "com.zipow.videobox.IntegrationActivity$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lcom/zipow/videobox/InviteActivity;",
+        "dex": "classes13.dex",
+        "fields": 2,
+        "methods": 12,
+        "name": "com.zipow.videobox.InviteActivity",
+        "superclass": "us.zoom.uicommon.activity.ZMActivity"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lcom/zipow/videobox/JoinByURLActivity;",
+        "dex": "classes13.dex",
+        "fields": 25,
+        "methods": 60,
+        "name": "com.zipow.videobox.JoinByURLActivity",
+        "superclass": "us.zoom.uicommon.activity.ZMActivity"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/JoinByURLActivity$a;",
+        "dex": "classes13.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "com.zipow.videobox.JoinByURLActivity$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/JoinByURLActivity$b;",
+        "dex": "classes13.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "com.zipow.videobox.JoinByURLActivity$b",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/JoinByURLActivity$c;",
+        "dex": "classes13.dex",
+        "fields": 1,
+        "methods": 4,
+        "name": "com.zipow.videobox.JoinByURLActivity$c",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/JoinByURLActivity$d;",
+        "dex": "classes13.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "com.zipow.videobox.JoinByURLActivity$d",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/JoinByURLActivity$e;",
+        "dex": "classes13.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "com.zipow.videobox.JoinByURLActivity$e",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/JoinByURLActivity$f;",
+        "dex": "classes13.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "com.zipow.videobox.JoinByURLActivity$f",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/JoinByURLActivity$g;",
+        "dex": "classes13.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "com.zipow.videobox.JoinByURLActivity$g",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/JoinByURLActivity$h;",
+        "dex": "classes13.dex",
+        "fields": 4,
+        "methods": 3,
+        "name": "com.zipow.videobox.JoinByURLActivity$h",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "interface",
+          "abstract"
+        ],
+        "descriptor": "Lcom/zipow/videobox/JoinByURLActivity$i;",
+        "dex": "classes13.dex",
+        "fields": 0,
+        "methods": 1,
+        "name": "com.zipow.videobox.JoinByURLActivity$i",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/JoinByURLActivity$j;",
+        "dex": "classes13.dex",
+        "fields": 2,
+        "methods": 8,
+        "name": "com.zipow.videobox.JoinByURLActivity$j",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lcom/zipow/videobox/JoinConfActivity;",
+        "dex": "classes13.dex",
+        "fields": 1,
+        "methods": 8,
+        "name": "com.zipow.videobox.JoinConfActivity",
+        "superclass": "us.zoom.uicommon.activity.ZMActivity"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "enum"
+        ],
+        "descriptor": "Lcom/zipow/videobox/JoinConfPageType;",
+        "dex": "classes13.dex",
+        "fields": 4,
+        "methods": 6,
+        "name": "com.zipow.videobox.JoinConfPageType",
+        "superclass": "java.lang.Enum"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lcom/zipow/videobox/JoinMeetingFailActivity;",
+        "dex": "classes13.dex",
+        "fields": 4,
+        "methods": 6,
+        "name": "com.zipow.videobox.JoinMeetingFailActivity",
+        "superclass": "us.zoom.uicommon.activity.ZMActivity"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lcom/zipow/videobox/LauncherActivity;",
+        "dex": "classes.dex",
+        "fields": 26,
+        "methods": 56,
+        "name": "com.zipow.videobox.LauncherActivity",
+        "superclass": "us.zoom.uicommon.activity.ZMActivity"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/LauncherActivity$a;",
+        "dex": "classes13.dex",
+        "fields": 2,
+        "methods": 2,
+        "name": "com.zipow.videobox.LauncherActivity$a",
+        "superclass": "s10.a"
+      }
+    ],
+    "classes_total": 107609,
+    "dex_files": [
+      "classes.dex",
+      "classes2.dex",
+      "classes3.dex",
+      "classes4.dex",
+      "classes5.dex",
+      "classes6.dex",
+      "classes7.dex",
+      "classes8.dex",
+      "classes9.dex",
+      "classes10.dex",
+      "classes11.dex",
+      "classes12.dex",
+      "classes13.dex",
+      "classes14.dex",
+      "classes15.dex"
+    ],
+    "matches": 14918,
+    "query": "com.zipow.videobox."
+  },
+  "summary": "14918 of 107609 classes match \"com.zipow.videobox.\" in 15 DEX file(s); showing 150.",
+  "confidence": "observed",
+  "authority": "original-files",
+  "environment": {
+    "clean_room": false,
+    "engine": "builtin",
+    "engine_version": "0.5.0",
+    "host": "windows-x86_64"
+  },
+  "limitations": [],
+  "coverage": {
+    "status": "partial",
+    "examined": 150,
+    "total": 14918,
+    "next_offset": 150
+  },
+  "locations": [
+    {
+      "kind": "path",
+      "value": "C:\\Zoom-Rust\\Zoom-APK\\base.apk"
+    }
+  ],
+  "links": []
+}

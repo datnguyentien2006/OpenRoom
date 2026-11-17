@@ -1,0 +1,1782 @@
+{
+  "id": "ev_9c6f42e4c02c12eef8ab5e62d4c92c32ead947f179cc33f671112596fe536b8a",
+  "subject": {
+    "kind": "apk",
+    "sha256": "cf02c3f65de432ddced6a67125c0cb82452e6869cc58757ea5e6a181217b0cb2",
+    "name": "base.apk"
+  },
+  "operation": "android_classes_find",
+  "params": {
+    "limit": 150,
+    "offset": 0,
+    "path": "C:\\Zoom-Rust\\Zoom-APK\\base.apk",
+    "query": "com.zipow.videobox.view.sip"
+  },
+  "result": {
+    "classes": [
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/sip/a;",
+        "dex": "classes15.dex",
+        "fields": 14,
+        "methods": 27,
+        "name": "com.zipow.videobox.view.sip.a",
+        "superclass": "us.zoom.uicommon.fragment.j"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/view/sip/a$a;",
+        "dex": "classes15.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "com.zipow.videobox.view.sip.a$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/view/sip/a$b;",
+        "dex": "classes15.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "com.zipow.videobox.view.sip.a$b",
+        "superclass": "us.zoom.zphone.server.ICallServiceListenerUI$c"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/view/sip/a$c;",
+        "dex": "classes15.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "com.zipow.videobox.view.sip.a$c",
+        "superclass": "us.zoom.zphone.zpbx.server.IDataServiceListenerUI$c"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/view/sip/a$d;",
+        "dex": "classes15.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "com.zipow.videobox.view.sip.a$d",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/view/sip/a$e;",
+        "dex": "classes15.dex",
+        "fields": 1,
+        "methods": 4,
+        "name": "com.zipow.videobox.view.sip.a$e",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/sip/b;",
+        "dex": "classes15.dex",
+        "fields": 4,
+        "methods": 6,
+        "name": "com.zipow.videobox.view.sip.b",
+        "superclass": "com.zipow.videobox.confapp.meeting.actionsheet.ZmInviteCallSendMsgActionSheet"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/sip/b$a;",
+        "dex": "classes15.dex",
+        "fields": 0,
+        "methods": 3,
+        "name": "com.zipow.videobox.view.sip.b$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/sip/c;",
+        "dex": "classes15.dex",
+        "fields": 12,
+        "methods": 31,
+        "name": "com.zipow.videobox.view.sip.c",
+        "superclass": "us.zoom.uicommon.fragment.j"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/view/sip/c$a;",
+        "dex": "classes15.dex",
+        "fields": 2,
+        "methods": 4,
+        "name": "com.zipow.videobox.view.sip.c$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/view/sip/c$b;",
+        "dex": "classes15.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "com.zipow.videobox.view.sip.c$b",
+        "superclass": "android.view.View$AccessibilityDelegate"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/view/sip/c$c;",
+        "dex": "classes15.dex",
+        "fields": 1,
+        "methods": 5,
+        "name": "com.zipow.videobox.view.sip.c$c",
+        "superclass": "com.zipow.videobox.view.video.ZmBaseThumbnailRenderView$e"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/view/sip/c$d;",
+        "dex": "classes15.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "com.zipow.videobox.view.sip.c$d",
+        "superclass": "s10.a"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/view/sip/c$e;",
+        "dex": "classes15.dex",
+        "fields": 2,
+        "methods": 2,
+        "name": "com.zipow.videobox.view.sip.c$e",
+        "superclass": "s10.a"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/view/sip/c$f;",
+        "dex": "classes15.dex",
+        "fields": 0,
+        "methods": 3,
+        "name": "com.zipow.videobox.view.sip.c$f",
+        "superclass": "com.zipow.videobox.conference.model.handler.e"
+      },
+      {
+        "access": [
+          "public",
+          "abstract"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/sip/videoeffects/PBXAbsVideoEffectsFragment;",
+        "dex": "classes15.dex",
+        "fields": 7,
+        "methods": 19,
+        "name": "com.zipow.videobox.view.sip.videoeffects.PBXAbsVideoEffectsFragment",
+        "superclass": "us.zoom.uicommon.fragment.ZMFragment"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/sip/videoeffects/PBXAbsVideoEffectsFragment$a;",
+        "dex": "classes15.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "com.zipow.videobox.view.sip.videoeffects.PBXAbsVideoEffectsFragment$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/sip/videoeffects/PBXVBActivityViewModel;",
+        "dex": "classes15.dex",
+        "fields": 4,
+        "methods": 5,
+        "name": "com.zipow.videobox.view.sip.videoeffects.PBXVBActivityViewModel",
+        "superclass": "us.zoom.libtools.lifecycle.viewmodel.b"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "enum"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/sip/videoeffects/PBXVBActivityViewModel$Tab;",
+        "dex": "classes15.dex",
+        "fields": 6,
+        "methods": 6,
+        "name": "com.zipow.videobox.view.sip.videoeffects.PBXVBActivityViewModel$Tab",
+        "superclass": "java.lang.Enum"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/sip/videoeffects/PBXVBActivityViewModel$a;",
+        "dex": "classes15.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "com.zipow.videobox.view.sip.videoeffects.PBXVBActivityViewModel$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/sip/videoeffects/PBXVideoEffectsActivity;",
+        "dex": "classes15.dex",
+        "fields": 28,
+        "methods": 34,
+        "name": "com.zipow.videobox.view.sip.videoeffects.PBXVideoEffectsActivity",
+        "superclass": "com.zipow.videobox.conference.ui.ZmBaseConfPermissionActivity"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/sip/videoeffects/PBXVideoEffectsActivity$a;",
+        "dex": "classes15.dex",
+        "fields": 0,
+        "methods": 3,
+        "name": "com.zipow.videobox.view.sip.videoeffects.PBXVideoEffectsActivity$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/sip/videoeffects/PBXVideoEffectsActivity$b;",
+        "dex": "classes15.dex",
+        "fields": 1,
+        "methods": 4,
+        "name": "com.zipow.videobox.view.sip.videoeffects.PBXVideoEffectsActivity$b",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/sip/videoeffects/PBXVideoEffectsActivity$c;",
+        "dex": "classes15.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "com.zipow.videobox.view.sip.videoeffects.PBXVideoEffectsActivity$c",
+        "superclass": "androidx.fragment.app.FragmentStatePagerAdapter"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/sip/videoeffects/PBXVirtualBackgroundFragment;",
+        "dex": "classes15.dex",
+        "fields": 6,
+        "methods": 31,
+        "name": "com.zipow.videobox.view.sip.videoeffects.PBXVirtualBackgroundFragment",
+        "superclass": "com.zipow.videobox.view.sip.videoeffects.PBXAbsVideoEffectsFragment"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/sip/videoeffects/PBXVirtualBackgroundFragment$a;",
+        "dex": "classes15.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "com.zipow.videobox.view.sip.videoeffects.PBXVirtualBackgroundFragment$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/sip/videoeffects/PBXVirtualBackgroundFragment$b;",
+        "dex": "classes15.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "com.zipow.videobox.view.sip.videoeffects.PBXVirtualBackgroundFragment$b",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/sip/videoeffects/PBXVirtualBackgroundFragment$c;",
+        "dex": "classes15.dex",
+        "fields": 3,
+        "methods": 2,
+        "name": "com.zipow.videobox.view.sip.videoeffects.PBXVirtualBackgroundFragment$c",
+        "superclass": "s10.a"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/sip/videoeffects/PBXVirtualBkgBottomView;",
+        "dex": "classes15.dex",
+        "fields": 3,
+        "methods": 12,
+        "name": "com.zipow.videobox.view.sip.videoeffects.PBXVirtualBkgBottomView",
+        "superclass": "com.zipow.videobox.view.ZmBaseBottomDraggableView"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/sip/videoeffects/a;",
+        "dex": "classes15.dex",
+        "fields": 2,
+        "methods": 3,
+        "name": "com.zipow.videobox.view.sip.videoeffects.a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/sip/videoeffects/b;",
+        "dex": "classes15.dex",
+        "fields": 9,
+        "methods": 14,
+        "name": "com.zipow.videobox.view.sip.videoeffects.b",
+        "superclass": "androidx.lifecycle.ViewModel"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/sip/videoeffects/b$a;",
+        "dex": "classes15.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "com.zipow.videobox.view.sip.videoeffects.b$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/sip/videoeffects/b$b;",
+        "dex": "classes15.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "com.zipow.videobox.view.sip.videoeffects.b$b",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/sip/videoeffects/c;",
+        "dex": "classes15.dex",
+        "fields": 2,
+        "methods": 4,
+        "name": "com.zipow.videobox.view.sip.videoeffects.c",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/sip/videoeffects/d;",
+        "dex": "classes15.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "com.zipow.videobox.view.sip.videoeffects.d",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/sip/videoeffects/e;",
+        "dex": "classes15.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "com.zipow.videobox.view.sip.videoeffects.e",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/sip/videoeffects/f;",
+        "dex": "classes15.dex",
+        "fields": 11,
+        "methods": 21,
+        "name": "com.zipow.videobox.view.sip.videoeffects.f",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/sip/videoeffects/f$a;",
+        "dex": "classes15.dex",
+        "fields": 0,
+        "methods": 4,
+        "name": "com.zipow.videobox.view.sip.videoeffects.f$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/sip/videoeffects/g;",
+        "dex": "classes15.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "com.zipow.videobox.view.sip.videoeffects.g",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/sip/videoeffects/h;",
+        "dex": "classes15.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "com.zipow.videobox.view.sip.videoeffects.h",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/sip/videoeffects/i;",
+        "dex": "classes15.dex",
+        "fields": 2,
+        "methods": 2,
+        "name": "com.zipow.videobox.view.sip.videoeffects.i",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/sip/videoeffects/j;",
+        "dex": "classes15.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "com.zipow.videobox.view.sip.videoeffects.j",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/sip/videoeffects/k;",
+        "dex": "classes15.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "com.zipow.videobox.view.sip.videoeffects.k",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/sip/videoeffects/l;",
+        "dex": "classes15.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "com.zipow.videobox.view.sip.videoeffects.l",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/sip/videoeffects/m;",
+        "dex": "classes15.dex",
+        "fields": 2,
+        "methods": 2,
+        "name": "com.zipow.videobox.view.sip.videoeffects.m",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/sip/videoeffects/n;",
+        "dex": "classes15.dex",
+        "fields": 2,
+        "methods": 2,
+        "name": "com.zipow.videobox.view.sip.videoeffects.n",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/sip/videoeffects/o;",
+        "dex": "classes15.dex",
+        "fields": 3,
+        "methods": 15,
+        "name": "com.zipow.videobox.view.sip.videoeffects.o",
+        "superclass": "androidx.recyclerview.widget.RecyclerView$Adapter"
+      },
+      {
+        "access": [
+          "public",
+          "interface",
+          "abstract"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/sip/videoeffects/o$a;",
+        "dex": "classes15.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "com.zipow.videobox.view.sip.videoeffects.o$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/sip/videoeffects/o$b;",
+        "dex": "classes15.dex",
+        "fields": 6,
+        "methods": 12,
+        "name": "com.zipow.videobox.view.sip.videoeffects.o$b",
+        "superclass": "androidx.recyclerview.widget.RecyclerView$ViewHolder"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "enum"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/sip/videomail/RecordState;",
+        "dex": "classes15.dex",
+        "fields": 5,
+        "methods": 5,
+        "name": "com.zipow.videobox.view.sip.videomail.RecordState",
+        "superclass": "java.lang.Enum"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/sip/videomail/SipGreetingPlayerActivity;",
+        "dex": "classes15.dex",
+        "fields": 18,
+        "methods": 42,
+        "name": "com.zipow.videobox.view.sip.videomail.SipGreetingPlayerActivity",
+        "superclass": "us.zoom.uicommon.activity.ZMActivity"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/view/sip/videomail/SipGreetingPlayerActivity$a;",
+        "dex": "classes15.dex",
+        "fields": 1,
+        "methods": 4,
+        "name": "com.zipow.videobox.view.sip.videomail.SipGreetingPlayerActivity$a",
+        "superclass": "us.zoom.zphone.server.ICallServiceListenerUI$c"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/view/sip/videomail/SipGreetingPlayerActivity$b;",
+        "dex": "classes15.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "com.zipow.videobox.view.sip.videomail.SipGreetingPlayerActivity$b",
+        "superclass": "us.zoom.zmsg.ptapp.SimpleZoomMessengerUIListener"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/view/sip/videomail/SipGreetingPlayerActivity$c;",
+        "dex": "classes15.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "com.zipow.videobox.view.sip.videomail.SipGreetingPlayerActivity$c",
+        "superclass": "us.zoom.zphone.zpbx.server.IPBXVideomailEventSinkUI$b"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/view/sip/videomail/SipGreetingPlayerActivity$d;",
+        "dex": "classes15.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "com.zipow.videobox.view.sip.videomail.SipGreetingPlayerActivity$d",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/view/sip/videomail/SipGreetingPlayerActivity$e;",
+        "dex": "classes15.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "com.zipow.videobox.view.sip.videomail.SipGreetingPlayerActivity$e",
+        "superclass": "android.os.Handler"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/view/sip/videomail/SipGreetingPlayerActivity$f;",
+        "dex": "classes15.dex",
+        "fields": 1,
+        "methods": 5,
+        "name": "com.zipow.videobox.view.sip.videomail.SipGreetingPlayerActivity$f",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/sip/videomail/SipInGreetingPlayerPanelView;",
+        "dex": "classes15.dex",
+        "fields": 1,
+        "methods": 7,
+        "name": "com.zipow.videobox.view.sip.videomail.SipInGreetingPlayerPanelView",
+        "superclass": "us.zoom.zphone.zpbx.ui.SipInCallPanelView"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/sip/videomail/SipInRecordGreetingPanelView;",
+        "dex": "classes15.dex",
+        "fields": 2,
+        "methods": 11,
+        "name": "com.zipow.videobox.view.sip.videomail.SipInRecordGreetingPanelView",
+        "superclass": "us.zoom.zphone.zpbx.ui.SipInCallPanelView"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/sip/videomail/SipInRecordVideomailPanelView;",
+        "dex": "classes15.dex",
+        "fields": 1,
+        "methods": 9,
+        "name": "com.zipow.videobox.view.sip.videomail.SipInRecordVideomailPanelView",
+        "superclass": "us.zoom.zphone.zpbx.ui.SipInCallPanelView"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/view/sip/videomail/SipInRecordVideomailPanelView$a;",
+        "dex": "classes15.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "com.zipow.videobox.view.sip.videomail.SipInRecordVideomailPanelView$a",
+        "superclass": "androidx.recyclerview.widget.GridLayoutManager$SpanSizeLookup"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/sip/videomail/SipMyGreetingActivity;",
+        "dex": "classes15.dex",
+        "fields": 18,
+        "methods": 57,
+        "name": "com.zipow.videobox.view.sip.videomail.SipMyGreetingActivity",
+        "superclass": "us.zoom.uicommon.activity.ZMActivity"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/view/sip/videomail/SipMyGreetingActivity$a;",
+        "dex": "classes15.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "com.zipow.videobox.view.sip.videomail.SipMyGreetingActivity$a",
+        "superclass": "android.os.Handler"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/view/sip/videomail/SipMyGreetingActivity$b;",
+        "dex": "classes15.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "com.zipow.videobox.view.sip.videomail.SipMyGreetingActivity$b",
+        "superclass": "us.zoom.zphone.zpbx.server.IPBXVideomailEventSinkUI$b"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/view/sip/videomail/SipMyGreetingActivity$c;",
+        "dex": "classes15.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "com.zipow.videobox.view.sip.videomail.SipMyGreetingActivity$c",
+        "superclass": "us.zoom.zphone.zpbx.server.IDataServiceListenerUI$c"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/view/sip/videomail/SipMyGreetingActivity$d;",
+        "dex": "classes15.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "com.zipow.videobox.view.sip.videomail.SipMyGreetingActivity$d",
+        "superclass": "us.zoom.zphone.server.IModuleBaseListenerUI$c"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/view/sip/videomail/SipMyGreetingActivity$e;",
+        "dex": "classes15.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "com.zipow.videobox.view.sip.videomail.SipMyGreetingActivity$e",
+        "superclass": "s10.a"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/sip/videomail/SipRecordVideomailActivity;",
+        "dex": "classes15.dex",
+        "fields": 20,
+        "methods": 40,
+        "name": "com.zipow.videobox.view.sip.videomail.SipRecordVideomailActivity",
+        "superclass": "us.zoom.uicommon.activity.ZMActivity"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/view/sip/videomail/SipRecordVideomailActivity$a;",
+        "dex": "classes15.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "com.zipow.videobox.view.sip.videomail.SipRecordVideomailActivity$a",
+        "superclass": "android.os.Handler"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/view/sip/videomail/SipRecordVideomailActivity$b;",
+        "dex": "classes15.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "com.zipow.videobox.view.sip.videomail.SipRecordVideomailActivity$b",
+        "superclass": "us.zoom.zphone.zpbx.server.IDataServiceListenerUI$c"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/view/sip/videomail/SipRecordVideomailActivity$c;",
+        "dex": "classes15.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "com.zipow.videobox.view.sip.videomail.SipRecordVideomailActivity$c",
+        "superclass": "us.zoom.zphone.server.IModuleBaseListenerUI$c"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/view/sip/videomail/SipRecordVideomailActivity$d;",
+        "dex": "classes15.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "com.zipow.videobox.view.sip.videomail.SipRecordVideomailActivity$d",
+        "superclass": "s10.a"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/sip/videomail/SipVideoPlayerFragment;",
+        "dex": "classes15.dex",
+        "fields": 18,
+        "methods": 48,
+        "name": "com.zipow.videobox.view.sip.videomail.SipVideoPlayerFragment",
+        "superclass": "us.zoom.uicommon.fragment.j"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/view/sip/videomail/SipVideoPlayerFragment$a;",
+        "dex": "classes15.dex",
+        "fields": 2,
+        "methods": 2,
+        "name": "com.zipow.videobox.view.sip.videomail.SipVideoPlayerFragment$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/view/sip/videomail/SipVideoPlayerFragment$b;",
+        "dex": "classes15.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "com.zipow.videobox.view.sip.videomail.SipVideoPlayerFragment$b",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/view/sip/videomail/SipVideoPlayerFragment$c;",
+        "dex": "classes15.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "com.zipow.videobox.view.sip.videomail.SipVideoPlayerFragment$c",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/view/sip/videomail/SipVideoPlayerFragment$c$a;",
+        "dex": "classes15.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "com.zipow.videobox.view.sip.videomail.SipVideoPlayerFragment$c$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "interface",
+          "abstract"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/sip/videomail/SipVideoPlayerFragment$d;",
+        "dex": "classes15.dex",
+        "fields": 0,
+        "methods": 4,
+        "name": "com.zipow.videobox.view.sip.videomail.SipVideoPlayerFragment$d",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/view/sip/videomail/SipVideoPlayerFragment$e;",
+        "dex": "classes15.dex",
+        "fields": 1,
+        "methods": 4,
+        "name": "com.zipow.videobox.view.sip.videomail.SipVideoPlayerFragment$e",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/sip/videomail/a;",
+        "dex": "classes15.dex",
+        "fields": 2,
+        "methods": 2,
+        "name": "com.zipow.videobox.view.sip.videomail.a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/sip/videomail/b;",
+        "dex": "classes15.dex",
+        "fields": 2,
+        "methods": 2,
+        "name": "com.zipow.videobox.view.sip.videomail.b",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/sip/videomail/c;",
+        "dex": "classes15.dex",
+        "fields": 0,
+        "methods": 0,
+        "name": "com.zipow.videobox.view.sip.videomail.c",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "enum"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/sip/voicemail/encryption/EncryptActivityFromType;",
+        "dex": "classes15.dex",
+        "fields": 4,
+        "methods": 6,
+        "name": "com.zipow.videobox.view.sip.voicemail.encryption.EncryptActivityFromType",
+        "superclass": "java.lang.Enum"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "enum"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/sip/voicemail/encryption/EncryptDataType;",
+        "dex": "classes15.dex",
+        "fields": 5,
+        "methods": 6,
+        "name": "com.zipow.videobox.view.sip.voicemail.encryption.EncryptDataType",
+        "superclass": "java.lang.Enum"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "enum"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/sip/voicemail/encryption/EncryptIdentityType;",
+        "dex": "classes15.dex",
+        "fields": 6,
+        "methods": 6,
+        "name": "com.zipow.videobox.view.sip.voicemail.encryption.EncryptIdentityType",
+        "superclass": "java.lang.Enum"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/sip/voicemail/encryption/ZMEncryptDataGlobalHandler;",
+        "dex": "classes15.dex",
+        "fields": 17,
+        "methods": 57,
+        "name": "com.zipow.videobox.view.sip.voicemail.encryption.ZMEncryptDataGlobalHandler",
+        "superclass": "com.zipow.videobox.sip.server.IZmKbServiceSinkUI$b"
+      },
+      {
+        "access": [
+          "final",
+          "enum"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/sip/voicemail/encryption/ZMEncryptDataGlobalHandler$KbServiceInitState;",
+        "dex": "classes15.dex",
+        "fields": 7,
+        "methods": 6,
+        "name": "com.zipow.videobox.view.sip.voicemail.encryption.ZMEncryptDataGlobalHandler$KbServiceInitState",
+        "superclass": "java.lang.Enum"
+      },
+      {
+        "access": [
+          "public",
+          "interface",
+          "abstract"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/sip/voicemail/encryption/ZMEncryptDataGlobalHandler$a;",
+        "dex": "classes15.dex",
+        "fields": 0,
+        "methods": 1,
+        "name": "com.zipow.videobox.view.sip.voicemail.encryption.ZMEncryptDataGlobalHandler$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/sip/voicemail/encryption/ZMEncryptDataGlobalHandler$b;",
+        "dex": "classes15.dex",
+        "fields": 1,
+        "methods": 1,
+        "name": "com.zipow.videobox.view.sip.voicemail.encryption.ZMEncryptDataGlobalHandler$b",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/sip/voicemail/encryption/ZMEncryptDataGlobalHandler$c;",
+        "dex": "classes15.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "com.zipow.videobox.view.sip.voicemail.encryption.ZMEncryptDataGlobalHandler$c",
+        "superclass": "android.text.style.ClickableSpan"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "enum"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/sip/voicemail/encryption/ZmEnsureDeviceProvisionedState;",
+        "dex": "classes15.dex",
+        "fields": 6,
+        "methods": 7,
+        "name": "com.zipow.videobox.view.sip.voicemail.encryption.ZmEnsureDeviceProvisionedState",
+        "superclass": "java.lang.Enum"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/sip/voicemail/encryption/a;",
+        "dex": "classes15.dex",
+        "fields": 3,
+        "methods": 4,
+        "name": "com.zipow.videobox.view.sip.voicemail.encryption.a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "abstract"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/sip/voicemail/encryption/b;",
+        "dex": "classes15.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "com.zipow.videobox.view.sip.voicemail.encryption.b",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/sip/voicemail/encryption/b$a;",
+        "dex": "classes15.dex",
+        "fields": 2,
+        "methods": 2,
+        "name": "com.zipow.videobox.view.sip.voicemail.encryption.b$a",
+        "superclass": "com.zipow.videobox.view.sip.voicemail.encryption.b"
+      },
+      {
+        "access": [
+          "public",
+          "abstract"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/sip/voicemail/encryption/c;",
+        "dex": "classes15.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "com.zipow.videobox.view.sip.voicemail.encryption.c",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/sip/voicemail/encryption/c$a;",
+        "dex": "classes15.dex",
+        "fields": 2,
+        "methods": 3,
+        "name": "com.zipow.videobox.view.sip.voicemail.encryption.c$a",
+        "superclass": "com.zipow.videobox.view.sip.voicemail.encryption.c"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/sip/voicemail/encryption/c$b;",
+        "dex": "classes15.dex",
+        "fields": 2,
+        "methods": 2,
+        "name": "com.zipow.videobox.view.sip.voicemail.encryption.c$b",
+        "superclass": "com.zipow.videobox.view.sip.voicemail.encryption.c"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/sip/voicemail/encryption/d;",
+        "dex": "classes15.dex",
+        "fields": 4,
+        "methods": 9,
+        "name": "com.zipow.videobox.view.sip.voicemail.encryption.d",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "enum"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/sip/voicemail/encryption/data/CheckStatus;",
+        "dex": "classes15.dex",
+        "fields": 7,
+        "methods": 7,
+        "name": "com.zipow.videobox.view.sip.voicemail.encryption.data.CheckStatus",
+        "superclass": "java.lang.Enum"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "enum"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/sip/voicemail/encryption/data/EncryptDataItemOptionType;",
+        "dex": "classes15.dex",
+        "fields": 6,
+        "methods": 6,
+        "name": "com.zipow.videobox.view.sip.voicemail.encryption.data.EncryptDataItemOptionType",
+        "superclass": "java.lang.Enum"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/sip/voicemail/encryption/data/a;",
+        "dex": "classes15.dex",
+        "fields": 7,
+        "methods": 21,
+        "name": "com.zipow.videobox.view.sip.voicemail.encryption.data.a",
+        "superclass": "com.zipow.videobox.view.sip.voicemail.encryption.data.e"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/sip/voicemail/encryption/data/a$a;",
+        "dex": "classes15.dex",
+        "fields": 0,
+        "methods": 5,
+        "name": "com.zipow.videobox.view.sip.voicemail.encryption.data.a$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/sip/voicemail/encryption/data/a0;",
+        "dex": "classes15.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "com.zipow.videobox.view.sip.voicemail.encryption.data.a0",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "abstract"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/sip/voicemail/encryption/data/b;",
+        "dex": "classes15.dex",
+        "fields": 2,
+        "methods": 3,
+        "name": "com.zipow.videobox.view.sip.voicemail.encryption.data.b",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/sip/voicemail/encryption/data/b0;",
+        "dex": "classes15.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "com.zipow.videobox.view.sip.voicemail.encryption.data.b0",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/sip/voicemail/encryption/data/c;",
+        "dex": "classes15.dex",
+        "fields": 6,
+        "methods": 17,
+        "name": "com.zipow.videobox.view.sip.voicemail.encryption.data.c",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/sip/voicemail/encryption/data/c$a;",
+        "dex": "classes15.dex",
+        "fields": 0,
+        "methods": 5,
+        "name": "com.zipow.videobox.view.sip.voicemail.encryption.data.c$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/sip/voicemail/encryption/data/c0;",
+        "dex": "classes15.dex",
+        "fields": 6,
+        "methods": 31,
+        "name": "com.zipow.videobox.view.sip.voicemail.encryption.data.c0",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/sip/voicemail/encryption/data/c0$a;",
+        "dex": "classes15.dex",
+        "fields": 0,
+        "methods": 4,
+        "name": "com.zipow.videobox.view.sip.voicemail.encryption.data.c0$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/sip/voicemail/encryption/data/c0$b;",
+        "dex": "classes15.dex",
+        "fields": 7,
+        "methods": 9,
+        "name": "com.zipow.videobox.view.sip.voicemail.encryption.data.c0$b",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/sip/voicemail/encryption/data/c0$c;",
+        "dex": "classes15.dex",
+        "fields": 1,
+        "methods": 1,
+        "name": "com.zipow.videobox.view.sip.voicemail.encryption.data.c0$c",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/sip/voicemail/encryption/data/d;",
+        "dex": "classes15.dex",
+        "fields": 7,
+        "methods": 20,
+        "name": "com.zipow.videobox.view.sip.voicemail.encryption.data.d",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/sip/voicemail/encryption/data/d0;",
+        "dex": "classes15.dex",
+        "fields": 0,
+        "methods": 0,
+        "name": "com.zipow.videobox.view.sip.voicemail.encryption.data.d0",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "abstract"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/sip/voicemail/encryption/data/e;",
+        "dex": "classes15.dex",
+        "fields": 1,
+        "methods": 4,
+        "name": "com.zipow.videobox.view.sip.voicemail.encryption.data.e",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/sip/voicemail/encryption/data/e0;",
+        "dex": "classes15.dex",
+        "fields": 3,
+        "methods": 12,
+        "name": "com.zipow.videobox.view.sip.voicemail.encryption.data.e0",
+        "superclass": "com.zipow.videobox.view.sip.voicemail.encryption.data.e"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/sip/voicemail/encryption/data/e0$a;",
+        "dex": "classes15.dex",
+        "fields": 0,
+        "methods": 5,
+        "name": "com.zipow.videobox.view.sip.voicemail.encryption.data.e0$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/sip/voicemail/encryption/data/f;",
+        "dex": "classes15.dex",
+        "fields": 16,
+        "methods": 41,
+        "name": "com.zipow.videobox.view.sip.voicemail.encryption.data.f",
+        "superclass": "com.zipow.videobox.view.sip.voicemail.encryption.data.e"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/sip/voicemail/encryption/data/f$a;",
+        "dex": "classes15.dex",
+        "fields": 0,
+        "methods": 5,
+        "name": "com.zipow.videobox.view.sip.voicemail.encryption.data.f$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/sip/voicemail/encryption/data/f0;",
+        "dex": "classes15.dex",
+        "fields": 7,
+        "methods": 19,
+        "name": "com.zipow.videobox.view.sip.voicemail.encryption.data.f0",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/sip/voicemail/encryption/data/f0$a;",
+        "dex": "classes15.dex",
+        "fields": 0,
+        "methods": 5,
+        "name": "com.zipow.videobox.view.sip.voicemail.encryption.data.f0$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/sip/voicemail/encryption/data/g;",
+        "dex": "classes15.dex",
+        "fields": 4,
+        "methods": 13,
+        "name": "com.zipow.videobox.view.sip.voicemail.encryption.data.g",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/sip/voicemail/encryption/data/g$a;",
+        "dex": "classes15.dex",
+        "fields": 0,
+        "methods": 5,
+        "name": "com.zipow.videobox.view.sip.voicemail.encryption.data.g$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/sip/voicemail/encryption/data/g0;",
+        "dex": "classes15.dex",
+        "fields": 4,
+        "methods": 13,
+        "name": "com.zipow.videobox.view.sip.voicemail.encryption.data.g0",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/sip/voicemail/encryption/data/g0$a;",
+        "dex": "classes15.dex",
+        "fields": 0,
+        "methods": 5,
+        "name": "com.zipow.videobox.view.sip.voicemail.encryption.data.g0$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/sip/voicemail/encryption/data/h;",
+        "dex": "classes15.dex",
+        "fields": 7,
+        "methods": 21,
+        "name": "com.zipow.videobox.view.sip.voicemail.encryption.data.h",
+        "superclass": "com.zipow.videobox.view.sip.voicemail.encryption.data.e"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/sip/voicemail/encryption/data/h$a;",
+        "dex": "classes15.dex",
+        "fields": 0,
+        "methods": 5,
+        "name": "com.zipow.videobox.view.sip.voicemail.encryption.data.h$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "abstract"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/sip/voicemail/encryption/data/i;",
+        "dex": "classes15.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "com.zipow.videobox.view.sip.voicemail.encryption.data.i",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/sip/voicemail/encryption/data/i$a;",
+        "dex": "classes15.dex",
+        "fields": 2,
+        "methods": 3,
+        "name": "com.zipow.videobox.view.sip.voicemail.encryption.data.i$a",
+        "superclass": "com.zipow.videobox.view.sip.voicemail.encryption.data.i"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/sip/voicemail/encryption/data/i$b;",
+        "dex": "classes15.dex",
+        "fields": 2,
+        "methods": 2,
+        "name": "com.zipow.videobox.view.sip.voicemail.encryption.data.i$b",
+        "superclass": "com.zipow.videobox.view.sip.voicemail.encryption.data.i"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/sip/voicemail/encryption/data/i$c;",
+        "dex": "classes15.dex",
+        "fields": 2,
+        "methods": 2,
+        "name": "com.zipow.videobox.view.sip.voicemail.encryption.data.i$c",
+        "superclass": "com.zipow.videobox.view.sip.voicemail.encryption.data.i"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/sip/voicemail/encryption/data/j;",
+        "dex": "classes15.dex",
+        "fields": 2,
+        "methods": 9,
+        "name": "com.zipow.videobox.view.sip.voicemail.encryption.data.j",
+        "superclass": "com.zipow.videobox.view.sip.voicemail.encryption.data.b"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/sip/voicemail/encryption/data/k;",
+        "dex": "classes15.dex",
+        "fields": 3,
+        "methods": 11,
+        "name": "com.zipow.videobox.view.sip.voicemail.encryption.data.k",
+        "superclass": "com.zipow.videobox.view.sip.voicemail.encryption.data.b"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/sip/voicemail/encryption/data/l;",
+        "dex": "classes15.dex",
+        "fields": 6,
+        "methods": 19,
+        "name": "com.zipow.videobox.view.sip.voicemail.encryption.data.l",
+        "superclass": "com.zipow.videobox.view.sip.voicemail.encryption.data.b"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/sip/voicemail/encryption/data/l$a;",
+        "dex": "classes15.dex",
+        "fields": 1,
+        "methods": 1,
+        "name": "com.zipow.videobox.view.sip.voicemail.encryption.data.l$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/sip/voicemail/encryption/data/m;",
+        "dex": "classes15.dex",
+        "fields": 2,
+        "methods": 9,
+        "name": "com.zipow.videobox.view.sip.voicemail.encryption.data.m",
+        "superclass": "com.zipow.videobox.view.sip.voicemail.encryption.data.b"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/sip/voicemail/encryption/data/n;",
+        "dex": "classes15.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "com.zipow.videobox.view.sip.voicemail.encryption.data.n",
+        "superclass": "com.zipow.videobox.view.sip.voicemail.encryption.data.b"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/sip/voicemail/encryption/data/o;",
+        "dex": "classes15.dex",
+        "fields": 3,
+        "methods": 12,
+        "name": "com.zipow.videobox.view.sip.voicemail.encryption.data.o",
+        "superclass": "com.zipow.videobox.view.sip.voicemail.encryption.data.b"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/sip/voicemail/encryption/data/p;",
+        "dex": "classes15.dex",
+        "fields": 3,
+        "methods": 12,
+        "name": "com.zipow.videobox.view.sip.voicemail.encryption.data.p",
+        "superclass": "com.zipow.videobox.view.sip.voicemail.encryption.data.b"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/sip/voicemail/encryption/data/q;",
+        "dex": "classes15.dex",
+        "fields": 2,
+        "methods": 9,
+        "name": "com.zipow.videobox.view.sip.voicemail.encryption.data.q",
+        "superclass": "com.zipow.videobox.view.sip.voicemail.encryption.data.b"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/sip/voicemail/encryption/data/r;",
+        "dex": "classes15.dex",
+        "fields": 6,
+        "methods": 17,
+        "name": "com.zipow.videobox.view.sip.voicemail.encryption.data.r",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/sip/voicemail/encryption/data/r$a;",
+        "dex": "classes15.dex",
+        "fields": 0,
+        "methods": 5,
+        "name": "com.zipow.videobox.view.sip.voicemail.encryption.data.r$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/sip/voicemail/encryption/data/s;",
+        "dex": "classes15.dex",
+        "fields": 9,
+        "methods": 25,
+        "name": "com.zipow.videobox.view.sip.voicemail.encryption.data.s",
+        "superclass": "com.zipow.videobox.view.sip.voicemail.encryption.data.e"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/sip/voicemail/encryption/data/s$a;",
+        "dex": "classes15.dex",
+        "fields": 0,
+        "methods": 5,
+        "name": "com.zipow.videobox.view.sip.voicemail.encryption.data.s$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/sip/voicemail/encryption/data/t;",
+        "dex": "classes15.dex",
+        "fields": 6,
+        "methods": 18,
+        "name": "com.zipow.videobox.view.sip.voicemail.encryption.data.t",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/sip/voicemail/encryption/data/u;",
+        "dex": "classes15.dex",
+        "fields": 19,
+        "methods": 43,
+        "name": "com.zipow.videobox.view.sip.voicemail.encryption.data.u",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/sip/voicemail/encryption/data/v;",
+        "dex": "classes15.dex",
+        "fields": 7,
+        "methods": 21,
+        "name": "com.zipow.videobox.view.sip.voicemail.encryption.data.v",
+        "superclass": "com.zipow.videobox.view.sip.voicemail.encryption.data.e"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/sip/voicemail/encryption/data/v$a;",
+        "dex": "classes15.dex",
+        "fields": 0,
+        "methods": 5,
+        "name": "com.zipow.videobox.view.sip.voicemail.encryption.data.v$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/sip/voicemail/encryption/data/w;",
+        "dex": "classes15.dex",
+        "fields": 7,
+        "methods": 21,
+        "name": "com.zipow.videobox.view.sip.voicemail.encryption.data.w",
+        "superclass": "com.zipow.videobox.view.sip.voicemail.encryption.data.e"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/sip/voicemail/encryption/data/w$a;",
+        "dex": "classes15.dex",
+        "fields": 0,
+        "methods": 5,
+        "name": "com.zipow.videobox.view.sip.voicemail.encryption.data.w$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/sip/voicemail/encryption/data/x;",
+        "dex": "classes15.dex",
+        "fields": 4,
+        "methods": 5,
+        "name": "com.zipow.videobox.view.sip.voicemail.encryption.data.x",
+        "superclass": "java.lang.Object"
+      }
+    ],
+    "classes_total": 107609,
+    "dex_files": [
+      "classes.dex",
+      "classes2.dex",
+      "classes3.dex",
+      "classes4.dex",
+      "classes5.dex",
+      "classes6.dex",
+      "classes7.dex",
+      "classes8.dex",
+      "classes9.dex",
+      "classes10.dex",
+      "classes11.dex",
+      "classes12.dex",
+      "classes13.dex",
+      "classes14.dex",
+      "classes15.dex"
+    ],
+    "matches": 308,
+    "query": "com.zipow.videobox.view.sip"
+  },
+  "summary": "308 of 107609 classes match \"com.zipow.videobox.view.sip\" in 15 DEX file(s); showing 150.",
+  "confidence": "observed",
+  "authority": "original-files",
+  "environment": {
+    "clean_room": false,
+    "engine": "builtin",
+    "engine_version": "0.5.0",
+    "host": "windows-x86_64"
+  },
+  "limitations": [],
+  "coverage": {
+    "status": "partial",
+    "examined": 150,
+    "total": 308,
+    "next_offset": 150
+  },
+  "locations": [
+    {
+      "kind": "path",
+      "value": "C:\\Zoom-Rust\\Zoom-APK\\base.apk"
+    }
+  ],
+  "links": []
+}

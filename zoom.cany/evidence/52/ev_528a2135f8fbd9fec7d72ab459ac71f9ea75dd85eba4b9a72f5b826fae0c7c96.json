@@ -1,0 +1,494 @@
+{
+  "id": "ev_528a2135f8fbd9fec7d72ab459ac71f9ea75dd85eba4b9a72f5b826fae0c7c96",
+  "subject": {
+    "kind": "apk",
+    "sha256": "cf02c3f65de432ddced6a67125c0cb82452e6869cc58757ea5e6a181217b0cb2",
+    "name": "base.apk"
+  },
+  "operation": "android_class_show",
+  "params": {
+    "class_name": "us.zoom.component.businessline.meeting.ZmMeetingService",
+    "path": "C:\\Zoom-Rust\\Zoom-APK\\base.apk"
+  },
+  "result": {
+    "access": [
+      "public"
+    ],
+    "annotations": [
+      "Landroidx/compose/runtime/internal/StabilityInferred; (build)",
+      "Ldalvik/annotation/MemberClasses; (system)",
+      "Lkotlin/Metadata; (runtime)"
+    ],
+    "descriptor": "Lus/zoom/component/businessline/meeting/ZmMeetingService;",
+    "dex": "classes13.dex",
+    "fields": [
+      {
+        "access": [
+          "public",
+          "static",
+          "final"
+        ],
+        "kind": "static",
+        "name": "c",
+        "reference": "Lus/zoom/component/businessline/meeting/ZmMeetingService;->c:Lus/zoom/component/businessline/meeting/ZmMeetingService$a;",
+        "type": "us.zoom.component.businessline.meeting.ZmMeetingService$a"
+      },
+      {
+        "access": [
+          "public",
+          "static",
+          "final"
+        ],
+        "kind": "static",
+        "name": "d",
+        "reference": "Lus/zoom/component/businessline/meeting/ZmMeetingService;->d:I",
+        "type": "int"
+      },
+      {
+        "access": [
+          "private",
+          "static",
+          "final"
+        ],
+        "kind": "static",
+        "name": "e",
+        "reference": "Lus/zoom/component/businessline/meeting/ZmMeetingService;->e:Ljava/lang/String;",
+        "type": "java.lang.String"
+      },
+      {
+        "access": [
+          "private",
+          "static",
+          "final"
+        ],
+        "kind": "static",
+        "name": "f",
+        "reference": "Lus/zoom/component/businessline/meeting/ZmMeetingService;->f:Ljava/lang/String;",
+        "type": "java.lang.String"
+      },
+      {
+        "access": [
+          "private",
+          "final"
+        ],
+        "kind": "instance",
+        "name": "a",
+        "reference": "Lus/zoom/component/businessline/meeting/ZmMeetingService;->a:Lus/zoom/component/blbase/blcore/c;",
+        "type": "us.zoom.component.blbase.blcore.c"
+      },
+      {
+        "access": [
+          "private"
+        ],
+        "kind": "instance",
+        "name": "b",
+        "reference": "Lus/zoom/component/businessline/meeting/ZmMeetingService;->b:Z",
+        "type": "boolean"
+      }
+    ],
+    "interfaces": [],
+    "methods": [
+      {
+        "access": [
+          "static",
+          "constructor"
+        ],
+        "code_units": 8,
+        "kind": "direct",
+        "name": "<clinit>",
+        "overload_index": 0,
+        "reference": "Lus/zoom/component/businessline/meeting/ZmMeetingService;-><clinit>()V",
+        "registers": 1,
+        "signature": "static void <clinit>()",
+        "try_blocks": 0
+      },
+      {
+        "access": [
+          "public",
+          "constructor"
+        ],
+        "code_units": 23,
+        "kind": "direct",
+        "name": "<init>",
+        "overload_index": 0,
+        "reference": "Lus/zoom/component/businessline/meeting/ZmMeetingService;-><init>()V",
+        "registers": 4,
+        "signature": "public void <init>()",
+        "try_blocks": 0
+      },
+      {
+        "access": [
+          "public",
+          "static",
+          "final"
+        ],
+        "code_units": 4,
+        "kind": "direct",
+        "name": "a",
+        "overload_index": 0,
+        "reference": "Lus/zoom/component/businessline/meeting/ZmMeetingService;->a(Lus/zoom/component/businessline/meeting/ZmMeetingService;Landroid/content/ComponentName;Landroid/os/IBinder;)V",
+        "registers": 3,
+        "signature": "public static final void a(us.zoom.component.businessline.meeting.ZmMeetingService, android.content.ComponentName, android.os.IBinder)",
+        "try_blocks": 0
+      },
+      {
+        "access": [
+          "public",
+          "static",
+          "final",
+          "synthetic"
+        ],
+        "code_units": 4,
+        "kind": "direct",
+        "name": "b",
+        "overload_index": 0,
+        "reference": "Lus/zoom/component/businessline/meeting/ZmMeetingService;->b(Lus/zoom/component/businessline/meeting/ZmMeetingService;Landroid/content/ComponentName;)V",
+        "registers": 2,
+        "signature": "public static final synthetic void b(us.zoom.component.businessline.meeting.ZmMeetingService, android.content.ComponentName)",
+        "try_blocks": 0
+      },
+      {
+        "access": [
+          "private",
+          "final"
+        ],
+        "code_units": 62,
+        "kind": "direct",
+        "name": "c",
+        "overload_index": 0,
+        "reference": "Lus/zoom/component/businessline/meeting/ZmMeetingService;->c(Z)V",
+        "registers": 4,
+        "signature": "private final void c(boolean)",
+        "try_blocks": 1
+      },
+      {
+        "access": [
+          "private",
+          "final"
+        ],
+        "code_units": 65,
+        "kind": "direct",
+        "name": "d",
+        "overload_index": 0,
+        "reference": "Lus/zoom/component/businessline/meeting/ZmMeetingService;->d(Z)V",
+        "registers": 5,
+        "signature": "private final void d(boolean)",
+        "try_blocks": 1
+      },
+      {
+        "access": [
+          "private",
+          "final"
+        ],
+        "code_units": 56,
+        "kind": "direct",
+        "name": "e",
+        "overload_index": 0,
+        "reference": "Lus/zoom/component/businessline/meeting/ZmMeetingService;->e()V",
+        "registers": 4,
+        "signature": "private final void e()",
+        "try_blocks": 1
+      },
+      {
+        "access": [
+          "private",
+          "final"
+        ],
+        "code_units": 215,
+        "kind": "direct",
+        "name": "f",
+        "overload_index": 0,
+        "reference": "Lus/zoom/component/businessline/meeting/ZmMeetingService;->f(Ljava/lang/String;Ljava/lang/String;ILjava/util/List;)V",
+        "registers": 16,
+        "signature": "private final void f(java.lang.String, java.lang.String, int, java.util.List)",
+        "try_blocks": 0
+      },
+      {
+        "access": [
+          "private",
+          "final"
+        ],
+        "code_units": 11,
+        "kind": "direct",
+        "name": "g",
+        "overload_index": 0,
+        "reference": "Lus/zoom/component/businessline/meeting/ZmMeetingService;->g()V",
+        "registers": 4,
+        "signature": "private final void g()",
+        "try_blocks": 0
+      },
+      {
+        "access": [
+          "private",
+          "final"
+        ],
+        "code_units": 66,
+        "kind": "direct",
+        "name": "h",
+        "overload_index": 0,
+        "reference": "Lus/zoom/component/businessline/meeting/ZmMeetingService;->h(ZLandroid/os/Bundle;)V",
+        "registers": 6,
+        "signature": "private final void h(boolean, android.os.Bundle)",
+        "try_blocks": 0
+      },
+      {
+        "access": [
+          "private",
+          "final"
+        ],
+        "code_units": 92,
+        "kind": "direct",
+        "name": "i",
+        "overload_index": 0,
+        "reference": "Lus/zoom/component/businessline/meeting/ZmMeetingService;->i()V",
+        "registers": 5,
+        "signature": "private final void i()",
+        "try_blocks": 0
+      },
+      {
+        "access": [
+          "private",
+          "final"
+        ],
+        "code_units": 2,
+        "kind": "direct",
+        "name": "l",
+        "overload_index": 0,
+        "reference": "Lus/zoom/component/businessline/meeting/ZmMeetingService;->l()I",
+        "registers": 2,
+        "signature": "private final int l()",
+        "try_blocks": 0
+      },
+      {
+        "access": [
+          "private",
+          "final"
+        ],
+        "code_units": 139,
+        "kind": "direct",
+        "name": "m",
+        "overload_index": 0,
+        "reference": "Lus/zoom/component/businessline/meeting/ZmMeetingService;->m()Landroid/app/Notification;",
+        "registers": 11,
+        "signature": "private final android.app.Notification m()",
+        "try_blocks": 0
+      },
+      {
+        "access": [
+          "private",
+          "final"
+        ],
+        "code_units": 13,
+        "kind": "direct",
+        "name": "n",
+        "overload_index": 0,
+        "reference": "Lus/zoom/component/businessline/meeting/ZmMeetingService;->n(Landroid/content/Context;)Z",
+        "registers": 4,
+        "signature": "private final boolean n(android.content.Context)",
+        "try_blocks": 0
+      },
+      {
+        "access": [
+          "private",
+          "final"
+        ],
+        "code_units": 4,
+        "kind": "direct",
+        "name": "o",
+        "overload_index": 0,
+        "reference": "Lus/zoom/component/businessline/meeting/ZmMeetingService;->o(Landroid/content/ComponentName;Landroid/os/IBinder;)V",
+        "registers": 3,
+        "signature": "private final void o(android.content.ComponentName, android.os.IBinder)",
+        "try_blocks": 0
+      },
+      {
+        "access": [
+          "private",
+          "final"
+        ],
+        "code_units": 7,
+        "kind": "direct",
+        "name": "p",
+        "overload_index": 0,
+        "reference": "Lus/zoom/component/businessline/meeting/ZmMeetingService;->p(Landroid/content/ComponentName;)V",
+        "registers": 2,
+        "signature": "private final void p(android.content.ComponentName)",
+        "try_blocks": 0
+      },
+      {
+        "access": [
+          "private",
+          "final"
+        ],
+        "code_units": 4,
+        "kind": "direct",
+        "name": "q",
+        "overload_index": 0,
+        "reference": "Lus/zoom/component/businessline/meeting/ZmMeetingService;->q(Ljava/lang/String;)V",
+        "registers": 2,
+        "signature": "private final void q(java.lang.String)",
+        "try_blocks": 0
+      },
+      {
+        "access": [
+          "protected"
+        ],
+        "code_units": 18,
+        "kind": "virtual",
+        "name": "j",
+        "overload_index": 0,
+        "reference": "Lus/zoom/component/businessline/meeting/ZmMeetingService;->j()V",
+        "registers": 3,
+        "signature": "protected void j()",
+        "try_blocks": 0
+      },
+      {
+        "access": [
+          "protected",
+          "final"
+        ],
+        "code_units": 56,
+        "kind": "virtual",
+        "name": "k",
+        "overload_index": 0,
+        "reference": "Lus/zoom/component/businessline/meeting/ZmMeetingService;->k()I",
+        "registers": 5,
+        "signature": "protected final int k()",
+        "try_blocks": 0
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "code_units": 9,
+        "kind": "virtual",
+        "name": "onBind",
+        "overload_index": 0,
+        "reference": "Lus/zoom/component/businessline/meeting/ZmMeetingService;->onBind(Landroid/content/Intent;)Landroid/os/IBinder;",
+        "registers": 2,
+        "signature": "public android.os.IBinder onBind(android.content.Intent)",
+        "try_blocks": 0
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "code_units": 81,
+        "kind": "virtual",
+        "name": "onCreate",
+        "overload_index": 0,
+        "reference": "Lus/zoom/component/businessline/meeting/ZmMeetingService;->onCreate()V",
+        "registers": 8,
+        "signature": "public void onCreate()",
+        "try_blocks": 0
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "code_units": 13,
+        "kind": "virtual",
+        "name": "onDestroy",
+        "overload_index": 0,
+        "reference": "Lus/zoom/component/businessline/meeting/ZmMeetingService;->onDestroy()V",
+        "registers": 1,
+        "signature": "public void onDestroy()",
+        "try_blocks": 0
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "code_units": 232,
+        "kind": "virtual",
+        "name": "onStartCommand",
+        "overload_index": 0,
+        "reference": "Lus/zoom/component/businessline/meeting/ZmMeetingService;->onStartCommand(Landroid/content/Intent;II)I",
+        "registers": 9,
+        "signature": "public int onStartCommand(android.content.Intent, int, int)",
+        "try_blocks": 0
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "code_units": 79,
+        "kind": "virtual",
+        "name": "onTaskRemoved",
+        "overload_index": 0,
+        "reference": "Lus/zoom/component/businessline/meeting/ZmMeetingService;->onTaskRemoved(Landroid/content/Intent;)V",
+        "registers": 6,
+        "signature": "public void onTaskRemoved(android.content.Intent)",
+        "try_blocks": 0
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "code_units": 8,
+        "kind": "virtual",
+        "name": "onUnbind",
+        "overload_index": 0,
+        "reference": "Lus/zoom/component/businessline/meeting/ZmMeetingService;->onUnbind(Landroid/content/Intent;)Z",
+        "registers": 2,
+        "signature": "public boolean onUnbind(android.content.Intent)",
+        "try_blocks": 0
+      },
+      {
+        "access": [
+          "protected"
+        ],
+        "code_units": 30,
+        "kind": "virtual",
+        "name": "r",
+        "overload_index": 0,
+        "reference": "Lus/zoom/component/businessline/meeting/ZmMeetingService;->r()V",
+        "registers": 3,
+        "signature": "protected void r()",
+        "try_blocks": 1
+      },
+      {
+        "access": [
+          "protected"
+        ],
+        "code_units": 42,
+        "kind": "virtual",
+        "name": "s",
+        "overload_index": 0,
+        "reference": "Lus/zoom/component/businessline/meeting/ZmMeetingService;->s()V",
+        "registers": 4,
+        "signature": "protected void s()",
+        "try_blocks": 0
+      }
+    ],
+    "name": "us.zoom.component.businessline.meeting.ZmMeetingService",
+    "source_file": "ZmMeetingService.kt",
+    "superclass": "Landroid/app/Service;"
+  },
+  "summary": "us.zoom.component.businessline.meeting.ZmMeetingService (classes13.dex) extends android.app.Service: 6 fields, 27 methods, from ZmMeetingService.kt.",
+  "confidence": "observed",
+  "authority": "original-files",
+  "environment": {
+    "clean_room": false,
+    "engine": "builtin",
+    "engine_version": "0.5.0",
+    "host": "windows-x86_64"
+  },
+  "limitations": [],
+  "coverage": {
+    "status": "complete",
+    "examined": 1,
+    "total": 1
+  },
+  "locations": [
+    {
+      "kind": "path",
+      "value": "C:\\Zoom-Rust\\Zoom-APK\\base.apk"
+    },
+    {
+      "kind": "class",
+      "value": "Lus/zoom/component/businessline/meeting/ZmMeetingService;"
+    }
+  ],
+  "links": []
+}
