@@ -366,6 +366,56 @@ async fn moderation_is_enforced_over_http_and_fans_out() {
         .await
         .unwrap();
     assert_eq!(state.status(), 403);
+
+    // ADR-0017: the removal holds against a rejoin. The join path is the WS
+    // upgrade (an HTTP GET that is refused before any socket opens), and the
+    // refusal names the reason rather than the generic lock.
+    let refused = connect_ws(&ws_url, &host_cookie).await;
+    assert!(
+        refused.is_err(),
+        "a removed member must not rejoin: the upgrade was allowed"
+    );
+
+    // The removal is per-user: a newcomer is unaffected. (Unlock first —
+    // the lock from earlier would refuse them for the other reason.)
+    let unlocked = guest_client
+        .post(format!("{}/api/rooms/{room_id}/lock", server.base))
+        .header("cookie", &guest_cookie)
+        .json(&json!({ "locked": false }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unlocked.status(), 200);
+    let (_c4, cookie4) = register(&server.base, "newcomer").await;
+    let mut newcomer_ws = connect_ws(&ws_url, &cookie4).await.unwrap();
+    assert_eq!(next_json(&mut newcomer_ws).await["you"]["role"], "guest");
+
+    // Only the host's explicit allow-back clears it — and the cleared user
+    // rejoins as a fresh guest seat (the old co-host appointment ended with
+    // the removal).
+    let allowed = guest_client
+        .post(format!("{}/api/rooms/{room_id}/allow-back", server.base))
+        .header("cookie", &guest_cookie)
+        .json(&json!({ "user_id": "hostuser" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(allowed.status(), 200);
+    let mut ex_host = connect_ws(&ws_url, &host_cookie).await.unwrap();
+    let joined = next_json(&mut ex_host).await;
+    assert_eq!(joined["you"]["role"], "guest", "a fresh seat after allow-back");
+
+    // The lock is a separate fact and still holds; restore it for the final
+    // read so the persisted-shape assertions stay as they were.
+    let relocked = guest_client
+        .post(format!("{}/api/rooms/{room_id}/lock", server.base))
+        .header("cookie", &guest_cookie)
+        .json(&json!({ "locked": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(relocked.status(), 200);
+
     let state: serde_json::Value = guest_client
         .get(format!("{}/api/rooms/{room_id}/state", server.base))
         .header("cookie", &guest_cookie)

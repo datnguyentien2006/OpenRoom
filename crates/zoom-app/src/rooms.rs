@@ -101,6 +101,11 @@ pub enum RoomEvent {
         room_id: String,
         user: UserId,
     },
+    /// The host cleared a removal (ADR-0017); the user may join again.
+    AllowedBack {
+        room_id: String,
+        user: UserId,
+    },
     HostChanged {
         room_id: String,
         host: UserId,
@@ -214,6 +219,10 @@ struct WireRoom {
     deadline_ms: Option<i64>,
     cap: u32,
     locked: bool,
+    /// Users the host removed (ADR-0017); default keeps pre-2a stores
+    /// loadable — a store without the field reads as "no one was removed".
+    #[serde(default)]
+    removed: Vec<String>,
     ended_by: Option<String>,
 }
 
@@ -270,6 +279,7 @@ impl WireRoom {
             deadline_ms: s.deadline.map(to_ms),
             cap: s.cap,
             locked: s.locked,
+            removed: s.removed.iter().map(|u| u.as_str().to_string()).collect(),
             ended_by: s.ended_by.map(|r| match r {
                 EndReason::Host => "host".to_string(),
                 EndReason::Expired => "expired".to_string(),
@@ -351,6 +361,7 @@ impl WireRoom {
             deadline: self.deadline_ms.map(from_ms),
             cap: self.cap,
             locked: self.locked,
+            removed: self.removed.into_iter().map(UserId::new).collect(),
             ended_by,
         })
     }
@@ -565,6 +576,25 @@ impl RoomService {
         room.remove(by, target)?;
         self.persist(&rooms)?;
         Ok(RoomEvent::Removed {
+            room_id: room_id.to_string(),
+            user: target.clone(),
+        })
+    }
+
+    /// Host-only. Clear a removal (ADR-0017): the user may join again.
+    pub fn allow_back(
+        &self,
+        room_id: &str,
+        by: &UserId,
+        target: &UserId,
+    ) -> Result<RoomEvent, RoomServiceError> {
+        let mut rooms = self.rooms.lock().unwrap();
+        let Some(room) = rooms.get_mut(room_id) else {
+            return Err(RoomServiceError::NoSuchRoom);
+        };
+        room.allow_back(by, target)?;
+        self.persist(&rooms)?;
+        Ok(RoomEvent::AllowedBack {
             room_id: room_id.to_string(),
             user: target.clone(),
         })

@@ -135,6 +135,9 @@ pub enum RoomError {
     },
     /// The target of a moderation action is not in this room.
     NoSuchParticipant,
+    /// This user was removed from the room by the host and may not return
+    /// unless the host allows it back (ADR-0017).
+    Removed,
 }
 
 impl std::fmt::Display for RoomError {
@@ -148,6 +151,7 @@ impl std::fmt::Display for RoomError {
             Self::Refused => f.write_str("admission refused"),
             Self::NotPermitted { action } => write!(f, "not permitted: {action}"),
             Self::NoSuchParticipant => f.write_str("no such participant"),
+            Self::Removed => f.write_str("removed from this room by the host"),
         }
     }
 }
@@ -171,6 +175,9 @@ pub struct Room {
     cap: u32,
     /// Locked rooms refuse new joins; the host may always re-enter.
     locked: bool,
+    /// Members the host removed (ADR-0017): refused re-entry until the host
+    /// allows them back. Dies with the room; not a ban on the account.
+    removed: Vec<UserId>,
     ended_by: Option<EndReason>,
 }
 
@@ -188,6 +195,8 @@ pub struct RoomSnapshot {
     /// The meeting's seat count, fixed at creation (ADR-0015).
     pub cap: u32,
     pub locked: bool,
+    /// Members removed by the host (ADR-0017), persisted with the room.
+    pub removed: Vec<UserId>,
     pub ended_by: Option<EndReason>,
 }
 
@@ -209,6 +218,7 @@ impl Room {
             deadline: limits.max_meeting_duration.and_then(|d| now.checked_add(d)),
             cap: limits.max_room_participants,
             locked: false,
+            removed: Vec::new(),
             ended_by: None,
         }
     }
@@ -303,6 +313,12 @@ impl Room {
         // new.
         if let Some(i) = self.participants.iter().position(|p| &p.user == &user) {
             return Ok(&mut self.participants[i]);
+        }
+        // A removed member is refused before every other check: no passcode,
+        // lock state or seat count re-admits them — only the host's explicit
+        // allow-back clears it (ADR-0017).
+        if self.removed.iter().any(|r| r == &user) {
+            return Err(RoomError::Removed);
         }
         // A lock is about *new* people. The host keeps the key to their own
         // room, which is what makes lock-then-reconnect survivable.
@@ -424,14 +440,38 @@ impl Room {
         Ok(())
     }
 
-    /// Remove another participant from the room.
+    /// Remove another participant from the room. The seat ends and the user
+    /// is tombstoned: rejoin is refused until the host allows them back
+    /// (ADR-0017).
     pub fn remove(&mut self, by: &UserId, target: &UserId) -> Result<(), RoomError> {
         if self.state == RoomState::Ended {
             return Err(RoomError::RoomEnded);
         }
         self.may_moderate(by, target, "remove")?;
         self.participants.retain(|p| &p.user != target);
+        if !self.removed.contains(target) {
+            self.removed.push(target.clone());
+        }
         Ok(())
+    }
+
+    /// Host-only. Clear a removal so the user can join again. The target need
+    /// not be seated (they are not — that is the point); the host role is
+    /// checked directly because `may_moderate` reasons about seated targets.
+    pub fn allow_back(&mut self, by: &UserId, target: &UserId) -> Result<(), RoomError> {
+        if self.state == RoomState::Ended {
+            return Err(RoomError::RoomEnded);
+        }
+        if self.role_of(by) != Some(Role::Host) {
+            return Err(RoomError::NotPermitted { action: "allow back" });
+        }
+        match self.removed.iter().position(|r| r == target) {
+            Some(i) => {
+                self.removed.remove(i);
+                Ok(())
+            }
+            None => Err(RoomError::NoSuchParticipant),
+        }
     }
 
     /// Hand the meeting over. Host only; the previous host becomes a co-host
@@ -537,6 +577,7 @@ impl Room {
             deadline: self.deadline,
             cap: self.cap,
             locked: self.locked,
+            removed: self.removed.clone(),
             ended_by: self.ended_by,
         }
     }
@@ -555,6 +596,7 @@ impl Room {
             deadline: s.deadline,
             cap: s.cap,
             locked: s.locked,
+            removed: s.removed,
             ended_by: s.ended_by,
         }
     }
@@ -996,6 +1038,52 @@ mod tests {
         r.remove(&UserId::new("host"), &UserId::new("guest2"))
             .unwrap();
         assert!(r.participant(&UserId::new("guest2")).is_none());
+    }
+
+    #[test]
+    fn a_removed_member_cannot_rejoin_until_allowed_back() {
+        let mut r = seated();
+        r.remove(&UserId::new("host"), &UserId::new("guest")).unwrap();
+        assert!(r.participant(&UserId::new("guest")).is_none());
+
+        // The tombstone, not the lock or the cap, is what refuses them: an
+        // open, unlocked, half-empty room still says no.
+        assert_eq!(
+            join(&mut r, "guest", 110),
+            Err(RoomError::Removed),
+            "a removed member must not be re-admitted as a fresh join"
+        );
+
+        // The host's explicit allow-back clears it, and the rejoin is a fresh
+        // guest seat (the seat ended with the removal — ADR-0016's rule).
+        r.allow_back(&UserId::new("host"), &UserId::new("guest")).unwrap();
+        join(&mut r, "guest", 120).unwrap();
+        let p = r.participant(&UserId::new("guest")).unwrap();
+        assert_eq!(p.role, Role::Guest);
+        assert!(!p.host_muted, "a fresh seat, not the old one");
+    }
+
+    #[test]
+    fn allow_back_is_host_only_and_names_unknown_targets() {
+        let mut r = seated();
+        r.remove(&UserId::new("host"), &UserId::new("guest")).unwrap();
+
+        // A co-host may remove guests but may not clear a removal (ADR-0017:
+        // host action, explicitly).
+        r.set_co_host(&UserId::new("host"), &UserId::new("guest2"), true)
+            .unwrap();
+        assert_eq!(
+            r.allow_back(&UserId::new("guest2"), &UserId::new("guest")),
+            Err(RoomError::NotPermitted { action: "allow back" })
+        );
+
+        // Allowing back someone who was never removed is an input error, not
+        // a silent success.
+        assert_eq!(
+            r.allow_back(&UserId::new("host"), &UserId::new("never_there")),
+            Err(RoomError::NoSuchParticipant)
+        );
+        assert!(r.participant(&UserId::new("never_there")).is_none());
     }
 
     #[test]

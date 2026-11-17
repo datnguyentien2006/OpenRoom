@@ -1,10 +1,10 @@
 # ADR-0017 — A removed member may not rejoin; removal is for the meeting's lifetime
 
-**Status:** accepted as the default decision (2026-11-18); **not yet implemented** — see
-"Current behaviour" below
+**Status:** accepted and implemented (2026-11-18)
 **Decision owner:** the operator (Phase 2a review, item 5)
 **Related:** ADR-0015 (capacity fixed at creation), ADR-0016 (a seat is the
-membership), `crates/zoom-domain/src/room.rs` (`Room::remove`).
+membership), `crates/zoom-domain/src/room.rs` (`Room::remove`,
+`Room::allow_back`).
 
 ## Context
 
@@ -36,29 +36,36 @@ The tombstone dies with the room (a re-created room id space or a new meeting
 is a clean slate). It is not a ban on the account: the user can join other
 meetings, and the same user is welcome in the next meeting the same host opens.
 
-## Current behaviour (the gap this ADR records)
+## Implementation and evidence
 
-Today `Room::remove` drops the participant (`participants.retain(...)`) and
-records nothing: a removed member who rejoins gets a fresh guest seat exactly
-like any newcomer, subject to the lock and the cap. The restart tests pin
-re-attach for *seated* members only (ADR-0016); no test claims removal
-survives a rejoin, because today it does not. Implementation is a small,
-self-contained change (tombstone + join check + persistence round-trip + a
-domain test and a moderation e2e case); it is deliberately not bundled into
-this documentation change so the decision and the code land as separate,
-reviewable steps.
+`Room::remove` seats the tombstone (`removed: Vec<UserId>` on the room, keyed
+by user identity, persisted with the room); `Room::join` checks it immediately
+after the re-attach branch and before the lock, passcode and cap checks, so no
+other admission rule re-admits the user. `Room::allow_back` is host-only (the
+`may_moderate` matrix reasons about seated targets, which the removed user is
+not) and clears the entry. `POST /api/rooms/{id}/allow-back` is the host
+control; the UI does not surface it yet — the roster has no view of removed
+members, so it is an API control until one exists.
 
-## Consequences
+| rule | test |
+|---|---|
+| remove then rejoin is refused (`Removed`), allow-back re-admits as a fresh guest | `zoom-domain::room::tests::a_removed_member_cannot_rejoin_until_allowed_back` |
+| allow-back is host-only; unknown targets are an input error | `zoom-domain::room::tests::allow_back_is_host_only_and_names_unknown_targets` |
+| refusal holds on the WS/HTTP join path, newcomers unaffected, allow-back readmits | `zoom-http::tests::smoke::moderation_is_enforced_over_http_and_fans_out` (ADR-0017 section) |
+| refusal survives a real-process restart; allow-back after it | `zoomd::tests::restart::a_removal_survives_a_restart_until_the_host_allows_back` |
+| a removed publisher's media session is torn down, nothing forwarded | `zoom-media::tests::enforcement::a_removed_publisher_session_is_torn_down_and_forwarding_stops` (the HTTP remove handler calls the same `drop_label`) |
+| old stores without the field load as "no removals" | `#[serde(default)]` on `WireRoom::removed` |
 
-**Good** — the moderation story is coherent: the remove button does what the
-UI implies, and a locked room plus removal covers the "eject and keep out"
-case without a separate ban feature.
+**Good** — the moderation story is coherent: the remove button does what the UI
+implies, and a locked room plus removal covers the "eject and keep out" case
+without a separate ban feature.
 
-**Costs / risks** — the tombstone is per-room state that outlives the seat,
-so persistence gains a field (snapshot format change — the reader must accept
-snapshots without it, since the deadline design already tolerates). A host who
-removes in error needs the future "allow back" action; until it exists, the
-workaround is ending the meeting and opening a new one.
+**Costs / risks** — the tombstone is per-room state that outlives the seat, so
+the snapshot gained a field (defaulting keeps pre-2a stores loadable). A host
+who removes in error has no UI for allow-back yet; the workaround is the API
+call or ending the meeting. A removed member's rejoin attempt fails at the WS
+handshake, which the browser cannot show a distinct reason for — the lobby
+surfaces a generic connect failure, not "removed by the host".
 
 ## Revisit triggers
 
