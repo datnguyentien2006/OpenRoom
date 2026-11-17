@@ -1,0 +1,506 @@
+[
+  {
+    "state": "auth",
+    "viewport": "phone",
+    "theme": "light",
+    "file": "auth.phone.light.png"
+  },
+  {
+    "state": "auth-error",
+    "viewport": "phone",
+    "theme": "light",
+    "file": "auth-error.phone.light.png"
+  },
+  {
+    "state": "home",
+    "viewport": "phone",
+    "theme": "light",
+    "file": "home.phone.light.png"
+  },
+  {
+    "state": "prejoin",
+    "viewport": "phone",
+    "theme": "light",
+    "file": "prejoin.phone.light.png"
+  },
+  {
+    "state": "prejoin-camera-off",
+    "viewport": "phone",
+    "theme": "light",
+    "file": "prejoin-camera-off.phone.light.png"
+  },
+  {
+    "state": "meeting-solo",
+    "viewport": "phone",
+    "theme": "light",
+    "file": "meeting-solo.phone.light.png"
+  },
+  {
+    "state": "meeting-two",
+    "viewport": "phone",
+    "theme": "light",
+    "file": "meeting-two.phone.light.png"
+  },
+  {
+    "state": "meeting-speaker",
+    "viewport": "phone",
+    "theme": "light",
+    "file": "meeting-speaker.phone.light.png"
+  },
+  {
+    "state": "meeting-people",
+    "viewport": "phone",
+    "theme": "light",
+    "file": "meeting-people.phone.light.png"
+  },
+  {
+    "state": "meeting-more",
+    "viewport": "phone",
+    "theme": "light",
+    "file": "meeting-more.phone.light.png"
+  },
+  {
+    "state": "meeting-leave",
+    "viewport": "phone",
+    "theme": "light",
+    "file": "meeting-leave.phone.light.png"
+  },
+  {
+    "state": "settings",
+    "viewport": "phone",
+    "theme": "light",
+    "file": "settings.phone.light.png"
+  },
+  {
+    "state": "prejoin-capture-failed",
+    "viewport": "phone",
+    "theme": "light",
+    "file": "prejoin-capture-failed.phone.light.png"
+  },
+  {
+    "state": "meeting-capture-failed",
+    "viewport": "phone",
+    "theme": "light",
+    "file": "meeting-capture-failed.phone.light.png"
+  },
+  {
+    "state": "auth",
+    "viewport": "phone",
+    "theme": "dark",
+    "file": "auth.phone.dark.png"
+  },
+  {
+    "state": "auth-error",
+    "viewport": "phone",
+    "theme": "dark",
+    "file": "auth-error.phone.dark.png"
+  },
+  {
+    "state": "home",
+    "viewport": "phone",
+    "theme": "dark",
+    "file": "home.phone.dark.png"
+  },
+  {
+    "state": "prejoin",
+    "viewport": "phone",
+    "theme": "dark",
+    "file": "prejoin.phone.dark.png"
+  },
+  {
+    "state": "prejoin-camera-off",
+    "viewport": "phone",
+    "theme": "dark",
+    "file": "prejoin-camera-off.phone.dark.png"
+  },
+  {
+    "state": "meeting-solo",
+    "viewport": "phone",
+    "theme": "dark",
+    "file": "meeting-solo.phone.dark.png"
+  },
+  {
+    "state": "meeting-two",
+    "viewport": "phone",
+    "theme": "dark",
+    "file": "meeting-two.phone.dark.png"
+  },
+  {
+    "state": "meeting-speaker",
+    "viewport": "phone",
+    "theme": "dark",
+    "file": "meeting-speaker.phone.dark.png"
+  },
+  {
+    "state": "meeting-people",
+    "viewport": "phone",
+    "theme": "dark",
+    "file": "meeting-people.phone.dark.png"
+  },
+  {
+    "state": "meeting-more",
+    "viewport": "phone",
+    "theme": "dark",
+    "file": "meeting-more.phone.dark.png"
+  },
+  {
+    "state": "meeting-leave",
+    "viewport": "phone",
+    "theme": "dark",
+    "file": "meeting-leave.phone.dark.png"
+  },
+  {
+    "state": "settings",
+    "viewport": "phone",
+    "theme": "dark",
+    "file": "settings.phone.dark.png"
+  },
+  {
+    "state": "prejoin-capture-failed",
+    "viewport": "phone",
+    "theme": "dark",
+    "file": "prejoin-capture-failed.phone.dark.png"
+  },
+  {
+    "state": "meeting-capture-failed",
+    "viewport": "phone",
+    "theme": "dark",
+    "file": "meeting-capture-failed.phone.dark.png"
+  },
+  {
+    "state": "auth",
+    "viewport": "tablet",
+    "theme": "light",
+    "file": "auth.tablet.light.png"
+  },
+  {
+    "state": "auth-error",
+    "viewport": "tablet",
+    "theme": "light",
+    "file": "auth-error.tablet.light.png"
+  },
+  {
+    "state": "home",
+    "viewport": "tablet",
+    "theme": "light",
+    "file": "home.tablet.light.png"
+  },
+  {
+    "state": "prejoin",
+    "viewport": "tablet",
+    "theme": "light",
+    "file": "prejoin.tablet.light.png"
+  },
+  {
+    "state": "prejoin-camera-off",
+    "viewport": "tablet",
+    "theme": "light",
+    "file": "prejoin-camera-off.tablet.light.png"
+  },
+  {
+    "state": "meeting-solo",
+    "viewport": "tablet",
+    "theme": "light",
+    "file": "meeting-solo.tablet.light.png"
+  },
+  {
+    "state": "meeting-two",
+    "viewport": "tablet",
+    "theme": "light",
+    "file": "meeting-two.tablet.light.png"
+  },
+  {
+    "state": "meeting-speaker",
+    "viewport": "tablet",
+    "theme": "light",
+    "file": "meeting-speaker.tablet.light.png"
+  },
+  {
+    "state": "meeting-people",
+    "viewport": "tablet",
+    "theme": "light",
+    "file": "meeting-people.tablet.light.png"
+  },
+  {
+    "state": "meeting-more",
+    "viewport": "tablet",
+    "theme": "light",
+    "file": "meeting-more.tablet.light.png"
+  },
+  {
+    "state": "meeting-leave",
+    "viewport": "tablet",
+    "theme": "light",
+    "file": "meeting-leave.tablet.light.png"
+  },
+  {
+    "state": "settings",
+    "viewport": "tablet",
+    "theme": "light",
+    "file": "settings.tablet.light.png"
+  },
+  {
+    "state": "prejoin-capture-failed",
+    "viewport": "tablet",
+    "theme": "light",
+    "file": "prejoin-capture-failed.tablet.light.png"
+  },
+  {
+    "state": "meeting-capture-failed",
+    "viewport": "tablet",
+    "theme": "light",
+    "file": "meeting-capture-failed.tablet.light.png"
+  },
+  {
+    "state": "auth",
+    "viewport": "tablet",
+    "theme": "dark",
+    "file": "auth.tablet.dark.png"
+  },
+  {
+    "state": "auth-error",
+    "viewport": "tablet",
+    "theme": "dark",
+    "file": "auth-error.tablet.dark.png"
+  },
+  {
+    "state": "home",
+    "viewport": "tablet",
+    "theme": "dark",
+    "file": "home.tablet.dark.png"
+  },
+  {
+    "state": "prejoin",
+    "viewport": "tablet",
+    "theme": "dark",
+    "file": "prejoin.tablet.dark.png"
+  },
+  {
+    "state": "prejoin-camera-off",
+    "viewport": "tablet",
+    "theme": "dark",
+    "file": "prejoin-camera-off.tablet.dark.png"
+  },
+  {
+    "state": "meeting-solo",
+    "viewport": "tablet",
+    "theme": "dark",
+    "file": "meeting-solo.tablet.dark.png"
+  },
+  {
+    "state": "meeting-two",
+    "viewport": "tablet",
+    "theme": "dark",
+    "file": "meeting-two.tablet.dark.png"
+  },
+  {
+    "state": "meeting-speaker",
+    "viewport": "tablet",
+    "theme": "dark",
+    "file": "meeting-speaker.tablet.dark.png"
+  },
+  {
+    "state": "meeting-people",
+    "viewport": "tablet",
+    "theme": "dark",
+    "file": "meeting-people.tablet.dark.png"
+  },
+  {
+    "state": "meeting-more",
+    "viewport": "tablet",
+    "theme": "dark",
+    "file": "meeting-more.tablet.dark.png"
+  },
+  {
+    "state": "meeting-leave",
+    "viewport": "tablet",
+    "theme": "dark",
+    "file": "meeting-leave.tablet.dark.png"
+  },
+  {
+    "state": "settings",
+    "viewport": "tablet",
+    "theme": "dark",
+    "file": "settings.tablet.dark.png"
+  },
+  {
+    "state": "prejoin-capture-failed",
+    "viewport": "tablet",
+    "theme": "dark",
+    "file": "prejoin-capture-failed.tablet.dark.png"
+  },
+  {
+    "state": "meeting-capture-failed",
+    "viewport": "tablet",
+    "theme": "dark",
+    "file": "meeting-capture-failed.tablet.dark.png"
+  },
+  {
+    "state": "auth",
+    "viewport": "desktop",
+    "theme": "light",
+    "file": "auth.desktop.light.png"
+  },
+  {
+    "state": "auth-error",
+    "viewport": "desktop",
+    "theme": "light",
+    "file": "auth-error.desktop.light.png"
+  },
+  {
+    "state": "home",
+    "viewport": "desktop",
+    "theme": "light",
+    "file": "home.desktop.light.png"
+  },
+  {
+    "state": "prejoin",
+    "viewport": "desktop",
+    "theme": "light",
+    "file": "prejoin.desktop.light.png"
+  },
+  {
+    "state": "prejoin-camera-off",
+    "viewport": "desktop",
+    "theme": "light",
+    "file": "prejoin-camera-off.desktop.light.png"
+  },
+  {
+    "state": "meeting-solo",
+    "viewport": "desktop",
+    "theme": "light",
+    "file": "meeting-solo.desktop.light.png"
+  },
+  {
+    "state": "meeting-two",
+    "viewport": "desktop",
+    "theme": "light",
+    "file": "meeting-two.desktop.light.png"
+  },
+  {
+    "state": "meeting-speaker",
+    "viewport": "desktop",
+    "theme": "light",
+    "file": "meeting-speaker.desktop.light.png"
+  },
+  {
+    "state": "meeting-people",
+    "viewport": "desktop",
+    "theme": "light",
+    "file": "meeting-people.desktop.light.png"
+  },
+  {
+    "state": "meeting-more",
+    "viewport": "desktop",
+    "theme": "light",
+    "file": "meeting-more.desktop.light.png"
+  },
+  {
+    "state": "meeting-leave",
+    "viewport": "desktop",
+    "theme": "light",
+    "file": "meeting-leave.desktop.light.png"
+  },
+  {
+    "state": "settings",
+    "viewport": "desktop",
+    "theme": "light",
+    "file": "settings.desktop.light.png"
+  },
+  {
+    "state": "prejoin-capture-failed",
+    "viewport": "desktop",
+    "theme": "light",
+    "file": "prejoin-capture-failed.desktop.light.png"
+  },
+  {
+    "state": "meeting-capture-failed",
+    "viewport": "desktop",
+    "theme": "light",
+    "file": "meeting-capture-failed.desktop.light.png"
+  },
+  {
+    "state": "auth",
+    "viewport": "desktop",
+    "theme": "dark",
+    "file": "auth.desktop.dark.png"
+  },
+  {
+    "state": "auth-error",
+    "viewport": "desktop",
+    "theme": "dark",
+    "file": "auth-error.desktop.dark.png"
+  },
+  {
+    "state": "home",
+    "viewport": "desktop",
+    "theme": "dark",
+    "file": "home.desktop.dark.png"
+  },
+  {
+    "state": "prejoin",
+    "viewport": "desktop",
+    "theme": "dark",
+    "file": "prejoin.desktop.dark.png"
+  },
+  {
+    "state": "prejoin-camera-off",
+    "viewport": "desktop",
+    "theme": "dark",
+    "file": "prejoin-camera-off.desktop.dark.png"
+  },
+  {
+    "state": "meeting-solo",
+    "viewport": "desktop",
+    "theme": "dark",
+    "file": "meeting-solo.desktop.dark.png"
+  },
+  {
+    "state": "meeting-two",
+    "viewport": "desktop",
+    "theme": "dark",
+    "file": "meeting-two.desktop.dark.png"
+  },
+  {
+    "state": "meeting-speaker",
+    "viewport": "desktop",
+    "theme": "dark",
+    "file": "meeting-speaker.desktop.dark.png"
+  },
+  {
+    "state": "meeting-people",
+    "viewport": "desktop",
+    "theme": "dark",
+    "file": "meeting-people.desktop.dark.png"
+  },
+  {
+    "state": "meeting-more",
+    "viewport": "desktop",
+    "theme": "dark",
+    "file": "meeting-more.desktop.dark.png"
+  },
+  {
+    "state": "meeting-leave",
+    "viewport": "desktop",
+    "theme": "dark",
+    "file": "meeting-leave.desktop.dark.png"
+  },
+  {
+    "state": "settings",
+    "viewport": "desktop",
+    "theme": "dark",
+    "file": "settings.desktop.dark.png"
+  },
+  {
+    "state": "prejoin-capture-failed",
+    "viewport": "desktop",
+    "theme": "dark",
+    "file": "prejoin-capture-failed.desktop.dark.png"
+  },
+  {
+    "state": "meeting-capture-failed",
+    "viewport": "desktop",
+    "theme": "dark",
+    "file": "meeting-capture-failed.desktop.dark.png"
+  }
+]

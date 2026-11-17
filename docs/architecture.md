@@ -125,7 +125,7 @@ than as fake behaviour (section 7).
 `web/` is TypeScript over the native DOM, no framework (ADR-0013), with an owned
 icon set (ADR-0014). `esbuild` produces three artefacts — `main.js`, `main.css`,
 `index.html` — and `zoomd` serves them from `http.web_dir`. Total shipped size is
-**19.8 KB gzip** (measured by `npm run size`).
+**20.0 KB gzip** (measured by `npm run size`).
 
 Screens: sign-in (`screens/auth`), home with start/join (`screens/home`), a real
 pre-join step with preview and device choice (`screens/prejoin`), the meeting
@@ -170,6 +170,12 @@ These are scope decisions, not omissions by accident:
   See [`perf/p1-gate.md`](perf/p1-gate.md) for the gate table.
 - **A measured UI budget**: `npm run size` prints raw and gzip bytes per artefact
   against the 150 KB gzip ceiling.
+- **A UI audit** over the same build, kept out of the pass/fail gate because it is
+  slow and writes artefacts (`npm run audit`, spec files in `web/e2e/audit/`):
+  every screen and state in three viewports and both themes, captured as
+  screenshots ([`ui/index.md`](ui/index.md)) and analysed with axe-core
+  ([`ui/a11y.md`](ui/a11y.md), currently **no WCAG A/AA violations**), plus the
+  render cost of the tile path ([`perf/ui-render.md`](perf/ui-render.md)).
 
 Every verdict above comes from numbers the page or the server reports
 (`getStats`, SFU counters, decoded energy) — never from "no exception was
