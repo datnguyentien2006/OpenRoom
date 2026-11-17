@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use zoom_app::auth::AuthError;
 use zoom_app::hub::{RosterEntry, ServerMsg};
 use zoom_app::rooms::RoomServiceError;
-use zoom_domain::room::{MediaState, Role};
+use zoom_domain::room::{MediaState, MuteMode, Role};
 use zoom_domain::user::{DisplayName, UserId};
 
 use zoom_media::sfu::Role as MediaRole;
@@ -242,6 +242,10 @@ async fn me(State(app): State<AppShared>, headers: HeaderMap) -> Response {
 struct CreateRoom {
     #[serde(default)]
     passcode: String,
+    /// "strict" (default) | "allow" — what a host mute means for the muted
+    /// participant (ADR-0018). An unknown value is refused, not guessed.
+    #[serde(default)]
+    mute_mode: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -265,6 +269,19 @@ async fn create_room(
         return StatusCode::UNAUTHORIZED.into_response();
     };
     let limits = app.entitle.limits_for(&session.user);
+    let mute_mode = match c.mute_mode.as_deref() {
+        None | Some("") | Some("strict") => MuteMode::Strict,
+        Some("allow") => MuteMode::Allow,
+        Some(other) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": format!("unknown mute_mode {other:?} (strict | allow)")
+                })),
+            )
+                .into_response();
+        }
+    };
     match app.rooms.create(
         session.user.clone(),
         if c.passcode.is_empty() {
@@ -273,6 +290,7 @@ async fn create_room(
             Some(&c.passcode)
         },
         &limits,
+        mute_mode,
         now(),
     ) {
         Ok((id, _event)) => Json(RoomCreated {
@@ -303,6 +321,8 @@ struct RoomStateDto {
     ends_at: Option<u64>,
     /// "host" | "expired", once ended.
     ended_by: Option<&'static str>,
+    /// "strict" | "allow" (ADR-0018).
+    mute_mode: &'static str,
 }
 
 async fn room_state(
@@ -324,6 +344,9 @@ async fn room_state(
     let Some((deadline, locked, ended_by)) = app.rooms.schedule(&room_id) else {
         return StatusCode::NOT_FOUND.into_response();
     };
+    let Some(mute_mode) = app.rooms.mute_mode(&room_id) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
     Json(RoomStateDto {
         state: match state {
             zoom_domain::room::RoomState::Active => "active",
@@ -337,6 +360,7 @@ async fn room_state(
             zoom_domain::room::EndReason::Host => "host",
             zoom_domain::room::EndReason::Expired => "expired",
         }),
+        mute_mode: mute_mode.as_str(),
     })
     .into_response()
 }
@@ -364,7 +388,7 @@ async fn room_roster(
     Json(serde_json::json!({
         "members": members
             .iter()
-            .map(|p| roster_entry(p.user.as_str(), &p.name, p.role, p.media))
+            .map(|p| roster_entry(p.user.as_str(), &p.name, p.role, p.media, p.host_muted))
             .collect::<Vec<_>>(),
     }))
     .into_response()
@@ -429,6 +453,7 @@ async fn mute_member(
                         user_id: body.user_id.clone(),
                         mic_muted: p.media.mic_muted,
                         camera_off: p.media.camera_off,
+                        host_muted: p.host_muted,
                     },
                 );
             }
@@ -703,6 +728,7 @@ pub(crate) fn roster_entry(
     name: &DisplayName,
     role: Role,
     media: MediaState,
+    host_muted: bool,
 ) -> RosterEntry {
     RosterEntry {
         user_id: user_id.to_string(),
@@ -714,5 +740,6 @@ pub(crate) fn roster_entry(
         },
         mic_muted: media.mic_muted,
         camera_off: media.camera_off,
+        host_muted,
     }
 }

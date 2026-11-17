@@ -225,7 +225,10 @@ async fn moderation_is_enforced_over_http_and_fans_out() {
     );
 
     let mut host_ws = connect_ws(&ws_url, &host_cookie).await.unwrap();
-    assert_eq!(next_json(&mut host_ws).await["you"]["role"], "host");
+    let joined = next_json(&mut host_ws).await;
+    assert_eq!(joined["you"]["role"], "host");
+    // No mute_mode in the create body: the strict rule those rooms had.
+    assert_eq!(joined["mute_mode"], "strict");
 
     let (guest_client, guest_cookie) = register(&server.base, "guestuser").await;
     let mut guest_ws = connect_ws(&ws_url, &guest_cookie).await.unwrap();
@@ -283,6 +286,7 @@ async fn moderation_is_enforced_over_http_and_fans_out() {
     let frame = next_of_type(&mut guest_ws, "media_state").await;
     assert_eq!(frame["user_id"], "guestuser");
     assert_eq!(frame["mic_muted"], true);
+    assert_eq!(frame["host_muted"], true, "a host mute, not a self-mute");
 
     // The muted guest's own client cannot talk the room out of it: it claims
     // its mic is open, and every window hears the enforced truth, not the
@@ -298,6 +302,10 @@ async fn moderation_is_enforced_over_http_and_fans_out() {
     assert_eq!(
         frame["mic_muted"], true,
         "the fan-out must carry the stored state, not the muted guest's claim"
+    );
+    assert_eq!(
+        frame["host_muted"], true,
+        "the claim did not clear the host's flag either"
     );
     // The host's queue holds the mute POST's frame, then the corrected echo;
     // both say muted.
@@ -403,7 +411,10 @@ async fn moderation_is_enforced_over_http_and_fans_out() {
     assert_eq!(allowed.status(), 200);
     let mut ex_host = connect_ws(&ws_url, &host_cookie).await.unwrap();
     let joined = next_json(&mut ex_host).await;
-    assert_eq!(joined["you"]["role"], "guest", "a fresh seat after allow-back");
+    assert_eq!(
+        joined["you"]["role"], "guest",
+        "a fresh seat after allow-back"
+    );
 
     // The lock is a separate fact and still holds; restore it for the final
     // read so the persisted-shape assertions stay as they were.
@@ -427,6 +438,103 @@ async fn moderation_is_enforced_over_http_and_fans_out() {
         .unwrap();
     assert_eq!(state["state"], "active");
     assert_eq!(state["locked"], true);
+    assert_eq!(state["mute_mode"], "strict");
+
+    server.shutdown.send(()).unwrap();
+}
+
+#[tokio::test]
+async fn an_allow_mode_room_lets_the_guest_take_their_mic_back() {
+    // ADR-0018: the mode is chosen at creation and changes only what the
+    // participant's own unmute means. The host's action is the same in both
+    // modes; the escape is what differs.
+    let server = spawn_server().await;
+    let (host_client, host_cookie) = register(&server.base, "hostuser").await;
+
+    // An unknown mode is refused rather than silently treated as the default.
+    let bad = host_client
+        .post(format!("{}/api/rooms", server.base))
+        .header("cookie", &host_cookie)
+        .json(&json!({ "passcode": "", "mute_mode": "sometimes" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), 400);
+    assert!(
+        bad.json::<serde_json::Value>().await.unwrap()["error"]
+            .as_str()
+            .unwrap()
+            .contains("mute_mode")
+    );
+
+    let room: serde_json::Value = host_client
+        .post(format!("{}/api/rooms", server.base))
+        .header("cookie", &host_cookie)
+        .json(&json!({ "passcode": "", "mute_mode": "allow" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let room_id = room["room_id"].as_str().unwrap().to_string();
+    let ws_url = format!(
+        "{}/api/rooms/{room_id}/ws",
+        server.base.replace("http", "ws")
+    );
+
+    let mut host_ws = connect_ws(&ws_url, &host_cookie).await.unwrap();
+    assert_eq!(next_json(&mut host_ws).await["mute_mode"], "allow");
+
+    let (guest_client, guest_cookie) = register(&server.base, "guestuser").await;
+    let mut guest_ws = connect_ws(&ws_url, &guest_cookie).await.unwrap();
+    let joined = next_json(&mut guest_ws).await;
+    assert_eq!(joined["you"]["role"], "guest");
+    assert_eq!(joined["you"]["host_muted"], false);
+    let _ = next_json(&mut host_ws).await; // peer_joined
+
+    // The host mutes: the room reports down and marks it forced.
+    let muted = host_client
+        .post(format!("{}/api/rooms/{room_id}/mute", server.base))
+        .header("cookie", &host_cookie)
+        .json(&json!({ "user_id": "guestuser" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(muted.status(), 200);
+    let frame = next_of_type(&mut guest_ws, "media_state").await;
+    assert_eq!(frame["mic_muted"], true);
+    assert_eq!(frame["host_muted"], true);
+    let frame = next_of_type(&mut host_ws, "media_state").await;
+    assert_eq!(frame["mic_muted"], true);
+
+    // The guest takes it back. The server accepts, clears the flag, and every
+    // window hears the room's truth — including the release of the SFU gate
+    // (which follows host_muted).
+    guest_ws
+        .send(Message::text(
+            json!({ "type": "media_state", "mic_muted": false, "camera_off": false }).to_string(),
+        ))
+        .await
+        .unwrap();
+    let frame = next_of_type(&mut guest_ws, "media_state").await;
+    assert_eq!(frame["mic_muted"], false, "allow mode accepts the unmute");
+    assert_eq!(frame["host_muted"], false, "and the host's flag is gone");
+    let frame = next_of_type(&mut host_ws, "media_state").await;
+    assert_eq!(frame["mic_muted"], false);
+    assert_eq!(frame["host_muted"], false);
+
+    // The policy is a property of the room, visible to any member.
+    let state: serde_json::Value = guest_client
+        .get(format!("{}/api/rooms/{room_id}/state", server.base))
+        .header("cookie", &guest_cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(state["mute_mode"], "allow");
 
     server.shutdown.send(()).unwrap();
 }

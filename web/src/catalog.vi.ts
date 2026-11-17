@@ -79,6 +79,7 @@ export const vi: Record<string, string> = {
   "room.controls": "Điều khiển cuộc họp",
   "room.mic": "Tắt tiếng",
   "room.micOff": "Bật tiếng",
+  "room.mutedByHost": "Bị chủ trì tắt tiếng",
   "room.cam": "Tắt video",
   "room.camOff": "Bật video",
   "room.share": "Chia sẻ",

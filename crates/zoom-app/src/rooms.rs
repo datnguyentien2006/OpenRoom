@@ -23,7 +23,8 @@ use std::time::{Duration, SystemTime};
 use serde::{Deserialize, Serialize};
 use zoom_domain::entitle::Limits;
 use zoom_domain::room::{
-    EndReason, MediaState, PasscodeVerified, Role, Room, RoomError, RoomId, RoomSnapshot, RoomState,
+    EndReason, MediaState, MuteMode, PasscodeVerified, Role, Room, RoomError, RoomId, RoomSnapshot,
+    RoomState,
 };
 use zoom_domain::user::{DisplayName, PasswordHash, UserId};
 
@@ -218,6 +219,10 @@ struct WireRoom {
     created_at_ms: i64,
     deadline_ms: Option<i64>,
     cap: u32,
+    /// "strict" | "allow" (ADR-0018). Default keeps pre-2a stores loadable —
+    /// a store without the field reads as the strict rule those rooms had.
+    #[serde(default)]
+    mute_mode: String,
     locked: bool,
     /// Users the host removed (ADR-0017); default keeps pre-2a stores
     /// loadable — a store without the field reads as "no one was removed".
@@ -278,6 +283,7 @@ impl WireRoom {
             created_at_ms: to_ms(s.created_at),
             deadline_ms: s.deadline.map(to_ms),
             cap: s.cap,
+            mute_mode: s.mute_mode.as_str().to_string(),
             locked: s.locked,
             removed: s.removed.iter().map(|u| u.as_str().to_string()).collect(),
             ended_by: s.ended_by.map(|r| match r {
@@ -308,6 +314,11 @@ impl WireRoom {
         if self.cap == 0 {
             return Err(format!("room {}: capacity 0", self.id));
         }
+        let mute_mode = match self.mute_mode.as_str() {
+            "" | "strict" => MuteMode::Strict,
+            "allow" => MuteMode::Allow,
+            other => return Err(format!("room {}: unknown mute_mode {other:?}", self.id)),
+        };
 
         let participants = self
             .participants
@@ -360,6 +371,7 @@ impl WireRoom {
             created_at: from_ms(self.created_at_ms),
             deadline: self.deadline_ms.map(from_ms),
             cap: self.cap,
+            mute_mode,
             locked: self.locked,
             removed: self.removed.into_iter().map(UserId::new).collect(),
             ended_by,
@@ -417,6 +429,7 @@ impl RoomService {
         host: UserId,
         passcode: Option<&str>,
         limits: &Limits,
+        mute_mode: MuteMode,
         now: SystemTime,
     ) -> Result<(RoomId, RoomEvent), RoomServiceError> {
         let mut rooms = self.rooms.lock().unwrap();
@@ -436,7 +449,7 @@ impl RoomService {
             }
             _ => None,
         };
-        let room = Room::create(id.clone(), host, pass_hash, limits, now);
+        let room = Room::create(id.clone(), host, pass_hash, limits, mute_mode, now);
         rooms.insert(id.as_str().to_string(), room);
         self.persist(&rooms)?;
         let room_id = id.as_str().to_string();
@@ -704,6 +717,11 @@ impl RoomService {
         Some((room.deadline(), room.locked(), room.ended_by()))
     }
 
+    /// The room's host-mute policy (ADR-0018). `None` = room unknown.
+    pub fn mute_mode(&self, room_id: &str) -> Option<MuteMode> {
+        self.rooms.lock().unwrap().get(room_id).map(Room::mute_mode)
+    }
+
     pub fn room_exists(&self, room_id: &str) -> bool {
         self.rooms.lock().unwrap().contains_key(room_id)
     }
@@ -792,13 +810,17 @@ mod tests {
         let s = svc();
         let host = UserId::new("host");
         let one = limits(10, 1);
-        s.create(host.clone(), None, &one, t(0)).unwrap();
+        s.create(host.clone(), None, &one, MuteMode::Strict, t(0))
+            .unwrap();
         assert!(matches!(
-            s.create(host.clone(), None, &one, t(1)),
+            s.create(host.clone(), None, &one, MuteMode::Strict, t(1)),
             Err(RoomServiceError::RoomLimit { cap: 1 })
         ));
         let two = limits(10, 2);
-        assert!(s.create(host.clone(), None, &two, t(2)).is_ok());
+        assert!(
+            s.create(host.clone(), None, &two, MuteMode::Strict, t(2))
+                .is_ok()
+        );
     }
 
     #[test]
@@ -806,7 +828,9 @@ mod tests {
         let s = svc();
         let host = UserId::new("host");
         let l = limits(10, 10);
-        let (id, _) = s.create(host, Some("zebra-1234"), &l, t(0)).unwrap();
+        let (id, _) = s
+            .create(host, Some("zebra-1234"), &l, MuteMode::Strict, t(0))
+            .unwrap();
 
         // No passcode → refused, wrong passcode → refused.
         assert!(matches!(
@@ -850,7 +874,9 @@ mod tests {
         // argument is the proof: RoomService::join does not take limits.
         let s = svc();
         let host = UserId::new("host");
-        let (id, _) = s.create(host, None, &limits(100, 10), t(0)).unwrap();
+        let (id, _) = s
+            .create(host, None, &limits(100, 10), MuteMode::Strict, t(0))
+            .unwrap();
         for i in 0..100u32 {
             s.join(
                 id.as_str(),
@@ -880,7 +906,9 @@ mod tests {
         // works through the *host's* plan at creation time.
         let s = svc();
         let host = UserId::new("host");
-        let (id, _) = s.create(host, None, &limits(500, 10), t(0)).unwrap();
+        let (id, _) = s
+            .create(host, None, &limits(500, 10), MuteMode::Strict, t(0))
+            .unwrap();
         for i in 0..101u32 {
             s.join(
                 id.as_str(),
@@ -902,7 +930,9 @@ mod tests {
         // no limits — but the behaviour is pinned anyway.)
         let s = svc();
         let host = UserId::new("host");
-        let (id, _) = s.create(host, None, &limits(500, 10), t(0)).unwrap();
+        let (id, _) = s
+            .create(host, None, &limits(500, 10), MuteMode::Strict, t(0))
+            .unwrap();
         s.join(
             id.as_str(),
             UserId::new("free-guest"),
@@ -922,7 +952,9 @@ mod tests {
         let host = UserId::new("host");
         let guest = UserId::new("guest");
         let l = limits(10, 10);
-        let (id, _) = s.create(host.clone(), None, &l, t(0)).unwrap();
+        let (id, _) = s
+            .create(host.clone(), None, &l, MuteMode::Strict, t(0))
+            .unwrap();
 
         // The host is not seated by create — they join like everyone else,
         // which is what grants them the Host role.
@@ -973,7 +1005,9 @@ mod tests {
         let s = svc();
         let host = UserId::new("host");
         let l = limits(10, 10);
-        let (id, _) = s.create(host.clone(), None, &l, t(0)).unwrap();
+        let (id, _) = s
+            .create(host.clone(), None, &l, MuteMode::Strict, t(0))
+            .unwrap();
         assert!(
             matches!(
                 s.set_media_state(
@@ -1016,7 +1050,9 @@ mod tests {
     fn room_ids_are_well_formed() {
         let s = svc();
         let l = limits(10, 10);
-        let (id, _) = s.create(UserId::new("host"), None, &l, t(0)).unwrap();
+        let (id, _) = s
+            .create(UserId::new("host"), None, &l, MuteMode::Strict, t(0))
+            .unwrap();
         // 5-5-4 hex groups: readable aloud, unguessable (80 bits).
         assert_eq!(id.as_str().len(), 16);
         assert_eq!(id.as_str().chars().filter(|c| *c == '-').count(), 2);
@@ -1029,7 +1065,13 @@ mod tests {
         let s = svc();
         let host = UserId::new("host");
         let (id, _) = s
-            .create(host.clone(), None, &timed(10, 30 * 3600), t(0))
+            .create(
+                host.clone(),
+                None,
+                &timed(10, 30 * 3600),
+                MuteMode::Strict,
+                t(0),
+            )
             .unwrap();
         seat(&s, id.as_str(), "host");
 
@@ -1072,7 +1114,13 @@ mod tests {
     fn a_plan_without_a_duration_is_never_warned_or_ended() {
         let s = svc();
         let (id, _) = s
-            .create(UserId::new("h"), None, &limits(10, 10), t(0))
+            .create(
+                UserId::new("h"),
+                None,
+                &limits(10, 10),
+                MuteMode::Strict,
+                t(0),
+            )
             .unwrap();
         assert!(
             s.tick(t(10 * 365 * 24 * 3600), Duration::from_secs(600))
@@ -1100,7 +1148,13 @@ mod tests {
         let (store, path) = temp_store("restart");
         let svc1 = RoomService::with_store(Arc::new(store)).unwrap();
         let (id, _) = svc1
-            .create(UserId::new("host"), None, &timed(10, 3600), t(0))
+            .create(
+                UserId::new("host"),
+                None,
+                &timed(10, 3600),
+                MuteMode::Strict,
+                t(0),
+            )
             .unwrap();
         seat(&svc1, id.as_str(), "host");
         seat(&svc1, id.as_str(), "guest");
@@ -1145,11 +1199,58 @@ mod tests {
     }
 
     #[test]
+    fn the_mute_mode_survives_a_restart_and_defaults_to_strict() {
+        let (store, path) = temp_store("mutemode");
+        let svc1 = RoomService::with_store(Arc::new(store)).unwrap();
+        let (id, _) = svc1
+            .create(
+                UserId::new("host"),
+                None,
+                &timed(10, 3600),
+                MuteMode::Allow,
+                t(0),
+            )
+            .unwrap();
+        drop(svc1);
+        let svc2 = RoomService::with_store(Arc::new(JsonRoomStore::new(&path))).unwrap();
+        assert_eq!(svc2.mute_mode(id.as_str()), Some(MuteMode::Allow));
+        let _ = std::fs::remove_file(path);
+
+        // A store written before the field existed is a strict room: that is
+        // the rule those rooms actually ran under.
+        let (_store, path) = temp_store("legacy-mute");
+        std::fs::write(
+            &path,
+            serde_json::json!({
+                "rooms": [{
+                    "id": "r", "host": "a", "passcode_phc": null,
+                    "participants": [
+                        {"user":"a","name":"a","role":"host","mic_muted":false,"camera_off":false,"joined_at_ms":0}
+                    ],
+                    "state": "active", "created_at_ms": 0, "deadline_ms": null,
+                    "cap": 100, "locked": false, "ended_by": null
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let svc = RoomService::with_store(Arc::new(JsonRoomStore::new(&path))).unwrap();
+        assert_eq!(svc.mute_mode("r"), Some(MuteMode::Strict));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
     fn a_room_that_ran_out_while_the_server_was_down_is_ended_on_the_first_tick() {
         let (store, path) = temp_store("overdue");
         let svc1 = RoomService::with_store(Arc::new(store)).unwrap();
         let (id, _) = svc1
-            .create(UserId::new("host"), None, &timed(10, 30 * 3600), t(0))
+            .create(
+                UserId::new("host"),
+                None,
+                &timed(10, 30 * 3600),
+                MuteMode::Strict,
+                t(0),
+            )
             .unwrap();
         seat(&svc1, id.as_str(), "host");
         drop(svc1);
@@ -1230,7 +1331,13 @@ mod tests {
     fn room_with_party() -> (RoomService, RoomId) {
         let s = svc();
         let (id, _) = s
-            .create(UserId::new("host"), None, &limits(10, 10), t(0))
+            .create(
+                UserId::new("host"),
+                None,
+                &limits(10, 10),
+                MuteMode::Strict,
+                t(0),
+            )
             .unwrap();
         seat(&s, id.as_str(), "host");
         seat(&s, id.as_str(), "guest");

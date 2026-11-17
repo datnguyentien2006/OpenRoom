@@ -30,6 +30,10 @@ let layout: "gallery" | "speaker" = "gallery";
 let micOn = true;
 let camOn = true;
 let locked = false;
+/// The room's host-mute policy, from the join frame (ADR-0018).
+let muteMode: signal.MuteMode = "strict";
+/// This participant's mic is down because a host forced it.
+let hostMuted = false;
 let removeTarget: signal.RosterEntry | null = null;
 let bannerTimer: number | null = null;
 
@@ -111,6 +115,8 @@ export async function enterRoom(id: string, passcode: string): Promise<void> {
   byId("lock-badge").hidden = true;
   layout = "gallery";
   locked = false;
+  muteMode = "strict";
+  hostMuted = false;
   removeTarget = null;
   byId("tiles").replaceChildren();
   byId("stage-empty").hidden = true;
@@ -155,9 +161,21 @@ async function onServer(msg: signal.ServerMsg): Promise<void> {
   switch (msg.type) {
     case "joined":
       roster = msg.roster;
+      muteMode = msg.mute_mode;
+      hostMuted = msg.you.host_muted;
+      // A seat that comes back host-muted (a crash restart, a second tab)
+      // must not announce an open mic on the way in: under allow mode that
+      // would undo the host's action the moment the socket opened.
+      if (hostMuted) {
+        const track = media.micTrack();
+        if (track) track.enabled = false;
+        micOn = false;
+      }
       renderRoster();
       await syncSubscriber();
       sendLocalState();
+      paintMicCam();
+      paintFlags();
       break;
     case "peer_joined":
       if (!roster.some((p) => p.user_id === msg.entry.user_id)) roster.push(msg.entry);
@@ -177,6 +195,7 @@ async function onServer(msg: signal.ServerMsg): Promise<void> {
       if (entry) {
         entry.mic_muted = msg.mic_muted;
         entry.camera_off = msg.camera_off;
+        entry.host_muted = msg.host_muted;
         renderRoster();
         paintFlags();
       }
@@ -185,12 +204,15 @@ async function onServer(msg: signal.ServerMsg): Promise<void> {
       // plane regardless). My own echoes agree by construction, so this only
       // ever bites when the room says muted while my track says open.
       if (msg.user_id === getMe()?.user_id) {
+        hostMuted = msg.host_muted;
         const track = media.micTrack();
         if (track && track.enabled === msg.mic_muted) {
           track.enabled = !msg.mic_muted;
           micOn = !msg.mic_muted;
-          paintMicCam();
         }
+        // Painted even when the mic flag did not change: in allow mode the
+        // same mute means a live control, in strict a disabled one.
+        paintMicCam();
       }
       break;
     }
@@ -234,6 +256,10 @@ async function syncSubscriber(): Promise<void> {
 }
 
 function toggleMic(): void {
+  // Strict mode: the mic is the host's until they release it; the control is
+  // rendered disabled, and this guard keeps the rule true if it is reached
+  // anyway (keyboard, a stale re-render).
+  if (hostMuted && muteMode === "strict") return;
   const track = media.micTrack();
   if (!track) return;
   track.enabled = !track.enabled;
@@ -258,11 +284,23 @@ function sendLocalState(): void {
 }
 
 function paintMicCam(): void {
-  paintControl("b-mic", "mic", "micOff", !micOn, "room.micOff", "room.mic");
+  // A forced mic is not the participant's to switch in strict mode: the
+  // control reads "Muted by host" and does not accept a click. In allow mode
+  // the host's mute is a starting point, so the normal control stays live.
+  const forcedDown = hostMuted && muteMode === "strict";
+  paintControl(
+    "b-mic",
+    "mic",
+    "micOff",
+    !micOn || forcedDown,
+    forcedDown ? "room.mutedByHost" : "room.micOff",
+    "room.mic",
+  );
   paintControl("b-cam", "camera", "cameraOff", !camOn, "room.camOff", "room.cam");
-  const disabled = media.getLocalStream() === null;
+  const disabled = media.getLocalStream() === null || forcedDown;
   byId<HTMLButtonElement>("b-mic").disabled = disabled;
-  byId<HTMLButtonElement>("b-cam").disabled = disabled;
+  byId<HTMLButtonElement>("b-cam").disabled = media.getLocalStream() === null;
+  byId<HTMLButtonElement>("b-mic").title = forcedDown ? t("room.mutedByHost") : "";
 }
 
 function paintControl(

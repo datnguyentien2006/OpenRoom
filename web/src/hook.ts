@@ -14,6 +14,7 @@ export type RosterEntryView = {
   role: string;
   mic_muted: boolean;
   camera_off: boolean;
+  host_muted: boolean;
 };
 
 declare global {

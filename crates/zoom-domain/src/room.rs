@@ -95,6 +95,33 @@ pub struct MediaState {
     pub camera_off: bool,
 }
 
+/// What a host mute means for the muted participant's own mic button.
+///
+/// `Strict` is the enforcement rule this room shipped with: the mute holds
+/// until the participant leaves or the host's action is undone, and the
+/// participant's own `media_state` update cannot clear it. `Allow` treats the
+/// host's mute as a starting point the participant may reverse: the host's
+/// action still reports the mic down and still gates the audio, but an
+/// unmute from the participant is accepted and clears the host-mute flag
+/// (ADR-0018). Fixed at creation like the cap, so a policy change on the
+/// server cannot flip the meaning of a mute mid-meeting.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum MuteMode {
+    #[default]
+    Strict,
+    Allow,
+}
+
+impl MuteMode {
+    /// The wire label (persisted and sent to clients).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Strict => "strict",
+            Self::Allow => "allow",
+        }
+    }
+}
+
 /// Set by zoom-app when the passcode has been verified against the room's
 /// argon2 hash. The domain itself never sees plaintext passcodes.
 #[derive(Clone, Debug)]
@@ -173,6 +200,8 @@ pub struct Room {
     /// Fixed at creation from the creator's plan (ADR-0015). The seat count
     /// the meeting was opened with; joiners' plans never touch it.
     cap: u32,
+    /// What a host mute means here, fixed at creation (ADR-0018).
+    mute_mode: MuteMode,
     /// Locked rooms refuse new joins; the host may always re-enter.
     locked: bool,
     /// Members the host removed (ADR-0017): refused re-entry until the host
@@ -194,6 +223,9 @@ pub struct RoomSnapshot {
     pub deadline: Option<SystemTime>,
     /// The meeting's seat count, fixed at creation (ADR-0015).
     pub cap: u32,
+    /// How a host mute is treated for the muted participant, fixed at
+    /// creation (ADR-0018).
+    pub mute_mode: MuteMode,
     pub locked: bool,
     /// Members removed by the host (ADR-0017), persisted with the room.
     pub removed: Vec<UserId>,
@@ -206,6 +238,7 @@ impl Room {
         host: UserId,
         passcode: Option<PasswordHash>,
         limits: &Limits,
+        mute_mode: MuteMode,
         now: SystemTime,
     ) -> Self {
         Self {
@@ -217,6 +250,7 @@ impl Room {
             created_at: now,
             deadline: limits.max_meeting_duration.and_then(|d| now.checked_add(d)),
             cap: limits.max_room_participants,
+            mute_mode,
             locked: false,
             removed: Vec::new(),
             ended_by: None,
@@ -248,6 +282,11 @@ impl Room {
     /// creation; a joiner's plan cannot raise or lower it.
     pub fn cap(&self) -> u32 {
         self.cap
+    }
+
+    /// What a host mute means here (ADR-0018), fixed at creation.
+    pub fn mute_mode(&self) -> MuteMode {
+        self.mute_mode
     }
 
     /// Time left before the deadline; `None` = no deadline. Zeros out rather
@@ -360,15 +399,21 @@ impl Room {
     }
 
     /// Update one participant's presence state; only a member may do it.
-    /// A host-muted participant cannot unmute themselves by claiming
-    /// otherwise — the mic part of the update is forced down until they
-    /// leave and rejoin.
+    /// Under `MuteMode::Strict` a host-muted participant cannot unmute
+    /// themselves by claiming otherwise — the mic part is forced down until
+    /// they leave and rejoin. Under `MuteMode::Allow` their unmute is
+    /// accepted and clears the host-mute flag (ADR-0018).
     pub fn set_media_state(&mut self, user: &UserId, media: MediaState) -> Result<(), RoomError> {
+        let mode = self.mute_mode;
         match self.participants.iter_mut().find(|p| &p.user == user) {
             Some(p) => {
                 let mut media = media;
-                if p.host_muted {
-                    media.mic_muted = true;
+                if p.host_muted && !media.mic_muted {
+                    if mode == MuteMode::Allow {
+                        p.host_muted = false;
+                    } else {
+                        media.mic_muted = true;
+                    }
                 }
                 p.media = media;
                 Ok(())
@@ -463,7 +508,9 @@ impl Room {
             return Err(RoomError::RoomEnded);
         }
         if self.role_of(by) != Some(Role::Host) {
-            return Err(RoomError::NotPermitted { action: "allow back" });
+            return Err(RoomError::NotPermitted {
+                action: "allow back",
+            });
         }
         match self.removed.iter().position(|r| r == target) {
             Some(i) => {
@@ -576,6 +623,7 @@ impl Room {
             created_at: self.created_at,
             deadline: self.deadline,
             cap: self.cap,
+            mute_mode: self.mute_mode,
             locked: self.locked,
             removed: self.removed.clone(),
             ended_by: self.ended_by,
@@ -595,6 +643,7 @@ impl Room {
             created_at: s.created_at,
             deadline: s.deadline,
             cap: s.cap,
+            mute_mode: s.mute_mode,
             locked: s.locked,
             removed: s.removed,
             ended_by: s.ended_by,
@@ -639,6 +688,7 @@ mod tests {
             UserId::new("host"),
             None,
             &limits(10),
+            MuteMode::Strict,
             t(100),
         )
     }
@@ -672,6 +722,7 @@ mod tests {
             UserId::new("host"),
             None,
             &limits(2),
+            MuteMode::Strict,
             t(100),
         );
         join(&mut small, "host", 101).unwrap();
@@ -687,6 +738,7 @@ mod tests {
             UserId::new("host"),
             None,
             &limits(100),
+            MuteMode::Strict,
             t(100),
         );
         join(&mut big, "host", 101).unwrap();
@@ -712,6 +764,7 @@ mod tests {
             UserId::new("host"),
             None,
             &limits(2),
+            MuteMode::Strict,
             t(100),
         );
         join(&mut r, "host", 101).unwrap();
@@ -758,7 +811,8 @@ mod tests {
         // The seat changes after the first join: muted by the host, appointed
         // co-host.
         r.mute(&UserId::new("host"), &UserId::new("a")).unwrap();
-        r.set_co_host(&UserId::new("host"), &UserId::new("a"), true).unwrap();
+        r.set_co_host(&UserId::new("host"), &UserId::new("a"), true)
+            .unwrap();
 
         // The second join is a re-attach: no dupe seat, and none of that
         // changed.
@@ -778,7 +832,11 @@ mod tests {
         assert_eq!(role, Role::CoHost, "the appointment survives");
         assert!(mic, "the host mute survives");
         assert!(host_muted);
-        assert_eq!(joined_at, t(102), "the seat is the original, not a fresh join");
+        assert_eq!(
+            joined_at,
+            t(102),
+            "the seat is the original, not a fresh join"
+        );
     }
 
     #[test]
@@ -789,7 +847,8 @@ mod tests {
         let mut r = room();
         join(&mut r, "host", 101).unwrap();
         join(&mut r, "a", 102).unwrap();
-        r.set_co_host(&UserId::new("host"), &UserId::new("a"), true).unwrap();
+        r.set_co_host(&UserId::new("host"), &UserId::new("a"), true)
+            .unwrap();
         r.leave(&UserId::new("a")).unwrap();
         let back = r
             .join(
@@ -880,6 +939,7 @@ mod tests {
             UserId::new("h"),
             Some(PasswordHash::from_phc("$argon2id$fake")),
             &limits(10),
+            MuteMode::Strict,
             t(1),
         );
         assert!(r.has_passcode());
@@ -895,6 +955,7 @@ mod tests {
             UserId::new("h"),
             None,
             &timed_limits(10, 30 * 3600),
+            MuteMode::Strict,
             t(1_000),
         );
         assert_eq!(r.deadline(), Some(t(1_000 + 30 * 3600)));
@@ -915,6 +976,7 @@ mod tests {
             UserId::new("h"),
             None,
             &timed_limits(10, 60),
+            MuteMode::Strict,
             t(0),
         );
         assert_eq!(r.time_left(t(120)), Some(Duration::ZERO));
@@ -932,6 +994,7 @@ mod tests {
             UserId::new("h"),
             None,
             &timed_limits(10, 60),
+            MuteMode::Strict,
             t(0),
         );
         // No ticker has run: the admission path itself must refuse.
@@ -1022,6 +1085,69 @@ mod tests {
     }
 
     #[test]
+    fn strict_is_the_default_mute_mode() {
+        // Nothing changes for callers that do not choose a mode (ADR-0018).
+        assert_eq!(room().mute_mode(), MuteMode::Strict);
+    }
+
+    #[test]
+    fn an_allow_mode_room_accepts_the_participants_own_unmute() {
+        // ADR-0018: the host's mute still lands — the roster says down and
+        // the audio gate is on — but in allow mode the guest may take their
+        // mic back, and the flag the gate follows is cleared with it.
+        let mut r = Room::create(
+            RoomId::new("r1"),
+            UserId::new("host"),
+            None,
+            &limits(10),
+            MuteMode::Allow,
+            t(100),
+        );
+        join(&mut r, "host", 101).unwrap();
+        join(&mut r, "guest", 102).unwrap();
+        r.mute(&UserId::new("host"), &UserId::new("guest")).unwrap();
+        let p = r.participant(&UserId::new("guest")).unwrap();
+        assert!(p.media.mic_muted && p.host_muted);
+
+        r.set_media_state(
+            &UserId::new("guest"),
+            MediaState {
+                mic_muted: false,
+                camera_off: false,
+            },
+        )
+        .unwrap();
+        let p = r.participant(&UserId::new("guest")).unwrap();
+        assert!(!p.media.mic_muted, "the guest's unmute is accepted");
+        assert!(
+            !p.host_muted,
+            "clearing the flag is what releases the media-plane gate"
+        );
+
+        // The host may mute again; the mode does not disable the control.
+        r.mute(&UserId::new("host"), &UserId::new("guest")).unwrap();
+        assert!(
+            r.participant(&UserId::new("guest"))
+                .unwrap()
+                .media
+                .mic_muted
+        );
+    }
+
+    #[test]
+    fn the_mute_mode_round_trips_through_the_snapshot() {
+        let r = Room::create(
+            RoomId::new("r1"),
+            UserId::new("host"),
+            None,
+            &limits(10),
+            MuteMode::Allow,
+            t(100),
+        );
+        assert_eq!(Room::restore(r.snapshot()).mute_mode(), MuteMode::Allow);
+    }
+
+    #[test]
     fn host_may_moderate_everyone_else() {
         let mut r = seated();
         r.mute(&UserId::new("host"), &UserId::new("guest")).unwrap();
@@ -1043,7 +1169,8 @@ mod tests {
     #[test]
     fn a_removed_member_cannot_rejoin_until_allowed_back() {
         let mut r = seated();
-        r.remove(&UserId::new("host"), &UserId::new("guest")).unwrap();
+        r.remove(&UserId::new("host"), &UserId::new("guest"))
+            .unwrap();
         assert!(r.participant(&UserId::new("guest")).is_none());
 
         // The tombstone, not the lock or the cap, is what refuses them: an
@@ -1056,7 +1183,8 @@ mod tests {
 
         // The host's explicit allow-back clears it, and the rejoin is a fresh
         // guest seat (the seat ended with the removal — ADR-0016's rule).
-        r.allow_back(&UserId::new("host"), &UserId::new("guest")).unwrap();
+        r.allow_back(&UserId::new("host"), &UserId::new("guest"))
+            .unwrap();
         join(&mut r, "guest", 120).unwrap();
         let p = r.participant(&UserId::new("guest")).unwrap();
         assert_eq!(p.role, Role::Guest);
@@ -1066,7 +1194,8 @@ mod tests {
     #[test]
     fn allow_back_is_host_only_and_names_unknown_targets() {
         let mut r = seated();
-        r.remove(&UserId::new("host"), &UserId::new("guest")).unwrap();
+        r.remove(&UserId::new("host"), &UserId::new("guest"))
+            .unwrap();
 
         // A co-host may remove guests but may not clear a removal (ADR-0017:
         // host action, explicitly).
@@ -1074,7 +1203,9 @@ mod tests {
             .unwrap();
         assert_eq!(
             r.allow_back(&UserId::new("guest2"), &UserId::new("guest")),
-            Err(RoomError::NotPermitted { action: "allow back" })
+            Err(RoomError::NotPermitted {
+                action: "allow back"
+            })
         );
 
         // Allowing back someone who was never removed is an input error, not
@@ -1232,6 +1363,7 @@ mod tests {
             UserId::new("host"),
             Some(PasswordHash::from_phc("$argon2id$fake")),
             &timed_limits(10, 3600),
+            MuteMode::Strict,
             t(500),
         );
         join(&mut r, "host", 501).unwrap();

@@ -18,6 +18,7 @@ crate docs already cite).
 | [0015](0015-meeting-capacity-fixed-at-creation.md) | Meeting capacity: a property of the meeting, fixed at creation | accepted |
 | [0016](0016-seat-is-membership-restart-reattach.md) | A seat is the membership: crash restarts re-attach, leaves give up | accepted |
 | [0017](0017-removed-member-rejoin.md) | A removed member may not rejoin; removal is for the meeting's lifetime | accepted |
+| [0018](0018-host-mute-mode.md) | A host mute is strict by default, and the mode is the meeting's | accepted |
 
 Evidence: the SFU numbers behind 0009 are in
 [`../perf/s1-sfu-spike.md`](../perf/s1-sfu-spike.md); the per-packet cost and the
