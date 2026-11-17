@@ -20,7 +20,6 @@
   /* ink */
   --text: #14181f;
   --text-muted: #5b6472;
-  --text-faint: #7c8697;
   --on-accent: #ffffff;
 
   /* lines */
@@ -68,7 +67,6 @@
 
   --text: #e7ebf1;
   --text-muted: #9aa4b2;
-  --text-faint: #7b8695;
   --on-accent: #0b0e13;
 
   --border: #2b313b;
@@ -142,8 +140,10 @@ a {
   color: var(--text-muted);
 }
 
+/* Fine print under a field. It carries the same ink as `.muted`: at 0.8rem the
+   contrast floor is 4.5:1, which a lighter tone cannot reach on `--surface-2`. */
 .hint {
-  color: var(--text-faint);
+  color: var(--text-muted);
   font-size: 0.8rem;
   margin: -4px 0 var(--sp-3);
 }
@@ -167,6 +167,12 @@ a {
 :focus-visible {
   outline: 2px solid var(--focus);
   outline-offset: 2px;
+}
+
+/* A heading focused programmatically (tabindex="-1") is a screen-reader cue, not
+   a control: no ring, which would otherwise box the title on every screen load. */
+[tabindex="-1"]:focus {
+  outline: none;
 }
 
 @media (prefers-reduced-motion: reduce) {
