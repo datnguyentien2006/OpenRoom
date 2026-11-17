@@ -32,6 +32,11 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
+    if args.has("version") {
+        println!("{}", zoom_cli::version("zoomd"));
+        return ExitCode::SUCCESS;
+    }
+
     let bind = args.flag("bind").unwrap_or("127.0.0.1:7777");
     let verbose = args.has("verbose");
     let persist = match args.flag("persist") {

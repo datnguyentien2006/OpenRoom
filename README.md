@@ -5,6 +5,10 @@ A clean-room Rust rebuild of the architecture behind the Zoom Android client in
 **client library**, and a **command line** that drives both. It is not Zoom: it
 speaks its own protocol, keeps its own data, and never contacts Zoom's servers.
 
+The product's display name, binary names and package identifiers are defined in
+one place, [`IDENTITY.toml`](IDENTITY.toml), so a later rename is a single-file
+edit plus the checklist it carries.
+
 The study that this rebuild is based on was done with Craft Anything in deep
 mode; its evidence ledger is kept in `zoom.cany/` and written up in
 [`docs/craft-anything-report.md`](docs/craft-anything-report.md). How each crate
@@ -13,7 +17,7 @@ maps back to that evidence is in
 
 - 9 crates, ~8,700 lines of Rust, **no third-party dependencies** — nothing to
   fetch, so it builds with `cargo` alone, offline.
-- **118 tests**, including 11 end-to-end tests that drive a real client against
+- **119 tests**, including 11 end-to-end tests that drive a real client against
   a real server over the wire protocol.
 - A scripted two-process conversation over TCP, with a restart to prove
   persistence: [`scripts/demo.sh`](scripts/demo.sh).

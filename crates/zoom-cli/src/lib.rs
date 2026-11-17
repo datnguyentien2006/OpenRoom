@@ -7,10 +7,12 @@
 
 pub mod args;
 pub mod cli;
+pub mod identity;
 pub mod render;
 
 pub use args::{tokenize, Args};
 pub use cli::{Control, Session, HELP};
+pub use identity::{version, CLIENT_BIN, DISPLAY_NAME, SERVER_BIN};
 
 /// The wall clock in Unix milliseconds, which is what the wire protocol uses for
 /// every timestamp.
