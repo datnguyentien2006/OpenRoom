@@ -12,6 +12,9 @@ node_modules/
 /test-results/
 /playwright-report/
 
+# zoomd's local run configuration (advertise IP is machine-specific).
+/zoomd.toml
+
 # Study inputs: the APKs are third-party binaries, ~286 MB, and are evidence,
 # not product. They stay on disk, out of version control.
 /Zoom-APK/
