@@ -1,0 +1,316 @@
+// Shared page-driving helpers for the Phase-1 browser gates.
+//
+// Every verdict in these specs comes from numbers the page itself reports
+// through `window.__zr` (tiles, RTP counters) or from HTTP responses — never
+// from "no exception was thrown". The helpers only move the mouse; they do not
+// decide anything.
+
+import { expect, Page } from "@playwright/test";
+
+export type Tile = { id: string; ready: number; w: number; h: number };
+export type RosterEntry = {
+  user_id: string;
+  name: string;
+  role: string;
+  mic_muted: boolean;
+  camera_off: boolean;
+};
+export type PubStat = { rid: string | null; frames: number; keyFrames: number; bytes: number };
+export type SubStats = {
+  video: Array<{
+    frames: number;
+    dropped: number;
+    keyFrames: number;
+    lost: number;
+    packets: number;
+    fps: number | null;
+    w: number | null;
+    h: number | null;
+    ssrc: number | null;
+  }>;
+  rtt: number | null;
+};
+export type AudioStats = {
+  outbound: Array<{ packetsSent: number; bytesSent: number; audioLevel: number | null }>;
+  inbound: Array<{
+    packetsReceived: number;
+    bytesReceived: number;
+    totalAudioEnergy: number;
+    totalSamplesReceived: number;
+    concealedSamples: number;
+    audioLevel: number | null;
+    ssrc: number | null;
+  }>;
+  elements: Array<{
+    id: string;
+    tag: string;
+    muted: boolean;
+    paused: boolean;
+    volume: number;
+    readyState: number;
+    kinds: string[];
+    live: number;
+  }>;
+  receivers: Array<{
+    kind: string;
+    mid: string | null;
+    enabled: boolean;
+    muted: boolean;
+    readyState: string;
+  }>;
+};
+export type Zr = {
+  tiles: () => Tile[];
+  roster: () => RosterEntry[];
+  capture: () => { error: string | null; video: boolean; audio: boolean };
+  audioStats: () => Promise<AudioStats | null>;
+  pubStats: () => Promise<PubStat[] | null>;
+  subStats: () => Promise<SubStats | null>;
+};
+
+declare global {
+  interface Window {
+    __zr: Zr;
+  }
+}
+
+/** Unique-enough account id: zoomd may be file-backed across runs. */
+export function accountId(prefix: string): string {
+  return `${prefix}${Date.now().toString(36)}${Math.floor(Math.random() * 4096).toString(36)}`;
+}
+
+/**
+ * Load the shell and wait for `__zr`.
+ *
+ * `__zr` is assigned by the bundle's last statement, so its presence proves
+ * every listener is attached. Waiting for a visible element instead is a race:
+ * the HTML parses before main.js runs, and a click in that window is a silent
+ * no-op (found the hard way, see docs/perf/p1-e2e.md).
+ */
+export async function openShell(page: Page): Promise<void> {
+  await page.goto("/");
+  await page.waitForFunction(() => typeof window.__zr === "object");
+}
+
+export async function register(page: Page, user: string, pass: string): Promise<void> {
+  await openShell(page);
+  await page.fill("#f-user", user);
+  await page.fill("#f-pass", pass);
+  await page.click("#b-register");
+  await expect(page.locator("#view-lobby")).toBeVisible();
+}
+
+export async function createRoom(page: Page, passcode = ""): Promise<string> {
+  if (passcode) await page.fill("#f-passcode", passcode);
+  await page.click("#create-form button");
+  await expect(page.locator("#view-room")).toBeVisible();
+  const id = (await page.textContent("#room-id"))?.trim() ?? "";
+  if (!id) throw new Error("room view opened with an empty room id");
+  return id;
+}
+
+export async function joinRoom(page: Page, id: string, passcode = ""): Promise<void> {
+  await page.fill("#f-room", id);
+  if (passcode) await page.fill("#f-join-passcode", passcode);
+  await page.click("#join-form button");
+  await expect(page.locator("#view-room")).toBeVisible();
+}
+
+export async function tiles(page: Page): Promise<Tile[]> {
+  return page.evaluate(() => window.__zr.tiles());
+}
+
+export async function roster(page: Page): Promise<RosterEntry[]> {
+  return page.evaluate(() => window.__zr.roster());
+}
+
+export async function pubStats(page: Page): Promise<PubStat[]> {
+  return (await page.evaluate(() => window.__zr.pubStats())) ?? [];
+}
+
+export async function subStats(page: Page): Promise<SubStats> {
+  return (await page.evaluate(() => window.__zr.subStats())) ?? { video: [], rtt: null };
+}
+
+export async function audioStats(page: Page): Promise<AudioStats> {
+  return (
+    (await page.evaluate(() => window.__zr.audioStats())) ?? {
+      outbound: [],
+      inbound: [],
+      elements: [],
+      receivers: [],
+    }
+  );
+}
+
+/** What this window's own capture did: the error string is the diagnostic. */
+export async function capture(page: Page): Promise<{ error: string | null; video: boolean; audio: boolean }> {
+  return page.evaluate(() => window.__zr.capture());
+}
+
+export const audioOut = (a: AudioStats): number =>
+  a.outbound.reduce((n, x) => n + x.packetsSent, 0);
+
+/** Decoded-audio energy on the receiving side: the only real "I heard it". */
+export const audioEnergy = (a: AudioStats): number =>
+  a.inbound.reduce((n, x) => n + x.totalAudioEnergy, 0);
+
+export const audioIn = (a: AudioStats): number =>
+  a.inbound.reduce((n, x) => n + x.packetsReceived, 0);
+
+export const audioSamples = (a: AudioStats): number =>
+  a.inbound.reduce((n, x) => n + x.totalSamplesReceived, 0);
+
+export const audioConcealed = (a: AudioStats): number =>
+  a.inbound.reduce((n, x) => n + x.concealedSamples, 0);
+
+/** The remote tile's decoded picture size — the ground truth of which rid arrived. */
+export async function remoteTile(page: Page): Promise<Tile | undefined> {
+  const all = await tiles(page);
+  return all.find((t) => t.id.startsWith("tile-remote") && t.w > 0);
+}
+
+/** The local (camera) tile — must NOT change size when a remote layer switches. */
+export async function localTile(page: Page): Promise<Tile | undefined> {
+  return (await tiles(page)).find((t) => t.id === "tile-local");
+}
+
+export type Poll = { ok: boolean; last: unknown; attempts: number };
+
+/** Poll a page-side probe until `predicate` holds; returns the last sample. */
+export async function poll<T>(
+  probe: () => Promise<T>,
+  predicate: (sample: T) => boolean,
+  ms: number,
+  what: string,
+): Promise<T> {
+  const deadline = Date.now() + ms;
+  let last: T | undefined;
+  while (Date.now() < deadline) {
+    last = await probe();
+    if (predicate(last)) return last;
+    await new Promise((r) => setTimeout(r, 400));
+  }
+  throw new Error(
+    `timed out after ${ms} ms waiting for ${what}; last sample: ${JSON.stringify(last)}`,
+  );
+}
+
+/** Same-origin fetch from inside the page: the session cookie rides along. */
+export async function apiJson(
+  page: Page,
+  path: string,
+  body?: unknown,
+): Promise<{ status: number; json: unknown }> {
+  const arg = { path, body: body === undefined ? null : JSON.stringify(body) };
+  return page.evaluate(async ({ path, body }) => {
+    const res = await fetch(path, {
+      method: body === null ? "GET" : "POST",
+      headers: body === null ? undefined : { "content-type": "application/json" },
+      body: body ?? undefined,
+    });
+    const text = await res.text();
+    let json: unknown = null;
+    try {
+      json = text ? JSON.parse(text) : null;
+    } catch {
+      json = text;
+    }
+    return { status: res.status, json };
+  }, arg);
+}
+
+export type SfuStats = {
+  keyframe_requests: number;
+  keyframe_relayed?: number;
+  switches_total: number;
+  frames_in: number;
+  writes_forwarded: number;
+  high_streams: number;
+  receiver_streams: number;
+  skips?: Record<string, number>;
+  per_pub?: Array<{
+    label: string;
+    frames_in: number;
+    audio_frames: number;
+    video_frames: number;
+  }>;
+  per_sub?: Array<{
+    label: string;
+    streams: number;
+    high_streams: number;
+    sent_frames: number;
+    sent_audio: number;
+    stalls: number;
+    switches: number;
+  }>;
+};
+
+export async function sfuStats(page: Page): Promise<SfuStats> {
+  const r = await apiJson(page, "/api/media/stats");
+  if (r.status !== 200) throw new Error(`/api/media/stats -> ${r.status}`);
+  return r.json as SfuStats;
+}
+
+/**
+ * Audio writes the SFU made to a subscriber, summed over every session carrying
+ * that label. A session can appear more than once (a rebuilt subscriber leaves
+ * the old SFU client behind until ICE reaps it), and the live one is not
+ * necessarily first — reading it by `find` measures the corpse.
+ */
+export const subAudioWrites = (s: SfuStats, label: string): number =>
+  (s.per_sub ?? []).filter((x) => x.label === label).reduce((n, x) => n + x.sent_audio, 0);
+
+/** Audio frames the SFU received from that publisher. */
+export const pubAudioFrames = (s: SfuStats, label: string): number =>
+  (s.per_pub ?? []).filter((x) => x.label === label).reduce((n, x) => n + x.audio_frames, 0);
+
+export type Pair = {
+  room: string;
+  alice: Page;
+  bob: Page;
+  aliceUser: string;
+  bobUser: string;
+  close: () => Promise<void>;
+};
+
+/** Register alice, create a room, register bob, join it — through the UI. */
+export async function twoPersonRoom(
+  browser: { newContext: () => Promise<{ newPage: () => Promise<Page>; close: () => Promise<void> }> },
+): Promise<Pair> {
+  const ctxA = await browser.newContext();
+  const ctxB = await browser.newContext();
+  const alice = await ctxA.newPage();
+  const bob = await ctxB.newPage();
+
+  const aliceUser = accountId("e2ea");
+  const bobUser = accountId("e2eb");
+  await register(alice, aliceUser, "password123");
+  const room = await createRoom(alice);
+  await register(bob, bobUser, "password456");
+  await joinRoom(bob, room);
+
+  return {
+    room,
+    alice,
+    bob,
+    aliceUser,
+    bobUser,
+    close: async () => {
+      await ctxA.close();
+      await ctxB.close();
+    },
+  };
+}
+
+export const totalDecoded = (s: SubStats | null): number =>
+  (s?.video ?? []).reduce((n, v) => n + v.frames, 0);
+
+export const totalKeyFrames = (s: SubStats | null): number =>
+  (s?.video ?? []).reduce((n, v) => n + v.keyFrames, 0);
+
+export const totalEncoded = (p: PubStat[]): number => p.reduce((n, v) => n + v.frames, 0);
+
+/** Keyframes one rid's encoder has produced so far (the PLI's far end). */
+export const encodedKeyFrames = (p: PubStat[], rid: string): number =>
+  p.filter((x) => x.rid === rid).reduce((n, x) => n + x.keyFrames, 0);

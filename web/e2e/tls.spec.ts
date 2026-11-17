@@ -1,0 +1,60 @@
+// Gate 3 — TLS from a NON-localhost origin (ADR-0012).
+//
+// The session cookie is `Secure` unconditionally, so over plain `http://` a
+// browser refuses to store it on any origin that is not a loopback secure
+// context — login "works" and then every following call is 401. This spec is
+// the proof that the same flow works over TLS from the LAN-facing address the
+// media plane already advertises (the WSL eth0 IP).
+//
+// Run it with: scripts/e2e.ps1 -Tls   (skipped on a plain-http run).
+
+import { test, expect } from "@playwright/test";
+import * as h from "./helpers";
+
+test("login over TLS from a non-localhost origin stores and uses the Secure cookie", async ({
+  browser,
+  baseURL,
+}) => {
+  const origin = baseURL ?? "";
+  test.skip(!origin.startsWith("https://"), "TLS gate: run scripts/e2e.ps1 -Tls");
+  const host = new URL(origin).hostname;
+  expect(
+    ["localhost", "127.0.0.1", "::1"].includes(host),
+    `this gate must run against a non-loopback origin, got ${host}`,
+  ).toBe(false);
+
+  const ctx = await browser.newContext();
+  const page = await ctx.newPage();
+  try {
+    const user = h.accountId("tlsuser");
+    await h.register(page, user, "password123");
+
+    // 1. The cookie survives: /api/me is only 200 if the browser stored the
+    //    Secure cookie and echoed it back over the same TLS connection.
+    const me = await h.apiJson(page, "/api/me");
+    expect(me.status, `GET /api/me over ${origin}`).toBe(200);
+    expect((me.json as { user_id: string }).user_id).toBe(user);
+
+    // 2. Flags as the browser sees them, not as the server claims.
+    const cookie = (await ctx.cookies()).find((c) => c.name === "zr_session");
+    expect(cookie, "zr_session cookie present in the browser jar").toBeDefined();
+    expect(cookie?.secure, "cookie is Secure").toBe(true);
+    expect(cookie?.httpOnly, "cookie is HttpOnly").toBe(true);
+    expect(cookie?.sameSite, "cookie is SameSite=Lax").toBe("Lax");
+
+    // 3. HttpOnly means script cannot read the token.
+    expect(await page.evaluate(() => document.cookie)).not.toContain("zr_session");
+
+    // 4. The signalling socket upgraded over wss:// on the same origin: the
+    //    roster arrives with alice seated.
+    const room = await h.createRoom(page);
+    const ros = await h.poll(() => h.roster(page), (r) => r.length === 1, 20_000, "roster over wss");
+    expect(ros[0]?.user_id).toBe(user);
+
+    console.log(
+      `PASS: ${origin} (room ${room}) — Secure+HttpOnly cookie stored, /api/me 200, wss roster 1`,
+    );
+  } finally {
+    await ctx.close();
+  }
+});
