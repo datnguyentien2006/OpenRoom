@@ -180,6 +180,18 @@ async function onServer(msg: signal.ServerMsg): Promise<void> {
         renderRoster();
         paintFlags();
       }
+      // A host mute is a directive, not a suggestion: my own capture state
+      // complies with the room's truth (the server enforces it on the media
+      // plane regardless). My own echoes agree by construction, so this only
+      // ever bites when the room says muted while my track says open.
+      if (msg.user_id === getMe()?.user_id) {
+        const track = media.micTrack();
+        if (track && track.enabled === msg.mic_muted) {
+          track.enabled = !msg.mic_muted;
+          micOn = !msg.mic_muted;
+          paintMicCam();
+        }
+      }
       break;
     }
     case "room_ended":

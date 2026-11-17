@@ -132,11 +132,22 @@ async fn member_loop(
                         Ok(ClientMsg::MediaState { mic_muted, camera_off }) => {
                             let media = MediaState { mic_muted, camera_off };
                             if app.rooms.set_media_state(&room_id, &user, media).is_ok() {
-                                app.hub.broadcast(&room_id, None, ServerMsg::MediaState {
-                                    user_id: user.as_str().to_string(),
-                                    mic_muted,
-                                    camera_off,
-                                });
+                                // Fan out the room's stored state, not the
+                                // client's claim: a host-muted participant's
+                                // own update cannot raise the mic flag (the
+                                // domain forces it down), and every window
+                                // must see the enforced truth, not a lie that
+                                // would clobber it.
+                                if let Some((_st, roster)) = app.rooms.roster(&room_id)
+                                    && let Some(p) =
+                                        roster.iter().find(|p| p.user == user)
+                                {
+                                    app.hub.broadcast(&room_id, None, ServerMsg::MediaState {
+                                        user_id: user.as_str().to_string(),
+                                        mic_muted: p.media.mic_muted,
+                                        camera_off: p.media.camera_off,
+                                    });
+                                }
                             }
                         }
                         Ok(ClientMsg::Ping) => {
