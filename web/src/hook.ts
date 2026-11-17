@@ -1,0 +1,231 @@
+// The E2E driver hook: a read-only window into what this page actually did —
+// the same numbers the Phase-1 gates judge encoder/decoder health by. Nothing
+// here changes behaviour; it exists so a test can report facts, not hopes.
+//
+// The shape is a contract with web/e2e/helpers.ts and is kept byte-compatible.
+
+import * as media from "./media";
+import { getRoster } from "./screens/room";
+
+export type RosterEntryView = {
+  user_id: string;
+  name: string;
+  role: string;
+  mic_muted: boolean;
+  camera_off: boolean;
+};
+
+declare global {
+  interface Window {
+    __zr: {
+      tiles: () => Array<{ id: string; ready: number; w: number; h: number }>;
+      roster: () => RosterEntryView[];
+      capture: () => { error: string | null; video: boolean; audio: boolean };
+      audioStats: () => Promise<{
+        outbound: Array<{ packetsSent: number; bytesSent: number; audioLevel: number | null }>;
+        inbound: Array<{
+          packetsReceived: number;
+          bytesReceived: number;
+          totalAudioEnergy: number;
+          totalSamplesReceived: number;
+          concealedSamples: number;
+          audioLevel: number | null;
+          ssrc: number | null;
+        }>;
+        elements: Array<{
+          id: string;
+          tag: string;
+          muted: boolean;
+          paused: boolean;
+          volume: number;
+          readyState: number;
+          kinds: string[];
+          live: number;
+        }>;
+        receivers: Array<{
+          kind: string;
+          mid: string | null;
+          enabled: boolean;
+          muted: boolean;
+          readyState: string;
+        }>;
+      } | null>;
+      pubStats: () => Promise<
+        Array<{ rid: string | null; frames: number; keyFrames: number; bytes: number }> | null
+      >;
+      subStats: () => Promise<{
+        video: Array<{
+          frames: number;
+          dropped: number;
+          keyFrames: number;
+          lost: number;
+          packets: number;
+          fps: number | null;
+          w: number | null;
+          h: number | null;
+          ssrc: number | null;
+        }>;
+        rtt: number | null;
+      } | null>;
+    };
+  }
+}
+
+export function installHook(): void {
+  window.__zr = {
+    tiles: () =>
+      [...document.querySelectorAll<HTMLVideoElement>("#tiles video")].map((video) => ({
+        // The wrapper's id tells local from remote ("tile-local" /
+        // "tile-remote-..."): a drill that watched the wrong tile would happily
+        // measure the camera.
+        id: video.closest("div")?.id ?? "",
+        ready: video.readyState,
+        w: video.videoWidth,
+        h: video.videoHeight,
+      })),
+
+    roster: () => getRoster(),
+
+    capture: () => ({
+      error: media.getCaptureError(),
+      video: (media.getLocalStream()?.getVideoTracks().length ?? 0) > 0,
+      audio: (media.getLocalStream()?.getAudioTracks().length ?? 0) > 0,
+    }),
+
+    audioStats: async () => {
+      const pub = await media.publisherConnection()?.getStats();
+      const sub = await media.subscriberConnection()?.getStats();
+      if (!pub && !sub) return null;
+      const out = {
+        outbound: [] as Array<{ packetsSent: number; bytesSent: number; audioLevel: number | null }>,
+        inbound: [] as Array<{
+          packetsReceived: number;
+          bytesReceived: number;
+          totalAudioEnergy: number;
+          totalSamplesReceived: number;
+          concealedSamples: number;
+          audioLevel: number | null;
+          ssrc: number | null;
+        }>,
+        elements: [] as Array<{
+          id: string;
+          tag: string;
+          muted: boolean;
+          paused: boolean;
+          volume: number;
+          readyState: number;
+          kinds: string[];
+          live: number;
+        }>,
+        receivers: [] as Array<{
+          kind: string;
+          mid: string | null;
+          enabled: boolean;
+          muted: boolean;
+          readyState: string;
+        }>,
+      };
+      pub?.forEach((report) => {
+        if (report.type === "outbound-rtp" && report.kind === "audio")
+          out.outbound.push({
+            packetsSent: report.packetsSent ?? 0,
+            bytesSent: report.bytesSent ?? 0,
+            audioLevel: report.audioLevel ?? null,
+          });
+      });
+      sub?.forEach((report) => {
+        if (report.type === "inbound-rtp" && report.kind === "audio")
+          out.inbound.push({
+            packetsReceived: report.packetsReceived ?? 0,
+            bytesReceived: report.bytesReceived ?? 0,
+            // The real decode evidence: energy is accumulated from decoded
+            // samples, so it cannot move without audio actually arriving.
+            totalAudioEnergy: report.totalAudioEnergy ?? 0,
+            totalSamplesReceived: report.totalSamplesReceived ?? 0,
+            concealedSamples: report.concealedSamples ?? 0,
+            audioLevel: report.audioLevel ?? null,
+            ssrc: report.ssrc ?? null,
+          });
+      });
+      for (const el of document.querySelectorAll<HTMLMediaElement>("#tiles audio, #tiles video")) {
+        const stream = el.srcObject as MediaStream | null;
+        const tracks = stream?.getTracks() ?? [];
+        out.elements.push({
+          // Tiles report their wrapper's id; the audio element reports its own.
+          id: el.tagName === "AUDIO" ? el.id : (el.closest("div")?.id ?? el.id),
+          tag: el.tagName.toLowerCase(),
+          muted: el.muted,
+          paused: el.paused,
+          volume: el.volume,
+          readyState: el.readyState,
+          kinds: tracks.map((track) => track.kind),
+          live: tracks.filter((track) => track.readyState === "live").length,
+        });
+      }
+      media.subscriberConnection()?.getTransceivers().forEach((transceiver) => {
+        out.receivers.push({
+          kind: transceiver.receiver.track.kind,
+          mid: transceiver.mid,
+          enabled: transceiver.receiver.track.enabled,
+          muted: transceiver.receiver.track.muted,
+          readyState: transceiver.receiver.track.readyState,
+        });
+      });
+      return out;
+    },
+
+    pubStats: async () => {
+      const stats = await media.publisherConnection()?.getStats();
+      if (!stats) return null;
+      const out: Array<{ rid: string | null; frames: number; keyFrames: number; bytes: number }> = [];
+      stats.forEach((report) => {
+        if (report.type === "outbound-rtp" && report.kind === "video")
+          out.push({
+            rid: report.rid ?? null,
+            frames: report.framesEncoded ?? 0,
+            // Keyframes actually produced by the encoder: the far end of a PLI.
+            keyFrames: report.keyFramesEncoded ?? 0,
+            bytes: report.bytesSent ?? 0,
+          });
+      });
+      return out;
+    },
+
+    subStats: async () => {
+      const stats = await media.subscriberConnection()?.getStats();
+      if (!stats) return null;
+      const video: Array<{
+        frames: number;
+        dropped: number;
+        keyFrames: number;
+        lost: number;
+        packets: number;
+        fps: number | null;
+        w: number | null;
+        h: number | null;
+        ssrc: number | null;
+      }> = [];
+      let rtt: number | null = null;
+      stats.forEach((report) => {
+        if (report.type === "inbound-rtp" && report.kind === "video")
+          video.push({
+            frames: report.framesDecoded ?? 0,
+            // Frames the jitter buffer threw away (vs. lost on the wire): the
+            // difference between "never arrived" and "arrived and was dropped".
+            dropped: report.framesDropped ?? 0,
+            keyFrames: report.keyFramesDecoded ?? 0,
+            lost: report.packetsLost ?? 0,
+            packets: report.packetsReceived ?? 0,
+            fps: report.framesPerSecond ?? null,
+            // What the decoder is actually decoding (vs. what the <video> reports).
+            w: report.frameWidth ?? null,
+            h: report.frameHeight ?? null,
+            ssrc: report.ssrc ?? null,
+          });
+        if (report.type === "candidate-pair" && report.nominated && report.currentRoundTripTime != null)
+          rtt = report.currentRoundTripTime * 1000;
+      });
+      return { video, rtt };
+    },
+  };
+}
