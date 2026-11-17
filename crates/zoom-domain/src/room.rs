@@ -1,19 +1,21 @@
 //! Rooms: membership, admission, lifecycle, moderation and the duration rule.
 //!
 //! The room is the domain's meeting. Its rules are the ones every adapter
-//! would otherwise re-invent differently: a room admits up to the capacity
-//! the caller's entitlements grant, a passcode (when set) is checked against
-//! an argon2 hash by zoom-app (the domain marks the check done), membership
-//! is per human, the room ends once and only once, and every moderation
-//! action is answered here — an adapter that forgot to check a role cannot
-//! grant one.
+//! would otherwise re-invent differently: a room's capacity and deadline are
+//! both fixed at creation from the *creator's* plan, a passcode (when set) is
+//! checked against an argon2 hash by zoom-app (the domain marks the check
+//! done), membership is per human, the room ends once and only once, and every
+//! moderation action is answered here — an adapter that forgot to check a role
+//! cannot grant one.
 //!
 //! Two decisions worth stating, because they are policy and not mechanics:
 //!
-//! * **The deadline is fixed at creation** from the *creator's* plan and never
-//!   recomputed. A plan change mid-meeting must not retroactively extend or
-//!   truncate a meeting that people are in. `None` means the plan sets no
-//!   server-side cap.
+//! * **The deadline and the capacity are fixed at creation** from the
+//!   *creator's* plan and never recomputed. A joiner's own plan has no say in
+//!   either: `join` does not even receive limits, so no call site can leak
+//!   them in (ADR-0015). A plan change mid-meeting must not retroactively
+//!   extend, truncate or re-seat a meeting that people are in. `None` means
+//!   the plan sets no server-side time cap.
 //! * **Host transfer demotes the previous host to co-host**, so the meeting
 //!   always has exactly one host and the person who just handed over keeps the
 //!   controls they had a second ago.
@@ -158,6 +160,9 @@ pub struct Room {
     created_at: SystemTime,
     /// Fixed at creation from the creator's plan (see the module comment).
     deadline: Option<SystemTime>,
+    /// Fixed at creation from the creator's plan (ADR-0015). The seat count
+    /// the meeting was opened with; joiners' plans never touch it.
+    cap: u32,
     /// Locked rooms refuse new joins; the host may always re-enter.
     locked: bool,
     ended_by: Option<EndReason>,
@@ -174,6 +179,8 @@ pub struct RoomSnapshot {
     pub state: RoomState,
     pub created_at: SystemTime,
     pub deadline: Option<SystemTime>,
+    /// The meeting's seat count, fixed at creation (ADR-0015).
+    pub cap: u32,
     pub locked: bool,
     pub ended_by: Option<EndReason>,
 }
@@ -194,6 +201,7 @@ impl Room {
             state: RoomState::Active,
             created_at: now,
             deadline: limits.max_meeting_duration.and_then(|d| now.checked_add(d)),
+            cap: limits.max_room_participants,
             locked: false,
             ended_by: None,
         }
@@ -218,6 +226,12 @@ impl Room {
     /// The instant the server will end this room, if the plan set one.
     pub fn deadline(&self) -> Option<SystemTime> {
         self.deadline
+    }
+
+    /// The seat count this meeting was opened with (ADR-0015). Fixed at
+    /// creation; a joiner's plan cannot raise or lower it.
+    pub fn cap(&self) -> u32 {
+        self.cap
     }
 
     /// Time left before the deadline; `None` = no deadline. Zeros out rather
@@ -257,15 +271,14 @@ impl Room {
     }
 
     /// Admission. `ok_passcode` says zoom-app verified the presented passcode
-    /// (or the room is open); `limits` are the joining user's entitlements.
-    /// The capacity is taken from those limits at the moment of the check —
-    /// the number lives in configuration, never here.
+    /// (or the room is open). There are no limits here on purpose: the cap is
+    /// the meeting's own, fixed at creation (ADR-0015), so a joiner's plan
+    /// cannot be mis-read as an invitation to overfill someone else's room.
     pub fn join(
         &mut self,
         user: UserId,
         name: DisplayName,
         ok_passcode: PasscodeVerified,
-        limits: &Limits,
         now: SystemTime,
     ) -> Result<&Participant, RoomError> {
         // An overdue room is ended on the admission path itself, so a join
@@ -285,9 +298,8 @@ impl Room {
         if self.passcode.is_some() && !ok_passcode_is_true(&ok_passcode) {
             return Err(RoomError::Refused);
         }
-        let cap = limits.max_room_participants;
-        if self.participants.len() as u32 >= cap {
-            return Err(RoomError::RoomFull { cap });
+        if self.participants.len() as u32 >= self.cap {
+            return Err(RoomError::RoomFull { cap: self.cap });
         }
         let role = if user == self.host {
             Role::Host
@@ -498,6 +510,7 @@ impl Room {
             state: self.state,
             created_at: self.created_at,
             deadline: self.deadline,
+            cap: self.cap,
             locked: self.locked,
             ended_by: self.ended_by,
         }
@@ -515,6 +528,7 @@ impl Room {
             state: s.state,
             created_at: s.created_at,
             deadline: s.deadline,
+            cap: s.cap,
             locked: s.locked,
             ended_by: s.ended_by,
         }
@@ -567,7 +581,6 @@ mod tests {
             UserId::new(who),
             DisplayName::new(who).unwrap(),
             PasscodeVerified,
-            &limits(100),
             t(at),
         )
         .map(|_| ())
@@ -582,47 +595,68 @@ mod tests {
     }
 
     #[test]
-    fn capacity_comes_from_the_callers_limits() {
-        let mut r = room();
-        // A 2-seat plan admits 2, not 3; a 100-seat plan admits 3. Same code,
-        // different configuration.
-        let two = limits(2);
-        r.join(
-            UserId::new("a"),
-            DisplayName::new("a").unwrap(),
-            PasscodeVerified,
-            &two,
-            t(101),
-        )
-        .unwrap();
-        r.join(
-            UserId::new("b"),
-            DisplayName::new("b").unwrap(),
-            PasscodeVerified,
-            &two,
-            t(102),
-        )
-        .unwrap();
+    fn capacity_is_the_meetings_own_fixed_at_creation() {
+        // Replaces the old `capacity_comes_from_the_callers_limits`, which
+        // asserted the joiner's plan set the cap — the rule ADR-0015 reverses.
+        // The cap is the creator's: a 2-seat host's room refuses the 3rd
+        // person, and the same code with a 100-seat host refuses the 101st.
+        let mut small = Room::create(
+            RoomId::new("small"),
+            UserId::new("host"),
+            None,
+            &limits(2),
+            t(100),
+        );
+        join(&mut small, "host", 101).unwrap();
+        join(&mut small, "a", 102).unwrap();
         assert!(matches!(
-            r.join(
-                UserId::new("c"),
-                DisplayName::new("c").unwrap(),
-                PasscodeVerified,
-                &two,
-                t(103)
-            ),
+            join(&mut small, "b", 103),
             Err(RoomError::RoomFull { cap: 2 })
         ));
-        let hundred = limits(100);
-        r.join(
-            UserId::new("c"),
-            DisplayName::new("c").unwrap(),
-            PasscodeVerified,
-            &hundred,
-            t(103),
-        )
-        .unwrap();
-        assert_eq!(r.participants().len(), 3);
+        assert_eq!(small.cap(), 2);
+
+        let mut big = Room::create(
+            RoomId::new("big"),
+            UserId::new("host"),
+            None,
+            &limits(100),
+            t(100),
+        );
+        join(&mut big, "host", 101).unwrap();
+        for i in 0..99 {
+            join(&mut big, &format!("u{i}"), 102).unwrap();
+        }
+        // Seat 100 is the last one; there is no seat 101.
+        assert!(matches!(
+            join(&mut big, "u100", 103),
+            Err(RoomError::RoomFull { cap: 100 })
+        ));
+        assert_eq!(big.participants().len(), 100);
+    }
+
+    #[test]
+    fn host_transfer_keeps_the_meetings_cap() {
+        // ADR-0015's default: the cap belongs to the meeting, not to whoever
+        // is host at the moment. Handing the meeting to a guest with a
+        // different plan cannot resize the room, because nothing re-reads a
+        // plan after creation — but the test pins it anyway.
+        let mut r = Room::create(
+            RoomId::new("r"),
+            UserId::new("host"),
+            None,
+            &limits(2),
+            t(100),
+        );
+        join(&mut r, "host", 101).unwrap();
+        join(&mut r, "a", 102).unwrap();
+        r.transfer_host(&UserId::new("host"), &UserId::new("a"))
+            .unwrap();
+        assert_eq!(r.cap(), 2);
+        assert_eq!(r.host().as_str(), "a");
+        assert!(matches!(
+            join(&mut r, "b", 103),
+            Err(RoomError::RoomFull { cap: 2 })
+        ));
     }
 
     #[test]
@@ -632,7 +666,6 @@ mod tests {
             UserId::new("host"),
             DisplayName::new("host").unwrap(),
             PasscodeVerified,
-            &limits(10),
             t(101),
         )
         .unwrap();
@@ -640,7 +673,6 @@ mod tests {
             UserId::new("g"),
             DisplayName::new("g").unwrap(),
             PasscodeVerified,
-            &limits(10),
             t(102),
         )
         .unwrap();
@@ -654,12 +686,10 @@ mod tests {
     #[test]
     fn join_twice_is_an_error_not_a_dupe() {
         let mut r = room();
-        let l = limits(10);
         r.join(
             UserId::new("a"),
             DisplayName::new("a").unwrap(),
             PasscodeVerified,
-            &l,
             t(1),
         )
         .unwrap();
@@ -668,7 +698,6 @@ mod tests {
                 UserId::new("a"),
                 DisplayName::new("a2").unwrap(),
                 PasscodeVerified,
-                &l,
                 t(2)
             ),
             Err(RoomError::AlreadyJoined)
@@ -689,7 +718,6 @@ mod tests {
             UserId::new("a"),
             DisplayName::new("a").unwrap(),
             PasscodeVerified,
-            &limits(10),
             t(1),
         )
         .unwrap();
@@ -699,12 +727,10 @@ mod tests {
     #[test]
     fn leave_then_state_updates_only_for_members() {
         let mut r = room();
-        let l = limits(10);
         r.join(
             UserId::new("a"),
             DisplayName::new("a").unwrap(),
             PasscodeVerified,
-            &l,
             t(1),
         )
         .unwrap();
@@ -743,7 +769,6 @@ mod tests {
                 UserId::new("a"),
                 DisplayName::new("a").unwrap(),
                 PasscodeVerified,
-                &limits(10),
                 t(2)
             ),
             Err(RoomError::RoomEnded)

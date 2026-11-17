@@ -212,6 +212,7 @@ struct WireRoom {
     state: String,
     created_at_ms: i64,
     deadline_ms: Option<i64>,
+    cap: u32,
     locked: bool,
     ended_by: Option<String>,
 }
@@ -263,6 +264,7 @@ impl WireRoom {
             },
             created_at_ms: to_ms(s.created_at),
             deadline_ms: s.deadline.map(to_ms),
+            cap: s.cap,
             locked: s.locked,
             ended_by: s.ended_by.map(|r| match r {
                 EndReason::Host => "host".to_string(),
@@ -288,6 +290,9 @@ impl WireRoom {
         }
         if state == RoomState::Active && ended_by.is_some() {
             return Err(format!("room {}: active but has a reason", self.id));
+        }
+        if self.cap == 0 {
+            return Err(format!("room {}: capacity 0", self.id));
         }
 
         let participants = self
@@ -339,6 +344,7 @@ impl WireRoom {
             state,
             created_at: from_ms(self.created_at_ms),
             deadline: self.deadline_ms.map(from_ms),
+            cap: self.cap,
             locked: self.locked,
             ended_by,
         })
@@ -421,15 +427,16 @@ impl RoomService {
         Ok((id, RoomEvent::Created { room_id }))
     }
 
-    /// Admission: passcode (argon2) then domain rules with the joiner's own
-    /// limits — this is the seam the entitlement add-on works through.
+    /// Admission: passcode (argon2) first, then the domain's rules. There is
+    /// no joiner's-limits parameter on purpose: the room's cap was fixed at
+    /// creation from the creator's plan (ADR-0015), and this signature makes
+    /// it impossible for an adapter to hand the joiner's plan back in.
     pub fn join(
         &self,
         room_id: &str,
         user: UserId,
         name: DisplayName,
         passcode: Option<&str>,
-        limits: &Limits,
         now: SystemTime,
     ) -> Result<RoomEvent, RoomServiceError> {
         let mut rooms = self.rooms.lock().unwrap();
@@ -446,7 +453,7 @@ impl RoomService {
         } else {
             PasscodeVerified
         };
-        room.join(user.clone(), name, verified, limits, now)?;
+        room.join(user.clone(), name, verified, now)?;
         self.persist(&rooms)?;
         Ok(RoomEvent::Joined {
             room_id: room_id.to_string(),
@@ -740,7 +747,6 @@ mod tests {
             UserId::new(who),
             DisplayName::new(who).unwrap(),
             None,
-            &limits(1000, 10),
             t(1),
         )
         .unwrap();
@@ -774,7 +780,6 @@ mod tests {
                 UserId::new("g"),
                 DisplayName::new("g").unwrap(),
                 None,
-                &l,
                 t(1)
             ),
             Err(RoomServiceError::Domain(RoomError::Refused))
@@ -785,7 +790,6 @@ mod tests {
                 UserId::new("g"),
                 DisplayName::new("g").unwrap(),
                 Some("wrong"),
-                &l,
                 t(1)
             ),
             Err(RoomServiceError::Domain(RoomError::Refused))
@@ -796,7 +800,6 @@ mod tests {
                 UserId::new("g"),
                 DisplayName::new("g").unwrap(),
                 Some("zebra-1234"),
-                &l,
                 t(1)
             )
             .is_ok()
@@ -804,21 +807,21 @@ mod tests {
     }
 
     #[test]
-    fn the_entitlement_add_on_admits_the_101st() {
-        // The brief's acceptance criterion, at the service level: same room,
-        // same code; the joiner's limits decide.
+    fn a_free_hosts_room_refuses_the_101st_even_if_the_joiner_has_the_add_on() {
+        // Replaces the old `the_entitlement_add_on_admits_the_101st`, which
+        // asserted the joiner's plan set the cap — the rule ADR-0015 reverses.
+        // The host is on the free plan (100 seats); there is no parameter a
+        // large-plan joiner could pass that would change that, and the absent
+        // argument is the proof: RoomService::join does not take limits.
         let s = svc();
         let host = UserId::new("host");
-        let (id, _) = s.create(host, None, &limits(1000, 10), t(0)).unwrap();
-        let small = limits(100, 10);
-        let large = limits(500, 10);
+        let (id, _) = s.create(host, None, &limits(100, 10), t(0)).unwrap();
         for i in 0..100u32 {
             s.join(
                 id.as_str(),
                 UserId::new(format!("u{i}")),
                 DisplayName::new(format!("u{i}")).unwrap(),
                 None,
-                &small,
                 t(1),
             )
             .unwrap();
@@ -829,21 +832,53 @@ mod tests {
                 UserId::new("u100"),
                 DisplayName::new("u100").unwrap(),
                 None,
-                &small,
                 t(2)
             ),
             Err(RoomServiceError::Domain(RoomError::RoomFull { cap: 100 }))
         ));
-        // The same person, granted the add-on, gets in.
+        assert_eq!(s.roster(id.as_str()).unwrap().1.len(), 100);
+    }
+
+    #[test]
+    fn a_host_with_the_add_on_opens_a_room_the_101st_can_enter() {
+        // Same acceptance criterion, correct side of the rule: the add-on
+        // works through the *host's* plan at creation time.
+        let s = svc();
+        let host = UserId::new("host");
+        let (id, _) = s.create(host, None, &limits(500, 10), t(0)).unwrap();
+        for i in 0..101u32 {
+            s.join(
+                id.as_str(),
+                UserId::new(format!("u{i}")),
+                DisplayName::new(format!("u{i}")).unwrap(),
+                None,
+                t(1),
+            )
+            .unwrap();
+        }
+        assert_eq!(s.roster(id.as_str()).unwrap().1.len(), 101);
+    }
+
+    #[test]
+    fn a_free_plan_guest_joins_a_large_room_while_seats_remain() {
+        // The joiner's own plan is irrelevant to admission: a free-plan user
+        // is not capped at their own plan's seat count when the meeting they
+        // join was opened with more seats. (Structurally true — join() takes
+        // no limits — but the behaviour is pinned anyway.)
+        let s = svc();
+        let host = UserId::new("host");
+        let (id, _) = s.create(host, None, &limits(500, 10), t(0)).unwrap();
         s.join(
             id.as_str(),
-            UserId::new("u100"),
-            DisplayName::new("u100").unwrap(),
+            UserId::new("free-guest"),
+            DisplayName::new("free-guest").unwrap(),
             None,
-            &large,
-            t(3),
+            t(1),
         )
         .unwrap();
+        let (_, roster) = s.roster(id.as_str()).unwrap();
+        assert_eq!(roster.len(), 1);
+        assert_eq!(roster[0].user.as_str(), "free-guest");
     }
 
     #[test]
@@ -861,7 +896,6 @@ mod tests {
             host.clone(),
             DisplayName::new("h").unwrap(),
             None,
-            &l,
             t(0),
         )
         .unwrap();
@@ -871,7 +905,6 @@ mod tests {
                 guest.clone(),
                 DisplayName::new("g").unwrap(),
                 None,
-                &l,
                 t(1),
             )
             .unwrap()
@@ -925,7 +958,6 @@ mod tests {
             host.clone(),
             DisplayName::new("h").unwrap(),
             None,
-            &l,
             t(0),
         )
         .unwrap();
@@ -995,7 +1027,6 @@ mod tests {
                 UserId::new("late"),
                 DisplayName::new("late").unwrap(),
                 None,
-                &limits(10, 10),
                 t(30 * 3600 + 120)
             ),
             Err(RoomServiceError::Domain(RoomError::RoomEnded))
@@ -1071,7 +1102,6 @@ mod tests {
                 UserId::new("stranger"),
                 DisplayName::new("stranger").unwrap(),
                 None,
-                &limits(10, 10),
                 t(10)
             ),
             Err(RoomServiceError::Domain(RoomError::Locked))
@@ -1128,7 +1158,7 @@ mod tests {
                         {"user":"b","name":"b","role":"host","mic_muted":false,"camera_off":false,"joined_at_ms":0}
                     ],
                     "state": "active", "created_at_ms": 0, "deadline_ms": null,
-                    "locked": false, "ended_by": null
+                    "cap": 100, "locked": false, "ended_by": null
                 }]
             })
             .to_string(),
@@ -1137,6 +1167,25 @@ mod tests {
         assert!(matches!(
             RoomService::with_store(Arc::new(JsonRoomStore::new(&path))),
             Err(RoomServiceError::Store(e)) if e.contains("2 hosts")
+        ));
+
+        // Capacity zero: refused — no room can seat nobody by design.
+        std::fs::write(
+            &path,
+            serde_json::json!({
+                "rooms": [{
+                    "id": "r", "host": "a", "passcode_phc": null,
+                    "participants": [],
+                    "state": "active", "created_at_ms": 0, "deadline_ms": null,
+                    "cap": 0, "locked": false, "ended_by": null
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(matches!(
+            RoomService::with_store(Arc::new(JsonRoomStore::new(&path))),
+            Err(RoomServiceError::Store(e)) if e.contains("capacity 0")
         ));
         let _ = std::fs::remove_file(path);
     }

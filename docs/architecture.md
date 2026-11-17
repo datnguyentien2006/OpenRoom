@@ -223,13 +223,19 @@ Three rules decide what happens inside a meeting. They live in `zoom-domain`
 the answer to a status. Every number below is configuration, never a constant in
 code.
 
-**Capacity is entitlement-driven.** A join takes its seat limit from the
-*joiner's* plan (`max_room_participants`), so the same room admits 100 people on
-the default plan and more for a holder of the large-meeting add-on. An add-on is
-a grant naming another configured plan (`grants = { "alice" = "large-meeting-300" }`),
-not a code path: the shipped default is 100 and the code knows neither number.
-Tests: a 100-seat room refuses the 101st and admits the same person after the
-grant.
+**Capacity is entitlement-driven, and belongs to the meeting.** The creator's
+plan fixes the seat cap at creation (`max_room_participants`); it is never
+recomputed, and a joiner's own plan has no say in admission — `Room::join`
+takes no limits at all, so no adapter can leak them back in
+([ADR-0015](adr/0015-meeting-capacity-fixed-at-creation.md)). The same room
+admits 100 people when a free-plan host opens it and more when the host holds
+the large-meeting add-on. An add-on is a grant naming another configured plan
+(`grants = { "alice" = "large-meeting-300" }`), not a code path: the shipped
+default is 100 and the code knows neither number. Host transfer does not
+change the cap — the room keeps the size it was opened with. Tests: a
+free-plan host's room refuses the 101st even to an add-on holder, an add-on
+host's room admits the 101st, a free-plan guest joins a large room while seats
+remain, and a transfer leaves the cap alone.
 
 **A meeting has a deadline the server enforces.** The creator's plan sets
 `max_meeting_duration` (30 hours in the shipped configuration); the deadline is
