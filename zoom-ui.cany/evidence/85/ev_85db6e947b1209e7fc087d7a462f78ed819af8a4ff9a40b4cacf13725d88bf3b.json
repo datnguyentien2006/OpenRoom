@@ -1,0 +1,430 @@
+{
+  "id": "ev_85db6e947b1209e7fc087d7a462f78ed819af8a4ff9a40b4cacf13725d88bf3b",
+  "subject": {
+    "kind": "apk",
+    "sha256": "cf02c3f65de432ddced6a67125c0cb82452e6869cc58757ea5e6a181217b0cb2",
+    "name": "base.apk"
+  },
+  "operation": "android_classes_find",
+  "params": {
+    "limit": 40,
+    "offset": 0,
+    "path": "C:\\Zoom-Rust\\Zoom-APK\\base.apk",
+    "query": "BottomBar"
+  },
+  "result": {
+    "classes": [
+      {
+        "access": [
+          "final"
+        ],
+        "descriptor": "Landroidx/compose/material3/ScaffoldKt$ScaffoldLayout$bottomBarContent$1$1;",
+        "dex": "classes10.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "androidx.compose.material3.ScaffoldKt$ScaffoldLayout$bottomBarContent$1$1",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "abstract"
+        ],
+        "descriptor": "Lcom/google/android/material/snackbar/BaseTransientBottomBar;",
+        "dex": "classes12.dex",
+        "fields": 45,
+        "methods": 75,
+        "name": "com.google.android.material.snackbar.BaseTransientBottomBar",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/google/android/material/snackbar/BaseTransientBottomBar$1;",
+        "dex": "classes12.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "com.google.android.material.snackbar.BaseTransientBottomBar$1",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/google/android/material/snackbar/BaseTransientBottomBar$10;",
+        "dex": "classes12.dex",
+        "fields": 2,
+        "methods": 2,
+        "name": "com.google.android.material.snackbar.BaseTransientBottomBar$10",
+        "superclass": "android.animation.AnimatorListenerAdapter"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/google/android/material/snackbar/BaseTransientBottomBar$11;",
+        "dex": "classes12.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "com.google.android.material.snackbar.BaseTransientBottomBar$11",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/google/android/material/snackbar/BaseTransientBottomBar$12;",
+        "dex": "classes12.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "com.google.android.material.snackbar.BaseTransientBottomBar$12",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/google/android/material/snackbar/BaseTransientBottomBar$13;",
+        "dex": "classes12.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "com.google.android.material.snackbar.BaseTransientBottomBar$13",
+        "superclass": "android.animation.AnimatorListenerAdapter"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/google/android/material/snackbar/BaseTransientBottomBar$14;",
+        "dex": "classes12.dex",
+        "fields": 3,
+        "methods": 2,
+        "name": "com.google.android.material.snackbar.BaseTransientBottomBar$14",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/google/android/material/snackbar/BaseTransientBottomBar$15;",
+        "dex": "classes12.dex",
+        "fields": 2,
+        "methods": 3,
+        "name": "com.google.android.material.snackbar.BaseTransientBottomBar$15",
+        "superclass": "android.animation.AnimatorListenerAdapter"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/google/android/material/snackbar/BaseTransientBottomBar$16;",
+        "dex": "classes12.dex",
+        "fields": 2,
+        "methods": 2,
+        "name": "com.google.android.material.snackbar.BaseTransientBottomBar$16",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/google/android/material/snackbar/BaseTransientBottomBar$2;",
+        "dex": "classes12.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "com.google.android.material.snackbar.BaseTransientBottomBar$2",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/google/android/material/snackbar/BaseTransientBottomBar$3;",
+        "dex": "classes12.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "com.google.android.material.snackbar.BaseTransientBottomBar$3",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/google/android/material/snackbar/BaseTransientBottomBar$4;",
+        "dex": "classes12.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "com.google.android.material.snackbar.BaseTransientBottomBar$4",
+        "superclass": "androidx.core.view.AccessibilityDelegateCompat"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/google/android/material/snackbar/BaseTransientBottomBar$5;",
+        "dex": "classes12.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "com.google.android.material.snackbar.BaseTransientBottomBar$5",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/google/android/material/snackbar/BaseTransientBottomBar$6;",
+        "dex": "classes12.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "com.google.android.material.snackbar.BaseTransientBottomBar$6",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/google/android/material/snackbar/BaseTransientBottomBar$7;",
+        "dex": "classes12.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "com.google.android.material.snackbar.BaseTransientBottomBar$7",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/google/android/material/snackbar/BaseTransientBottomBar$8;",
+        "dex": "classes12.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "com.google.android.material.snackbar.BaseTransientBottomBar$8",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/google/android/material/snackbar/BaseTransientBottomBar$9;",
+        "dex": "classes12.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "com.google.android.material.snackbar.BaseTransientBottomBar$9",
+        "superclass": "android.animation.AnimatorListenerAdapter"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/google/android/material/snackbar/BaseTransientBottomBar$Anchor;",
+        "dex": "classes12.dex",
+        "fields": 2,
+        "methods": 8,
+        "name": "com.google.android.material.snackbar.BaseTransientBottomBar$Anchor",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "interface",
+          "abstract",
+          "annotation"
+        ],
+        "descriptor": "Lcom/google/android/material/snackbar/BaseTransientBottomBar$AnimationMode;",
+        "dex": "classes12.dex",
+        "fields": 0,
+        "methods": 0,
+        "name": "com.google.android.material.snackbar.BaseTransientBottomBar$AnimationMode",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "abstract"
+        ],
+        "descriptor": "Lcom/google/android/material/snackbar/BaseTransientBottomBar$BaseCallback;",
+        "dex": "classes12.dex",
+        "fields": 5,
+        "methods": 3,
+        "name": "com.google.android.material.snackbar.BaseTransientBottomBar$BaseCallback",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "interface",
+          "abstract",
+          "annotation"
+        ],
+        "descriptor": "Lcom/google/android/material/snackbar/BaseTransientBottomBar$BaseCallback$DismissEvent;",
+        "dex": "classes12.dex",
+        "fields": 0,
+        "methods": 0,
+        "name": "com.google.android.material.snackbar.BaseTransientBottomBar$BaseCallback$DismissEvent",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lcom/google/android/material/snackbar/BaseTransientBottomBar$Behavior;",
+        "dex": "classes12.dex",
+        "fields": 1,
+        "methods": 5,
+        "name": "com.google.android.material.snackbar.BaseTransientBottomBar$Behavior",
+        "superclass": "com.google.android.material.behavior.SwipeDismissBehavior"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lcom/google/android/material/snackbar/BaseTransientBottomBar$BehaviorDelegate;",
+        "dex": "classes12.dex",
+        "fields": 1,
+        "methods": 4,
+        "name": "com.google.android.material.snackbar.BaseTransientBottomBar$BehaviorDelegate",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "interface",
+          "abstract"
+        ],
+        "descriptor": "Lcom/google/android/material/snackbar/BaseTransientBottomBar$ContentViewCallback;",
+        "dex": "classes12.dex",
+        "fields": 0,
+        "methods": 0,
+        "name": "com.google.android.material.snackbar.BaseTransientBottomBar$ContentViewCallback",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "interface",
+          "abstract",
+          "annotation"
+        ],
+        "descriptor": "Lcom/google/android/material/snackbar/BaseTransientBottomBar$Duration;",
+        "dex": "classes12.dex",
+        "fields": 0,
+        "methods": 0,
+        "name": "com.google.android.material.snackbar.BaseTransientBottomBar$Duration",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lcom/google/android/material/snackbar/BaseTransientBottomBar$SnackbarBaseLayout;",
+        "dex": "classes12.dex",
+        "fields": 12,
+        "methods": 25,
+        "name": "com.google.android.material.snackbar.BaseTransientBottomBar$SnackbarBaseLayout",
+        "superclass": "android.widget.FrameLayout"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/google/android/material/snackbar/BaseTransientBottomBar$SnackbarBaseLayout$1;",
+        "dex": "classes12.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "com.google.android.material.snackbar.BaseTransientBottomBar$SnackbarBaseLayout$1",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/meeting/inperson/controller/ZmPersonalMeetingPageController$showMiniBottomBar$1;",
+        "dex": "classes4.dex",
+        "fields": 0,
+        "methods": 3,
+        "name": "us.zoom.meeting.inperson.controller.ZmPersonalMeetingPageController$showMiniBottomBar$1",
+        "superclass": "kotlin.jvm.internal.FunctionReferenceImpl"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/videomeetings/videobox/databinding/ZmCallConnectingBottomBarBinding;",
+        "dex": "classes13.dex",
+        "fields": 6,
+        "methods": 6,
+        "name": "us.zoom.videomeetings.videobox.databinding.ZmCallConnectingBottomBarBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/videomeetings/videobox/databinding/ZmCallingBottomBarBinding;",
+        "dex": "classes13.dex",
+        "fields": 4,
+        "methods": 6,
+        "name": "us.zoom.videomeetings.videobox.databinding.ZmCallingBottomBarBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/videomeetings/videobox/databinding/ZmCallingBottomBarForPbxBinding;",
+        "dex": "classes13.dex",
+        "fields": 4,
+        "methods": 6,
+        "name": "us.zoom.videomeetings.videobox.databinding.ZmCallingBottomBarForPbxBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/videomeetings/videobox/databinding/ZmNewCallinUiBottomBarBinding;",
+        "dex": "classes13.dex",
+        "fields": 4,
+        "methods": 6,
+        "name": "us.zoom.videomeetings.videobox.databinding.ZmNewCallinUiBottomBarBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/ZmMitelSelectModeBottomBarBinding;",
+        "dex": "classes6.dex",
+        "fields": 5,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.ZmMitelSelectModeBottomBarBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/ZmSipSelectAllBottomBarBinding;",
+        "dex": "classes6.dex",
+        "fields": 6,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.ZmSipSelectAllBottomBarBinding",
+        "superclass": "java.lang.Object"
+      }
+    ],
+    "classes_total": 107609,
+    "dex_files": [
+      "classes.dex",
+      "classes2.dex",
+      "classes3.dex",
+      "classes4.dex",
+      "classes5.dex",
+      "classes6.dex",
+      "classes7.dex",
+      "classes8.dex",
+      "classes9.dex",
+      "classes10.dex",
+      "classes11.dex",
+      "classes12.dex",
+      "classes13.dex",
+      "classes14.dex",
+      "classes15.dex"
+    ],
+    "matches": 35,
+    "query": "BottomBar"
+  },
+  "summary": "35 of 107609 classes match \"BottomBar\" in 15 DEX file(s); showing 35.",
+  "confidence": "observed",
+  "authority": "original-files",
+  "environment": {
+    "clean_room": false,
+    "engine": "builtin",
+    "engine_version": "0.5.0",
+    "host": "windows-x86_64"
+  },
+  "limitations": [],
+  "coverage": {
+    "status": "complete",
+    "examined": 35,
+    "total": 35
+  },
+  "locations": [
+    {
+      "kind": "path",
+      "value": "C:\\Zoom-Rust\\Zoom-APK\\base.apk"
+    }
+  ],
+  "links": []
+}

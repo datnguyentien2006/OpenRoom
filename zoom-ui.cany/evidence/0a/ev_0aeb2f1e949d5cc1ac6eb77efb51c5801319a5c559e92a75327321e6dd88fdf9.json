@@ -1,0 +1,355 @@
+{
+  "id": "ev_0aeb2f1e949d5cc1ac6eb77efb51c5801319a5c559e92a75327321e6dd88fdf9",
+  "subject": {
+    "kind": "apk",
+    "sha256": "cf02c3f65de432ddced6a67125c0cb82452e6869cc58757ea5e6a181217b0cb2",
+    "name": "base.apk"
+  },
+  "operation": "android_classes_find",
+  "params": {
+    "limit": 25,
+    "offset": 0,
+    "path": "C:\\Zoom-Rust\\Zoom-APK\\base.apk",
+    "query": "Reaction"
+  },
+  "result": {
+    "classes": [
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Landroidx/appcompat/widget/ShareActionProvider;",
+        "dex": "classes9.dex",
+        "fields": 8,
+        "methods": 9,
+        "name": "androidx.appcompat.widget.ShareActionProvider",
+        "superclass": "androidx.core.view.ActionProvider"
+      },
+      {
+        "access": [
+          "public",
+          "interface",
+          "abstract"
+        ],
+        "descriptor": "Landroidx/appcompat/widget/ShareActionProvider$OnShareTargetSelectedListener;",
+        "dex": "classes9.dex",
+        "fields": 0,
+        "methods": 1,
+        "name": "androidx.appcompat.widget.ShareActionProvider$OnShareTargetSelectedListener",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Landroidx/appcompat/widget/ShareActionProvider$ShareActivityChooserModelPolicy;",
+        "dex": "classes9.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "androidx.appcompat.widget.ShareActionProvider$ShareActivityChooserModelPolicy",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Landroidx/appcompat/widget/ShareActionProvider$ShareMenuItemOnMenuItemClickListener;",
+        "dex": "classes9.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "androidx.appcompat.widget.ShareActionProvider$ShareMenuItemOnMenuItemClickListener",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "interface",
+          "abstract"
+        ],
+        "descriptor": "Lcom/zipow/videobox/confapp/enums/CmmEmojiReactionSkinTone;",
+        "dex": "classes14.dex",
+        "fields": 7,
+        "methods": 0,
+        "name": "com.zipow.videobox.confapp.enums.CmmEmojiReactionSkinTone",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "interface",
+          "abstract"
+        ],
+        "descriptor": "Lcom/zipow/videobox/confapp/enums/CmmEmojiReactionType;",
+        "dex": "classes14.dex",
+        "fields": 9,
+        "methods": 0,
+        "name": "com.zipow.videobox.confapp.enums.CmmEmojiReactionType",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "interface",
+          "abstract"
+        ],
+        "descriptor": "Lcom/zipow/videobox/confapp/enums/CmmReactionCategory;",
+        "dex": "classes14.dex",
+        "fields": 4,
+        "methods": 0,
+        "name": "com.zipow.videobox.confapp.enums.CmmReactionCategory",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "interface",
+          "abstract"
+        ],
+        "descriptor": "Lcom/zipow/videobox/confapp/enums/EmojiReactionStatus;",
+        "dex": "classes14.dex",
+        "fields": 4,
+        "methods": 0,
+        "name": "com.zipow.videobox.confapp.enums.EmojiReactionStatus",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "interface",
+          "abstract"
+        ],
+        "descriptor": "Lcom/zipow/videobox/confapp/enums/EmojiReactionType;",
+        "dex": "classes14.dex",
+        "fields": 3,
+        "methods": 0,
+        "name": "com.zipow.videobox.confapp.enums.EmojiReactionType",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lcom/zipow/videobox/confapp/meeting/moreactionhelper/ZmMoreActionMultiInstHelper;",
+        "dex": "classes14.dex",
+        "fields": 3,
+        "methods": 19,
+        "name": "com.zipow.videobox.confapp.meeting.moreactionhelper.ZmMoreActionMultiInstHelper",
+        "superclass": "k5.a"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lcom/zipow/videobox/confapp/meeting/moreactionhelper/ZmMoreActionSettingByDefaultInst;",
+        "dex": "classes14.dex",
+        "fields": 1,
+        "methods": 15,
+        "name": "com.zipow.videobox.confapp.meeting.moreactionhelper.ZmMoreActionSettingByDefaultInst",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lcom/zipow/videobox/confapp/meeting/moreactionhelper/ZmMoreActionSettingByScene;",
+        "dex": "classes14.dex",
+        "fields": 0,
+        "methods": 7,
+        "name": "com.zipow.videobox.confapp.meeting.moreactionhelper.ZmMoreActionSettingByScene",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/videobox/confapp/meeting/reaction/DynamicEmojiHelper;",
+        "dex": "classes14.dex",
+        "fields": 6,
+        "methods": 20,
+        "name": "com.zipow.videobox.confapp.meeting.reaction.DynamicEmojiHelper",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/videobox/confapp/meeting/reaction/GifDecodeResult;",
+        "dex": "classes14.dex",
+        "fields": 3,
+        "methods": 13,
+        "name": "com.zipow.videobox.confapp.meeting.reaction.GifDecodeResult",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "interface",
+          "abstract"
+        ],
+        "descriptor": "Lcom/zipow/videobox/confapp/meeting/reaction/IEmojiType;",
+        "dex": "classes14.dex",
+        "fields": 0,
+        "methods": 0,
+        "name": "com.zipow.videobox.confapp.meeting.reaction.IEmojiType",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/videobox/confapp/meeting/reaction/IEmojiType$DynamicEmoji;",
+        "dex": "classes14.dex",
+        "fields": 2,
+        "methods": 2,
+        "name": "com.zipow.videobox.confapp.meeting.reaction.IEmojiType$DynamicEmoji",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/videobox/confapp/meeting/reaction/IEmojiType$NormalEmoji;",
+        "dex": "classes14.dex",
+        "fields": 2,
+        "methods": 2,
+        "name": "com.zipow.videobox.confapp.meeting.reaction.IEmojiType$NormalEmoji",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "interface",
+          "abstract"
+        ],
+        "descriptor": "Lcom/zipow/videobox/confapp/meeting/reaction/IVideoEmojiContainer;",
+        "dex": "classes14.dex",
+        "fields": 0,
+        "methods": 4,
+        "name": "com.zipow.videobox.confapp.meeting.reaction.IVideoEmojiContainer",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lcom/zipow/videobox/confapp/meeting/reaction/LinearPainter;",
+        "dex": "classes14.dex",
+        "fields": 5,
+        "methods": 3,
+        "name": "com.zipow.videobox.confapp.meeting.reaction.LinearPainter",
+        "superclass": "com.zipow.videobox.confapp.meeting.reaction.ZmAbsBulletEmojiPainter"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lcom/zipow/videobox/confapp/meeting/reaction/MeetingEmojiQuerier;",
+        "dex": "classes14.dex",
+        "fields": 1,
+        "methods": 5,
+        "name": "com.zipow.videobox.confapp.meeting.reaction.MeetingEmojiQuerier",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/confapp/meeting/reaction/MeetingEmojiQuerier$1;",
+        "dex": "classes14.dex",
+        "fields": 2,
+        "methods": 4,
+        "name": "com.zipow.videobox.confapp.meeting.reaction.MeetingEmojiQuerier$1",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/videobox/confapp/meeting/reaction/PListCustomEmojiHelper;",
+        "dex": "classes14.dex",
+        "fields": 3,
+        "methods": 5,
+        "name": "com.zipow.videobox.confapp.meeting.reaction.PListCustomEmojiHelper",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/videobox/confapp/meeting/reaction/PListCustomEmojiHelper$bindCustomEmojiToImageView$1;",
+        "dex": "classes14.dex",
+        "fields": 3,
+        "methods": 4,
+        "name": "com.zipow.videobox.confapp.meeting.reaction.PListCustomEmojiHelper$bindCustomEmojiToImageView$1",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/videobox/confapp/meeting/reaction/ReactionHelper;",
+        "dex": "classes14.dex",
+        "fields": 3,
+        "methods": 17,
+        "name": "com.zipow.videobox.confapp.meeting.reaction.ReactionHelper",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/videobox/confapp/meeting/reaction/ReactionHelper$Companion;",
+        "dex": "classes14.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "com.zipow.videobox.confapp.meeting.reaction.ReactionHelper$Companion",
+        "superclass": "java.lang.Object"
+      }
+    ],
+    "classes_total": 107609,
+    "dex_files": [
+      "classes.dex",
+      "classes2.dex",
+      "classes3.dex",
+      "classes4.dex",
+      "classes5.dex",
+      "classes6.dex",
+      "classes7.dex",
+      "classes8.dex",
+      "classes9.dex",
+      "classes10.dex",
+      "classes11.dex",
+      "classes12.dex",
+      "classes13.dex",
+      "classes14.dex",
+      "classes15.dex"
+    ],
+    "matches": 348,
+    "query": "Reaction"
+  },
+  "summary": "348 of 107609 classes match \"Reaction\" in 15 DEX file(s); showing 25.",
+  "confidence": "observed",
+  "authority": "original-files",
+  "environment": {
+    "clean_room": false,
+    "engine": "builtin",
+    "engine_version": "0.5.0",
+    "host": "windows-x86_64"
+  },
+  "limitations": [],
+  "coverage": {
+    "status": "partial",
+    "examined": 25,
+    "total": 348,
+    "next_offset": 25
+  },
+  "locations": [
+    {
+      "kind": "path",
+      "value": "C:\\Zoom-Rust\\Zoom-APK\\base.apk"
+    }
+  ],
+  "links": []
+}

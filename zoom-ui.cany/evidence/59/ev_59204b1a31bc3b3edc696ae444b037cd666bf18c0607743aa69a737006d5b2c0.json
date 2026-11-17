@@ -1,0 +1,264 @@
+{
+  "id": "ev_59204b1a31bc3b3edc696ae444b037cd666bf18c0607743aa69a737006d5b2c0",
+  "subject": {
+    "kind": "apk",
+    "sha256": "cf02c3f65de432ddced6a67125c0cb82452e6869cc58757ea5e6a181217b0cb2",
+    "name": "base.apk"
+  },
+  "operation": "android_classes_find",
+  "params": {
+    "limit": 40,
+    "offset": 0,
+    "path": "C:\\Zoom-Rust\\Zoom-APK\\base.apk",
+    "query": "MeetingToolbar"
+  },
+  "result": {
+    "classes": [
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/PreMeetingToolbarButton;",
+        "dex": "classes8.dex",
+        "fields": 1,
+        "methods": 8,
+        "name": "com.zipow.videobox.view.PreMeetingToolbarButton",
+        "superclass": "com.zipow.videobox.view.ToolbarButton"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/view/PreMeetingToolbarButton$a;",
+        "dex": "classes8.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "com.zipow.videobox.view.PreMeetingToolbarButton$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/view/PreMeetingToolbarButton$b;",
+        "dex": "classes15.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "com.zipow.videobox.view.PreMeetingToolbarButton$b",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/PreMeetingToolbarWithBadgeButton;",
+        "dex": "classes8.dex",
+        "fields": 1,
+        "methods": 7,
+        "name": "com.zipow.videobox.view.PreMeetingToolbarWithBadgeButton",
+        "superclass": "com.zipow.videobox.view.PreMeetingToolbarButton"
+      },
+      {
+        "access": [
+          "public",
+          "abstract"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/meetinglist/BaseMeetingToolbar;",
+        "dex": "classes8.dex",
+        "fields": 19,
+        "methods": 54,
+        "name": "com.zipow.videobox.view.meetinglist.BaseMeetingToolbar",
+        "superclass": "android.widget.LinearLayout"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/view/meetinglist/BaseMeetingToolbar$a;",
+        "dex": "classes8.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "com.zipow.videobox.view.meetinglist.BaseMeetingToolbar$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/view/meetinglist/BaseMeetingToolbar$b;",
+        "dex": "classes8.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "com.zipow.videobox.view.meetinglist.BaseMeetingToolbar$b",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/view/meetinglist/BaseMeetingToolbar$c;",
+        "dex": "classes15.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "com.zipow.videobox.view.meetinglist.BaseMeetingToolbar$c",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/view/meetinglist/BaseMeetingToolbar$d;",
+        "dex": "classes15.dex",
+        "fields": 1,
+        "methods": 4,
+        "name": "com.zipow.videobox.view.meetinglist.BaseMeetingToolbar$d",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/view/meetinglist/BaseMeetingToolbar$e;",
+        "dex": "classes8.dex",
+        "fields": 1,
+        "methods": 10,
+        "name": "com.zipow.videobox.view.meetinglist.BaseMeetingToolbar$e",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/view/meetinglist/BaseMeetingToolbar$f;",
+        "dex": "classes15.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "com.zipow.videobox.view.meetinglist.BaseMeetingToolbar$f",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/view/meetinglist/BaseMeetingToolbar$g;",
+        "dex": "classes15.dex",
+        "fields": 2,
+        "methods": 2,
+        "name": "com.zipow.videobox.view.meetinglist.BaseMeetingToolbar$g",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/view/meetinglist/BaseMeetingToolbar$h;",
+        "dex": "classes8.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "com.zipow.videobox.view.meetinglist.BaseMeetingToolbar$h",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/view/meetinglist/BaseMeetingToolbar$i;",
+        "dex": "classes8.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "com.zipow.videobox.view.meetinglist.BaseMeetingToolbar$i",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/view/meetinglist/BaseMeetingToolbar$j;",
+        "dex": "classes8.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "com.zipow.videobox.view.meetinglist.BaseMeetingToolbar$j",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/view/meetinglist/BaseMeetingToolbar$k;",
+        "dex": "classes8.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "com.zipow.videobox.view.meetinglist.BaseMeetingToolbar$k",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/view/meetinglist/BaseMeetingToolbar$l;",
+        "dex": "classes8.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "com.zipow.videobox.view.meetinglist.BaseMeetingToolbar$l",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/view/meetinglist/BaseMeetingToolbar$m;",
+        "dex": "classes8.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "com.zipow.videobox.view.meetinglist.BaseMeetingToolbar$m",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/meetinglist/BaseMeetingToolbar$n;",
+        "dex": "classes8.dex",
+        "fields": 1,
+        "methods": 4,
+        "name": "com.zipow.videobox.view.meetinglist.BaseMeetingToolbar$n",
+        "superclass": "us.zoom.libtools.receiver.NetworkStatusReceiver$e"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/meetinglist/ZmTabletMeetingToolbar;",
+        "dex": "classes15.dex",
+        "fields": 4,
+        "methods": 19,
+        "name": "com.zipow.videobox.view.meetinglist.ZmTabletMeetingToolbar",
+        "superclass": "com.zipow.videobox.view.meetinglist.BaseMeetingToolbar"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/videomeetings/videobox/databinding/ZmMeetingToolbarBinding;",
+        "dex": "classes13.dex",
+        "fields": 7,
+        "methods": 6,
+        "name": "us.zoom.videomeetings.videobox.databinding.ZmMeetingToolbarBinding",
+        "superclass": "java.lang.Object"
+      }
+    ],
+    "classes_total": 107609,
+    "dex_files": [
+      "classes.dex",
+      "classes2.dex",
+      "classes3.dex",
+      "classes4.dex",
+      "classes5.dex",
+      "classes6.dex",
+      "classes7.dex",
+      "classes8.dex",
+      "classes9.dex",
+      "classes10.dex",
+      "classes11.dex",
+      "classes12.dex",
+      "classes13.dex",
+      "classes14.dex",
+      "classes15.dex"
+    ],
+    "matches": 21,
+    "query": "MeetingToolbar"
+  },
+  "summary": "21 of 107609 classes match \"MeetingToolbar\" in 15 DEX file(s); showing 21.",
+  "confidence": "observed",
+  "authority": "original-files",
+  "environment": {
+    "clean_room": false,
+    "engine": "builtin",
+    "engine_version": "0.5.0",
+    "host": "windows-x86_64"
+  },
+  "limitations": [],
+  "coverage": {
+    "status": "complete",
+    "examined": 21,
+    "total": 21
+  },
+  "locations": [
+    {
+      "kind": "path",
+      "value": "C:\\Zoom-Rust\\Zoom-APK\\base.apk"
+    }
+  ],
+  "links": []
+}

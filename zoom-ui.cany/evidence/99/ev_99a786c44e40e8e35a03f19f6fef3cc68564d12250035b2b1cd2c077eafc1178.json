@@ -1,0 +1,226 @@
+{
+  "id": "ev_99a786c44e40e8e35a03f19f6fef3cc68564d12250035b2b1cd2c077eafc1178",
+  "subject": {
+    "kind": "apk",
+    "sha256": "cf02c3f65de432ddced6a67125c0cb82452e6869cc58757ea5e6a181217b0cb2",
+    "name": "base.apk"
+  },
+  "operation": "android_classes_find",
+  "params": {
+    "limit": 25,
+    "offset": 0,
+    "path": "C:\\Zoom-Rust\\Zoom-APK\\base.apk",
+    "query": "ScreenShare"
+  },
+  "result": {
+    "classes": [
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/videobox/conference/ui/share/delegate/ScreenShareStatusChangedListenerImpl;",
+        "dex": "classes14.dex",
+        "fields": 12,
+        "methods": 26,
+        "name": "com.zipow.videobox.conference.ui.share.delegate.ScreenShareStatusChangedListenerImpl",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/videobox/conference/ui/share/delegate/ScreenShareStatusChangedListenerImpl$a;",
+        "dex": "classes14.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "com.zipow.videobox.conference.ui.share.delegate.ScreenShareStatusChangedListenerImpl$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/videobox/conference/ui/share/delegate/ScreenShareStatusChangedListenerImpl$b;",
+        "dex": "classes14.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "com.zipow.videobox.conference.ui.share.delegate.ScreenShareStatusChangedListenerImpl$b",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/videobox/conference/ui/share/delegate/ScreenShareStatusChangedListenerImpl$desktopModeListener$2$1;",
+        "dex": "classes14.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "com.zipow.videobox.conference.ui.share.delegate.ScreenShareStatusChangedListenerImpl$desktopModeListener$2$1",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/videobox/conference/ui/share/delegate/ScreenShareStatusChangedListenerImpl$desktopModeListener$2$1$onDesktopModeChange$1;",
+        "dex": "classes14.dex",
+        "fields": 2,
+        "methods": 5,
+        "name": "com.zipow.videobox.conference.ui.share.delegate.ScreenShareStatusChangedListenerImpl$desktopModeListener$2$1$onDesktopModeChange$1",
+        "superclass": "kotlin.coroutines.jvm.internal.SuspendLambda"
+      },
+      {
+        "access": [
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/videobox/conference/ui/share/delegate/ScreenShareStatusChangedListenerImpl$runOnMainScope$1;",
+        "dex": "classes14.dex",
+        "fields": 2,
+        "methods": 5,
+        "name": "com.zipow.videobox.conference.ui.share.delegate.ScreenShareStatusChangedListenerImpl$runOnMainScope$1",
+        "superclass": "kotlin.coroutines.jvm.internal.SuspendLambda"
+      },
+      {
+        "access": [
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/videobox/conference/ui/share/delegate/ScreenShareStatusChangedListenerImpl$runOnMainScope$1$1;",
+        "dex": "classes14.dex",
+        "fields": 2,
+        "methods": 5,
+        "name": "com.zipow.videobox.conference.ui.share.delegate.ScreenShareStatusChangedListenerImpl$runOnMainScope$1$1",
+        "superclass": "kotlin.coroutines.jvm.internal.SuspendLambda"
+      },
+      {
+        "access": [
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/videobox/conference/ui/share/delegate/ScreenShareStatusChangedListenerImpl$runOnMainScope$2;",
+        "dex": "classes14.dex",
+        "fields": 2,
+        "methods": 5,
+        "name": "com.zipow.videobox.conference.ui.share.delegate.ScreenShareStatusChangedListenerImpl$runOnMainScope$2",
+        "superclass": "kotlin.coroutines.jvm.internal.SuspendLambda"
+      },
+      {
+        "access": [
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/videobox/conference/ui/share/delegate/ScreenShareStatusChangedListenerImpl$runOnMainScope$2$1;",
+        "dex": "classes14.dex",
+        "fields": 2,
+        "methods": 5,
+        "name": "com.zipow.videobox.conference.ui.share.delegate.ScreenShareStatusChangedListenerImpl$runOnMainScope$2$1",
+        "superclass": "kotlin.coroutines.jvm.internal.SuspendLambda"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/hybridsdk/host/internal/share/HybridSDKScreenShare;",
+        "dex": "classes4.dex",
+        "fields": 25,
+        "methods": 34,
+        "name": "us.zoom.hybridsdk.host.internal.share.HybridSDKScreenShare",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/hybridsdk/host/internal/share/HybridSDKScreenShare$a;",
+        "dex": "classes4.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "us.zoom.hybridsdk.host.internal.share.HybridSDKScreenShare$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/hybridsdk/host/internal/share/HybridSDKScreenShare$b;",
+        "dex": "classes4.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.hybridsdk.host.internal.share.HybridSDKScreenShare$b",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/hybridsdk/host/internal/share/HybridSDKScreenShare$c;",
+        "dex": "classes4.dex",
+        "fields": 8,
+        "methods": 1,
+        "name": "us.zoom.hybridsdk.host.internal.share.HybridSDKScreenShare$c",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/hybridsdk/host/internal/share/HybridSDKScreenShare$d;",
+        "dex": "classes4.dex",
+        "fields": 1,
+        "methods": 5,
+        "name": "us.zoom.hybridsdk.host.internal.share.HybridSDKScreenShare$d",
+        "superclass": "android.media.projection.MediaProjection$Callback"
+      },
+      {
+        "access": [
+          "public",
+          "interface",
+          "abstract"
+        ],
+        "descriptor": "Lus/zoom/hybridsdk/host/internal/share/HybridSDKScreenShare$e;",
+        "dex": "classes4.dex",
+        "fields": 0,
+        "methods": 4,
+        "name": "us.zoom.hybridsdk.host.internal.share.HybridSDKScreenShare$e",
+        "superclass": "java.lang.Object"
+      }
+    ],
+    "classes_total": 107609,
+    "dex_files": [
+      "classes.dex",
+      "classes2.dex",
+      "classes3.dex",
+      "classes4.dex",
+      "classes5.dex",
+      "classes6.dex",
+      "classes7.dex",
+      "classes8.dex",
+      "classes9.dex",
+      "classes10.dex",
+      "classes11.dex",
+      "classes12.dex",
+      "classes13.dex",
+      "classes14.dex",
+      "classes15.dex"
+    ],
+    "matches": 15,
+    "query": "ScreenShare"
+  },
+  "summary": "15 of 107609 classes match \"ScreenShare\" in 15 DEX file(s); showing 15.",
+  "confidence": "observed",
+  "authority": "original-files",
+  "environment": {
+    "clean_room": false,
+    "engine": "builtin",
+    "engine_version": "0.5.0",
+    "host": "windows-x86_64"
+  },
+  "limitations": [],
+  "coverage": {
+    "status": "complete",
+    "examined": 15,
+    "total": 15
+  },
+  "locations": [
+    {
+      "kind": "path",
+      "value": "C:\\Zoom-Rust\\Zoom-APK\\base.apk"
+    }
+  ],
+  "links": []
+}

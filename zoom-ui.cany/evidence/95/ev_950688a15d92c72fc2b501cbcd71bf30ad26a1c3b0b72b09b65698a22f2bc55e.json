@@ -1,0 +1,481 @@
+{
+  "id": "ev_950688a15d92c72fc2b501cbcd71bf30ad26a1c3b0b72b09b65698a22f2bc55e",
+  "subject": {
+    "kind": "apk",
+    "sha256": "cf02c3f65de432ddced6a67125c0cb82452e6869cc58757ea5e6a181217b0cb2",
+    "name": "base.apk"
+  },
+  "operation": "android_classes_find",
+  "params": {
+    "limit": 40,
+    "offset": 0,
+    "path": "C:\\Zoom-Rust\\Zoom-APK\\base.apk",
+    "query": "PreMeeting"
+  },
+  "result": {
+    "classes": [
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lcom/zipow/videobox/cci/ZmZCCHybridPreMeetingActivity;",
+        "dex": "classes13.dex",
+        "fields": 6,
+        "methods": 20,
+        "name": "com.zipow.videobox.cci.ZmZCCHybridPreMeetingActivity",
+        "superclass": "com.zipow.videobox.SimpleActivity"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/cci/ZmZCCHybridPreMeetingActivity$a;",
+        "dex": "classes13.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "com.zipow.videobox.cci.ZmZCCHybridPreMeetingActivity$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "interface",
+          "abstract"
+        ],
+        "descriptor": "Lcom/zipow/videobox/confapp/meeting/premeeting/IConfDoIntent;",
+        "dex": "classes14.dex",
+        "fields": 0,
+        "methods": 9,
+        "name": "com.zipow.videobox.confapp.meeting.premeeting.IConfDoIntent",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/videobox/confapp/meeting/premeeting/ReminderOption;",
+        "dex": "classes14.dex",
+        "fields": 5,
+        "methods": 18,
+        "name": "com.zipow.videobox.confapp.meeting.premeeting.ReminderOption",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/videobox/confapp/meeting/premeeting/ReminderOption$Creator;",
+        "dex": "classes14.dex",
+        "fields": 0,
+        "methods": 5,
+        "name": "com.zipow.videobox.confapp.meeting.premeeting.ReminderOption$Creator",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/videobox/confapp/meeting/premeeting/ReminderOption$RemindeOptionExtra;",
+        "dex": "classes14.dex",
+        "fields": 5,
+        "methods": 22,
+        "name": "com.zipow.videobox.confapp.meeting.premeeting.ReminderOption$RemindeOptionExtra",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/videobox/confapp/meeting/premeeting/ReminderOption$RemindeOptionExtra$Creator;",
+        "dex": "classes14.dex",
+        "fields": 0,
+        "methods": 5,
+        "name": "com.zipow.videobox.confapp.meeting.premeeting.ReminderOption$RemindeOptionExtra$Creator",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lcom/zipow/videobox/confapp/meeting/premeeting/ZMConfirmMeetingTask;",
+        "dex": "classes14.dex",
+        "fields": 2,
+        "methods": 5,
+        "name": "com.zipow.videobox.confapp.meeting.premeeting.ZMConfirmMeetingTask",
+        "superclass": "us.zoom.uicommon.model.b"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lcom/zipow/videobox/confapp/meeting/premeeting/ZmWebinarRoleChangeTask;",
+        "dex": "classes14.dex",
+        "fields": 1,
+        "methods": 5,
+        "name": "com.zipow.videobox.confapp.meeting.premeeting.ZmWebinarRoleChangeTask",
+        "superclass": "us.zoom.uicommon.model.b"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lcom/zipow/videobox/confapp/meeting/premeeting/confIntent/ZMAcceptCallConfIntentWrapper;",
+        "dex": "classes14.dex",
+        "fields": 2,
+        "methods": 8,
+        "name": "com.zipow.videobox.confapp.meeting.premeeting.confIntent.ZMAcceptCallConfIntentWrapper",
+        "superclass": "com.zipow.videobox.confapp.meeting.premeeting.confIntent.ZMConfIntentWrapper"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/confapp/meeting/premeeting/confIntent/ZMAcceptCallConfIntentWrapper$1;",
+        "dex": "classes14.dex",
+        "fields": 0,
+        "methods": 5,
+        "name": "com.zipow.videobox.confapp.meeting.premeeting.confIntent.ZMAcceptCallConfIntentWrapper$1",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lcom/zipow/videobox/confapp/meeting/premeeting/confIntent/ZMAskToLeaveIntentWrapper;",
+        "dex": "classes14.dex",
+        "fields": 3,
+        "methods": 11,
+        "name": "com.zipow.videobox.confapp.meeting.premeeting.confIntent.ZMAskToLeaveIntentWrapper",
+        "superclass": "com.zipow.videobox.confapp.meeting.premeeting.confIntent.ZMConfIntentWrapper"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/confapp/meeting/premeeting/confIntent/ZMAskToLeaveIntentWrapper$1;",
+        "dex": "classes14.dex",
+        "fields": 0,
+        "methods": 5,
+        "name": "com.zipow.videobox.confapp.meeting.premeeting.confIntent.ZMAskToLeaveIntentWrapper$1",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/videobox/confapp/meeting/premeeting/confIntent/ZMCCISwitchToHybridVideoIntentWrapper;",
+        "dex": "classes14.dex",
+        "fields": 3,
+        "methods": 9,
+        "name": "com.zipow.videobox.confapp.meeting.premeeting.confIntent.ZMCCISwitchToHybridVideoIntentWrapper",
+        "superclass": "com.zipow.videobox.confapp.meeting.premeeting.confIntent.ZMConfIntentWrapper"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/videobox/confapp/meeting/premeeting/confIntent/ZMCCISwitchToHybridVideoIntentWrapper$CREATOR;",
+        "dex": "classes14.dex",
+        "fields": 0,
+        "methods": 6,
+        "name": "com.zipow.videobox.confapp.meeting.premeeting.confIntent.ZMCCISwitchToHybridVideoIntentWrapper$CREATOR",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "abstract"
+        ],
+        "descriptor": "Lcom/zipow/videobox/confapp/meeting/premeeting/confIntent/ZMConfIntentWrapper;",
+        "dex": "classes14.dex",
+        "fields": 0,
+        "methods": 4,
+        "name": "com.zipow.videobox.confapp.meeting.premeeting.confIntent.ZMConfIntentWrapper",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lcom/zipow/videobox/confapp/meeting/premeeting/confIntent/ZMJoinByIdConfIntentWrapper;",
+        "dex": "classes14.dex",
+        "fields": 2,
+        "methods": 9,
+        "name": "com.zipow.videobox.confapp.meeting.premeeting.confIntent.ZMJoinByIdConfIntentWrapper",
+        "superclass": "com.zipow.videobox.confapp.meeting.premeeting.confIntent.ZMConfIntentWrapper"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/confapp/meeting/premeeting/confIntent/ZMJoinByIdConfIntentWrapper$1;",
+        "dex": "classes14.dex",
+        "fields": 0,
+        "methods": 5,
+        "name": "com.zipow.videobox.confapp.meeting.premeeting.confIntent.ZMJoinByIdConfIntentWrapper$1",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lcom/zipow/videobox/confapp/meeting/premeeting/confIntent/ZMJoinByUrlConfIntentWrapper;",
+        "dex": "classes14.dex",
+        "fields": 4,
+        "methods": 11,
+        "name": "com.zipow.videobox.confapp.meeting.premeeting.confIntent.ZMJoinByUrlConfIntentWrapper",
+        "superclass": "com.zipow.videobox.confapp.meeting.premeeting.confIntent.ZMConfIntentWrapper"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/confapp/meeting/premeeting/confIntent/ZMJoinByUrlConfIntentWrapper$1;",
+        "dex": "classes14.dex",
+        "fields": 0,
+        "methods": 5,
+        "name": "com.zipow.videobox.confapp.meeting.premeeting.confIntent.ZMJoinByUrlConfIntentWrapper$1",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lcom/zipow/videobox/confapp/meeting/premeeting/confIntent/ZMNewIncomingCallConfIntentWrapper;",
+        "dex": "classes14.dex",
+        "fields": 3,
+        "methods": 11,
+        "name": "com.zipow.videobox.confapp.meeting.premeeting.confIntent.ZMNewIncomingCallConfIntentWrapper",
+        "superclass": "com.zipow.videobox.confapp.meeting.premeeting.confIntent.ZMConfIntentWrapper"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/confapp/meeting/premeeting/confIntent/ZMNewIncomingCallConfIntentWrapper$1;",
+        "dex": "classes14.dex",
+        "fields": 0,
+        "methods": 5,
+        "name": "com.zipow.videobox.confapp.meeting.premeeting.confIntent.ZMNewIncomingCallConfIntentWrapper$1",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lcom/zipow/videobox/confapp/meeting/premeeting/confIntent/ZMRequestPermissionWrapper;",
+        "dex": "classes14.dex",
+        "fields": 4,
+        "methods": 12,
+        "name": "com.zipow.videobox.confapp.meeting.premeeting.confIntent.ZMRequestPermissionWrapper",
+        "superclass": "com.zipow.videobox.confapp.meeting.premeeting.confIntent.ZMConfIntentWrapper"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/confapp/meeting/premeeting/confIntent/ZMRequestPermissionWrapper$1;",
+        "dex": "classes14.dex",
+        "fields": 0,
+        "methods": 5,
+        "name": "com.zipow.videobox.confapp.meeting.premeeting.confIntent.ZMRequestPermissionWrapper$1",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lcom/zipow/videobox/confapp/meeting/premeeting/confIntent/ZMReturnToConfIntentWrapper;",
+        "dex": "classes14.dex",
+        "fields": 2,
+        "methods": 9,
+        "name": "com.zipow.videobox.confapp.meeting.premeeting.confIntent.ZMReturnToConfIntentWrapper",
+        "superclass": "com.zipow.videobox.confapp.meeting.premeeting.confIntent.ZMConfIntentWrapper"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/confapp/meeting/premeeting/confIntent/ZMReturnToConfIntentWrapper$1;",
+        "dex": "classes14.dex",
+        "fields": 0,
+        "methods": 5,
+        "name": "com.zipow.videobox.confapp.meeting.premeeting.confIntent.ZMReturnToConfIntentWrapper$1",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lcom/zipow/videobox/confapp/meeting/premeeting/confIntent/ZMReturnToConfShareIntentWrapper;",
+        "dex": "classes14.dex",
+        "fields": 3,
+        "methods": 11,
+        "name": "com.zipow.videobox.confapp.meeting.premeeting.confIntent.ZMReturnToConfShareIntentWrapper",
+        "superclass": "com.zipow.videobox.confapp.meeting.premeeting.confIntent.ZMConfIntentWrapper"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/confapp/meeting/premeeting/confIntent/ZMReturnToConfShareIntentWrapper$1;",
+        "dex": "classes14.dex",
+        "fields": 0,
+        "methods": 5,
+        "name": "com.zipow.videobox.confapp.meeting.premeeting.confIntent.ZMReturnToConfShareIntentWrapper$1",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lcom/zipow/videobox/confapp/meeting/premeeting/confIntent/ZMReturnToMyNotesConfIntentWrapper;",
+        "dex": "classes14.dex",
+        "fields": 2,
+        "methods": 10,
+        "name": "com.zipow.videobox.confapp.meeting.premeeting.confIntent.ZMReturnToMyNotesConfIntentWrapper",
+        "superclass": "com.zipow.videobox.confapp.meeting.premeeting.confIntent.ZMConfIntentWrapper"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/confapp/meeting/premeeting/confIntent/ZMReturnToMyNotesConfIntentWrapper$1;",
+        "dex": "classes14.dex",
+        "fields": 0,
+        "methods": 5,
+        "name": "com.zipow.videobox.confapp.meeting.premeeting.confIntent.ZMReturnToMyNotesConfIntentWrapper$1",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lcom/zipow/videobox/confapp/meeting/premeeting/confIntent/ZMReturnToPlistConfIntentWrapper;",
+        "dex": "classes14.dex",
+        "fields": 2,
+        "methods": 10,
+        "name": "com.zipow.videobox.confapp.meeting.premeeting.confIntent.ZMReturnToPlistConfIntentWrapper",
+        "superclass": "com.zipow.videobox.confapp.meeting.premeeting.confIntent.ZMConfIntentWrapper"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/confapp/meeting/premeeting/confIntent/ZMReturnToPlistConfIntentWrapper$1;",
+        "dex": "classes14.dex",
+        "fields": 0,
+        "methods": 5,
+        "name": "com.zipow.videobox.confapp.meeting.premeeting.confIntent.ZMReturnToPlistConfIntentWrapper$1",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lcom/zipow/videobox/confapp/meeting/premeeting/confIntent/ZMReturnToShareLocalFileIntentWrapper;",
+        "dex": "classes14.dex",
+        "fields": 4,
+        "methods": 12,
+        "name": "com.zipow.videobox.confapp.meeting.premeeting.confIntent.ZMReturnToShareLocalFileIntentWrapper",
+        "superclass": "com.zipow.videobox.confapp.meeting.premeeting.confIntent.ZMConfIntentWrapper"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/confapp/meeting/premeeting/confIntent/ZMReturnToShareLocalFileIntentWrapper$1;",
+        "dex": "classes14.dex",
+        "fields": 0,
+        "methods": 5,
+        "name": "com.zipow.videobox.confapp.meeting.premeeting.confIntent.ZMReturnToShareLocalFileIntentWrapper$1",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lcom/zipow/videobox/confapp/meeting/premeeting/confIntent/ZMShareFileConfIntentWrapper;",
+        "dex": "classes14.dex",
+        "fields": 3,
+        "methods": 10,
+        "name": "com.zipow.videobox.confapp.meeting.premeeting.confIntent.ZMShareFileConfIntentWrapper",
+        "superclass": "com.zipow.videobox.confapp.meeting.premeeting.confIntent.ZMConfIntentWrapper"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/confapp/meeting/premeeting/confIntent/ZMShareFileConfIntentWrapper$1;",
+        "dex": "classes14.dex",
+        "fields": 0,
+        "methods": 5,
+        "name": "com.zipow.videobox.confapp.meeting.premeeting.confIntent.ZMShareFileConfIntentWrapper$1",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lcom/zipow/videobox/confapp/meeting/premeeting/confIntent/ZMStartConfUIIntentWrapper;",
+        "dex": "classes14.dex",
+        "fields": 2,
+        "methods": 9,
+        "name": "com.zipow.videobox.confapp.meeting.premeeting.confIntent.ZMStartConfUIIntentWrapper",
+        "superclass": "com.zipow.videobox.confapp.meeting.premeeting.confIntent.ZMConfIntentWrapper"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/confapp/meeting/premeeting/confIntent/ZMStartConfUIIntentWrapper$1;",
+        "dex": "classes14.dex",
+        "fields": 0,
+        "methods": 5,
+        "name": "com.zipow.videobox.confapp.meeting.premeeting.confIntent.ZMStartConfUIIntentWrapper$1",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lcom/zipow/videobox/confapp/meeting/premeeting/confIntent/ZMStartConfrenceConfIntentWrapper;",
+        "dex": "classes14.dex",
+        "fields": 1,
+        "methods": 8,
+        "name": "com.zipow.videobox.confapp.meeting.premeeting.confIntent.ZMStartConfrenceConfIntentWrapper",
+        "superclass": "com.zipow.videobox.confapp.meeting.premeeting.confIntent.ZMConfIntentWrapper"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/confapp/meeting/premeeting/confIntent/ZMStartConfrenceConfIntentWrapper$1;",
+        "dex": "classes14.dex",
+        "fields": 0,
+        "methods": 5,
+        "name": "com.zipow.videobox.confapp.meeting.premeeting.confIntent.ZMStartConfrenceConfIntentWrapper$1",
+        "superclass": "java.lang.Object"
+      }
+    ],
+    "classes_total": 107609,
+    "dex_files": [
+      "classes.dex",
+      "classes2.dex",
+      "classes3.dex",
+      "classes4.dex",
+      "classes5.dex",
+      "classes6.dex",
+      "classes7.dex",
+      "classes8.dex",
+      "classes9.dex",
+      "classes10.dex",
+      "classes11.dex",
+      "classes12.dex",
+      "classes13.dex",
+      "classes14.dex",
+      "classes15.dex"
+    ],
+    "matches": 230,
+    "query": "PreMeeting"
+  },
+  "summary": "230 of 107609 classes match \"PreMeeting\" in 15 DEX file(s); showing 40.",
+  "confidence": "observed",
+  "authority": "original-files",
+  "environment": {
+    "clean_room": false,
+    "engine": "builtin",
+    "engine_version": "0.5.0",
+    "host": "windows-x86_64"
+  },
+  "limitations": [],
+  "coverage": {
+    "status": "partial",
+    "examined": 40,
+    "total": 230,
+    "next_offset": 40
+  },
+  "locations": [
+    {
+      "kind": "path",
+      "value": "C:\\Zoom-Rust\\Zoom-APK\\base.apk"
+    }
+  ],
+  "links": []
+}

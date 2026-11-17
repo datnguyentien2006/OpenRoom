@@ -1,0 +1,115 @@
+{
+  "revision": 10,
+  "brief": {
+    "question": "What is the Zoom Android meeting client's user-interface structure - its screen inventory, navigation graph, control grouping and state variations - expressed abstractly enough to inform a clean-room web UI?",
+    "purpose": "Learning and clean-room rebuild. Derive an abstract UI specification in the author's own words to inform a web meeting UI for the Zoom Rust project. No APK asset, string, colour, dimension or decompiled code is to be copied into the product tree or docs.",
+    "targets": [
+      "C:\\Zoom-Rust\\Zoom-APK\\base.apk",
+      "C:\\Zoom-Rust\\Zoom-APK\\split_config.xhdpi.apk"
+    ],
+    "constraints": [
+      "Deep mode: the app's code, files and resources may be read",
+      "Clean room: nothing inside the target may be reproduced - no drawables, icons, fonts, layout XML, string text, colour values, exact dimensions, trade dress or decompiled code",
+      "The output is ABSTRACT structure only: screen inventory, navigation edges, control grouping, state variations",
+      "The rebuild's visuals, palette, icons and copy are designed independently"
+    ],
+    "done_when": "An abstract screen inventory and navigation graph, with control groupings and state variations per screen, recorded as findings with evidence, and written up as docs/ui/apk-ui-study.md."
+  },
+  "plan": [
+    {
+      "title": "Enumerate the app's screens",
+      "status": "done",
+      "why": "Manifest activities/aliases + meeting-UI Activity/Fragment classes gave the screen list (155 activities, 24 UI-relevant)"
+    },
+    {
+      "title": "Group screens into flows",
+      "status": "done",
+      "why": "Entry, sign-in, home, pre-join (joinflow avpreview), waiting room, in-meeting, settings and post-meeting established"
+    },
+    {
+      "title": "Read in-meeting control grouping",
+      "status": "done",
+      "why": "Toolbar controller + bottom control bar + gallery view + panels (chat, participants, raise hand, reactions, share, dial pad, polls)"
+    },
+    {
+      "title": "Record state variations per screen",
+      "status": "done",
+      "why": "muted, sharing, waiting room, connecting/leaving transitions, failure screen, post-meeting"
+    },
+    {
+      "title": "Write the abstract UI spec",
+      "status": "done",
+      "why": "docs/ui/apk-ui-study.md in the author's own words, with the clean-room boundary declared"
+    }
+  ],
+  "hypotheses": [],
+  "findings": [
+    {
+      "id": "fnd_1",
+      "statement": "The app has one entry activity (a launcher) resolving to a plugin main activity; the signed-in home shell is a single tabbed container (a main activity plus a HomeTabFragment) rather than separate top-level screens.",
+      "evidence_ids": [
+        "ev_44725343436b1f800e0fa9ff4130b1f6bb05cf7ee65f934d06f5a41b3bea07df"
+      ],
+      "confidence": "derived"
+    },
+    {
+      "id": "fnd_2",
+      "statement": "Authentication is a multi-screen flow, not one form: sign-in, sign-up/create-account, forgotten-password, set-password, a verification step, plus optional device-approval and multi-factor screens (SMS, OTP, MFA-method choice).",
+      "evidence_ids": [
+        "ev_44725343436b1f800e0fa9ff4130b1f6bb05cf7ee65f934d06f5a41b3bea07df"
+      ],
+      "confidence": "observed"
+    },
+    {
+      "id": "fnd_3",
+      "statement": "Joining by id/URL and joining a meeting is a distinct pre-join flow (a confapp joinflow package) with an audio/video preview sub-flow, a waiting-room sub-flow and call-in/call-out sub-flows; a failure lands on its own failure screen rather than an inline error.",
+      "evidence_ids": [
+        "ev_44725343436b1f800e0fa9ff4130b1f6bb05cf7ee65f934d06f5a41b3bea07df",
+        "ev_1dbf8c5ecbf47946a04745447fec45f0d240fd7e75cd1c0f85b160949ae3ab9f"
+      ],
+      "confidence": "derived"
+    },
+    {
+      "id": "fnd_4",
+      "statement": "The in-meeting screen is one activity whose UI is assembled from a toolbar controller plus a bottom control bar and a gallery view; leaving is a panel/dialog with an explicit leave type (leave vs end-for-all), not a single button.",
+      "evidence_ids": [
+        "ev_44725343436b1f800e0fa9ff4130b1f6bb05cf7ee65f934d06f5a41b3bea07df",
+        "ev_8bc4a07dbf7d58e0f692a01b173609fd2e814565138688533e074dd221af9b6a",
+        "ev_ef93d6c2d0624b23825173accebb53a9754136d562cf2bfda5554743fd02b272",
+        "ev_7f8c1e9672a10d49cd62aaff24df07852700bcdc61bcfcb312ef30f8c10c5523"
+      ],
+      "confidence": "derived"
+    },
+    {
+      "id": "fnd_5",
+      "statement": "In-meeting features are grouped as separate surfaces reachable from the meeting UI: reactions (emoji types and skin tones), raise-hand lists, screen-share, dial pad, polls and chat. Behaviour lives behind feature controllers and the UI is a thin projection of them.",
+      "evidence_ids": [
+        "ev_0aeb2f1e949d5cc1ac6eb77efb51c5801319a5c559e92a75327321e6dd88fdf9",
+        "ev_67dde559a78f5ee3e6b730c15248a9898f0f1e547adc7df89fafb82c80b92680",
+        "ev_99a786c44e40e8e35a03f19f6fef3cc68564d12250035b2b1cd2c077eafc1178",
+        "ev_6c1535861eed886461070a5f5f1654676a15d913137f2b7b0cf55af038b406ff"
+      ],
+      "confidence": "observed"
+    },
+    {
+      "id": "fnd_6",
+      "statement": "Settings is a top-level screen with a nested set of option sub-screens (audio options, data regions, E2E, templates, permissions, profile) rather than one long page.",
+      "evidence_ids": [
+        "ev_44725343436b1f800e0fa9ff4130b1f6bb05cf7ee65f934d06f5a41b3bea07df",
+        "ev_a82303175ebb0bf3c776845d5d18b94bce1a203c15f7a5168159db35853c3743"
+      ],
+      "confidence": "derived"
+    },
+    {
+      "id": "fnd_7",
+      "statement": "The waiting room is a state of the join flow with its own A/V preview data source and its own chat view: a pre-meeting surface that still shows local preview and can receive messages while the host has not admitted the participant.",
+      "evidence_ids": [
+        "ev_314864abf7d9f36bbfd06d315f2d15c03fa7d43b624f17b89b2b3b1a2fc3f9e9",
+        "ev_44725343436b1f800e0fa9ff4130b1f6bb05cf7ee65f934d06f5a41b3bea07df"
+      ],
+      "confidence": "observed"
+    }
+  ],
+  "handoff": null,
+  "updated": "2026-11-17T05:55:54Z"
+}

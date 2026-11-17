@@ -1,0 +1,285 @@
+{
+  "id": "ev_67dde559a78f5ee3e6b730c15248a9898f0f1e547adc7df89fafb82c80b92680",
+  "subject": {
+    "kind": "apk",
+    "sha256": "cf02c3f65de432ddced6a67125c0cb82452e6869cc58757ea5e6a181217b0cb2",
+    "name": "base.apk"
+  },
+  "operation": "android_classes_find",
+  "params": {
+    "limit": 25,
+    "offset": 0,
+    "path": "C:\\Zoom-Rust\\Zoom-APK\\base.apk",
+    "query": "RaiseHand"
+  },
+  "result": {
+    "classes": [
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/videobox/confapp/ConfAppProtos$RaiseHandTimeStampInfoProto;",
+        "dex": "classes14.dex",
+        "fields": 7,
+        "methods": 32,
+        "name": "com.zipow.videobox.confapp.ConfAppProtos$RaiseHandTimeStampInfoProto",
+        "superclass": "com.google.protobuf.GeneratedMessageLite"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/videobox/confapp/ConfAppProtos$RaiseHandTimeStampInfoProto$Builder;",
+        "dex": "classes14.dex",
+        "fields": 0,
+        "methods": 10,
+        "name": "com.zipow.videobox.confapp.ConfAppProtos$RaiseHandTimeStampInfoProto$Builder",
+        "superclass": "com.google.protobuf.GeneratedMessageLite$Builder"
+      },
+      {
+        "access": [
+          "public",
+          "interface",
+          "abstract"
+        ],
+        "descriptor": "Lcom/zipow/videobox/confapp/ConfAppProtos$RaiseHandTimeStampInfoProtoOrBuilder;",
+        "dex": "classes14.dex",
+        "fields": 0,
+        "methods": 4,
+        "name": "com.zipow.videobox.confapp.ConfAppProtos$RaiseHandTimeStampInfoProtoOrBuilder",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lcom/zipow/videobox/confapp/ZoomRaiseHandInWebinar;",
+        "dex": "classes14.dex",
+        "fields": 2,
+        "methods": 8,
+        "name": "com.zipow.videobox.confapp.ZoomRaiseHandInWebinar",
+        "superclass": "com.zipow.videobox.conference.module.confinst.d"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lcom/zipow/videobox/conference/ui/tip/ZmNewRaiseHandTip;",
+        "dex": "classes14.dex",
+        "fields": 2,
+        "methods": 6,
+        "name": "com.zipow.videobox.conference.ui.tip.ZmNewRaiseHandTip",
+        "superclass": "com.zipow.videobox.conference.ui.tip.ZmBaseRaisedHandTip"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/conference/ui/tip/ZmNewRaiseHandTip$a;",
+        "dex": "classes14.dex",
+        "fields": 2,
+        "methods": 2,
+        "name": "com.zipow.videobox.conference.ui.tip.ZmNewRaiseHandTip$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/ConfRaiseHandListView;",
+        "dex": "classes15.dex",
+        "fields": 1,
+        "methods": 5,
+        "name": "com.zipow.videobox.view.ConfRaiseHandListView",
+        "superclass": "android.widget.ListView"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/view/ConfRaiseHandListView$a;",
+        "dex": "classes15.dex",
+        "fields": 2,
+        "methods": 8,
+        "name": "com.zipow.videobox.view.ConfRaiseHandListView$a",
+        "superclass": "android.widget.BaseAdapter"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/WebinarRaiseHandListItem;",
+        "dex": "classes15.dex",
+        "fields": 11,
+        "methods": 15,
+        "name": "com.zipow.videobox.view.WebinarRaiseHandListItem",
+        "superclass": "com.zipow.videobox.conference.model.data.BaseAttendeeItem"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/WebinarRaiseHandListItem$a;",
+        "dex": "classes15.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "com.zipow.videobox.view.WebinarRaiseHandListItem$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lcom/zipow/videobox/view/WebinarRaiseHandListView;",
+        "dex": "classes15.dex",
+        "fields": 1,
+        "methods": 12,
+        "name": "com.zipow.videobox.view.WebinarRaiseHandListView",
+        "superclass": "android.widget.ListView"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/view/WebinarRaiseHandListView$a;",
+        "dex": "classes15.dex",
+        "fields": 3,
+        "methods": 10,
+        "name": "com.zipow.videobox.view.WebinarRaiseHandListView$a",
+        "superclass": "android.widget.BaseAdapter"
+      },
+      {
+        "access": [
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/component/businessline/meeting/feature/hosttools/controller/ZmHostToolsGeneralPageController$getPlayChatRaiseHandSoundItem$1;",
+        "dex": "classes3.dex",
+        "fields": 0,
+        "methods": 3,
+        "name": "us.zoom.component.businessline.meeting.feature.hosttools.controller.ZmHostToolsGeneralPageController$getPlayChatRaiseHandSoundItem$1",
+        "superclass": "kotlin.jvm.internal.FunctionReferenceImpl"
+      },
+      {
+        "access": [
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/component/businessline/meeting/feature/hosttools/controller/ZmHostToolsParticipantsPageController$getAttendeeRaiseHandItem$1;",
+        "dex": "classes3.dex",
+        "fields": 0,
+        "methods": 3,
+        "name": "us.zoom.component.businessline.meeting.feature.hosttools.controller.ZmHostToolsParticipantsPageController$getAttendeeRaiseHandItem$1",
+        "superclass": "kotlin.jvm.internal.FunctionReferenceImpl"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/component/sdk/meetingsdk/jni/universalui/ZmRaiseHandUniversalUINative;",
+        "dex": "classes4.dex",
+        "fields": 1,
+        "methods": 5,
+        "name": "us.zoom.component.sdk.meetingsdk.jni.universalui.ZmRaiseHandUniversalUINative",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/component/sdk/meetingsdk/jni/webinar/ZmAttendeeRaiseHandNative;",
+        "dex": "classes4.dex",
+        "fields": 0,
+        "methods": 14,
+        "name": "us.zoom.component.sdk.meetingsdk.jni.webinar.ZmAttendeeRaiseHandNative",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/component/sdk/meetingsdk/sink/universalui/ZmRaiseHandUniversalUISink;",
+        "dex": "classes4.dex",
+        "fields": 3,
+        "methods": 12,
+        "name": "us.zoom.component.sdk.meetingsdk.sink.universalui.ZmRaiseHandUniversalUISink",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/plist/databinding/ZmPlistRaiseHandViewBinding;",
+        "dex": "classes4.dex",
+        "fields": 4,
+        "methods": 6,
+        "name": "us.zoom.plist.databinding.ZmPlistRaiseHandViewBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/videomeetings/videobox/databinding/ZmRaisehandTipBinding;",
+        "dex": "classes13.dex",
+        "fields": 4,
+        "methods": 6,
+        "name": "us.zoom.videomeetings.videobox.databinding.ZmRaisehandTipBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/videomeetings/videobox/databinding/ZmWebinarRaiseHandBinding;",
+        "dex": "classes13.dex",
+        "fields": 11,
+        "methods": 6,
+        "name": "us.zoom.videomeetings.videobox.databinding.ZmWebinarRaiseHandBinding",
+        "superclass": "java.lang.Object"
+      }
+    ],
+    "classes_total": 107609,
+    "dex_files": [
+      "classes.dex",
+      "classes2.dex",
+      "classes3.dex",
+      "classes4.dex",
+      "classes5.dex",
+      "classes6.dex",
+      "classes7.dex",
+      "classes8.dex",
+      "classes9.dex",
+      "classes10.dex",
+      "classes11.dex",
+      "classes12.dex",
+      "classes13.dex",
+      "classes14.dex",
+      "classes15.dex"
+    ],
+    "matches": 20,
+    "query": "RaiseHand"
+  },
+  "summary": "20 of 107609 classes match \"RaiseHand\" in 15 DEX file(s); showing 20.",
+  "confidence": "observed",
+  "authority": "original-files",
+  "environment": {
+    "clean_room": false,
+    "engine": "builtin",
+    "engine_version": "0.5.0",
+    "host": "windows-x86_64"
+  },
+  "limitations": [],
+  "coverage": {
+    "status": "complete",
+    "examined": 20,
+    "total": 20
+  },
+  "locations": [
+    {
+      "kind": "path",
+      "value": "C:\\Zoom-Rust\\Zoom-APK\\base.apk"
+    }
+  ],
+  "links": []
+}

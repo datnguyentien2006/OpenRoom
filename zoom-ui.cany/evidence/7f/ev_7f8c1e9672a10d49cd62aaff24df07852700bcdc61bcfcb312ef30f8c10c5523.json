@@ -1,0 +1,294 @@
+{
+  "id": "ev_7f8c1e9672a10d49cd62aaff24df07852700bcdc61bcfcb312ef30f8c10c5523",
+  "subject": {
+    "kind": "apk",
+    "sha256": "cf02c3f65de432ddced6a67125c0cb82452e6869cc58757ea5e6a181217b0cb2",
+    "name": "base.apk"
+  },
+  "operation": "android_classes_find",
+  "params": {
+    "limit": 25,
+    "offset": 0,
+    "path": "C:\\Zoom-Rust\\Zoom-APK\\base.apk",
+    "query": "GalleryView"
+  },
+  "result": {
+    "classes": [
+      {
+        "access": [
+          "public",
+          "abstract"
+        ],
+        "descriptor": "Lcom/zipow/videobox/confapp/proctoring/ZmBaseGalleryViewModel;",
+        "dex": "classes14.dex",
+        "fields": 1,
+        "methods": 9,
+        "name": "com.zipow.videobox.confapp.proctoring.ZmBaseGalleryViewModel",
+        "superclass": "com.zipow.videobox.conference.viewmodel.model.scene.a"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lcom/zipow/videobox/confapp/proctoring/ZmProctoringGalleryViewModel;",
+        "dex": "classes14.dex",
+        "fields": 0,
+        "methods": 7,
+        "name": "com.zipow.videobox.confapp.proctoring.ZmProctoringGalleryViewModel",
+        "superclass": "com.zipow.videobox.confapp.proctoring.ZmBaseGalleryViewModel"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lcom/zipow/videobox/confapp/proctoring/ZmProctoringGalleryViewProxy;",
+        "dex": "classes14.dex",
+        "fields": 1,
+        "methods": 50,
+        "name": "com.zipow.videobox.confapp.proctoring.ZmProctoringGalleryViewProxy",
+        "superclass": "com.zipow.videobox.conference.viewmodel.model.proxy.handler.d"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/confapp/proctoring/ZmProctoringGalleryViewProxy$1;",
+        "dex": "classes14.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "com.zipow.videobox.confapp.proctoring.ZmProctoringGalleryViewProxy$1",
+        "superclass": "com.zipow.videobox.sdk.m$b"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/confapp/proctoring/ZmProctoringGalleryViewProxy$10;",
+        "dex": "classes14.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "com.zipow.videobox.confapp.proctoring.ZmProctoringGalleryViewProxy$10",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/confapp/proctoring/ZmProctoringGalleryViewProxy$11;",
+        "dex": "classes14.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "com.zipow.videobox.confapp.proctoring.ZmProctoringGalleryViewProxy$11",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/confapp/proctoring/ZmProctoringGalleryViewProxy$12;",
+        "dex": "classes14.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "com.zipow.videobox.confapp.proctoring.ZmProctoringGalleryViewProxy$12",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/confapp/proctoring/ZmProctoringGalleryViewProxy$13;",
+        "dex": "classes14.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "com.zipow.videobox.confapp.proctoring.ZmProctoringGalleryViewProxy$13",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/confapp/proctoring/ZmProctoringGalleryViewProxy$14;",
+        "dex": "classes14.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "com.zipow.videobox.confapp.proctoring.ZmProctoringGalleryViewProxy$14",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/confapp/proctoring/ZmProctoringGalleryViewProxy$15;",
+        "dex": "classes14.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "com.zipow.videobox.confapp.proctoring.ZmProctoringGalleryViewProxy$15",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/confapp/proctoring/ZmProctoringGalleryViewProxy$16;",
+        "dex": "classes14.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "com.zipow.videobox.confapp.proctoring.ZmProctoringGalleryViewProxy$16",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/confapp/proctoring/ZmProctoringGalleryViewProxy$17;",
+        "dex": "classes14.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "com.zipow.videobox.confapp.proctoring.ZmProctoringGalleryViewProxy$17",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/confapp/proctoring/ZmProctoringGalleryViewProxy$18;",
+        "dex": "classes14.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "com.zipow.videobox.confapp.proctoring.ZmProctoringGalleryViewProxy$18",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/confapp/proctoring/ZmProctoringGalleryViewProxy$19;",
+        "dex": "classes14.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "com.zipow.videobox.confapp.proctoring.ZmProctoringGalleryViewProxy$19",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/confapp/proctoring/ZmProctoringGalleryViewProxy$2;",
+        "dex": "classes14.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "com.zipow.videobox.confapp.proctoring.ZmProctoringGalleryViewProxy$2",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/confapp/proctoring/ZmProctoringGalleryViewProxy$20;",
+        "dex": "classes14.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "com.zipow.videobox.confapp.proctoring.ZmProctoringGalleryViewProxy$20",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/confapp/proctoring/ZmProctoringGalleryViewProxy$21;",
+        "dex": "classes14.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "com.zipow.videobox.confapp.proctoring.ZmProctoringGalleryViewProxy$21",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/confapp/proctoring/ZmProctoringGalleryViewProxy$22;",
+        "dex": "classes14.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "com.zipow.videobox.confapp.proctoring.ZmProctoringGalleryViewProxy$22",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/confapp/proctoring/ZmProctoringGalleryViewProxy$23;",
+        "dex": "classes14.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "com.zipow.videobox.confapp.proctoring.ZmProctoringGalleryViewProxy$23",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/confapp/proctoring/ZmProctoringGalleryViewProxy$24;",
+        "dex": "classes14.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "com.zipow.videobox.confapp.proctoring.ZmProctoringGalleryViewProxy$24",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/confapp/proctoring/ZmProctoringGalleryViewProxy$25;",
+        "dex": "classes14.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "com.zipow.videobox.confapp.proctoring.ZmProctoringGalleryViewProxy$25",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/confapp/proctoring/ZmProctoringGalleryViewProxy$26;",
+        "dex": "classes14.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "com.zipow.videobox.confapp.proctoring.ZmProctoringGalleryViewProxy$26",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/confapp/proctoring/ZmProctoringGalleryViewProxy$27;",
+        "dex": "classes14.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "com.zipow.videobox.confapp.proctoring.ZmProctoringGalleryViewProxy$27",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/confapp/proctoring/ZmProctoringGalleryViewProxy$28;",
+        "dex": "classes14.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "com.zipow.videobox.confapp.proctoring.ZmProctoringGalleryViewProxy$28",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/videobox/confapp/proctoring/ZmProctoringGalleryViewProxy$29;",
+        "dex": "classes14.dex",
+        "fields": 2,
+        "methods": 2,
+        "name": "com.zipow.videobox.confapp.proctoring.ZmProctoringGalleryViewProxy$29",
+        "superclass": "java.lang.Object"
+      }
+    ],
+    "classes_total": 107609,
+    "dex_files": [
+      "classes.dex",
+      "classes2.dex",
+      "classes3.dex",
+      "classes4.dex",
+      "classes5.dex",
+      "classes6.dex",
+      "classes7.dex",
+      "classes8.dex",
+      "classes9.dex",
+      "classes10.dex",
+      "classes11.dex",
+      "classes12.dex",
+      "classes13.dex",
+      "classes14.dex",
+      "classes15.dex"
+    ],
+    "matches": 58,
+    "query": "GalleryView"
+  },
+  "summary": "58 of 107609 classes match \"GalleryView\" in 15 DEX file(s); showing 25.",
+  "confidence": "observed",
+  "authority": "original-files",
+  "environment": {
+    "clean_room": false,
+    "engine": "builtin",
+    "engine_version": "0.5.0",
+    "host": "windows-x86_64"
+  },
+  "limitations": [],
+  "coverage": {
+    "status": "partial",
+    "examined": 25,
+    "total": 58,
+    "next_offset": 25
+  },
+  "locations": [
+    {
+      "kind": "path",
+      "value": "C:\\Zoom-Rust\\Zoom-APK\\base.apk"
+    }
+  ],
+  "links": []
+}
