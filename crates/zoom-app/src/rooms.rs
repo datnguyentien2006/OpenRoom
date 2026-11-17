@@ -224,6 +224,9 @@ struct WireParticipant {
     role: String,
     mic_muted: bool,
     camera_off: bool,
+    /// A host forced the mic down; default keeps pre-2a stores loadable.
+    #[serde(default)]
+    host_muted: bool,
     joined_at_ms: i64,
 }
 
@@ -255,6 +258,7 @@ impl WireRoom {
                     role: p.role.as_str().to_string(),
                     mic_muted: p.media.mic_muted,
                     camera_off: p.media.camera_off,
+                    host_muted: p.host_muted,
                     joined_at_ms: to_ms(p.joined_at),
                 })
                 .collect(),
@@ -313,6 +317,7 @@ impl WireRoom {
                         mic_muted: p.mic_muted,
                         camera_off: p.camera_off,
                     },
+                    host_muted: p.host_muted,
                     joined_at: from_ms(p.joined_at_ms),
                 })
             })

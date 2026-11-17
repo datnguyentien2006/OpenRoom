@@ -48,6 +48,12 @@ pub struct Participant {
     /// (zoom-media) owns the actual tracks; this is what participants see
     /// about each other and what the UI renders.
     pub media: MediaState,
+    /// A host forced this participant's mic down. Their own media-state
+    /// updates cannot clear it (a client that ignores the mute message must
+    /// not be able to talk its way out either); only leaving the room
+    /// resets it. What actually silences the audio is the media-plane gate
+    /// this flag drives.
+    pub host_muted: bool,
     pub joined_at: SystemTime,
 }
 
@@ -311,6 +317,7 @@ impl Room {
             name,
             role,
             media: MediaState::default(),
+            host_muted: false,
             joined_at: now,
         });
         Ok(self.participants.last().expect("just pushed"))
@@ -329,9 +336,16 @@ impl Room {
     }
 
     /// Update one participant's presence state; only a member may do it.
+    /// A host-muted participant cannot unmute themselves by claiming
+    /// otherwise — the mic part of the update is forced down until they
+    /// leave and rejoin.
     pub fn set_media_state(&mut self, user: &UserId, media: MediaState) -> Result<(), RoomError> {
         match self.participants.iter_mut().find(|p| &p.user == user) {
             Some(p) => {
+                let mut media = media;
+                if p.host_muted {
+                    media.mic_muted = true;
+                }
                 p.media = media;
                 Ok(())
             }
@@ -383,8 +397,10 @@ impl Room {
         Ok(())
     }
 
-    /// Force-mute another participant. The target's own mic state is not
-    /// trusted to comply, so this is what the roster reports.
+    /// Force-mute another participant. The roster reports the mic down, and
+    /// the participant's own later updates cannot raise it again (`host_muted`
+    /// gates `set_media_state`); the audio itself is silenced by the
+    /// media-plane gate this state drives.
     pub fn mute(&mut self, by: &UserId, target: &UserId) -> Result<(), RoomError> {
         if self.state == RoomState::Ended {
             return Err(RoomError::RoomEnded);
@@ -396,6 +412,7 @@ impl Room {
             .find(|p| &p.user == target)
             .expect("may_moderate proved the target exists");
         p.media.mic_muted = true;
+        p.host_muted = true;
         Ok(())
     }
 
@@ -881,6 +898,47 @@ mod tests {
     }
 
     // -- moderation matrix ---------------------------------------------------
+
+    #[test]
+    fn a_host_mute_survives_the_participants_own_media_update() {
+        // The mute is enforced, not advisory: the muted client's own
+        // MediaState update (the path a client that ignored the mute message
+        // would take) cannot raise the mic again. Leaving the room is the
+        // reset — a rejoin starts fresh.
+        let mut r = seated();
+        r.mute(&UserId::new("host"), &UserId::new("guest")).unwrap();
+        assert!(r.participant(&UserId::new("guest")).unwrap().host_muted);
+
+        r.set_media_state(
+            &UserId::new("guest"),
+            MediaState {
+                mic_muted: false,
+                camera_off: true,
+            },
+        )
+        .unwrap();
+        let p = r.participant(&UserId::new("guest")).unwrap();
+        assert!(p.media.mic_muted, "host mute is not self-clearable");
+        assert!(p.media.camera_off, "the camera part is still theirs");
+
+        // A participant nobody muted can say whatever they like.
+        r.set_media_state(
+            &UserId::new("guest2"),
+            MediaState {
+                mic_muted: true,
+                camera_off: false,
+            },
+        )
+        .unwrap();
+        assert!(!r.participant(&UserId::new("guest2")).unwrap().host_muted);
+
+        // Leave and rejoin: fresh participant, the old host mute is gone.
+        r.leave(&UserId::new("guest")).unwrap();
+        join(&mut r, "guest", 110).unwrap();
+        let p = r.participant(&UserId::new("guest")).unwrap();
+        assert!(!p.host_muted);
+        assert!(!p.media.mic_muted);
+    }
 
     #[test]
     fn host_may_moderate_everyone_else() {
