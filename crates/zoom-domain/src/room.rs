@@ -103,7 +103,6 @@ impl Room {
     pub fn create(
         id: RoomId,
         host: UserId,
-        host_name: DisplayName,
         passcode: Option<crate::user::PasswordHash>,
         now: SystemTime,
     ) -> Self {
@@ -252,13 +251,7 @@ mod tests {
     }
 
     fn room() -> Room {
-        Room::create(
-            RoomId::new("r1"),
-            UserId::new("host"),
-            DisplayName::new("host").unwrap(),
-            None,
-            t(100),
-        )
+        Room::create(RoomId::new("r1"), UserId::new("host"), None, t(100))
     }
 
     #[test]
@@ -341,15 +334,13 @@ mod tests {
 
     #[test]
     fn passcode_hash_is_carried_not_created() {
-        let mut r = Room::create(
+        let r = Room::create(
             RoomId::new("r2"),
             UserId::new("h"),
-            DisplayName::new("h").unwrap(),
             Some(PasswordHash::from_phc("$argon2id$fake")),
             t(1),
         );
         assert!(r.has_passcode());
         assert!(r.passcode_hash().is_some());
-        let _ = r; // fields read through accessors only
     }
 }
