@@ -8,13 +8,17 @@ export type RosterEntry = {
   role: string;
   mic_muted: boolean;
   camera_off: boolean;
+  /** The mic is down because a host forced it, not because they chose it. */
+  host_muted: boolean;
 };
 
+export type MuteMode = "strict" | "allow";
+
 export type ServerMsg =
-  | { type: "joined"; room_id: string; you: RosterEntry; roster: RosterEntry[] }
+  | { type: "joined"; room_id: string; you: RosterEntry; roster: RosterEntry[]; mute_mode: MuteMode }
   | { type: "peer_joined"; entry: RosterEntry }
   | { type: "peer_left"; user_id: string }
-  | { type: "media_state"; user_id: string; mic_muted: boolean; camera_off: boolean }
+  | { type: "media_state"; user_id: string; mic_muted: boolean; camera_off: boolean; host_muted: boolean }
   | { type: "room_locked"; locked: boolean }
   | { type: "role_changed"; user_id: string; role: string }
   | { type: "removed"; room_id: string }

@@ -26,6 +26,10 @@ pub struct RosterEntry {
     pub role: String,
     pub mic_muted: bool,
     pub camera_off: bool,
+    /// The mic is down because a host forced it, not because the participant
+    /// chose it (ADR-0018). The client needs the distinction: in strict mode
+    /// the mic control is not theirs until the host releases it.
+    pub host_muted: bool,
 }
 
 /// Client → server.
@@ -49,6 +53,8 @@ pub enum ServerMsg {
         room_id: String,
         you: RosterEntry,
         roster: Vec<RosterEntry>,
+        /// "strict" | "allow" — the room's host-mute policy (ADR-0018).
+        mute_mode: String,
     },
     PeerJoined {
         entry: RosterEntry,
@@ -60,6 +66,10 @@ pub enum ServerMsg {
         user_id: String,
         mic_muted: bool,
         camera_off: bool,
+        /// The mic is down because a host forced it (ADR-0018). `mic_muted`
+        /// alone cannot tell a self-mute from a host mute, and the two are
+        /// opposite for the participant: one is a choice, the other a rule.
+        host_muted: bool,
     },
     /// Host or co-host locked/unlocked the room.
     RoomLocked {
@@ -231,12 +241,15 @@ mod tests {
                 role: "host".into(),
                 mic_muted: false,
                 camera_off: true,
+                host_muted: false,
             },
             roster: vec![],
+            mute_mode: "strict".into(),
         };
         let json = serde_json::to_string(&msg).unwrap();
         assert!(json.contains("\"type\":\"joined\""));
         assert!(json.contains("\"camera_off\":true"));
+        assert!(json.contains("\"mute_mode\":\"strict\""));
         // The client-side decode path is exercised in the UI; here the wire
         // shape is pinned so a breaking change is a visible diff.
     }

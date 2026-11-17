@@ -14,9 +14,9 @@ use std::process::{Child, Command};
 use std::time::Duration;
 
 use futures_util::StreamExt;
-use serde_json::{json, Value};
-use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use serde_json::{Value, json};
 use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
 struct Node {
     base: String,
@@ -34,7 +34,11 @@ impl Lab {
         let dir = std::env::temp_dir().join(format!("zoomd-restart-{name}"));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("web")).unwrap();
-        std::fs::write(dir.join("web/index.html"), "<!doctype html><title>t</title>").unwrap();
+        std::fs::write(
+            dir.join("web/index.html"),
+            "<!doctype html><title>t</title>",
+        )
+        .unwrap();
         let http_port = free_tcp_port();
         let media_port = free_udp_port();
         // Top-level keys first: after a [table] header, TOML assigns keys to
@@ -74,10 +78,7 @@ clock_offset_secs = 0
             rooms = dir.join("rooms.json"),
         );
         std::fs::write(dir.join("zoomd.toml"), cfg).unwrap();
-        Lab {
-            dir,
-            http_port,
-        }
+        Lab { dir, http_port }
     }
 
     fn config_path(&self) -> PathBuf {
@@ -89,7 +90,10 @@ clock_offset_secs = 0
         // file serves both the survival and the overdue scenario.
         if clock_offset_secs != 0 {
             let raw = std::fs::read_to_string(self.config_path()).unwrap();
-            let raw = raw.replace("clock_offset_secs = 0", &format!("clock_offset_secs = {clock_offset_secs}"));
+            let raw = raw.replace(
+                "clock_offset_secs = 0",
+                &format!("clock_offset_secs = {clock_offset_secs}"),
+            );
             std::fs::write(self.config_path(), raw).unwrap();
         }
         let child = Command::new(env!("CARGO_BIN_EXE_zoomd"))
@@ -104,11 +108,19 @@ clock_offset_secs = 0
 }
 
 fn free_tcp_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+    TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
 }
 
 fn free_udp_port() -> u16 {
-    UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+    UdpSocket::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
 }
 
 impl Drop for Node {
@@ -129,7 +141,10 @@ async fn wait_up(base: &str) -> reqwest::Client {
         if client.get(base).send().await.is_ok() {
             return client;
         }
-        assert!(std::time::Instant::now() < until, "zoomd never came up at {base}");
+        assert!(
+            std::time::Instant::now() < until,
+            "zoomd never came up at {base}"
+        );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
@@ -175,9 +190,7 @@ async fn login(base: &str, client: &reqwest::Client, user: &str) -> String {
 async fn connect_ws(
     url: &str,
     cookie: &str,
-) -> tokio_tungstenite::WebSocketStream<
-    tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
-> {
+) -> tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>> {
     try_connect_ws(url, cookie).await.expect("ws upgrade")
 }
 
@@ -187,9 +200,7 @@ async fn try_connect_ws(
     url: &str,
     cookie: &str,
 ) -> Result<
-    tokio_tungstenite::WebSocketStream<
-        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
-    >,
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
     tokio_tungstenite::tungstenite::Error,
 > {
     let mut req = url.into_client_request().unwrap();
@@ -483,8 +494,14 @@ async fn a_downtime_that_outlives_the_deadline_ends_the_room() {
         tokio::time::sleep(Duration::from_millis(300)).await;
     };
 
-    assert_eq!(state["ends_at"], state_before["ends_at"], "creation-fixed deadline");
-    assert_eq!(state["ended_by"], "expired", "the server ended it, not a host");
+    assert_eq!(
+        state["ends_at"], state_before["ends_at"],
+        "creation-fixed deadline"
+    );
+    assert_eq!(
+        state["ended_by"], "expired",
+        "the server ended it, not a host"
+    );
 
     // And a join cannot re-enter a room that is over: the upgrade is refused
     // before a socket exists.

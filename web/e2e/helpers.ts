@@ -14,6 +14,7 @@ export type RosterEntry = {
   role: string;
   mic_muted: boolean;
   camera_off: boolean;
+  host_muted: boolean;
 };
 export type PubStat = { rid: string | null; frames: number; keyFrames: number; bytes: number };
 export type SubStats = {
@@ -120,6 +121,19 @@ export async function createRoom(page: Page, passcode = ""): Promise<string> {
   const id = await enterFromPrejoin(page);
   if (!id) throw new Error("pre-join opened with an empty room id");
   return id;
+}
+
+/**
+ * Create a room with a policy the create screen does not surface yet
+ * (mute_mode, ADR-0018): the same API call the form makes, from the page's
+ * own session, then the normal join path so the rest of the flow is the UI's.
+ */
+export async function createRoomViaApi(page: Page, muteMode: string): Promise<string> {
+  const resp = await page.request.post("/api/rooms", {
+    data: { passcode: "", mute_mode: muteMode },
+  });
+  if (!resp.ok()) throw new Error(`room create failed: ${resp.status()} ${await resp.text()}`);
+  return (await resp.json()).room_id as string;
 }
 
 export async function joinRoom(page: Page, id: string, passcode = ""): Promise<void> {
@@ -288,7 +302,11 @@ export type Pair = {
 };
 
 /** Register alice, create a room, register bob, join it — through the UI. */
-export async function twoPersonRoom(browser: Browser, permissions: string[] = []): Promise<Pair> {
+export async function twoPersonRoom(
+  browser: Browser,
+  permissions: string[] = [],
+  opts: { muteMode?: string } = {},
+): Promise<Pair> {
   const ctxA = await browser.newContext();
   const ctxB = await browser.newContext();
   if (permissions.length) {
@@ -301,7 +319,10 @@ export async function twoPersonRoom(browser: Browser, permissions: string[] = []
   const aliceUser = accountId("e2ea");
   const bobUser = accountId("e2eb");
   await register(alice, aliceUser, "password123");
-  const room = await createRoom(alice);
+  const room = opts.muteMode
+    ? await createRoomViaApi(alice, opts.muteMode)
+    : await createRoom(alice);
+  if (opts.muteMode) await joinRoom(alice, room);
   await register(bob, bobUser, "password456");
   await joinRoom(bob, room);
 

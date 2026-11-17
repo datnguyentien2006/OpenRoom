@@ -89,17 +89,24 @@ async fn member_loop(
     };
     // Sync the audio gate with the roster: a rejoining participant comes back
     // with whatever the room last knew (a fresh join is un-muted; a host mute
-    // that survived is still enforced).
-    app.media.set_audio_muted(user.as_str(), me.media.mic_muted);
+    // that survived is still enforced). The gate follows `host_muted`, not
+    // the mic flag: under allow mode the guest's own mute is their choice and
+    // must not be gated at the SFU.
+    app.media.set_audio_muted(user.as_str(), me.host_muted);
+    let Some(mute_mode) = app.rooms.mute_mode(&room_id) else {
+        app.hub.unregister(&room_id, user.as_str());
+        return;
+    };
     let joined = ServerMsg::Joined {
         room_id: room_id.clone(),
-        you: roster_entry(user.as_str(), &name, me.role, me.media),
+        you: roster_entry(user.as_str(), &name, me.role, me.media, me.host_muted),
         roster: roster
             .iter()
-            .map(|p| roster_entry(p.user.as_str(), &p.name, p.role, p.media))
+            .map(|p| roster_entry(p.user.as_str(), &p.name, p.role, p.media, p.host_muted))
             .collect(),
+        mute_mode: mute_mode.as_str().to_string(),
     };
-    let entry = roster_entry(user.as_str(), &name, me.role, me.media);
+    let entry = roster_entry(user.as_str(), &name, me.role, me.media, me.host_muted);
 
     let (mut sink, mut stream) = socket.split();
     if sink.send(to_ws(&joined)).await.is_err() {
@@ -133,19 +140,24 @@ async fn member_loop(
                             let media = MediaState { mic_muted, camera_off };
                             if app.rooms.set_media_state(&room_id, &user, media).is_ok() {
                                 // Fan out the room's stored state, not the
-                                // client's claim: a host-muted participant's
-                                // own update cannot raise the mic flag (the
-                                // domain forces it down), and every window
-                                // must see the enforced truth, not a lie that
-                                // would clobber it.
+                                // client's claim: under strict mode a
+                                // host-muted participant's own update cannot
+                                // raise the mic flag (the domain forces it
+                                // down), and every window must see the
+                                // enforced truth, not a lie that would clobber
+                                // it. Under allow mode the accepted unmute
+                                // also clears `host_muted`, and the SFU gate
+                                // is released with it.
                                 if let Some((_st, roster)) = app.rooms.roster(&room_id)
                                     && let Some(p) =
                                         roster.iter().find(|p| p.user == user)
                                 {
+                                    app.media.set_audio_muted(user.as_str(), p.host_muted);
                                     app.hub.broadcast(&room_id, None, ServerMsg::MediaState {
                                         user_id: user.as_str().to_string(),
                                         mic_muted: p.media.mic_muted,
                                         camera_off: p.media.camera_off,
+                                        host_muted: p.host_muted,
                                     });
                                 }
                             }

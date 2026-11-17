@@ -76,6 +76,7 @@ export const en: Record<string, string> = {
   "room.controls": "Meeting controls",
   "room.mic": "Mute",
   "room.micOff": "Unmute",
+  "room.mutedByHost": "Muted by host",
   "room.cam": "Stop video",
   "room.camOff": "Start video",
   "room.share": "Share",
