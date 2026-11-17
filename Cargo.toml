@@ -21,6 +21,9 @@ zoom-http = { path = "crates/zoom-http" }
 
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal", "io-util"] }
 axum = { version = "0.8", features = ["ws"] }
+# TLS termination for zoomd (ADR-0012). The `ring` provider keeps the build
+# free of cmake/aws-lc-sys; rustls is the only TLS stack in the tree.
+axum-server = { version = "0.9", features = ["tls-rustls-ring"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 str0m = { version = "0.15", default-features = false }

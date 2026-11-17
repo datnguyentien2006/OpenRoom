@@ -71,6 +71,19 @@ struct FileConfig {
     /// forget accounts); a path = the JSON file store.
     #[serde(default)]
     accounts: String,
+    /// TLS termination. Absent = plain HTTP (loopback dev only: the session
+    /// cookie is `Secure`, so a browser refuses to store it over plain HTTP on
+    /// a non-loopback origin). ADR-0012.
+    #[serde(default)]
+    tls: Option<TlsCfg>,
+}
+
+#[derive(Deserialize)]
+struct TlsCfg {
+    /// PEM certificate chain, leaf first.
+    cert: String,
+    /// PEM private key (PKCS#8, SEC1 or PKCS#1).
+    key: String,
 }
 
 #[derive(Deserialize)]
@@ -136,12 +149,17 @@ async fn serve(cfg: FileConfig) -> Result<(), String> {
         .map_err(|e| format!("http.advertise: {e}"))?;
     let web_dir = std::path::PathBuf::from(&cfg.http.web_dir);
     if !web_dir.is_dir() {
-        return Err(format!("http.web_dir {:?} does not exist (build the TS shell first)", web_dir));
+        return Err(format!(
+            "http.web_dir {:?} does not exist (build the TS shell first)",
+            web_dir
+        ));
     }
     // Absolute, symlink-resolved: the static handler guards traversal by
     // prefix-checking canonicalised request paths against this, and a
     // canonicalised path never sits under a relative one.
-    let web_dir = web_dir.canonicalize().map_err(|e| format!("http.web_dir: {e}"))?;
+    let web_dir = web_dir
+        .canonicalize()
+        .map_err(|e| format!("http.web_dir: {e}"))?;
 
     // Entitlements: constructed, therefore validated — an unknown default or
     // grant fails the start.
@@ -201,12 +219,40 @@ async fn serve(cfg: FileConfig) -> Result<(), String> {
     });
 
     tracing::info!(%listen, "zoomd up (http + ws + media)");
-    let listener = tokio::net::TcpListener::bind(listen)
-        .await
-        .map_err(|e| format!("bind {listen}: {e}"))?;
-    axum::serve(listener, zoom_http::api::router(app))
-        .await
-        .map_err(|e| format!("server: {e}"))?;
+    let router = zoom_http::api::router(app);
+
+    match cfg.tls {
+        Some(tls) => {
+            // Fail at start, not on the first handshake: a missing or
+            // mismatched pair must never look like a working server.
+            let config = axum_server::tls_rustls::RustlsConfig::from_pem_file(&tls.cert, &tls.key)
+                .await
+                .map_err(|e| format!("tls.cert {:?} / tls.key {:?}: {e}", tls.cert, tls.key))?;
+            tracing::info!(cert = %tls.cert, "TLS on: https + wss");
+            axum_server::bind_rustls(listen, config)
+                .serve(router.into_make_service())
+                .await
+                .map_err(|e| format!("server: {e}"))?;
+        }
+        None => {
+            // Plain HTTP is a loopback-only dev mode: the session cookie is
+            // Secure, so browsers drop it on any non-loopback http:// origin.
+            // Say so once, loudly, instead of debugging "login does nothing".
+            if !listen.ip().is_loopback() {
+                tracing::warn!(
+                    %listen,
+                    "no [tls] section: the Secure session cookie will NOT be stored by browsers \
+                     on a non-loopback origin — logins will appear to succeed and then fail"
+                );
+            }
+            let listener = tokio::net::TcpListener::bind(listen)
+                .await
+                .map_err(|e| format!("bind {listen}: {e}"))?;
+            axum::serve(listener, router)
+                .await
+                .map_err(|e| format!("server: {e}"))?;
+        }
+    }
     Ok(())
 }
 
