@@ -1,0 +1,52 @@
+{
+  "id": "ev_163bd294b1ca0e2b99b0fe753c61049bc50f296d2a22ca5349fb1e3480042fc8",
+  "subject": {
+    "kind": "apk",
+    "sha256": "cf02c3f65de432ddced6a67125c0cb82452e6869cc58757ea5e6a181217b0cb2",
+    "name": "base.apk"
+  },
+  "operation": "core_target_triage",
+  "params": {
+    "path": null
+  },
+  "result": {
+    "description": "An Android app",
+    "kind": "apk",
+    "next_steps": [
+      {
+        "tool": "android_package_show",
+        "why": "manifest, permissions, components and code"
+      },
+      {
+        "tool": "android_classes_find",
+        "why": "find classes by name"
+      }
+    ],
+    "plain_english": "base.apk is an Android app package.",
+    "recommended_toolsets": [
+      "core",
+      "android"
+    ],
+    "size": 172628031
+  },
+  "summary": "base.apk is an Android app package.",
+  "confidence": "inferred",
+  "authority": "original-files",
+  "environment": {
+    "clean_room": false,
+    "engine": "builtin",
+    "engine_version": "0.5.0",
+    "host": "windows-x86_64"
+  },
+  "limitations": [
+    {
+      "code": "detected_by_content",
+      "message": "the kind is detected from the first bytes and, to break ties, the file name"
+    }
+  ],
+  "coverage": {
+    "status": "unknown"
+  },
+  "locations": [],
+  "links": []
+}

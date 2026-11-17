@@ -1,0 +1,2287 @@
+{
+  "id": "ev_c1bac14df0cc59343a852ea775c4012d8a6c8757a5f6fc860872b94f24483c2f",
+  "subject": {
+    "kind": "apk",
+    "sha256": "cf02c3f65de432ddced6a67125c0cb82452e6869cc58757ea5e6a181217b0cb2",
+    "name": "base.apk"
+  },
+  "operation": "android_classes_find",
+  "params": {
+    "limit": 200,
+    "offset": 0,
+    "path": "C:\\Zoom-Rust\\Zoom-APK\\base.apk",
+    "query": "us.zoom.corekit"
+  },
+  "result": {
+    "classes": [
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/corekit/audiorouter/a;",
+        "dex": "classes4.dex",
+        "fields": 6,
+        "methods": 15,
+        "name": "us.zoom.corekit.audiorouter.a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/corekit/audiorouter/a$a;",
+        "dex": "classes4.dex",
+        "fields": 1,
+        "methods": 1,
+        "name": "us.zoom.corekit.audiorouter.a$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/corekit/audiorouter/b;",
+        "dex": "classes4.dex",
+        "fields": 2,
+        "methods": 2,
+        "name": "us.zoom.corekit.audiorouter.b",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/corekit/audiorouter/c;",
+        "dex": "classes4.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.corekit.audiorouter.c",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/corekit/audiorouter/d;",
+        "dex": "classes4.dex",
+        "fields": 3,
+        "methods": 2,
+        "name": "us.zoom.corekit.audiorouter.d",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/corekit/audiorouter/e;",
+        "dex": "classes4.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.corekit.audiorouter.e",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/corekit/audiorouter/f;",
+        "dex": "classes4.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.corekit.audiorouter.f",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "abstract"
+        ],
+        "descriptor": "Lus/zoom/corekit/audiorouter/g;",
+        "dex": "classes4.dex",
+        "fields": 32,
+        "methods": 112,
+        "name": "us.zoom.corekit.audiorouter.g",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/corekit/audiorouter/g$a;",
+        "dex": "classes4.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.corekit.audiorouter.g$a",
+        "superclass": "us.zoom.corekit.audiorouter.utils.d"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/corekit/audiorouter/g$b;",
+        "dex": "classes4.dex",
+        "fields": 0,
+        "methods": 4,
+        "name": "us.zoom.corekit.audiorouter.g$b",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "final"
+        ],
+        "descriptor": "Lus/zoom/corekit/audiorouter/g$c;",
+        "dex": "classes4.dex",
+        "fields": 1,
+        "methods": 4,
+        "name": "us.zoom.corekit.audiorouter.g$c",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/corekit/audiorouter/g$d;",
+        "dex": "classes4.dex",
+        "fields": 1,
+        "methods": 8,
+        "name": "us.zoom.corekit.audiorouter.g$d",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/corekit/audiorouter/g$e;",
+        "dex": "classes4.dex",
+        "fields": 1,
+        "methods": 1,
+        "name": "us.zoom.corekit.audiorouter.g$e",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/corekit/audiorouter/h;",
+        "dex": "classes4.dex",
+        "fields": 13,
+        "methods": 26,
+        "name": "us.zoom.corekit.audiorouter.h",
+        "superclass": "us.zoom.corekit.audiorouter.g"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/corekit/audiorouter/h$a;",
+        "dex": "classes4.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.corekit.audiorouter.h$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/corekit/audiorouter/h$b;",
+        "dex": "classes4.dex",
+        "fields": 1,
+        "methods": 1,
+        "name": "us.zoom.corekit.audiorouter.h$b",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "enum"
+        ],
+        "descriptor": "Lus/zoom/corekit/audiorouter/helper/AUDIO_BUSINESS_ID;",
+        "dex": "classes4.dex",
+        "fields": 8,
+        "methods": 7,
+        "name": "us.zoom.corekit.audiorouter.helper.AUDIO_BUSINESS_ID",
+        "superclass": "java.lang.Enum"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/corekit/audiorouter/helper/AUDIO_BUSINESS_ID$a;",
+        "dex": "classes4.dex",
+        "fields": 1,
+        "methods": 1,
+        "name": "us.zoom.corekit.audiorouter.helper.AUDIO_BUSINESS_ID$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "enum"
+        ],
+        "descriptor": "Lus/zoom/corekit/audiorouter/helper/AUDIO_ROUTER_TYPE;",
+        "dex": "classes4.dex",
+        "fields": 5,
+        "methods": 6,
+        "name": "us.zoom.corekit.audiorouter.helper.AUDIO_ROUTER_TYPE",
+        "superclass": "java.lang.Enum"
+      },
+      {
+        "access": [
+          "public",
+          "interface",
+          "abstract"
+        ],
+        "descriptor": "Lus/zoom/corekit/audiorouter/helper/IAudioRouteStrategy;",
+        "dex": "classes4.dex",
+        "fields": 0,
+        "methods": 4,
+        "name": "us.zoom.corekit.audiorouter.helper.IAudioRouteStrategy",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "enum"
+        ],
+        "descriptor": "Lus/zoom/corekit/audiorouter/helper/IAudioRouteStrategy$DEFAULT_ROUTE_TYPE;",
+        "dex": "classes4.dex",
+        "fields": 4,
+        "methods": 6,
+        "name": "us.zoom.corekit.audiorouter.helper.IAudioRouteStrategy$DEFAULT_ROUTE_TYPE",
+        "superclass": "java.lang.Enum"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/corekit/audiorouter/i;",
+        "dex": "classes4.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.corekit.audiorouter.i",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/corekit/audiorouter/j;",
+        "dex": "classes4.dex",
+        "fields": 3,
+        "methods": 2,
+        "name": "us.zoom.corekit.audiorouter.j",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/corekit/audiorouter/k;",
+        "dex": "classes4.dex",
+        "fields": 3,
+        "methods": 2,
+        "name": "us.zoom.corekit.audiorouter.k",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/corekit/audiorouter/l;",
+        "dex": "classes4.dex",
+        "fields": 9,
+        "methods": 25,
+        "name": "us.zoom.corekit.audiorouter.l",
+        "superclass": "us.zoom.corekit.audiorouter.g"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/corekit/audiorouter/l$a;",
+        "dex": "classes4.dex",
+        "fields": 1,
+        "methods": 4,
+        "name": "us.zoom.corekit.audiorouter.l$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/corekit/audiorouter/utils/a;",
+        "dex": "classes4.dex",
+        "fields": 1,
+        "methods": 7,
+        "name": "us.zoom.corekit.audiorouter.utils.a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/corekit/audiorouter/utils/b;",
+        "dex": "classes4.dex",
+        "fields": 2,
+        "methods": 2,
+        "name": "us.zoom.corekit.audiorouter.utils.b",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/corekit/audiorouter/utils/c;",
+        "dex": "classes4.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.corekit.audiorouter.utils.c",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/corekit/audiorouter/utils/d;",
+        "dex": "classes4.dex",
+        "fields": 2,
+        "methods": 17,
+        "name": "us.zoom.corekit.audiorouter.utils.d",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/corekit/business/mynotes/ZmMyNotesMgr;",
+        "dex": "classes8.dex",
+        "fields": 4,
+        "methods": 25,
+        "name": "us.zoom.corekit.business.mynotes.ZmMyNotesMgr",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/corekit/business/mynotes/ZmMyNotesMgr$clearRetainedWebView$1;",
+        "dex": "classes4.dex",
+        "fields": 0,
+        "methods": 3,
+        "name": "us.zoom.corekit.business.mynotes.ZmMyNotesMgr$clearRetainedWebView$1",
+        "superclass": "kotlin.jvm.internal.FunctionReferenceImpl"
+      },
+      {
+        "access": [
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/corekit/business/mynotes/ZmMyNotesMgr$ensureRetainedWebViewRegistered$registered$1;",
+        "dex": "classes4.dex",
+        "fields": 0,
+        "methods": 3,
+        "name": "us.zoom.corekit.business.mynotes.ZmMyNotesMgr$ensureRetainedWebViewRegistered$registered$1",
+        "superclass": "kotlin.jvm.internal.FunctionReferenceImpl"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/corekit/business/mynotes/a;",
+        "dex": "classes4.dex",
+        "fields": 6,
+        "methods": 2,
+        "name": "us.zoom.corekit.business.mynotes.a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/corekit/business/mynotes/b;",
+        "dex": "classes8.dex",
+        "fields": 4,
+        "methods": 4,
+        "name": "us.zoom.corekit.business.mynotes.b",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/corekit/business/mynotes/c;",
+        "dex": "classes4.dex",
+        "fields": 0,
+        "methods": 1,
+        "name": "us.zoom.corekit.business.mynotes.c",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/corekit/business/mynotes/d;",
+        "dex": "classes8.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.corekit.business.mynotes.d",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/corekit/business/mynotes/e;",
+        "dex": "classes8.dex",
+        "fields": 2,
+        "methods": 7,
+        "name": "us.zoom.corekit.business.mynotes.e",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/corekit/business/mynotes/ui/MyNotesWebViewHostFragment;",
+        "dex": "classes4.dex",
+        "fields": 12,
+        "methods": 40,
+        "name": "us.zoom.corekit.business.mynotes.ui.MyNotesWebViewHostFragment",
+        "superclass": "androidx.fragment.app.Fragment"
+      },
+      {
+        "access": [
+          "final"
+        ],
+        "descriptor": "Lus/zoom/corekit/business/mynotes/ui/MyNotesWebViewHostFragment$a;",
+        "dex": "classes4.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.corekit.business.mynotes.ui.MyNotesWebViewHostFragment$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/corekit/business/mynotes/ui/MyNotesWebViewHostFragment$attachControllerHandlers$1;",
+        "dex": "classes4.dex",
+        "fields": 0,
+        "methods": 3,
+        "name": "us.zoom.corekit.business.mynotes.ui.MyNotesWebViewHostFragment$attachControllerHandlers$1",
+        "superclass": "kotlin.jvm.internal.FunctionReferenceImpl"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/corekit/business/mynotes/ui/MyNotesWebViewHostFragment$b;",
+        "dex": "classes4.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.corekit.business.mynotes.ui.MyNotesWebViewHostFragment$b",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/corekit/business/mynotes/ui/a;",
+        "dex": "classes4.dex",
+        "fields": 2,
+        "methods": 3,
+        "name": "us.zoom.corekit.business.mynotes.ui.a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/corekit/business/mynotes/ui/b;",
+        "dex": "classes4.dex",
+        "fields": 5,
+        "methods": 10,
+        "name": "us.zoom.corekit.business.mynotes.ui.b",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/corekit/business/mynotes/ui/b$a;",
+        "dex": "classes4.dex",
+        "fields": 3,
+        "methods": 12,
+        "name": "us.zoom.corekit.business.mynotes.ui.b$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/corekit/business/mynotes/ui/c;",
+        "dex": "classes4.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.corekit.business.mynotes.ui.c",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/corekit/business/mynotes/ui/d;",
+        "dex": "classes4.dex",
+        "fields": 18,
+        "methods": 29,
+        "name": "us.zoom.corekit.business.mynotes.ui.d",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "final"
+        ],
+        "descriptor": "Lus/zoom/corekit/business/mynotes/ui/d$a;",
+        "dex": "classes4.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.corekit.business.mynotes.ui.d$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/corekit/business/mynotes/ui/d$b;",
+        "dex": "classes4.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.corekit.business.mynotes.ui.d$b",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/corekit/business/mynotes/ui/e;",
+        "dex": "classes4.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.corekit.business.mynotes.ui.e",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/corekit/business/mynotes/ui/f;",
+        "dex": "classes4.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.corekit.business.mynotes.ui.f",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/corekit/business/mynotes/ui/g;",
+        "dex": "classes4.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.corekit.business.mynotes.ui.g",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/corekit/business/mynotes/ui/h;",
+        "dex": "classes4.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.corekit.business.mynotes.ui.h",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/corekit/business/mynotes/ui/i;",
+        "dex": "classes4.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.corekit.business.mynotes.ui.i",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/corekit/capability/camera/bridge/CameraBridgeDeviceForwarder;",
+        "dex": "classes8.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "us.zoom.corekit.capability.camera.bridge.CameraBridgeDeviceForwarder",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/corekit/capability/camera/bridge/CameraBridgeFrameForwarder;",
+        "dex": "classes4.dex",
+        "fields": 1,
+        "methods": 4,
+        "name": "us.zoom.corekit.capability.camera.bridge.CameraBridgeFrameForwarder",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/corekit/capability/camera/bridge/CameraBridgeReflection;",
+        "dex": "classes8.dex",
+        "fields": 1,
+        "methods": 21,
+        "name": "us.zoom.corekit.capability.camera.bridge.CameraBridgeReflection",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/corekit/capability/camera/bridge/ImagePlaneExtractor;",
+        "dex": "classes4.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "us.zoom.corekit.capability.camera.bridge.ImagePlaneExtractor",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/corekit/capability/camera/bridge/ImagePlaneExtractor$a;",
+        "dex": "classes4.dex",
+        "fields": 0,
+        "methods": 3,
+        "name": "us.zoom.corekit.capability.camera.bridge.ImagePlaneExtractor$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/corekit/capability/camera/bridge/ImagePlaneExtractor$b;",
+        "dex": "classes4.dex",
+        "fields": 4,
+        "methods": 14,
+        "name": "us.zoom.corekit.capability.camera.bridge.ImagePlaneExtractor$b",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/corekit/capability/camera/bridge/data/CameraDeviceData;",
+        "dex": "classes8.dex",
+        "fields": 11,
+        "methods": 41,
+        "name": "us.zoom.corekit.capability.camera.bridge.data.CameraDeviceData",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/corekit/capability/camera/bridge/data/VideoCapabilityData;",
+        "dex": "classes8.dex",
+        "fields": 6,
+        "methods": 26,
+        "name": "us.zoom.corekit.capability.camera.bridge.data.VideoCapabilityData",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/corekit/capability/camera/bridge/data/VideoFormatData;",
+        "dex": "classes4.dex",
+        "fields": 5,
+        "methods": 23,
+        "name": "us.zoom.corekit.capability.camera.bridge.data.VideoFormatData",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "enum"
+        ],
+        "descriptor": "Lus/zoom/corekit/capability/ipc/bridge/ZmIPCImpl;",
+        "dex": "classes4.dex",
+        "fields": 5,
+        "methods": 6,
+        "name": "us.zoom.corekit.capability.ipc.bridge.ZmIPCImpl",
+        "superclass": "java.lang.Enum"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/corekit/capability/ipc/bridge/ZmIPCImpl$a;",
+        "dex": "classes4.dex",
+        "fields": 0,
+        "methods": 3,
+        "name": "us.zoom.corekit.capability.ipc.bridge.ZmIPCImpl$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "enum"
+        ],
+        "descriptor": "Lus/zoom/corekit/capability/ipc/bridge/ZmProcessEntity;",
+        "dex": "classes8.dex",
+        "fields": 10,
+        "methods": 7,
+        "name": "us.zoom.corekit.capability.ipc.bridge.ZmProcessEntity",
+        "superclass": "java.lang.Enum"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/corekit/capability/ipc/bridge/ZmProcessEntity$a;",
+        "dex": "classes8.dex",
+        "fields": 0,
+        "methods": 3,
+        "name": "us.zoom.corekit.capability.ipc.bridge.ZmProcessEntity$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "enum"
+        ],
+        "descriptor": "Lus/zoom/corekit/capability/ipc/bridge/ZmThreadMode;",
+        "dex": "classes8.dex",
+        "fields": 6,
+        "methods": 6,
+        "name": "us.zoom.corekit.capability.ipc.bridge.ZmThreadMode",
+        "superclass": "java.lang.Enum"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/corekit/capability/ipc/bridge/ZmThreadMode$a;",
+        "dex": "classes8.dex",
+        "fields": 0,
+        "methods": 3,
+        "name": "us.zoom.corekit.capability.ipc.bridge.ZmThreadMode$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/corekit/capability/ipc/bridge/a;",
+        "dex": "classes4.dex",
+        "fields": 0,
+        "methods": 1,
+        "name": "us.zoom.corekit.capability.ipc.bridge.a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/corekit/capability/ipc/bridge/b;",
+        "dex": "classes8.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.corekit.capability.ipc.bridge.b",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/corekit/capability/ipc/bridge/c;",
+        "dex": "classes8.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.corekit.capability.ipc.bridge.c",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/corekit/capability/ipc/bridge/d;",
+        "dex": "classes8.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.corekit.capability.ipc.bridge.d",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/corekit/capability/ipc/bridge/e;",
+        "dex": "classes8.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.corekit.capability.ipc.bridge.e",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/corekit/capability/ipc/bridge/easyipc/EasyIPCNative;",
+        "dex": "classes4.dex",
+        "fields": 0,
+        "methods": 9,
+        "name": "us.zoom.corekit.capability.ipc.bridge.easyipc.EasyIPCNative",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/corekit/capability/ipc/bridge/easyipc/EasyIPCReflection;",
+        "dex": "classes8.dex",
+        "fields": 2,
+        "methods": 8,
+        "name": "us.zoom.corekit.capability.ipc.bridge.easyipc.EasyIPCReflection",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/corekit/capability/ipc/bridge/easyipc/IPCManager;",
+        "dex": "classes8.dex",
+        "fields": 5,
+        "methods": 19,
+        "name": "us.zoom.corekit.capability.ipc.bridge.easyipc.IPCManager",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/corekit/capability/ipc/bridge/easyipc/IPCManager$a;",
+        "dex": "classes8.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.corekit.capability.ipc.bridge.easyipc.IPCManager$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/corekit/capability/ipc/bridge/f;",
+        "dex": "classes8.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.corekit.capability.ipc.bridge.f",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/corekit/capability/ipc/bridge/g;",
+        "dex": "classes8.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.corekit.capability.ipc.bridge.g",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/corekit/capability/ipc/bridge/h;",
+        "dex": "classes8.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.corekit.capability.ipc.bridge.h",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/corekit/capability/ipc/bridge/i;",
+        "dex": "classes8.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.corekit.capability.ipc.bridge.i",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/corekit/capability/ipc/bridge/j;",
+        "dex": "classes8.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.corekit.capability.ipc.bridge.j",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/corekit/capability/ipc/bridge/k;",
+        "dex": "classes8.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.corekit.capability.ipc.bridge.k",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/corekit/capability/ipc/bridge/l;",
+        "dex": "classes8.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.corekit.capability.ipc.bridge.l",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/corekit/capability/ipc/bridge/m;",
+        "dex": "classes8.dex",
+        "fields": 11,
+        "methods": 35,
+        "name": "us.zoom.corekit.capability.ipc.bridge.m",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/corekit/capability/ipc/bridge/m$a;",
+        "dex": "classes4.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.corekit.capability.ipc.bridge.m$a",
+        "superclass": "kotlin.coroutines.a"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/corekit/capability/ipc/bridge/n;",
+        "dex": "classes4.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.corekit.capability.ipc.bridge.n",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/corekit/capability/ipc/bridge/o;",
+        "dex": "classes8.dex",
+        "fields": 9,
+        "methods": 29,
+        "name": "us.zoom.corekit.capability.ipc.bridge.o",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/corekit/capability/ipc/bridge/utils/ZmIPCCapability;",
+        "dex": "classes8.dex",
+        "fields": 1,
+        "methods": 5,
+        "name": "us.zoom.corekit.capability.ipc.bridge.utils.ZmIPCCapability",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/corekit/capability/ipc/bridge/utils/ZmIPCCapability$a;",
+        "dex": "classes8.dex",
+        "fields": 2,
+        "methods": 1,
+        "name": "us.zoom.corekit.capability.ipc.bridge.utils.ZmIPCCapability$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "final"
+        ],
+        "descriptor": "Lus/zoom/corekit/capability/ipc/bridge/utils/ZmIPCCapability$runInThreadModeBlocked$1;",
+        "dex": "classes4.dex",
+        "fields": 2,
+        "methods": 5,
+        "name": "us.zoom.corekit.capability.ipc.bridge.utils.ZmIPCCapability$runInThreadModeBlocked$1",
+        "superclass": "kotlin.coroutines.jvm.internal.SuspendLambda"
+      },
+      {
+        "access": [
+          "final"
+        ],
+        "descriptor": "Lus/zoom/corekit/capability/ipc/bridge/utils/ZmIPCCapability$runInThreadModeBlocked$1$1;",
+        "dex": "classes4.dex",
+        "fields": 2,
+        "methods": 5,
+        "name": "us.zoom.corekit.capability.ipc.bridge.utils.ZmIPCCapability$runInThreadModeBlocked$1$1",
+        "superclass": "kotlin.coroutines.jvm.internal.SuspendLambda"
+      },
+      {
+        "access": [
+          "final"
+        ],
+        "descriptor": "Lus/zoom/corekit/capability/ipc/bridge/utils/ZmIPCCapability$runInThreadModeBlocked$deferred$1;",
+        "dex": "classes4.dex",
+        "fields": 2,
+        "methods": 5,
+        "name": "us.zoom.corekit.capability.ipc.bridge.utils.ZmIPCCapability$runInThreadModeBlocked$deferred$1",
+        "superclass": "kotlin.coroutines.jvm.internal.SuspendLambda"
+      },
+      {
+        "access": [
+          "final"
+        ],
+        "descriptor": "Lus/zoom/corekit/capability/ipc/bridge/utils/ZmIPCCapability$runInThreadModeNonBlocked$1;",
+        "dex": "classes4.dex",
+        "fields": 2,
+        "methods": 5,
+        "name": "us.zoom.corekit.capability.ipc.bridge.utils.ZmIPCCapability$runInThreadModeNonBlocked$1",
+        "superclass": "kotlin.coroutines.jvm.internal.SuspendLambda"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/corekit/capability/ipc/bridge/utils/a;",
+        "dex": "classes8.dex",
+        "fields": 3,
+        "methods": 3,
+        "name": "us.zoom.corekit.capability.ipc.bridge.utils.a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/corekit/capability/ipc/bridge/xbinder/ClinicalNotesxBinderContentProvider;",
+        "dex": "classes4.dex",
+        "fields": 0,
+        "methods": 1,
+        "name": "us.zoom.corekit.capability.ipc.bridge.xbinder.ClinicalNotesxBinderContentProvider",
+        "superclass": "us.zoom.corekit.capability.ipc.bridge.xbinder.ZmxBinderContentProvider"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/corekit/capability/ipc/bridge/xbinder/ClipsxBinderContentProvider;",
+        "dex": "classes4.dex",
+        "fields": 0,
+        "methods": 1,
+        "name": "us.zoom.corekit.capability.ipc.bridge.xbinder.ClipsxBinderContentProvider",
+        "superclass": "us.zoom.corekit.capability.ipc.bridge.xbinder.ZmxBinderContentProvider"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/corekit/capability/ipc/bridge/xbinder/HybridSDKDemoxBinderContentProvider;",
+        "dex": "classes4.dex",
+        "fields": 0,
+        "methods": 1,
+        "name": "us.zoom.corekit.capability.ipc.bridge.xbinder.HybridSDKDemoxBinderContentProvider",
+        "superclass": "us.zoom.corekit.capability.ipc.bridge.xbinder.ZmxBinderContentProvider"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/corekit/capability/ipc/bridge/xbinder/MeetingxBinderContentProvider;",
+        "dex": "classes4.dex",
+        "fields": 0,
+        "methods": 1,
+        "name": "us.zoom.corekit.capability.ipc.bridge.xbinder.MeetingxBinderContentProvider",
+        "superclass": "us.zoom.corekit.capability.ipc.bridge.xbinder.ZmxBinderContentProvider"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/corekit/capability/ipc/bridge/xbinder/PTxBinderContentProvider;",
+        "dex": "classes8.dex",
+        "fields": 0,
+        "methods": 1,
+        "name": "us.zoom.corekit.capability.ipc.bridge.xbinder.PTxBinderContentProvider",
+        "superclass": "us.zoom.corekit.capability.ipc.bridge.xbinder.ZmxBinderContentProvider"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/corekit/capability/ipc/bridge/xbinder/ZccVideoxBinderContentProvider;",
+        "dex": "classes4.dex",
+        "fields": 0,
+        "methods": 1,
+        "name": "us.zoom.corekit.capability.ipc.bridge.xbinder.ZccVideoxBinderContentProvider",
+        "superclass": "us.zoom.corekit.capability.ipc.bridge.xbinder.ZmxBinderContentProvider"
+      },
+      {
+        "access": [
+          "public",
+          "abstract"
+        ],
+        "descriptor": "Lus/zoom/corekit/capability/ipc/bridge/xbinder/ZmxBinderContentProvider;",
+        "dex": "classes8.dex",
+        "fields": 2,
+        "methods": 8,
+        "name": "us.zoom.corekit.capability.ipc.bridge.xbinder.ZmxBinderContentProvider",
+        "superclass": "us.zoom.xbinder.XBinderProvider"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/corekit/capability/ipc/bridge/xbinder/ZmxBinderContentProvider$a;",
+        "dex": "classes8.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.corekit.capability.ipc.bridge.xbinder.ZmxBinderContentProvider$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/corekit/capability/ipc/bridge/xbinder/ZmxBinderContentProvider$b;",
+        "dex": "classes8.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.corekit.capability.ipc.bridge.xbinder.ZmxBinderContentProvider$b",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "interface",
+          "abstract"
+        ],
+        "descriptor": "Lus/zoom/corekit/capability/ipc/bridge/xbinder/a;",
+        "dex": "classes8.dex",
+        "fields": 0,
+        "methods": 0,
+        "name": "us.zoom.corekit.capability.ipc.bridge.xbinder.a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "interface",
+          "abstract"
+        ],
+        "descriptor": "Lus/zoom/corekit/capability/ipc/bridge/xbinder/b;",
+        "dex": "classes8.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.corekit.capability.ipc.bridge.xbinder.b",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/corekit/capability/ipc/bridge/xbinder/c;",
+        "dex": "classes8.dex",
+        "fields": 1,
+        "methods": 4,
+        "name": "us.zoom.corekit.capability.ipc.bridge.xbinder.c",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/corekit/capability/ipc/bridge/xbinder/d;",
+        "dex": "classes8.dex",
+        "fields": 1,
+        "methods": 7,
+        "name": "us.zoom.corekit.capability.ipc.bridge.xbinder.d",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/corekit/capability/ipc/bridge/xbinder/e;",
+        "dex": "classes8.dex",
+        "fields": 6,
+        "methods": 10,
+        "name": "us.zoom.corekit.capability.ipc.bridge.xbinder.e",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/corekit/capability/ipc/bridge/xbinder/e$a;",
+        "dex": "classes8.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.corekit.capability.ipc.bridge.xbinder.e$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/corekit/capability/ipc/bridge/xbinder/e$b;",
+        "dex": "classes8.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.corekit.capability.ipc.bridge.xbinder.e$b",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/corekit/capability/ipc/bridge/xbinder/e$c;",
+        "dex": "classes4.dex",
+        "fields": 1,
+        "methods": 1,
+        "name": "us.zoom.corekit.capability.ipc.bridge.xbinder.e$c",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/corekit/capability/ipc/bridge/xbinder/f;",
+        "dex": "classes8.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.corekit.capability.ipc.bridge.xbinder.f",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/corekit/capability/ipc/bridge/xbinder/g;",
+        "dex": "classes8.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.corekit.capability.ipc.bridge.xbinder.g",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "abstract"
+        ],
+        "descriptor": "Lus/zoom/corekit/capability/renderer/delegate/a;",
+        "dex": "classes4.dex",
+        "fields": 2,
+        "methods": 24,
+        "name": "us.zoom.corekit.capability.renderer.delegate.a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/corekit/capability/renderer/delegate/a$a;",
+        "dex": "classes4.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.corekit.capability.renderer.delegate.a$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "interface",
+          "abstract"
+        ],
+        "descriptor": "Lus/zoom/corekit/capability/renderer/extension/a;",
+        "dex": "classes4.dex",
+        "fields": 0,
+        "methods": 4,
+        "name": "us.zoom.corekit.capability.renderer.extension.a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "interface",
+          "abstract"
+        ],
+        "descriptor": "Lus/zoom/corekit/capability/renderer/extension/b;",
+        "dex": "classes4.dex",
+        "fields": 0,
+        "methods": 0,
+        "name": "us.zoom.corekit.capability.renderer.extension.b",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/corekit/capability/renderer/extension/c;",
+        "dex": "classes4.dex",
+        "fields": 2,
+        "methods": 2,
+        "name": "us.zoom.corekit.capability.renderer.extension.c",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "abstract"
+        ],
+        "descriptor": "Lus/zoom/corekit/capability/renderer/extension/d;",
+        "dex": "classes4.dex",
+        "fields": 10,
+        "methods": 27,
+        "name": "us.zoom.corekit.capability.renderer.extension.d",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/corekit/capability/renderer/extension/d$a;",
+        "dex": "classes4.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.corekit.capability.renderer.extension.d$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "abstract"
+        ],
+        "descriptor": "Lus/zoom/corekit/capability/renderer/extension/e;",
+        "dex": "classes4.dex",
+        "fields": 3,
+        "methods": 15,
+        "name": "us.zoom.corekit.capability.renderer.extension.e",
+        "superclass": "us.zoom.corekit.capability.renderer.extension.d"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/corekit/capability/renderer/extension/e$a;",
+        "dex": "classes4.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.corekit.capability.renderer.extension.e$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/corekit/capability/renderer/extension/f;",
+        "dex": "classes4.dex",
+        "fields": 0,
+        "methods": 3,
+        "name": "us.zoom.corekit.capability.renderer.extension.f",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/corekit/capability/renderer/gl/GLTextureView;",
+        "dex": "classes4.dex",
+        "fields": 25,
+        "methods": 44,
+        "name": "us.zoom.corekit.capability.renderer.gl.GLTextureView",
+        "superclass": "android.view.TextureView"
+      },
+      {
+        "access": [
+          "abstract"
+        ],
+        "descriptor": "Lus/zoom/corekit/capability/renderer/gl/GLTextureView$a;",
+        "dex": "classes4.dex",
+        "fields": 2,
+        "methods": 4,
+        "name": "us.zoom.corekit.capability.renderer.gl.GLTextureView$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/corekit/capability/renderer/gl/GLTextureView$b;",
+        "dex": "classes4.dex",
+        "fields": 8,
+        "methods": 3,
+        "name": "us.zoom.corekit.capability.renderer.gl.GLTextureView$b",
+        "superclass": "us.zoom.corekit.capability.renderer.gl.GLTextureView$a"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/corekit/capability/renderer/gl/GLTextureView$c;",
+        "dex": "classes4.dex",
+        "fields": 2,
+        "methods": 4,
+        "name": "us.zoom.corekit.capability.renderer.gl.GLTextureView$c",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/corekit/capability/renderer/gl/GLTextureView$d;",
+        "dex": "classes4.dex",
+        "fields": 0,
+        "methods": 4,
+        "name": "us.zoom.corekit.capability.renderer.gl.GLTextureView$d",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "interface",
+          "abstract"
+        ],
+        "descriptor": "Lus/zoom/corekit/capability/renderer/gl/GLTextureView$e;",
+        "dex": "classes4.dex",
+        "fields": 0,
+        "methods": 1,
+        "name": "us.zoom.corekit.capability.renderer.gl.GLTextureView$e",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "interface",
+          "abstract"
+        ],
+        "descriptor": "Lus/zoom/corekit/capability/renderer/gl/GLTextureView$f;",
+        "dex": "classes4.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.corekit.capability.renderer.gl.GLTextureView$f",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "interface",
+          "abstract"
+        ],
+        "descriptor": "Lus/zoom/corekit/capability/renderer/gl/GLTextureView$g;",
+        "dex": "classes4.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.corekit.capability.renderer.gl.GLTextureView$g",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/corekit/capability/renderer/gl/GLTextureView$h;",
+        "dex": "classes4.dex",
+        "fields": 6,
+        "methods": 12,
+        "name": "us.zoom.corekit.capability.renderer.gl.GLTextureView$h",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/corekit/capability/renderer/gl/GLTextureView$i;",
+        "dex": "classes4.dex",
+        "fields": 22,
+        "methods": 22,
+        "name": "us.zoom.corekit.capability.renderer.gl.GLTextureView$i",
+        "superclass": "java.lang.Thread"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/corekit/capability/renderer/gl/GLTextureView$j;",
+        "dex": "classes4.dex",
+        "fields": 0,
+        "methods": 4,
+        "name": "us.zoom.corekit.capability.renderer.gl.GLTextureView$j",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "interface",
+          "abstract"
+        ],
+        "descriptor": "Lus/zoom/corekit/capability/renderer/gl/GLTextureView$k;",
+        "dex": "classes4.dex",
+        "fields": 0,
+        "methods": 1,
+        "name": "us.zoom.corekit.capability.renderer.gl.GLTextureView$k",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/corekit/capability/renderer/gl/GLTextureView$l;",
+        "dex": "classes4.dex",
+        "fields": 1,
+        "methods": 5,
+        "name": "us.zoom.corekit.capability.renderer.gl.GLTextureView$l",
+        "superclass": "java.io.Writer"
+      },
+      {
+        "access": [
+          "public",
+          "interface",
+          "abstract"
+        ],
+        "descriptor": "Lus/zoom/corekit/capability/renderer/gl/GLTextureView$m;",
+        "dex": "classes4.dex",
+        "fields": 0,
+        "methods": 3,
+        "name": "us.zoom.corekit.capability.renderer.gl.GLTextureView$m",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/corekit/capability/renderer/gl/GLTextureView$n;",
+        "dex": "classes4.dex",
+        "fields": 1,
+        "methods": 1,
+        "name": "us.zoom.corekit.capability.renderer.gl.GLTextureView$n",
+        "superclass": "us.zoom.corekit.capability.renderer.gl.GLTextureView$b"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/corekit/capability/renderer/gl/ZmVideoRenderer;",
+        "dex": "classes4.dex",
+        "fields": 13,
+        "methods": 17,
+        "name": "us.zoom.corekit.capability.renderer.gl.ZmVideoRenderer",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "final"
+        ],
+        "descriptor": "Lus/zoom/corekit/capability/renderer/gl/ZmVideoRenderer$a;",
+        "dex": "classes4.dex",
+        "fields": 3,
+        "methods": 2,
+        "name": "us.zoom.corekit.capability.renderer.gl.ZmVideoRenderer$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/corekit/capability/renderer/gl/ZmVideoRenderer$b;",
+        "dex": "classes4.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.corekit.capability.renderer.gl.ZmVideoRenderer$b",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "final"
+        ],
+        "descriptor": "Lus/zoom/corekit/capability/renderer/gl/ZmVideoRenderer$runWhenRendererReady$1;",
+        "dex": "classes4.dex",
+        "fields": 4,
+        "methods": 2,
+        "name": "us.zoom.corekit.capability.renderer.gl.ZmVideoRenderer$runWhenRendererReady$1",
+        "superclass": "kotlin.coroutines.jvm.internal.ContinuationImpl"
+      },
+      {
+        "access": [
+          "final"
+        ],
+        "descriptor": "Lus/zoom/corekit/capability/renderer/gl/ZmVideoRenderer$runWhenRendererReady$2;",
+        "dex": "classes4.dex",
+        "fields": 2,
+        "methods": 5,
+        "name": "us.zoom.corekit.capability.renderer.gl.ZmVideoRenderer$runWhenRendererReady$2",
+        "superclass": "kotlin.coroutines.jvm.internal.SuspendLambda"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/corekit/capability/renderer/gl/a;",
+        "dex": "classes4.dex",
+        "fields": 0,
+        "methods": 0,
+        "name": "us.zoom.corekit.capability.renderer.gl.a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/corekit/capability/renderer/gl/b;",
+        "dex": "classes4.dex",
+        "fields": 10,
+        "methods": 15,
+        "name": "us.zoom.corekit.capability.renderer.gl.b",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/corekit/capability/renderer/gl/b$a;",
+        "dex": "classes4.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.corekit.capability.renderer.gl.b$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "final"
+        ],
+        "descriptor": "Lus/zoom/corekit/capability/renderer/gl/b$b;",
+        "dex": "classes4.dex",
+        "fields": 10,
+        "methods": 7,
+        "name": "us.zoom.corekit.capability.renderer.gl.b$b",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/corekit/capability/renderer/gl/b$b$a;",
+        "dex": "classes4.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.corekit.capability.renderer.gl.b$b$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "final"
+        ],
+        "descriptor": "Lus/zoom/corekit/capability/renderer/gl/b$c;",
+        "dex": "classes4.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "us.zoom.corekit.capability.renderer.gl.b$c",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "interface",
+          "abstract"
+        ],
+        "descriptor": "Lus/zoom/corekit/capability/renderer/gl/b$d;",
+        "dex": "classes4.dex",
+        "fields": 0,
+        "methods": 3,
+        "name": "us.zoom.corekit.capability.renderer.gl.b$d",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "final"
+        ],
+        "descriptor": "Lus/zoom/corekit/capability/renderer/gl/b$e;",
+        "dex": "classes4.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "us.zoom.corekit.capability.renderer.gl.b$e",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "final"
+        ],
+        "descriptor": "Lus/zoom/corekit/capability/renderer/gl/b$f;",
+        "dex": "classes4.dex",
+        "fields": 2,
+        "methods": 4,
+        "name": "us.zoom.corekit.capability.renderer.gl.b$f",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "final"
+        ],
+        "descriptor": "Lus/zoom/corekit/capability/renderer/gl/b$g;",
+        "dex": "classes4.dex",
+        "fields": 1,
+        "methods": 4,
+        "name": "us.zoom.corekit.capability.renderer.gl.b$g",
+        "superclass": "android.opengl.GLSurfaceView"
+      },
+      {
+        "access": [
+          "final"
+        ],
+        "descriptor": "Lus/zoom/corekit/capability/renderer/gl/b$h;",
+        "dex": "classes4.dex",
+        "fields": 1,
+        "methods": 4,
+        "name": "us.zoom.corekit.capability.renderer.gl.b$h",
+        "superclass": "us.zoom.corekit.capability.renderer.gl.GLTextureView"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/corekit/capability/renderer/gl/c;",
+        "dex": "classes4.dex",
+        "fields": 3,
+        "methods": 2,
+        "name": "us.zoom.corekit.capability.renderer.gl.c",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "enum"
+        ],
+        "descriptor": "Lus/zoom/corekit/capability/renderer/i420/I420BitmapMaskType;",
+        "dex": "classes4.dex",
+        "fields": 5,
+        "methods": 7,
+        "name": "us.zoom.corekit.capability.renderer.i420.I420BitmapMaskType",
+        "superclass": "java.lang.Enum"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/corekit/capability/renderer/scheduler/a;",
+        "dex": "classes4.dex",
+        "fields": 9,
+        "methods": 12,
+        "name": "us.zoom.corekit.capability.renderer.scheduler.a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/corekit/capability/renderer/scheduler/a$a;",
+        "dex": "classes4.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.corekit.capability.renderer.scheduler.a$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/corekit/capability/renderer/scheduler/b;",
+        "dex": "classes4.dex",
+        "fields": 8,
+        "methods": 7,
+        "name": "us.zoom.corekit.capability.renderer.scheduler.b",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/corekit/capability/renderer/scheduler/b$a;",
+        "dex": "classes4.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.corekit.capability.renderer.scheduler.b$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "final"
+        ],
+        "descriptor": "Lus/zoom/corekit/capability/renderer/scheduler/b$b;",
+        "dex": "classes4.dex",
+        "fields": 1,
+        "methods": 4,
+        "name": "us.zoom.corekit.capability.renderer.scheduler.b$b",
+        "superclass": "java.lang.Thread"
+      },
+      {
+        "access": [
+          "public",
+          "abstract"
+        ],
+        "descriptor": "Lus/zoom/corekit/capability/renderer/unit/ZmAbsRendererUnit;",
+        "dex": "classes4.dex",
+        "fields": 28,
+        "methods": 71,
+        "name": "us.zoom.corekit.capability.renderer.unit.ZmAbsRendererUnit",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "final",
+          "enum"
+        ],
+        "descriptor": "Lus/zoom/corekit/capability/renderer/unit/ZmAbsRendererUnit$RoundCornerIndex;",
+        "dex": "classes4.dex",
+        "fields": 6,
+        "methods": 6,
+        "name": "us.zoom.corekit.capability.renderer.unit.ZmAbsRendererUnit$RoundCornerIndex",
+        "superclass": "java.lang.Enum"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/corekit/capability/renderer/unit/ZmAbsRendererUnit$a;",
+        "dex": "classes4.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.corekit.capability.renderer.unit.ZmAbsRendererUnit$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "final"
+        ],
+        "descriptor": "Lus/zoom/corekit/capability/renderer/unit/ZmAbsRendererUnit$b;",
+        "dex": "classes4.dex",
+        "fields": 1,
+        "methods": 6,
+        "name": "us.zoom.corekit.capability.renderer.unit.ZmAbsRendererUnit$b",
+        "superclass": "android.widget.FrameLayout"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/corekit/capability/renderer/unit/a;",
+        "dex": "classes4.dex",
+        "fields": 0,
+        "methods": 1,
+        "name": "us.zoom.corekit.capability.renderer.unit.a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/corekit/capability/renderer/unit/b;",
+        "dex": "classes4.dex",
+        "fields": 0,
+        "methods": 1,
+        "name": "us.zoom.corekit.capability.renderer.unit.b",
+        "superclass": "us.zoom.corekit.capability.renderer.unit.ZmAbsRendererUnit"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/corekit/capability/renderer/unit/c;",
+        "dex": "classes4.dex",
+        "fields": 4,
+        "methods": 22,
+        "name": "us.zoom.corekit.capability.renderer.unit.c",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "enum"
+        ],
+        "descriptor": "Lus/zoom/corekit/capability/renderer/view/RendererStatus;",
+        "dex": "classes4.dex",
+        "fields": 8,
+        "methods": 6,
+        "name": "us.zoom.corekit.capability.renderer.view.RendererStatus",
+        "superclass": "java.lang.Enum"
+      },
+      {
+        "access": [
+          "public",
+          "abstract"
+        ],
+        "descriptor": "Lus/zoom/corekit/capability/renderer/view/ZmAbsRendererView;",
+        "dex": "classes4.dex",
+        "fields": 20,
+        "methods": 52,
+        "name": "us.zoom.corekit.capability.renderer.view.ZmAbsRendererView",
+        "superclass": "android.widget.FrameLayout"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/corekit/capability/renderer/view/ZmAbsRendererView$a;",
+        "dex": "classes4.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.corekit.capability.renderer.view.ZmAbsRendererView$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "interface",
+          "abstract"
+        ],
+        "descriptor": "Lus/zoom/corekit/capability/renderer/view/ZmAbsRendererView$b;",
+        "dex": "classes4.dex",
+        "fields": 0,
+        "methods": 1,
+        "name": "us.zoom.corekit.capability.renderer.view.ZmAbsRendererView$b",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "interface",
+          "abstract"
+        ],
+        "descriptor": "Lus/zoom/corekit/capability/renderer/view/ZmAbsRendererView$c;",
+        "dex": "classes4.dex",
+        "fields": 0,
+        "methods": 1,
+        "name": "us.zoom.corekit.capability.renderer.view.ZmAbsRendererView$c",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/corekit/capability/renderer/view/ZmAbsRendererView$d;",
+        "dex": "classes4.dex",
+        "fields": 1,
+        "methods": 7,
+        "name": "us.zoom.corekit.capability.renderer.view.ZmAbsRendererView$d",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/corekit/capability/renderer/view/ZmAbsRendererView$e;",
+        "dex": "classes4.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.corekit.capability.renderer.view.ZmAbsRendererView$e",
+        "superclass": "android.view.ViewOutlineProvider"
+      },
+      {
+        "access": [
+          "final"
+        ],
+        "descriptor": "Lus/zoom/corekit/capability/renderer/view/ZmAbsRendererView$startRunning$1;",
+        "dex": "classes4.dex",
+        "fields": 2,
+        "methods": 7,
+        "name": "us.zoom.corekit.capability.renderer.view.ZmAbsRendererView$startRunning$1",
+        "superclass": "kotlin.coroutines.jvm.internal.SuspendLambda"
+      },
+      {
+        "access": [
+          "public",
+          "abstract"
+        ],
+        "descriptor": "Lus/zoom/corekit/capability/renderer/view/ZmMultipleRendererView;",
+        "dex": "classes4.dex",
+        "fields": 0,
+        "methods": 14,
+        "name": "us.zoom.corekit.capability.renderer.view.ZmMultipleRendererView",
+        "superclass": "us.zoom.corekit.capability.renderer.view.ZmAbsRendererView"
+      },
+      {
+        "access": [
+          "public",
+          "abstract"
+        ],
+        "descriptor": "Lus/zoom/corekit/capability/renderer/view/ZmSingleRendererView;",
+        "dex": "classes4.dex",
+        "fields": 5,
+        "methods": 18,
+        "name": "us.zoom.corekit.capability.renderer.view.ZmSingleRendererView",
+        "superclass": "us.zoom.corekit.capability.renderer.view.ZmAbsRendererView"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/corekit/capability/renderer/view/ZmSingleRendererView$a;",
+        "dex": "classes4.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.corekit.capability.renderer.view.ZmSingleRendererView$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/corekit/capability/renderer/view/a;",
+        "dex": "classes4.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.corekit.capability.renderer.view.a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/corekit/capability/renderer/view/b;",
+        "dex": "classes4.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.corekit.capability.renderer.view.b",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/corekit/capability/renderer/view/c;",
+        "dex": "classes4.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.corekit.capability.renderer.view.c",
+        "superclass": "java.lang.Object"
+      }
+    ],
+    "classes_total": 107609,
+    "dex_files": [
+      "classes.dex",
+      "classes2.dex",
+      "classes3.dex",
+      "classes4.dex",
+      "classes5.dex",
+      "classes6.dex",
+      "classes7.dex",
+      "classes8.dex",
+      "classes9.dex",
+      "classes10.dex",
+      "classes11.dex",
+      "classes12.dex",
+      "classes13.dex",
+      "classes14.dex",
+      "classes15.dex"
+    ],
+    "matches": 184,
+    "query": "us.zoom.corekit"
+  },
+  "summary": "184 of 107609 classes match \"us.zoom.corekit\" in 15 DEX file(s); showing 184.",
+  "confidence": "observed",
+  "authority": "original-files",
+  "environment": {
+    "clean_room": false,
+    "engine": "builtin",
+    "engine_version": "0.5.0",
+    "host": "windows-x86_64"
+  },
+  "limitations": [],
+  "coverage": {
+    "status": "complete",
+    "examined": 184,
+    "total": 184
+  },
+  "locations": [
+    {
+      "kind": "path",
+      "value": "C:\\Zoom-Rust\\Zoom-APK\\base.apk"
+    }
+  ],
+  "links": []
+}

@@ -1,0 +1,146 @@
+{
+  "revision": 13,
+  "brief": {
+    "question": "How is the Zoom Android app (us.zoom.videomeetings 7.2.5.45052, base.apk + arm64 split) built, and what is a faithful clean-room Rust reimplementation of its core meeting, chat and phone architecture?",
+    "purpose": "Learning and clean-room rebuild: study the APK with Craft Anything, then build a new project in Rust at C:\\Zoom-Rust that reproduces the app's feature shape and module layout.",
+    "targets": [
+      "C:\\Zoom-Rust\\Zoom-APK\\base.apk",
+      "C:\\Zoom-Rust\\Zoom-APK\\split_config.arm64_v8a.apk",
+      "C:\\Zoom-Rust\\Zoom-APK\\split_config.xhdpi.apk"
+    ],
+    "constraints": [
+      "Deep mode: the APK's code, files, resources and native libraries are read",
+      "No Zoom assets, string resources, certificates, endpoints or trade dress are copied into the rebuild",
+      "The rebuild is Rust, standard library only (no third-party crates), so it builds offline",
+      "The rebuild is behaviour-shaped, not byte-compatible: it never talks to Zoom's servers"
+    ],
+    "done_when": "The APK's module map, entry points, permissions, native engines and resource scale are recorded with evidence, and a compiling, tested Rust workspace in C:\\Zoom-Rust implements a working meeting + chat + phone server and client with the same feature shape documented against that evidence."
+  },
+  "plan": [
+    {
+      "title": "Triage the APK",
+      "status": "done",
+      "why": "Confirmed what the file is and which toolset applies"
+    },
+    {
+      "title": "Read the package: manifest, permissions, components, DEX and signing",
+      "status": "done",
+      "why": "Established identity, version, entry points and the reachable surface"
+    },
+    {
+      "title": "Inventory the archives and the arm64 native split",
+      "status": "done",
+      "why": "Native libraries named the app's engines (audio, video, chat, phone, DB)"
+    },
+    {
+      "title": "Map the 107,609 classes by subsystem prefix",
+      "status": "done",
+      "why": "Turned an undifferentiated monolith into named modules to rebuild"
+    },
+    {
+      "title": "Read the two service classes and the resource scale",
+      "status": "done",
+      "why": "Confirmed the service/controller shape and the localisation footprint"
+    },
+    {
+      "title": "Design the Rust crate layout from the module map",
+      "status": "done",
+      "why": "One crate per discovered engine, mirroring the APK's separation"
+    },
+    {
+      "title": "Implement the protocol, core model and transport",
+      "status": "done",
+      "why": "Shared wire format and domain types the server and client both use"
+    },
+    {
+      "title": "Implement the server (meetings, chat, phone, clips, store)",
+      "status": "done",
+      "why": "The conference/IM backend the APK's services imply"
+    },
+    {
+      "title": "Implement the client library and the interactive CLI",
+      "status": "done",
+      "why": "A driving surface that exercises every feature end to end"
+    },
+    {
+      "title": "Build, test and verify against the study",
+      "status": "done",
+      "why": "cargo test (118 tests) plus a scripted two-client conversation over TCP, including a store restart"
+    },
+    {
+      "title": "Write the architecture mapping and the Craft Anything report",
+      "status": "done",
+      "why": "Binds every Rust module back to the evidence that motivated it"
+    }
+  ],
+  "hypotheses": [],
+  "findings": [
+    {
+      "id": "fnd_1",
+      "statement": "The three files in C:\\Zoom-Rust\\Zoom-APK are one Android app: base.apk is the Zoom Meetings client, package us.zoom.videomeetings, versionName 7.2.5.45052, versionCode 6702050, minSdk 28, targetSdk 36, signed with APK Signature Scheme v2+v3 (content digests verified). The two split_* files are the arm64-v8a native code and the xhdpi resources for the same app.",
+      "evidence_ids": [
+        "ev_163bd294b1ca0e2b99b0fe753c61049bc50f296d2a22ca5349fb1e3480042fc8",
+        "ev_6ef9cf6fb26898b3f5791de8d881282c79cfcd3fb57d6b5b3a4d29d42d90c990"
+      ],
+      "confidence": "observed"
+    },
+    {
+      "id": "fnd_2",
+      "statement": "The client logic is one 15-DEX monolith of 107,609 classes. It splits into named subsystems by prefix: com.zipow.videobox (app shell, activities, services) 14,918; us.zoom.zphone (Phone/PBX, SIP call UI) 6,114 of which us.zoom.zphone.zpbx is 4,777; us.zoom.zim (messaging) 5,719; us.zoom.component.businessline.meeting (meeting engine + UI) 4,792; us.zoom.zmeetingmsg (in-meeting chat) 431; us.zoom.zclips (Clips recording) 461; us.zoom.corekit (audio routing, camera bridge, notes) 184. us.zoom.* totals 39,778 classes, com.zipow.* 15,340.",
+      "evidence_ids": [
+        "ev_9a0c7f49bc8c7176a2ff2f827149666827f3d19b2ac74361209ad6af706c1e77",
+        "ev_fa8329e47391ba8f3906f2eb16e45e939627a123e14b760117209bf8cb4891b2",
+        "ev_337ced0a35079bf8d9777cc10e5677c47f99b7866d426b84dc9a0694724a26bc",
+        "ev_693af417497872176940038f9287dd36141b9fd2713d40def71ac003cf07e4e5",
+        "ev_56c14e02f38936ef000988196035b9c77296169e108add0aee1e9b004cd7912b",
+        "ev_9a8299a144285d1b09f68ad9d7c8e27d07925647ee325ef6afa935e2084c6adb"
+      ],
+      "confidence": "derived"
+    },
+    {
+      "id": "fnd_3",
+      "statement": "The arm64 split carries 128 native libraries that name the app's engines: libzVideoApp.so (20.9 MB) video, libviper.so + libviper_neon.so (32.6 MB) audio, libmcm.so/libmcm_neon.so media connection, libzMsgAppCommon.so (22.1 MB)/libzMsgApp.so/libzChatUI.so/libzMsgUI.so messaging, libzPTApp.so (12.8 MB) the meeting core, libzSipCallCommon.so/libzSipSdk.so/libzSipApp.so phone, libzWebService.so + libzUnifyWebViewApp.so web service and web view, libzNet.so/libcares.so/libcurl.so networking, libssl_sb.so/libcrypto_sb.so/libsodium.so crypto, libZMDB.so/libsqlite3.so local storage, libprotoc.so protobuf serialisation, libzCalendarApp.so/libzMailApp.so adjacent suites, and libtensorflowlite_jni.so on-device ML.",
+      "evidence_ids": [
+        "ev_8a62cc559b4a526a833c4b8c466e98dfd361b65d12a03531febf33620a716017"
+      ],
+      "confidence": "observed"
+    },
+    {
+      "id": "fnd_4",
+      "statement": "The manifest declares 229 components (155 activities, 41 services, 6 receivers, 12 providers, 1 activity-alias); 20 are reachable from outside the app and 12 of those ask for no permission. The externally reachable surface is the launcher (com.zipow.videobox.LauncherActivity), the conference shell (us.zoom.component.applicationplatform.zplatform.entry.ZmPtMainActivity), the meeting-join deep link (com.zipow.videobox.JoinByURLActivity), a clip/ZR service (com.zipow.videobox.PhoneZRCService), an Android Auto service, billing activities, config reader/writer receivers, and third-party SDK services. 61 permissions are requested, from INTERNET/RECORD_AUDIO/CAMERA through READ_CALENDAR, CALL_PHONE, SYSTEM_ALERT_WINDOW, NFC and BILLING.",
+      "evidence_ids": [
+        "ev_129820d52e1d1fabaf6754dec53c0e96032380f9dc6b03bc9b0ebe251a42ff8b",
+        "ev_6ef9cf6fb26898b3f5791de8d881282c79cfcd3fb57d6b5b3a4d29d42d90c990"
+      ],
+      "confidence": "observed"
+    },
+    {
+      "id": "fnd_5",
+      "statement": "The meeting engine is Android-Service shaped, not a single object: com.zipow.videobox.ConfService extends com.zipow.videobox.ZMBaseService and overrides onCreate/onBind/onRebind/onUnbind/onStartCommand/onTaskRemoved, and the Kotlin us.zoom.component.businessline.meeting.ZmMeetingService is a separate android.app.Service in the :conf process with matching lifecycle overrides. Class names in the meeting module (ZmMeetingCtrl, ZmMeetingUIMode, IZmMeetingState, IZmMeetingScene, business.audio, business.dialog) show a controller + typed-state + per-feature-business split.",
+      "evidence_ids": [
+        "ev_a8a5a008a146ef7209a988571ef65ff2b9994638084b76fe50f8c3d9fdc1d2e9",
+        "ev_528a2135f8fbd9fec7d72ab459ac71f9ea75dd85eba4b9a72f5b826fae0c7c96"
+      ],
+      "confidence": "observed"
+    },
+    {
+      "id": "fnd_6",
+      "statement": "Zoom's UI is a hybrid: alongside the native Android layer, base.apk ships 13 HTML files and 111 JavaScript bundles under assets/ as self-contained web-view packages for calendar, scheduler, email, Zoom-Rooms pairing (pair-zr-js), diagnostics and the privacy declaration, plus a shared unifywebview-common/preload.js bridge and a feature-policy configuration zip. The app graph therefore reports content runtimes kotlin and webview-content.",
+      "evidence_ids": [
+        "ev_4e0866774ca640806e4d6a4fc483e17c6b82c35e26884ebe605bb6f91a5d1726",
+        "ev_e71e55a4a1ab9092a722d8a39548cab168bacb88559f6d08377d78a4cbd14bb3"
+      ],
+      "confidence": "observed"
+    },
+    {
+      "id": "fnd_7",
+      "statement": "The app localises heavily and by configuration rather than by separate builds: one resource package (id 127, 37,993 keys) holds 266,720 values across 88 locales, including 13,428 string entries, 5,563 drawables and 2,275 layouts, plus night, tablet (sw600dp/sw720dp), landscape, watch and density variants of the same resources.",
+      "evidence_ids": [
+        "ev_2aafe95930ef78ea5cc8feb97645b9f5638349258e4719550f58688002b41f35"
+      ],
+      "confidence": "observed"
+    }
+  ],
+  "handoff": null,
+  "updated": "2026-11-16T16:35:03Z"
+}

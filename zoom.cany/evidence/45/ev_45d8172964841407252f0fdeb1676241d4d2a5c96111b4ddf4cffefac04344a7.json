@@ -1,0 +1,1665 @@
+{
+  "id": "ev_45d8172964841407252f0fdeb1676241d4d2a5c96111b4ddf4cffefac04344a7",
+  "subject": {
+    "kind": "apk",
+    "sha256": "cf02c3f65de432ddced6a67125c0cb82452e6869cc58757ea5e6a181217b0cb2",
+    "name": "base.apk"
+  },
+  "operation": "android_classes_find",
+  "params": {
+    "limit": 150,
+    "offset": 0,
+    "path": "C:\\Zoom-Rust\\Zoom-APK\\base.apk",
+    "query": "us.zoom.zphone.zpbx"
+  },
+  "result": {
+    "classes": [
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/zphone/zpbx/CmmRecordingTransTimelineBean;",
+        "dex": "classes6.dex",
+        "fields": 8,
+        "methods": 21,
+        "name": "us.zoom.zphone.zpbx.CmmRecordingTransTimelineBean",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zphone/zpbx/CmmRecordingTransTimelineBean$a;",
+        "dex": "classes6.dex",
+        "fields": 0,
+        "methods": 5,
+        "name": "us.zoom.zphone.zpbx.CmmRecordingTransTimelineBean$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/zphone/zpbx/CmmRecordingTransTimelineUserBean;",
+        "dex": "classes6.dex",
+        "fields": 6,
+        "methods": 10,
+        "name": "us.zoom.zphone.zpbx.CmmRecordingTransTimelineUserBean",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zphone/zpbx/CmmRecordingTransTimelineUserBean$a;",
+        "dex": "classes6.dex",
+        "fields": 0,
+        "methods": 5,
+        "name": "us.zoom.zphone.zpbx.CmmRecordingTransTimelineUserBean$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/zphone/zpbx/CmmRecordingTranscriptBean;",
+        "dex": "classes6.dex",
+        "fields": 9,
+        "methods": 23,
+        "name": "us.zoom.zphone.zpbx.CmmRecordingTranscriptBean",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zphone/zpbx/CmmRecordingTranscriptBean$a;",
+        "dex": "classes6.dex",
+        "fields": 0,
+        "methods": 5,
+        "name": "us.zoom.zphone.zpbx.CmmRecordingTranscriptBean$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/zphone/zpbx/CmmSIPCallHistoryEmergencyInfoBean;",
+        "dex": "classes9.dex",
+        "fields": 14,
+        "methods": 30,
+        "name": "us.zoom.zphone.zpbx.CmmSIPCallHistoryEmergencyInfoBean",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/zphone/zpbx/CmmSIPMediaFileItemBean;",
+        "dex": "classes6.dex",
+        "fields": 12,
+        "methods": 30,
+        "name": "us.zoom.zphone.zpbx.CmmSIPMediaFileItemBean",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zphone/zpbx/CmmSIPMediaFileItemBean$a;",
+        "dex": "classes6.dex",
+        "fields": 0,
+        "methods": 5,
+        "name": "us.zoom.zphone.zpbx.CmmSIPMediaFileItemBean$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/zphone/zpbx/CmmSIPMessageManager;",
+        "dex": "classes9.dex",
+        "fields": 24,
+        "methods": 177,
+        "name": "us.zoom.zphone.zpbx.CmmSIPMessageManager",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zphone/zpbx/CmmSIPMessageManager$11;",
+        "dex": "classes6.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zphone.zpbx.CmmSIPMessageManager$11",
+        "superclass": "java.util.LinkedHashMap"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zphone/zpbx/CmmSIPMessageManager$a;",
+        "dex": "classes6.dex",
+        "fields": 5,
+        "methods": 2,
+        "name": "us.zoom.zphone.zpbx.CmmSIPMessageManager$a",
+        "superclass": "s10.a"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zphone/zpbx/CmmSIPMessageManager$b;",
+        "dex": "classes9.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zphone.zpbx.CmmSIPMessageManager$b",
+        "superclass": "android.os.Handler"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zphone/zpbx/CmmSIPMessageManager$c;",
+        "dex": "classes9.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zphone.zpbx.CmmSIPMessageManager$c",
+        "superclass": "us.zoom.zphone.zpbx.server.IDataServiceListenerUI$c"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zphone/zpbx/CmmSIPMessageManager$d;",
+        "dex": "classes9.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zphone.zpbx.CmmSIPMessageManager$d",
+        "superclass": "us.zoom.zphone.zpbx.server.IPBXMessageDataStorageSinkUI$b"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zphone/zpbx/CmmSIPMessageManager$e;",
+        "dex": "classes9.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zphone.zpbx.CmmSIPMessageManager$e",
+        "superclass": "us.zoom.zphone.zpbx.server.IPBXScheduleMessageDataStorageSinkUI$b"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zphone/zpbx/CmmSIPMessageManager$f;",
+        "dex": "classes9.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zphone.zpbx.CmmSIPMessageManager$f",
+        "superclass": "us.zoom.zphone.zpbx.server.IPBXModuleListenerUI$c"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zphone/zpbx/CmmSIPMessageManager$g;",
+        "dex": "classes9.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "us.zoom.zphone.zpbx.CmmSIPMessageManager$g",
+        "superclass": "us.zoom.zphone.zpbx.server.IPBXScheduleMessageServiceEventSinkUI$b"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zphone/zpbx/CmmSIPMessageManager$h;",
+        "dex": "classes9.dex",
+        "fields": 1,
+        "methods": 4,
+        "name": "us.zoom.zphone.zpbx.CmmSIPMessageManager$h",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zphone/zpbx/CmmSIPMessageManager$i;",
+        "dex": "classes9.dex",
+        "fields": 1,
+        "methods": 14,
+        "name": "us.zoom.zphone.zpbx.CmmSIPMessageManager$i",
+        "superclass": "us.zoom.zphone.zpbx.server.IPBXMessageEventSinkUI$b"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zphone/zpbx/CmmSIPMessageManager$i$a;",
+        "dex": "classes6.dex",
+        "fields": 3,
+        "methods": 2,
+        "name": "us.zoom.zphone.zpbx.CmmSIPMessageManager$i$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zphone/zpbx/CmmSIPMessageManager$j;",
+        "dex": "classes6.dex",
+        "fields": 6,
+        "methods": 2,
+        "name": "us.zoom.zphone.zpbx.CmmSIPMessageManager$j",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/zphone/zpbx/CmmSIPMessageManager$k;",
+        "dex": "classes6.dex",
+        "fields": 3,
+        "methods": 7,
+        "name": "us.zoom.zphone.zpbx.CmmSIPMessageManager$k",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/zphone/zpbx/CmmSIPNosManager;",
+        "dex": "classes9.dex",
+        "fields": 15,
+        "methods": 92,
+        "name": "us.zoom.zphone.zpbx.CmmSIPNosManager",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zphone/zpbx/CmmSIPNosManager$1;",
+        "dex": "classes9.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zphone.zpbx.CmmSIPNosManager$1",
+        "superclass": "java.util.LinkedHashMap"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zphone/zpbx/CmmSIPNosManager$a;",
+        "dex": "classes6.dex",
+        "fields": 3,
+        "methods": 2,
+        "name": "us.zoom.zphone.zpbx.CmmSIPNosManager$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zphone/zpbx/CmmSIPNosManager$b;",
+        "dex": "classes6.dex",
+        "fields": 3,
+        "methods": 2,
+        "name": "us.zoom.zphone.zpbx.CmmSIPNosManager$b",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zphone/zpbx/CmmSIPNosManager$c;",
+        "dex": "classes6.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zphone.zpbx.CmmSIPNosManager$c",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zphone/zpbx/CmmSIPNosManager$d;",
+        "dex": "classes6.dex",
+        "fields": 3,
+        "methods": 2,
+        "name": "us.zoom.zphone.zpbx.CmmSIPNosManager$d",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zphone/zpbx/CmmSIPNosManager$e;",
+        "dex": "classes9.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zphone.zpbx.CmmSIPNosManager$e",
+        "superclass": "android.os.Handler"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zphone/zpbx/CmmSIPNosManager$f;",
+        "dex": "classes9.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zphone.zpbx.CmmSIPNosManager$f",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zphone/zpbx/CmmSIPNosManager$g;",
+        "dex": "classes9.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zphone.zpbx.CmmSIPNosManager$g",
+        "superclass": "us.zoom.zphone.zpbx.server.ISIPLineMgrEventSinkUI$b"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zphone/zpbx/CmmSIPNosManager$h;",
+        "dex": "classes9.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zphone.zpbx.CmmSIPNosManager$h",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zphone/zpbx/CmmSIPNosManager$i;",
+        "dex": "classes6.dex",
+        "fields": 4,
+        "methods": 2,
+        "name": "us.zoom.zphone.zpbx.CmmSIPNosManager$i",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zphone/zpbx/CmmSIPNosManager$j;",
+        "dex": "classes6.dex",
+        "fields": 4,
+        "methods": 2,
+        "name": "us.zoom.zphone.zpbx.CmmSIPNosManager$j",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zphone/zpbx/CmmSIPNosManager$k;",
+        "dex": "classes6.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zphone.zpbx.CmmSIPNosManager$k",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zphone/zpbx/CmmSIPNosManager$l;",
+        "dex": "classes6.dex",
+        "fields": 15,
+        "methods": 2,
+        "name": "us.zoom.zphone.zpbx.CmmSIPNosManager$l",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/zphone/zpbx/CmmSIPRecordingItemBean;",
+        "dex": "classes9.dex",
+        "fields": 25,
+        "methods": 52,
+        "name": "us.zoom.zphone.zpbx.CmmSIPRecordingItemBean",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zphone/zpbx/CmmSIPRecordingItemBean$a;",
+        "dex": "classes9.dex",
+        "fields": 0,
+        "methods": 5,
+        "name": "us.zoom.zphone.zpbx.CmmSIPRecordingItemBean$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/zphone/zpbx/IntergreatedPhoneFragment;",
+        "dex": "classes6.dex",
+        "fields": 114,
+        "methods": 133,
+        "name": "us.zoom.zphone.zpbx.IntergreatedPhoneFragment",
+        "superclass": "us.zoom.uicommon.fragment.j"
+      },
+      {
+        "access": [
+          "interface",
+          "abstract",
+          "annotation"
+        ],
+        "descriptor": "Lus/zoom/zphone/zpbx/IntergreatedPhoneFragment$OperationType;",
+        "dex": "classes6.dex",
+        "fields": 3,
+        "methods": 0,
+        "name": "us.zoom.zphone.zpbx.IntergreatedPhoneFragment$OperationType",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zphone/zpbx/IntergreatedPhoneFragment$a;",
+        "dex": "classes6.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zphone.zpbx.IntergreatedPhoneFragment$a",
+        "superclass": "androidx.core.view.AccessibilityDelegateCompat"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zphone/zpbx/IntergreatedPhoneFragment$b;",
+        "dex": "classes6.dex",
+        "fields": 3,
+        "methods": 2,
+        "name": "us.zoom.zphone.zpbx.IntergreatedPhoneFragment$b",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zphone/zpbx/IntergreatedPhoneFragment$c;",
+        "dex": "classes6.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zphone.zpbx.IntergreatedPhoneFragment$c",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zphone/zpbx/IntergreatedPhoneFragment$d;",
+        "dex": "classes6.dex",
+        "fields": 2,
+        "methods": 2,
+        "name": "us.zoom.zphone.zpbx.IntergreatedPhoneFragment$d",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zphone/zpbx/IntergreatedPhoneFragment$e;",
+        "dex": "classes6.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zphone.zpbx.IntergreatedPhoneFragment$e",
+        "superclass": "androidx.core.view.AccessibilityDelegateCompat"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zphone/zpbx/IntergreatedPhoneFragment$f;",
+        "dex": "classes6.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zphone.zpbx.IntergreatedPhoneFragment$f",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zphone/zpbx/IntergreatedPhoneFragment$g;",
+        "dex": "classes6.dex",
+        "fields": 4,
+        "methods": 2,
+        "name": "us.zoom.zphone.zpbx.IntergreatedPhoneFragment$g",
+        "superclass": "s10.a"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zphone/zpbx/IntergreatedPhoneFragment$h;",
+        "dex": "classes6.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zphone.zpbx.IntergreatedPhoneFragment$h",
+        "superclass": "android.view.View$AccessibilityDelegate"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zphone/zpbx/IntergreatedPhoneFragment$i;",
+        "dex": "classes6.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zphone.zpbx.IntergreatedPhoneFragment$i",
+        "superclass": "android.view.View$AccessibilityDelegate"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zphone/zpbx/IntergreatedPhoneFragment$j;",
+        "dex": "classes6.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zphone.zpbx.IntergreatedPhoneFragment$j",
+        "superclass": "android.view.View$AccessibilityDelegate"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zphone/zpbx/IntergreatedPhoneFragment$k;",
+        "dex": "classes6.dex",
+        "fields": 1,
+        "methods": 7,
+        "name": "us.zoom.zphone.zpbx.IntergreatedPhoneFragment$k",
+        "superclass": "us.zoom.zphone.zpbx.server.IDataServiceListenerUI$c"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zphone/zpbx/IntergreatedPhoneFragment$l;",
+        "dex": "classes6.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zphone.zpbx.IntergreatedPhoneFragment$l",
+        "superclass": "android.view.View$AccessibilityDelegate"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zphone/zpbx/IntergreatedPhoneFragment$m;",
+        "dex": "classes6.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zphone.zpbx.IntergreatedPhoneFragment$m",
+        "superclass": "android.view.View$AccessibilityDelegate"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zphone/zpbx/IntergreatedPhoneFragment$n;",
+        "dex": "classes6.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zphone.zpbx.IntergreatedPhoneFragment$n",
+        "superclass": "android.view.View$AccessibilityDelegate"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zphone/zpbx/IntergreatedPhoneFragment$o;",
+        "dex": "classes6.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zphone.zpbx.IntergreatedPhoneFragment$o",
+        "superclass": "us.zoom.zphone.server.IModuleBaseListenerUI$c"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zphone/zpbx/IntergreatedPhoneFragment$p;",
+        "dex": "classes6.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zphone.zpbx.IntergreatedPhoneFragment$p",
+        "superclass": "us.zoom.zphone.zpbx.server.IPBXDelegateMessageServiceEventSinkUI$b"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zphone/zpbx/IntergreatedPhoneFragment$q;",
+        "dex": "classes6.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zphone.zpbx.IntergreatedPhoneFragment$q",
+        "superclass": "us.zoom.zmsg.ptapp.SimpleZoomMessengerUIListener"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zphone/zpbx/IntergreatedPhoneFragment$r;",
+        "dex": "classes6.dex",
+        "fields": 1,
+        "methods": 4,
+        "name": "us.zoom.zphone.zpbx.IntergreatedPhoneFragment$r",
+        "superclass": "us.zoom.zphone.zpbx.server.IPBXVideomailEventSinkUI$b"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zphone/zpbx/IntergreatedPhoneFragment$s;",
+        "dex": "classes6.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zphone.zpbx.IntergreatedPhoneFragment$s",
+        "superclass": "sf.u0"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zphone/zpbx/IntergreatedPhoneFragment$t;",
+        "dex": "classes6.dex",
+        "fields": 1,
+        "methods": 4,
+        "name": "us.zoom.zphone.zpbx.IntergreatedPhoneFragment$t",
+        "superclass": "us.zoom.zphone.zpbx.server.CmmPBXCallForwardingEventSinkUI$b"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zphone/zpbx/IntergreatedPhoneFragment$u;",
+        "dex": "classes6.dex",
+        "fields": 1,
+        "methods": 4,
+        "name": "us.zoom.zphone.zpbx.IntergreatedPhoneFragment$u",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zphone/zpbx/IntergreatedPhoneFragment$v;",
+        "dex": "classes6.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zphone.zpbx.IntergreatedPhoneFragment$v",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/zphone/zpbx/IntergreatedPhoneFragment$w;",
+        "dex": "classes6.dex",
+        "fields": 1,
+        "methods": 1,
+        "name": "us.zoom.zphone.zpbx.IntergreatedPhoneFragment$w",
+        "superclass": "us.zoom.uicommon.model.s"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zphone/zpbx/IntergreatedPhoneFragment$x;",
+        "dex": "classes6.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zphone.zpbx.IntergreatedPhoneFragment$x",
+        "superclass": "android.os.Handler"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "enum"
+        ],
+        "descriptor": "Lus/zoom/zphone/zpbx/MembershipFilter;",
+        "dex": "classes6.dex",
+        "fields": 6,
+        "methods": 7,
+        "name": "us.zoom.zphone.zpbx.MembershipFilter",
+        "superclass": "java.lang.Enum"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/zphone/zpbx/PBXJoinMeetingRequest;",
+        "dex": "classes6.dex",
+        "fields": 6,
+        "methods": 11,
+        "name": "us.zoom.zphone.zpbx.PBXJoinMeetingRequest",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/zpbx/a;",
+        "dex": "classes9.dex",
+        "fields": 14,
+        "methods": 18,
+        "name": "us.zoom.zphone.zpbx.a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/zphone/zpbx/a0;",
+        "dex": "classes9.dex",
+        "fields": 4,
+        "methods": 23,
+        "name": "us.zoom.zphone.zpbx.a0",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zphone/zpbx/a1;",
+        "dex": "classes6.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zphone.zpbx.a1",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/zpbx/b;",
+        "dex": "classes6.dex",
+        "fields": 5,
+        "methods": 20,
+        "name": "us.zoom.zphone.zpbx.b",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/zphone/zpbx/b0;",
+        "dex": "classes9.dex",
+        "fields": 6,
+        "methods": 22,
+        "name": "us.zoom.zphone.zpbx.b0",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zphone/zpbx/b0$a;",
+        "dex": "classes9.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zphone.zpbx.b0$a",
+        "superclass": "us.zoom.zphone.zpbx.server.ISIPCallControlSinkUI$b"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zphone/zpbx/b0$a$a;",
+        "dex": "classes6.dex",
+        "fields": 2,
+        "methods": 2,
+        "name": "us.zoom.zphone.zpbx.b0$a$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/zphone/zpbx/b0$b;",
+        "dex": "classes6.dex",
+        "fields": 5,
+        "methods": 7,
+        "name": "us.zoom.zphone.zpbx.b0$b",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "interface",
+          "abstract"
+        ],
+        "descriptor": "Lus/zoom/zphone/zpbx/b0$c;",
+        "dex": "classes6.dex",
+        "fields": 0,
+        "methods": 1,
+        "name": "us.zoom.zphone.zpbx.b0$c",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zphone/zpbx/b1;",
+        "dex": "classes6.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zphone.zpbx.b1",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/zpbx/c;",
+        "dex": "classes6.dex",
+        "fields": 6,
+        "methods": 16,
+        "name": "us.zoom.zphone.zpbx.c",
+        "superclass": "us.zoom.zphone.zpbx.ui.voicemail.forward.h"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/zpbx/c$a;",
+        "dex": "classes6.dex",
+        "fields": 0,
+        "methods": 5,
+        "name": "us.zoom.zphone.zpbx.c$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zphone/zpbx/c0;",
+        "dex": "classes9.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.zphone.zpbx.c0",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zphone/zpbx/c1;",
+        "dex": "classes6.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.zphone.zpbx.c1",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/zpbx/chatmail/CmmChatMailGroupDraft;",
+        "dex": "classes6.dex",
+        "fields": 4,
+        "methods": 41,
+        "name": "us.zoom.zphone.zpbx.chatmail.CmmChatMailGroupDraft",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/zpbx/chatmail/CmmChatMailGroupDraft$a;",
+        "dex": "classes6.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.zphone.zpbx.chatmail.CmmChatMailGroupDraft$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/zpbx/chatmail/CmmChatMailMessageDraft;",
+        "dex": "classes6.dex",
+        "fields": 2,
+        "methods": 21,
+        "name": "us.zoom.zphone.zpbx.chatmail.CmmChatMailMessageDraft",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/zpbx/chatmail/CmmChatMailResponseSinkUI;",
+        "dex": "classes9.dex",
+        "fields": 16,
+        "methods": 71,
+        "name": "us.zoom.zphone.zpbx.chatmail.CmmChatMailResponseSinkUI",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "interface",
+          "abstract"
+        ],
+        "descriptor": "Lus/zoom/zphone/zpbx/chatmail/CmmChatMailResponseSinkUI$a;",
+        "dex": "classes9.dex",
+        "fields": 0,
+        "methods": 10,
+        "name": "us.zoom.zphone.zpbx.chatmail.CmmChatMailResponseSinkUI$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/zpbx/chatmail/CmmChatMailResponseSinkUI$b;",
+        "dex": "classes9.dex",
+        "fields": 0,
+        "methods": 3,
+        "name": "us.zoom.zphone.zpbx.chatmail.CmmChatMailResponseSinkUI$b",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/zphone/zpbx/chatmail/CmmChatMailResponseSinkUI$c;",
+        "dex": "classes9.dex",
+        "fields": 1,
+        "methods": 12,
+        "name": "us.zoom.zphone.zpbx.chatmail.CmmChatMailResponseSinkUI$c",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/zpbx/chatmail/CmmChatMailSession;",
+        "dex": "classes6.dex",
+        "fields": 4,
+        "methods": 56,
+        "name": "us.zoom.zphone.zpbx.chatmail.CmmChatMailSession",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/zpbx/chatmail/CmmChatMailSession$a;",
+        "dex": "classes6.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.zphone.zpbx.chatmail.CmmChatMailSession$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/zpbx/chatmail/CmmChatMailSessionService;",
+        "dex": "classes9.dex",
+        "fields": 4,
+        "methods": 61,
+        "name": "us.zoom.zphone.zpbx.chatmail.CmmChatMailSessionService",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/zpbx/chatmail/CmmChatMailSessionService$a;",
+        "dex": "classes9.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.zphone.zpbx.chatmail.CmmChatMailSessionService$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/zpbx/chatmail/CmmChatMailSessionServiceSinkUI;",
+        "dex": "classes9.dex",
+        "fields": 4,
+        "methods": 39,
+        "name": "us.zoom.zphone.zpbx.chatmail.CmmChatMailSessionServiceSinkUI",
+        "superclass": "us.zoom.zphone.server.ISIPBaseListenerUI"
+      },
+      {
+        "access": [
+          "public",
+          "interface",
+          "abstract"
+        ],
+        "descriptor": "Lus/zoom/zphone/zpbx/chatmail/CmmChatMailSessionServiceSinkUI$a;",
+        "dex": "classes9.dex",
+        "fields": 0,
+        "methods": 14,
+        "name": "us.zoom.zphone.zpbx.chatmail.CmmChatMailSessionServiceSinkUI$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/zpbx/chatmail/CmmChatMailSessionServiceSinkUI$b;",
+        "dex": "classes9.dex",
+        "fields": 0,
+        "methods": 3,
+        "name": "us.zoom.zphone.zpbx.chatmail.CmmChatMailSessionServiceSinkUI$b",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/zphone/zpbx/chatmail/CmmChatMailSessionServiceSinkUI$c;",
+        "dex": "classes9.dex",
+        "fields": 1,
+        "methods": 16,
+        "name": "us.zoom.zphone.zpbx.chatmail.CmmChatMailSessionServiceSinkUI$c",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/zpbx/chatmail/CmmChatMailSessionSinkUI;",
+        "dex": "classes6.dex",
+        "fields": 4,
+        "methods": 24,
+        "name": "us.zoom.zphone.zpbx.chatmail.CmmChatMailSessionSinkUI",
+        "superclass": "us.zoom.zphone.server.ISIPBaseListenerUI"
+      },
+      {
+        "access": [
+          "public",
+          "interface",
+          "abstract"
+        ],
+        "descriptor": "Lus/zoom/zphone/zpbx/chatmail/CmmChatMailSessionSinkUI$a;",
+        "dex": "classes6.dex",
+        "fields": 0,
+        "methods": 7,
+        "name": "us.zoom.zphone.zpbx.chatmail.CmmChatMailSessionSinkUI$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/zpbx/chatmail/CmmChatMailSessionSinkUI$b;",
+        "dex": "classes6.dex",
+        "fields": 0,
+        "methods": 3,
+        "name": "us.zoom.zphone.zpbx.chatmail.CmmChatMailSessionSinkUI$b",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/zphone/zpbx/chatmail/CmmChatMailSessionSinkUI$c;",
+        "dex": "classes6.dex",
+        "fields": 1,
+        "methods": 9,
+        "name": "us.zoom.zphone.zpbx.chatmail.CmmChatMailSessionSinkUI$c",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/zpbx/chatmail/PBXChatMailViewModel;",
+        "dex": "classes9.dex",
+        "fields": 29,
+        "methods": 74,
+        "name": "us.zoom.zphone.zpbx.chatmail.PBXChatMailViewModel",
+        "superclass": "androidx.lifecycle.ViewModel"
+      },
+      {
+        "access": [
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/zpbx/chatmail/PBXChatMailViewModel$1;",
+        "dex": "classes9.dex",
+        "fields": 2,
+        "methods": 5,
+        "name": "us.zoom.zphone.zpbx.chatmail.PBXChatMailViewModel$1",
+        "superclass": "kotlin.coroutines.jvm.internal.SuspendLambda"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/zpbx/chatmail/PBXChatMailViewModel$a;",
+        "dex": "classes9.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.zphone.zpbx.chatmail.PBXChatMailViewModel$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/zpbx/chatmail/PBXChatMailViewModel$b;",
+        "dex": "classes9.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zphone.zpbx.chatmail.PBXChatMailViewModel$b",
+        "superclass": "us.zoom.zphone.zpbx.server.IDataServiceListenerUI$c"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/zpbx/chatmail/PBXChatMailViewModel$chatMailResponseSinkListener$1;",
+        "dex": "classes6.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zphone.zpbx.chatmail.PBXChatMailViewModel$chatMailResponseSinkListener$1",
+        "superclass": "us.zoom.zphone.zpbx.chatmail.CmmChatMailResponseSinkUI$c"
+      },
+      {
+        "access": [
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/zpbx/chatmail/PBXChatMailViewModel$chatMailResponseSinkListener$1$onRequestDoneForQueryGroupMember$1;",
+        "dex": "classes6.dex",
+        "fields": 4,
+        "methods": 5,
+        "name": "us.zoom.zphone.zpbx.chatmail.PBXChatMailViewModel$chatMailResponseSinkListener$1$onRequestDoneForQueryGroupMember$1",
+        "superclass": "kotlin.coroutines.jvm.internal.SuspendLambda"
+      },
+      {
+        "access": [
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/zpbx/chatmail/PBXChatMailViewModel$deleteAllGroups$1;",
+        "dex": "classes6.dex",
+        "fields": 2,
+        "methods": 5,
+        "name": "us.zoom.zphone.zpbx.chatmail.PBXChatMailViewModel$deleteAllGroups$1",
+        "superclass": "kotlin.coroutines.jvm.internal.SuspendLambda"
+      },
+      {
+        "access": [
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/zpbx/chatmail/PBXChatMailViewModel$deleteAllTrashGroups$1;",
+        "dex": "classes6.dex",
+        "fields": 2,
+        "methods": 5,
+        "name": "us.zoom.zphone.zpbx.chatmail.PBXChatMailViewModel$deleteAllTrashGroups$1",
+        "superclass": "kotlin.coroutines.jvm.internal.SuspendLambda"
+      },
+      {
+        "access": [
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/zpbx/chatmail/PBXChatMailViewModel$deleteGroup$1;",
+        "dex": "classes6.dex",
+        "fields": 3,
+        "methods": 5,
+        "name": "us.zoom.zphone.zpbx.chatmail.PBXChatMailViewModel$deleteGroup$1",
+        "superclass": "kotlin.coroutines.jvm.internal.SuspendLambda"
+      },
+      {
+        "access": [
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/zpbx/chatmail/PBXChatMailViewModel$deleteGroups$1;",
+        "dex": "classes6.dex",
+        "fields": 3,
+        "methods": 5,
+        "name": "us.zoom.zphone.zpbx.chatmail.PBXChatMailViewModel$deleteGroups$1",
+        "superclass": "kotlin.coroutines.jvm.internal.SuspendLambda"
+      },
+      {
+        "access": [
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/zpbx/chatmail/PBXChatMailViewModel$discardDraft$1;",
+        "dex": "classes6.dex",
+        "fields": 2,
+        "methods": 5,
+        "name": "us.zoom.zphone.zpbx.chatmail.PBXChatMailViewModel$discardDraft$1",
+        "superclass": "kotlin.coroutines.jvm.internal.SuspendLambda"
+      },
+      {
+        "access": [
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/zpbx/chatmail/PBXChatMailViewModel$leaveConversation$1;",
+        "dex": "classes6.dex",
+        "fields": 4,
+        "methods": 5,
+        "name": "us.zoom.zphone.zpbx.chatmail.PBXChatMailViewModel$leaveConversation$1",
+        "superclass": "kotlin.coroutines.jvm.internal.SuspendLambda"
+      },
+      {
+        "access": [
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/zpbx/chatmail/PBXChatMailViewModel$loadMore$1;",
+        "dex": "classes6.dex",
+        "fields": 5,
+        "methods": 5,
+        "name": "us.zoom.zphone.zpbx.chatmail.PBXChatMailViewModel$loadMore$1",
+        "superclass": "kotlin.coroutines.jvm.internal.SuspendLambda"
+      },
+      {
+        "access": [
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/zpbx/chatmail/PBXChatMailViewModel$observeEvents$1;",
+        "dex": "classes9.dex",
+        "fields": 2,
+        "methods": 5,
+        "name": "us.zoom.zphone.zpbx.chatmail.PBXChatMailViewModel$observeEvents$1",
+        "superclass": "kotlin.coroutines.jvm.internal.SuspendLambda"
+      },
+      {
+        "access": [
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/zpbx/chatmail/PBXChatMailViewModel$observeEvents$1$a;",
+        "dex": "classes9.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "us.zoom.zphone.zpbx.chatmail.PBXChatMailViewModel$observeEvents$1$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/zpbx/chatmail/PBXChatMailViewModel$onVisibleGroupMembersLoaded$1;",
+        "dex": "classes6.dex",
+        "fields": 7,
+        "methods": 2,
+        "name": "us.zoom.zphone.zpbx.chatmail.PBXChatMailViewModel$onVisibleGroupMembersLoaded$1",
+        "superclass": "kotlin.coroutines.jvm.internal.ContinuationImpl"
+      },
+      {
+        "access": [
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/zpbx/chatmail/PBXChatMailViewModel$performSoftRefresh$1;",
+        "dex": "classes9.dex",
+        "fields": 5,
+        "methods": 2,
+        "name": "us.zoom.zphone.zpbx.chatmail.PBXChatMailViewModel$performSoftRefresh$1",
+        "superclass": "kotlin.coroutines.jvm.internal.ContinuationImpl"
+      },
+      {
+        "access": [
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/zpbx/chatmail/PBXChatMailViewModel$permanentlyDeleteGroups$1;",
+        "dex": "classes6.dex",
+        "fields": 3,
+        "methods": 5,
+        "name": "us.zoom.zphone.zpbx.chatmail.PBXChatMailViewModel$permanentlyDeleteGroups$1",
+        "superclass": "kotlin.coroutines.jvm.internal.SuspendLambda"
+      },
+      {
+        "access": [
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/zpbx/chatmail/PBXChatMailViewModel$pullToRefresh$1;",
+        "dex": "classes6.dex",
+        "fields": 2,
+        "methods": 5,
+        "name": "us.zoom.zphone.zpbx.chatmail.PBXChatMailViewModel$pullToRefresh$1",
+        "superclass": "kotlin.coroutines.jvm.internal.SuspendLambda"
+      },
+      {
+        "access": [
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/zpbx/chatmail/PBXChatMailViewModel$queryGroupByID$1;",
+        "dex": "classes6.dex",
+        "fields": 3,
+        "methods": 5,
+        "name": "us.zoom.zphone.zpbx.chatmail.PBXChatMailViewModel$queryGroupByID$1",
+        "superclass": "kotlin.coroutines.jvm.internal.SuspendLambda"
+      },
+      {
+        "access": [
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/zpbx/chatmail/PBXChatMailViewModel$recoverAllGroups$1;",
+        "dex": "classes6.dex",
+        "fields": 2,
+        "methods": 5,
+        "name": "us.zoom.zphone.zpbx.chatmail.PBXChatMailViewModel$recoverAllGroups$1",
+        "superclass": "kotlin.coroutines.jvm.internal.SuspendLambda"
+      },
+      {
+        "access": [
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/zpbx/chatmail/PBXChatMailViewModel$recoverGroup$1;",
+        "dex": "classes6.dex",
+        "fields": 3,
+        "methods": 5,
+        "name": "us.zoom.zphone.zpbx.chatmail.PBXChatMailViewModel$recoverGroup$1",
+        "superclass": "kotlin.coroutines.jvm.internal.SuspendLambda"
+      },
+      {
+        "access": [
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/zpbx/chatmail/PBXChatMailViewModel$recoverGroups$1;",
+        "dex": "classes6.dex",
+        "fields": 3,
+        "methods": 5,
+        "name": "us.zoom.zphone.zpbx.chatmail.PBXChatMailViewModel$recoverGroups$1",
+        "superclass": "kotlin.coroutines.jvm.internal.SuspendLambda"
+      },
+      {
+        "access": [
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/zpbx/chatmail/PBXChatMailViewModel$refresh$1;",
+        "dex": "classes9.dex",
+        "fields": 5,
+        "methods": 5,
+        "name": "us.zoom.zphone.zpbx.chatmail.PBXChatMailViewModel$refresh$1",
+        "superclass": "kotlin.coroutines.jvm.internal.SuspendLambda"
+      },
+      {
+        "access": [
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/zpbx/chatmail/PBXChatMailViewModel$scheduleSoftRefresh$1;",
+        "dex": "classes9.dex",
+        "fields": 2,
+        "methods": 5,
+        "name": "us.zoom.zphone.zpbx.chatmail.PBXChatMailViewModel$scheduleSoftRefresh$1",
+        "superclass": "kotlin.coroutines.jvm.internal.SuspendLambda"
+      },
+      {
+        "access": [
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/zpbx/chatmail/PBXChatMailViewModel$softRefresh$1;",
+        "dex": "classes6.dex",
+        "fields": 2,
+        "methods": 5,
+        "name": "us.zoom.zphone.zpbx.chatmail.PBXChatMailViewModel$softRefresh$1",
+        "superclass": "kotlin.coroutines.jvm.internal.SuspendLambda"
+      },
+      {
+        "access": [
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/zpbx/chatmail/PBXChatMailViewModel$updateGroupFollowUp$1;",
+        "dex": "classes6.dex",
+        "fields": 3,
+        "methods": 5,
+        "name": "us.zoom.zphone.zpbx.chatmail.PBXChatMailViewModel$updateGroupFollowUp$1",
+        "superclass": "kotlin.coroutines.jvm.internal.SuspendLambda"
+      },
+      {
+        "access": [
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/zpbx/chatmail/PBXChatMailViewModel$updateGroupPrivateStatus$1;",
+        "dex": "classes6.dex",
+        "fields": 3,
+        "methods": 5,
+        "name": "us.zoom.zphone.zpbx.chatmail.PBXChatMailViewModel$updateGroupPrivateStatus$1",
+        "superclass": "kotlin.coroutines.jvm.internal.SuspendLambda"
+      },
+      {
+        "access": [
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/zpbx/chatmail/PBXChatMailViewModel$updateGroupReadStatus$1;",
+        "dex": "classes6.dex",
+        "fields": 3,
+        "methods": 5,
+        "name": "us.zoom.zphone.zpbx.chatmail.PBXChatMailViewModel$updateGroupReadStatus$1",
+        "superclass": "kotlin.coroutines.jvm.internal.SuspendLambda"
+      },
+      {
+        "access": [
+          "public",
+          "abstract"
+        ],
+        "descriptor": "Lus/zoom/zphone/zpbx/chatmail/a;",
+        "dex": "classes9.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "us.zoom.zphone.zpbx.chatmail.a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/zpbx/chatmail/a$a;",
+        "dex": "classes9.dex",
+        "fields": 2,
+        "methods": 5,
+        "name": "us.zoom.zphone.zpbx.chatmail.a$a",
+        "superclass": "us.zoom.zphone.zpbx.chatmail.a"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/zpbx/chatmail/a$b;",
+        "dex": "classes6.dex",
+        "fields": 2,
+        "methods": 9,
+        "name": "us.zoom.zphone.zpbx.chatmail.a$b",
+        "superclass": "us.zoom.zphone.zpbx.chatmail.a"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/zpbx/chatmail/a$c;",
+        "dex": "classes9.dex",
+        "fields": 2,
+        "methods": 5,
+        "name": "us.zoom.zphone.zpbx.chatmail.a$c",
+        "superclass": "us.zoom.zphone.zpbx.chatmail.a"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/zpbx/chatmail/a$d;",
+        "dex": "classes9.dex",
+        "fields": 3,
+        "methods": 12,
+        "name": "us.zoom.zphone.zpbx.chatmail.a$d",
+        "superclass": "us.zoom.zphone.zpbx.chatmail.a"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/zpbx/chatmail/b;",
+        "dex": "classes9.dex",
+        "fields": 19,
+        "methods": 44,
+        "name": "us.zoom.zphone.zpbx.chatmail.b",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/zpbx/chatmail/b$a;",
+        "dex": "classes9.dex",
+        "fields": 0,
+        "methods": 4,
+        "name": "us.zoom.zphone.zpbx.chatmail.b$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/zpbx/chatmail/c;",
+        "dex": "classes6.dex",
+        "fields": 9,
+        "methods": 24,
+        "name": "us.zoom.zphone.zpbx.chatmail.c",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/zpbx/chatmail/c$a;",
+        "dex": "classes6.dex",
+        "fields": 8,
+        "methods": 10,
+        "name": "us.zoom.zphone.zpbx.chatmail.c$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/zpbx/chatmail/c$b;",
+        "dex": "classes6.dex",
+        "fields": 0,
+        "methods": 4,
+        "name": "us.zoom.zphone.zpbx.chatmail.c$b",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/zpbx/chatmail/d;",
+        "dex": "classes6.dex",
+        "fields": 37,
+        "methods": 79,
+        "name": "us.zoom.zphone.zpbx.chatmail.d",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/zpbx/chatmail/d$a;",
+        "dex": "classes6.dex",
+        "fields": 0,
+        "methods": 3,
+        "name": "us.zoom.zphone.zpbx.chatmail.d$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zphone/zpbx/chatmail/e;",
+        "dex": "classes9.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.zphone.zpbx.chatmail.e",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/zpbx/chatmail/f;",
+        "dex": "classes9.dex",
+        "fields": 14,
+        "methods": 51,
+        "name": "us.zoom.zphone.zpbx.chatmail.f",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "abstract"
+        ],
+        "descriptor": "Lus/zoom/zphone/zpbx/chatmail/f$a;",
+        "dex": "classes9.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "us.zoom.zphone.zpbx.chatmail.f$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/zpbx/chatmail/f$a$a;",
+        "dex": "classes9.dex",
+        "fields": 2,
+        "methods": 5,
+        "name": "us.zoom.zphone.zpbx.chatmail.f$a$a",
+        "superclass": "us.zoom.zphone.zpbx.chatmail.f$a"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/zpbx/chatmail/f$a$b;",
+        "dex": "classes9.dex",
+        "fields": 3,
+        "methods": 11,
+        "name": "us.zoom.zphone.zpbx.chatmail.f$a$b",
+        "superclass": "us.zoom.zphone.zpbx.chatmail.f$a"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/zpbx/chatmail/f$a$c;",
+        "dex": "classes6.dex",
+        "fields": 2,
+        "methods": 9,
+        "name": "us.zoom.zphone.zpbx.chatmail.f$a$c",
+        "superclass": "us.zoom.zphone.zpbx.chatmail.f$a"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/zpbx/chatmail/f$a$d;",
+        "dex": "classes6.dex",
+        "fields": 2,
+        "methods": 5,
+        "name": "us.zoom.zphone.zpbx.chatmail.f$a$d",
+        "superclass": "us.zoom.zphone.zpbx.chatmail.f$a"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/zpbx/chatmail/f$a$e;",
+        "dex": "classes6.dex",
+        "fields": 2,
+        "methods": 5,
+        "name": "us.zoom.zphone.zpbx.chatmail.f$a$e",
+        "superclass": "us.zoom.zphone.zpbx.chatmail.f$a"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/zpbx/chatmail/f$a$f;",
+        "dex": "classes9.dex",
+        "fields": 2,
+        "methods": 9,
+        "name": "us.zoom.zphone.zpbx.chatmail.f$a$f",
+        "superclass": "us.zoom.zphone.zpbx.chatmail.f$a"
+      }
+    ],
+    "classes_total": 107609,
+    "dex_files": [
+      "classes.dex",
+      "classes2.dex",
+      "classes3.dex",
+      "classes4.dex",
+      "classes5.dex",
+      "classes6.dex",
+      "classes7.dex",
+      "classes8.dex",
+      "classes9.dex",
+      "classes10.dex",
+      "classes11.dex",
+      "classes12.dex",
+      "classes13.dex",
+      "classes14.dex",
+      "classes15.dex"
+    ],
+    "matches": 4777,
+    "query": "us.zoom.zphone.zpbx"
+  },
+  "summary": "4777 of 107609 classes match \"us.zoom.zphone.zpbx\" in 15 DEX file(s); showing 150.",
+  "confidence": "observed",
+  "authority": "original-files",
+  "environment": {
+    "clean_room": false,
+    "engine": "builtin",
+    "engine_version": "0.5.0",
+    "host": "windows-x86_64"
+  },
+  "limitations": [],
+  "coverage": {
+    "status": "partial",
+    "examined": 150,
+    "total": 4777,
+    "next_offset": 150
+  },
+  "locations": [
+    {
+      "kind": "path",
+      "value": "C:\\Zoom-Rust\\Zoom-APK\\base.apk"
+    }
+  ],
+  "links": []
+}

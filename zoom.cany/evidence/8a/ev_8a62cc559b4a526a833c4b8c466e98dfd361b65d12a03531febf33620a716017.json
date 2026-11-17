@@ -1,0 +1,1122 @@
+{
+  "id": "ev_8a62cc559b4a526a833c4b8c466e98dfd361b65d12a03531febf33620a716017",
+  "subject": {
+    "kind": "apk",
+    "sha256": "72dfad7dca9e034c6f90ea3d463f3bf674b81c282dfe59eab1ba7a3dafb26691",
+    "name": "split_config.arm64_v8a.apk"
+  },
+  "operation": "core_archive_show",
+  "params": {
+    "if_tampered": true,
+    "limit": 20000,
+    "max_depth": 3,
+    "max_entries": 30000,
+    "max_total_bytes": 4294967296,
+    "offset": 0,
+    "path": "C:\\Zoom-Rust\\Zoom-APK\\split_config.arm64_v8a.apk"
+  },
+  "result": {
+    "by_kind": {
+      "android-binary-xml": 1,
+      "binary": 2,
+      "elf": 126,
+      "text": 2
+    },
+    "containers": [
+      {
+        "declared": 131,
+        "entries": 131,
+        "kind": "apk",
+        "path": "",
+        "truncated": false,
+        "zip64": false
+      }
+    ],
+    "content_id": "inv_1f7fe210c36a8666a8ef9c9b27e2e773d79636a9b8653a21052ef50d6e48bc85",
+    "contradictions": [],
+    "entries": [
+      {
+        "depth": 0,
+        "kind": "android-binary-xml",
+        "path": "AndroidManifest.xml",
+        "role": "android-manifest",
+        "sha256": "db9785bc70d449e11c2d0723c92480bf259d01c06f3fbf25c7c139395419ec38",
+        "size": 1040
+      },
+      {
+        "depth": 0,
+        "kind": "elf",
+        "path": "lib/arm64-v8a/libAndroidCameraBridge.so",
+        "role": "native-library",
+        "sha256": "757ece2285491495c06b733d9bb8d354bc74f5c9a228b7e259ddad1b6cd4e973",
+        "size": 79624
+      },
+      {
+        "depth": 0,
+        "kind": "elf",
+        "path": "lib/arm64-v8a/libAndroidEasyIPC.so",
+        "role": "native-library",
+        "sha256": "8a6e4af32d8118415f9ecc170a764f309e3920866a395acc4a672a42f6798212",
+        "size": 71928
+      },
+      {
+        "depth": 0,
+        "kind": "elf",
+        "path": "lib/arm64-v8a/libZMDB.so",
+        "role": "native-library",
+        "sha256": "44b403fcbb4495d927817c1a59edc1aff8639d3099e9459dda764e8010fc8d37",
+        "size": 579008
+      },
+      {
+        "depth": 0,
+        "kind": "elf",
+        "path": "lib/arm64-v8a/libZoomHybridConf.so",
+        "role": "native-library",
+        "sha256": "2686e19226278b5f57174be162a38be2eb83481c06a760c2166047ced5ab79c1",
+        "size": 1085288
+      },
+      {
+        "depth": 0,
+        "kind": "elf",
+        "path": "lib/arm64-v8a/libZoomMeetingBridge.so",
+        "role": "native-library",
+        "sha256": "8a432f14caf6212f8468ca1c3d9ede4690d0adb7ee3fd5e544fbe40c99e720dd",
+        "size": 4051680
+      },
+      {
+        "depth": 0,
+        "kind": "elf",
+        "path": "lib/arm64-v8a/libZoomSpeechSDK.so",
+        "role": "native-library",
+        "sha256": "64732ce502cae83ba511b88155f27470cba96c3963a2f477138069afe9907735",
+        "size": 1579024
+      },
+      {
+        "depth": 0,
+        "kind": "elf",
+        "path": "lib/arm64-v8a/libZoomTask.so",
+        "role": "native-library",
+        "sha256": "85e96609b73d7755fe70dccb28a8e0292b770858ebb2f0ba088a76f5879dfb70",
+        "size": 1404472
+      },
+      {
+        "depth": 0,
+        "kind": "elf",
+        "path": "lib/arm64-v8a/libZoomTelemetry.so",
+        "role": "native-library",
+        "sha256": "eb82d76c0390eebe9611b1eb3d9fcc74995920349eea7260acc195f9b38870f8",
+        "size": 5257720
+      },
+      {
+        "depth": 0,
+        "kind": "elf",
+        "path": "lib/arm64-v8a/libandroidx.graphics.path.so",
+        "role": "native-library",
+        "sha256": "41e9a793c43a0f4fddb19e33f346bace464f30f888ba7b9eaf96294ea115bfb6",
+        "size": 10096
+      },
+      {
+        "depth": 0,
+        "kind": "elf",
+        "path": "lib/arm64-v8a/libannoter.so",
+        "role": "native-library",
+        "sha256": "26292aa5a2eb72ec7ea84827ea84e00d2bfd31d8aebe56b41a1bc5d3c879ef8e",
+        "size": 2123712
+      },
+      {
+        "depth": 0,
+        "kind": "elf",
+        "path": "lib/arm64-v8a/libavcodec_zm.so",
+        "role": "native-library",
+        "sha256": "cb0605875bfc0aa91a1b2de070f085f4b194249241191e8e38831dc32caafe6d",
+        "size": 922960
+      },
+      {
+        "depth": 0,
+        "kind": "elf",
+        "path": "lib/arm64-v8a/libavformat_zm.so",
+        "role": "native-library",
+        "sha256": "bb687f03f3ac5cb061948a97b26b9d6686e6fc0b74eccf6e2fbe2bc7d15db453",
+        "size": 445856
+      },
+      {
+        "depth": 0,
+        "kind": "elf",
+        "path": "lib/arm64-v8a/libavutil_zm.so",
+        "role": "native-library",
+        "sha256": "8494b92742e39c7d777d0e6105a71d6605778d25b5d8d77044c9ecfaf4db6905",
+        "size": 599000
+      },
+      {
+        "depth": 0,
+        "kind": "elf",
+        "path": "lib/arm64-v8a/libc++_shared.so",
+        "role": "native-library",
+        "sha256": "4397241b4bd20a8e579bfb41d21107857e12985f6a01ca0c2a5f83380d1270b4",
+        "size": 1292904
+      },
+      {
+        "depth": 0,
+        "kind": "elf",
+        "path": "lib/arm64-v8a/libcares.so",
+        "role": "native-library",
+        "sha256": "12177174e6f847d030b4f704816b8609d498bd0ec5b7d6f4af8bf66cce81f084",
+        "size": 266568
+      },
+      {
+        "depth": 0,
+        "kind": "elf",
+        "path": "lib/arm64-v8a/libcmmbase.so",
+        "role": "native-library",
+        "sha256": "b6826acf38b47d0702b3713e4a1c11bfa3f338a2725ea00ceac11ba5bce687e9",
+        "size": 721408
+      },
+      {
+        "depth": 0,
+        "kind": "elf",
+        "path": "lib/arm64-v8a/libcmmbiz.so",
+        "role": "native-library",
+        "sha256": "05a363ec12e9946d523cc9d8d9a37f925c300c10390d1d9b7b5b52a27f0bfecd",
+        "size": 2683992
+      },
+      {
+        "depth": 0,
+        "kind": "elf",
+        "path": "lib/arm64-v8a/libcmmlib.so",
+        "role": "native-library",
+        "sha256": "8cc07ddfeb7c0e7b01f889239e9123734dfc89443674fe513bac83f42c379cd3",
+        "size": 1346696
+      },
+      {
+        "depth": 0,
+        "kind": "elf",
+        "path": "lib/arm64-v8a/libcptcommon.so",
+        "role": "native-library",
+        "sha256": "d2b7e499300b39613d7599dc28117313492bdd3d1f583073d1673e15f3b21a2e",
+        "size": 865616
+      },
+      {
+        "depth": 0,
+        "kind": "elf",
+        "path": "lib/arm64-v8a/libcptshare.so",
+        "role": "native-library",
+        "sha256": "4c3cad6654d5083ca98d6bc6c78c02a6fb21ddc757723e4dbfa997e235ad67f5",
+        "size": 233704
+      },
+      {
+        "depth": 0,
+        "kind": "elf",
+        "path": "lib/arm64-v8a/libcrypto_sb.so",
+        "role": "native-library",
+        "sha256": "c861c354dcd062dd8bd9cd8d535344a0df3290b235b6d0534d1ef11f433f2a2b",
+        "size": 5027008
+      },
+      {
+        "depth": 0,
+        "kind": "elf",
+        "path": "lib/arm64-v8a/libcurl.so",
+        "role": "native-library",
+        "sha256": "0ecfc22411c591e424023f0883478a6f352fc42ca96d4237c4353cd3edb6a738",
+        "size": 1170120
+      },
+      {
+        "depth": 0,
+        "kind": "elf",
+        "path": "lib/arm64-v8a/libdatastore_shared_counter.so",
+        "role": "native-library",
+        "sha256": "d3e48717c9aa147e0ab21063ba0e8e0211cabf8bf40b222640829519edbf58e1",
+        "size": 7112
+      },
+      {
+        "depth": 0,
+        "kind": "elf",
+        "path": "lib/arm64-v8a/libdvf.so",
+        "role": "native-library",
+        "sha256": "258cc481c776516602ab7fae4f609d62c363ae21b7daaeb9deb8436652d5e22f",
+        "size": 4198976
+      },
+      {
+        "depth": 0,
+        "kind": "elf",
+        "path": "lib/arm64-v8a/libelapse-looper.so",
+        "role": "native-library",
+        "sha256": "1b7613bfba238227b29c6ee57b4c6e1050768c2a0e0c6baea49bd65f14b2caea",
+        "size": 38544
+      },
+      {
+        "depth": 0,
+        "kind": "elf",
+        "path": "lib/arm64-v8a/libimage_processing_util_jni.so",
+        "role": "native-library",
+        "sha256": "3e0071afcdc7e321f839e196d266014182f18d0988e4455acc9857a085b2184e",
+        "size": 29008
+      },
+      {
+        "depth": 0,
+        "kind": "elf",
+        "path": "lib/arm64-v8a/liblooper.so",
+        "role": "native-library",
+        "sha256": "281705d595edcd6e45a9f382331dc50aed0ac629ad7d5c77e4eca4620582b946",
+        "size": 143936
+      },
+      {
+        "depth": 0,
+        "kind": "elf",
+        "path": "lib/arm64-v8a/libmcm.so",
+        "role": "native-library",
+        "sha256": "56122f475dac2126f070de87932ad88b9c06635cfc88b9602ac2da329590a3ef",
+        "size": 2700056
+      },
+      {
+        "depth": 0,
+        "kind": "elf",
+        "path": "lib/arm64-v8a/libmcm_neon.so",
+        "role": "native-library",
+        "sha256": "f52165e61071620fd1c4f56c8d796c063349b3cdacd611fa316b787fe0209bab",
+        "size": 2700072
+      },
+      {
+        "depth": 0,
+        "kind": "elf",
+        "path": "lib/arm64-v8a/libmedia_endpoint.so",
+        "role": "native-library",
+        "sha256": "3884486eadd3dbb5a2ab66659576e8f513611442a044b466692e2cb7e5fffbf8",
+        "size": 462128
+      },
+      {
+        "depth": 0,
+        "kind": "elf",
+        "path": "lib/arm64-v8a/libnlooper.so",
+        "role": "native-library",
+        "sha256": "8ba99f1b2b92bd5b9ea044a8c6253ca0a8f885f2ebf888c5410b3766afaa5c89",
+        "size": 39376
+      },
+      {
+        "depth": 0,
+        "kind": "elf",
+        "path": "lib/arm64-v8a/libnydus.so",
+        "role": "native-library",
+        "sha256": "25900bb86cb98e197d82a7401db15549291ddc65c8e21741d1146dc90d47805b",
+        "size": 4394960
+      },
+      {
+        "depth": 0,
+        "kind": "elf",
+        "path": "lib/arm64-v8a/liboffline_audio.so",
+        "role": "native-library",
+        "sha256": "f1e18fc243607841219b56bb21aa05ccb6ef7a6ec3809a720b4a25dbe66231d9",
+        "size": 168336
+      },
+      {
+        "depth": 0,
+        "kind": "elf",
+        "path": "lib/arm64-v8a/libpdfium_wrap.so",
+        "role": "native-library",
+        "sha256": "603200e87562cb917b4e0db79a3e3b953313b5249870943851e60c0a2c172dc0",
+        "size": 5817080
+      },
+      {
+        "depth": 0,
+        "kind": "elf",
+        "path": "lib/arm64-v8a/libphonenumberWrapper.so",
+        "role": "native-library",
+        "sha256": "8e04f9f3dbea8d3ebb10f94f4acd753e3426be293047345461bba70d71ac3528",
+        "size": 1862624
+      },
+      {
+        "depth": 0,
+        "kind": "elf",
+        "path": "lib/arm64-v8a/libprotoc.so",
+        "role": "native-library",
+        "sha256": "2c4c61cc3231f44ef9207c453a6d0a464b2d5c0fe8de6fc4e0119a69685e4765",
+        "size": 26374424
+      },
+      {
+        "depth": 0,
+        "kind": "elf",
+        "path": "lib/arm64-v8a/librn_built_in.so",
+        "role": "native-library",
+        "sha256": "5341756b4eb6750aedf7497064346f4ffff95cad20c5fa296f6eb494d45d9cad",
+        "size": 224360
+      },
+      {
+        "depth": 0,
+        "kind": "elf",
+        "path": "lib/arm64-v8a/libsipphone_audioctrl.so",
+        "role": "native-library",
+        "sha256": "41075952e2106dcfe0bcb492fb5d7cf193b9760287ac277af336efde93838cf6",
+        "size": 331784
+      },
+      {
+        "depth": 0,
+        "kind": "elf",
+        "path": "lib/arm64-v8a/libsodium.so",
+        "role": "native-library",
+        "sha256": "3f53ff596af68adc00390cdf22f9ab2d7efee604e4127c399771b2562a0b1557",
+        "size": 419248
+      },
+      {
+        "depth": 0,
+        "kind": "elf",
+        "path": "lib/arm64-v8a/libsqlite3.so",
+        "role": "native-library",
+        "sha256": "6214c6497d46d1670f7bf5626d37a40fa115888d123484cb7cd827e738cc52d2",
+        "size": 1630432
+      },
+      {
+        "depth": 0,
+        "kind": "elf",
+        "path": "lib/arm64-v8a/libsrtp.so",
+        "role": "native-library",
+        "sha256": "7938c22becbec00c281270b6649833c03e7caf59906ea086b879a846d47c95fc",
+        "size": 81168
+      },
+      {
+        "depth": 0,
+        "kind": "elf",
+        "path": "lib/arm64-v8a/libssb_sdk.so",
+        "role": "native-library",
+        "sha256": "b029a65feed38b98c77b844456f0cce9cf5bb27f3165e0773017cb657e08dbf1",
+        "size": 4902064
+      },
+      {
+        "depth": 0,
+        "kind": "elf",
+        "path": "lib/arm64-v8a/libssl_sb.so",
+        "role": "native-library",
+        "sha256": "c6bc7cf6446faaa265faa1431132d74ae6dc98267913bb5d3dca36000c5a4e99",
+        "size": 1061976
+      },
+      {
+        "depth": 0,
+        "kind": "elf",
+        "path": "lib/arm64-v8a/libstartup-optimize.so",
+        "role": "native-library",
+        "sha256": "6c7260c8236a8cddb98f6c1a0dac16050735085a0afee1c58b854a8c17aa98e0",
+        "size": 4816
+      },
+      {
+        "depth": 0,
+        "kind": "elf",
+        "path": "lib/arm64-v8a/libsurface_util_jni.so",
+        "role": "native-library",
+        "sha256": "ee3f0d56f81cc0a301db32dc4fd51274c3216733b4c40172768e38bc5049a265",
+        "size": 4832
+      },
+      {
+        "depth": 0,
+        "kind": "elf",
+        "path": "lib/arm64-v8a/libswresample_zm.so",
+        "role": "native-library",
+        "sha256": "3efecb0c133e2dee28c3b3321f4afea4b44c9b2daa8b3cc890c2df28093d72be",
+        "size": 80624
+      },
+      {
+        "depth": 0,
+        "kind": "elf",
+        "path": "lib/arm64-v8a/libtensorflowlite_gpu_jni.so",
+        "role": "native-library",
+        "sha256": "deb1816376c15c248c539694ecae2dd548e9aa117909a6059c2edafecd55d2e4",
+        "size": 2025848
+      },
+      {
+        "depth": 0,
+        "kind": "elf",
+        "path": "lib/arm64-v8a/libtensorflowlite_jni.so",
+        "role": "native-library",
+        "sha256": "ee651a768008df0da5fd7db20cba23a3f436d60c96f348dfcadd398003b92880",
+        "size": 3549376
+      },
+      {
+        "depth": 0,
+        "kind": "elf",
+        "path": "lib/arm64-v8a/libusb-1.0.so",
+        "role": "native-library",
+        "sha256": "8a8b0821d169a76f35d084ceebc6354f189d311bac044701abe72f7472a663ba",
+        "size": 106080
+      },
+      {
+        "depth": 0,
+        "kind": "elf",
+        "path": "lib/arm64-v8a/libuvc.so",
+        "role": "native-library",
+        "sha256": "b4218d39d969ca220a2d216c7447ba55748cb821a41d0a95e384de9d7fd2a9d2",
+        "size": 78584
+      },
+      {
+        "depth": 0,
+        "kind": "elf",
+        "path": "lib/arm64-v8a/libviper.so",
+        "role": "native-library",
+        "sha256": "8eda0ac1dce083c91f3af3ddf0578f158930c73d1a2fed46068989e038350f78",
+        "size": 4786392
+      },
+      {
+        "depth": 0,
+        "kind": "elf",
+        "path": "lib/arm64-v8a/libviper_neon.so",
+        "role": "native-library",
+        "sha256": "cf1af153dba023b7436f03dbd213c23c6c635145803e7ebaaec3df902d1b825b",
+        "size": 27855832
+      },
+      {
+        "depth": 0,
+        "kind": "elf",
+        "path": "lib/arm64-v8a/libxcrash.so",
+        "role": "native-library",
+        "sha256": "43b638ec4a49b8c03e197ef3bfe97b7472189ce48b547438e0f05c3580dc600c",
+        "size": 87752
+      },
+      {
+        "depth": 0,
+        "kind": "elf",
+        "path": "lib/arm64-v8a/libxcrash_dumper.so",
+        "role": "native-library",
+        "sha256": "086623f2ec778232567d0a378aa39692f84ce461c7e4c865da56bb52ca455f54",
+        "size": 111832
+      },
+      {
+        "depth": 0,
+        "kind": "elf",
+        "path": "lib/arm64-v8a/libzApp.so",
+        "role": "native-library",
+        "sha256": "0899d0a5034dc8cf1fbdadfebca0d088f011e2d1f841a785c3d304af114e1fc4",
+        "size": 3081680
+      },
+      {
+        "depth": 0,
+        "kind": "elf",
+        "path": "lib/arm64-v8a/libzAppConfUI.so",
+        "role": "native-library",
+        "sha256": "dabe28fda0b25aae1148ea6eefa317092888a4d917fe2b3a280421957c381667",
+        "size": 1122320
+      },
+      {
+        "depth": 0,
+        "kind": "elf",
+        "path": "lib/arm64-v8a/libzAppPTUI.so",
+        "role": "native-library",
+        "sha256": "06e178b5343853feb8478ffc556d5e10c3e9b357693fb345bfd1da33b9d50f3a",
+        "size": 1122672
+      },
+      {
+        "depth": 0,
+        "kind": "elf",
+        "path": "lib/arm64-v8a/libzAppUI.so",
+        "role": "native-library",
+        "sha256": "87680ba4892cb7ca0bf45e1f8abcb2e708bc13ba25d116f85ed628923c6c5348",
+        "size": 992048
+      },
+      {
+        "depth": 0,
+        "kind": "elf",
+        "path": "lib/arm64-v8a/libzAudioSettingJNI.so",
+        "role": "native-library",
+        "sha256": "76419523933944de29dee3e744d6ae8433fc928bc63a2e7b7aee30b37f169534",
+        "size": 55784
+      },
+      {
+        "depth": 0,
+        "kind": "elf",
+        "path": "lib/arm64-v8a/libzAutoUpdate.so",
+        "role": "native-library",
+        "sha256": "e2a44846219cc70d9e187fb2621de01286f129d9584aaef3827ddc1eff259072",
+        "size": 52672
+      },
+      {
+        "depth": 0,
+        "kind": "elf",
+        "path": "lib/arm64-v8a/libzCalendarApp.so",
+        "role": "native-library",
+        "sha256": "feecc3f7d6559383c21941fd53674d8a53ef3784a44c13dff232e570f0de9d0a",
+        "size": 6126288
+      },
+      {
+        "depth": 0,
+        "kind": "elf",
+        "path": "lib/arm64-v8a/libzCalendarUI.so",
+        "role": "native-library",
+        "sha256": "8d6b0a06e1b9ea673b1b31e9f3a1fdfbeefe1e8026ca65a128f35859bc62883b",
+        "size": 1591528
+      },
+      {
+        "depth": 0,
+        "kind": "elf",
+        "path": "lib/arm64-v8a/libzCciUI.so",
+        "role": "native-library",
+        "sha256": "ba814ada28bf06cd4b8291b4a46768b3e7b3ef2f33ac8e01dc78d71fc9fa8c1c",
+        "size": 1654528
+      },
+      {
+        "depth": 0,
+        "kind": "elf",
+        "path": "lib/arm64-v8a/libzChatUI.so",
+        "role": "native-library",
+        "sha256": "c8a449b35652f28198e6d04e18bd0da5b478a7eb59e17872ca7206e330094361",
+        "size": 5246056
+      },
+      {
+        "depth": 0,
+        "kind": "elf",
+        "path": "lib/arm64-v8a/libzClipsApp.so",
+        "role": "native-library",
+        "sha256": "9252750dac4bce6ed3c7c821c46e90e2b1acec9b47a988420e63336382a81321",
+        "size": 426352
+      },
+      {
+        "depth": 0,
+        "kind": "elf",
+        "path": "lib/arm64-v8a/libzContext.so",
+        "role": "native-library",
+        "sha256": "ad1f1781ba17b4c50c79971d0ef4bea93ebe9c673c942f7137122ce11e3a133b",
+        "size": 43112
+      },
+      {
+        "depth": 0,
+        "kind": "elf",
+        "path": "lib/arm64-v8a/libzContinuityMedia.so",
+        "role": "native-library",
+        "sha256": "c8eed1b653737ce95d41b9bb3343aa5cb69e12c715cbc4677940bf4e606acefa",
+        "size": 1350376
+      },
+      {
+        "depth": 0,
+        "kind": "elf",
+        "path": "lib/arm64-v8a/libzData.so",
+        "role": "native-library",
+        "sha256": "c288b10c1438f852d85262b479aba638122e606bc64f91b3350da8bfeb5f306f",
+        "size": 3956008
+      },
+      {
+        "depth": 0,
+        "kind": "elf",
+        "path": "lib/arm64-v8a/libzDiagnostic.so",
+        "role": "native-library",
+        "sha256": "949e5ecc82fffda1b94f786ff7ed6b28dc318fe9adfd7ae0d61aa55befe14f0a",
+        "size": 818824
+      },
+      {
+        "depth": 0,
+        "kind": "elf",
+        "path": "lib/arm64-v8a/libzEventTracker.so",
+        "role": "native-library",
+        "sha256": "a789032670cf77e0e097493c66d4988c455493f411fd574097b554d3f2cba969",
+        "size": 123048
+      },
+      {
+        "depth": 0,
+        "kind": "elf",
+        "path": "lib/arm64-v8a/libzHybridClinicalNotesUI.so",
+        "role": "native-library",
+        "sha256": "ccc37844c531219af3d1acf64ffd6338bc434493ba516d8356928bc63c1cc23e",
+        "size": 150488
+      },
+      {
+        "depth": 0,
+        "kind": "elf",
+        "path": "lib/arm64-v8a/libzHybridSDK.so",
+        "role": "native-library",
+        "sha256": "adcce0a2c46395d3391e153ea819d38d3eb946fe7b792f0c929dc9871f2d3923",
+        "size": 591864
+      },
+      {
+        "depth": 0,
+        "kind": "elf",
+        "path": "lib/arm64-v8a/libzHybridSDKHost.so",
+        "role": "native-library",
+        "sha256": "8e580eabe29491b63bf4c62c0c1c374e72a5881e7bef5b45ccb7d3acf4ef7894",
+        "size": 676616
+      },
+      {
+        "depth": 0,
+        "kind": "elf",
+        "path": "lib/arm64-v8a/libzHybridZccVideoUI.so",
+        "role": "native-library",
+        "sha256": "5960620f0e50a97b32afe6f5fce9a60918095c7dd433c6c2520e5c9d3c826328",
+        "size": 151760
+      },
+      {
+        "depth": 0,
+        "kind": "elf",
+        "path": "lib/arm64-v8a/libzKBCrypto.so",
+        "role": "native-library",
+        "sha256": "fb390a7bb83fd32d8554dcb6c5487017d057e498f4a8c76664e7c03c05a725f3",
+        "size": 182088
+      },
+      {
+        "depth": 0,
+        "kind": "elf",
+        "path": "lib/arm64-v8a/libzLoader.so",
+        "role": "native-library",
+        "sha256": "b0e167106129a76116955611b57d8020bf7b57b64e22260eb00b348b49e721d8",
+        "size": 218104
+      },
+      {
+        "depth": 0,
+        "kind": "elf",
+        "path": "lib/arm64-v8a/libzMailApp.so",
+        "role": "native-library",
+        "sha256": "c5290e2fe6ec16c8fb6b1b4c5277e776a882aa45bddc8db5146e5f99a735c52e",
+        "size": 5045960
+      },
+      {
+        "depth": 0,
+        "kind": "elf",
+        "path": "lib/arm64-v8a/libzMailUI.so",
+        "role": "native-library",
+        "sha256": "8ee98bb8060d022ee787be0b78ff7acfabf52e4db83e04a2796dc5d48fd8f93c",
+        "size": 1741368
+      },
+      {
+        "depth": 0,
+        "kind": "elf",
+        "path": "lib/arm64-v8a/libzMeetingUIPluginChat.so",
+        "role": "native-library",
+        "sha256": "47f67503dc13abb71682d699af9bbb1f5ac89cf9b8d0a002243f2632f39a26f0",
+        "size": 976456
+      },
+      {
+        "depth": 0,
+        "kind": "elf",
+        "path": "lib/arm64-v8a/libzMeetingUIPluginPoll.so",
+        "role": "native-library",
+        "sha256": "3c56c94220aed19bf8ec4dd172d025bcfc20b2464dfadcacd2025bcec4a79835",
+        "size": 75608
+      },
+      {
+        "depth": 0,
+        "kind": "elf",
+        "path": "lib/arm64-v8a/libzMeetingUIPluginQA.so",
+        "role": "native-library",
+        "sha256": "3481b184d723751eedeaf81d8e1f255c253fbe75e278a3ad4009838d05091194",
+        "size": 973056
+      },
+      {
+        "depth": 0,
+        "kind": "elf",
+        "path": "lib/arm64-v8a/libzMeshNetAgent.so",
+        "role": "native-library",
+        "sha256": "c790cb5e740c07dc9a1c029ac1c741f2d98bfeb347641b91a01a77f32c371e5e",
+        "size": 557928
+      },
+      {
+        "depth": 0,
+        "kind": "elf",
+        "path": "lib/arm64-v8a/libzMsgApp.so",
+        "role": "native-library",
+        "sha256": "9bfc36cfe18d38f335eda57f8dd525b2f549e444b11db868be762bfc274c4537",
+        "size": 818960
+      },
+      {
+        "depth": 0,
+        "kind": "elf",
+        "path": "lib/arm64-v8a/libzMsgAppCommon.so",
+        "role": "native-library",
+        "sha256": "b317236dc4e116a449db902c5a3a3b14405a617ebd69d5977eb2a7ac15f04512",
+        "size": 22110232
+      },
+      {
+        "depth": 0,
+        "kind": "elf",
+        "path": "lib/arm64-v8a/libzMsgUI.so",
+        "role": "native-library",
+        "sha256": "395525a813b2a2f6e6005ae7f6d668af43778950d916ca42c2f4e2ce3c4ebb4d",
+        "size": 3163256
+      },
+      {
+        "depth": 0,
+        "kind": "elf",
+        "path": "lib/arm64-v8a/libzNet.so",
+        "role": "native-library",
+        "sha256": "95fd27be0ca0b81f776654d7eb85505710b8750efdb84daa66b34477c3bf3422",
+        "size": 2992120
+      },
+      {
+        "depth": 0,
+        "kind": "elf",
+        "path": "lib/arm64-v8a/libzNetDiagnostic.so",
+        "role": "native-library",
+        "sha256": "0cdbe978663d472f61d41031442b13d3dfba6853d017812b6a19598f16eac15c",
+        "size": 156280
+      },
+      {
+        "depth": 0,
+        "kind": "elf",
+        "path": "lib/arm64-v8a/libzNetUtils.so",
+        "role": "native-library",
+        "sha256": "6ebe8428e5627c66df82b3b870d9d973f702d9268de0a38ec1c4ee96e007d32f",
+        "size": 398152
+      },
+      {
+        "depth": 0,
+        "kind": "elf",
+        "path": "lib/arm64-v8a/libzPSApp.so",
+        "role": "native-library",
+        "sha256": "00d870269b01c401327d7d528adaeaccbf774130e51268494ab87db69f86aabe",
+        "size": 2481240
+      },
+      {
+        "depth": 0,
+        "kind": "elf",
+        "path": "lib/arm64-v8a/libzPSUI.so",
+        "role": "native-library",
+        "sha256": "84e1aca5f9fdc90c77396b01c4dffe9f152341801beb021c0fb945a4338a32bb",
+        "size": 157968
+      },
+      {
+        "depth": 0,
+        "kind": "elf",
+        "path": "lib/arm64-v8a/libzPTApp.so",
+        "role": "native-library",
+        "sha256": "a4b265b2364f6c6178c05e53a46b73561beacfca504f4e6436c0ca825ff95da9",
+        "size": 12826880
+      },
+      {
+        "depth": 0,
+        "kind": "elf",
+        "path": "lib/arm64-v8a/libzPTKBCrypto.so",
+        "role": "native-library",
+        "sha256": "74fb615b62cfb30eff9ad5acaf57c8b9b3f3dedf5bcd75b8548c4e762687ba1e",
+        "size": 572544
+      },
+      {
+        "depth": 0,
+        "kind": "elf",
+        "path": "lib/arm64-v8a/libzPreMeetingUI.so",
+        "role": "native-library",
+        "sha256": "0f5ed4a06393a711782c4e5a62f62f80a7f002c4387c10e190282e4ddc109cb4",
+        "size": 1211976
+      },
+      {
+        "depth": 0,
+        "kind": "elf",
+        "path": "lib/arm64-v8a/libzReflection.so",
+        "role": "native-library",
+        "sha256": "50270e6c1ea6e5f69e2406c07f81835fe03970cc87f82bc3d4669caf9f7894c2",
+        "size": 204880
+      },
+      {
+        "depth": 0,
+        "kind": "elf",
+        "path": "lib/arm64-v8a/libzServiceHubCore.so",
+        "role": "native-library",
+        "sha256": "1bd51a1d2622debb578f0a6e4f2131fbdf253d03c42d874dcfeed2c7a5bd32f9",
+        "size": 287552
+      },
+      {
+        "depth": 0,
+        "kind": "elf",
+        "path": "lib/arm64-v8a/libzSipApp.so",
+        "role": "native-library",
+        "sha256": "69ed139a5a01cea5c102b2ab88d90c70a6a7c64ac684123519efe31949161656",
+        "size": 423288
+      },
+      {
+        "depth": 0,
+        "kind": "elf",
+        "path": "lib/arm64-v8a/libzSipCallApp.so",
+        "role": "native-library",
+        "sha256": "267e65e2ec544da705cc0344453f23561c8b3f35c3581abe8f57ffc97f01cee9",
+        "size": 1551560
+      },
+      {
+        "depth": 0,
+        "kind": "elf",
+        "path": "lib/arm64-v8a/libzSipCallCommon.so",
+        "role": "native-library",
+        "sha256": "40eccc54ef67924d6e7b68786690cabf2a3c8729a058be899ab850dd7be794ce",
+        "size": 16030416
+      },
+      {
+        "depth": 0,
+        "kind": "elf",
+        "path": "lib/arm64-v8a/libzSipCallCommonBase.so",
+        "role": "native-library",
+        "sha256": "ac5e6cfdef204304182f1430100813cdf5d5ee02c2983af70fb0db922678e9c4",
+        "size": 1837888
+      },
+      {
+        "depth": 0,
+        "kind": "elf",
+        "path": "lib/arm64-v8a/libzSipSdk.so",
+        "role": "native-library",
+        "sha256": "7b439caf950ec2ee8425410fc49d5f2bef3065298e3bac0710bff91f54da2d15",
+        "size": 7190888
+      },
+      {
+        "depth": 0,
+        "kind": "elf",
+        "path": "lib/arm64-v8a/libzSpaceClient.so",
+        "role": "native-library",
+        "sha256": "20d7ed99ee69e09ca23fda257512d1357e17f215343720f2bc92344a6baa9674",
+        "size": 2898720
+      },
+      {
+        "depth": 0,
+        "kind": "elf",
+        "path": "lib/arm64-v8a/libzSpaceUI.so",
+        "role": "native-library",
+        "sha256": "f03c2d6bd5757e0e2ee0e5124ec39149f3f064c2bd50b3e1029dff591a44e946",
+        "size": 202640
+      },
+      {
+        "depth": 0,
+        "kind": "elf",
+        "path": "lib/arm64-v8a/libzTelemetryBiz.so",
+        "role": "native-library",
+        "sha256": "b85917cf5d71e19fcf7fd9f4649c24a9efd1d792524f7fedcee24bd5a8cd7579",
+        "size": 479048
+      },
+      {
+        "depth": 0,
+        "kind": "elf",
+        "path": "lib/arm64-v8a/libzTelemetryJNI.so",
+        "role": "native-library",
+        "sha256": "20783e4619a9c0051127bdf1475549dcd859ca692e2828fd3137e71e4719aab5",
+        "size": 130144
+      },
+      {
+        "depth": 0,
+        "kind": "elf",
+        "path": "lib/arm64-v8a/libzTrans.so",
+        "role": "native-library",
+        "sha256": "472090e93863d56d6fda8f562d556f310e41c7a3059b053c5a6e99114bbfdeb1",
+        "size": 165280
+      },
+      {
+        "depth": 0,
+        "kind": "elf",
+        "path": "lib/arm64-v8a/libzUnifyWebViewApp.so",
+        "role": "native-library",
+        "sha256": "a8e30f14313a87ea28b01e7b76ea3c7987ca40a9355548afff22da7fe764a4ea",
+        "size": 5301320
+      },
+      {
+        "depth": 0,
+        "kind": "elf",
+        "path": "lib/arm64-v8a/libzVideoApp.so",
+        "role": "native-library",
+        "sha256": "4928b7793eb537893a7d506ee370c6b345a2468780cfb317eed49f1c1db8570f",
+        "size": 20884896
+      },
+      {
+        "depth": 0,
+        "kind": "elf",
+        "path": "lib/arm64-v8a/libzVideoAppFrame.so",
+        "role": "native-library",
+        "sha256": "735e36addde46ff3a0b66df96ad252034f4b38217b08c690f924b02449dc5145",
+        "size": 51344
+      },
+      {
+        "depth": 0,
+        "kind": "elf",
+        "path": "lib/arm64-v8a/libzVideoAppPlugin.so",
+        "role": "native-library",
+        "sha256": "8c3e52f548fa9023f8c7e98bf5139dbf4d2f69936a53171f925a8ee024f868ee",
+        "size": 520672
+      },
+      {
+        "depth": 0,
+        "kind": "elf",
+        "path": "lib/arm64-v8a/libzVideoUI.so",
+        "role": "native-library",
+        "sha256": "60dc45e6d8e7d61550937e868ce65e63e00eaef50e4a0e4ae99333326ffbf309",
+        "size": 3716264
+      },
+      {
+        "depth": 0,
+        "kind": "elf",
+        "path": "lib/arm64-v8a/libzWebService.so",
+        "role": "native-library",
+        "sha256": "3688969902fcea186ca8723a150ec1e183c2bece520db251ffb21353b61aeb14",
+        "size": 7872424
+      },
+      {
+        "depth": 0,
+        "kind": "elf",
+        "path": "lib/arm64-v8a/libzbt.so",
+        "role": "native-library",
+        "sha256": "a5e62b63176529f1800d93bdb3738445702b6548c88a382bb6eda6b0cde38906",
+        "size": 3009408
+      },
+      {
+        "depth": 0,
+        "kind": "elf",
+        "path": "lib/arm64-v8a/libzinstrumentor.so",
+        "role": "native-library",
+        "sha256": "672a2912e9432c25f337cf3d130aab9548ae00ed59de73b9f1495548051ed99b",
+        "size": 149520
+      },
+      {
+        "depth": 0,
+        "kind": "elf",
+        "path": "lib/arm64-v8a/libzlib.so",
+        "role": "native-library",
+        "sha256": "b9b09e422d7ca4939a03765d4b23069d66d1694e6446e67a2867cd2d291e640c",
+        "size": 132184
+      },
+      {
+        "depth": 0,
+        "kind": "elf",
+        "path": "lib/arm64-v8a/libzlt.so",
+        "role": "native-library",
+        "sha256": "7f8c76e1a8477b9e34fdf2b6cc42d9a42c063a742570b5937975dd613fd2ec6e",
+        "size": 11878608
+      },
+      {
+        "depth": 0,
+        "kind": "elf",
+        "path": "lib/arm64-v8a/libzm2d.so",
+        "role": "native-library",
+        "sha256": "b70428298557800f328a25064fb12aecba8b51c62a71858ee49b53abb9810c9c",
+        "size": 1086576
+      },
+      {
+        "depth": 0,
+        "kind": "elf",
+        "path": "lib/arm64-v8a/libzmNotiEcies.so",
+        "role": "native-library",
+        "sha256": "2714e4be517e588f51f4f58f801501d6f897b103368f1708480b8ed15a1637d4",
+        "size": 64488
+      },
+      {
+        "depth": 0,
+        "kind": "elf",
+        "path": "lib/arm64-v8a/libzm_clips_universal_ui.so",
+        "role": "native-library",
+        "sha256": "0eb88d7fc7691a8ecd9606a21d20c41a606192df66fa7e5a0cc4f5ca02ff5662",
+        "size": 74048
+      },
+      {
+        "depth": 0,
+        "kind": "elf",
+        "path": "lib/arm64-v8a/libzm_conf_universal_ui.so",
+        "role": "native-library",
+        "sha256": "72ca5b7de9a7802c43bda4b870b0ea4448ffcd6d037dc98f17b8ee04d68a4105",
+        "size": 3094760
+      },
+      {
+        "depth": 0,
+        "kind": "elf",
+        "path": "lib/arm64-v8a/libzm_conf_universal_ui_plugin.so",
+        "role": "native-library",
+        "sha256": "cc1482110330276360625531683b0faab22d64b9eb8dedf14860b75b958b4e30",
+        "size": 169608
+      },
+      {
+        "depth": 0,
+        "kind": "elf",
+        "path": "lib/arm64-v8a/libzoom_pdfium.so",
+        "role": "native-library",
+        "sha256": "a03aa2071ea23334603c09351c80f3f946a08bd0909380ab22398e29b5817ac3",
+        "size": 12912
+      },
+      {
+        "depth": 0,
+        "kind": "elf",
+        "path": "lib/arm64-v8a/libzoom_tp.so",
+        "role": "native-library",
+        "sha256": "9658be7399c8659759331de577f274cb07014b5c5983953d064206c36ff511be",
+        "size": 2726944
+      },
+      {
+        "depth": 0,
+        "kind": "elf",
+        "path": "lib/arm64-v8a/libzoom_util.so",
+        "role": "native-library",
+        "sha256": "9aa330a38f73bc9e1179b7cbe5c59a649eba5ab95b9cd915077081d36145eb65",
+        "size": 549528
+      },
+      {
+        "depth": 0,
+        "kind": "elf",
+        "path": "lib/arm64-v8a/libzoombase_crypto_shared.so",
+        "role": "native-library",
+        "sha256": "28e79c4fbc7f0b7d88f4ba98463ffc7c8713fc832acf5f8e03c5b9233cd81ba3",
+        "size": 1788832
+      },
+      {
+        "depth": 0,
+        "kind": "elf",
+        "path": "lib/arm64-v8a/libzoombase_shared.so",
+        "role": "native-library",
+        "sha256": "39da5fdde4823bd38746a38e8c729a783965647c1527cbc1cbdd26c9bf8a55cf",
+        "size": 15105536
+      },
+      {
+        "depth": 0,
+        "kind": "elf",
+        "path": "lib/arm64-v8a/libzzhost.so",
+        "role": "native-library",
+        "sha256": "c1a39402e0b24a32723e199200df82f7e8364002d3cc0094f7d02ffe78c6fc2a",
+        "size": 40040
+      },
+      {
+        "depth": 0,
+        "kind": "binary",
+        "path": "stamp-cert-sha256",
+        "sha256": "1d9c2a02a93816ff5c7ae64f9aad02c23de49dc514620db1a7ad624d2a83679c",
+        "size": 32
+      },
+      {
+        "depth": 0,
+        "kind": "text",
+        "path": "META-INF/BNDLTOOL.SF",
+        "role": "signature",
+        "sha256": "0d557f7ce18c1052dd931f0fe66744eff3f36449adfc2b15b7c32f2264619a68",
+        "size": 10838
+      },
+      {
+        "depth": 0,
+        "kind": "binary",
+        "path": "META-INF/BNDLTOOL.RSA",
+        "role": "signature",
+        "sha256": "2eaa03fad0fa021c2d8f188e4e1ab8b4f8f094cc896ff54d3d1680a97176d0b9",
+        "size": 775
+      },
+      {
+        "depth": 0,
+        "kind": "text",
+        "path": "META-INF/MANIFEST.MF",
+        "role": "signature",
+        "sha256": "af8691a2194e48e7ed1814de4d147d6916797c8619ed5eb22afe48a2bb85b28f",
+        "size": 10730
+      }
+    ],
+    "entries_total": 131,
+    "files": 131,
+    "hashed_bytes": 323747847,
+    "path": "C:\\Zoom-Rust\\Zoom-APK\\split_config.arm64_v8a.apk",
+    "root": "split_config.arm64_v8a.apk",
+    "root_kind": "apk",
+    "truncated": false,
+    "unopened_nested": 0
+  },
+  "summary": "split_config.arm64_v8a.apk (apk) holds 131 files in 131 entries; 0 nested container(s).",
+  "confidence": "observed",
+  "authority": "original-files",
+  "environment": {
+    "clean_room": false,
+    "engine": "builtin",
+    "engine_version": "0.5.0",
+    "host": "windows-x86_64"
+  },
+  "limitations": [
+    {
+      "code": "no_disk_images",
+      "message": "Disk images (DMG), installers (PKG/MSI) and compressed tarballs are listed as single files, not opened."
+    }
+  ],
+  "coverage": {
+    "status": "complete",
+    "examined": 131,
+    "total": 131
+  },
+  "locations": [
+    {
+      "kind": "path",
+      "value": "C:\\Zoom-Rust\\Zoom-APK\\split_config.arm64_v8a.apk"
+    }
+  ],
+  "links": []
+}

@@ -1,0 +1,294 @@
+{
+  "id": "ev_c6606b08bf5e2d9c7d6c28854819abc75f624c5dc5bd734efb82ce95cebb17e0",
+  "subject": {
+    "kind": "apk",
+    "sha256": "cf02c3f65de432ddced6a67125c0cb82452e6869cc58757ea5e6a181217b0cb2",
+    "name": "base.apk"
+  },
+  "operation": "android_classes_find",
+  "params": {
+    "limit": 200,
+    "offset": 0,
+    "path": "C:\\Zoom-Rust\\Zoom-APK\\base.apk",
+    "query": "com.zipow.zauto"
+  },
+  "result": {
+    "classes": [
+      {
+        "access": [
+          "public",
+          "final",
+          "enum"
+        ],
+        "descriptor": "Lcom/zipow/zauto/AUTO_BUSINESS_ID;",
+        "dex": "classes15.dex",
+        "fields": 8,
+        "methods": 7,
+        "name": "com.zipow.zauto.AUTO_BUSINESS_ID",
+        "superclass": "java.lang.Enum"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "enum"
+        ],
+        "descriptor": "Lcom/zipow/zauto/ZmAutoCallDirection;",
+        "dex": "classes15.dex",
+        "fields": 4,
+        "methods": 6,
+        "name": "com.zipow.zauto.ZmAutoCallDirection",
+        "superclass": "java.lang.Enum"
+      },
+      {
+        "access": [
+          "public",
+          "interface",
+          "abstract"
+        ],
+        "descriptor": "Lcom/zipow/zauto/a;",
+        "dex": "classes15.dex",
+        "fields": 4,
+        "methods": 0,
+        "name": "com.zipow.zauto.a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lcom/zipow/zauto/autosession/a;",
+        "dex": "classes15.dex",
+        "fields": 28,
+        "methods": 60,
+        "name": "com.zipow.zauto.autosession.a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lcom/zipow/zauto/autosession/a$a;",
+        "dex": "classes15.dex",
+        "fields": 2,
+        "methods": 4,
+        "name": "com.zipow.zauto.autosession.a$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lcom/zipow/zauto/autosession/b;",
+        "dex": "classes15.dex",
+        "fields": 0,
+        "methods": 0,
+        "name": "com.zipow.zauto.autosession.b",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lcom/zipow/zauto/autosession/c;",
+        "dex": "classes15.dex",
+        "fields": 1,
+        "methods": 9,
+        "name": "com.zipow.zauto.autosession.c",
+        "superclass": "com.zipow.zauto.autosession.a"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lcom/zipow/zauto/autosession/d;",
+        "dex": "classes15.dex",
+        "fields": 1,
+        "methods": 10,
+        "name": "com.zipow.zauto.autosession.d",
+        "superclass": "com.zipow.zauto.autosession.a"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lcom/zipow/zauto/autosession/e;",
+        "dex": "classes15.dex",
+        "fields": 1,
+        "methods": 9,
+        "name": "com.zipow.zauto.autosession.e",
+        "superclass": "com.zipow.zauto.autosession.c"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lcom/zipow/zauto/b;",
+        "dex": "classes15.dex",
+        "fields": 3,
+        "methods": 14,
+        "name": "com.zipow.zauto.b",
+        "superclass": "android.telecom.Connection"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/zauto/c;",
+        "dex": "classes15.dex",
+        "fields": 54,
+        "methods": 2,
+        "name": "com.zipow.zauto.c",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lcom/zipow/zauto/d;",
+        "dex": "classes15.dex",
+        "fields": 3,
+        "methods": 3,
+        "name": "com.zipow.zauto.d",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lcom/zipow/zauto/e;",
+        "dex": "classes15.dex",
+        "fields": 8,
+        "methods": 46,
+        "name": "com.zipow.zauto.e",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "synthetic"
+        ],
+        "descriptor": "Lcom/zipow/zauto/e$a;",
+        "dex": "classes15.dex",
+        "fields": 1,
+        "methods": 1,
+        "name": "com.zipow.zauto.e$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/zauto/service/MetaPhoneConnectionService;",
+        "dex": "classes15.dex",
+        "fields": 4,
+        "methods": 11,
+        "name": "com.zipow.zauto.service.MetaPhoneConnectionService",
+        "superclass": "com.zipow.zauto.service.PhoneConnectionService"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/zauto/service/MetaPhoneConnectionService$a;",
+        "dex": "classes15.dex",
+        "fields": 0,
+        "methods": 3,
+        "name": "com.zipow.zauto.service.MetaPhoneConnectionService$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lcom/zipow/zauto/service/PhoneConnectionService;",
+        "dex": "classes15.dex",
+        "fields": 3,
+        "methods": 4,
+        "name": "com.zipow.zauto.service.PhoneConnectionService",
+        "superclass": "android.telecom.ConnectionService"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/zauto/service/PhoneConnectionService$a;",
+        "dex": "classes15.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "com.zipow.zauto.service.PhoneConnectionService$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lcom/zipow/zauto/service/PtPhoneConnectionService;",
+        "dex": "classes15.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "com.zipow.zauto.service.PtPhoneConnectionService",
+        "superclass": "com.zipow.zauto.service.PhoneConnectionService"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lcom/zipow/zauto/service/a;",
+        "dex": "classes15.dex",
+        "fields": 0,
+        "methods": 1,
+        "name": "com.zipow.zauto.service.a",
+        "superclass": "java.lang.Object"
+      }
+    ],
+    "classes_total": 107609,
+    "dex_files": [
+      "classes.dex",
+      "classes2.dex",
+      "classes3.dex",
+      "classes4.dex",
+      "classes5.dex",
+      "classes6.dex",
+      "classes7.dex",
+      "classes8.dex",
+      "classes9.dex",
+      "classes10.dex",
+      "classes11.dex",
+      "classes12.dex",
+      "classes13.dex",
+      "classes14.dex",
+      "classes15.dex"
+    ],
+    "matches": 20,
+    "query": "com.zipow.zauto"
+  },
+  "summary": "20 of 107609 classes match \"com.zipow.zauto\" in 15 DEX file(s); showing 20.",
+  "confidence": "observed",
+  "authority": "original-files",
+  "environment": {
+    "clean_room": false,
+    "engine": "builtin",
+    "engine_version": "0.5.0",
+    "host": "windows-x86_64"
+  },
+  "limitations": [],
+  "coverage": {
+    "status": "complete",
+    "examined": 20,
+    "total": 20
+  },
+  "locations": [
+    {
+      "kind": "path",
+      "value": "C:\\Zoom-Rust\\Zoom-APK\\base.apk"
+    }
+  ],
+  "links": []
+}

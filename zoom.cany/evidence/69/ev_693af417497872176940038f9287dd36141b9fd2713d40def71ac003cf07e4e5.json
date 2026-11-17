@@ -1,0 +1,2454 @@
+{
+  "id": "ev_693af417497872176940038f9287dd36141b9fd2713d40def71ac003cf07e4e5",
+  "subject": {
+    "kind": "apk",
+    "sha256": "cf02c3f65de432ddced6a67125c0cb82452e6869cc58757ea5e6a181217b0cb2",
+    "name": "base.apk"
+  },
+  "operation": "android_classes_find",
+  "params": {
+    "limit": 200,
+    "offset": 0,
+    "path": "C:\\Zoom-Rust\\Zoom-APK\\base.apk",
+    "query": "us.zoom.zphone"
+  },
+  "result": {
+    "classes": [
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/CmmCallPeerBaseBean;",
+        "dex": "classes6.dex",
+        "fields": 8,
+        "methods": 16,
+        "name": "us.zoom.zphone.CmmCallPeerBaseBean",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/zphone/SipAudioRouteMgrFactory;",
+        "dex": "classes6.dex",
+        "fields": 3,
+        "methods": 6,
+        "name": "us.zoom.zphone.SipAudioRouteMgrFactory",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "interface",
+          "abstract",
+          "annotation"
+        ],
+        "descriptor": "Lus/zoom/zphone/SipAudioRouteMgrFactory$SipAudioSourceType;",
+        "dex": "classes6.dex",
+        "fields": 0,
+        "methods": 0,
+        "name": "us.zoom.zphone.SipAudioRouteMgrFactory$SipAudioSourceType",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/zphone/ZMPhoneSearchHelper;",
+        "dex": "classes9.dex",
+        "fields": 13,
+        "methods": 46,
+        "name": "us.zoom.zphone.ZMPhoneSearchHelper",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "enum"
+        ],
+        "descriptor": "Lus/zoom/zphone/ZMPhoneSearchHelper$MatchedItemType;",
+        "dex": "classes9.dex",
+        "fields": 7,
+        "methods": 6,
+        "name": "us.zoom.zphone.ZMPhoneSearchHelper$MatchedItemType",
+        "superclass": "java.lang.Enum"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zphone/ZMPhoneSearchHelper$a;",
+        "dex": "classes9.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zphone.ZMPhoneSearchHelper$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zphone/ZMPhoneSearchHelper$b;",
+        "dex": "classes9.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zphone.ZMPhoneSearchHelper$b",
+        "superclass": "android.os.Handler"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zphone/ZMPhoneSearchHelper$c;",
+        "dex": "classes9.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zphone.ZMPhoneSearchHelper$c",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zphone/ZMPhoneSearchHelper$d;",
+        "dex": "classes9.dex",
+        "fields": 1,
+        "methods": 7,
+        "name": "us.zoom.zphone.ZMPhoneSearchHelper$d",
+        "superclass": "us.zoom.zmsg.ptapp.SimpleZoomMessengerUIListener"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/zphone/ZMPhoneSearchHelper$e;",
+        "dex": "classes9.dex",
+        "fields": 6,
+        "methods": 22,
+        "name": "us.zoom.zphone.ZMPhoneSearchHelper$e",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "interface",
+          "abstract"
+        ],
+        "descriptor": "Lus/zoom/zphone/ZMPhoneSearchHelper$f;",
+        "dex": "classes9.dex",
+        "fields": 0,
+        "methods": 1,
+        "name": "us.zoom.zphone.ZMPhoneSearchHelper$f",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/zphone/ZMPhoneSearchHelperNew;",
+        "dex": "classes9.dex",
+        "fields": 19,
+        "methods": 83,
+        "name": "us.zoom.zphone.ZMPhoneSearchHelperNew",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "enum"
+        ],
+        "descriptor": "Lus/zoom/zphone/ZMPhoneSearchHelperNew$ContactPriority;",
+        "dex": "classes9.dex",
+        "fields": 9,
+        "methods": 5,
+        "name": "us.zoom.zphone.ZMPhoneSearchHelperNew$ContactPriority",
+        "superclass": "java.lang.Enum"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "enum"
+        ],
+        "descriptor": "Lus/zoom/zphone/ZMPhoneSearchHelperNew$MatchedItemType;",
+        "dex": "classes6.dex",
+        "fields": 8,
+        "methods": 6,
+        "name": "us.zoom.zphone.ZMPhoneSearchHelperNew$MatchedItemType",
+        "superclass": "java.lang.Enum"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zphone/ZMPhoneSearchHelperNew$a;",
+        "dex": "classes9.dex",
+        "fields": 1,
+        "methods": 4,
+        "name": "us.zoom.zphone.ZMPhoneSearchHelperNew$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zphone/ZMPhoneSearchHelperNew$b;",
+        "dex": "classes9.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zphone.ZMPhoneSearchHelperNew$b",
+        "superclass": "android.os.Handler"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zphone/ZMPhoneSearchHelperNew$c;",
+        "dex": "classes9.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zphone.ZMPhoneSearchHelperNew$c",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zphone/ZMPhoneSearchHelperNew$d;",
+        "dex": "classes9.dex",
+        "fields": 1,
+        "methods": 10,
+        "name": "us.zoom.zphone.ZMPhoneSearchHelperNew$d",
+        "superclass": "us.zoom.zmsg.ptapp.SimpleZoomMessengerUIListener"
+      },
+      {
+        "access": [
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zphone/ZMPhoneSearchHelperNew$e;",
+        "dex": "classes6.dex",
+        "fields": 1,
+        "methods": 1,
+        "name": "us.zoom.zphone.ZMPhoneSearchHelperNew$e",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/zphone/ZMPhoneSearchHelperNew$f;",
+        "dex": "classes9.dex",
+        "fields": 7,
+        "methods": 27,
+        "name": "us.zoom.zphone.ZMPhoneSearchHelperNew$f",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "interface",
+          "abstract"
+        ],
+        "descriptor": "Lus/zoom/zphone/ZMPhoneSearchHelperNew$g;",
+        "dex": "classes9.dex",
+        "fields": 0,
+        "methods": 1,
+        "name": "us.zoom.zphone.ZMPhoneSearchHelperNew$g",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/a;",
+        "dex": "classes9.dex",
+        "fields": 7,
+        "methods": 18,
+        "name": "us.zoom.zphone.a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/a$a;",
+        "dex": "classes9.dex",
+        "fields": 4,
+        "methods": 15,
+        "name": "us.zoom.zphone.a$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/a$b;",
+        "dex": "classes9.dex",
+        "fields": 0,
+        "methods": 6,
+        "name": "us.zoom.zphone.a$b",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/audio/SipHeadSetUtil;",
+        "dex": "classes6.dex",
+        "fields": 16,
+        "methods": 40,
+        "name": "us.zoom.zphone.audio.SipHeadSetUtil",
+        "superclass": "android.content.BroadcastReceiver"
+      },
+      {
+        "access": [
+          "public",
+          "interface",
+          "abstract"
+        ],
+        "descriptor": "Lus/zoom/zphone/audio/SipHeadSetUtil$a;",
+        "dex": "classes6.dex",
+        "fields": 0,
+        "methods": 4,
+        "name": "us.zoom.zphone.audio.SipHeadSetUtil$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/audio/SipHeadSetUtil$b;",
+        "dex": "classes6.dex",
+        "fields": 0,
+        "methods": 3,
+        "name": "us.zoom.zphone.audio.SipHeadSetUtil$b",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "abstract"
+        ],
+        "descriptor": "Lus/zoom/zphone/audio/a;",
+        "dex": "classes9.dex",
+        "fields": 5,
+        "methods": 11,
+        "name": "us.zoom.zphone.audio.a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/audio/b;",
+        "dex": "classes6.dex",
+        "fields": 17,
+        "methods": 39,
+        "name": "us.zoom.zphone.audio.b",
+        "superclass": "us.zoom.zphone.audio.a"
+      },
+      {
+        "access": [
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/audio/b$a;",
+        "dex": "classes6.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.zphone.audio.b$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "interface",
+          "abstract"
+        ],
+        "descriptor": "Lus/zoom/zphone/audio/c;",
+        "dex": "classes9.dex",
+        "fields": 0,
+        "methods": 20,
+        "name": "us.zoom.zphone.audio.c",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zphone/audio/d;",
+        "dex": "classes6.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zphone.audio.d",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zphone/audio/e;",
+        "dex": "classes6.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zphone.audio.e",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zphone/audio/f;",
+        "dex": "classes6.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zphone.audio.f",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/audio/g;",
+        "dex": "classes9.dex",
+        "fields": 17,
+        "methods": 66,
+        "name": "us.zoom.zphone.audio.g",
+        "superclass": "us.zoom.zphone.audio.a"
+      },
+      {
+        "access": [
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/audio/g$a;",
+        "dex": "classes9.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.zphone.audio.g$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/audio/g$b;",
+        "dex": "classes9.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zphone.audio.g$b",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zphone/audio/h;",
+        "dex": "classes9.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zphone.audio.h",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zphone/audio/i;",
+        "dex": "classes6.dex",
+        "fields": 4,
+        "methods": 2,
+        "name": "us.zoom.zphone.audio.i",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zphone/audio/j;",
+        "dex": "classes6.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.zphone.audio.j",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zphone/audio/k;",
+        "dex": "classes6.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zphone.audio.k",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/audio/l;",
+        "dex": "classes9.dex",
+        "fields": 17,
+        "methods": 62,
+        "name": "us.zoom.zphone.audio.l",
+        "superclass": "us.zoom.zphone.audio.a"
+      },
+      {
+        "access": [
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/audio/l$a;",
+        "dex": "classes9.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.zphone.audio.l$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "interface",
+          "abstract"
+        ],
+        "descriptor": "Lus/zoom/zphone/audio/l$b;",
+        "dex": "classes9.dex",
+        "fields": 0,
+        "methods": 1,
+        "name": "us.zoom.zphone.audio.l$b",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zphone/audio/l$c;",
+        "dex": "classes6.dex",
+        "fields": 1,
+        "methods": 1,
+        "name": "us.zoom.zphone.audio.l$c",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/audio/l$d;",
+        "dex": "classes9.dex",
+        "fields": 1,
+        "methods": 9,
+        "name": "us.zoom.zphone.audio.l$d",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zphone/audio/m;",
+        "dex": "classes6.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.zphone.audio.m",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zphone/audio/n;",
+        "dex": "classes6.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.zphone.audio.n",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "interface",
+          "abstract"
+        ],
+        "descriptor": "Lus/zoom/zphone/audio/o;",
+        "dex": "classes6.dex",
+        "fields": 3,
+        "methods": 0,
+        "name": "us.zoom.zphone.audio.o",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/audio/p;",
+        "dex": "classes6.dex",
+        "fields": 5,
+        "methods": 22,
+        "name": "us.zoom.zphone.audio.p",
+        "superclass": "us.zoom.zphone.server.l"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zphone/audio/q;",
+        "dex": "classes6.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.zphone.audio.q",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zphone/audio/r;",
+        "dex": "classes6.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.zphone.audio.r",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zphone/audio/s;",
+        "dex": "classes6.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.zphone.audio.s",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zphone/audio/t;",
+        "dex": "classes6.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.zphone.audio.t",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zphone/audio/u;",
+        "dex": "classes6.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.zphone.audio.u",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zphone/audio/v;",
+        "dex": "classes6.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.zphone.audio.v",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zphone/audio/w;",
+        "dex": "classes6.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.zphone.audio.w",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zphone/b;",
+        "dex": "classes6.dex",
+        "fields": 0,
+        "methods": 1,
+        "name": "us.zoom.zphone.b",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zphone/c;",
+        "dex": "classes6.dex",
+        "fields": 0,
+        "methods": 1,
+        "name": "us.zoom.zphone.c",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/zphone/d;",
+        "dex": "classes9.dex",
+        "fields": 21,
+        "methods": 49,
+        "name": "us.zoom.zphone.d",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [],
+        "descriptor": "Lus/zoom/zphone/d$a;",
+        "dex": "classes6.dex",
+        "fields": 0,
+        "methods": 5,
+        "name": "us.zoom.zphone.d$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/FragmentCallToCarrierBinding;",
+        "dex": "classes6.dex",
+        "fields": 2,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.FragmentCallToCarrierBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/FragmentEmergencyCallNewLocBinding;",
+        "dex": "classes6.dex",
+        "fields": 30,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.FragmentEmergencyCallNewLocBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/FragmentEmergencyCallSelectLocBinding;",
+        "dex": "classes6.dex",
+        "fields": 6,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.FragmentEmergencyCallSelectLocBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/FragmentSipRecordingTranscriptBinding;",
+        "dex": "classes6.dex",
+        "fields": 6,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.FragmentSipRecordingTranscriptBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/FragmentSipVideomailPlayerBinding;",
+        "dex": "classes6.dex",
+        "fields": 3,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.FragmentSipVideomailPlayerBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/FragmentSipVoicemailTranscriptBinding;",
+        "dex": "classes6.dex",
+        "fields": 7,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.FragmentSipVoicemailTranscriptBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/LayoutDiagnosticItemBinding;",
+        "dex": "classes6.dex",
+        "fields": 6,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.LayoutDiagnosticItemBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/LayoutDiagnosticResultsBinding;",
+        "dex": "classes6.dex",
+        "fields": 6,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.LayoutDiagnosticResultsBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/LayoutProblemSelectionItemBinding;",
+        "dex": "classes6.dex",
+        "fields": 5,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.LayoutProblemSelectionItemBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/LayoutQuickFixItemBinding;",
+        "dex": "classes6.dex",
+        "fields": 3,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.LayoutQuickFixItemBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/LayoutReportProblemActionsBinding;",
+        "dex": "classes6.dex",
+        "fields": 5,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.LayoutReportProblemActionsBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/LayoutZmPhoneIndiaKycBinding;",
+        "dex": "classes6.dex",
+        "fields": 6,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.LayoutZmPhoneIndiaKycBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/PbxContentFileVideoViewerBinding;",
+        "dex": "classes6.dex",
+        "fields": 7,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.PbxContentFileVideoViewerBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/PbxContentFileViewerTopbarBinding;",
+        "dex": "classes6.dex",
+        "fields": 3,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.PbxContentFileViewerTopbarBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/PbxMediaPlayerPlaybackControlBinding;",
+        "dex": "classes6.dex",
+        "fields": 8,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.PbxMediaPlayerPlaybackControlBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/PbxMessageVideoViewBinding;",
+        "dex": "classes6.dex",
+        "fields": 5,
+        "methods": 4,
+        "name": "us.zoom.zphone.databinding.PbxMessageVideoViewBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/PbxMultiImageviewBinding;",
+        "dex": "classes6.dex",
+        "fields": 6,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.PbxMultiImageviewBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/PbxViewstubMediaPlayerBinding;",
+        "dex": "classes6.dex",
+        "fields": 2,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.PbxViewstubMediaPlayerBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/SipVideomailPlayerControlBinding;",
+        "dex": "classes6.dex",
+        "fields": 3,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.SipVideomailPlayerControlBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/ViewStubZmPhoneIndiaKycBinding;",
+        "dex": "classes6.dex",
+        "fields": 2,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.ViewStubZmPhoneIndiaKycBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/ViewStubZmPhoneSwitchCallBinding;",
+        "dex": "classes6.dex",
+        "fields": 8,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.ViewStubZmPhoneSwitchCallBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/ViewStubZmPhoneTopBannerBinding;",
+        "dex": "classes6.dex",
+        "fields": 2,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.ViewStubZmPhoneTopBannerBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/ViewZmPhonePbxTopBarBannerBinding;",
+        "dex": "classes6.dex",
+        "fields": 8,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.ViewZmPhonePbxTopBarBannerBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/ZmAvayaButtonModuleBinding;",
+        "dex": "classes6.dex",
+        "fields": 5,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.ZmAvayaButtonModuleBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/ZmAvayaButtonModuleButtonItemBinding;",
+        "dex": "classes6.dex",
+        "fields": 8,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.ZmAvayaButtonModuleButtonItemBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/ZmAvayaButtonModuleGroupItemBinding;",
+        "dex": "classes6.dex",
+        "fields": 2,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.ZmAvayaButtonModuleGroupItemBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/ZmAvayaEnhancedCallForwardingBinding;",
+        "dex": "classes6.dex",
+        "fields": 39,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.ZmAvayaEnhancedCallForwardingBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/ZmAvayaMergeSelectCallersDialogBinding;",
+        "dex": "classes6.dex",
+        "fields": 5,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.ZmAvayaMergeSelectCallersDialogBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/ZmAvayaSingleInputContextMenuDialogBinding;",
+        "dex": "classes6.dex",
+        "fields": 9,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.ZmAvayaSingleInputContextMenuDialogBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/ZmBigRoundListDialogBinding;",
+        "dex": "classes6.dex",
+        "fields": 11,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.ZmBigRoundListDialogBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/ZmBlockThreatCallDialogBinding;",
+        "dex": "classes6.dex",
+        "fields": 8,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.ZmBlockThreatCallDialogBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/ZmCallHistoryItemBinding;",
+        "dex": "classes6.dex",
+        "fields": 12,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.ZmCallHistoryItemBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/ZmCallQueueOptOutReasonBinding;",
+        "dex": "classes6.dex",
+        "fields": 5,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.ZmCallQueueOptOutReasonBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/ZmCallSummaryEditNextStepsBinding;",
+        "dex": "classes6.dex",
+        "fields": 3,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.ZmCallSummaryEditNextStepsBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/ZmCallSummaryNextStepsBinding;",
+        "dex": "classes6.dex",
+        "fields": 4,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.ZmCallSummaryNextStepsBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/ZmCellularModeBothSlotLayoutBinding;",
+        "dex": "classes6.dex",
+        "fields": 3,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.ZmCellularModeBothSlotLayoutBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/ZmContextExpandableMenuPbxParkItemBinding;",
+        "dex": "classes6.dex",
+        "fields": 6,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.ZmContextExpandableMenuPbxParkItemBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/ZmContextMenuPbxParkItemBinding;",
+        "dex": "classes6.dex",
+        "fields": 6,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.ZmContextMenuPbxParkItemBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/ZmDialogConferenceBargeMenuBinding;",
+        "dex": "classes6.dex",
+        "fields": 8,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.ZmDialogConferenceBargeMenuBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/ZmDialogPbxRecurrencePickerBinding;",
+        "dex": "classes6.dex",
+        "fields": 59,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.ZmDialogPbxRecurrencePickerBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/ZmFaxAddCoverLogoBinding;",
+        "dex": "classes6.dex",
+        "fields": 6,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.ZmFaxAddCoverLogoBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/ZmFaxCoverFragmentBinding;",
+        "dex": "classes6.dex",
+        "fields": 18,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.ZmFaxCoverFragmentBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/ZmFaxCoverItemAddNewLayoutBinding;",
+        "dex": "classes6.dex",
+        "fields": 2,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.ZmFaxCoverItemAddNewLayoutBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/ZmFaxCoverItemLayoutBinding;",
+        "dex": "classes6.dex",
+        "fields": 8,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.ZmFaxCoverItemLayoutBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/ZmFaxCreateFaxFragmentBinding;",
+        "dex": "classes6.dex",
+        "fields": 41,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.ZmFaxCreateFaxFragmentBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/ZmFaxDetailsFragmentBinding;",
+        "dex": "classes6.dex",
+        "fields": 37,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.ZmFaxDetailsFragmentBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/ZmFaxDownloadFragmentBinding;",
+        "dex": "classes6.dex",
+        "fields": 20,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.ZmFaxDownloadFragmentBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/ZmFaxEditCoverNameBinding;",
+        "dex": "classes6.dex",
+        "fields": 5,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.ZmFaxEditCoverNameBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/ZmFaxNewCoverPageBinding;",
+        "dex": "classes6.dex",
+        "fields": 31,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.ZmFaxNewCoverPageBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/ZmFaxNoteItemLayoutBinding;",
+        "dex": "classes6.dex",
+        "fields": 7,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.ZmFaxNoteItemLayoutBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/ZmFaxTransmissionReportFragmentBinding;",
+        "dex": "classes6.dex",
+        "fields": 21,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.ZmFaxTransmissionReportFragmentBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/ZmFaxUploadCoverPageBinding;",
+        "dex": "classes6.dex",
+        "fields": 14,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.ZmFaxUploadCoverPageBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/ZmFragmentBillingDetailsEditBinding;",
+        "dex": "classes6.dex",
+        "fields": 20,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.ZmFragmentBillingDetailsEditBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/ZmFragmentBillingDetailsViewBinding;",
+        "dex": "classes6.dex",
+        "fields": 28,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.ZmFragmentBillingDetailsViewBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/ZmFragmentCallControlDetailsDialogBinding;",
+        "dex": "classes6.dex",
+        "fields": 5,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.ZmFragmentCallControlDetailsDialogBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/ZmFragmentCallControlDialogBinding;",
+        "dex": "classes6.dex",
+        "fields": 10,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.ZmFragmentCallControlDialogBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/ZmFragmentCallControlSettingOptionBinding;",
+        "dex": "classes6.dex",
+        "fields": 3,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.ZmFragmentCallControlSettingOptionBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/ZmFragmentCallControlSettingsBinding;",
+        "dex": "classes6.dex",
+        "fields": 3,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.ZmFragmentCallControlSettingsBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/ZmFragmentCallDiagnosticsBinding;",
+        "dex": "classes6.dex",
+        "fields": 9,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.ZmFragmentCallDiagnosticsBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/ZmFragmentClinicalNotePatientDataBinding;",
+        "dex": "classes6.dex",
+        "fields": 3,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.ZmFragmentClinicalNotePatientDataBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/ZmFragmentCqAnalysisBinding;",
+        "dex": "classes6.dex",
+        "fields": 4,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.ZmFragmentCqAnalysisBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/ZmFragmentMitelVoicemailBinding;",
+        "dex": "classes6.dex",
+        "fields": 12,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.ZmFragmentMitelVoicemailBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/ZmFragmentPbxCallFeedbackBinding;",
+        "dex": "classes6.dex",
+        "fields": 13,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.ZmFragmentPbxCallFeedbackBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/ZmFragmentPbxCallQueueManagementBinding;",
+        "dex": "classes6.dex",
+        "fields": 6,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.ZmFragmentPbxCallQueueManagementBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/ZmFragmentPbxCallQueueManagementListBinding;",
+        "dex": "classes6.dex",
+        "fields": 6,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.ZmFragmentPbxCallQueueManagementListBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/ZmFragmentPbxCallQueueSearchBinding;",
+        "dex": "classes6.dex",
+        "fields": 8,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.ZmFragmentPbxCallQueueSearchBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/ZmFragmentPbxChatmailBinding;",
+        "dex": "classes9.dex",
+        "fields": 13,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.ZmFragmentPbxChatmailBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/ZmFragmentPbxCqMonitorBinding;",
+        "dex": "classes6.dex",
+        "fields": 7,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.ZmFragmentPbxCqMonitorBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/ZmFragmentPbxFaxHistoryFilterLayoutBinding;",
+        "dex": "classes9.dex",
+        "fields": 13,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.ZmFragmentPbxFaxHistoryFilterLayoutBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/ZmFragmentPbxHistoryCoverSummaryEditBinding;",
+        "dex": "classes6.dex",
+        "fields": 14,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.ZmFragmentPbxHistoryCoverSummaryEditBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/ZmFragmentPbxHistoryCoverSummaryFullBinding;",
+        "dex": "classes6.dex",
+        "fields": 23,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.ZmFragmentPbxHistoryCoverSummaryFullBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/ZmFragmentPbxHistoryCoverSummaryShareBinding;",
+        "dex": "classes6.dex",
+        "fields": 10,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.ZmFragmentPbxHistoryCoverSummaryShareBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/ZmFragmentPbxHistoryCoverSummaryShareHistoryBinding;",
+        "dex": "classes6.dex",
+        "fields": 3,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.ZmFragmentPbxHistoryCoverSummaryShareHistoryBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/ZmFragmentPbxLayoutCapSwitchAccountBinding;",
+        "dex": "classes6.dex",
+        "fields": 4,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.ZmFragmentPbxLayoutCapSwitchAccountBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/ZmFragmentPbxLayoutCapSwitchDepartmentBinding;",
+        "dex": "classes6.dex",
+        "fields": 4,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.ZmFragmentPbxLayoutCapSwitchDepartmentBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/ZmFragmentPbxLiveTranscriptSettingsBinding;",
+        "dex": "classes6.dex",
+        "fields": 18,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.ZmFragmentPbxLiveTranscriptSettingsBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/ZmFragmentPbxMitelVoicemailDetailBinding;",
+        "dex": "classes6.dex",
+        "fields": 21,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.ZmFragmentPbxMitelVoicemailDetailBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/ZmFragmentPbxNewHistoryBinding;",
+        "dex": "classes9.dex",
+        "fields": 10,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.ZmFragmentPbxNewHistoryBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/ZmFragmentPbxNfcSignDeviceBinding;",
+        "dex": "classes6.dex",
+        "fields": 5,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.ZmFragmentPbxNfcSignDeviceBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/ZmFragmentPbxPushToCallBinding;",
+        "dex": "classes6.dex",
+        "fields": 6,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.ZmFragmentPbxPushToCallBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/ZmFragmentPbxRecurrencePresetListBinding;",
+        "dex": "classes6.dex",
+        "fields": 16,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.ZmFragmentPbxRecurrencePresetListBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/ZmFragmentPbxSettingAddGreetingBinding;",
+        "dex": "classes6.dex",
+        "fields": 20,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.ZmFragmentPbxSettingAddGreetingBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/ZmFragmentPbxSettingAddGreetingItemBinding;",
+        "dex": "classes6.dex",
+        "fields": 5,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.ZmFragmentPbxSettingAddGreetingItemBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/ZmFragmentPbxSettingBusinessHoursBinding;",
+        "dex": "classes6.dex",
+        "fields": 10,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.ZmFragmentPbxSettingBusinessHoursBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/ZmFragmentPbxSettingBusyCallBinding;",
+        "dex": "classes6.dex",
+        "fields": 42,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.ZmFragmentPbxSettingBusyCallBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/ZmFragmentPbxSettingCallOutBinding;",
+        "dex": "classes6.dex",
+        "fields": 18,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.ZmFragmentPbxSettingCallOutBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/ZmFragmentPbxSettingCalloutLabelBinding;",
+        "dex": "classes6.dex",
+        "fields": 5,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.ZmFragmentPbxSettingCalloutLabelBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/ZmFragmentPbxSettingCalloutSelectLabelBinding;",
+        "dex": "classes6.dex",
+        "fields": 12,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.ZmFragmentPbxSettingCalloutSelectLabelBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/ZmFragmentPbxSettingCalloutTitleBinding;",
+        "dex": "classes6.dex",
+        "fields": 6,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.ZmFragmentPbxSettingCalloutTitleBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/ZmFragmentPbxSettingCalloutVerifyCodeBinding;",
+        "dex": "classes6.dex",
+        "fields": 6,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.ZmFragmentPbxSettingCalloutVerifyCodeBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/ZmFragmentPbxSettingCalloutVerifyNumberBinding;",
+        "dex": "classes6.dex",
+        "fields": 11,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.ZmFragmentPbxSettingCalloutVerifyNumberBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/ZmFragmentPbxSettingChooseGreetingAddItemBinding;",
+        "dex": "classes6.dex",
+        "fields": 3,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.ZmFragmentPbxSettingChooseGreetingAddItemBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/ZmFragmentPbxSettingChooseGreetingBinding;",
+        "dex": "classes6.dex",
+        "fields": 4,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.ZmFragmentPbxSettingChooseGreetingBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/ZmFragmentPbxSettingChooseGreetingItemBinding;",
+        "dex": "classes6.dex",
+        "fields": 3,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.ZmFragmentPbxSettingChooseGreetingItemBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/ZmFragmentPbxSettingEmergencyCallingBinding;",
+        "dex": "classes6.dex",
+        "fields": 19,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.ZmFragmentPbxSettingEmergencyCallingBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/ZmFragmentPbxSettingFileToVoiceBinding;",
+        "dex": "classes6.dex",
+        "fields": 10,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.ZmFragmentPbxSettingFileToVoiceBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/ZmFragmentPbxSettingForwardBinding;",
+        "dex": "classes6.dex",
+        "fields": 30,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.ZmFragmentPbxSettingForwardBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/ZmFragmentPbxSettingForwardToNumberBinding;",
+        "dex": "classes6.dex",
+        "fields": 12,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.ZmFragmentPbxSettingForwardToNumberBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/ZmFragmentPbxSettingFowrardTimeLimitBinding;",
+        "dex": "classes6.dex",
+        "fields": 9,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.ZmFragmentPbxSettingFowrardTimeLimitBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/ZmFragmentPbxSettingHolidayHoursBinding;",
+        "dex": "classes6.dex",
+        "fields": 9,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.ZmFragmentPbxSettingHolidayHoursBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/ZmFragmentPbxSettingHolidayHoursEditBinding;",
+        "dex": "classes6.dex",
+        "fields": 35,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.ZmFragmentPbxSettingHolidayHoursEditBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/ZmFragmentPbxSettingMenuOptionsBinding;",
+        "dex": "classes6.dex",
+        "fields": 32,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.ZmFragmentPbxSettingMenuOptionsBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/ZmFragmentPbxSettingReceiveSharedCallDetailBinding;",
+        "dex": "classes6.dex",
+        "fields": 13,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.ZmFragmentPbxSettingReceiveSharedCallDetailBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/ZmFragmentPbxSettingRecordToVoiceBinding;",
+        "dex": "classes6.dex",
+        "fields": 11,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.ZmFragmentPbxSettingRecordToVoiceBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/ZmFragmentPbxSettingSmsAutoReplyBinding;",
+        "dex": "classes6.dex",
+        "fields": 16,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.ZmFragmentPbxSettingSmsAutoReplyBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/ZmFragmentPbxSettingSubBusinessHoursBinding;",
+        "dex": "classes6.dex",
+        "fields": 5,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.ZmFragmentPbxSettingSubBusinessHoursBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/ZmFragmentPbxSettingSubHolidayHoursBinding;",
+        "dex": "classes6.dex",
+        "fields": 11,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.ZmFragmentPbxSettingSubHolidayHoursBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/ZmFragmentPbxSettingTextToVoiceBinding;",
+        "dex": "classes6.dex",
+        "fields": 16,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.ZmFragmentPbxSettingTextToVoiceBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/ZmFragmentPbxSettingTranslationLanguageBinding;",
+        "dex": "classes6.dex",
+        "fields": 3,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.ZmFragmentPbxSettingTranslationLanguageBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/ZmFragmentPbxSettingVoicemailTranscriptionBinding;",
+        "dex": "classes6.dex",
+        "fields": 3,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.ZmFragmentPbxSettingVoicemailTranscriptionBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/ZmFragmentPbxShareCallForwardBinding;",
+        "dex": "classes6.dex",
+        "fields": 19,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.ZmFragmentPbxShareCallForwardBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/ZmFragmentPbxSharedLinesBinding;",
+        "dex": "classes9.dex",
+        "fields": 4,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.ZmFragmentPbxSharedLinesBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/ZmFragmentPbxSmsBinding;",
+        "dex": "classes9.dex",
+        "fields": 15,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.ZmFragmentPbxSmsBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/ZmFragmentPbxVoicemailBinding;",
+        "dex": "classes9.dex",
+        "fields": 14,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.ZmFragmentPbxVoicemailBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/ZmFragmentPbxVoicemailForwardBinding;",
+        "dex": "classes6.dex",
+        "fields": 20,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.ZmFragmentPbxVoicemailForwardBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/ZmFragmentPbxVoicemailForwardSelectBinding;",
+        "dex": "classes6.dex",
+        "fields": 7,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.ZmFragmentPbxVoicemailForwardSelectBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/ZmFragmentPbxVoicemailTaskBinding;",
+        "dex": "classes6.dex",
+        "fields": 11,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.ZmFragmentPbxVoicemailTaskBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/ZmFragmentPbxVoicemailTopicsAddBinding;",
+        "dex": "classes6.dex",
+        "fields": 6,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.ZmFragmentPbxVoicemailTopicsAddBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/ZmFragmentPbxVoicemailTopicsEditBinding;",
+        "dex": "classes6.dex",
+        "fields": 11,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.ZmFragmentPbxVoicemailTopicsEditBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/ZmFragmentPbxVoicemailTopicsManageBinding;",
+        "dex": "classes6.dex",
+        "fields": 9,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.ZmFragmentPbxVoicemailTopicsManageBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/ZmFragmentPhoneAdaptiveHostBinding;",
+        "dex": "classes6.dex",
+        "fields": 2,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.ZmFragmentPhoneAdaptiveHostBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/ZmFragmentPhoneMessageShaftBinding;",
+        "dex": "classes6.dex",
+        "fields": 3,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.ZmFragmentPhoneMessageShaftBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/ZmFragmentPhonePbxTabNewNagBinding;",
+        "dex": "classes6.dex",
+        "fields": 27,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.ZmFragmentPhonePbxTabNewNagBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/ZmFragmentPhoneSmsAutoReplyWebviewBinding;",
+        "dex": "classes6.dex",
+        "fields": 3,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.ZmFragmentPhoneSmsAutoReplyWebviewBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/ZmFragmentPhoneWhatsappTemplateBinding;",
+        "dex": "classes6.dex",
+        "fields": 3,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.ZmFragmentPhoneWhatsappTemplateBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/ZmFragmentPttCreateChannelBinding;",
+        "dex": "classes6.dex",
+        "fields": 5,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.ZmFragmentPttCreateChannelBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/ZmFragmentPttJoinChannelBinding;",
+        "dex": "classes6.dex",
+        "fields": 10,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.ZmFragmentPttJoinChannelBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/ZmFragmentReportIssueQuickFixBinding;",
+        "dex": "classes6.dex",
+        "fields": 8,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.ZmFragmentReportIssueQuickFixBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/ZmFragmentReportProblemBinding;",
+        "dex": "classes6.dex",
+        "fields": 12,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.ZmFragmentReportProblemBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/ZmFragmentReportProblemCallInfoBinding;",
+        "dex": "classes6.dex",
+        "fields": 12,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.ZmFragmentReportProblemCallInfoBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/ZmFragmentReportProblemSelectionBinding;",
+        "dex": "classes6.dex",
+        "fields": 8,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.ZmFragmentReportProblemSelectionBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/ZmIntergreatedPhoneBinding;",
+        "dex": "classes6.dex",
+        "fields": 127,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.ZmIntergreatedPhoneBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/ZmInviteMeetingByPhoneAudioPopBinding;",
+        "dex": "classes6.dex",
+        "fields": 10,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.ZmInviteMeetingByPhoneAudioPopBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/ZmItemCallControlInfoBinding;",
+        "dex": "classes6.dex",
+        "fields": 1,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.ZmItemCallControlInfoBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/ZmItemConferenceBargeMenuNodeItemBinding;",
+        "dex": "classes6.dex",
+        "fields": 6,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.ZmItemConferenceBargeMenuNodeItemBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/ZmItemConferenceBargeMenuNodeTitleBinding;",
+        "dex": "classes6.dex",
+        "fields": 5,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.ZmItemConferenceBargeMenuNodeTitleBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/ZmItemEmergencyCallSelectLocBinding;",
+        "dex": "classes6.dex",
+        "fields": 2,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.ZmItemEmergencyCallSelectLocBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/ZmItemIntergreatedPhoneNormalBinding;",
+        "dex": "classes6.dex",
+        "fields": 3,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.ZmItemIntergreatedPhoneNormalBinding",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zphone/databinding/ZmItemPbxCallQueueManagementBinding;",
+        "dex": "classes6.dex",
+        "fields": 4,
+        "methods": 6,
+        "name": "us.zoom.zphone.databinding.ZmItemPbxCallQueueManagementBinding",
+        "superclass": "java.lang.Object"
+      }
+    ],
+    "classes_total": 107609,
+    "dex_files": [
+      "classes.dex",
+      "classes2.dex",
+      "classes3.dex",
+      "classes4.dex",
+      "classes5.dex",
+      "classes6.dex",
+      "classes7.dex",
+      "classes8.dex",
+      "classes9.dex",
+      "classes10.dex",
+      "classes11.dex",
+      "classes12.dex",
+      "classes13.dex",
+      "classes14.dex",
+      "classes15.dex"
+    ],
+    "matches": 6114,
+    "query": "us.zoom.zphone"
+  },
+  "summary": "6114 of 107609 classes match \"us.zoom.zphone\" in 15 DEX file(s); showing 200.",
+  "confidence": "observed",
+  "authority": "original-files",
+  "environment": {
+    "clean_room": false,
+    "engine": "builtin",
+    "engine_version": "0.5.0",
+    "host": "windows-x86_64"
+  },
+  "limitations": [],
+  "coverage": {
+    "status": "partial",
+    "examined": 200,
+    "total": 6114,
+    "next_offset": 200
+  },
+  "locations": [
+    {
+      "kind": "path",
+      "value": "C:\\Zoom-Rust\\Zoom-APK\\base.apk"
+    }
+  ],
+  "links": []
+}

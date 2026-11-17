@@ -1,0 +1,1872 @@
+{
+  "id": "ev_f161e7fdf01b4559b158cc2d5ba9def32f93881815470db95e3a6b45889f0d28",
+  "subject": {
+    "kind": "apk",
+    "sha256": "cf02c3f65de432ddced6a67125c0cb82452e6869cc58757ea5e6a181217b0cb2",
+    "name": "base.apk"
+  },
+  "operation": "android_classes_find",
+  "params": {
+    "limit": 150,
+    "offset": 0,
+    "path": "C:\\Zoom-Rust\\Zoom-APK\\base.apk",
+    "query": "us.zoom.zclips"
+  },
+  "result": {
+    "classes": [
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zclips/capture/ZClipsCaptureHelper;",
+        "dex": "classes3.dex",
+        "fields": 13,
+        "methods": 24,
+        "name": "us.zoom.zclips.capture.ZClipsCaptureHelper",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zclips/capture/ZClipsCaptureHelper$a;",
+        "dex": "classes3.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.zclips.capture.ZClipsCaptureHelper$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zclips/capture/ZClipsCaptureHelper$b;",
+        "dex": "classes3.dex",
+        "fields": 1,
+        "methods": 6,
+        "name": "us.zoom.zclips.capture.ZClipsCaptureHelper$b",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zclips/capture/ZClipsCaptureHelper$c;",
+        "dex": "classes3.dex",
+        "fields": 0,
+        "methods": 5,
+        "name": "us.zoom.zclips.capture.ZClipsCaptureHelper$c",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zclips/capture/ZClipsCaptureHelper$setListener$1;",
+        "dex": "classes3.dex",
+        "fields": 2,
+        "methods": 5,
+        "name": "us.zoom.zclips.capture.ZClipsCaptureHelper$setListener$1",
+        "superclass": "kotlin.coroutines.jvm.internal.SuspendLambda"
+      },
+      {
+        "access": [
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zclips/capture/ZClipsCaptureHelper$setListener$1$a;",
+        "dex": "classes3.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "us.zoom.zclips.capture.ZClipsCaptureHelper$setListener$1$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "interface",
+          "abstract"
+        ],
+        "descriptor": "Lus/zoom/zclips/capture/a;",
+        "dex": "classes3.dex",
+        "fields": 0,
+        "methods": 6,
+        "name": "us.zoom.zclips.capture.a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zclips/capture/b;",
+        "dex": "classes3.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.zclips.capture.b",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zclips/capture/c;",
+        "dex": "classes3.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zclips.capture.c",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zclips/capture/d;",
+        "dex": "classes3.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zclips.capture.d",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zclips/capture/e;",
+        "dex": "classes3.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zclips.capture.e",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zclips/capture/f;",
+        "dex": "classes3.dex",
+        "fields": 5,
+        "methods": 4,
+        "name": "us.zoom.zclips.capture.f",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zclips/data/ZClipsServiceImpl;",
+        "dex": "classes9.dex",
+        "fields": 4,
+        "methods": 10,
+        "name": "us.zoom.zclips.data.ZClipsServiceImpl",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zclips/data/ZClipsServiceImpl$a;",
+        "dex": "classes9.dex",
+        "fields": 0,
+        "methods": 3,
+        "name": "us.zoom.zclips.data.ZClipsServiceImpl$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zclips/data/videoeffects/ZClipsCreateCustomized3DAvatarActivity;",
+        "dex": "classes3.dex",
+        "fields": 1,
+        "methods": 4,
+        "name": "us.zoom.zclips.data.videoeffects.ZClipsCreateCustomized3DAvatarActivity",
+        "superclass": "us.zoom.feature.videoeffects.ui.avatar.customized.ZmCreateCustomized3DAvatarActivity"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zclips/data/videoeffects/ZClipsVideoEffectsActivity;",
+        "dex": "classes3.dex",
+        "fields": 1,
+        "methods": 4,
+        "name": "us.zoom.zclips.data.videoeffects.ZClipsVideoEffectsActivity",
+        "superclass": "us.zoom.feature.videoeffects.ui.ZmVideoEffectsActivity"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zclips/data/videoeffects/a;",
+        "dex": "classes3.dex",
+        "fields": 3,
+        "methods": 27,
+        "name": "us.zoom.zclips.data.videoeffects.a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zclips/data/videoeffects/a$a;",
+        "dex": "classes3.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.zclips.data.videoeffects.a$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zclips/data/videoeffects/b;",
+        "dex": "classes3.dex",
+        "fields": 3,
+        "methods": 16,
+        "name": "us.zoom.zclips.data.videoeffects.b",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zclips/data/videoeffects/b$a;",
+        "dex": "classes3.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.zclips.data.videoeffects.b$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zclips/data/videoeffects/c;",
+        "dex": "classes3.dex",
+        "fields": 3,
+        "methods": 31,
+        "name": "us.zoom.zclips.data.videoeffects.c",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zclips/data/videoeffects/c$a;",
+        "dex": "classes3.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.zclips.data.videoeffects.c$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zclips/data/videoeffects/d;",
+        "dex": "classes3.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.zclips.data.videoeffects.d",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zclips/data/videoeffects/e;",
+        "dex": "classes3.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.zclips.data.videoeffects.e",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zclips/data/videoeffects/f;",
+        "dex": "classes3.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.zclips.data.videoeffects.f",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zclips/data/videoeffects/g;",
+        "dex": "classes3.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.zclips.data.videoeffects.g",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zclips/data/videoeffects/h;",
+        "dex": "classes3.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.zclips.data.videoeffects.h",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zclips/data/videoeffects/i;",
+        "dex": "classes3.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.zclips.data.videoeffects.i",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zclips/data/videoeffects/j;",
+        "dex": "classes3.dex",
+        "fields": 9,
+        "methods": 34,
+        "name": "us.zoom.zclips.data.videoeffects.j",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zclips/data/videoeffects/j$a;",
+        "dex": "classes3.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.zclips.data.videoeffects.j$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zclips/data/videoeffects/k;",
+        "dex": "classes3.dex",
+        "fields": 5,
+        "methods": 9,
+        "name": "us.zoom.zclips.data.videoeffects.k",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zclips/data/videoeffects/k$a;",
+        "dex": "classes3.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.zclips.data.videoeffects.k$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zclips/data/videoeffects/l;",
+        "dex": "classes3.dex",
+        "fields": 3,
+        "methods": 36,
+        "name": "us.zoom.zclips.data.videoeffects.l",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zclips/data/videoeffects/l$a;",
+        "dex": "classes3.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.zclips.data.videoeffects.l$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zclips/data/videoeffects/m;",
+        "dex": "classes3.dex",
+        "fields": 7,
+        "methods": 6,
+        "name": "us.zoom.zclips.data.videoeffects.m",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zclips/data/videoeffects/n;",
+        "dex": "classes3.dex",
+        "fields": 2,
+        "methods": 4,
+        "name": "us.zoom.zclips.data.videoeffects.n",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zclips/data/videoeffects/o;",
+        "dex": "classes3.dex",
+        "fields": 3,
+        "methods": 18,
+        "name": "us.zoom.zclips.data.videoeffects.o",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zclips/data/videoeffects/o$a;",
+        "dex": "classes3.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.zclips.data.videoeffects.o$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zclips/data/videoeffects/p;",
+        "dex": "classes3.dex",
+        "fields": 3,
+        "methods": 17,
+        "name": "us.zoom.zclips.data.videoeffects.p",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zclips/data/videoeffects/p$a;",
+        "dex": "classes3.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.zclips.data.videoeffects.p$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zclips/di/a;",
+        "dex": "classes9.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zclips.di.a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zclips/di/b;",
+        "dex": "classes9.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zclips.di.b",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zclips/di/c;",
+        "dex": "classes9.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.zclips.di.c",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zclips/di/d;",
+        "dex": "classes9.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.zclips.di.d",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zclips/di/e;",
+        "dex": "classes9.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zclips.di.e",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zclips/di/f;",
+        "dex": "classes9.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.zclips.di.f",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zclips/di/g;",
+        "dex": "classes9.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zclips.di.g",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zclips/di/h;",
+        "dex": "classes9.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.zclips.di.h",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zclips/di/i;",
+        "dex": "classes9.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.zclips.di.i",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zclips/di/j;",
+        "dex": "classes9.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.zclips.di.j",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zclips/di/k;",
+        "dex": "classes9.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.zclips.di.k",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zclips/di/l;",
+        "dex": "classes9.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.zclips.di.l",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zclips/di/m;",
+        "dex": "classes9.dex",
+        "fields": 13,
+        "methods": 38,
+        "name": "us.zoom.zclips.di.m",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zclips/di/m$a;",
+        "dex": "classes3.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zclips.di.m$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zclips/events/ZClipsEventBus;",
+        "dex": "classes3.dex",
+        "fields": 4,
+        "methods": 6,
+        "name": "us.zoom.zclips.events.ZClipsEventBus",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zclips/events/ZClipsEventBus$a;",
+        "dex": "classes3.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.zclips.events.ZClipsEventBus$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zclips/events/ZClipsEventBus$emitInScope$1;",
+        "dex": "classes3.dex",
+        "fields": 3,
+        "methods": 5,
+        "name": "us.zoom.zclips.events.ZClipsEventBus$emitInScope$1",
+        "superclass": "kotlin.coroutines.jvm.internal.SuspendLambda"
+      },
+      {
+        "access": [
+          "public",
+          "abstract"
+        ],
+        "descriptor": "Lus/zoom/zclips/events/a;",
+        "dex": "classes3.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "us.zoom.zclips.events.a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zclips/events/a$a;",
+        "dex": "classes3.dex",
+        "fields": 2,
+        "methods": 3,
+        "name": "us.zoom.zclips.events.a$a",
+        "superclass": "us.zoom.zclips.events.a"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "enum"
+        ],
+        "descriptor": "Lus/zoom/zclips/eventtrack/RestartRecordingSource;",
+        "dex": "classes3.dex",
+        "fields": 5,
+        "methods": 6,
+        "name": "us.zoom.zclips.eventtrack.RestartRecordingSource",
+        "superclass": "java.lang.Enum"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zclips/eventtrack/a;",
+        "dex": "classes3.dex",
+        "fields": 3,
+        "methods": 22,
+        "name": "us.zoom.zclips.eventtrack.a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zclips/eventtrack/a$a;",
+        "dex": "classes3.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.zclips.eventtrack.a$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zclips/eventtrack/a$b;",
+        "dex": "classes3.dex",
+        "fields": 1,
+        "methods": 1,
+        "name": "us.zoom.zclips.eventtrack.a$b",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zclips/eventtrack/b;",
+        "dex": "classes3.dex",
+        "fields": 18,
+        "methods": 19,
+        "name": "us.zoom.zclips.eventtrack.b",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zclips/eventtrack/b$a;",
+        "dex": "classes3.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.zclips.eventtrack.b$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zclips/eventtrack/c;",
+        "dex": "classes3.dex",
+        "fields": 9,
+        "methods": 23,
+        "name": "us.zoom.zclips.eventtrack.c",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zclips/jnibridge/ZClipsAvatarMgr;",
+        "dex": "classes3.dex",
+        "fields": 3,
+        "methods": 48,
+        "name": "us.zoom.zclips.jnibridge.ZClipsAvatarMgr",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zclips/jnibridge/ZClipsAvatarMgr$a;",
+        "dex": "classes3.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.zclips.jnibridge.ZClipsAvatarMgr$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zclips/jnibridge/ZClipsMgr;",
+        "dex": "classes3.dex",
+        "fields": 1,
+        "methods": 24,
+        "name": "us.zoom.zclips.jnibridge.ZClipsMgr",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zclips/jnibridge/ZClipsNativeUtils;",
+        "dex": "classes3.dex",
+        "fields": 1,
+        "methods": 5,
+        "name": "us.zoom.zclips.jnibridge.ZClipsNativeUtils",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zclips/jnibridge/ZClipsVBItem;",
+        "dex": "classes3.dex",
+        "fields": 7,
+        "methods": 21,
+        "name": "us.zoom.zclips.jnibridge.ZClipsVBItem",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zclips/jnibridge/ZClipsVBMgr;",
+        "dex": "classes3.dex",
+        "fields": 3,
+        "methods": 13,
+        "name": "us.zoom.zclips.jnibridge.ZClipsVBMgr",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zclips/jnibridge/ZClipsVBMgr$a;",
+        "dex": "classes3.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.zclips.jnibridge.ZClipsVBMgr$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zclips/jnibridge/ZClipsVFMgr;",
+        "dex": "classes3.dex",
+        "fields": 3,
+        "methods": 15,
+        "name": "us.zoom.zclips.jnibridge.ZClipsVFMgr",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zclips/jnibridge/ZClipsVFMgr$a;",
+        "dex": "classes3.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.zclips.jnibridge.ZClipsVFMgr$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zclips/ui/ZClipsGlobalViewModel;",
+        "dex": "classes3.dex",
+        "fields": 18,
+        "methods": 30,
+        "name": "us.zoom.zclips.ui.ZClipsGlobalViewModel",
+        "superclass": "androidx.lifecycle.ViewModel"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zclips/ui/ZClipsGlobalViewModel$a;",
+        "dex": "classes3.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.zclips.ui.ZClipsGlobalViewModel$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zclips/ui/ZClipsGlobalViewModel$emitUIEvent$1;",
+        "dex": "classes3.dex",
+        "fields": 3,
+        "methods": 5,
+        "name": "us.zoom.zclips.ui.ZClipsGlobalViewModel$emitUIEvent$1",
+        "superclass": "kotlin.coroutines.jvm.internal.SuspendLambda"
+      },
+      {
+        "access": [
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zclips/ui/ZClipsGlobalViewModel$onRequestExit$1;",
+        "dex": "classes3.dex",
+        "fields": 3,
+        "methods": 5,
+        "name": "us.zoom.zclips.ui.ZClipsGlobalViewModel$onRequestExit$1",
+        "superclass": "kotlin.coroutines.jvm.internal.SuspendLambda"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zclips/ui/ZClipsMainActivity;",
+        "dex": "classes3.dex",
+        "fields": 8,
+        "methods": 30,
+        "name": "us.zoom.zclips.ui.ZClipsMainActivity",
+        "superclass": "us.zoom.zclips.ui.ZClipsPIPActivity"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zclips/ui/ZClipsMainActivity$a;",
+        "dex": "classes3.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.zclips.ui.ZClipsMainActivity$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zclips/ui/ZClipsMainActivity$registerEvents$1;",
+        "dex": "classes3.dex",
+        "fields": 2,
+        "methods": 5,
+        "name": "us.zoom.zclips.ui.ZClipsMainActivity$registerEvents$1",
+        "superclass": "kotlin.coroutines.jvm.internal.SuspendLambda"
+      },
+      {
+        "access": [
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zclips/ui/ZClipsMainActivity$registerEvents$1$1;",
+        "dex": "classes3.dex",
+        "fields": 2,
+        "methods": 5,
+        "name": "us.zoom.zclips.ui.ZClipsMainActivity$registerEvents$1$1",
+        "superclass": "kotlin.coroutines.jvm.internal.SuspendLambda"
+      },
+      {
+        "access": [
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zclips/ui/ZClipsMainActivity$registerEvents$1$1$a;",
+        "dex": "classes3.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "us.zoom.zclips.ui.ZClipsMainActivity$registerEvents$1$1$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zclips/ui/ZClipsMainNavPage;",
+        "dex": "classes3.dex",
+        "fields": 8,
+        "methods": 35,
+        "name": "us.zoom.zclips.ui.ZClipsMainNavPage",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zclips/ui/ZClipsMainNavPage$MainPage$2$1;",
+        "dex": "classes3.dex",
+        "fields": 3,
+        "methods": 5,
+        "name": "us.zoom.zclips.ui.ZClipsMainNavPage$MainPage$2$1",
+        "superclass": "kotlin.coroutines.jvm.internal.SuspendLambda"
+      },
+      {
+        "access": [
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zclips/ui/ZClipsMainNavPage$MainPage$2$1$a;",
+        "dex": "classes3.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "us.zoom.zclips.ui.ZClipsMainNavPage$MainPage$2$1$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zclips/ui/ZClipsMainNavPage$a;",
+        "dex": "classes3.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.zclips.ui.ZClipsMainNavPage$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zclips/ui/ZClipsMainNavPage$b;",
+        "dex": "classes3.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zclips.ui.ZClipsMainNavPage$b",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zclips/ui/ZClipsMainNavPage$c;",
+        "dex": "classes3.dex",
+        "fields": 3,
+        "methods": 2,
+        "name": "us.zoom.zclips.ui.ZClipsMainNavPage$c",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zclips/ui/ZClipsMainNavPageController;",
+        "dex": "classes3.dex",
+        "fields": 16,
+        "methods": 31,
+        "name": "us.zoom.zclips.ui.ZClipsMainNavPageController",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zclips/ui/ZClipsMainNavPageController$a;",
+        "dex": "classes3.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.zclips.ui.ZClipsMainNavPageController$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zclips/ui/ZClipsMainNavPageController$b;",
+        "dex": "classes3.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "us.zoom.zclips.ui.ZClipsMainNavPageController$b",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zclips/ui/ZClipsMainNavPageController$subscribeInternalEvents$1;",
+        "dex": "classes3.dex",
+        "fields": 3,
+        "methods": 5,
+        "name": "us.zoom.zclips.ui.ZClipsMainNavPageController$subscribeInternalEvents$1",
+        "superclass": "kotlin.coroutines.jvm.internal.SuspendLambda"
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "descriptor": "Lus/zoom/zclips/ui/ZClipsPIPActivity;",
+        "dex": "classes3.dex",
+        "fields": 7,
+        "methods": 14,
+        "name": "us.zoom.zclips.ui.ZClipsPIPActivity",
+        "superclass": "us.zoom.uicommon.activity.ZMActivity"
+      },
+      {
+        "access": [
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zclips/ui/ZClipsPIPActivity$DisplayListener;",
+        "dex": "classes3.dex",
+        "fields": 1,
+        "methods": 4,
+        "name": "us.zoom.zclips.ui.ZClipsPIPActivity$DisplayListener",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zclips/ui/ZClipsPIPActivity$DisplayListener$onDisplayChanged$1;",
+        "dex": "classes3.dex",
+        "fields": 2,
+        "methods": 5,
+        "name": "us.zoom.zclips.ui.ZClipsPIPActivity$DisplayListener$onDisplayChanged$1",
+        "superclass": "kotlin.coroutines.jvm.internal.SuspendLambda"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zclips/ui/ZClipsPIPActivity$a;",
+        "dex": "classes3.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.zclips.ui.ZClipsPIPActivity$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zclips/ui/ZClipsPIPActivity$onDefaultDisplaySizeChanged$1;",
+        "dex": "classes3.dex",
+        "fields": 2,
+        "methods": 5,
+        "name": "us.zoom.zclips.ui.ZClipsPIPActivity$onDefaultDisplaySizeChanged$1",
+        "superclass": "kotlin.coroutines.jvm.internal.SuspendLambda"
+      },
+      {
+        "access": [
+          "public",
+          "interface",
+          "abstract"
+        ],
+        "descriptor": "Lus/zoom/zclips/ui/a;",
+        "dex": "classes3.dex",
+        "fields": 0,
+        "methods": 17,
+        "name": "us.zoom.zclips.ui.a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "interface",
+          "abstract"
+        ],
+        "descriptor": "Lus/zoom/zclips/ui/b;",
+        "dex": "classes3.dex",
+        "fields": 0,
+        "methods": 9,
+        "name": "us.zoom.zclips.ui.b",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zclips/ui/c;",
+        "dex": "classes3.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zclips.ui.c",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zclips/ui/d;",
+        "dex": "classes3.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zclips.ui.d",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zclips/ui/e;",
+        "dex": "classes3.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zclips.ui.e",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zclips/ui/f;",
+        "dex": "classes3.dex",
+        "fields": 6,
+        "methods": 19,
+        "name": "us.zoom.zclips.ui.f",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zclips/ui/g;",
+        "dex": "classes3.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zclips.ui.g",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zclips/ui/h;",
+        "dex": "classes3.dex",
+        "fields": 2,
+        "methods": 2,
+        "name": "us.zoom.zclips.ui.h",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zclips/ui/i;",
+        "dex": "classes3.dex",
+        "fields": 2,
+        "methods": 2,
+        "name": "us.zoom.zclips.ui.i",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zclips/ui/j;",
+        "dex": "classes3.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zclips.ui.j",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zclips/ui/k;",
+        "dex": "classes3.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zclips.ui.k",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zclips/ui/l;",
+        "dex": "classes3.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zclips.ui.l",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zclips/ui/m;",
+        "dex": "classes3.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zclips.ui.m",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zclips/ui/n;",
+        "dex": "classes3.dex",
+        "fields": 8,
+        "methods": 23,
+        "name": "us.zoom.zclips.ui.n",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "enum"
+        ],
+        "descriptor": "Lus/zoom/zclips/ui/recording/ResetEffectType;",
+        "dex": "classes3.dex",
+        "fields": 4,
+        "methods": 6,
+        "name": "us.zoom.zclips.ui.recording.ResetEffectType",
+        "superclass": "java.lang.Enum"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "enum"
+        ],
+        "descriptor": "Lus/zoom/zclips/ui/recording/ZClipsFilterVisualMode;",
+        "dex": "classes3.dex",
+        "fields": 5,
+        "methods": 6,
+        "name": "us.zoom.zclips.ui.recording.ZClipsFilterVisualMode",
+        "superclass": "java.lang.Enum"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zclips/ui/recording/ZClipsRecordingPage;",
+        "dex": "classes3.dex",
+        "fields": 17,
+        "methods": 143,
+        "name": "us.zoom.zclips.ui.recording.ZClipsRecordingPage",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zclips/ui/recording/ZClipsRecordingPage$MainPage$12$1;",
+        "dex": "classes3.dex",
+        "fields": 4,
+        "methods": 5,
+        "name": "us.zoom.zclips.ui.recording.ZClipsRecordingPage$MainPage$12$1",
+        "superclass": "kotlin.coroutines.jvm.internal.SuspendLambda"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zclips/ui/recording/ZClipsRecordingPage$a;",
+        "dex": "classes3.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.zclips.ui.recording.ZClipsRecordingPage$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zclips/ui/recording/ZClipsRecordingPage$b;",
+        "dex": "classes3.dex",
+        "fields": 1,
+        "methods": 5,
+        "name": "us.zoom.zclips.ui.recording.ZClipsRecordingPage$b",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zclips/ui/recording/ZClipsRecordingPage$registerEvents$1;",
+        "dex": "classes3.dex",
+        "fields": 2,
+        "methods": 5,
+        "name": "us.zoom.zclips.ui.recording.ZClipsRecordingPage$registerEvents$1",
+        "superclass": "kotlin.coroutines.jvm.internal.SuspendLambda"
+      },
+      {
+        "access": [
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zclips/ui/recording/ZClipsRecordingPage$registerEvents$1$1;",
+        "dex": "classes3.dex",
+        "fields": 2,
+        "methods": 5,
+        "name": "us.zoom.zclips.ui.recording.ZClipsRecordingPage$registerEvents$1$1",
+        "superclass": "kotlin.coroutines.jvm.internal.SuspendLambda"
+      },
+      {
+        "access": [
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zclips/ui/recording/ZClipsRecordingPage$registerEvents$1$1$a;",
+        "dex": "classes3.dex",
+        "fields": 1,
+        "methods": 7,
+        "name": "us.zoom.zclips.ui.recording.ZClipsRecordingPage$registerEvents$1$1$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zclips/ui/recording/ZClipsRecordingPage$runWhenStarted$1;",
+        "dex": "classes3.dex",
+        "fields": 11,
+        "methods": 5,
+        "name": "us.zoom.zclips.ui.recording.ZClipsRecordingPage$runWhenStarted$1",
+        "superclass": "kotlin.coroutines.jvm.internal.SuspendLambda"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zclips/ui/recording/ZClipsRecordingPage$runWhenStarted$1$a;",
+        "dex": "classes3.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zclips.ui.recording.ZClipsRecordingPage$runWhenStarted$1$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zclips/ui/recording/ZClipsRecordingPageController;",
+        "dex": "classes3.dex",
+        "fields": 72,
+        "methods": 131,
+        "name": "us.zoom.zclips.ui.recording.ZClipsRecordingPageController",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zclips/ui/recording/ZClipsRecordingPageController$a;",
+        "dex": "classes3.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.zclips.ui.recording.ZClipsRecordingPageController$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zclips/ui/recording/ZClipsRecordingPageController$b;",
+        "dex": "classes3.dex",
+        "fields": 1,
+        "methods": 6,
+        "name": "us.zoom.zclips.ui.recording.ZClipsRecordingPageController$b",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zclips/ui/recording/ZClipsRecordingPageController$c;",
+        "dex": "classes3.dex",
+        "fields": 2,
+        "methods": 3,
+        "name": "us.zoom.zclips.ui.recording.ZClipsRecordingPageController$c",
+        "superclass": "android.os.CountDownTimer"
+      },
+      {
+        "access": [
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zclips/ui/recording/ZClipsRecordingPageController$checkRestartRecording$1;",
+        "dex": "classes3.dex",
+        "fields": 2,
+        "methods": 5,
+        "name": "us.zoom.zclips.ui.recording.ZClipsRecordingPageController$checkRestartRecording$1",
+        "superclass": "kotlin.coroutines.jvm.internal.SuspendLambda"
+      },
+      {
+        "access": [
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zclips/ui/recording/ZClipsRecordingPageController$d;",
+        "dex": "classes3.dex",
+        "fields": 1,
+        "methods": 9,
+        "name": "us.zoom.zclips.ui.recording.ZClipsRecordingPageController$d",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zclips/ui/recording/ZClipsRecordingPageController$e;",
+        "dex": "classes3.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zclips.ui.recording.ZClipsRecordingPageController$e",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zclips/ui/recording/ZClipsRecordingPageController$emitUIEvent$1;",
+        "dex": "classes3.dex",
+        "fields": 3,
+        "methods": 5,
+        "name": "us.zoom.zclips.ui.recording.ZClipsRecordingPageController$emitUIEvent$1",
+        "superclass": "kotlin.coroutines.jvm.internal.SuspendLambda"
+      },
+      {
+        "access": [
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zclips/ui/recording/ZClipsRecordingPageController$f;",
+        "dex": "classes3.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "us.zoom.zclips.ui.recording.ZClipsRecordingPageController$f",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zclips/ui/recording/ZClipsRecordingPageController$g;",
+        "dex": "classes3.dex",
+        "fields": 2,
+        "methods": 1,
+        "name": "us.zoom.zclips.ui.recording.ZClipsRecordingPageController$g",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zclips/ui/recording/ZClipsRecordingPageController$onRequestExitAndKillProcess$1;",
+        "dex": "classes3.dex",
+        "fields": 2,
+        "methods": 5,
+        "name": "us.zoom.zclips.ui.recording.ZClipsRecordingPageController$onRequestExitAndKillProcess$1",
+        "superclass": "kotlin.coroutines.jvm.internal.SuspendLambda"
+      },
+      {
+        "access": [
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zclips/ui/recording/ZClipsRecordingPageController$startRecordingTimer$1;",
+        "dex": "classes3.dex",
+        "fields": 3,
+        "methods": 5,
+        "name": "us.zoom.zclips.ui.recording.ZClipsRecordingPageController$startRecordingTimer$1",
+        "superclass": "kotlin.coroutines.jvm.internal.SuspendLambda"
+      },
+      {
+        "access": [
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zclips/ui/recording/ZClipsRecordingPageController$startRecordingTimer$1$1;",
+        "dex": "classes3.dex",
+        "fields": 3,
+        "methods": 5,
+        "name": "us.zoom.zclips.ui.recording.ZClipsRecordingPageController$startRecordingTimer$1$1",
+        "superclass": "kotlin.coroutines.jvm.internal.SuspendLambda"
+      },
+      {
+        "access": [
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zclips/ui/recording/ZClipsRecordingPageController$startRecordingTimer$1$1$1;",
+        "dex": "classes3.dex",
+        "fields": 7,
+        "methods": 5,
+        "name": "us.zoom.zclips.ui.recording.ZClipsRecordingPageController$startRecordingTimer$1$1$1",
+        "superclass": "kotlin.coroutines.jvm.internal.SuspendLambda"
+      },
+      {
+        "access": [
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zclips/ui/recording/ZClipsRecordingPageController$startRecordingTimer$1$1$1$1;",
+        "dex": "classes3.dex",
+        "fields": 2,
+        "methods": 5,
+        "name": "us.zoom.zclips.ui.recording.ZClipsRecordingPageController$startRecordingTimer$1$1$1$1",
+        "superclass": "kotlin.coroutines.jvm.internal.SuspendLambda"
+      },
+      {
+        "access": [
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zclips/ui/recording/ZClipsRecordingPageController$startRecordingTimer$1$1$1$2;",
+        "dex": "classes3.dex",
+        "fields": 2,
+        "methods": 5,
+        "name": "us.zoom.zclips.ui.recording.ZClipsRecordingPageController$startRecordingTimer$1$1$1$2",
+        "superclass": "kotlin.coroutines.jvm.internal.SuspendLambda"
+      },
+      {
+        "access": [
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zclips/ui/recording/ZClipsRecordingPageController$startRecordingTimer$1$1$a;",
+        "dex": "classes3.dex",
+        "fields": 1,
+        "methods": 3,
+        "name": "us.zoom.zclips.ui.recording.ZClipsRecordingPageController$startRecordingTimer$1$1$a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zclips/ui/recording/ZClipsRecordingPageController$startRecordingTimer$1$1$invokeSuspend$$inlined$map$1;",
+        "dex": "classes3.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zclips.ui.recording.ZClipsRecordingPageController$startRecordingTimer$1$1$invokeSuspend$$inlined$map$1",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zclips/ui/recording/ZClipsRecordingPageController$startRecordingTimer$1$1$invokeSuspend$$inlined$map$1$2;",
+        "dex": "classes3.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zclips.ui.recording.ZClipsRecordingPageController$startRecordingTimer$1$1$invokeSuspend$$inlined$map$1$2",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zclips/ui/recording/ZClipsRecordingPageController$startRecordingTimer$1$1$invokeSuspend$$inlined$map$1$2$1;",
+        "dex": "classes3.dex",
+        "fields": 8,
+        "methods": 2,
+        "name": "us.zoom.zclips.ui.recording.ZClipsRecordingPageController$startRecordingTimer$1$1$invokeSuspend$$inlined$map$1$2$1",
+        "superclass": "kotlin.coroutines.jvm.internal.ContinuationImpl"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zclips/ui/recording/a;",
+        "dex": "classes3.dex",
+        "fields": 0,
+        "methods": 2,
+        "name": "us.zoom.zclips.ui.recording.a",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zclips/ui/recording/a0;",
+        "dex": "classes3.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zclips.ui.recording.a0",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zclips/ui/recording/a1;",
+        "dex": "classes3.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zclips.ui.recording.a1",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final"
+        ],
+        "descriptor": "Lus/zoom/zclips/ui/recording/b;",
+        "dex": "classes3.dex",
+        "fields": 2,
+        "methods": 5,
+        "name": "us.zoom.zclips.ui.recording.b",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zclips/ui/recording/b0;",
+        "dex": "classes3.dex",
+        "fields": 10,
+        "methods": 2,
+        "name": "us.zoom.zclips.ui.recording.b0",
+        "superclass": "java.lang.Object"
+      },
+      {
+        "access": [
+          "public",
+          "final",
+          "synthetic"
+        ],
+        "descriptor": "Lus/zoom/zclips/ui/recording/b1;",
+        "dex": "classes3.dex",
+        "fields": 1,
+        "methods": 2,
+        "name": "us.zoom.zclips.ui.recording.b1",
+        "superclass": "java.lang.Object"
+      }
+    ],
+    "classes_total": 107609,
+    "dex_files": [
+      "classes.dex",
+      "classes2.dex",
+      "classes3.dex",
+      "classes4.dex",
+      "classes5.dex",
+      "classes6.dex",
+      "classes7.dex",
+      "classes8.dex",
+      "classes9.dex",
+      "classes10.dex",
+      "classes11.dex",
+      "classes12.dex",
+      "classes13.dex",
+      "classes14.dex",
+      "classes15.dex"
+    ],
+    "matches": 461,
+    "query": "us.zoom.zclips"
+  },
+  "summary": "461 of 107609 classes match \"us.zoom.zclips\" in 15 DEX file(s); showing 150.",
+  "confidence": "observed",
+  "authority": "original-files",
+  "environment": {
+    "clean_room": false,
+    "engine": "builtin",
+    "engine_version": "0.5.0",
+    "host": "windows-x86_64"
+  },
+  "limitations": [],
+  "coverage": {
+    "status": "partial",
+    "examined": 150,
+    "total": 461,
+    "next_offset": 150
+  },
+  "locations": [
+    {
+      "kind": "path",
+      "value": "C:\\Zoom-Rust\\Zoom-APK\\base.apk"
+    }
+  ],
+  "links": []
+}

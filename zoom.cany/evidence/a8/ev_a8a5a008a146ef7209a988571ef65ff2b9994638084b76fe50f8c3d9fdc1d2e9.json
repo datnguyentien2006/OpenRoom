@@ -1,0 +1,569 @@
+{
+  "id": "ev_a8a5a008a146ef7209a988571ef65ff2b9994638084b76fe50f8c3d9fdc1d2e9",
+  "subject": {
+    "kind": "apk",
+    "sha256": "cf02c3f65de432ddced6a67125c0cb82452e6869cc58757ea5e6a181217b0cb2",
+    "name": "base.apk"
+  },
+  "operation": "android_class_show",
+  "params": {
+    "class_name": "com.zipow.videobox.ConfService",
+    "path": "C:\\Zoom-Rust\\Zoom-APK\\base.apk"
+  },
+  "result": {
+    "access": [
+      "public"
+    ],
+    "annotations": [],
+    "descriptor": "Lcom/zipow/videobox/ConfService;",
+    "dex": "classes.dex",
+    "fields": [
+      {
+        "access": [
+          "public",
+          "static",
+          "final"
+        ],
+        "kind": "static",
+        "name": "A",
+        "reference": "Lcom/zipow/videobox/ConfService;->A:Ljava/lang/String;",
+        "type": "java.lang.String"
+      },
+      {
+        "access": [
+          "public",
+          "static",
+          "final"
+        ],
+        "kind": "static",
+        "name": "B",
+        "reference": "Lcom/zipow/videobox/ConfService;->B:Ljava/lang/String;",
+        "type": "java.lang.String"
+      },
+      {
+        "access": [
+          "public",
+          "static",
+          "final"
+        ],
+        "kind": "static",
+        "name": "C",
+        "reference": "Lcom/zipow/videobox/ConfService;->C:Ljava/lang/String;",
+        "type": "java.lang.String"
+      },
+      {
+        "access": [
+          "public",
+          "static",
+          "final"
+        ],
+        "kind": "static",
+        "name": "H",
+        "reference": "Lcom/zipow/videobox/ConfService;->H:Ljava/lang/String;",
+        "type": "java.lang.String"
+      },
+      {
+        "access": [
+          "public",
+          "static",
+          "final"
+        ],
+        "kind": "static",
+        "name": "L",
+        "reference": "Lcom/zipow/videobox/ConfService;->L:Ljava/lang/String;",
+        "type": "java.lang.String"
+      },
+      {
+        "access": [
+          "public",
+          "static",
+          "final"
+        ],
+        "kind": "static",
+        "name": "M",
+        "reference": "Lcom/zipow/videobox/ConfService;->M:Ljava/lang/String;",
+        "type": "java.lang.String"
+      },
+      {
+        "access": [
+          "private",
+          "static",
+          "final"
+        ],
+        "kind": "static",
+        "name": "d",
+        "reference": "Lcom/zipow/videobox/ConfService;->d:Ljava/lang/String;",
+        "type": "java.lang.String"
+      },
+      {
+        "access": [
+          "public",
+          "static",
+          "final"
+        ],
+        "kind": "static",
+        "name": "e",
+        "reference": "Lcom/zipow/videobox/ConfService;->e:I",
+        "type": "int"
+      },
+      {
+        "access": [
+          "public",
+          "static",
+          "final"
+        ],
+        "kind": "static",
+        "name": "f",
+        "reference": "Lcom/zipow/videobox/ConfService;->f:I",
+        "type": "int"
+      },
+      {
+        "access": [
+          "public",
+          "static",
+          "final"
+        ],
+        "kind": "static",
+        "name": "g",
+        "reference": "Lcom/zipow/videobox/ConfService;->g:I",
+        "type": "int"
+      },
+      {
+        "access": [
+          "public",
+          "static",
+          "final"
+        ],
+        "kind": "static",
+        "name": "i",
+        "reference": "Lcom/zipow/videobox/ConfService;->i:I",
+        "type": "int"
+      },
+      {
+        "access": [
+          "public",
+          "static",
+          "final"
+        ],
+        "kind": "static",
+        "name": "j",
+        "reference": "Lcom/zipow/videobox/ConfService;->j:I",
+        "type": "int"
+      },
+      {
+        "access": [
+          "public",
+          "static",
+          "final"
+        ],
+        "kind": "static",
+        "name": "o",
+        "reference": "Lcom/zipow/videobox/ConfService;->o:I",
+        "type": "int"
+      },
+      {
+        "access": [
+          "public",
+          "static",
+          "final"
+        ],
+        "kind": "static",
+        "name": "p",
+        "reference": "Lcom/zipow/videobox/ConfService;->p:I",
+        "type": "int"
+      },
+      {
+        "access": [
+          "public",
+          "static",
+          "final"
+        ],
+        "kind": "static",
+        "name": "r",
+        "reference": "Lcom/zipow/videobox/ConfService;->r:I",
+        "type": "int"
+      },
+      {
+        "access": [
+          "public",
+          "static",
+          "final"
+        ],
+        "kind": "static",
+        "name": "u",
+        "reference": "Lcom/zipow/videobox/ConfService;->u:Ljava/lang/String;",
+        "type": "java.lang.String"
+      },
+      {
+        "access": [
+          "public",
+          "static",
+          "final"
+        ],
+        "kind": "static",
+        "name": "v",
+        "reference": "Lcom/zipow/videobox/ConfService;->v:Ljava/lang/String;",
+        "type": "java.lang.String"
+      },
+      {
+        "access": [
+          "public",
+          "static",
+          "final"
+        ],
+        "kind": "static",
+        "name": "w",
+        "reference": "Lcom/zipow/videobox/ConfService;->w:Ljava/lang/String;",
+        "type": "java.lang.String"
+      },
+      {
+        "access": [
+          "public",
+          "static",
+          "final"
+        ],
+        "kind": "static",
+        "name": "x",
+        "reference": "Lcom/zipow/videobox/ConfService;->x:Ljava/lang/String;",
+        "type": "java.lang.String"
+      },
+      {
+        "access": [
+          "public",
+          "static",
+          "final"
+        ],
+        "kind": "static",
+        "name": "y",
+        "reference": "Lcom/zipow/videobox/ConfService;->y:Ljava/lang/String;",
+        "type": "java.lang.String"
+      },
+      {
+        "access": [
+          "public",
+          "static",
+          "final"
+        ],
+        "kind": "static",
+        "name": "z",
+        "reference": "Lcom/zipow/videobox/ConfService;->z:Ljava/lang/String;",
+        "type": "java.lang.String"
+      },
+      {
+        "access": [
+          "private"
+        ],
+        "kind": "instance",
+        "name": "c",
+        "reference": "Lcom/zipow/videobox/ConfService;->c:Z",
+        "type": "boolean"
+      }
+    ],
+    "interfaces": [],
+    "methods": [
+      {
+        "access": [
+          "public",
+          "constructor"
+        ],
+        "code_units": 7,
+        "kind": "direct",
+        "name": "<init>",
+        "overload_index": 0,
+        "reference": "Lcom/zipow/videobox/ConfService;-><init>()V",
+        "registers": 2,
+        "signature": "public void <init>()",
+        "try_blocks": 0
+      },
+      {
+        "access": [
+          "private"
+        ],
+        "code_units": 73,
+        "kind": "direct",
+        "name": "l",
+        "overload_index": 0,
+        "reference": "Lcom/zipow/videobox/ConfService;->l(Z)V",
+        "registers": 5,
+        "signature": "private void l(boolean)",
+        "try_blocks": 1
+      },
+      {
+        "access": [
+          "private"
+        ],
+        "code_units": 54,
+        "kind": "direct",
+        "name": "m",
+        "overload_index": 0,
+        "reference": "Lcom/zipow/videobox/ConfService;->m()V",
+        "registers": 4,
+        "signature": "private void m()",
+        "try_blocks": 1
+      },
+      {
+        "access": [
+          "private"
+        ],
+        "code_units": 86,
+        "kind": "direct",
+        "name": "n",
+        "overload_index": 0,
+        "reference": "Lcom/zipow/videobox/ConfService;->n(Landroid/content/Intent;)V",
+        "registers": 5,
+        "signature": "private void n(android.content.Intent)",
+        "try_blocks": 0
+      },
+      {
+        "access": [
+          "private"
+        ],
+        "code_units": 36,
+        "kind": "direct",
+        "name": "o",
+        "overload_index": 0,
+        "reference": "Lcom/zipow/videobox/ConfService;->o(Ljava/lang/String;)V",
+        "registers": 3,
+        "signature": "private void o(java.lang.String)",
+        "try_blocks": 1
+      },
+      {
+        "access": [
+          "private"
+        ],
+        "code_units": 26,
+        "kind": "direct",
+        "name": "q",
+        "overload_index": 0,
+        "reference": "Lcom/zipow/videobox/ConfService;->q(Z)V",
+        "registers": 4,
+        "signature": "private void q(boolean)",
+        "try_blocks": 0
+      },
+      {
+        "access": [
+          "private"
+        ],
+        "code_units": 2,
+        "kind": "direct",
+        "name": "s",
+        "overload_index": 0,
+        "reference": "Lcom/zipow/videobox/ConfService;->s()I",
+        "registers": 2,
+        "signature": "private int s()",
+        "try_blocks": 0
+      },
+      {
+        "access": [
+          "private"
+        ],
+        "code_units": 54,
+        "kind": "direct",
+        "name": "t",
+        "overload_index": 0,
+        "reference": "Lcom/zipow/videobox/ConfService;->t(Landroid/os/Bundle;)V",
+        "registers": 5,
+        "signature": "private void t(android.os.Bundle)",
+        "try_blocks": 0
+      },
+      {
+        "access": [
+          "private"
+        ],
+        "code_units": 153,
+        "kind": "direct",
+        "name": "u",
+        "overload_index": 0,
+        "reference": "Lcom/zipow/videobox/ConfService;->u(Landroid/content/ComponentName;)Z",
+        "registers": 5,
+        "signature": "private boolean u(android.content.ComponentName)",
+        "try_blocks": 0
+      },
+      {
+        "access": [
+          "private"
+        ],
+        "code_units": 27,
+        "kind": "direct",
+        "name": "v",
+        "overload_index": 0,
+        "reference": "Lcom/zipow/videobox/ConfService;->v(Landroid/os/Bundle;)V",
+        "registers": 5,
+        "signature": "private void v(android.os.Bundle)",
+        "try_blocks": 0
+      },
+      {
+        "access": [
+          "private"
+        ],
+        "code_units": 38,
+        "kind": "direct",
+        "name": "w",
+        "overload_index": 0,
+        "reference": "Lcom/zipow/videobox/ConfService;->w()V",
+        "registers": 3,
+        "signature": "private void w()",
+        "try_blocks": 2
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "code_units": 34,
+        "kind": "virtual",
+        "name": "k",
+        "overload_index": 0,
+        "reference": "Lcom/zipow/videobox/ConfService;->k(ILandroid/app/Notification;)V",
+        "registers": 5,
+        "signature": "public void k(int, android.app.Notification)",
+        "try_blocks": 1
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "code_units": 6,
+        "kind": "virtual",
+        "name": "onBind",
+        "overload_index": 0,
+        "reference": "Lcom/zipow/videobox/ConfService;->onBind(Landroid/content/Intent;)Landroid/os/IBinder;",
+        "registers": 2,
+        "signature": "public android.os.IBinder onBind(android.content.Intent)",
+        "try_blocks": 0
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "code_units": 79,
+        "kind": "virtual",
+        "name": "onCreate",
+        "overload_index": 0,
+        "reference": "Lcom/zipow/videobox/ConfService;->onCreate()V",
+        "registers": 7,
+        "signature": "public void onCreate()",
+        "try_blocks": 0
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "code_units": 21,
+        "kind": "virtual",
+        "name": "onDestroy",
+        "overload_index": 0,
+        "reference": "Lcom/zipow/videobox/ConfService;->onDestroy()V",
+        "registers": 3,
+        "signature": "public void onDestroy()",
+        "try_blocks": 0
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "code_units": 4,
+        "kind": "virtual",
+        "name": "onRebind",
+        "overload_index": 0,
+        "reference": "Lcom/zipow/videobox/ConfService;->onRebind(Landroid/content/Intent;)V",
+        "registers": 2,
+        "signature": "public void onRebind(android.content.Intent)",
+        "try_blocks": 0
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "code_units": 59,
+        "kind": "virtual",
+        "name": "onStartCommand",
+        "overload_index": 0,
+        "reference": "Lcom/zipow/videobox/ConfService;->onStartCommand(Landroid/content/Intent;II)I",
+        "registers": 8,
+        "signature": "public int onStartCommand(android.content.Intent, int, int)",
+        "try_blocks": 0
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "code_units": 25,
+        "kind": "virtual",
+        "name": "onTaskRemoved",
+        "overload_index": 0,
+        "reference": "Lcom/zipow/videobox/ConfService;->onTaskRemoved(Landroid/content/Intent;)V",
+        "registers": 2,
+        "signature": "public void onTaskRemoved(android.content.Intent)",
+        "try_blocks": 0
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "code_units": 5,
+        "kind": "virtual",
+        "name": "onUnbind",
+        "overload_index": 0,
+        "reference": "Lcom/zipow/videobox/ConfService;->onUnbind(Landroid/content/Intent;)Z",
+        "registers": 2,
+        "signature": "public boolean onUnbind(android.content.Intent)",
+        "try_blocks": 0
+      },
+      {
+        "access": [
+          "protected"
+        ],
+        "code_units": 23,
+        "kind": "virtual",
+        "name": "p",
+        "overload_index": 0,
+        "reference": "Lcom/zipow/videobox/ConfService;->p(Landroid/os/Bundle;)V",
+        "registers": 4,
+        "signature": "protected void p(android.os.Bundle)",
+        "try_blocks": 0
+      },
+      {
+        "access": [
+          "public"
+        ],
+        "code_units": 80,
+        "kind": "virtual",
+        "name": "r",
+        "overload_index": 0,
+        "reference": "Lcom/zipow/videobox/ConfService;->r()I",
+        "registers": 4,
+        "signature": "public int r()",
+        "try_blocks": 0
+      }
+    ],
+    "name": "com.zipow.videobox.ConfService",
+    "source_file": "ConfService.java",
+    "superclass": "Lcom/zipow/videobox/ZMBaseService;"
+  },
+  "summary": "com.zipow.videobox.ConfService (classes.dex) extends com.zipow.videobox.ZMBaseService: 22 fields, 21 methods, from ConfService.java.",
+  "confidence": "observed",
+  "authority": "original-files",
+  "environment": {
+    "clean_room": false,
+    "engine": "builtin",
+    "engine_version": "0.5.0",
+    "host": "windows-x86_64"
+  },
+  "limitations": [],
+  "coverage": {
+    "status": "complete",
+    "examined": 1,
+    "total": 1
+  },
+  "locations": [
+    {
+      "kind": "path",
+      "value": "C:\\Zoom-Rust\\Zoom-APK\\base.apk"
+    },
+    {
+      "kind": "class",
+      "value": "Lcom/zipow/videobox/ConfService;"
+    }
+  ],
+  "links": []
+}
