@@ -205,6 +205,205 @@ async fn register_login_rooms_and_ws_walk_the_browser_path() {
 }
 
 #[tokio::test]
+async fn moderation_is_enforced_over_http_and_fans_out() {
+    let server = spawn_server().await;
+    let (host_client, host_cookie) = register(&server.base, "hostuser").await;
+    let room: serde_json::Value = host_client
+        .post(format!("{}/api/rooms", server.base))
+        .header("cookie", &host_cookie)
+        .json(&json!({ "passcode": "" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let room_id = room["room_id"].as_str().unwrap().to_string();
+    let ws_url = format!(
+        "{}/api/rooms/{room_id}/ws",
+        server.base.replace("http", "ws")
+    );
+
+    let mut host_ws = connect_ws(&ws_url, &host_cookie).await.unwrap();
+    assert_eq!(next_json(&mut host_ws).await["you"]["role"], "host");
+
+    let (guest_client, guest_cookie) = register(&server.base, "guestuser").await;
+    let mut guest_ws = connect_ws(&ws_url, &guest_cookie).await.unwrap();
+    assert_eq!(next_json(&mut guest_ws).await["you"]["role"], "guest");
+    // The host learns about the guest.
+    assert_eq!(next_json(&mut host_ws).await["type"], "peer_joined");
+
+    // A guest may not lock the room, and the refusal names the rule.
+    let denied = guest_client
+        .post(format!("{}/api/rooms/{room_id}/lock", server.base))
+        .header("cookie", &guest_cookie)
+        .json(&json!({ "locked": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), 403);
+    let body: serde_json::Value = denied.json().await.unwrap();
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap()
+            .contains("not permitted: lock"),
+        "unexpected refusal: {body}"
+    );
+
+    // The host may; the room hears it.
+    let locked = host_client
+        .post(format!("{}/api/rooms/{room_id}/lock", server.base))
+        .header("cookie", &host_cookie)
+        .json(&json!({ "locked": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(locked.status(), 200);
+    let frame = next_of_type(&mut guest_ws, "room_locked").await;
+    assert_eq!(frame["locked"], true);
+
+    // A new account cannot enter a locked room.
+    let (_c3, cookie3) = register(&server.base, "latenew").await;
+    let refused = connect_ws(&ws_url, &cookie3).await;
+    assert!(
+        refused.is_err(),
+        "a locked room must refuse the upgrade for a newcomer"
+    );
+
+    // Mute: the guest's own client is told, with the roster's real state.
+    let muted = host_client
+        .post(format!("{}/api/rooms/{room_id}/mute", server.base))
+        .header("cookie", &host_cookie)
+        .json(&json!({ "user_id": "guestuser" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(muted.status(), 200);
+    let frame = next_of_type(&mut guest_ws, "media_state").await;
+    assert_eq!(frame["user_id"], "guestuser");
+    assert_eq!(frame["mic_muted"], true);
+
+    // Host transfer: the old host becomes a co-host and loses host-only power.
+    let transferred = host_client
+        .post(format!("{}/api/rooms/{room_id}/host", server.base))
+        .header("cookie", &host_cookie)
+        .json(&json!({ "user_id": "guestuser" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(transferred.status(), 200);
+    let _ = next_of_type(&mut host_ws, "role_changed").await;
+    let _ = next_of_type(&mut host_ws, "role_changed").await;
+
+    // The new host may appoint a co-host; the demoted old host may not.
+    let appointed = guest_client
+        .post(format!("{}/api/rooms/{room_id}/co-host", server.base))
+        .header("cookie", &guest_cookie)
+        .json(&json!({ "user_id": "hostuser", "co_host": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(appointed.status(), 200);
+    let denied = host_client
+        .post(format!("{}/api/rooms/{room_id}/co-host", server.base))
+        .header("cookie", &host_cookie)
+        .json(&json!({ "user_id": "guestuser", "co_host": false }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), 403, "a co-host cannot appoint co-hosts");
+
+    // Removal: the old host is told, and their socket closes.
+    let removed = guest_client
+        .post(format!("{}/api/rooms/{room_id}/remove", server.base))
+        .header("cookie", &guest_cookie)
+        .json(&json!({ "user_id": "hostuser" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(removed.status(), 200);
+    let frame = next_of_type(&mut host_ws, "removed").await;
+    assert_eq!(frame["room_id"], room_id);
+    let closed = tokio::time::timeout(Duration::from_secs(5), host_ws.next()).await;
+    assert!(
+        matches!(
+            closed,
+            // Clean close, or the connection torn down under the removed
+            // client. Either way the removed member is no longer connected.
+            Ok(None) | Ok(Some(Ok(Message::Close(_)))) | Ok(Some(Err(_)))
+        ),
+        "the removed member's socket must be closed, got {closed:?}"
+    );
+
+    // Room state is member-only: the removed ex-host now gets 403.
+    let state = host_client
+        .get(format!("{}/api/rooms/{room_id}/state", server.base))
+        .header("cookie", &host_cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(state.status(), 403);
+    let state: serde_json::Value = guest_client
+        .get(format!("{}/api/rooms/{room_id}/state", server.base))
+        .header("cookie", &guest_cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(state["state"], "active");
+    assert_eq!(state["locked"], true);
+
+    server.shutdown.send(()).unwrap();
+}
+
+async fn connect_ws(
+    url: &str,
+    cookie: &str,
+) -> Result<
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
+    tokio_tungstenite::tungstenite::Error,
+> {
+    let mut req = url.into_client_request().unwrap();
+    req.headers_mut().insert("cookie", cookie.parse().unwrap());
+    tokio_tungstenite::connect_async(req)
+        .await
+        .map(|(ws, _resp)| ws)
+}
+
+async fn next_json<S>(ws: &mut S) -> serde_json::Value
+where
+    S: futures_util::Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin,
+{
+    let frame = tokio::time::timeout(Duration::from_secs(5), ws.next())
+        .await
+        .expect("a frame within 5s")
+        .expect("the socket is open")
+        .expect("a non-error frame");
+    match frame {
+        Message::Text(t) => serde_json::from_str(&t).unwrap(),
+        other => panic!("expected a text frame, got {other:?}"),
+    }
+}
+
+/// Drain frames until one has the wanted `type` (roster/role chatter in
+/// between is not the subject of the assertion).
+async fn next_of_type<S>(ws: &mut S, wanted: &str) -> serde_json::Value
+where
+    S: futures_util::Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin,
+{
+    for _ in 0..10 {
+        let frame = next_json(ws).await;
+        if frame["type"] == wanted {
+            return frame;
+        }
+    }
+    panic!("no {wanted:?} frame in 10 frames");
+}
+
+#[tokio::test]
 async fn wrong_passcode_never_upgrades_the_socket() {
     let server = spawn_server().await;
     let (client, cookie) = register(&server.base, "dave").await;
