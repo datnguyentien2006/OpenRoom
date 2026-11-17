@@ -35,6 +35,7 @@ pub fn router(app: AppShared) -> Router {
         .route("/api/rooms/{room_id}/lock", post(lock_room))
         .route("/api/rooms/{room_id}/mute", post(mute_member))
         .route("/api/rooms/{room_id}/remove", post(remove_member))
+        .route("/api/rooms/{room_id}/allow-back", post(allow_back_member))
         .route("/api/rooms/{room_id}/host", post(transfer_host))
         .route("/api/rooms/{room_id}/co-host", post(set_co_host))
         .route("/api/media/stats", get(media_stats))
@@ -469,6 +470,25 @@ async fn remove_member(
             app.media.drop_label(&body.user_id);
             Json(serde_json::json!({ "removed": body.user_id })).into_response()
         }
+        Err(e) => room_error(e),
+    }
+}
+
+/// Host-only. Clear a removal (ADR-0017): the user may join again. Nothing
+/// to fan out — the removed member's socket was closed at removal time and
+/// no other member's state changes.
+async fn allow_back_member(
+    State(app): State<AppShared>,
+    Path(room_id): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<TargetBody>,
+) -> Response {
+    let Some(user) = session_user(&app, &headers) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let target = UserId::new(body.user_id.clone());
+    match app.rooms.allow_back(&room_id, &user, &target) {
+        Ok(_) => Json(serde_json::json!({ "allowed_back": body.user_id })).into_response(),
         Err(e) => room_error(e),
     }
 }

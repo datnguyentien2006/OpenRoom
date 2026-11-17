@@ -363,6 +363,89 @@ async fn a_stop_and_restart_keeps_the_deadline_roles_and_lock() {
 }
 
 #[tokio::test]
+async fn a_removal_survives_a_restart_until_the_host_allows_back() {
+    let lab = Lab::new("removal");
+    let node = lab.start(0);
+    let client = wait_up(&node.base).await;
+    let a = register(&node.base, &client, "alice").await;
+    let _ = register(&node.base, &client, "bob").await;
+
+    let room: Value = client
+        .post(format!("{}/api/rooms", node.base))
+        .header("cookie", &a)
+        .json(&json!({ "passcode": "" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let room_id = room["room_id"].as_str().unwrap().to_string();
+    let ws_url = format!("{}/api/rooms/{room_id}/ws", node.base.replace("http", "ws"));
+
+    let mut alice = connect_ws(&ws_url, &a).await;
+    assert_eq!(next_json(&mut alice).await["you"]["role"], "host");
+    let b = login(&node.base, &client, "bob").await;
+    let mut bob = connect_ws(&ws_url, &b).await;
+    assert_eq!(next_json(&mut bob).await["you"]["role"], "guest");
+    let _ = next_json(&mut alice).await; // peer_joined
+
+    // The host removes bob; his socket is closed on the spot.
+    let removed = client
+        .post(format!("{}/api/rooms/{room_id}/remove", node.base))
+        .header("cookie", &a)
+        .json(&json!({ "user_id": "bob" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(removed.status(), 200);
+    // The removed socket is told why before it is closed; the room's
+    // peer_left fan-out may arrive first.
+    let mut saw_removed = false;
+    for _ in 0..5 {
+        let frame = next_json(&mut bob).await;
+        if frame["type"] == "removed" {
+            saw_removed = true;
+            break;
+        }
+    }
+    assert!(saw_removed, "the removed member must be told why");
+
+    drop(node); // the crash: no graceful shutdown, sockets just die
+    let node2 = lab.start(0);
+    let client2 = wait_up(&node2.base).await;
+    let a = login(&node2.base, &client2, "alice").await;
+    let b = login(&node2.base, &client2, "bob").await;
+    let ws_url2 = format!(
+        "{}/api/rooms/{room_id}/ws",
+        node2.base.replace("http", "ws")
+    );
+
+    // The tombstone was in the store: the removed member is still refused
+    // after the restart, before any socket is opened.
+    assert!(
+        try_connect_ws(&ws_url2, &b).await.is_err(),
+        "the removal must survive the restart (ADR-0017)"
+    );
+
+    // The host's explicit allow-back clears it, and bob rejoins as a guest.
+    let allowed = client2
+        .post(format!("{}/api/rooms/{room_id}/allow-back", node2.base))
+        .header("cookie", &a)
+        .json(&json!({ "user_id": "bob" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(allowed.status(), 200);
+    let mut bob = connect_ws(&ws_url2, &b).await;
+    assert_eq!(
+        next_json(&mut bob).await["you"]["role"],
+        "guest",
+        "allow-back after a restart must readmit"
+    );
+}
+
+#[tokio::test]
 async fn a_downtime_that_outlives_the_deadline_ends_the_room() {
     let lab = Lab::new("overdue");
     let node = lab.start(0);
