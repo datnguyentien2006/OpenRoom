@@ -1,0 +1,27 @@
+[package]
+name = "zoom-cli"
+description = "Zoom-Rust command-line surface: the `zoomd` server and the `zoom` client."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+zoom-json.workspace = true
+zoom-core.workspace = true
+zoom-proto.workspace = true
+zoom-client.workspace = true
+zoom-server.workspace = true
+zoom-transport.workspace = true
+
+[[bin]]
+name = "zoomd"
+path = "src/bin/zoomd.rs"
+
+[[bin]]
+name = "zoom"
+path = "src/bin/zoom.rs"
+
+[lib]
+name = "zoom_cli"
+path = "src/lib.rs"

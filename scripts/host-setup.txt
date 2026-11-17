@@ -1,0 +1,6 @@
+# Host, first session: open an account and start a meeting, then disconnect.
+# The meeting outlives the connection, which is what lets the guest join it
+# from a different process a moment later.
+register host@example.com "hunter2hunter2" --name Host
+start "Daily sync" --waiting-room off --require-passcode off --chat on
+meetings

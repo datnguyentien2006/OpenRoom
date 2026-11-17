@@ -1,0 +1,16 @@
+[package]
+name = "zoom-client"
+description = "Zoom-Rust client: drives the wire protocol with typed calls and an event queue."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+zoom-json.workspace = true
+zoom-core.workspace = true
+zoom-proto.workspace = true
+zoom-transport.workspace = true
+
+[dev-dependencies]
+zoom-server.workspace = true

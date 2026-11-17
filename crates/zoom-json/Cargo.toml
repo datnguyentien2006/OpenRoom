@@ -1,0 +1,11 @@
+[package]
+name = "zoom-json"
+description = "Minimal dependency-free JSON value, parser and writer for the Zoom-Rust wire protocol."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+name = "zoom_json"
+path = "src/lib.rs"
