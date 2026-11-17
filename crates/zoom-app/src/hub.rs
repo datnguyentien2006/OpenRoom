@@ -61,6 +61,24 @@ pub enum ServerMsg {
         mic_muted: bool,
         camera_off: bool,
     },
+    /// Host or co-host locked/unlocked the room.
+    RoomLocked {
+        locked: bool,
+    },
+    /// A participant's role changed (host transfer, co-host appointment).
+    RoleChanged {
+        user_id: String,
+        /// "host" | "cohost" | "guest"
+        role: String,
+    },
+    /// A moderator removed this member. The socket closes after it.
+    Removed {
+        room_id: String,
+    },
+    /// The server-side deadline is close (sent once).
+    ExpiryWarning {
+        minutes_left: u64,
+    },
     RoomEnded,
     Error {
         code: String,
@@ -125,6 +143,20 @@ impl Hub {
     /// Everyone in the room, no exceptions (room-end notices).
     pub fn broadcast_all(&self, room_id: &str, msg: ServerMsg) {
         self.broadcast(room_id, None, msg);
+    }
+
+    /// One member's channel, if they still have a live sink. Returns false
+    /// when they are not connected (a moderation action on someone whose
+    /// socket just died is not an error).
+    pub fn send_to(&self, room_id: &str, user_id: &str, msg: ServerMsg) -> bool {
+        let rooms = self.rooms.lock().unwrap();
+        let Some(room) = rooms.get(room_id) else {
+            return false;
+        };
+        match room.members.iter().find(|(u, _)| u == user_id) {
+            Some((_, tx)) => tx.send(msg).is_ok(),
+            None => false,
+        }
     }
 }
 
