@@ -14,8 +14,8 @@ use std::time::Duration;
 use serde::Deserialize;
 use zoom_app::auth::{AuthConfig, AuthService, JsonAccountStore, MemoryAccountStore};
 use zoom_app::entitle::EntitlementService;
-use zoom_app::hub::Hub;
-use zoom_app::rooms::RoomService;
+use zoom_app::hub::{Hub, ServerMsg};
+use zoom_app::rooms::{JsonRoomStore, RoomEvent, RoomService};
 use zoom_domain::entitle::{Entitlements, Limits, Plan, PlanId};
 use zoom_http::App;
 
@@ -67,6 +67,7 @@ struct FileConfig {
     auth: AuthCfg,
     entitlements: EntitlementsCfg,
     media: MediaCfg,
+    meetings: MeetingsCfg,
     /// Where account records live. Absent or "memory" = in-memory (restarts
     /// forget accounts); a path = the JSON file store.
     #[serde(default)]
@@ -76,6 +77,22 @@ struct FileConfig {
     /// a non-loopback origin). ADR-0012.
     #[serde(default)]
     tls: Option<TlsCfg>,
+}
+
+/// The server-side meeting clock and where room state lives.
+#[derive(Deserialize)]
+struct MeetingsCfg {
+    /// How often deadlines are checked. The ticker is the only place a meeting
+    /// ends without a request; keep it short enough that the deadline feels
+    /// exact and long enough not to wake the process for nothing.
+    tick_period_secs: u64,
+    /// Warn the room once when this much time is left.
+    expiry_warning_secs: u64,
+    /// Where room state lives. Absent or "memory" = in-process (a restart
+    /// forgets and therefore cannot enforce a deadline it no longer knows);
+    /// a path = the JSON store, restored at start.
+    #[serde(default)]
+    rooms: String,
 }
 
 #[derive(Deserialize)]
@@ -209,14 +226,24 @@ async fn serve(cfg: FileConfig) -> Result<(), String> {
     let media = zoom_media::spawn(advertise, cfg.media.port, media_cfg)
         .map_err(|e| format!("media bind :{}: {e}", cfg.media.port))?;
 
+    // Room state: the store decides whether a restart resumes the same
+    // meetings (and therefore the same deadlines) or forgets them.
+    let rooms = match cfg.meetings.rooms.as_str() {
+        "" | "memory" => RoomService::new(),
+        path => RoomService::with_store(std::sync::Arc::new(JsonRoomStore::new(path)))
+            .map_err(|e| format!("rooms {path:?}: {e}"))?,
+    };
+
     let app = Arc::new(App {
         auth: Arc::new(auth),
         entitle: Arc::new(entitle),
-        rooms: Arc::new(RoomService::new()),
+        rooms: Arc::new(rooms),
         hub: Hub::new(),
         media,
         web_dir,
     });
+
+    spawn_meeting_clock(&app, &cfg.meetings);
 
     tracing::info!(%listen, "zoomd up (http + ws + media)");
     let router = zoom_http::api::router(app);
@@ -264,4 +291,45 @@ fn auth_config(c: &AuthCfg) -> AuthConfig {
         user_id_min_len: c.user_id_min_len,
         user_id_max_len: c.user_id_max_len,
     }
+}
+
+/// The server-side meeting clock.
+///
+/// Deadlines are enforced by the service, not by a request arriving: a meeting
+/// that nobody touches must still end. The task is the only caller of
+/// [`zoom_app::rooms::RoomService::tick`], and it fans the resulting events out
+/// to the room's sockets — an expiry warning once, then the end.
+fn spawn_meeting_clock(app: &Arc<App>, cfg: &MeetingsCfg) {
+    let period = Duration::from_secs(cfg.tick_period_secs.max(1));
+    let warning = Duration::from_secs(cfg.expiry_warning_secs);
+    let app = Arc::clone(app);
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(period);
+        // A missed tick (process pause, debugger) must not become a burst of
+        // catch-up ticks: the deadline is absolute, so delaying is correct.
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticker.tick().await;
+            for event in app.rooms.tick(std::time::SystemTime::now(), warning) {
+                match event {
+                    RoomEvent::Ended { room_id, reason } => {
+                        tracing::info!(%room_id, ?reason, "meeting ended by the server clock");
+                        app.hub.broadcast_all(&room_id, ServerMsg::RoomEnded);
+                    }
+                    RoomEvent::ExpiryWarning {
+                        room_id,
+                        seconds_left,
+                    } => {
+                        app.hub.broadcast_all(
+                            &room_id,
+                            ServerMsg::ExpiryWarning {
+                                minutes_left: seconds_left.div_ceil(60),
+                            },
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
+    });
 }
