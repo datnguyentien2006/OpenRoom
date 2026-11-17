@@ -1,0 +1,34 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/zoom-json",
+    "crates/zoom-crypto",
+    "crates/zoom-core",
+    "crates/zoom-proto",
+    "crates/zoom-transport",
+    "crates/zoom-store",
+    "crates/zoom-server",
+    "crates/zoom-client",
+    "crates/zoom-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.70"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+zoom-json = { path = "crates/zoom-json" }
+zoom-crypto = { path = "crates/zoom-crypto" }
+zoom-core = { path = "crates/zoom-core" }
+zoom-proto = { path = "crates/zoom-proto" }
+zoom-transport = { path = "crates/zoom-transport" }
+zoom-store = { path = "crates/zoom-store" }
+zoom-server = { path = "crates/zoom-server" }
+zoom-client = { path = "crates/zoom-client" }
+zoom-cli = { path = "crates/zoom-cli" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
