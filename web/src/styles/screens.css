@@ -46,6 +46,13 @@
 
 /* -- pre-join --------------------------------------------------------------- */
 
+/* The mic/camera toggles need a visible button affordance on the card; the
+   "off" state keeps its own accent-soft/danger treatment. */
+#view-prejoin .toolbar .icon-btn:not([aria-pressed="true"]) {
+  background: var(--surface-2);
+  border-color: var(--border);
+}
+
 .prejoin {
   display: grid;
   gap: var(--sp-5);
@@ -129,6 +136,7 @@
   gap: var(--sp-3);
   padding: var(--sp-3);
   grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
   min-height: 0;
 }
 
@@ -147,13 +155,18 @@
   flex-direction: column;
   gap: var(--sp-3);
   min-height: 320px;
+  min-width: 0;
 }
 
 #tiles {
+  flex: 1 1 auto;
   display: grid;
   gap: var(--sp-2);
   grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
-  align-content: start;
+  /* The gallery owns the stage: rows share the available height so the tiles
+     fill the meeting area instead of stacking at the top of it. */
+  grid-auto-rows: 1fr;
+  min-height: 0;
 }
 
 /* One tile: a video, a name plate, and mute/off indicators. */
@@ -162,7 +175,6 @@
   background: var(--tile-bg);
   border-radius: var(--radius-sm);
   overflow: hidden;
-  aspect-ratio: 16 / 9;
   min-height: 0;
 }
 
@@ -216,11 +228,21 @@
 /* Speaker view: the highlighted tile owns the stage, the rest form a strip. */
 #tiles[data-layout="speaker"] {
   grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+  grid-template-rows: auto minmax(0, 1fr);
 }
 
-#tiles[data-layout="speaker"] > .tile.primary {
-  grid-column: 1 / -1;
+#tiles[data-layout="speaker"] > .tile {
   aspect-ratio: 16 / 9;
+}
+
+/* The primary is placed in the second row and fills the height left over, rather
+   than keeping a 16:9 box and leaving the bottom of the stage empty. Strip tiles
+   that overflow the first row wrap below it. */
+#tiles[data-layout="speaker"] > .tile.primary {
+  grid-row: 2;
+  grid-column: 1 / -1;
+  aspect-ratio: auto;
+  min-height: 0;
 }
 
 .stage-empty {
@@ -233,6 +255,17 @@
   border: 1px dashed var(--border-strong);
   border-radius: var(--radius);
   text-align: center;
+}
+
+/* With no tiles at all (capture failed, so not even a local one) the empty
+   gallery would still grow and push the prompt to the bottom of the stage; give
+   that space to the prompt so it sits in the middle. */
+.stage:has(#tiles:empty) > .stage-empty {
+  flex: 1 1 auto;
+}
+
+.stage:has(#tiles:empty) > #tiles {
+  flex: none;
 }
 
 .stage-empty svg {
