@@ -10,3 +10,7 @@
 //! rewrite.
 
 pub mod sfu;
+
+// The adapter-facing surface: everything zoomd/zoom-http need, without
+// importing str0m.
+pub use sfu::{spawn, Config, MediaHandle, MediaJob, Role, Stats};

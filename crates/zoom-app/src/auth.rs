@@ -231,6 +231,12 @@ impl AuthService {
         &self.cfg
     }
 
+    /// Fetch an account record (profile lookups; never exposes the hash
+    /// through the API — `Account`'s hash field is redacted by the domain).
+    pub fn account(&self, id: &UserId) -> Result<Option<Account>, StoreError> {
+        self.accounts.get(id)
+    }
+
     // -- accounts -----------------------------------------------------------
 
     /// Create an account and, in the same step, a logged-in session — the
