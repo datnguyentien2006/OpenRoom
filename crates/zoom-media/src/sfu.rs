@@ -1,4 +1,4 @@
-﻿//! The SFU: UDP in, payload-level forwarding out, one media thread.
+//! The SFU: UDP in, payload-level forwarding out, one media thread.
 //!
 //! Productised from the S1/S5 spikes (see docs/perf/s1-sfu-spike.md and
 //! docs/perf/s5-simulcast.md); every mechanism here was measured there, and
@@ -22,10 +22,10 @@ use std::time::{Duration, Instant};
 pub use str0m::change::{SdpAnswer, SdpOffer};
 
 use serde::Serialize;
-use str0m::bwe::{BweKind, Bitrate};
+use str0m::bwe::{Bitrate, BweKind};
+use str0m::format::CodecExtra;
 use str0m::media::{KeyframeRequestKind, MediaData, Mid, Rid};
 use str0m::net::{Protocol, Receive};
-use str0m::format::CodecExtra;
 use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc};
 
 /// The two spatial layers a publisher sends. The policy picks between them per
@@ -51,6 +51,11 @@ impl Layer {
 
     pub fn of_rid(rid: Rid) -> Option<Layer> {
         let s: &str = &rid;
+        Self::from_rid(s)
+    }
+
+    /// Parse the wire name (`q`/`h`) — the HTTP layer's spelling of a layer.
+    pub fn from_rid(s: &str) -> Option<Layer> {
         match s {
             Self::RID_LOW => Some(Layer::Low),
             Self::RID_HIGH => Some(Layer::High),
@@ -177,6 +182,18 @@ pub struct Route {
     /// Set when the layer changed: nothing is forwarded until a keyframe on the
     /// new layer arrives, otherwise the receiver decodes garbage.
     pub waiting_kf: bool,
+    /// A layer chosen by hand (host action / drill) instead of by the ranker.
+    /// Pinned routes are skipped by `apply_policy` until the session ends: a
+    /// quality choice that a 5 s tick silently reverses is not a choice.
+    pub pinned: bool,
+    /// Last time this route relayed a receiver's keyframe request upstream
+    /// (throttle: a frozen decoder sends PLIs in a burst, the encoder must not).
+    pub last_pli_at: Option<Instant>,
+    /// When the keyframe request for a pending layer switch was last issued.
+    /// `None` while `waiting_kf` means "due now". Requests are retried until a
+    /// keyframe actually arrives: one lost or too-early PLI must not strand the
+    /// receiver, because `waiting_kf` gates the route and nothing is forwarded.
+    pub kf_requested_at: Option<Instant>,
     pub sent_frames: u64,
     pub sent_bytes: u64,
     pub recv_frames: u64,
@@ -195,6 +212,9 @@ impl Route {
             audio_mid: None,
             layer: Layer::Low,
             waiting_kf: true,
+            pinned: false,
+            last_pli_at: None,
+            kf_requested_at: None,
             sent_frames: 0,
             sent_bytes: 0,
             recv_frames: 0,
@@ -288,6 +308,9 @@ pub struct SubStat {
     pub recv_bytes: u64,
     pub recv_gaps: u64,
     pub sent_frames: u64,
+    /// Frames dropped because a switch was pending and the frame was not the
+    /// awaited keyframe (proof the route actually gated on the new layer).
+    pub stalls: u64,
     pub sent_audio: u64,
     pub switches: u64,
     pub bwe_bps: u64,
@@ -333,6 +356,8 @@ pub struct Stats {
     pub cap_drops: u64,
     pub unaccepted_datagrams: u64,
     pub keyframe_requests: u64,
+    /// Of those, how many were relayed from a subscriber's own PLI/FIR.
+    pub keyframe_relayed: u64,
     pub skips: Skip,
     pub video_no_rid: u64,
     pub policy_ticks: u64,
@@ -385,6 +410,7 @@ pub struct Sfu {
     cap_drops: u64,
     unaccepted: u64,
     keyframe_requests: u64,
+    keyframe_relayed: u64,
     skips: Skip,
     video_no_rid: u64,
     policy_ticks: u64,
@@ -428,6 +454,7 @@ impl Sfu {
             cap_drops: 0,
             unaccepted: 0,
             keyframe_requests: 0,
+            keyframe_relayed: 0,
             skips: Skip::default(),
             video_no_rid: 0,
             policy_ticks: 0,
@@ -550,11 +577,14 @@ impl Sfu {
         }
     }
 
-    /// Force the layer of every route of one subscriber (by label): the
-    /// controlled version of what `apply_policy` does on a rank tick, used by
-    /// the browser test to switch a real Chrome encoder mid-stream. Same
-    /// semantics as a policy switch: mark `waiting_kf`, ask the publisher for a
-    /// keyframe on the new rid, and count both.
+    /// Force the layer of every route of one subscriber (by label) and pin it:
+    /// the controlled version of what `apply_policy` does on a rank tick, used
+    /// by the browser gate to switch a real Chrome encoder mid-stream and by a
+    /// future per-participant quality control. A pinned route is skipped by
+    /// `apply_policy`, so the forced layer holds until the session ends.
+    ///
+    /// Same semantics as a policy switch: mark `waiting_kf`, ask the publisher
+    /// for a keyframe on the new rid, and count both.
     pub fn force_layer(&mut self, sub_label: &str, want: Layer) -> Result<usize, String> {
         self.refresh_pub_ids();
         let mut jobs: Vec<(u64, Rid)> = Vec::new();
@@ -564,38 +594,81 @@ impl Sfu {
                 continue;
             }
             for r in c.routes.iter_mut() {
-                if r.layer == want {
+                if r.layer == want && r.pinned {
                     continue;
                 }
-                r.layer = want;
-                r.waiting_kf = true;
-                r.switches += 1;
-                self.switches_total += 1;
+                let moved = r.layer != want;
+                r.pinned = true;
                 changed += 1;
-                jobs.push((r.pub_id, want.rid()));
+                if moved {
+                    r.layer = want;
+                    r.waiting_kf = true;
+                    r.kf_requested_at = None;
+                    r.switches += 1;
+                    self.switches_total += 1;
+                    jobs.push((r.pub_id, want.rid()));
+                }
             }
         }
         if changed == 0 {
             return Err(format!(
-                "no route changed for sub {sub_label:?}: no routes, or already on {:?}",
+                "no route changed for sub {sub_label:?}: no routes, or already pinned to {:?}",
                 want.name()
             ));
         }
         for (pub_id, rid) in jobs {
-            if let Some(pi) = self.clients.iter().position(|c| c.id == pub_id) {
-                if let Some(mid) = self.clients[pi].pub_video {
-                    if let Some(mut w) = self.clients[pi].rtc.writer(mid) {
-                        if w.request_keyframe(Some(rid), KeyframeRequestKind::Pli).is_ok() {
-                            self.keyframe_requests += 1;
-                            // The PLI is queued inside the session; it only
-                            // leaves on the next poll.
-                            self.clients[pi].dirty = true;
-                        }
-                    }
+            self.pli(pub_id, rid);
+        }
+        Ok(changed)
+    }
+
+    /// Ask one publisher for a fresh keyframe on one layer (a PLI). The
+    /// request is queued inside the session; it only leaves on the next poll.
+    fn pli(&mut self, pub_id: u64, rid: Rid) {
+        let Some(pi) = self.clients.iter().position(|c| c.id == pub_id) else {
+            return;
+        };
+        let Some(mid) = self.clients[pi].pub_video else {
+            return;
+        };
+        let Some(mut w) = self.clients[pi].rtc.writer(mid) else {
+            return;
+        };
+        if w.request_keyframe(Some(rid), KeyframeRequestKind::Pli)
+            .is_ok()
+        {
+            self.keyframe_requests += 1;
+            self.clients[pi].dirty = true;
+        }
+    }
+
+    /// Re-issue keyframe requests for routes still waiting after a layer
+    /// switch. A PLI can be lost, or reach the encoder before that rid is ready
+    /// to produce one; because `waiting_kf` gates forwarding, an unanswered
+    /// request is a permanent stall with the receiver still receiving nothing.
+    /// Retried at most every 300 ms per route.
+    fn retry_keyframes(&mut self, now: Instant) {
+        let mut jobs: Vec<(u64, Rid)> = Vec::new();
+        for c in self.clients.iter_mut().filter(|c| c.role == Role::Sub) {
+            for r in c.routes.iter_mut() {
+                if !r.waiting_kf {
+                    continue;
+                }
+                let due = match r.kf_requested_at {
+                    None => true,
+                    Some(t) => now.saturating_duration_since(t) >= Duration::from_millis(300),
+                };
+                if due {
+                    r.kf_requested_at = Some(now);
+                    jobs.push((r.pub_id, r.layer.rid()));
                 }
             }
         }
-        Ok(changed)
+        for (pub_id, rid) in jobs {
+            if pub_id != 0 {
+                self.pli(pub_id, rid);
+            }
+        }
     }
 
     fn refresh_pub_ids(&mut self) {
@@ -684,9 +757,15 @@ impl Sfu {
     pub fn poll_all(&mut self) -> Instant {
         let now = Instant::now();
         self.refresh_pub_ids();
+        // Publishers marked dirty here leave the request on their next poll in
+        // this same pass.
+        self.retry_keyframes(now);
 
         let mut deadline = now + Duration::from_millis(5);
         let mut inbox: Vec<(u64, MediaData)> = Vec::new();
+        // Keyframe requests received from subscribers, relayed to the right
+        // publisher after the client loop (self.pli needs &mut self).
+        let mut kf_relay: Vec<(u64, Rid)> = Vec::new();
         let sock = self.socket.clone();
         let cap_bps = self.cfg.cap_bps;
         let pub_ids = &self.pub_ids;
@@ -729,119 +808,143 @@ impl Sfu {
                             break;
                         }
                         Ok(Output::Transmit(t)) => {
-                        // Only RTP is subject to the artificial cap: dropping
-                        // STUN/DTLS/RTCP would break the session instead of
-                        // congesting it. RTP's payload type is 0..=127, RTCP's
-                        // is 192..=223, so the second byte tells them apart.
-                        let is_rtp = t.contents.len() >= 12
-                            && (t.contents[0] >> 6) == 2
-                            && t.contents[1] < 128;
-                        let allow = if cap_bps == 0 || !is_rtp || c.role != Role::Sub {
-                            true
-                        } else {
-                            c.bucket.take(t.contents.len(), cap_bps, now)
-                        };
-                        if !allow {
-                            c.cap_drops += 1;
-                            capped += 1;
-                            continue;
-                        }
-                        let t_send = Instant::now();
-                        let sent = sock.send_to(&t.contents, t.destination);
-                        send_ns += t_send.elapsed().as_nanos() as u64;
-                        match sent {
-                            Ok(n) => {
-                                dg_out += 1;
-                                b_out += n as u64;
-                                transmits += 1;
-                            }
-                            Err(_) => drops += 1,
-                        }
-                    }
-                    Ok(Output::Event(e)) => match e {
-                        Event::MediaAdded(m) => {
-                            if c.role == Role::Pub {
-                                if m.kind.is_video() {
-                                    c.pub_video = Some(m.mid);
-                                } else {
-                                    c.pub_audio = Some(m.mid);
-                                }
-                                tracing::info!(
-                                    client = c.id,
-                                    label = %c.label,
-                                    mid = %m.mid,
-                                    video = m.kind.is_video(),
-                                    "publisher media added"
-                                );
-                            } else if m.kind.is_video() {
-                                let k = c.video_ords;
-                                c.video_ords += 1;
-                                let wanted = c.wanted.get(k).cloned().unwrap_or_default();
-                                let pub_id = pub_ids.get(&wanted).copied().unwrap_or(0);
-                                c.routes.push(Route::new(wanted, pub_id, m.mid));
+                            // Only RTP is subject to the artificial cap: dropping
+                            // STUN/DTLS/RTCP would break the session instead of
+                            // congesting it. RTP's payload type is 0..=127, RTCP's
+                            // is 192..=223, so the second byte tells them apart.
+                            let is_rtp = t.contents.len() >= 12
+                                && (t.contents[0] >> 6) == 2
+                                && t.contents[1] < 128;
+                            let allow = if cap_bps == 0 || !is_rtp || c.role != Role::Sub {
+                                true
                             } else {
-                                let k = c.audio_ords;
-                                c.audio_ords += 1;
-                                if let Some(r) = c.routes.get_mut(k) {
-                                    r.audio_mid = Some(m.mid);
-                                }
-                            }
-                        }
-                        Event::MediaData(d) => {
-                            if c.role == Role::Pub {
-                                if !d.contiguous {
-                                    c.pub_gaps_in += 1;
-                                }
-                                if c.pub_video == Some(d.mid) {
-                                    c.pub_video_frames += 1;
-                                } else if c.pub_audio == Some(d.mid) {
-                                    c.pub_audio_frames += 1;
-                                } else {
-                                    c.pub_unmatched_frames += 1;
-                                }
-                                c.pub_frames_in += 1;
-                                c.pub_bytes_in += d.data.len() as u64;
-                                inbox.push((c.id, d));
-                            } else if let Some(r) = c.route_by_mid(d.mid) {
-                                // What the receiver actually got.
-                                if d.mid == r.video_mid {
-                                    if !d.contiguous {
-                                        r.recv_gaps += 1;
-                                    }
-                                    r.recv_frames += 1;
-                                    r.recv_bytes += d.data.len() as u64;
-                                }
-                            }
-                        }
-                        Event::Connected => {
-                            c.connected = true;
-                            c.disconnected_at = None;
-                        }
-                        Event::EgressBitrateEstimate(kind) => {
-                            let bps = match kind {
-                                BweKind::Twcc(b) => b.as_u64(),
-                                BweKind::Remb(_, b) => b.as_u64(),
+                                c.bucket.take(t.contents.len(), cap_bps, now)
                             };
-                            c.bwe_bps = bps;
-                            c.bwe_events += 1;
-                            bwe_events += 1;
-                        }
-                        Event::IceConnectionStateChange(s) => {
-                            if s == IceConnectionState::Connected {
-                                c.disconnected_at = None;
-                            } else if s == IceConnectionState::Disconnected
-                                && c.disconnected_at.is_none()
-                            {
-                                c.disconnected_at = Some(Instant::now());
+                            if !allow {
+                                c.cap_drops += 1;
+                                capped += 1;
+                                continue;
+                            }
+                            let t_send = Instant::now();
+                            let sent = sock.send_to(&t.contents, t.destination);
+                            send_ns += t_send.elapsed().as_nanos() as u64;
+                            match sent {
+                                Ok(n) => {
+                                    dg_out += 1;
+                                    b_out += n as u64;
+                                    transmits += 1;
+                                }
+                                Err(_) => drops += 1,
                             }
                         }
-                        _ => {}
-                    },
-                    Err(e) => {
-                        tracing::debug!(client = c.id, "poll_output error: {e:?}");
-                        c.rtc.disconnect();
-                        break;
-                    }
+                        Ok(Output::Event(e)) => match e {
+                            Event::MediaAdded(m) => {
+                                if c.role == Role::Pub {
+                                    if m.kind.is_video() {
+                                        c.pub_video = Some(m.mid);
+                                    } else {
+                                        c.pub_audio = Some(m.mid);
+                                    }
+                                    tracing::info!(
+                                        client = c.id,
+                                        label = %c.label,
+                                        mid = %m.mid,
+                                        video = m.kind.is_video(),
+                                        "publisher media added"
+                                    );
+                                } else if m.kind.is_video() {
+                                    let k = c.video_ords;
+                                    c.video_ords += 1;
+                                    let wanted = c.wanted.get(k).cloned().unwrap_or_default();
+                                    let pub_id = pub_ids.get(&wanted).copied().unwrap_or(0);
+                                    c.routes.push(Route::new(wanted, pub_id, m.mid));
+                                } else {
+                                    let k = c.audio_ords;
+                                    c.audio_ords += 1;
+                                    if let Some(r) = c.routes.get_mut(k) {
+                                        r.audio_mid = Some(m.mid);
+                                    }
+                                }
+                            }
+                            Event::MediaData(d) => {
+                                if c.role == Role::Pub {
+                                    if !d.contiguous {
+                                        c.pub_gaps_in += 1;
+                                    }
+                                    if c.pub_video == Some(d.mid) {
+                                        c.pub_video_frames += 1;
+                                    } else if c.pub_audio == Some(d.mid) {
+                                        c.pub_audio_frames += 1;
+                                    } else {
+                                        c.pub_unmatched_frames += 1;
+                                    }
+                                    c.pub_frames_in += 1;
+                                    c.pub_bytes_in += d.data.len() as u64;
+                                    inbox.push((c.id, d));
+                                } else if let Some(r) = c.route_by_mid(d.mid) {
+                                    // What the receiver actually got.
+                                    if d.mid == r.video_mid {
+                                        if !d.contiguous {
+                                            r.recv_gaps += 1;
+                                        }
+                                        r.recv_frames += 1;
+                                        r.recv_bytes += d.data.len() as u64;
+                                    }
+                                }
+                            }
+                            Event::Connected => {
+                                c.connected = true;
+                                c.disconnected_at = None;
+                            }
+                            Event::EgressBitrateEstimate(kind) => {
+                                let bps = match kind {
+                                    BweKind::Twcc(b) => b.as_u64(),
+                                    BweKind::Remb(_, b) => b.as_u64(),
+                                };
+                                c.bwe_bps = bps;
+                                c.bwe_events += 1;
+                                bwe_events += 1;
+                            }
+                            Event::KeyframeRequest(req) => {
+                                // A receiver that lost its decoder reference
+                                // (packet loss, or a layer switch whose
+                                // keyframe it could not use) asks for a
+                                // keyframe. Answer from the publisher that can
+                                // produce one, on the rid this route is
+                                // forwarding. Throttled per route: a burst of
+                                // PLIs from one frozen decoder must not become
+                                // a burst at the encoder.
+                                if c.role == Role::Sub
+                                    && let Some(r) = c.route_by_mid(req.mid)
+                                    && r.video_mid == req.mid
+                                {
+                                    let recent = matches!(
+                                        r.last_pli_at,
+                                        Some(t) if now.saturating_duration_since(t)
+                                            < Duration::from_millis(250)
+                                    );
+                                    if !recent {
+                                        r.last_pli_at = Some(now);
+                                        kf_relay.push((r.pub_id, r.layer.rid()));
+                                    }
+                                }
+                            }
+                            Event::IceConnectionStateChange(s) => {
+                                if s == IceConnectionState::Connected {
+                                    c.disconnected_at = None;
+                                } else if s == IceConnectionState::Disconnected
+                                    && c.disconnected_at.is_none()
+                                {
+                                    c.disconnected_at = Some(Instant::now());
+                                }
+                            }
+                            _ => {}
+                        },
+                        Err(e) => {
+                            tracing::debug!(client = c.id, "poll_output error: {e:?}");
+                            c.rtc.disconnect();
+                            break;
+                        }
                     }
                 }
                 // A deadline in the past means str0m still has queued work (a
@@ -870,6 +973,15 @@ impl Sfu {
 
         for (from, data) in inbox {
             self.forward(from, &data);
+        }
+
+        // Subscriber keyframe requests, answered upstream on the rid each
+        // route is currently forwarding (never on a rid nobody asked for).
+        for (pub_id, rid) in kf_relay {
+            if pub_id != 0 {
+                self.pli(pub_id, rid);
+                self.keyframe_relayed += 1;
+            }
         }
 
         self.apply_policy(now);
@@ -944,11 +1056,13 @@ impl Sfu {
                     self.skips.no_writer += 1;
                     continue;
                 };
-                let Some(pt) = w.match_params(data.params.clone()) else {
+                let Some(pt) = w.match_params(data.params) else {
                     self.skips.no_pt += 1;
                     continue;
                 };
-                if w.write(pt, data.network_time, data.time, data.data.clone()).is_ok() {
+                if w.write(pt, data.network_time, data.time, data.data.clone())
+                    .is_ok()
+                {
                     c.dirty = true;
                     if is_video {
                         r.sent_frames += 1;
@@ -1042,7 +1156,9 @@ impl Sfu {
             c.last_route_bytes = bytes;
             c.last_measure = now;
             c.rtc.bwe().set_current_bitrate(Bitrate::bps(c.egress_bps));
-            c.rtc.bwe().set_desired_bitrate(Bitrate::bps(budget + budget / 4));
+            c.rtc
+                .bwe()
+                .set_desired_bitrate(Bitrate::bps(budget + budget / 4));
 
             // str0m's estimate is a delivery-rate estimate: it can only report what
             // the link actually carried, plus whatever padding probing adds. With
@@ -1057,7 +1173,8 @@ impl Sfu {
             //    subscriber pinned down forever.
             let observed = c.bwe_events > 0;
             let pushing = (c.egress_bps as f64) >= budget as f64 * pushing_ratio;
-            let short_now = observed && pushing && (c.bwe_bps as f64) < budget as f64 * demote_ratio;
+            let short_now =
+                observed && pushing && (c.bwe_bps as f64) < budget as f64 * demote_ratio;
             if short_now {
                 let since = *c.short_since.get_or_insert(now);
                 if now.saturating_duration_since(since) >= demote_hold {
@@ -1096,9 +1213,16 @@ impl Sfu {
                     Layer::Low
                 };
                 let r = &mut c.routes[ri];
+                // A pinned route is a deliberate choice; the ranker does not
+                // touch it. It also does not count against `hi_n` in practice:
+                // the budget is advisory and one pinned stream is bounded.
+                if r.pinned {
+                    continue;
+                }
                 if r.layer != want {
                     r.layer = want;
                     r.waiting_kf = true;
+                    r.kf_requested_at = None;
                     r.switches += 1;
                     switches += 1;
                     jobs.insert((r.pub_id, want.rid()));
@@ -1110,20 +1234,7 @@ impl Sfu {
         self.degrade_transitions += transitions;
 
         for (pub_id, rid) in jobs {
-            if let Some(pi) = self.clients.iter().position(|c| c.id == pub_id) {
-                if let Some(mid) = self.clients[pi].pub_video {
-                    if let Some(mut w) = self.clients[pi].rtc.writer(mid) {
-                        if w.request_keyframe(Some(rid), KeyframeRequestKind::Pli)
-                            .is_ok()
-                        {
-                            self.keyframe_requests += 1;
-                            // The PLI is queued inside the session; it only
-                            // leaves on the next poll.
-                            self.clients[pi].dirty = true;
-                        }
-                    }
-                }
-            }
+            self.pli(pub_id, rid);
         }
     }
 
@@ -1184,6 +1295,7 @@ impl Sfu {
             cap_drops: self.cap_drops,
             unaccepted_datagrams: self.unaccepted,
             keyframe_requests: self.keyframe_requests,
+            keyframe_relayed: self.keyframe_relayed,
             skips: self.skips.clone(),
             video_no_rid: self.video_no_rid,
             budget_kbps: self.cfg.budget_bps / 1000,
@@ -1252,15 +1364,12 @@ impl Sfu {
                         label: c.label.clone(),
                         connected: c.connected,
                         streams: c.routes.len(),
-                        high_streams: c
-                            .routes
-                            .iter()
-                            .filter(|r| r.layer == Layer::High)
-                            .count(),
+                        high_streams: c.routes.iter().filter(|r| r.layer == Layer::High).count(),
                         recv_frames: c.routes.iter().map(|r| r.recv_frames).sum(),
                         recv_bytes: c.routes.iter().map(|r| r.recv_bytes).sum(),
                         recv_gaps: c.routes.iter().map(|r| r.recv_gaps).sum(),
                         sent_frames: c.routes.iter().map(|r| r.sent_frames).sum(),
+                        stalls: c.routes.iter().map(|r| r.stalls).sum(),
                         sent_audio: c.sent_audio,
                         switches: c.routes.iter().map(|r| r.switches).sum(),
                         bwe_bps: c.bwe_bps,
@@ -1371,6 +1480,14 @@ pub enum MediaJob {
     /// Disconnect every session carrying `label` (a participant left the
     /// room). ICE teardown happens on the media thread.
     Drop { label: String },
+    /// Force one subscriber's layer (`to`), as `apply_policy` would but on
+    /// demand: the drill/gate path that swaps a real Chrome encoder
+    /// mid-stream and watches the PLI round-trip.
+    Switch {
+        sub_label: String,
+        to: Layer,
+        reply: tokio::sync::oneshot::Sender<Result<usize, String>>,
+    },
 }
 
 /// Handle to the running media thread.
@@ -1390,13 +1507,38 @@ impl MediaHandle {
     ) -> Result<SdpAnswer, String> {
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.jobs
-            .send(MediaJob::Accept { offer, role, label, wanted, reply: tx })
+            .send(MediaJob::Accept {
+                offer,
+                role,
+                label,
+                wanted,
+                reply: tx,
+            })
             .map_err(|_| "media thread gone".to_string())?;
-        rx.await.map_err(|_| "media thread dropped the job".to_string())?
+        rx.await
+            .map_err(|_| "media thread dropped the job".to_string())?
     }
 
     pub fn drop_label(&self, label: &str) {
-        let _ = self.jobs.send(MediaJob::Drop { label: label.to_string() });
+        let _ = self.jobs.send(MediaJob::Drop {
+            label: label.to_string(),
+        });
+    }
+
+    /// Force one subscriber's layer on demand (host action / drill gate).
+    /// Returns how many routes changed; an error means nothing changed
+    /// (unknown subscriber, or it was already on that layer).
+    pub async fn force_layer(&self, sub_label: &str, to: Layer) -> Result<usize, String> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.jobs
+            .send(MediaJob::Switch {
+                sub_label: sub_label.to_string(),
+                to,
+                reply: tx,
+            })
+            .map_err(|_| "media thread gone".to_string())?;
+        rx.await
+            .map_err(|_| "media thread dropped the job".to_string())?
     }
 
     /// Latest stats snapshot (cheap clone, updated by the media thread).
@@ -1453,8 +1595,16 @@ fn media_loop(
     loop {
         while let Ok(job) = jobs.try_recv() {
             match job {
-                MediaJob::Accept { offer, role, label, wanted, reply } => {
-                    let res = sfu.accept_offer(offer, role, label, wanted).map(|(_, answer)| answer);
+                MediaJob::Accept {
+                    offer,
+                    role,
+                    label,
+                    wanted,
+                    reply,
+                } => {
+                    let res = sfu
+                        .accept_offer(offer, role, label, wanted)
+                        .map(|(_, answer)| answer);
                     if let Err(e) = &res {
                         tracing::warn!("accept_offer failed: {e}");
                     }
@@ -1462,6 +1612,13 @@ fn media_loop(
                 }
                 MediaJob::Drop { label } => {
                     sfu.drop_label(&label);
+                }
+                MediaJob::Switch {
+                    sub_label,
+                    to,
+                    reply,
+                } => {
+                    let _ = reply.send(sfu.force_layer(&sub_label, to));
                 }
             }
         }
