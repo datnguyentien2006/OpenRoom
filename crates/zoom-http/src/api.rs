@@ -6,7 +6,7 @@
 //! creates the offer and the media thread answers.
 
 use axum::extract::{Path, State};
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
@@ -29,6 +29,7 @@ pub fn router(app: AppShared) -> Router {
         .route("/api/rooms", post(create_room))
         .route("/api/rooms/{room_id}/ws", get(crate::ws::ws_handler))
         .route("/api/rooms/{room_id}/offer", post(offer))
+        .route("/api/rooms/{room_id}/switch", post(switch_layer))
         .route("/api/media/stats", get(media_stats))
         .route("/healthz", get(|| async { "ok" }))
         .fallback(get(static_fallback))
@@ -82,9 +83,9 @@ fn auth_error_status(e: &AuthError) -> StatusCode {
 
 fn room_error_status(e: &RoomServiceError) -> StatusCode {
     match e {
-        RoomServiceError::Domain(_) | RoomServiceError::NoSuchRoom | RoomServiceError::PasscodeRequired => {
-            StatusCode::FORBIDDEN
-        }
+        RoomServiceError::Domain(_)
+        | RoomServiceError::NoSuchRoom
+        | RoomServiceError::PasscodeRequired => StatusCode::FORBIDDEN,
         RoomServiceError::RoomLimit { .. } => StatusCode::UNPROCESSABLE_ENTITY,
         RoomServiceError::Store(_) => StatusCode::INTERNAL_SERVER_ERROR,
     }
@@ -118,7 +119,11 @@ async fn register(
     State(app): State<AppShared>,
     Json(c): Json<Credentials>,
 ) -> axum::response::Response {
-    let name = if c.display_name.is_empty() { &c.user_id } else { &c.display_name };
+    let name = if c.display_name.is_empty() {
+        &c.user_id
+    } else {
+        &c.display_name
+    };
     match app.auth.register(&c.user_id, name, &c.password, now()) {
         Ok(session) => {
             let account = app.auth.account(&session.user);
@@ -131,7 +136,10 @@ async fn register(
     }
 }
 
-async fn login(State(app): State<AppShared>, Json(c): Json<Credentials>) -> axum::response::Response {
+async fn login(
+    State(app): State<AppShared>,
+    Json(c): Json<Credentials>,
+) -> axum::response::Response {
     match app.auth.login(&c.user_id, &c.password, now()) {
         Ok(session) => {
             let account = app.auth.account(&session.user);
@@ -150,9 +158,15 @@ fn reply_session(
     session: &zoom_domain::session::Session,
     account: Option<&zoom_domain::user::Account>,
 ) -> Response {
-    let ttl = session.ttl_left(now()).max(std::time::Duration::from_secs(60)).as_secs();
+    let ttl = session
+        .ttl_left(now())
+        .max(std::time::Duration::from_secs(60))
+        .as_secs();
     let mut headers = HeaderMap::new();
-    headers.insert(header::SET_COOKIE, session_cookie(session.token.as_str(), ttl).parse().unwrap());
+    headers.insert(
+        header::SET_COOKIE,
+        session_cookie(session.token.as_str(), ttl).parse().unwrap(),
+    );
     match account {
         Some(account) => (
             StatusCode::OK,
@@ -230,7 +244,11 @@ async fn create_room(
     let limits = app.entitle.limits_for(&session.user);
     match app.rooms.create(
         session.user.clone(),
-        if c.passcode.is_empty() { None } else { Some(&c.passcode) },
+        if c.passcode.is_empty() {
+            None
+        } else {
+            Some(&c.passcode)
+        },
         &limits,
         now(),
     ) {
@@ -239,7 +257,10 @@ async fn create_room(
             has_passcode: !c.passcode.is_empty(),
         })
         .into_response(),
-        Err(e) => (room_error_status(&e), Json(serde_json::json!({ "error": e.to_string() })))
+        Err(e) => (
+            room_error_status(&e),
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
             .into_response(),
     }
 }
@@ -253,11 +274,6 @@ async fn create_room(
 struct OfferBody {
     kind: String,
     /// str0m's SdpOffer, as produced by `RTCPeerConnection.createOffer`.
-    sdp: serde_json::Value,
-}
-
-#[derive(Serialize)]
-struct OfferReply {
     sdp: serde_json::Value,
 }
 
@@ -280,8 +296,7 @@ async fn offer(
     if state != zoom_domain::room::RoomState::Active {
         return (StatusCode::FORBIDDEN, "room ended").into_response();
     }
-    let members: Vec<String> =
-        roster.iter().map(|p| p.user.as_str().to_string()).collect();
+    let members: Vec<String> = roster.iter().map(|p| p.user.as_str().to_string()).collect();
     if !members.contains(&session.user.as_str().to_string()) {
         return StatusCode::FORBIDDEN.into_response();
     }
@@ -302,10 +317,13 @@ async fn offer(
             // The server decides what the subscriber receives: every *other*
             // member's stream, in roster order. A client cannot subscribe to
             // a member it should not see.
-            let wanted: Vec<String> =
-                members.into_iter().filter(|u| *u != session.user.as_str()).collect();
+            let wanted: Vec<String> = members
+                .into_iter()
+                .filter(|u| *u != session.user.as_str())
+                .collect();
             if wanted.is_empty() {
-                return (StatusCode::UNPROCESSABLE_ENTITY, "nobody to subscribe to").into_response();
+                return (StatusCode::UNPROCESSABLE_ENTITY, "nobody to subscribe to")
+                    .into_response();
             }
             match app.media.accept(offer, MediaRole::Sub, label, wanted).await {
                 Ok(answer) => Json(answer).into_response(),
@@ -328,6 +346,54 @@ async fn media_stats(State(app): State<AppShared>, headers: HeaderMap) -> Respon
         return StatusCode::UNAUTHORIZED.into_response();
     }
     Json(app.media.stats()).into_response()
+}
+
+/// Force one member's video layer (the drill/gate path for a real Chrome
+/// encoder swap mid-stream). Host-only: the person who created the room
+/// steers quality for now; a per-participant quality UI arrives later and
+/// will reuse exactly this seam.
+#[derive(Deserialize)]
+struct SwitchBody {
+    /// The subscriber whose layer is forced (their user id).
+    user_id: String,
+    /// `q` (low) or `h` (high) — the SFU's rid names.
+    to: String,
+}
+
+async fn switch_layer(
+    State(app): State<AppShared>,
+    Path(room_id): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<SwitchBody>,
+) -> Response {
+    let Some(token) = token_of(&headers) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let Some(session) = app.auth.resolve(&token, now()) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+
+    // Authorisation: only the room's host may force a layer.
+    let Some((_state, roster)) = app.rooms.roster(&room_id) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let requester = roster.iter().find(|p| p.user == session.user);
+    let is_host = requester.is_some_and(|p| p.role == zoom_domain::room::Role::Host);
+    if !is_host {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let Some(target) = roster.iter().find(|p| p.user.as_str() == body.user_id) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let _ = target;
+
+    let Some(to) = zoom_media::Layer::from_rid(&body.to) else {
+        return (StatusCode::BAD_REQUEST, "to must be 'q' or 'h'").into_response();
+    };
+    match app.media.force_layer(&body.user_id, to).await {
+        Ok(changed) => Json(serde_json::json!({ "changed": changed })).into_response(),
+        Err(e) => (StatusCode::CONFLICT, e).into_response(),
+    }
 }
 
 /// The roster line for one participant (shared with the WS handler).

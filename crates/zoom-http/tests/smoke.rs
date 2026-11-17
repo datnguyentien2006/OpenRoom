@@ -11,8 +11,8 @@ use std::time::Duration;
 use axum::http::header::SET_COOKIE;
 use futures_util::StreamExt;
 use serde_json::json;
-use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use zoom_app::auth::{AuthConfig, AuthService, MemoryAccountStore};
 use zoom_app::entitle::EntitlementService;
 use zoom_app::hub::Hub;
@@ -51,7 +51,11 @@ async fn spawn_server() -> TestServer {
 
     let web_dir = std::env::temp_dir().join("zoom-http-test-web");
     std::fs::create_dir_all(&web_dir).unwrap();
-    std::fs::write(web_dir.join("index.html"), "<!doctype html><title>t</title>").unwrap();
+    std::fs::write(
+        web_dir.join("index.html"),
+        "<!doctype html><title>t</title>",
+    )
+    .unwrap();
 
     // Port 0: the OS assigns the media socket; no test collisions.
     let media = zoom_media::spawn(
@@ -74,17 +78,17 @@ async fn spawn_server() -> TestServer {
     let addr = listener.local_addr().unwrap();
     let (tx, rx) = tokio::sync::oneshot::channel::<()>();
     tokio::spawn(async move {
-        let server = axum::serve(
-            listener,
-            zoom_http::api::router(std::sync::Arc::new(app)),
-        )
-        .with_graceful_shutdown(async {
-            let _ = rx.await;
-        });
+        let server = axum::serve(listener, zoom_http::api::router(std::sync::Arc::new(app)))
+            .with_graceful_shutdown(async {
+                let _ = rx.await;
+            });
         let _ = server.await;
     });
 
-    TestServer { base: format!("http://{addr}"), shutdown: tx }
+    TestServer {
+        base: format!("http://{addr}"),
+        shutdown: tx,
+    }
 }
 
 /// Register and return the captured session cookie for raw-header use
@@ -147,7 +151,10 @@ async fn register_login_rooms_and_ws_walk_the_browser_path() {
 
     // A second user joins over WS; the first frame is the Joined ack with a
     // roster that seats them.
-    let ws_url = format!("{}/api/rooms/{room_id}/ws", server.base.replace("http", "ws"));
+    let ws_url = format!(
+        "{}/api/rooms/{room_id}/ws",
+        server.base.replace("http", "ws")
+    );
     let mut req = ws_url.clone().into_client_request().unwrap();
     let (_client2, cookie2) = register(&server.base, "bob").await;
     req.headers_mut().insert("cookie", cookie2.parse().unwrap());
@@ -167,7 +174,11 @@ async fn register_login_rooms_and_ws_walk_the_browser_path() {
     assert_eq!(msg["you"]["role"], "guest");
 
     // The media thread's stats endpoint is authenticated: no cookie → 401.
-    let stats = client.get(format!("{}/api/media/stats", server.base)).send().await.unwrap();
+    let stats = client
+        .get(format!("{}/api/media/stats", server.base))
+        .send()
+        .await
+        .unwrap();
     assert_eq!(stats.status(), 401);
 
     // Non-member SDP attempt → 403 (membership is the media authorisation).
@@ -218,11 +229,18 @@ async fn wrong_passcode_never_upgrades_the_socket() {
     let mut req = ws_url.clone().into_client_request().unwrap();
     req.headers_mut().insert("cookie", cookie2.parse().unwrap());
     let res = tokio_tungstenite::connect_async(req).await;
-    assert!(res.is_err(), "join with a wrong passcode must be refused before upgrade");
+    assert!(
+        res.is_err(),
+        "join with a wrong passcode must be refused before upgrade"
+    );
 
     // The right passcode gets in.
-    let mut req2 = ws_url.replace("wrong-pass", "zebra-1234").into_client_request().unwrap();
-    req2.headers_mut().insert("cookie", cookie2.parse().unwrap());
+    let mut req2 = ws_url
+        .replace("wrong-pass", "zebra-1234")
+        .into_client_request()
+        .unwrap();
+    req2.headers_mut()
+        .insert("cookie", cookie2.parse().unwrap());
     let (mut ws, _resp) = tokio_tungstenite::connect_async(req2).await.unwrap();
     let first = tokio::time::timeout(Duration::from_secs(5), ws.next())
         .await

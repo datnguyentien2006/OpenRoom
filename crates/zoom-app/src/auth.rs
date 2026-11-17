@@ -47,7 +47,9 @@ pub struct MemoryAccountStore {
 
 impl MemoryAccountStore {
     pub fn new() -> Self {
-        Self { accounts: Mutex::new(HashMap::new()) }
+        Self {
+            accounts: Mutex::new(HashMap::new()),
+        }
     }
 }
 
@@ -59,7 +61,10 @@ impl Default for MemoryAccountStore {
 
 impl AccountStore for MemoryAccountStore {
     fn save(&self, account: Account) -> Result<(), StoreError> {
-        self.accounts.lock().unwrap().insert(account.id.clone(), account);
+        self.accounts
+            .lock()
+            .unwrap()
+            .insert(account.id.clone(), account);
         Ok(())
     }
 
@@ -138,7 +143,10 @@ impl JsonAccountStore {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => HashMap::new(),
             Err(e) => return Err(StoreError::Io(e.to_string())),
         };
-        Ok(Self { path, accounts: Mutex::new(accounts) })
+        Ok(Self {
+            path,
+            accounts: Mutex::new(accounts),
+        })
     }
 }
 
@@ -258,14 +266,23 @@ impl AuthService {
             return Err(AuthError::UserExists);
         }
         let hash = crypto::hash_secret(password).map_err(AuthError::Hash)?;
-        let account = Account { id: id.clone(), name, password: hash };
+        let account = Account {
+            id: id.clone(),
+            name,
+            password: hash,
+        };
         self.accounts.save(account)?;
 
         Ok(self.issue_session(id, now))
     }
 
     /// Verify a login and mint a session.
-    pub fn login(&self, user_id: &str, password: &str, now: SystemTime) -> Result<Session, AuthError> {
+    pub fn login(
+        &self,
+        user_id: &str,
+        password: &str,
+        now: SystemTime,
+    ) -> Result<Session, AuthError> {
         self.check_password(password)?; // cheap rejection before hashing
         let id = UserId::new(user_id);
         let Some(account) = self.accounts.get(&id)? else {
@@ -388,8 +405,14 @@ mod tests {
     fn login_refusal_is_indistinguishable_for_unknown_user_and_wrong_password() {
         let svc = AuthService::new(MemoryAccountStore::new(), cfg());
         svc.register("alice", "Alice", "password123", t(0)).unwrap();
-        assert!(matches!(svc.login("nobody", "password123", t(1)), Err(AuthError::LoginRefused)));
-        assert!(matches!(svc.login("alice", "wrongpass1", t(1)), Err(AuthError::LoginRefused)));
+        assert!(matches!(
+            svc.login("nobody", "password123", t(1)),
+            Err(AuthError::LoginRefused)
+        ));
+        assert!(matches!(
+            svc.login("alice", "wrongpass1", t(1)),
+            Err(AuthError::LoginRefused)
+        ));
     }
 
     #[test]
@@ -420,14 +443,23 @@ mod tests {
             Err(AuthError::BadPassword("too short"))
         ));
         // The same code accepts a longer password: the limit is data.
-        assert!(svc.register("carol", "Carol", "01234567890123456789", t(0)).is_ok());
+        assert!(
+            svc.register("carol", "Carol", "01234567890123456789", t(0))
+                .is_ok()
+        );
     }
 
     #[test]
     fn user_id_charset_is_enforced() {
         let svc = AuthService::new(MemoryAccountStore::new(), cfg());
-        assert!(svc.register("ab", "x", "password123", t(0)).is_err(), "too short");
-        assert!(svc.register("Bad Name", "x", "password123", t(0)).is_err(), "charset");
+        assert!(
+            svc.register("ab", "x", "password123", t(0)).is_err(),
+            "too short"
+        );
+        assert!(
+            svc.register("Bad Name", "x", "password123", t(0)).is_err(),
+            "charset"
+        );
         assert!(svc.register("ok.name-1", "x", "password123", t(0)).is_ok());
     }
 

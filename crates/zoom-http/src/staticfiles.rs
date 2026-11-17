@@ -6,7 +6,7 @@
 //! resolved path to stay under the root.
 
 use axum::body::Body;
-use axum::http::{header, StatusCode};
+use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 
 pub fn serve_from(web_dir: &std::path::Path, url_path: &str) -> Response {

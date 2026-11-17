@@ -33,7 +33,10 @@ pub struct RosterEntry {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ClientMsg {
     /// This participant's own presence state changed.
-    MediaState { mic_muted: bool, camera_off: bool },
+    MediaState {
+        mic_muted: bool,
+        camera_off: bool,
+    },
     Ping,
 }
 
@@ -47,28 +50,30 @@ pub enum ServerMsg {
         you: RosterEntry,
         roster: Vec<RosterEntry>,
     },
-    PeerJoined { entry: RosterEntry },
-    PeerLeft { user_id: String },
+    PeerJoined {
+        entry: RosterEntry,
+    },
+    PeerLeft {
+        user_id: String,
+    },
     MediaState {
         user_id: String,
         mic_muted: bool,
         camera_off: bool,
     },
     RoomEnded,
-    Error { code: String, message: String },
+    Error {
+        code: String,
+        message: String,
+    },
     Pong,
 }
 
 // --- hub ---------------------------------------------------------------------
 
+#[derive(Clone, Default)]
 struct RoomChannels {
     members: Vec<(String, mpsc::UnboundedSender<ServerMsg>)>,
-}
-
-impl Default for RoomChannels {
-    fn default() -> Self {
-        Self { members: Vec::new() }
-    }
 }
 
 /// Fan-out for one server process. Cheap to clone; shared across handlers.
@@ -127,7 +132,10 @@ impl Hub {
 mod tests {
     use super::*;
 
-    fn chan() -> (mpsc::UnboundedSender<ServerMsg>, mpsc::UnboundedReceiver<ServerMsg>) {
+    fn chan() -> (
+        mpsc::UnboundedSender<ServerMsg>,
+        mpsc::UnboundedReceiver<ServerMsg>,
+    ) {
         mpsc::unbounded_channel()
     }
 

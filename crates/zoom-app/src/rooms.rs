@@ -23,7 +23,9 @@ pub enum RoomServiceError {
     Domain(RoomError),
     NoSuchRoom,
     /// The creator's plan caps their live rooms.
-    RoomLimit { cap: u32 },
+    RoomLimit {
+        cap: u32,
+    },
     PasscodeRequired,
     Store(String),
 }
@@ -51,11 +53,25 @@ impl From<RoomError> for RoomServiceError {
 /// What happened, for the caller's event fan-out.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RoomEvent {
-    Created { room_id: String },
-    Joined { room_id: String, user: UserId },
-    Left { room_id: String, user: UserId, room_empty: bool },
-    Ended { room_id: String },
-    MediaState { room_id: String, user: UserId },
+    Created {
+        room_id: String,
+    },
+    Joined {
+        room_id: String,
+        user: UserId,
+    },
+    Left {
+        room_id: String,
+        user: UserId,
+        room_empty: bool,
+    },
+    Ended {
+        room_id: String,
+    },
+    MediaState {
+        room_id: String,
+        user: UserId,
+    },
 }
 
 pub struct RoomService {
@@ -70,7 +86,9 @@ impl Default for RoomService {
 
 impl RoomService {
     pub fn new() -> Self {
-        Self { rooms: Mutex::new(HashMap::new()) }
+        Self {
+            rooms: Mutex::new(HashMap::new()),
+        }
     }
 
     pub fn create(
@@ -86,11 +104,15 @@ impl RoomService {
             .filter(|r| r.state() == RoomState::Active && r.host() == &host)
             .count() as u32;
         if live >= limits.max_live_rooms_per_user {
-            return Err(RoomServiceError::RoomLimit { cap: limits.max_live_rooms_per_user });
+            return Err(RoomServiceError::RoomLimit {
+                cap: limits.max_live_rooms_per_user,
+            });
         }
         let id = RoomId::new(new_room_id());
         let pass_hash = match passcode {
-            Some(p) if !p.is_empty() => Some(crypto::hash_secret(p).map_err(RoomServiceError::Store)?),
+            Some(p) if !p.is_empty() => {
+                Some(crypto::hash_secret(p).map_err(RoomServiceError::Store)?)
+            }
             _ => None,
         };
         let room = Room::create(id.clone(), host, pass_hash, now);
@@ -125,7 +147,10 @@ impl RoomService {
             PasscodeVerified
         };
         room.join(user.clone(), name, verified, limits, now)?;
-        Ok(RoomEvent::Joined { room_id: room_id.to_string(), user })
+        Ok(RoomEvent::Joined {
+            room_id: room_id.to_string(),
+            user,
+        })
     }
 
     pub fn leave(&self, room_id: &str, user: &UserId) -> Result<RoomEvent, RoomServiceError> {
@@ -135,7 +160,11 @@ impl RoomService {
         };
         room.leave(user)?;
         let room_empty = room.participants().is_empty();
-        Ok(RoomEvent::Left { room_id: room_id.to_string(), user: user.clone(), room_empty })
+        Ok(RoomEvent::Left {
+            room_id: room_id.to_string(),
+            user: user.clone(),
+            room_empty,
+        })
     }
 
     /// Host-only. The room stays in the map (its event is the tombstone
@@ -146,7 +175,9 @@ impl RoomService {
             return Err(RoomServiceError::NoSuchRoom);
         };
         room.end(by)?;
-        Ok(RoomEvent::Ended { room_id: room_id.to_string() })
+        Ok(RoomEvent::Ended {
+            room_id: room_id.to_string(),
+        })
     }
 
     pub fn set_media_state(
@@ -160,7 +191,10 @@ impl RoomService {
             return Err(RoomServiceError::NoSuchRoom);
         };
         room.set_media_state(user, media)?;
-        Ok(RoomEvent::MediaState { room_id: room_id.to_string(), user: user.clone() })
+        Ok(RoomEvent::MediaState {
+            room_id: room_id.to_string(),
+            user: user.clone(),
+        })
     }
 
     /// Read-only view for the roster. `None` = room unknown.
@@ -255,14 +289,38 @@ mod tests {
 
         // No passcode → refused, wrong passcode → refused.
         assert!(matches!(
-            s.join(id.as_str(), UserId::new("g"), DisplayName::new("g").unwrap(), None, &l, t(1)),
+            s.join(
+                id.as_str(),
+                UserId::new("g"),
+                DisplayName::new("g").unwrap(),
+                None,
+                &l,
+                t(1)
+            ),
             Err(RoomServiceError::Domain(RoomError::Refused))
         ));
         assert!(matches!(
-            s.join(id.as_str(), UserId::new("g"), DisplayName::new("g").unwrap(), Some("wrong"), &l, t(1)),
+            s.join(
+                id.as_str(),
+                UserId::new("g"),
+                DisplayName::new("g").unwrap(),
+                Some("wrong"),
+                &l,
+                t(1)
+            ),
             Err(RoomServiceError::Domain(RoomError::Refused))
         ));
-        assert!(s.join(id.as_str(), UserId::new("g"), DisplayName::new("g").unwrap(), Some("zebra-1234"), &l, t(1)).is_ok());
+        assert!(
+            s.join(
+                id.as_str(),
+                UserId::new("g"),
+                DisplayName::new("g").unwrap(),
+                Some("zebra-1234"),
+                &l,
+                t(1)
+            )
+            .is_ok()
+        );
     }
 
     #[test]
@@ -275,14 +333,37 @@ mod tests {
         let small = limits(100, 10);
         let large = limits(500, 10);
         for i in 0..100u32 {
-            s.join(id.as_str(), UserId::new(format!("u{i}")), DisplayName::new(format!("u{i}")).unwrap(), None, &small, t(1)).unwrap();
+            s.join(
+                id.as_str(),
+                UserId::new(format!("u{i}")),
+                DisplayName::new(format!("u{i}")).unwrap(),
+                None,
+                &small,
+                t(1),
+            )
+            .unwrap();
         }
         assert!(matches!(
-            s.join(id.as_str(), UserId::new("u100"), DisplayName::new("u100").unwrap(), None, &small, t(2)),
+            s.join(
+                id.as_str(),
+                UserId::new("u100"),
+                DisplayName::new("u100").unwrap(),
+                None,
+                &small,
+                t(2)
+            ),
             Err(RoomServiceError::Domain(RoomError::RoomFull { cap: 100 }))
         ));
         // The same person, granted the add-on, gets in.
-        s.join(id.as_str(), UserId::new("u100"), DisplayName::new("u100").unwrap(), None, &large, t(3)).unwrap();
+        s.join(
+            id.as_str(),
+            UserId::new("u100"),
+            DisplayName::new("u100").unwrap(),
+            None,
+            &large,
+            t(3),
+        )
+        .unwrap();
     }
 
     #[test]
@@ -295,8 +376,26 @@ mod tests {
 
         // The host is not seated by create — they join like everyone else,
         // which is what grants them the Host role.
-        s.join(id.as_str(), host.clone(), DisplayName::new("h").unwrap(), None, &l, t(0)).unwrap();
-        match s.join(id.as_str(), guest.clone(), DisplayName::new("g").unwrap(), None, &l, t(1)).unwrap() {
+        s.join(
+            id.as_str(),
+            host.clone(),
+            DisplayName::new("h").unwrap(),
+            None,
+            &l,
+            t(0),
+        )
+        .unwrap();
+        match s
+            .join(
+                id.as_str(),
+                guest.clone(),
+                DisplayName::new("g").unwrap(),
+                None,
+                &l,
+                t(1),
+            )
+            .unwrap()
+        {
             RoomEvent::Joined { user, .. } => assert_eq!(user, guest),
             other => panic!("wrong event: {other:?}"),
         }
@@ -312,7 +411,10 @@ mod tests {
             s.end(id.as_str(), &guest),
             Err(RoomServiceError::Domain(RoomError::Refused))
         ));
-        assert!(matches!(s.end(id.as_str(), &host).unwrap(), RoomEvent::Ended { .. }));
+        assert!(matches!(
+            s.end(id.as_str(), &host).unwrap(),
+            RoomEvent::Ended { .. }
+        ));
     }
 
     #[test]
@@ -321,13 +423,38 @@ mod tests {
         let host = UserId::new("host");
         let l = limits(10, 10);
         let (id, _) = s.create(host.clone(), None, &l, t(0)).unwrap();
+        assert!(
+            matches!(
+                s.set_media_state(
+                    id.as_str(),
+                    &host,
+                    MediaState {
+                        mic_muted: true,
+                        camera_off: false
+                    }
+                ),
+                Err(RoomServiceError::Domain(RoomError::NotJoined))
+            ),
+            "not a member yet"
+        );
+        s.join(
+            id.as_str(),
+            host.clone(),
+            DisplayName::new("h").unwrap(),
+            None,
+            &l,
+            t(0),
+        )
+        .unwrap();
         assert!(matches!(
-            s.set_media_state(id.as_str(), &host, MediaState { mic_muted: true, camera_off: false }),
-            Err(RoomServiceError::Domain(RoomError::NotJoined))
-        ), "not a member yet");
-        s.join(id.as_str(), host.clone(), DisplayName::new("h").unwrap(), None, &l, t(0)).unwrap();
-        assert!(matches!(
-            s.set_media_state(id.as_str(), &host, MediaState { mic_muted: true, camera_off: false }),
+            s.set_media_state(
+                id.as_str(),
+                &host,
+                MediaState {
+                    mic_muted: true,
+                    camera_off: false
+                }
+            ),
             Ok(RoomEvent::MediaState { .. })
         ));
         let (state, roster) = s.roster(id.as_str()).unwrap();
@@ -345,5 +472,3 @@ mod tests {
         assert_eq!(id.as_str().chars().filter(|c| *c == '-').count(), 2);
     }
 }
-
-

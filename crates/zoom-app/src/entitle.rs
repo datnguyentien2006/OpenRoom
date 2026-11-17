@@ -49,7 +49,10 @@ impl EntitlementService {
                 Ok((UserId::new(user), plan_id))
             })
             .collect::<Result<HashMap<_, _>, EntitleError>>()?;
-        Ok(Self { table, grants: Mutex::new(grants) })
+        Ok(Self {
+            table,
+            grants: Mutex::new(grants),
+        })
     }
 
     /// The limits that apply to this user right now: their granted plan, or
@@ -60,7 +63,11 @@ impl EntitlementService {
 
     pub fn plan_for(&self, user: &UserId) -> Plan {
         match self.grants.lock().unwrap().get(user) {
-            Some(id) => self.table.plan(id).expect("grants validated at construction").clone(),
+            Some(id) => self
+                .table
+                .plan(id)
+                .expect("grants validated at construction")
+                .clone(),
             None => self.table.default_plan().clone(),
         }
     }
@@ -73,7 +80,10 @@ impl EntitlementService {
     /// prove the add-on path).
     pub fn grant(&self, user: UserId, plan: PlanId) -> Result<(), EntitleError> {
         if self.table.plan(&plan).is_none() {
-            return Err(EntitleError::UnknownGrant { user: user.as_str().to_string(), plan: plan.0 });
+            return Err(EntitleError::UnknownGrant {
+                user: user.as_str().to_string(),
+                plan: plan.0,
+            });
         }
         self.grants.lock().unwrap().insert(user, plan);
         Ok(())
@@ -118,7 +128,10 @@ mod tests {
     #[test]
     fn default_plan_applies_without_grant() {
         let svc = EntitlementService::new(table(), HashMap::new()).unwrap();
-        assert_eq!(svc.limits_for(&UserId::new("anyone")).max_room_participants, 100);
+        assert_eq!(
+            svc.limits_for(&UserId::new("anyone")).max_room_participants,
+            100
+        );
     }
 
     #[test]
@@ -126,8 +139,16 @@ mod tests {
         let mut grants = HashMap::new();
         grants.insert("big-room-al".to_string(), "dev-two".to_string());
         let svc = EntitlementService::new(table(), grants).unwrap();
-        assert_eq!(svc.limits_for(&UserId::new("big-room-al")).max_room_participants, 2);
-        assert_eq!(svc.limits_for(&UserId::new("someone-else")).max_room_participants, 100);
+        assert_eq!(
+            svc.limits_for(&UserId::new("big-room-al"))
+                .max_room_participants,
+            2
+        );
+        assert_eq!(
+            svc.limits_for(&UserId::new("someone-else"))
+                .max_room_participants,
+            100
+        );
 
         let mut bad = HashMap::new();
         bad.insert("u".to_string(), "no-such-plan".to_string());

@@ -66,7 +66,9 @@ pub enum RoomState {
 pub enum RoomError {
     AlreadyJoined,
     NotJoined,
-    RoomFull { cap: u32 },
+    RoomFull {
+        cap: u32,
+    },
     RoomEnded,
     /// The passcode check was required and did not pass (zoom-app reports the
     /// specifics; the domain refuses admission).
@@ -174,7 +176,11 @@ impl Room {
         if self.participants.len() as u32 >= cap {
             return Err(RoomError::RoomFull { cap });
         }
-        let role = if &user == &self.host { Role::Host } else { Role::Guest };
+        let role = if user == self.host {
+            Role::Host
+        } else {
+            Role::Guest
+        };
         self.participants.push(Participant {
             user,
             name,
@@ -198,11 +204,7 @@ impl Room {
     }
 
     /// Update one participant's presence state; only a member may do it.
-    pub fn set_media_state(
-        &mut self,
-        user: &UserId,
-        media: MediaState,
-    ) -> Result<(), RoomError> {
+    pub fn set_media_state(&mut self, user: &UserId, media: MediaState) -> Result<(), RoomError> {
         match self.participants.iter_mut().find(|p| &p.user == user) {
             Some(p) => {
                 p.media = media;
@@ -260,23 +262,67 @@ mod tests {
         // A 2-seat plan admits 2, not 3; a 100-seat plan admits 3. Same code,
         // different configuration.
         let two = limits(2);
-        r.join(UserId::new("a"), DisplayName::new("a").unwrap(), PasscodeVerified, &two, t(101)).unwrap();
-        r.join(UserId::new("b"), DisplayName::new("b").unwrap(), PasscodeVerified, &two, t(102)).unwrap();
+        r.join(
+            UserId::new("a"),
+            DisplayName::new("a").unwrap(),
+            PasscodeVerified,
+            &two,
+            t(101),
+        )
+        .unwrap();
+        r.join(
+            UserId::new("b"),
+            DisplayName::new("b").unwrap(),
+            PasscodeVerified,
+            &two,
+            t(102),
+        )
+        .unwrap();
         assert!(matches!(
-            r.join(UserId::new("c"), DisplayName::new("c").unwrap(), PasscodeVerified, &two, t(103)),
+            r.join(
+                UserId::new("c"),
+                DisplayName::new("c").unwrap(),
+                PasscodeVerified,
+                &two,
+                t(103)
+            ),
             Err(RoomError::RoomFull { cap: 2 })
         ));
         let hundred = limits(100);
-        r.join(UserId::new("c"), DisplayName::new("c").unwrap(), PasscodeVerified, &hundred, t(103)).unwrap();
+        r.join(
+            UserId::new("c"),
+            DisplayName::new("c").unwrap(),
+            PasscodeVerified,
+            &hundred,
+            t(103),
+        )
+        .unwrap();
         assert_eq!(r.participants().len(), 3);
     }
 
     #[test]
     fn host_role_is_the_creator_and_only_the_creator() {
         let mut r = room();
-        r.join(UserId::new("host"), DisplayName::new("host").unwrap(), PasscodeVerified, &limits(10), t(101)).unwrap();
-        r.join(UserId::new("g"), DisplayName::new("g").unwrap(), PasscodeVerified, &limits(10), t(102)).unwrap();
-        assert_eq!(r.participant(&UserId::new("host")).unwrap().role, Role::Host);
+        r.join(
+            UserId::new("host"),
+            DisplayName::new("host").unwrap(),
+            PasscodeVerified,
+            &limits(10),
+            t(101),
+        )
+        .unwrap();
+        r.join(
+            UserId::new("g"),
+            DisplayName::new("g").unwrap(),
+            PasscodeVerified,
+            &limits(10),
+            t(102),
+        )
+        .unwrap();
+        assert_eq!(
+            r.participant(&UserId::new("host")).unwrap().role,
+            Role::Host
+        );
         assert_eq!(r.participant(&UserId::new("g")).unwrap().role, Role::Guest);
     }
 
@@ -284,9 +330,22 @@ mod tests {
     fn join_twice_is_an_error_not_a_dupe() {
         let mut r = room();
         let l = limits(10);
-        r.join(UserId::new("a"), DisplayName::new("a").unwrap(), PasscodeVerified, &l, t(1)).unwrap();
+        r.join(
+            UserId::new("a"),
+            DisplayName::new("a").unwrap(),
+            PasscodeVerified,
+            &l,
+            t(1),
+        )
+        .unwrap();
         assert!(matches!(
-            r.join(UserId::new("a"), DisplayName::new("a2").unwrap(), PasscodeVerified, &l, t(2)),
+            r.join(
+                UserId::new("a"),
+                DisplayName::new("a2").unwrap(),
+                PasscodeVerified,
+                &l,
+                t(2)
+            ),
             Err(RoomError::AlreadyJoined)
         ));
         assert_eq!(r.participants().len(), 1);
@@ -301,7 +360,14 @@ mod tests {
         // integration-tested in zoom-app where the verifier lives.
         let mut r = room();
         assert!(!r.has_passcode());
-        r.join(UserId::new("a"), DisplayName::new("a").unwrap(), PasscodeVerified, &limits(10), t(1)).unwrap();
+        r.join(
+            UserId::new("a"),
+            DisplayName::new("a").unwrap(),
+            PasscodeVerified,
+            &limits(10),
+            t(1),
+        )
+        .unwrap();
         assert_eq!(r.participants().len(), 1);
     }
 
@@ -309,12 +375,32 @@ mod tests {
     fn leave_then_state_updates_only_for_members() {
         let mut r = room();
         let l = limits(10);
-        r.join(UserId::new("a"), DisplayName::new("a").unwrap(), PasscodeVerified, &l, t(1)).unwrap();
-        r.set_media_state(&UserId::new("a"), MediaState { mic_muted: true, camera_off: false }).unwrap();
+        r.join(
+            UserId::new("a"),
+            DisplayName::new("a").unwrap(),
+            PasscodeVerified,
+            &l,
+            t(1),
+        )
+        .unwrap();
+        r.set_media_state(
+            &UserId::new("a"),
+            MediaState {
+                mic_muted: true,
+                camera_off: false,
+            },
+        )
+        .unwrap();
         assert!(r.participant(&UserId::new("a")).unwrap().media.mic_muted);
-        assert_eq!(r.set_media_state(&UserId::new("ghost"), MediaState::default()), Err(RoomError::NotJoined));
+        assert_eq!(
+            r.set_media_state(&UserId::new("ghost"), MediaState::default()),
+            Err(RoomError::NotJoined)
+        );
         r.leave(&UserId::new("a")).unwrap();
-        assert!(matches!(r.leave(&UserId::new("a")), Err(RoomError::NotJoined)));
+        assert!(matches!(
+            r.leave(&UserId::new("a")),
+            Err(RoomError::NotJoined)
+        ));
     }
 
     #[test]
@@ -327,7 +413,13 @@ mod tests {
         let mut r2 = room();
         r2.end(&UserId::new("host")).unwrap();
         assert!(matches!(
-            r2.join(UserId::new("a"), DisplayName::new("a").unwrap(), PasscodeVerified, &limits(10), t(2)),
+            r2.join(
+                UserId::new("a"),
+                DisplayName::new("a").unwrap(),
+                PasscodeVerified,
+                &limits(10),
+                t(2)
+            ),
             Err(RoomError::RoomEnded)
         ));
     }
