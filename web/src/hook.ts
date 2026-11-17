@@ -6,6 +6,7 @@
 
 import * as media from "./media";
 import { getRoster } from "./screens/room";
+import { addTile, removeTile, setTileFlags, setTileLabel } from "./components/tile";
 
 export type RosterEntryView = {
   user_id: string;
@@ -67,6 +68,17 @@ declare global {
         }>;
         rtt: number | null;
       } | null>;
+      /**
+       * The tile render primitives, exposed so the render-cost audit can build a
+       * synthetic N-tile gallery through the same code the meeting renders with.
+       * Test-only: nothing here changes behaviour.
+       */
+      tile: {
+        addTile: typeof addTile;
+        setTileFlags: typeof setTileFlags;
+        setTileLabel: typeof setTileLabel;
+        removeTile: typeof removeTile;
+      };
     };
   }
 }
@@ -227,5 +239,7 @@ export function installHook(): void {
       });
       return { video, rtt };
     },
+
+    tile: { addTile, setTileFlags, setTileLabel, removeTile },
   };
 }
