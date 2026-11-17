@@ -54,6 +54,14 @@
   flex: 1 1 auto;
 }
 
+/* On a phone the wordmark is the first thing to go: the logo alone still names
+   the product, and the controls keep their full width. */
+@media (max-width: 520px) {
+  .topbar #product-name {
+    display: none;
+  }
+}
+
 .topbar .controls {
   display: flex;
   align-items: center;
