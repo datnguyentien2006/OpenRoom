@@ -1360,7 +1360,7 @@ dependencies = [
  "argon2",
  "getrandom",
  "serde",
- "subtle",
+ "serde_json",
  "tokio",
  "tracing",
  "zoom-domain",
@@ -1369,9 +1369,6 @@ dependencies = [
 [[package]]
 name = "zoom-domain"
 version = "0.1.0"
-dependencies = [
- "serde",
-]
 
 [[package]]
 name = "zoom-http"
@@ -1391,7 +1388,6 @@ name = "zoom-media"
 version = "0.1.0"
 dependencies = [
  "serde",
- "serde_json",
  "socket2 0.5.10",
  "str0m",
  "tokio",
