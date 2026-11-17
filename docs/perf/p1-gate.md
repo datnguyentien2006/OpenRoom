@@ -13,8 +13,9 @@ Gate items (the list from the Phase-1 definition):
 | 3 | `fmt` / `clippy` / `test` / `deny` + `audit` | **PASS**, warning detail below |
 | 4 | Playwright fake-media gate as a repo test with a PowerShell entry point | **PASS** (`scripts/e2e.ps1`, 5 specs in `web/e2e/`; audio gate = §3b) |
 | 5 | rid-switch + PLI drill against the product SFU | **PASS**, 10/10 repeats plain, 3/3 over TLS |
-| 6 | Manual checklist for real camera/mic | written: `docs/phase1-manual-checklist.md` |
+| 6 | Manual checklist for real camera/mic | written: `docs/phase1-manual-checklist.md` (updated for the pre-join step) |
 | 7 | Audio decoded and played in both directions (added after the manual pass) | **PASS** — but the manual re-run is still owed |
+| 8 | UI shell rebuild (side-track: screens, pre-join, i18n, owned icons) | **PASS** — typecheck/build/size green, all browser gates re-run (§3d) |
 
 ---
 
@@ -117,9 +118,12 @@ The entry point's three modes, all run in this session:
 
 | command | result |
 |---|---|
-| `.\scripts\e2e.ps1` (localhost http) | `2 passed, 2 skipped` (19.6 s) — TLS and LAN specs self-skip |
+| `.\scripts\e2e.ps1` (localhost http) | `4 passed, 2 skipped` (27.7 s) — TLS and LAN specs self-skip |
 | `.\scripts\e2e.ps1 -Tls -Repeat 3` | `9 passed` (1.2 m) |
 | `.\scripts\e2e.ps1 -Lan -Spec http-cookie.spec.ts` | `1 passed` (1.6 s) |
+
+The localhost row was re-measured after the UI rebuild (§3d); the TLS and LAN
+rows are from the run recorded above.
 
 Representative numbers (repeat 1 → repeat 10):
 
@@ -305,6 +309,80 @@ manual report left that field blank, and the automated gate cannot reproduce a
 one-camera machine. The next manual run answers it in one look — the window that
 failed capture now prints the reason on screen, and `__zr.capture()` reports
 `{error, video, audio}`.
+
+## 3d. The UI shell rebuild (side-track, 2026-11-17)
+
+The Phase-1 shell was one 620-line `main.ts` that wired six screens by id and
+hardcoded every English string — enough to pass the gates, not enough to carry a
+pre-join step, two languages, settings, a participants panel or a leave
+confirmation. It was rebuilt within the same behaviour contract.
+
+**What changed**
+
+- `src/screens/{auth,home,prejoin,room,settings}.ts`, `src/components/{tile,
+  dialog,panel,banner,button}.ts`, `src/{media,signal,api,session,nav,i18n,
+  devices,theme,hook,a11y}.ts` — no framework (ADR-0013).
+- **Pre-join is a real screen** between "join this id" and being in the meeting:
+  preview, mic/camera toggles, device choice persisted per browser, and a
+  capture failure that says what happened while still letting you join as a
+  receiver.
+- **Two catalogs** (`catalog.en.ts`, `catalog.vi.ts`); every user-visible string
+  is a key, and a missing key falls back to English rather than showing the key.
+- **Owned icons** (ADR-0014): 24×24 stroke glyphs in `icons.ts`, inherited
+  colour, `[data-icon]` slots hydrated once.
+- **Identity from file**: `scripts/build.mjs` reads `IDENTITY.toml` and generates
+  `src/identity.gen.ts`; `index.html` no longer hardcodes the product name.
+- **Build**: one command (`node scripts/build.mjs`) writes `dist/index.html`,
+  `dist/main.js`, `dist/main.css`; `npm run typecheck` builds then type-checks.
+
+**Measured**
+
+```
+$ npm run size
+index.html      15747 raw    3454 gzip
+main.css        13256 raw    3470 gzip
+main.js         38534 raw   12883 gzip
+TOTAL           67537 raw   19807 gzip      (budget: 150 KB gzip)
+```
+
+```
+$ .\scripts\e2e.ps1           # after the rebuild
+4 passed, 2 skipped (27.7s)
+```
+
+All four runnable specs are green through the new UI: the audio gate (both
+directions, `totalAudioEnergy` 6.98e-2 / 4.48e-2, `+41280` / `+40800` samples
+decoded in 0.9 s), the rid drill (2 forced switches, 4 PLIs, encoder keyframes
+q 3→4 and h 2→4, picture 1280→320→1280, 195 frames forwarded), the
+two-participant video gate (both windows: 2 tiles, both rids, remote picture
+decoded), and the degraded capture gate (the window says `No local capture
+(NotReadableError: …)`, keeps one remote tile, and still decodes the peer's
+audio). `cargo test --workspace` stays at 38 green; nothing server-side changed
+in this pass.
+
+**What did not move**
+
+- The E2E contract: `window.__zr` still exposes `tiles/roster/capture/
+  audioStats/pubStats/subStats` with the same shapes, installed as the last step
+  of boot so its presence still proves the listeners exist. Only the helpers
+  changed — they now walk `#view-prejoin` → `#b-join-now` → `#view-room`.
+- Server surface, SDP shape, rid vocabulary and layer policy: untouched.
+- Controls the server cannot honour (chat, reactions, polls, whiteboard, host
+  tools, dial pad, share) are present, `disabled`, and labelled **not wired yet**
+  in both the control bar and the overflow menu.
+
+**What this pass does not claim**
+
+- **No user study.** The screen structure follows
+  [`../ui/apk-ui-study.md`](../ui/apk-ui-study.md); the visuals, palette, icons
+  and copy are this project's own and have not been tested with people.
+- **The Vietnamese catalog is agent-authored** and needs a native review; the
+  build and runtime only prove that no key is missing, not that the wording is
+  right.
+- **"Your meetings" is a labelled empty shell** — the list needs a backend
+  endpoint, which is out of scope for this pass.
+- Accessibility was built in (`aria-pressed`, live regions, focus moves,
+  dialog semantics, skip link) but **not audited** with a screen reader.
 
 ## 4. Second device — BLOCKED
 Full analysis in `docs/network/second-device.md`. Summary of the trade-offs:

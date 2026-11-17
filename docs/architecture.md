@@ -3,6 +3,7 @@
 This document binds every crate in `C:\Zoom-Rust` back to the evidence that
 motivated it. The study itself lives in `zoom.cany/` (Craft Anything's evidence
 ledger) and is written up in [`craft-anything-report.md`](craft-anything-report.md).
+The screen structure the UI models is in [`ui/apk-ui-study.md`](ui/apk-ui-study.md).
 
 Nothing in this project is copied from the APK. No assets, string resources,
 certificates, endpoints, protocol constants or trade dress were taken. What was
@@ -14,179 +15,172 @@ and never contacts Zoom.
 
 | # | Finding | Evidence |
 |---|---------|----------|
-| 1 | One app in three files: `us.zoom.videomeetings` 7.2.5.45052, minSdk 28, targetSdk 36, 15 DEX files, signature schemes v2+v3 verified | `ev_163bd2…`, `ev_6ef9cf…` |
-| 2 | 107,609 classes in named subsystems: `com.zipow.videobox` 14,918 · `us.zoom.zphone` 6,114 · `us.zoom.zim` 5,719 · `…businessline.meeting` 4,792 · `us.zoom.zmeetingmsg` 431 · `us.zoom.zclips` 461 · `us.zoom.corekit` 184 | `ev_9a0c7f…`, `ev_337ced…`, `ev_693af4…`, `ev_56c14e…`, `ev_9a8299…` |
-| 3 | 128 arm64 native libraries name the engines: `libzVideoApp` video, `libviper` audio, `libmcm` media connection, `libzMsgAppCommon`/`libzChatUI` messaging, `libzPTApp` meeting core, `libzSipSdk` phone, `libzWebService`/`libzUnifyWebViewApp` web, `libZMDB`/`libsqlite3` storage, `libprotoc` serialisation, `libssl_sb`/`libsodium` crypto | `ev_8a62cc…` |
-| 4 | 229 manifest components, 20 exported (12 with no permission), 61 permissions | `ev_129820…` |
-| 5 | The meeting engine is Service-shaped: `ConfService extends ZMBaseService` with the full Android service lifecycle, plus `ZmMeetingService` in a `:conf` process; the class names show controller + typed-state + per-feature-business | `ev_a8a5a0…`, `ev_528a21…` |
-| 6 | Hybrid UI: 13 HTML files and 111 JS bundles under `assets/` alongside the native layer | `ev_4e0866…`, `ev_e71e55…` |
-| 7 | One resource package with 266,720 values across 88 locales, 13,428 strings, 5,563 drawables, 2,275 layouts, plus night/tablet/landscape/watch/density variants | `ev_2aafe9…` |
+| 1 | One app in three files: `us.zoom.videomeetings` 7.2.5.45052, minSdk 28, targetSdk 36, 15 DEX files, signature schemes v2+v3 verified | `ev_163bd2...`, `ev_6ef9cf...` |
+| 2 | 107,609 classes in named subsystems: `com.zipow.videobox` 14,918 · `us.zoom.zphone` 6,114 · `us.zoom.zim` 5,719 · `...businessline.meeting` 4,792 · `us.zoom.zmeetingmsg` 431 · `us.zoom.zclips` 461 · `us.zoom.corekit` 184 | `ev_9a0c7f...`, `ev_337ced...`, `ev_693af4...`, `ev_56c14e...`, `ev_9a8299...` |
+| 3 | 128 arm64 native libraries name the engines: `libzVideoApp` video, `libviper` audio, `libmcm` media connection, `libzMsgAppCommon`/`libzChatUI` messaging, `libzPTApp` meeting core, `libzSipSdk` phone, `libzWebService`/`libzUnifyWebViewApp` web, `libZMDB`/`libsqlite3` storage, `libprotoc` serialisation, `libssl_sb`/`libsodium` crypto | `ev_8a62cc...` |
+| 4 | 229 manifest components, 20 exported (12 with no permission), 61 permissions | `ev_129820...` |
+| 5 | The meeting engine is Service-shaped: `ConfService extends ZMBaseService` with the full Android service lifecycle, plus `ZmMeetingService` in a `:conf` process; the class names show controller + typed-state + per-feature-business | `ev_a8a5a0...`, `ev_528a21...` |
+| 6 | Hybrid UI: 13 HTML files and 111 JS bundles under `assets/` alongside the native layer | `ev_4e0866...`, `ev_e71e55...` |
+| 7 | One resource package with 266,720 values across 88 locales, 13,428 strings, 5,563 drawables, 2,275 layouts, plus night/tablet/landscape/watch/density variants | `ev_2aafe9...` |
 
 Findings 1 and 2 answer *what to rebuild*; 3 fixes the vocabulary of engines; 4
 and 5 explain the shape a meeting server takes (a long-lived service with an
 explicit lifecycle, not a request handler); 6 and 7 are the reasons the rebuild
-deliberately stops at a signalling core (section 5).
+keeps a small, deliberate UI surface (section 6).
 
-## 2. Crate map
+## 2. What Phase 1 is
 
-The APK's separation, restated as nine crates and no third-party dependencies
-(the rebuild builds offline, with `cargo` only as the build tool):
+A working meeting product: accounts, passcode-protected rooms, a roster with
+live media state, a browser UI a person can actually use, and a real SFU that
+forwards simulcast H.264 + Opus between those browsers. Two participants on two
+machines can see and hear each other; the browser gates in section 8 measure
+exactly that.
 
-| Crate | Lines | Mirrors, in the APK | Responsibility |
-|-------|------:|--------------------|----------------|
-| `zoom-json` | 547 | `libprotoc.so`, the wire serialiser | A JSON value, parser and writer. One frame per line on the wire. |
-| `zoom-crypto` | 616 | `libssl_sb.so`, `libsodium.so` | SHA-256, HMAC, PBKDF2 (120,000 rounds, 16-byte salt, 32-byte key), base64, constant-time compare, OS entropy. |
-| `zoom-core` | 2,011 | `us.zoom.component.businessline.meeting`, `us.zoom.zim`, `us.zoom.zphone`, `us.zoom.zclips`, `us.zoom.corekit` | The domain model: users, meetings, participants, chat, calls, notes, clips — with every rule and every state transition. |
-| `zoom-proto` | 1,075 | `libprotoc.so`, the RPC envelope | Frames (`request`/`reply`/`event`), the 37 method variants, the 10 event variants, error codes. |
-| `zoom-transport` | 293 | `libzNet.so`, `libcares.so`, `libcurl.so` | How frames travel: a line codec, a TCP implementation, and an in-process pipe for tests and `--local`. |
-| `zoom-store` | 618 | `libZMDB.so`, `libsqlite3.so` | Indexed repository (by id, email, meeting number) plus a JSON file format that round-trips. |
-| `zoom-server` | 1,532 | `ConfService`, `ZmMeetingService` | Session lifecycle, dispatch of every method, event fan-out, persistence. |
-| `zoom-client` | 503 | the app's own controller threads | A connection that stashes events while a call is in flight, plus typed methods over the raw protocol. |
-| `zoom-cli` | 1,475 | `LauncherActivity`, the join-by-URL entry point | `zoomd` (the server) and `zoom` (a REPL and script client). |
+The Phase-0 signalling rebuild — a flat nine-crate workspace with its own
+line-oriented protocol, a TCP transport and an interactive CLI — is kept intact
+in [`../legacy/`](../legacy) as its own workspace. It is where the domain rules
+were first written; Phase 1 re-cut that model into the layered crates below and
+put a media plane and an HTTP surface on top of it.
 
-Dependencies flow one way, and only downward:
+## 3. Crate map
+
+Five crates, layered downward only (ADR-0011), with tokio/axum/str0m at the
+adapters and nothing transport-shaped in the domain.
+
+| Crate | Lines | Responsibility |
+|-------|------:|----------------|
+| `zoom-domain` | ~750 | The rules, transport-free: accounts (`user`), sessions (`session`), rooms and participants with their lifecycle (`room`), plan limits (`entitle`). Knows nothing about HTTP, WebSockets, tokio or str0m. |
+| `zoom-app` | ~1,280 | Product policy over the domain: authentication and password hashing (`auth`, `crypto`), plan enforcement (`entitle`), room services (`rooms`), and the signalling hub that fans roster events out to member channels (`hub`). |
+| `zoom-media` | ~1,580 | The SFU, productised from the S1/S5 spikes: UDP, DTLS/SRTP, simulcast forwarding, rid-scoped PLY/keyframe handling, per-receiver layer policy and stats (`sfu`). |
+| `zoom-http` | ~630 | The adapters a browser talks to: REST (`api`), the signalling WebSocket (`ws`), and static serving of the built UI (`staticfiles`). Thin by design — authenticate, authorise via `zoom-app`, delegate. |
+| `zoomd` | ~245 | The binary: configuration, logging, wiring, TLS (ADR-0012), graceful shutdown. |
 
 ```
-        zoom-cli  (zoomd, zoom)
-         /     \
-   zoom-client  zoom-server
-        \        /     \
-         zoom-store      zoom-core
-              \           |
-               zoom-proto |
-                    \     |
-                 zoom-transport  zoom-crypto  zoom-json
+zoomd
+ ├── zoom-http ──┐
+ └── zoom-media ─┤
+                 ├── zoom-app ── zoom-domain
+                 └───────────────┘
 ```
 
-`zoom-core` depends on nothing but `zoom-json`; that is what keeps the domain
-testable without sockets, threads or files.
+Both adapters ask the same `zoom-app` service whether someone may join, publish
+or subscribe. That is what keeps the WebSocket path and the SDP path from
+disagreeing — the failure mode the layering exists to prevent.
 
-## 3. What each engine became
+## 4. The wire
 
-**Meetings (`zoom-core::meeting`, `participant`).** Finding 5 says the meeting
-in the APK is a service with a lifecycle, not a value. The rebuild keeps the
-lifecycle as an explicit state machine — `Waiting → Active → Ended`, with
-`start`, `end` and `check_join` refusing in the states where they make no sense
-— and keeps the controller/state split by separating `Meeting` (policy and
-lifecycle) from `Participant` (per-person media state and admission). The class
-names `ZmMeetingCtrl`, `IZmMeetingState` and the per-feature `business.*`
-packages motivated putting the *rules* in the domain type rather than in the
-server's request handler.
+Three surfaces, each doing the job it is good at (the shape proven in the S2a
+browser gate):
 
-The same idea appears one level up in the CLI: `start`, `open` and `join` set a
-*current* meeting, so the following `say`, `roster` or `end` can omit the
-number, and `leave` or `end` clears it. That is a typing convenience only — the
-server still decides whether the caller is actually in the meeting, and an
-explicit number always wins.
+- **HTTP JSON** for account and room lifecycle: `POST /api/register`,
+  `/api/login`, `/api/logout`, `GET /api/me`, `POST /api/rooms`, plus
+  `POST /api/rooms/{id}/switch` (host-forced layer) and `GET /api/media/stats`.
+  The session rides a `Secure; HttpOnly; SameSite=Lax` cookie.
+- **SDP over HTTP**, not over the socket: the browser's `RTCPeerConnection`
+  creates the offer, the media thread answers it
+  (`POST /api/rooms/{id}/offer`, `kind: "pub" | "sub"`). Two connections per
+  client — one publishing simulcast, one subscribing — which is what lets the
+  server decide what a receiver gets without renegotiating the publisher.
+- **WebSocket** for presence: `joined`, `peer_joined`, `peer_left`,
+  `media_state`, `room_ended`, `error`, `pong`. The passcode rides the query
+  string because a browser socket cannot carry headers, and a failed join never
+  upgrades.
 
-**Phone (`zoom-core::call`).** `us.zoom.zphone` (6,114 classes, 4,777 of them
-`zpbx`) is a SIP/PBX subsystem. A faithful signalling shape is a call record
-with direction, a state machine (`Ringing → Connected → Ended`, plus `Declined`,
-`Missed`, `Transferred`), and transfer to another extension. That is what
-`Call` is. The rebuild does not do SIP.
+Unknown fields are skipped and unknown message types produce a decode error the
+adapter reports, so the vocabulary can grow without breaking older clients.
 
-**Messaging (`zoom-core::chat`).** `us.zoom.zim` and `us.zoom.zmeetingmsg` split
-into out-of-meeting messaging and in-meeting chat; the rebuild models the
-in-meeting case, where a message belongs to a meeting, has a sender, and is
-either for everyone or for one participant (`ChatTarget::Direct`) — and
-visibility is decided by `ChatMessage::visible_to`, so a direct message is not
-merely hidden by the UI.
+## 5. What each engine became
 
-**Clips (`zoom-core::clip`).** `us.zoom.zclips` (461 classes) records, processes
-and delivers. `Clip` follows those three stages (`Recording → Processing →
-Ready`) so a clip cannot be fetched before it exists as a finished artefact.
+**Meetings (`zoom-domain::room`).** Finding 5 says the meeting in the APK is a
+service with a lifecycle, not a value. The rebuild keeps the lifecycle explicit
+— a room has a host (exactly one), participants with a role (`Host`/`Guest`),
+per-participant media state, and admission rules that refuse in the states where
+they make no sense. The controller/state split appears as `Room` (policy) versus
+`Participant` (per-person state); the *rules* live in the domain type, not in
+the HTTP handler.
 
-**Notes (`zoom-core::note`).** `us.zoom.corekit` carries the notes bridge. A
-note is owned by a user and optionally attached to a meeting, and only its owner
-may read, edit or delete it.
+**Accounts and sessions (`zoom-domain::user`, `zoom-app::auth`).** Passwords are
+Argon2 hashes, compared in constant time; a `User::to_public()` style projection
+means a peer learns a display name and a user id and nothing else — no email, no
+hash. Sessions are server-side and referenced by an opaque cookie token.
 
-**Storage (`zoom-store`).** `libZMDB.so` + `libsqlite3.so` say the app keeps a
-local indexed database. The rebuild keeps the same access shape — lookups by id,
-by email (case-insensitive), by meeting number, by owner — over in-memory maps,
-and writes the whole store as one JSON document. A restart reloads it; the
-scripted demo proves it.
+**Media (`zoom-media::sfu`).** `libzVideoApp`/`libviper`/`libmcm` motivated a real
+media plane rather than a state machine. The SFU is payload-level forwarding:
+parse, match the receiver's negotiated payload type, rewrite, encrypt, send. Rid
+selection per receiver, keyframe requests scoped to the rid, and the policy that
+promotes a bounded number of streams to `h` are all measured in S5/ADR-0009/0010.
 
-**Serialisation and crypto.** `libprotoc.so` motivated a compact single-line
-encoding; `libssl_sb.so`/`libsodium.so` motivated doing password and passcode
-hashing properly rather than storing anything reversible. Passwords are
-PBKDF2-HMAC-SHA256, salted per record, compared in constant time. A
-`User::to_public()` projection means a peer can learn a display name and a
-personal meeting number and nothing else — no email, no hash.
+**Plan limits (`zoom-domain::entitle`).** Finding 4 (61 permissions, 20 exported
+components) is a permissions model, and the product form of it is a plan: a
+participant cap, a live-room cap, an optional duration cap. Enforcement is in the
+app layer, so every entry point inherits it.
 
-## 4. The wire protocol
+**Phone, chat, notes, clips.** These were modelled in the Phase-0 workspace
+(`legacy/`) with full state machines. Phase 1 does not ship them: chat and host
+tools are visible in the UI as disabled, labelled "not wired yet" controls rather
+than as fake behaviour (section 7).
 
-One JSON object per line, in both directions. Three frame kinds:
+## 6. The UI shell
 
-```json
-{"frame":"request","id":7,"method":{"name":"join_meeting","number":32857268938,"passcode":"abcd"}}
-{"frame":"reply","id":7,"ok":true,"result":{"participant":{…},"waiting":false}}
-{"frame":"reply","id":7,"ok":false,"error":{"code":"forbidden","message":"the passcode is incorrect"}}
-{"frame":"event","name":"chat_received","message":{…}}
-```
+`web/` is TypeScript over the native DOM, no framework (ADR-0013), with an owned
+icon set (ADR-0014). `esbuild` produces three artefacts — `main.js`, `main.css`,
+`index.html` — and `zoomd` serves them from `http.web_dir`. Total shipped size is
+**19.8 KB gzip** (measured by `npm run size`).
 
-The split matters: a reply answers the request you sent, an event arrives
-whenever something happens to you. That is how a client learns that someone
-joined, that a chat message arrived, or that its meeting was ended — while it is
-idle, and without polling. `zoom-client` keeps a reader thread and queues any
-event that arrives while a call is in flight, so no event is lost between the
-request and its reply.
+Screens: sign-in (`screens/auth`), home with start/join (`screens/home`), a real
+pre-join step with preview and device choice (`screens/prejoin`), the meeting
+(`screens/room`), and settings (`screens/settings`) — the screen set the UI study
+found, with this product's visuals, palette, iconography and copy. The product
+name is not hardcoded: the build reads `IDENTITY.toml` and generates the module
+the bundle imports.
 
-The 36 methods — plus a `goodbye` — cover accounts (5), meetings (8),
-moderation and self-media (7), in-meeting chat (2), phone (6), notes (4) and
-clips (4). Every one is implemented in `zoom-server/src/dispatch.rs`, the only
-place that both mutates the store and decides which events follow.
+Two languages ship (English and Vietnamese), selected per browser and persisted;
+every user-visible string is a catalog key. In-meeting controls the server cannot
+yet honour are present, disabled, and labelled "not wired yet".
 
-## 5. Deliberate divergences
+## 7. Deliberate divergences
 
 These are scope decisions, not omissions by accident:
 
-- **No media plane.** The rebuild carries signalling only. Audio and video would
-  need `libviper`/`libzVideoApp` equivalents and an RTP stack; `Participant`
-  records the *state* of a microphone, camera and screen share, which is what a
-  controller needs, without pretending to move frames. The media plane has since
-  been measured in spikes and is designed in ADR-0010; §7 records its cost.
-- **No web-view layer.** Finding 6 describes 13 HTML bundles for calendar,
-  billing and pairing. Those are product surfaces around the core, and
-  reproducing them would mean reproducing product, not architecture.
-- **No i18n.** Finding 7 is a statement about shipping strategy (one build, 88
-  locales). The rebuild is English-only and says so.
+- **Chat, reactions, polls, whiteboard, host controls, dial pad: not wired yet.**
+  The layout models where they go; the buttons are disabled and labelled. Nothing
+  is faked.
+- **No screen sharing.** The SDP shape supports a second video stream; neither
+  the SFU policy nor the UI ships it in Phase 1.
 - **No Zoom compatibility.** Different protocol, different identifiers,
   different storage. A client of this project cannot talk to Zoom, by design.
-- **No third-party crates.** Hashing, JSON, framing and the argument parser are
-  written here, which keeps the build reproducible offline and makes each
-  mechanism inspectable.
+- **Two locales, not 88.** Finding 7 is a statement about shipping strategy; this
+  build ships English and Vietnamese and says so.
+- **One media thread per process.** ADR-0010's sharding is the scale-out path; it
+  is not built yet, and the cost model below is why it will be needed.
 
-## 6. Verification
+## 8. Verification
 
-- **119 tests**, `cargo test --workspace`, all green:
-  domain rules and state machines (`zoom-core`, 36), JSON round-trips and
-  malformed input (`zoom-json`, 5), published PBKDF2 vectors and password
-  behaviour (`zoom-crypto`, 15), frame and method round-trips and error mapping
-  (`zoom-proto`, 10), line framing and a real socket (`zoom-transport`, 6),
-  store indexing and file round-trip (`zoom-store`, 9), client event stashing
-  (`zoom-client`, 2), CLI tokenizer, options, rendering and current-meeting
-  handling (`zoom-cli`, 25), and 11 end-to-end tests that drive a real `Client`
-  against a real `Server` (`zoom-server/tests/end_to_end.rs`).
-- **Clippy clean**: `cargo clippy --workspace --all-targets` reports nothing, as
-  does a fresh `cargo build --release`.
-- **A two-process conversation over TCP**: `scripts/demo.sh` starts `zoomd`,
-  has the host create a meeting and disconnect, has a *second* client process
-  join, chat, raise a hand and leave, brings the host back to read the history
-  and end the meeting, checks that a wrong passcode is refused, restarts the
-  daemon and confirms that accounts, meetings and notes came back from disk.
+- **38 Rust tests**, `cargo test --workspace`, all green: domain rules and room
+  lifecycle (`zoom-domain`, 13), authentication, plans, rooms and hub fan-out
+  (`zoom-app`, 23), and two HTTP smoke tests that drive the real router
+  (`zoom-http`, 2).
+- **Browser gates** in real Chrome with fake media devices
+  (`scripts/e2e.ps1`, spec files in `web/e2e/`): two participants both encoding
+  two simulcast rids and decoding each other's video; forced `q`↔`h` switches
+  reaching the encoder as keyframes and moving the decoded picture 1280→320→1280;
+  audio decoded in **both** directions with the receiver's `totalAudioEnergy`
+  rising; a window whose camera is busy reporting `NotReadableError`, staying in
+  the meeting and still receiving; and the cookie/TLS storage rules.
+  See [`perf/p1-gate.md`](perf/p1-gate.md) for the gate table.
+- **A measured UI budget**: `npm run size` prints raw and gzip bytes per artefact
+  against the 150 KB gzip ceiling.
 
-Two bugs were found by that verification and fixed rather than papered over: the
-end-of-meeting event was broadcast after membership was cleared (so nobody
-received it), and a re-joining participant who had left kept a stale roster
-entry.
+Every verdict above comes from numbers the page or the server reports
+(`getStats`, SFU counters, decoded energy) — never from "no exception was
+thrown".
 
-## 7. The media plane, and what a full meeting costs to serve
+## 9. The media plane, and what a full meeting costs to serve
 
-The signalling workspace above carries no media. The media plane has since been
-spiked and measured end to end (`docs/perf/s1-sfu-spike.md`,
-`docs/perf/s5-simulcast.md`); this section records the number that drives
-infrastructure cost, because it is a product decision, not an implementation
-detail.
+This section records the number that drives infrastructure cost, because it is a
+product decision, not an implementation detail. The measurements behind it are in
+[`perf/s1-sfu-spike.md`](perf/s1-sfu-spike.md) and
+[`perf/s5-simulcast.md`](perf/s5-simulcast.md).
 
 **A full 100-person meeting costs the server ~1 Gbps of egress.** The per-layer
 bitrates are fixed by the codec decision (ADR-0009): an active speaker at the
@@ -216,6 +210,3 @@ guess. Everything downstream of it (per-room caps, "active speaker" gallery
 sizes, simulcast layer counts) is a lever on that number: capping the gallery at
 4 promoted streams instead of 6 saves ~1.4 Mbps per receiver, ~140 Mbps per
 100-person meeting.
-
-The media plane is not yet part of this workspace (§5, first bullet); it lives
-in the spikes until the sharded build from ADR-0010 lands.

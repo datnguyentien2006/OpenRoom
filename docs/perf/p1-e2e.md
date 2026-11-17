@@ -17,7 +17,8 @@ product path, clicking the real buttons:
 5. roster events, roles, mic/cam state over the WS
 
 The pages report through `window.__zr` — a read-only hook in the shell
-(`web/src/main.ts`); the driver decides nothing from "no exception".
+(`web/src/hook.ts`, installed as the last step of `main.ts`); the driver decides
+nothing from "no exception".
 
 ## Measured result
 
@@ -64,3 +65,15 @@ zoomd log across all runs: no warnings, no errors, clean client add/remove.
 3. Driver race: waiting for "element visible" is not "script live". A click
    before listener-attach is a silent no-op. The barrier is now the shell
    module's last statement (`__zr`).
+
+## The shell was rebuilt since (side-track, 2026-11-17)
+
+The single-file `main.ts` this gate drove became a small set of modules
+(`screens/`, `components/`, `media.ts`, `signal.ts`, `nav.ts`, `i18n.ts`), and
+joining now goes through a real pre-join screen with preview and device choice.
+The driver contract did not move: `window.__zr` still exposes the same six
+probes with the same shapes, and `web/e2e/helpers.ts` traverses the pre-join step
+(`#view-prejoin` → `#b-join-now` → `#view-room`) before any assertion runs. The
+whole suite was re-run after the rebuild — see
+[`p1-gate.md`](p1-gate.md) §3d for the numbers and what is deliberately
+unchanged.
