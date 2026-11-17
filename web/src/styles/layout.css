@@ -1,0 +1,124 @@
+/* App shell: the persistent top bar and the view switcher.
+ *
+ * Every screen lives in a `.view` section; exactly one is hidden=false at a
+ * time. `main` is the single landmark, `#sr-live` is the polite live region
+ * the app announces through.
+ */
+
+.skip-link {
+  position: absolute;
+  left: -999px;
+  top: var(--sp-2);
+  z-index: 100;
+  background: var(--accent);
+  color: var(--on-accent);
+  padding: var(--sp-2) var(--sp-3);
+  border-radius: var(--radius-sm);
+}
+
+.skip-link:focus {
+  left: var(--sp-2);
+}
+
+.topbar {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-3);
+  padding: var(--sp-2) var(--sp-4);
+  min-height: 52px;
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+  position: sticky;
+  top: 0;
+  z-index: 20;
+}
+
+.topbar .brand {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  font-weight: 650;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.topbar .brand svg {
+  width: 22px;
+  height: 22px;
+  color: var(--accent);
+  flex: none;
+}
+
+.topbar .spacer {
+  flex: 1 1 auto;
+}
+
+.topbar .controls {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+}
+
+#main {
+  min-height: calc(100vh - 52px);
+}
+
+/* The meeting owns the whole viewport: its own header replaces the app's. */
+body[data-view="view-room"] .topbar {
+  display: none;
+}
+
+body[data-view="view-room"] #main,
+body[data-view="view-room"] .view-room {
+  min-height: 100vh;
+}
+
+.view {
+  padding: var(--sp-6) var(--sp-4);
+}
+
+/* Auth + settings are centred cards; the lobby and room fill the width. */
+.view-center {
+  display: flex;
+  justify-content: center;
+  align-items: flex-start;
+}
+
+@media (min-width: 700px) {
+  .view-center {
+    align-items: center;
+    min-height: calc(100vh - 52px);
+  }
+}
+
+.stack {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-4);
+}
+
+.row {
+  display: flex;
+  gap: var(--sp-3);
+  flex-wrap: wrap;
+  align-items: center;
+}
+
+.row.end {
+  justify-content: flex-end;
+}
+
+.row.between {
+  justify-content: space-between;
+}
+
+.grid-cards {
+  display: grid;
+  gap: var(--sp-4);
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+}
+
+.measure {
+  max-width: 720px;
+}

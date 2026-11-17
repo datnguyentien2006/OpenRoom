@@ -1,0 +1,180 @@
+/* Design tokens, reset and typography.
+ *
+ * Two themes, one set of names. The palette is ours (ADR-0013 §tokens); it is
+ * not derived from any studied product's resources. `data-theme` on <html> is
+ * set before first paint by the inline bootstrap in index.html, so there is no
+ * flash of the wrong theme.
+ */
+
+:root {
+  color-scheme: light;
+
+  /* surfaces */
+  --bg: #f4f6f9;
+  --surface: #ffffff;
+  --surface-2: #eceff4;
+  --surface-3: #e2e7ee;
+  --overlay: rgba(14, 17, 22, 0.45);
+  --tile-bg: #0b0d11;
+
+  /* ink */
+  --text: #14181f;
+  --text-muted: #5b6472;
+  --text-faint: #7c8697;
+  --on-accent: #ffffff;
+
+  /* lines */
+  --border: #d8dde6;
+  --border-strong: #bcc4d0;
+
+  /* accent + states */
+  --accent: #4f46e5;
+  --accent-hover: #4338ca;
+  --accent-soft: #eceafe;
+  --danger: #b42318;
+  --danger-soft: #fdf1f0;
+  --ok: #067647;
+  --ok-soft: #e9f7f0;
+  --warn: #b54708;
+  --warn-soft: #fdf5e6;
+  --focus: #2563eb;
+
+  /* shape and rhythm */
+  --radius-sm: 6px;
+  --radius: 10px;
+  --radius-lg: 16px;
+  --sp-1: 4px;
+  --sp-2: 8px;
+  --sp-3: 12px;
+  --sp-4: 16px;
+  --sp-5: 24px;
+  --sp-6: 32px;
+  --control-h: 40px;
+  --shadow-1: 0 1px 2px rgba(16, 24, 40, 0.06), 0 1px 3px rgba(16, 24, 40, 0.08);
+  --shadow-3: 0 12px 32px rgba(16, 24, 40, 0.18);
+  --font: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, "Cascadia Mono", Consolas, monospace;
+}
+
+[data-theme="dark"] {
+  color-scheme: dark;
+
+  --bg: #0e1116;
+  --surface: #171b22;
+  --surface-2: #1f242d;
+  --surface-3: #283040;
+  --overlay: rgba(2, 4, 8, 0.6);
+  --tile-bg: #05070a;
+
+  --text: #e7ebf1;
+  --text-muted: #9aa4b2;
+  --text-faint: #7b8695;
+  --on-accent: #0b0e13;
+
+  --border: #2b313b;
+  --border-strong: #3b4353;
+
+  --accent: #8b93ff;
+  --accent-hover: #a3a9ff;
+  --accent-soft: #1d2140;
+  --danger: #ff8a80;
+  --danger-soft: #2a1416;
+  --ok: #4ade80;
+  --ok-soft: #10251a;
+  --warn: #f5c76a;
+  --warn-soft: #2a2113;
+  --focus: #a3a9ff;
+
+  --shadow-1: 0 1px 2px rgba(0, 0, 0, 0.4);
+  --shadow-3: 0 16px 40px rgba(0, 0, 0, 0.55);
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  height: 100%;
+}
+
+body {
+  margin: 0;
+  font-family: var(--font);
+  font-size: 15px;
+  line-height: 1.5;
+  background: var(--bg);
+  color: var(--text);
+  -webkit-font-smoothing: antialiased;
+}
+
+h1,
+h2,
+h3 {
+  margin: 0 0 var(--sp-3);
+  line-height: 1.25;
+  font-weight: 650;
+}
+
+h1 {
+  font-size: 1.5rem;
+}
+
+h2 {
+  font-size: 1.15rem;
+}
+
+h3 {
+  font-size: 1rem;
+}
+
+p {
+  margin: 0 0 var(--sp-3);
+}
+
+a {
+  color: var(--accent);
+}
+
+.muted {
+  color: var(--text-muted);
+}
+
+.hint {
+  color: var(--text-faint);
+  font-size: 0.8rem;
+  margin: -4px 0 var(--sp-3);
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+[hidden] {
+  display: none !important;
+}
+
+:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+  }
+}

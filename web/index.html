@@ -1,56 +1,357 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-theme="light">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Zoom Rust</title>
+<meta name="color-scheme" content="light dark">
+<title>{{PRODUCT_NAME}}</title>
+<!-- Theme and language are applied before first paint so there is no flash of
+     the wrong theme. Kept inline and dependency-free on purpose. -->
+<script>
+(function () {
+  try {
+    var t = localStorage.getItem("zr.theme") || "system";
+    var dark = t === "dark" || (t !== "light" && window.matchMedia("(prefers-color-scheme: dark)").matches);
+    document.documentElement.dataset.theme = dark ? "dark" : "light";
+    var l = localStorage.getItem("zr.lang");
+    if (l === "en" || l === "vi") document.documentElement.lang = l;
+  } catch (e) {}
+})();
+</script>
 <link rel="stylesheet" href="/main.css">
 </head>
 <body>
-  <!-- Auth view: register toggles to login; both reply with the session cookie. -->
-  <section id="view-auth" class="view">
-    <form id="auth-form" autocomplete="off">
-      <h1>Zoom Rust</h1>
-      <label>user id <input id="f-user" required pattern="[a-z0-9._-]+" autocomplete="username"></label>
-      <label>display name <input id="f-name" placeholder="optional" autocomplete="nickname"></label>
-      <label>password <input id="f-pass" type="password" required autocomplete="current-password"></label>
-      <div class="row">
-        <button type="submit" id="b-login">Sign in</button>
-        <button type="button" id="b-register">Create account</button>
-      </div>
-      <p id="auth-error" class="error" hidden></p>
-    </form>
+<a class="skip-link" href="#main" data-i18n="app.skip"></a>
+<div id="sr-live" class="sr-only" aria-live="polite" aria-atomic="true"></div>
+
+<header class="topbar">
+  <span class="brand">
+    <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round">
+      <rect x="2.5" y="2.5" width="19" height="19" rx="5"></rect>
+      <path d="M7.5 15.5V8.5"></path>
+      <path d="M12 17V7"></path>
+      <path d="M16.5 15.5v-4"></path>
+    </svg>
+    <span id="product-name">{{PRODUCT_NAME}}</span>
+  </span>
+  <span class="spacer"></span>
+  <div class="controls">
+    <button type="button" id="b-theme" class="icon-btn" data-i18n-aria-label="nav.theme" aria-label="Theme"></button>
+    <label class="sr-only" for="sel-lang" data-i18n="nav.language"></label>
+    <select id="sel-lang">
+      <option value="en">English</option>
+      <option value="vi">Tiếng Việt</option>
+    </select>
+    <button type="button" id="b-settings" class="btn btn-ghost" data-i18n="nav.settings"></button>
+  </div>
+</header>
+
+<main id="main">
+
+  <!-- ============================ auth ============================ -->
+  <section id="view-auth" class="view view-center">
+    <div class="card card-narrow auth-card">
+      <h1 id="auth-title" tabindex="-1" data-i18n="auth.title"></h1>
+      <p class="muted" data-i18n="auth.subtitle"></p>
+      <form id="auth-form" autocomplete="off" novalidate>
+        <label class="field" for="f-user">
+          <span data-i18n="auth.user"></span>
+          <input id="f-user" name="user" type="text" required pattern="[a-z0-9._-]+"
+                 autocomplete="username" aria-describedby="u-hint">
+        </label>
+        <p id="u-hint" class="hint" data-i18n="auth.userHint"></p>
+        <label class="field" for="f-name">
+          <span data-i18n="auth.name"></span>
+          <input id="f-name" name="name" type="text" autocomplete="nickname"
+                 data-i18n-placeholder="auth.namePlaceholder" placeholder="optional">
+        </label>
+        <label class="field" for="f-pass">
+          <span data-i18n="auth.pass"></span>
+          <input id="f-pass" name="pass" type="password" required
+                 autocomplete="current-password" aria-describedby="p-hint">
+        </label>
+        <p id="p-hint" class="hint" data-i18n="auth.passHint"></p>
+        <div class="row">
+          <button type="submit" id="b-login" class="btn" data-i18n="auth.signin"></button>
+          <button type="button" id="b-register" class="btn btn-secondary" data-i18n="auth.register"></button>
+        </div>
+        <p id="auth-error" class="error" role="alert" hidden></p>
+      </form>
+    </div>
   </section>
 
-  <!-- Lobby: create a room or paste an id + passcode. -->
+  <!-- ============================ home ============================ -->
   <section id="view-lobby" class="view" hidden>
-    <h1>Zoom Rust — <span id="who"></span></h1>
-    <form id="create-form">
-      <label>passcode (optional) <input id="f-passcode"></label>
-      <button type="submit">New room</button>
-    </form>
-    <form id="join-form">
-      <label>room id <input id="f-room" required></label>
-      <label>passcode <input id="f-join-passcode"></label>
-      <button type="submit">Join</button>
-    </form>
-    <p id="lobby-error" class="error" hidden></p>
+    <div class="home-grid">
+      <div class="card span-2">
+        <div class="row between">
+          <h1 id="lobby-title" tabindex="-1">
+            <span data-i18n="home.welcome"></span> <span id="who"></span>
+          </h1>
+        </div>
+        <p class="muted" data-i18n="home.subtitle"></p>
+      </div>
+
+      <div class="card">
+        <h2 data-i18n="home.create.title"></h2>
+        <p class="section-note" data-i18n="home.create.note"></p>
+        <form id="create-form">
+          <label class="field" for="f-passcode">
+            <span data-i18n="home.passcode"></span>
+            <input id="f-passcode" type="text" data-i18n-placeholder="home.passcodePlaceholder"
+                   placeholder="optional" autocomplete="off">
+          </label>
+          <button type="submit" class="btn" data-i18n="home.create.button"></button>
+        </form>
+      </div>
+
+      <div class="card">
+        <h2 data-i18n="home.join.title"></h2>
+        <p class="section-note" data-i18n="home.join.note"></p>
+        <form id="join-form">
+          <label class="field" for="f-room">
+            <span data-i18n="home.roomId"></span>
+            <input id="f-room" type="text" required autocomplete="off"
+                   data-i18n-placeholder="home.roomIdPlaceholder" placeholder="e.g. 1a2b-3c4d">
+          </label>
+          <label class="field" for="f-join-passcode">
+            <span data-i18n="home.joinPasscode"></span>
+            <input id="f-join-passcode" type="text" autocomplete="off"
+                   data-i18n-placeholder="home.passcodePlaceholder" placeholder="optional">
+          </label>
+          <button type="submit" class="btn" data-i18n="home.join.button"></button>
+        </form>
+      </div>
+
+      <div class="card span-2" id="my-rooms-card">
+        <h2>
+          <span data-i18n="home.rooms.title"></span>
+          <span class="badge notwired" data-i18n="common.notWired"></span>
+        </h2>
+        <p class="section-note" data-i18n="home.rooms.note"></p>
+        <p class="muted" id="my-rooms-empty" data-i18n="home.rooms.empty"></p>
+      </div>
+
+      <p id="lobby-error" class="error span-2" role="alert" hidden></p>
+    </div>
   </section>
 
-  <!-- Room: local tile, remote tiles as they arrive, roster, controls. -->
-  <section id="view-room" class="view" hidden>
-    <header>
-      <span id="room-id"></span>
-      <span id="conn"></span>
-      <button id="b-mic">Mic on</button>
-      <button id="b-cam">Cam on</button>
-      <button id="b-leave">Leave</button>
+  <!-- ============================ pre-join ============================ -->
+  <section id="view-prejoin" class="view" hidden>
+    <div class="prejoin">
+      <div class="stack">
+        <div class="preview" id="preview">
+          <video id="preview-video" autoplay playsinline muted></video>
+          <div class="off-state" id="preview-off" hidden>
+            <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="2.5" y="6" width="13.5" height="12" rx="2.5"></rect>
+              <path d="M16 11l5-3v8l-5-3z"></path>
+              <path d="M3 3l18 18"></path>
+            </svg>
+            <span data-i18n="prejoin.cameraOff"></span>
+          </div>
+        </div>
+        <p id="prejoin-error" class="banner danger" role="alert" hidden></p>
+      </div>
+
+      <div class="stack">
+        <div class="card">
+          <h1 id="prejoin-title" tabindex="-1" data-i18n="prejoin.title"></h1>
+          <p class="muted">
+            <span data-i18n="prejoin.roomLabel"></span>
+            <span class="room-code" id="prejoin-room"></span>
+          </p>
+
+          <div class="toolbar" role="group" data-i18n-aria-label="prejoin.devices">
+            <button type="button" id="p-mic" class="icon-btn" aria-pressed="false"
+                    data-i18n-aria-label="prejoin.mic">
+              <span data-icon="mic"></span>
+            </button>
+            <button type="button" id="p-cam" class="icon-btn" aria-pressed="false"
+                    data-i18n-aria-label="prejoin.camera">
+              <span data-icon="camera"></span>
+            </button>
+          </div>
+
+          <label class="field" for="sel-mic">
+            <span data-i18n="prejoin.micDevice"></span>
+            <select id="sel-mic"></select>
+          </label>
+          <label class="field" for="sel-cam">
+            <span data-i18n="prejoin.camDevice"></span>
+            <select id="sel-cam"></select>
+          </label>
+
+          <div class="row">
+            <button type="button" id="b-join-now" class="btn" disabled>
+              <span class="spinner" id="join-spinner"></span>
+              <span id="join-now-label" data-i18n="prejoin.starting"></span>
+            </button>
+            <button type="button" id="b-prejoin-back" class="btn btn-ghost" data-i18n="common.back"></button>
+          </div>
+        </div>
+        <p class="section-note" data-i18n="prejoin.note"></p>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============================ in-meeting ============================ -->
+  <section id="view-room" class="view view-room" hidden>
+    <header class="room-header">
+      <span class="title">
+        <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+          <rect x="3" y="6" width="12" height="12" rx="2.5"></rect><path d="M15 11l6-3.5v9L15 13z"></path>
+        </svg>
+        <span class="room-code" id="room-id"></span>
+      </span>
+      <span class="badge" id="conn" aria-live="polite"></span>
+      <span class="badge" id="p-count"></span>
+      <span class="spacer"></span>
+      <button type="button" id="b-layout" class="icon-btn" aria-pressed="false"
+              data-i18n-aria-label="room.layout">
+        <span data-icon="gallery"></span>
+      </button>
+      <button type="button" id="b-copy" class="icon-btn" data-i18n-aria-label="room.copyLink">
+        <span data-icon="link"></span>
+      </button>
     </header>
-    <div id="tiles"></div>
-    <ul id="roster"></ul>
-    <p id="room-error" class="error" hidden></p>
+
+    <div class="room-body" id="room-body">
+      <div class="stage">
+        <p id="room-banner" class="banner info" role="status" hidden></p>
+        <div id="tiles" data-layout="gallery" role="group" data-i18n-aria-label="room.stage"></div>
+        <div class="stage-empty" id="stage-empty" hidden>
+          <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="9" cy="9" r="3.5"></circle><path d="M3.5 19a5.5 5.5 0 019.5-3.7"></path>
+            <path d="M16.5 12.5v6M13.5 15.5h6"></path>
+          </svg>
+          <strong data-i18n="room.empty.title"></strong>
+          <span class="muted" data-i18n="room.empty.body"></span>
+        </div>
+        <p id="room-error" class="banner danger" role="alert" hidden></p>
+      </div>
+
+      <aside id="panel-people" class="panel" hidden aria-labelledby="panel-people-title">
+        <div class="panel-head">
+          <span id="panel-people-title" data-i18n="room.people"></span>
+          <button type="button" class="icon-btn" id="b-close-people" data-i18n-aria-label="common.close">
+            <span data-icon="close"></span>
+          </button>
+        </div>
+        <div class="panel-body">
+          <ul id="roster" class="plain-list"></ul>
+        </div>
+      </aside>
+    </div>
+
+    <div class="controlbar-wrap">
+      <div class="controlbar toolbar" role="toolbar" data-i18n-aria-label="room.controls">
+        <button type="button" id="b-mic" class="ctl" aria-pressed="false">
+          <span data-icon="mic"></span><span class="ctl-label" id="b-mic-label"></span>
+        </button>
+        <button type="button" id="b-cam" class="ctl" aria-pressed="false">
+          <span data-icon="camera"></span><span class="ctl-label" id="b-cam-label"></span>
+        </button>
+        <button type="button" id="b-share" class="ctl" disabled data-notwired data-i18n-title="common.notWired">
+          <span data-icon="share"></span><span class="ctl-label" data-i18n="room.share"></span>
+        </button>
+        <span class="divider" aria-hidden="true"></span>
+        <button type="button" id="b-people" class="ctl" aria-pressed="false">
+          <span data-icon="people"></span><span class="ctl-label" data-i18n="room.people"></span>
+        </button>
+        <button type="button" id="b-chat" class="ctl" disabled data-notwired data-i18n-title="common.notWired">
+          <span data-icon="chat"></span><span class="ctl-label" data-i18n="room.chat"></span>
+        </button>
+        <button type="button" id="b-more" class="ctl" aria-haspopup="dialog">
+          <span data-icon="more"></span><span class="ctl-label" data-i18n="room.more"></span>
+        </button>
+        <span class="divider" aria-hidden="true"></span>
+        <button type="button" id="b-leave" class="ctl danger">
+          <span data-icon="leave"></span><span class="ctl-label" data-i18n="room.leave"></span>
+        </button>
+      </div>
+    </div>
   </section>
 
-  <script src="/main.js"></script>
+  <!-- ============================ settings ============================ -->
+  <section id="view-settings" class="view view-center" hidden>
+    <div class="card" style="max-width: 620px">
+      <h1 id="settings-title" tabindex="-1" data-i18n="settings.title"></h1>
+      <p class="muted" data-i18n="settings.subtitle"></p>
+      <div class="settings-list">
+        <div class="setting">
+          <span class="label">
+            <strong data-i18n="settings.theme"></strong>
+            <small data-i18n="settings.theme.note"></small>
+          </span>
+          <select id="set-theme" aria-labelledby="settings-title" style="width: 180px">
+            <option value="system" data-i18n="theme.system"></option>
+            <option value="light" data-i18n="theme.light"></option>
+            <option value="dark" data-i18n="theme.dark"></option>
+          </select>
+        </div>
+        <div class="setting">
+          <span class="label">
+            <strong data-i18n="settings.language"></strong>
+            <small data-i18n="settings.language.note"></small>
+          </span>
+          <select id="set-lang" style="width: 180px">
+            <option value="en">English</option>
+            <option value="vi">Tiếng Việt</option>
+          </select>
+        </div>
+        <div class="setting">
+          <span class="label">
+            <strong data-i18n="settings.mic"></strong>
+            <small data-i18n="settings.mic.note"></small>
+          </span>
+          <select id="set-mic" style="width: 220px"></select>
+        </div>
+        <div class="setting">
+          <span class="label">
+            <strong data-i18n="settings.camera"></strong>
+            <small data-i18n="settings.camera.note"></small>
+          </span>
+          <select id="set-cam" style="width: 220px"></select>
+        </div>
+        <div class="setting">
+          <span class="label">
+            <strong data-i18n="settings.about"></strong>
+            <small id="about-line"></small>
+          </span>
+        </div>
+      </div>
+      <div class="row end" style="margin-top: var(--sp-4)">
+        <button type="button" id="b-settings-back" class="btn btn-secondary" data-i18n="common.back"></button>
+      </div>
+    </div>
+  </section>
+
+</main>
+
+<!-- Leave confirmation: a native dialog gives focus trapping and Escape. -->
+<dialog id="dlg-leave" class="overlay" aria-labelledby="dlg-leave-title">
+  <div class="dialog-card">
+    <h2 id="dlg-leave-title" data-i18n="room.leaveTitle"></h2>
+    <p class="muted" data-i18n="room.leaveBody"></p>
+    <div class="row end">
+      <button type="button" id="b-leave-cancel" class="btn btn-secondary" data-i18n="common.cancel"></button>
+      <button type="button" id="b-leave-confirm" class="btn btn-danger" data-i18n="room.leaveConfirm"></button>
+    </div>
+  </div>
+</dialog>
+
+<!-- Overflow menu: controls that do not fit stay reachable and labelled. -->
+<dialog id="dlg-more" class="overlay" aria-labelledby="dlg-more-title">
+  <div class="dialog-card">
+    <h2 id="dlg-more-title" data-i18n="room.more"></h2>
+    <ul class="plain-list" id="more-list"></ul>
+    <div class="row end">
+      <button type="button" id="b-more-close" class="btn btn-secondary" data-i18n="common.close"></button>
+    </div>
+  </div>
+</dialog>
+
+<script src="/main.js"></script>
 </body>
 </html>
