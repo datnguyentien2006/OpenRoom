@@ -4,6 +4,9 @@
 # nothing in the binaries invents a default for these (a missing key fails
 # startup). Comments mark the one value that changes per machine.
 
+# Accounts: "memory" (restarts forget them) or a path to the JSON file store.
+accounts = "memory"
+
 [http]
 listen = "0.0.0.0:8080"
 web_dir = "web/dist"
@@ -20,27 +23,43 @@ password_max_len = 128
 user_id_min_len = 3
 user_id_max_len = 32
 
+# The server-side meeting clock. Deadlines come from the plan (below); this
+# section decides how promptly an expired meeting ends and how early the room
+# is warned — not whether the deadline exists.
+[meetings]
+# How often deadlines are checked. The ticker is the only place a meeting ends
+# without a request.
+tick_period_secs = 30
+# Warn the room once when this much time is left.
+expiry_warning_secs = 600
+# Room state: "memory" (a restart forgets every meeting and therefore cannot
+# enforce a deadline it no longer knows) or a path to the JSON store, which is
+# restored at start with its original creation times and deadlines.
+rooms = "memory"
+
 # Plans: the product's capacity rules. Ids are arbitrary strings; grants and
 # default must name a defined plan or zoomd refuses to start.
 [entitlements]
 default_plan = "free"
+# Grant the add-on to specific users:
+# grants = { "alice" = "large-meeting-300" }
 grants = {}
 
 [[entitlements.plans]]
 id = "free"
-max_room_participants = 25
+# The product's default cap. Nothing in the code knows this number.
+max_room_participants = 100
 max_live_rooms_per_user = 2
-# 0 = no server-enforced meeting-length cap.
-max_meeting_duration_secs = 0
+# 30 hours, server-enforced; 0 = no cap.
+max_meeting_duration_secs = 108000
 
+# The large-meeting add-on: the same binary and the same rules with a bigger
+# configured cap. An add-on is a grant of a plan, not a code path.
 [[entitlements.plans]]
-id = "large"
+id = "large-meeting-300"
 max_room_participants = 300
-max_live_rooms_per_user = 1
-max_meeting_duration_secs = 108000  # 30 h
-
-# Accounts: "memory" (restarts forget) or a path to the JSON file store.
-accounts = "memory"
+max_live_rooms_per_user = 2
+max_meeting_duration_secs = 108000
 
 [media]
 port = 7000

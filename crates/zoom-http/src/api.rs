@@ -11,10 +11,10 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use zoom_app::auth::AuthError;
-use zoom_app::hub::RosterEntry;
+use zoom_app::hub::{RosterEntry, ServerMsg};
 use zoom_app::rooms::RoomServiceError;
 use zoom_domain::room::{MediaState, Role};
-use zoom_domain::user::DisplayName;
+use zoom_domain::user::{DisplayName, UserId};
 
 use zoom_media::sfu::Role as MediaRole;
 
@@ -28,8 +28,14 @@ pub fn router(app: AppShared) -> Router {
         .route("/api/me", get(me))
         .route("/api/rooms", post(create_room))
         .route("/api/rooms/{room_id}/ws", get(crate::ws::ws_handler))
+        .route("/api/rooms/{room_id}/state", get(room_state))
         .route("/api/rooms/{room_id}/offer", post(offer))
         .route("/api/rooms/{room_id}/switch", post(switch_layer))
+        .route("/api/rooms/{room_id}/lock", post(lock_room))
+        .route("/api/rooms/{room_id}/mute", post(mute_member))
+        .route("/api/rooms/{room_id}/remove", post(remove_member))
+        .route("/api/rooms/{room_id}/host", post(transfer_host))
+        .route("/api/rooms/{room_id}/co-host", post(set_co_host))
         .route("/api/media/stats", get(media_stats))
         .route("/healthz", get(|| async { "ok" }))
         .fallback(get(static_fallback))
@@ -89,6 +95,21 @@ fn room_error_status(e: &RoomServiceError) -> StatusCode {
         RoomServiceError::RoomLimit { .. } => StatusCode::UNPROCESSABLE_ENTITY,
         RoomServiceError::Store(_) => StatusCode::INTERNAL_SERVER_ERROR,
     }
+}
+
+fn room_error(e: RoomServiceError) -> Response {
+    (
+        room_error_status(&e),
+        Json(serde_json::json!({ "error": e.to_string() })),
+    )
+        .into_response()
+}
+
+/// The authenticated user for this request, or `None` (→ 401).
+fn session_user(app: &AppShared, headers: &HeaderMap) -> Option<UserId> {
+    let token = token_of(headers)?;
+    let session = app.auth.resolve(&token, now())?;
+    Some(session.user)
 }
 
 // -- auth --------------------------------------------------------------------
@@ -265,6 +286,233 @@ async fn create_room(
     }
 }
 
+// -- moderation ---------------------------------------------------------------
+//
+// Every handler here authenticates, then delegates. The permission decision
+// (host / co-host / guest, and which target each may touch) is the domain's;
+// this layer only chooses the HTTP status and the fan-out.
+
+#[derive(Serialize)]
+struct RoomStateDto {
+    /// "active" | "ended"
+    state: &'static str,
+    locked: bool,
+    /// Unix seconds, when the plan set a deadline.
+    ends_at: Option<u64>,
+    /// "host" | "expired", once ended.
+    ended_by: Option<&'static str>,
+}
+
+async fn room_state(
+    State(app): State<AppShared>,
+    Path(room_id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(user) = session_user(&app, &headers) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    // Membership gates the read: a stranger learns nothing about the meeting,
+    // not even that it exists.
+    let Some((state, roster)) = app.rooms.roster(&room_id) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if !roster.iter().any(|p| p.user == user) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let Some((deadline, locked, ended_by)) = app.rooms.schedule(&room_id) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    Json(RoomStateDto {
+        state: match state {
+            zoom_domain::room::RoomState::Active => "active",
+            zoom_domain::room::RoomState::Ended => "ended",
+        },
+        locked,
+        ends_at: deadline
+            .and_then(|d| d.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs()),
+        ended_by: ended_by.map(|r| match r {
+            zoom_domain::room::EndReason::Host => "host",
+            zoom_domain::room::EndReason::Expired => "expired",
+        }),
+    })
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct LockBody {
+    locked: bool,
+}
+
+async fn lock_room(
+    State(app): State<AppShared>,
+    Path(room_id): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<LockBody>,
+) -> Response {
+    let Some(user) = session_user(&app, &headers) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    match app.rooms.set_locked(&room_id, &user, body.locked) {
+        Ok(_) => {
+            app.hub.broadcast_all(
+                &room_id,
+                ServerMsg::RoomLocked {
+                    locked: body.locked,
+                },
+            );
+            Json(serde_json::json!({ "locked": body.locked })).into_response()
+        }
+        Err(e) => room_error(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct TargetBody {
+    user_id: String,
+}
+
+async fn mute_member(
+    State(app): State<AppShared>,
+    Path(room_id): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<TargetBody>,
+) -> Response {
+    let Some(user) = session_user(&app, &headers) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let target = UserId::new(body.user_id.clone());
+    match app.rooms.mute(&room_id, &user, &target) {
+        Ok(_) => {
+            // Echo the roster's real state, not just "muted": the muted
+            // participant's own client uses this frame to switch its control.
+            if let Some((_state, roster)) = app.rooms.roster(&room_id)
+                && let Some(p) = roster.iter().find(|p| p.user == target)
+            {
+                app.hub.broadcast_all(
+                    &room_id,
+                    ServerMsg::MediaState {
+                        user_id: body.user_id.clone(),
+                        mic_muted: p.media.mic_muted,
+                        camera_off: p.media.camera_off,
+                    },
+                );
+            }
+            Json(serde_json::json!({ "muted": body.user_id })).into_response()
+        }
+        Err(e) => room_error(e),
+    }
+}
+
+async fn remove_member(
+    State(app): State<AppShared>,
+    Path(room_id): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<TargetBody>,
+) -> Response {
+    let Some(user) = session_user(&app, &headers) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let target = UserId::new(body.user_id.clone());
+    match app.rooms.remove(&room_id, &user, &target) {
+        Ok(_) => {
+            // The room learns they are gone, the removed socket is told why,
+            // and dropping its sender closes the channel the WS loop selects
+            // on (which ends the socket without re-running `leave`).
+            app.hub.broadcast_all(
+                &room_id,
+                ServerMsg::PeerLeft {
+                    user_id: body.user_id.clone(),
+                },
+            );
+            app.hub.send_to(
+                &room_id,
+                &body.user_id,
+                ServerMsg::Removed {
+                    room_id: room_id.clone(),
+                },
+            );
+            app.hub.unregister(&room_id, &body.user_id);
+            app.media.drop_label(&body.user_id);
+            Json(serde_json::json!({ "removed": body.user_id })).into_response()
+        }
+        Err(e) => room_error(e),
+    }
+}
+
+async fn transfer_host(
+    State(app): State<AppShared>,
+    Path(room_id): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<TargetBody>,
+) -> Response {
+    let Some(user) = session_user(&app, &headers) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let target = UserId::new(body.user_id.clone());
+    match app.rooms.transfer_host(&room_id, &user, &target) {
+        Ok(_) => {
+            // Two roles changed. The previous host is known to be the caller.
+            app.hub.broadcast_all(
+                &room_id,
+                ServerMsg::RoleChanged {
+                    user_id: user.as_str().to_string(),
+                    role: Role::CoHost.as_str().to_string(),
+                },
+            );
+            app.hub.broadcast_all(
+                &room_id,
+                ServerMsg::RoleChanged {
+                    user_id: body.user_id.clone(),
+                    role: Role::Host.as_str().to_string(),
+                },
+            );
+            Json(serde_json::json!({ "host": body.user_id })).into_response()
+        }
+        Err(e) => room_error(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct CoHostBody {
+    user_id: String,
+    co_host: bool,
+}
+
+async fn set_co_host(
+    State(app): State<AppShared>,
+    Path(room_id): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<CoHostBody>,
+) -> Response {
+    let Some(user) = session_user(&app, &headers) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let target = UserId::new(body.user_id.clone());
+    match app
+        .rooms
+        .set_co_host(&room_id, &user, &target, body.co_host)
+    {
+        Ok(_) => {
+            let role = if body.co_host {
+                Role::CoHost
+            } else {
+                Role::Guest
+            };
+            app.hub.broadcast_all(
+                &room_id,
+                ServerMsg::RoleChanged {
+                    user_id: body.user_id.clone(),
+                    role: role.as_str().to_string(),
+                },
+            );
+            Json(serde_json::json!({ "user_id": body.user_id, "role": role.as_str() }))
+                .into_response()
+        }
+        Err(e) => room_error(e),
+    }
+}
+
 // -- media -------------------------------------------------------------------
 
 /// The browser's SDP offer. `kind` picks the session shape: one browser has
@@ -408,6 +656,7 @@ pub(crate) fn roster_entry(
         name: name.as_str().to_string(),
         role: match role {
             Role::Host => "host".to_string(),
+            Role::CoHost => "cohost".to_string(),
             Role::Guest => "guest".to_string(),
         },
         mic_muted: media.mic_muted,
