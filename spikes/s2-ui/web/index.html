@@ -1,0 +1,136 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>S2 UI cost spike</title>
+<style>
+  body { font: 14px/1.45 ui-monospace, Consolas, monospace; background:#111; color:#ddd; margin:0; padding:18px; }
+  h1 { font-size: 16px; margin:0 0 12px; color:#fff; }
+  #grid { display:grid; grid-template-columns:repeat(10, 1fr); gap:6px; max-width:1200px; }
+  .tile { position:relative; background:#202124; border:1px solid #3c4043; aspect-ratio:16/9; }
+  .slot { position:absolute; inset:0; background:linear-gradient(135deg,#2a2d31,#1a1c1f); }
+  .name { position:absolute; left:4px; bottom:3px; font:11px ui-monospace; color:#eee; }
+  .rate { position:absolute; right:4px; top:3px; font:10px ui-monospace; color:#9aa0a6; }
+  .badge { position:absolute; display:none; left:4px; top:3px; font:10px ui-monospace; background:#5f6368; padding:0 3px; border-radius:2px; }
+  .tile.muted .mute { display:inline; }
+  .tile.hand .hand { display:inline; right:4px; left:auto; }
+  .tile.q0 { box-shadow:none; }
+  .tile.q1 { box-shadow:inset 0 0 0 1px #81c995; }
+  .tile.q2 { box-shadow:inset 0 0 0 1px #fdd663; }
+  .tile.q3 { box-shadow:inset 0 0 0 2px #f28b82; }
+  .tile.q4 { box-shadow:inset 0 0 0 2px #f28b82; }
+  .tile.speaking { outline:2px solid #8ab4f8; }
+  pre { font:11px ui-monospace; color:#9aa0a6; max-height:30vh; overflow:auto; }
+</style>
+</head>
+<body>
+<h1>S2 UI cost — <span id="impl">?</span></h1>
+<div id="grid"></div>
+<pre id="log">starting…</pre>
+
+<script type="module">
+// Harness: run ONE implementation (?impl=wasm|js) through an identical tick
+// loop and post the measurements to /results. Decides nothing itself.
+const qs = new URLSearchParams(location.search);
+const impl = qs.get('impl') || 'wasm';
+const tiles = Number(qs.get('tiles') || 100);
+const ticks = Number(qs.get('ticks') || 300);
+const intervalMs = Number(qs.get('interval') || 100);
+// Any uncaught error anywhere (module eval, tick loop in setTimeout, promise
+// rejection) must reach the collector — otherwise a dead run looks like a hang.
+const reportError = (what) => (e) => {
+  try {
+    fetch('/results?impl=' + impl, { method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ impl, error: what + ': ' + (e && (e.message || e.reason || String(e))) }) });
+  } catch (_) { /* nothing more we can do */ }
+};
+window.addEventListener('error', reportError('error'));
+window.addEventListener('unhandledrejection', reportError('unhandledrejection'));
+document.getElementById('impl').textContent = `${impl} (${tiles} tiles, ${ticks} ticks @ ${intervalMs} ms)`;
+const logEl = document.getElementById('log');
+const log = (m) => { logEl.textContent += m + '\n'; };
+
+// Long tasks on the main thread, counted across the whole run.
+let longTasks = 0;
+try {
+  new PerformanceObserver((l) => { longTasks += l.getEntries().length; })
+    .observe({ type: 'longtask', buffered: false });
+} catch (e) { /* observer unsupported: recorded as -1 */ }
+longTasks = 0; // count only after this point
+const longTaskOk = typeof PerformanceObserver !== 'undefined';
+
+const heap = () => (performance.memory ? performance.memory.usedJSHeapSize : null);
+
+let initMs = 0, wasmBytes = null, wasmPages = null, gallery = null;
+try {
+  if (impl === 'wasm') {
+    // Measure the wasm payload itself: transfer size, then the bindgen glue's
+    // fetch + compile + instantiate as one init cost.
+    const head = await fetch('/pkg/s2_ui_bg.wasm');
+    const buf = await head.arrayBuffer();
+    wasmBytes = buf.byteLength;
+
+    const t0 = performance.now();
+    const mod = await import('/pkg/s2_ui.js');
+    await mod.default();               // bindgen's run(): compile + instantiate
+    gallery = new mod.Gallery(document.getElementById('grid'), tiles);
+    initMs = performance.now() - t0;
+    wasmPages = gallery.heap_pages();
+  } else {
+    const t0 = performance.now();
+    await import('/gallery.js');
+    gallery = new window.GalleryJS(document.getElementById('grid'), tiles);
+    initMs = performance.now() - t0;
+  }
+} catch (e) {
+  log('INIT ERROR: ' + e.message + '\n' + e.stack);
+  await fetch('/results?impl=' + impl, { method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ impl, error: String(e) }) });
+  throw e;
+}
+
+const heap0 = heap();
+const tickTimes = [];
+let n = 0, scheduled = 0;
+
+function run() {
+  if (n >= ticks) { finish(); return; }
+  scheduled = performance.now();
+  gallery.tick(n);
+  tickTimes.push(performance.now() - scheduled);
+  n++;
+  // setTimeout chain, not setInterval: a slow tick must not queue behind
+  // itself and poison the tail.
+  const drift = Math.max(0, intervalMs - (performance.now() - scheduled));
+  setTimeout(run, drift);
+}
+setTimeout(run, 50);
+
+function finish() {
+  const sorted = [...tickTimes].sort((a, b) => a - b);
+  const pick = (p) => sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * p))];
+  const mean = tickTimes.reduce((a, b) => a + b, 0) / tickTimes.length;
+  const result = {
+    impl, tiles, ticks, intervalMs,
+    init_ms: initMs,
+    wasm_bytes: wasmBytes,
+    wasm_heap_pages: wasmPages,
+    tick_mean_ms: mean,
+    tick_p50_ms: pick(0.50),
+    tick_p95_ms: pick(0.95),
+    tick_max_ms: sorted[sorted.length - 1],
+    long_tasks: longTaskOk ? longTasks : -1,
+    js_heap_before: heap0, js_heap_after: heap(),
+    dom_writes: typeof gallery.domWrites === 'function' ? gallery.domWrites()
+      : typeof gallery.dom_writes === 'function' ? gallery.dom_writes()
+      : gallery.domWrites,
+    ua: navigator.userAgent,
+  };
+  log(JSON.stringify(result, null, 1));
+  fetch('/results?impl=' + impl, { method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(result) }).then(() => { window.__done = true; });
+}
+window.__done = false;
+</script>
+</body>
+</html>
