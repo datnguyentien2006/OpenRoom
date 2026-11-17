@@ -77,10 +77,12 @@ export function icon(name: IconName, opts: { size?: number; title?: string } = {
   svg.setAttribute("stroke-width", "1.7");
   svg.setAttribute("stroke-linecap", "round");
   svg.setAttribute("stroke-linejoin", "round");
-  if (opts.size) {
-    svg.setAttribute("width", String(opts.size));
-    svg.setAttribute("height", String(opts.size));
-  }
+  // A default intrinsic size: an SVG with only a viewBox is 100%x100% of its
+  // container, which is a giant glyph anywhere CSS does not name the element.
+  // CSS rules that target an icon still win over these presentation attributes.
+  const size = opts.size ?? 20;
+  svg.setAttribute("width", String(size));
+  svg.setAttribute("height", String(size));
   svg.innerHTML = ICONS[name];
   if (opts.title) {
     svg.setAttribute("role", "img");
