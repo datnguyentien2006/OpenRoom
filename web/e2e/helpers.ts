@@ -5,7 +5,7 @@
 // from "no exception was thrown". The helpers only move the mouse; they do not
 // decide anything.
 
-import { expect, Page } from "@playwright/test";
+import { expect, Page, Browser } from "@playwright/test";
 
 export type Tile = { id: string; ready: number; w: number; h: number };
 export type RosterEntry = {
@@ -288,11 +288,13 @@ export type Pair = {
 };
 
 /** Register alice, create a room, register bob, join it — through the UI. */
-export async function twoPersonRoom(
-  browser: { newContext: () => Promise<{ newPage: () => Promise<Page>; close: () => Promise<void> }> },
-): Promise<Pair> {
+export async function twoPersonRoom(browser: Browser, permissions: string[] = []): Promise<Pair> {
   const ctxA = await browser.newContext();
   const ctxB = await browser.newContext();
+  if (permissions.length) {
+    await ctxA.grantPermissions(permissions);
+    await ctxB.grantPermissions(permissions);
+  }
   const alice = await ctxA.newPage();
   const bob = await ctxB.newPage();
 

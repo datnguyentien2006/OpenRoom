@@ -29,6 +29,8 @@ let tileIndex = new Map<string, number>();
 let layout: "gallery" | "speaker" = "gallery";
 let micOn = true;
 let camOn = true;
+let locked = false;
+let removeTarget: signal.RosterEntry | null = null;
 let bannerTimer: number | null = null;
 
 export const getRoster = (): signal.RosterEntry[] => roster;
@@ -44,6 +46,14 @@ export function initRoom(): void {
   });
   byId("b-people").addEventListener("click", () => togglePanel());
   byId("b-close-people").addEventListener("click", () => setPanelOpen(false));
+  byId("b-lock").addEventListener("click", () => void toggleLock());
+  byId("b-remove-cancel").addEventListener("click", () => closeDialog(byId<HTMLDialogElement>("dlg-remove")));
+  byId("b-remove-confirm").addEventListener("click", () => {
+    const target = removeTarget;
+    removeTarget = null;
+    closeDialog(byId<HTMLDialogElement>("dlg-remove"));
+    if (target) void moderate("remove", target.user_id);
+  });
   byId("b-layout").addEventListener("click", () => {
     layout = layout === "gallery" ? "speaker" : "gallery";
     paintLayout();
@@ -98,7 +108,10 @@ export async function enterRoom(id: string, passcode: string): Promise<void> {
   setText("room-id", id);
   setConn("connecting");
   setPanelOpen(false);
+  byId("lock-badge").hidden = true;
   layout = "gallery";
+  locked = false;
+  removeTarget = null;
   byId("tiles").replaceChildren();
   byId("stage-empty").hidden = true;
   showView("view-room");
@@ -187,6 +200,9 @@ async function onServer(msg: signal.ServerMsg): Promise<void> {
       break;
     }
     case "room_locked":
+      locked = msg.locked;
+      paintLock();
+      announce(t(msg.locked ? "room.lockedAnnounce" : "room.unlockedAnnounce"));
       break;
     case "error":
       setRoomError(`${msg.code}: ${msg.message}`);
@@ -292,6 +308,7 @@ function paintLayout(): void {
 function renderRoster(): void {
   const list = byId("roster");
   clear(list);
+  const me = roster.find((p) => p.user_id === getMe()?.user_id);
   for (const person of roster) {
     const isMe = person.user_id === getMe()?.user_id;
     const flags = h("span", { class: "flags" });
@@ -302,18 +319,118 @@ function renderRoster(): void {
       cohost: t("room.role.cohost"),
       guest: t("room.role.guest"),
     };
-    list.append(
-      h(
-        "li",
-        {},
-        icon("user"),
-        h("span", { class: "who" }, person.name || person.user_id, isMe ? ` (${t("room.you")})` : ""),
-        h("span", { class: "badge", text: roleLabels[person.role] ?? person.role }),
-        flags,
-      ),
+    const row = h(
+      "li",
+      {},
+      icon("user"),
+      h("span", { class: "who" }, person.name || person.user_id, isMe ? ` (${t("room.you")})` : ""),
+      h("span", { class: "badge", text: roleLabels[person.role] ?? person.role }),
+      flags,
     );
+    // Moderation actions live on the row they act on, and appear exactly when
+    // this member may use them (the server enforces the same matrix; the UI
+    // mirrors it so a guest sees an honest, quiet list).
+    if (me && mayModerate(me, person)) {
+      row.append(memberActions(me, person));
+    }
+    list.append(row);
   }
+  paintLock();
   updateCount();
+}
+
+/**
+ * The moderation matrix, read-side (ADR: the full matrix lives in zoom-domain
+ * and is enforced there; this mirror only decides which buttons render):
+ * the host may act on everyone but themself; a co-host may act on guests
+ * only. Role changes re-render the roster, so the buttons follow promotions
+ * and revocations.
+ */
+function mayModerate(me: signal.RosterEntry, target: signal.RosterEntry): boolean {
+  if (me.user_id === target.user_id) return false;
+  if (me.role === "host") return true;
+  if (me.role === "cohost") return target.role === "guest";
+  return false;
+}
+
+function memberActions(me: signal.RosterEntry, person: signal.RosterEntry): HTMLElement {
+  const wrap = h("span", { class: "row-actions" });
+  const name = person.name || person.user_id;
+  const add = (action: string, glyph: IconName, labelKey: string): void => {
+    const label = t(labelKey, { name });
+    const btn = h("button", {
+      class: "icon-btn mini",
+      type: "button",
+      dataset: { action, target: person.user_id },
+      title: label,
+      "aria-label": label,
+    });
+    btn.append(icon(glyph));
+    btn.addEventListener("click", () => {
+      if (action === "remove") {
+        // Destructive to the target: behind a confirmation, like leaving.
+        removeTarget = person;
+        byId("dlg-remove-title").textContent = t("room.removeTitle", { name });
+        openDialog(byId<HTMLDialogElement>("dlg-remove"), "b-remove-cancel");
+        return;
+      }
+      void moderate(action, person.user_id);
+    });
+    wrap.append(btn);
+  };
+  if (me.role === "host") {
+    if (person.role !== "host") add("host", "user", "room.makeHost");
+    add("cohost", "shield", person.role === "cohost" ? "room.revokeCohost" : "room.makeCohost");
+  }
+  add("mute", "micOff", "room.muteMember");
+  add("remove", "leave", "room.removeMember");
+  return wrap;
+}
+
+/**
+ * POST one moderation action. The verdict is the server's; the UI learns the
+ * outcome from the fan-out (media_state / role_changed / peer_left /
+ * room_locked), not from this response — a 200 here only means the request
+ * was heard.
+ */
+async function moderate(action: string, target: string): Promise<void> {
+  if (!room) return;
+  const path = `/api/rooms/${encodeURIComponent(room)}/${action === "cohost" ? "co-host" : action}`;
+  const body =
+    action === "cohost" ? { user_id: target, co_host: true } : { user_id: target };
+  const res = await fetch(path, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  if (!res.ok) setRoomError(t("room.actionRefused", { status: res.status }));
+}
+
+async function toggleLock(): Promise<void> {
+  if (!room) return;
+  const res = await fetch(`/api/rooms/${encodeURIComponent(room)}/lock`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ locked: !locked }),
+  });
+  if (!res.ok) setRoomError(t("room.actionRefused", { status: res.status }));
+}
+
+/** The lock control and its badge: state from the server's fan-out. */
+function paintLock(): void {
+  const badge = byId("lock-badge");
+  badge.hidden = !locked;
+  const btn = byId<HTMLButtonElement>("b-lock");
+  btn.hidden = !mayModerateRoom();
+  btn.setAttribute("aria-pressed", String(locked));
+  const label = t(locked ? "room.unlockRoom" : "room.lockRoom");
+  btn.title = label;
+  btn.setAttribute("aria-label", label);
+}
+
+function mayModerateRoom(): boolean {
+  const me = roster.find((p) => p.user_id === getMe()?.user_id);
+  return me?.role === "host" || me?.role === "cohost";
 }
 
 function updateCount(): void {
@@ -383,11 +500,14 @@ function leaveRoom(notice?: string): void {
   roster = [];
   remotes = [];
   tileIndex = new Map();
+  locked = false;
+  removeTarget = null;
   if (bannerTimer !== null) window.clearTimeout(bannerTimer);
   bannerTimer = null;
   clearBanner();
   byId("tiles").replaceChildren();
   setError("room-error", null);
+  byId("lock-badge").hidden = true;
   byId("stage-empty").hidden = true;
   setText("p-count", "");
   setText("conn", "");

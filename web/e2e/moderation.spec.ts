@@ -1,0 +1,195 @@
+// Gate 3 — the moderation controls, proved through the real UI.
+//
+// Every control the room view enables must have a spec here or it does not
+// ship enabled. The verdicts are the server's own fan-out (roster roles, mute
+// flags, the removed member's landing screen) read through `window.__zr` and
+// the DOM — never "the click did not throw".
+//
+// What the UI enables for moderation, and where each is proven:
+//   mute member      -> "the host mutes a guest…" (this file)
+//   lock meeting     -> "the host locks the meeting…"
+//   remove member    -> "the host removes a guest…"
+//   appoint co-host  -> "the host appoints a co-host…"
+//   transfer host    -> "the host transfers the meeting…"
+
+import { test, expect, Browser } from "@playwright/test";
+import * as h from "./helpers";
+
+type Pair = h.Pair;
+
+async function openPeople(page: import("@playwright/test").Page): Promise<void> {
+  await page.click("#b-people");
+  await expect(page.locator("#panel-people")).toBeVisible();
+}
+
+/** The one roster row for a member, in this window's panel. */
+function row(page: import("@playwright/test").Page, userId: string) {
+  return page.locator(`#roster li [data-target="${userId}"]`).locator("xpath=ancestor::li");
+}
+
+async function pairOf(browser: Browser): Promise<Pair> {
+  return h.twoPersonRoom(browser);
+}
+
+test("the host mutes a guest from the roster, and both windows see it", async ({ browser }) => {
+  const pair = await pairOf(browser);
+  try {
+    await openPeople(pair.alice);
+    await pair.alice.click(`[data-action="mute"][data-target="${pair.bobUser}"]`);
+
+    // The flag is the room's shared truth: it flips on the muter's window
+    // first, then everywhere (media_state fan-out).
+    await h.poll(
+      () => h.roster(pair.alice),
+      (ros) => ros.find((r) => r.user_id === pair.bobUser)?.mic_muted === true,
+      15_000,
+      "alice: bob's mic flag down",
+    );
+    await h.poll(
+      () => h.roster(pair.bob),
+      (ros) => ros.find((r) => r.user_id === pair.bobUser)?.mic_muted === true,
+      15_000,
+      "bob: his own mic flag down",
+    );
+  } finally {
+    await pair.close();
+  }
+});
+
+test("the host locks the meeting: badge on both windows, control reads pressed", async ({
+  browser,
+}) => {
+  const pair = await pairOf(browser);
+  try {
+    await openPeople(pair.alice);
+    await pair.alice.click("#b-lock");
+
+    await h.poll(
+      () => pair.alice.getAttribute("#lock-badge", "hidden"),
+      (hidden) => hidden === null,
+      15_000,
+      "alice: the lock badge is shown",
+    );
+    expect(await pair.alice.getAttribute("#b-lock", "aria-pressed")).toBe("true");
+
+    await h.poll(
+      () => pair.bob.getAttribute("#lock-badge", "hidden"),
+      (hidden) => hidden === null,
+      15_000,
+      "bob: the lock badge is shown",
+    );
+  } finally {
+    await pair.close();
+  }
+});
+
+test("the host removes a guest: he lands on the lobby and is told why", async ({ browser }) => {
+  const pair = await pairOf(browser);
+  try {
+    await openPeople(pair.alice);
+    await pair.alice.click(`[data-action="remove"][data-target="${pair.bobUser}"]`);
+    // Destructive to the target: behind a confirmation.
+    await expect(pair.alice.locator("#dlg-remove")).toBeVisible();
+    await pair.alice.click("#b-remove-confirm");
+
+    // The removed window: back at the lobby, with the server's reason.
+    await h.poll(
+      async () => ({
+        lobby: await pair.bob.isVisible("#view-lobby"),
+        notice: await pair.bob.textContent("#lobby-error"),
+      }),
+      (s) => s.lobby && /removed/i.test(s.notice ?? ""),
+      15_000,
+      "bob: removed to the lobby with the host's reason",
+    );
+
+    // The host's window: the seat is gone.
+    await h.poll(
+      () => h.roster(pair.alice),
+      (ros) => ros.length === 1 && !ros.some((r) => r.user_id === pair.bobUser),
+      15_000,
+      "alice: bob is off the roster",
+    );
+  } finally {
+    await pair.close();
+  }
+});
+
+test("the host appoints a co-host: the badge follows, and the co-host gets the controls", async ({
+  browser,
+}) => {
+  const pair = await pairOf(browser);
+  try {
+    await openPeople(pair.alice);
+    await pair.alice.click(`[data-action="cohost"][data-target="${pair.bobUser}"]`);
+
+    await h.poll(
+      () => h.roster(pair.bob),
+      (ros) => ros.find((r) => r.user_id === pair.bobUser)?.role === "cohost",
+      15_000,
+      "bob: his own badge says co-host",
+    );
+    expect(
+      (await h.roster(pair.alice)).find((r) => r.user_id === pair.bobUser)?.role,
+      "alice: bob's badge says co-host",
+    ).toBe("cohost");
+
+    // The co-host sees the room control too (lock), but may not touch the
+    // host: no action buttons on alice's row.
+    await openPeople(pair.bob);
+    await expect(pair.bob.locator("#b-lock")).toBeVisible();
+    await expect(
+      pair.bob.locator(`#roster li [data-target="${pair.aliceUser}"]`),
+    ).toHaveCount(0);
+  } finally {
+    await pair.close();
+  }
+});
+
+test("the host transfers the meeting: both badges swap, and the new host can act", async ({
+  browser,
+}) => {
+  const pair = await pairOf(browser);
+  try {
+    await openPeople(pair.alice);
+    await pair.alice.click(`[data-action="host"][data-target="${pair.bobUser}"]`);
+
+    await h.poll(
+      () => h.roster(pair.alice),
+      (ros) =>
+        ros.find((r) => r.user_id === pair.bobUser)?.role === "host" &&
+        ros.find((r) => r.user_id === pair.aliceUser)?.role === "cohost",
+      15_000,
+      "alice: bob is host, she is co-host",
+    );
+    await h.poll(
+      () => h.roster(pair.bob),
+      (ros) =>
+        ros.find((r) => r.user_id === pair.bobUser)?.role === "host" &&
+        ros.find((r) => r.user_id === pair.aliceUser)?.role === "cohost",
+      15_000,
+      "bob: he is host, alice is co-host",
+    );
+
+    // The new host may act on the old one (mute is on the row he owns).
+    await openPeople(pair.bob);
+    await expect(
+      pair.bob.locator(`[data-action="mute"][data-target="${pair.aliceUser}"]`),
+    ).toBeVisible();
+  } finally {
+    await pair.close();
+  }
+});
+
+// Guard against silent drift: a guest sees an honest, quiet roster — the
+// moderation buttons exist only for members who may use them.
+test("a guest sees no moderation buttons and no lock control", async ({ browser }) => {
+  const pair = await pairOf(browser);
+  try {
+    await openPeople(pair.bob);
+    await expect(pair.bob.locator("#b-lock")).toBeHidden();
+    await expect(row(pair.bob, pair.aliceUser).locator("[data-action]")).toHaveCount(0);
+  } finally {
+    await pair.close();
+  }
+});
