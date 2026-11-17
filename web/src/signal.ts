@@ -15,6 +15,10 @@ export type ServerMsg =
   | { type: "peer_joined"; entry: RosterEntry }
   | { type: "peer_left"; user_id: string }
   | { type: "media_state"; user_id: string; mic_muted: boolean; camera_off: boolean }
+  | { type: "room_locked"; locked: boolean }
+  | { type: "role_changed"; user_id: string; role: string }
+  | { type: "removed"; room_id: string }
+  | { type: "expiry_warning"; minutes_left: number }
   | { type: "room_ended" }
   | { type: "error"; code: string; message: string }
   | { type: "pong" };

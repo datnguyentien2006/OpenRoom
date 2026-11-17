@@ -172,6 +172,22 @@ async function onServer(msg: signal.ServerMsg): Promise<void> {
     case "room_ended":
       leaveRoom(t("room.ended"));
       break;
+    case "removed":
+      leaveRoom(t("room.removedByHost"));
+      break;
+    case "expiry_warning":
+      announce(t("room.expiring", { minutes: msg.minutes_left }));
+      break;
+    case "role_changed": {
+      const entry = roster.find((p) => p.user_id === msg.user_id);
+      if (entry) {
+        entry.role = msg.role;
+        renderRoster();
+      }
+      break;
+    }
+    case "room_locked":
+      break;
     case "error":
       setRoomError(`${msg.code}: ${msg.message}`);
       break;
@@ -283,6 +299,7 @@ function renderRoster(): void {
     if (person.camera_off) flags.append(icon("cameraOff", { title: t("room.camOffFlag") }));
     const roleLabels: Record<string, string> = {
       host: t("room.role.host"),
+      cohost: t("room.role.cohost"),
       guest: t("room.role.guest"),
     };
     list.append(
