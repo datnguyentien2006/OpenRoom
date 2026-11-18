@@ -2,11 +2,16 @@
 //!
 //! The unit tests around `RoomService::with_store` prove the store's rules;
 //! this proves the deployment actually uses it — that a real process's
-//! `[meetings] rooms` file carries the deadline, the members' roles and the
-//! lock across a genuine stop, and that a downtime which outlives the
-//! deadline ends the room on the restarted process's first tick (the clock
-//! jump comes from `[meetings] clock_offset_secs`, so nothing here waits
-//! 30 hours).
+//! `[meetings] rooms` file carries the deadline, the members' roles, the lock
+//! and the tombstones across a genuine stop, and that a downtime which
+//! outlives the deadline ends the room on the restarted process's first tick
+//! (the clock jump comes from `[meetings] clock_offset_secs`, so nothing here
+//! waits 30 hours).
+//!
+//! Identity is a participant credential (ADR-0019), so "the same person comes
+//! back" means "the same token is presented to the new process". The store
+//! holds only the digest, which is what makes that possible without the file
+//! being a set of keys.
 
 use std::net::{TcpListener, UdpSocket};
 use std::path::PathBuf;
@@ -30,7 +35,7 @@ struct Lab {
 }
 
 impl Lab {
-    /// A temp deployment: config, account store, room store, web dir.
+    /// A temp deployment: config, room store, web dir.
     fn new(name: &str) -> Lab {
         let dir = std::env::temp_dir().join(format!("zoomd-restart-{name}"));
         let _ = std::fs::remove_dir_all(&dir);
@@ -71,6 +76,7 @@ tick_period_secs = 1
 expiry_warning_secs = 600
 rooms = {rooms:?}
 clock_offset_secs = 0
+auth_mode = "anonymous"
 "#,
             http_port = http_port,
             media_port = media_port,
@@ -158,62 +164,74 @@ async fn wait_up(base: &str) -> reqwest::Client {
     }
 }
 
-async fn register(base: &str, client: &reqwest::Client, user: &str) -> String {
-    let res = client
-        .post(format!("{base}/api/register"))
-        .json(&json!({ "user_id": user, "password": "password123", "display_name": user }))
-        .send()
-        .await
-        .unwrap_or_else(|_| panic!("register {user}"));
-    assert_eq!(res.status(), 200, "register {user}");
-    res.headers()
-        .get(reqwest::header::SET_COOKIE)
-        .expect("session cookie")
-        .to_str()
-        .unwrap()
-        .split(';')
-        .next()
-        .unwrap()
-        .to_string()
+/// What the server hands a participant: the public id and the secret.
+#[derive(Clone, Debug)]
+struct Credential {
+    participant_id: String,
+    token: String,
 }
 
-async fn login(base: &str, client: &reqwest::Client, user: &str) -> String {
+impl Credential {
+    fn auth(&self) -> String {
+        format!("Bearer {}", self.token)
+    }
+}
+
+/// Create the room as its host. No account: the ID is the host's choice.
+async fn create_room(base: &str, client: &reqwest::Client, room_id: &str) -> Credential {
     let res = client
-        .post(format!("{base}/api/login"))
-        .json(&json!({ "user_id": user, "password": "password123" }))
+        .post(format!("{base}/api/rooms"))
+        .json(&json!({ "room_id": room_id, "display_name": "alice", "passcode": "" }))
+        .send()
+        .await
+        .unwrap_or_else(|_| panic!("create room {room_id}"));
+    assert_eq!(res.status(), 200, "create room {room_id}");
+    let v: Value = res.json().await.unwrap();
+    Credential {
+        participant_id: v["participant_id"].as_str().unwrap().to_string(),
+        token: v["token"].as_str().unwrap().to_string(),
+    }
+}
+
+/// The HTTP join: the credential the client presents to the socket.
+async fn join_room(base: &str, client: &reqwest::Client, room_id: &str, name: &str) -> Credential {
+    let res = client
+        .post(format!("{base}/api/rooms/{room_id}/join"))
+        .json(&json!({ "display_name": name }))
         .send()
         .await
         .unwrap();
-    assert_eq!(res.status(), 200, "login {user}");
-    res.headers()
-        .get(reqwest::header::SET_COOKIE)
-        .expect("session cookie")
-        .to_str()
-        .unwrap()
-        .split(';')
-        .next()
-        .unwrap()
-        .to_string()
+    assert_eq!(res.status(), 200, "join as {name}");
+    let v: Value = res.json().await.unwrap();
+    Credential {
+        participant_id: v["participant_id"].as_str().unwrap().to_string(),
+        token: v["token"].as_str().unwrap().to_string(),
+    }
 }
 
 async fn connect_ws(
     url: &str,
-    cookie: &str,
+    token: &str,
 ) -> tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>> {
-    try_connect_ws(url, cookie).await.expect("ws upgrade")
+    try_connect_ws(url, token).await.expect("ws upgrade")
 }
 
 /// The fallible form: admission refusals reject the upgrade before a socket
 /// exists.
 async fn try_connect_ws(
     url: &str,
-    cookie: &str,
+    token: &str,
 ) -> Result<
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
     tokio_tungstenite::tungstenite::Error,
 > {
     let mut req = url.into_client_request().unwrap();
-    req.headers_mut().insert("cookie", cookie.parse().unwrap());
+    req.headers_mut().insert(
+        "sec-websocket-protocol",
+        format!("{}, {token}", zoom_http::ws::SUBPROTOCOL)
+            .parse()
+            .unwrap(),
+    );
     tokio_tungstenite::connect_async(req)
         .await
         .map(|(ws, _resp)| ws)
@@ -244,46 +262,38 @@ async fn stage_meeting(
 ) -> (
     String,
     Value,
+    Credential,
+    Credential,
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
 ) {
     let client = wait_up(&node.base).await;
-    let a = register(&node.base, &client, "alice").await;
-    let _ = register(&node.base, &client, "bob").await;
+    let alice = create_room(&node.base, &client, "restart-lab").await;
 
-    let room: Value = client
-        .post(format!("{}/api/rooms", node.base))
-        .header("cookie", &a)
-        .json(&json!({ "passcode": "" }))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let room_id = room["room_id"].as_str().unwrap().to_string();
+    let ws_url = format!(
+        "{}/api/rooms/restart-lab/ws",
+        node.base.replace("http", "ws")
+    );
+    let mut alice_ws = connect_ws(&ws_url, &alice.token).await;
+    assert_eq!(next_json(&mut alice_ws).await["you"]["role"], "host");
 
-    let ws_url = format!("{}/api/rooms/{room_id}/ws", node.base.replace("http", "ws"));
-    let mut alice = connect_ws(&ws_url, &a).await;
-    assert_eq!(next_json(&mut alice).await["you"]["role"], "host");
-
-    let b = login(&node.base, &client, "bob").await;
-    let mut bob = connect_ws(&ws_url, &b).await;
-    assert_eq!(next_json(&mut bob).await["you"]["role"], "guest");
-    let _ = next_json(&mut alice).await; // peer_joined
+    let bob = join_room(&node.base, &client, "restart-lab", "bob").await;
+    let mut bob_ws = connect_ws(&ws_url, &bob.token).await;
+    assert_eq!(next_json(&mut bob_ws).await["you"]["role"], "guest");
+    let _ = next_json(&mut alice_ws).await; // peer_joined
 
     // The state the restart must carry: a co-host appointment and a lock.
     let app = client
-        .post(format!("{}/api/rooms/{room_id}/co-host", node.base))
-        .header("cookie", &a)
-        .json(&json!({ "user_id": "bob", "co_host": true }))
+        .post(format!("{}/api/rooms/restart-lab/co-host", node.base))
+        .header("authorization", alice.auth())
+        .json(&json!({ "participant_id": bob.participant_id, "co_host": true }))
         .send()
         .await
         .unwrap();
     assert_eq!(app.status(), 200, "co-host appointment");
     let lock = client
-        .post(format!("{}/api/rooms/{room_id}/lock", node.base))
-        .header("cookie", &a)
+        .post(format!("{}/api/rooms/restart-lab/lock", node.base))
+        .header("authorization", alice.auth())
         .json(&json!({ "locked": true }))
         .send()
         .await
@@ -291,8 +301,8 @@ async fn stage_meeting(
     assert_eq!(lock.status(), 200, "lock");
 
     let state: Value = client
-        .get(format!("{}/api/rooms/{room_id}/state", node.base))
-        .header("cookie", &a)
+        .get(format!("{}/api/rooms/restart-lab/state", node.base))
+        .header("authorization", alice.auth())
         .send()
         .await
         .unwrap()
@@ -303,7 +313,14 @@ async fn stage_meeting(
     assert_eq!(state["locked"], true);
     assert!(state["ends_at"].is_u64(), "the plan set a deadline");
 
-    (room_id, state, alice, bob)
+    (
+        "restart-lab".to_string(),
+        state,
+        alice,
+        bob,
+        alice_ws,
+        bob_ws,
+    )
 }
 
 #[tokio::test]
@@ -311,21 +328,18 @@ async fn a_stop_and_restart_keeps_the_deadline_roles_and_lock() {
     let lab = Lab::new("survive");
     let node = lab.start(0);
 
-    let (room_id, state_before, _alice, _bob) = stage_meeting(&node).await;
+    let (room_id, state_before, alice, bob, _alice_ws, _bob_ws) = stage_meeting(&node).await;
     drop(node); // the crash: sockets and process die together
 
-    // Restart from the same files, same clock.
+    // Restart from the same files, same clock. Nothing is re-registered: the
+    // participants are their tokens, and the tokens were never in the process.
     let node2 = lab.start(0);
     let client = wait_up(&node2.base).await;
-
-    // Sessions were in-memory; accounts were not. Log in again.
-    let a = login(&node2.base, &client, "alice").await;
-    let b = login(&node2.base, &client, "bob").await;
 
     // Deadline and lock, byte-identical to before the stop.
     let state: Value = client
         .get(format!("{}/api/rooms/{room_id}/state", node2.base))
-        .header("cookie", &a)
+        .header("authorization", alice.auth())
         .send()
         .await
         .unwrap()
@@ -343,40 +357,41 @@ async fn a_stop_and_restart_keeps_the_deadline_roles_and_lock() {
     // were restored from the store, not re-earned.
     let roster: Value = client
         .get(format!("{}/api/rooms/{room_id}/roster", node2.base))
-        .header("cookie", &a)
+        .header("authorization", alice.auth())
         .send()
         .await
         .unwrap()
         .json()
         .await
         .unwrap();
-    let role_of = |uid: &str, roster: &Value| {
+    let role_of = |pid: &str, roster: &Value| {
         roster["members"]
             .as_array()
             .unwrap()
             .iter()
-            .find(|m| m["user_id"] == uid)
+            .find(|m| m["participant_id"] == pid)
             .map(|m| m["role"].clone())
-            .unwrap_or_else(|| panic!("{uid} is not on the restored roster: {roster}"))
+            .unwrap_or_else(|| panic!("{pid} is not on the restored roster: {roster}"))
     };
-    assert_eq!(role_of("alice", &roster), "host");
+    assert_eq!(role_of(&alice.participant_id, &roster), "host");
     assert_eq!(
-        role_of("bob", &roster),
+        role_of(&bob.participant_id, &roster),
         "cohost",
         "the co-host appointment survived the restart"
     );
 
     // And a member re-attaching over a real WebSocket gets the persisted
-    // seat — the room does not demote them because the process died.
+    // seat — the room does not demote them because the process died. The
+    // credential is the only thing the client kept.
     let ws_url = format!(
         "{}/api/rooms/{room_id}/ws",
         node2.base.replace("http", "ws")
     );
-    let mut alice = connect_ws(&ws_url, &a).await;
-    assert_eq!(next_json(&mut alice).await["you"]["role"], "host");
-    let mut bob = connect_ws(&ws_url, &b).await;
+    let mut alice_ws = connect_ws(&ws_url, &alice.token).await;
+    assert_eq!(next_json(&mut alice_ws).await["you"]["role"], "host");
+    let mut bob_ws = connect_ws(&ws_url, &bob.token).await;
     assert_eq!(
-        next_json(&mut bob).await["you"]["role"],
+        next_json(&mut bob_ws).await["you"]["role"],
         "cohost",
         "the re-attach handed back the persisted seat"
     );
@@ -387,34 +402,24 @@ async fn a_removal_survives_a_restart_until_the_host_allows_back() {
     let lab = Lab::new("removal");
     let node = lab.start(0);
     let client = wait_up(&node.base).await;
-    let a = register(&node.base, &client, "alice").await;
-    let _ = register(&node.base, &client, "bob").await;
+    let alice = create_room(&node.base, &client, "removal-lab").await;
+    let ws_url = format!(
+        "{}/api/rooms/removal-lab/ws",
+        node.base.replace("http", "ws")
+    );
 
-    let room: Value = client
-        .post(format!("{}/api/rooms", node.base))
-        .header("cookie", &a)
-        .json(&json!({ "passcode": "" }))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let room_id = room["room_id"].as_str().unwrap().to_string();
-    let ws_url = format!("{}/api/rooms/{room_id}/ws", node.base.replace("http", "ws"));
-
-    let mut alice = connect_ws(&ws_url, &a).await;
-    assert_eq!(next_json(&mut alice).await["you"]["role"], "host");
-    let b = login(&node.base, &client, "bob").await;
-    let mut bob = connect_ws(&ws_url, &b).await;
-    assert_eq!(next_json(&mut bob).await["you"]["role"], "guest");
-    let _ = next_json(&mut alice).await; // peer_joined
+    let mut alice_ws = connect_ws(&ws_url, &alice.token).await;
+    assert_eq!(next_json(&mut alice_ws).await["you"]["role"], "host");
+    let bob = join_room(&node.base, &client, "removal-lab", "bob").await;
+    let mut bob_ws = connect_ws(&ws_url, &bob.token).await;
+    assert_eq!(next_json(&mut bob_ws).await["you"]["role"], "guest");
+    let _ = next_json(&mut alice_ws).await; // peer_joined
 
     // The host removes bob; his socket is closed on the spot.
     let removed = client
-        .post(format!("{}/api/rooms/{room_id}/remove", node.base))
-        .header("cookie", &a)
-        .json(&json!({ "user_id": "bob" }))
+        .post(format!("{}/api/rooms/removal-lab/remove", node.base))
+        .header("authorization", alice.auth())
+        .json(&json!({ "participant_id": bob.participant_id }))
         .send()
         .await
         .unwrap();
@@ -423,7 +428,7 @@ async fn a_removal_survives_a_restart_until_the_host_allows_back() {
     // peer_left fan-out may arrive first.
     let mut saw_removed = false;
     for _ in 0..5 {
-        let frame = next_json(&mut bob).await;
+        let frame = next_json(&mut bob_ws).await;
         if frame["type"] == "removed" {
             saw_removed = true;
             break;
@@ -434,32 +439,56 @@ async fn a_removal_survives_a_restart_until_the_host_allows_back() {
     drop(node); // the crash: no graceful shutdown, sockets just die
     let node2 = lab.start(0);
     let client2 = wait_up(&node2.base).await;
-    let a = login(&node2.base, &client2, "alice").await;
-    let b = login(&node2.base, &client2, "bob").await;
     let ws_url2 = format!(
-        "{}/api/rooms/{room_id}/ws",
+        "{}/api/rooms/removal-lab/ws",
         node2.base.replace("http", "ws")
     );
 
-    // The tombstone was in the store: the removed member is still refused
-    // after the restart, before any socket is opened.
+    // The tombstone was in the store (as a digest): the removed credential is
+    // still refused by the new process, on both admission paths — the HTTP
+    // join a retrying tab uses, and the socket upgrade.
+    let refused = client2
+        .post(format!("{}/api/rooms/removal-lab/join", node2.base))
+        .json(&json!({ "display_name": "bob", "token": bob.token }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        refused.status(),
+        403,
+        "the HTTP join must refuse a removed credential after a restart"
+    );
+    let body: Value = refused.json().await.unwrap();
     assert!(
-        try_connect_ws(&ws_url2, &b).await.is_err(),
-        "the removal must survive the restart (ADR-0017)"
+        body["error"]
+            .as_str()
+            .unwrap()
+            .to_lowercase()
+            .contains("removed"),
+        "the refusal must name the reason: {body}"
+    );
+    assert!(
+        try_connect_ws(&ws_url2, &bob.token).await.is_err(),
+        "the socket path must refuse the removed credential after a restart (ADR-0017)"
     );
 
-    // The host's explicit allow-back clears it, and bob rejoins as a guest.
+    // Only the host's explicit allow-back clears it. The host is the same
+    // person because the same credential is the room's host key.
     let allowed = client2
-        .post(format!("{}/api/rooms/{room_id}/allow-back", node2.base))
-        .header("cookie", &a)
-        .json(&json!({ "user_id": "bob" }))
+        .post(format!("{}/api/rooms/removal-lab/allow-back", node2.base))
+        .header("authorization", alice.auth())
+        .json(&json!({ "participant_id": bob.participant_id }))
         .send()
         .await
         .unwrap();
     assert_eq!(allowed.status(), 200);
-    let mut bob = connect_ws(&ws_url2, &b).await;
+
+    // The door is open again: bob joins (fresh seat, same secret) and gets a
+    // guest seat. The seat is not restored — the removal ended it.
+    let back = join_room(&node2.base, &client2, "removal-lab", "bob").await;
+    let mut bob_ws = connect_ws(&ws_url2, &back.token).await;
     assert_eq!(
-        next_json(&mut bob).await["you"]["role"],
+        next_json(&mut bob_ws).await["you"]["role"],
         "guest",
         "allow-back after a restart must readmit"
     );
@@ -470,7 +499,7 @@ async fn a_downtime_that_outlives_the_deadline_ends_the_room() {
     let lab = Lab::new("overdue");
     let node = lab.start(0);
 
-    let (room_id, state_before, _alice, _bob) = stage_meeting(&node).await;
+    let (room_id, state_before, alice, bob, _alice_ws, _bob_ws) = stage_meeting(&node).await;
     drop(node); // the crash
 
     // Restart with the clock 40 hours ahead: past the 30-hour deadline that
@@ -478,7 +507,6 @@ async fn a_downtime_that_outlives_the_deadline_ends_the_room() {
     // server's reason, not a host's.
     let node2 = lab.start(40 * 3600);
     let client = wait_up(&node2.base).await;
-    let a = login(&node2.base, &client, "alice").await;
 
     // The deadline check runs on the ticker (1 s here); poll the state until
     // it lands, with a deadline of its own.
@@ -486,7 +514,7 @@ async fn a_downtime_that_outlives_the_deadline_ends_the_room() {
     let state: Value = loop {
         let s: Value = client
             .get(format!("{}/api/rooms/{room_id}/state", node2.base))
-            .header("cookie", &a)
+            .header("authorization", alice.auth())
             .send()
             .await
             .unwrap()
@@ -512,16 +540,21 @@ async fn a_downtime_that_outlives_the_deadline_ends_the_room() {
         "the server ended it, not a host"
     );
 
-    // And a join cannot re-enter a room that is over: the upgrade is refused
-    // before a socket exists.
-    let b = login(&node2.base, &client, "bob").await;
+    // And a join cannot re-enter a room that is over: the HTTP join answers
+    // 410, and the socket upgrade is refused before it exists.
+    let refused = client
+        .post(format!("{}/api/rooms/{room_id}/join", node2.base))
+        .json(&json!({ "display_name": "bob", "token": bob.token }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), 410, "an ended room is gone");
     let ws_url = format!(
         "{}/api/rooms/{room_id}/ws",
         node2.base.replace("http", "ws")
     );
-    let refused = try_connect_ws(&ws_url, &b).await;
     assert!(
-        refused.is_err(),
+        try_connect_ws(&ws_url, &bob.token).await.is_err(),
         "a join into an ended room must be refused"
     );
 }
