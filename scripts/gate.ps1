@@ -1,0 +1,159 @@
+<#
+.SYNOPSIS
+    The Rust quality gate, run in WSL, writing a machine-readable-ish receipt.
+
+.DESCRIPTION
+    Runs fmt --check, clippy --workspace --all-targets -D warnings,
+    test --workspace, deny and audit inside WSL, and writes
+    docs/perf/gate-latest.txt containing:
+
+      - the git HEAD (sha + subject) and branch, and whether the tree was
+        clean or dirty (with the dirty paths)
+      - start and end timestamps, and each step's duration
+      - every command as it was actually run, and its real exit code
+      - the test counts (passed/failed/ignored), summed across test binaries
+      - the output: full for the short steps, the result lines plus any
+        failure lines for the test step
+
+    A report that claims a gate result cites this file. The script exits
+    non-zero if any step fails, so it cannot print a receipt for a red gate.
+
+.PARAMETER Distro
+    WSL distribution to run under. Default Ubuntu-24.04 (same as e2e.ps1).
+
+.PARAMETER Out
+    Receipt path, relative to the repository root.
+
+.EXAMPLE
+    .\scripts\gate.ps1
+    .\scripts\gate.ps1 -Out docs/perf/gate-2026-11-18.txt
+#>
+[CmdletBinding()]
+param(
+    [string]$Distro = "Ubuntu-24.04",
+    [string]$Out = "docs/perf/gate-latest.txt"
+)
+
+$ErrorActionPreference = "Continue"
+$root = Split-Path -Parent $PSScriptRoot
+Set-Location $root
+
+# Native tools (wsl, cargo, git) write progress to stderr; that is not an error
+# here — the exit code is. Same PATH gate.sh uses, so the toolchain resolved is
+# the one the receipts have always been produced with.
+$envPrefix = 'export PATH="$HOME/.cargo/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"; export CARGO_TARGET_DIR="$HOME/zoomrs-target"; '
+
+# -- steps: name, command ------------------------------------------------------
+# The commands match scripts/gate.sh, so a claim recorded here is the same gate
+# a CI job or a human runs by hand.
+$steps = @(
+    @{ name = "fmt";    cmd = "cargo fmt --all -- --check" },
+    @{ name = "clippy"; cmd = "cargo clippy --workspace --all-targets -- -D warnings" },
+    @{ name = "test";   cmd = "cargo test --workspace" },
+    @{ name = "deny";   cmd = "cargo deny --workspace check" },
+    @{ name = "audit";  cmd = "cargo audit" }
+)
+
+function ToWslPath([string]$p) {
+    # C:\Zoom-Rust -> /mnt/c/Zoom-Rust
+    $full = (Resolve-Path $p).Path
+    $drive = $full.Substring(0, 1).ToLower()
+    "/mnt/$drive" + ($full.Substring(2) -replace '\\', '/')
+}
+
+$wslRoot = ToWslPath $root
+$started = Get-Date
+
+$head = (& git rev-parse HEAD).Trim()
+$subject = (& git log -1 --pretty=%s).Trim()
+$branch = (& git rev-parse --abbrev-ref HEAD).Trim()
+$porcelain = @(& git status --porcelain)
+$dirty = $porcelain.Count -gt 0
+
+$lines = New-Object System.Collections.Generic.List[string]
+function Add([string]$s = "") { $lines.Add($s) }
+
+Add "gate receipt - scripts/gate.ps1"
+Add "======================"
+Add "started:   $($started.ToString('yyyy-MM-dd HH:mm:ss zzz'))"
+Add "repo:      $($root -replace '\\', '/')"
+Add "wsl:       $Distro  ($wslRoot)"
+Add "branch:    $branch"
+Add "head:      $head"
+Add "subject:   $subject"
+Add "tree:      $(if ($dirty) { "DIRTY ($($porcelain.Count) path(s))" } else { 'clean' })"
+if ($dirty) {
+    foreach ($p in $porcelain) { Add "  $p" }
+}
+Add ""
+
+$results = @()
+foreach ($step in $steps) {
+    $name = $step.name
+    $cmd = $step.cmd
+    $t0 = Get-Date
+    $output = @(& wsl -d $Distro -- bash -c "$envPrefix cd $wslRoot && $cmd" 2>&1 | ForEach-Object { "$_" })
+    $rc = $LASTEXITCODE
+    $ms = [int]((Get-Date) - $t0).TotalMilliseconds
+
+    Add "---- $name ----"
+    Add "command:   $cmd   (in WSL: $Distro, PATH as gate.sh, cwd $wslRoot)"
+    Add "rc:        $rc"
+    Add "duration:  $($ms) ms"
+
+    if ($name -eq "test") {
+        # Counts are summed across the binaries; the detail lines are the
+        # proof of which test binary each result belongs to.
+        $resultLines = @($output | Where-Object { $_ -match '^test result: ' })
+        $passed = 0; $failed = 0; $ignored = 0
+        foreach ($rl in $resultLines) {
+            if ($rl -match '(\d+) passed') { $passed += [int]$Matches[1] }
+            if ($rl -match '(\d+) failed') { $failed += [int]$Matches[1] }
+            if ($rl -match '(\d+) ignored') { $ignored += [int]$Matches[1] }
+        }
+        Add "tests:     passed=$passed failed=$failed ignored=$ignored  (binaries=$($resultLines.Count))"
+        foreach ($rl in $resultLines) { Add "  $rl" }
+        $problems = @($output | Where-Object { $_ -match '^(error|failures:|---- |thread .* panicked)' })
+        if ($problems.Count -gt 0) {
+            Add "failures:"
+            foreach ($p in $problems) { Add "  $p" }
+        }
+        $results += [pscustomobject]@{ name = $name; rc = $rc; ms = $ms; passed = $passed; failed = $failed }
+    }
+    else {
+        if ($output.Count -gt 0) {
+            Add "output:"
+            foreach ($o in $output) { Add "  $o" }
+        }
+        $results += [pscustomobject]@{ name = $name; rc = $rc; ms = $ms; passed = $null; failed = $null }
+    }
+    Add ""
+}
+
+$ended = Get-Date
+$failedSteps = @($results | Where-Object { $_.rc -ne 0 })
+
+Add "======================"
+Add "ended:     $($ended.ToString('yyyy-MM-dd HH:mm:ss zzz'))"
+Add ("elapsed:   {0:n1} s" -f ($ended - $started).TotalSeconds)
+foreach ($r in $results) {
+    $t = if ($null -ne $r.passed) { "  tests passed=$($r.passed) failed=$($r.failed)" } else { "" }
+    Add ("step {0,-7} rc={1}{2}" -f $r.name, $r.rc, $t)
+}
+Add ("verdict:   " + $(if ($failedSteps.Count -eq 0) { "PASS" } else { "FAIL ($($failedSteps.name -join ', '))" }))
+
+$outPath = Join-Path $root $Out
+$outDir = Split-Path -Parent $outPath
+if (-not (Test-Path $outDir)) { New-Item -ItemType Directory -Force -Path $outDir | Out-Null }
+[System.IO.File]::WriteAllText($outPath, ($lines -join "`n") + "`n", (New-Object System.Text.UTF8Encoding($false)))
+
+Write-Host ""
+Write-Host "gate receipt: $outPath"
+foreach ($r in $results) {
+    $t = if ($null -ne $r.passed) { "  ($($r.passed) passed)" } else { "" }
+    Write-Host ("  {0,-7} rc={1}{2}" -f $r.name, $r.rc, $t)
+}
+Write-Host ("  verdict: " + $(if ($failedSteps.Count -eq 0) { "PASS" } else { "FAIL" }))
+
+if ($failedSteps.Count -gt 0) { exit 1 }
+exit 0

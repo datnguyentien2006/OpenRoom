@@ -17,6 +17,16 @@ node_modules/
 # Python bytecode from the maintenance scripts
 __pycache__/
 
+# Reference material for the UI port: the operator's prototype, including its
+# unlicensed qrcode_min.js. Read it locally, never ship it and never paste from
+# it - it is not part of the product and its licence is unknown.
+/docs/ui/prototype/
+
+# The gate receipt is a local artifact: committing it would dirty the tree on
+# every gate run, and the next receipt would then report DIRTY by its own
+# existence. `scripts/gate.ps1` writes it; reports cite the run.
+/docs/perf/gate-latest.txt
+
 # zoomd's local run configuration (advertise IP is machine-specific).
 /zoomd.toml
 
