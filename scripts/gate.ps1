@@ -4,16 +4,23 @@
 
 .DESCRIPTION
     Runs fmt --check, clippy --workspace --all-targets -D warnings,
-    test --workspace, deny and audit inside WSL, and writes
-    docs/perf/gate-latest.txt containing:
+    test --workspace twice (once per auth mode), deny and audit inside WSL, and
+    writes docs/perf/gate-latest.txt containing:
 
       - the git HEAD (sha + subject) and branch, and whether the tree was
         clean or dirty (with the dirty paths)
       - start and end timestamps, and each step's duration
       - every command as it was actually run, and its real exit code
-      - the test counts (passed/failed/ignored), summed across test binaries
+      - the test counts (passed/failed/ignored), summed across test binaries,
+        **separately per auth mode** (`ZR_AUTH_MODE=anonymous` and `accounts`)
       - the output: full for the short steps, the result lines plus any
-        failure lines for the test step
+        failure lines for the test steps
+
+    The suite is run in both deployment modes because the deployment mode is a
+    variable of the product, not of the test: the smoke harness boots whichever
+    mode `ZR_AUTH_MODE` names, so "green" means green in either one. The
+    real-process labs (`zoomd`) pin their own config in the generated file and
+    are counted in both runs.
 
     A report that claims a gate result cites this file. The script exits
     non-zero if any step fails, so it cannot print a receipt for a red gate.
@@ -43,15 +50,18 @@ Set-Location $root
 # the one the receipts have always been produced with.
 $envPrefix = 'export PATH="$HOME/.cargo/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"; export CARGO_TARGET_DIR="$HOME/zoomrs-target"; '
 
-# -- steps: name, command ------------------------------------------------------
+# -- steps: name, command, env ------------------------------------------------
 # The commands match scripts/gate.sh, so a claim recorded here is the same gate
-# a CI job or a human runs by hand.
+# a CI job or a human runs by hand. The test step runs twice: the deployment
+# mode (anonymous | accounts) is a product variable, and the harness reads it
+# from ZR_AUTH_MODE.
 $steps = @(
-    @{ name = "fmt";    cmd = "cargo fmt --all -- --check" },
-    @{ name = "clippy"; cmd = "cargo clippy --workspace --all-targets -- -D warnings" },
-    @{ name = "test";   cmd = "cargo test --workspace" },
-    @{ name = "deny";   cmd = "cargo deny --workspace check" },
-    @{ name = "audit";  cmd = "cargo audit" }
+    @{ name = "fmt";           cmd = "cargo fmt --all -- --check";                      env = "" },
+    @{ name = "clippy";        cmd = "cargo clippy --workspace --all-targets -- -D warnings"; env = "" },
+    @{ name = "test-anon";     cmd = "cargo test --workspace";                          env = "ZR_AUTH_MODE=anonymous" },
+    @{ name = "test-accounts"; cmd = "cargo test --workspace";                          env = "ZR_AUTH_MODE=accounts" },
+    @{ name = "deny";          cmd = "cargo deny --workspace check";                    env = "" },
+    @{ name = "audit";         cmd = "cargo audit";                                     env = "" }
 )
 
 function ToWslPath([string]$p) {
@@ -91,17 +101,18 @@ $results = @()
 foreach ($step in $steps) {
     $name = $step.name
     $cmd = $step.cmd
+    $stepEnv = if ($step.env) { "export $($step.env); " } else { "" }
     $t0 = Get-Date
-    $output = @(& wsl -d $Distro -- bash -c "$envPrefix cd $wslRoot && $cmd" 2>&1 | ForEach-Object { "$_" })
+    $output = @(& wsl -d $Distro -- bash -c "$envPrefix$stepEnv cd $wslRoot && $cmd" 2>&1 | ForEach-Object { "$_" })
     $rc = $LASTEXITCODE
     $ms = [int]((Get-Date) - $t0).TotalMilliseconds
 
     Add "---- $name ----"
-    Add "command:   $cmd   (in WSL: $Distro, PATH as gate.sh, cwd $wslRoot)"
+    Add "command:   $cmd   (in WSL: $Distro, PATH as gate.sh, cwd $wslRoot$(if ($step.env) { ", $($step.env)" }))"
     Add "rc:        $rc"
     Add "duration:  $($ms) ms"
 
-    if ($name -eq "test") {
+    if ($name -like "test-*") {
         # Counts are summed across the binaries; the detail lines are the
         # proof of which test binary each result belongs to.
         $resultLines = @($output | Where-Object { $_ -match '^test result: ' })

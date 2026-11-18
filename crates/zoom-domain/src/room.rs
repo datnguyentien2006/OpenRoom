@@ -158,7 +158,7 @@ impl std::fmt::Display for InvalidRoomId {
             Self::TooLong { max } => write!(f, "room ID must be at most {max} characters"),
             Self::BadCharacter(c) => write!(
                 f,
-                "room ID must not contain {c:?}: letters, digits and -._~!$&'()*+,;=:@ only"
+                "room ID must not contain {c:?}: no spaces, control characters or invisible format characters"
             ),
             Self::BidiControl => f.write_str("room ID must not contain bidi control characters"),
             Self::NeedsAllClasses => f.write_str(

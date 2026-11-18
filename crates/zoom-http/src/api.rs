@@ -51,6 +51,7 @@ pub fn router(app: AppShared) -> Router {
         .route("/api/rooms/{room_id}/host", post(transfer_host))
         .route("/api/rooms/{room_id}/co-host", post(set_co_host))
         .route("/api/media/stats", get(media_stats))
+        .route("/api/mode", get(mode))
         .route("/healthz", get(|| async { "ok" }));
     // The account surface exists only in accounts mode. In anonymous mode the
     // paths answer plainly instead of falling through to the SPA shell, which
@@ -73,6 +74,40 @@ pub fn router(app: AppShared) -> Router {
 
 async fn static_fallback(State(app): State<AppShared>, uri: axum::http::Uri) -> Response {
     crate::staticfiles::serve_from(&app.web_dir, uri.path())
+}
+
+/// What the shell needs to know before it paints: whether this deployment has
+/// accounts, and the room-ID rules it must mirror in its hint text.
+///
+/// The web client reads this instead of probing `/api/me`: in anonymous mode
+/// that endpoint is a 404 by design, and guessing "signed out" from a 404 is
+/// how the sign-in screen ended up covering a product that has no sign-in.
+#[derive(Serialize)]
+struct Mode {
+    auth_mode: &'static str,
+    room_id: RoomIdRules,
+    /// The domain's `DisplayName` cap, so the form can refuse what the server
+    /// would refuse instead of round-tripping to be told.
+    display_name_max: usize,
+}
+
+#[derive(Serialize)]
+struct RoomIdRules {
+    min_len: usize,
+    max_len: usize,
+    require_all_classes: bool,
+}
+
+async fn mode(State(app): State<AppShared>) -> Json<Mode> {
+    Json(Mode {
+        auth_mode: app.auth_mode.as_str(),
+        room_id: RoomIdRules {
+            min_len: app.room_id_policy.min_len,
+            max_len: app.room_id_policy.max_len,
+            require_all_classes: app.room_id_policy.require_all_classes,
+        },
+        display_name_max: 64,
+    })
 }
 
 async fn accounts_disabled() -> Response {
