@@ -371,6 +371,30 @@ async fn serve(cfg: FileConfig) -> Result<(), String> {
     tracing::info!(%listen, "zoomd up (http + ws + media)");
     let router = zoom_http::api::router(app);
 
+    // Bind before serving, and log the address this process actually owns. A
+    // configured port of 0 means "the OS picks", and whoever needs to reach the
+    // server then needs the real number rather than the config's — the same
+    // reason a container prints its port.
+    let socket = std::net::TcpListener::bind(listen).map_err(|e| format!("bind {listen}: {e}"))?;
+    socket
+        .set_nonblocking(true)
+        .map_err(|e| format!("bind {listen}: {e}"))?;
+    let bound = socket
+        .local_addr()
+        .map_err(|e| format!("bind {listen}: {e}"))?;
+    tracing::info!(%bound, "zoomd listening");
+
+    // Plain HTTP is a loopback-only dev mode: the session cookie is Secure, so
+    // browsers drop it on any non-loopback http:// origin. Say so once, loudly,
+    // instead of debugging "login does nothing".
+    if cfg.tls.is_none() && !bound.ip().is_loopback() {
+        tracing::warn!(
+            %bound,
+            "no [tls] section: the Secure session cookie will NOT be stored by browsers \
+             on a non-loopback origin — logins will appear to succeed and then fail"
+        );
+    }
+
     match cfg.tls {
         Some(tls) => {
             // Fail at start, not on the first handshake: a missing or
@@ -379,24 +403,14 @@ async fn serve(cfg: FileConfig) -> Result<(), String> {
                 .await
                 .map_err(|e| format!("tls.cert {:?} / tls.key {:?}: {e}", tls.cert, tls.key))?;
             tracing::info!(cert = %tls.cert, "TLS on: https + wss");
-            axum_server::bind_rustls(listen, config)
+            axum_server::from_tcp_rustls(socket, config)
+                .map_err(|e| format!("bind {listen}: {e}"))?
                 .serve(router.into_make_service_with_connect_info::<std::net::SocketAddr>())
                 .await
                 .map_err(|e| format!("server: {e}"))?;
         }
         None => {
-            // Plain HTTP is a loopback-only dev mode: the session cookie is
-            // Secure, so browsers drop it on any non-loopback http:// origin.
-            // Say so once, loudly, instead of debugging "login does nothing".
-            if !listen.ip().is_loopback() {
-                tracing::warn!(
-                    %listen,
-                    "no [tls] section: the Secure session cookie will NOT be stored by browsers \
-                     on a non-loopback origin — logins will appear to succeed and then fail"
-                );
-            }
-            let listener = tokio::net::TcpListener::bind(listen)
-                .await
+            let listener = tokio::net::TcpListener::from_std(socket)
                 .map_err(|e| format!("bind {listen}: {e}"))?;
             axum::serve(
                 listener,
