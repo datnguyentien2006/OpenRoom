@@ -1,7 +1,7 @@
-// Gate 4 — every enabled control in the room's basic set, driven through the
+﻿// Gate 4 â€” every enabled control in the room's basic set, driven through the
 // real UI. The room also enables the moderation controls; those live in
 // moderation.spec.ts. Anything without a proof here or there must ship
-// disabled and labelled "not wired yet" — the control bar's data-notwired
+// disabled and labelled "not wired yet" â€” the control bar's data-notwired
 // buttons (share, chat) are the current examples.
 //
 // One meeting, controls in meeting order: mic, camera, layout, people panel,
@@ -27,19 +27,19 @@ test.describe.serial("enabled room controls", () => {
 
   test("the microphone toggle flips the pressed state and the roster flag", async () => {
     const alice = fixture.pair.alice;
-    const me = fixture.pair.aliceUser;
+    const me = fixture.pair.aliceName;
     await alice.click("#b-mic");
     await expect(alice.locator("#b-mic")).toHaveAttribute("aria-pressed", "true");
     await h.poll(
       () => h.roster(alice),
-      (ros) => ros.find((r) => r.user_id === me)?.mic_muted === true,
+      (ros) => ros.find((r) => r.name === me)?.mic_muted === true,
       15_000,
       "alice: her own roster flag says muted",
     );
     await alice.click("#b-mic"); // and back
     await h.poll(
       () => h.roster(alice),
-      (ros) => ros.find((r) => r.user_id === me)?.mic_muted === false,
+      (ros) => ros.find((r) => r.name === me)?.mic_muted === false,
       15_000,
       "alice: unmuted again",
     );
@@ -47,12 +47,12 @@ test.describe.serial("enabled room controls", () => {
 
   test("the camera toggle flips the pressed state and the roster flag", async () => {
     const alice = fixture.pair.alice;
-    const me = fixture.pair.aliceUser;
+    const me = fixture.pair.aliceName;
     await alice.click("#b-cam");
     await expect(alice.locator("#b-cam")).toHaveAttribute("aria-pressed", "true");
     await h.poll(
       () => h.roster(alice),
-      (ros) => ros.find((r) => r.user_id === me)?.camera_off === true,
+      (ros) => ros.find((r) => r.name === me)?.camera_off === true,
       15_000,
       "alice: her own roster flag says camera off",
     );
@@ -82,7 +82,7 @@ test.describe.serial("enabled room controls", () => {
     await alice.click("#b-copy");
     await expect(alice.locator("#room-banner")).toBeVisible();
     const link = await alice.evaluate(() => navigator.clipboard.readText());
-    expect(link).toContain(`room=${fixture.pair.room}`);
+    expect(link).toContain(`join=${encodeURIComponent(fixture.pair.room)}`);
   });
 
   test("settings is reachable from the overflow and returns", async () => {
@@ -103,6 +103,7 @@ test.describe.serial("enabled room controls", () => {
     await expect(pair.alice.locator("#view-room")).toBeVisible();
     await pair.alice.click("#b-leave");
     await pair.alice.click("#b-leave-confirm");
-    await expect(pair.alice.locator("#view-lobby")).toBeVisible();
+    await expect(pair.alice.locator("#view-welcome")).toBeVisible();
   });
 });
+

@@ -1,5 +1,5 @@
-// Media: capture, publish (simulcast), subscribe. The wire decisions — which
-// rid, which codec order, who receives what — live server-side; this module
+﻿// Media: capture, publish (simulcast), subscribe. The wire decisions â€” which
+// rid, which codec order, who receives what â€” live server-side; this module
 // only captures, exchanges SDP over HTTP, and reports what happened.
 //
 // One session at a time: the publisher and subscriber RTCPeerConnections and
@@ -7,7 +7,7 @@
 
 import { offer } from "./api";
 
-export type Remote = { user_id: string; name: string };
+export type Remote = { participant_id: string; name: string };
 
 export type MediaEvents = {
   /** A local stream exists and can be shown in a tile. */
@@ -118,7 +118,7 @@ export async function publish(room: string): Promise<boolean> {
  */
 export async function syncSubscriber(room: string, remotes: Remote[]): Promise<void> {
   roomId = room;
-  const key = remotes.map((r) => r.user_id).join(",");
+  const key = remotes.map((r) => r.participant_id).join(",");
   if (key === subKey && subpc) return;
   subKey = key;
   remoteOrder = remotes;
@@ -199,3 +199,4 @@ export function teardown(): void {
   releaseStream();
   captureError = null;
 }
+

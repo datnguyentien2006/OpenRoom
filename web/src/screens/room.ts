@@ -1,18 +1,18 @@
-// In-meeting: tiles, roster, controls, connection state, leaving.
+﻿// In-meeting: tiles, roster, controls, connection state, leaving.
 //
 // One activity-equivalent view, assembled from regions (header, stage,
 // control bar) rather than a monolith. The layout is modelled on the structure
 // the UI study found (docs/ui/apk-ui-study.md): a grouped control bar with an
 // overflow, panels that overlay the stage, and a destructive action behind a
 // confirmation. Controls the server cannot yet honour are present but
-// disabled and labelled "not wired yet" — never faked.
+// disabled and labelled "not wired yet" â€” never faked.
 
 import { byId, clear, h, setError, setText } from "../dom";
 import { icon, type IconName, setIcon } from "../icons";
 import { t } from "../i18n";
 import { announce } from "../a11y";
 import { showView } from "../nav";
-import { getMe } from "../session";
+import { clearCredential, credentialFor, getMe } from "../session";
 import * as media from "../media";
 import * as signal from "../signal";
 import { addTile, attachRemoteAudio, clearRemoteTiles, setTileFlags, setTileLabel } from "../components/tile";
@@ -21,6 +21,8 @@ import { closeDialog, openDialog } from "../components/dialog";
 import { setPanelOpen, togglePanel } from "../components/panel";
 import { button } from "../components/button";
 import { openSettings } from "./settings";
+import { inviteLink } from "./share";
+import { drawQr } from "../qr";
 
 let roster: signal.RosterEntry[] = [];
 let room: string | null = null;
@@ -57,13 +59,16 @@ export function initRoom(): void {
     const target = removeTarget;
     removeTarget = null;
     closeDialog(byId<HTMLDialogElement>("dlg-remove"));
-    if (target) void moderate("remove", target.user_id);
+    if (target) void moderate("remove", target.participant_id);
   });
   byId("b-layout").addEventListener("click", () => {
     layout = layout === "gallery" ? "speaker" : "gallery";
     paintLayout();
   });
   byId("b-copy").addEventListener("click", () => void copyLink());
+  byId("b-share").addEventListener("click", () => openInvite());
+  byId("b-copy-invite").addEventListener("click", () => void copyLink());
+  byId("b-invite-close").addEventListener("click", () => closeDialog(byId<HTMLDialogElement>("dlg-invite")));
   byId("b-more").addEventListener("click", () => {
     buildMoreMenu();
     openDialog(byId<HTMLDialogElement>("dlg-more"));
@@ -103,7 +108,16 @@ export function initRoom(): void {
   paintLayout();
 }
 
-export async function enterRoom(id: string, passcode: string): Promise<void> {
+export async function enterRoom(id: string): Promise<void> {
+  const held = credentialFor(id);
+  if (!held) {
+    // No credential means the join never happened (or storage was wiped). Send
+    // the person back to the form rather than opening a socket that cannot be
+    // admitted.
+    showView("view-welcome", { reset: true });
+    setError("welcome-error", t("err.joinAgain"));
+    return;
+  }
   room = id;
   roster = [];
   remotes = [];
@@ -123,7 +137,7 @@ export async function enterRoom(id: string, passcode: string): Promise<void> {
   byId("stage-empty").hidden = true;
   showView("view-room");
 
-  signal.connect(id, passcode, {
+  signal.connect(id, held.token, {
     onOpen: () => setConn("connected"),
     onClose: () => {
       if (!room) return;
@@ -131,6 +145,16 @@ export async function enterRoom(id: string, passcode: string): Promise<void> {
       setBanner(t("room.socketClosed"), "danger");
     },
     onError: (message) => setRoomError(message),
+    onRefused: () => {
+      // The server never opened the socket, so this credential is not a seat
+      // here: the room outlived its state (a restart), the tab came back with
+      // something stale, or the person was removed. Drop it and send them
+      // through the door again — minting is the only way back in.
+      room = "";
+      clearCredential();
+      showView("view-welcome", { reset: true });
+      setError("welcome-error", t("err.joinAgain"));
+    },
     onMessage: (msg) => {
       void onServer(msg);
     },
@@ -179,7 +203,7 @@ async function onServer(msg: signal.ServerMsg): Promise<void> {
       paintFlags();
       break;
     case "peer_joined":
-      if (!roster.some((p) => p.user_id === msg.entry.user_id)) roster.push(msg.entry);
+      if (!roster.some((p) => p.participant_id === msg.entry.participant_id)) roster.push(msg.entry);
       renderRoster();
       await syncSubscriber();
       announce(
@@ -187,12 +211,12 @@ async function onServer(msg: signal.ServerMsg): Promise<void> {
       );
       break;
     case "peer_left":
-      roster = roster.filter((p) => p.user_id !== msg.user_id);
+      roster = roster.filter((p) => p.participant_id !== msg.participant_id);
       renderRoster();
       await syncSubscriber();
       break;
     case "media_state": {
-      const entry = roster.find((p) => p.user_id === msg.user_id);
+      const entry = roster.find((p) => p.participant_id === msg.participant_id);
       if (entry) {
         entry.mic_muted = msg.mic_muted;
         entry.camera_off = msg.camera_off;
@@ -204,7 +228,7 @@ async function onServer(msg: signal.ServerMsg): Promise<void> {
       // complies with the room's truth (the server enforces it on the media
       // plane regardless). My own echoes agree by construction, so this only
       // ever bites when the room says muted while my track says open.
-      if (msg.user_id === getMe()?.user_id) {
+      if (msg.participant_id === getMe()?.participant_id) {
         hostMuted = msg.host_muted;
         const track = media.micTrack();
         if (track && track.enabled === msg.mic_muted) {
@@ -227,7 +251,7 @@ async function onServer(msg: signal.ServerMsg): Promise<void> {
       announce(t("room.expiring", { minutes: msg.minutes_left }));
       break;
     case "role_changed": {
-      const entry = roster.find((p) => p.user_id === msg.user_id);
+      const entry = roster.find((p) => p.participant_id === msg.participant_id);
       if (entry) {
         entry.role = msg.role;
         renderRoster();
@@ -250,8 +274,8 @@ async function onServer(msg: signal.ServerMsg): Promise<void> {
 async function syncSubscriber(): Promise<void> {
   if (!room) return;
   remotes = roster
-    .filter((p) => p.user_id !== getMe()?.user_id)
-    .map((p) => ({ user_id: p.user_id, name: p.name }));
+    .filter((p) => p.participant_id !== getMe()?.participant_id)
+    .map((p) => ({ participant_id: p.participant_id, name: p.name }));
   await media.syncSubscriber(room, remotes);
   paintFlags();
 }
@@ -329,9 +353,9 @@ function paintFlags(): void {
     const wrap = document.getElementById(`tile-${key}`);
     // The tile's position indexes the subscriber's remote list; the flags live
     // on the roster entry for that same member.
-    const member = roster.find((p) => p.user_id === remotes[index]?.user_id);
+    const member = roster.find((p) => p.participant_id === remotes[index]?.participant_id);
     if (!wrap || !member) continue;
-    setTileLabel(wrap, member.name || member.user_id);
+    setTileLabel(wrap, member.name || member.participant_id);
     setTileFlags(wrap, { micMuted: member.mic_muted, camOff: member.camera_off });
   }
 }
@@ -359,9 +383,9 @@ function paintLayout(): void {
 function renderRoster(): void {
   const list = byId("roster");
   clear(list);
-  const me = roster.find((p) => p.user_id === getMe()?.user_id);
+  const me = roster.find((p) => p.participant_id === getMe()?.participant_id);
   for (const person of roster) {
-    const isMe = person.user_id === getMe()?.user_id;
+    const isMe = person.participant_id === getMe()?.participant_id;
     const flags = h("span", { class: "flags" });
     if (person.mic_muted) flags.append(icon("micOff", { title: t("room.muted") }));
     if (person.camera_off) flags.append(icon("cameraOff", { title: t("room.camOffFlag") }));
@@ -374,7 +398,7 @@ function renderRoster(): void {
       "li",
       {},
       icon("user"),
-      h("span", { class: "who" }, person.name || person.user_id, isMe ? ` (${t("room.you")})` : ""),
+      h("span", { class: "who" }, person.name || person.participant_id, isMe ? ` (${t("room.you")})` : ""),
       h("span", { class: "badge", text: roleLabels[person.role] ?? person.role }),
       flags,
     );
@@ -398,7 +422,7 @@ function renderRoster(): void {
  * and revocations.
  */
 function mayModerate(me: signal.RosterEntry, target: signal.RosterEntry): boolean {
-  if (me.user_id === target.user_id) return false;
+  if (me.participant_id === target.participant_id) return false;
   if (me.role === "host") return true;
   if (me.role === "cohost") return target.role === "guest";
   return false;
@@ -406,13 +430,13 @@ function mayModerate(me: signal.RosterEntry, target: signal.RosterEntry): boolea
 
 function memberActions(me: signal.RosterEntry, person: signal.RosterEntry): HTMLElement {
   const wrap = h("span", { class: "row-actions" });
-  const name = person.name || person.user_id;
+  const name = person.name || person.participant_id;
   const add = (action: string, glyph: IconName, labelKey: string): void => {
     const label = t(labelKey, { name });
     const btn = h("button", {
       class: "icon-btn mini",
       type: "button",
-      dataset: { action, target: person.user_id },
+      dataset: { action, target: person.participant_id },
       title: label,
       "aria-label": label,
     });
@@ -425,7 +449,7 @@ function memberActions(me: signal.RosterEntry, person: signal.RosterEntry): HTML
         openDialog(byId<HTMLDialogElement>("dlg-remove"), "b-remove-cancel");
         return;
       }
-      void moderate(action, person.user_id);
+      void moderate(action, person.participant_id);
     });
     wrap.append(btn);
   };
@@ -441,17 +465,20 @@ function memberActions(me: signal.RosterEntry, person: signal.RosterEntry): HTML
 /**
  * POST one moderation action. The verdict is the server's; the UI learns the
  * outcome from the fan-out (media_state / role_changed / peer_left /
- * room_locked), not from this response — a 200 here only means the request
+ * room_locked), not from this response â€” a 200 here only means the request
  * was heard.
  */
 async function moderate(action: string, target: string): Promise<void> {
   if (!room) return;
   const path = `/api/rooms/${encodeURIComponent(room)}/${action === "cohost" ? "co-host" : action}`;
   const body =
-    action === "cohost" ? { user_id: target, co_host: true } : { user_id: target };
+    action === "cohost" ? { participant_id: target, co_host: true } : { participant_id: target };
   const res = await fetch(path, {
     method: "POST",
-    headers: { "content-type": "application/json" },
+    headers: {
+      "content-type": "application/json",
+      authorization: `Bearer ${credentialFor(room)?.token ?? ""}`,
+    },
     body: JSON.stringify(body),
   });
   if (!res.ok) setRoomError(t("room.actionRefused", { status: res.status }));
@@ -461,7 +488,10 @@ async function toggleLock(): Promise<void> {
   if (!room) return;
   const res = await fetch(`/api/rooms/${encodeURIComponent(room)}/lock`, {
     method: "POST",
-    headers: { "content-type": "application/json" },
+    headers: {
+      "content-type": "application/json",
+      authorization: `Bearer ${credentialFor(room)?.token ?? ""}`,
+    },
     body: JSON.stringify({ locked: !locked }),
   });
   if (!res.ok) setRoomError(t("room.actionRefused", { status: res.status }));
@@ -480,7 +510,7 @@ function paintLock(): void {
 }
 
 function mayModerateRoom(): boolean {
-  const me = roster.find((p) => p.user_id === getMe()?.user_id);
+  const me = roster.find((p) => p.participant_id === getMe()?.participant_id);
   return me?.role === "host" || me?.role === "cohost";
 }
 
@@ -500,8 +530,23 @@ function setRoomError(message: string): void {
   setError("room-error", message);
 }
 
+/** The invite link for this room, with the passcode in the fragment. */
+function currentLink(): string {
+  if (!room) return "";
+  return inviteLink(room, credentialFor(room)?.passcode ?? "");
+}
+
+/** Open the in-meeting invite: the same link and QR as the share screen. */
+function openInvite(): void {
+  const link = currentLink();
+  setText("invite-link", link);
+  drawQr(byId<HTMLCanvasElement>("invite-qr"), link);
+  openDialog(byId<HTMLDialogElement>("dlg-invite"), "b-invite-close");
+}
+
 async function copyLink(): Promise<void> {
-  const url = `${location.origin}${location.pathname}?room=${encodeURIComponent(room ?? "")}`;
+  const url = currentLink();
+  if (!url) return;
   try {
     await navigator.clipboard.writeText(url);
     flashMessage(t("room.copied"), "info");
@@ -564,6 +609,7 @@ function leaveRoom(notice?: string): void {
   setText("conn", "");
   // `reset`: the meeting is over, so "back" from settings must not reopen an
   // empty room view.
-  showView("view-lobby", { reset: true });
-  setError("lobby-error", notice ?? null);
+  showView("view-welcome", { reset: true });
+  setError("welcome-error", notice ?? null);
 }
+

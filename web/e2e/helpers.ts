@@ -1,7 +1,7 @@
-// Shared page-driving helpers for the Phase-1 browser gates.
+﻿// Shared page-driving helpers for the Phase-1 browser gates.
 //
 // Every verdict in these specs comes from numbers the page itself reports
-// through `window.__zr` (tiles, RTP counters) or from HTTP responses — never
+// through `window.__zr` (tiles, RTP counters) or from HTTP responses â€” never
 // from "no exception was thrown". The helpers only move the mouse; they do not
 // decide anything.
 
@@ -9,7 +9,7 @@ import { expect, Page, Browser } from "@playwright/test";
 
 export type Tile = { id: string; ready: number; w: number; h: number };
 export type RosterEntry = {
-  user_id: string;
+  participant_id: string;
   name: string;
   role: string;
   mic_muted: boolean;
@@ -75,7 +75,7 @@ declare global {
   }
 }
 
-/** Unique-enough account id: zoomd may be file-backed across runs. */
+/** Unique-enough id: zoomd may be file-backed across runs. */
 export function accountId(prefix: string): string {
   return `${prefix}${Date.now().toString(36)}${Math.floor(Math.random() * 4096).toString(36)}`;
 }
@@ -93,12 +93,25 @@ export async function openShell(page: Page): Promise<void> {
   await page.waitForFunction(() => typeof window.__zr === "object");
 }
 
-export async function register(page: Page, user: string, pass: string): Promise<void> {
+/**
+ * Anonymous mode's first screen: there is no account to create, so a "sign-in"
+ * is a display name. The name is one field for both doors (create and join).
+ */
+export async function signIn(page: Page, name: string): Promise<void> {
+  await openShell(page);
+  await expect(page.locator("#view-welcome")).toBeVisible();
+  await page.fill("#f-name", name);
+}
+
+/** Accounts mode only (the -Tls and -Lan gates): register and land on welcome. */
+export async function registerAccount(page: Page, user: string, pass: string): Promise<void> {
   await openShell(page);
   await page.fill("#f-user", user);
   await page.fill("#f-pass", pass);
   await page.click("#b-register");
-  await expect(page.locator("#view-lobby")).toBeVisible();
+  await expect(page.locator("#view-welcome")).toBeVisible();
+  // The account's name is the user id; the welcome card lets it be changed.
+  await page.fill("#f-name", user);
 }
 
 /**
@@ -115,25 +128,56 @@ async function enterFromPrejoin(page: Page): Promise<string> {
   return id;
 }
 
-export async function createRoom(page: Page, passcode = ""): Promise<string> {
+/**
+ * Create a room through the welcome card, walk the share screen, then join
+ * through pre-join. The person must already have a display name (signIn).
+ */
+export async function createRoom(page: Page, passcode = "", id = ""): Promise<string> {
+  const room = id || accountId("room");
+  await page.fill("#f-new-room", room);
   if (passcode) await page.fill("#f-passcode", passcode);
-  await page.click("#create-form button");
-  const id = await enterFromPrejoin(page);
-  if (!id) throw new Error("pre-join opened with an empty room id");
-  return id;
+  await page.click("#b-create");
+  // The share screen is the host's proof the room exists; entering from it is
+  // the same pre-join step a guest gets.
+  await expect(page.locator("#view-share")).toBeVisible();
+  await expect(page.locator("#share-room")).toHaveText(room);
+  await page.click("#b-enter");
+  const shown = await enterFromPrejoin(page);
+  if (!shown) throw new Error("pre-join opened with an empty room id");
+  return shown;
 }
 
 /**
  * Create a room with a policy the create screen does not surface yet
- * (mute_mode, ADR-0018): the same API call the form makes, from the page's
- * own session, then the normal join path so the rest of the flow is the UI's.
+ * (mute_mode, ADR-0018): the same API call the form makes, then the same
+ * credential hand-off the share screen performs, so the rest of the flow is
+ * the UI's.
  */
 export async function createRoomViaApi(page: Page, muteMode: string): Promise<string> {
+  const room = accountId("apiroom");
+  const name = (await page.inputValue("#f-name")) || "host";
   const resp = await page.request.post("/api/rooms", {
-    data: { passcode: "", mute_mode: muteMode },
+    data: { room_id: room, display_name: name, passcode: "", mute_mode: muteMode },
   });
   if (!resp.ok()) throw new Error(`room create failed: ${resp.status()} ${await resp.text()}`);
-  return (await resp.json()).room_id as string;
+  const issued = (await resp.json()) as {
+    room_id: string;
+    participant_id: string;
+    token: string;
+  };
+  // The credential is a secret the page keeps in sessionStorage; writing it
+  // here is exactly what the share screen's creator path does.
+  await page.evaluate(
+    (credential) => sessionStorage.setItem("zr.participant", JSON.stringify(credential)),
+    {
+      room_id: issued.room_id,
+      participant_id: issued.participant_id,
+      token: issued.token,
+      display_name: name,
+      passcode: "",
+    },
+  );
+  return room;
 }
 
 export async function joinRoom(page: Page, id: string, passcode = ""): Promise<void> {
@@ -149,6 +193,19 @@ export async function tiles(page: Page): Promise<Tile[]> {
 
 export async function roster(page: Page): Promise<RosterEntry[]> {
   return page.evaluate(() => window.__zr.roster());
+}
+
+/**
+ * The minted public id of the participant whose display name is `name`.
+ *
+ * The id is what the DOM's `data-target` carries and what the media plane calls
+ * the participant; the name is all a spec knows before it looks. Display names
+ * in these fixtures are unique (they are generated per person).
+ */
+export async function pidOf(page: Page, name: string): Promise<string> {
+  const found = (await roster(page)).find((r) => r.name === name);
+  if (!found) throw new Error(`no roster entry named ${name}`);
+  return found.participant_id;
 }
 
 export async function pubStats(page: Page): Promise<PubStat[]> {
@@ -191,13 +248,13 @@ export const audioSamples = (a: AudioStats): number =>
 export const audioConcealed = (a: AudioStats): number =>
   a.inbound.reduce((n, x) => n + x.concealedSamples, 0);
 
-/** The remote tile's decoded picture size — the ground truth of which rid arrived. */
+/** The remote tile's decoded picture size â€” the ground truth of which rid arrived. */
 export async function remoteTile(page: Page): Promise<Tile | undefined> {
   const all = await tiles(page);
   return all.find((t) => t.id.startsWith("tile-remote") && t.w > 0);
 }
 
-/** The local (camera) tile — must NOT change size when a remote layer switches. */
+/** The local (camera) tile â€” must NOT change size when a remote layer switches. */
 export async function localTile(page: Page): Promise<Tile | undefined> {
   return (await tiles(page)).find((t) => t.id === "tile-local");
 }
@@ -223,7 +280,7 @@ export async function poll<T>(
   );
 }
 
-/** Same-origin fetch from inside the page: the session cookie rides along. */
+/** Same-origin fetch from inside the page, as the participant the tab holds. */
 export async function apiJson(
   page: Page,
   path: string,
@@ -231,9 +288,24 @@ export async function apiJson(
 ): Promise<{ status: number; json: unknown }> {
   const arg = { path, body: body === undefined ? null : JSON.stringify(body) };
   return page.evaluate(async ({ path, body }) => {
+    // The participant endpoints (media stats, layer switch) ask who is calling
+    // with a bearer credential — the same secret the tab already holds for the
+    // socket. A test that forgot it would measure a 401, not the media plane.
+    let token = "";
+    try {
+      const held = JSON.parse(sessionStorage.getItem("zr.participant") ?? "{}") as {
+        token?: string;
+      };
+      token = held.token ?? "";
+    } catch {
+      token = "";
+    }
+    const headers: Record<string, string> = {};
+    if (body !== null) headers["content-type"] = "application/json";
+    if (token) headers["authorization"] = `Bearer ${token}`;
     const res = await fetch(path, {
       method: body === null ? "GET" : "POST",
-      headers: body === null ? undefined : { "content-type": "application/json" },
+      headers,
       body: body ?? undefined,
     });
     const text = await res.text();
@@ -283,7 +355,7 @@ export async function sfuStats(page: Page): Promise<SfuStats> {
  * Audio writes the SFU made to a subscriber, summed over every session carrying
  * that label. A session can appear more than once (a rebuilt subscriber leaves
  * the old SFU client behind until ICE reaps it), and the live one is not
- * necessarily first — reading it by `find` measures the corpse.
+ * necessarily first â€” reading it by `find` measures the corpse.
  */
 export const subAudioWrites = (s: SfuStats, label: string): number =>
   (s.per_sub ?? []).filter((x) => x.label === label).reduce((n, x) => n + x.sent_audio, 0);
@@ -296,12 +368,15 @@ export type Pair = {
   room: string;
   alice: Page;
   bob: Page;
-  aliceUser: string;
-  bobUser: string;
+  aliceName: string;
+  bobName: string;
+  /** The minted public ids, which is what `data-target` and the SFU use. */
+  aliceId: string;
+  bobId: string;
   close: () => Promise<void>;
 };
 
-/** Register alice, create a room, register bob, join it — through the UI. */
+/** Display name for alice, create a room, bob joins it â€” through the UI. */
 export async function twoPersonRoom(
   browser: Browser,
   permissions: string[] = [],
@@ -316,22 +391,24 @@ export async function twoPersonRoom(
   const alice = await ctxA.newPage();
   const bob = await ctxB.newPage();
 
-  const aliceUser = accountId("e2ea");
-  const bobUser = accountId("e2eb");
-  await register(alice, aliceUser, "password123");
+  const aliceName = accountId("e2ea");
+  const bobName = accountId("e2eb");
+  await signIn(alice, aliceName);
   const room = opts.muteMode
     ? await createRoomViaApi(alice, opts.muteMode)
     : await createRoom(alice);
   if (opts.muteMode) await joinRoom(alice, room);
-  await register(bob, bobUser, "password456");
+  await signIn(bob, bobName);
   await joinRoom(bob, room);
 
   return {
     room,
     alice,
     bob,
-    aliceUser,
-    bobUser,
+    aliceName,
+    bobName,
+    aliceId: await pidOf(alice, aliceName),
+    bobId: await pidOf(alice, bobName),
     close: async () => {
       await ctxA.close();
       await ctxB.close();
@@ -350,3 +427,4 @@ export const totalEncoded = (p: PubStat[]): number => p.reduce((n, v) => n + v.f
 /** Keyframes one rid's encoder has produced so far (the PLI's far end). */
 export const encodedKeyFrames = (p: PubStat[], rid: string): number =>
   p.filter((x) => x.rid === rid).reduce((n, x) => n + x.keyFrames, 0);
+

@@ -28,10 +28,18 @@ test("plain http on a LAN origin drops the Secure cookie: register 200, /api/me 
   const ctx = await browser.newContext();
   const page = await ctx.newPage();
   try {
+    // The account surface exists only in accounts mode, and that is the mode
+    // the -Tls/-Lan gates boot; the anonymous product has no cookie at all.
+    const mode = await h.apiJson(page, "/api/mode");
+    test.skip(
+      (mode.json as { auth_mode?: string }).auth_mode !== "accounts",
+      "accounts mode only: run scripts/e2e.ps1 -Lan",
+    );
+
     // Registration still succeeds server-side: the account exists, the UI moves
-    // to the lobby. Only the cookie is refused by the browser.
+    // to the welcome screen. Only the cookie is refused by the browser.
     const user = h.accountId("lanuser");
-    await h.register(page, user, "password123");
+    await h.registerAccount(page, user, "password123");
 
     const cookie = (await ctx.cookies()).find((c) => c.name === "zr_session");
     expect(cookie, `browser stored a Secure cookie from ${origin}?`).toBeUndefined();
