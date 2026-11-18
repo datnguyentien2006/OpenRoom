@@ -37,7 +37,9 @@ async function pairOf(browser: Browser): Promise<Pair> {
 }
 
 test("the host mutes a guest from the roster, and both windows see it", async ({ browser }) => {
-  const pair = await pairOf(browser);
+  // Strict mode is the opt-in rule (ADR-0018): the room is created with it so
+  // the disabled control has something to prove.
+  const pair = await h.twoPersonRoom(browser, [], { muteMode: "strict" });
   try {
     await openPeople(pair.alice);
     await pair.alice.click(`[data-action="mute"][data-target="${pair.bobUser}"]`);
@@ -59,8 +61,8 @@ test("the host mutes a guest from the roster, and both windows see it", async ({
       "bob: his own mic flag down",
     );
 
-    // Strict mode (the default): the mute is the host's, so the guest's mic
-    // control is not his to press — it says why and is disabled (ADR-0018).
+    // Strict mode (opted into above): the mute is the host's, so the guest's
+    // mic control is not his to press — it says why and is disabled (ADR-0018).
     await h.poll(
       () => h.roster(pair.bob),
       (ros) => ros.find((r) => r.user_id === pair.bobUser)?.host_muted === true,
@@ -74,10 +76,11 @@ test("the host mutes a guest from the roster, and both windows see it", async ({
   }
 });
 
-test("in an allow-mode room the muted guest takes his mic back, on both windows", async ({
+test("in the default (allow-mode) room the muted guest takes his mic back, on both windows", async ({
   browser,
 }) => {
-  const pair = await h.twoPersonRoom(browser, [], { muteMode: "allow" });
+  // No mute_mode on the create call: allow is the default (ADR-0018).
+  const pair = await h.twoPersonRoom(browser);
   try {
     await openPeople(pair.alice);
     await pair.alice.click(`[data-action="mute"][data-target="${pair.bobUser}"]`);

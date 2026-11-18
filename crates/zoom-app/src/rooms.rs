@@ -1199,7 +1199,7 @@ mod tests {
     }
 
     #[test]
-    fn the_mute_mode_survives_a_restart_and_defaults_to_strict() {
+    fn the_mute_mode_survives_a_restart_and_legacy_stores_keep_strict() {
         let (store, path) = temp_store("mutemode");
         let svc1 = RoomService::with_store(Arc::new(store)).unwrap();
         let (id, _) = svc1
@@ -1216,8 +1216,9 @@ mod tests {
         assert_eq!(svc2.mute_mode(id.as_str()), Some(MuteMode::Allow));
         let _ = std::fs::remove_file(path);
 
-        // A store written before the field existed is a strict room: that is
-        // the rule those rooms actually ran under.
+        // A store written before the field existed keeps the rule it ran under
+        // (strict). It is a migration rule, not the product default: new rooms
+        // default to allow (ADR-0018).
         let (_store, path) = temp_store("legacy-mute");
         std::fs::write(
             &path,

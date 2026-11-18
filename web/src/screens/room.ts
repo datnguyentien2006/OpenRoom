@@ -30,8 +30,9 @@ let layout: "gallery" | "speaker" = "gallery";
 let micOn = true;
 let camOn = true;
 let locked = false;
-/// The room's host-mute policy, from the join frame (ADR-0018).
-let muteMode: signal.MuteMode = "strict";
+/// The room's host-mute policy, from the join frame (ADR-0018). Allow is the
+/// product default; the value below is replaced by `joined` before any frame.
+let muteMode: signal.MuteMode = "allow";
 /// This participant's mic is down because a host forced it.
 let hostMuted = false;
 let removeTarget: signal.RosterEntry | null = null;
@@ -115,7 +116,7 @@ export async function enterRoom(id: string, passcode: string): Promise<void> {
   byId("lock-badge").hidden = true;
   layout = "gallery";
   locked = false;
-  muteMode = "strict";
+  muteMode = "allow";
   hostMuted = false;
   removeTarget = null;
   byId("tiles").replaceChildren();

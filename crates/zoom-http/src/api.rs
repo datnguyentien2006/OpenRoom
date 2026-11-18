@@ -242,7 +242,7 @@ async fn me(State(app): State<AppShared>, headers: HeaderMap) -> Response {
 struct CreateRoom {
     #[serde(default)]
     passcode: String,
-    /// "strict" (default) | "allow" — what a host mute means for the muted
+    /// "allow" (default) | "strict" — what a host mute means for the muted
     /// participant (ADR-0018). An unknown value is refused, not guessed.
     #[serde(default)]
     mute_mode: Option<String>,
@@ -270,13 +270,15 @@ async fn create_room(
     };
     let limits = app.entitle.limits_for(&session.user);
     let mute_mode = match c.mute_mode.as_deref() {
-        None | Some("") | Some("strict") => MuteMode::Strict,
-        Some("allow") => MuteMode::Allow,
+        // The product default: a host mute is a starting point the participant
+        // may reverse (ADR-0018). Strict is the opt-in.
+        None | Some("") | Some("allow") => MuteMode::Allow,
+        Some("strict") => MuteMode::Strict,
         Some(other) => {
             return (
                 StatusCode::BAD_REQUEST,
                 Json(serde_json::json!({
-                    "error": format!("unknown mute_mode {other:?} (strict | allow)")
+                    "error": format!("unknown mute_mode {other:?} (allow | strict)")
                 })),
             )
                 .into_response();

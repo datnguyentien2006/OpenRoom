@@ -211,7 +211,7 @@ async fn moderation_is_enforced_over_http_and_fans_out() {
     let room: serde_json::Value = host_client
         .post(format!("{}/api/rooms", server.base))
         .header("cookie", &host_cookie)
-        .json(&json!({ "passcode": "" }))
+        .json(&json!({ "passcode": "", "mute_mode": "strict" }))
         .send()
         .await
         .unwrap()
@@ -227,7 +227,8 @@ async fn moderation_is_enforced_over_http_and_fans_out() {
     let mut host_ws = connect_ws(&ws_url, &host_cookie).await.unwrap();
     let joined = next_json(&mut host_ws).await;
     assert_eq!(joined["you"]["role"], "host");
-    // No mute_mode in the create body: the strict rule those rooms had.
+    // This room is the strict rule's proof; the test below covers the
+    // default (allow).
     assert_eq!(joined["mute_mode"], "strict");
 
     let (guest_client, guest_cookie) = register(&server.base, "guestuser").await;
@@ -470,7 +471,10 @@ async fn an_allow_mode_room_lets_the_guest_take_their_mic_back() {
     let room: serde_json::Value = host_client
         .post(format!("{}/api/rooms", server.base))
         .header("cookie", &host_cookie)
-        .json(&json!({ "passcode": "", "mute_mode": "allow" }))
+        // No mute_mode: allow is the default (ADR-0018), which is the point of
+        // this test. The explicit value is accepted too and pinned by the
+        // unknown-mode refusal below.
+        .json(&json!({ "passcode": "" }))
         .send()
         .await
         .unwrap()
