@@ -101,7 +101,7 @@ Separate from the regression guard, and the number that answers "does this look 
 | welcome | 4% | 4% | 3% | 0.27% / 0.49% / 0.44% | the bar, the 1040 px two-column grid, the 504 px columns and the card chrome are identical; the number is the vertical offset the hero's extra name field introduces |
 | share | 4% | 4% | 3% | 0.55% / 0.53% / 0.75% | the dashboard is the same 1040 px grid, the same 504 px columns and the same 240 px QR mat; the phone number carries the mockup's 394 px overflow |
 | prejoin | 4% | 4% | 3% | 0.76% / 0.46% / 0.41% | grid columns, gutter, page pad, card chrome and the 16:9 well all match; the phone number carries the mockup's 52 px overflow |
-| meeting | 8% | 8% | 4% | 3.34% / 1.76% / 1.25% | black stage, white-ringed speaker tile, 44 px circles and the dock's own metrics match the mockup; the tablet number is larger because the mockup stacks two 585 px tiles inside a 732 px stage and overflows its own grid |
+| meeting | 8% | 8% | 4% | 3.30% / 1.76% / 1.24% | black stage, white-ringed speaker tile, 44 px circles and the dock's own metrics match the mockup — every role row above is equal. The number is the bar's and the grid's drawing, not their style: at 390 px the mockup's bar holds a logo, a chipped code, the P2P/E2EE pill and three labelled buttons where the product's holds the code, a connection dot and two icon buttons, and the mockup's dock runs 432 px into a 390 px viewport so its two tiles sit in a 263 px row against the product's 315 px; at 820 px the mockup stacks two 585 px tiles inside a 732 px stage and overflows its own grid; at 1440 px the same bar arrangement costs less because the bar is a smaller share of a larger screen. The dock's narrower width (358 px against 432 px, two fewer controls) is a declared deviation and is counted here, not waived |
 
 ## Measured drift
 
@@ -118,13 +118,15 @@ Every screen at every viewport, with the baseline the regression guard pins. The
 | prejoin | phone | 0.76% | 0.77% | spread thin — no 16 px cell dominates |
 | prejoin | tablet | 0.46% | 0.46% | spread thin — no 16 px cell dominates |
 | prejoin | desktop | 0.41% | 0.41% | div.topbar-inner ↔ svg (726 px); svg ↔ span#product-name (462 px); svg ↔ svg (274 px) |
-| meeting | phone | 3.34% | 3.35% | span#topRoomIdText.room-code-tag ↔ span#conn.badge (1882 px); div.dock-container ↔ button#b-leave.ctl (644 px); button.ctl-btn ↔ div.controlbar (480 px) |
-| meeting | tablet | 1.76% | 1.76% | span#topRoomIdText.room-code-tag ↔ span#conn.badge (1119 px); div.room-code-badge ↔ span#conn.badge (795 px); button.ctl-btn ↔ div.controlbar (706 px) |
-| meeting | desktop | 1.25% | 1.24% | span#topRoomIdText.room-code-tag ↔ span#conn.badge (1239 px); div.room-code-badge ↔ span#conn.badge (742 px); div.dock-container ↔ button#b-leave.ctl (712 px) |
+| meeting | phone | 3.30% | 3.35% | span#topRoomIdText.room-code-tag ↔ span#conn.badge (1882 px); div.dock-container ↔ button#b-leave.ctl (644 px); button.ctl-btn ↔ div.controlbar (480 px) |
+| meeting | tablet | 1.76% | 1.76% | span#topRoomIdText.room-code-tag ↔ span#conn.badge (1239 px); div.room-code-badge ↔ span#conn.badge (742 px); button.ctl-btn ↔ div.controlbar (706 px) |
+| meeting | desktop | 1.24% | 1.24% | span#topRoomIdText.room-code-tag ↔ span#conn.badge (1119 px); div.room-code-badge ↔ span#conn.badge (795 px); div.dock-container ↔ button#b-leave.ctl (712 px) |
 
 ## Masked regions
 
 Masked means the element is hidden in *both* images before comparison, so its pixels count neither for nor against the screen. Nothing is masked because it happens to differ: each row is a region whose content is deliberately not the mockup's, and the rows that matter are still compared as geometry or as named roles above.
+
+Masking a claim changes little, because text is transparent in both captures: hiding the meeting's `.status-pill` moved that screen by 0.04 points, so what the diff was charging for was the pill's chrome, not its wording. The pill is masked because it is a claim the product may not draw, not because it was expensive.
 
 | screen | region | why it is not compared here |
 |---|---|---|
@@ -145,6 +147,7 @@ Masked means the element is hidden in *both* images before comparison, so its pi
 | meeting | `.avatar-standin, .video-element` | the mockup draws a gradient avatar where the product shows a real camera frame, which is hidden in both captures; the tile's box and border are still compared |
 | meeting | `.tile-badge-top-right` | "HD 1080p" and "P2P Direct" are claims the product does not make (no P2P path, no resolution promise) |
 | meeting | `.side-panel` | the mockups open their participant and chat drawers; the shell's panels start closed, so the region has no counterpart at rest |
+| meeting | `.status-pill` | the mockup's pill reads "P2P Mesh • E2EE" — claims this product cannot make (there is no P2P path and no end-to-end encryption to promise), so the bar has no counterpart; the same rule already masks the welcome badge and the tile badge. The shell's connection dot sits in that space and is counted, not masked |
 
 ## Declared deviations
 
@@ -171,6 +174,8 @@ Visible differences the gate does not measure because there is no shared role to
 | the meeting clock's value | elapsed time is real and comes from the server; the prototype prints a fixed sample. The clock's role (face, size, colour, tracking, box) is compared; the digits are not |
 | the "ends in" beside the meeting clock | the mockup's plan has no deadline; the product draws the plan's real end time there. The elapsed clock alone is the design's element |
 | the QR canvas | its payload is the invite link, which differs on every run; it is hidden in the pixel diff |
+| the meeting bar's room-code chip | the mockup wraps the code in a bordered chip with a QR button; the product prints it as bare mono (`docs/ui/design.md`) and puts the QR on the share screen. The code's own role row compares face, weight, colour and radius; the chip's border and icon have no counterpart, and their pixels are counted against the screen rather than waived |
+| the meeting bar's right-hand buttons | the mockup's three labelled buttons (QR, participants, more) are two icon buttons in the product's bar — layout and copy link — with invite, people and leave in the dock. The labels, the sizes and the count differ by that split, and the pixels are counted against the screen rather than waived |
 
 ## What this does not prove
 

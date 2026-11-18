@@ -811,11 +811,16 @@ export const MEASUREMENT: Record<string, Measurement> = {
         reason:
           "the mockups open their participant and chat drawers; the shell's panels start closed, so the region has no counterpart at rest",
       },
+      {
+        proto: ".status-pill",
+        reason:
+          "the mockup's pill reads \"P2P Mesh • E2EE\" — claims this product cannot make (there is no P2P path and no end-to-end encryption to promise), so the bar has no counterpart; the same rule already masks the welcome badge and the tile badge. The shell's connection dot sits in that space and is counted, not masked",
+      },
     ],
     fidelity: {
       max: { phone: 8, tablet: 8, desktop: 4 },
       reason:
-        "black stage, white-ringed speaker tile, 44 px circles and the dock's own metrics match the mockup; the tablet number is larger because the mockup stacks two 585 px tiles inside a 732 px stage and overflows its own grid",
+        "black stage, white-ringed speaker tile, 44 px circles and the dock's own metrics match the mockup — every role row above is equal. The number is the bar's and the grid's drawing, not their style: at 390 px the mockup's bar holds a logo, a chipped code, the P2P/E2EE pill and three labelled buttons where the product's holds the code, a connection dot and two icon buttons, and the mockup's dock runs 432 px into a 390 px viewport so its two tiles sit in a 263 px row against the product's 315 px; at 820 px the mockup stacks two 585 px tiles inside a 732 px stage and overflows its own grid; at 1440 px the same bar arrangement costs less because the bar is a smaller share of a larger screen. The dock's narrower width (358 px against 432 px, two fewer controls) is a declared deviation and is counted here, not waived",
     },
   },
 };
