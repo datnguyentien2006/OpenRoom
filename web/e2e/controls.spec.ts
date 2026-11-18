@@ -1,8 +1,8 @@
-﻿// Gate 4 â€” every enabled control in the room's basic set, driven through the
+﻿// Gate 4 — every enabled control in the room's basic set, driven through the
 // real UI. The room also enables the moderation controls; those live in
-// moderation.spec.ts. Anything without a proof here or there must ship
-// disabled and labelled "not wired yet" â€” the control bar's data-notwired
-// buttons (share, chat) are the current examples.
+// moderation.spec.ts. Anything the product does not implement ships inert and
+// labelled "not wired yet": those rows are in the overflow (`#more-list`), and
+// the dock carries only controls that act.
 //
 // One meeting, controls in meeting order: mic, camera, layout, people panel,
 // copy link, settings, leave. Each verdict is a DOM state the server's

@@ -129,6 +129,7 @@ export const en: Record<string, string> = {
   "room.expiring": "This meeting ends in {minutes} minutes.",
   "room.raiseHand": "Raise hand",
   "room.reactions": "Reactions",
+  "room.shareScreen": "Screen share",
   "room.polls": "Polls",
   "room.whiteboard": "Whiteboard",
   "room.hostTools": "Host tools",
