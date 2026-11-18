@@ -29,10 +29,30 @@ use zoom_http::{App, AuthMode};
 struct TestServer {
     base: String,
     shutdown: tokio::sync::oneshot::Sender<()>,
+    mode: AuthMode,
+    /// Accounts mode only: the session cookie of the harness' own account.
+    /// Creating a room requires a logged-in creator in that mode, so the
+    /// helpers can still act as one. `None` in anonymous mode, where there is
+    /// no account surface at all.
+    session: Option<String>,
+}
+
+/// The deployment mode the harness boots when a test does not name one.
+///
+/// The product is anonymous; the gate (`scripts/gate.ps1`) runs this suite once
+/// with `ZR_AUTH_MODE=anonymous` and once with `ZR_AUTH_MODE=accounts`, so the
+/// same tests are proved to hold in either deployment. A test that needs a
+/// specific mode calls `spawn_with_auth` directly and is unaffected.
+fn selected_mode() -> AuthMode {
+    match std::env::var("ZR_AUTH_MODE").as_deref() {
+        Ok("accounts") => AuthMode::Accounts,
+        Ok("anonymous") | Err(_) => AuthMode::Anonymous,
+        Ok(other) => panic!("ZR_AUTH_MODE must be anonymous or accounts, got {other:?}"),
+    }
 }
 
 async fn spawn_server() -> TestServer {
-    spawn_with_auth(AuthMode::Anonymous).await
+    spawn_with_auth(selected_mode()).await
 }
 
 async fn spawn_with_auth(mode: AuthMode) -> TestServer {
@@ -119,10 +139,49 @@ async fn spawn_with(mode: AuthMode, rate: RateLimitConfig) -> TestServer {
         let _ = server.await;
     });
 
+    let base = format!("http://{addr}");
+    let session = if mode == AuthMode::Accounts {
+        Some(harness_session(&base).await)
+    } else {
+        None
+    };
+
     TestServer {
-        base: format!("http://{addr}"),
+        base,
         shutdown: tx,
+        mode,
+        session,
     }
+}
+
+/// Register the harness' own account and hand back its session cookie.
+///
+/// Accounts mode gates room *creation* on a logged-in account (its plan fixes
+/// the cap and the live-room quota). The harness needs such an account so the
+/// same tests can run in either deployment mode.
+async fn harness_session(base: &str) -> String {
+    let res = client()
+        .post(format!("{base}/api/register"))
+        .json(
+            &json!({ "user_id": "harness", "password": "harness-pass", "display_name": "harness" }),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        res.status(),
+        200,
+        "the harness account must register in accounts mode"
+    );
+    res.headers()
+        .get(SET_COOKIE)
+        .expect("register sets a session cookie")
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string()
 }
 
 /// What the server hands a participant: everything needed to act as them.
@@ -161,9 +220,22 @@ fn test_web_dir() -> std::path::PathBuf {
     .clone()
 }
 
-/// Create a room with the ID the host chose (anonymous mode: no session).
+/// POST `/api/rooms` the way a browser would: with the account's session cookie
+/// in accounts mode, and without one in anonymous mode, where there is no
+/// account surface to have a cookie from.
+async fn create_http(server: &TestServer, body: serde_json::Value) -> reqwest::Response {
+    let mut req = client()
+        .post(format!("{}/api/rooms", server.base))
+        .json(&body);
+    if server.mode == AuthMode::Accounts {
+        req = req.header("cookie", server.session.as_deref().unwrap_or_default());
+    }
+    req.send().await.unwrap()
+}
+
+/// Create a room with the ID the host chose.
 async fn create_room(
-    base: &str,
+    server: &TestServer,
     room_id: &str,
     name: &str,
     passcode: &str,
@@ -177,12 +249,7 @@ async fn create_room(
     if let Some(m) = mute_mode {
         body["mute_mode"] = json!(m);
     }
-    let res = client()
-        .post(format!("{base}/api/rooms"))
-        .json(&body)
-        .send()
-        .await
-        .unwrap();
+    let res = create_http(server, body).await;
     assert_eq!(res.status(), 200, "create: {}", res.status());
     let v: serde_json::Value = res.json().await.unwrap();
     Credential {
@@ -222,9 +289,25 @@ async fn a_room_is_created_joined_and_walked_over_http_and_ws() {
     let server = spawn_server().await;
     let base = &server.base;
 
+    // The harness booted whichever deployment mode the gate named. Proving it
+    // from the server's own answer is what makes the two gate runs different
+    // rather than the same run twice.
+    let mode: serde_json::Value = client()
+        .get(format!("{base}/api/mode"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        mode["auth_mode"],
+        server.mode.as_str(),
+        "ZR_AUTH_MODE must be the deployment mode this harness boots"
+    );
     // The host typed the ID; the server stores exactly it and hands back a
     // credential. Nothing about an account.
-    let host = create_room(base, "team4", "hostuser", "", None).await;
+    let host = create_room(&server, "team4", "hostuser", "", None).await;
     assert!(!host.token.is_empty());
 
     // A second person joins by ID alone (no passcode on this room).
@@ -269,7 +352,7 @@ async fn a_room_is_created_joined_and_walked_over_http_and_ws() {
         .unwrap();
     assert_eq!(anon.status(), 401);
     let stranger = join_room(base, "team4", "stranger", "", None).await;
-    let other = create_room(base, "elsewhere", "someone", "", None).await;
+    let other = create_room(&server, "elsewhere", "someone", "", None).await;
     let refused = client()
         .get(format!("{base}/api/rooms/team4/roster"))
         .header("authorization", other.auth())
@@ -326,7 +409,7 @@ async fn the_room_id_policy_is_enforced_at_creation() {
     let base = &server.base;
 
     // A taken ID is refused, and the room behind it keeps its people.
-    let host = create_room(base, "standup", "host", "", None).await;
+    let host = create_room(&server, "standup", "host", "", None).await;
     let guest = join_room(base, "standup", "guest", "", None).await;
     let mut guest_ws = connect_ws(
         &format!("{}/api/rooms/standup/ws", base.replace("http", "ws")),
@@ -336,12 +419,11 @@ async fn the_room_id_policy_is_enforced_at_creation() {
     .unwrap();
     let _ = next_json(&mut guest_ws).await;
 
-    let taken = client()
-        .post(format!("{base}/api/rooms"))
-        .json(&json!({ "room_id": "standup", "display_name": "impostor" }))
-        .send()
-        .await
-        .unwrap();
+    let taken = create_http(
+        &server,
+        json!({ "room_id": "standup", "display_name": "impostor" }),
+    )
+    .await;
     assert_eq!(
         taken.status(),
         409,
@@ -364,12 +446,7 @@ async fn the_room_id_policy_is_enforced_at_creation() {
         ("two words", "whitespace"),
         ("bidi\u{202E}room", "a right-to-left override"),
     ] {
-        let res = client()
-            .post(format!("{base}/api/rooms"))
-            .json(&json!({ "room_id": bad, "display_name": "x" }))
-            .send()
-            .await
-            .unwrap();
+        let res = create_http(&server, json!({ "room_id": bad, "display_name": "x" })).await;
         assert_eq!(res.status(), 422, "{bad:?} ({why}) must be refused");
         let body: serde_json::Value = res.json().await.unwrap();
         assert!(
@@ -379,12 +456,11 @@ async fn the_room_id_policy_is_enforced_at_creation() {
     }
 
     // A name-free create is refused too, and says why.
-    let nameless = client()
-        .post(format!("{base}/api/rooms"))
-        .json(&json!({ "room_id": "anon-room", "display_name": "" }))
-        .send()
-        .await
-        .unwrap();
+    let nameless = create_http(
+        &server,
+        json!({ "room_id": "anon-room", "display_name": "" }),
+    )
+    .await;
     assert_eq!(nameless.status(), 422);
 
     server.shutdown.send(()).unwrap();
@@ -394,7 +470,7 @@ async fn the_room_id_policy_is_enforced_at_creation() {
 async fn moderation_is_enforced_over_http_and_fans_out() {
     let server = spawn_server().await;
     let base = &server.base;
-    let host = create_room(base, "mods", "hostuser", "", Some("strict")).await;
+    let host = create_room(&server, "mods", "hostuser", "", Some("strict")).await;
     let ws_url = format!("{}/api/rooms/mods/ws", base.replace("http", "ws"));
 
     let mut host_ws = connect_ws(&ws_url, &host.token).await.unwrap();
@@ -670,12 +746,11 @@ async fn an_allow_mode_room_lets_the_guest_take_their_mic_back() {
     let base = &server.base;
 
     // An unknown mode is refused rather than silently treated as the default.
-    let bad = client()
-        .post(format!("{base}/api/rooms"))
-        .json(&json!({ "room_id": "bad-mode", "display_name": "h", "mute_mode": "sometimes" }))
-        .send()
-        .await
-        .unwrap();
+    let bad = create_http(
+        &server,
+        json!({ "room_id": "bad-mode", "display_name": "h", "mute_mode": "sometimes" }),
+    )
+    .await;
     assert_eq!(bad.status(), 400);
     assert!(
         bad.json::<serde_json::Value>().await.unwrap()["error"]
@@ -686,7 +761,7 @@ async fn an_allow_mode_room_lets_the_guest_take_their_mic_back() {
 
     // No mute_mode: allow is the default (ADR-0018), which is the point of
     // this test.
-    let host = create_room(base, "chill", "hostuser", "", None).await;
+    let host = create_room(&server, "chill", "hostuser", "", None).await;
     let ws_url = format!("{}/api/rooms/chill/ws", base.replace("http", "ws"));
 
     let mut host_ws = connect_ws(&ws_url, &host.token).await.unwrap();
@@ -753,7 +828,7 @@ async fn an_allow_mode_room_lets_the_guest_take_their_mic_back() {
 async fn a_passcode_room_admits_by_password_and_refuses_the_wrong_one() {
     let server = spawn_server().await;
     let base = &server.base;
-    let host = create_room(base, "vault", "host", "zebra-1234", None).await;
+    let host = create_room(&server, "vault", "host", "zebra-1234", None).await;
     let _ = host;
 
     // Wrong passcode → 403, and nothing is minted.
@@ -804,7 +879,7 @@ async fn only_a_refused_join_spends_the_strict_budget() {
     })
     .await;
     let base = &server.base;
-    create_room(base, "limited", "host", "pw-123456", None).await;
+    create_room(&server, "limited", "host", "pw-123456", None).await;
 
     // Successes do not spend the strict budget: a meeting arriving from one
     // NAT address is not a flood. Ten of them, all admitted.
@@ -879,7 +954,7 @@ async fn the_total_address_budget_caps_every_attempt_not_just_failures() {
     })
     .await;
     let base = &server.base;
-    create_room(base, "open3", "host", "", None).await;
+    create_room(&server, "open3", "host", "", None).await;
 
     for i in 0..3 {
         join_room(base, "open3", &format!("g{i}"), "", None).await;
@@ -905,7 +980,9 @@ async fn the_total_address_budget_caps_every_attempt_not_just_failures() {
 
 #[tokio::test]
 async fn anonymous_mode_has_no_account_surface() {
-    let server = spawn_server().await;
+    // Both the gate runs (anonymous and accounts) must prove this, so it asks
+    // for anonymous explicitly rather than taking the harness default.
+    let server = spawn_with_auth(AuthMode::Anonymous).await;
     let base = &server.base;
     for (path, body) in [
         (
@@ -933,6 +1010,21 @@ async fn anonymous_mode_has_no_account_surface() {
     }
     let me = client().get(format!("{base}/api/me")).send().await.unwrap();
     assert_eq!(me.status(), 404);
+
+    // The shell reads this before it paints, so it never has to guess from a
+    // 404: the deployment says it is anonymous, and the rules it mirrors.
+    let mode: serde_json::Value = client()
+        .get(format!("{base}/api/mode"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(mode["auth_mode"], "anonymous");
+    assert_eq!(mode["room_id"]["min_len"], 4);
+    assert_eq!(mode["room_id"]["max_len"], 64);
+    assert_eq!(mode["room_id"]["require_all_classes"], false);
     server.shutdown.send(()).unwrap();
 }
 
@@ -972,6 +1064,17 @@ async fn accounts_mode_keeps_registration_login_and_the_creators_plan() {
         .unwrap();
     assert_eq!(me["plan"], "free");
     assert_eq!(me["limits"]["max_room_participants"], 10);
+
+    // The same pre-paint probe, answering the other way.
+    let mode: serde_json::Value = client()
+        .get(format!("{base}/api/mode"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(mode["auth_mode"], "accounts");
 
     // Creating a room needs the account: no cookie → 401.
     let anonymous = client()
