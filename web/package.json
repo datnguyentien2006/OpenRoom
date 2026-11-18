@@ -10,13 +10,17 @@
     "size": "node scripts/size.mjs",
     "e2e": "playwright test",
     "e2e:drill": "playwright test ridswitch.spec.ts",
+    "parity": "playwright test --config playwright.parity.config.ts",
     "audit": "playwright test --config playwright.audit.config.ts"
   },
   "devDependencies": {
     "@axe-core/playwright": "^4.14.0",
     "@playwright/test": "^1.56.1",
+    "@types/pngjs": "^6.0.5",
     "esbuild": "^0.25.0",
     "jsqr": "^1.4.0",
+    "pixelmatch": "^5.3.0",
+    "pngjs": "^7.0.0",
     "typescript": "^5.6.0"
   },
   "dependencies": {
