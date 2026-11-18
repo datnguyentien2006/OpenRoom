@@ -52,24 +52,24 @@
 .preview-controls {
   position: absolute;
   left: 50%;
-  bottom: var(--sp-4);
+  bottom: 14px;
   transform: translateX(-50%);
   display: flex;
-  gap: var(--sp-1);
-  padding: var(--sp-1);
-  border: 1px solid rgba(255, 255, 255, 0.16);
+  gap: var(--sp-3);
+  padding: 6px 14px;
+  border: 1px solid rgba(255, 255, 255, 0.2);
   border-radius: 999px;
-  background: var(--dock);
-  backdrop-filter: blur(16px);
+  background: rgba(0, 0, 0, 0.8);
+  backdrop-filter: blur(8px);
   z-index: 1;
 }
 
 .preview-controls .icon-btn {
-  width: 44px;
-  height: 44px;
+  width: 40px;
+  height: 40px;
   border-radius: 50%;
-  border-color: transparent;
-  background: transparent;
+  border: 1px solid rgba(255, 255, 255, 0.3);
+  background: #1f1f23;
   color: #ffffff;
 }
 
@@ -122,17 +122,8 @@
 .preview {
   position: relative;
   background: var(--tile-bg);
-  border: 1.5px solid var(--border-dark);
-  border-radius: var(--radius-lg);
-  overflow: hidden;
-  aspect-ratio: 16 / 9;
-}
-
-.preview {
-  position: relative;
-  background: var(--tile-bg);
-  border: 1.5px solid var(--border-dark);
-  border-radius: var(--radius-lg);
+  border: 1px solid var(--border-dark);
+  border-radius: var(--radius);
   overflow: hidden;
   aspect-ratio: 16 / 9;
 }
@@ -159,6 +150,41 @@
 .preview .off-state svg {
   width: 40px;
   height: 40px;
+}
+
+/* The pre-join card's head: the prototypes' display weight and 1.5 leading. */
+#prejoin-title {
+  font-size: 1.6rem;
+  font-weight: 800;
+  line-height: 1.5;
+  letter-spacing: -0.02em;
+}
+
+/* The card's own note under that head is set at 0.88rem, not the body size. */
+#view-prejoin .card > .muted {
+  font-size: 0.88rem;
+}
+
+/* Joining is the taller, heavier primary; going back is an outlined pair. */
+#b-join-now {
+  height: 48px;
+  min-height: 48px;
+  font-size: 1rem;
+  font-weight: 700;
+}
+
+#b-prejoin-back {
+  height: 42px;
+  min-height: 42px;
+  background: var(--surface);
+  border-color: var(--border);
+  font-size: 0.88rem;
+  font-weight: 600;
+}
+
+#b-prejoin-back:hover:not(:disabled) {
+  background: var(--surface-2);
+  border-color: var(--border-dark);
 }
 
 /* -- in-meeting ------------------------------------------------------------- */
@@ -192,13 +218,15 @@
   min-width: 0;
 }
 
-/* The room ID reads as a copyable code, not as a heading. */
+/* The room ID reads as a copyable code, not as a heading: bare mono text, as
+   the prototype draws it, with the copy button carrying the affordance. */
 .room-header .room-code {
-  padding: 3px var(--sp-3);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-  background: var(--surface-2);
-  font-size: 0.9rem;
+  font-family: var(--font-mono);
+  font-size: 0.88rem;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  color: #ffffff;
+  overflow-wrap: anywhere;
 }
 
 .room-header .spacer {
@@ -282,9 +310,9 @@
   border-radius: var(--radius-sm);
   background: rgba(0, 0, 0, 0.75);
   backdrop-filter: blur(8px);
-  color: #f4f4f5;
+  color: #ffffff;
   font-size: 0.82rem;
-  font-weight: 650;
+  font-weight: 600;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -508,17 +536,26 @@
 }
 
 .welcome-hero h1 {
-  font-size: clamp(1.75rem, 4vw, 2.3rem);
+  /* The prototype does not scale the title down on a phone: it wraps. */
+  font-size: 2.3rem;
   font-weight: 800;
   letter-spacing: -0.03em;
   line-height: 1.2;
   margin: 0 0 var(--sp-3);
 }
 
+/* The dashboard's title is a step smaller than the welcome's: the prototypes
+   set 35.2 px and 36.8 px respectively. */
+#view-share .welcome-hero h1 {
+  font-size: 2.2rem;
+}
+
 .welcome-hero .muted {
   margin: 0 auto var(--sp-4);
   max-width: 60ch;
   font-size: 1rem;
+  /* The prototype sets the standfirst on a 1.6 leading. */
+  line-height: 1.6;
 }
 
 /* One name for both doors: asking twice would let the two cards disagree. */
@@ -540,6 +577,12 @@
 
 .portal-grid > .card {
   height: 100%;
+}
+
+/* The welcome's card titles are the larger of the two sizes the prototypes
+   use (20px); the dashboard sets 19.2px, which `.card h2` already is. */
+#view-welcome .portal-grid > .card h2 {
+  font-size: 1.25rem;
 }
 
 /* The grid spaces the pair itself; the stacked-cards rule would push the
@@ -578,7 +621,7 @@
 }
 
 .field-head label {
-  font-size: 0.85rem;
+  font-size: 0.82rem;
   font-weight: 650;
   color: var(--text);
 }
@@ -613,9 +656,11 @@
 
 .info-label {
   display: block;
-  font-size: 0.8rem;
+  font-size: 0.82rem;
   font-weight: 650;
   color: var(--text-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
   margin-bottom: var(--sp-2);
 }
 
@@ -625,38 +670,89 @@
   gap: var(--sp-2);
 }
 
+/* The credential box: a fixed 44px mono line with room to read a passcode. */
 .info-row code,
 #invite-link {
   flex: 1 1 auto;
   min-width: 0;
-  padding: var(--sp-2) var(--sp-3);
-  background: var(--surface);
+  display: flex;
+  align-items: center;
+  height: 44px;
+  padding: 0 14px;
+  background: var(--surface-subtle);
   border: 1.5px solid var(--border);
   border-radius: var(--radius-sm);
   font-family: var(--font-mono);
-  font-size: 0.88rem;
-  font-weight: 700;
+  font-size: 0.95rem;
+  font-weight: 650;
   letter-spacing: 0.02em;
   overflow-wrap: anywhere;
+}
+
+/* The invite link is the one credential that ellipsizes instead of wrapping:
+   centred in the same 44px box, on the line box rather than a flex row. */
+.info-row code.ellipsis {
+  display: block;
+  line-height: 41px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  overflow-wrap: normal;
 }
 
 .info-row .btn {
   flex: 0 0 auto;
 }
 
-/* The copy affordances are secondary to the primary action, so they keep the
-   hairline border and the smaller height of the prototypes' copy buttons. */
-#view-share .info-row .btn,
-#view-share .card .row .btn-ghost {
-  min-height: 36px;
-  padding: 0 var(--sp-3);
-  border-color: var(--border);
-  font-size: 0.82rem;
+/* The copy affordance beside a credential: the prototypes' bordered button at
+   the height of the box it copies. */
+#view-share .info-row .btn {
+  height: 44px;
+  padding: 0 var(--sp-4);
+  border-color: var(--border-dark);
+  font-size: 0.85rem;
+  font-weight: 650;
 }
 
-#view-share .info-row .btn:hover,
-#view-share .card .row .btn-ghost:hover {
+#view-share .info-row .btn:hover {
   border-color: var(--border-dark);
+  background: var(--surface-2);
+}
+
+/* The bottom of the credentials card: entering the room is the primary, and
+   returning to the portal is drawn as an outlined pair to it. */
+#b-enter {
+  height: 52px;
+  font-size: 1rem;
+  font-weight: 700;
+}
+
+#b-share-back {
+  height: 52px;
+  background: var(--surface);
+  border-color: var(--border-dark);
+  font-size: 0.95rem;
+  font-weight: 650;
+}
+
+#b-share-back:hover:not(:disabled) {
+  background: var(--surface-2);
+}
+
+/* The QR card's two actions sit under the code at the prototypes' 40px. */
+#b-qr-download,
+#b-qr-print {
+  height: 40px;
+  min-height: 40px;
+  background: var(--surface);
+  border-color: var(--border-dark);
+  font-size: 0.82rem;
+  font-weight: 650;
+}
+
+#b-qr-download:hover:not(:disabled),
+#b-qr-print:hover:not(:disabled) {
+  background: var(--surface-2);
 }
 
 .ellipsis {
@@ -668,14 +764,22 @@
 }
 
 /* A QR has to be dark-on-white to scan, so this frame stays white in both
-   themes and takes the prototypes' heavier border. */
+   themes and takes the prototypes' heavier border. `inline-block` is what
+   keeps it a square around the code instead of a card-wide panel. */
 .qr-frame {
-  display: flex;
-  justify-content: center;
-  padding: 14px;
+  display: inline-block;
+  padding: 18px;
   background: #ffffff;
   border: 2px solid var(--border-dark);
-  border-radius: 10px;
+  border-radius: var(--radius);
+}
+
+#share-qr {
+  display: block;
+  width: 200px;
+  height: 200px;
+  /* A QR that a browser smooths is a QR that scans worse. */
+  image-rendering: pixelated;
 }
 
 .qr-frame canvas {
@@ -687,6 +791,11 @@
 
 .qr-frame.small canvas {
   width: min(100%, 220px);
+}
+
+/* The line under the code is set a step larger than the other fine print. */
+#view-share .qr-frame + .hint {
+  font-size: 0.88rem;
 }
 
 #invite-link {
@@ -722,13 +831,9 @@
 
 /* -- narrow screens --------------------------------------------------------- */
 
+/* The prototype keeps a 24px page gutter and a 32px card pad on a phone too:
+   the cards stay as wide as the screen allows rather than tightening up. */
 @media (max-width: 560px) {
-  .view {
-    padding: var(--sp-5) var(--sp-3) var(--sp-6);
-  }
-  .card {
-    padding: var(--sp-4);
-  }
   .welcome-hero {
     margin-bottom: var(--sp-5);
   }
