@@ -78,6 +78,36 @@ pub fn now() -> SystemTime {
     }
 }
 
+/// A clock as a value a handler can read.
+///
+/// A deployment always uses [`Clock::system`], which is [`now`]. A test pins a
+/// moment with [`Clock::fixed`]: the rate limiter's windows are fixed
+/// wall-clock minutes, so a test that walks up to a limit and one past it is
+/// otherwise racing the boundary — "the second attempt in this minute" stops
+/// being a fact if the minute rolls over between the two requests. It is a
+/// plain `Copy` value, so nothing in the request path allocates or dispatches.
+#[derive(Clone, Copy, Debug)]
+pub struct Clock(Option<SystemTime>);
+
+impl Clock {
+    /// The deployment's clock: the wall clock plus the configured offset.
+    pub const fn system() -> Self {
+        Self(None)
+    }
+
+    /// A clock that does not move.
+    pub const fn fixed(at: SystemTime) -> Self {
+        Self(Some(at))
+    }
+
+    pub fn now(self) -> SystemTime {
+        match self.0 {
+            Some(at) => at,
+            None => now(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -117,5 +147,13 @@ mod tests {
         install_offset(90, true).expect("allowed");
         assert_eq!(offset_secs(), 90);
         set_offset(0);
+    }
+
+    #[test]
+    fn a_fixed_clock_reads_the_same_instant_every_time() {
+        let at = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_040);
+        let clock = Clock::fixed(at);
+        assert_eq!(clock.now(), at);
+        assert_eq!(clock.now(), at);
     }
 }

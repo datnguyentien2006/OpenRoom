@@ -10,7 +10,7 @@
 //! Media ICE/SDP with a real encoder is the browser gate's job (S2a); here we
 //! prove the auth and authorisation decisions around it.
 
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use axum::http::header::SET_COOKIE;
 use futures_util::{SinkExt, StreamExt};
@@ -24,7 +24,7 @@ use zoom_app::rooms::RoomService;
 use zoom_domain::entitle::{Entitlements, Limits, Plan, PlanId};
 use zoom_domain::room::RoomIdPolicy;
 use zoom_http::ratelimit::RateLimitConfig;
-use zoom_http::{App, AuthMode};
+use zoom_http::{App, AuthMode, clock::Clock};
 
 struct TestServer {
     base: String,
@@ -63,17 +63,29 @@ async fn spawn_with_auth(mode: AuthMode) -> TestServer {
             join_attempts_per_address_per_minute: 0,
             create_per_minute: 0,
         },
+        Clock::system(),
     )
     .await
 }
 
 /// A server with the real per-address limits, for the tests that prove the two
 /// 429 paths (the strict failed-join budget and the blunter total budget).
+///
+/// The limiter's clock is pinned to the start of a minute. Its windows are
+/// fixed wall-clock minutes, so a test that walks up to a limit and then one
+/// past it is otherwise racing the boundary: if the minute rolls over between
+/// two requests, the budget is legitimately fresh and the test fails on a
+/// correct server. Pinning makes the window a fact rather than a coin flip.
 async fn spawn_with_rate(rate: RateLimitConfig) -> TestServer {
-    spawn_with(AuthMode::Anonymous, rate).await
+    spawn_with(
+        AuthMode::Anonymous,
+        rate,
+        Clock::fixed(SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_040)),
+    )
+    .await
 }
 
-async fn spawn_with(mode: AuthMode, rate: RateLimitConfig) -> TestServer {
+async fn spawn_with(mode: AuthMode, rate: RateLimitConfig, rate_clock: Clock) -> TestServer {
     // Real limits from a constructed table — the test configures them exactly
     // like zoomd does; no service-side defaults exist to lean on.
     let table = Entitlements::new(
@@ -122,6 +134,7 @@ async fn spawn_with(mode: AuthMode, rate: RateLimitConfig) -> TestServer {
         // unit-tested in `ratelimit.rs`, and `spawn_with_rate` is used by the
         // one test that proves the 429 path.
         rate: zoom_http::ratelimit::RateLimiter::new(rate),
+        rate_clock,
     };
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -923,7 +936,9 @@ async fn only_a_refused_join_spends_the_strict_budget() {
         "got {body}"
     );
 
-    // Creates have their own bucket, and the room above was this minute's one.
+    // Creates have their own bucket, and the room above was this minute's one:
+    // `spawn_with_rate` pins the limiter's clock, so "this minute" is a fact
+    // however long the suite has been running.
     let create = client()
         .post(format!("{base}/api/rooms"))
         .json(&json!({ "room_id": "second", "display_name": "h" }))
