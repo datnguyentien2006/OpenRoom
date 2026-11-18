@@ -351,8 +351,8 @@ impl Room {
         // second view onto the same seat. It is not a dupe and not a fresh
         // join: the lock below is about *new* people, and this person is not
         // new.
-        if let Some(i) = self.participants.iter().position(|p| &p.user == &user) {
-            return Ok(&mut self.participants[i]);
+        if let Some(i) = self.participants.iter().position(|p| p.user == user) {
+            return Ok(&self.participants[i]);
         }
         // A removed member is refused before every other check: no passcode,
         // lock state or seat count re-admits them — only the host's explicit
