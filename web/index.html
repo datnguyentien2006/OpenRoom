@@ -206,6 +206,18 @@
             </svg>
             <span data-i18n="prejoin.cameraOff"></span>
           </div>
+          <!-- Over the preview, as in the prototypes: the two switches that
+               matter while you look at yourself. -->
+          <div class="toolbar preview-controls" role="group" data-i18n-aria-label="prejoin.devices">
+            <button type="button" id="p-mic" class="icon-btn" aria-pressed="false"
+                    data-i18n-aria-label="prejoin.mic">
+              <span data-icon="mic"></span>
+            </button>
+            <button type="button" id="p-cam" class="icon-btn" aria-pressed="false"
+                    data-i18n-aria-label="prejoin.camera">
+              <span data-icon="camera"></span>
+            </button>
+          </div>
         </div>
         <p id="prejoin-error" class="banner danger" role="alert" hidden></p>
       </div>
@@ -217,17 +229,6 @@
             <span data-i18n="prejoin.roomLabel"></span>
             <span class="room-code" id="prejoin-room"></span>
           </p>
-
-          <div class="toolbar" role="group" data-i18n-aria-label="prejoin.devices">
-            <button type="button" id="p-mic" class="icon-btn" aria-pressed="false"
-                    data-i18n-aria-label="prejoin.mic">
-              <span data-icon="mic"></span>
-            </button>
-            <button type="button" id="p-cam" class="icon-btn" aria-pressed="false"
-                    data-i18n-aria-label="prejoin.camera">
-              <span data-icon="camera"></span>
-            </button>
-          </div>
 
           <label class="field" for="sel-mic">
             <span data-i18n="prejoin.micDevice"></span>

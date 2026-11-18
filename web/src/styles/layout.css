@@ -10,8 +10,8 @@
   left: -999px;
   top: var(--sp-2);
   z-index: 100;
-  background: var(--accent);
-  color: var(--on-accent);
+  background: var(--text);
+  color: var(--bg);
   padding: var(--sp-2) var(--sp-3);
   border-radius: var(--radius-sm);
 }
@@ -20,12 +20,15 @@
   left: var(--sp-2);
 }
 
+/* 64px, and its content sits on the shell's 1200px axis with a 24px gutter —
+   the prototypes' nav does the same, and screens centre their own narrower
+   column (the welcome's cards are 1040px) inside it. */
 .topbar {
   display: flex;
   align-items: center;
   gap: var(--sp-3);
-  padding: var(--sp-2) var(--sp-4);
-  min-height: 52px;
+  padding: 0 max(var(--sp-5), calc((100vw - 1200px) / 2));
+  min-height: 64px;
   background: var(--surface);
   border-bottom: 1px solid var(--border);
   position: sticky;
@@ -36,17 +39,25 @@
 .topbar .brand {
   display: flex;
   align-items: center;
-  gap: var(--sp-2);
-  font-weight: 650;
+  gap: var(--sp-3);
+  font-size: 1.15rem;
+  font-weight: 750;
+  letter-spacing: -0.02em;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 
+/* The glyph sits in a solid ink square, as in the prototypes: the mark reads as
+   a tile, not as a floating line drawing. Padding on the svg keeps the drawing
+   area inset; `box-sizing: border-box` applies to it like any other box. */
 .topbar .brand svg {
-  width: 22px;
-  height: 22px;
-  color: var(--accent);
+  width: 32px;
+  height: 32px;
+  padding: 7px;
+  background: var(--text);
+  color: var(--bg);
+  border-radius: 8px;
   flex: none;
 }
 
@@ -69,7 +80,7 @@
 }
 
 #main {
-  min-height: calc(100vh - 52px);
+  min-height: calc(100vh - 64px);
 }
 
 /* The meeting owns the whole viewport: its own header replaces the app's. */
@@ -83,7 +94,7 @@ body[data-view="view-room"] .view-room {
 }
 
 .view {
-  padding: var(--sp-6) var(--sp-4);
+  padding: var(--sp-6) var(--sp-5) calc(var(--sp-6) + var(--sp-4));
 }
 
 /* Auth + settings are centred cards; the lobby and room fill the width. */
@@ -96,7 +107,7 @@ body[data-view="view-room"] .view-room {
 @media (min-width: 700px) {
   .view-center {
     align-items: center;
-    min-height: calc(100vh - 52px);
+    min-height: calc(100vh - 64px);
   }
 }
 

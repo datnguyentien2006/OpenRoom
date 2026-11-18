@@ -39,24 +39,64 @@
 
 .room-code {
   font-family: var(--font-mono);
-  font-size: 1.05rem;
+  font-size: 1rem;
   font-weight: 700;
   letter-spacing: 0.02em;
+  overflow-wrap: anywhere;
 }
 
 /* -- pre-join --------------------------------------------------------------- */
 
-/* The mic/camera toggles need a visible button affordance on the card; the
-   "off" state keeps its own accent-soft/danger treatment. */
-#view-prejoin .toolbar .icon-btn:not([aria-pressed="true"]) {
-  background: var(--surface-2);
-  border-color: var(--border);
+/* The mic/camera switches float over the preview, in the prototypes' dark
+   pill: the two controls that matter while you are looking at yourself. */
+.preview-controls {
+  position: absolute;
+  left: 50%;
+  bottom: var(--sp-4);
+  transform: translateX(-50%);
+  display: flex;
+  gap: var(--sp-1);
+  padding: var(--sp-1);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  border-radius: 999px;
+  background: var(--dock);
+  backdrop-filter: blur(16px);
+  z-index: 1;
+}
+
+.preview-controls .icon-btn {
+  width: 44px;
+  height: 44px;
+  border-radius: 50%;
+  border-color: transparent;
+  background: transparent;
+  color: #ffffff;
+}
+
+.preview-controls .icon-btn:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.14);
+}
+
+.preview-controls .icon-btn[aria-pressed="true"] {
+  background: #ffffff;
+  border-color: #ffffff;
+  color: #000000;
+}
+
+/* Off is red even when pressed, which is the state that matters here. */
+.preview-controls .icon-btn.off {
+  background: rgba(255, 138, 128, 0.16);
+  color: #ff8a80;
+}
+
+.preview-controls .icon-btn:focus-visible {
+  outline-color: #ffffff;
 }
 
 .prejoin {
   display: grid;
   gap: var(--sp-5);
-  max-width: 1000px;
+  max-width: 1080px;
   margin: 0 auto;
   grid-template-columns: 1fr;
   align-items: start;
@@ -64,14 +104,35 @@
 
 @media (min-width: 900px) {
   .prejoin {
-    grid-template-columns: minmax(0, 1fr) 340px;
+    grid-template-columns: minmax(0, 1fr) 380px;
+  }
+  /* The prototype centres the pair in the viewport; on a phone the content is
+     taller than the screen, so only wide layouts are centred. */
+  #view-prejoin {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    min-height: calc(100vh - 64px);
+  }
+  #view-prejoin .prejoin {
+    width: 100%;
   }
 }
 
 .preview {
   position: relative;
   background: var(--tile-bg);
-  border-radius: var(--radius);
+  border: 1.5px solid var(--border-dark);
+  border-radius: var(--radius-lg);
+  overflow: hidden;
+  aspect-ratio: 16 / 9;
+}
+
+.preview {
+  position: relative;
+  background: var(--tile-bg);
+  border: 1.5px solid var(--border-dark);
+  border-radius: var(--radius-lg);
   overflow: hidden;
   aspect-ratio: 16 / 9;
 }
@@ -102,17 +163,22 @@
 
 /* -- in-meeting ------------------------------------------------------------- */
 
+/* The stage is black in both themes, as in the prototype: video is the light
+   in the room, and a light chrome around it would compete with it. */
 .view-room {
   padding: 0;
   display: flex;
   flex-direction: column;
-  min-height: calc(100vh - 52px);
+  min-height: calc(100vh - 64px);
+  background: var(--stage);
+  color: var(--text);
 }
 
 .room-header {
   display: flex;
   align-items: center;
   gap: var(--sp-3);
+  min-height: 56px;
   padding: var(--sp-2) var(--sp-4);
   border-bottom: 1px solid var(--border);
   background: var(--surface);
@@ -126,6 +192,15 @@
   min-width: 0;
 }
 
+/* The room ID reads as a copyable code, not as a heading. */
+.room-header .room-code {
+  padding: 3px var(--sp-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  font-size: 0.9rem;
+}
+
 .room-header .spacer {
   flex: 1 1 auto;
 }
@@ -133,11 +208,12 @@
 .room-body {
   flex: 1 1 auto;
   display: grid;
-  gap: var(--sp-3);
-  padding: var(--sp-3);
+  gap: var(--sp-5);
+  padding: var(--sp-4);
   grid-template-columns: minmax(0, 1fr);
   grid-template-rows: minmax(0, 1fr);
   min-height: 0;
+  background: var(--stage);
 }
 
 .room-body.with-panel {
@@ -146,7 +222,7 @@
 
 @media (min-width: 900px) {
   .room-body.with-panel {
-    grid-template-columns: minmax(0, 1fr) 320px;
+    grid-template-columns: minmax(0, 1fr) 340px;
   }
 }
 
@@ -161,7 +237,7 @@
 #tiles {
   flex: 1 1 auto;
   display: grid;
-  gap: var(--sp-2);
+  gap: var(--sp-3);
   grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
   /* The gallery owns the stage: rows share the available height so the tiles
      fill the meeting area instead of stacking at the top of it. */
@@ -173,9 +249,11 @@
 #tiles > .tile {
   position: relative;
   background: var(--tile-bg);
-  border-radius: var(--radius-sm);
+  border: 1.5px solid var(--border);
+  border-radius: 14px;
   overflow: hidden;
   min-height: 0;
+  box-shadow: 0 8px 30px rgba(0, 0, 0, 0.4);
 }
 
 #tiles > .tile video {
@@ -187,22 +265,26 @@
   background: var(--tile-bg);
 }
 
+/* The speaker's frame goes white, which is the only "highlight" a monochrome
+   palette has. */
 #tiles > .tile.speaking {
-  outline: 2px solid var(--accent);
-  outline-offset: -2px;
+  border-color: var(--border-dark);
+  box-shadow: 0 0 0 2px var(--border-dark);
 }
 
 #tiles > .tile .tile-name {
   position: absolute;
-  left: var(--sp-2);
-  bottom: var(--sp-2);
-  max-width: calc(100% - 2 * var(--sp-2));
-  padding: 2px var(--sp-2);
-  border-radius: 999px;
-  background: rgba(8, 10, 14, 0.62);
-  color: #f2f5f9;
-  font-size: 0.78rem;
-  font-weight: 600;
+  left: 14px;
+  bottom: 14px;
+  max-width: calc(100% - 28px);
+  padding: 6px var(--sp-3);
+  border: 1px solid rgba(255, 255, 255, 0.15);
+  border-radius: var(--radius-sm);
+  background: rgba(0, 0, 0, 0.75);
+  backdrop-filter: blur(8px);
+  color: #f4f4f5;
+  font-size: 0.82rem;
+  font-weight: 650;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -210,19 +292,20 @@
 
 #tiles > .tile .tile-flags {
   position: absolute;
-  right: var(--sp-2);
-  top: var(--sp-2);
+  right: 14px;
+  top: 14px;
   display: flex;
   gap: 4px;
-  color: #cdd4de;
+  color: #e4e4e7;
 }
 
 #tiles > .tile .tile-flags svg {
-  width: 18px;
-  height: 18px;
-  padding: 2px;
-  border-radius: 50%;
-  background: rgba(8, 10, 14, 0.62);
+  width: 22px;
+  height: 22px;
+  padding: 3px;
+  border: 1px solid rgba(255, 255, 255, 0.15);
+  border-radius: 4px;
+  background: rgba(0, 0, 0, 0.75);
 }
 
 /* Speaker view: the highlighted tile owns the stage, the rest form a strip. */
@@ -251,10 +334,19 @@
   gap: var(--sp-2);
   justify-items: center;
   padding: var(--sp-6);
-  color: var(--text-muted);
-  border: 1px dashed var(--border-strong);
+  /* The stage is dark in both themes, so this ink is fixed rather than themed. */
+  color: #a1a1aa;
+  border: 1px dashed rgba(255, 255, 255, 0.25);
   border-radius: var(--radius);
   text-align: center;
+}
+
+.stage-empty strong {
+  color: #f4f4f5;
+}
+
+.stage-empty .muted {
+  color: #a1a1aa;
 }
 
 /* With no tiles at all (capture failed, so not even a local one) the empty
@@ -275,21 +367,25 @@
 
 /* -- control bar ------------------------------------------------------------ */
 
+/* The dock floats over the black stage in both themes: translucent ink, one
+   hairline, and a filled white, black-labelled exit. */
 .controlbar-wrap {
   display: flex;
   justify-content: center;
-  padding: var(--sp-2) var(--sp-4) var(--sp-4);
+  padding: var(--sp-3) var(--sp-4) var(--sp-5);
+  background: var(--stage);
 }
 
 .controlbar {
   display: flex;
   align-items: center;
-  gap: var(--sp-1);
-  padding: var(--sp-1);
-  background: var(--surface);
-  border: 1px solid var(--border);
+  gap: 2px;
+  padding: var(--sp-2) var(--sp-3);
+  background: var(--dock);
+  backdrop-filter: blur(16px);
+  border: 1px solid rgba(255, 255, 255, 0.16);
   border-radius: 999px;
-  box-shadow: var(--shadow-1);
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.6);
   max-width: 100%;
   overflow-x: auto;
 }
@@ -298,7 +394,7 @@
   width: 1px;
   align-self: stretch;
   margin: 4px var(--sp-1);
-  background: var(--border);
+  background: rgba(255, 255, 255, 0.16);
 }
 
 .controlbar .ctl {
@@ -310,18 +406,18 @@
   min-width: 64px;
   height: 52px;
   padding: 0 var(--sp-2);
-  border: 0;
-  border-radius: var(--radius);
+  border: 1px solid transparent;
+  border-radius: 10px;
   background: transparent;
-  color: var(--text);
+  color: var(--dock-ink);
   font: inherit;
   font-size: 0.68rem;
-  font-weight: 600;
+  font-weight: 650;
   cursor: pointer;
 }
 
 .controlbar .ctl:hover:not(:disabled) {
-  background: var(--surface-2);
+  background: rgba(255, 255, 255, 0.12);
 }
 
 .controlbar .ctl:disabled {
@@ -334,12 +430,27 @@
   height: 22px;
 }
 
+/* Muted is the one state the dock tints, and it tints it red. */
 .controlbar .ctl.off {
-  color: var(--danger);
+  color: #ff8a80;
 }
 
+/* Leaving is filled, not tinted: it is the one irreversible click in the room. */
 .controlbar .ctl.danger {
-  color: var(--danger);
+  background: #ffffff;
+  border-color: #ffffff;
+  color: #000000;
+  margin-left: var(--sp-2);
+}
+
+.controlbar .ctl.danger:hover:not(:disabled) {
+  background: #e4e4e7;
+  border-color: #e4e4e7;
+}
+
+/* The dock is dark in both themes, so its focus ring has to be light. */
+.controlbar .ctl:focus-visible {
+  outline-color: #ffffff;
 }
 
 /* -- settings --------------------------------------------------------------- */
@@ -378,36 +489,41 @@
 
 .welcome-hero {
   max-width: 780px;
-  margin: 0 auto var(--sp-5);
+  margin: 0 auto var(--sp-6);
   text-align: center;
 }
 
+/* The prototypes' hero badge: an uppercase pill drawn in the ink itself. */
 .welcome-hero .eyebrow {
   display: inline-block;
-  margin: 0 0 var(--sp-2);
-  padding: 2px 10px;
-  border: 1px solid var(--border-strong);
+  margin: 0 0 var(--sp-3);
+  padding: 4px var(--sp-3);
+  border: 1px solid var(--border-dark);
   border-radius: 999px;
-  font-size: 0.75rem;
+  font-size: 0.72rem;
   font-weight: 650;
-  letter-spacing: 0.02em;
-  color: var(--text-muted);
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--text);
 }
 
 .welcome-hero h1 {
-  font-size: clamp(1.5rem, 4vw, 2.1rem);
+  font-size: clamp(1.75rem, 4vw, 2.3rem);
+  font-weight: 800;
+  letter-spacing: -0.03em;
   line-height: 1.2;
-  margin: 0 0 var(--sp-2);
+  margin: 0 0 var(--sp-3);
 }
 
 .welcome-hero .muted {
   margin: 0 auto var(--sp-4);
   max-width: 60ch;
+  font-size: 1rem;
 }
 
 /* One name for both doors: asking twice would let the two cards disagree. */
 .field-name {
-  max-width: 340px;
+  max-width: 360px;
   margin: 0 auto;
   text-align: left;
 }
@@ -415,20 +531,42 @@
 .portal-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: var(--sp-4);
-  max-width: 960px;
+  gap: var(--sp-6);
+  max-width: 1040px;
   margin: 0 auto;
-  align-items: start;
+  /* Both doors are drawn to the same height, as in the prototypes. */
+  align-items: stretch;
 }
 
 .portal-grid > .card {
   height: 100%;
 }
 
-@media (max-width: 760px) {
+/* The grid spaces the pair itself; the stacked-cards rule would push the
+   second card down by a margin and break the symmetry the two doors are. */
+.portal-grid > .card + .card {
+  margin-top: 0;
+}
+
+/* Both cards are one column: the submit sits on the floor of each, so the
+   filled and the outlined button land on the same line. */
+.portal-grid form.card {
+  display: flex;
+  flex-direction: column;
+}
+
+@media (max-width: 860px) {
   .portal-grid {
     grid-template-columns: minmax(0, 1fr);
+    gap: var(--sp-5);
   }
+}
+
+/* The host's submit is the filled button, the guest's the bordered one; both
+   span the card, which is how the prototypes draw the two doors as a pair. */
+.portal-grid form.card > .btn {
+  width: 100%;
+  margin-top: auto;
 }
 
 .field-head {
@@ -436,13 +574,13 @@
   align-items: baseline;
   justify-content: space-between;
   gap: var(--sp-2);
-  margin-bottom: var(--sp-1);
+  margin-bottom: var(--sp-2);
 }
 
 .field-head label {
   font-size: 0.85rem;
-  font-weight: 600;
-  color: var(--text-muted);
+  font-weight: 650;
+  color: var(--text);
 }
 
 .link-btn {
@@ -451,32 +589,34 @@
   padding: 0;
   font: inherit;
   font-size: 0.8rem;
-  color: var(--accent);
+  font-weight: 600;
+  color: var(--text);
   cursor: pointer;
   text-decoration: underline;
   text-underline-offset: 2px;
 }
 
 .link-btn:hover {
-  color: var(--accent-hover);
+  color: var(--text-muted);
 }
 
 .hint {
-  margin: var(--sp-1) 0 0;
+  margin: var(--sp-2) 0 0;
   font-size: 0.78rem;
+  line-height: 1.4;
   color: var(--text-muted);
 }
 
 .info-block + .info-block {
-  margin-top: var(--sp-3);
+  margin-top: var(--sp-4);
 }
 
 .info-label {
   display: block;
   font-size: 0.8rem;
-  font-weight: 600;
+  font-weight: 650;
   color: var(--text-muted);
-  margin-bottom: var(--sp-1);
+  margin-bottom: var(--sp-2);
 }
 
 .info-row {
@@ -490,16 +630,33 @@
   flex: 1 1 auto;
   min-width: 0;
   padding: var(--sp-2) var(--sp-3);
-  background: var(--surface-2);
-  border: 1px solid var(--border);
+  background: var(--surface);
+  border: 1.5px solid var(--border);
   border-radius: var(--radius-sm);
-  font-family: ui-monospace, "Cascadia Code", "Roboto Mono", Consolas, monospace;
-  font-size: 0.85rem;
+  font-family: var(--font-mono);
+  font-size: 0.88rem;
+  font-weight: 700;
+  letter-spacing: 0.02em;
   overflow-wrap: anywhere;
 }
 
 .info-row .btn {
   flex: 0 0 auto;
+}
+
+/* The copy affordances are secondary to the primary action, so they keep the
+   hairline border and the smaller height of the prototypes' copy buttons. */
+#view-share .info-row .btn,
+#view-share .card .row .btn-ghost {
+  min-height: 36px;
+  padding: 0 var(--sp-3);
+  border-color: var(--border);
+  font-size: 0.82rem;
+}
+
+#view-share .info-row .btn:hover,
+#view-share .card .row .btn-ghost:hover {
+  border-color: var(--border-dark);
 }
 
 .ellipsis {
@@ -510,13 +667,15 @@
   white-space: nowrap;
 }
 
+/* A QR has to be dark-on-white to scan, so this frame stays white in both
+   themes and takes the prototypes' heavier border. */
 .qr-frame {
   display: flex;
   justify-content: center;
-  padding: var(--sp-3);
+  padding: 14px;
   background: #ffffff;
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
+  border: 2px solid var(--border-dark);
+  border-radius: 10px;
 }
 
 .qr-frame canvas {
@@ -565,10 +724,13 @@
 
 @media (max-width: 560px) {
   .view {
-    padding: var(--sp-4) var(--sp-3);
+    padding: var(--sp-5) var(--sp-3) var(--sp-6);
   }
   .card {
     padding: var(--sp-4);
+  }
+  .welcome-hero {
+    margin-bottom: var(--sp-5);
   }
   .controlbar .ctl {
     min-width: 54px;
@@ -578,5 +740,8 @@
   }
   .controlbar .divider {
     display: none;
+  }
+  .controlbar .ctl.danger {
+    margin-left: 0;
   }
 }
