@@ -13,9 +13,11 @@
 //! holds only the digest, which is what makes that possible without the file
 //! being a set of keys.
 
+use std::cell::Cell;
+use std::io::{Read, Write};
 use std::net::{TcpListener, UdpSocket};
 use std::path::PathBuf;
-use std::process::{Child, Command};
+use std::process::{Child, Command, ExitStatus};
 use std::time::Duration;
 
 use futures_util::StreamExt;
@@ -31,7 +33,10 @@ struct Node {
 
 struct Lab {
     dir: PathBuf,
-    http_port: u16,
+    /// The ports this lab's node should be on. They are rolled again when the
+    /// child loses a bind race (see `spawn`).
+    http_port: Cell<u16>,
+    media_port: Cell<u16>,
 }
 
 impl Lab {
@@ -88,7 +93,11 @@ auth_mode = "anonymous"
             rooms = dir.join("rooms.json"),
         );
         std::fs::write(dir.join("zoomd.toml"), cfg).unwrap();
-        Lab { dir, http_port }
+        Lab {
+            dir,
+            http_port: Cell::new(http_port),
+            media_port: Cell::new(media_port),
+        }
     }
 
     fn config_path(&self) -> PathBuf {
@@ -98,37 +107,92 @@ auth_mode = "anonymous"
     /// Start zoomd with its stdout and stderr captured to `log`, so a test can
     /// inspect what the process actually logged.
     fn start_logging(&self, log: &std::path::Path) -> Node {
-        let out = std::fs::File::create(log).expect("create the log file");
-        let err = out.try_clone().expect("clone the log handle");
-        let child = Command::new(env!("CARGO_BIN_EXE_zoomd"))
-            .arg(self.config_path())
-            .stdout(out)
-            .stderr(err)
-            .spawn()
-            .expect("spawn zoomd");
-        Node {
-            base: format!("http://127.0.0.1:{}", self.http_port),
-            child,
-        }
+        self.spawn(false, Some(log))
     }
 
     fn start(&self, clock_offset_secs: i64) -> Node {
         // The offset variant rewrites the one key it needs, so the same lab
         // file serves both the survival and the overdue scenario.
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_zoomd"));
-        cmd.arg(self.config_path());
-        if clock_offset_secs != 0 {
+        let bent_clock = clock_offset_secs != 0;
+        if bent_clock {
             self.write_clock_offset(clock_offset_secs);
+        }
+        self.spawn(bent_clock, None)
+    }
+
+    /// Spawn the node, rolling the ports again if the child lost the bind race.
+    ///
+    /// `free_tcp_port` binds port 0 and releases it at once, so between that
+    /// release and this child's own bind another test's node can take the port.
+    /// The child then exits with "address in use" while the trespasser answers
+    /// this lab's first requests — which surfaces much later, as a socket that
+    /// died mid-meeting, and reads like a product bug. A child that is already
+    /// gone is that race (or a config the binary refused, reported the same
+    /// way), so roll the ports and try again rather than let a different
+    /// process answer for this lab.
+    fn spawn(&self, bent_clock: bool, log: Option<&std::path::Path>) -> Node {
+        let mut last: Option<ExitStatus> = None;
+        for attempt in 0..8 {
+            if attempt > 0 {
+                self.reroll_ports();
+            }
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_zoomd"));
+            cmd.arg(self.config_path());
             // The offset is a test instrument the binary refuses without the
             // flag (zoom_http::clock::install_offset): this lab is the one
             // place allowed to bend the clock, so it carries the flag.
-            cmd.env(clock::TEST_CLOCK_ENV, "1");
+            if bent_clock {
+                cmd.env(clock::TEST_CLOCK_ENV, "1");
+            }
+            if let Some(log) = log {
+                let out = std::fs::File::create(log).expect("create the log file");
+                let err = out.try_clone().expect("clone the log handle");
+                cmd.stdout(out).stderr(err);
+            }
+            let mut child = cmd.spawn().expect("spawn zoomd");
+            // Long enough for a config parse and a failed bind to land, short
+            // enough that a healthy start does not wait on it.
+            std::thread::sleep(Duration::from_millis(120));
+            match child.try_wait() {
+                Ok(None) => {
+                    return Node {
+                        base: format!("http://127.0.0.1:{}", self.http_port.get()),
+                        child,
+                    };
+                }
+                Ok(Some(status)) => last = Some(status),
+                Err(_) => {}
+            }
+            let _ = child.kill();
+            let _ = child.wait();
         }
-        let child = cmd.spawn().expect("spawn zoomd");
-        Node {
-            base: format!("http://127.0.0.1:{}", self.http_port),
-            child,
-        }
+        panic!(
+            "zoomd exited on all 8 start attempts (last status {last:?}): \
+             its port was taken or its config was refused"
+        );
+    }
+
+    /// Re-roll both ports and rewrite the three config lines that carry them,
+    /// leaving the plan and clock keys a test may already have set.
+    fn reroll_ports(&self) {
+        let old_http = self.http_port.get();
+        let old_media = self.media_port.get();
+        let http = free_tcp_port();
+        let media = free_udp_port();
+        let raw = std::fs::read_to_string(self.config_path()).unwrap();
+        let raw = raw
+            .replace(
+                &format!("listen = \"127.0.0.1:{old_http}\""),
+                &format!("listen = \"127.0.0.1:{http}\""),
+            )
+            .replace(
+                &format!("advertise = \"127.0.0.1:{old_media}\""),
+                &format!("advertise = \"127.0.0.1:{media}\""),
+            )
+            .replace(&format!("port = {old_media}"), &format!("port = {media}"));
+        std::fs::write(self.config_path(), raw).unwrap();
+        self.http_port.set(http);
+        self.media_port.set(media);
     }
 
     /// Rewrite the `[meetings]` clock offset in the lab's config.
@@ -671,6 +735,41 @@ async fn the_participant_token_never_appears_in_the_process_log() {
         !text.contains(&host.token),
         "the participant token must never be written to the log"
     );
+}
+
+/// The harness proof for the row above: a lab whose first port is already
+/// taken still ends up with *its own* node answering.
+///
+/// A sibling test's node, or any process that bound the port between
+/// `free_tcp_port` and this child's bind, would otherwise serve the lab's first
+/// requests and then vanish — the failure that reads like a dropped socket. The
+/// squatter here holds the port the lab picked first; the lab must notice the
+/// child died, roll the ports, and come back with a node that serves the page
+/// this lab wrote.
+#[test]
+fn a_lost_bind_race_moves_the_lab_to_its_own_node() {
+    let lab = Lab::new("bind-race");
+    let taken = lab.http_port.get();
+    let squatter = TcpListener::bind(("127.0.0.1", taken)).expect("hold the first port");
+    let node = lab.start(0);
+
+    let addr = node.base.trim_start_matches("http://").to_string();
+    assert_ne!(
+        addr,
+        format!("127.0.0.1:{taken}"),
+        "the lab must move off a port another process holds"
+    );
+    let mut stream = std::net::TcpStream::connect(&addr).expect("connect to the node");
+    stream
+        .write_all(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        .unwrap();
+    let mut body = String::new();
+    stream.read_to_string(&mut body).unwrap();
+    assert!(
+        body.contains("<title>t</title>"),
+        "the node on the new port must be this lab's, not a trespasser: {body:?}"
+    );
+    drop(squatter);
 }
 
 /// The gate on the gate: a config carrying a clock offset — the shape of a
