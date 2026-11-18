@@ -1,0 +1,121 @@
+# Before this repository is ever shared or made public
+
+A pre-publication review list, not a legal opinion. Each item names what is
+there, why it is a question, and what the decision is. Nothing here blocks
+current work: the repository is private and this file is the record of what
+must change first. Keep it current — if a new artefact of the same kind lands,
+it belongs on this list.
+
+Written 2026-11-18, when the repository first went to a private remote.
+
+## 1. Third-party binaries and extracted content — must never be committed
+
+| What | Where | State |
+|---|---|---|
+| The studied app's APKs (3 files, ~286 MB) | `Zoom-APK/` | Untracked, `.gitignore` line 23. On disk only. |
+| Any decoded / decompiled output (`*.dex`, smali, `jadx` trees) | nowhere | None in the tree and none ever committed (history scan clean). |
+
+This is the one hard rule already in place and enforced by ignore patterns.
+It must stay that way: the APKs are evidence for the study, not product, and
+redistributing a third-party binary is not ours to do.
+
+## 2. The evidence ledgers — metadata about a third-party app
+
+| What | Where | Size |
+|---|---|---|
+| APK study ledger, 38 records (28 under `evidence/`) | `zoom.cany/` | One 2.2 MB record: `core_archive_show`, a 9,604-entry index of `base.apk` (paths, sizes, hashes — no file bytes) |
+| UI study ledger | `zoom-ui.cany/` | 34 files incl. `ui-study-evidence.json` |
+| Write-up of the APK study | `docs/craft-anything-report.md` | Prose + evidence ids |
+
+These are analysis metadata, not copies of the app: class names, counts,
+signatures, resource names, hashes. That does not make them automatically
+publishable — they describe an unnamed third party's product in detail, and
+the 9,604-entry archive index is a full file listing of their APK.
+
+**Decision needed:** keep, redact (drop `core_archive_show` and any listing
+that reconstructs the archive), or remove both ledgers and the write-up from
+the public history. Removing history that is already pushed means a rewrite —
+an explicit decision, not a cleanup.
+
+## 3. Zoom-internal identifiers in the documentation
+
+| File | What it carries |
+|---|---|
+| `docs/architecture.md` | `us.zoom.videomeetings` version, `com.zipow.*` / `us.zoom.*` class counts, evidence ids |
+| `docs/craft-anything-report.md` | The same, at length: class names such as `us.zoom.component.businessline.meeting.ZmMeetingService`, manifest components, permission list |
+| `docs/ui/apk-ui-study.md` | Abstract screen/state study of the studied app; the input to this UI |
+
+**Decision needed:** for a public repository, these read as a map of someone
+else's internals. The clean-room claim in `docs/ui/clean-room-audit.md`
+covers *code copying*; it does not answer whether publishing an internal class
+inventory is appropriate. Recommended: keep the design conclusions, drop the
+per-class identifiers and the evidence-id tables from anything published, and
+let the ledger stay private.
+
+## 4. `legacy/` — the Phase-0 rebuild, kept verbatim
+
+53 tracked files, its own workspace root, crate names `zoom-core`,
+`zoom-client`, `zoom-server`, … Its README says it is "the Phase-0 rebuild
+from the APK study … kept verbatim". No APK binaries, no decompiled code, and
+no `us.zoom.*` identifiers in its sources.
+
+**Decision needed:** ship it as history, or move it out. It doubles the
+repository's crate surface and its provenance is the study, so a public reader
+will ask what it is. If it ships, the README needs one sentence saying plainly
+that it is the earlier draft, not the product.
+
+## 5. The product name and trademark risk
+
+`Zoom Rust` is the display name (`IDENTITY.toml [product] display_name`), and
+it appears in 8 tracked files plus the generated UI identity module. "Zoom" is
+a trademark of Zoom Communications, Inc. A clean-room *architecture* study is
+one thing; shipping a product whose name contains the studied company's mark
+is a different risk, and the README's "It is not Zoom" sentence does not fix
+it.
+
+**Decision needed:** rename before any public release, and treat the current
+name as an internal codename. The rename is already mechanised: edit
+`IDENTITY.toml` and walk its `[rename-checklist]` (that table is the
+hand-maintained list of every place the names appear). No file hardcodes the
+display name — the web build reads `IDENTITY.toml` and writes
+`web/src/identity.gen.ts`.
+
+Crate/package prefixes (`zoom-*`, the `zoomd` binary) are part of the same
+decision; they are string changes in `Cargo.toml` and the crates'
+manifests.
+
+## 6. Licensing and provenance of the code itself
+
+`LICENSE-MIT` and `LICENSE-APACHE` are present and `Cargo.toml` declares
+`MIT OR Apache-2.0`; the copyright line reads "the project contributors".
+Before publishing, confirm that is the holder you want named, and that every
+file in the tree is yours to license — the `legacy/` workspace and the spikes
+included.
+
+## 7. Re-run the clean-room audit last
+
+`docs/ui/clean-room-audit.md` is an exact-match check (no textual evidence of
+copying) with a stated limit: it is a floor, not proof of originality. Re-run
+it after the identifier redaction above, because redaction edits the text it
+audits; a clean report from before the edits says nothing about the tree that
+would actually be published.
+
+## 8. What is already handled
+
+- **Build artifacts**: `spikes/s2-ui/pkg/s2_ui_bg.wasm` was tracked; it is now
+  untracked (`git rm --cached`) and matched by `/spikes/**/pkg/*.wasm` in
+  `.gitignore`. Rebuild it with `spikes/s2-ui/build.sh`.
+- **Secrets**: no private keys, certificates or real `zoomd.toml` in the
+  tree — only `zoomd.toml.example`. `/certs/` and `/zoomd.toml` are ignored.
+- **The test clock**: `clock_offset_secs` is refused unless
+  `ZOOMD_TEST_CLOCK=1` is set, and it is not in `zoomd.toml.example`
+  (ADR-0016).
+
+## 9. Sequence
+
+1. Decide 2, 3, 4, 5 (they are content decisions, not chores).
+2. Apply the redactions and the rename if chosen.
+3. Re-run the clean-room audit (item 7) and the sensitive-pattern scan.
+4. Only then make the repository public; the pushed history is part of what
+   is published, so a decision to remove something *has* to be made before
+   this step, not after.

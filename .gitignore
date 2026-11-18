@@ -2,6 +2,8 @@
 **/*.rs.bk
 /spikes/**/target/
 /legacy/target/
+# wasm-bindgen output: a build artifact, rebuilt by spikes/s2-ui/build.sh
+/spikes/**/pkg/*.wasm
 
 # Development TLS material: mkcert certificates and ANY private key stay on
 # the dev machine, never in version control (docs/adr/0012).
