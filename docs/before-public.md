@@ -109,7 +109,14 @@ would actually be published.
   tree — only `zoomd.toml.example`. `/certs/` and `/zoomd.toml` are ignored.
 - **The test clock**: `clock_offset_secs` is refused unless
   `ZOOMD_TEST_CLOCK=1` is set, and it is not in `zoomd.toml.example`
-  (ADR-0016).
+  (ADR-0016). **Before any real release**, replace that runtime flag with a
+  compile-time cargo feature (e.g. `test-clock`, off by default): an
+  environment variable is a runtime gate — anything that can set the process
+  environment can arm it, so a production build still *contains* the
+  capability. A feature-gated build does not: the code path is not compiled
+  in, and `clock_offset_secs` would then be a startup error unconditionally
+  in a release binary. The tests that need a bent clock (the zoomd restart
+  lab's overdue scenario) move under the feature.
 
 ## 9. Sequence
 

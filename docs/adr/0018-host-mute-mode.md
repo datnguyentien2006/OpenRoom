@@ -53,6 +53,8 @@ actually honours.**
 - A store written before the field existed loads as `strict`: a migration
   rule, not the product default — those rooms ran under the strict rule, and a
   restart must not silently give their participants a power they did not have.
+  See *Two defaults, deliberately different* below; the create-body default
+  (allow) and the store default (strict) are two rules, not one.
 - The client is told the mode on `joined` and, per participant, whether the mic
   is down because a host forced it (`host_muted` on roster entries and on the
   `media_state` fan-out). In **strict** mode a host-muted participant's mic
@@ -61,15 +63,32 @@ actually honours.**
   that rejoins already host-muted forces its local track down before its first
   state send, so a restart cannot auto-unmute the seat it restored.
 
+## Two defaults, deliberately different
+
+The two "no mode given" cases sit on different layers and answer different
+questions. They are intentionally **not** the same value:
+
+| Case | Result | Why |
+|---|---|---|
+| `POST /api/rooms` body with no `mute_mode` | **allow** | This is a *creation*: the product default, the rule a new meeting starts under (ADR-0018). |
+| Stored room snapshot with no `mute_mode` field | **strict** | This is a *migration*: the room already existed and ran under the strict rule (the only rule before this ADR). Reading it as allow would hand its participants a power they never had, mid-meeting, because of a server upgrade. |
+
+So "absent means allow" is true only of the request body; "absent means strict"
+is true only of an old store. Neither is a fallback for the other, and neither
+is a generic default: `MuteMode::default()` is `Allow`, and the store parser
+decides `""`/`absent` → `Strict` on its own.
+
 ## Evidence
 
 | rule | test |
 |---|---|
 | allow is the default (`MuteMode::default`) | `zoom-domain::room::tests::allow_is_the_default_mute_mode` |
+| **create body without `mute_mode` ⇒ allow** | `zoom-http::tests::smoke::a_create_without_mute_mode_makes_an_allow_room` |
 | allow mode accepts the guest's unmute and clears `host_muted`; the host may mute again | `zoom-domain::room::tests::an_allow_mode_room_accepts_the_participants_own_unmute` |
 | strict still refuses the guest's own claim | `zoom-domain::room::tests::a_host_mute_survives_the_participants_own_media_update` |
 | the mode survives the snapshot | `zoom-domain::room::tests::the_mute_mode_round_trips_through_the_snapshot` |
 | the mode survives a store restart; a store without the field keeps strict | `zoom-app::rooms::tests::the_mute_mode_survives_a_restart_and_legacy_stores_keep_strict` |
+| **stored snapshot without `mute_mode` ⇒ strict** | same test (second half: a pre-2a JSON document loads as `Strict`) |
 | unknown create body value is 400; the **default** room: mute → guest's own unmute accepted, both windows hear `mic_muted: false` and `host_muted: false`; `state` reports the mode | `zoom-http::tests::smoke::an_allow_mode_room_lets_the_guest_take_their_mic_back` |
 | strict room: fan-out carries `host_muted: true` and the claim cannot clear it; `joined` says `strict` | `zoom-http::tests::smoke::moderation_is_enforced_over_http_and_fans_out` |
 | strict at the media plane: audio not forwarded even though the publisher keeps sending | `zoom-media::tests::enforcement::a_host_muted_publisher_audio_is_dropped_at_the_sfu` |

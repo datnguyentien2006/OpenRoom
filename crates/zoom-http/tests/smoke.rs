@@ -377,12 +377,27 @@ async fn moderation_is_enforced_over_http_and_fans_out() {
     assert_eq!(state.status(), 403);
 
     // ADR-0017: the removal holds against a rejoin. The join path is the WS
-    // upgrade (an HTTP GET that is refused before any socket opens), and the
-    // refusal names the reason rather than the generic lock.
+    // upgrade (an HTTP GET that is refused before any socket opens); assert
+    // the status and the reason, not merely "it failed" — "your socket did
+    // not open" is also what a wrong passcode, a lock or a full room looks
+    // like.
     let refused = connect_ws(&ws_url, &host_cookie).await;
+    let Err(tokio_tungstenite::tungstenite::Error::Http(res)) = refused else {
+        panic!("a removed member must be refused at the HTTP upgrade");
+    };
+    assert_eq!(
+        res.status(),
+        reqwest::StatusCode::FORBIDDEN,
+        "the HTTP join path must refuse a removed member"
+    );
+    let body = res
+        .body()
+        .as_ref()
+        .map(|b| String::from_utf8_lossy(b).to_string())
+        .unwrap_or_default();
     assert!(
-        refused.is_err(),
-        "a removed member must not rejoin: the upgrade was allowed"
+        body.to_lowercase().contains("removed"),
+        "the refusal must name the reason, not the generic refusal: {body}"
     );
 
     // The removal is per-user: a newcomer is unaffected. (Unlock first —
@@ -440,6 +455,54 @@ async fn moderation_is_enforced_over_http_and_fans_out() {
     assert_eq!(state["state"], "active");
     assert_eq!(state["locked"], true);
     assert_eq!(state["mute_mode"], "strict");
+
+    server.shutdown.send(()).unwrap();
+}
+
+#[tokio::test]
+async fn a_create_without_mute_mode_makes_an_allow_room() {
+    // ADR-0018, rule one: the wire default. A create body with no mute_mode is
+    // an allow room. Rule two (a stored snapshot with no mute_mode is strict)
+    // is deliberately the opposite and lives in zoom-app's store path, where a
+    // missing field is a migration case rather than a product default.
+    let server = spawn_server().await;
+    let (client, cookie) = register(&server.base, "hostuser").await;
+
+    let room: serde_json::Value = client
+        .post(format!("{}/api/rooms", server.base))
+        .header("cookie", &cookie)
+        .json(&json!({ "passcode": "" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let room_id = room["room_id"].as_str().unwrap().to_string();
+    let ws_url = format!(
+        "{}/api/rooms/{room_id}/ws",
+        server.base.replace("http", "ws")
+    );
+
+    // The policy is in the join frame and in the room state; both read the
+    // room the create call built.
+    let mut host_ws = connect_ws(&ws_url, &cookie).await.unwrap();
+    assert_eq!(
+        next_json(&mut host_ws).await["mute_mode"],
+        "allow",
+        "an absent mute_mode must be the product default (allow)"
+    );
+
+    let state: serde_json::Value = client
+        .get(format!("{}/api/rooms/{room_id}/state", server.base))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(state["mute_mode"], "allow");
 
     server.shutdown.send(()).unwrap();
 }
