@@ -562,22 +562,38 @@ function flashMessage(message: string, kind: "info" | "warn" | "danger"): void {
 }
 
 function buildMoreMenu(): void {
+  // The overflow lists what the room does not implement. Every row is a real
+  // `disabled` button carrying the visible label, so the control is inert in
+  // the DOM as well as on screen — the dock holds only controls that act, and a
+  // tool that does nothing never sits in the meeting's primary surface looking
+  // available.
   const shells: Array<{ key: string; icon: IconName }> = [
     { key: "room.raiseHand", icon: "hand" },
     { key: "room.reactions", icon: "reaction" },
+    { key: "room.chat", icon: "chat" },
+    { key: "room.shareScreen", icon: "monitor" },
     { key: "room.polls", icon: "poll" },
     { key: "room.whiteboard", icon: "whiteboard" },
     { key: "room.hostTools", icon: "shield" },
     { key: "room.dialpad", icon: "dialpad" },
-    { key: "room.invite", icon: "invite" },
   ];
   const items = shells.map((entry) =>
     h(
       "li",
-      { dataset: { notwired: "1" }, title: t("room.notWiredBody") },
-      icon(entry.icon),
-      h("span", { class: "who", text: t(entry.key) }),
-      h("span", { class: "badge notwired", text: t("common.notWired") }),
+      {},
+      h(
+        "button",
+        {
+          type: "button",
+          class: "more-item",
+          disabled: true,
+          dataset: { notwired: "1" },
+          title: t("room.notWiredBody"),
+        },
+        icon(entry.icon),
+        h("span", { class: "who", text: t(entry.key) }),
+        h("span", { class: "badge notwired", text: t("common.notWired") }),
+      ),
     ),
   );
   const settings = button({ labelKey: "nav.settings", icon: "settings", showText: true, variant: "ghost" });

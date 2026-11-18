@@ -132,6 +132,7 @@ export const vi: Record<string, string> = {
   "room.expiring": "Cuộc họp sẽ kết thúc sau {minutes} phút.",
   "room.raiseHand": "Giơ tay",
   "room.reactions": "Cảm xúc",
+  "room.shareScreen": "Chia sẻ màn hình",
   "room.polls": "Bình chọn",
   "room.whiteboard": "Bảng trắng",
   "room.hostTools": "Công cụ chủ trì",
