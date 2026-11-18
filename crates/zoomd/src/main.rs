@@ -355,6 +355,7 @@ async fn serve(cfg: FileConfig) -> Result<(), String> {
             .policy()
             .map_err(|e| format!("meetings.room_id: {e}"))?,
         rate,
+        rate_clock: zoom_http::clock::Clock::system(),
     });
 
     // Say which surface this process has, once: an operator who restarts a

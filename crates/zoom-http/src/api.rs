@@ -416,7 +416,7 @@ async fn create_room(
 ) -> Response {
     // The attempt is counted before anything else, so a flood costs one map
     // lookup even when every request is malformed.
-    if !app.rate.allow_create(peer.ip(), now()) {
+    if !app.rate.allow_create(peer.ip(), app.rate_clock.now()) {
         return too_many("room creation attempts");
     }
     // In accounts mode the creator must be logged in: the plan and the live
@@ -500,10 +500,16 @@ async fn join_room(
     // failure, so a whole meeting arriving from one address is not a flood —
     // see the module docs on `ratelimit`.
     let now = now();
-    if !app.rate.allow_join_attempt(peer.ip(), now) {
+    // The limiter has its own clock: a test pins it so the fixed-minute window
+    // is a fact rather than a race. The ticket below still uses the server's.
+    let rate_now = app.rate_clock.now();
+    if !app.rate.allow_join_attempt(peer.ip(), rate_now) {
         return too_many("join attempts");
     }
-    if app.rate.failed_joins_exhausted(peer.ip(), &room_id, now) {
+    if app
+        .rate
+        .failed_joins_exhausted(peer.ip(), &room_id, rate_now)
+    {
         return too_many("failed join attempts for this room");
     }
     let name = match DisplayName::new(c.display_name.clone()) {
@@ -537,7 +543,7 @@ async fn join_room(
             // The refusal is what spends the strict budget: a wrong password,
             // a locked room, a removal. A malformed body above is a bug in the
             // client, not an attempt at the password, and does not.
-            app.rate.record_join_failure(peer.ip(), &room_id, now);
+            app.rate.record_join_failure(peer.ip(), &room_id, rate_now);
             join_refusal(e)
         }
     }

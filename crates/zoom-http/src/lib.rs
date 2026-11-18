@@ -78,6 +78,11 @@ pub struct App {
     pub room_id_policy: RoomIdPolicy,
     /// Per-address limits on the two endpoints that mint state.
     pub rate: ratelimit::RateLimiter,
+    /// The clock [`Self::rate`] reads. A deployment uses
+    /// [`clock::Clock::system`]; the smoke tests pin it, because the limiter's
+    /// window is a fixed wall-clock minute and a test that must observe "the
+    /// second attempt in this minute" would otherwise race the boundary.
+    pub rate_clock: clock::Clock,
 }
 
 pub type AppShared = Arc<App>;
