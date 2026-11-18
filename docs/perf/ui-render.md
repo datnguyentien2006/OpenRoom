@@ -6,11 +6,11 @@ Measured on the shipped build in real headless Chrome (Playwright, `channel: chr
 
 | metric | value |
 |---|---|
-| shell first contentful paint (FCP) | 80 ms |
-| DOMContentLoaded | 101.6 ms |
-| load | 103.6 ms |
-| home screen shown (`#view-welcome`) from navigation start | 55 ms |
-| home screen shown → next painted frame | 28.3 ms |
+| shell first contentful paint (FCP) | — |
+| DOMContentLoaded | 52.9 ms |
+| load | 91.4 ms |
+| home screen shown (`#view-welcome`) from navigation start | 94.3 ms |
+| home screen shown → next painted frame | 4.1 ms |
 
 The welcome screen is in the shell's markup and needs no server round-trip, so "welcome screen shown from navigation start" is the bundle's own boot cost. FCP is the shell's first paint. These numbers swing by several times between runs on this host depending on whether the bundle is in the OS cache (48 ms and 204 ms were both observed for FCP), so read them as "tens of milliseconds", not as a benchmark.
 
@@ -20,14 +20,14 @@ A real per-update cost over the **live two-tile gallery**: 50 microphone toggles
 
 | what | n | p50 | p95 | max | mutations |
 |---|---|---|---|---|---|
-| 2-tile meeting, mic toggle (real) | 50 | 0.1 ms | 0.3 ms | 0.6 ms | 399 |
+| 2-tile meeting, mic toggle (real) | 50 | 0.2 ms | 0.5 ms | 0.5 ms | 399 |
 
 A **synthetic gallery** built through the shell's own tile primitives (`window.__zr.tile`): the same workload at 2 and 25 tiles — three tiles change per tick (flags + label), 300 ticks, write-only-on-change.
 
 | tiles | build (add N tiles) | p50/tick | p95/tick | max | ticks | logical writes | DOM mutations |
 |---|---|---|---|---|---|---|---|
-| 2 | 0.6 ms | 0 ms | 0.1 ms | 0.3 ms | 300 | 1800 | 2700 |
-| 25 | 3.7 ms | 0 ms | 0.1 ms | 0.2 ms | 300 | 1800 | 2700 |
+| 2 | 0.5 ms | 0 ms | 0.1 ms | 0.2 ms | 300 | 1800 | 2700 |
+| 25 | 3.5 ms | 0 ms | 0.1 ms | 0.2 ms | 300 | 1800 | 2700 |
 
 ## What this does and does not say
 

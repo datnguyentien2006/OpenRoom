@@ -55,6 +55,10 @@ for (const vp of VIEWPORTS) {
       mkdirSync(OUT, { recursive: true });
       await walk(browser, vp, theme, async (state, page) => {
         const file = `${state}.${vp.name}.${theme}.png`;
+        // Park the pointer in the corner: the walk reaches each state by
+        // clicking, and whatever the last click landed on would otherwise be
+        // captured mid-hover (a card's border, a button's fill).
+        await page.mouse.move(0, 0);
         await page.screenshot({ path: join(OUT, file), fullPage: true, animations: "disabled" });
         rows.push({ state, viewport: vp.name, theme, file });
       });
