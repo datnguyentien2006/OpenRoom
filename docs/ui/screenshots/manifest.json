@@ -1,21 +1,21 @@
 [
   {
-    "state": "auth",
+    "state": "welcome",
     "viewport": "phone",
     "theme": "light",
-    "file": "auth.phone.light.png"
+    "file": "welcome.phone.light.png"
   },
   {
-    "state": "auth-error",
+    "state": "welcome-error",
     "viewport": "phone",
     "theme": "light",
-    "file": "auth-error.phone.light.png"
+    "file": "welcome-error.phone.light.png"
   },
   {
-    "state": "home",
+    "state": "share",
     "viewport": "phone",
     "theme": "light",
-    "file": "home.phone.light.png"
+    "file": "share.phone.light.png"
   },
   {
     "state": "prejoin",
@@ -54,6 +54,12 @@
     "file": "meeting-people.phone.light.png"
   },
   {
+    "state": "meeting-invite",
+    "viewport": "phone",
+    "theme": "light",
+    "file": "meeting-invite.phone.light.png"
+  },
+  {
     "state": "meeting-more",
     "viewport": "phone",
     "theme": "light",
@@ -84,22 +90,22 @@
     "file": "meeting-capture-failed.phone.light.png"
   },
   {
-    "state": "auth",
+    "state": "welcome",
     "viewport": "phone",
     "theme": "dark",
-    "file": "auth.phone.dark.png"
+    "file": "welcome.phone.dark.png"
   },
   {
-    "state": "auth-error",
+    "state": "welcome-error",
     "viewport": "phone",
     "theme": "dark",
-    "file": "auth-error.phone.dark.png"
+    "file": "welcome-error.phone.dark.png"
   },
   {
-    "state": "home",
+    "state": "share",
     "viewport": "phone",
     "theme": "dark",
-    "file": "home.phone.dark.png"
+    "file": "share.phone.dark.png"
   },
   {
     "state": "prejoin",
@@ -138,6 +144,12 @@
     "file": "meeting-people.phone.dark.png"
   },
   {
+    "state": "meeting-invite",
+    "viewport": "phone",
+    "theme": "dark",
+    "file": "meeting-invite.phone.dark.png"
+  },
+  {
     "state": "meeting-more",
     "viewport": "phone",
     "theme": "dark",
@@ -168,22 +180,22 @@
     "file": "meeting-capture-failed.phone.dark.png"
   },
   {
-    "state": "auth",
+    "state": "welcome",
     "viewport": "tablet",
     "theme": "light",
-    "file": "auth.tablet.light.png"
+    "file": "welcome.tablet.light.png"
   },
   {
-    "state": "auth-error",
+    "state": "welcome-error",
     "viewport": "tablet",
     "theme": "light",
-    "file": "auth-error.tablet.light.png"
+    "file": "welcome-error.tablet.light.png"
   },
   {
-    "state": "home",
+    "state": "share",
     "viewport": "tablet",
     "theme": "light",
-    "file": "home.tablet.light.png"
+    "file": "share.tablet.light.png"
   },
   {
     "state": "prejoin",
@@ -222,6 +234,12 @@
     "file": "meeting-people.tablet.light.png"
   },
   {
+    "state": "meeting-invite",
+    "viewport": "tablet",
+    "theme": "light",
+    "file": "meeting-invite.tablet.light.png"
+  },
+  {
     "state": "meeting-more",
     "viewport": "tablet",
     "theme": "light",
@@ -252,22 +270,22 @@
     "file": "meeting-capture-failed.tablet.light.png"
   },
   {
-    "state": "auth",
+    "state": "welcome",
     "viewport": "tablet",
     "theme": "dark",
-    "file": "auth.tablet.dark.png"
+    "file": "welcome.tablet.dark.png"
   },
   {
-    "state": "auth-error",
+    "state": "welcome-error",
     "viewport": "tablet",
     "theme": "dark",
-    "file": "auth-error.tablet.dark.png"
+    "file": "welcome-error.tablet.dark.png"
   },
   {
-    "state": "home",
+    "state": "share",
     "viewport": "tablet",
     "theme": "dark",
-    "file": "home.tablet.dark.png"
+    "file": "share.tablet.dark.png"
   },
   {
     "state": "prejoin",
@@ -306,6 +324,12 @@
     "file": "meeting-people.tablet.dark.png"
   },
   {
+    "state": "meeting-invite",
+    "viewport": "tablet",
+    "theme": "dark",
+    "file": "meeting-invite.tablet.dark.png"
+  },
+  {
     "state": "meeting-more",
     "viewport": "tablet",
     "theme": "dark",
@@ -336,22 +360,22 @@
     "file": "meeting-capture-failed.tablet.dark.png"
   },
   {
-    "state": "auth",
+    "state": "welcome",
     "viewport": "desktop",
     "theme": "light",
-    "file": "auth.desktop.light.png"
+    "file": "welcome.desktop.light.png"
   },
   {
-    "state": "auth-error",
+    "state": "welcome-error",
     "viewport": "desktop",
     "theme": "light",
-    "file": "auth-error.desktop.light.png"
+    "file": "welcome-error.desktop.light.png"
   },
   {
-    "state": "home",
+    "state": "share",
     "viewport": "desktop",
     "theme": "light",
-    "file": "home.desktop.light.png"
+    "file": "share.desktop.light.png"
   },
   {
     "state": "prejoin",
@@ -390,6 +414,12 @@
     "file": "meeting-people.desktop.light.png"
   },
   {
+    "state": "meeting-invite",
+    "viewport": "desktop",
+    "theme": "light",
+    "file": "meeting-invite.desktop.light.png"
+  },
+  {
     "state": "meeting-more",
     "viewport": "desktop",
     "theme": "light",
@@ -420,22 +450,22 @@
     "file": "meeting-capture-failed.desktop.light.png"
   },
   {
-    "state": "auth",
+    "state": "welcome",
     "viewport": "desktop",
     "theme": "dark",
-    "file": "auth.desktop.dark.png"
+    "file": "welcome.desktop.dark.png"
   },
   {
-    "state": "auth-error",
+    "state": "welcome-error",
     "viewport": "desktop",
     "theme": "dark",
-    "file": "auth-error.desktop.dark.png"
+    "file": "welcome-error.desktop.dark.png"
   },
   {
-    "state": "home",
+    "state": "share",
     "viewport": "desktop",
     "theme": "dark",
-    "file": "home.desktop.dark.png"
+    "file": "share.desktop.dark.png"
   },
   {
     "state": "prejoin",
@@ -472,6 +502,12 @@
     "viewport": "desktop",
     "theme": "dark",
     "file": "meeting-people.desktop.dark.png"
+  },
+  {
+    "state": "meeting-invite",
+    "viewport": "desktop",
+    "theme": "dark",
+    "file": "meeting-invite.desktop.dark.png"
   },
   {
     "state": "meeting-more",
