@@ -70,7 +70,10 @@ test("the host mutes a guest from the roster, and both windows see it", async ({
       "bob: the mute is marked as the host's",
     );
     expect(await pair.bob.isDisabled("#b-mic")).toBe(true);
-    expect((await pair.bob.textContent("#b-mic .ctl-label"))?.trim()).toBe("Muted by host");
+    // The dock is icon-only, so the reason lives in the accessible name and the
+    // tooltip rather than in a visible label.
+    await expect(pair.bob.locator("#b-mic")).toHaveAttribute("aria-label", "Muted by host");
+    await expect(pair.bob.locator("#b-mic")).toHaveAttribute("title", "Muted by host");
   } finally {
     await pair.close();
   }

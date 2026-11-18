@@ -93,30 +93,40 @@
   outline-color: #ffffff;
 }
 
+/* The prototype's grid: 1.15fr / 0.95fr, a 32 px gutter, 1080 px wide, top
+   aligned under the header on a 36 px page pad. Both columns stretch to the
+   same height because the pair is drawn as one block. */
 .prejoin {
   display: grid;
-  gap: var(--sp-5);
+  gap: var(--sp-6);
   max-width: 1080px;
   margin: 0 auto;
   grid-template-columns: 1fr;
-  align-items: start;
+  align-items: stretch;
+}
+
+#view-prejoin {
+  padding: 36px var(--sp-5);
 }
 
 @media (min-width: 900px) {
   .prejoin {
-    grid-template-columns: minmax(0, 1fr) 380px;
-  }
-  /* The prototype centres the pair in the viewport; on a phone the content is
-     taller than the screen, so only wide layouts are centred. */
-  #view-prejoin {
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    min-height: calc(100vh - 64px);
+    grid-template-columns: 1.15fr 0.95fr;
   }
   #view-prejoin .prejoin {
     width: 100%;
   }
+}
+
+/* The left column is a card in the prototype, not a bare preview: 24 px of
+   surface around the 16:9 viewport, on the same hairline and 18 px radius as
+   every other card. */
+#view-prejoin .prejoin > .stack:first-child {
+  padding: var(--sp-5);
+  background: var(--surface);
+  border: 1.5px solid var(--border);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-1);
 }
 
 .preview {
@@ -201,14 +211,20 @@
 }
 
 .room-header {
+  position: relative;
   display: flex;
   align-items: center;
   gap: var(--sp-3);
+  height: 56px;
   min-height: 56px;
-  padding: var(--sp-2) var(--sp-4);
+  padding: 0 var(--sp-4);
   border-bottom: 1px solid var(--border);
   background: var(--surface);
-  flex-wrap: wrap;
+  /* One row, always: the prototype's header is a 56 px bar, and a wrap would
+     make it taller than the design on a phone instead of letting the room code
+     ellipsise. */
+  flex-wrap: nowrap;
+  overflow: hidden;
 }
 
 .room-header .title {
@@ -216,6 +232,8 @@
   align-items: center;
   gap: var(--sp-2);
   min-width: 0;
+  flex: 0 1 auto;
+  overflow: hidden;
 }
 
 /* The room ID reads as a copyable code, not as a heading: bare mono text, as
@@ -226,7 +244,46 @@
   font-weight: 700;
   letter-spacing: 0.02em;
   color: #ffffff;
-  overflow-wrap: anywhere;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* The elapsed clock, centred in the header as the prototype's `.topbar-center`
+   is. Mono and muted so it reads as telemetry, not as a control; absent below
+   860 px, where the header runs out of horizontal room. */
+.room-clock {
+  position: absolute;
+  left: 50%;
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  gap: var(--sp-3);
+  pointer-events: none;
+  font-family: var(--font-mono);
+  font-size: 0.85rem;
+  letter-spacing: 0.05em;
+  color: var(--text-muted);
+  /* The prototype's `.timer-badge` inherits normal leading, which is what puts
+     its box at 16 px; the shell's body leading would make the clock taller. */
+  line-height: normal;
+}
+
+.room-clock[hidden],
+.clock-limit[hidden] {
+  display: none;
+}
+
+/* A plan deadline is a second fact: set apart by a hairline, not by a hue. */
+.clock-limit {
+  padding-left: var(--sp-3);
+  border-left: 1px solid var(--border);
+}
+
+@media (max-width: 860px) {
+  .room-clock {
+    display: none;
+  }
 }
 
 .room-header .spacer {
@@ -237,7 +294,7 @@
   flex: 1 1 auto;
   display: grid;
   gap: var(--sp-5);
-  padding: var(--sp-4);
+  padding: 20px;
   grid-template-columns: minmax(0, 1fr);
   grid-template-rows: minmax(0, 1fr);
   min-height: 0;
@@ -265,11 +322,17 @@
 #tiles {
   flex: 1 1 auto;
   display: grid;
-  gap: var(--sp-3);
+  gap: 20px;
   grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
   /* The gallery owns the stage: rows share the available height so the tiles
      fill the meeting area instead of stacking at the top of it. */
   grid-auto-rows: 1fr;
+  align-items: center;
+  /* The prototype's stage is 1300 px wide with a 20 px gutter, centred; two
+     tiles then land on exactly 640 px each. */
+  width: 100%;
+  max-width: 1300px;
+  margin-inline: auto;
   min-height: 0;
 }
 
@@ -281,6 +344,12 @@
   border-radius: 14px;
   overflow: hidden;
   min-height: 0;
+  /* The prototype caps a tile at 640 px and centres it in the stage. `height:
+     100%` is what keeps the tile filling its row (its children are all
+     absolute, so without it the box would collapse to its borders) and
+     `max-height` is the design's cap. */
+  height: 100%;
+  max-height: 640px;
   box-shadow: 0 8px 30px rgba(0, 0, 0, 0.4);
 }
 
@@ -396,7 +465,9 @@
 /* -- control bar ------------------------------------------------------------ */
 
 /* The dock floats over the black stage in both themes: translucent ink, one
-   hairline, and a filled white, black-labelled exit. */
+   hairline, and a filled white, black-labelled exit. The numbers are the
+   prototype's own — 8 px between 44 px circles, 8/16 px of padding, a 26 px
+   divider — so the dock is one measurable row rather than a composition. */
 .controlbar-wrap {
   display: flex;
   justify-content: center;
@@ -407,11 +478,14 @@
 .controlbar {
   display: flex;
   align-items: center;
-  gap: 2px;
-  padding: var(--sp-2) var(--sp-3);
+  gap: var(--sp-2);
+  padding: var(--sp-2) var(--sp-4);
   background: var(--dock);
   backdrop-filter: blur(16px);
-  border: 1px solid rgba(255, 255, 255, 0.16);
+  /* The prototype draws the dock's chrome in `--border-dark`, which in its dark
+     palette is the same #27272a as our `--border`. `--border-dark` here is the
+     *emphasised* edge (#fff in dark), which would ring the dock in white. */
+  border: 1px solid var(--border);
   border-radius: 999px;
   box-shadow: 0 10px 30px rgba(0, 0, 0, 0.6);
   max-width: 100%;
@@ -420,32 +494,28 @@
 
 .controlbar .divider {
   width: 1px;
-  align-self: stretch;
-  margin: 4px var(--sp-1);
-  background: rgba(255, 255, 255, 0.16);
+  height: 26px;
+  margin: 0 var(--sp-1);
+  background: var(--border);
 }
 
 .controlbar .ctl {
   display: inline-flex;
-  flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 2px;
-  min-width: 64px;
-  height: 52px;
-  padding: 0 var(--sp-2);
-  border: 1px solid transparent;
-  border-radius: 10px;
-  background: transparent;
-  color: var(--dock-ink);
-  font: inherit;
-  font-size: 0.68rem;
-  font-weight: 650;
+  width: 44px;
+  height: 44px;
+  min-width: 44px;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 50%;
+  background: #18181b;
+  color: #ffffff;
   cursor: pointer;
 }
 
 .controlbar .ctl:hover:not(:disabled) {
-  background: rgba(255, 255, 255, 0.12);
+  background: #27272a;
 }
 
 .controlbar .ctl:disabled {
@@ -453,9 +523,10 @@
   cursor: not-allowed;
 }
 
+/* The prototype draws a 20 px glyph in a 44 px circle. */
 .controlbar .ctl svg {
-  width: 22px;
-  height: 22px;
+  width: 20px;
+  height: 20px;
 }
 
 /* Muted is the one state the dock tints, and it tints it red. */
@@ -516,9 +587,31 @@
  */
 
 .welcome-hero {
-  max-width: 780px;
+  width: 100%;
+  max-width: 720px;
   margin: 0 auto var(--sp-6);
   text-align: center;
+}
+
+/* The dashboard's standfirst is the prototype's 800 px column. */
+#view-share .welcome-hero {
+  max-width: 800px;
+}
+
+/* Both portal screens sit at the top of the content area, as the prototypes do:
+   their own content is taller than the viewport, so their `justify-content:
+   center` never has free space to spend. */
+#view-welcome,
+#view-share {
+  display: flex;
+  flex-direction: column;
+  padding: 40px var(--sp-5);
+  min-height: calc(100vh - 64px);
+}
+
+#view-welcome > *,
+#view-share > * {
+  flex: 0 0 auto;
 }
 
 /* The prototypes' hero badge: an uppercase pill drawn in the ink itself. */
@@ -569,6 +662,7 @@
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: var(--sp-6);
+  width: 100%;
   max-width: 1040px;
   margin: 0 auto;
   /* Both doors are drawn to the same height, as in the prototypes. */
@@ -836,12 +930,6 @@
 @media (max-width: 560px) {
   .welcome-hero {
     margin-bottom: var(--sp-5);
-  }
-  .controlbar .ctl {
-    min-width: 54px;
-  }
-  .controlbar .ctl .ctl-label {
-    font-size: 0.62rem;
   }
   .controlbar .divider {
     display: none;
