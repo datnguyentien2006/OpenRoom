@@ -1,90 +1,107 @@
 /* Design tokens, reset and typography.
  *
- * Two themes, one set of names. The palette is ours (ADR-0013 §tokens); it is
- * not derived from any studied product's resources. `data-theme` on <html> is
- * set before first paint by the inline bootstrap in index.html, so there is no
+ * Monochrome: black and white, one hairline border weight, and red kept only
+ * for destructive actions and errors. The palette and proportions are ported
+ * from the operator-supplied prototypes in `docs/ui/prototype`
+ * (`docs/ui/design.md` records what was taken and what was left out); it is not
+ * derived from any studied product's resources. `data-theme` on <html> is set
+ * before first paint by the inline bootstrap in index.html, so there is no
  * flash of the wrong theme.
+ *
+ * Contrast: `--text-muted` is #555555 on white (7.4:1) and #a1a1aa on black
+ * (7.6:1) so the fine print the prototypes set in a lighter grey still clears
+ * WCAG AA; the prototypes' #888888 would not.
  */
 
 :root {
   color-scheme: light;
 
   /* surfaces */
-  --bg: #f4f6f9;
+  --bg: #ffffff;
   --surface: #ffffff;
-  --surface-2: #eceff4;
-  --surface-3: #e2e7ee;
-  --overlay: rgba(14, 17, 22, 0.45);
-  --tile-bg: #0b0d11;
+  --surface-2: #f4f4f5;
+  --surface-3: #e9e9eb;
+  --overlay: rgba(0, 0, 0, 0.62);
+  --stage: #000000;
+  --tile-bg: #09090b;
+  --dock: rgba(10, 10, 12, 0.88);
+  --dock-ink: #f2f2f3;
 
   /* ink */
-  --text: #14181f;
-  --text-muted: #5b6472;
+  --text: #000000;
+  --text-muted: #555555;
   --on-accent: #ffffff;
 
   /* lines */
-  --border: #d8dde6;
-  --border-strong: #bcc4d0;
+  --border: #e0e0e0;
+  --border-strong: #bdbdbd;
+  /* The emphasised edge: card hover, hero badge, dialog frame, preview frame. */
+  --border-dark: #000000;
 
-  /* accent + states */
-  --accent: #4f46e5;
-  --accent-hover: #4338ca;
-  --accent-soft: #eceafe;
+  /* accent + states. Monochrome means the accent *is* the ink. */
+  --accent: #000000;
+  --accent-hover: #222222;
+  --accent-soft: #f4f4f5;
   --danger: #b42318;
   --danger-soft: #fdf1f0;
-  --ok: #067647;
-  --ok-soft: #e9f7f0;
-  --warn: #b54708;
+  --ok: #000000;
+  --ok-soft: #f4f4f5;
+  --warn: #8a4b06;
   --warn-soft: #fdf5e6;
-  --focus: #2563eb;
+  --focus: #000000;
 
   /* shape and rhythm */
   --radius-sm: 6px;
-  --radius: 10px;
-  --radius-lg: 16px;
+  --radius: 12px;
+  --radius-lg: 18px;
   --sp-1: 4px;
   --sp-2: 8px;
   --sp-3: 12px;
   --sp-4: 16px;
   --sp-5: 24px;
   --sp-6: 32px;
-  --control-h: 40px;
-  --shadow-1: 0 1px 2px rgba(16, 24, 40, 0.06), 0 1px 3px rgba(16, 24, 40, 0.08);
-  --shadow-3: 0 12px 32px rgba(16, 24, 40, 0.18);
+  --control-h: 44px;
+  --btn-h: 46px;
+  --shadow-1: 0 4px 20px rgba(0, 0, 0, 0.05);
+  --shadow-3: 0 20px 40px rgba(0, 0, 0, 0.18);
   --font: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
-  --font-mono: ui-monospace, SFMono-Regular, "Cascadia Mono", Consolas, monospace;
+  --font-mono: "SF Mono", "Cascadia Code", ui-monospace, SFMono-Regular, "Roboto Mono", Consolas, monospace;
 }
 
 [data-theme="dark"] {
   color-scheme: dark;
 
-  --bg: #0e1116;
-  --surface: #171b22;
-  --surface-2: #1f242d;
-  --surface-3: #283040;
-  --overlay: rgba(2, 4, 8, 0.6);
-  --tile-bg: #05070a;
+  --bg: #000000;
+  --surface: #09090b;
+  --surface-2: #141416;
+  --surface-3: #1f1f22;
+  --overlay: rgba(0, 0, 0, 0.74);
+  --stage: #000000;
+  --tile-bg: #111113;
+  --dock: rgba(18, 18, 20, 0.9);
+  --dock-ink: #f2f2f3;
 
-  --text: #e7ebf1;
-  --text-muted: #9aa4b2;
-  --on-accent: #0b0e13;
+  --text: #ffffff;
+  --text-muted: #a1a1aa;
+  --on-accent: #000000;
 
-  --border: #2b313b;
-  --border-strong: #3b4353;
+  --border: #27272a;
+  --border-strong: #3f3f46;
+  --border-dark: #ffffff;
 
-  --accent: #8b93ff;
-  --accent-hover: #a3a9ff;
-  --accent-soft: #1d2140;
+  --accent: #ffffff;
+  --accent-hover: #e4e4e7;
+  --accent-soft: #1c1c1f;
   --danger: #ff8a80;
   --danger-soft: #2a1416;
-  --ok: #4ade80;
-  --ok-soft: #10251a;
+  --ok: #ffffff;
+  --ok-soft: #1c1c1f;
   --warn: #f5c76a;
   --warn-soft: #2a2113;
-  --focus: #a3a9ff;
+  --focus: #ffffff;
 
-  --shadow-1: 0 1px 2px rgba(0, 0, 0, 0.4);
-  --shadow-3: 0 16px 40px rgba(0, 0, 0, 0.55);
+  --shadow-1: 0 4px 20px rgba(0, 0, 0, 0.6);
+  --shadow-3: 0 20px 40px rgba(0, 0, 0, 0.7);
 }
 
 *,
@@ -113,7 +130,8 @@ h2,
 h3 {
   margin: 0 0 var(--sp-3);
   line-height: 1.25;
-  font-weight: 650;
+  font-weight: 750;
+  letter-spacing: -0.015em;
 }
 
 h1 {
@@ -121,7 +139,7 @@ h1 {
 }
 
 h2 {
-  font-size: 1.15rem;
+  font-size: 1.25rem;
 }
 
 h3 {
@@ -132,8 +150,9 @@ p {
   margin: 0 0 var(--sp-3);
 }
 
+/* The accent is the ink, so a link is set apart by its underline, not its hue. */
 a {
-  color: var(--accent);
+  color: var(--text);
 }
 
 .muted {

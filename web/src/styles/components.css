@@ -7,16 +7,16 @@
   align-items: center;
   justify-content: center;
   gap: var(--sp-2);
-  min-height: var(--control-h);
-  padding: 0 var(--sp-4);
-  border: 1px solid transparent;
+  min-height: var(--btn-h);
+  padding: 0 var(--sp-5);
+  border: 1.5px solid transparent;
   border-radius: var(--radius-sm);
   background: var(--accent);
   color: var(--on-accent);
   font: inherit;
-  font-weight: 600;
+  font-weight: 650;
   cursor: pointer;
-  transition: background-color 0.12s ease, border-color 0.12s ease;
+  transition: background-color 0.15s ease, border-color 0.15s ease;
 }
 
 .btn:hover:not(:disabled) {
@@ -34,14 +34,15 @@
   flex: none;
 }
 
+/* The guest's door: the same weight of border, no fill. */
 .btn-secondary {
-  background: var(--surface-2);
+  background: var(--surface);
   color: var(--text);
-  border-color: var(--border);
+  border-color: var(--border-dark);
 }
 
 .btn-secondary:hover:not(:disabled) {
-  background: var(--surface-3);
+  background: var(--surface-2);
 }
 
 .btn-ghost {
@@ -54,8 +55,8 @@
   background: var(--surface-2);
 }
 
-/* The danger fill is light in the dark theme, so the label is `--on-accent`
-   (which flips with the theme), not a hardcoded white. */
+/* Red is the one hue the palette keeps, and only for the action that ends or
+   removes something. */
 .btn-danger {
   background: var(--danger);
   color: var(--on-accent);
@@ -65,7 +66,7 @@
   filter: brightness(1.08);
 }
 
-/* An icon-only button keeps a 40x40 hit area and a tooltip via aria-label. */
+/* An icon-only button keeps a 44x44 hit area and a tooltip via aria-label. */
 .icon-btn {
   display: inline-flex;
   align-items: center;
@@ -74,7 +75,7 @@
   height: var(--control-h);
   padding: 0;
   border-radius: var(--radius-sm);
-  border: 1px solid transparent;
+  border: 1.5px solid transparent;
   background: transparent;
   color: var(--text);
   cursor: pointer;
@@ -114,16 +115,16 @@
 
 .field {
   display: block;
-  margin-bottom: var(--sp-3);
+  margin-bottom: var(--sp-4);
 }
 
 .field > span,
 .field > label {
   display: block;
-  margin-bottom: var(--sp-1);
+  margin-bottom: var(--sp-2);
   font-size: 0.85rem;
-  font-weight: 600;
-  color: var(--text-muted);
+  font-weight: 650;
+  color: var(--text);
 }
 
 input[type="text"],
@@ -135,14 +136,27 @@ select {
   padding: 0 var(--sp-3);
   background: var(--surface);
   color: var(--text);
-  border: 1px solid var(--border-strong);
+  border: 1.5px solid var(--border);
   border-radius: var(--radius-sm);
   font: inherit;
 }
 
+/* Room IDs and passcodes are copied by eye as often as by clipboard: they get
+   the mono face and the wider tracking the prototypes use, and a heavier
+   weight so the punctuation (`#`, `%`, `^`) is unambiguous. */
+.mono,
+#f-new-room,
+#f-room,
+#f-join-passcode,
+#f-passcode {
+  font-family: var(--font-mono);
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+
 input:focus,
 select:focus {
-  border-color: var(--accent);
+  border-color: var(--text);
 }
 
 select {
@@ -156,6 +170,7 @@ select {
 .error {
   color: var(--danger);
   font-size: 0.85rem;
+  font-weight: 600;
   margin: var(--sp-2) 0 0;
 }
 
@@ -163,11 +178,28 @@ select {
 
 .card {
   background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-  padding: var(--sp-5);
+  border: 1.5px solid var(--border);
+  border-radius: var(--radius-lg);
+  padding: var(--sp-6);
   box-shadow: var(--shadow-1);
   width: 100%;
+  transition: border-color 0.2s ease;
+}
+
+/* The border answering the pointer is the prototypes' only card-level motion. */
+@media (hover: hover) {
+  .card:hover {
+    border-color: var(--border-dark);
+  }
+}
+
+/* A card that opens with a title carries the prototypes' head rule: title,
+   note, then one hairline before the controls. */
+.card > h2:first-child {
+  padding-bottom: var(--sp-4);
+  margin-bottom: var(--sp-5);
+  border-bottom: 1px solid var(--border);
+  letter-spacing: -0.01em;
 }
 
 .card-narrow {
@@ -187,11 +219,11 @@ select {
 .card h2 svg {
   width: 20px;
   height: 20px;
-  color: var(--accent);
+  color: var(--text);
 }
 
 .section-note {
-  font-size: 0.85rem;
+  font-size: 0.88rem;
   color: var(--text-muted);
 }
 
@@ -200,27 +232,32 @@ select {
 .badge {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  padding: 2px var(--sp-2);
+  gap: 6px;
+  padding: 3px var(--sp-3);
   border-radius: 999px;
-  font-size: 0.72rem;
-  font-weight: 600;
-  background: var(--surface-2);
+  border: 1px solid var(--border);
+  font-size: 0.75rem;
+  font-weight: 650;
+  background: var(--surface);
   color: var(--text-muted);
 }
 
+/* Connected is the one state that earns a solid fill. */
 .badge.ok {
-  background: var(--ok-soft);
-  color: var(--ok);
+  background: var(--text);
+  border-color: var(--text);
+  color: var(--bg);
 }
 
 .badge.warn {
   background: var(--warn-soft);
+  border-color: transparent;
   color: var(--warn);
 }
 
 .badge.danger {
   background: var(--danger-soft);
+  border-color: transparent;
   color: var(--danger);
 }
 
@@ -246,6 +283,7 @@ select {
   align-items: center;
   gap: var(--sp-2);
   padding: var(--sp-2) var(--sp-3);
+  border: 1px solid var(--border);
   border-radius: var(--radius-sm);
   background: var(--surface-2);
   color: var(--text);
@@ -260,17 +298,20 @@ select {
 
 .banner.warn {
   background: var(--warn-soft);
+  border-color: transparent;
   color: var(--warn);
 }
 
 .banner.danger {
   background: var(--danger-soft);
+  border-color: transparent;
   color: var(--danger);
 }
 
 .banner.info {
   background: var(--accent-soft);
-  color: var(--accent);
+  border-color: var(--border);
+  color: var(--text);
 }
 
 /* -- panels ----------------------------------------------------------------- */
@@ -291,9 +332,10 @@ select {
   align-items: center;
   justify-content: space-between;
   gap: var(--sp-2);
-  padding: var(--sp-3) var(--sp-4);
+  min-height: 52px;
+  padding: 0 var(--sp-4);
   border-bottom: 1px solid var(--border);
-  font-weight: 650;
+  font-weight: 700;
 }
 
 .panel-body {
@@ -309,16 +351,20 @@ select {
   padding: 0;
 }
 
+/* Each row is a bordered chip, as in the prototypes' participant list. */
 .plain-list li {
   display: flex;
   align-items: center;
   gap: var(--sp-2);
-  padding: var(--sp-2) 0;
-  border-bottom: 1px solid var(--border);
+  padding: 10px var(--sp-3);
+  margin-bottom: var(--sp-2);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
 }
 
 .plain-list li:last-child {
-  border-bottom: 0;
+  margin-bottom: 0;
 }
 
 .plain-list .who {
@@ -358,7 +404,7 @@ dialog.overlay::backdrop {
 
 .dialog-card {
   background: var(--surface);
-  border: 1px solid var(--border);
+  border: 2px solid var(--border-dark);
   border-radius: var(--radius-lg);
   box-shadow: var(--shadow-3);
   width: min(440px, calc(100vw - 32px));
@@ -395,9 +441,11 @@ dialog.overlay::backdrop {
   height: 20px;
 }
 
+/* Pressed is inverted, not tinted: the palette has no tint to give it. */
 .icon-btn[aria-pressed="true"] {
-  background: var(--accent-soft);
-  color: var(--accent);
+  background: var(--text);
+  border-color: var(--text);
+  color: var(--bg);
 }
 
 /* -- spinner ---------------------------------------------------------------- */
