@@ -4,7 +4,7 @@
 // labelled "not wired yet": those rows are in the overflow (`#more-list`), and
 // the dock carries only controls that act.
 //
-// One meeting, controls in meeting order: mic, camera, layout, people panel,
+// One meeting, controls in meeting order: clock, mic, camera, layout, people panel,
 // copy link, settings, leave. Each verdict is a DOM state the server's
 // fan-out confirms (roster flags, pressed states), not "no error".
 
@@ -23,6 +23,40 @@ test.describe.serial("enabled room controls", () => {
 
   test.afterAll(async () => {
     await fixture?.close();
+  });
+
+  test("the meeting clock is the room's age, from the server, and ticks", async () => {
+    const { alice, bob } = fixture.pair;
+    const clock = alice.locator("#room-clock");
+    await expect(clock).toBeVisible();
+    await expect(clock).toHaveAttribute("aria-label", /^Elapsed time \d{2}:\d{2}:\d{2}$/);
+    // Seconds since the room opened, from the `hh:mm:ss` the clock prints.
+    const secs = (t: string): number =>
+      t.split(":").reduce((n, p) => n * 60 + Number(p), 0);
+    const first = secs(await alice.locator("#room-elapsed").innerText());
+    expect(Number.isFinite(first)).toBe(true);
+
+    // The number comes from the room, not from the tab that draws it: a second
+    // participant who joined later sees the same age, within a tick.
+    const bobNow = secs(await bob.locator("#room-elapsed").innerText());
+    expect(Math.abs(bobNow - first)).toBeLessThanOrEqual(2);
+
+    // And it advances on its own, once a second.
+    const later = await h.poll(
+      async () => secs(await alice.locator("#room-elapsed").innerText()),
+      (n) => n > first,
+      5_000,
+      "alice: the clock advanced",
+    );
+    expect(later).toBeGreaterThan(first);
+
+    // The prototype hides the clock below 860 px, where the bar runs out of
+    // room; the shell does the same.
+    const before = alice.viewportSize();
+    await alice.setViewportSize({ width: 390, height: 844 });
+    await expect(clock).toBeHidden();
+    if (before) await alice.setViewportSize(before);
+    await expect(clock).toBeVisible();
   });
 
   test("the microphone toggle flips the pressed state and the roster flag", async () => {

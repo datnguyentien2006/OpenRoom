@@ -265,6 +265,13 @@
       <span class="badge" id="p-count"></span>
       <span class="badge warn" id="lock-badge" hidden data-i18n="room.locked"></span>
       <span class="spacer"></span>
+      <!-- The meeting clock: elapsed time since the room was opened, from the
+           server's own timestamps. Hidden below 860 px, as the prototype's
+           `.topbar-center` is, because the header has no room for it there. -->
+      <span class="room-clock" id="room-clock" role="timer" aria-live="off" hidden>
+        <span class="clock-time" id="room-elapsed"></span>
+        <span class="clock-limit" id="room-limit" hidden></span>
+      </span>
       <button type="button" id="b-layout" class="icon-btn" aria-pressed="false"
               data-i18n-aria-label="room.layout">
         <span data-icon="gallery"></span>
@@ -306,26 +313,36 @@
     </div>
 
     <div class="controlbar-wrap">
+      <!-- Icon-only circles, as in the prototype: 44 px, one hairline, and the
+           name on `aria-label` and `title` so a hover and a screen reader get
+           the same word. Mic and camera are repainted by paintControl, which
+           rewrites both attributes with the state ("Mute" / "Unmute"). -->
       <div class="controlbar toolbar" role="toolbar" data-i18n-aria-label="room.controls">
-        <button type="button" id="b-mic" class="ctl" aria-pressed="false">
-          <span data-icon="mic"></span><span class="ctl-label" id="b-mic-label"></span>
+        <button type="button" id="b-mic" class="ctl" aria-pressed="false"
+                data-i18n-aria-label="room.mic" data-i18n-title="room.mic">
+          <span data-icon="mic"></span>
         </button>
-        <button type="button" id="b-cam" class="ctl" aria-pressed="false">
-          <span data-icon="camera"></span><span class="ctl-label" id="b-cam-label"></span>
+        <button type="button" id="b-cam" class="ctl" aria-pressed="false"
+                data-i18n-aria-label="room.cam" data-i18n-title="room.cam">
+          <span data-icon="camera"></span>
         </button>
-        <button type="button" id="b-share" class="ctl">
-          <span data-icon="share"></span><span class="ctl-label" data-i18n="room.invite"></span>
-        </button>
-        <span class="divider" aria-hidden="true"></span>
-        <button type="button" id="b-people" class="ctl" aria-pressed="false">
-          <span data-icon="people"></span><span class="ctl-label" data-i18n="room.people"></span>
-        </button>
-        <button type="button" id="b-more" class="ctl" aria-haspopup="dialog">
-          <span data-icon="more"></span><span class="ctl-label" data-i18n="room.more"></span>
+        <button type="button" id="b-share" class="ctl"
+                data-i18n-aria-label="room.invite" data-i18n-title="room.invite">
+          <span data-icon="share"></span>
         </button>
         <span class="divider" aria-hidden="true"></span>
-        <button type="button" id="b-leave" class="ctl danger">
-          <span data-icon="leave"></span><span class="ctl-label" data-i18n="room.leave"></span>
+        <button type="button" id="b-people" class="ctl" aria-pressed="false"
+                data-i18n-aria-label="room.people" data-i18n-title="room.people">
+          <span data-icon="people"></span>
+        </button>
+        <button type="button" id="b-more" class="ctl" aria-haspopup="dialog"
+                data-i18n-aria-label="room.more" data-i18n-title="room.more">
+          <span data-icon="more"></span>
+        </button>
+        <span class="divider" aria-hidden="true"></span>
+        <button type="button" id="b-leave" class="ctl danger"
+                data-i18n-aria-label="room.leave" data-i18n-title="room.leave">
+          <span data-icon="leave"></span>
         </button>
       </div>
     </div>

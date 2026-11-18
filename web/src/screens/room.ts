@@ -39,6 +39,7 @@ let muteMode: signal.MuteMode = "allow";
 let hostMuted = false;
 let removeTarget: signal.RosterEntry | null = null;
 let bannerTimer: number | null = null;
+let clockTimer: number | null = null;
 
 export const getRoster = (): signal.RosterEntry[] => roster;
 
@@ -188,6 +189,7 @@ async function onServer(msg: signal.ServerMsg): Promise<void> {
       roster = msg.roster;
       muteMode = msg.mute_mode;
       hostMuted = msg.you.host_muted;
+      startClock(msg.started_at, msg.server_now, msg.ends_at);
       // A seat that comes back host-muted (a crash restart, a second tab)
       // must not announce an open mic on the way in: under allow mode that
       // would undo the host's action the moment the socket opened.
@@ -325,7 +327,6 @@ function paintMicCam(): void {
   const disabled = media.getLocalStream() === null || forcedDown;
   byId<HTMLButtonElement>("b-mic").disabled = disabled;
   byId<HTMLButtonElement>("b-cam").disabled = media.getLocalStream() === null;
-  byId<HTMLButtonElement>("b-mic").title = forcedDown ? t("room.mutedByHost") : "";
 }
 
 function paintControl(
@@ -341,9 +342,65 @@ function paintControl(
   el.setAttribute("aria-pressed", String(off));
   const slot = el.querySelector<HTMLElement>("[data-icon]");
   if (slot) setIcon(slot, off ? offIcon : onIcon);
-  const label = el.querySelector<HTMLElement>(".ctl-label");
-  if (label) label.textContent = t(off ? offLabel : onLabel);
-  el.setAttribute("aria-label", t(off ? offLabel : onLabel));
+  // The dock is icon-only, so the name has to live in the attributes: the
+  // accessible name *and* the hover tooltip carry the same state-bearing word.
+  const name = t(off ? offLabel : onLabel);
+  el.setAttribute("aria-label", name);
+  el.title = name;
+}
+
+/** `hh:mm:ss`, hours uncapped: a meeting that runs past a day says so. */
+function hms(secs: number): string {
+  const h = Math.floor(secs / 3600);
+  const m = Math.floor((secs % 3600) / 60);
+  const s = secs % 60;
+  return [h, m, s].map((n) => String(n).padStart(2, "0")).join(":");
+}
+
+/**
+ * The meeting clock: elapsed time since the room was opened.
+ *
+ * Both facts come from the server, in the `joined` frame: `started_at` is the
+ * room's creation time and `server_now` is the server's clock at that moment.
+ * The pair is turned into an offset against `Date.now()`, so a browser whose
+ * clock is wrong still counts the meeting correctly, and the number survives a
+ * reload because it is the room's age, not this tab's.
+ *
+ * `ends_at` is the plan's deadline or `null` when the plan has none. Unset
+ * means the limit is not drawn at all — an "unlimited" badge would be a limit
+ * the product does not have.
+ */
+function startClock(startedAt: number, serverNow: number, endsAt: number | null): void {
+  stopClock();
+  // A server that predates these fields sends neither, and a clock is not worth
+  // painting "NaN:NaN:NaN" over: no facts, no clock.
+  if (!Number.isFinite(startedAt) || !Number.isFinite(serverNow)) return;
+  // Positive when the browser's clock is behind the server's.
+  const skewMs = serverNow * 1000 - Date.now();
+  const clock = byId("room-clock");
+  const elapsed = byId("room-elapsed");
+  const limit = byId("room-limit");
+  const paint = (): void => {
+    const nowMs = Date.now() + skewMs;
+    const age = hms(Math.max(0, Math.floor((nowMs - startedAt * 1000) / 1000)));
+    setText("room-elapsed", age);
+    clock.setAttribute("aria-label", t("room.elapsed", { time: age }));
+    if (endsAt === null) {
+      limit.hidden = true;
+      return;
+    }
+    const left = hms(Math.max(0, Math.floor((endsAt * 1000 - nowMs) / 1000)));
+    setText("room-limit", t("room.endsIn", { time: left }));
+    limit.hidden = false;
+  };
+  paint();
+  clock.hidden = false;
+  clockTimer = window.setInterval(paint, 1000);
+}
+
+function stopClock(): void {
+  if (clockTimer !== null) window.clearInterval(clockTimer);
+  clockTimer = null;
 }
 
 function paintFlags(): void {
@@ -608,6 +665,8 @@ function buildMoreMenu(): void {
 function leaveRoom(notice?: string): void {
   signal.close();
   media.teardown();
+  stopClock();
+  byId("room-clock").hidden = true;
   room = null;
   roster = [];
   remotes = [];

@@ -129,6 +129,8 @@ export const vi: Record<string, string> = {
   "room.socketClosed": "Kết nối tới máy chủ đã đóng.",
   "room.ended": "Cuộc họp này đã kết thúc.",
   "room.removedByHost": "Chủ trì đã đưa bạn ra khỏi cuộc họp.",
+  "room.elapsed": "Thời gian đã trôi qua {time}",
+  "room.endsIn": "Kết thúc sau {time}",
   "room.expiring": "Cuộc họp sẽ kết thúc sau {minutes} phút.",
   "room.raiseHand": "Giơ tay",
   "room.reactions": "Cảm xúc",

@@ -1128,6 +1128,16 @@ impl RoomService {
         self.rooms.lock().unwrap().get(room_id).map(Room::mute_mode)
     }
 
+    /// When the room was opened. The shell's meeting clock counts from this,
+    /// so the elapsed time is the server's, not the browser's.
+    pub fn created_at(&self, room_id: &str) -> Option<SystemTime> {
+        self.rooms
+            .lock()
+            .unwrap()
+            .get(room_id)
+            .map(Room::created_at)
+    }
+
     /// The room's health for an operator endpoint: a credential that is seated
     /// somewhere. There is no global account in anonymous mode, so "is this
     /// caller a real participant?" is answered by the rooms themselves.

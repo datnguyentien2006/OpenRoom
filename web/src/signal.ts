@@ -26,7 +26,17 @@ export type RosterEntry = {
 export type MuteMode = "strict" | "allow";
 
 export type ServerMsg =
-  | { type: "joined"; room_id: string; you: RosterEntry; roster: RosterEntry[]; mute_mode: MuteMode }
+  | {
+      type: "joined";
+      room_id: string;
+      you: RosterEntry;
+      roster: RosterEntry[];
+      mute_mode: MuteMode;
+      /** Unix seconds: the room's creation time, the server's clock, and the plan's deadline if any. */
+      started_at: number;
+      server_now: number;
+      ends_at: number | null;
+    }
   | { type: "peer_joined"; entry: RosterEntry }
   | { type: "peer_left"; participant_id: string }
   | { type: "media_state"; participant_id: string; mic_muted: boolean; camera_off: boolean; host_muted: boolean }

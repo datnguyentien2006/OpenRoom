@@ -55,6 +55,15 @@ pub enum ServerMsg {
         roster: Vec<RosterEntry>,
         /// "strict" | "allow" — the room's host-mute policy (ADR-0018).
         mute_mode: String,
+        /// Unix seconds: when the room was opened. The meeting clock counts
+        /// elapsed time from here, so it survives a reload and a rejoin.
+        started_at: u64,
+        /// Unix seconds on the server now. Paired with `started_at` so the
+        /// client can tick without trusting the browser's clock.
+        server_now: u64,
+        /// Unix seconds when the plan ends the meeting, or `None` when the
+        /// plan has no duration limit. The clock shows no limit in that case.
+        ends_at: Option<u64>,
     },
     PeerJoined {
         entry: RosterEntry,
@@ -250,9 +259,15 @@ mod tests {
             },
             roster: vec![],
             mute_mode: "strict".into(),
+            started_at: 1_700_000_000,
+            server_now: 1_700_000_060,
+            ends_at: None,
         };
         let json = serde_json::to_string(&msg).unwrap();
         assert!(json.contains("\"type\":\"joined\""));
+        assert!(json.contains("\"started_at\":1700000000"));
+        assert!(json.contains("\"server_now\":1700000060"));
+        assert!(json.contains("\"ends_at\":null"));
         assert!(json.contains("\"camera_off\":true"));
         assert!(json.contains("\"mute_mode\":\"strict\""));
         // The client-side decode path is exercised in the UI; here the wire

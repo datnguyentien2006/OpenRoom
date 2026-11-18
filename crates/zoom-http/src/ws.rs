@@ -126,6 +126,18 @@ async fn member_loop(
         app.hub.unregister(&room_id, me_id.as_str());
         return;
     };
+    // The meeting clock's facts: when the room opened, when the server thinks
+    // it is, and whether the plan set an end. All three come from the server so
+    // a client cannot make a meeting look younger or longer than it is. A miss
+    // means the room went away between the lookups, so the seat is dropped
+    // rather than left attached to a room that no longer exists.
+    let (Some(started_at), Some((deadline, _, _))) =
+        (app.rooms.created_at(&room_id), app.rooms.schedule(&room_id))
+    else {
+        app.hub.unregister(&room_id, me_id.as_str());
+        return;
+    };
+    let now = crate::clock::now();
     let entry = roster_entry(me_id.as_str(), &me.name, me.role, me.media, me.host_muted);
     let joined = ServerMsg::Joined {
         room_id: room_id.clone(),
@@ -135,6 +147,9 @@ async fn member_loop(
             .map(|p| roster_entry(p.id.as_str(), &p.name, p.role, p.media, p.host_muted))
             .collect(),
         mute_mode: mute_mode.as_str().to_string(),
+        started_at: epoch_secs(started_at),
+        server_now: epoch_secs(now),
+        ends_at: deadline.map(epoch_secs),
     };
 
     let (mut sink, mut stream) = socket.split();
@@ -233,6 +248,14 @@ async fn member_loop(
     }
     app.hub.unregister(&room_id, me_id.as_str());
     app.media.drop_label(me_id.as_str());
+}
+
+/// Unix seconds, for the wire. A clock before the epoch is not a real clock, so
+/// it folds to 0 rather than panicking in a handler.
+fn epoch_secs(t: std::time::SystemTime) -> u64 {
+    t.duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 /// A `RoomError` as a WebSocket refusal is just the service's own error; the
