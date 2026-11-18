@@ -1,4 +1,4 @@
-// Gate 4 — audio, in both directions. Added after the manual pass found the
+﻿// Gate 4 â€” audio, in both directions. Added after the manual pass found the
 // call silent on real hardware while every existing assertion stayed green.
 //
 // Why the old gate was blind to it: `room.spec.ts` and `ridswitch.spec.ts`
@@ -10,18 +10,18 @@
 //
 // This spec asserts the whole chain, from both ends:
 //
-//   1. publisher  — its `outbound-rtp` audio is sending packets;
-//   2. SFU        — it received that audio and forwarded it to the subscriber
+//   1. publisher  â€” its `outbound-rtp` audio is sending packets;
+//   2. SFU        â€” it received that audio and forwarded it to the subscriber
 //                   (`per_pub.audio_frames`, `per_sub.sent_audio`);
-//   3. subscriber — `inbound-rtp` audio received packets AND decoded audio:
+//   3. subscriber â€” `inbound-rtp` audio received packets AND decoded audio:
 //                   `totalSamplesReceived` and `totalAudioEnergy` grow (energy
 //                   is accumulated from decoded samples, so it cannot move
 //                   without real audio arriving). Concealment stays bounded;
-//   4. playback   — a live, unmuted, unpaused, non-zero-volume element holds the
+//   4. playback   â€” a live, unmuted, unpaused, non-zero-volume element holds the
 //                   remote audio track.
 //
 // Freshly measured truth about (3): with no element holding the track, Chrome
-// does not decode at all — samples and energy stay at exactly 0 while packets
+// does not decode at all â€” samples and energy stay at exactly 0 while packets
 // keep arriving. So (3) plus (4) together are the real "audio works".
 //
 // The input is the checked-in 440 Hz fixture `web/e2e/fixtures/tone.wav`, played
@@ -75,10 +75,10 @@ const dump = (a: Side, b: Side, sfu: h.SfuStats) =>
 
 test("audio is decoded and played in BOTH directions (tone in, energy out)", async ({ browser }) => {
   const pair = await h.twoPersonRoom(browser);
-  const { alice, bob, aliceUser, bobUser } = pair;
+  const { alice, bob, aliceId, bobId } = pair;
 
   try {
-    // Settle first. At t≈0 the publishers are still registering with the SFU and
+    // Settle first. At tâ‰ˆ0 the publishers are still registering with the SFU and
     // `per_pub`/`per_sub` are a race, not a measurement (this bit the gate on its
     // first run: it read a stale session and reported 0 writes while audio was
     // demonstrably decoding).
@@ -90,10 +90,10 @@ test("audio is decoded and played in BOTH directions (tone in, energy out)", asy
           b: await snapshot(bob, "bob"),
         }),
         (s) =>
-          h.pubAudioFrames(s.sfu, aliceUser) > 0 &&
-          h.pubAudioFrames(s.sfu, bobUser) > 0 &&
-          h.subAudioWrites(s.sfu, aliceUser) > 0 &&
-          h.subAudioWrites(s.sfu, bobUser) > 0 &&
+          h.pubAudioFrames(s.sfu, aliceId) > 0 &&
+          h.pubAudioFrames(s.sfu, bobId) > 0 &&
+          h.subAudioWrites(s.sfu, aliceId) > 0 &&
+          h.subAudioWrites(s.sfu, bobId) > 0 &&
           s.a.packetsIn > 0 &&
           s.b.packetsIn > 0,
         30_000,
@@ -105,15 +105,15 @@ test("audio is decoded and played in BOTH directions (tone in, energy out)", asy
         );
       });
 
-    const sentA0 = h.subAudioWrites(settled.sfu, aliceUser);
-    const sentB0 = h.subAudioWrites(settled.sfu, bobUser);
+    const sentA0 = h.subAudioWrites(settled.sfu, aliceId);
+    const sentB0 = h.subAudioWrites(settled.sfu, bobId);
     const a0 = settled.a;
     const b0 = settled.b;
     console.log(
       `baseline: alice sent ${a0.packetsSent} pkts, received ${a0.packetsIn}, decoded ${a0.samples} samples ` +
         `(${a0.energy.toExponential(2)} energy); bob sent ${b0.packetsSent} pkts, received ${b0.packetsIn}, ` +
         `decoded ${b0.samples} samples (${b0.energy.toExponential(2)}); ` +
-        `sfu audio from alice=${h.pubAudioFrames(settled.sfu, aliceUser)} bob=${h.pubAudioFrames(settled.sfu, bobUser)}, ` +
+        `sfu audio from alice=${h.pubAudioFrames(settled.sfu, aliceId)} bob=${h.pubAudioFrames(settled.sfu, bobId)}, ` +
         `writes to alice=${sentA0} bob=${sentB0}`,
     );
 
@@ -141,10 +141,10 @@ test("audio is decoded and played in BOTH directions (tone in, energy out)", asy
       });
 
     const { a, b, sfu } = both;
-    const sentA1 = h.subAudioWrites(sfu, aliceUser);
-    const sentB1 = h.subAudioWrites(sfu, bobUser);
-    const pubA = h.pubAudioFrames(sfu, aliceUser);
-    const pubB = h.pubAudioFrames(sfu, bobUser);
+    const sentA1 = h.subAudioWrites(sfu, aliceId);
+    const sentB1 = h.subAudioWrites(sfu, bobId);
+    const pubA = h.pubAudioFrames(sfu, aliceId);
+    const pubB = h.pubAudioFrames(sfu, bobId);
 
     console.log(
       `after ${((a.samples - a0.samples) / SAMPLES_PER_SEC).toFixed(1)}s: ` +
@@ -197,7 +197,7 @@ test("audio is decoded and played in BOTH directions (tone in, energy out)", asy
     ).toBe(true);
 
     console.log(
-      `PASS: both directions — alice decoded ${a.samples - a0.samples} samples ` +
+      `PASS: both directions â€” alice decoded ${a.samples - a0.samples} samples ` +
         `(${((a.samples - a0.samples) / SAMPLES_PER_SEC).toFixed(1)}s) with energy ${a.energy.toExponential(2)}, ` +
         `bob decoded ${b.samples - b0.samples} samples with energy ${b.energy.toExponential(2)}; ` +
         `SFU wrote +${sentA1 - sentA0} / +${sentB1 - sentB0} audio frames; ` +
@@ -207,3 +207,4 @@ test("audio is decoded and played in BOTH directions (tone in, energy out)", asy
     await pair.close();
   }
 });
+

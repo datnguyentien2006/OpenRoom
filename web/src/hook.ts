@@ -1,4 +1,4 @@
-// The E2E driver hook: a read-only window into what this page actually did —
+﻿// The E2E driver hook: a read-only window into what this page actually did â€”
 // the same numbers the Phase-1 gates judge encoder/decoder health by. Nothing
 // here changes behaviour; it exists so a test can report facts, not hopes.
 //
@@ -9,7 +9,7 @@ import { getRoster } from "./screens/room";
 import { addTile, removeTile, setTileFlags, setTileLabel } from "./components/tile";
 
 export type RosterEntryView = {
-  user_id: string;
+  participant_id: string;
   name: string;
   role: string;
   mic_muted: boolean;
@@ -244,3 +244,4 @@ export function installHook(): void {
     tile: { addTile, setTileFlags, setTileLabel, removeTile },
   };
 }
+

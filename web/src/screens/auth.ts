@@ -21,12 +21,11 @@ export function initAuth(deps: AuthDeps): void {
   $("b-register").addEventListener("click", () => void submit("register", deps));
 }
 
-function validate(user: string, pass: string, name: string): string | null {
+function validate(user: string, pass: string): string | null {
   if (!user || !pass) return t("err.required");
   if (user.length < 3) return t("err.userIdMin");
   if (!USER_PATTERN.test(user)) return t("err.userIdPattern");
   if (pass.length < 8) return t("err.passwordMin");
-  if (name.length > 32) return t("err.nameTooLong");
   return null;
 }
 
@@ -34,9 +33,8 @@ async function submit(kind: "login" | "register", deps: AuthDeps): Promise<void>
   setError("auth-error", null);
   const user = $<HTMLInputElement>("f-user").value.trim();
   const pass = $<HTMLInputElement>("f-pass").value;
-  const name = $<HTMLInputElement>("f-name").value.trim();
 
-  const problem = validate(user, pass, name);
+  const problem = validate(user, pass);
   if (problem) {
     setError("auth-error", problem);
     return;
@@ -46,7 +44,9 @@ async function submit(kind: "login" | "register", deps: AuthDeps): Promise<void>
     const me = await api<Me>(`/api/${kind}`, {
       user_id: user,
       password: pass,
-      display_name: name,
+      // The account's display name is the user id unless the welcome screen is
+      // given a better one; the form no longer asks twice.
+      display_name: "",
     });
     deps.onAuthenticated(me);
   } catch (error) {

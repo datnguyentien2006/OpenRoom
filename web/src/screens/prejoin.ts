@@ -5,12 +5,14 @@
 // nothing is joined until the person chooses to. A failed capture is reported
 // and the join still works, as a receiver.
 
-import { byId, setText } from "../dom";
+import { byId, setError, setText } from "../dom";
 import { setIcon } from "../icons";
 import { t } from "../i18n";
 import { showView, goBack } from "../nav";
 import * as media from "../media";
 import { fillDeviceSelect, getPreferred, setPreferred } from "../devices";
+import { joinRoom } from "../api";
+import { credentialFor, getDisplayName, saveCredential } from "../session";
 
 export type PrejoinSession = { room: string; passcode: string };
 
@@ -20,14 +22,12 @@ let camOn = true;
 
 export const getPrejoinSession = (): PrejoinSession | null => session;
 
-export function initPrejoin(deps: { onJoin: () => void }): void {
+export function initPrejoin(deps: { onJoined: () => void }): void {
   byId("b-prejoin-back").addEventListener("click", () => {
     void closePrejoin();
   });
   byId("b-join-now").addEventListener("click", () => {
-    // Hand the stream to the meeting: the preview stops consuming it.
-    byId<HTMLVideoElement>("preview-video").srcObject = null;
-    deps.onJoin();
+    void joinNow(deps);
   });
   byId("p-mic").addEventListener("click", () => {
     micOn = !micOn;
@@ -53,9 +53,69 @@ export async function openPrejoin(room: string, passcode: string): Promise<void>
   session = { room, passcode };
   micOn = true;
   camOn = true;
+  setError("prejoin-error", null);
   setText("prejoin-room", room);
   showView("view-prejoin");
   await preview();
+}
+
+/**
+ * The join itself: POST for a credential, and only then hand over to the
+ * meeting. Doing it here rather than on the meeting's socket is what makes a
+ * wrong passcode, a locked room or a full meeting an answer on *this* screen —
+ * with the preview still running — instead of a socket that silently fails to
+ * open after the person has already committed.
+ *
+ * A tab that already holds a credential for this room (a refresh, a return
+ * from the share screen) presents it, so re-entering does not mint a second
+ * seat for the same person.
+ */
+async function joinNow(deps: { onJoined: () => void }): Promise<void> {
+  if (!session) return;
+  const button = byId<HTMLButtonElement>("b-join-now");
+  button.disabled = true;
+  byId("join-spinner").hidden = false;
+  setText("join-now-label", t("prejoin.joining"));
+  setError("prejoin-error", null);
+
+  const name = getDisplayName();
+  const held = credentialFor(session.room);
+  if (held) {
+    // This tab already holds a credential for this room, and a credential is a
+    // seat: the socket re-attaches it (ADR-0016). That covers the creator
+    // entering their own room, a return from the share screen, and a reload.
+    // Posting to join here would mint a *second* pair for the same person and
+    // leave the first seat behind with nobody on it.
+    enterMeeting(deps);
+    return;
+  }
+  try {
+    const issued = await joinRoom(session.room, {
+      display_name: name,
+      passcode: session.passcode,
+    });
+    saveCredential({
+      room_id: issued.room_id,
+      participant_id: issued.participant_id,
+      token: issued.token,
+      display_name: name,
+      passcode: session.passcode,
+    });
+  } catch (error) {
+    byId("join-spinner").hidden = true;
+    setText("join-now-label", t("prejoin.join"));
+    button.disabled = false;
+    setError("prejoin-error", (error as Error).message);
+    return;
+  }
+  enterMeeting(deps);
+}
+
+/** Hand the preview's stream over and show the meeting. */
+function enterMeeting(deps: { onJoined: () => void }): void {
+  // The preview stops consuming the stream: the meeting takes it over.
+  byId<HTMLVideoElement>("preview-video").srcObject = null;
+  deps.onJoined();
 }
 
 async function preview(): Promise<void> {
@@ -123,5 +183,5 @@ function paintToggle(
 async function closePrejoin(): Promise<void> {
   media.releaseStream();
   session = null;
-  goBack("view-lobby");
+  goBack("view-welcome");
 }

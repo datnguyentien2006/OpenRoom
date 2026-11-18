@@ -26,8 +26,13 @@ test("login over TLS from a non-localhost origin stores and uses the Secure cook
   const ctx = await browser.newContext();
   const page = await ctx.newPage();
   try {
+    const mode = await h.apiJson(page, "/api/mode");
+    test.skip(
+      (mode.json as { auth_mode?: string }).auth_mode !== "accounts",
+      "accounts mode only: run scripts/e2e.ps1 -Tls",
+    );
     const user = h.accountId("tlsuser");
-    await h.register(page, user, "password123");
+    await h.registerAccount(page, user, "password123");
 
     // 1. The cookie survives: /api/me is only 200 if the browser stored the
     //    Secure cookie and echoed it back over the same TLS connection.
@@ -49,7 +54,7 @@ test("login over TLS from a non-localhost origin stores and uses the Secure cook
     //    roster arrives with alice seated.
     const room = await h.createRoom(page);
     const ros = await h.poll(() => h.roster(page), (r) => r.length === 1, 20_000, "roster over wss");
-    expect(ros[0]?.user_id).toBe(user);
+    expect(ros[0]?.name).toBe(user);
 
     console.log(
       `PASS: ${origin} (room ${room}) — Secure+HttpOnly cookie stored, /api/me 200, wss roster 1`,

@@ -48,8 +48,125 @@
 
 <main id="main">
 
+  <!-- ============================ welcome ============================ -->
+  <!-- The first screen of an anonymous deployment: no account, two doors. -->
+  <section id="view-welcome" class="view">
+    <div class="welcome-hero">
+      <p class="eyebrow" data-i18n="welcome.eyebrow"></p>
+      <h1 id="welcome-title" tabindex="-1" data-i18n="welcome.title"></h1>
+      <p class="muted" data-i18n="welcome.subtitle"></p>
+      <label class="field field-name" for="f-name">
+        <span data-i18n="welcome.name"></span>
+        <input id="f-name" name="name" type="text" maxlength="64" required autocomplete="nickname"
+               data-i18n-placeholder="welcome.namePlaceholder" placeholder="Alex">
+      </label>
+    </div>
+
+    <div class="portal-grid">
+      <form id="create-form" class="card">
+        <h2 data-i18n="welcome.create.title"></h2>
+        <p class="section-note" data-i18n="welcome.create.note"></p>
+        <div class="field">
+          <div class="field-head">
+            <label for="f-new-room" data-i18n="welcome.roomId"></label>
+            <button type="button" id="b-random" class="link-btn" data-i18n="welcome.random"></button>
+          </div>
+          <input id="f-new-room" name="new-room" type="text" required autocomplete="off" spellcheck="false"
+                 data-i18n-placeholder="welcome.roomIdPlaceholder" placeholder="Rust-Sync#2026">
+          <p id="room-hint" class="hint"></p>
+        </div>
+        <label class="field" for="f-passcode">
+          <span data-i18n="welcome.passcode"></span>
+          <input id="f-passcode" name="passcode" type="text" autocomplete="off"
+                 data-i18n-placeholder="welcome.passcodePlaceholder" placeholder="optional">
+        </label>
+        <button type="submit" id="b-create" class="btn" data-i18n="welcome.create.button"></button>
+      </form>
+
+      <form id="join-form" class="card">
+        <h2 data-i18n="welcome.join.title"></h2>
+        <p class="section-note" data-i18n="welcome.join.note"></p>
+        <label class="field" for="f-room">
+          <span data-i18n="welcome.roomId"></span>
+          <input id="f-room" name="room" type="text" required autocomplete="off" spellcheck="false"
+                 data-i18n-placeholder="welcome.roomIdPlaceholder" placeholder="Rust-Sync#2026">
+        </label>
+        <label class="field" for="f-join-passcode">
+          <span data-i18n="welcome.passcode"></span>
+          <input id="f-join-passcode" name="join-passcode" type="text" autocomplete="off"
+                 data-i18n-placeholder="welcome.passcodePlaceholder" placeholder="optional">
+        </label>
+        <button type="submit" class="btn btn-secondary" data-i18n="welcome.join.button"></button>
+      </form>
+    </div>
+
+    <p id="welcome-error" class="error" role="alert" hidden></p>
+  </section>
+
+  <!-- ============================ share ============================ -->
+  <!-- What the host sees the moment the room exists: the credentials they
+       chose, an invitation link, and the same link as a QR code. -->
+  <section id="view-share" class="view" hidden>
+    <div class="welcome-hero">
+      <p class="eyebrow" data-i18n="share.eyebrow"></p>
+      <h1 id="share-title" tabindex="-1" data-i18n="share.title"></h1>
+      <p class="muted" data-i18n="share.subtitle"></p>
+    </div>
+
+    <div class="portal-grid">
+      <div class="card">
+        <h2 data-i18n="share.creds.title"></h2>
+        <div class="info-block">
+          <span class="info-label" data-i18n="share.roomId"></span>
+          <div class="info-row">
+            <code id="share-room"></code>
+            <button type="button" id="b-copy-room" class="btn btn-ghost" data-i18n="share.copy"></button>
+          </div>
+        </div>
+        <div class="info-block" id="pass-block">
+          <span class="info-label" data-i18n="share.passcode"></span>
+          <div class="info-row">
+            <code id="share-pass"></code>
+            <button type="button" id="b-copy-pass" class="btn btn-ghost" data-i18n="share.copy"></button>
+          </div>
+        </div>
+        <div class="info-block">
+          <span class="info-label" data-i18n="share.link"></span>
+          <div class="info-row">
+            <code id="share-link" class="ellipsis"></code>
+            <button type="button" id="b-copy-link" class="btn btn-ghost" data-i18n="share.copy"></button>
+          </div>
+        </div>
+        <p class="hint" data-i18n="share.linkNote"></p>
+        <p class="muted" id="share-host-line">
+          <span data-i18n="share.host"></span> <span id="share-host"></span>
+        </p>
+        <div class="row">
+          <button type="button" id="b-enter" class="btn" data-i18n="share.enter"></button>
+          <button type="button" id="b-share-back" class="btn btn-ghost" data-i18n="share.done"></button>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2 data-i18n="share.qr.title"></h2>
+        <div class="qr-frame">
+          <canvas id="share-qr" role="img" data-i18n-aria-label="share.qr.alt"></canvas>
+        </div>
+        <p class="hint" data-i18n="share.qr.note"></p>
+        <div class="row">
+          <button type="button" id="b-qr-download" class="btn btn-ghost" data-i18n="share.qr.download"></button>
+          <button type="button" id="b-qr-print" class="btn btn-ghost" data-i18n="share.qr.print"></button>
+        </div>
+      </div>
+    </div>
+
+    <p id="share-error" class="error" role="alert" hidden></p>
+  </section>
+
   <!-- ============================ auth ============================ -->
-  <section id="view-auth" class="view view-center">
+  <!-- Accounts mode only. An anonymous deployment never shows this section:
+       its /api/register and /api/login do not exist. -->
+  <section id="view-auth" class="view view-center" hidden>
     <div class="card card-narrow auth-card">
       <h1 id="auth-title" tabindex="-1" data-i18n="auth.title"></h1>
       <p class="muted" data-i18n="auth.subtitle"></p>
@@ -60,11 +177,6 @@
                  autocomplete="username" aria-describedby="u-hint">
         </label>
         <p id="u-hint" class="hint" data-i18n="auth.userHint"></p>
-        <label class="field" for="f-name">
-          <span data-i18n="auth.name"></span>
-          <input id="f-name" name="name" type="text" autocomplete="nickname"
-                 data-i18n-placeholder="auth.namePlaceholder" placeholder="optional">
-        </label>
         <label class="field" for="f-pass">
           <span data-i18n="auth.pass"></span>
           <input id="f-pass" name="pass" type="password" required
@@ -77,62 +189,6 @@
         </div>
         <p id="auth-error" class="error" role="alert" hidden></p>
       </form>
-    </div>
-  </section>
-
-  <!-- ============================ home ============================ -->
-  <section id="view-lobby" class="view" hidden>
-    <div class="home-grid">
-      <div class="card span-2">
-        <div class="row between">
-          <h1 id="lobby-title" tabindex="-1">
-            <span data-i18n="home.welcome"></span> <span id="who"></span>
-          </h1>
-        </div>
-        <p class="muted" data-i18n="home.subtitle"></p>
-      </div>
-
-      <div class="card">
-        <h2 data-i18n="home.create.title"></h2>
-        <p class="section-note" data-i18n="home.create.note"></p>
-        <form id="create-form">
-          <label class="field" for="f-passcode">
-            <span data-i18n="home.passcode"></span>
-            <input id="f-passcode" type="text" data-i18n-placeholder="home.passcodePlaceholder"
-                   placeholder="optional" autocomplete="off">
-          </label>
-          <button type="submit" class="btn" data-i18n="home.create.button"></button>
-        </form>
-      </div>
-
-      <div class="card">
-        <h2 data-i18n="home.join.title"></h2>
-        <p class="section-note" data-i18n="home.join.note"></p>
-        <form id="join-form">
-          <label class="field" for="f-room">
-            <span data-i18n="home.roomId"></span>
-            <input id="f-room" type="text" required autocomplete="off"
-                   data-i18n-placeholder="home.roomIdPlaceholder" placeholder="e.g. 1a2b-3c4d">
-          </label>
-          <label class="field" for="f-join-passcode">
-            <span data-i18n="home.joinPasscode"></span>
-            <input id="f-join-passcode" type="text" autocomplete="off"
-                   data-i18n-placeholder="home.passcodePlaceholder" placeholder="optional">
-          </label>
-          <button type="submit" class="btn" data-i18n="home.join.button"></button>
-        </form>
-      </div>
-
-      <div class="card span-2" id="my-rooms-card">
-        <h2>
-          <span data-i18n="home.rooms.title"></span>
-          <span class="badge notwired" data-i18n="common.notWired"></span>
-        </h2>
-        <p class="section-note" data-i18n="home.rooms.note"></p>
-        <p class="muted" id="my-rooms-empty" data-i18n="home.rooms.empty"></p>
-      </div>
-
-      <p id="lobby-error" class="error span-2" role="alert" hidden></p>
     </div>
   </section>
 
@@ -256,8 +312,8 @@
         <button type="button" id="b-cam" class="ctl" aria-pressed="false">
           <span data-icon="camera"></span><span class="ctl-label" id="b-cam-label"></span>
         </button>
-        <button type="button" id="b-share" class="ctl" disabled data-notwired data-i18n-title="common.notWired">
-          <span data-icon="share"></span><span class="ctl-label" data-i18n="room.share"></span>
+        <button type="button" id="b-share" class="ctl">
+          <span data-icon="share"></span><span class="ctl-label" data-i18n="room.invite"></span>
         </button>
         <span class="divider" aria-hidden="true"></span>
         <button type="button" id="b-people" class="ctl" aria-pressed="false">
@@ -358,6 +414,21 @@
     <div class="row end">
       <button type="button" id="b-remove-cancel" class="btn btn-secondary" data-i18n="common.cancel"></button>
       <button type="button" id="b-remove-confirm" class="btn btn-danger" data-i18n="room.removeConfirm"></button>
+    </div>
+  </div>
+</dialog>
+
+<!-- Invite: the same link and QR as the share screen, available in-meeting. -->
+<dialog id="dlg-invite" class="overlay" aria-labelledby="dlg-invite-title">
+  <div class="dialog-card">
+    <h2 id="dlg-invite-title" data-i18n="invite.title"></h2>
+    <div class="qr-frame small">
+      <canvas id="invite-qr" role="img" data-i18n-aria-label="share.qr.alt"></canvas>
+    </div>
+    <code id="invite-link" class="ellipsis"></code>
+    <div class="row end">
+      <button type="button" id="b-copy-invite" class="btn btn-secondary" data-i18n="invite.copy"></button>
+      <button type="button" id="b-invite-close" class="btn" data-i18n="common.close"></button>
     </div>
   </div>
 </dialog>

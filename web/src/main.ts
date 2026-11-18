@@ -11,12 +11,13 @@ import { applyI18n, getLang, setLang, type Lang } from "./i18n";
 import { hydrateIcons } from "./icons";
 import { initTheme, refreshThemeAffordance } from "./theme";
 import { toolbarKeys } from "./a11y";
-import { fetchMe, type Me } from "./api";
-import { setMe, setPendingRoom, takePendingRoom } from "./session";
+import { fetchMe, fetchMode, type Me } from "./api";
+import { setPendingJoin, takePendingJoin } from "./session";
 import { showView } from "./nav";
 import { installHook } from "./hook";
 import { initAuth } from "./screens/auth";
-import { initHome, renderHome } from "./screens/home";
+import { applyRoomIdRules, initWelcome, prefillJoin, renderWelcome } from "./screens/welcome";
+import { currentShare, initShare, openShare } from "./screens/share";
 import { getPrejoinSession, initPrejoin, openPrejoin } from "./screens/prejoin";
 import { enterRoom, initRoom } from "./screens/room";
 import { initSettings, openSettings } from "./screens/settings";
@@ -28,9 +29,27 @@ function boot(): void {
   initTheme();
   wireLanguage();
 
-  initAuth({ onAuthenticated: enterLobby });
-  initHome({ openPrejoin: (room, passcode) => void openPrejoin(room, passcode) });
-  initPrejoin({ onJoin: () => void joinFromPrejoin() });
+  initAuth({ onAuthenticated: enterWelcome });
+  initWelcome({
+    onCreated: (issued, passcode) => {
+      openShare(issued.room_id, passcode);
+      showView("view-share");
+    },
+    onJoin: (room, passcode) => void openPrejoin(room, passcode),
+  });
+  initShare({
+    onEnter: () => {
+      const share = currentShare();
+      if (share) void openPrejoin(share.room, share.passcode);
+    },
+    onDone: () => showView("view-welcome"),
+  });
+  initPrejoin({
+    onJoined: () => {
+      const session = getPrejoinSession();
+      if (session) void enterRoom(session.room);
+    },
+  });
   initRoom();
   initSettings();
 
@@ -42,7 +61,7 @@ function boot(): void {
   // Nothing below this line may attach a listener this page needs: the driver
   // waits for `__zr`, and that wait is what makes a click race-free.
   installHook();
-  void restoreSession();
+  void start();
 }
 
 /** The top-bar language select and the settings one are the same setting. */
@@ -59,34 +78,57 @@ function wireLanguage(): void {
   });
 }
 
-/** A `?room=` link asks to join a specific meeting; it survives sign-in. */
+/** A `#join=...` link asks to join a specific meeting. */
 function readLink(): void {
-  const params = new URLSearchParams(location.search);
-  const room = params.get("room")?.trim();
+  if (!location.hash) return;
+  const params = new URLSearchParams(location.hash.slice(1));
+  const room = params.get("join")?.trim();
   if (!room) return;
-  setPendingRoom({ room, passcode: params.get("passcode") ?? "" });
-  // Consumed: leaving the meeting must not re-join it on the next load.
-  history.replaceState(null, "", location.pathname);
+  setPendingJoin({ room, passcode: params.get("passcode") ?? "" });
+  // Consumed and removed: the passcode must not stay in the address bar, and a
+  // later reload must not silently re-join the meeting.
+  history.replaceState(null, "", location.pathname + location.search);
 }
 
-async function restoreSession(): Promise<void> {
-  const me = await fetchMe();
-  if (me) enterLobby(me);
-  else showView("view-auth");
+/**
+ * Choose the first screen from what the deployment says it is.
+ *
+ * Anonymous is the product: no account surface exists, so a `/api/me` probe
+ * would 404 and any code that read that as "signed out" would strand the page
+ * on a sign-in form that cannot work. Accounts mode keeps its sign-in screen,
+ * because there the account really is how a room gets created.
+ */
+async function start(): Promise<void> {
+  let anonymous = true;
+  try {
+    const mode = await fetchMode();
+    anonymous = mode.auth_mode !== "accounts";
+    document.body.dataset["authMode"] = mode.auth_mode;
+    applyRoomIdRules(mode.room_id);
+  } catch {
+    // The server is unreachable or older than this shell. Anonymous is the
+    // only flow that can work without a mode answer; a submit reports the
+    // real failure.
+  }
+
+  const pending = takePendingJoin();
+  if (!anonymous) {
+    const me = await fetchMe();
+    if (me) enterWelcome(me);
+    else showView("view-auth");
+  } else {
+    enterWelcome(null);
+  }
+  if (pending) {
+    // A link fills the form instead of skipping it: the person still has to
+    // say who they are, and a mistyped link gets a chance to be corrected.
+    prefillJoin(pending.room, pending.passcode);
+  }
 }
 
-function enterLobby(me: Me): void {
-  setMe(me);
-  renderHome(me);
-  showView("view-lobby");
-  const pending = takePendingRoom();
-  if (pending) void openPrejoin(pending.room, pending.passcode);
-}
-
-async function joinFromPrejoin(): Promise<void> {
-  const session = getPrejoinSession();
-  if (!session) return;
-  await enterRoom(session.room, session.passcode);
+function enterWelcome(me: Me | null): void {
+  renderWelcome(me?.display_name);
+  showView("view-welcome", { focus: false });
 }
 
 boot();

@@ -1,4 +1,4 @@
-// Gate 1 — two people, real UI, real Chrome, real encoders.
+﻿// Gate 1 â€” two people, real UI, real Chrome, real encoders.
 //
 // alice registers, creates a room, bob registers and joins by id. The verdict
 // is read from each page's own RTP counters and tile geometry: both encoded two
@@ -13,9 +13,9 @@ async function joinPair(browser: Browser): Promise<{ room: string; a: Page; b: P
   const a = await ctxA.newPage();
   const b = await ctxB.newPage();
 
-  await h.register(a, h.accountId("e2ea"), "password123");
+  await h.signIn(a, h.accountId("e2ea"));
   const room = await h.createRoom(a);
-  await h.register(b, h.accountId("e2eb"), "password456");
+  await h.signIn(b, h.accountId("e2eb"));
   await h.joinRoom(b, room);
 
   return {
@@ -57,7 +57,7 @@ test("two participants: both encode two rids and decode the other's video", asyn
       const remote = settled.tiles.filter((t) => t.id.startsWith("tile-remote") && t.w > 0);
       report[name] = {
         tiles: settled.tiles,
-        roster: ros.map((r) => `${r.user_id}/${r.role}`),
+        roster: ros.map((r) => `${r.name}/${r.role}`),
         encoded: settled.pub,
         decoded: settled.sub.video,
       };
@@ -67,7 +67,7 @@ test("two participants: both encode two rids and decode the other's video", asyn
       expect(ros.length, `${name}: roster size`).toBe(2);
       expect(sumEncoded(settled.pub), `${name}: encoded frames`).toBeGreaterThanOrEqual(100);
       expect(sumFrames(settled.sub), `${name}: decoded frames`).toBeGreaterThanOrEqual(50);
-      // Two simulcast encodings, by rid name — the SFU's layer vocabulary.
+      // Two simulcast encodings, by rid name â€” the SFU's layer vocabulary.
       const rids = settled.pub.map((p) => p.rid).sort();
       expect(rids, `${name}: simulcast rids`).toEqual(["h", "q"]);
     }
@@ -98,9 +98,9 @@ test("a window whose capture fails says so, stays in the room, and still receive
       Promise.reject(new DOMException("Could not start video source", "NotReadableError"));
   });
   try {
-    await h.register(a, h.accountId("e2ea"), "password123");
+    await h.signIn(a, h.accountId("e2ea"));
     const room = await h.createRoom(a);
-    await h.register(b, h.accountId("e2eb"), "password456");
+    await h.signIn(b, h.accountId("e2eb"));
     await h.joinRoom(b, room);
 
     // The degraded window: an explicit error, a usable room, the peer's video.
@@ -134,7 +134,7 @@ test("a window whose capture fails says so, stays in the room, and still receive
 
     // Alice: her own tile plus a placeholder for bob's m-line. A recvonly
     // m-line yields a live track at negotiation even when the peer publishes
-    // nothing, so the tile exists with no picture — what must NOT appear is a
+    // nothing, so the tile exists with no picture â€” what must NOT appear is a
     // phantom remote picture.
     await a.waitForTimeout(2_000);
     const aAfter = await h.tiles(a);

@@ -1,4 +1,4 @@
-// The state walk shared by the audit specs: it drives one browser session
+﻿// The state walk shared by the audit specs: it drives one browser session
 // through every screen and state the shell can be in, and hands each state to a
 // visitor (the screenshot spec writes an image, the axe spec analyses it).
 //
@@ -21,9 +21,9 @@ export const THEMES: Theme[] = ["light", "dark"];
 
 /** Ordered state ids and what each one shows (used by the screenshot index). */
 export const STATE_DESCRIPTIONS: Array<[string, string]> = [
-  ["auth", "Sign-in screen, first load"],
-  ["auth-error", "Sign-in with invalid input: inline validation error"],
-  ["home", "Home screen, signed in"],
+  ["welcome", "Welcome: start or join a meeting, no account"],
+  ["welcome-error", "Welcome with no name: inline validation error"],
+  ["share", "Share: the meeting ID, the invitation link and its QR code"],
   ["prejoin", "Pre-join: live preview, device choice, join"],
   ["prejoin-camera-off", "Pre-join with the camera toggled off"],
   ["prejoin-capture-failed", "Pre-join when capture cannot start"],
@@ -31,6 +31,7 @@ export const STATE_DESCRIPTIONS: Array<[string, string]> = [
   ["meeting-two", "Two participants, gallery layout"],
   ["meeting-speaker", "Two participants, speaker layout"],
   ["meeting-people", "Participants panel open over the stage"],
+  ["meeting-invite", "In-meeting invite: the link and its QR code"],
   ["meeting-more", "Overflow menu of controls that are not wired yet"],
   ["meeting-leave", "Leave confirmation"],
   ["meeting-capture-failed", "In a meeting without a local camera: the reason is shown"],
@@ -87,34 +88,36 @@ export async function walk(browser: Browser, vp: Viewport, theme: Theme, visit: 
   const d = await degraded.newPage();
 
   try {
-    // ---- auth ---------------------------------------------------------------
+    // ---- welcome ------------------------------------------------------------
     await h.openShell(a);
-    await expect(a.locator("#view-auth")).toBeVisible();
+    await expect(a.locator("#view-welcome")).toBeVisible();
     await settle(a);
-    await visit("auth", a);
+    await visit("welcome", a);
 
-    await a.fill("#f-user", "AB");
-    await a.fill("#f-pass", "short");
-    await a.click("#b-register");
-    await expect(a.locator("#auth-error")).toBeVisible();
+    // The one thing the first screen refuses: an anonymous person with no name.
+    await a.fill("#f-new-room", "Audit-Room#1");
+    await a.click("#b-create");
+    await expect(a.locator("#welcome-error")).toBeVisible();
     await settle(a);
-    await visit("auth-error", a);
+    await visit("welcome-error", a);
 
-    // ---- home ---------------------------------------------------------------
-    await a.fill("#f-user", h.accountId("audit"));
-    await a.fill("#f-pass", "password123");
+    // ---- share --------------------------------------------------------------
+    const room = `Demo-${h.accountId("sync")}#2026`;
     await a.fill("#f-name", "Audit Host");
-    await a.click("#b-register");
-    await expect(a.locator("#view-lobby")).toBeVisible();
+    await a.fill("#f-new-room", room);
+    await a.fill("#f-passcode", "Pass#99");
+    await a.click("#b-create");
+    await expect(a.locator("#view-share")).toBeVisible();
+    await expect(a.locator("#share-qr")).toBeVisible();
     await settle(a);
-    await visit("home", a);
+    await visit("share", a);
 
     // ---- pre-join -----------------------------------------------------------
-    await a.click("#create-form button");
+    await a.click("#b-enter");
     await expect(a.locator("#view-prejoin")).toBeVisible();
     await expect(a.locator("#b-join-now")).toBeEnabled();
-    const room = (await a.textContent("#prejoin-room"))?.trim() ?? "";
-    if (!room) throw new Error("pre-join opened with no room id");
+    const shown = (await a.textContent("#prejoin-room"))?.trim() ?? "";
+    if (!shown) throw new Error("pre-join opened with no room id");
     await settle(a);
     await visit("prejoin", a);
 
@@ -131,8 +134,8 @@ export async function walk(browser: Browser, vp: Viewport, theme: Theme, visit: 
     await visit("meeting-solo", a);
 
     // ---- meeting, two participants -----------------------------------------
-    await h.register(b, h.accountId("auditb"), "password456");
-    await h.joinRoom(b, room);
+    await h.signIn(b, h.accountId("auditb"));
+    await h.joinRoom(b, room, "Pass#99");
     await h.poll(
       () => h.tiles(a),
       (t) => t.length >= 2 && t.some((x) => x.id.startsWith("tile-remote") && x.w > 0),
@@ -153,6 +156,12 @@ export async function walk(browser: Browser, vp: Viewport, theme: Theme, visit: 
     await visit("meeting-people", a);
     await a.click("#b-close-people");
 
+    await a.click("#b-share");
+    await expect(a.locator("#dlg-invite")).toBeVisible();
+    await settle(a);
+    await visit("meeting-invite", a);
+    await a.click("#b-invite-close");
+
     await a.click("#b-more");
     await expect(a.locator("#dlg-more")).toBeVisible();
     await settle(a);
@@ -168,7 +177,7 @@ export async function walk(browser: Browser, vp: Viewport, theme: Theme, visit: 
     // ---- settings -----------------------------------------------------------
     await a.click("#b-leave");
     await a.click("#b-leave-confirm");
-    await expect(a.locator("#view-lobby")).toBeVisible();
+    await expect(a.locator("#view-welcome")).toBeVisible();
     await a.click("#b-settings");
     await expect(a.locator("#view-settings")).toBeVisible();
     await settle(a);
@@ -176,8 +185,11 @@ export async function walk(browser: Browser, vp: Viewport, theme: Theme, visit: 
     await a.click("#b-settings-back");
 
     // ---- degraded capture ---------------------------------------------------
-    await h.register(d, h.accountId("auditd"), "password789");
-    await d.click("#create-form button");
+    await h.signIn(d, h.accountId("auditd"));
+    await d.fill("#f-new-room", `Degraded-${h.accountId("cam")}`);
+    await d.click("#b-create");
+    await expect(d.locator("#view-share")).toBeVisible();
+    await d.click("#b-enter");
     await expect(d.locator("#view-prejoin")).toBeVisible();
     await expect(d.locator("#prejoin-error")).toBeVisible();
     await settle(d);
@@ -194,3 +206,4 @@ export async function walk(browser: Browser, vp: Viewport, theme: Theme, visit: 
     await degraded.close();
   }
 }
+

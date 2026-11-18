@@ -6,8 +6,9 @@ import { setView } from "./dom";
 import { focusHeading } from "./a11y";
 
 export const VIEWS = [
+  "view-welcome",
+  "view-share",
   "view-auth",
-  "view-lobby",
   "view-prejoin",
   "view-room",
   "view-settings",
@@ -16,13 +17,14 @@ export const VIEWS = [
 export type ViewId = (typeof VIEWS)[number];
 
 const HEADING: Partial<Record<ViewId, string>> = {
+  "view-welcome": "welcome-title",
+  "view-share": "share-title",
   "view-auth": "auth-title",
-  "view-lobby": "lobby-title",
   "view-prejoin": "prejoin-title",
   "view-settings": "settings-title",
 };
 
-let current: ViewId = "view-auth";
+let current: ViewId = "view-welcome";
 let previous: ViewId | null = null;
 
 export const currentView = (): ViewId => current;
@@ -43,7 +45,7 @@ export function showView(
   if (opts.focus !== false && heading) focusHeading(heading);
 }
 
-export function goBack(fallback: ViewId = "view-lobby"): void {
+export function goBack(fallback: ViewId = "view-welcome"): void {
   const target = previous && previous !== "view-settings" ? previous : fallback;
   previous = null;
   showView(target, { remember: false });

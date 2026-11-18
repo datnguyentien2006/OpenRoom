@@ -42,7 +42,7 @@ test("render cost: first paint, meeting (2 tiles), synthetic gallery 2 vs 25", a
       });
     };
     const isUp = () => {
-      const el = document.getElementById("view-lobby");
+      const el = document.getElementById("view-welcome");
       return !!el && !el.hidden;
     };
     // Two triggers for the same edge: the attribute mutation is exact, and the
@@ -63,7 +63,7 @@ test("render cost: first paint, meeting (2 tiles), synthetic gallery 2 vs 25", a
     requestAnimationFrame(poll);
   });
   const page = await ctx.newPage();
-  await h.register(page, h.accountId("perfa"), "password123");
+  await h.signIn(page, h.accountId("perfa"));
 
   const paint = await page.evaluate(() => {
     const nav = performance.getEntriesByType("navigation")[0] as PerformanceNavigationTiming | undefined;
@@ -82,7 +82,7 @@ test("render cost: first paint, meeting (2 tiles), synthetic gallery 2 vs 25", a
   const guestCtx = await browser.newContext({ viewport: { width: 1440, height: 900 } });
   const guest = await guestCtx.newPage();
   const room = await h.createRoom(page);
-  await h.register(guest, h.accountId("perfb"), "password456");
+  await h.signIn(guest, h.accountId("perfb"));
   await h.joinRoom(guest, room);
   await h.poll(() => h.tiles(page), (t) => t.length >= 2, 30_000, "two tiles");
 
@@ -180,16 +180,16 @@ test("render cost: first paint, meeting (2 tiles), synthetic gallery 2 vs 25", a
   lines.push(`| DOMContentLoaded | ${paint.dcl === null ? "—" : `${round(paint.dcl)} ms`} |`);
   lines.push(`| load | ${paint.load === null ? "—" : `${round(paint.load)} ms`} |`);
   lines.push(
-    `| home screen shown (\`#view-lobby\`) from navigation start | ${paint.lobby === null ? "—" : `${round(paint.lobby)} ms`} |`,
+    `| home screen shown (\`#view-welcome\`) from navigation start | ${paint.lobby === null ? "—" : `${round(paint.lobby)} ms`} |`,
   );
   lines.push(
     `| home screen shown → next painted frame | ${paint.lobbyPaint === null || paint.lobby === null ? "—" : `${round(paint.lobbyPaint - paint.lobby)} ms`} |`,
   );
   lines.push("");
   lines.push(
-    "The home screen is only reached after the register round-trip, so \"home shown from " +
-      "navigation start\" includes the server. FCP is the shell's own first paint (the auth " +
-      "card). These three numbers swing by several times between runs on this host depending on " +
+    "The welcome screen is in the shell's markup and needs no server round-trip, so \"welcome " +
+      "screen shown from navigation start\" is the bundle's own boot cost. FCP is the shell's " +
+      "first paint. These numbers swing by several times between runs on this host depending on " +
       "whether the bundle is in the OS cache (48 ms and 204 ms were both observed for FCP), so " +
       "read them as \"tens of milliseconds\", not as a benchmark.",
   );
