@@ -275,12 +275,14 @@ pub enum RoomState {
 }
 
 /// Why a room stopped. `Host` is deliberate, `Expired` is the server's
-/// deadline rule; keeping them apart is what lets a client tell "the host
-/// ended it" from "the plan's time ran out".
+/// deadline rule, `Idle` is the server releasing an ID nobody is using;
+/// keeping them apart is what lets a client tell "the host ended it" from
+/// "the plan's time ran out" from "everyone left for too long".
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum EndReason {
     Host,
     Expired,
+    Idle,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -373,6 +375,9 @@ pub struct Room {
     /// credential.
     created_by: Option<UserId>,
     ended_by: Option<EndReason>,
+    /// When the last seat left, or `None` while someone is seated. This is what
+    /// the service's idle rule reads before it releases an abandoned ID.
+    empty_since: Option<SystemTime>,
 }
 
 /// Everything needed to rebuild a room after a restart. A plain domain value:
@@ -399,6 +404,10 @@ pub struct RoomSnapshot {
     /// The account that created the room, when one did (accounts mode).
     pub created_by: Option<UserId>,
     pub ended_by: Option<EndReason>,
+    /// When the last seat left (`None` = someone is seated, or the store
+    /// predates the field). Persisted: an abandoned room must stay abandoned
+    /// across a restart, not get a fresh idle window.
+    pub empty_since: Option<SystemTime>,
 }
 
 /// The host's seat at creation: the public id, the credential digest and the
@@ -455,6 +464,7 @@ impl Room {
             removed: Vec::new(),
             created_by: None,
             ended_by: None,
+            empty_since: None,
         }
     }
 
@@ -623,6 +633,7 @@ impl Room {
             return Err(RoomError::IdentityInUse);
         }
         let role = if is_host { Role::Host } else { Role::Guest };
+        self.empty_since = None;
         self.participants.push(Participant {
             id,
             token,
@@ -635,7 +646,10 @@ impl Room {
         Ok(self.participants.last().expect("just pushed"))
     }
 
-    pub fn leave(&mut self, token: &TokenHash) -> Result<(), RoomError> {
+    /// Give up a seat. The last seat leaving marks the room empty, which is
+    /// what the service's idle rule counts from — a room nobody is in may not
+    /// hold its ID forever.
+    pub fn leave(&mut self, token: &TokenHash, now: SystemTime) -> Result<(), RoomError> {
         if self.state == RoomState::Ended {
             return Err(RoomError::RoomEnded);
         }
@@ -644,7 +658,15 @@ impl Room {
         if self.participants.len() == before {
             return Err(RoomError::NotJoined);
         }
+        if self.participants.is_empty() {
+            self.empty_since = Some(now);
+        }
         Ok(())
+    }
+
+    /// The instant the last seat left, if the room is empty.
+    pub fn empty_since(&self) -> Option<SystemTime> {
+        self.empty_since
     }
 
     /// Update one participant's presence state; only a member may do it.
@@ -895,6 +917,27 @@ impl Room {
         }
     }
 
+    /// The server's idle rule: a room nobody has been in for `idle` ends, so an
+    /// abandoned ID becomes available again. `idle` of zero means "never" —
+    /// the ID is then held until the deadline or the host ends the meeting.
+    ///
+    /// Idempotent, like `expire_if_due`: the ticker and the creation path may
+    /// both call it.
+    pub fn expire_if_idle(&mut self, now: SystemTime, idle: Duration) -> bool {
+        if self.state != RoomState::Active || idle.is_zero() {
+            return false;
+        }
+        let Some(empty_since) = self.empty_since else {
+            return false;
+        };
+        if now.duration_since(empty_since).unwrap_or(Duration::ZERO) >= idle {
+            self.state = RoomState::Ended;
+            self.ended_by = Some(EndReason::Idle);
+            return true;
+        }
+        false
+    }
+
     // -- persistence ---------------------------------------------------------
 
     pub fn snapshot(&self) -> RoomSnapshot {
@@ -913,6 +956,7 @@ impl Room {
             removed: self.removed.clone(),
             created_by: self.created_by.clone(),
             ended_by: self.ended_by,
+            empty_since: self.empty_since,
         }
     }
 
@@ -935,6 +979,7 @@ impl Room {
             removed: s.removed,
             created_by: s.created_by,
             ended_by: s.ended_by,
+            empty_since: s.empty_since,
         }
     }
 }
@@ -1282,7 +1327,7 @@ mod tests {
         let mut r = room();
         join(&mut r, "a", 102).unwrap();
         r.set_co_host(&hash("host"), &pid("a"), true).unwrap();
-        r.leave(&hash("a")).unwrap();
+        r.leave(&hash("a"), t(103)).unwrap();
         let back = r
             .join(
                 hash("a"),
@@ -1326,8 +1371,11 @@ mod tests {
             r.set_media_state(&hash("ghost"), MediaState::default()),
             Err(RoomError::NotJoined)
         );
-        r.leave(&hash("a")).unwrap();
-        assert!(matches!(r.leave(&hash("a")), Err(RoomError::NotJoined)));
+        r.leave(&hash("a"), t(104)).unwrap();
+        assert!(matches!(
+            r.leave(&hash("a"), t(104)),
+            Err(RoomError::NotJoined)
+        ));
     }
 
     #[test]
@@ -1411,6 +1459,37 @@ mod tests {
         assert_eq!(r.ended_by(), Some(EndReason::Expired));
     }
 
+    #[test]
+    fn an_abandoned_room_ends_after_the_idle_time_and_a_seated_one_does_not() {
+        let mut r = room();
+        join(&mut r, "guest", 110).unwrap();
+        // Seats present: the idle rule is about emptiness, not silence.
+        assert!(!r.expire_if_idle(t(10 * 3600), Duration::from_secs(3600)));
+        assert_eq!(r.empty_since(), None);
+
+        r.leave(&hash("host"), t(200)).unwrap();
+        r.leave(&hash("guest"), t(210)).unwrap();
+        assert_eq!(r.empty_since(), Some(t(210)));
+        assert!(
+            !r.expire_if_idle(t(210 + 3599), Duration::from_secs(3600)),
+            "one second short of the window"
+        );
+        assert!(r.expire_if_idle(t(210 + 3600), Duration::from_secs(3600)));
+        assert_eq!(r.ended_by(), Some(EndReason::Idle));
+        // Idempotent, and a zero window means "never".
+        assert!(!r.expire_if_idle(t(999_999), Duration::from_secs(3600)));
+
+        let mut never = room();
+        never.leave(&hash("host"), t(0)).unwrap();
+        assert!(!never.expire_if_idle(t(10_000_000), Duration::ZERO));
+
+        // Someone coming back clears the clock rather than inheriting it.
+        let mut back = room();
+        back.leave(&hash("host"), t(0)).unwrap();
+        join(&mut back, "host", 500).unwrap();
+        assert_eq!(back.empty_since(), None);
+    }
+
     // -- lock ---------------------------------------------------------------
 
     #[test]
@@ -1423,7 +1502,7 @@ mod tests {
             Err(RoomError::Locked)
         ));
         // The host may re-enter their own locked room (reconnect).
-        r.leave(&hash("host")).unwrap();
+        r.leave(&hash("host"), t(105)).unwrap();
         join(&mut r, "host", 105).unwrap();
         assert_eq!(r.role_of(&hash("host")), Some(Role::Host));
         // Unlocking reopens it.
@@ -1483,7 +1562,7 @@ mod tests {
         assert!(!r.participant(&pid("guest2")).unwrap().host_muted);
 
         // Leave and rejoin: fresh participant, the old host mute is gone.
-        r.leave(&hash("guest")).unwrap();
+        r.leave(&hash("guest"), t(110)).unwrap();
         join(&mut r, "guest", 110).unwrap();
         let p = r.participant(&pid("guest")).unwrap();
         assert!(!p.host_muted);

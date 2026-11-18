@@ -209,7 +209,11 @@ async fn member_loop(
     // the source of truth), then the hub, then the media session. A socket
     // that was removed mid-session already lost its seat, so this `leave` is
     // a no-op and must not be reported as a departure.
-    if app.rooms.leave(&room_id, &token).is_ok() {
+    if app
+        .rooms
+        .leave(&room_id, &token, crate::clock::now())
+        .is_ok()
+    {
         app.hub.broadcast(
             &room_id,
             Some(me_id.as_str()),

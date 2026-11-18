@@ -15,7 +15,7 @@ use serde::Deserialize;
 use zoom_app::auth::{AuthConfig, AuthService, JsonAccountStore, MemoryAccountStore};
 use zoom_app::entitle::EntitlementService;
 use zoom_app::hub::{Hub, ServerMsg};
-use zoom_app::rooms::{JsonRoomStore, RoomEvent, RoomService};
+use zoom_app::rooms::{JsonRoomStore, MemoryRoomStore, RoomEvent, RoomService};
 use zoom_domain::entitle::{Entitlements, Limits, Plan, PlanId};
 use zoom_http::App;
 
@@ -107,6 +107,21 @@ struct MeetingsCfg {
     /// What a host may type as a room ID. Absent = the documented defaults.
     #[serde(default)]
     room_id: RoomIdCfg,
+    /// Active rooms this process will hold. Absent = 1000. A process-wide
+    /// defence, not a plan rule (plans cap a person, this caps the box).
+    #[serde(default)]
+    max_active_rooms: Option<u32>,
+    /// How long a room with nobody in it keeps its ID; 0 = forever (only
+    /// ending or the deadline releases it). Absent = 3600.
+    #[serde(default)]
+    idle_timeout_secs: Option<u64>,
+    /// Per-address attempts per minute on the join form. 0 = unlimited.
+    /// Absent = 30.
+    #[serde(default)]
+    join_attempts_per_minute: Option<u32>,
+    /// Per-address room creations per minute. 0 = unlimited. Absent = 10.
+    #[serde(default)]
+    room_creations_per_minute: Option<u32>,
 }
 
 /// The room-ID policy (ADR-0019). Everything here is a product decision about
@@ -292,11 +307,26 @@ async fn serve(cfg: FileConfig) -> Result<(), String> {
 
     // Room state: the store decides whether a restart resumes the same
     // meetings (and therefore the same deadlines) or forgets them.
-    let rooms = match cfg.meetings.rooms.as_str() {
-        "" | "memory" => RoomService::new(),
-        path => RoomService::with_store(std::sync::Arc::new(JsonRoomStore::new(path)))
-            .map_err(|e| format!("rooms {path:?}: {e}"))?,
+    let service_limits = zoom_app::rooms::ServiceLimits {
+        max_active_rooms: cfg.meetings.max_active_rooms.unwrap_or(1000),
+        idle_timeout: Duration::from_secs(cfg.meetings.idle_timeout_secs.unwrap_or(3600)),
     };
+    let rooms = match cfg.meetings.rooms.as_str() {
+        "" | "memory" => RoomService::with_limits(
+            std::sync::Arc::new(MemoryRoomStore::default()),
+            service_limits,
+        )
+        .map_err(|e| format!("meetings.max_active_rooms: {e}"))?,
+        path => RoomService::with_limits(
+            std::sync::Arc::new(JsonRoomStore::new(path)),
+            service_limits,
+        )
+        .map_err(|e| format!("rooms {path:?}: {e}"))?,
+    };
+    let rate = zoom_http::ratelimit::RateLimiter::new(zoom_http::ratelimit::RateLimitConfig {
+        join_per_minute: cfg.meetings.join_attempts_per_minute.unwrap_or(30),
+        create_per_minute: cfg.meetings.room_creations_per_minute.unwrap_or(10),
+    });
 
     let app = Arc::new(App {
         auth: Arc::new(auth),
@@ -312,6 +342,7 @@ async fn serve(cfg: FileConfig) -> Result<(), String> {
             .room_id
             .policy()
             .map_err(|e| format!("meetings.room_id: {e}"))?,
+        rate,
     });
 
     // Say which surface this process has, once: an operator who restarts a
@@ -336,7 +367,7 @@ async fn serve(cfg: FileConfig) -> Result<(), String> {
                 .map_err(|e| format!("tls.cert {:?} / tls.key {:?}: {e}", tls.cert, tls.key))?;
             tracing::info!(cert = %tls.cert, "TLS on: https + wss");
             axum_server::bind_rustls(listen, config)
-                .serve(router.into_make_service())
+                .serve(router.into_make_service_with_connect_info::<std::net::SocketAddr>())
                 .await
                 .map_err(|e| format!("server: {e}"))?;
         }
@@ -354,9 +385,12 @@ async fn serve(cfg: FileConfig) -> Result<(), String> {
             let listener = tokio::net::TcpListener::bind(listen)
                 .await
                 .map_err(|e| format!("bind {listen}: {e}"))?;
-            axum::serve(listener, router)
-                .await
-                .map_err(|e| format!("server: {e}"))?;
+            axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await
+            .map_err(|e| format!("server: {e}"))?;
         }
     }
     Ok(())
@@ -411,4 +445,39 @@ fn spawn_meeting_clock(app: &Arc<App>, cfg: &MeetingsCfg) {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod config_tests {
+    use super::*;
+
+    #[test]
+    fn the_shipped_example_is_a_valid_configuration() {
+        // The example is a deployment document, not documentation prose: if it
+        // stops parsing, a new operator's first copy fails at startup.
+        let raw = include_str!("../../../zoomd.toml.example");
+        let cfg: FileConfig = toml::from_str(raw).expect("zoomd.toml.example must parse");
+        assert_eq!(cfg.meetings.auth_mode, "anonymous");
+        assert_eq!(cfg.meetings.max_active_rooms, Some(1000));
+        assert_eq!(cfg.meetings.idle_timeout_secs, Some(3600));
+        assert_eq!(cfg.meetings.join_attempts_per_minute, Some(30));
+        assert_eq!(cfg.meetings.room_creations_per_minute, Some(10));
+    }
+
+    #[test]
+    fn a_meetings_section_from_before_these_keys_still_starts() {
+        // Every field added for ADR-0019/0020 is optional: a deployment file
+        // written before them must load and mean the documented default.
+        let cfg: MeetingsCfg =
+            toml::from_str("tick_period_secs = 30\nexpiry_warning_secs = 600").unwrap();
+        assert_eq!(cfg.auth_mode, "");
+        assert_eq!(cfg.max_active_rooms, None);
+        assert_eq!(cfg.idle_timeout_secs, None);
+        assert_eq!(cfg.join_attempts_per_minute, None);
+        assert_eq!(cfg.room_creations_per_minute, None);
+        assert_eq!(
+            cfg.room_id.policy().unwrap(),
+            zoom_domain::room::RoomIdPolicy::default()
+        );
+    }
 }

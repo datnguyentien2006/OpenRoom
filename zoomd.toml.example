@@ -36,6 +36,28 @@ expiry_warning_secs = 600
 # enforce a deadline it no longer knows) or a path to the JSON store, which is
 # restored at start with its original creation times and deadlines.
 rooms = "memory"
+# Identity: "anonymous" (the product, ADR-0019) or "accounts". Anonymous means
+# no account surface exists (register/login/logout/me are 404) and a created
+# room uses the default plan below. Accounts means creating a room needs a
+# session and the creator's plan applies. Joining never needs an account.
+# Optional; absent = "anonymous".
+auth_mode = "anonymous"
+# What a host may type as a room ID. Optional; absent = the documented
+# defaults (4..64 characters, any printable character except format controls).
+# [meetings.room_id]
+# min_len = 4
+# max_len = 64
+# require_all_classes = false
+# How many live rooms this process will hold. A deployment limit, not a plan
+# rule: 0 is a configuration error, not "unlimited". Optional; absent = 1000.
+max_active_rooms = 1000
+# How long a room with nobody in it keeps its ID, in seconds. 0 = never (only
+# ending or the deadline releases it). Optional; absent = 3600.
+idle_timeout_secs = 3600
+# Per-address limits, per minute. Joins count every attempt, successful or not.
+# 0 = unlimited. Optional; absent = 30 and 10.
+join_attempts_per_minute = 30
+room_creations_per_minute = 10
 
 # Plans: the product's capacity rules. Ids are arbitrary strings; grants and
 # default must name a defined plan or zoomd refuses to start.

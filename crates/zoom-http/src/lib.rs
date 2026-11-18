@@ -12,6 +12,7 @@
 
 pub mod api;
 pub mod clock;
+pub mod ratelimit;
 pub mod staticfiles;
 pub mod ws;
 
@@ -75,6 +76,8 @@ pub struct App {
     pub auth_mode: AuthMode,
     /// What a host may type as a room ID.
     pub room_id_policy: RoomIdPolicy,
+    /// Per-address limits on the two endpoints that mint state.
+    pub rate: ratelimit::RateLimiter,
 }
 
 pub type AppShared = Arc<App>;
