@@ -19,6 +19,8 @@ crate docs already cite).
 | [0016](0016-seat-is-membership-restart-reattach.md) | A seat is the membership: crash restarts re-attach, leaves give up | accepted |
 | [0017](0017-removed-member-rejoin.md) | A removed member may not rejoin; removal is for the meeting's lifetime | accepted |
 | [0018](0018-host-mute-mode.md) | A host mute is per-meeting: allow self-unmute by default, strict on request | accepted |
+| [0019](0019-anonymous-identity-and-host-chosen-ids.md) | Identity is a participant credential; the host chooses the room ID; anonymous by default | accepted |
+| [0020](0020-deployment-limits.md) | Deployment limits: live-room ceiling, idle release, per-address attempt windows | accepted |
 
 Evidence: the SFU numbers behind 0009 are in
 [`../perf/s1-sfu-spike.md`](../perf/s1-sfu-spike.md); the per-packet cost and the

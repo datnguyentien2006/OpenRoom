@@ -118,7 +118,35 @@ would actually be published.
   in a release binary. The tests that need a bent clock (the zoomd restart
   lab's overdue scenario) move under the feature.
 
-## 9. Sequence
+## 9. Abuse controls that exist and the ones that do not
+
+What ships (ADR-0020): a per-process live-room ceiling (`max_active_rooms`,
+default 1000), idle release (`idle_timeout_secs`), and per-address attempt
+windows on the two endpoints that mint state (30 joins/min, 10 creates/min,
+429 + `Retry-After`). None of these is a defence against a real attacker:
+
+- **The windows are per peer address, in memory, and per process.** Everyone
+  behind one NAT shares a bucket; a botnet has more addresses than buckets; two
+  processes on one box do not share a count. This is a speed bump against
+  guessing and scripted creation.
+- **No trusted-proxy support.** The address is the connection's peer address;
+  `X-Forwarded-For` is deliberately not read. Behind a reverse proxy every
+  request looks like the proxy's address and the limit becomes global. A public
+  deployment needs an explicit proxy allow-list, not an unconditional header read.
+- **No DDoS or egress accounting.** Connection limits, concurrency per address,
+  egress caps at the edge and a rate limit that survives a restart all belong to
+  the layer that terminates TLS, not to this loop.
+- **Removal is per credential in anonymous mode** (ADR-0017 amendment): a
+  removed participant who discards their token rejoins as a new person. A public
+  deployment must decide between accounts and a host-held ban list keyed by
+  something the client cannot mint.
+
+**Decision needed:** before a public release, put a real edge in front of
+`zoomd` (TLS, connection and rate limits, egress accounting) and record which
+proxy addresses are trusted. Until then the limits here are honesty about the
+box's capacity, not a security claim.
+
+## 10. Sequence
 
 1. Decide 2, 3, 4, 5 (they are content decisions, not chores).
 2. Apply the redactions and the rename if chosen.

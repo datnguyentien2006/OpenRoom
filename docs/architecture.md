@@ -97,12 +97,26 @@ service with a lifecycle, not a value. The rebuild keeps the lifecycle explicit
 per-participant media state, and admission rules that refuse in the states where
 they make no sense. The controller/state split appears as `Room` (policy) versus
 `Participant` (per-person state); the *rules* live in the domain type, not in
-the HTTP handler.
+the HTTP handler. The host types the room ID (normalised, bounded, refused when
+live); the ID is the product's namespace, so its release and reuse are rules,
+not bookkeeping (ADR-0019, ADR-0020).
 
-**Accounts and sessions (`zoom-domain::user`, `zoom-app::auth`).** Passwords are
+**Identity (`zoom-domain::participant`).** A participant is a credential pair
+minted at join: a public `ParticipantId` that appears in the roster and a secret
+`ParticipantToken` that proves the seat. The store keeps only the token's
+SHA-256 digest, and the host role is carried by the credential, not by the
+public id — a broadcast id cannot be used to impersonate anyone (ADR-0019). The
+default deployment is **anonymous**: no account is needed to create or join a
+meeting, and the account routes are absent (404), not merely unchecked.
+
+**Accounts and sessions (`zoom-domain::user`, `zoom-app::auth`).** Kept
+compiled and tested behind `[meetings] auth_mode = "accounts"`. Passwords are
 Argon2 hashes, compared in constant time; a `User::to_public()` style projection
 means a peer learns a display name and a user id and nothing else — no email, no
-hash. Sessions are server-side and referenced by an opaque cookie token.
+hash. Sessions are server-side and referenced by an opaque cookie token. In
+accounts mode the creator's plan and live-room quota apply; in anonymous mode a
+deployment default plan applies and the box's own ceiling bounds the process
+(ADR-0020).
 
 **Media (`zoom-media::sfu`).** `libzVideoApp`/`libviper`/`libmcm` motivated a real
 media plane rather than a state machine. The SFU is payload-level forwarding:
