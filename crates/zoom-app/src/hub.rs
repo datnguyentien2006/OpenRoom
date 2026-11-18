@@ -20,7 +20,7 @@ use tokio::sync::mpsc;
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct RosterEntry {
-    pub user_id: String,
+    pub participant_id: String,
     pub name: String,
     /// "host" | "guest"
     pub role: String,
@@ -60,10 +60,10 @@ pub enum ServerMsg {
         entry: RosterEntry,
     },
     PeerLeft {
-        user_id: String,
+        participant_id: String,
     },
     MediaState {
-        user_id: String,
+        participant_id: String,
         mic_muted: bool,
         camera_off: bool,
         /// The mic is down because a host forced it (ADR-0018). `mic_muted`
@@ -77,7 +77,7 @@ pub enum ServerMsg {
     },
     /// A participant's role changed (host transfer, co-host appointment).
     RoleChanged {
-        user_id: String,
+        participant_id: String,
         /// "host" | "cohost" | "guest"
         role: String,
     },
@@ -116,18 +116,23 @@ impl Hub {
     }
 
     /// Register a member's sink for a room. Duplicate registration for the
-    /// same user replaces the old sink (a reconnecting client wins).
-    pub fn register(&self, room_id: &str, user_id: &str, tx: mpsc::UnboundedSender<ServerMsg>) {
+    /// same participant replaces the old sink (a reconnecting client wins).
+    pub fn register(
+        &self,
+        room_id: &str,
+        participant_id: &str,
+        tx: mpsc::UnboundedSender<ServerMsg>,
+    ) {
         let mut rooms = self.rooms.lock().unwrap();
         let room = rooms.entry(room_id.to_string()).or_default();
-        room.members.retain(|(u, _)| u != user_id);
-        room.members.push((user_id.to_string(), tx));
+        room.members.retain(|(u, _)| u != participant_id);
+        room.members.push((participant_id.to_string(), tx));
     }
 
-    pub fn unregister(&self, room_id: &str, user_id: &str) {
+    pub fn unregister(&self, room_id: &str, participant_id: &str) {
         let mut rooms = self.rooms.lock().unwrap();
         if let Some(room) = rooms.get_mut(room_id) {
-            room.members.retain(|(u, _)| u != user_id);
+            room.members.retain(|(u, _)| u != participant_id);
             if room.members.is_empty() {
                 rooms.remove(room_id);
             }
@@ -139,8 +144,8 @@ impl Hub {
     pub fn broadcast(&self, room_id: &str, except: Option<&str>, msg: ServerMsg) {
         let rooms = self.rooms.lock().unwrap();
         if let Some(room) = rooms.get(room_id) {
-            for (user, tx) in &room.members {
-                if Some(user.as_str()) == except {
+            for (participant, tx) in &room.members {
+                if Some(participant.as_str()) == except {
                     continue;
                 }
                 // A failed send means the socket died; the receiver end of the
@@ -158,12 +163,12 @@ impl Hub {
     /// One member's channel, if they still have a live sink. Returns false
     /// when they are not connected (a moderation action on someone whose
     /// socket just died is not an error).
-    pub fn send_to(&self, room_id: &str, user_id: &str, msg: ServerMsg) -> bool {
+    pub fn send_to(&self, room_id: &str, participant_id: &str, msg: ServerMsg) -> bool {
         let rooms = self.rooms.lock().unwrap();
         let Some(room) = rooms.get(room_id) else {
             return false;
         };
-        match room.members.iter().find(|(u, _)| u == user_id) {
+        match room.members.iter().find(|(u, _)| u == participant_id) {
             Some((_, tx)) => tx.send(msg).is_ok(),
             None => false,
         }
@@ -236,7 +241,7 @@ mod tests {
         let msg = ServerMsg::Joined {
             room_id: "r".into(),
             you: RosterEntry {
-                user_id: "a".into(),
+                participant_id: "a".into(),
                 name: "Alice".into(),
                 role: "host".into(),
                 mic_muted: false,

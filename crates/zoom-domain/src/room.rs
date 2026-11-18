@@ -27,6 +27,7 @@ use std::time::{Duration, SystemTime};
 use unicode_normalization::UnicodeNormalization;
 
 use crate::entitle::Limits;
+use crate::participant::{ParticipantId, TokenHash};
 use crate::user::{DisplayName, PasswordHash, UserId};
 
 #[derive(Clone, Debug)]
@@ -170,9 +171,19 @@ impl std::fmt::Display for InvalidRoomId {
 impl std::error::Error for InvalidRoomId {}
 
 /// A person inside a room.
+///
+/// Membership is keyed by the *digest* of the credential the person holds
+/// ([`Participant::token`]), never by the public id: the id is what everyone
+/// sees, the digest is what proves the seat is yours. See
+/// [`crate::participant`] for why those are two different values.
 #[derive(Clone, Debug)]
 pub struct Participant {
-    pub user: UserId,
+    /// The public label: in rosters, in events, and the target a moderator
+    /// names. Knowing it grants nothing.
+    pub id: ParticipantId,
+    /// SHA-256 of the bearer token. This is what the room remembers across a
+    /// restart; the token itself is never stored.
+    pub token: TokenHash,
     pub name: DisplayName,
     pub role: Role,
     /// Media *presence* state — what the roster shows. The media plane
@@ -292,6 +303,10 @@ pub enum RoomError {
     },
     /// The target of a moderation action is not in this room.
     NoSuchParticipant,
+    /// Two different credentials claim the same public id. The server mints
+    /// ids, so this is an invariant guard rather than a path a client can
+    /// reach; it refuses instead of quietly listing one id twice.
+    IdentityInUse,
     /// This user was removed from the room by the host and may not return
     /// unless the host allows it back (ADR-0017).
     Removed,
@@ -308,6 +323,7 @@ impl std::fmt::Display for RoomError {
             Self::Refused => f.write_str("admission refused"),
             Self::NotPermitted { action } => write!(f, "not permitted: {action}"),
             Self::NoSuchParticipant => f.write_str("no such participant"),
+            Self::IdentityInUse => f.write_str("participant id is already seated"),
             Self::Removed => f.write_str("removed from this room by the host"),
         }
     }
@@ -315,10 +331,24 @@ impl std::fmt::Display for RoomError {
 
 impl std::error::Error for RoomError {}
 
+/// One removal (ADR-0017): the public id is what the host names when allowing
+/// the person back, the digest is what re-entry is refused by. Both are kept
+/// because the seat is gone by the time anyone asks — the digest cannot be
+/// looked up from the id any more.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Removal {
+    pub id: ParticipantId,
+    pub token: TokenHash,
+}
+
 #[derive(Debug)]
 pub struct Room {
     id: RoomId,
-    host: UserId,
+    /// The host's public id — the label the roster and the events carry.
+    host: ParticipantId,
+    /// The host's credential digest. The Host *role* is decided by this and
+    /// nothing else; `host` is broadcast to every member and must not.
+    host_token: TokenHash,
     /// Argon2 PHC hash of the join passcode, `None` = open room.
     passcode: Option<PasswordHash>,
     participants: Vec<Participant>,
@@ -336,7 +366,12 @@ pub struct Room {
     locked: bool,
     /// Members the host removed (ADR-0017): refused re-entry until the host
     /// allows them back. Dies with the room; not a ban on the account.
-    removed: Vec<UserId>,
+    removed: Vec<Removal>,
+    /// The account that created the room, when there was one (accounts mode).
+    /// The live-room quota is per creator, so it is room state that must
+    /// survive a restart — but it is *not* the host's identity, which is the
+    /// credential.
+    created_by: Option<UserId>,
     ended_by: Option<EndReason>,
 }
 
@@ -345,7 +380,9 @@ pub struct Room {
 #[derive(Clone, Debug)]
 pub struct RoomSnapshot {
     pub id: RoomId,
-    pub host: UserId,
+    /// The host's public id (a label; the credential digest is `host_token`).
+    pub host: ParticipantId,
+    pub host_token: TokenHash,
     pub passcode: Option<PasswordHash>,
     pub participants: Vec<Participant>,
     pub state: RoomState,
@@ -358,24 +395,57 @@ pub struct RoomSnapshot {
     pub mute_mode: MuteMode,
     pub locked: bool,
     /// Members removed by the host (ADR-0017), persisted with the room.
-    pub removed: Vec<UserId>,
+    pub removed: Vec<Removal>,
+    /// The account that created the room, when one did (accounts mode).
+    pub created_by: Option<UserId>,
     pub ended_by: Option<EndReason>,
 }
 
+/// The host's seat at creation: the public id, the credential digest and the
+/// name they typed. Grouped because they are one person — and because a
+/// constructor that takes them apart is a constructor with too many strings
+/// to get in the wrong order.
+pub struct HostSeat {
+    pub id: ParticipantId,
+    pub token: TokenHash,
+    pub name: DisplayName,
+}
+
 impl Room {
+    /// Create a room and seat its host.
+    ///
+    /// The host is a participant from the first instant: they created the
+    /// meeting, they hold its key, and a room with no host seat is a room
+    /// nobody can manage until the first socket arrives. Their seat counts
+    /// against the cap like every other person's.
     pub fn create(
         id: RoomId,
-        host: UserId,
+        host: HostSeat,
         passcode: Option<PasswordHash>,
         limits: &Limits,
         mute_mode: MuteMode,
         now: SystemTime,
     ) -> Self {
+        let HostSeat {
+            id: host_id,
+            token: host_token,
+            name: host_name,
+        } = host;
+        let seated_host = Participant {
+            id: host_id.clone(),
+            token: host_token,
+            name: host_name,
+            role: Role::Host,
+            media: MediaState::default(),
+            host_muted: false,
+            joined_at: now,
+        };
         Self {
             id,
-            host,
+            host: host_id,
+            host_token: seated_host.token,
             passcode,
-            participants: Vec::new(),
+            participants: vec![seated_host],
             state: RoomState::Active,
             created_at: now,
             deadline: limits.max_meeting_duration.and_then(|d| now.checked_add(d)),
@@ -383,15 +453,28 @@ impl Room {
             mute_mode,
             locked: false,
             removed: Vec::new(),
+            created_by: None,
             ended_by: None,
         }
+    }
+
+    /// The account that created this room, when the deployment had accounts
+    /// (the live-room quota is per creator).
+    pub fn created_by(&self) -> Option<&UserId> {
+        self.created_by.as_ref()
+    }
+
+    /// Set once, by the service that created the room. Not part of admission,
+    /// so it is a setter rather than a `create` argument.
+    pub fn set_created_by(&mut self, account: Option<UserId>) {
+        self.created_by = account;
     }
 
     pub fn id(&self) -> &RoomId {
         &self.id
     }
 
-    pub fn host(&self) -> &UserId {
+    pub fn host(&self) -> &ParticipantId {
         &self.host
     }
 
@@ -443,25 +526,55 @@ impl Room {
         self.passcode.as_ref()
     }
 
+    /// Whether this credential is tombstoned (ADR-0017). Used on the path that
+    /// issues a new credential, before there is a seat to ask about.
+    pub fn is_removed(&self, token: &TokenHash) -> bool {
+        self.removed.iter().any(|r| &r.token == token)
+    }
+
+    /// Whether this credential is the host's. Used for the one rule that
+    /// distinguishes new people from the keyholder on a locked room.
+    pub fn is_host_token(&self, token: &TokenHash) -> bool {
+        &self.host_token == token
+    }
+
     pub fn participants(&self) -> &[Participant] {
         &self.participants
     }
 
-    pub fn participant(&self, user: &UserId) -> Option<&Participant> {
-        self.participants.iter().find(|p| &p.user == user)
+    pub fn participant(&self, id: &ParticipantId) -> Option<&Participant> {
+        self.participants.iter().find(|p| &p.id == id)
     }
 
-    pub fn role_of(&self, user: &UserId) -> Option<Role> {
-        self.participant(user).map(|p| p.role)
+    /// The seat a credential holds, if any.
+    pub fn participant_by_token(&self, token: &TokenHash) -> Option<&Participant> {
+        self.participants.iter().find(|p| &p.token == token)
+    }
+
+    /// What this credential may do. The host's credential is the host even
+    /// between reconnects — the room remembers its key, not just the socket —
+    /// and every other role comes from the seat it occupies. The public id
+    /// plays no part: it is broadcast, this is not.
+    pub fn role_of(&self, token: &TokenHash) -> Option<Role> {
+        if *token == self.host_token {
+            return Some(Role::Host);
+        }
+        self.participant_by_token(token).map(|p| p.role)
     }
 
     /// Admission. `ok_passcode` says zoom-app verified the presented passcode
     /// (or the room is open). There are no limits here on purpose: the cap is
     /// the meeting's own, fixed at creation (ADR-0015), so a joiner's plan
     /// cannot be mis-read as an invitation to overfill someone else's room.
+    ///
+    /// `id` is only used for a *new* guest seat — the server mints it. A
+    /// credential that is already seated re-attaches to its own seat with the
+    /// id it was given then, and the host's credential always lands on the
+    /// room's host seat, so no presented id can adopt an existing one.
     pub fn join(
         &mut self,
-        user: UserId,
+        token: TokenHash,
+        id: ParticipantId,
         name: DisplayName,
         ok_passcode: PasscodeVerified,
         now: SystemTime,
@@ -480,18 +593,20 @@ impl Room {
         // second view onto the same seat. It is not a dupe and not a fresh
         // join: the lock below is about *new* people, and this person is not
         // new.
-        if let Some(i) = self.participants.iter().position(|p| p.user == user) {
+        if let Some(i) = self.participants.iter().position(|p| p.token == token) {
             return Ok(&self.participants[i]);
         }
         // A removed member is refused before every other check: no passcode,
         // lock state or seat count re-admits them — only the host's explicit
-        // allow-back clears it (ADR-0017).
-        if self.removed.iter().any(|r| r == &user) {
+        // allow-back clears it (ADR-0017). The tombstone holds the digest,
+        // which is what a rejoining client still presents.
+        if self.removed.iter().any(|r| r.token == token) {
             return Err(RoomError::Removed);
         }
+        let is_host = token == self.host_token;
         // A lock is about *new* people. The host keeps the key to their own
         // room, which is what makes lock-then-reconnect survivable.
-        if self.locked && user != self.host {
+        if self.locked && !is_host {
             return Err(RoomError::Locked);
         }
         if self.passcode.is_some() && !ok_passcode_is_true(&ok_passcode) {
@@ -500,13 +615,17 @@ impl Room {
         if self.participants.len() as u32 >= self.cap {
             return Err(RoomError::RoomFull { cap: self.cap });
         }
-        let role = if user == self.host {
-            Role::Host
-        } else {
-            Role::Guest
-        };
+        // The host returns to the room's own host seat; a guest takes the id
+        // it was issued. Either way the id must be free: two seats under one
+        // public label would make a moderation target ambiguous.
+        let id = if is_host { self.host.clone() } else { id };
+        if self.participants.iter().any(|p| p.id == id) {
+            return Err(RoomError::IdentityInUse);
+        }
+        let role = if is_host { Role::Host } else { Role::Guest };
         self.participants.push(Participant {
-            user,
+            id,
+            token,
             name,
             role,
             media: MediaState::default(),
@@ -516,12 +635,12 @@ impl Room {
         Ok(self.participants.last().expect("just pushed"))
     }
 
-    pub fn leave(&mut self, user: &UserId) -> Result<(), RoomError> {
+    pub fn leave(&mut self, token: &TokenHash) -> Result<(), RoomError> {
         if self.state == RoomState::Ended {
             return Err(RoomError::RoomEnded);
         }
         let before = self.participants.len();
-        self.participants.retain(|p| &p.user != user);
+        self.participants.retain(|p| &p.token != token);
         if self.participants.len() == before {
             return Err(RoomError::NotJoined);
         }
@@ -533,9 +652,13 @@ impl Room {
     /// themselves by claiming otherwise — the mic part is forced down until
     /// they leave and rejoin. Under `MuteMode::Allow` their unmute is
     /// accepted and clears the host-mute flag (ADR-0018).
-    pub fn set_media_state(&mut self, user: &UserId, media: MediaState) -> Result<(), RoomError> {
+    pub fn set_media_state(
+        &mut self,
+        token: &TokenHash,
+        media: MediaState,
+    ) -> Result<(), RoomError> {
         let mode = self.mute_mode;
-        match self.participants.iter_mut().find(|p| &p.user == user) {
+        match self.participants.iter_mut().find(|p| &p.token == token) {
             Some(p) => {
                 let mut media = media;
                 if p.host_muted && !media.mic_muted {
@@ -562,16 +685,21 @@ impl Room {
     /// | co-host        |  no  |   no    |  yes  |
     /// | guest          |  no  |   no    |  no   |
     ///
-    /// "No" for host→host covers only the host targeting themselves: there is
-    /// exactly one host, and a host who wants to leave hands over first.
+    /// The actor is a credential digest, the target a public id — the one the
+    /// roster broadcasts. "No" for host→host covers only the host targeting
+    /// themselves: there is exactly one host, and a host who wants to leave
+    /// hands over first.
     fn may_moderate(
         &self,
-        by: &UserId,
-        target: &UserId,
+        by: &TokenHash,
+        target: &ParticipantId,
         action: &'static str,
     ) -> Result<(), RoomError> {
         let actor = self.role_of(by).ok_or(RoomError::NotJoined)?;
-        let target_role = self.role_of(target).ok_or(RoomError::NoSuchParticipant)?;
+        let target_role = self
+            .participant(target)
+            .map(|p| p.role)
+            .ok_or(RoomError::NoSuchParticipant)?;
         let allowed = match actor {
             Role::Host => !target_role.is_host(),
             Role::CoHost => target_role == Role::Guest,
@@ -585,7 +713,7 @@ impl Room {
     }
 
     /// Lock or unlock the room. Host and co-host may; a guest may not.
-    pub fn set_locked(&mut self, by: &UserId, locked: bool) -> Result<(), RoomError> {
+    pub fn set_locked(&mut self, by: &TokenHash, locked: bool) -> Result<(), RoomError> {
         if self.state == RoomState::Ended {
             return Err(RoomError::RoomEnded);
         }
@@ -600,7 +728,7 @@ impl Room {
     /// the participant's own later updates cannot raise it again (`host_muted`
     /// gates `set_media_state`); the audio itself is silenced by the
     /// media-plane gate this state drives.
-    pub fn mute(&mut self, by: &UserId, target: &UserId) -> Result<(), RoomError> {
+    pub fn mute(&mut self, by: &TokenHash, target: &ParticipantId) -> Result<(), RoomError> {
         if self.state == RoomState::Ended {
             return Err(RoomError::RoomEnded);
         }
@@ -608,32 +736,44 @@ impl Room {
         let p = self
             .participants
             .iter_mut()
-            .find(|p| &p.user == target)
+            .find(|p| &p.id == target)
             .expect("may_moderate proved the target exists");
         p.media.mic_muted = true;
         p.host_muted = true;
         Ok(())
     }
 
-    /// Remove another participant from the room. The seat ends and the user
+    /// Remove another participant from the room. The seat ends and the person
     /// is tombstoned: rejoin is refused until the host allows them back
-    /// (ADR-0017).
-    pub fn remove(&mut self, by: &UserId, target: &UserId) -> Result<(), RoomError> {
+    /// (ADR-0017). The tombstone keeps the seat's public id (what allow-back
+    /// names) and its credential digest (what a rejoin presents).
+    pub fn remove(&mut self, by: &TokenHash, target: &ParticipantId) -> Result<(), RoomError> {
         if self.state == RoomState::Ended {
             return Err(RoomError::RoomEnded);
         }
         self.may_moderate(by, target, "remove")?;
-        self.participants.retain(|p| &p.user != target);
-        if !self.removed.contains(target) {
-            self.removed.push(target.clone());
+        let i = self
+            .participants
+            .iter()
+            .position(|p| &p.id == target)
+            .expect("may_moderate proved the target exists");
+        let gone = self.participants.remove(i);
+        if !self.removed.iter().any(|r| r.token == gone.token) {
+            self.removed.push(Removal {
+                id: gone.id,
+                token: gone.token,
+            });
         }
         Ok(())
     }
 
-    /// Host-only. Clear a removal so the user can join again. The target need
+    /// Host-only. Clear a removal so the person can join again. The target need
     /// not be seated (they are not — that is the point); the host role is
     /// checked directly because `may_moderate` reasons about seated targets.
-    pub fn allow_back(&mut self, by: &UserId, target: &UserId) -> Result<(), RoomError> {
+    ///
+    /// The cleared entry is gone for good: the next join mints a new
+    /// credential, and that is the one the room will hold.
+    pub fn allow_back(&mut self, by: &TokenHash, target: &ParticipantId) -> Result<(), RoomError> {
         if self.state == RoomState::Ended {
             return Err(RoomError::RoomEnded);
         }
@@ -642,7 +782,7 @@ impl Room {
                 action: "allow back",
             });
         }
-        match self.removed.iter().position(|r| r == target) {
+        match self.removed.iter().position(|r| &r.id == target) {
             Some(i) => {
                 self.removed.remove(i);
                 Ok(())
@@ -652,8 +792,14 @@ impl Room {
     }
 
     /// Hand the meeting over. Host only; the previous host becomes a co-host
-    /// so the handover does not strip them of the controls mid-meeting.
-    pub fn transfer_host(&mut self, by: &UserId, target: &UserId) -> Result<(), RoomError> {
+    /// so the handover does not strip them of the controls mid-meeting — and
+    /// the host *credential* moves with the role, or the old key would still
+    /// open the room.
+    pub fn transfer_host(
+        &mut self,
+        by: &TokenHash,
+        target: &ParticipantId,
+    ) -> Result<(), RoomError> {
         if self.state == RoomState::Ended {
             return Err(RoomError::RoomEnded);
         }
@@ -662,19 +808,24 @@ impl Room {
                 action: "transfer host",
             });
         }
-        if by == target || self.role_of(target).is_none() {
+        let target_token = self
+            .participant(target)
+            .map(|p| p.token)
+            .ok_or(RoomError::NoSuchParticipant)?;
+        if &target_token == by {
             return Err(RoomError::NotPermitted {
                 action: "transfer host",
             });
         }
         for p in &mut self.participants {
-            if &p.user == by {
+            if &p.token == by {
                 p.role = Role::CoHost;
-            } else if &p.user == target {
+            } else if p.token == target_token {
                 p.role = Role::Host;
             }
         }
         self.host = target.clone();
+        self.host_token = target_token;
         Ok(())
     }
 
@@ -682,8 +833,8 @@ impl Room {
     /// themselves and no one can appoint the host.
     pub fn set_co_host(
         &mut self,
-        by: &UserId,
-        target: &UserId,
+        by: &TokenHash,
+        target: &ParticipantId,
         co_host: bool,
     ) -> Result<(), RoomError> {
         if self.state == RoomState::Ended {
@@ -694,8 +845,11 @@ impl Room {
                 action: "appoint co-host",
             });
         }
-        let target_role = self.role_of(target).ok_or(RoomError::NoSuchParticipant)?;
-        if by == target || target_role.is_host() {
+        let target_role = self
+            .participant(target)
+            .map(|p| p.role)
+            .ok_or(RoomError::NoSuchParticipant)?;
+        if target_role.is_host() {
             return Err(RoomError::NotPermitted {
                 action: "appoint co-host",
             });
@@ -703,7 +857,7 @@ impl Room {
         let p = self
             .participants
             .iter_mut()
-            .find(|p| &p.user == target)
+            .find(|p| &p.id == target)
             .expect("role lookup proved the target exists");
         p.role = if co_host { Role::CoHost } else { Role::Guest };
         Ok(())
@@ -713,11 +867,11 @@ impl Room {
 
     /// Ending is final and idempotent-hostile: a second end is an error, not a
     /// silent success, so a caller that ends twice has a bug worth seeing.
-    pub fn end(&mut self, by: &UserId) -> Result<(), RoomError> {
+    pub fn end(&mut self, by: &TokenHash) -> Result<(), RoomError> {
         if self.state == RoomState::Ended {
             return Err(RoomError::RoomEnded);
         }
-        if &self.host != by {
+        if self.role_of(by) != Some(Role::Host) {
             return Err(RoomError::Refused);
         }
         self.state = RoomState::Ended;
@@ -747,6 +901,7 @@ impl Room {
         RoomSnapshot {
             id: self.id.clone(),
             host: self.host.clone(),
+            host_token: self.host_token,
             passcode: self.passcode.clone(),
             participants: self.participants.clone(),
             state: self.state,
@@ -756,6 +911,7 @@ impl Room {
             mute_mode: self.mute_mode,
             locked: self.locked,
             removed: self.removed.clone(),
+            created_by: self.created_by.clone(),
             ended_by: self.ended_by,
         }
     }
@@ -767,6 +923,7 @@ impl Room {
         Self {
             id: s.id,
             host: s.host,
+            host_token: s.host_token,
             passcode: s.passcode,
             participants: s.participants,
             state: s.state,
@@ -776,6 +933,7 @@ impl Room {
             mute_mode: s.mute_mode,
             locked: s.locked,
             removed: s.removed,
+            created_by: s.created_by,
             ended_by: s.ended_by,
         }
     }
@@ -791,6 +949,7 @@ fn ok_passcode_is_true(_ok: &PasscodeVerified) -> bool {
 mod tests {
     use super::*;
     use crate::entitle::Limits;
+    use crate::participant::ParticipantToken;
 
     // -- room ID policy --------------------------------------------------------
 
@@ -880,6 +1039,26 @@ mod tests {
         );
     }
 
+    // -- identity ------------------------------------------------------------
+
+    /// A deterministic credential for a named test participant: the hex of the
+    /// name, padded past the 16-character minimum the type enforces.
+    fn tok(who: &str) -> ParticipantToken {
+        let mut s: String = who.bytes().map(|b| format!("{b:02x}")).collect();
+        while s.len() < 16 {
+            s.push('0');
+        }
+        ParticipantToken::new(s).expect("test token")
+    }
+
+    fn pid(who: &str) -> ParticipantId {
+        ParticipantId::new(format!("pid-{who}"))
+    }
+
+    fn hash(who: &str) -> TokenHash {
+        tok(who).hash()
+    }
+
     fn limits(cap: u32) -> Limits {
         Limits {
             max_room_participants: cap,
@@ -900,23 +1079,43 @@ mod tests {
         SystemTime::UNIX_EPOCH + Duration::from_secs(secs)
     }
 
+    fn create(
+        id: &str,
+        host: &str,
+        passcode: Option<PasswordHash>,
+        limits: &Limits,
+        mute_mode: MuteMode,
+        at: u64,
+    ) -> Room {
+        Room::create(
+            RoomId::new(id),
+            HostSeat {
+                id: pid(host),
+                token: hash(host),
+                name: DisplayName::new(host).unwrap(),
+            },
+            passcode,
+            limits,
+            mute_mode,
+            t(at),
+        )
+    }
+
     fn room() -> Room {
         // Strict, explicitly: allow is the product default (ADR-0018), and a
         // test that does not care about the mode must not quietly inherit it
         // — the mute tests below are about the strict rule.
-        Room::create(
-            RoomId::new("r1"),
-            UserId::new("host"),
-            None,
-            &limits(10),
-            MuteMode::Strict,
-            t(100),
-        )
+        create("r1", "host", None, &limits(10), MuteMode::Strict, 100)
     }
 
     fn join(r: &mut Room, who: &str, at: u64) -> Result<(), RoomError> {
+        join_as(r, who, &format!("pid-{who}"), at)
+    }
+
+    fn join_as(r: &mut Room, who: &str, public_id: &str, at: u64) -> Result<(), RoomError> {
         r.join(
-            UserId::new(who),
+            hash(who),
+            ParticipantId::new(public_id),
             DisplayName::new(who).unwrap(),
             PasscodeVerified,
             t(at),
@@ -925,11 +1124,74 @@ mod tests {
     }
 
     fn seated() -> Room {
+        // The host is seated by `create`; these are the two guests.
         let mut r = room();
-        join(&mut r, "host", 101).unwrap();
         join(&mut r, "guest", 102).unwrap();
         join(&mut r, "guest2", 103).unwrap();
         r
+    }
+
+    #[test]
+    fn the_host_is_seated_by_creation_and_never_by_the_same_id_twice() {
+        let r = room();
+        assert_eq!(r.participants().len(), 1);
+        assert_eq!(r.role_of(&hash("host")), Some(Role::Host));
+        assert_eq!(r.participant(&pid("host")).unwrap().role, Role::Host);
+    }
+
+    #[test]
+    fn the_host_role_is_the_credential_not_the_public_id() {
+        let mut r = room();
+        let guest = tok("guest");
+        r.join(
+            guest.hash(),
+            pid("guest"),
+            DisplayName::new("g").unwrap(),
+            PasscodeVerified,
+            t(102),
+        )
+        .unwrap();
+
+        // Everybody in the room can read the host's public id. None of them
+        // can act as the host with it.
+        assert_eq!(r.role_of(&guest.hash()), Some(Role::Guest));
+        assert_eq!(
+            r.set_locked(&guest.hash(), true),
+            Err(RoomError::NotPermitted { action: "lock" })
+        );
+        assert_eq!(r.end(&guest.hash()), Err(RoomError::Refused));
+
+        // Nor can a new credential adopt the host's public id: one label, one
+        // seat.
+        let other = tok("other");
+        assert!(matches!(
+            r.join(
+                other.hash(),
+                pid("host"),
+                DisplayName::new("x").unwrap(),
+                PasscodeVerified,
+                t(103)
+            ),
+            Err(RoomError::IdentityInUse)
+        ));
+        // And an unknown credential has no role at all.
+        assert_eq!(r.role_of(&other.hash()), None);
+    }
+
+    #[test]
+    fn room_state_holds_digests_and_never_the_token() {
+        let mut r = room();
+        join(&mut r, "guest", 102).unwrap();
+        let secret = tok("guest").expose().to_string();
+        // The room's own `Debug` is what a log line or a failing assertion
+        // prints. The credential must not be reachable from it.
+        let rendered = format!("{r:?}");
+        assert!(
+            !rendered.contains(&secret),
+            "the plaintext token must not exist in room state"
+        );
+        // The digest does, because that is what the store keeps.
+        assert!(rendered.contains(&hash("guest").to_hex()));
     }
 
     #[test]
@@ -938,15 +1200,7 @@ mod tests {
         // asserted the joiner's plan set the cap — the rule ADR-0015 reverses.
         // The cap is the creator's: a 2-seat host's room refuses the 3rd
         // person, and the same code with a 100-seat host refuses the 101st.
-        let mut small = Room::create(
-            RoomId::new("small"),
-            UserId::new("host"),
-            None,
-            &limits(2),
-            MuteMode::Strict,
-            t(100),
-        );
-        join(&mut small, "host", 101).unwrap();
+        let mut small = create("small", "host", None, &limits(2), MuteMode::Strict, 100);
         join(&mut small, "a", 102).unwrap();
         assert!(matches!(
             join(&mut small, "b", 103),
@@ -954,19 +1208,11 @@ mod tests {
         ));
         assert_eq!(small.cap(), 2);
 
-        let mut big = Room::create(
-            RoomId::new("big"),
-            UserId::new("host"),
-            None,
-            &limits(100),
-            MuteMode::Strict,
-            t(100),
-        );
-        join(&mut big, "host", 101).unwrap();
+        let mut big = create("big", "host", None, &limits(100), MuteMode::Strict, 100);
         for i in 0..99 {
             join(&mut big, &format!("u{i}"), 102).unwrap();
         }
-        // Seat 100 is the last one; there is no seat 101.
+        // Seats 1..=100 are the host's and the 99 guests'; there is no 101st.
         assert!(matches!(
             join(&mut big, "u100", 103),
             Err(RoomError::RoomFull { cap: 100 })
@@ -980,20 +1226,11 @@ mod tests {
         // is host at the moment. Handing the meeting to a guest with a
         // different plan cannot resize the room, because nothing re-reads a
         // plan after creation — but the test pins it anyway.
-        let mut r = Room::create(
-            RoomId::new("r"),
-            UserId::new("host"),
-            None,
-            &limits(2),
-            MuteMode::Strict,
-            t(100),
-        );
-        join(&mut r, "host", 101).unwrap();
+        let mut r = create("r", "host", None, &limits(2), MuteMode::Strict, 100);
         join(&mut r, "a", 102).unwrap();
-        r.transfer_host(&UserId::new("host"), &UserId::new("a"))
-            .unwrap();
+        r.transfer_host(&hash("host"), &pid("a")).unwrap();
         assert_eq!(r.cap(), 2);
-        assert_eq!(r.host().as_str(), "a");
+        assert_eq!(r.host(), &pid("a"));
         assert!(matches!(
             join(&mut r, "b", 103),
             Err(RoomError::RoomFull { cap: 2 })
@@ -1001,50 +1238,27 @@ mod tests {
     }
 
     #[test]
-    fn host_role_is_the_creator_and_only_the_creator() {
-        let mut r = room();
-        r.join(
-            UserId::new("host"),
-            DisplayName::new("host").unwrap(),
-            PasscodeVerified,
-            t(101),
-        )
-        .unwrap();
-        r.join(
-            UserId::new("g"),
-            DisplayName::new("g").unwrap(),
-            PasscodeVerified,
-            t(102),
-        )
-        .unwrap();
-        assert_eq!(
-            r.participant(&UserId::new("host")).unwrap().role,
-            Role::Host
-        );
-        assert_eq!(r.participant(&UserId::new("g")).unwrap().role, Role::Guest);
-    }
-
-    #[test]
     fn join_twice_re_attaches_to_the_untouched_seat() {
         let mut r = room();
-        join(&mut r, "host", 101).unwrap();
         join(&mut r, "a", 102).unwrap();
         // The seat changes after the first join: muted by the host, appointed
         // co-host.
-        r.mute(&UserId::new("host"), &UserId::new("a")).unwrap();
-        r.set_co_host(&UserId::new("host"), &UserId::new("a"), true)
-            .unwrap();
+        r.mute(&hash("host"), &pid("a")).unwrap();
+        r.set_co_host(&hash("host"), &pid("a"), true).unwrap();
 
         // The second join is a re-attach: no dupe seat, and none of that
-        // changed.
+        // changed. A presented id that differs is ignored — the credential
+        // decides which seat is yours.
         let again = r
             .join(
-                UserId::new("a"),
+                hash("a"),
+                pid("someone-else"),
                 DisplayName::new("a").unwrap(),
                 PasscodeVerified,
                 t(103),
             )
             .unwrap();
+        assert_eq!(again.id, pid("a"), "the credential, not the presented id");
         let role = again.role;
         let mic = again.media.mic_muted;
         let host_muted = again.host_muted;
@@ -1066,14 +1280,13 @@ mod tests {
         // re-attaching — the appointment and the host mute ended with the
         // leave.
         let mut r = room();
-        join(&mut r, "host", 101).unwrap();
         join(&mut r, "a", 102).unwrap();
-        r.set_co_host(&UserId::new("host"), &UserId::new("a"), true)
-            .unwrap();
-        r.leave(&UserId::new("a")).unwrap();
+        r.set_co_host(&hash("host"), &pid("a"), true).unwrap();
+        r.leave(&hash("a")).unwrap();
         let back = r
             .join(
-                UserId::new("a"),
+                hash("a"),
+                pid("a"),
                 DisplayName::new("a").unwrap(),
                 PasscodeVerified,
                 t(103),
@@ -1092,59 +1305,45 @@ mod tests {
         // integration-tested in zoom-app where the verifier lives.
         let mut r = room();
         assert!(!r.has_passcode());
-        r.join(
-            UserId::new("a"),
-            DisplayName::new("a").unwrap(),
-            PasscodeVerified,
-            t(1),
-        )
-        .unwrap();
-        assert_eq!(r.participants().len(), 1);
+        join(&mut r, "a", 1).unwrap();
+        assert_eq!(r.participants().len(), 2, "the host is already seated");
     }
 
     #[test]
     fn leave_then_state_updates_only_for_members() {
         let mut r = room();
-        r.join(
-            UserId::new("a"),
-            DisplayName::new("a").unwrap(),
-            PasscodeVerified,
-            t(1),
-        )
-        .unwrap();
+        join(&mut r, "a", 1).unwrap();
         r.set_media_state(
-            &UserId::new("a"),
+            &hash("a"),
             MediaState {
                 mic_muted: true,
                 camera_off: false,
             },
         )
         .unwrap();
-        assert!(r.participant(&UserId::new("a")).unwrap().media.mic_muted);
+        assert!(r.participant(&pid("a")).unwrap().media.mic_muted);
         assert_eq!(
-            r.set_media_state(&UserId::new("ghost"), MediaState::default()),
+            r.set_media_state(&hash("ghost"), MediaState::default()),
             Err(RoomError::NotJoined)
         );
-        r.leave(&UserId::new("a")).unwrap();
-        assert!(matches!(
-            r.leave(&UserId::new("a")),
-            Err(RoomError::NotJoined)
-        ));
+        r.leave(&hash("a")).unwrap();
+        assert!(matches!(r.leave(&hash("a")), Err(RoomError::NotJoined)));
     }
 
     #[test]
     fn end_is_final_and_host_only() {
         let mut r = room();
-        assert_eq!(r.end(&UserId::new("intruder")), Err(RoomError::Refused));
-        r.end(&UserId::new("host")).unwrap();
+        assert_eq!(r.end(&hash("intruder")), Err(RoomError::Refused));
+        r.end(&hash("host")).unwrap();
         assert_eq!(r.state(), RoomState::Ended);
         assert_eq!(r.ended_by(), Some(EndReason::Host));
-        assert_eq!(r.end(&UserId::new("host")), Err(RoomError::RoomEnded));
+        assert_eq!(r.end(&hash("host")), Err(RoomError::RoomEnded));
         let mut r2 = room();
-        r2.end(&UserId::new("host")).unwrap();
+        r2.end(&hash("host")).unwrap();
         assert!(matches!(
             r2.join(
-                UserId::new("a"),
+                hash("a"),
+                pid("a"),
                 DisplayName::new("a").unwrap(),
                 PasscodeVerified,
                 t(2)
@@ -1155,13 +1354,13 @@ mod tests {
 
     #[test]
     fn passcode_hash_is_carried_not_created() {
-        let r = Room::create(
-            RoomId::new("r2"),
-            UserId::new("h"),
+        let r = create(
+            "r2",
+            "h",
             Some(PasswordHash::from_phc("$argon2id$fake")),
             &limits(10),
             MuteMode::Strict,
-            t(1),
+            1,
         );
         assert!(r.has_passcode());
         assert!(r.passcode_hash().is_some());
@@ -1171,13 +1370,13 @@ mod tests {
 
     #[test]
     fn the_deadline_is_fixed_at_creation_from_the_creators_plan() {
-        let r = Room::create(
-            RoomId::new("r"),
-            UserId::new("h"),
+        let r = create(
+            "r",
+            "h",
             None,
             &timed_limits(10, 30 * 3600),
             MuteMode::Strict,
-            t(1_000),
+            1_000,
         );
         assert_eq!(r.deadline(), Some(t(1_000 + 30 * 3600)));
         assert_eq!(
@@ -1192,14 +1391,7 @@ mod tests {
 
     #[test]
     fn time_left_floors_at_zero_and_expiry_is_idempotent() {
-        let mut r = Room::create(
-            RoomId::new("r"),
-            UserId::new("h"),
-            None,
-            &timed_limits(10, 60),
-            MuteMode::Strict,
-            t(0),
-        );
+        let mut r = create("r", "h", None, &timed_limits(10, 60), MuteMode::Strict, 0);
         assert_eq!(r.time_left(t(120)), Some(Duration::ZERO));
         assert!(!r.expire_if_due(t(59)), "not yet");
         assert!(r.expire_if_due(t(60)), "at the deadline");
@@ -1210,14 +1402,7 @@ mod tests {
 
     #[test]
     fn a_join_between_ticks_cannot_enter_an_overdue_room() {
-        let mut r = Room::create(
-            RoomId::new("r"),
-            UserId::new("h"),
-            None,
-            &timed_limits(10, 60),
-            MuteMode::Strict,
-            t(0),
-        );
+        let mut r = create("r", "h", None, &timed_limits(10, 60), MuteMode::Strict, 0);
         // No ticker has run: the admission path itself must refuse.
         assert!(matches!(
             join(&mut r, "late", 61),
@@ -1231,33 +1416,33 @@ mod tests {
     #[test]
     fn lock_blocks_new_people_but_not_the_host() {
         let mut r = seated();
-        r.set_locked(&UserId::new("host"), true).unwrap();
+        r.set_locked(&hash("host"), true).unwrap();
         assert!(r.locked());
         assert!(matches!(
             join(&mut r, "newcomer", 104),
             Err(RoomError::Locked)
         ));
         // The host may re-enter their own locked room (reconnect).
-        r.leave(&UserId::new("host")).unwrap();
+        r.leave(&hash("host")).unwrap();
         join(&mut r, "host", 105).unwrap();
+        assert_eq!(r.role_of(&hash("host")), Some(Role::Host));
         // Unlocking reopens it.
-        r.set_locked(&UserId::new("host"), false).unwrap();
+        r.set_locked(&hash("host"), false).unwrap();
         join(&mut r, "newcomer", 106).unwrap();
     }
 
     #[test]
     fn lock_is_host_or_co_host_only() {
         let mut r = seated();
-        r.set_co_host(&UserId::new("host"), &UserId::new("guest"), true)
-            .unwrap();
-        r.set_locked(&UserId::new("guest"), true).unwrap();
+        r.set_co_host(&hash("host"), &pid("guest"), true).unwrap();
+        r.set_locked(&hash("guest"), true).unwrap();
         assert!(r.locked());
         assert_eq!(
-            r.set_locked(&UserId::new("guest2"), false),
+            r.set_locked(&hash("guest2"), false),
             Err(RoomError::NotPermitted { action: "lock" })
         );
         assert_eq!(
-            r.set_locked(&UserId::new("stranger"), false),
+            r.set_locked(&hash("stranger"), false),
             Err(RoomError::NotPermitted { action: "lock" })
         );
     }
@@ -1271,36 +1456,36 @@ mod tests {
         // would take) cannot raise the mic again. Leaving the room is the
         // reset — a rejoin starts fresh.
         let mut r = seated();
-        r.mute(&UserId::new("host"), &UserId::new("guest")).unwrap();
-        assert!(r.participant(&UserId::new("guest")).unwrap().host_muted);
+        r.mute(&hash("host"), &pid("guest")).unwrap();
+        assert!(r.participant(&pid("guest")).unwrap().host_muted);
 
         r.set_media_state(
-            &UserId::new("guest"),
+            &hash("guest"),
             MediaState {
                 mic_muted: false,
                 camera_off: true,
             },
         )
         .unwrap();
-        let p = r.participant(&UserId::new("guest")).unwrap();
+        let p = r.participant(&pid("guest")).unwrap();
         assert!(p.media.mic_muted, "host mute is not self-clearable");
         assert!(p.media.camera_off, "the camera part is still theirs");
 
         // A participant nobody muted can say whatever they like.
         r.set_media_state(
-            &UserId::new("guest2"),
+            &hash("guest2"),
             MediaState {
                 mic_muted: true,
                 camera_off: false,
             },
         )
         .unwrap();
-        assert!(!r.participant(&UserId::new("guest2")).unwrap().host_muted);
+        assert!(!r.participant(&pid("guest2")).unwrap().host_muted);
 
         // Leave and rejoin: fresh participant, the old host mute is gone.
-        r.leave(&UserId::new("guest")).unwrap();
+        r.leave(&hash("guest")).unwrap();
         join(&mut r, "guest", 110).unwrap();
-        let p = r.participant(&UserId::new("guest")).unwrap();
+        let p = r.participant(&pid("guest")).unwrap();
         assert!(!p.host_muted);
         assert!(!p.media.mic_muted);
     }
@@ -1319,29 +1504,21 @@ mod tests {
         // ADR-0018: the host's mute still lands — the roster says down and
         // the audio gate is on — but in allow mode the guest may take their
         // mic back, and the flag the gate follows is cleared with it.
-        let mut r = Room::create(
-            RoomId::new("r1"),
-            UserId::new("host"),
-            None,
-            &limits(10),
-            MuteMode::Allow,
-            t(100),
-        );
-        join(&mut r, "host", 101).unwrap();
+        let mut r = create("r1", "host", None, &limits(10), MuteMode::Allow, 100);
         join(&mut r, "guest", 102).unwrap();
-        r.mute(&UserId::new("host"), &UserId::new("guest")).unwrap();
-        let p = r.participant(&UserId::new("guest")).unwrap();
+        r.mute(&hash("host"), &pid("guest")).unwrap();
+        let p = r.participant(&pid("guest")).unwrap();
         assert!(p.media.mic_muted && p.host_muted);
 
         r.set_media_state(
-            &UserId::new("guest"),
+            &hash("guest"),
             MediaState {
                 mic_muted: false,
                 camera_off: false,
             },
         )
         .unwrap();
-        let p = r.participant(&UserId::new("guest")).unwrap();
+        let p = r.participant(&pid("guest")).unwrap();
         assert!(!p.media.mic_muted, "the guest's unmute is accepted");
         assert!(
             !p.host_muted,
@@ -1349,84 +1526,94 @@ mod tests {
         );
 
         // The host may mute again; the mode does not disable the control.
-        r.mute(&UserId::new("host"), &UserId::new("guest")).unwrap();
-        assert!(
-            r.participant(&UserId::new("guest"))
-                .unwrap()
-                .media
-                .mic_muted
-        );
+        r.mute(&hash("host"), &pid("guest")).unwrap();
+        assert!(r.participant(&pid("guest")).unwrap().media.mic_muted);
     }
 
     #[test]
     fn the_mute_mode_round_trips_through_the_snapshot() {
-        let r = Room::create(
-            RoomId::new("r1"),
-            UserId::new("host"),
-            None,
-            &limits(10),
-            MuteMode::Allow,
-            t(100),
-        );
+        let r = create("r1", "host", None, &limits(10), MuteMode::Allow, 100);
         assert_eq!(Room::restore(r.snapshot()).mute_mode(), MuteMode::Allow);
     }
 
     #[test]
     fn host_may_moderate_everyone_else() {
         let mut r = seated();
-        r.mute(&UserId::new("host"), &UserId::new("guest")).unwrap();
-        assert!(
-            r.participant(&UserId::new("guest"))
-                .unwrap()
-                .media
-                .mic_muted
-        );
-        r.set_co_host(&UserId::new("host"), &UserId::new("guest2"), true)
-            .unwrap();
-        r.mute(&UserId::new("host"), &UserId::new("guest2"))
-            .unwrap();
-        r.remove(&UserId::new("host"), &UserId::new("guest2"))
-            .unwrap();
-        assert!(r.participant(&UserId::new("guest2")).is_none());
+        r.mute(&hash("host"), &pid("guest")).unwrap();
+        assert!(r.participant(&pid("guest")).unwrap().media.mic_muted);
+        r.set_co_host(&hash("host"), &pid("guest2"), true).unwrap();
+        r.mute(&hash("host"), &pid("guest2")).unwrap();
+        r.remove(&hash("host"), &pid("guest2")).unwrap();
+        assert!(r.participant(&pid("guest2")).is_none());
     }
 
     #[test]
     fn a_removed_member_cannot_rejoin_until_allowed_back() {
         let mut r = seated();
-        r.remove(&UserId::new("host"), &UserId::new("guest"))
-            .unwrap();
-        assert!(r.participant(&UserId::new("guest")).is_none());
+        r.remove(&hash("host"), &pid("guest")).unwrap();
+        assert!(r.participant(&pid("guest")).is_none());
 
         // The tombstone, not the lock or the cap, is what refuses them: an
         // open, unlocked, half-empty room still says no.
         assert_eq!(
             join(&mut r, "guest", 110),
             Err(RoomError::Removed),
-            "a removed member must not be re-admitted as a fresh join"
+            "a removed member must not be re-admitted with the credential they were removed with"
         );
 
         // The host's explicit allow-back clears it, and the rejoin is a fresh
         // guest seat (the seat ended with the removal — ADR-0016's rule).
-        r.allow_back(&UserId::new("host"), &UserId::new("guest"))
-            .unwrap();
+        r.allow_back(&hash("host"), &pid("guest")).unwrap();
         join(&mut r, "guest", 120).unwrap();
-        let p = r.participant(&UserId::new("guest")).unwrap();
+        let p = r.participant(&pid("guest")).unwrap();
         assert_eq!(p.role, Role::Guest);
         assert!(!p.host_muted, "a fresh seat, not the old one");
     }
 
     #[test]
+    fn a_tombstone_is_a_credential_digest_so_a_new_token_is_a_new_person() {
+        // The honest limit of anonymous mode, pinned so it cannot be mistaken
+        // for a ban: removal refuses the credential that was removed. A client
+        // that throws its token away and joins again is a new participant.
+        // Account mode is what makes a removal stick to a person; this is on
+        // the before-public list.
+        let mut r = seated();
+        r.remove(&hash("host"), &pid("guest")).unwrap();
+        assert!(matches!(
+            join(&mut r, "guest", 110),
+            Err(RoomError::Removed)
+        ));
+        // A different credential under a different public id is admitted.
+        join(&mut r, "guest-again", 111).unwrap();
+        assert!(r.participant(&pid("guest-again")).is_some());
+    }
+
+    #[test]
+    fn a_tombstone_survives_the_snapshot_and_carries_both_halves() {
+        let mut r = seated();
+        r.remove(&hash("host"), &pid("guest")).unwrap();
+        let restored = Room::restore(r.snapshot());
+        assert_eq!(restored.snapshot().removed.len(), 1);
+        assert_eq!(restored.snapshot().removed[0].id, pid("guest"));
+        assert_eq!(restored.snapshot().removed[0].token, hash("guest"));
+        // The restored room still refuses that credential.
+        let mut restored = restored;
+        assert!(matches!(
+            join(&mut restored, "guest", 110),
+            Err(RoomError::Removed)
+        ));
+    }
+
+    #[test]
     fn allow_back_is_host_only_and_names_unknown_targets() {
         let mut r = seated();
-        r.remove(&UserId::new("host"), &UserId::new("guest"))
-            .unwrap();
+        r.remove(&hash("host"), &pid("guest")).unwrap();
 
         // A co-host may remove guests but may not clear a removal (ADR-0017:
         // host action, explicitly).
-        r.set_co_host(&UserId::new("host"), &UserId::new("guest2"), true)
-            .unwrap();
+        r.set_co_host(&hash("host"), &pid("guest2"), true).unwrap();
         assert_eq!(
-            r.allow_back(&UserId::new("guest2"), &UserId::new("guest")),
+            r.allow_back(&hash("guest2"), &pid("guest")),
             Err(RoomError::NotPermitted {
                 action: "allow back"
             })
@@ -1435,61 +1622,58 @@ mod tests {
         // Allowing back someone who was never removed is an input error, not
         // a silent success.
         assert_eq!(
-            r.allow_back(&UserId::new("host"), &UserId::new("never_there")),
+            r.allow_back(&hash("host"), &pid("never_there")),
             Err(RoomError::NoSuchParticipant)
         );
-        assert!(r.participant(&UserId::new("never_there")).is_none());
+        assert!(r.participant(&pid("never_there")).is_none());
     }
 
     #[test]
     fn co_host_may_moderate_guests_only() {
         let mut r = seated();
-        r.set_co_host(&UserId::new("host"), &UserId::new("guest"), true)
-            .unwrap();
-        let cohost = UserId::new("guest");
+        r.set_co_host(&hash("host"), &pid("guest"), true).unwrap();
+        let cohost = hash("guest");
         // Guest: allowed.
-        r.mute(&cohost, &UserId::new("guest2")).unwrap();
+        r.mute(&cohost, &pid("guest2")).unwrap();
         // Host: forbidden.
         assert_eq!(
-            r.mute(&cohost, &UserId::new("host")),
+            r.mute(&cohost, &pid("host")),
             Err(RoomError::NotPermitted { action: "mute" })
         );
         // Another co-host: forbidden.
-        r.set_co_host(&UserId::new("host"), &UserId::new("guest2"), true)
-            .unwrap();
+        r.set_co_host(&hash("host"), &pid("guest2"), true).unwrap();
         assert_eq!(
-            r.mute(&cohost, &UserId::new("guest2")),
+            r.mute(&cohost, &pid("guest2")),
             Err(RoomError::NotPermitted { action: "mute" })
         );
         assert_eq!(
-            r.remove(&cohost, &UserId::new("guest2")),
+            r.remove(&cohost, &pid("guest2")),
             Err(RoomError::NotPermitted { action: "remove" })
         );
         // Demoted to guest by the host, the same target becomes moderatable.
-        r.set_co_host(&UserId::new("host"), &UserId::new("guest2"), false)
-            .unwrap();
-        r.remove(&cohost, &UserId::new("guest2")).unwrap();
-        assert!(r.participant(&UserId::new("guest2")).is_none());
+        r.set_co_host(&hash("host"), &pid("guest2"), false).unwrap();
+        r.remove(&cohost, &pid("guest2")).unwrap();
+        assert!(r.participant(&pid("guest2")).is_none());
     }
 
     #[test]
     fn guests_may_not_moderate_anyone_and_missing_targets_are_named() {
         let mut r = seated();
-        let g = UserId::new("guest");
+        let g = hash("guest");
         assert_eq!(
-            r.mute(&g, &UserId::new("guest2")),
+            r.mute(&g, &pid("guest2")),
             Err(RoomError::NotPermitted { action: "mute" })
         );
         assert_eq!(
-            r.remove(&g, &UserId::new("host")),
+            r.remove(&g, &pid("host")),
             Err(RoomError::NotPermitted { action: "remove" })
         );
         assert_eq!(
-            r.mute(&UserId::new("host"), &UserId::new("ghost")),
+            r.mute(&hash("host"), &pid("ghost")),
             Err(RoomError::NoSuchParticipant)
         );
         assert_eq!(
-            r.mute(&UserId::new("stranger"), &UserId::new("guest")),
+            r.mute(&hash("stranger"), &pid("guest")),
             Err(RoomError::NotJoined)
         );
     }
@@ -1498,7 +1682,7 @@ mod tests {
     fn a_host_cannot_moderate_themselves() {
         let mut r = seated();
         assert_eq!(
-            r.mute(&UserId::new("host"), &UserId::new("host")),
+            r.mute(&hash("host"), &pid("host")),
             Err(RoomError::NotPermitted { action: "mute" })
         );
     }
@@ -1508,40 +1692,39 @@ mod tests {
     #[test]
     fn transfer_host_is_host_only_and_demotes_the_old_host() {
         let mut r = seated();
-        r.set_co_host(&UserId::new("host"), &UserId::new("guest"), true)
-            .unwrap();
+        r.set_co_host(&hash("host"), &pid("guest"), true).unwrap();
         // A co-host cannot hand the meeting over.
         assert_eq!(
-            r.transfer_host(&UserId::new("guest"), &UserId::new("guest2")),
+            r.transfer_host(&hash("guest"), &pid("guest2")),
             Err(RoomError::NotPermitted {
                 action: "transfer host"
             })
         );
-        r.transfer_host(&UserId::new("host"), &UserId::new("guest"))
-            .unwrap();
-        assert_eq!(r.host(), &UserId::new("guest"));
-        assert_eq!(r.role_of(&UserId::new("guest")), Some(Role::Host));
-        assert_eq!(r.role_of(&UserId::new("host")), Some(Role::CoHost));
+        r.transfer_host(&hash("host"), &pid("guest")).unwrap();
+        assert_eq!(r.host(), &pid("guest"));
+        assert_eq!(r.role_of(&hash("guest")), Some(Role::Host));
+        assert_eq!(r.role_of(&hash("host")), Some(Role::CoHost));
         // The new host can end it; the old host, now a co-host, cannot.
         assert_eq!(
-            r.end(&UserId::new("host")),
+            r.end(&hash("host")),
             Err(RoomError::Refused),
             "only the host ends the meeting"
         );
-        r.end(&UserId::new("guest")).unwrap();
+        r.end(&hash("guest")).unwrap();
+        // And the old credential is no longer the room's key: after a
+        // transfer it cannot re-seat itself as host.
+        assert_eq!(r.role_of(&hash("host")), Some(Role::CoHost));
     }
 
     #[test]
     fn host_transfer_needs_a_member_target() {
         let mut r = seated();
         assert_eq!(
-            r.transfer_host(&UserId::new("host"), &UserId::new("ghost")),
-            Err(RoomError::NotPermitted {
-                action: "transfer host"
-            })
+            r.transfer_host(&hash("host"), &pid("ghost")),
+            Err(RoomError::NoSuchParticipant)
         );
         assert_eq!(
-            r.transfer_host(&UserId::new("host"), &UserId::new("host")),
+            r.transfer_host(&hash("host"), &pid("host")),
             Err(RoomError::NotPermitted {
                 action: "transfer host"
             })
@@ -1551,29 +1734,27 @@ mod tests {
     #[test]
     fn co_host_appointment_is_host_only_and_reversible() {
         let mut r = seated();
-        r.set_co_host(&UserId::new("host"), &UserId::new("guest"), true)
-            .unwrap();
-        assert_eq!(r.role_of(&UserId::new("guest")), Some(Role::CoHost));
+        r.set_co_host(&hash("host"), &pid("guest"), true).unwrap();
+        assert_eq!(r.role_of(&hash("guest")), Some(Role::CoHost));
         // A co-host cannot appoint another co-host.
         assert_eq!(
-            r.set_co_host(&UserId::new("guest"), &UserId::new("guest2"), true),
+            r.set_co_host(&hash("guest"), &pid("guest2"), true),
             Err(RoomError::NotPermitted {
                 action: "appoint co-host"
             })
         );
         // ... nor appoint the host.
         assert_eq!(
-            r.set_co_host(&UserId::new("host"), &UserId::new("host"), true),
+            r.set_co_host(&hash("host"), &pid("host"), true),
             Err(RoomError::NotPermitted {
                 action: "appoint co-host"
             })
         );
         // Dismissal restores the guest role and its absence of power.
-        r.set_co_host(&UserId::new("host"), &UserId::new("guest"), false)
-            .unwrap();
-        assert_eq!(r.role_of(&UserId::new("guest")), Some(Role::Guest));
+        r.set_co_host(&hash("host"), &pid("guest"), false).unwrap();
+        assert_eq!(r.role_of(&hash("guest")), Some(Role::Guest));
         assert_eq!(
-            r.mute(&UserId::new("guest"), &UserId::new("guest2")),
+            r.mute(&hash("guest"), &pid("guest2")),
             Err(RoomError::NotPermitted { action: "mute" })
         );
     }
@@ -1582,33 +1763,25 @@ mod tests {
 
     #[test]
     fn a_snapshot_round_trips_every_rule_relevant_field() {
-        let mut r = Room::create(
-            RoomId::new("r"),
-            UserId::new("host"),
+        let mut r = create(
+            "r",
+            "host",
             Some(PasswordHash::from_phc("$argon2id$fake")),
             &timed_limits(10, 3600),
             MuteMode::Strict,
-            t(500),
+            500,
         );
-        join(&mut r, "host", 501).unwrap();
         join(&mut r, "guest", 502).unwrap();
-        r.set_co_host(&UserId::new("host"), &UserId::new("guest"), true)
-            .unwrap();
-        r.set_locked(&UserId::new("host"), true).unwrap();
-        r.mute(&UserId::new("host"), &UserId::new("guest")).unwrap();
+        r.set_co_host(&hash("host"), &pid("guest"), true).unwrap();
+        r.set_locked(&hash("host"), true).unwrap();
+        r.mute(&hash("host"), &pid("guest")).unwrap();
 
         let restored = Room::restore(r.snapshot());
         assert_eq!(restored.state(), RoomState::Active);
         assert_eq!(restored.deadline(), Some(t(500 + 3600)));
         assert!(restored.locked());
-        assert_eq!(restored.role_of(&UserId::new("guest")), Some(Role::CoHost));
-        assert!(
-            restored
-                .participant(&UserId::new("guest"))
-                .unwrap()
-                .media
-                .mic_muted
-        );
+        assert_eq!(restored.role_of(&hash("guest")), Some(Role::CoHost));
+        assert!(restored.participant(&pid("guest")).unwrap().media.mic_muted);
         assert_eq!(restored.passcode_hash().unwrap().phc(), "$argon2id$fake");
     }
 }

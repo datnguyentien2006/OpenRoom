@@ -1,9 +1,22 @@
-//! REST: registration, login, room management, and the SDP exchange.
+//! REST: rooms, admission, moderation, and the SDP exchange.
 //!
 //! Phase 1's signalling shape (proven in the S2a browser gate): the roster
 //! and presence events travel over the WebSocket (`ws.rs`); the SDP offer /
 //! answer exchange rides HTTP POST, where the browser's RTCPeerConnection
 //! creates the offer and the media thread answers.
+//!
+//! # Who is calling
+//!
+//! There is no session for a participant. A participant presents the credential
+//! the server minted for it — `Authorization: Bearer <token>` — and the room
+//! resolves it (`RoomService::participant_of`). The role is then read from room
+//! state, never from a header, a display name or a client flag: a client that
+//! says "I am the host" is saying nothing.
+//!
+//! Accounts (ADRs 0015/0019) are a *creation* feature, not a room feature: in
+//! accounts mode an account must be logged in to create a room and the room
+//! records it, but the people who join it are still anonymous participants with
+//! tokens. In anonymous mode the account endpoints do not exist at all.
 
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode, header};
@@ -12,8 +25,9 @@ use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use zoom_app::auth::AuthError;
 use zoom_app::hub::{RosterEntry, ServerMsg};
-use zoom_app::rooms::RoomServiceError;
-use zoom_domain::room::{MediaState, MuteMode, Role};
+use zoom_app::rooms::{NewRoom, RoomServiceError};
+use zoom_domain::participant::{ParticipantId, ParticipantToken};
+use zoom_domain::room::{EndReason, MediaState, MuteMode, Role, RoomId, RoomState};
 use zoom_domain::user::{DisplayName, UserId};
 
 use zoom_media::sfu::Role as MediaRole;
@@ -21,12 +35,9 @@ use zoom_media::sfu::Role as MediaRole;
 use crate::{AppShared, COOKIE_NAME};
 
 pub fn router(app: AppShared) -> Router {
-    Router::new()
-        .route("/api/register", post(register))
-        .route("/api/login", post(login))
-        .route("/api/logout", post(logout))
-        .route("/api/me", get(me))
+    let mut r = Router::new()
         .route("/api/rooms", post(create_room))
+        .route("/api/rooms/{room_id}/join", post(join_room))
         .route("/api/rooms/{room_id}/ws", get(crate::ws::ws_handler))
         .route("/api/rooms/{room_id}/state", get(room_state))
         .route("/api/rooms/{room_id}/roster", get(room_roster))
@@ -39,18 +50,44 @@ pub fn router(app: AppShared) -> Router {
         .route("/api/rooms/{room_id}/host", post(transfer_host))
         .route("/api/rooms/{room_id}/co-host", post(set_co_host))
         .route("/api/media/stats", get(media_stats))
-        .route("/healthz", get(|| async { "ok" }))
-        .fallback(get(static_fallback))
-        .with_state(app)
+        .route("/healthz", get(|| async { "ok" }));
+    // The account surface exists only in accounts mode. In anonymous mode the
+    // paths answer plainly instead of falling through to the SPA shell, which
+    // would look like a working sign-up page that silently does nothing.
+    if app.auth_mode == crate::AuthMode::Accounts {
+        r = r
+            .route("/api/register", post(register))
+            .route("/api/login", post(login))
+            .route("/api/logout", post(logout))
+            .route("/api/me", get(me));
+    } else {
+        r = r
+            .route("/api/register", post(accounts_disabled))
+            .route("/api/login", post(accounts_disabled))
+            .route("/api/logout", post(accounts_disabled))
+            .route("/api/me", get(accounts_disabled));
+    }
+    r.fallback(get(static_fallback)).with_state(app)
 }
 
 async fn static_fallback(State(app): State<AppShared>, uri: axum::http::Uri) -> Response {
     crate::staticfiles::serve_from(&app.web_dir, uri.path())
 }
 
+async fn accounts_disabled() -> Response {
+    (
+        StatusCode::NOT_FOUND,
+        Json(serde_json::json!({
+            "error": "accounts are not enabled in this deployment (auth_mode = anonymous)"
+        })),
+    )
+        .into_response()
+}
+
 // -- helpers -----------------------------------------------------------------
 
-/// Extract this request's session token from the cookie header.
+/// Extract this request's account session token from the cookie header. Only
+/// accounts mode has sessions; a participant's credential is not a cookie.
 pub(crate) fn token_of(headers: &HeaderMap) -> Option<String> {
     let raw = headers.get(header::COOKIE)?.to_str().ok()?;
     for pair in raw.split(';') {
@@ -61,6 +98,15 @@ pub(crate) fn token_of(headers: &HeaderMap) -> Option<String> {
         }
     }
     None
+}
+
+/// The participant credential of this request, when the header is present and
+/// shaped like a token. Absent, malformed and unknown are all "no credential";
+/// only the caller of this function decides which status that earns.
+pub(crate) fn bearer(headers: &HeaderMap) -> Option<ParticipantToken> {
+    let raw = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
+    let raw = raw.strip_prefix("Bearer ")?;
+    ParticipantToken::new(raw.trim()).ok()
 }
 
 fn now() -> std::time::SystemTime {
@@ -89,32 +135,93 @@ fn auth_error_status(e: &AuthError) -> StatusCode {
     }
 }
 
-fn room_error_status(e: &RoomServiceError) -> StatusCode {
-    match e {
-        RoomServiceError::Domain(_)
-        | RoomServiceError::NoSuchRoom
-        | RoomServiceError::PasscodeRequired => StatusCode::FORBIDDEN,
-        RoomServiceError::RoomLimit { .. } => StatusCode::UNPROCESSABLE_ENTITY,
-        RoomServiceError::Store(_) => StatusCode::INTERNAL_SERVER_ERROR,
-    }
-}
-
-fn room_error(e: RoomServiceError) -> Response {
+fn json_error(status: StatusCode, msg: impl std::fmt::Display) -> Response {
     (
-        room_error_status(&e),
-        Json(serde_json::json!({ "error": e.to_string() })),
+        status,
+        Json(serde_json::json!({ "error": msg.to_string() })),
     )
         .into_response()
 }
 
-/// The authenticated user for this request, or `None` (→ 401).
+/// A refusal, boxed: `Result<_, Response>` would make every helper that can
+/// refuse at least 128 bytes wide on every return, allocated or not
+/// (`clippy::result_large_err`). The allocation happens exactly when there is
+/// something to say.
+fn refusal(status: StatusCode, msg: impl std::fmt::Display) -> Box<Response> {
+    Box::new(json_error(status, msg))
+}
+
+/// The status a refusal earns. The distinctions are the client's: "join again"
+/// (credential unknown), "you were removed" (403 with the domain's wording),
+/// "that room is over" (410), "that room is full" (409).
+fn room_error_status(e: &RoomServiceError) -> StatusCode {
+    match e {
+        RoomServiceError::NoSuchRoom => StatusCode::NOT_FOUND,
+        RoomServiceError::RoomIdInUse => StatusCode::CONFLICT,
+        RoomServiceError::RoomLimit { .. } => StatusCode::UNPROCESSABLE_ENTITY,
+        RoomServiceError::PasscodeRequired => StatusCode::FORBIDDEN,
+        RoomServiceError::UnknownCredential => StatusCode::UNAUTHORIZED,
+        RoomServiceError::Store(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        RoomServiceError::Domain(zoom_domain::room::RoomError::RoomEnded) => StatusCode::GONE,
+        RoomServiceError::Domain(zoom_domain::room::RoomError::RoomFull { .. }) => {
+            StatusCode::CONFLICT
+        }
+        RoomServiceError::Domain(_) => StatusCode::FORBIDDEN,
+    }
+}
+
+fn room_error(e: RoomServiceError) -> Response {
+    json_error(room_error_status(&e), e)
+}
+
+/// The authenticated account for this request, or `None` (→ 401). Accounts
+/// mode only: this is the *creator's* identity, not a participant's.
 fn session_user(app: &AppShared, headers: &HeaderMap) -> Option<UserId> {
     let token = token_of(headers)?;
     let session = app.auth.resolve(&token, now())?;
     Some(session.user)
 }
 
-// -- auth --------------------------------------------------------------------
+/// The caller's seat in this room, or the response that refuses them.
+///
+/// Order matters: no credential at all is 401 (get one), a credential the room
+/// does not seat is 403 (you are not in this room). An unknown room is 404
+/// before either, because "there is no such meeting" is true whatever the
+/// caller holds.
+fn caller(
+    app: &AppShared,
+    room_id: &str,
+    headers: &HeaderMap,
+) -> Result<ParticipantId, Box<Response>> {
+    let Some(token) = bearer(headers) else {
+        return Err(refusal(
+            StatusCode::UNAUTHORIZED,
+            "no participant credential (Authorization: Bearer <token>)",
+        ));
+    };
+    if !app.rooms.room_exists(room_id) {
+        return Err(refusal(StatusCode::NOT_FOUND, "no such room"));
+    }
+    match app.rooms.participant_of(room_id, &token) {
+        Some(id) => Ok(id),
+        None => Err(refusal(StatusCode::FORBIDDEN, "not a member of this room")),
+    }
+}
+
+fn mute_mode_of(raw: Option<&str>) -> Result<MuteMode, Box<Response>> {
+    match raw {
+        // The product default: a host mute is a starting point the participant
+        // may reverse (ADR-0018). Strict is the opt-in.
+        None | Some("") | Some("allow") => Ok(MuteMode::Allow),
+        Some("strict") => Ok(MuteMode::Strict),
+        Some(other) => Err(refusal(
+            StatusCode::BAD_REQUEST,
+            format!("unknown mute_mode {other:?} (allow | strict)"),
+        )),
+    }
+}
+
+// -- auth (accounts mode) ----------------------------------------------------
 
 #[derive(Deserialize)]
 struct Credentials {
@@ -138,10 +245,7 @@ struct LimitsDto {
     max_live_rooms_per_user: u32,
 }
 
-async fn register(
-    State(app): State<AppShared>,
-    Json(c): Json<Credentials>,
-) -> axum::response::Response {
+async fn register(State(app): State<AppShared>, Json(c): Json<Credentials>) -> Response {
     let name = if c.display_name.is_empty() {
         &c.user_id
     } else {
@@ -152,26 +256,17 @@ async fn register(
             let account = app.auth.account(&session.user);
             reply_session(&session, account.ok().flatten().as_ref())
         }
-        Err(e) => {
-            let status = auth_error_status(&e);
-            (status, Json(serde_json::json!({ "error": e.to_string() }))).into_response()
-        }
+        Err(e) => json_error(auth_error_status(&e), e),
     }
 }
 
-async fn login(
-    State(app): State<AppShared>,
-    Json(c): Json<Credentials>,
-) -> axum::response::Response {
+async fn login(State(app): State<AppShared>, Json(c): Json<Credentials>) -> Response {
     match app.auth.login(&c.user_id, &c.password, now()) {
         Ok(session) => {
             let account = app.auth.account(&session.user);
             reply_session(&session, account.ok().flatten().as_ref())
         }
-        Err(e) => {
-            let status = auth_error_status(&e);
-            (status, Json(serde_json::json!({ "error": e.to_string() }))).into_response()
-        }
+        Err(e) => json_error(auth_error_status(&e), e),
     }
 }
 
@@ -224,7 +319,7 @@ async fn me(State(app): State<AppShared>, headers: HeaderMap) -> Response {
         return StatusCode::UNAUTHORIZED.into_response();
     };
     let plan = app.entitle.plan_for(&session.user);
-    let me = Me {
+    Json(Me {
         user_id: account.id.as_str().to_string(),
         display_name: account.name.as_str().to_string(),
         plan: plan.id.as_str().to_string(),
@@ -232,14 +327,19 @@ async fn me(State(app): State<AppShared>, headers: HeaderMap) -> Response {
             max_room_participants: plan.limits.max_room_participants,
             max_live_rooms_per_user: plan.limits.max_live_rooms_per_user,
         },
-    };
-    Json(me).into_response()
+    })
+    .into_response()
 }
 
 // -- rooms -------------------------------------------------------------------
 
 #[derive(Deserialize)]
 struct CreateRoom {
+    /// The ID the host typed. Validated and normalised by the domain under the
+    /// deployment's policy; never generated for them.
+    room_id: String,
+    /// The host's display name. Free text; duplicates are allowed.
+    display_name: String,
     #[serde(default)]
     passcode: String,
     /// "allow" (default) | "strict" — what a host mute means for the muted
@@ -248,9 +348,13 @@ struct CreateRoom {
     mute_mode: Option<String>,
 }
 
+/// What a client needs to act as the participant it just became. The token is
+/// the one place a credential leaves the server, and it goes to its owner.
 #[derive(Serialize)]
-struct RoomCreated {
+struct Issued {
     room_id: String,
+    participant_id: String,
+    token: String,
     has_passcode: bool,
 }
 
@@ -259,60 +363,111 @@ async fn create_room(
     headers: HeaderMap,
     Json(c): Json<CreateRoom>,
 ) -> Response {
-    let Some(token) = token_of(&headers) else {
-        return StatusCode::UNAUTHORIZED.into_response();
-    };
-    let Some(session) = app.auth.resolve(&token, now()) else {
-        return StatusCode::UNAUTHORIZED.into_response();
-    };
-    if app.auth.account(&session.user).ok().flatten().is_none() {
-        return StatusCode::UNAUTHORIZED.into_response();
-    };
-    let limits = app.entitle.limits_for(&session.user);
-    let mute_mode = match c.mute_mode.as_deref() {
-        // The product default: a host mute is a starting point the participant
-        // may reverse (ADR-0018). Strict is the opt-in.
-        None | Some("") | Some("allow") => MuteMode::Allow,
-        Some("strict") => MuteMode::Strict,
-        Some(other) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({
-                    "error": format!("unknown mute_mode {other:?} (allow | strict)")
-                })),
-            )
-                .into_response();
+    // In accounts mode the creator must be logged in: the plan and the live
+    // room quota are the account's. In anonymous mode there is no account, so
+    // the deployment's default plan applies and no per-creator quota exists.
+    let (created_by, limits) = match app.auth_mode {
+        crate::AuthMode::Anonymous => (None, app.entitle.default_plan().limits),
+        crate::AuthMode::Accounts => {
+            let Some(user) = session_user(&app, &headers) else {
+                return json_error(StatusCode::UNAUTHORIZED, "log in to create a room");
+            };
+            let limits = app.entitle.limits_for(&user);
+            (Some(user), limits)
         }
     };
+
+    let room_id = match RoomId::parse(&c.room_id, &app.room_id_policy) {
+        Ok(id) => id,
+        Err(e) => return json_error(StatusCode::UNPROCESSABLE_ENTITY, e),
+    };
+    let name = match DisplayName::new(c.display_name.clone()) {
+        Ok(n) => n,
+        Err(e) => return json_error(StatusCode::UNPROCESSABLE_ENTITY, e),
+    };
+    let mute_mode = match mute_mode_of(c.mute_mode.as_deref()) {
+        Ok(m) => m,
+        Err(r) => return *r,
+    };
+    let passcode = if c.passcode.is_empty() {
+        None
+    } else {
+        Some(c.passcode.as_str())
+    };
+
     match app.rooms.create(
-        session.user.clone(),
-        if c.passcode.is_empty() {
-            None
-        } else {
-            Some(&c.passcode)
+        NewRoom {
+            id: room_id,
+            created_by: created_by.as_ref(),
+            host_name: name,
+            passcode,
+            mute_mode,
         },
         &limits,
-        mute_mode,
         now(),
     ) {
-        Ok((id, _event)) => Json(RoomCreated {
-            room_id: id.as_str().to_string(),
-            has_passcode: !c.passcode.is_empty(),
+        Ok((creation, _event)) => Json(Issued {
+            room_id: creation.room_id.as_str().to_string(),
+            participant_id: creation.participant_id.as_str().to_string(),
+            token: creation.token.expose().to_string(),
+            has_passcode: passcode.is_some(),
         })
         .into_response(),
-        Err(e) => (
-            room_error_status(&e),
-            Json(serde_json::json!({ "error": e.to_string() })),
-        )
-            .into_response(),
+        Err(e) => room_error(e),
     }
 }
 
-// -- moderation ---------------------------------------------------------------
-//
-// Every handler here authenticates, then delegates. The permission decision
-// (host / co-host / guest, and which target each may touch) is the domain's;
-// this layer only chooses the HTTP status and the fan-out.
+#[derive(Deserialize)]
+struct JoinRoom {
+    display_name: String,
+    #[serde(default)]
+    passcode: String,
+    /// The credential this client already holds, when it is coming back: a
+    /// refreshed tab, a reconnect, or a member whose removal it has not heard
+    /// about yet (the third case is why it is presented at all).
+    #[serde(default)]
+    token: Option<String>,
+}
+
+/// Admit a newcomer, or readmit a returning one, and hand back a credential.
+///
+/// The seat itself is created when the socket attaches (`RoomService::attach`),
+/// so a client that never opens its socket holds a ticket and nothing else.
+async fn join_room(
+    State(app): State<AppShared>,
+    Path(room_id): Path<String>,
+    Json(c): Json<JoinRoom>,
+) -> Response {
+    let name = match DisplayName::new(c.display_name.clone()) {
+        Ok(n) => n,
+        Err(e) => return json_error(StatusCode::UNPROCESSABLE_ENTITY, e),
+    };
+    let presented = match c.token.as_deref() {
+        None | Some("") => None,
+        Some(raw) => match ParticipantToken::new(raw) {
+            Ok(t) => Some(t),
+            Err(e) => return json_error(StatusCode::UNPROCESSABLE_ENTITY, e),
+        },
+    };
+    let passcode = if c.passcode.is_empty() {
+        None
+    } else {
+        Some(c.passcode.as_str())
+    };
+    match app
+        .rooms
+        .issue(&room_id, name, passcode, presented.as_ref(), now())
+    {
+        Ok(ticket) => Json(Issued {
+            room_id: room_id.clone(),
+            participant_id: ticket.participant_id.as_str().to_string(),
+            token: ticket.token.expose().to_string(),
+            has_passcode: false,
+        })
+        .into_response(),
+        Err(e) => room_error(e),
+    }
+}
 
 #[derive(Serialize)]
 struct RoomStateDto {
@@ -332,35 +487,30 @@ async fn room_state(
     Path(room_id): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    let Some(user) = session_user(&app, &headers) else {
-        return StatusCode::UNAUTHORIZED.into_response();
-    };
-    // Membership gates the read: a stranger learns nothing about the meeting,
-    // not even that it exists.
-    let Some((state, roster)) = app.rooms.roster(&room_id) else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    if !roster.iter().any(|p| p.user == user) {
-        return StatusCode::FORBIDDEN.into_response();
+    if let Err(r) = caller(&app, &room_id, &headers) {
+        return *r;
     }
+    let Some((state, _roster)) = app.rooms.roster(&room_id) else {
+        return json_error(StatusCode::NOT_FOUND, "no such room");
+    };
     let Some((deadline, locked, ended_by)) = app.rooms.schedule(&room_id) else {
-        return StatusCode::NOT_FOUND.into_response();
+        return json_error(StatusCode::NOT_FOUND, "no such room");
     };
     let Some(mute_mode) = app.rooms.mute_mode(&room_id) else {
-        return StatusCode::NOT_FOUND.into_response();
+        return json_error(StatusCode::NOT_FOUND, "no such room");
     };
     Json(RoomStateDto {
         state: match state {
-            zoom_domain::room::RoomState::Active => "active",
-            zoom_domain::room::RoomState::Ended => "ended",
+            RoomState::Active => "active",
+            RoomState::Ended => "ended",
         },
         locked,
         ends_at: deadline
             .and_then(|d| d.duration_since(std::time::UNIX_EPOCH).ok())
             .map(|d| d.as_secs()),
         ended_by: ended_by.map(|r| match r {
-            zoom_domain::room::EndReason::Host => "host",
-            zoom_domain::room::EndReason::Expired => "expired",
+            EndReason::Host => "host",
+            EndReason::Expired => "expired",
         }),
         mute_mode: mute_mode.as_str(),
     })
@@ -375,26 +525,29 @@ async fn room_roster(
     Path(room_id): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    let Some(user) = session_user(&app, &headers) else {
-        return StatusCode::UNAUTHORIZED.into_response();
-    };
-    let Some((state, members)) = app.rooms.roster(&room_id) else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    if !members.iter().any(|p| p.user == user) {
-        return StatusCode::FORBIDDEN.into_response();
+    if let Err(r) = caller(&app, &room_id, &headers) {
+        return *r;
     }
-    if state == zoom_domain::room::RoomState::Ended {
-        return StatusCode::NOT_FOUND.into_response();
+    let Some((state, members)) = app.rooms.roster(&room_id) else {
+        return json_error(StatusCode::NOT_FOUND, "no such room");
+    };
+    if state == RoomState::Ended {
+        return json_error(StatusCode::NOT_FOUND, "no such room");
     }
     Json(serde_json::json!({
         "members": members
             .iter()
-            .map(|p| roster_entry(p.user.as_str(), &p.name, p.role, p.media, p.host_muted))
+            .map(|p| roster_entry(p.id.as_str(), &p.name, p.role, p.media, p.host_muted))
             .collect::<Vec<_>>(),
     }))
     .into_response()
 }
+
+// -- moderation ---------------------------------------------------------------
+//
+// Every handler here authenticates (the bearer credential), then delegates. The
+// permission decision (host / co-host / guest, and which target each may touch)
+// is the domain's; this layer only chooses the HTTP status and the fan-out.
 
 #[derive(Deserialize)]
 struct LockBody {
@@ -407,10 +560,11 @@ async fn lock_room(
     headers: HeaderMap,
     Json(body): Json<LockBody>,
 ) -> Response {
-    let Some(user) = session_user(&app, &headers) else {
-        return StatusCode::UNAUTHORIZED.into_response();
+    let token = match bearer(&headers) {
+        Some(t) => t,
+        None => return json_error(StatusCode::UNAUTHORIZED, "no participant credential"),
     };
-    match app.rooms.set_locked(&room_id, &user, body.locked) {
+    match app.rooms.set_locked(&room_id, &token, body.locked) {
         Ok(_) => {
             app.hub.broadcast_all(
                 &room_id,
@@ -426,7 +580,7 @@ async fn lock_room(
 
 #[derive(Deserialize)]
 struct TargetBody {
-    user_id: String,
+    participant_id: String,
 }
 
 async fn mute_member(
@@ -435,31 +589,31 @@ async fn mute_member(
     headers: HeaderMap,
     Json(body): Json<TargetBody>,
 ) -> Response {
-    let Some(user) = session_user(&app, &headers) else {
-        return StatusCode::UNAUTHORIZED.into_response();
+    let Some(token) = bearer(&headers) else {
+        return json_error(StatusCode::UNAUTHORIZED, "no participant credential");
     };
-    let target = UserId::new(body.user_id.clone());
-    match app.rooms.mute(&room_id, &user, &target) {
+    let target = ParticipantId::new(body.participant_id.clone());
+    match app.rooms.mute(&room_id, &token, &target) {
         Ok(_) => {
             // Enforcement is two layers, deliberately: the roster message
             // asks the client to mute itself (it switches the control), and
             // the media-plane gate drops the muted publisher's audio on the
             // media thread whether or not the client complied.
-            app.media.set_audio_muted(&body.user_id, true);
+            app.media.set_audio_muted(&body.participant_id, true);
             if let Some((_state, roster)) = app.rooms.roster(&room_id)
-                && let Some(p) = roster.iter().find(|p| p.user == target)
+                && let Some(p) = roster.iter().find(|p| p.id == target)
             {
                 app.hub.broadcast_all(
                     &room_id,
                     ServerMsg::MediaState {
-                        user_id: body.user_id.clone(),
+                        participant_id: body.participant_id.clone(),
                         mic_muted: p.media.mic_muted,
                         camera_off: p.media.camera_off,
                         host_muted: p.host_muted,
                     },
                 );
             }
-            Json(serde_json::json!({ "muted": body.user_id })).into_response()
+            Json(serde_json::json!({ "muted": body.participant_id })).into_response()
         }
         Err(e) => room_error(e),
     }
@@ -471,11 +625,11 @@ async fn remove_member(
     headers: HeaderMap,
     Json(body): Json<TargetBody>,
 ) -> Response {
-    let Some(user) = session_user(&app, &headers) else {
-        return StatusCode::UNAUTHORIZED.into_response();
+    let Some(token) = bearer(&headers) else {
+        return json_error(StatusCode::UNAUTHORIZED, "no participant credential");
     };
-    let target = UserId::new(body.user_id.clone());
-    match app.rooms.remove(&room_id, &user, &target) {
+    let target = ParticipantId::new(body.participant_id.clone());
+    match app.rooms.remove(&room_id, &token, &target) {
         Ok(_) => {
             // The room learns they are gone, the removed socket is told why,
             // and dropping its sender closes the channel the WS loop selects
@@ -483,25 +637,25 @@ async fn remove_member(
             app.hub.broadcast_all(
                 &room_id,
                 ServerMsg::PeerLeft {
-                    user_id: body.user_id.clone(),
+                    participant_id: body.participant_id.clone(),
                 },
             );
             app.hub.send_to(
                 &room_id,
-                &body.user_id,
+                &body.participant_id,
                 ServerMsg::Removed {
                     room_id: room_id.clone(),
                 },
             );
-            app.hub.unregister(&room_id, &body.user_id);
-            app.media.drop_label(&body.user_id);
-            Json(serde_json::json!({ "removed": body.user_id })).into_response()
+            app.hub.unregister(&room_id, &body.participant_id);
+            app.media.drop_label(&body.participant_id);
+            Json(serde_json::json!({ "removed": body.participant_id })).into_response()
         }
         Err(e) => room_error(e),
     }
 }
 
-/// Host-only. Clear a removal (ADR-0017): the user may join again. Nothing
+/// Host-only. Clear a removal (ADR-0017): the person may join again. Nothing
 /// to fan out — the removed member's socket was closed at removal time and
 /// no other member's state changes.
 async fn allow_back_member(
@@ -510,12 +664,12 @@ async fn allow_back_member(
     headers: HeaderMap,
     Json(body): Json<TargetBody>,
 ) -> Response {
-    let Some(user) = session_user(&app, &headers) else {
-        return StatusCode::UNAUTHORIZED.into_response();
+    let Some(token) = bearer(&headers) else {
+        return json_error(StatusCode::UNAUTHORIZED, "no participant credential");
     };
-    let target = UserId::new(body.user_id.clone());
-    match app.rooms.allow_back(&room_id, &user, &target) {
-        Ok(_) => Json(serde_json::json!({ "allowed_back": body.user_id })).into_response(),
+    let target = ParticipantId::new(body.participant_id.clone());
+    match app.rooms.allow_back(&room_id, &token, &target) {
+        Ok(_) => Json(serde_json::json!({ "allowed_back": body.participant_id })).into_response(),
         Err(e) => room_error(e),
     }
 }
@@ -526,28 +680,31 @@ async fn transfer_host(
     headers: HeaderMap,
     Json(body): Json<TargetBody>,
 ) -> Response {
-    let Some(user) = session_user(&app, &headers) else {
-        return StatusCode::UNAUTHORIZED.into_response();
+    let Some(token) = bearer(&headers) else {
+        return json_error(StatusCode::UNAUTHORIZED, "no participant credential");
     };
-    let target = UserId::new(body.user_id.clone());
-    match app.rooms.transfer_host(&room_id, &user, &target) {
+    let Some(caller_id) = app.rooms.participant_of(&room_id, &token) else {
+        return json_error(StatusCode::FORBIDDEN, "not a member of this room");
+    };
+    let target = ParticipantId::new(body.participant_id.clone());
+    match app.rooms.transfer_host(&room_id, &token, &target) {
         Ok(_) => {
             // Two roles changed. The previous host is known to be the caller.
             app.hub.broadcast_all(
                 &room_id,
                 ServerMsg::RoleChanged {
-                    user_id: user.as_str().to_string(),
+                    participant_id: caller_id.as_str().to_string(),
                     role: Role::CoHost.as_str().to_string(),
                 },
             );
             app.hub.broadcast_all(
                 &room_id,
                 ServerMsg::RoleChanged {
-                    user_id: body.user_id.clone(),
+                    participant_id: body.participant_id.clone(),
                     role: Role::Host.as_str().to_string(),
                 },
             );
-            Json(serde_json::json!({ "host": body.user_id })).into_response()
+            Json(serde_json::json!({ "host": body.participant_id })).into_response()
         }
         Err(e) => room_error(e),
     }
@@ -555,7 +712,7 @@ async fn transfer_host(
 
 #[derive(Deserialize)]
 struct CoHostBody {
-    user_id: String,
+    participant_id: String,
     co_host: bool,
 }
 
@@ -565,13 +722,13 @@ async fn set_co_host(
     headers: HeaderMap,
     Json(body): Json<CoHostBody>,
 ) -> Response {
-    let Some(user) = session_user(&app, &headers) else {
-        return StatusCode::UNAUTHORIZED.into_response();
+    let Some(token) = bearer(&headers) else {
+        return json_error(StatusCode::UNAUTHORIZED, "no participant credential");
     };
-    let target = UserId::new(body.user_id.clone());
+    let target = ParticipantId::new(body.participant_id.clone());
     match app
         .rooms
-        .set_co_host(&room_id, &user, &target, body.co_host)
+        .set_co_host(&room_id, &token, &target, body.co_host)
     {
         Ok(_) => {
             let role = if body.co_host {
@@ -582,12 +739,15 @@ async fn set_co_host(
             app.hub.broadcast_all(
                 &room_id,
                 ServerMsg::RoleChanged {
-                    user_id: body.user_id.clone(),
+                    participant_id: body.participant_id.clone(),
                     role: role.as_str().to_string(),
                 },
             );
-            Json(serde_json::json!({ "user_id": body.user_id, "role": role.as_str() }))
-                .into_response()
+            Json(serde_json::json!({
+                "participant_id": body.participant_id,
+                "role": role.as_str()
+            }))
+            .into_response()
         }
         Err(e) => room_error(e),
     }
@@ -611,66 +771,61 @@ async fn offer(
     headers: HeaderMap,
     Json(body): Json<OfferBody>,
 ) -> Response {
-    let Some(token) = token_of(&headers) else {
-        return StatusCode::UNAUTHORIZED.into_response();
+    let me = match caller(&app, &room_id, &headers) {
+        Ok(id) => id,
+        Err(r) => return *r,
     };
-    let Some(session) = app.auth.resolve(&token, now()) else {
-        return StatusCode::UNAUTHORIZED.into_response();
-    };
-    // Membership is the authorisation for media: no roster entry, no SDP.
     let Some((state, roster)) = app.rooms.roster(&room_id) else {
-        return StatusCode::NOT_FOUND.into_response();
+        return json_error(StatusCode::NOT_FOUND, "no such room");
     };
-    if state != zoom_domain::room::RoomState::Active {
-        return (StatusCode::FORBIDDEN, "room ended").into_response();
-    }
-    let members: Vec<String> = roster.iter().map(|p| p.user.as_str().to_string()).collect();
-    if !members.contains(&session.user.as_str().to_string()) {
-        return StatusCode::FORBIDDEN.into_response();
+    if state != RoomState::Active {
+        return json_error(StatusCode::FORBIDDEN, "room ended");
     }
 
     let Ok(offer) = serde_json::from_value::<zoom_media::sfu::SdpOffer>(body.sdp.clone()) else {
-        return (StatusCode::BAD_REQUEST, "unparseable SDP offer").into_response();
+        return json_error(StatusCode::BAD_REQUEST, "unparseable SDP offer");
     };
-    let label = session.user.as_str().to_string();
+    let label = me.as_str().to_string();
     // str0m serialises SdpAnswer as {type:"answer", sdp} — a valid
     // RTCSessionDescriptionInit, so the browser passes it straight into
     // setRemoteDescription. No wrapper around it.
     match body.kind.as_str() {
         "pub" => match app.media.accept(offer, MediaRole::Pub, label, vec![]).await {
             Ok(answer) => Json(answer).into_response(),
-            Err(e) => (StatusCode::BAD_REQUEST, e).into_response(),
+            Err(e) => json_error(StatusCode::BAD_REQUEST, e),
         },
         "sub" => {
             // The server decides what the subscriber receives: every *other*
             // member's stream, in roster order. A client cannot subscribe to
             // a member it should not see.
-            let wanted: Vec<String> = members
-                .into_iter()
-                .filter(|u| *u != session.user.as_str())
+            let wanted: Vec<String> = roster
+                .iter()
+                .map(|p| p.id.as_str().to_string())
+                .filter(|p| p != me.as_str())
                 .collect();
             if wanted.is_empty() {
-                return (StatusCode::UNPROCESSABLE_ENTITY, "nobody to subscribe to")
-                    .into_response();
+                return json_error(StatusCode::UNPROCESSABLE_ENTITY, "nobody to subscribe to");
             }
             match app.media.accept(offer, MediaRole::Sub, label, wanted).await {
                 Ok(answer) => Json(answer).into_response(),
-                Err(e) => (StatusCode::BAD_REQUEST, e).into_response(),
+                Err(e) => json_error(StatusCode::BAD_REQUEST, e),
             }
         }
-        other => (
+        other => json_error(
             StatusCode::BAD_REQUEST,
             format!("kind must be pub or sub, got {other:?}"),
-        )
-            .into_response(),
+        ),
     }
 }
 
+/// Diagnostics for the media thread. Authorised by being a real participant
+/// somewhere: anonymous mode has no account to check, and the rooms' own
+/// members are the only identities that exist.
 async fn media_stats(State(app): State<AppShared>, headers: HeaderMap) -> Response {
-    let Some(token) = token_of(&headers) else {
+    let Some(token) = bearer(&headers) else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
-    if app.auth.resolve(&token, now()).is_none() {
+    if app.rooms.resolve_anywhere(&token).is_none() {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     Json(app.media.stats()).into_response()
@@ -682,8 +837,8 @@ async fn media_stats(State(app): State<AppShared>, headers: HeaderMap) -> Respon
 /// will reuse exactly this seam.
 #[derive(Deserialize)]
 struct SwitchBody {
-    /// The subscriber whose layer is forced (their user id).
-    user_id: String,
+    /// The subscriber whose layer is forced.
+    participant_id: String,
     /// `q` (low) or `h` (high) — the SFU's rid names.
     to: String,
 }
@@ -694,46 +849,41 @@ async fn switch_layer(
     headers: HeaderMap,
     Json(body): Json<SwitchBody>,
 ) -> Response {
-    let Some(token) = token_of(&headers) else {
-        return StatusCode::UNAUTHORIZED.into_response();
+    let me = match caller(&app, &room_id, &headers) {
+        Ok(id) => id,
+        Err(r) => return *r,
     };
-    let Some(session) = app.auth.resolve(&token, now()) else {
-        return StatusCode::UNAUTHORIZED.into_response();
-    };
-
     // Authorisation: only the room's host may force a layer.
     let Some((_state, roster)) = app.rooms.roster(&room_id) else {
-        return StatusCode::NOT_FOUND.into_response();
+        return json_error(StatusCode::NOT_FOUND, "no such room");
     };
-    let requester = roster.iter().find(|p| p.user == session.user);
-    let is_host = requester.is_some_and(|p| p.role == zoom_domain::room::Role::Host);
+    let requester = roster.iter().find(|p| p.id == me);
+    let is_host = requester.is_some_and(|p| p.role == Role::Host);
     if !is_host {
-        return StatusCode::FORBIDDEN.into_response();
+        return json_error(StatusCode::FORBIDDEN, "only the host may force a layer");
     }
-    let Some(target) = roster.iter().find(|p| p.user.as_str() == body.user_id) else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    let _ = target;
-
+    if !roster.iter().any(|p| p.id.as_str() == body.participant_id) {
+        return json_error(StatusCode::NOT_FOUND, "no such participant");
+    }
     let Some(to) = zoom_media::Layer::from_rid(&body.to) else {
-        return (StatusCode::BAD_REQUEST, "to must be 'q' or 'h'").into_response();
+        return json_error(StatusCode::BAD_REQUEST, "to must be 'q' or 'h'");
     };
-    match app.media.force_layer(&body.user_id, to).await {
+    match app.media.force_layer(&body.participant_id, to).await {
         Ok(changed) => Json(serde_json::json!({ "changed": changed })).into_response(),
-        Err(e) => (StatusCode::CONFLICT, e).into_response(),
+        Err(e) => json_error(StatusCode::CONFLICT, e),
     }
 }
 
 /// The roster line for one participant (shared with the WS handler).
 pub(crate) fn roster_entry(
-    user_id: &str,
+    participant_id: &str,
     name: &DisplayName,
     role: Role,
     media: MediaState,
     host_muted: bool,
 ) -> RosterEntry {
     RosterEntry {
-        user_id: user_id.to_string(),
+        participant_id: participant_id.to_string(),
         name: name.as_str().to_string(),
         role: match role {
             Role::Host => "host".to_string(),

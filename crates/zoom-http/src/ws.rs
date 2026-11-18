@@ -1,90 +1,110 @@
 //! The signalling WebSocket: roster events and presence, one socket per
 //! member per room.
 //!
-//! Connection = join: the socket authenticates by session cookie, joins the
-//! room (passcode in the query string — a browser WebSocket cannot carry
-//! extra headers), then lives on the select loop below. Disconnection =
-//! leave: roster broadcast, media session dropped, hub unregistered.
+//! Connection = attach: the socket presents the credential the join endpoint
+//! minted, as a `Sec-WebSocket-Protocol` value (a browser WebSocket cannot set
+//! extra headers, and a token in a query string would land in every log and
+//! `Referer`). The server answers with the family's protocol name, seats the
+//! credential, and lives on the select loop below. Disconnection = leave:
+//! roster broadcast, media session dropped, hub unregistered.
+//!
+//! The token is never echoed back: the client already has it, and the ack
+//! frame names the participant by its *public* id only.
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Path, Query, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use futures_util::{SinkExt, StreamExt};
-use serde::Deserialize;
 use tokio::sync::mpsc;
 use zoom_app::hub::{ClientMsg, ServerMsg};
+use zoom_app::rooms::RoomServiceError;
+use zoom_domain::participant::{ParticipantId, ParticipantToken};
 use zoom_domain::room::MediaState;
-use zoom_domain::user::{DisplayName, UserId};
 
 use crate::AppShared;
-use crate::api::{roster_entry, token_of};
+use crate::api::roster_entry;
 
-#[derive(Deserialize)]
-pub struct WsQuery {
-    #[serde(default)]
-    pub passcode: String,
+/// The subprotocol the socket is answered with. A browser offers it alongside
+/// the credential; the server selects this one so the handshake stays valid.
+pub const SUBPROTOCOL: &str = "zoom.v1";
+
+/// The credential among the offered subprotocol names: the one that parses as
+/// a token. Offering the family protocol alone is not a credential.
+fn credential_from<'a>(offered: impl Iterator<Item = &'a str>) -> Option<ParticipantToken> {
+    offered
+        .filter(|p| *p != SUBPROTOCOL)
+        .find_map(|p| ParticipantToken::new(p).ok())
+}
+
+fn token_from(ws: &WebSocketUpgrade) -> Option<ParticipantToken> {
+    // One header value may carry the whole comma-separated list, so split it
+    // before looking at the pieces.
+    let offered: Vec<String> = ws
+        .requested_protocols()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .map(|s| s.trim().to_string())
+        .collect();
+    credential_from(offered.iter().map(String::as_str))
 }
 
 pub async fn ws_handler(
     State(app): State<AppShared>,
     Path(room_id): Path<String>,
-    Query(q): Query<WsQuery>,
-    headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
-    // Auth + admission happen before the upgrade; a socket is never opened
-    // for a request that will be refused.
-    let Some(token) = token_of(&headers) else {
-        return (StatusCode::UNAUTHORIZED, "no session cookie").into_response();
+    let Some(token) = token_from(&ws) else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            "no participant credential in Sec-WebSocket-Protocol",
+        )
+            .into_response();
     };
-    let now = crate::clock::now();
-    let Some(session) = app.auth.resolve(&token, now) else {
-        return (StatusCode::UNAUTHORIZED, "session expired").into_response();
+    // Admission happens before the upgrade: a socket is never opened for a
+    // request that will be refused. `attach` is the admission — it redeems the
+    // join ticket, or re-attaches a credential that already holds a seat.
+    let id = match app.rooms.attach(&room_id, &token, crate::clock::now()) {
+        Ok(id) => id,
+        Err(e) => {
+            // The reason travels: a removed member must hear "removed" rather
+            // than the generic refusal a wrong passcode or a full room gives.
+            return (refusal_status(&e), format!("join refused: {e}")).into_response();
+        }
     };
-    let Ok(Some(account)) = app.auth.account(&session.user) else {
-        return (StatusCode::UNAUTHORIZED, "account gone").into_response();
-    };
-    let passcode = if q.passcode.is_empty() {
-        None
-    } else {
-        Some(q.passcode.as_str())
-    };
-    // Note what is absent: the joiner's entitlements. The room's cap was fixed
-    // when the host created it (ADR-0015); a caller with a bigger plan cannot
-    // argue themselves into a smaller room.
-    if let Err(e) = app.rooms.join(
-        &room_id,
-        session.user.clone(),
-        account.name.clone(),
-        passcode,
-        now,
-    ) {
-        return (StatusCode::FORBIDDEN, format!("join refused: {e}")).into_response();
-    }
+    // The credential is not needed past this point: the seat is the identity,
+    // and `participant_of` is how every adapter asks who is calling.
+    ws.protocols([SUBPROTOCOL])
+        .on_upgrade(move |socket| member_loop(app, room_id, id, token, socket))
+}
 
-    ws.on_upgrade(move |socket| member_loop(app, room_id, session.user, account.name, socket))
+fn refusal_status(e: &RoomServiceError) -> StatusCode {
+    match e {
+        RoomServiceError::NoSuchRoom => StatusCode::NOT_FOUND,
+        RoomServiceError::UnknownCredential => StatusCode::UNAUTHORIZED,
+        _ => StatusCode::FORBIDDEN,
+    }
 }
 
 async fn member_loop(
     app: AppShared,
     room_id: String,
-    user: UserId,
-    name: DisplayName,
+    me_id: ParticipantId,
+    token: ParticipantToken,
     socket: WebSocket,
 ) {
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<ServerMsg>();
-    app.hub.register(&room_id, user.as_str(), out_tx);
+    app.hub.register(&room_id, me_id.as_str(), out_tx);
 
     // Acknowledge the join, then tell the room.
     let Some((room_state, roster)) = app.rooms.roster(&room_id) else {
-        // Room vanished between join and here (host ended it); leave cleanly.
-        app.hub.unregister(&room_id, user.as_str());
+        // Room vanished between attach and here (host ended it); leave cleanly.
+        app.hub.unregister(&room_id, me_id.as_str());
         return;
     };
     let _ = room_state;
-    let Some(me) = roster.iter().find(|p| p.user == user) else {
-        app.hub.unregister(&room_id, user.as_str());
+    let Some(me) = roster.iter().find(|p| p.id == me_id).cloned() else {
+        app.hub.unregister(&room_id, me_id.as_str());
         return;
     };
     // Sync the audio gate with the roster: a rejoining participant comes back
@@ -92,30 +112,30 @@ async fn member_loop(
     // that survived is still enforced). The gate follows `host_muted`, not
     // the mic flag: under allow mode the guest's own mute is their choice and
     // must not be gated at the SFU.
-    app.media.set_audio_muted(user.as_str(), me.host_muted);
+    app.media.set_audio_muted(me_id.as_str(), me.host_muted);
     let Some(mute_mode) = app.rooms.mute_mode(&room_id) else {
-        app.hub.unregister(&room_id, user.as_str());
+        app.hub.unregister(&room_id, me_id.as_str());
         return;
     };
+    let entry = roster_entry(me_id.as_str(), &me.name, me.role, me.media, me.host_muted);
     let joined = ServerMsg::Joined {
         room_id: room_id.clone(),
-        you: roster_entry(user.as_str(), &name, me.role, me.media, me.host_muted),
+        you: entry.clone(),
         roster: roster
             .iter()
-            .map(|p| roster_entry(p.user.as_str(), &p.name, p.role, p.media, p.host_muted))
+            .map(|p| roster_entry(p.id.as_str(), &p.name, p.role, p.media, p.host_muted))
             .collect(),
         mute_mode: mute_mode.as_str().to_string(),
     };
-    let entry = roster_entry(user.as_str(), &name, me.role, me.media, me.host_muted);
 
     let (mut sink, mut stream) = socket.split();
     if sink.send(to_ws(&joined)).await.is_err() {
-        app.hub.unregister(&room_id, user.as_str());
+        app.hub.unregister(&room_id, me_id.as_str());
         return;
     }
     app.hub.broadcast(
         &room_id,
-        Some(user.as_str()),
+        Some(me_id.as_str()),
         ServerMsg::PeerJoined { entry },
     );
 
@@ -138,7 +158,7 @@ async fn member_loop(
                     Some(Ok(Message::Text(text))) => match serde_json::from_str::<ClientMsg>(&text) {
                         Ok(ClientMsg::MediaState { mic_muted, camera_off }) => {
                             let media = MediaState { mic_muted, camera_off };
-                            if app.rooms.set_media_state(&room_id, &user, media).is_ok() {
+                            if app.rooms.set_media_state(&room_id, &token, media).is_ok() {
                                 // Fan out the room's stored state, not the
                                 // client's claim: under strict mode a
                                 // host-muted participant's own update cannot
@@ -149,12 +169,11 @@ async fn member_loop(
                                 // also clears `host_muted`, and the SFU gate
                                 // is released with it.
                                 if let Some((_st, roster)) = app.rooms.roster(&room_id)
-                                    && let Some(p) =
-                                        roster.iter().find(|p| p.user == user)
+                                    && let Some(p) = roster.iter().find(|p| p.id == me_id)
                                 {
-                                    app.media.set_audio_muted(user.as_str(), p.host_muted);
+                                    app.media.set_audio_muted(me_id.as_str(), p.host_muted);
                                     app.hub.broadcast(&room_id, None, ServerMsg::MediaState {
-                                        user_id: user.as_str().to_string(),
+                                        participant_id: me_id.as_str().to_string(),
                                         mic_muted: p.media.mic_muted,
                                         camera_off: p.media.camera_off,
                                         host_muted: p.host_muted,
@@ -187,24 +206,44 @@ async fn member_loop(
     }
 
     // Disconnection = leave. Order matters: membership first (the roster is
-    // the source of truth), then the hub, then the media session.
-    if app.rooms.leave(&room_id, &user).is_ok() {
+    // the source of truth), then the hub, then the media session. A socket
+    // that was removed mid-session already lost its seat, so this `leave` is
+    // a no-op and must not be reported as a departure.
+    if app.rooms.leave(&room_id, &token).is_ok() {
         app.hub.broadcast(
             &room_id,
-            Some(user.as_str()),
+            Some(me_id.as_str()),
             ServerMsg::PeerLeft {
-                user_id: user.as_str().to_string(),
+                participant_id: me_id.as_str().to_string(),
             },
         );
     }
-    app.hub.unregister(&room_id, user.as_str());
-    app.media.drop_label(user.as_str());
+    app.hub.unregister(&room_id, me_id.as_str());
+    app.media.drop_label(me_id.as_str());
 }
 
+/// A `RoomError` as a WebSocket refusal is just the service's own error; the
+/// status mapping lives in [`refusal_status`].
 fn to_ws(msg: &ServerMsg) -> Message {
     Message::Text(
         serde_json::to_string(msg)
             .expect("ServerMsg is JSON-serialisable")
             .into(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_credential_is_the_offered_protocol_that_parses_as_a_token() {
+        let offered = [SUBPROTOCOL, "0123456789abcdef0123456789abcdef"];
+        let found = credential_from(offered.into_iter()).expect("the token is offered");
+        assert_eq!(found.expose(), "0123456789abcdef0123456789abcdef");
+        // The family protocol alone is not a credential; a token alone is.
+        assert!(credential_from([SUBPROTOCOL].into_iter()).is_none());
+        assert!(credential_from(["short"].into_iter()).is_none());
+        assert!(credential_from(["0123456789abcdef"].into_iter()).is_some());
+    }
 }

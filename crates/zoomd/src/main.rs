@@ -79,7 +79,8 @@ struct FileConfig {
     tls: Option<TlsCfg>,
 }
 
-/// The server-side meeting clock and where room state lives.
+/// The server-side meeting clock, the identity policy, and where room state
+/// lives.
 #[derive(Deserialize)]
 struct MeetingsCfg {
     /// How often deadlines are checked. The ticker is the only place a meeting
@@ -98,6 +99,53 @@ struct MeetingsCfg {
     /// 30-hour deadline without waiting); production leaves it unset.
     #[serde(default)]
     clock_offset_secs: i64,
+    /// "anonymous" (default) | "accounts". Anonymous is the product: a person
+    /// types a room ID, a room password and a name. Accounts is kept compiled
+    /// and tested so it can return after the project is public (ADR-0019).
+    #[serde(default)]
+    auth_mode: String,
+    /// What a host may type as a room ID. Absent = the documented defaults.
+    #[serde(default)]
+    room_id: RoomIdCfg,
+}
+
+/// The room-ID policy (ADR-0019). Everything here is a product decision about
+/// what an ID may be, so it is configuration rather than code.
+#[derive(Deserialize, Default)]
+struct RoomIdCfg {
+    /// Characters (after NFC normalisation), not bytes.
+    #[serde(default)]
+    min_len: Option<usize>,
+    #[serde(default)]
+    max_len: Option<usize>,
+    /// Require at least one letter, one digit and one special character.
+    #[serde(default)]
+    require_all_classes: Option<bool>,
+}
+
+impl RoomIdCfg {
+    fn policy(&self) -> Result<zoom_domain::room::RoomIdPolicy, String> {
+        let mut p = zoom_domain::room::RoomIdPolicy::default();
+        if let Some(v) = self.min_len {
+            p.min_len = v;
+        }
+        if let Some(v) = self.max_len {
+            p.max_len = v;
+        }
+        if let Some(v) = self.require_all_classes {
+            p.require_all_classes = v;
+        }
+        if p.min_len == 0 {
+            return Err("minimum length must be at least 1".to_string());
+        }
+        if p.max_len < p.min_len {
+            return Err(format!(
+                "maximum length {} is below the minimum {}",
+                p.max_len, p.min_len
+            ));
+        }
+        Ok(p)
+    }
 }
 
 #[derive(Deserialize)]
@@ -257,7 +305,19 @@ async fn serve(cfg: FileConfig) -> Result<(), String> {
         hub: Hub::new(),
         media,
         web_dir,
+        auth_mode: zoom_http::AuthMode::parse(&cfg.meetings.auth_mode)
+            .map_err(|e| format!("meetings.auth_mode: {e}"))?,
+        room_id_policy: cfg
+            .meetings
+            .room_id
+            .policy()
+            .map_err(|e| format!("meetings.room_id: {e}"))?,
     });
+
+    // Say which surface this process has, once: an operator who restarts a
+    // deployment and sees "anonymous" where they expected accounts should not
+    // have to infer it from a 404.
+    tracing::info!(auth_mode = app.auth_mode.as_str(), "identity policy");
 
     // The test-instrument clock offset was installed (or refused) at the top
     // of this function, before anything could read the time.

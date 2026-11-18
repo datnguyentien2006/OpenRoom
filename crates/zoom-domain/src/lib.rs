@@ -8,6 +8,7 @@
 //! changes.
 
 pub mod entitle;
+pub mod participant;
 pub mod room;
 pub mod session;
 pub mod user;
