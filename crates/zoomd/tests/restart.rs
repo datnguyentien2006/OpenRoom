@@ -17,6 +17,7 @@ use futures_util::StreamExt;
 use serde_json::{Value, json};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use zoom_http::clock;
 
 struct Node {
     base: String,
@@ -88,22 +89,30 @@ clock_offset_secs = 0
     fn start(&self, clock_offset_secs: i64) -> Node {
         // The offset variant rewrites the one key it needs, so the same lab
         // file serves both the survival and the overdue scenario.
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_zoomd"));
+        cmd.arg(self.config_path());
         if clock_offset_secs != 0 {
-            let raw = std::fs::read_to_string(self.config_path()).unwrap();
-            let raw = raw.replace(
-                "clock_offset_secs = 0",
-                &format!("clock_offset_secs = {clock_offset_secs}"),
-            );
-            std::fs::write(self.config_path(), raw).unwrap();
+            self.write_clock_offset(clock_offset_secs);
+            // The offset is a test instrument the binary refuses without the
+            // flag (zoom_http::clock::install_offset): this lab is the one
+            // place allowed to bend the clock, so it carries the flag.
+            cmd.env(clock::TEST_CLOCK_ENV, "1");
         }
-        let child = Command::new(env!("CARGO_BIN_EXE_zoomd"))
-            .arg(self.config_path())
-            .spawn()
-            .expect("spawn zoomd");
+        let child = cmd.spawn().expect("spawn zoomd");
         Node {
             base: format!("http://127.0.0.1:{}", self.http_port),
             child,
         }
+    }
+
+    /// Rewrite the `[meetings]` clock offset in the lab's config.
+    fn write_clock_offset(&self, clock_offset_secs: i64) {
+        let raw = std::fs::read_to_string(self.config_path()).unwrap();
+        let raw = raw.replace(
+            "clock_offset_secs = 0",
+            &format!("clock_offset_secs = {clock_offset_secs}"),
+        );
+        std::fs::write(self.config_path(), raw).unwrap();
     }
 }
 
@@ -514,5 +523,50 @@ async fn a_downtime_that_outlives_the_deadline_ends_the_room() {
     assert!(
         refused.is_err(),
         "a join into an ended room must be refused"
+    );
+}
+
+/// The gate on the gate: a config carrying a clock offset — the shape of a
+/// test kit someone copied into a deployment — must not start without the
+/// test flag. The overdue test above is the other half: with the flag, the
+/// same offset is honoured and the deadline really does land.
+#[test]
+fn a_nonzero_clock_offset_without_the_test_flag_is_refused() {
+    let lab = Lab::new("clock-refused");
+    lab.write_clock_offset(40 * 3600);
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_zoomd"))
+        .arg(lab.config_path())
+        .env_remove(clock::TEST_CLOCK_ENV)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn zoomd");
+
+    // The refusal is supposed to be prompt. Bounded anyway: a server that
+    // starts with a bent clock and stays up is the failure this test exists
+    // to catch, and it must be reported, not waited on.
+    let until = std::time::Instant::now() + Duration::from_secs(15);
+    while child.try_wait().expect("try_wait").is_none() {
+        if std::time::Instant::now() >= until {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("zoomd started with a nonzero clock offset and no test flag");
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let out = child.wait_with_output().expect("collect output");
+    assert!(
+        !out.status.success(),
+        "a refused clock offset must fail the start"
+    );
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        text.contains(clock::TEST_CLOCK_ENV),
+        "the failure must name the flag that would allow it: {text}"
     );
 }
