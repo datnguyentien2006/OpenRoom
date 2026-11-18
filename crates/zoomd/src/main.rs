@@ -159,6 +159,17 @@ struct MediaCfg {
 }
 
 async fn serve(cfg: FileConfig) -> Result<(), String> {
+    // The test-instrument clock offset, first: a config that carries one has
+    // to be refused before this process binds a socket or starts a thread.
+    // Nonzero is refused unless ZOOMD_TEST_CLOCK=1 is set (ADR-0016 explains
+    // why the instrument exists; clock::install_offset explains the gate), and
+    // an accepted offset announces itself in the log.
+    zoom_http::clock::install_offset(
+        cfg.meetings.clock_offset_secs,
+        zoom_http::clock::test_clock_allowed(),
+    )
+    .map_err(|e| format!("meetings.clock_offset_secs: {e}"))?;
+
     let listen: SocketAddr = cfg
         .http
         .listen
@@ -248,8 +259,8 @@ async fn serve(cfg: FileConfig) -> Result<(), String> {
         web_dir,
     });
 
-    // The test-instrument clock offset, before anything reads the time.
-    zoom_http::clock::set_offset(cfg.meetings.clock_offset_secs);
+    // The test-instrument clock offset was installed (or refused) at the top
+    // of this function, before anything could read the time.
 
     spawn_meeting_clock(&app, &cfg.meetings);
 

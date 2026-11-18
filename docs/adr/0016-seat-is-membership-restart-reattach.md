@@ -43,10 +43,13 @@ Restoring a room whose members are all *seated* hit a wall in the domain:
 The deadline needed no new mechanism: `[meetings] rooms` already carries it,
 and the restart proof jumps past it with `[meetings] clock_offset_secs`, a
 config-set offset applied to the one clock every deadline read goes through
-(`zoom-http::clock`). It is a test instrument, not a feature; production
-leaves it unset. On the restarted process's first tick, a room whose deadline
-the downtime outlived is ended with reason `expired` — the server's decision,
-recorded identically to a live expiry.
+(`zoom-http::clock`). It is a test instrument, not a feature, and it is gated
+as one: a nonzero offset is refused at start unless the process carries
+`ZOOMD_TEST_CLOCK=1`, and an accepted offset logs a loud warning naming the
+shift. The key is deliberately absent from `zoomd.toml.example`. On the
+restarted process's first tick, a room whose deadline the downtime outlived
+is ended with reason `expired` — the server's decision, recorded identically
+to a live expiry.
 
 Supporting surface: `GET /api/rooms/{id}/roster` — member-gated, returns the
 seated members and their roles. A reconnecting client needs who is in and
@@ -63,6 +66,7 @@ member-readable role surface.
 | join into an ended room refused at the upgrade | same test (final assertion) |
 | re-attach preserves role / host-mute / media / `joined_at`, no dupe seat | `zoom-domain::room::tests::join_twice_re_attaches_to_the_untouched_seat` |
 | leave then join is a fresh guest seat | `zoom-domain::room::tests::a_re_join_after_leave_is_a_fresh_guest_seat` |
+| a nonzero clock offset is refused without `ZOOMD_TEST_CLOCK=1`, and installed with it | `zoomd::tests::restart::a_nonzero_clock_offset_without_the_test_flag_is_refused`, `zoom-http::clock::tests` |
 
 Both zoomd tests run the real binary (`CARGO_BIN_EXE_zoomd`) against real
 HTTP and WS — no in-process router shortcuts.
