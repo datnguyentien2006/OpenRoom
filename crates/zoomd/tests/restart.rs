@@ -6,7 +6,7 @@
 //! and the tombstones across a genuine stop, and that a downtime which
 //! outlives the deadline ends the room on the restarted process's first tick
 //! (the clock jump comes from `[meetings] clock_offset_secs`, so nothing here
-//! waits 30 hours).
+//! waits out the configured deadline).
 //!
 //! Identity is a participant credential (ADR-0019), so "the same person comes
 //! back" means "the same token is presented to the new process". The store
@@ -65,8 +65,11 @@ user_id_min_len = 3
 user_id_max_len = 32
 
 [entitlements]
-default_plan = "free"
-plans = [{{ id = "free", max_room_participants = 10, max_live_rooms_per_user = 2, max_meeting_duration_secs = 108000 }}]
+default_plan = "bounded"
+plans = [
+  {{ id = "bounded", max_room_participants = 20, max_live_rooms_per_user = 2, max_meeting_duration_secs = 108000 }},
+  {{ id = "unlimited", max_room_participants = 20, max_live_rooms_per_user = 2, max_meeting_duration_secs = 0 }},
+]
 
 [media]
 port = {media_port}
@@ -90,6 +93,23 @@ auth_mode = "anonymous"
 
     fn config_path(&self) -> PathBuf {
         self.dir.join("zoomd.toml")
+    }
+
+    /// Start zoomd with its stdout and stderr captured to `log`, so a test can
+    /// inspect what the process actually logged.
+    fn start_logging(&self, log: &std::path::Path) -> Node {
+        let out = std::fs::File::create(log).expect("create the log file");
+        let err = out.try_clone().expect("clone the log handle");
+        let child = Command::new(env!("CARGO_BIN_EXE_zoomd"))
+            .arg(self.config_path())
+            .stdout(out)
+            .stderr(err)
+            .spawn()
+            .expect("spawn zoomd");
+        Node {
+            base: format!("http://127.0.0.1:{}", self.http_port),
+            child,
+        }
     }
 
     fn start(&self, clock_offset_secs: i64) -> Node {
@@ -117,6 +137,17 @@ auth_mode = "anonymous"
         let raw = raw.replace(
             "clock_offset_secs = 0",
             &format!("clock_offset_secs = {clock_offset_secs}"),
+        );
+        std::fs::write(self.config_path(), raw).unwrap();
+    }
+
+    /// Choose which configured plan the anonymous default is, so a test can run
+    /// under the unlimited plan as well as the bounded one.
+    fn write_default_plan(&self, plan: &str) {
+        let raw = std::fs::read_to_string(self.config_path()).unwrap();
+        let raw = raw.replace(
+            "default_plan = \"bounded\"",
+            &format!("default_plan = {plan:?}"),
         );
         std::fs::write(self.config_path(), raw).unwrap();
     }
@@ -311,7 +342,8 @@ async fn stage_meeting(
         .unwrap();
     assert_eq!(state["state"], "active");
     assert_eq!(state["locked"], true);
-    assert!(state["ends_at"].is_u64(), "the plan set a deadline");
+    // The deadline is deliberately not asserted here: it is the plan's fact,
+    // and the unlimited-plan test runs this same staging with none.
 
     (
         "restart-lab".to_string(),
@@ -329,6 +361,10 @@ async fn a_stop_and_restart_keeps_the_deadline_roles_and_lock() {
     let node = lab.start(0);
 
     let (room_id, state_before, alice, bob, _alice_ws, _bob_ws) = stage_meeting(&node).await;
+    assert!(
+        state_before["ends_at"].is_u64(),
+        "the bounded default plan sets a deadline"
+    );
     drop(node); // the crash: sockets and process die together
 
     // Restart from the same files, same clock. Nothing is re-registered: the
@@ -500,11 +536,15 @@ async fn a_downtime_that_outlives_the_deadline_ends_the_room() {
     let node = lab.start(0);
 
     let (room_id, state_before, alice, bob, _alice_ws, _bob_ws) = stage_meeting(&node).await;
+    assert!(
+        state_before["ends_at"].is_u64(),
+        "the bounded default plan sets a deadline"
+    );
     drop(node); // the crash
 
-    // Restart with the clock 40 hours ahead: past the 30-hour deadline that
-    // was fixed at creation. The first tick must end the meeting — with the
-    // server's reason, not a host's.
+    // Restart with the clock 40 hours ahead: past the bounded plan's 30-hour
+    // deadline that was fixed at creation. The first tick must end the meeting
+    // — with the server's reason, not a host's.
     let node2 = lab.start(40 * 3600);
     let client = wait_up(&node2.base).await;
 
@@ -556,6 +596,80 @@ async fn a_downtime_that_outlives_the_deadline_ends_the_room() {
     assert!(
         try_connect_ws(&ws_url, &bob.token).await.is_err(),
         "a join into an ended room must be refused"
+    );
+}
+
+/// The shipped default plan has no duration, so a room with people in it is
+/// never ended or warned by the clock, however far it moves. The deadline is a
+/// property of the plan, not a universal rule.
+#[tokio::test]
+async fn an_unlimited_plan_never_ends_a_seated_room_however_far_the_clock_moves() {
+    let lab = Lab::new("unlimited");
+    lab.write_default_plan("unlimited");
+    let node = lab.start(0);
+
+    let (room_id, state_before, alice, _bob, _alice_ws, _bob_ws) = stage_meeting(&node).await;
+    assert!(
+        state_before["ends_at"].is_null(),
+        "the unlimited plan sets no deadline: {state_before}"
+    );
+    drop(node); // the crash
+
+    // 40 hours ahead: past the deadline the bounded plan would have set. The
+    // first tick — and several after it — must leave this room alone.
+    let node2 = lab.start(40 * 3600);
+    let client = wait_up(&node2.base).await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let state: Value = client
+        .get(format!("{}/api/rooms/{room_id}/state", node2.base))
+        .header("authorization", alice.auth())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        state["state"], "active",
+        "an unlimited meeting must never end on the clock: {state}"
+    );
+    assert!(state["ends_at"].is_null());
+}
+
+/// The credential is a secret: it is presented to the socket as a subprotocol
+/// name, and it must never reach the process log. This runs a real process,
+/// creates a room, connects a socket with the token, and greps the log it
+/// wrote.
+#[tokio::test]
+async fn the_participant_token_never_appears_in_the_process_log() {
+    let lab = Lab::new("log-redaction");
+    let log = lab.dir.join("zoomd.log");
+    let node = lab.start_logging(&log);
+    let client = wait_up(&node.base).await;
+
+    // The token is minted for, and presented to, a real socket.
+    let host = create_room(&node.base, &client, "log-lab").await;
+    let ws_url = format!("{}/api/rooms/log-lab/ws", node.base.replace("http", "ws"));
+    let mut host_ws = connect_ws(&ws_url, &host.token).await;
+    assert_eq!(next_json(&mut host_ws).await["you"]["role"], "host");
+
+    // The process has logged by now (poll for its startup line, so the test is
+    // not racing the write), and the live log is read while the process runs.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let text = loop {
+        let text = std::fs::read_to_string(&log).unwrap_or_default();
+        if text.contains("zoomd up") {
+            break text;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "zoomd never logged its startup line: {text:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert!(
+        !text.contains(&host.token),
+        "the participant token must never be written to the log"
     );
 }
 

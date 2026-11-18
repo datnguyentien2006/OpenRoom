@@ -1,9 +1,23 @@
 # ADR-0010 — Media plane: shard by subscriber, separate the ingest path
 
-**Status:** proposed (2026-11-17)
+**Status:** deferred (2026-11-18) — target is ~20 participants per meeting on
+the current single-thread SFU. This stands as the plan for larger meetings; no
+sharded build exists yet.
 **Decision owner:** to be confirmed by the operator
 **Supersedes:** none
 **Evidence:** S5 spike, [`../perf/s5-simulcast.md`](../perf/s5-simulcast.md) §3
+
+## Status note (2026-11-18)
+
+The product decision moved the target from 100 participants per meeting to
+~20, and the migration is not needed at that size: S5 measured one media thread
+at 110–135 kpps (~430–620 Mbps), and a 20-person meeting is far below it. The
+design below is therefore **deferred, not withdrawn** — it is the plan if the
+target grows, and ADR-0009's revisit triggers still apply. The 100 × 25 load
+test this ADR's evidence came from is replaced (when the UI work lands) by a
+20-participant meeting on the current SFU, then 30/40/60 to find the headroom;
+see the operator's measurement brief. Until that runs, ADR-0010's numbers are
+the spike's, not the product's.
 
 ## Context
 

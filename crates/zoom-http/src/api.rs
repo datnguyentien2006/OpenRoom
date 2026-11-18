@@ -460,11 +460,16 @@ async fn join_room(
     Path(room_id): Path<String>,
     Json(c): Json<JoinRoom>,
 ) -> Response {
-    // Every attempt counts, successful or not: a password oracle is the thing
-    // being limited, and a correct guess is the one attempt that must not be
-    // free to repeat.
-    if !app.rate.allow_join(peer.ip(), now()) {
+    // Two budgets, in this order: the cheap total first, then the strict one
+    // for this room. A successful join spends neither the strict budget nor a
+    // failure, so a whole meeting arriving from one address is not a flood —
+    // see the module docs on `ratelimit`.
+    let now = now();
+    if !app.rate.allow_join_attempt(peer.ip(), now) {
         return too_many("join attempts");
+    }
+    if app.rate.failed_joins_exhausted(peer.ip(), &room_id, now) {
+        return too_many("failed join attempts for this room");
     }
     let name = match DisplayName::new(c.display_name.clone()) {
         Ok(n) => n,
@@ -484,7 +489,7 @@ async fn join_room(
     };
     match app
         .rooms
-        .issue(&room_id, name, passcode, presented.as_ref(), now())
+        .issue(&room_id, name, passcode, presented.as_ref(), now)
     {
         Ok(ticket) => Json(Issued {
             room_id: room_id.clone(),
@@ -493,7 +498,13 @@ async fn join_room(
             has_passcode: false,
         })
         .into_response(),
-        Err(e) => join_refusal(e),
+        Err(e) => {
+            // The refusal is what spends the strict budget: a wrong password,
+            // a locked room, a removal. A malformed body above is a bug in the
+            // client, not an attempt at the password, and does not.
+            app.rate.record_join_failure(peer.ip(), &room_id, now);
+            join_refusal(e)
+        }
     }
 }
 

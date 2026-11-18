@@ -2,7 +2,7 @@
 //!
 //! Every deadline and session expiry goes through [`now`]. The offset exists
 //! so tests can move the clock without waiting: a restart test that must land
-//! past a 30-hour deadline sets `clock_offset_secs` in `[meetings]` and the
+//! past a configured deadline sets `clock_offset_secs` in `[meetings]` and the
 //! same code that would end a real overdue meeting runs, unmodified. It is a
 //! test instrument, not a feature, and it is gated as one: a nonzero offset is
 //! refused at startup unless [`TEST_CLOCK_ENV`] is set, and it says so in the

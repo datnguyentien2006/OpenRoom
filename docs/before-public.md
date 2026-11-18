@@ -122,8 +122,19 @@ would actually be published.
 
 What ships (ADR-0020): a per-process live-room ceiling (`max_active_rooms`,
 default 1000), idle release (`idle_timeout_secs`), and per-address attempt
-windows on the two endpoints that mint state (30 joins/min, 10 creates/min,
-429 + `Retry-After`). None of these is a defence against a real attacker:
+windows on the two endpoints that mint state — a strict failed-join budget per
+(room, address), a total joins-per-address budget, and a creates-per-minute cap,
+each 429 + `Retry-After`. None of these is a defence against a real attacker:
+
+- **Unlimited duration plus open room creation means an abandoned-but-occupied
+  room holds resources.** The shipped default plan sets no meeting duration and
+  anonymous mode lets anyone create a room, so a room with a single person in it
+  — or an abandoned tab that never leaves — keeps its seats, its ID and its
+  media state for as long as the process runs. The live-room ceiling and idle
+  release bound the *box*, not one abandoned meeting (idle release only fires
+  once the last seat leaves). Decide the limits before any public deployment: a
+  default duration, a reaper for occupied-but-silent rooms, or a gate on
+  creation.
 
 - **The windows are per peer address, in memory, and per process.** Everyone
   behind one NAT shares a bucket; a botnet has more addresses than buckets; two

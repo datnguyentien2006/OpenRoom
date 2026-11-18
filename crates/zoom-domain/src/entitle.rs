@@ -16,9 +16,10 @@ pub struct Limits {
     pub max_room_participants: u32,
     /// How many rooms a single user may have live at once.
     pub max_live_rooms_per_user: u32,
-    /// Maximum meeting duration. `None` = no server-enforced cap.
-    /// (The 30-hour rule from the product brief lands here in Phase 2,
-    /// as a configured `Duration`, with its timer server-side.)
+    /// Maximum meeting duration. `None` = no server-enforced cap, which is what
+    /// the shipped default plan grants (a meeting with no time limit). A plan
+    /// with a duration gets a deadline fixed at creation and enforced by the
+    /// server clock (ADR-0016).
     pub max_meeting_duration: Option<std::time::Duration>,
 }
 

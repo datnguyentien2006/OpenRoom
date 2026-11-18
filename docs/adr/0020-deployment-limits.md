@@ -75,19 +75,29 @@ its ID back, and how many join/create attempts one address may make per minute.*
 
 ### Per-address attempt windows
 
-- `[meetings] join_attempts_per_minute`, default **30**;
-  `room_creations_per_minute`, default **10**. `0` disables that limit and is a
-  deliberate configuration.
-- A fixed one-minute window **per address per endpoint**: joins and creates do
-  not share a bucket. Every join attempt counts whether it succeeds or not —
-  the thing being limited is the guessing, and a correct guess is the one
-  attempt that must not be free to repeat.
-- The refusal is **429** with `Retry-After: 60`. The address is the **peer
-  address of the connection**; `X-Forwarded-For` is not trusted, because a
-  header the client controls is not an identity.
-- The state is one map of counters in memory, dropped when the minute changes.
-  A restart forgets it, which is correct: the point is to make guessing
-  expensive, not to keep a ledger.
+There are **two join budgets**, because a single "joins per address" counter
+would punish the honest case it is most likely to meet: a whole meeting arriving
+from one NAT address (a school, an office), where every join is successful.
+
+- **Failed joins, per (room, address)** —
+  `[meetings] failed_joins_per_room_per_minute`, default **30**. Strict, and the
+  one that stops guessing: only a **refused** join spends it, and it is counted
+  per room so hammering one ID cannot lock a person out of another.
+- **Total join attempts, per address, any room** —
+  `[meetings] join_attempts_per_address_per_minute`, default **600**. The
+  blunter backstop: it does not distinguish good from bad, it exists so that one
+  address cannot make us do unbounded work, and a room's worth of legitimate
+  joins fits comfortably inside it.
+- `room_creations_per_minute`, default **10**, is its own bucket. `0` disables
+  any of the three and is a deliberate configuration.
+
+A successful join therefore spends only the total budget; a wrong password
+spends both. The refusal is **429** with `Retry-After: 60`, and the message says
+which budget was hit. The address is the **peer address of the connection**;
+`X-Forwarded-For` is not trusted, because a header the client controls is not an
+identity. The state is one map of counters in memory, dropped when the minute
+changes. A restart forgets it, which is correct: the point is to make guessing
+expensive, not to keep a ledger.
 
 ## Two kinds of limit, deliberately separate
 
@@ -111,7 +121,9 @@ server at its ceiling are different events and say so.
 | a join between ticks cannot enter an overdue room (the admission path enforces the deadline) | `zoom-domain::room::tests::a_join_between_ticks_cannot_enter_an_overdue_room` |
 | an ended room's ID is reclaimed by a new meeting, and the old credentials open nothing | `zoom-app::rooms::tests::an_ended_room_releases_its_id_to_a_new_meeting` |
 | a bucket admits its limit, refuses until the next minute, and endpoints/addresses count separately | `zoom-http::ratelimit::tests::*` |
-| **429 + `Retry-After` on the real HTTP surface; a refused password still spends an attempt; creates have their own bucket** | `zoom-http::tests::smoke::join_attempts_are_rate_limited_per_address_and_refusals_count` |
+| **the strict budget is spent by refusals only and is per room; successes and whole meetings do not touch it** | `zoom-http::ratelimit::tests::the_strict_budget_is_spent_by_refusals_only_and_is_per_room`, `zoom-http::tests::smoke::only_a_refused_join_spends_the_strict_budget` |
+| **429 + `Retry-After` on the real HTTP surface; creates have their own bucket** | `zoom-http::tests::smoke::only_a_refused_join_spends_the_strict_budget` |
+| **the total per-address budget caps successful joins too** | `zoom-http::tests::smoke::the_total_address_budget_caps_every_attempt_not_just_failures` |
 | the uniform join refusal ("no such room, or the room password is wrong") is unchanged by the limit | same test (first attempt) and `zoom-http::tests::smoke::a_passcode_room_admits_by_password_and_refuses_the_wrong_one` |
 
 ## Consequences
@@ -125,10 +137,12 @@ map without needing a sweeper daemon.
 **Costs / risks**
 
 - **The rate limit is per address, in memory, and shared behind a NAT.** A
-  household or a school behind one address shares a bucket (30 joins a minute is
-  a room), and a botnet has more addresses than buckets. This is a speed bump
-  against guessing and scripted creation, **not** a DDoS defence; the edge is a
-  `docs/before-public.md` item, not this loop.
+  household or a school behind one address shares a bucket (600 total attempts a
+  minute comfortably covers a room; the strict budget is per room, so one
+  person's typos do not lock out the meeting), and a botnet has more addresses
+  than buckets. This is a speed bump against guessing and scripted creation,
+  **not** a DDoS defence; the edge is a `docs/before-public.md` item, not this
+  loop.
 - **The ceiling is per process.** Two processes do not share a count; a
   deployment that shards rooms needs the ceiling at the layer that owns the
   count. Recorded, not solved.
