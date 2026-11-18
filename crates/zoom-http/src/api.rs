@@ -18,11 +18,12 @@
 //! records it, but the people who join it are still anonymous participants with
 //! tokens. In anonymous mode the account endpoints do not exist at all.
 
-use axum::extract::{Path, State};
+use axum::extract::{ConnectInfo, Path, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
+use std::net::SocketAddr;
 use zoom_app::auth::AuthError;
 use zoom_app::hub::{RosterEntry, ServerMsg};
 use zoom_app::rooms::{NewRoom, RoomServiceError};
@@ -143,6 +144,19 @@ fn json_error(status: StatusCode, msg: impl std::fmt::Display) -> Response {
         .into_response()
 }
 
+/// 429 with the reason and when to retry. The window is a minute, so the retry
+/// hint is the window rather than a computed remainder: the client is a person
+/// who typed too fast, not a scheduler.
+fn too_many(what: &str) -> Response {
+    let mut res = json_error(
+        StatusCode::TOO_MANY_REQUESTS,
+        format!("too many {what} from this address; try again in a minute"),
+    );
+    res.headers_mut()
+        .insert(header::RETRY_AFTER, "60".parse().expect("a number"));
+    res
+}
+
 /// A refusal, boxed: `Result<_, Response>` would make every helper that can
 /// refuse at least 128 bytes wide on every return, allocated or not
 /// (`clippy::result_large_err`). The allocation happens exactly when there is
@@ -159,6 +173,7 @@ fn room_error_status(e: &RoomServiceError) -> StatusCode {
         RoomServiceError::NoSuchRoom => StatusCode::NOT_FOUND,
         RoomServiceError::RoomIdInUse => StatusCode::CONFLICT,
         RoomServiceError::RoomLimit { .. } => StatusCode::UNPROCESSABLE_ENTITY,
+        RoomServiceError::ServerAtCapacity { .. } => StatusCode::SERVICE_UNAVAILABLE,
         RoomServiceError::PasscodeRequired => StatusCode::FORBIDDEN,
         RoomServiceError::UnknownCredential => StatusCode::UNAUTHORIZED,
         RoomServiceError::Store(_) => StatusCode::INTERNAL_SERVER_ERROR,
@@ -360,9 +375,15 @@ struct Issued {
 
 async fn create_room(
     State(app): State<AppShared>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Json(c): Json<CreateRoom>,
 ) -> Response {
+    // The attempt is counted before anything else, so a flood costs one map
+    // lookup even when every request is malformed.
+    if !app.rate.allow_create(peer.ip(), now()) {
+        return too_many("room creation attempts");
+    }
     // In accounts mode the creator must be logged in: the plan and the live
     // room quota are the account's. In anonymous mode there is no account, so
     // the deployment's default plan applies and no per-creator quota exists.
@@ -435,9 +456,16 @@ struct JoinRoom {
 /// so a client that never opens its socket holds a ticket and nothing else.
 async fn join_room(
     State(app): State<AppShared>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Path(room_id): Path<String>,
     Json(c): Json<JoinRoom>,
 ) -> Response {
+    // Every attempt counts, successful or not: a password oracle is the thing
+    // being limited, and a correct guess is the one attempt that must not be
+    // free to repeat.
+    if !app.rate.allow_join(peer.ip(), now()) {
+        return too_many("join attempts");
+    }
     let name = match DisplayName::new(c.display_name.clone()) {
         Ok(n) => n,
         Err(e) => return json_error(StatusCode::UNPROCESSABLE_ENTITY, e),
@@ -465,7 +493,26 @@ async fn join_room(
             has_passcode: false,
         })
         .into_response(),
-        Err(e) => room_error(e),
+        Err(e) => join_refusal(e),
+    }
+}
+
+/// The one refusal that must not tell the client which half it got wrong.
+///
+/// "There is no such room" and "that password is wrong" are the same answer,
+/// with the same status and the same body: otherwise the join form is a room-ID
+/// oracle, and an ID is short enough to guess. Every other refusal (locked,
+/// removed, full, ended) is a fact about a room the caller is demonstrably at,
+/// so it keeps its own message.
+fn join_refusal(e: RoomServiceError) -> Response {
+    match e {
+        RoomServiceError::NoSuchRoom
+        | RoomServiceError::PasscodeRequired
+        | RoomServiceError::Domain(zoom_domain::room::RoomError::Refused) => json_error(
+            StatusCode::FORBIDDEN,
+            "no such room, or the room password is wrong",
+        ),
+        other => room_error(other),
     }
 }
 
@@ -511,6 +558,7 @@ async fn room_state(
         ended_by: ended_by.map(|r| match r {
             EndReason::Host => "host",
             EndReason::Expired => "expired",
+            EndReason::Idle => "idle",
         }),
         mute_mode: mute_mode.as_str(),
     })

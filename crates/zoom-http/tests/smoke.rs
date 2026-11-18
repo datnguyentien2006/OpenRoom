@@ -23,6 +23,7 @@ use zoom_app::hub::Hub;
 use zoom_app::rooms::RoomService;
 use zoom_domain::entitle::{Entitlements, Limits, Plan, PlanId};
 use zoom_domain::room::RoomIdPolicy;
+use zoom_http::ratelimit::RateLimitConfig;
 use zoom_http::{App, AuthMode};
 
 struct TestServer {
@@ -35,6 +36,29 @@ async fn spawn_server() -> TestServer {
 }
 
 async fn spawn_with_auth(mode: AuthMode) -> TestServer {
+    spawn_with(
+        mode,
+        RateLimitConfig {
+            join_per_minute: 0,
+            create_per_minute: 0,
+        },
+    )
+    .await
+}
+
+/// A server with real per-address limits, for the test that proves the 429.
+async fn spawn_with_rate(join_per_minute: u32, create_per_minute: u32) -> TestServer {
+    spawn_with(
+        AuthMode::Anonymous,
+        RateLimitConfig {
+            join_per_minute,
+            create_per_minute,
+        },
+    )
+    .await
+}
+
+async fn spawn_with(mode: AuthMode, rate: RateLimitConfig) -> TestServer {
     // Real limits from a constructed table — the test configures them exactly
     // like zoomd does; no service-side defaults exist to lean on.
     let table = Entitlements::new(
@@ -58,13 +82,7 @@ async fn spawn_with_auth(mode: AuthMode) -> TestServer {
         user_id_max_len: 32,
     };
 
-    let web_dir = std::env::temp_dir().join("zoom-http-test-web");
-    std::fs::create_dir_all(&web_dir).unwrap();
-    std::fs::write(
-        web_dir.join("index.html"),
-        "<!doctype html><title>t</title>",
-    )
-    .unwrap();
+    let web_dir = test_web_dir();
 
     // Port 0: the OS assigns the media socket; no test collisions.
     let media = zoom_media::spawn(
@@ -83,16 +101,26 @@ async fn spawn_with_auth(mode: AuthMode) -> TestServer {
         web_dir,
         auth_mode: mode,
         room_id_policy: RoomIdPolicy::default(),
+        // The default harness is unlimited on purpose: this suite makes dozens
+        // of joins from 127.0.0.1 in a few milliseconds, which a realistic
+        // per-address window would refuse mid-test. The limiter itself is
+        // unit-tested in `ratelimit.rs`, and `spawn_with_rate` is used by the
+        // one test that proves the 429 path.
+        rate: zoom_http::ratelimit::RateLimiter::new(rate),
     };
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (tx, rx) = tokio::sync::oneshot::channel::<()>();
     tokio::spawn(async move {
-        let server = axum::serve(listener, zoom_http::api::router(std::sync::Arc::new(app)))
-            .with_graceful_shutdown(async {
-                let _ = rx.await;
-            });
+        let server = axum::serve(
+            listener,
+            zoom_http::api::router(std::sync::Arc::new(app))
+                .into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .with_graceful_shutdown(async {
+            let _ = rx.await;
+        });
         let _ = server.await;
     });
 
@@ -118,6 +146,24 @@ impl Credential {
 
 fn client() -> reqwest::Client {
     reqwest::Client::new()
+}
+
+/// The SPA shell, written **once** per test binary.
+///
+/// Every server in this file serves the same directory, and the tests run in
+/// parallel. Rewriting `index.html` on each spawn meant a `fs::write` (which
+/// truncates first) could be observed mid-write by another test's request —
+/// a 200 with an empty body, which is exactly what the fallback assertion
+/// checks. One write, before any server exists, removes the race.
+fn test_web_dir() -> std::path::PathBuf {
+    static DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        let dir = std::env::temp_dir().join("zoom-http-test-web");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("index.html"), "<!doctype html><title>t</title>").unwrap();
+        dir
+    })
+    .clone()
 }
 
 /// Create a room with the ID the host chose (anonymous mode: no session).
@@ -748,6 +794,68 @@ async fn a_passcode_room_admits_by_password_and_refuses_the_wrong_one() {
         panic!("a never-issued credential must be refused");
     };
     assert_eq!(res.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    server.shutdown.send(()).unwrap();
+}
+
+#[tokio::test]
+async fn join_attempts_are_rate_limited_per_address_and_refusals_count() {
+    // Two joins and one create per minute from 127.0.0.1.
+    let server = spawn_with_rate(2, 1).await;
+    let base = &server.base;
+    create_room(base, "limited", "host", "pw-123456", None).await;
+
+    // A wrong password is refused as "no such room, or the password is wrong"
+    // — and it still spends an attempt, because the thing being limited is the
+    // guessing, not the succeeding.
+    let wrong = client()
+        .post(format!("{base}/api/rooms/limited/join"))
+        .json(&json!({ "display_name": "eve", "passcode": "nope" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wrong.status(), 403);
+    let text: serde_json::Value = wrong.json().await.unwrap();
+    assert_eq!(
+        text["error"], "no such room, or the room password is wrong",
+        "the refusal must not say which half was wrong"
+    );
+
+    // The second attempt is the real one and it works.
+    join_room(base, "limited", "eve", "pw-123456", None).await;
+
+    // The third is refused before the password is even looked at, and says
+    // when to come back.
+    let third = client()
+        .post(format!("{base}/api/rooms/limited/join"))
+        .json(&json!({ "display_name": "eve", "passcode": "pw-123456" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(third.status(), 429);
+    assert_eq!(third.headers()["retry-after"], "60");
+    let body: serde_json::Value = third.json().await.unwrap();
+    assert!(
+        body["error"].as_str().unwrap().contains("join attempts"),
+        "got {body}"
+    );
+
+    // Creates have their own bucket, and the room above was this minute's one.
+    let create = client()
+        .post(format!("{base}/api/rooms"))
+        .json(&json!({ "room_id": "second", "display_name": "h" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create.status(), 429);
+    let body: serde_json::Value = create.json().await.unwrap();
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap()
+            .contains("room creation attempts"),
+        "got {body}"
+    );
 
     server.shutdown.send(()).unwrap();
 }

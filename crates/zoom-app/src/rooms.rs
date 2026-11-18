@@ -62,6 +62,12 @@ pub enum RoomServiceError {
     /// The credential is neither seated nor holding a join ticket: the client
     /// should join again (a fresh process has no ticket for it).
     UnknownCredential,
+    /// The deployment's live-room ceiling is reached. Distinct from
+    /// `RoomLimit` (one creator's quota) so the refusal can say which one it
+    /// is: "this server is at capacity" is not "you have too many meetings".
+    ServerAtCapacity {
+        max: u32,
+    },
     Store(String),
 }
 
@@ -74,6 +80,9 @@ impl std::fmt::Display for RoomServiceError {
             Self::RoomIdInUse => f.write_str("that room ID is already in use"),
             Self::PasscodeRequired => f.write_str("this room needs a passcode"),
             Self::UnknownCredential => f.write_str("unknown participant credential"),
+            Self::ServerAtCapacity { max } => {
+                write!(f, "server at capacity ({max} live rooms); try again later")
+            }
             Self::Store(e) => write!(f, "{e}"),
         }
     }
@@ -297,6 +306,10 @@ struct WireRoom {
     #[serde(default)]
     created_by: Option<String>,
     ended_by: Option<String>,
+    /// When the last seat left (ms since the epoch); `None` = seated, or a
+    /// store from before the idle rule, which reads as "not empty".
+    #[serde(default)]
+    empty_since_ms: Option<i64>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -376,7 +389,9 @@ impl WireRoom {
             ended_by: s.ended_by.map(|r| match r {
                 EndReason::Host => "host".to_string(),
                 EndReason::Expired => "expired".to_string(),
+                EndReason::Idle => "idle".to_string(),
             }),
+            empty_since_ms: s.empty_since.map(to_ms),
         }
     }
 
@@ -390,6 +405,7 @@ impl WireRoom {
             None => None,
             Some("host") => Some(EndReason::Host),
             Some("expired") => Some(EndReason::Expired),
+            Some("idle") => Some(EndReason::Idle),
             Some(other) => return Err(format!("room {}: unknown ended_by {other:?}", self.id)),
         };
         if state == RoomState::Ended && ended_by.is_none() {
@@ -503,6 +519,7 @@ impl WireRoom {
             removed,
             created_by: self.created_by.map(UserId::new),
             ended_by,
+            empty_since: self.empty_since_ms.map(from_ms),
         })
     }
 }
@@ -532,6 +549,10 @@ pub struct NewRoom<'a> {
 pub struct RoomService {
     rooms: Mutex<HashMap<String, Room>>,
     store: Arc<dyn RoomStore>,
+    /// The deployment's live-room ceiling and idle window. Process-wide limits,
+    /// not plan rules: they protect the box, so they are configured rather than
+    /// entitled per creator.
+    limits: ServiceLimits,
     /// Rooms whose pre-expiry warning has already fired, so the ticker warns
     /// once rather than every period.
     warned: Mutex<HashSet<String>>,
@@ -539,6 +560,25 @@ pub struct RoomService {
     /// place in the service that holds a plaintext token, and only until it is
     /// redeemed.
     tickets: Mutex<HashMap<TokenHash, Ticket>>,
+}
+
+/// The deployment's live-room ceiling and its idle rule.
+#[derive(Clone, Copy, Debug)]
+pub struct ServiceLimits {
+    /// Active rooms this process will hold. 0 is a configuration error.
+    pub max_active_rooms: u32,
+    /// How long a room with nobody in it keeps its ID. Zero = forever (the
+    /// room is then only released by ending or by its deadline).
+    pub idle_timeout: Duration,
+}
+
+impl Default for ServiceLimits {
+    fn default() -> Self {
+        Self {
+            max_active_rooms: 1000,
+            idle_timeout: Duration::from_secs(3600),
+        }
+    }
 }
 
 impl Default for RoomService {
@@ -549,18 +589,26 @@ impl Default for RoomService {
 
 impl RoomService {
     pub fn new() -> Self {
-        Self {
-            rooms: Mutex::new(HashMap::new()),
-            store: Arc::new(MemoryRoomStore::default()),
-            warned: Mutex::new(HashSet::new()),
-            tickets: Mutex::new(HashMap::new()),
-        }
+        Self::with_limits(
+            Arc::new(MemoryRoomStore::default()),
+            ServiceLimits::default(),
+        )
+        .expect("an empty store loads")
     }
 
-    /// Build from a store, restoring every room it holds. This is the restart
-    /// path: deadlines are anchored to the original `created_at`, so a room
-    /// that ran out while the process was down is ended by the first tick.
-    pub fn with_store(store: Arc<dyn RoomStore>) -> Result<Self, RoomServiceError> {
+    /// Build from a store, restoring every room it holds, under the
+    /// deployment's limits. This is the restart path: deadlines are anchored to
+    /// the original `created_at`, so a room that ran out while the process was
+    /// down is ended by the first tick.
+    pub fn with_limits(
+        store: Arc<dyn RoomStore>,
+        limits: ServiceLimits,
+    ) -> Result<Self, RoomServiceError> {
+        if limits.max_active_rooms == 0 {
+            return Err(RoomServiceError::Store(
+                "max_active_rooms must be at least 1".to_string(),
+            ));
+        }
         let snapshots = store.load().map_err(RoomServiceError::Store)?;
         let mut rooms = HashMap::new();
         for snapshot in snapshots {
@@ -573,9 +621,16 @@ impl RoomService {
         Ok(Self {
             rooms: Mutex::new(rooms),
             store,
+            limits,
             warned: Mutex::new(HashSet::new()),
             tickets: Mutex::new(HashMap::new()),
         })
+    }
+
+    /// Build from a store with the documented defaults. Kept because the
+    /// ceiling is not what a test of the store's rules is about.
+    pub fn with_store(store: Arc<dyn RoomStore>) -> Result<Self, RoomServiceError> {
+        Self::with_limits(store, ServiceLimits::default())
     }
 
     /// Create a room and mint the host's credential. The host is seated at
@@ -603,12 +658,30 @@ impl RoomService {
             mute_mode,
         } = new;
         let mut rooms = self.rooms.lock().unwrap();
-        if let Some(existing) = rooms.get(id.as_str()) {
-            // An ended room's ID is still taken: it is the tombstone a
-            // reconnecting client reads, and reusing it would tell that
-            // client its ended meeting is live again.
-            let _ = existing;
-            return Err(RoomServiceError::RoomIdInUse);
+        if let Some(existing) = rooms.get_mut(id.as_str()) {
+            // A room that is over has released its ID: the meeting is done, and
+            // holding the ID would let an abandoned name squat the product's
+            // namespace forever. The ended state is dropped with it (its
+            // tombstone died with the room, ADR-0017), so a client still
+            // polling the old meeting gets "unknown" rather than someone
+            // else's live room.
+            existing.expire_if_due(now);
+            existing.expire_if_idle(now, self.limits.idle_timeout);
+            if existing.state() == RoomState::Active {
+                return Err(RoomServiceError::RoomIdInUse);
+            }
+            rooms.remove(id.as_str());
+        }
+        // The deployment's ceiling, checked after the release above: creating
+        // the 1001st live room is refused, replacing a dead one is not.
+        let live = rooms
+            .values()
+            .filter(|r| r.state() == RoomState::Active)
+            .count() as u32;
+        if live >= self.limits.max_active_rooms {
+            return Err(RoomServiceError::ServerAtCapacity {
+                max: self.limits.max_active_rooms,
+            });
         }
         if let Some(creator) = created_by {
             let live = rooms
@@ -675,6 +748,7 @@ impl RoomService {
             return Err(RoomServiceError::NoSuchRoom);
         };
         room.expire_if_due(now);
+        room.expire_if_idle(now, self.limits.idle_timeout);
         if room.state() == RoomState::Ended {
             return Err(RoomError::RoomEnded.into());
         }
@@ -738,6 +812,7 @@ impl RoomService {
         // is still in the restored state: the socket is a way *into* the
         // room, and the room is finished.
         room.expire_if_due(now);
+        room.expire_if_idle(now, self.limits.idle_timeout);
         if room.state() == RoomState::Ended {
             return Err(RoomError::RoomEnded.into());
         }
@@ -776,6 +851,7 @@ impl RoomService {
         &self,
         room_id: &str,
         token: &ParticipantToken,
+        now: SystemTime,
     ) -> Result<RoomEvent, RoomServiceError> {
         let hash = token.hash();
         let mut rooms = self.rooms.lock().unwrap();
@@ -786,7 +862,7 @@ impl RoomService {
             .participant_by_token(&hash)
             .map(|p| p.id.clone())
             .ok_or(RoomError::NotJoined)?;
-        room.leave(&hash)?;
+        room.leave(&hash, now)?;
         let room_empty = room.participants().is_empty();
         self.persist(&rooms)?;
         Ok(RoomEvent::Left {
@@ -975,6 +1051,17 @@ impl RoomService {
                 events.push(RoomEvent::Ended {
                     room_id: id.clone(),
                     reason: EndReason::Expired,
+                });
+                continue;
+            }
+            // Release the ID of a room nobody has been in for the configured
+            // window. The reason is its own so a client can tell "everyone
+            // left" from "time ran out".
+            if room.expire_if_idle(now, self.limits.idle_timeout) {
+                self.warned.lock().unwrap().remove(id);
+                events.push(RoomEvent::Ended {
+                    room_id: id.clone(),
+                    reason: EndReason::Idle,
                 });
                 continue;
             }
@@ -1261,10 +1348,13 @@ mod tests {
     }
 
     #[test]
-    fn an_ended_room_keeps_its_id() {
-        // An ended room stays in the map (it is the tombstone a reconnecting
-        // client reads). Reusing its ID would make that client read a live
-        // meeting where its own ended.
+    fn an_ended_room_releases_its_id_to_a_new_meeting() {
+        // While the ended room is in the map it is the tombstone a reconnecting
+        // client reads: same ID, "ended". But the ID is not held forever — an
+        // abandoned name would squat the namespace for the life of the
+        // deployment and the ended rooms would accumulate without bound. The
+        // first create that asks for the ID reclaims it, and that create is a
+        // brand-new meeting: no seats, no removals, no credentials.
         let s = svc();
         let room = create_id(
             &s,
@@ -1275,9 +1365,22 @@ mod tests {
             MuteMode::Strict,
             0,
         );
+        let (guest, guest_token) = join(&s, "wrapped", "guest", None, 1);
         s.end("wrapped", &room.token).unwrap();
+
+        // Before reuse: the tombstone answers, and the old host credential is
+        // recognised as belonging to an ended meeting rather than unknown.
+        assert_eq!(
+            s.participant_of("wrapped", &room.token),
+            Some(room.participant_id.clone())
+        );
         assert!(matches!(
-            s.create(
+            s.attach("wrapped", &guest_token, t(2)),
+            Err(RoomServiceError::Domain(RoomError::RoomEnded))
+        ));
+
+        let next = s
+            .create(
                 NewRoom {
                     id: RoomId::new("wrapped"),
                     created_by: None,
@@ -1286,10 +1389,173 @@ mod tests {
                     mute_mode: MuteMode::Allow,
                 },
                 &limits(10, 10),
-                t(60)
+                t(60),
+            )
+            .expect("the ID is free once the meeting it named is over")
+            .0;
+        assert_ne!(next.participant_id, room.participant_id);
+
+        // The old meeting's facts are gone with it, not inherited by the new
+        // one: the old host and guest credentials open nothing here.
+        let (_, roster) = s.roster("wrapped").unwrap();
+        assert_eq!(roster.len(), 1, "only the new host is seated");
+        assert!(
+            roster
+                .iter()
+                .all(|p| p.id != guest && p.id != room.participant_id)
+        );
+        assert!(matches!(
+            s.attach("wrapped", &room.token, t(61)),
+            Err(RoomServiceError::UnknownCredential)
+        ));
+        assert!(matches!(
+            s.attach("wrapped", &guest_token, t(61)),
+            Err(RoomServiceError::UnknownCredential)
+        ));
+    }
+
+    #[test]
+    fn the_deployment_ceiling_refuses_one_more_room_and_an_ended_one_frees_a_slot() {
+        let s = RoomService::with_limits(
+            Arc::new(MemoryRoomStore::default()),
+            ServiceLimits {
+                max_active_rooms: 2,
+                idle_timeout: Duration::ZERO,
+            },
+        )
+        .unwrap();
+        // A zero ceiling is a configuration error, not "unlimited".
+        assert!(
+            RoomService::with_limits(
+                Arc::new(MemoryRoomStore::default()),
+                ServiceLimits {
+                    max_active_rooms: 0,
+                    idle_timeout: Duration::ZERO,
+                },
+            )
+            .is_err()
+        );
+
+        let a = create(&s, None, None, &limits(10, 10), MuteMode::Allow, 0);
+        create(&s, None, None, &limits(10, 10), MuteMode::Allow, 1);
+        assert_eq!(
+            s.create(
+                NewRoom {
+                    id: RoomId::new("third"),
+                    created_by: None,
+                    host_name: DisplayName::new("host").unwrap(),
+                    passcode: None,
+                    mute_mode: MuteMode::Allow,
+                },
+                &limits(10, 10),
+                t(2)
+            )
+            .map(|_| ())
+            .unwrap_err(),
+            RoomServiceError::ServerAtCapacity { max: 2 }
+        );
+
+        // Ending a meeting releases its slot: the ceiling counts live rooms,
+        // not rooms that ever existed.
+        s.end(a.room_id.as_str(), &a.token).unwrap();
+        create_id(&s, "third", None, None, &limits(10, 10), MuteMode::Allow, 3);
+    }
+
+    #[test]
+    fn an_idle_room_releases_its_id_at_the_window_and_a_seated_one_never_does() {
+        let s = RoomService::with_limits(
+            Arc::new(MemoryRoomStore::default()),
+            ServiceLimits {
+                max_active_rooms: 10,
+                idle_timeout: Duration::from_secs(60),
+            },
+        )
+        .unwrap();
+        let room = create_id(&s, "quiet", None, None, &limits(10, 10), MuteMode::Allow, 0);
+        // Seated: the window does not run, however long the room sits there.
+        assert!(s.tick(t(10_000), Duration::ZERO).is_empty());
+        assert_eq!(
+            s.roster("quiet").map(|(state, _)| state),
+            Some(RoomState::Active)
+        );
+
+        s.leave("quiet", &room.token, t(10_000)).unwrap();
+        // One second short of the window: still live, and the ID is still taken.
+        assert!(s.tick(t(10_059), Duration::ZERO).is_empty());
+        assert!(matches!(
+            s.create(
+                NewRoom {
+                    id: RoomId::new("quiet"),
+                    created_by: None,
+                    host_name: DisplayName::new("next").unwrap(),
+                    passcode: None,
+                    mute_mode: MuteMode::Allow,
+                },
+                &limits(10, 10),
+                t(10_059)
             ),
             Err(RoomServiceError::RoomIdInUse)
         ));
+
+        let events = s.tick(t(10_060), Duration::ZERO);
+        assert!(
+            matches!(
+                events.as_slice(),
+                [RoomEvent::Ended {
+                    reason: EndReason::Idle,
+                    ..
+                }]
+            ),
+            "got {events:?}"
+        );
+        // And the ID is free again, with no trace of the old meeting's seats.
+        let again = create_id(
+            &s,
+            "quiet",
+            None,
+            None,
+            &limits(10, 10),
+            MuteMode::Allow,
+            10_061,
+        );
+        assert_ne!(again.token.expose(), room.token.expose());
+        let (_, roster) = s.roster("quiet").unwrap();
+        assert_eq!(roster.len(), 1);
+    }
+
+    #[test]
+    fn the_idle_clock_survives_a_restart_and_legacy_stores_read_as_seated() {
+        let (store, path) = temp_store("idle-clock");
+        let s = RoomService::with_limits(
+            Arc::new(store),
+            ServiceLimits {
+                max_active_rooms: 10,
+                idle_timeout: Duration::from_secs(60),
+            },
+        )
+        .unwrap();
+        let room = create_id(&s, "gone", None, None, &limits(10, 10), MuteMode::Allow, 0);
+        s.leave("gone", &room.token, t(100)).unwrap();
+
+        // A fresh process loads the same store: the clock it reads is the
+        // clock that was saved, anchored to the real leave, not to the restart.
+        let again = RoomService::with_limits(
+            Arc::new(JsonRoomStore::new(&path)),
+            ServiceLimits {
+                max_active_rooms: 10,
+                idle_timeout: Duration::from_secs(60),
+            },
+        )
+        .unwrap();
+        assert!(again.tick(t(159), Duration::ZERO).is_empty());
+        assert!(matches!(
+            again.tick(t(160), Duration::ZERO).as_slice(),
+            [RoomEvent::Ended {
+                reason: EndReason::Idle,
+                ..
+            }]
+        ));
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]
@@ -1466,7 +1732,7 @@ mod tests {
         let id = room.room_id.as_str();
 
         let (guest, guest_token) = join(&s, id, "guest", None, 1);
-        match s.leave(id, &guest_token).unwrap() {
+        match s.leave(id, &guest_token, t(2)).unwrap() {
             RoomEvent::Left {
                 participant,
                 room_empty,
@@ -1484,7 +1750,7 @@ mod tests {
             Err(RoomServiceError::UnknownCredential)
         ));
 
-        match s.leave(id, &room.token).unwrap() {
+        match s.leave(id, &room.token, t(3)).unwrap() {
             RoomEvent::Left { room_empty, .. } => assert!(room_empty, "the host left too"),
             other => panic!("wrong event: {other:?}"),
         }
