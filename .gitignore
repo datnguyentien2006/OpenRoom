@@ -34,3 +34,8 @@ __pycache__/
 # not product. They stay on disk, out of version control.
 /Zoom-APK/
 
+# The parity run's working file: rows are appended per viewport so a worker
+# restart cannot lose them, and the teardown renders docs/ui/parity.md from it.
+# It is a run artifact, not a document.
+/docs/ui/parity/run.json
+

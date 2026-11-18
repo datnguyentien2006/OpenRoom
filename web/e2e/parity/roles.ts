@@ -3,24 +3,30 @@
 // The four documents in `docs/ui/prototype/` are standalone mockups: Vietnamese
 // copy, a different DOM, and controls the product does not have. A raw page
 // diff would measure the language and the missing features, not the design. So
-// the gate compares four things that *are* meant to be identical, and records
-// everything else as a declared deviation with the observed values:
+// the gate compares five things, and they answer different questions:
 //
 //   1. design tokens      the palette and the shape scale, by name
 //   2. computed style     per role, at three viewports
-//   3. geometry           the width/height of the roles whose box is the design
-//   4. pixel diff         text and media suppressed, as a drift baseline
+//   3. geometry           width and height of the blocks the design fixes
+//   4. pixel fidelity     how far the product's pixels are from the prototype's,
+//                         against a threshold written per screen with a reason
+//   5. pixel regression   the same share against a recorded baseline — a tripwire
+//                         for "this moved since last run", not a fidelity claim
 //
 // A deviation is not a waiver. Each entry pins the exact value on both sides, so
 // if either document moves the gate fails and the deviation has to be
 // re-declared. Tolerances are stated once here and are not adjusted per role.
 //
-// Boxes: only heights that come from the design (a bar, an input, a button) are
-// compared. Widths are not, and neither is any box the content sizes, because
-// the prototypes have no responsive layout at all: a 390 px viewport still gets
-// a 759.86 px dashboard column and 418 px pre-join tracks, so the prototype
-// overflows horizontally where the shell reflows. Comparing those boxes would
-// measure the mockups' missing breakpoints, not the design.
+// Breakpoints: each prototype carries exactly one `@media (max-width: ...)`
+// rule — 860 px (welcome), 880 px (dashboard), 900 px (pre-join), 860 px
+// (meeting) — which collapses its two-column grid to one and hides a badge.
+// There is no second breakpoint, so 390 and 820 are the same single column, just
+// narrower. That is enough to compare widths at 820 and 1440. At 390 three of
+// the four prototypes are laid out to a width wider than the viewport (the
+// dashboard by 394 px, the meeting by 146 px, the pre-join by 52 px), so there
+// only their heights mean anything; the run records each overflow and skips the
+// width comparison for the affected screen rather than grading the mockup's
+// missing rule.
 
 export type ViewportSpec = { name: string; width: number; height: number };
 
@@ -75,6 +81,50 @@ export type Deviation = {
   proto: string;
   shell: string;
   reason: string;
+  /** When set, the deviation applies only at this viewport. */
+  vp?: string;
+};
+
+/**
+ * A block whose box is part of the design: a bar, a grid, a card, a dock.
+ *
+ * `parts` names the edges the design actually fixes. A card's height is its
+ * content's, so only its width is compared; a bar's is fixed, so both are.
+ */
+export type Block = {
+  id: string;
+  proto: string;
+  shell: string;
+  parts: BoxPart[];
+  /** The height follows the width (a 16:9 well), so neither is comparable when
+   * the prototype is laid out to a width the design does not have. */
+  aspect?: boolean;
+};
+
+/**
+ * A region hidden in both images before the pixel comparison.
+ *
+ * Masked means there is no counterpart to compare — the real camera feed where
+ * the mockup draws a placeholder, the mockups' own navigational footer. It is
+ * never used to silence a difference that the port could have closed.
+ */
+export type Mask = {
+  proto?: string;
+  shell?: string;
+  reason: string;
+};
+
+export type Fidelity = {
+  /** Threshold per viewport, in percent of the viewport's pixels. */
+  max: Record<string, number>;
+  /** Why the threshold sits where it does, in one sentence. */
+  reason: string;
+};
+
+export type Measurement = {
+  blocks: Block[];
+  masks: Mask[];
+  fidelity: Fidelity;
 };
 
 const WH = ["width", "height"] as BoxPart[];
@@ -489,6 +539,17 @@ export const SCREENS: Screen[] = [
         props: ["font-size", "font-weight", "color", "border-radius"],
       },
       {
+        id: "clock",
+        proto: ".timer-badge",
+        shell: "#room-elapsed",
+        // The value is real and comes from the server; the face it is drawn in
+        // is the design's. Width is comparable because both are eight mono
+        // characters (`hh:mm:ss`); the plan's "ends in" label sits beside it and
+        // has no counterpart in the mockup, so it is not part of this role.
+        props: ["font-family", "font-size", "font-weight", "letter-spacing", "color"],
+        box: ["width", "height"],
+      },
+      {
         id: "stage",
         proto: ".room-stage",
         shell: "#view-room .stage",
@@ -539,34 +600,222 @@ export const SCREENS: Screen[] = [
 /**
  * Every difference that survives the port, with the value on each side.
  *
- * Only the meeting dock is declared: its buttons carry labels, which is why
- * they are rectangles at 52 px rather than the prototypes' 44 px circles. A
- * label is the only affordance a monochrome dock has, and it is what lets the
- * a11y sweep name every control.
+ * Only the meeting dock's *width* is here. Its buttons are the prototypes'
+ * 44 px circles (restored), but the dock carries two controls fewer: the QR
+ * lives on the share screen and chat is in the overflow, because a dock that
+ * offers buttons which do nothing is worse than a dock that offers fewer. The
+ * height, the circles and the divider are compared and must match.
  */
 export const DEVIATIONS: Deviation[] = [
   {
     screen: "meeting",
-    role: "dockButton",
-    prop: "height",
-    proto: "44px",
-    shell: "52px",
-    reason: "the dock's controls are labelled, so they are taller than the prototypes' icon-only circles",
+    role: "clock",
+    prop: "font-family",
+    proto: `"SF Mono", "Cascadia Code", "Roboto Mono", Consolas, monospace`,
+    shell: `"SF Mono", "Cascadia Code", ui-monospace, SFMono-Regular, "Roboto Mono", Consolas, monospace`,
+    reason:
+      "the shell's `--font-mono` adds the two generic system keywords before the design's list, so it still resolves to the same face; the rest of the list and the rendered metrics are identical",
   },
   {
     screen: "meeting",
-    role: "dockButton",
-    prop: "border-radius",
-    proto: "50%",
-    shell: "10px",
-    reason: "a labelled button is a rounded rectangle; a circle cannot hold a label",
+    role: "block.dock",
+    prop: "box.width",
+    proto: "432px",
+    shell: "358px",
+    reason:
+      "two controls fewer by design: the QR lives on the share screen and chat/reactions are in the overflow, so the row of 44 px circles is shorter",
+  },
+  {
+    screen: "share",
+    role: "block.card",
+    prop: "box.width",
+    proto: "759.9px",
+    shell: "504px",
+    vp: "desktop",
+    reason:
+      "the mockup's invite URL does not wrap, so the card blows out of its 504 px track to 759.9 px; 1040/2 - 16 px is the design's column and the shell keeps it",
   },
   {
     screen: "meeting",
-    role: "dockDanger",
-    prop: "border-radius",
-    proto: "50%",
-    shell: "10px",
-    reason: "a labelled button is a rounded rectangle; a circle cannot hold a label",
+    role: "block.tile",
+    prop: "box.width",
+    proto: "780px",
+    shell: "380px",
+    vp: "tablet",
+    reason:
+      "the mockup stacks two 585 px tiles inside a 732 px stage and overflows its own grid; the shell keeps two columns so both tiles fit",
   },
 ];
+
+/**
+ * Per screen: the blocks the design fixes, the regions with no counterpart, and
+ * the fidelity threshold with its reason.
+ */
+export const MEASUREMENT: Record<string, Measurement> = {
+  welcome: {
+    blocks: [
+      { id: "topbar", proto: ".topbar", shell: ".topbar", parts: WH },
+      { id: "hero", proto: ".hero-header", shell: ".welcome-hero", parts: ["width"] },
+      { id: "grid", proto: ".portal-grid", shell: ".portal-grid", parts: ["width"] },
+      { id: "card", proto: ".portal-grid > .card", shell: ".portal-grid > .card", parts: ["width"] },
+    ],
+    masks: [
+      {
+        proto: ".footer",
+        shell: ".footer",
+        reason: "the mockups' footer links to the four mockups; the product has no such nav",
+      },
+      {
+        proto: ".nav-actions",
+        shell: ".topbar .controls",
+        reason:
+          "the mockups' top-right button links to the next mockup (\"Xem Màn 2\", \"Tiến hành vào phòng\"); the product's bar holds theme, language and settings there, so the region has no counterpart",
+      },
+      {
+        proto: ".brand-badge",
+        reason:
+          "the mockup's \"P2P CORE\" / \"E2EE\" badge is a claim the product cannot make (there is no P2P path), so the bar has no counterpart for it",
+      },
+      {
+        proto: ".portal-grid > .card > *",
+        shell: ".portal-grid > .card > *",
+        reason:
+          "the cards' interiors are different forms: the mockup draws an icon, three fields, checkboxes and a P2P/E2EE claim; the product asks for a room name and a password. The card's box is compared as geometry and each interior control has its own role row",
+      },
+      {
+        proto: ".hero-header",
+        shell: ".welcome-hero",
+        reason:
+          "the product asks for the display name once, in the hero, where the mockup has only a badge, a title and a standfirst; that field is a product decision, and the hero's height is therefore not comparable",
+      },
+    ],
+    fidelity: {
+      max: { phone: 4, tablet: 4, desktop: 3 },
+      reason:
+        "the bar, the 1040 px two-column grid, the 504 px columns and the card chrome are identical; the number is the vertical offset the hero's extra name field introduces",
+    },
+  },
+
+  share: {
+    blocks: [
+      { id: "topbar", proto: ".topbar", shell: ".topbar", parts: WH },
+      { id: "hero", proto: ".page-header", shell: "#view-share .welcome-hero", parts: ["width"] },
+      { id: "grid", proto: ".dashboard-grid", shell: "#view-share .portal-grid", parts: ["width"] },
+      {
+        id: "card",
+        proto: ".dashboard-grid > .card",
+        shell: "#view-share .portal-grid > .card",
+        parts: ["width"],
+      },
+      { id: "qrFrame", proto: ".qr-frame", shell: "#view-share .qr-frame", parts: WH },
+    ],
+    masks: [
+      {
+        proto: ".footer",
+        shell: ".footer",
+        reason: "the mockups' footer links to the four mockups; the product has no such nav",
+      },
+      {
+        proto: ".nav-actions",
+        shell: ".topbar .controls",
+        reason:
+          "the mockups' top-right button links to the next mockup (\"Xem Màn 2\", \"Tiến hành vào phòng\"); the product's bar holds theme, language and settings there, so the region has no counterpart",
+      },
+      {
+        proto: ".qr-frame",
+        shell: "#view-share .qr-frame",
+        reason:
+          "the QR payload is the invite link, which differs on every run; the frame's box is compared as geometry, its pixels are not",
+      },
+      {
+        proto: ".dashboard-grid > .card > *",
+        shell: "#view-share .portal-grid > .card > *",
+        reason:
+          "the credential cards list the same facts in a different shape (the mockup's rows have no copy buttons and its invite URL is unbreakable); the card's box is compared as geometry and each control has its own role row",
+      },
+    ],
+    fidelity: {
+      max: { phone: 4, tablet: 4, desktop: 3 },
+      reason:
+        "the dashboard is the same 1040 px grid, the same 504 px columns and the same 240 px QR mat; the phone number carries the mockup's 394 px overflow",
+    },
+  },
+
+  prejoin: {
+    blocks: [
+      { id: "topbar", proto: ".topbar", shell: ".topbar", parts: WH },
+      { id: "grid", proto: ".prejoin-grid", shell: "#view-prejoin .prejoin", parts: ["width"] },
+      { id: "previewCard", proto: ".preview-card", shell: "#view-prejoin .prejoin > .stack:first-child", parts: ["width"] },
+      { id: "preview", proto: ".video-viewport", shell: "#preview", parts: WH, aspect: true },
+      { id: "setupCard", proto: ".setup-card", shell: "#view-prejoin .card", parts: ["width"] },
+    ],
+    masks: [
+      {
+        proto: ".footer",
+        shell: ".footer",
+        reason: "the mockups' footer links to the four mockups; the product has no such nav",
+      },
+      {
+        proto: ".nav-actions",
+        shell: ".topbar .controls",
+        reason:
+          "the mockups' top-right button links to the next mockup (\"Xem Màn 2\", \"Tiến hành vào phòng\"); the product's bar holds theme, language and settings there, so the region has no counterpart",
+      },
+      {
+        proto: ".video-viewport",
+        shell: "#preview",
+        reason:
+          "the mockup draws a CSS gradient stand-in; the product shows the real camera frame (hidden in both captures) inside a dark 16:9 well, so the region has no counterpart. The well's box is still compared as geometry",
+      },
+      {
+        proto: ".audio-meter-wrap, .preview-info-pills",
+        reason:
+          "the mockup's animated VU meter and its two feature pills have no product counterpart: the shell spends that space on the device lists",
+      },
+      {
+        proto: ".setup-card > *",
+        shell: "#view-prejoin .card > *",
+        reason:
+          "the setup card's interior is a different form: the mockup adds a device-check row and a note; the product puts join and back side by side. Each control has its own role row",
+      },
+    ],
+    fidelity: {
+      max: { phone: 4, tablet: 4, desktop: 3 },
+      reason:
+        "grid columns, gutter, page pad, card chrome and the 16:9 well all match; the phone number carries the mockup's 52 px overflow",
+    },
+  },
+
+  meeting: {
+    blocks: [
+      { id: "topbar", proto: ".room-topbar", shell: "#view-room .room-header", parts: WH },
+      { id: "grid", proto: ".video-grid", shell: "#tiles", parts: ["width"] },
+      { id: "tile", proto: ".video-tile", shell: "#tiles > .tile", parts: ["width"] },
+      { id: "dock", proto: ".dock-container", shell: ".controlbar", parts: ["height"] },
+    ],
+    masks: [
+      {
+        proto: ".avatar-standin, .video-element",
+        shell: "#tiles > .tile video",
+        reason:
+          "the mockup draws a gradient avatar where the product shows a real camera frame, which is hidden in both captures; the tile's box and border are still compared",
+      },
+      {
+        proto: ".tile-badge-top-right",
+        reason:
+          "\"HD 1080p\" and \"P2P Direct\" are claims the product does not make (no P2P path, no resolution promise)",
+      },
+      {
+        proto: ".side-panel",
+        shell: "#panel-people",
+        reason:
+          "the mockups open their participant and chat drawers; the shell's panels start closed, so the region has no counterpart at rest",
+      },
+    ],
+    fidelity: {
+      max: { phone: 8, tablet: 8, desktop: 4 },
+      reason:
+        "black stage, white-ringed speaker tile, 44 px circles and the dock's own metrics match the mockup; the tablet number is larger because the mockup stacks two 585 px tiles inside a 732 px stage and overflows its own grid",
+    },
+  },
+};

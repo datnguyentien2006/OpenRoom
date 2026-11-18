@@ -18,6 +18,12 @@ export default defineConfig({
   timeout: 420_000,
   expect: { timeout: 20_000 },
   reporter: [["list"]],
+  // Each screen appends its rows to docs/ui/parity/run.json as it finishes, and
+  // the teardown renders docs/ui/parity.md from the whole file: Playwright
+  // restarts the worker after a failure, so anything held in module state would
+  // be lost and the document would only ever hold the last screen.
+  globalSetup: "./e2e/parity/setup.ts",
+  globalTeardown: "./e2e/parity/report.ts",
   use: {
     baseURL,
     channel: "chrome",

@@ -1,67 +1,182 @@
 # Design parity against the four prototypes
 
-`npm run parity` (`scripts/e2e.ps1 -Parity` owns the server). Real Chrome via Playwright, three viewports — 390x844, 820x1180, 1440x900 — and every screen the prototypes cover.
+`npm run parity` (`scripts/e2e.ps1 -Parity` owns the server). Real Chrome via Playwright, three viewports — 390x844, 820x1180, 1440x900 — and every screen the prototypes cover. This file is written by the run's teardown; the numbers below are from the last one.
 
-The prototypes are standalone Vietnamese mockups: different copy, a different DOM, and controls the product does not ship. A whole-page diff would therefore measure the translation, not the design, so the gate compares four things that are meant to be identical and records the rest:
+## What is compared, and with what
 
-| check | what it asserts |
-|---|---|
-| design tokens | each mapped token resolves to the same value in the prototype and the shell |
-| computed style | per role (top bar, hero, card, field, button, tile, dock…): colour, size, weight, radius, padding, border |
-| geometry | the height of the roles whose box is the design (bars, inputs, buttons), ±4 px |
-| pixel diff | both pages with text and media suppressed, compared with pixelmatch; the ratio is recorded below and asserted against `parity/baseline.json` |
+Each row is a different claim, and they are deliberately not merged. **Fidelity** asks whether the product looks like the design. **Regression** asks only whether the pixels moved since the last run — it is a tripwire, not a proof, and a screen can pass it while looking nothing like the prototype. Style and box checks ask whether a named property has the design's value.
 
-Colour and font-weight are exact; lengths allow ±1 px; boxes allow ±4 px.
+| check | what it asserts | what it cannot tell you |
+|---|---|---|
+| design tokens | every mapped custom property resolves to the same value in both documents | nothing about layout |
+| computed style | per role (bar, hero, card, field, button, tile, dock…): colour, weight, size, radius, padding, border | nothing about what sits where |
+| geometry | width and height of the blocks the design fixes, ±4 px, per block and per viewport | nothing about content inside the block |
+| pixel fidelity | the share of viewport pixels that differ from the prototype, against a threshold written per screen | *what* differs — the causes column answers that |
+| pixel regression | the same share, against the recorded baseline plus 2 points | whether the baseline itself was ever good |
 
-Boxes are compared by height only. The prototypes have no responsive layout — at 390 px they still lay out their 759.86 px dashboard column and 418 px pre-join tracks and overflow the viewport — so a width comparison would measure the mockups' missing breakpoints rather than the design.
+Colour and font-weight are exact; lengths allow ±1 px; blocks allow ±4 px. Text is made transparent and `img`/`video`/`canvas` are hidden before both captures, so what is left is layout: backgrounds, borders, radii, and the boxes they draw.
+
+## Breakpoints
+
+Each prototype carries **one** media query, not none: 860 px for the welcome, 880 px for the dashboard, 900 px for the pre-join and 860 px for the meeting. Every one of them collapses the screen's two-column grid to one column and hides a badge. What they do not carry is a second breakpoint, so the phone is the same single column as the tablet, just narrower.
+
+That is enough to compare widths at 820 and 1440. The table below is the measured overflow — the document's `scrollWidth` minus the viewport — and it says how much of the mockup runs off the screen at each width.
+
+| screen | phone (390) | tablet (820) | desktop (1440) |
+|---|---|---|---|
+| welcome | fits | fits | fits |
+| share | **+394 px** (heights only) | fits | fits |
+| prejoin | **+52 px** (heights only) | fits | fits |
+| meeting | **+146 px** (heights only) | fits | fits |
+
+At a viewport where the prototype's document overflows, that screen's widths are not compared — only its heights — because there is no laid-out width to compare against. A block whose height follows its width (the 16:9 pre-join well) is skipped on both edges there. The geometry table marks each skipped edge.
+
+## Block geometry
+
+The blocks the design fixes, ±4 px. `—` marks an edge the design does not fix (a card's height is its content's) or one the comparison skips because the prototype overflows at that viewport.
+
+| screen / viewport | block | prototype W×H | shell W×H | compared (shell − prototype) |
+|---|---|---|---|---|
+| welcome / phone | topbar | 390×64 | 390×64 | W 0, H 0 |
+| welcome / phone | hero | 342×310.3 | 342×304 | W 0 |
+| welcome / phone | grid | 342×1536.8 | 342×909.6 | W 0 |
+| welcome / phone | card | 342×752.2 | 342×473 | W 0 |
+| welcome / tablet | topbar | 820×64 | 820×64 | W 0, H 0 |
+| welcome / tablet | hero | 720×195.2 | 720×234.3 | W 0 |
+| welcome / tablet | grid | 772×1258.8 | 772×832.4 | W 0 |
+| welcome / tablet | card | 772×605 | 772×417 | W 0 |
+| welcome / desktop | topbar | 1440×64 | 1440×64 | W 0, H 0 |
+| welcome / desktop | hero | 720×195.2 | 720×234.3 | W 0 |
+| welcome / desktop | grid | 1040×640.5 | 1040×455.5 | W 0 |
+| welcome / desktop | card | 504×640.5 | 504×455.5 | W 0 |
+| share / phone | topbar | 390×64 | 390×64 | H 0 |
+| share / phone | hero | 342×255.7 | 342×186.3 | — |
+| share / phone | grid | 342×1042.9 | 342×1075 | — |
+| share / phone | card | 759.9×473.6 | 342×582.3 | — |
+| share / phone | qrFrame | 240×240 | 240×240 | H 0 |
+| share / tablet | topbar | 820×64 | 820×64 | W 0, H 0 |
+| share / tablet | hero | 772×145.1 | 772×160.7 | W 0 |
+| share / tablet | grid | 772×1042.9 | 772×973.8 | W 0 |
+| share / tablet | card | 772×473.6 | 772×500.8 | W 0 |
+| share / tablet | qrFrame | 240×240 | 240×240 | W 0, H 0 |
+| share / desktop | topbar | 1440×64 | 1440×64 | W 0, H 0 |
+| share / desktop | hero | 800×145.1 | 800×160.7 | W 0 |
+| share / desktop | grid | 1040×606.2 | 1040×518.3 | W 0 |
+| share / desktop | card | 759.9×606.2 | 504×518.3 | W -255.9 |
+| share / desktop | qrFrame | 240×240 | 240×240 | W 0, H 0 |
+| prejoin / phone | topbar | 390×64 | 390×64 | H 0 |
+| prejoin / phone | grid | 342×1157.1 | 342×709.3 | — |
+| prejoin / phone | previewCard | 418×352.9 | 342×214.3 | — |
+| prejoin / phone | preview | 368×207 | 292×164.3 | — |
+| prejoin / phone | setupCard | 418×772.2 | 342×371.8 | — |
+| prejoin / tablet | topbar | 820×64 | 820×64 | W 0, H 0 |
+| prejoin / tablet | grid | 772×1299.3 | 772×909 | W 0 |
+| prejoin / tablet | previewCard | 772×552 | 772×456.1 | W 0 |
+| prejoin / tablet | preview | 722×406.1 | 722×406.1 | W 0, H 0 |
+| prejoin / tablet | setupCard | 772×715.3 | 772×371.8 | W 0 |
+| prejoin / desktop | topbar | 1440×64 | 1440×64 | W 0, H 0 |
+| prejoin / desktop | grid | 1080×736.4 | 1080×442 | W 0 |
+| prejoin / desktop | previewCard | 573.9×736.4 | 573.9×442 | W 0 |
+| prejoin / desktop | preview | 523.9×294.7 | 523.9×294.7 | W 0, H 0 |
+| prejoin / desktop | setupCard | 474.1×736.4 | 474.1×371.8 | W 0 |
+| meeting / phone | topbar | 390×56 | 390×56 | H 0 |
+| meeting / phone | grid | 350×410 | 350×650 | — |
+| meeting / phone | tile | 350×263 | 350×315 | — |
+| meeting / phone | dock | 432×62 | 338×62 | H 0 |
+| meeting / tablet | topbar | 820×56 | 820×56 | W 0, H 0 |
+| meeting / tablet | grid | 780×732.5 | 780×986 | W 0 |
+| meeting / tablet | tile | 780×585.5 | 380×640 | W -400 |
+| meeting / tablet | dock | 432×62 | 380×62 | H 0 |
+| meeting / desktop | topbar | 1440×56 | 1440×56 | W 0, H 0 |
+| meeting / desktop | grid | 1300×740 | 1300×706 | W 0 |
+| meeting / desktop | tile | 640×640 | 640×640 | W 0 |
+| meeting / desktop | dock | 432×62 | 380×62 | H 0 |
+
+## Fidelity thresholds
+
+Separate from the regression guard, and the number that answers "does this look like the design". Each threshold is a written decision about that screen, not a fit to the current run.
+
+| screen | phone | tablet | desktop | measured | why the threshold is where it is |
+|---|---|---|---|---|---|
+| welcome | 4% | 4% | 3% | 0.27% / 0.49% / 0.44% | the bar, the 1040 px two-column grid, the 504 px columns and the card chrome are identical; the number is the vertical offset the hero's extra name field introduces |
+| share | 4% | 4% | 3% | 0.55% / 0.53% / 0.75% | the dashboard is the same 1040 px grid, the same 504 px columns and the same 240 px QR mat; the phone number carries the mockup's 394 px overflow |
+| prejoin | 4% | 4% | 3% | 0.76% / 0.46% / 0.41% | grid columns, gutter, page pad, card chrome and the 16:9 well all match; the phone number carries the mockup's 52 px overflow |
+| meeting | 8% | 8% | 4% | 3.34% / 1.76% / 1.25% | black stage, white-ringed speaker tile, 44 px circles and the dock's own metrics match the mockup; the tablet number is larger because the mockup stacks two 585 px tiles inside a 732 px stage and overflows its own grid |
+
+## Measured drift
+
+Every screen at every viewport, with the baseline the regression guard pins. The causes are the largest groups of differing 16 px cells, named as *prototype element ↔ shell element*: a bare percentage is a number, and "the 18 px between the mockup's card padding and ours" is a cause.
+
+| screen | viewport | differs | baseline (regression) | causes, largest first |
+|---|---|---|---|---|
+| welcome | phone | 0.27% | 0.27% | a.brand ↔ span.brand (214 px) |
+| welcome | tablet | 0.49% | 0.49% | spread thin — no 16 px cell dominates |
+| welcome | desktop | 0.44% | 0.44% | div.topbar-inner ↔ svg (726 px); svg ↔ span#product-name (470 px); svg ↔ svg (282 px) |
+| share | phone | 0.55% | 0.55% | spread thin — no 16 px cell dominates |
+| share | tablet | 0.53% | 0.53% | spread thin — no 16 px cell dominates |
+| share | desktop | 0.75% | 0.75% | div.topbar-inner ↔ svg (726 px); svg ↔ span#product-name (462 px); svg ↔ svg (274 px) |
+| prejoin | phone | 0.76% | 0.77% | spread thin — no 16 px cell dominates |
+| prejoin | tablet | 0.46% | 0.46% | spread thin — no 16 px cell dominates |
+| prejoin | desktop | 0.41% | 0.41% | div.topbar-inner ↔ svg (726 px); svg ↔ span#product-name (462 px); svg ↔ svg (274 px) |
+| meeting | phone | 3.34% | 3.35% | span#topRoomIdText.room-code-tag ↔ span#conn.badge (1882 px); div.dock-container ↔ button#b-leave.ctl (644 px); button.ctl-btn ↔ div.controlbar (480 px) |
+| meeting | tablet | 1.76% | 1.76% | span#topRoomIdText.room-code-tag ↔ span#conn.badge (1119 px); div.room-code-badge ↔ span#conn.badge (795 px); button.ctl-btn ↔ div.controlbar (706 px) |
+| meeting | desktop | 1.25% | 1.24% | span#topRoomIdText.room-code-tag ↔ span#conn.badge (1239 px); div.room-code-badge ↔ span#conn.badge (742 px); div.dock-container ↔ button#b-leave.ctl (712 px) |
+
+## Masked regions
+
+Masked means the element is hidden in *both* images before comparison, so its pixels count neither for nor against the screen. Nothing is masked because it happens to differ: each row is a region whose content is deliberately not the mockup's, and the rows that matter are still compared as geometry or as named roles above.
+
+| screen | region | why it is not compared here |
+|---|---|---|
+| welcome | `.footer` | the mockups' footer links to the four mockups; the product has no such nav |
+| welcome | `.nav-actions` | the mockups' top-right button links to the next mockup ("Xem Màn 2", "Tiến hành vào phòng"); the product's bar holds theme, language and settings there, so the region has no counterpart |
+| welcome | `.brand-badge` | the mockup's "P2P CORE" / "E2EE" badge is a claim the product cannot make (there is no P2P path), so the bar has no counterpart for it |
+| welcome | `.portal-grid > .card > *` | the cards' interiors are different forms: the mockup draws an icon, three fields, checkboxes and a P2P/E2EE claim; the product asks for a room name and a password. The card's box is compared as geometry and each interior control has its own role row |
+| welcome | `.hero-header` | the product asks for the display name once, in the hero, where the mockup has only a badge, a title and a standfirst; that field is a product decision, and the hero's height is therefore not comparable |
+| share | `.footer` | the mockups' footer links to the four mockups; the product has no such nav |
+| share | `.nav-actions` | the mockups' top-right button links to the next mockup ("Xem Màn 2", "Tiến hành vào phòng"); the product's bar holds theme, language and settings there, so the region has no counterpart |
+| share | `.qr-frame` | the QR payload is the invite link, which differs on every run; the frame's box is compared as geometry, its pixels are not |
+| share | `.dashboard-grid > .card > *` | the credential cards list the same facts in a different shape (the mockup's rows have no copy buttons and its invite URL is unbreakable); the card's box is compared as geometry and each control has its own role row |
+| prejoin | `.footer` | the mockups' footer links to the four mockups; the product has no such nav |
+| prejoin | `.nav-actions` | the mockups' top-right button links to the next mockup ("Xem Màn 2", "Tiến hành vào phòng"); the product's bar holds theme, language and settings there, so the region has no counterpart |
+| prejoin | `.video-viewport` | the mockup draws a CSS gradient stand-in; the product shows the real camera frame (hidden in both captures) inside a dark 16:9 well, so the region has no counterpart. The well's box is still compared as geometry |
+| prejoin | `.audio-meter-wrap, .preview-info-pills` | the mockup's animated VU meter and its two feature pills have no product counterpart: the shell spends that space on the device lists |
+| prejoin | `.setup-card > *` | the setup card's interior is a different form: the mockup adds a device-check row and a note; the product puts join and back side by side. Each control has its own role row |
+| meeting | `.avatar-standin, .video-element` | the mockup draws a gradient avatar where the product shows a real camera frame, which is hidden in both captures; the tile's box and border are still compared |
+| meeting | `.tile-badge-top-right` | "HD 1080p" and "P2P Direct" are claims the product does not make (no P2P path, no resolution promise) |
+| meeting | `.side-panel` | the mockups open their participant and chat drawers; the shell's panels start closed, so the region has no counterpart at rest |
 
 ## Declared deviations
 
-| screen | role | property | prototype | shell | why |
-|---|---|---|---|---|---|
-| meeting | dockButton | `height` | `44px` | `52px` | the dock's controls are labelled, so they are taller than the prototypes' icon-only circles |
-| meeting | dockButton | `border-radius` | `50%` | `10px` | a labelled button is a rounded rectangle; a circle cannot hold a label |
-| meeting | dockDanger | `border-radius` | `50%` | `10px` | a labelled button is a rounded rectangle; a circle cannot hold a label |
+| screen | viewport | role | property | prototype | shell | why |
+|---|---|---|---|---|---|---|
+| meeting | all | clock | `font-family` | `"SF Mono", "Cascadia Code", "Roboto Mono", Consolas, monospace` | `"SF Mono", "Cascadia Code", ui-monospace, SFMono-Regular, "Roboto Mono", Consolas, monospace` | the shell's `--font-mono` adds the two generic system keywords before the design's list, so it still resolves to the same face; the rest of the list and the rendered metrics are identical |
+| meeting | all | block.dock | `box.width` | `432px` | `358px` | two controls fewer by design: the QR lives on the share screen and chat/reactions are in the overflow, so the row of 44 px circles is shorter |
+| share | desktop | block.card | `box.width` | `759.9px` | `504px` | the mockup's invite URL does not wrap, so the card blows out of its 504 px track to 759.9 px; 1040/2 - 16 px is the design's column and the shell keeps it |
+| meeting | tablet | block.tile | `box.width` | `780px` | `380px` | the mockup stacks two 585 px tiles inside a 732 px stage and overflows its own grid; the shell keeps two columns so both tiles fit |
 
 ## Not compared, and why
 
-These are visible differences the gate does not measure because there is no shared role to measure. Each is intended:
+Visible differences the gate does not measure because there is no shared role to measure. Each is intended:
 
 | difference | why it is intended |
 |---|---|
 | copy and language | the prototypes are Vietnamese; the product ships English and a Vietnamese catalogue, and parity runs in English |
-| the two prototype-only checkboxes on the welcome cards ("P2P/E2EE", "mute on entry") | the first is a security claim the server cannot back; `mute_mode` exists but is not surfaced on this screen yet |
-| the prototype footer (links to the four mockups) and its "P2P CORE" / "E2EE" badges | navigational chrome of the mockups themselves, and claims the product does not make |
+| the two prototype-only checkboxes on the welcome cards ("P2P/E2EE", "mute on entry") | the first is a security claim the server cannot back (there is no P2P path); the second is a control the room sets, not the portal |
+| the prototype footer (links to the four mockups) and its "P2P CORE" / "E2EE" badges | navigational chrome of the mockups themselves (the badge is masked in the bar); neither is a product claim |
 | the welcome card icons and the per-card icon column | the shell's cards are a form, not a poster; the icon column held no information the labels do not |
-| the room dashboard's device selects, and the meeting's timer / chat panel / QR modal | those surfaces are either not wired or live in the overflow, which ships them disabled and labelled (see `controls.spec.ts`) |
 | the pre-join's VU meter and room badge | the meter is a mockup animation and the badge repeats the room line the same card already prints; the shell spends that space on the real device lists |
 | the meeting's non-speaking tiles use `--border`, not white | four white frames read as four active speakers; only the speaker gets the white ring |
-| the QR canvas | its payload is the invite link, which is different on every run; it is hidden in the pixel diff |
-
-## Pixel diff
-
-Text and media are hidden before the capture, so what remains is the layout: backgrounds, borders, radii, and the boxes they draw. The percentage is **not** a similarity score — it counts structural drift between two documents with different content. It is asserted against `parity/baseline.json` with 2 percentage points of slack so a future change to the stylesheet fails the gate instead of passing unnoticed.
-
-| screen | viewport | mismatched pixels |
-|---|---|---|
-| welcome | phone | 7.50% |
-| welcome | tablet | 9.79% |
-| welcome | desktop | 5.21% |
-| share | phone | 8.73% |
-| share | tablet | 3.92% |
-| share | desktop | 3.17% |
-| prejoin | phone | 18.66% |
-| prejoin | tablet | 8.33% |
-| prejoin | desktop | 21.90% |
-| meeting | phone | 4.13% |
-| meeting | tablet | 2.27% |
-| meeting | desktop | 1.74% |
+| the meeting tile's height below 640 px | the cap and the square are the design's; the row height is the viewport's |
+| the meeting clock's value | elapsed time is real and comes from the server; the prototype prints a fixed sample. The clock's role (face, size, colour, tracking, box) is compared; the digits are not |
+| the "ends in" beside the meeting clock | the mockup's plan has no deadline; the product draws the plan's real end time there. The elapsed clock alone is the design's element |
+| the QR canvas | its payload is the invite link, which differs on every run; it is hidden in the pixel diff |
 
 ## What this does not prove
 
-- **Not pixel equality.** The prototypes are a different document with different copy; the pixel row above is a drift detector, and the style and box rows are the parity claim.
+- **Not pixel equality.** The prototypes are a different document with different copy. The fidelity threshold is the claim; the percentages above are its measurement.
 - **Not dark-theme parity for screens 1–3.** Those prototypes are drawn light only, so dark is covered by the axe sweep and the screenshot set (`docs/ui/a11y.md`, `docs/ui/index.md`) rather than compared against a document that has no dark state.
 - **Not behaviour.** Every control's behaviour is proved by the functional suite (`web/e2e/*.spec.ts`), not here.
 
-Raw captures and diff images: `docs/ui/parity/` — `<screen>.<viewport>.prototype.png`, `.shell.png` and `.diff.png`.
+Raw captures and diff images: `docs/ui/parity/` — `<screen>.<viewport>.prototype.png`, `.shell.png` and `.diff.png` (the diff image is a mask: red where the pixels differ).
 
