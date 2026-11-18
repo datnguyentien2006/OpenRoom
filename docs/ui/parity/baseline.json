@@ -1,0 +1,14 @@
+{
+  "welcome.phone": 0.075015,
+  "welcome.tablet": 0.097913,
+  "welcome.desktop": 0.05209,
+  "share.phone": 0.087328,
+  "share.tablet": 0.039188,
+  "share.desktop": 0.031744,
+  "prejoin.phone": 0.186584,
+  "prejoin.tablet": 0.083312,
+  "prejoin.desktop": 0.218439,
+  "meeting.phone": 0.041323,
+  "meeting.tablet": 0.022686,
+  "meeting.desktop": 0.017421
+}

@@ -11,6 +11,8 @@
 #   .\scripts\e2e.ps1 -Drill             # rid-switch + PLI drill only
 #   .\scripts\e2e.ps1 -Audio             # audio gate only (tone in, energy out)
 #   .\scripts\e2e.ps1 -Audit             # UI audit: screenshots + axe + render cost
+#   .\scripts\e2e.ps1 -Parity            # design parity vs docs/ui/prototype
+#   .\scripts\e2e.ps1 -Parity -Baseline  # (re)record the parity pixel baseline
 #   .\scripts\e2e.ps1 -Tls -Spec tls.spec.ts
 #
 # The drill runs the shipped defaults, rank tick included: a host-forced layer
@@ -22,6 +24,8 @@ param(
   [switch]$Drill,
   [switch]$Audio,
   [switch]$Audit,
+  [switch]$Parity,
+  [switch]$Baseline,
   [switch]$Serve,
   [string[]]$Spec = @(),
   [int]$Repeat = 0,
@@ -239,6 +243,10 @@ if ($Audio -and $Spec.Count -eq 0) { $Spec = @("audio.spec.ts") }
 # The audit is a separate config: it writes the screenshots, the manifest and
 # docs/ui/index.md rather than asserting a gate verdict.
 if ($Audit -and $Spec.Count -eq 0) { $Spec = @("--config", "playwright.audit.config.ts") }
+# Parity is its own config too: it compares the shell against the prototypes and
+# writes docs/ui/parity.md plus the raw captures, rather than asserting behaviour.
+if ($Parity -and $Spec.Count -eq 0) { $Spec = @("--config", "playwright.parity.config.ts") }
+if ($Baseline) { $env:ZR_PARITY_BASELINE = "write" }
 $tests += $Spec
 if ($Repeat -gt 0) { $tests += @("--repeat-each", "$Repeat") }
 Push-Location $web

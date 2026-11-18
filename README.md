@@ -74,6 +74,7 @@ cargo test --workspace         # 38 tests: domain, app, HTTP smoke
 ./scripts/e2e.ps1              # the browser gates (real Chrome, fake devices)
 ./scripts/e2e.ps1 -Tls         # same, over HTTPS on the WSL address:8443
 ./scripts/e2e.ps1 -Drill       # the simulcast/PLI drill only
+./scripts/e2e.ps1 -Parity      # the shell against docs/ui/prototype, style + pixels
 ```
 
 The browser gates start a real `zoomd`, run the suite in real Chrome, and judge
