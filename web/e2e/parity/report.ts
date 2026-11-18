@@ -251,6 +251,13 @@ export function writeReport(): void {
       "are still compared as geometry or as named roles above.",
   );
   p();
+  p(
+    "Masking a claim changes little, because text is transparent in both captures: hiding the " +
+      "meeting's `.status-pill` moved that screen by 0.04 points, so what the diff was charging " +
+      "for was the pill's chrome, not its wording. The pill is masked because it is a claim the " +
+      "product may not draw, not because it was expensive.",
+  );
+  p();
   p("| screen | region | why it is not compared here |");
   p("|---|---|---|");
   for (const screen of SCREENS) {
@@ -327,6 +334,14 @@ export function writeReport(): void {
     [
       "the QR canvas",
       "its payload is the invite link, which differs on every run; it is hidden in the pixel diff",
+    ],
+    [
+      "the meeting bar's room-code chip",
+      "the mockup wraps the code in a bordered chip with a QR button; the product prints it as bare mono (`docs/ui/design.md`) and puts the QR on the share screen. The code's own role row compares face, weight, colour and radius; the chip's border and icon have no counterpart, and their pixels are counted against the screen rather than waived",
+    ],
+    [
+      "the meeting bar's right-hand buttons",
+      "the mockup's three labelled buttons (QR, participants, more) are two icon buttons in the product's bar — layout and copy link — with invite, people and leave in the dock. The labels, the sizes and the count differ by that split, and the pixels are counted against the screen rather than waived",
     ],
   ];
   for (const [a, b] of notCompared) p(`| ${a} | ${b} |`);
