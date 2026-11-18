@@ -122,6 +122,12 @@ max_meeting_duration_secs = 108000
 tick_period_secs = 5
 expiry_warning_secs = 600
 rooms = "memory"
+# The browser suite repeats the same rooms and joins from one address inside a
+# single server process, so the per-address windows are turned off here. This is
+# configuration, not a code bypass: a deployment keeps the shipped defaults.
+failed_joins_per_room_per_minute = 0
+join_attempts_per_address_per_minute = 0
+room_creations_per_minute = 0
 
 [media]
 port = 7000

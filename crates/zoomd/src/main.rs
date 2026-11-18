@@ -96,7 +96,7 @@ struct MeetingsCfg {
     rooms: String,
     /// Seconds added to the wall clock everywhere the server reads it. A
     /// test instrument (docs/adr/0016's restart proof uses it to jump past a
-    /// 30-hour deadline without waiting); production leaves it unset.
+    /// configured deadline without waiting); production leaves it unset.
     #[serde(default)]
     clock_offset_secs: i64,
     /// "anonymous" (default) | "accounts". Anonymous is the product: a person
@@ -115,10 +115,15 @@ struct MeetingsCfg {
     /// ending or the deadline releases it). Absent = 3600.
     #[serde(default)]
     idle_timeout_secs: Option<u64>,
-    /// Per-address attempts per minute on the join form. 0 = unlimited.
-    /// Absent = 30.
+    /// Refused joins allowed per room per client address, per minute. Only a
+    /// join that was refused spends this budget (ADR-0020). Absent = 30.
     #[serde(default)]
-    join_attempts_per_minute: Option<u32>,
+    failed_joins_per_room_per_minute: Option<u32>,
+    /// All join attempts per client address, any room, per minute — refused or
+    /// not. Sized for a whole meeting arriving from one NAT address. Absent =
+    /// 600.
+    #[serde(default)]
+    join_attempts_per_address_per_minute: Option<u32>,
     /// Per-address room creations per minute. 0 = unlimited. Absent = 10.
     #[serde(default)]
     room_creations_per_minute: Option<u32>,
@@ -324,7 +329,14 @@ async fn serve(cfg: FileConfig) -> Result<(), String> {
         .map_err(|e| format!("rooms {path:?}: {e}"))?,
     };
     let rate = zoom_http::ratelimit::RateLimiter::new(zoom_http::ratelimit::RateLimitConfig {
-        join_per_minute: cfg.meetings.join_attempts_per_minute.unwrap_or(30),
+        failed_joins_per_room_per_minute: cfg
+            .meetings
+            .failed_joins_per_room_per_minute
+            .unwrap_or(30),
+        join_attempts_per_address_per_minute: cfg
+            .meetings
+            .join_attempts_per_address_per_minute
+            .unwrap_or(600),
         create_per_minute: cfg.meetings.room_creations_per_minute.unwrap_or(10),
     });
 
@@ -460,8 +472,25 @@ mod config_tests {
         assert_eq!(cfg.meetings.auth_mode, "anonymous");
         assert_eq!(cfg.meetings.max_active_rooms, Some(1000));
         assert_eq!(cfg.meetings.idle_timeout_secs, Some(3600));
-        assert_eq!(cfg.meetings.join_attempts_per_minute, Some(30));
+        assert_eq!(cfg.meetings.failed_joins_per_room_per_minute, Some(30));
+        assert_eq!(cfg.meetings.join_attempts_per_address_per_minute, Some(600));
         assert_eq!(cfg.meetings.room_creations_per_minute, Some(10));
+
+        // The shipped plans: the anonymous default is 20 seats and unlimited
+        // duration, and the large-meeting add-on is 100 seats with a 30-hour
+        // cap. The numbers are the example's, not the code's.
+        assert_eq!(cfg.entitlements.default_plan, "free");
+        let plan = |id: &str| {
+            cfg.entitlements
+                .plans
+                .iter()
+                .find(|p| p.id == id)
+                .unwrap_or_else(|| panic!("plan {id} must be configured"))
+        };
+        assert_eq!(plan("free").max_room_participants, 20);
+        assert_eq!(plan("free").max_meeting_duration_secs, 0);
+        assert_eq!(plan("large-meeting-100").max_room_participants, 100);
+        assert_eq!(plan("large-meeting-100").max_meeting_duration_secs, 108_000);
     }
 
     #[test]
@@ -473,7 +502,8 @@ mod config_tests {
         assert_eq!(cfg.auth_mode, "");
         assert_eq!(cfg.max_active_rooms, None);
         assert_eq!(cfg.idle_timeout_secs, None);
-        assert_eq!(cfg.join_attempts_per_minute, None);
+        assert_eq!(cfg.failed_joins_per_room_per_minute, None);
+        assert_eq!(cfg.join_attempts_per_address_per_minute, None);
         assert_eq!(cfg.room_creations_per_minute, None);
         assert_eq!(
             cfg.room_id.policy().unwrap(),

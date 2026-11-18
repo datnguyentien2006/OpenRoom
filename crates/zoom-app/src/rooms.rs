@@ -1655,7 +1655,7 @@ mod tests {
     fn a_free_hosts_room_refuses_the_101st_even_if_the_joiner_has_the_add_on() {
         // Replaces the old `the_entitlement_add_on_admits_the_101st`, which
         // asserted the joiner's plan set the cap — the rule ADR-0015 reverses.
-        // The host is on the free plan (100 seats, the host included); there is
+        // The host's plan is 100 seats (the host included); there is
         // no parameter a large-plan joiner could pass that would change that,
         // and the absent argument is the proof: RoomService::issue does not
         // take limits.
@@ -1683,6 +1683,32 @@ mod tests {
             Err(RoomServiceError::Domain(RoomError::RoomFull { cap: 100 }))
         ));
         assert_eq!(s.roster(room.room_id.as_str()).unwrap().1.len(), 100);
+    }
+
+    #[test]
+    fn a_default_plan_room_admits_the_twentieth_and_refuses_the_twenty_first() {
+        // The shipped default plan: 20 seats, the host included. The cap is the
+        // plan's, not the code's — the same rule as the 100-seat room below,
+        // with the number the default configuration names.
+        let s = svc();
+        let room = create(&s, Some("host"), None, &limits(20, 10), MuteMode::Strict, 0);
+        for i in 0..19u32 {
+            join(&s, room.room_id.as_str(), &format!("u{i}"), None, 1);
+        }
+        // 19 guests plus the host = 20: the room is exactly full.
+        assert_eq!(s.roster(room.room_id.as_str()).unwrap().1.len(), 20);
+        assert!(matches!(
+            s.issue(
+                room.room_id.as_str(),
+                DisplayName::new("u19").unwrap(),
+                None,
+                None,
+                t(2)
+            )
+            .and_then(|ticket| s.attach(room.room_id.as_str(), &ticket.token, t(2))),
+            Err(RoomServiceError::Domain(RoomError::RoomFull { cap: 20 }))
+        ));
+        assert_eq!(s.roster(room.room_id.as_str()).unwrap().1.len(), 20);
     }
 
     #[test]

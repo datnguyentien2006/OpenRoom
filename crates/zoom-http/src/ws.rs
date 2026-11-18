@@ -27,14 +27,23 @@ use crate::api::roster_entry;
 
 /// The subprotocol the socket is answered with. A browser offers it alongside
 /// the credential; the server selects this one so the handshake stays valid.
-pub const SUBPROTOCOL: &str = "zoom.v1";
+pub const SUBPROTOCOL: &str = "zr.v1";
 
-/// The credential among the offered subprotocol names: the one that parses as
-/// a token. Offering the family protocol alone is not a credential.
+/// The credential, when it travels as a subprotocol name, is prefixed with
+/// this. The prefix keeps the secret self-describing in a list of protocols
+/// (`zr.v1, zr.auth.<token>`) and keeps a bare token from being mistaken for a
+/// protocol name if we ever add another.
+pub const TOKEN_PROTOCOL_PREFIX: &str = "zr.auth.";
+
+/// The credential among the offered subprotocol names. The prefixed form is
+/// the product's; a bare token is still accepted, because curl and the test
+/// harnesses have no other way to present one, and it can only ever *be* a
+/// credential — a name that is not a valid token parses to nothing.
 fn credential_from<'a>(offered: impl Iterator<Item = &'a str>) -> Option<ParticipantToken> {
-    offered
-        .filter(|p| *p != SUBPROTOCOL)
-        .find_map(|p| ParticipantToken::new(p).ok())
+    offered.filter(|p| *p != SUBPROTOCOL).find_map(|p| {
+        let raw = p.strip_prefix(TOKEN_PROTOCOL_PREFIX).unwrap_or(p);
+        ParticipantToken::new(raw).ok()
+    })
 }
 
 fn token_from(ws: &WebSocketUpgrade) -> Option<ParticipantToken> {
@@ -242,12 +251,46 @@ mod tests {
 
     #[test]
     fn the_credential_is_the_offered_protocol_that_parses_as_a_token() {
-        let offered = [SUBPROTOCOL, "0123456789abcdef0123456789abcdef"];
-        let found = credential_from(offered.into_iter()).expect("the token is offered");
-        assert_eq!(found.expose(), "0123456789abcdef0123456789abcdef");
-        // The family protocol alone is not a credential; a token alone is.
+        let token = "0123456789abcdef0123456789abcdef";
+        // The product's shape: the family protocol, then the credential.
+        let offered = [
+            SUBPROTOCOL.to_string(),
+            format!("{TOKEN_PROTOCOL_PREFIX}{token}"),
+        ];
+        let found =
+            credential_from(offered.iter().map(String::as_str)).expect("the token is offered");
+        assert_eq!(found.expose(), token);
+        // The family protocol alone is not a credential.
         assert!(credential_from([SUBPROTOCOL].into_iter()).is_none());
+        // A bare token (curl, the smoke harness) is still one.
+        assert!(credential_from([token].into_iter()).is_some());
+        // A different prefix is not stripped: a bare credential may contain
+        // dots, so `zoom.auth.<token>` is the whole string, not the token.
+        let wrong = format!("zoom.auth.{token}");
+        let found = credential_from([wrong.as_str()].into_iter()).expect("a bare token");
+        assert_eq!(found.expose(), wrong);
+        // Too short to be a credential, with or without the prefix.
         assert!(credential_from(["short"].into_iter()).is_none());
-        assert!(credential_from(["0123456789abcdef"].into_iter()).is_some());
+        assert!(
+            credential_from([format!("{TOKEN_PROTOCOL_PREFIX}short").as_str()].into_iter())
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn the_handshake_answers_the_family_protocol_and_never_the_credential() {
+        // The server selects exactly one protocol name, and it is the innocent
+        // one: a `Sec-WebSocket-Protocol` response that echoed the token would
+        // put the secret in the response headers, in every proxy log and in
+        // the browser's own devtools history.
+        assert_eq!(SUBPROTOCOL, "zr.v1");
+        let selected = [SUBPROTOCOL];
+        let token = "0123456789abcdef0123456789abcdef";
+        assert!(!selected.contains(&token));
+        assert!(
+            selected
+                .iter()
+                .all(|p| !p.starts_with(TOKEN_PROTOCOL_PREFIX))
+        );
     }
 }

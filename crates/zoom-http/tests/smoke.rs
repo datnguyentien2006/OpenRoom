@@ -39,23 +39,18 @@ async fn spawn_with_auth(mode: AuthMode) -> TestServer {
     spawn_with(
         mode,
         RateLimitConfig {
-            join_per_minute: 0,
+            failed_joins_per_room_per_minute: 0,
+            join_attempts_per_address_per_minute: 0,
             create_per_minute: 0,
         },
     )
     .await
 }
 
-/// A server with real per-address limits, for the test that proves the 429.
-async fn spawn_with_rate(join_per_minute: u32, create_per_minute: u32) -> TestServer {
-    spawn_with(
-        AuthMode::Anonymous,
-        RateLimitConfig {
-            join_per_minute,
-            create_per_minute,
-        },
-    )
-    .await
+/// A server with the real per-address limits, for the tests that prove the two
+/// 429 paths (the strict failed-join budget and the blunter total budget).
+async fn spawn_with_rate(rate: RateLimitConfig) -> TestServer {
+    spawn_with(AuthMode::Anonymous, rate).await
 }
 
 async fn spawn_with(mode: AuthMode, rate: RateLimitConfig) -> TestServer {
@@ -799,33 +794,43 @@ async fn a_passcode_room_admits_by_password_and_refuses_the_wrong_one() {
 }
 
 #[tokio::test]
-async fn join_attempts_are_rate_limited_per_address_and_refusals_count() {
-    // Two joins and one create per minute from 127.0.0.1.
-    let server = spawn_with_rate(2, 1).await;
+async fn only_a_refused_join_spends_the_strict_budget() {
+    // Two refused joins per room per minute, from 127.0.0.1; one create; a
+    // generous total so the strict budget is the one under test.
+    let server = spawn_with_rate(RateLimitConfig {
+        failed_joins_per_room_per_minute: 2,
+        join_attempts_per_address_per_minute: 1000,
+        create_per_minute: 1,
+    })
+    .await;
     let base = &server.base;
     create_room(base, "limited", "host", "pw-123456", None).await;
 
+    // Successes do not spend the strict budget: a meeting arriving from one
+    // NAT address is not a flood. Ten of them, all admitted.
+    for i in 0..10 {
+        join_room(base, "limited", &format!("guest{i}"), "pw-123456", None).await;
+    }
+
     // A wrong password is refused as "no such room, or the password is wrong"
-    // — and it still spends an attempt, because the thing being limited is the
-    // guessing, not the succeeding.
-    let wrong = client()
-        .post(format!("{base}/api/rooms/limited/join"))
-        .json(&json!({ "display_name": "eve", "passcode": "nope" }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(wrong.status(), 403);
-    let text: serde_json::Value = wrong.json().await.unwrap();
-    assert_eq!(
-        text["error"], "no such room, or the room password is wrong",
-        "the refusal must not say which half was wrong"
-    );
+    // — and that refusal is what spends the strict budget.
+    for _ in 0..2 {
+        let wrong = client()
+            .post(format!("{base}/api/rooms/limited/join"))
+            .json(&json!({ "display_name": "eve", "passcode": "nope" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(wrong.status(), 403);
+        let body: serde_json::Value = wrong.json().await.unwrap();
+        assert_eq!(
+            body["error"], "no such room, or the room password is wrong",
+            "the refusal must not say which half was wrong"
+        );
+    }
 
-    // The second attempt is the real one and it works.
-    join_room(base, "limited", "eve", "pw-123456", None).await;
-
-    // The third is refused before the password is even looked at, and says
-    // when to come back.
+    // The next attempt for this room is refused before the password is even
+    // looked at — even with the right one — and says when to come back.
     let third = client()
         .post(format!("{base}/api/rooms/limited/join"))
         .json(&json!({ "display_name": "eve", "passcode": "pw-123456" }))
@@ -836,7 +841,10 @@ async fn join_attempts_are_rate_limited_per_address_and_refusals_count() {
     assert_eq!(third.headers()["retry-after"], "60");
     let body: serde_json::Value = third.json().await.unwrap();
     assert!(
-        body["error"].as_str().unwrap().contains("join attempts"),
+        body["error"]
+            .as_str()
+            .unwrap()
+            .contains("failed join attempts"),
         "got {body}"
     );
 
@@ -854,6 +862,41 @@ async fn join_attempts_are_rate_limited_per_address_and_refusals_count() {
             .as_str()
             .unwrap()
             .contains("room creation attempts"),
+        "got {body}"
+    );
+
+    server.shutdown.send(()).unwrap();
+}
+
+#[tokio::test]
+async fn the_total_address_budget_caps_every_attempt_not_just_failures() {
+    // Three attempts of any kind per address, and nothing else limited: the
+    // total budget is the blunter backstop that bounds one address' work.
+    let server = spawn_with_rate(RateLimitConfig {
+        failed_joins_per_room_per_minute: 1000,
+        join_attempts_per_address_per_minute: 3,
+        create_per_minute: 1,
+    })
+    .await;
+    let base = &server.base;
+    create_room(base, "open3", "host", "", None).await;
+
+    for i in 0..3 {
+        join_room(base, "open3", &format!("g{i}"), "", None).await;
+    }
+
+    // The fourth is refused even though every earlier join succeeded.
+    let fourth = client()
+        .post(format!("{base}/api/rooms/open3/join"))
+        .json(&json!({ "display_name": "g3" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(fourth.status(), 429);
+    assert_eq!(fourth.headers()["retry-after"], "60");
+    let body: serde_json::Value = fourth.json().await.unwrap();
+    assert!(
+        body["error"].as_str().unwrap().contains("join attempts"),
         "got {body}"
     );
 

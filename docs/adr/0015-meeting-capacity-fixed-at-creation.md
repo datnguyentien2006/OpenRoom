@@ -13,16 +13,16 @@ were rewritten and the change is logged in their replacements.
 
 The first Phase 2a implementation read the seat cap from the **joiner's** plan
 on every join, and a test asserted exactly that: in one room, a 2-seat-plan
-joiner was refused while a 100-seat-plan joiner was admitted. That is wrong in
+joiner was refused while a larger-plan joiner was admitted. That is wrong in
 the other direction than a mere tuning mistake — it makes the room's size
 depend on who is knocking.
 
 Three concrete failures fall out of the join-time rule:
 
-1. **The 101st person is admitted or refused based on *their own* plan.** A
-   free meeting (host on the free plan, 100 seats) grows past its product cap
-   the moment an add-on holder walks in. The host bought nothing; the cap was
-   the product's promise about *this meeting*.
+1. **The seat past the cap is admitted or refused based on *their own* plan.** A
+   default meeting (host on the shipped plan, 20 seats) grows past its product
+   cap the moment a larger-plan holder walks in. The host bought nothing; the
+   cap was the product's promise about *this meeting*.
 2. **Refusal is arbitrary from the joiner's view.** The same person succeeds,
    fails, or succeeds again depending on nothing they did — their plan never
    changed.
@@ -64,7 +64,7 @@ structurally; `host_transfer_keeps_the_meetings_cap` pins it anyway.
 Upgrading the host's plan affects **future** meetings. A running meeting keeps
 the cap and deadline it was opened with, for the same reason the deadline does
 not move mid-meeting: people planned around the room as it was announced.
-A host who wants 500 seats creates the meeting on the add-on plan (or ends and
+A host who wants more seats creates the meeting on the add-on plan (or ends and
 re-opens the room; the lobby flow is UI work, out of scope here).
 
 ## Evidence

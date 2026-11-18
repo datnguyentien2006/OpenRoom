@@ -241,27 +241,28 @@ code.
 plan fixes the seat cap at creation (`max_room_participants`); it is never
 recomputed, and a joiner's own plan has no say in admission — `Room::join`
 takes no limits at all, so no adapter can leak them back in
-([ADR-0015](adr/0015-meeting-capacity-fixed-at-creation.md)). The same room
-admits 100 people when a free-plan host opens it and more when the host holds
-the large-meeting add-on. An add-on is a grant naming another configured plan
-(`grants = { "alice" = "large-meeting-300" }`), not a code path: the shipped
-default is 100 and the code knows neither number. Host transfer does not
-change the cap — the room keeps the size it was opened with. Tests: a
-free-plan host's room refuses the 101st even to an add-on holder, an add-on
-host's room admits the 101st, a free-plan guest joins a large room while seats
-remain, and a transfer leaves the cap alone.
+([ADR-0015](adr/0015-meeting-capacity-fixed-at-creation.md)). The shipped
+default plan opens a 20-person meeting and a host holding the large-meeting
+add-on opens a 100-person one. An add-on is a grant naming another configured
+plan (`grants = { "alice" = "large-meeting-100" }`), not a code path: the
+shipped default is 20 and the code knows neither number. Host transfer does not
+change the cap — the room keeps the size it was opened with. Tests: a host's
+room refuses the seat past its cap even to a member of a larger plan, a
+larger-plan host's room admits it, a small-plan guest joins a large room while
+seats remain, and a transfer leaves the cap alone.
 
-**A meeting has a deadline the server enforces.** The creator's plan sets
-`max_meeting_duration` (30 hours in the shipped configuration); the deadline is
-fixed at creation and never recomputed, so a plan change mid-meeting cannot
-retroactively shorten or extend it. A ticker (`[meetings] tick_period_secs`)
-warns the room once (`expiry_warning_secs`), then ends it; the admission path
-checks the deadline too, so a join arriving between ticks cannot slip into an
-overdue room. `now` is a parameter throughout, which is why the rule is tested
-with a fake clock rather than by waiting. When `[meetings] rooms` names a file,
-room state (including `created_at`) is restored at start, so a meeting that ran
-out while the process was down is ended by the first tick instead of silently
-restarting its clock.
+**A meeting's deadline comes from the creator's plan.** The shipped default
+plan sets `max_meeting_duration_secs = 0`, so a default meeting has no time
+limit; the large-meeting plan sets 30 hours. When the plan sets a duration the
+deadline is fixed at creation and never recomputed, so a plan change
+mid-meeting cannot retroactively shorten or extend it. A ticker (`[meetings]
+tick_period_secs`) warns the room once (`expiry_warning_secs`), then ends it; the
+admission path checks the deadline too, so a join arriving between ticks cannot
+slip into an overdue room. `now` is a parameter throughout, which is why the rule
+is tested with a fake clock rather than by waiting. When `[meetings] rooms` names
+a file, room state (including `created_at`) is restored at start, so a meeting
+that ran out while the process was down is ended by the first tick instead of
+silently restarting its clock.
 
 **Moderation is a matrix, not a set of flags.** Roles are host (one), co-host
 (any), guest. The permission rule is in one function in the domain:
