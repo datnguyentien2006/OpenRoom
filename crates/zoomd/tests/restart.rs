@@ -13,11 +13,10 @@
 //! holds only the digest, which is what makes that possible without the file
 //! being a set of keys.
 
-use std::cell::Cell;
 use std::io::{Read, Write};
-use std::net::{TcpListener, UdpSocket};
+use std::net::UdpSocket;
 use std::path::PathBuf;
-use std::process::{Child, Command, ExitStatus};
+use std::process::{Child, Command};
 use std::time::Duration;
 
 use futures_util::StreamExt;
@@ -33,10 +32,6 @@ struct Node {
 
 struct Lab {
     dir: PathBuf,
-    /// The ports this lab's node should be on. They are rolled again when the
-    /// child loses a bind race (see `spawn`).
-    http_port: Cell<u16>,
-    media_port: Cell<u16>,
 }
 
 impl Lab {
@@ -50,7 +45,6 @@ impl Lab {
             "<!doctype html><title>t</title>",
         )
         .unwrap();
-        let http_port = free_tcp_port();
         let media_port = free_udp_port();
         // Top-level keys first: after a [table] header, TOML assigns keys to
         // that table, and `accounts` must stay at the root.
@@ -58,7 +52,7 @@ impl Lab {
             r#"accounts = {accounts:?}
 
 [http]
-listen = "127.0.0.1:{http_port}"
+listen = "127.0.0.1:0"
 web_dir = {web_dir:?}
 advertise = "127.0.0.1:{media_port}"
 
@@ -86,18 +80,13 @@ rooms = {rooms:?}
 clock_offset_secs = 0
 auth_mode = "anonymous"
 "#,
-            http_port = http_port,
             media_port = media_port,
             accounts = dir.join("users.json"),
             web_dir = dir.join("web"),
             rooms = dir.join("rooms.json"),
         );
         std::fs::write(dir.join("zoomd.toml"), cfg).unwrap();
-        Lab {
-            dir,
-            http_port: Cell::new(http_port),
-            media_port: Cell::new(media_port),
-        }
+        Lab { dir }
     }
 
     fn config_path(&self) -> PathBuf {
@@ -107,7 +96,7 @@ auth_mode = "anonymous"
     /// Start zoomd with its stdout and stderr captured to `log`, so a test can
     /// inspect what the process actually logged.
     fn start_logging(&self, log: &std::path::Path) -> Node {
-        self.spawn(false, Some(log))
+        self.spawn(false, log)
     }
 
     fn start(&self, clock_offset_secs: i64) -> Node {
@@ -117,82 +106,55 @@ auth_mode = "anonymous"
         if bent_clock {
             self.write_clock_offset(clock_offset_secs);
         }
-        self.spawn(bent_clock, None)
+        self.spawn(bent_clock, &self.dir.join("zoomd.log"))
     }
 
-    /// Spawn the node, rolling the ports again if the child lost the bind race.
+    /// Spawn the node and return it on the address it actually bound.
     ///
-    /// `free_tcp_port` binds port 0 and releases it at once, so between that
-    /// release and this child's own bind another test's node can take the port.
-    /// The child then exits with "address in use" while the trespasser answers
-    /// this lab's first requests — which surfaces much later, as a socket that
-    /// died mid-meeting, and reads like a product bug. A child that is already
-    /// gone is that race (or a config the binary refused, reported the same
-    /// way), so roll the ports and try again rather than let a different
-    /// process answer for this lab.
-    fn spawn(&self, bent_clock: bool, log: Option<&std::path::Path>) -> Node {
-        let mut last: Option<ExitStatus> = None;
-        for attempt in 0..8 {
-            if attempt > 0 {
-                self.reroll_ports();
-            }
-            let mut cmd = Command::new(env!("CARGO_BIN_EXE_zoomd"));
-            cmd.arg(self.config_path());
-            // The offset is a test instrument the binary refuses without the
-            // flag (zoom_http::clock::install_offset): this lab is the one
-            // place allowed to bend the clock, so it carries the flag.
-            if bent_clock {
-                cmd.env(clock::TEST_CLOCK_ENV, "1");
-            }
-            if let Some(log) = log {
-                let out = std::fs::File::create(log).expect("create the log file");
-                let err = out.try_clone().expect("clone the log handle");
-                cmd.stdout(out).stderr(err);
-            }
-            let mut child = cmd.spawn().expect("spawn zoomd");
-            // Long enough for a config parse and a failed bind to land, short
-            // enough that a healthy start does not wait on it.
-            std::thread::sleep(Duration::from_millis(120));
-            match child.try_wait() {
-                Ok(None) => {
-                    return Node {
-                        base: format!("http://127.0.0.1:{}", self.http_port.get()),
-                        child,
-                    };
-                }
-                Ok(Some(status)) => last = Some(status),
-                Err(_) => {}
-            }
-            let _ = child.kill();
-            let _ = child.wait();
+    /// The config asks for port 0, so the kernel picks and no test ever guesses
+    /// a port it does not own. The child logs `zoomd listening bound=<addr>` the
+    /// moment the socket exists, and that line is the lab's only source of the
+    /// address: there is no window in which a different process could answer
+    /// for this one, because nothing else knows which port was chosen.
+    ///
+    /// A child that exits before it logs — a taken UDP media port, or a config
+    /// the binary refuses — is reported with its own log rather than waited on.
+    fn spawn(&self, bent_clock: bool, log: &std::path::Path) -> Node {
+        let out = std::fs::File::create(log).expect("create the log file");
+        let err = out.try_clone().expect("clone the log handle");
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_zoomd"));
+        cmd.arg(self.config_path()).stdout(out).stderr(err);
+        // The offset is a test instrument the binary refuses without the flag
+        // (zoom_http::clock::install_offset): this lab is the one place allowed
+        // to bend the clock, so it carries the flag.
+        if bent_clock {
+            cmd.env(clock::TEST_CLOCK_ENV, "1");
         }
-        panic!(
-            "zoomd exited on all 8 start attempts (last status {last:?}): \
-             its port was taken or its config was refused"
-        );
-    }
+        let mut child = cmd.spawn().expect("spawn zoomd");
 
-    /// Re-roll both ports and rewrite the three config lines that carry them,
-    /// leaving the plan and clock keys a test may already have set.
-    fn reroll_ports(&self) {
-        let old_http = self.http_port.get();
-        let old_media = self.media_port.get();
-        let http = free_tcp_port();
-        let media = free_udp_port();
-        let raw = std::fs::read_to_string(self.config_path()).unwrap();
-        let raw = raw
-            .replace(
-                &format!("listen = \"127.0.0.1:{old_http}\""),
-                &format!("listen = \"127.0.0.1:{http}\""),
-            )
-            .replace(
-                &format!("advertise = \"127.0.0.1:{old_media}\""),
-                &format!("advertise = \"127.0.0.1:{media}\""),
-            )
-            .replace(&format!("port = {old_media}"), &format!("port = {media}"));
-        std::fs::write(self.config_path(), raw).unwrap();
-        self.http_port.set(http);
-        self.media_port.set(media);
+        let until = std::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            let text = std::fs::read_to_string(log).unwrap_or_default();
+            if let Some(addr) = bound_address(&text) {
+                return Node {
+                    base: format!("http://{addr}"),
+                    child,
+                };
+            }
+            if let Ok(Some(status)) = child.try_wait() {
+                let _ = child.wait();
+                panic!(
+                    "zoomd exited ({status}) before it logged an address:\n{}",
+                    log_tail(&text)
+                );
+            }
+            assert!(
+                std::time::Instant::now() < until,
+                "zoomd never logged a bound address:\n{}",
+                log_tail(&text)
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 
     /// Rewrite the `[meetings]` clock offset in the lab's config.
@@ -217,20 +179,33 @@ auth_mode = "anonymous"
     }
 }
 
-fn free_tcp_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
-
 fn free_udp_port() -> u16 {
     UdpSocket::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
         .unwrap()
         .port()
+}
+
+/// The address from the child's `zoomd listening` line, if it has logged one.
+///
+/// Parsed rather than pattern-matched against a fixed prefix, because the log
+/// may carry ANSI escapes when tracing is writing to a terminal.
+fn bound_address(log: &str) -> Option<String> {
+    let at = log.find("zoomd listening")?;
+    let rest = &log[at..];
+    let start = rest.find("127.0.0.1:")?;
+    let tail = &rest[start..];
+    let end = tail
+        .find(|c: char| !(c.is_ascii_digit() || c == '.' || c == ':'))
+        .unwrap_or(tail.len());
+    Some(tail[..end].to_string())
+}
+
+/// The last few lines of a log, for a failure message that says what happened.
+fn log_tail(log: &str) -> String {
+    let lines: Vec<&str> = log.lines().rev().take(8).collect();
+    lines.into_iter().rev().collect::<Vec<_>>().join("\n")
 }
 
 impl Drop for Node {
@@ -737,28 +712,36 @@ async fn the_participant_token_never_appears_in_the_process_log() {
     );
 }
 
-/// The harness proof for the row above: a lab whose first port is already
-/// taken still ends up with *its own* node answering.
+/// The harness proof: a lab's node is the one on the address the child bound.
 ///
-/// A sibling test's node, or any process that bound the port between
-/// `free_tcp_port` and this child's bind, would otherwise serve the lab's first
-/// requests and then vanish — the failure that reads like a dropped socket. The
-/// squatter here holds the port the lab picked first; the lab must notice the
-/// child died, roll the ports, and come back with a node that serves the page
-/// this lab wrote.
+/// The config asks the kernel for a port (`listen = "127.0.0.1:0"`), so no test
+/// guesses a number another process might already own. This asserts both halves
+/// of that: the address the lab talks to is the one the child logged, and the
+/// process answering there serves the page this lab wrote — not a sibling's
+/// node, which is what a guessed port can hand you.
 #[test]
-fn a_lost_bind_race_moves_the_lab_to_its_own_node() {
-    let lab = Lab::new("bind-race");
-    let taken = lab.http_port.get();
-    let squatter = TcpListener::bind(("127.0.0.1", taken)).expect("hold the first port");
+fn the_lab_follows_the_address_the_child_bound() {
+    let lab = Lab::new("bound-address");
     let node = lab.start(0);
 
-    let addr = node.base.trim_start_matches("http://").to_string();
-    assert_ne!(
-        addr,
-        format!("127.0.0.1:{taken}"),
-        "the lab must move off a port another process holds"
+    let log = std::fs::read_to_string(lab.dir.join("zoomd.log")).unwrap();
+    let bound = bound_address(&log).expect("the child logged the address it bound");
+    assert!(
+        node.base.ends_with(&bound),
+        "base {} is not the bound address {bound}",
+        node.base
     );
+    assert!(
+        !bound.ends_with(":0"),
+        "the bound address must be a real port, not the config's 0: {bound}"
+    );
+    let config = std::fs::read_to_string(lab.config_path()).unwrap();
+    assert!(
+        config.contains("listen = \"127.0.0.1:0\""),
+        "the config must leave the choice to the kernel: {config}"
+    );
+
+    let addr = node.base.trim_start_matches("http://").to_string();
     let mut stream = std::net::TcpStream::connect(&addr).expect("connect to the node");
     stream
         .write_all(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
@@ -767,9 +750,64 @@ fn a_lost_bind_race_moves_the_lab_to_its_own_node() {
     stream.read_to_string(&mut body).unwrap();
     assert!(
         body.contains("<title>t</title>"),
-        "the node on the new port must be this lab's, not a trespasser: {body:?}"
+        "the node on the bound address must be this lab's: {body:?}"
     );
-    drop(squatter);
+}
+
+/// The deployment's clock is the wall clock, whatever the file says.
+///
+/// Two clocks live in this process and only one of them is a test instrument.
+/// The rate limiter's is `Clock::system()` — a literal in the binary's `App`
+/// construction (`main.rs`), and `FileConfig` has no field that names it, so a
+/// TOML key is an unknown field serde skips rather than a setting. The meeting
+/// clock is the wall clock plus `[meetings] clock_offset_secs`, and that one is
+/// refused without the test flag (the test below). Neither can be pinned by a
+/// file alone.
+///
+/// This is the observable half: a room opened under a config that tries every
+/// plausible name for a frozen clock still reports the real time in its
+/// `joined` frame, so the timestamps a client ticks from are the server's.
+#[tokio::test]
+async fn a_config_cannot_pin_the_deployment_clock() {
+    let lab = Lab::new("hostile-clock");
+    let raw = std::fs::read_to_string(lab.config_path()).unwrap();
+    // Root-level spellings, then the same names inside [meetings]: an unknown
+    // field must be ignored, never silently applied.
+    let raw = raw
+        .replace(
+            "[http]",
+            "rate_clock = \"fixed\"\nrate_clock_at = 0\n\n[http]",
+        )
+        .replace(
+            "auth_mode = \"anonymous\"",
+            "auth_mode = \"anonymous\"\nrate_clock = \"fixed\"\nclock_fixed_at = 0",
+        );
+    std::fs::write(lab.config_path(), raw).unwrap();
+
+    let node = lab.start(0);
+    let client = wait_up(&node.base).await;
+    let alice = create_room(&node.base, &client, "clock-room").await;
+    let ws_url = format!(
+        "{}/api/rooms/clock-room/ws",
+        node.base.replace("http", "ws")
+    );
+    let mut ws = connect_ws(&ws_url, &alice.token).await;
+    let joined = next_json(&mut ws).await;
+
+    let wall = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    for key in ["started_at", "server_now"] {
+        let at = joined[key]
+            .as_i64()
+            .unwrap_or_else(|| panic!("joined.{key} is missing: {joined}"));
+        assert!(
+            (at - wall).abs() < 120,
+            "joined.{key} = {at} must be the wall clock ({wall}), not a pinned \
+             value — the config cannot choose the deployment's clock: {joined}"
+        );
+    }
 }
 
 /// The gate on the gate: a config carrying a clock offset — the shape of a
