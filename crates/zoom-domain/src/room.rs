@@ -15,7 +15,9 @@
 //!   either: `join` does not even receive limits, so no call site can leak
 //!   them in (ADR-0015). A plan change mid-meeting must not retroactively
 //!   extend, truncate or re-seat a meeting that people are in. `None` means
-//!   the plan sets no server-side time cap.
+//!   the plan sets no server-side time cap. The host-mute policy is fixed the
+//!   same way (ADR-0018): what a host mute means cannot change under the
+//!   people who are already under it.
 //! * **Host transfer demotes the previous host to co-host**, so the meeting
 //!   always has exactly one host and the person who just handed over keeps the
 //!   controls they had a second ago.
@@ -97,19 +99,18 @@ pub struct MediaState {
 
 /// What a host mute means for the muted participant's own mic button.
 ///
-/// `Strict` is the enforcement rule this room shipped with: the mute holds
-/// until the participant leaves or the host's action is undone, and the
-/// participant's own `media_state` update cannot clear it. `Allow` treats the
-/// host's mute as a starting point the participant may reverse: the host's
-/// action still reports the mic down and still gates the audio, but an
-/// unmute from the participant is accepted and clears the host-mute flag
-/// (ADR-0018). Fixed at creation like the cap, so a policy change on the
-/// server cannot flip the meaning of a mute mid-meeting.
+/// `Allow` is the default (the usual meeting-app behaviour): the host's mute
+/// reports the mic down and gates the audio, but the participant may take
+/// their mic back, and their unmute clears the host-mute flag. `Strict` is
+/// the opt-in enforcement rule: the mute holds until the participant leaves
+/// or the host's action is undone, and the participant's own `media_state`
+/// update cannot clear it (ADR-0018). Fixed at creation like the cap, so a
+/// policy change on the server cannot flip the meaning of a mute mid-meeting.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum MuteMode {
     #[default]
-    Strict,
     Allow,
+    Strict,
 }
 
 impl MuteMode {
@@ -683,6 +684,9 @@ mod tests {
     }
 
     fn room() -> Room {
+        // Strict, explicitly: allow is the product default (ADR-0018), and a
+        // test that does not care about the mode must not quietly inherit it
+        // — the mute tests below are about the strict rule.
         Room::create(
             RoomId::new("r1"),
             UserId::new("host"),
@@ -1085,9 +1089,12 @@ mod tests {
     }
 
     #[test]
-    fn strict_is_the_default_mute_mode() {
-        // Nothing changes for callers that do not choose a mode (ADR-0018).
-        assert_eq!(room().mute_mode(), MuteMode::Strict);
+    fn allow_is_the_default_mute_mode() {
+        // ADR-0018: the product default is the usual meeting-app rule; strict
+        // is the opt-in. The HTTP layer's absent-field default is proved in
+        // the smoke test; this pins the domain's own default.
+        assert_eq!(MuteMode::default(), MuteMode::Allow);
+        assert_eq!(MuteMode::default().as_str(), "allow");
     }
 
     #[test]

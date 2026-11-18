@@ -252,6 +252,82 @@ async fn a_host_muted_publisher_audio_is_dropped_at_the_sfu() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn releasing_the_gate_after_a_self_unmute_forwards_audio_again() {
+    // ADR-0018 allow mode, media half: the room accepts the guest's own
+    // unmute and the WS layer clears the gate with it. This pins the SFU side
+    // — the gate was the only thing stopping the audio, so releasing it
+    // resumes forwarding with no renegotiation and no new subscription.
+    str0m::crypto::from_feature_flags().install_process_default();
+    let started = Instant::now();
+    let (handle, _port) = spawn_sfu();
+
+    let mut peers = vec![
+        Peer::connect(&handle, "p1", Role::Pub, vec![]).await,
+        Peer::connect(&handle, "s1", Role::Sub, vec!["p1".into(), "p1".into()]).await,
+    ];
+    wait_connected(&mut peers, Duration::from_secs(10));
+
+    pump_for(
+        &mut peers,
+        Instant::now() + Duration::from_millis(1200),
+        true,
+        started,
+    );
+    assert!(peers[1].audio_frames_in > 20, "audio never flowed");
+
+    // The host's mute lands at the gate.
+    handle.set_audio_muted("p1", true);
+    pump_for(
+        &mut peers,
+        Instant::now() + Duration::from_millis(300),
+        true,
+        started,
+    );
+    let gated = peers[1].audio_frames_in;
+    pump_for(
+        &mut peers,
+        Instant::now() + Duration::from_millis(600),
+        true,
+        started,
+    );
+    assert_eq!(peers[1].audio_frames_in, gated, "the gate did not hold");
+    assert!(handle.stats().muted_audio_drops > 0, "nothing was dropped");
+
+    // The guest takes the mic back: the domain cleared `host_muted` and the
+    // WS layer calls this. Forwarding must resume for the same session.
+    handle.set_audio_muted("p1", false);
+    let written_before_release = peers[0].written;
+    pump_for(
+        &mut peers,
+        Instant::now() + Duration::from_millis(300),
+        true,
+        started,
+    );
+    let released_baseline = peers[1].audio_frames_in;
+    pump_for(
+        &mut peers,
+        Instant::now() + Duration::from_millis(1000),
+        true,
+        started,
+    );
+    let after_release = peers[1].audio_frames_in;
+
+    assert!(
+        after_release > released_baseline + 10,
+        "the release did not resume audio: {released_baseline} -> {after_release}"
+    );
+    assert!(
+        peers[0].written > written_before_release,
+        "the publisher stopped sending, so the proof is not about the gate"
+    );
+    assert_eq!(
+        handle.stats().publishers,
+        1,
+        "the release must not have rebuilt the session"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_removed_publisher_session_is_torn_down_and_forwarding_stops() {
     str0m::crypto::from_feature_flags().install_process_default();
     let started = Instant::now();
