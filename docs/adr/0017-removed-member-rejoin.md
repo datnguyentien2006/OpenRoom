@@ -38,20 +38,39 @@ meetings, and the same user is welcome in the next meeting the same host opens.
 
 ## Implementation and evidence
 
-`Room::remove` seats the tombstone (`removed: Vec<UserId>` on the room, keyed
-by user identity, persisted with the room); `Room::join` checks it immediately
-after the re-attach branch and before the lock, passcode and cap checks, so no
-other admission rule re-admits the user. `Room::allow_back` is host-only (the
-`may_moderate` matrix reasons about seated targets, which the removed user is
-not) and clears the entry. `POST /api/rooms/{id}/allow-back` is the host
-control; the UI does not surface it yet — the roster has no view of removed
-members, so it is an API control until one exists.
+`Room::remove` seats the tombstone (`removed: Vec<Removal>` on the room, each
+entry carrying the removed participant's public id **and their credential
+digest**; persisted with the room like every other seat fact); `Room::join`
+checks it immediately after the re-attach branch and before the lock, passcode
+and cap checks, so no other admission rule re-admits the user. `Room::allow_back`
+is host-only (the `may_moderate` matrix reasons about seated targets, which the
+removed user is not) and clears the entry. `POST /api/rooms/{id}/allow-back` is
+the host control; the UI does not surface it yet — the roster has no view of
+removed members, so it is an API control until one exists.
+
+### Amendment after ADR-0019: the tombstone is per credential
+
+ADR-0019 removed accounts from the default deployment, so there is no user
+identity to key a removal by. The tombstone is keyed by the **credential digest**
+(the same digest the store already holds for the seat), with the public id kept
+for the allow-back call. The consequence, stated plainly and pinned by a test:
+
+> In anonymous mode a removal refuses **the credential that was removed**. A
+> client that discards its token and joins again is a new participant and is
+> admitted (unless the room is also locked or password-protected).
+
+So removal is not a ban in anonymous mode. It is exactly what the room can
+enforce without identity, and it is on `docs/before-public.md` as an item that a
+public deployment must decide about (accounts, or a host-held ban list keyed by
+something the client cannot mint). The test that pins the limit is
+`zoom-domain::room::tests::a_tombstone_is_a_credential_digest_so_a_new_token_is_a_new_person`.
 
 | rule | test |
 |---|---|
 | remove then rejoin is refused (`Removed`), allow-back re-admits as a fresh guest | `zoom-domain::room::tests::a_removed_member_cannot_rejoin_until_allowed_back` |
 | allow-back is host-only; unknown targets are an input error | `zoom-domain::room::tests::allow_back_is_host_only_and_names_unknown_targets` |
 | refusal holds on the WS/HTTP join path, newcomers unaffected, allow-back readmits | `zoom-http::tests::smoke::moderation_is_enforced_over_http_and_fans_out` (ADR-0017 section) |
+| the tombstone is a credential digest: a fresh token is a new person (the anonymous-mode limit, ADR-0019 amendment) | `zoom-domain::room::tests::a_tombstone_is_a_credential_digest_so_a_new_token_is_a_new_person` |
 | refusal survives a real-process restart; allow-back after it | `zoomd::tests::restart::a_removal_survives_a_restart_until_the_host_allows_back` |
 | a removed publisher's media session is torn down, nothing forwarded | `zoom-media::tests::enforcement::a_removed_publisher_session_is_torn_down_and_forwarding_stops` (the HTTP remove handler calls the same `drop_label`) |
 | old stores without the field load as "no removals" | `#[serde(default)]` on `WireRoom::removed` |
