@@ -24,6 +24,8 @@
 
 use std::time::{Duration, SystemTime};
 
+use unicode_normalization::UnicodeNormalization;
+
 use crate::entitle::Limits;
 use crate::user::{DisplayName, PasswordHash, UserId};
 
@@ -38,7 +40,147 @@ impl RoomId {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    /// Parse a room ID a person typed, under a deployment's policy.
+    ///
+    /// The ID is NFC-normalised first and compared exactly afterwards: two
+    /// spellings that render the same but normalise differently ("e" + U+0301
+    /// vs U+00E9) are one ID, and the stored form is the normalised one. This
+    /// has to happen here rather than in an adapter, because "the same ID"
+    /// is an identity rule — an adapter that forgot to normalise would create
+    /// a second room with the same-looking ID.
+    pub fn parse(raw: &str, policy: &RoomIdPolicy) -> Result<Self, InvalidRoomId> {
+        let normalized: String = raw.nfc().collect();
+        let chars: Vec<char> = normalized.chars().collect();
+        if chars.is_empty() {
+            return Err(InvalidRoomId::Empty);
+        }
+        if chars.len() < policy.min_len {
+            return Err(InvalidRoomId::TooShort {
+                min: policy.min_len,
+            });
+        }
+        if chars.len() > policy.max_len {
+            return Err(InvalidRoomId::TooLong {
+                max: policy.max_len,
+            });
+        }
+        let mut has_letter = false;
+        let mut has_digit = false;
+        let mut has_special = false;
+        for c in &chars {
+            if is_bidi_control(*c) {
+                // Before the allowlist: a bidi override is invisible, so an ID
+                // containing one can be made to display as another ID entirely.
+                return Err(InvalidRoomId::BidiControl);
+            }
+            if c.is_whitespace() || c.is_control() {
+                return Err(InvalidRoomId::BadCharacter(*c));
+            }
+            if c.is_alphabetic() {
+                has_letter = true;
+            } else if c.is_numeric() {
+                has_digit = true;
+            } else if is_id_special(*c) {
+                has_special = true;
+            } else {
+                return Err(InvalidRoomId::BadCharacter(*c));
+            }
+        }
+        if policy.require_all_classes && !(has_letter && has_digit && has_special) {
+            return Err(InvalidRoomId::NeedsAllClasses);
+        }
+        Ok(Self(normalized))
+    }
 }
+
+/// Whether a character may appear in a room ID besides letters and digits.
+///
+/// This is RFC 3986's `pchar` set minus `%`: everything here is safe in a URL
+/// path segment without percent-encoding, so a room ID can be an API path
+/// segment and a link fragment without a second escaping rule. `/`, `?` and
+/// `#` are excluded by construction — they are structure, not ID.
+fn is_id_special(c: char) -> bool {
+    matches!(
+        c,
+        '-' | '.'
+            | '_'
+            | '~'
+            | '!'
+            | '$'
+            | '&'
+            | '\''
+            | '('
+            | ')'
+            | '*'
+            | '+'
+            | ','
+            | ';'
+            | '='
+            | ':'
+            | '@'
+    )
+}
+
+/// Unicode bidi controls: embeddings, overrides, isolates and the marks. An ID
+/// is displayed to someone deciding whether to share it; invisible direction
+/// controls let one ID paint itself as another.
+fn is_bidi_control(c: char) -> bool {
+    matches!(
+        c,
+        '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+    )
+}
+
+/// A deployment's room-ID policy. Lengths are characters after
+/// normalisation, not bytes: a 4-character ID in Vietnamese is still 4.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RoomIdPolicy {
+    pub min_len: usize,
+    pub max_len: usize,
+    /// Require at least one letter, one digit and one special character.
+    pub require_all_classes: bool,
+}
+
+impl Default for RoomIdPolicy {
+    fn default() -> Self {
+        Self {
+            min_len: 4,
+            max_len: 64,
+            require_all_classes: false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum InvalidRoomId {
+    Empty,
+    TooShort { min: usize },
+    TooLong { max: usize },
+    BadCharacter(char),
+    BidiControl,
+    NeedsAllClasses,
+}
+
+impl std::fmt::Display for InvalidRoomId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Empty => f.write_str("room ID must not be empty"),
+            Self::TooShort { min } => write!(f, "room ID must be at least {min} characters"),
+            Self::TooLong { max } => write!(f, "room ID must be at most {max} characters"),
+            Self::BadCharacter(c) => write!(
+                f,
+                "room ID must not contain {c:?}: letters, digits and -._~!$&'()*+,;=:@ only"
+            ),
+            Self::BidiControl => f.write_str("room ID must not contain bidi control characters"),
+            Self::NeedsAllClasses => f.write_str(
+                "room ID must contain at least one letter, one digit and one special character",
+            ),
+        }
+    }
+}
+
+impl std::error::Error for InvalidRoomId {}
 
 /// A person inside a room.
 #[derive(Clone, Debug)]
@@ -662,6 +804,91 @@ fn ok_passcode_is_true(_ok: &PasscodeVerified) -> bool {
 mod tests {
     use super::*;
     use crate::entitle::Limits;
+
+    // -- room ID policy --------------------------------------------------------
+
+    #[test]
+    fn a_room_id_accepts_letters_digits_and_url_safe_specials() {
+        let p = RoomIdPolicy::default();
+        for ok in [
+            "team4",
+            "Plan-B.2026",
+            "a_b~c!d$e&f'g(h)i*j+k,l;m=n:o@p",
+            "Phòng-Họp",
+        ] {
+            let id = RoomId::parse(ok, &p).unwrap_or_else(|e| panic!("{ok:?} must parse: {e}"));
+            assert_eq!(id.as_str(), ok);
+        }
+    }
+
+    #[test]
+    fn a_room_id_is_nfc_normalised_before_anything_else() {
+        let p = RoomIdPolicy::default();
+        // "e" + combining acute and the precomposed "é" are the same ID.
+        let decomposed = RoomId::parse("cafe\u{301}", &p).unwrap();
+        let composed = RoomId::parse("caf\u{e9}", &p).unwrap();
+        assert_eq!(decomposed.as_str(), composed.as_str());
+        assert_eq!(decomposed.as_str(), "caf\u{e9}");
+        // And the length rule counts normalised characters, not raw ones:
+        // four raw scalars here fold into three, so the ID is too short.
+        assert!(RoomId::parse("a\u{301}\u{301}\u{301}", &p).is_err());
+    }
+
+    #[test]
+    fn a_room_id_rejects_what_would_break_a_path_or_a_link() {
+        let p = RoomIdPolicy::default();
+        for (bad, why) in [
+            ("ab cd", "whitespace"),
+            ("ab/cd", "path separator"),
+            ("ab?cd", "query separator"),
+            ("ab#cd", "fragment separator"),
+            ("ab%cd", "percent escape"),
+            ("ab\"cd", "quote"),
+            ("ab\\cd", "backslash"),
+            ("ab\u{0}cd", "control"),
+            ("ab\u{7}cd", "bell"),
+            ("ab\u{202E}cd", "right-to-left override"),
+            ("ab\u{2066}cd", "left-to-right isolate"),
+        ] {
+            assert!(
+                RoomId::parse(bad, &p).is_err(),
+                "{bad:?} ({why}) must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn room_id_length_bounds_are_characters_not_bytes() {
+        let p = RoomIdPolicy::default();
+        assert!(
+            RoomId::parse("abc", &p).is_err(),
+            "3 is under the default 4"
+        );
+        assert!(RoomId::parse("abcd", &p).is_ok());
+        assert!(RoomId::parse(&"a".repeat(64), &p).is_ok());
+        assert!(RoomId::parse(&"a".repeat(65), &p).is_err());
+        // Four Vietnamese characters are 4, not 12 bytes.
+        assert_eq!("Phòng".chars().count(), 5);
+        assert!(RoomId::parse("Phòng", &p).is_ok());
+    }
+
+    #[test]
+    fn the_all_classes_flag_is_opt_in() {
+        let strict = RoomIdPolicy {
+            require_all_classes: true,
+            ..RoomIdPolicy::default()
+        };
+        assert!(
+            RoomId::parse("abcdefgh", &strict).is_err(),
+            "no digit/special"
+        );
+        assert!(RoomId::parse("abcd1234", &strict).is_err(), "no special");
+        assert!(RoomId::parse("abcd123!", &strict).is_ok());
+        assert!(
+            RoomId::parse("abcdefgh", &RoomIdPolicy::default()).is_ok(),
+            "the default policy does not demand classes"
+        );
+    }
 
     fn limits(cap: u32) -> Limits {
         Limits {

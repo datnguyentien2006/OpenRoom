@@ -5,6 +5,12 @@ edition.workspace = true
 license.workspace = true
 publish = false
 
-# Deliberately dependency-free: the domain is testable without any wire
-# format, transport or runtime. Serde for wire types lives in the adapters.
+# Deliberately dependency-free apart from unicode-normalization: the domain is
+# testable without any wire format, transport or runtime. Serde for wire types
+# lives in the adapters. The one exception is NFC normalisation of room IDs
+# (RoomId::parse), which is an identity rule and cannot be left to each adapter
+# to remember.
+
+[dependencies]
+unicode-normalization = { workspace = true }
 
