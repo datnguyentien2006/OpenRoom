@@ -49,6 +49,14 @@ impl RoomId {
     /// has to happen here rather than in an adapter, because "the same ID"
     /// is an identity rule — an adapter that forgot to normalise would create
     /// a second room with the same-looking ID.
+    ///
+    /// What is allowed: anything printable — letters, digits, symbols,
+    /// punctuation, any script. An ID is a name a person chose and will read
+    /// out loud, and it no longer has to survive unescaped in a URL: the
+    /// invite link percent-encodes it and joining posts a body. What is
+    /// refused is what cannot be read or compared honestly: whitespace,
+    /// control characters, bidi controls, and invisible format characters
+    /// (Unicode Cf) that let two different IDs render identically.
     pub fn parse(raw: &str, policy: &RoomIdPolicy) -> Result<Self, InvalidRoomId> {
         let normalized: String = raw.nfc().collect();
         let chars: Vec<char> = normalized.chars().collect();
@@ -67,59 +75,29 @@ impl RoomId {
         }
         let mut has_letter = false;
         let mut has_digit = false;
-        let mut has_special = false;
+        let mut has_other = false;
         for c in &chars {
             if is_bidi_control(*c) {
-                // Before the allowlist: a bidi override is invisible, so an ID
-                // containing one can be made to display as another ID entirely.
+                // Before anything else: an invisible override lets one ID
+                // display as another ID entirely.
                 return Err(InvalidRoomId::BidiControl);
             }
-            if c.is_whitespace() || c.is_control() {
+            if c.is_whitespace() || c.is_control() || is_format_char(*c) {
                 return Err(InvalidRoomId::BadCharacter(*c));
             }
             if c.is_alphabetic() {
                 has_letter = true;
             } else if c.is_numeric() {
                 has_digit = true;
-            } else if is_id_special(*c) {
-                has_special = true;
             } else {
-                return Err(InvalidRoomId::BadCharacter(*c));
+                has_other = true;
             }
         }
-        if policy.require_all_classes && !(has_letter && has_digit && has_special) {
+        if policy.require_all_classes && !(has_letter && has_digit && has_other) {
             return Err(InvalidRoomId::NeedsAllClasses);
         }
         Ok(Self(normalized))
     }
-}
-
-/// Whether a character may appear in a room ID besides letters and digits.
-///
-/// This is RFC 3986's `pchar` set minus `%`: everything here is safe in a URL
-/// path segment without percent-encoding, so a room ID can be an API path
-/// segment and a link fragment without a second escaping rule. `/`, `?` and
-/// `#` are excluded by construction — they are structure, not ID.
-fn is_id_special(c: char) -> bool {
-    matches!(
-        c,
-        '-' | '.'
-            | '_'
-            | '~'
-            | '!'
-            | '$'
-            | '&'
-            | '\''
-            | '('
-            | ')'
-            | '*'
-            | '+'
-            | ','
-            | ';'
-            | '='
-            | ':'
-            | '@'
-    )
 }
 
 /// Unicode bidi controls: embeddings, overrides, isolates and the marks. An ID
@@ -130,6 +108,15 @@ fn is_bidi_control(c: char) -> bool {
         c,
         '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
     )
+}
+
+/// Unicode general category Cf: formatting characters with no width — zero
+/// width space, zero width joiner and non-joiner, BOM, soft hyphen, the tag
+/// characters. They are neither whitespace nor control characters, so the
+/// checks above miss them, and they let two different IDs display the same.
+fn is_format_char(c: char) -> bool {
+    use unicode_general_category::{GeneralCategory, get_general_category};
+    get_general_category(c) == GeneralCategory::Format
 }
 
 /// A deployment's room-ID policy. Lengths are characters after
@@ -808,13 +795,17 @@ mod tests {
     // -- room ID policy --------------------------------------------------------
 
     #[test]
-    fn a_room_id_accepts_letters_digits_and_url_safe_specials() {
+    fn a_room_id_accepts_letters_digits_and_printable_symbols() {
         let p = RoomIdPolicy::default();
         for ok in [
             "team4",
             "Plan-B.2026",
             "a_b~c!d$e&f'g(h)i*j+k,l;m=n:o@p",
+            "Rust-Sync#2026!@node",
+            "a/b#c?d&e%f^",
             "Phòng-Họp",
+            "会议-2026",
+            "room🎉",
         ] {
             let id = RoomId::parse(ok, &p).unwrap_or_else(|e| panic!("{ok:?} must parse: {e}"));
             assert_eq!(id.as_str(), ok);
@@ -835,18 +826,17 @@ mod tests {
     }
 
     #[test]
-    fn a_room_id_rejects_what_would_break_a_path_or_a_link() {
+    fn a_room_id_rejects_what_cannot_be_read_or_compared() {
         let p = RoomIdPolicy::default();
         for (bad, why) in [
             ("ab cd", "whitespace"),
-            ("ab/cd", "path separator"),
-            ("ab?cd", "query separator"),
-            ("ab#cd", "fragment separator"),
-            ("ab%cd", "percent escape"),
-            ("ab\"cd", "quote"),
-            ("ab\\cd", "backslash"),
+            ("ab\tcd", "tab"),
             ("ab\u{0}cd", "control"),
             ("ab\u{7}cd", "bell"),
+            ("ab\u{200B}cd", "zero width space (Cf)"),
+            ("ab\u{200D}cd", "zero width joiner (Cf)"),
+            ("ab\u{FEFF}cd", "BOM (Cf)"),
+            ("ab\u{00AD}cd", "soft hyphen (Cf)"),
             ("ab\u{202E}cd", "right-to-left override"),
             ("ab\u{2066}cd", "left-to-right isolate"),
         ] {
