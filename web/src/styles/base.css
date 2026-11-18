@@ -8,9 +8,10 @@
  * before first paint by the inline bootstrap in index.html, so there is no
  * flash of the wrong theme.
  *
- * Contrast: `--text-muted` is #555555 on white (7.4:1) and #a1a1aa on black
- * (7.6:1) so the fine print the prototypes set in a lighter grey still clears
- * WCAG AA; the prototypes' #888888 would not.
+ * Contrast: `--text-muted` is #555555 on white (7.4:1) and #88888e on the
+ * meeting's black (5.9:1). The prototypes' #888888 stays only in the light
+ * documents, where on white it would measure 3.5:1 and fail AA; the dark
+ * document sets #88888e, which clears it.
  */
 
 :root {
@@ -19,12 +20,13 @@
   /* surfaces */
   --bg: #ffffff;
   --surface: #ffffff;
-  --surface-2: #f4f4f5;
+  --surface-subtle: #f8f9fa;
+  --surface-2: #f4f4f4;
   --surface-3: #e9e9eb;
   --overlay: rgba(0, 0, 0, 0.62);
   --stage: #000000;
   --tile-bg: #09090b;
-  --dock: rgba(10, 10, 12, 0.88);
+  --dock: rgba(18, 18, 20, 0.85);
   --dock-ink: #f2f2f3;
 
   /* ink */
@@ -73,16 +75,17 @@
 
   --bg: #000000;
   --surface: #09090b;
+  --surface-subtle: #141416;
   --surface-2: #141416;
   --surface-3: #1f1f22;
   --overlay: rgba(0, 0, 0, 0.74);
   --stage: #000000;
   --tile-bg: #111113;
-  --dock: rgba(18, 18, 20, 0.9);
+  --dock: rgba(18, 18, 20, 0.85);
   --dock-ink: #f2f2f3;
 
   --text: #ffffff;
-  --text-muted: #a1a1aa;
+  --text-muted: #88888e;
   --on-accent: #000000;
 
   --border: #27272a;

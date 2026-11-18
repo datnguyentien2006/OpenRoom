@@ -122,7 +122,7 @@
 .field > label {
   display: block;
   margin-bottom: var(--sp-2);
-  font-size: 0.85rem;
+  font-size: 0.82rem;
   font-weight: 650;
   color: var(--text);
 }
@@ -133,12 +133,21 @@ input[type="url"],
 select {
   width: 100%;
   min-height: var(--control-h);
-  padding: 0 var(--sp-3);
+  padding: 0 14px;
   background: var(--surface);
   color: var(--text);
   border: 1.5px solid var(--border);
   border-radius: var(--radius-sm);
   font: inherit;
+}
+
+select {
+  /* The prototypes draw a select 2px shorter than a text input, with a
+     narrower gutter. */
+  height: 42px;
+  min-height: 42px;
+  padding: 0 var(--sp-3);
+  font-size: 0.9rem;
 }
 
 /* Room IDs and passcodes are copied by eye as often as by clipboard: they get
@@ -200,6 +209,8 @@ select {
   margin-bottom: var(--sp-5);
   border-bottom: 1px solid var(--border);
   letter-spacing: -0.01em;
+  /* The prototypes set a card title on a 1.5 leading, not the heading 1.25. */
+  line-height: 1.5;
 }
 
 .card-narrow {
@@ -214,6 +225,8 @@ select {
   display: flex;
   align-items: center;
   gap: var(--sp-2);
+  /* 19.2 px on the prototypes' 1.5 leading. */
+  font-size: 1.2rem;
 }
 
 .card h2 svg {
@@ -274,6 +287,26 @@ select {
 [data-notwired] > svg,
 [data-notwired] .who {
   color: var(--text-muted);
+}
+
+/* An overflow row that is not wired yet is a real `disabled` button, so it is
+   inert to the pointer and to the keyboard too. It keeps the row's layout and
+   its dashed badge; only the cursor and the label colour say "not available". */
+.more-item {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  width: 100%;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+}
+
+.more-item:disabled {
+  cursor: not-allowed;
 }
 
 /* -- banners ---------------------------------------------------------------- */
