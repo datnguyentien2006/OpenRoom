@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Zoom Rust — Leptos alt spike</title>
+<style>
+  body { font: 16px system-ui; margin: 0; display: grid; place-items: center; min-height: 100vh; background: #101114; color: #eee; }
+  .card { width: 400px; padding: 18px; display: grid; gap: 8px; background: #1b1d22; border-radius: 16px; }
+  .row { display: flex; gap: 8px; }
+  .row input { flex: 1; }
+  input, button { font: inherit; height: 42px; padding: 0 10px; border-radius: 10px; border: 1px solid #333; background: #26282e; color: inherit; }
+  button { cursor: pointer; padding: 0 16px; }
+  #b-create { background: #2b56c9; border-color: #2b56c9; }
+  .hint { color: #9aa; margin: 0; font-size: 13px; }
+  .error { color: #f66; min-height: 1.2em; margin: 0; font-size: 13px; }
+</style>
+<main id="app">Loading…</main>
+<script type="module">
+  // mount_to appends into #app, so drop the placeholder text before the app mounts.
+  document.querySelector("#app").replaceChildren();
+  import init from "./app.js";
+  await init();
+</script>
+</html>

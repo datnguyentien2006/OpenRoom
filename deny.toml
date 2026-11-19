@@ -33,3 +33,11 @@ allow = [
   "ISC",
   "Unicode-3.0",
 ]
+
+[sources]
+# The product workspace depends only on crates.io. The S7 Rune spike
+# (spikes/s7-rune) takes Rune by exact rev, so its one git source is allowed
+# here by name; `unknown-git` stays at its deny default, so any *other* git
+# dependency fails the check instead of slipping in silently. See
+# docs/perf/s7-rune.md and ADR-0021.
+allow-git = ["https://github.com/anomalyco/rune"]

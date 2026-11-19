@@ -1,0 +1,33 @@
+[package]
+name = "s7-alt-leptos"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+# Standalone measurement harness like the Rune spike: it must not join the
+# product workspace.
+[workspace]
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+leptos = { version = "0.8", features = ["csr"] }
+js-sys = "0.3"
+# Pinned to the installed wasm-bindgen CLI (0.2.129); the CLI refuses a wasm
+# whose bindgen format is newer than itself.
+wasm-bindgen = "=0.2.129"
+
+[dependencies.web-sys]
+version = "0.3"
+features = ["Document", "Element", "HtmlElement", "Window"]
+
+[profile.release]
+# The web profile, identical to the Rune spike so the numbers are comparable.
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+debug = false
+strip = "debuginfo"
+panic = "abort"
