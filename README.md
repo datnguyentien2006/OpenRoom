@@ -34,6 +34,9 @@ and screen maps back to that evidence is in
 - **Meeting length** — unlimited meeting duration is configured; memory stability
   is verified for 4 hours at 20 participants (RSS fills to ≈406 MB in the first
   hour, +0.1 MB/h over the last two, `docs/perf/soak-2026-11-19.md`).
+- **Client cost** — at 20 participants a real Chrome spends 0.82 cores receiving
+  19 streams, 83 % of it decoding and compositing video; the shell's own script
+  is 0.069 s per ten minutes, or 0.014 % of it (`docs/perf/client-load.md`).
 
 ## Build
 
