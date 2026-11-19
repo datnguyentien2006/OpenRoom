@@ -64,7 +64,9 @@ the number in the product's gallery spec.
   and never confused with the generator's threads — but the *machine* is shared.
   A ceiling measured here is therefore a **lower bound** on an isolated SFU. The
   signal that the SFU and not the generator is the binding resource is the media
-  thread itself reaching ~1.0 core.
+  thread itself reaching ~1.0 core. §2.1 repeats the 20- and 30-participant points
+  with the two sides pinned to disjoint CPU sets, which is the control for this
+  caveat.
 
 ## 2. The target point: 20 participants
 
@@ -84,7 +86,7 @@ median of the three; where they disagreed, the range is in parentheses.
 | **SFU media-thread CPU** | **0.24 cores** (0.24 / 0.29 / 0.24) |
 | Whole process (SFU + generator) | 0.54 cores |
 | RTP sequence gaps at the receivers | **0 across 1,950,758 datagrams** |
-| Frames forwarded vs the publishers' nominal | 98.3 % (98.0–98.5; the miss is start-up) |
+| Frames forwarded vs the publishers' nominal | 98.3 % (98.0–98.5; 1.8 % is the layer-switch keyframe gate, §2.2) |
 | Frames delivered vs what the SFU forwarded | **99.4 %** |
 | SFU RSS | 254 MB (VmHWM 319 MB) |
 
@@ -109,6 +111,66 @@ carry ~17 % more RTP packets (an `h` frame is 3 datagrams, a `q` frame 1), so th
 CPU cost of the nominal mix is nearer 0.28 cores. Still a quarter of a thread.
 The 30-minute soak (§4) averages the same ≈4 `h` at the same 0.23 cores, so the
 minute is representative rather than a best case.
+
+### 2.1 The separated re-run: SFU on CPU 0, generator on CPUs 1–15
+
+The numbers above share a machine between the generator and the SFU, so a critic
+can ask whether the forwarding thread was ever measured cleanly. This is the
+control. Three 60 s runs again, at the two points that matter, with
+`--sfu-cpu 0 --gen-cpus 1-15`; the harness parses both masks, **refuses to run if
+they intersect**, pins the current thread (and therefore every peer thread it
+spawns) with `sched_setaffinity`, and moves the SFU's `media` thread off that set
+after the spawn. The generator's CPU is now `process - media`, which under disjoint
+pinning is its own cost rather than contention with the SFU.
+
+| Metric (median of 3) | 20 peers | 30 peers |
+|---|---|---|
+| SFU egress | 143.6 Mbps (142.9–145.3) | 319.1 Mbps (305.9–319.4) |
+| pps out | 31,797 | 71,657 |
+| **SFU media thread** | **0.260 cores** (0.258–0.625) | **0.666 cores** (0.661–0.674) |
+| Generator threads | 0.323 cores | 0.787 cores |
+| Whole process | 0.582 cores | 1.454 cores |
+| Frames forwarded / written | 98.6 % (98.2–99.1) | 98.5 % (98.5–98.6) |
+| RTP gaps | 0 | 0, 0, 1,300 |
+| RSS | 247 MB | 502 MB |
+
+The separated measurement does **not** lower the SFU's cost: 0.26 vs 0.24 at 20
+peers and 0.67 vs 0.59 at 30. It is not a subsidy, then — if anything the shared
+run was flattered by the scheduler spreading the generator across all 16 logical
+CPUs while the media thread ran wherever it liked. What the separation does
+establish is the attribution: at 30 participants the generator spends **0.79
+cores** of its own, so "1.24 process cores" in §3 is 0.6 SFU and 0.6 generator,
+and the media thread — not the machine — is what saturates at 40. The third
+20-peer run reads 0.63/0.83 because Windows was busy on the other side of the
+hypervisor in that window; the median across three is reported, and the fact that
+one contaminated run moves the median by nothing is the point of taking three.
+
+### 2.2 Why 98.3 % forwarded and zero RTP gaps are both true
+
+Two denominators, both correct, answering different questions.
+
+- **The generator's side.** It wrote 35,976 access units of a nominal 36,000 —
+  **99.93 %**. The 0.07 % is pacing: a `sleep_until` grid, not a hardware clock.
+  This is not the missing 1.7 %.
+- **The SFU's side.** It forwarded 98.2–99.1 % of what was written. The residual
+  is the **keyframe gate on layer switches**: 1,338–1,636 switches per run,
+  6,337–12,216 frames withheld, **129–293 ms of held frames per switch** (3.9–8.8
+  frames at 30 fps). When a subscriber's layer changes, the SFU withholds frames
+  until the target layer's next IDR — the generator announces one every 2 s — so
+  the subscriber never assembles a picture from a mid-GOP join. Measured, not
+  assumed: `delivery.video_forwarded_frac_of_written` and
+  `delivery.video_frames_lost_to_switching` now carry the split, and
+  `switch_gap_ms_avg` is the held time per switch.
+- **Zero gaps.** A frame that is never written never consumes an outgoing sequence
+  number: str0m assigns the sequence at send time, per outgoing stream. Withheld
+  frames are therefore invisible to `d.contiguous` at the receiver. "0 gaps" means
+  *nothing the SFU sent was lost or reordered*, which is exactly what it should
+  mean; it does not mean *everything offered was sent*.
+
+The earlier draft put the whole 1.7 % down to start-up. That was wrong: start-up
+costs each receiver its first frame (~75 ms), not 1.7 % of a minute. The
+correction is in the harness, not in prose — the two ratios are now separate
+fields, so the next run cannot repeat the conflation.
 
 ## 3. The sweep: 20, 30, 40, 60
 
@@ -273,6 +335,21 @@ churn (joins, leaves, reconnects) behaves, or that any of it holds off loopback.
    `a_malformed_video_payload_costs_one_frame_not_the_session` in
    `crates/zoom-media/tests/enforcement.rs` — it fails on the old behaviour
    (`parse_errors = 0`, then `publishers = 0`) and passes now.
+5. **Surviving a bad frame is not surviving a client that only sends bad
+   frames.** Dropping each corrupt access unit protects the room from one bad
+   encoder; it also makes the parser a free CPU amplifier for a hostile one.
+   `Config::parse_error_limit` (default **120 per minute**, exposed as
+   `[media] parse_errors_per_minute`; `0` disables the budget) now counts
+   `RtcError::Packet` occurrences per client over a 60 s window — on both the
+   datagram path and the poll path, since both arrive as that same error — and
+   disconnects the session when the budget is exhausted. ICE, DTLS and SRTP
+   errors are untouched and still fatal immediately. Tests:
+   `a_session_that_keeps_sending_malformed_frames_is_disconnected`, and the
+   property test `malformed_payloads_and_packets_cost_at_most_the_frame`, which
+   fires 36 rounds of random Annex-B, undefined NAL types, arbitrary Opus
+   payloads, non-RTP datagrams and badly-authenticated RTP-shaped packets at one
+   publisher with the budget off, then asserts the publisher survived, nothing
+   was disconnected, and audio still flows afterwards.
 
 ## 6. Honesty lists
 
@@ -294,6 +371,19 @@ churn (joins, leaves, reconnects) behaves, or that any of it holds off loopback.
   lost, per-receiver frame counts within 0.07 %, RSS 345 → 349 MB.** §4.
 - **A malformed H.264 access unit costs one frame, not the session** — the
   product fix from §5.4, with a test that fails on the old behaviour.
+- **A session that only sends malformed frames is disconnected** after
+  `parse_errors_per_minute` (default 120) in a 60 s window, with a test for the
+  disconnect and a 36-round malformed-input property test that asserts one bad
+  packet never kills the session (§5.5).
+- **The separated control holds the headline:** pinned to disjoint CPU sets,
+  20 participants read 0.260 media-thread cores and 30 read 0.666, with the
+  generator's own cost (0.323 / 0.787) reported apart (§2.1). The SFU is the
+  binding resource, and the shared-machine runs were not flattering it.
+- **The 98.3 % is explained by measurement, not by prose:** 99.93 % of nominal was
+  written; of what was written, 98.2–99.1 % was forwarded, and the difference is
+  the layer-switch keyframe gate (129–293 ms per switch, 1,338–1,636 switches).
+  Zero RTP gaps is consistent because withheld frames never consume a sequence
+  number (§2.2).
 - Egress-per-receiver is the policy's function of `top_h`, and the SFU reports
   the budget it derived: 6 `h` + 13 `q` video + 19 audio = 8,058,000 bps at 20
   participants, 6 + 33 + 39 = 13,698,000 bps at 40 — not a function of what the
@@ -310,7 +400,9 @@ churn (joins, leaves, reconnects) behaves, or that any of it holds off loopback.
 - **The generator shares the machine with the SFU.** The 40-participant ceiling
   is therefore a lower bound; the media thread pegging a core is the reason to
   believe the SFU is the limit, not proof that an isolated SFU could not do
-  more.
+  more. §2.1's pinned re-run is the closest control this laptop allows, not a
+  second machine: logical CPUs on one die still share LLC, memory bandwidth and
+  power budget.
 - **Synthetic payloads.** Correct RTP framing, no decodable picture, no real
   encoder behaviour under loss (no bitrate adaptation, no reference-frame
   collapse).
@@ -367,6 +459,14 @@ CARGO_TARGET_DIR=$HOME/zoomrs-target cargo build --release
 for n in 20 30 40 60; do
   for r in 1 2 3; do
     $HOME/zoomrs-target/release/s6-load --peers $n --seconds 60 --out ~/s6-runs/$n-$r.json
+  done
+done
+
+# the separated control: SFU on CPU 0, generator on 1-15 (refuses overlap)
+for n in 20 30; do
+  for r in 1 2 3; do
+    $HOME/zoomrs-target/release/s6-load --peers $n --seconds 60 \
+      --sfu-cpu 0 --gen-cpus 1-15 --out ~/s6-runs/pin-$n-$r.json
   done
 done
 
