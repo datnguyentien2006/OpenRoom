@@ -60,6 +60,75 @@ struct Cfg {
     /// participants and a browser in the same room subscribes to them.
     api_base: Option<String>,
     room_id: Option<String>,
+    /// Real encoded media to replay instead of synthetic payloads. The
+    /// synthetic frames stress the SFU's forwarding path, but no browser can
+    /// decode one, so a browser-side measurement needs the real thing:
+    /// `--video-q`, `--video-h` and `--audio` take a clip index JSON written by
+    /// `web/e2e/fixtures/make-video.mjs`.
+    video_q: Option<Arc<Clip>>,
+    video_h: Option<Arc<Clip>>,
+    audio_clip: Option<Arc<Clip>>,
+}
+
+/// One encoded stream, cut into access units (video) or packets (audio) by the
+/// fixture generator's index. The index exists so this side never parses NALs.
+#[derive(Clone)]
+struct Clip {
+    frames: Vec<Encoded>,
+    fps: u64,
+}
+
+#[derive(Clone)]
+struct Encoded {
+    bytes: Vec<u8>,
+    key: bool,
+}
+
+impl Clip {
+    fn load(index_path: &str) -> Result<Clip, Box<dyn std::error::Error>> {
+        let raw = std::fs::read_to_string(index_path)?;
+        let idx: Value = serde_json::from_str(&raw)?;
+        let name = idx["stream"]
+            .as_str()
+            .ok_or("clip index has no \"stream\"")?;
+        let dir = std::path::Path::new(index_path)
+            .parent()
+            .unwrap_or(std::path::Path::new("."));
+        let stream = std::fs::read(dir.join(name))?;
+        let frames = idx["frames"]
+            .as_array()
+            .ok_or("clip index has no \"frames\"")?;
+        let mut out = Vec::with_capacity(frames.len());
+        for f in frames {
+            let off = f["offset"].as_u64().ok_or("frame has no offset")? as usize;
+            let size = f["size"].as_u64().ok_or("frame has no size")? as usize;
+            let bytes = stream
+                .get(off..off + size)
+                .ok_or("frame lies outside the stream")?
+                .to_vec();
+            out.push(Encoded {
+                bytes,
+                key: f["key"].as_bool().unwrap_or(false),
+            });
+        }
+        if out.is_empty() {
+            return Err(format!("{index_path}: no frames").into());
+        }
+        Ok(Clip {
+            frames: out,
+            fps: idx["fps"].as_u64().unwrap_or(0),
+        })
+    }
+
+    /// The next key access unit at or after `from`, wrapping — how a PLI is
+    /// answered without an encoder: skip ahead to where the clip restarts.
+    fn next_key(&self, from: usize) -> usize {
+        let n = self.frames.len();
+        (0..n)
+            .map(|i| (from + i) % n)
+            .find(|i| self.frames[*i].key)
+            .unwrap_or(0)
+    }
 }
 
 struct Peer {
@@ -125,6 +194,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         churn_secs: 0,
         api_base: None,
         room_id: None,
+        video_q: None,
+        video_h: None,
+        audio_clip: None,
     };
     let mut out_file: Option<String> = None;
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -148,10 +220,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "--churn-secs" => cfg.churn_secs = val.parse()?,
             "--api-base" => cfg.api_base = Some(val),
             "--room-id" => cfg.room_id = Some(val),
+            "--video-q" => cfg.video_q = Some(Arc::new(Clip::load(&val)?)),
+            "--video-h" => cfg.video_h = Some(Arc::new(Clip::load(&val)?)),
+            "--audio" => cfg.audio_clip = Some(Arc::new(Clip::load(&val)?)),
             "--out" => out_file = Some(val),
             other => return Err(format!("unknown argument: {other}").into()),
         }
         i += 2;
+    }
+    if cfg.video_q.is_some() != cfg.video_h.is_some() {
+        return Err("--video-q and --video-h go together: a simulcast offer has both layers".into());
     }
 
     // The two masks must be disjoint, or "separated" is a word, not a
@@ -418,7 +496,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let cpu_run_s = process_cpu_s() - cpu0;
     let media_run_s = thread_cpu_ticks("media").unwrap_or(0.0) - media0;
-    let stats = sfu.stats();
+    // The run's own counters, taken before the teardown probe: `after` has an
+    // empty roster and a longer uptime, so quoting it for delivery or per-peer
+    // numbers would understate both.
+    let stats = live;
     let teardown = json!({
         "clients_after": after.clients,
         "publishers_after": after.publishers,
@@ -621,6 +702,56 @@ fn http_json(
     }
 }
 
+/// Open the room socket, which is what seats a joined credential.
+///
+/// `POST /join` mints a ticket; the participant exists only after the socket
+/// upgrade redeems it (`attach`). An offer from a credential with no seat is
+/// refused with "not a member of this room", so every publisher here holds a
+/// socket for the whole run — the socket is its membership, not just a
+/// presence signal. Nothing on the socket is needed for publishing; the SDP
+/// answer carries the SFU's candidates, so the reader only drains frames to
+/// keep the connection healthy.
+fn seat(
+    base: &str,
+    room: &str,
+    token: &str,
+    stop: Arc<AtomicBool>,
+) -> Result<std::thread::JoinHandle<()>, Box<dyn std::error::Error>> {
+    let ws_base = if let Some(rest) = base.strip_prefix("http://") {
+        format!("ws://{rest}")
+    } else if let Some(rest) = base.strip_prefix("https://") {
+        format!("wss://{rest}")
+    } else {
+        format!("ws://{base}")
+    };
+    let url = format!("{ws_base}/api/rooms/{room}/ws");
+    let mut req = tungstenite::client::IntoClientRequest::into_client_request(url.as_str())?;
+    req.headers_mut().insert(
+        "Sec-WebSocket-Protocol",
+        tungstenite::http::HeaderValue::from_str(&format!("zr.v1, zr.auth.{token}"))?,
+    );
+    let (mut socket, _) = tungstenite::connect(req)?;
+    if let tungstenite::stream::MaybeTlsStream::Plain(tcp) = socket.get_ref() {
+        tcp.set_read_timeout(Some(Duration::from_millis(250)))?;
+    }
+    Ok(std::thread::spawn(move || {
+        while !stop.load(Ordering::Relaxed) {
+            match socket.read() {
+                Ok(_) => {
+                    // `read` queues a pong for a ping; `flush` sends it.
+                    let _ = socket.flush();
+                }
+                Err(tungstenite::Error::Io(e))
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) => {}
+                Err(_) => break,
+            }
+        }
+    }))
+}
+
 /// Publish into a running product, one joined participant per publisher.
 ///
 /// This is the mode a browser measurement needs: the SFU must see real
@@ -639,6 +770,14 @@ fn run_api_publishers(cfg: &Cfg) -> Result<(), Box<dyn std::error::Error>> {
         .as_deref()
         .ok_or("--room-id is required with --api-base")?;
     let n = cfg.peers;
+    for clip in [cfg.video_q.as_ref(), cfg.video_h.as_ref()]
+        .into_iter()
+        .flatten()
+    {
+        if clip.fps != 0 && clip.fps != cfg.fps {
+            return Err(format!("clip is {} fps, --fps is {}", clip.fps, cfg.fps).into());
+        }
+    }
     let stop = Arc::new(AtomicBool::new(false));
     let start = Instant::now();
     let mut handles = Vec::with_capacity(n);
@@ -659,6 +798,8 @@ fn run_api_publishers(cfg: &Cfg) -> Result<(), Box<dyn std::error::Error>> {
             .as_str()
             .ok_or("join returned no participant_id")?
             .to_string();
+        // The ticket becomes a seat here, and stays one for the whole run.
+        seat(&base, room, &token, stop.clone())?;
         let (mut leg, offer, pending) = Leg::publisher()?;
         let body = json!({ "kind": "pub", "sdp": serde_json::to_value(&offer)? });
         let answer = http_json(
@@ -733,10 +874,16 @@ fn run_publisher(
     let salt = label.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
         (h ^ b as u64).wrapping_mul(0x100_0000_01b3)
     });
+    let clips = match (&cfg.video_q, &cfg.video_h) {
+        (Some(q), Some(h)) => Some((q.clone(), h.clone())),
+        (None, None) => None,
+        _ => return (0, 0, false),
+    };
     let mut next_video = Instant::now();
     let mut next_audio = Instant::now();
     let mut last_idr = start - Duration::from_secs(10);
     let mut vseq = 0u64;
+    let mut vi = 0usize;
     let mut aseq = 0u64;
     let mut ok = 0u64;
     let mut fail = 0u64;
@@ -744,22 +891,47 @@ fn run_publisher(
         let now = Instant::now();
         if now >= next_video {
             let elapsed = start.elapsed();
-            let kf =
-                leg.keyframe_requested || now.duration_since(last_idr) >= Duration::from_secs(2);
-            if kf {
-                last_idr = now;
-            }
-            leg.keyframe_requested = false;
-            for (bytes, rid) in [(q_bytes, Some(q)), (h_bytes, Some(h))] {
-                if leg.write_frame(
-                    MediaKind::Video,
-                    elapsed,
-                    h264_frame(vseq, bytes, kf, salt),
-                    rid,
-                ) {
-                    ok += 1;
-                } else {
-                    fail += 1;
+            match &clips {
+                Some((cq, ch)) => {
+                    // A PLI cannot be honoured by a replay, so it is answered
+                    // with the next access unit that happens to be a key frame
+                    // — the same promise a real encoder makes, later.
+                    if leg.keyframe_requested {
+                        vi = cq.next_key(vi);
+                        leg.keyframe_requested = false;
+                    }
+                    let frames = [
+                        (&cq.frames[vi % cq.frames.len()], Some(q)),
+                        (&ch.frames[vi % ch.frames.len()], Some(h)),
+                    ];
+                    for (frame, rid) in frames {
+                        if leg.write_frame(MediaKind::Video, elapsed, frame.bytes.clone(), rid) {
+                            ok += 1;
+                        } else {
+                            fail += 1;
+                        }
+                    }
+                    vi += 1;
+                }
+                None => {
+                    let kf = leg.keyframe_requested
+                        || now.duration_since(last_idr) >= Duration::from_secs(2);
+                    if kf {
+                        last_idr = now;
+                    }
+                    leg.keyframe_requested = false;
+                    for (bytes, rid) in [(q_bytes, Some(q)), (h_bytes, Some(h))] {
+                        if leg.write_frame(
+                            MediaKind::Video,
+                            elapsed,
+                            h264_frame(vseq, bytes, kf, salt),
+                            rid,
+                        ) {
+                            ok += 1;
+                        } else {
+                            fail += 1;
+                        }
+                    }
                 }
             }
             vseq += 1;
@@ -769,12 +941,11 @@ fn run_publisher(
             }
         }
         if now >= next_audio {
-            leg.write_frame(
-                MediaKind::Audio,
-                start.elapsed(),
-                opus_frame(aseq, cfg.audio_bytes, salt),
-                None,
-            );
+            let payload = match &cfg.audio_clip {
+                Some(c) => c.frames[aseq as usize % c.frames.len()].bytes.clone(),
+                None => opus_frame(aseq, cfg.audio_bytes, salt),
+            };
+            leg.write_frame(MediaKind::Audio, start.elapsed(), payload, None);
             aseq += 1;
             next_audio += audio_period;
             if next_audio < now {

@@ -9,8 +9,8 @@
 //
 // What it answers: the upper bound of what any frontend rewrite could save.
 // The denominator is the browser's total CPU across its processes (renderer,
-// GPU, video decode), the numerator is the time the profile attributes to our
-// own bundled script. Both come from the browser itself, via CDP.
+// GPU, video decode), the numerator is the JS time the trace charges to our
+// own bundle. Both come from the browser itself, via CDP.
 //
 // Run it:
 //   $env:ZR_CLIENTLOAD="1"; .\scripts\e2e.ps1 -Spec clientload.spec.ts
@@ -29,6 +29,7 @@ const PUBLISHERS = Number(process.env.ZR_CLIENTLOAD_PEERS ?? 19);
 const MINUTES = Number(process.env.ZR_CLIENTLOAD_MINUTES ?? 10);
 const TRACE_SECONDS = Number(process.env.ZR_CLIENTLOAD_TRACE_SECONDS ?? 60);
 const LOADER = "/mnt/c/Zoom-Rust/spikes/s6-load/target/release/s6-load";
+const ASSETS = "/mnt/c/Zoom-Rust/spikes/s6-load/assets";
 const DISTRO = process.env.ZR_WSL_DISTRO ?? "Ubuntu-24.04";
 
 test.skip(!ENABLED, "set ZR_CLIENTLOAD=1 to run the 10-minute client-load audit");
@@ -49,16 +50,18 @@ async function procs(cdp: CDPSession): Promise<ProcInfo[]> {
   return processInfo as ProcInfo[];
 }
 
-/** Read a tracing stream to completion. Each chunk is base64 on its own, so
- *  they are decoded separately and concatenated as bytes. */
+/** Read a tracing stream to completion. `IO.read` marks whether each chunk is
+ *  base64 (it is only base64 when the protocol says so), so the flag decides
+ *  how the string becomes bytes. */
 async function readStream(cdp: CDPSession, handle: string): Promise<Buffer> {
   const parts: Buffer[] = [];
   for (;;) {
     const chunk = (await cdp.send("IO.read", { handle, size: 4 * 1024 * 1024 })) as {
       data: string;
+      base64Encoded?: boolean;
       eof: boolean;
     };
-    parts.push(Buffer.from(chunk.data, "base64"));
+    parts.push(Buffer.from(chunk.data, chunk.base64Encoded ? "base64" : "latin1"));
     if (chunk.eof) break;
     if (parts.reduce((n, b) => n + b.length, 0) > 512 * 1024 * 1024) break;
   }
@@ -74,29 +77,6 @@ function mainThreadOf(events: any[]): { pid: number; tid: number } | null {
   return null;
 }
 
-/** Self time per URL, in milliseconds, from a V8 sampling profile. A node's
- *  self time is the sum of the sample intervals charged to it. */
-function selfTimeByUrl(profile: any): Map<string, number> {
-  const byId = new Map<number, { url: string; fn: string }>();
-  for (const node of profile.nodes) {
-    byId.set(node.id, {
-      url: node.callFrame?.url ?? "",
-      fn: node.callFrame?.functionName ?? "",
-    });
-  }
-  const out = new Map<string, number>();
-  const samples: number[] = profile.samples ?? [];
-  const deltas: number[] = profile.timeDeltas ?? [];
-  for (let i = 0; i < samples.length; i += 1) {
-    const node = byId.get(samples[i]);
-    if (!node) continue;
-    const url = node.url || "(native)";
-    // timeDeltas[i] is the interval that ended at sample i.
-    out.set(url, (out.get(url) ?? 0) + (deltas[i] ?? 0) / 1000);
-  }
-  return out;
-}
-
 type Split = {
   window_s: number;
   task_ms: number;
@@ -107,13 +87,93 @@ type Split = {
   other_ms: number;
 };
 
-function splitOf(before: Metrics, after: Metrics, tracePaintMs: number, windowS: number): Split {
+/** Self time per script URL from the trace's own JS events, in milliseconds.
+ *
+ * `FunctionCall` and `EvaluateScript` nest: a parent's duration contains its
+ * children's, so summing durations would charge the same milliseconds once per
+ * stack frame. Charging the interval between consecutive boundaries to the
+ * innermost active event gives exclusive time, and the per-URL numbers then add
+ * up to the traced JS time.
+ *
+ * Events with no source URL land under the empty key. That bucket is not noise:
+ * it holds script that has no URL to report — code injected with
+ * `page.evaluate` (this file's own frame and long-task counters) and anything
+ * an embedder runs from a string. It has to stay out of the page's own total,
+ * or the harness would be measuring itself.
+ */
+function jsSelfTimeByUrl(
+  events: any[],
+  main: { pid: number; tid: number },
+): { byUrl: Map<string, number>; anonymous: Map<string, number> } {
+  type Ev = { ts: number; dur: number; url: string; fn: string };
+  const evs: Ev[] = [];
+  for (const e of events) {
+    if (e.ph !== "X" || !e.dur || e.pid !== main.pid || e.tid !== main.tid) continue;
+    if (e.name !== "FunctionCall" && e.name !== "EvaluateScript") continue;
+    const url = e.args?.data?.url;
+    evs.push({
+      ts: e.ts,
+      dur: e.dur,
+      url: typeof url === "string" ? url : "",
+      fn: e.args?.data?.functionName ?? "",
+    });
+  }
+  evs.sort((a, b) => a.ts - b.ts);
+  const bounds: Array<{ t: number; enter: boolean; ev: Ev }> = [];
+  for (const ev of evs) {
+    bounds.push({ t: ev.ts, enter: true, ev });
+    bounds.push({ t: ev.ts + ev.dur, enter: false, ev });
+  }
+  // At equal timestamps, exits precede entries: an event that ends exactly
+  // where the next begins is not its parent.
+  bounds.sort((a, b) => a.t - b.t || Number(a.enter) - Number(b.enter));
+  const stack: Ev[] = [];
+  const byUrl = new Map<string, number>();
+  const anonymous = new Map<string, number>();
+  for (let i = 0; i < bounds.length; i += 1) {
+    const b = bounds[i]!;
+    if (i > 0 && stack.length > 0) {
+      const dt = (b.t - bounds[i - 1]!.t) / 1000;
+      if (dt > 0) {
+        const top = stack[stack.length - 1]!;
+        byUrl.set(top.url, (byUrl.get(top.url) ?? 0) + dt);
+        if (!top.url) {
+          const fn = top.fn || "(anonymous)";
+          anonymous.set(fn, (anonymous.get(fn) ?? 0) + dt);
+        }
+      }
+    }
+    if (b.enter) {
+      stack.push(b.ev);
+    } else {
+      const at = stack.lastIndexOf(b.ev);
+      if (at >= 0) stack.splice(at, 1);
+    }
+  }
+  return { byUrl, anonymous };
+}
+
+/** The main thread's split, in milliseconds, over the whole window.
+ *
+ * Script/style/layout come from the browser's own Performance counters, which
+ * cover the entire window. Paint and compositing are not in those counters as
+ * useful numbers, so they are timed from the trace — and the trace only covers
+ * one minute. The trace slice is scaled to the window before the two are
+ * mixed; without that, paint would be understated by window/trace.
+ */
+function splitOf(
+  before: Metrics,
+  after: Metrics,
+  tracePaintMs: number,
+  windowS: number,
+  traceS: number,
+): Split {
   const d = (k: string) => Math.max(0, (after[k] ?? 0) - (before[k] ?? 0)) * 1000;
   const task = d("TaskDuration");
   const script = d("ScriptDuration");
   const style = d("RecalcStyleDuration");
   const layout = d("LayoutDuration");
-  const paint = tracePaintMs;
+  const paint = traceS > 0 ? (tracePaintMs * windowS) / traceS : tracePaintMs;
   return {
     window_s: windowS,
     task_ms: task,
@@ -150,6 +210,14 @@ test("20-person meeting: where the browser spends its CPU", async ({ page, conte
       String(MINUTES * 60 + 180),
       "--fps",
       "30",
+      // Real H.264/Opus, not the synthetic payloads: the page must decode
+      // these, and a tile only counts when a picture comes out.
+      "--video-q",
+      `${ASSETS}/video-q.json`,
+      "--video-h",
+      `${ASSETS}/video-h.json`,
+      "--audio",
+      `${ASSETS}/audio.json`,
     ],
     { stdio: ["ignore", "pipe", "pipe"] },
   );
@@ -181,18 +249,13 @@ test("20-person meeting: where the browser spends its CPU", async ({ page, conte
     const cdpBrowser = await context.browser()!.newBrowserCDPSession();
     await cdp.send("Performance.enable");
 
-    // Per-thread counters for the whole window.
+    // The one thing the page cannot be asked about afterwards: long tasks.
+    // Recorded by a PerformanceObserver, which costs nothing per task because
+    // it only fires when one happens — no per-frame callback, so the probe does
+    // not show up in the script time it is supposed to be measuring.
     await page.evaluate(() => {
-      const w = window as unknown as {
-        __cl?: { raf: number; long: number[] };
-      };
-      w.__cl = { raf: 0, long: [] };
-      const tick = () => {
-        if (!w.__cl) return;
-        w.__cl.raf += 1;
-        requestAnimationFrame(tick);
-      };
-      requestAnimationFrame(tick);
+      const w = window as unknown as { __cl?: { long: number[] } };
+      w.__cl = { long: [] };
       new PerformanceObserver((list) => {
         for (const e of list.getEntries()) w.__cl?.long.push(e.duration);
       }).observe({ entryTypes: ["longtask"] });
@@ -202,8 +265,8 @@ test("20-person meeting: where the browser spends its CPU", async ({ page, conte
     const procBefore = await procs(cdpBrowser);
     const heapSeries: number[] = [before.JSHeapUsedSize ?? 0];
 
-    // One representative minute of tracing + profiling, taken in the middle
-    // of the ten-minute window rather than over all of it: ten minutes of
+    // One representative minute of tracing, taken in the middle of the
+    // ten-minute window rather than over all of it: ten minutes of
     // devtools.timeline on a 20-tile page is hundreds of megabytes, and the
     // per-minute counters below cover the whole window anyway.
     const heapTimer = setInterval(async () => {
@@ -214,11 +277,14 @@ test("20-person meeting: where the browser spends its CPU", async ({ page, conte
       }
     }, 30_000);
 
-    await page.waitForTimeout((MINUTES * 60_000) / 2);
+    // The traced minute sits inside the measured window, so the two waits
+    // around it split what is left of the window: MINUTES means MINUTES, and
+    // every rate below divides by the elapsed time CDP actually reports.
+    const traceMs = Math.min(TRACE_SECONDS * 1000, (MINUTES * 60_000) / 2);
+    const sideMs = Math.max(5_000, (MINUTES * 60_000 - traceMs) / 2);
 
-    await cdp.send("Profiler.enable");
-    await cdp.send("Profiler.setSamplingInterval", { interval: 2000 });
-    await cdp.send("Profiler.start");
+    await page.waitForTimeout(sideMs);
+
     await cdp.send("Tracing.start", {
       categories:
         "devtools.timeline,disabled-by-default-devtools.timeline,blink.user_timing,v8,v8.execute",
@@ -226,24 +292,27 @@ test("20-person meeting: where the browser spends its CPU", async ({ page, conte
     });
     const traced = new Promise<any>((resolve) => cdp.once("Tracing.tracingComplete", resolve));
     const traceStart = Date.now();
-    await page.waitForTimeout(TRACE_SECONDS * 1000);
+    await page.waitForTimeout(traceMs);
     const traceWallS = (Date.now() - traceStart) / 1000;
     await cdp.send("Tracing.end");
     const { stream } = await traced;
     const raw = await readStream(cdp, stream as string);
-    const { profile } = (await cdp.send("Profiler.stop")) as { profile: any };
-    await cdp.send("Profiler.disable");
+    // Debugging hook: keep the raw trace when asked. It is tens to hundreds of
+    // megabytes, so it is never written by default.
+    const traceFile = process.env.ZR_CLIENTLOAD_TRACE;
+    if (traceFile) {
+      fs.writeFileSync(traceFile, raw);
+      console.log(`raw trace: ${traceFile} (${(raw.length / 1e6).toFixed(1)} MB)`);
+    }
 
-    await page.waitForTimeout((MINUTES * 60_000) / 2);
+    await page.waitForTimeout(sideMs);
 
     const after = await metrics(cdp);
     const procAfter = await procs(cdpBrowser);
     const counter = await page.evaluate(() => {
-      const w = window as unknown as { __cl?: { raf: number; long: number[] } };
-      const c = w.__cl ?? { raf: 0, long: [] };
-      const long = c.long ?? [];
+      const w = window as unknown as { __cl?: { long: number[] } };
+      const long = w.__cl?.long ?? [];
       return {
-        raf: c.raf,
         longCount: long.length,
         longTotal: long.reduce((n, v) => n + v, 0),
         longMax: long.reduce((n, v) => Math.max(n, v), 0),
@@ -286,7 +355,7 @@ test("20-person meeting: where the browser spends its CPU", async ({ page, conte
     }
 
     const wallS = (after.Timestamp ?? 0) - (before.Timestamp ?? 0) || MINUTES * 60;
-    const split = splitOf(before, after, paintMs + rasterMs + compositeMs, MINUTES * 60);
+    const split = splitOf(before, after, paintMs + rasterMs + compositeMs, wallS, traceWallS);
 
     // --- CPU per process ---------------------------------------------------
     const cpuByType: Record<string, number> = {};
@@ -299,36 +368,55 @@ test("20-person meeting: where the browser spends its CPU", async ({ page, conte
     const browserCpuS = Object.values(cpuByType).reduce((n, v) => n + v, 0);
 
     // --- our script's share of the JS time --------------------------------
-    const byUrl = selfTimeByUrl(profile);
-    let oursMs = 0;
-    let jsTotalMs = 0;
-    const topUrls: Array<[string, number]> = [];
-    for (const [url, ms] of byUrl) {
-      if (url === "(native)") continue;
-      jsTotalMs += ms;
-      topUrls.push([url, ms]);
-      if (/\/assets\/|localhost:8080\/(src|dist)\//.test(url) && url.endsWith(".js")) oursMs += ms;
+    // The shell is one bundle served at /main.js (esbuild minifies it, so
+    // functions inside it carry that URL with one-letter names).
+    const isOurScript = (url: string): boolean => {
+      try {
+        return /\/main\.js$/.test(new URL(url).pathname);
+      } catch {
+        return false;
+      }
+    };
+    const { byUrl: jsByUrl, anonymous: jsAnonymous } = main
+      ? jsSelfTimeByUrl(events, main)
+      : { byUrl: new Map<string, number>(), anonymous: new Map<string, number>() };
+    let tracedJsMs = 0;
+    let tracedOursMs = 0;
+    for (const [url, ms] of jsByUrl) {
+      tracedJsMs += ms;
+      if (url && isOurScript(url)) tracedOursMs += ms;
     }
-    topUrls.sort((a, b) => b[1] - a[1]);
-    const ourShareOfJs = jsTotalMs > 0 ? oursMs / jsTotalMs : 0;
-    const ourScriptS = (ourShareOfJs * (split.script_ms / 1000));
+    // A zero here would mean the trace carried no JS at all, and every share
+    // below would be a division by nothing: fail loudly instead of writing a
+    // result that says "0.0%".
+    expect(
+      tracedJsMs,
+      `the trace saw JS on the main thread (${tracedJsMs.toFixed(1)} ms)`,
+    ).toBeGreaterThan(0);
+    const shareOfTracedJs = tracedOursMs / tracedJsMs;
+    // The trace covers one minute; the estimate is that rate applied to the
+    // whole window. Applied as a rate rather than as a share of `script_ms`
+    // because the two cover different spans, and because the traced total also
+    // contains whatever the renderer runs without a URL. Milliseconds of our
+    // own per second has neither problem — and tracing inflates durations, so
+    // this errs high, which is the direction a bound wants.
+    const ourScriptS = traceWallS > 0 ? (tracedOursMs / traceWallS) * (wallS / 1000) : 0;
 
     const result = {
       generated_at: new Date().toISOString(),
       room,
       publishers: PUBLISHERS,
       participants: PUBLISHERS + 1,
-      window_s: MINUTES * 60,
+      window_s: Math.round(wallS * 10) / 10,
       trace_window_s: traceWallS,
       tiles: (await tiles(page)).length,
-      fps_raf: counter.raf / (MINUTES * 60),
       long_tasks: {
         count: counter.longCount,
         total_ms: counter.longTotal,
         max_ms: counter.longMax,
         over_200ms: counter.longOver200,
         from_trace_60s: longTasks.length,
-        per_minute: counter.longCount / MINUTES,
+        per_minute: counter.longCount / (wallS / 60),
       },
       js_heap_kb: {
         start: heapSeries[0] / 1024,
@@ -347,15 +435,28 @@ test("20-person meeting: where the browser spends its CPU", async ({ page, conte
       },
       processes_cpu_s: cpuByType,
       browser_cpu_s: browserCpuS,
-      browser_cores: browserCpuS / (MINUTES * 60),
+      browser_cores: browserCpuS / wallS,
       our_script: {
-        self_ms_in_trace: oursMs,
-        js_self_ms_in_trace: jsTotalMs,
-        share_of_js: ourShareOfJs,
+        traced_js_ms: tracedJsMs,
+        traced_ours_ms: tracedOursMs,
+        share_of_traced_js: shareOfTracedJs,
         estimated_s_in_window: ourScriptS,
         share_of_browser_cpu: browserCpuS > 0 ? ourScriptS / browserCpuS : 0,
+        // Script the trace could not attribute to a URL. Nothing of ours is in
+        // here — the bundle has a URL — but code the embedder evaluates from a
+        // string (Playwright's own helpers, any `new Function`) lands in this
+        // bucket, so it is named rather than silently folded into the total.
+        not_ours_ms: tracedJsMs - tracedOursMs,
+        not_ours_top: [...jsAnonymous.entries()]
+          .sort((a, b) => b[1] - a[1])
+          .slice(0, 5)
+          .map(([fn, ms]) => ({ fn, self_ms: Math.round(ms * 10) / 10 })),
       },
-      top_script_urls: topUrls.slice(0, 8).map(([url, ms]) => ({ url, self_ms: Math.round(ms) })),
+      top_script_urls: [...jsByUrl.entries()]
+        .filter(([url]) => url)
+        .sort((a, b) => b[1] - a[1])
+        .slice(0, 8)
+        .map(([url, ms]) => ({ url, self_ms: Math.round(ms * 10) / 10 })),
     };
 
     const stamp = new Date().toISOString().replace(/[:.]/g, "-");

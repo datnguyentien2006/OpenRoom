@@ -20,6 +20,9 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # Plain-HTTP JSON to the product's signalling API, for the mode that publishes
 # into a running zoomd instead of an in-process SFU.
 ureq = { version = "2", features = ["json"] }
+# The room socket. `join` only mints a ticket; the seat exists once the socket
+# upgrade redeems it, and an offer from an unseated credential is a 403.
+tungstenite = "0.28"
 
 # CPU pinning for the separated measurement. Linux-only on purpose: the
 # harness is a WSL2 instrument, and a no-op elsewhere is better than a

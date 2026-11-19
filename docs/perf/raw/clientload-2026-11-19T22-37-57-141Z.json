@@ -1,0 +1,65 @@
+{
+  "generated_at": "2026-11-19T22:37:57.130Z",
+  "room": "roommwo4f23x34b",
+  "publishers": 19,
+  "participants": 20,
+  "window_s": 612,
+  "trace_window_s": 60.014,
+  "tiles": 20,
+  "long_tasks": {
+    "count": 0,
+    "total_ms": 0,
+    "max_ms": 0,
+    "over_200ms": 0,
+    "from_trace_60s": 0,
+    "per_minute": 0
+  },
+  "js_heap_kb": {
+    "start": 4491.15625,
+    "end": 2448.3046875,
+    "peak": 4491.15625
+  },
+  "main_thread": {
+    "window_s": 611.9784199999995,
+    "task_ms": 4322.353999999999,
+    "script_ms": 58.655,
+    "style_ms": 13.577,
+    "layout_ms": 147.649,
+    "paint_ms": 131.02460623487838,
+    "other_ms": 3971.4483937651207,
+    "shares": {
+      "script": 0.01357015182004991,
+      "style": 0.0031411124586278685,
+      "layout": 0.03415939555159064,
+      "paint": 0.030313252046194828,
+      "other": 0.9188160881235367
+    }
+  },
+  "processes_cpu_s": {
+    "browser": 8.315591,
+    "renderer": 193.164727,
+    "GPU": 223.944512,
+    "network.mojom.NetworkService": 21.907278,
+    "storage.mojom.StorageService": 0.027851000000000008,
+    "audio.mojom.AudioService": 16.321044,
+    "video_capture.mojom.VideoCaptureService": 37.796429,
+    "tracing.mojom.TracingService": 0
+  },
+  "browser_cpu_s": 501.477432,
+  "browser_cores": 0.8194364631354165,
+  "our_script": {
+    "traced_js_ms": 6.747,
+    "traced_ours_ms": 6.747,
+    "share_of_traced_js": 1,
+    "estimated_s_in_window": 0.06880091978105103,
+    "share_of_browser_cpu": 0.0001371964427325436,
+    "not_ours_ms": 0,
+    "not_ours_top": []
+  },
+  "top_script_urls": [
+    {
+      "url": "http://localhost:8080/main.js",
+      "self_ms": 6.7
+    }
+  ]
+}

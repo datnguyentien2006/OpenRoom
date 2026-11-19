@@ -501,7 +501,9 @@ comparison is weaker, and `meta.json` in the run directory says `forced`.
   execution, recording**: all still out of scope, as decided.
 - **A browser in the loop.** As in S5: no real Chrome encoder sends the rids, so
   "a real encoder answers a rid-scoped PLI" remains unverified here. That is the
-  browser gate's job (`web/e2e/ridswitch.spec.ts`), not this harness's.
+  browser gate's job (`web/e2e/ridswitch.spec.ts`), not this harness's. What a
+  browser pays to *receive* what this harness sends, and where that CPU goes, is
+  [`client-load.md`](client-load.md).
 
 ## 7. Reproducing it
 
