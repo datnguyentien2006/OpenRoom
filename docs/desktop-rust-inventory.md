@@ -1,0 +1,105 @@
+# Desktop client — non-Rust dependencies, inventoried
+
+"Pure Rust" in this project means **our own code is Rust**. The desktop client
+will link native libraries that are not Rust; this file is the complete list, kept
+honest as the client grows. Rules:
+
+- **No GPL, no x264, no bundled ffmpeg.** Ever, in any build.
+- Every entry names its licence, why it is needed, and the Rust alternative that
+  was considered — including "none that works", which is a legitimate answer.
+- An entry marked *planned* has not been linked yet; its licence is taken from the
+  project's own licence file, not from memory, before it is added.
+
+## The client's native dependencies, as measured (M0)
+
+Measured, not assumed: `ldd` on the release binary
+(`zoomrs-target/release/zoom-desktop`, 17 MB, commit at M0) lists **only**
+
+```
+libc.so.6   libm.so.6   libgcc_s.so.1   linux-vdso.so.1   ld-linux-x86-64.so.2
+```
+
+Everything native is loaded through `dlopen` at runtime by `winit` (`x11-dl`,
+`wayland-sys` with its `dlopen` feature) and by `wgpu` (EGL / Vulkan loaders).
+The practical consequences, both worth stating before the table:
+
+- **No `-dev` packages are needed to build.** The first iced build on this
+  machine succeeded with no `pkg-config`, no `libxkbcommon-dev`, no
+  `libwayland-dev`, no `libgl1-mesa-dev` installed (`cargo build --release -p
+  zoom-desktop`, 78 s). A build that "needs apt" on another distro is a
+  distribution problem, not a source one.
+- **The runtime needs them present, or the window does not open.** On WSLg they
+  are part of the image. These are the libraries actually loaded at startup,
+  and what they are for:
+
+| Library | Licence | Why | Rust alternative considered |
+|---|---|---|---|
+| `libwayland-client` | MIT | the surface on WSLg (`WAYLAND_DISPLAY=wayland-0`); `winit`'s Wayland backend | none practical: the compositor hands over a protocol socket and an xkb keymap; every toolkit links or dlopens it |
+| `libxkbcommon` | MIT | keyboard layout and state — without it there is no text input on Linux | none practical, same reason |
+| `libX11` / `libxcb` | MIT | the X11 fallback path `winit` builds unconditionally | `x11rb` (pure Rust) exists, but `winit` uses its own bindings |
+| `libEGL`, `libvulkan` (loaders) | MIT / Apache-2.0 | `wgpu` reaches the driver through them | `tiny-skia`, the pure-Rust CPU rasteriser iced already ships as its fallback — no GPU path for 25 video tiles, so it is the fallback, not the plan |
+| Mesa (`dzn`/Dozen, Zink) | MIT | the driver WSLg presents; a system component, not shipped with the app | — |
+
+Font rasterising is **not** on this list: iced 0.14 uses `cosmic-text` /
+`cryoglyph` in pure Rust and does not link `fontconfig` or `freetype`. The
+earlier draft of this table guessed that it would; `ldd` says otherwise, which
+is why the table is now measured.
+
+## Planned, with the decision milestone
+
+| Library | Licence | Why | Rust alternative considered | When |
+|---|---|---|---|---|
+| `libopus` (via `audiopus`) | BSD-3 | Opus decode/encode for the meeting audio | no mature pure-Rust Opus decoder; re-check before linking | M2 |
+| `openh264` | BSD-2 (Cisco) | software H.264 decode/encode where no hardware path exists | Rust H.264 decoders are incomplete; no | M2 |
+| `libva` (VA-API) | MIT | hardware decode on Linux | — (it *is* the hardware path) | M2 |
+| Media Foundation (OS) | Windows component | hardware decode/encode on Windows | — | M2 |
+| `v4l2` (kernel UAPI) | kernel headers, syscalls only | camera capture on Linux | `nokhwa` wraps the same ioctls | M3 |
+| `webrtc-audio-processing` (AEC3) | BSD-3 | echo cancellation | SpeexDSP (BSD-3, weaker); no AEC + push-to-talk; decision is an ADR at M3 | M3 |
+| `openssl` (via `str0m`) | Apache-2.0 | DTLS-SRTP in the media client | `str0m`'s pure-Rust crypto backend (`ring`) — verify the feature name at M2 before assuming it removes OpenSSL | M2 |
+| OS trust store (via `rustls-native-certs`) | OS | system roots for TLS | pin one CA and ignore the system — rejected: breaks every real deployment | M1 |
+
+## Unmaintained crates in the tree, and what we decided
+
+Two RustSec advisories are ignored in `deny.toml`, both of the "unmaintained,
+no CVE" kind. Recorded here because the ingest decision is a dependency
+decision, and the second one does ship:
+
+| Crate | Brought in by | Compiled on our targets | Decision |
+|---|---|---|---|
+| `paste` | `metal` → `wgpu-hal` → `wgpu` | **no** — `metal` is wgpu's Apple backend | ignore: no object code in the Linux/Windows builds |
+| `ttf-parser` | `fontdb` → `cosmic-text` → `cryoglyph` | **yes** — it parses the fonts iced lays out | ignore: parses only the font this application embeds, never a downloaded one, so the untrusted-input surface is absent |
+
+The alternative to the second entry is not "a different parser" but a different
+text stack, which iced does not offer. Both entries carry the same retirement
+condition in `deny.toml`: the upstream tree moving off the crate. Neither is a
+licence question — `ttf-parser` is MIT/Apache-2.0 and `paste` MIT — so the
+licence allow-list is unaffected.
+
+## One iced feature deliberately not enabled
+
+`iced`'s default features are used **minus `linux-theme-detection`**. That
+feature pulls `mundy` → `zbus` → `zvariant` → `zvariant_derive` and
+`zbus_names`: four crates with "unmaintained, no safe upgrade" advisories,
+compiled into every Linux build, in exchange for asking the desktop portal
+whether the system prefers light or dark. This application answers that from
+its own token table (`crates/zoom-desktop/src/theme.rs`, `PREFERRED_MODE`), so
+the feature buys nothing. `cargo deny` confirms the tree is gone from
+`Cargo.lock` and the desktop build still succeeds. Revisit if system-theme
+following is wanted *and* the zbus tree has moved on.
+
+## Deliberately absent
+
+| Not used | Why |
+|---|---|
+| Tauri / `wry` / WebView2 / WebKitGTK | the decision excludes a web runtime: the UI is not HTML |
+| ffmpeg (any build) | bundling it drags in GPL components and a large surface; codecs are per-trait backends instead |
+| x264 | GPL |
+| `libwebrtc` | the media plane is `str0m` (Rust); AEC is the one piece that may need a C++ library, and only that piece |
+| Electron/Node | — |
+
+## Keeping this honest
+
+`cargo deny` (gate step) covers the Rust side. The native side is covered by this
+file plus a packaging review at M5: the installer's dependency list is checked
+against this table, and an entry that is not here is a bug. Anything that turns
+out to be linked but unlisted is reported as a defect, not quietly added.

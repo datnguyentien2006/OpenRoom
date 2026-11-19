@@ -13,6 +13,30 @@ all-features = false
 version = 2
 yanked = "deny"
 # rustsec DB is fetched; a fresh clone may take a minute on first run.
+#
+# `ignore` is for "unmaintained, no vulnerability, no upgrade path" — never for
+# a vulnerability we could fix. Each entry states what brings the crate in, why
+# it is not exploitable here, and what would retire the entry. An ignore with no
+# such sentence is a silencer, and silencers are how an audit stops meaning
+# anything.
+ignore = [
+  # `paste` (via metal -> wgpu-hal -> wgpu). Unmaintained since dtolnay archived
+  # it; the advisory is a maintenance notice, not a CVE. `metal` is wgpu's Apple
+  # backend: it is in the lockfile but compiled only for Apple targets, so on the
+  # Linux and Windows builds this project ships it contributes no object code.
+  # Retires when wgpu drops `metal`'s paste dependency (wgpu 27's `metal` 0.32
+  # still uses it).
+  { id = "RUSTSEC-2024-0436", reason = "unmaintained, no CVE; Apple-only backend, not compiled on the targets we ship" },
+  # `ttf-parser` (via fontdb -> cosmic-text -> cryoglyph). This one IS compiled:
+  # it parses the fonts iced lays out. The advisory is a maintenance notice —
+  # the author has stopped adding fixes, no vulnerability is recorded — and the
+  # alternative is not pinning a different parser but pinning a different text
+  # stack, which iced does not offer. Parsing is fed the application's own
+  # embedded font, never a downloaded one, so the untrusted-input surface the
+  # parser would have is not present here.
+  # Retires when cosmic-text/fontdb move to a maintained parser.
+  { id = "RUSTSEC-2026-0192", reason = "unmaintained, no CVE; parses only the fonts we embed, no untrusted input" },
+]
 
 [bans]
 multiple-versions = "warn"
@@ -32,6 +56,22 @@ allow = [
   "BSD-3-Clause",
   "ISC",
   "Unicode-3.0",
+  # -- added with the desktop client (ADR-0023) --------------------------------
+  # Three permissive licences arrive with iced's tree. Each is added here
+  # deliberately, with what brings it in, rather than waved through:
+  #
+  # BSL-1.0 (Boost). Windows only: `clipboard-win` -> `window_clipboard` ->
+  # iced_winit. Permissive, GPL-compatible, no copyleft and no advertising
+  # clause. Nothing else in the tree uses it.
+  "BSL-1.0",
+  # Zlib. `slotmap` -> `fontdb` -> `cosmic-text`: the text layout iced uses.
+  # Permissive, GPL-compatible. (The S7 Rune spike hit Zlib through taffy; that
+  # tree is gone, this one is the font stack.)
+  "Zlib",
+  # CC0-1.0. `hexf-parse` -> `naga`: a hex-float parser inside wgpu's shader
+  # translator. A public-domain dedication, the least restrictive entry in this
+  # list.
+  "CC0-1.0",
 ]
 
 [sources]

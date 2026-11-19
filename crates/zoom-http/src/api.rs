@@ -22,7 +22,7 @@ use axum::extract::{ConnectInfo, Path, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use serde::{Deserialize, Serialize};
+
 use std::net::SocketAddr;
 use zoom_app::auth::AuthError;
 use zoom_app::hub::{RosterEntry, ServerMsg};
@@ -32,6 +32,10 @@ use zoom_domain::room::{EndReason, MediaState, MuteMode, Role, RoomId, RoomState
 use zoom_domain::user::{DisplayName, UserId};
 
 use zoom_media::sfu::Role as MediaRole;
+
+// The REST bodies moved to `zoom-proto` (ADR-0023) so the desktop client parses
+// the same structs this handler serialises. Names are unchanged.
+use zoom_proto::api::*;
 
 use crate::{AppShared, COOKIE_NAME};
 
@@ -76,31 +80,9 @@ async fn static_fallback(State(app): State<AppShared>, uri: axum::http::Uri) -> 
     crate::staticfiles::serve_from(&app.web_dir, uri.path())
 }
 
-/// What the shell needs to know before it paints: whether this deployment has
-/// accounts, and the room-ID rules it must mirror in its hint text.
-///
-/// The web client reads this instead of probing `/api/me`: in anonymous mode
-/// that endpoint is a 404 by design, and guessing "signed out" from a 404 is
-/// how the sign-in screen ended up covering a product that has no sign-in.
-#[derive(Serialize)]
-struct Mode {
-    auth_mode: &'static str,
-    room_id: RoomIdRules,
-    /// The domain's `DisplayName` cap, so the form can refuse what the server
-    /// would refuse instead of round-tripping to be told.
-    display_name_max: usize,
-}
-
-#[derive(Serialize)]
-struct RoomIdRules {
-    min_len: usize,
-    max_len: usize,
-    require_all_classes: bool,
-}
-
 async fn mode(State(app): State<AppShared>) -> Json<Mode> {
     Json(Mode {
-        auth_mode: app.auth_mode.as_str(),
+        auth_mode: app.auth_mode.as_str().to_string(),
         room_id: RoomIdRules {
             min_len: app.room_id_policy.min_len,
             max_len: app.room_id_policy.max_len,
@@ -273,28 +255,6 @@ fn mute_mode_of(raw: Option<&str>) -> Result<MuteMode, Box<Response>> {
 
 // -- auth (accounts mode) ----------------------------------------------------
 
-#[derive(Deserialize)]
-struct Credentials {
-    user_id: String,
-    password: String,
-    #[serde(default)]
-    display_name: String,
-}
-
-#[derive(Serialize)]
-struct Me {
-    user_id: String,
-    display_name: String,
-    plan: String,
-    limits: LimitsDto,
-}
-
-#[derive(Serialize)]
-struct LimitsDto {
-    max_room_participants: u32,
-    max_live_rooms_per_user: u32,
-}
-
 async fn register(State(app): State<AppShared>, Json(c): Json<Credentials>) -> Response {
     let name = if c.display_name.is_empty() {
         &c.user_id
@@ -383,31 +343,6 @@ async fn me(State(app): State<AppShared>, headers: HeaderMap) -> Response {
 
 // -- rooms -------------------------------------------------------------------
 
-#[derive(Deserialize)]
-struct CreateRoom {
-    /// The ID the host typed. Validated and normalised by the domain under the
-    /// deployment's policy; never generated for them.
-    room_id: String,
-    /// The host's display name. Free text; duplicates are allowed.
-    display_name: String,
-    #[serde(default)]
-    passcode: String,
-    /// "allow" (default) | "strict" — what a host mute means for the muted
-    /// participant (ADR-0018). An unknown value is refused, not guessed.
-    #[serde(default)]
-    mute_mode: Option<String>,
-}
-
-/// What a client needs to act as the participant it just became. The token is
-/// the one place a credential leaves the server, and it goes to its owner.
-#[derive(Serialize)]
-struct Issued {
-    room_id: String,
-    participant_id: String,
-    token: String,
-    has_passcode: bool,
-}
-
 async fn create_room(
     State(app): State<AppShared>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -471,18 +406,6 @@ async fn create_room(
         .into_response(),
         Err(e) => room_error(e),
     }
-}
-
-#[derive(Deserialize)]
-struct JoinRoom {
-    display_name: String,
-    #[serde(default)]
-    passcode: String,
-    /// The credential this client already holds, when it is coming back: a
-    /// refreshed tab, a reconnect, or a member whose removal it has not heard
-    /// about yet (the third case is why it is presented at all).
-    #[serde(default)]
-    token: Option<String>,
 }
 
 /// Admit a newcomer, or readmit a returning one, and hand back a credential.
@@ -568,19 +491,6 @@ fn join_refusal(e: RoomServiceError) -> Response {
     }
 }
 
-#[derive(Serialize)]
-struct RoomStateDto {
-    /// "active" | "ended"
-    state: &'static str,
-    locked: bool,
-    /// Unix seconds, when the plan set a deadline.
-    ends_at: Option<u64>,
-    /// "host" | "expired", once ended.
-    ended_by: Option<&'static str>,
-    /// "strict" | "allow" (ADR-0018).
-    mute_mode: &'static str,
-}
-
 async fn room_state(
     State(app): State<AppShared>,
     Path(room_id): Path<String>,
@@ -602,17 +512,21 @@ async fn room_state(
         state: match state {
             RoomState::Active => "active",
             RoomState::Ended => "ended",
-        },
+        }
+        .to_string(),
         locked,
         ends_at: deadline
             .and_then(|d| d.duration_since(std::time::UNIX_EPOCH).ok())
             .map(|d| d.as_secs()),
-        ended_by: ended_by.map(|r| match r {
-            EndReason::Host => "host",
-            EndReason::Expired => "expired",
-            EndReason::Idle => "idle",
+        ended_by: ended_by.map(|r| {
+            match r {
+                EndReason::Host => "host",
+                EndReason::Expired => "expired",
+                EndReason::Idle => "idle",
+            }
+            .to_string()
         }),
-        mute_mode: mute_mode.as_str(),
+        mute_mode: mute_mode.as_str().to_string(),
     })
     .into_response()
 }
@@ -649,11 +563,6 @@ async fn room_roster(
 // permission decision (host / co-host / guest, and which target each may touch)
 // is the domain's; this layer only chooses the HTTP status and the fan-out.
 
-#[derive(Deserialize)]
-struct LockBody {
-    locked: bool,
-}
-
 async fn lock_room(
     State(app): State<AppShared>,
     Path(room_id): Path<String>,
@@ -676,11 +585,6 @@ async fn lock_room(
         }
         Err(e) => room_error(e),
     }
-}
-
-#[derive(Deserialize)]
-struct TargetBody {
-    participant_id: String,
 }
 
 async fn mute_member(
@@ -810,12 +714,6 @@ async fn transfer_host(
     }
 }
 
-#[derive(Deserialize)]
-struct CoHostBody {
-    participant_id: String,
-    co_host: bool,
-}
-
 async fn set_co_host(
     State(app): State<AppShared>,
     Path(room_id): Path<String>,
@@ -854,16 +752,6 @@ async fn set_co_host(
 }
 
 // -- media -------------------------------------------------------------------
-
-/// The browser's SDP offer. `kind` picks the session shape: one browser has
-/// one publisher session ("pub") and one subscriber session ("sub"), the
-/// layout the S2a gate validated.
-#[derive(Deserialize)]
-struct OfferBody {
-    kind: String,
-    /// str0m's SdpOffer, as produced by `RTCPeerConnection.createOffer`.
-    sdp: serde_json::Value,
-}
 
 async fn offer(
     State(app): State<AppShared>,
@@ -929,18 +817,6 @@ async fn media_stats(State(app): State<AppShared>, headers: HeaderMap) -> Respon
         return StatusCode::UNAUTHORIZED.into_response();
     }
     Json(app.media.stats()).into_response()
-}
-
-/// Force one member's video layer (the drill/gate path for a real Chrome
-/// encoder swap mid-stream). Host-only: the person who created the room
-/// steers quality for now; a per-participant quality UI arrives later and
-/// will reuse exactly this seam.
-#[derive(Deserialize)]
-struct SwitchBody {
-    /// The subscriber whose layer is forced.
-    participant_id: String,
-    /// `q` (low) or `h` (high) — the SFU's rid names.
-    to: String,
 }
 
 async fn switch_layer(

@@ -1,0 +1,38 @@
+//! zoom-client-media: the desktop client's media half.
+//!
+//! Layer position: `zoom-client-core <- zoom-client-media <- zoom-desktop`
+//! (ADR-0023). This crate is where the platform stops being invisible: a
+//! camera, a speaker, a decoder. None of that exists on every machine, and none
+//! of it is testable in CI, so the rule is that the *shapes* live here and the
+//! *devices* live behind them:
+//!
+//! - [`frame::YuvFrame`] — the format a decoder actually produces (I420, 4:2:0),
+//!   not the format a renderer would like. Converting is a decision, and a
+//!   decision that costs CPU has to be visible at the call site.
+//! - [`synthetic::SyntheticSource`] — a [`capture::Capture`] that needs no
+//!   device: animated frames at a requested size and rate, deterministic given
+//!   a time. It is what the 25-tile grid is fed in M1, so the renderer's budget
+//!   is measured before a codec exists to confuse it.
+//! - [`capture`], [`playback`] — the traits a per-OS adapter implements. They
+//!   are small on purpose; an adapter that needs more is telling us the
+//!   abstraction is wrong.
+//!
+//! `str0m`, the codec backends and the v4l2 / Media Foundation / VA-API
+//! adapters arrive in M2 and M3, behind these traits, each one listed in
+//! `docs/desktop-rust-inventory.md` with its licence before it is linked.
+
+pub mod capture;
+pub mod frame;
+pub mod playback;
+pub mod synthetic;
+
+/// Frames per second, as a whole number. The product's targets are 15 and 30;
+/// nothing here needs a rational rate, and an integer keeps the frame clock
+/// exactly representable.
+pub type Fps = u32;
+
+/// The interval between frames at `fps`.
+pub fn frame_interval(fps: Fps) -> std::time::Duration {
+    debug_assert!(fps > 0, "a frame rate of zero is not a rate");
+    std::time::Duration::from_nanos(1_000_000_000 / u64::from(fps.max(1)))
+}

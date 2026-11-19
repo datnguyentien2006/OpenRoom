@@ -1,0 +1,145 @@
+//! REST bodies: what a client sends and what it gets back.
+//!
+//! These were `zoom-http`'s private structs until ADR-0023 gave the desktop
+//! client the same dependency; the definitions moved here and the server
+//! re-exports them, so the handlers did not change.
+
+use serde::{Deserialize, Serialize};
+
+// -- mode --------------------------------------------------------------------
+
+/// `GET /api/mode` — what this deployment is, for a client that has not signed
+/// in and will not: anonymous mode has no `/api/me` to probe, so "signed out"
+/// cannot be inferred from a 404.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Mode {
+    /// "anonymous" | "accounts"
+    pub auth_mode: String,
+    pub room_id: RoomIdRules,
+    /// The domain's `DisplayName` cap, so a form can refuse what the server
+    /// would refuse instead of round-tripping to be told.
+    pub display_name_max: usize,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct RoomIdRules {
+    pub min_len: usize,
+    pub max_len: usize,
+    pub require_all_classes: bool,
+}
+
+// -- accounts ----------------------------------------------------------------
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Credentials {
+    pub user_id: String,
+    pub password: String,
+    #[serde(default)]
+    pub display_name: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Me {
+    pub user_id: String,
+    pub display_name: String,
+    pub plan: String,
+    pub limits: LimitsDto,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct LimitsDto {
+    pub max_room_participants: u32,
+    pub max_live_rooms_per_user: u32,
+}
+
+// -- rooms -------------------------------------------------------------------
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct CreateRoom {
+    /// The ID the host typed. Validated and normalised by the domain under the
+    /// deployment's policy; never generated for them.
+    pub room_id: String,
+    /// The host's display name. Free text; duplicates are allowed.
+    pub display_name: String,
+    #[serde(default)]
+    pub passcode: String,
+    /// "allow" (default) | "strict" — what a host mute means for the muted
+    /// participant (ADR-0018). An unknown value is refused, not guessed.
+    #[serde(default)]
+    pub mute_mode: Option<String>,
+}
+
+/// What a client needs to act as the participant it just became. The token is
+/// the one place a credential leaves the server, and it goes to its owner.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Issued {
+    pub room_id: String,
+    pub participant_id: String,
+    pub token: String,
+    pub has_passcode: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct JoinRoom {
+    pub display_name: String,
+    #[serde(default)]
+    pub passcode: String,
+    /// The credential this client already holds, when it is coming back: a
+    /// refreshed tab, a reconnect, or a member whose removal it has not heard
+    /// about yet (the third case is why it is presented at all).
+    #[serde(default)]
+    pub token: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct RoomStateDto {
+    /// "active" | "ended"
+    pub state: String,
+    pub locked: bool,
+    /// Unix seconds, when the plan set a deadline.
+    pub ends_at: Option<u64>,
+    /// "host" | "expired", once ended.
+    pub ended_by: Option<String>,
+    /// "strict" | "allow" (ADR-0018).
+    pub mute_mode: String,
+}
+
+// -- moderation --------------------------------------------------------------
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct LockBody {
+    pub locked: bool,
+}
+
+/// One participant, named. Used by mute, remove and allow-back alike.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct TargetBody {
+    pub participant_id: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct CoHostBody {
+    pub participant_id: String,
+    pub co_host: bool,
+}
+
+// -- media -------------------------------------------------------------------
+
+/// The client's SDP offer. `kind` picks the session shape: one publisher
+/// session ("pub") and one subscriber session ("sub") per client — the layout
+/// the browser gate validated, and the one the desktop client uses.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct OfferBody {
+    pub kind: String,
+    /// str0m's `SdpOffer`, as produced by the client's `sdp_api`.
+    pub sdp: serde_json::Value,
+}
+
+/// Force a subscriber onto a layer (`q` or `h` — the SFU's rid names).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct SwitchBody {
+    /// The subscriber whose layer is forced.
+    pub participant_id: String,
+    /// `q` (low) or `h` (high).
+    pub to: String,
+}

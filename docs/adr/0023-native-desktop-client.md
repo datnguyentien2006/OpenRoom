@@ -1,0 +1,102 @@
+# ADR-0023 — A native desktop client: iced, layered, no web runtime
+
+**Status:** accepted (2026-11-20)
+**Decision owner:** operator (binding instruction, 2026-11-20)
+**Supersedes:** nothing. **Amends:** [0013](0013-ui-shell-typescript-native-dom.md) —
+the web shell stays, for QR and phone guests; this ADR adds a second client.
+**Plan:** [`../desktop-architecture.md`](../desktop-architecture.md).
+**Evidence:** iced 0.14.0 is the latest stable (crates.io, 2025-12-07).
+The CPU baseline this client will be judged against is
+[`../perf/client-load.md`](../perf/client-load.md).
+
+## Context
+
+The product has one client: the TypeScript shell in `web/`, which is verified,
+accessible (axe 0) and cheap — at 20 participants a real Chrome spends 0.82
+cores and 0.014 % of that is our script, so the web client is not slow, it is
+video.
+
+The operator wants a **desktop application written in Rust**, as an additional
+client of the same backend, not as a replacement for the web one. "Pure Rust"
+means *our own code* is Rust: every native library the app links is inventoried
+with its licence and the Rust alternative that was considered
+([`../desktop-rust-inventory.md`](../desktop-rust-inventory.md)).
+
+The alternatives are excluded by decision, not by measurement: **Tauri** (a web
+runtime with a Rust shell — the UI would still be the TypeScript client),
+**Leptos** (a web frontend in Rust — a browser, not a desktop app) and **Rune**
+(measured and rejected in [0021](0021-rune-canvas-web-frontend.md)). **iced** is
+chosen: pure-Rust toolkit, retained-mode-free Elm architecture
+(Model-Update-View), one binary, no system webview, no JS engine.
+
+## Decision
+
+**The desktop client is `crates/zoom-desktop`, an iced 0.14.0 application, built
+on three new crates whose dependency edges are enforced by a test.**
+
+```
+zoom-proto        wire types shared by server and clients (serde only)
+   ^
+zoom-client-core  signalling, join state machine, reconnect, roster, chat/hand
+   ^              no UI, no OS APIs, no iced, no window
+zoom-client-media str0m media client; codec/capture/playback TRAITS
+   ^              per-OS adapters behind cfg, behind the traits
+zoom-desktop      iced app: Model-Update-View, theme from docs/ui/design.md
+```
+
+Rules the arrows carry:
+
+1. **`zoom-proto` depends on `serde` and `serde_json` and nothing else.** It is
+   the wire, not the domain: the server keeps its rules in
+   `zoom-domain`/`zoom-app`, and moving a type here must not move a rule. This
+   is an allow-list in the layering test, not a ban-list, so a new dependency
+   here has to be argued for rather than merely not-yet-forbidden.
+2. **`zoom-client-core` has no UI and no OS API.** No `iced`, no `winit`, no
+   `wgpu`, no window, no clipboard, no filesystem path for credentials. It is
+   driven by injected transports (traits) so its tests are ordinary tests.
+3. **`zoom-client-media` depends on `zoom-client-core` only through the wire
+   types**, and holds capture/playback/codec behind traits. OS adapters
+   (`cfg(target_os = ...)`) are leaves; the crate builds and tests without a
+   camera, a microphone or a display.
+4. **`zoom-desktop` is the only crate allowed to know iced exists.**
+
+**Enforcement:** `crates/zoom-client-core/tests/layering.rs` parses every
+member's `Cargo.toml`, builds the actual dependency graph and fails on a
+forbidden edge (see the test for the exact matrix). A rule that is only written
+down is a rule that drifts.
+
+**Runtime shape:** no async runtime in the client. `zoom-client-core` is
+blocking (sockets on their own threads), `str0m` is sans-io, and iced already
+owns the main loop. The desktop app talks to the network through channels, so a
+stalled socket cannot stall a frame. This keeps idle RSS and start-up low, and
+it means every layer is testable without an executor.
+
+**No throwaway spike.** Code written under `crates/` is production code from its
+first commit; measurement harnesses stay in `spikes/` and out of the workspace.
+
+## Consequences
+
+- **Accessibility is the known gap.** iced 0.14.0's winit backend has no
+  AccessKit dependency (checked: `iced_winit` 0.14.0's dependency set contains
+  no `accesskit*` crate), so a screen reader cannot see the window. The web
+  client has axe 0. The desktop client therefore ships with a documented
+  accessibility deficit, not a claimed one; closing it needs `accesskit_winit`
+  wired into a fork or an upstream change, which is **not** started here and
+  needs the operator's approval.
+- **Codecs are the licensing risk.** No GPL, no x264, no bundled ffmpeg.
+  Decode/encode paths are behind traits so the backend (openh264, VA-API,
+  Media Foundation) is a build-time and a runtime decision, recorded in M2/M3.
+- **Windows cannot be built or executed in this venue.** Measured at M0, not
+  assumed: `cargo check --workspace --all-targets` on the host (rustc 1.99.1,
+  `x86_64-pc-windows-gnu`) fails before any of our code is compiled — every
+  build script is refused with `An Application Control policy has blocked this
+  file. (os error 4551)`. It happens in `%TEMP%` **and** in the repository's own
+  `target/`, so it is the host's Application Control policy, not a path
+  problem, and there is no flag that lifts it. The consequence for the
+  milestone plan is concrete: **no `cfg(windows)` code path in this client has
+  been compiled, let alone run**, and none may be described as working. They
+  are listed UNVERIFIED until the operator builds on a machine without that
+  policy, or M5's cross-build (`cargo check --target x86_64-pc-windows-gnu`
+  from WSL, which needs a mingw-w64 linker this WSL image does not have).
+- **Budgets are measured, not asserted** — [`../perf/desktop-budgets.md`](../perf/desktop-budgets.md).
+  A miss is reported as a miss.

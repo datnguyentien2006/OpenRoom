@@ -1,0 +1,15 @@
+[package]
+name = "zoom-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "The Zoom Rust desktop application: an iced client of the same backend the web shell uses."
+
+# M0 draws the window and nothing else. `zoom-client-core` and
+# `zoom-client-media` become real dependencies in M1, with the first screen that
+# reads a join phase and the first tile that reads a frame: cargo warns on an
+# unused dependency and the gate turns warnings into errors, which is the
+# behaviour we want — an arrow is drawn when there is code travelling on it.
+[dependencies]
+iced = { workspace = true }
