@@ -199,8 +199,9 @@ thrown".
 
 This section records the number that drives infrastructure cost, because it is a
 product decision, not an implementation detail. The measurements behind it are in
-[`perf/s1-sfu-spike.md`](perf/s1-sfu-spike.md) and
-[`perf/s5-simulcast.md`](perf/s5-simulcast.md).
+[`perf/s1-sfu-spike.md`](perf/s1-sfu-spike.md),
+[`perf/s5-simulcast.md`](perf/s5-simulcast.md) and
+[`perf/s6-load.md`](perf/s6-load.md).
 
 **A full 100-person meeting costs the server ~1 Gbps of egress.** The per-layer
 bitrates are fixed by the codec decision (ADR-0009): an active speaker at the
@@ -220,8 +221,25 @@ The measured per-subscriber egress was 9.96 Mbps at the 20,000 kbps budget —
 the budget knob sits above what a 100-person gallery needs, so **~10 Mbps per
 receiver is the real number, and the server figure is `receivers × 10 Mbps`**.
 That is the cost line a meeting product runs on, and it is why ADR-0010 exists:
-one media thread forwards at most 110–135 kpps (~430–620 Mbps), so a full room
-needs the sharded design before the egress bill is even reachable.
+one media thread forwards **~100 kpps / ~429 Mbps measured** (§3 of S6), at the
+low end of the 110–135 kpps S5 predicted per datagram.
+
+S6 also says where the single thread ends. It drove the shipped SFU with
+20/30/40/60 synthetic participants at the rates above:
+
+| Participants | Media-thread cores | Egress | Frames forwarded vs nominal |
+|---|---|---|---|
+| 20 (the shipped default) | **0.24** | 145 Mbps | 98 % |
+| 30 | 0.59 | 316 Mbps | 98 % |
+| 40 | **0.99** | 429 Mbps | 80 % — the thread is the limit |
+| 60 | 1.00 | 301 Mbps | 18 %, up to 36 of 120 sessions lost |
+
+*(median of three 60 s runs per point; the 20-participant point also held
+0.23 cores for a 30-minute soak with zero gaps.)*
+
+One thread carries the shipped 20-person meeting with roughly **4× headroom**,
+and carries two of them; a 100-person room needs the sharded design before the
+egress bill is even reachable.
 
 For scale, one hour of such a meeting moves ~450 GB of egress (1 Gbps × 3600 s);
 at a representative $0.08/GB that is ~$36 per meeting-hour — an assumption to

@@ -1,0 +1,396 @@
+# S6 — Load test: how many participants one media thread carries
+
+**Status:** complete — the 20/30/40/60 sweep is §2–§3, the 30-minute soak §4.
+**Date:** 2026-11-19
+**Code:** `spikes/s6-load/` (throwaway; ~700 lines of Rust, not product code) —
+driving the **product** SFU, `crates/zoom-media`, not a spike copy of it. Every
+number below comes from a `--release` build of the tree as committed, after the
+fix in §5.4.
+**Environment:** WSL2 Ubuntu 24.04 (kernel 6.18), rustc 1.100.0, release
+profile, host i7-13620H / 16 vCPU visible to WSL / 10 GB RAM. All traffic on
+loopback, one machine.
+
+## 1. What the spike is
+
+S1 answered "does str0m work as an SFU with a browser". S5 answered "can the SFU
+pick a simulcast layer per receiver, and what does a forwarded datagram cost".
+Neither answered the question the capacity pivot in the project memory actually
+asks: **at the product's own nominal rates, how many participants does the
+shipped single-thread media plane carry, and where does it start to break?**
+
+This harness drives `zoom_media::sfu::spawn` directly — the same code the daemon
+runs — with N synthetic participants:
+
+- each participant publishes **one video m-line carrying two simulcast rids**
+  (`q`, `h` — the names `zoom-media`'s policy selects by) and one audio m-line;
+- each participant subscribes to **every other participant**, offering one video
+  and one audio m-line per wanted publisher, exactly the SDP shape
+  `POST /api/rooms/{id}/offer` produces for `kind: "sub"`;
+- **the SFU's own per-receiver policy chooses the layer.** The harness never
+  pins a layer; it asks for streams and lets `top_h`/budget decide, so what is
+  measured is the shipped policy, not a configuration chosen to flatter it.
+
+Nothing decodes. Payloads are correctly framed H.264 Annex-B access units and
+Opus packets — valid RTP payload formats, not decodable pictures.
+
+| Piece | File | Role |
+|---|---|---|
+| Peer legs | `src/leg.rs` | A real str0m endpoint: DTLS, SRTP, simulcast writes, receive accounting |
+| Driver | `src/main.rs` | N publishers, N subscribers, one thread per participant, CPU/RSS sampling |
+| Report | this file | Every number below is read from the run's JSON, not from logs |
+
+### 1.1 Traffic model
+
+| Stream | Rate | Notes |
+|---|---|---|
+| video `q` | 250 kbps at 30 fps (≈1,041 B/frame) | the always-on thumbnail layer |
+| video `h` | 700 kbps at 30 fps (≈2,917 B/frame) | the promoted / speaker layer |
+| audio | 50 pps, 80 B | Opus payload shape (20 ms cadence), RTP payload only |
+| keyframes | IDR every 2 s, and immediately on a PLI from the SFU | the encoder answers the SFU |
+
+The two rates are `zoom_media::sfu::Config`'s own `low_bps` / `high_bps`
+defaults. At the shipped defaults (`top_h = 6`) a 20-participant subscriber is
+served **6 `h` + 13 `q` video streams + 19 audio streams = 8.06 Mbps**, which is
+the number in the product's gallery spec.
+
+### 1.2 What this harness does not do
+
+- **Simulcast is publisher-side only.** Publishers send two rids; subscribers
+  receive one layer. That is the product's design.
+- **No RTX, no FEC, no renegotiation, no late joiners, no TURN.** Host
+  candidates on loopback only.
+- **The generator shares the machine with the SFU.** The SFU's forwarding thread
+  is named `media`, so its CPU is read separately from `/proc/self/task/<tid>/stat`
+  and never confused with the generator's threads — but the *machine* is shared.
+  A ceiling measured here is therefore a **lower bound** on an isolated SFU. The
+  signal that the SFU and not the generator is the binding resource is the media
+  thread itself reaching ~1.0 core.
+
+## 2. The target point: 20 participants
+
+Three 60 s runs, 20 publishers × 19 subscriptions = **380 receiver-streams**
+(380 video + 380 audio) per run, `--peers 20 --seconds 60`. The table is the
+median of the three; where they disagreed, the range is in parentheses.
+
+| Metric | Value |
+|---|---|
+| Connected publishers / subscribers | 20 / 20 in all three runs |
+| Signalling, then ICE+DTLS for all 40 sessions | 0.20 s, then **1.61 s** |
+| First received frame (avg over 20 receivers) | **74.7 ms** (one run read 49.3) |
+| SFU egress | **144.6 Mbps** (143.3–145.4), 31,739 pps |
+| Delivered at the receivers | **137.8 Mbps** |
+| Per receiver | **6.89 Mbps** delivered against the policy's 8.06 Mbps budget |
+| Publisher ingress | 3,454 pps |
+| **SFU media-thread CPU** | **0.24 cores** (0.24 / 0.29 / 0.24) |
+| Whole process (SFU + generator) | 0.54 cores |
+| RTP sequence gaps at the receivers | **0 across 1,950,758 datagrams** |
+| Frames forwarded vs the publishers' nominal | 98.3 % (98.0–98.5; the miss is start-up) |
+| Frames delivered vs what the SFU forwarded | **99.4 %** |
+| SFU RSS | 254 MB (VmHWM 319 MB) |
+
+**Verdict: the product's 20-participant target fits in one thread with 3.5–4×
+headroom.** 0.24 of a core forwards the whole meeting and the worst of the three
+runs read 0.29; the rest is margin for a real encoder's bitrate variance, packet
+loss, and the fact that this is loopback with no NIC or Wi-Fi cost.
+
+The policy's *decision* is the one it documents: 6 of each subscriber's 19
+streams promoted to `h`, egress budget 8,058,000 bps (6×700 + 13×250 + 19×32
+kbps). What it *delivers* over the minute is a q-heavier mix — the average
+forwarded frame is 1,420–1,442 B, between `q`'s 1,041 B and `h`'s 2,917 B,
+implying **≈3.8–4.1 promoted streams per receiver averaged over the run** (the
+final snapshot reads 5.4–6.0). Two documented behaviours cause that gap, and both
+are worst-cased here: the 5-second re-ranking reshuffles the top six every tick
+(median 71 layer switches per subscriber per minute), and the estimator-driven
+demote/probe cycle fired 28–33 times across the 20 subscribers, each time holding
+every stream at `q` for `recover_hold = 10 s`. Neither costs CPU — a demoted
+route sends *fewer* packets — but it means the byte and CPU figures above are for
+a ~4-`h` mix, not a 6-`h` one. At the nominal mix the same frame count would
+carry ~17 % more RTP packets (an `h` frame is 3 datagrams, a `q` frame 1), so the
+CPU cost of the nominal mix is nearer 0.28 cores. Still a quarter of a thread.
+The 30-minute soak (§4) averages the same ≈4 `h` at the same 0.23 cores, so the
+minute is representative rather than a best case.
+
+## 3. The sweep: 20, 30, 40, 60
+
+Three 60 s runs per point, otherwise identical. Each cell is the median of the
+three; the range is in parentheses where the runs disagreed.
+
+| Peers | Streams/receiver | SFU egress | pps out | Media-thread cores | Process cores | Frames vs nominal | RTP gaps | RSS | Sessions lost |
+|---|---|---|---|---|---|---|---|---|---|
+| **20** | 19 | 144.6 Mbps | 31,739 | **0.24** (0.24–0.29) | 0.54 | 98.3 % | 0 | 254 MB | 0 |
+| **30** | 29 | 315.9 Mbps | 69,397 | **0.59** (0.53–0.67) | 1.24 | 98.4 % | 0 | 507 MB | 0 |
+| **40** | 39 | 428.8 Mbps | 100,231 | **0.99** (0.97–0.99) | 2.17 | **80.2 %** (79–89) | 0–929 | 844 MB | 0 |
+| **60** | 59 | 300.7 Mbps | 75,471 | **1.00** | 2.40 | 17.5 % (16–29) | 254–686 | 820 MB | **0–36 of 120** |
+
+*"Frames vs nominal" is `writes_forwarded` over the access units the publishers
+offered. RSS is the end-of-run sample; the high-water mark is 1,032 MB at 40,
+where the largest live set coincides with the largest per-route buffers. The 60
+row is a spread rather than one number because the three runs ended differently —
+one kept every session, two reaped some (§3.1).*
+
+### 3.1 The ceiling is between 30 and 40, and it is the media thread
+
+- At **30** the media thread is at 0.59 cores (0.53–0.67) and delivers 98.4 % of
+  nominal frames: still comfortable.
+- At **40** the media thread is at **0.99 cores** (0.97–0.99) — it is the binding
+  resource — and egress *stops growing*: it forwards 79–89 % of the frames the
+  publishers offer (10.4 Mbps/receiver delivered against a 13.70 Mbps budget),
+  because there is no CPU left to keep the promoted layers flowing. Every session
+  is still alive and RTP loss is at most 929 gaps in 6.3 M datagrams (0.015 %);
+  the loss shows up as *unsent* frames, not dropped packets.
+- At **60** the thread is pinned at 1.00 core in all three runs and **throughput
+  falls** below the 40-participant point (289–321 Mbps vs ~429) while only 16–29 %
+  of nominal frames get out. Two of the three runs also reaped sessions (27 and
+  36 of 120); the third kept all 60 alive and paid in stalls instead (137,369
+  frames skipped waiting for a keyframe). The classic overload collapse, not a
+  graceful degradation.
+
+In packets, the measured ceiling is **~100 kpps of forwarded media on one
+thread** (96.5–106.8 across the three 40-participant runs), which sits at the
+low end of the 110–135 kpps S5 predicted from the per-datagram cost. The two
+agree: the extra ingress absorbed by the same thread at saturation is the
+difference.
+
+**Read against the project's capacity pivot:** 20 (the shipped default) is
+comfortable at 0.24 cores; 30 still is at 0.59; 40 is the edge; 60 is past it.
+ADR-0010's sharding is not needed for a 20-participant room — the numbers here
+say one thread could carry two of them — and is unavoidable for anything
+approaching 60.
+
+### 3.2 Why 40 loses 20 % and 60 collapses
+
+The loss is not bandwidth and not packet loss — it is the **wait-for-keyframe
+gate under worst-case churn**. `zoom-media` reshuffles its ranking every
+`rank_period = 5 s` (deliberately worst-case: a real product ranks by who is
+speaking), and every reshuffle that changes a route's layer makes the route
+wait for a keyframe before forwarding again. Over 60 s the median subscriber saw
+**71 layer switches (20 peers) / 117 (40 peers)** — 1,420 and 4,680 switch
+events in total. Near saturation the keyframe round-trip is slower, so more
+frames are skipped waiting: the SFU's own counter goes from `stalled` 6,485
+(20 peers) to 72,647 (40 peers) to 132,901 (60 peers).
+
+That is a policy cost, not a media-plane bug — and it is bounded in the real
+product, where ranking follows speech and changes tens of times per meeting
+rather than twelve times a minute. It is the same finding S5 recorded (its bug
+#4), now with a number attached to it.
+
+## 4. Soak: 20 participants for 30 minutes
+
+The same 20-participant run as §2, held for 1,800 s, with RSS, process CPU and
+media-thread CPU sampled every 10 s. This is the run that used to die: with the
+old filler and the old error handling the room was gone at t≈147 s (§5.3–§5.4),
+so a clean 30 minutes is also the end-to-end check of both fixes.
+
+| Metric | 30 minutes |
+|---|---|
+| Publishers / subscribers at the end | **20 / 20**, 0 sessions lost |
+| **SFU media-thread CPU** | **0.232 cores over the whole run** — 0.231 in the first 5 min, 0.229 in the last 5, p95 0.243, peak 0.28 |
+| Whole process (SFU + generator) | 0.51 cores |
+| SFU egress | **150.5 Mbps**, 32,913 pps |
+| Delivered at the receivers | **139.6 Mbps** |
+| Frames forwarded vs the publishers' nominal | **98.9 %** |
+| Frames delivered vs what the SFU forwarded | **99.95 %** |
+| RTP sequence gaps | **0 in 59,024,185 datagrams** |
+| Video frames per receiver | 2,505,215 / 2,505,648 / 2,507,066 (min / median / max — ±0.07 %) |
+| `parse_errors` / `write_errors` / `send_drops` / `unaccepted` | 0 / 0 / 0 / 0 |
+| RSS | 345 MB by t=5 min → **349 MB at t=30 min** (VmHWM 349 MB) |
+| Demote/probe cycles | 1,172 demotions, 1,167 promotions; 5 of 20 subscribers demoted at the end |
+| Layer switches | 43,478 in total, median ≈ 2,170 per subscriber |
+| First received frame (avg over 20 receivers) | 74.8 ms |
+
+**Nothing drifts.** The media thread costs the same at minute 30 as at minute 1
+(0.229 vs 0.231 cores), and no 10 s window after warm-up dropped below 0.02
+cores — the signature of the old freeze. Loss does not accumulate either:
+0 sequence gaps in 59 M datagrams, and the per-receiver frame counts agree to
+within 0.07 %.
+
+**Memory plateaus, and that is the limit of what 30 minutes can say.** RSS climbs
+291 MB → 345 MB in the first five minutes, then moves 345 → 349 MB over the next
+25. A linear fit over that window is ~7 MB/h, which is sampler resolution against
+a steady allocator; the series looks like a plateau, not a ramp. A leak slower
+than ~10 MB/h is not excluded by a run this short — the number to hold it to is
+a multi-hour run, not this one.
+
+**The policy churns continuously and the CPU does not notice.** 1,172
+demote-then-probe cycles is one every 31 s per subscriber, each holding that
+subscriber's routes at `q` for `recover_hold = 10 s`, on top of the 5-second
+re-ranking's 43,478 layer switches. At the end 15 subscribers sit at their full
+6 `h` and 5 are demoted. Averaged over the whole run the delivered mix is
+**≈4.0 `h` of 19** (1,432 B mean frame, between `q`'s 1,041 B and `h`'s
+2,917 B) — the same mix §2 measures over a minute, so the 60 s figure is not a
+start-up artefact.
+
+What the soak does not prove: that memory is flat for hours, that membership
+churn (joins, leaves, reconnects) behaves, or that any of it holds off loopback.
+
+## 5. Bugs found by running it (not by reading it)
+
+1. **The harness starved the SFU and the first numbers were wrong.** str0m
+   payloads at most **one queued access unit per media per `Input::Timeout`**,
+   and reports an already-passed timeout while it still has work. A publisher
+   putting two video rids on one m-line was therefore granted one access unit per
+   loop iteration while producing two, so a large share of its video never left
+   the socket at all. The first 20-participant
+   measurement read 78 Mbps of egress and "the SFU forwards 64 % of nominal" —
+   all of it a harness artefact. The peer leg now feeds the clock until str0m
+   asks for a future instant, and the same run reads 145 Mbps and 98.3 % of
+   nominal. This is S5's bug #1 met again from the other side of the wire; the
+   lesson is the same and worth repeating: **a load generator is code under test
+   too.**
+2. **A one-sided count hides which side is short.** The first version compared
+   receiver frames to a hand-derived "expected" total and read the 36 % deficit
+   as an SFU result. What localized it was the two-sided accounting plus the
+   policy's own skip breakdown: the SFU reported forwarding 64 % of nominal
+   while its skip counters accounted for only ~2.5 % of it, so 34 % of the
+   frames never reached the policy at all — the deficit was upstream of the SFU.
+   The publisher's `write_frame` return value had been discarded, and under the
+   one-AU-per-timeout rule it was refusing. Two sides and a counter, not one
+   side and an assumption.
+3. **Random filler eventually contains an H.264 start code, and the keyframe
+   payloads were byte-identical across publishers.** The first 30-minute soak
+   delivered 11.2 Mbps and reported `video_forwarded_frac_of_nominal = 0.0` with
+   1.87 M failed publisher writes. The log said why: at t≈147 s every publisher
+   disconnects in the same 0.4 s window with
+   `poll_output error: Packet(Mid(_), Pt(127), NaluTypeIsNotHandled(27))`. The
+   filler was uniform random bytes, and H.264 forbids `00 00 01` / `00 00 00 01`
+   inside a payload for exactly this reason (emulation prevention). Over ~530 MB
+   of filler one such pattern appears; the following byte became a NAL header of
+   type 27, which nothing defines and the depacketizer rejects. Keyframes used
+   the same seed for every publisher, so the same bad access unit arrived from
+   all 20 at once. The filler now keeps every byte non-zero and each publisher
+   salts its payloads, so one bad frame can no longer kill the room in lockstep.
+4. **A malformed payload killed the participant's whole session** — the one
+   product bug the harness found. The error in (3) comes back from
+   `poll_output`, and the SFU treated *any* `poll_output` error as
+   session-fatal: the publisher was disconnected, then reaped, and every
+   subscriber's route to it was dropped with it. One bad access unit took a
+   participant out of the room. That is survivable in a synthetic harness and
+   not survivable in production: a buggy or hostile client could empty a room
+   one frame at a time. `RtcError::Packet` (a depacketization failure on one
+   access unit) is now counted in `stats.parse_errors`, the frame is dropped,
+   and the session continues; everything else (ICE, DTLS, SRTP) still
+   disconnects. Regression test:
+   `a_malformed_video_payload_costs_one_frame_not_the_session` in
+   `crates/zoom-media/tests/enforcement.rs` — it fails on the old behaviour
+   (`parse_errors = 0`, then `publishers = 0`) and passes now.
+
+## 6. Honesty lists
+
+### (a) DONE AND VERIFIED
+
+- **20 participants on one media thread: 0.24 cores (0.24–0.29 over three runs),
+  144.6 Mbps egress, 31,739 pps, 0 loss, 6.89 Mbps/receiver delivered** against
+  the policy's 8.06 Mbps budget; the decision is 6 `h` + 13 `q` per subscriber,
+  the delivered mix averages ≈4 `h` (see §2 and §3.2).
+- **30 participants: 0.59 cores (0.53–0.67), 315.9 Mbps, 69,397 pps, 0 loss.**
+- **40 participants: 0.99 cores (0.97–0.99) — the ceiling — 428.8 Mbps,
+  100,231 pps, at most 0.015 % loss, but only 79–89 % of the offered frames
+  forwarded.**
+- **60 participants: the thread pins at 1.00 core, throughput falls to
+  289–321 Mbps, 16–29 % of nominal frames are forwarded, and 0–36 of the 120
+  sessions die.** Reported as a failure boundary.
+- **20 participants for 30 minutes: 0.232 cores flat (first 5 min 0.231, last 5
+  min 0.229), 150.5 Mbps egress, 0 RTP gaps in 59,024,185 datagrams, 0 sessions
+  lost, per-receiver frame counts within 0.07 %, RSS 345 → 349 MB.** §4.
+- **A malformed H.264 access unit costs one frame, not the session** — the
+  product fix from §5.4, with a test that fails on the old behaviour.
+- Egress-per-receiver is the policy's function of `top_h`, and the SFU reports
+  the budget it derived: 6 `h` + 13 `q` video + 19 audio = 8,058,000 bps at 20
+  participants, 6 + 33 + 39 = 13,698,000 bps at 40 — not a function of what the
+  publishers happened to send.
+- **SFU CPU is separated from generator CPU** by reading the `media` thread's
+  own `utime+stime`, not the process total.
+- Zeros that are real: `send_drops = 0`, `write_errors = 0`, `parse_errors = 0`,
+  `skips.write_err = 0`, and 0 RTP sequence gaps at 20 and 30 participants.
+
+### (b) IMPLEMENTED BUT UNVERIFIED / SIMPLIFIED
+
+- **Loopback only.** No NIC, no Wi-Fi, no MTU or checksum cost, no jitter, no
+  real congestion. Egress per thread will fall on a real path.
+- **The generator shares the machine with the SFU.** The 40-participant ceiling
+  is therefore a lower bound; the media thread pegging a core is the reason to
+  believe the SFU is the limit, not proof that an isolated SFU could not do
+  more.
+- **Synthetic payloads.** Correct RTP framing, no decodable picture, no real
+  encoder behaviour under loss (no bitrate adaptation, no reference-frame
+  collapse).
+- **Audio is a payload shape, not audio.** 80 B at 50 pps, and the generator's
+  own pacing holds it to ~43 pps while it is also driving video; the product's
+  real Opus mix at 20 participants is not measured.
+- **The delivered layer mix is q-heavier than the policy's plan**, because the
+  demote/probe cycle fires on this path: 1.4–1.65 demotions per subscriber in
+  60 s, each holding all 19 streams at `q` for `recover_hold = 10 s`, on top of
+  the 5 s re-ranking. The synthetic peers are not a real congestion signal (no
+  TWCC-driven ramp a browser would produce), so the *byte* rates and the CPU
+  cost are those of a ≈4-`h` mix. §2 gives the adjustment to the nominal 6-`h`
+  mix (~0.28 cores).
+- **The 60-participant point is contaminated**: in the two runs that reaped
+  sessions the generator itself also refused writes (14,320 and 21,191 failed
+  video writes) and the SFU's socket refused datagrams (11,378 and 7,261), so
+  those are *combined-overload* readings, not clean SFU numbers. The third run
+  refused nothing and lost nothing — it was merely starved (137k stalled frames,
+  29 % of nominal forwarded). Reported as a spread, not a point. Its delivery
+  ratios are also undefined wherever subscribers were reaped: a dead subscriber
+  takes its `per_sub` counters with it, which is why `video_delivered_frac` reads
+  132–152 % there and 99 % in the run that kept everyone.
+- **Single-run variance is real and it is in the table.** Three runs per point;
+  at 20 participants the media thread read 0.24 / 0.29 / 0.24 cores for the same
+  work, and at 60 the outcome ranged from 27 sessions reaped to none (the
+  surviving run paid 137k stalls instead). Every headline number is a median of
+  three, and the 30-minute soak is the one long sample — but a laptop's clock and
+  scheduler are part of the measurement, and a ±20 % band on CPU is honest.
+- **The 30-minute soak is short for a memory verdict.** RSS is flat to 4 MB over
+  the last 25 minutes, but a leak under ~10 MB/h would not show at this length.
+  The soak also has no membership churn: no joins, leaves or reconnects, so
+  per-session teardown under load is unmeasured.
+- **Layer policy is exercised but not stressed**: `rank_period = 5 s` gives
+  worst-case churn, but there is no audio-activity ranking, no pinning, and no
+  budget that varies per receiver.
+
+### (c) NOT DONE / BLOCKED
+
+- **Sharded media plane (ADR-0010)**: not tested, not built. This spike measures
+  the single thread the product ships.
+- **Real network paths, TURN/NAT traversal, TLS on signalling, Windows-native
+  execution, recording**: all still out of scope, as decided.
+- **A browser in the loop.** As in S5: no real Chrome encoder sends the rids, so
+  "a real encoder answers a rid-scoped PLI" remains unverified here. That is the
+  browser gate's job (`web/e2e/ridswitch.spec.ts`), not this harness's.
+
+## 7. Reproducing it
+
+```bash
+# in WSL2, from /mnt/c/Zoom-Rust/spikes/s6-load
+CARGO_TARGET_DIR=$HOME/zoomrs-target cargo build --release
+
+# the sweep (three 60 s runs per point; JSON lands in ~/s6-runs)
+for n in 20 30 40 60; do
+  for r in 1 2 3; do
+    $HOME/zoomrs-target/release/s6-load --peers $n --seconds 60 --out ~/s6-runs/$n-$r.json
+  done
+done
+
+# the soak (30 minutes at the shipped default size)
+$HOME/zoomrs-target/release/s6-load --peers 20 --seconds 1800 --out ~/s6-runs/soak-20.json
+```
+
+Every number in §2–§4 is a field of those JSON files — §2 and §3 report the
+median of three runs: `sfu.mbps_out`, `sfu.pps_out`,
+`cpu.media_thread_s / timing.run_s`, `gaps_total`, `delivery.*`,
+`sfu.per_sub[].budget_bps`. `memory.soak` is the 10 s RSS/CPU series.
+
+## 8. What a PASS here does and does not mean
+
+It means: the shipped single-thread SFU carries the product's 20-participant
+target at **0.24 of a core** with no measurable loss, still has real headroom at
+30, saturates at about **40 participants / ~100 kpps / ~429 Mbps**, and fails
+openly (unsent frames, reaped sessions) past that. It means the same 20-person
+meeting runs **30 minutes at the same 0.23 cores with zero gaps and zero lost
+sessions**, so the hour-long cost is the minute-long cost. It means the ADR-0010
+sharding decision is correctly deferred for a 20-person product and correctly
+required for a 100-person one.
+
+It does not mean: that any of this holds off loopback, that a real encoder
+behaves the same way at these loads, that memory is flat for hours on the
+strength of 30 minutes, or that 60 participants is a number the product should
+ever advertise on one thread.
