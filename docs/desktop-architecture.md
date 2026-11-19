@@ -1,7 +1,8 @@
 # Desktop client — architecture and milestone plan
 
-**Status:** M0 in progress. This file is the plan; [`adr/0023`](adr/0023-native-desktop-client.md)
-is the decision.
+**Status:** M0 done (commit `a547ce0`, gate PASS: 175 tests in each auth mode).
+M1 is next and has not started. This file is the plan;
+[`adr/0023`](adr/0023-native-desktop-client.md) is the decision.
 **Client:** `crates/zoom-desktop`, iced 0.14.0, WSL2/WSLg for development.
 **Server:** unchanged, except that wire types move to `crates/zoom-proto`.
 

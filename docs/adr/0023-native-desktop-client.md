@@ -65,6 +65,14 @@ member's `Cargo.toml`, builds the actual dependency graph and fails on a
 forbidden edge (see the test for the exact matrix). A rule that is only written
 down is a rule that drifts.
 
+Two notes on what the graph says *today*, so the document and the manifests
+agree. The arrows above are what each crate **may** use, not what it must: at M0
+`zoom-client-media` declares no dependency on `zoom-client-core`, because
+nothing travels on that edge yet — cargo warns on an unused dependency and the
+gate turns warnings into errors, so each arrow is drawn with the first code that
+crosses it. The wire crate's rule is the one strengthened from "in the diagram"
+to "exactly this": `serde` and `serde_json`, enforced as an allow-list.
+
 **Runtime shape:** no async runtime in the client. `zoom-client-core` is
 blocking (sockets on their own threads), `str0m` is sans-io, and iced already
 owns the main loop. The desktop app talks to the network through channels, so a
