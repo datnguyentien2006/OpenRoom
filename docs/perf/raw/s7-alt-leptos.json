@@ -1,0 +1,32 @@
+{
+  "label": "leptos",
+  "url": "http://127.0.0.1:50599/",
+  "mounted": true,
+  "interactions": {
+    "randomId": {
+      "value": "Meet-gzum#g58",
+      "shapeOk": true
+    },
+    "emptyNameError": {
+      "text": "Enter your name first.",
+      "matchesTs": true
+    },
+    "nameRoundtrip": true
+  },
+  "axe": {
+    "violations": [],
+    "incomplete": [],
+    "passCount": 21
+  },
+  "ax": {
+    "roles": {
+      "WebArea": 1,
+      "heading": 1,
+      "text": 4,
+      "textbox": 2,
+      "button": 2
+    },
+    "nodes": 10
+  },
+  "errors": []
+}
