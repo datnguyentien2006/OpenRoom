@@ -41,6 +41,9 @@ struct Cfg {
     /// How often the soak sampler writes a row. 10 s for a minute-long run,
     /// 60 s for the four-hour one.
     sample_secs: u64,
+    /// Append every sampler row here as it is taken, so a four-hour soak
+    /// survives an interrupted process with its series intact.
+    soak_jsonl: Option<String>,
 }
 
 struct Peer {
@@ -84,6 +87,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         sfu_cpu: None,
         gen_cpus: None,
         sample_secs: 10,
+        soak_jsonl: None,
     };
     let mut out_file: Option<String> = None;
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -102,6 +106,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "--sfu-cpu" => cfg.sfu_cpu = Some(val.parse()?),
             "--gen-cpus" => cfg.gen_cpus = Some(val),
             "--sample-secs" => cfg.sample_secs = val.parse()?,
+            "--soak-jsonl" => cfg.soak_jsonl = Some(val),
             "--out" => out_file = Some(val),
             other => return Err(format!("unknown argument: {other}").into()),
         }
@@ -212,6 +217,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let sampler = {
         let stop = stop.clone();
         let sfu = sfu.clone();
+        let soak_jsonl = cfg.soak_jsonl.clone();
         std::thread::spawn(move || {
             let mut rows: Vec<Value> = Vec::new();
             while !stop.load(Ordering::Relaxed) {
@@ -220,7 +226,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     break;
                 }
                 let s = sfu.stats();
-                rows.push(json!({
+                let row = json!({
                     "t_s": row_time(),
                     "rss_kb": rss_kb(),
                     "cpu_s": process_cpu_s(),
@@ -230,7 +236,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     "sfu_bytes_out": s.bytes_out,
                     "sfu_loop_iters": s.loop_iters,
                     "sfu_clients": s.clients,
-                }));
+                });
+                // The running series hits disk as it is taken, so a four-hour
+                // soak is not held hostage to the process reaching the end.
+                if let Some(path) = &soak_jsonl
+                    && let Ok(mut f) = std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(path)
+                    && let Ok(line) = serde_json::to_string(&row)
+                {
+                    use std::io::Write;
+                    let _ = writeln!(f, "{line}");
+                }
+                rows.push(row);
             }
             rows
         })
