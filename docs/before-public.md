@@ -44,6 +44,7 @@ an explicit decision, not a cleanup.
 | `docs/architecture.md` | `us.zoom.videomeetings` version, `com.zipow.*` / `us.zoom.*` class counts, evidence ids |
 | `docs/craft-anything-report.md` | The same, at length: class names such as `us.zoom.component.businessline.meeting.ZmMeetingService`, manifest components, permission list |
 | `docs/ui/apk-ui-study.md` | Abstract screen/state study of the studied app; the input to this UI |
+| `docs/project-memory.md` | The agent memory document: the studied app's package name and version, local paths (`C:\craft-anything`, `Zoom-APK/`), the private remote URL, and the HTTP route inventory |
 
 **Decision needed:** for a public repository, these read as a map of someone
 else's internals. The clean-room claim in `docs/ui/clean-room-audit.md`
