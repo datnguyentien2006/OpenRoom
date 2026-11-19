@@ -1,0 +1,19 @@
+[package]
+name = "s6-load"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+# Standalone like the other spikes: it is a measurement harness, not a product
+# crate, and it must not appear in `cargo test --workspace`.
+[workspace]
+
+[dependencies]
+zoom-media = { path = "../../crates/zoom-media" }
+str0m = { version = "0.15", default-features = false, features = ["openssl"] }
+socket2 = "0.5"
+serde_json = "1"
+tokio = { version = "1", features = ["rt", "sync"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
