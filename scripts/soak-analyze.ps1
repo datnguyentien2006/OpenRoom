@@ -10,11 +10,13 @@
         the sample interval means the machine slept or was suspended. The run is
         then marked **INVALID**, every jump is listed, and no leak verdict is
         given: a fit across a hole is a fit of a different experiment.
-      - **RSS** first/last/min/max, a least-squares fit over the whole run, and a
-        second fit after the warm-up. The warm-up is
-        `clamp(10% of the run, 10 min, 30 min)`, and for runs of 20 minutes or
+      - **RSS** first/last/min/max, a least-squares fit over the whole run, a
+        second fit after the warm-up, and a third over the last half. The warm-up
+        is `clamp(10% of the run, 10 min, 30 min)`, and for runs of 20 minutes or
         less it is the first quarter of the run. It is stated in the output, never
-        assumed silently.
+        assumed silently. The last-half fit is the warm-up-independent cross-check:
+        it cannot contain the fill phase, so a post-warm-up slope that the last
+        half does not share means the warm-up ended before steady state.
       - **CPU stability**: the media thread's cores per window (mean, p95, peak),
         the first five minutes against the last five, and any window where the
         SFU loop did not advance at all (a stall, as opposed to a slow window).
@@ -129,6 +131,10 @@ function Measure-Soak {
         PostPoints       = 0
         SlopePostMbH     = 0.0
         R2Post           = 0.0
+        LateFromSec      = 0.0
+        LatePoints       = 0
+        SlopeLateMbH     = 0.0
+        R2Late           = 0.0
         CpuMean          = 0.0
         CpuP95           = 0.0
         CpuPeak          = 0.0
@@ -221,6 +227,24 @@ function Measure-Soak {
         $fitPost = Get-Linreg -Xs $px -Ys $py
         $result.SlopePostMbH = $fitPost.slope * 3600.0 / 1024.0
         $result.R2Post = $fitPost.r2
+    }
+
+    # The last half, independent of the warm-up rule. A workload whose pools take
+    # longer to fill than the rule's clamp (a 4 h run gets a 24 min warm-up) puts
+    # its fill phase inside the post-warm-up window and inflates that slope; the
+    # last half cannot contain it. Both are reported, because neither alone is the
+    # truth: the rule is what the verdict uses, this is what it should not hide.
+    $lateFrom = $duration / 2.0
+    $result.LateFromSec = $lateFrom
+    $lx = @(); $ly = @()
+    for ($i = 0; $i -lt $rel.Count; $i++) {
+        if ($rel[$i] -ge $lateFrom) { $lx += $rel[$i]; $ly += $rss[$i] }
+    }
+    $result.LatePoints = $lx.Count
+    if ($lx.Count -ge 3) {
+        $fitLate = Get-Linreg -Xs $lx -Ys $ly
+        $result.SlopeLateMbH = $fitLate.slope * 3600.0 / 1024.0
+        $result.R2Late = $fitLate.r2
     }
 
     # -- CPU, throughput, stalls --------------------------------------------
@@ -390,6 +414,9 @@ function Invoke-SoakAnalyze {
     Add ("| RSS | first {0:N0} MB, last {1:N0} MB, min {2:N0}, max {3:N0} MB |" -f $m.FirstRssMb, $m.LastRssMb, $m.MinRssMb, $m.MaxRssMb)
     Add ("| RSS fit, whole run | {0:+0.0;-0.0} MB/h (R2 {1:N2}) |" -f $m.SlopeAllMbH, $m.R2All)
     Add ("| RSS fit, post-warm-up (t > {0:N0} s, {1} pts) | {2:+0.0;-0.0} MB/h (R2 {3:N2}) |" -f $m.WarmupSec, $m.PostPoints, $m.SlopePostMbH, $m.R2Post)
+    if ($m.LatePoints -ge 3) {
+        Add ("| RSS fit, last half (t > {0:N0} s, {1} pts) | {2:+0.0;-0.0} MB/h (R2 {3:N2}) |" -f $m.LateFromSec, $m.LatePoints, $m.SlopeLateMbH, $m.R2Late)
+    }
     Add ("| Media-thread CPU | {0:N3} cores mean, p95 {1:N3}, peak {2:N3} |" -f $m.CpuMean, $m.CpuP95, $m.CpuPeak)
     Add ("| CPU drift | first 5 min {0:N3}, last 5 min {1:N3} cores |" -f $m.CpuFirst5, $m.CpuLast5)
     Add ("| Egress | {0:N1} Mbps, {1:N0} pps |" -f $m.EgressMbps, $m.Pps)
@@ -422,6 +449,8 @@ function Invoke-SoakAnalyze {
     Add ""
     Add ("``warm-up = clamp(10% of the run, 10 min, 30 min)``; for a run of 20 min or less it is the first quarter. This run is {0:N1} min, so the warm-up is **{1:N0} s** and the post-warm-up fit uses {2} samples." -f ($m.DurationSec / 60.0), $m.WarmupSec, $m.PostPoints)
     Add ""
+    Add "The clamp is deliberately fixed so two runs can be compared, but it is a guess about when the process stops filling its pools. On a long run it is a small fraction of the series, so a fill phase that lasts longer than the warm-up stays inside the fitted window and pulls that slope up. The last-half fit is reported next to it for exactly that reason: it cannot contain the start, so if the two disagree, the run had not reached steady state when the warm-up ended."
+    Add ""
 
     Add "## Leak rule"
     Add ""
@@ -445,6 +474,9 @@ function Invoke-SoakAnalyze {
     if ($m.Valid) { Write-Host "soak: VALID" -ForegroundColor Green }
     else { Write-Host ("soak: INVALID - " + ($m.InvalidReasons -join "; ")) -ForegroundColor Red }
     Write-Host ("  post-warm-up RSS {0:+0.0;-0.0} MB/h (R2 {1:N2}) over {2} pts" -f $m.SlopePostMbH, $m.R2Post, $m.PostPoints)
+    if ($m.LatePoints -ge 3) {
+        Write-Host ("  last-half RSS   {0:+0.0;-0.0} MB/h (R2 {1:N2}) over {2} pts" -f $m.SlopeLateMbH, $m.R2Late, $m.LatePoints)
+    }
     Write-Host ("  {0}" -f $m.LeakVerdict)
     Write-Host ("  written: {0}" -f $OutPath)
     Write-Host ""
