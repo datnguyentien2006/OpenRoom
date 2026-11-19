@@ -141,6 +141,14 @@ icon set (ADR-0014). `esbuild` produces three artefacts — `main.js`, `main.css
 `index.html` — and `zoomd` serves them from `http.web_dir`. Total shipped size is
 **20.0 KB gzip** (measured by `npm run size`).
 
+**Where Rust stops.** The backend is Rust — the five crates in §2, ~13 000 lines,
+no `unsafe`, no non-Rust source. Two dependencies carry native code:
+`openssl-sys` links the **system** OpenSSL 3 (WebRTC DTLS via `str0m`) and `ring`
+compiles its own C and assembly (TLS via rustls). The browser bundle is
+TypeScript; Node, `esbuild` and Playwright are build and test tooling. The
+measured inventory is [`rust-inventory.md`](rust-inventory.md); it is the only
+place allowed to state the dependency numbers.
+
 Screens: sign-in (`screens/auth`), home with start/join (`screens/home`), a real
 pre-join step with preview and device choice (`screens/prejoin`), the meeting
 (`screens/room`), and settings (`screens/settings`) — the screen set the UI study
@@ -170,10 +178,11 @@ These are scope decisions, not omissions by accident:
 
 ## 8. Verification
 
-- **38 Rust tests**, `cargo test --workspace`, all green: domain rules and room
-  lifecycle (`zoom-domain`, 13), authentication, plans, rooms and hub fan-out
-  (`zoom-app`, 23), and two HTTP smoke tests that drive the real router
-  (`zoom-http`, 2).
+- **130 Rust tests per auth mode** (260 runs, `cargo test --workspace`, `passed=130
+  failed=0` in each of `ZR_AUTH_MODE=anonymous` and `ZR_AUTH_MODE=accounts`,
+  per `perf/gate-latest.txt`): domain rules and room lifecycle, authentication,
+  plans, rooms and hub fan-out, the media plane, and HTTP smoke tests that drive
+  the real router.
 - **Browser gates** in real Chrome with fake media devices
   (`scripts/e2e.ps1`, spec files in `web/e2e/`): two participants both encoding
   two simulcast rids and decoding each other's video; forced `q`↔`h` switches

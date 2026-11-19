@@ -34,6 +34,10 @@ and screen maps back to that evidence is in
 
 ## Build
 
+Prerequisites: a Rust toolchain, Node 20+, a C compiler, and OpenSSL 3 development
+headers (`libssl-dev` / `openssl-devel`) — `str0m` links the system OpenSSL for
+WebRTC DTLS. No cmake and no vendored OpenSSL are needed.
+
 ```sh
 cargo build --release          # server → target/release/zoomd
 cd web
@@ -45,6 +49,14 @@ The UI build is `esbuild` + TypeScript, no framework (ADR-0013); it also writes
 `web/src/identity.gen.ts` from `IDENTITY.toml`. `npm run typecheck` builds and
 then type-checks; `npm run size` prints the shipped bytes (currently **19.8 KB
 gzip**).
+
+**What is actually Rust.** Our backend code is Rust: five crates, ~13 000 lines,
+no `unsafe` and no non-Rust source. Its dependencies include two crates that
+bring native code — `openssl-sys`, which links the **system** OpenSSL 3 for
+WebRTC DTLS, and `ring`, which compiles its own C and assembly for TLS. The
+browser UI is TypeScript in `web/`; `esbuild` and Node are build and test
+tooling only. The measured inventory, including the numbers and the commands
+that produce them, is [`docs/rust-inventory.md`](docs/rust-inventory.md).
 
 On this repository's dev machine the release build and the browser gates run
 under WSL2 — see [`docs/network/second-device.md`](docs/network/second-device.md)
