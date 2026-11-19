@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 use leg::{Leg, h264_frame, opus_frame};
 use serde_json::{Value, json};
 use str0m::media::MediaKind;
-use zoom_media::sfu::{Config, Role, spawn};
+use zoom_media::sfu::{Config, MediaHandle, Role, spawn};
 
 #[derive(Clone)]
 struct Cfg {
@@ -44,6 +44,22 @@ struct Cfg {
     /// Append every sampler row here as it is taken, so a four-hour soak
     /// survives an interrupted process with its series intact.
     soak_jsonl: Option<String>,
+    /// Rooms to distribute the peers over. Labels are `r{room}p{n}` and a
+    /// subscriber wants only the peers of its own room; all rooms share one
+    /// `Sfu`, which is the product's shape (rooms are an app concept, the
+    /// media plane is label-based).
+    rooms: usize,
+    /// Churn: every N seconds one seat leaves and rejoins under a new label
+    /// while its room's other seats renegotiate their subscriber leg, and
+    /// every third tick a seat reconnects only its publisher transport.
+    /// 0 = steady state.
+    churn_secs: u64,
+    /// Publish into a running product instead of an in-process SFU:
+    /// `--api-base http://host:port --room-id <id>`. The harness joins each
+    /// publisher over `POST /api/rooms/{id}/join`, so the SFU sees real
+    /// participants and a browser in the same room subscribes to them.
+    api_base: Option<String>,
+    room_id: Option<String>,
 }
 
 struct Peer {
@@ -52,8 +68,25 @@ struct Peer {
     sub_leg: Leg,
 }
 
+/// What the churn controller asks one seat to do. Every variant carries the
+/// room's current roster, because a renegotiated subscriber leg has to name
+/// the labels it wants at offer time.
+enum Cmd {
+    /// The seat left and rejoined: new label, both legs, new room roster.
+    Relabel {
+        new_label: String,
+        roster: Vec<String>,
+    },
+    /// Somebody else joined: replace the subscriber leg only.
+    Resub { roster: Vec<String> },
+    /// Publisher transport reconnect: replace the publisher leg only.
+    Repub { roster: Vec<String> },
+}
+
 struct PeerOut {
     label: String,
+    churns: u64,
+    reconnects: u64,
     connected: bool,
     frames: u64,
     video_frames: u64,
@@ -88,6 +121,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         gen_cpus: None,
         sample_secs: 10,
         soak_jsonl: None,
+        rooms: 1,
+        churn_secs: 0,
+        api_base: None,
+        room_id: None,
     };
     let mut out_file: Option<String> = None;
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -107,6 +144,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "--gen-cpus" => cfg.gen_cpus = Some(val),
             "--sample-secs" => cfg.sample_secs = val.parse()?,
             "--soak-jsonl" => cfg.soak_jsonl = Some(val),
+            "--rooms" => cfg.rooms = val.parse()?,
+            "--churn-secs" => cfg.churn_secs = val.parse()?,
+            "--api-base" => cfg.api_base = Some(val),
+            "--room-id" => cfg.room_id = Some(val),
             "--out" => out_file = Some(val),
             other => return Err(format!("unknown argument: {other}").into()),
         }
@@ -135,6 +176,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         pin_current(cpus)?;
     }
 
+    // Publish into a running product: the whole in-process path below is
+    // bypassed, because the SFU we would measure is the product's, not ours.
+    if cfg.api_base.is_some() {
+        return run_api_publishers(&cfg);
+    }
+
     let advertise: std::net::SocketAddr = format!("127.0.0.1:{}", cfg.port).parse()?;
     let sfu = std::sync::Arc::new(spawn(advertise, cfg.port, Config::default())?);
     if let Some(cpu) = cfg.sfu_cpu {
@@ -142,15 +189,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let rt = tokio::runtime::Builder::new_current_thread().build()?;
 
-    let labels: Vec<String> = (0..cfg.peers).map(|n| format!("p{n:03}")).collect();
-    if labels.len() < 2 {
-        return Err("a load test needs at least two participants".into());
+    let rooms = cfg.rooms.max(1);
+    let per_room = cfg.peers;
+    if per_room < 2 {
+        return Err("a load test needs at least two participants per room".into());
     }
+    let labels: Vec<String> = (0..rooms)
+        .flat_map(|r| (0..per_room).map(move |n| format!("r{r}p{n:03}")))
+        .collect();
     let t0 = Instant::now();
 
     // Every publisher first: a subscriber's routes are built from the
     // publishers' labels, and the SFU resolves them when the sub offer lands.
-    let mut pubs: Vec<Leg> = Vec::with_capacity(cfg.peers);
+    let mut pubs: Vec<Leg> = Vec::with_capacity(labels.len());
     for label in &labels {
         let (mut pub_leg, offer, pending) = Leg::publisher()?;
         let answer = rt
@@ -161,10 +212,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let signalling_s = t0.elapsed().as_secs_f64();
 
-    // Then one subscriber per peer, wanting every other participant in order.
-    let mut peers: Vec<Peer> = Vec::with_capacity(cfg.peers);
+    // Then one subscriber per peer, wanting every other participant of its
+    // own room in order. Across rooms the streams are unrelated, so a
+    // subscriber that pulled all 39 would measure a topology nobody uses.
+    let room_slice = |idx: usize| -> Vec<String> {
+        let r = idx / per_room;
+        labels[r * per_room..(r + 1) * per_room].to_vec()
+    };
+    let mut peers: Vec<Peer> = Vec::with_capacity(labels.len());
     for (idx, label) in labels.iter().enumerate() {
-        let wanted: Vec<String> = labels.iter().filter(|l| *l != label).cloned().collect();
+        let wanted: Vec<String> = room_slice(idx).into_iter().filter(|l| l != label).collect();
         let (mut sub_leg, offer, pending) = Leg::subscriber(wanted.len())?;
         let answer = rt
             .block_on(sfu.accept(offer, Role::Sub, label.clone(), wanted))
@@ -200,14 +257,86 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let media0 = thread_cpu_ticks("media").unwrap_or(0.0);
     let cpu0 = process_cpu_s();
+    let fds0 = count_dir("/proc/self/fd");
+    let threads0 = count_dir("/proc/self/task");
 
     let stop = Arc::new(AtomicBool::new(false));
     let start = Instant::now();
     let mut handles = Vec::new();
-    for peer in peers {
+    // One command channel per seat, so the churn controller can ask a single
+    // participant to leave, rejoin, or reconnect only its publisher without
+    // touching the others.
+    let mut txs: Vec<std::sync::mpsc::Sender<Cmd>> = Vec::with_capacity(peers.len());
+    let mut rxs: Vec<std::sync::mpsc::Receiver<Cmd>> = Vec::with_capacity(peers.len());
+    for _ in 0..peers.len() {
+        let (tx, rx) = std::sync::mpsc::channel::<Cmd>();
+        txs.push(tx);
+        rxs.push(rx);
+    }
+    let churn_on = cfg.churn_secs > 0;
+    for (peer, rx) in peers.into_iter().zip(rxs.into_iter()) {
         let stop = stop.clone();
         let cfg = cfg.clone();
-        handles.push(std::thread::spawn(move || run_peer(peer, cfg, start, stop)));
+        let handle = sfu.clone();
+        let rx = if churn_on { Some(rx) } else { None };
+        handles.push(std::thread::spawn(move || {
+            run_peer(peer, cfg, start, stop, (*handle).clone(), rx)
+        }));
+    }
+
+    // The churn controller owns the roster: it is the only thing that changes
+    // labels, so every seat's view of the room comes from here.
+    if churn_on {
+        let stop = stop.clone();
+        let mut rosters: Vec<Vec<String>> = (0..rooms)
+            .map(|r| labels[r * per_room..(r + 1) * per_room].to_vec())
+            .collect();
+        let txs = txs.clone();
+        let churn_secs = cfg.churn_secs;
+        std::thread::spawn(move || {
+            let mut tick: u64 = 0;
+            loop {
+                std::thread::sleep(Duration::from_secs(churn_secs));
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                tick += 1;
+                let r = (tick as usize - 1) % rooms;
+                let base = r * per_room;
+                if tick % 3 == 0 {
+                    // Publisher transport reconnect: same seat, same label,
+                    // new socket. The subscriber leg and its routes stay up.
+                    let seat = base + (tick as usize / 3) % per_room;
+                    let _ = txs[seat].send(Cmd::Repub {
+                        roster: rosters[r].clone(),
+                    });
+                } else {
+                    let seat_in_room = (tick as usize) % per_room;
+                    let seat = base + seat_in_room;
+                    let old = rosters[r][seat_in_room].clone();
+                    let new_label = format!("r{r}p{seat_in_room:03}c{tick}");
+                    rosters[r][seat_in_room] = new_label.clone();
+                    let roster = rosters[r].clone();
+                    let _ = txs[seat].send(Cmd::Relabel {
+                        new_label,
+                        roster: roster.clone(),
+                    });
+                    // Every other seat in the room has to renegotiate its
+                    // subscriber leg to see the newcomer: `wanted` is fixed at
+                    // offer time, so a join is a room-wide renegotiation. The
+                    // old label is dropped here so the roster the others are
+                    // given never names a seat that no longer exists.
+                    let _ = old;
+                    for (i, tx) in txs.iter().enumerate().skip(base).take(per_room) {
+                        if i != seat {
+                            let _ = tx.send(Cmd::Resub {
+                                roster: roster.clone(),
+                            });
+                        }
+                    }
+                }
+            }
+        });
     }
 
     // Soak sampling: one row every 10 s, so a leak or a drift shows as a trend
@@ -236,6 +365,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     "sfu_bytes_out": s.bytes_out,
                     "sfu_loop_iters": s.loop_iters,
                     "sfu_clients": s.clients,
+                    "sfu_sessions_created": s.sessions_created,
+                    "sfu_sessions_closed": s.sessions_closed,
+                    "sfu_stale_routes": s.stale_routes,
                 });
                 // The running series hits disk as it is taken, so a four-hour
                 // soak is not held hostage to the process reaching the end.
@@ -264,9 +396,44 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let soak = sampler.join().unwrap_or_default();
     let elapsed = start.elapsed().as_secs_f64();
+
+    // Teardown probe. Every seat is dropped through the media thread rather
+    // than left to an ICE timeout, then the reap pass gets a moment: whatever
+    // is still there afterwards is a session or a route that outlived its
+    // participant, which is the leak a churn test is looking for.
+    let fds_stop = count_dir("/proc/self/fd");
+    let live = sfu.stats();
+    for l in live
+        .per_pub
+        .iter()
+        .map(|p| p.label.clone())
+        .chain(live.per_sub.iter().map(|s| s.label.clone()))
+    {
+        sfu.drop_label(&l);
+    }
+    std::thread::sleep(Duration::from_millis(1_500));
+    let after = sfu.stats();
+    let fds1 = count_dir("/proc/self/fd");
+    let threads1 = count_dir("/proc/self/task");
+
     let cpu_run_s = process_cpu_s() - cpu0;
     let media_run_s = thread_cpu_ticks("media").unwrap_or(0.0) - media0;
     let stats = sfu.stats();
+    let teardown = json!({
+        "clients_after": after.clients,
+        "publishers_after": after.publishers,
+        "subscribers_after": after.subscribers,
+        "stale_routes_after": after.stale_routes,
+        "sessions_created": after.sessions_created,
+        "sessions_closed": after.sessions_closed,
+        "clean": after.clients == 0 && after.stale_routes == 0
+            && after.sessions_created == after.sessions_closed,
+        "fds_start": fds0,
+        "fds_at_stop": fds_stop,
+        "fds_end": fds1,
+        "threads_start": threads0,
+        "threads_end": threads1,
+    });
 
     let frames: Vec<u64> = outs.iter().map(|o| o.frames).collect();
     let firsts: Vec<f64> = outs.iter().filter_map(|o| o.first_frame_ms).collect();
@@ -291,7 +458,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map(|a| a.iter().filter_map(|v| v["sent_audio"].as_u64()).sum())
         .unwrap_or(0);
     let sfu_datagrams: u64 = stats_json["datagrams_out"].as_u64().unwrap_or(0);
-    let expected_video = (cfg.peers * cfg.peers.saturating_sub(1)) as u64 * cfg.fps * cfg.seconds;
+    let expected_video =
+        (per_room * per_room.saturating_sub(1)) as u64 * rooms as u64 * cfg.fps * cfg.seconds;
 
     // Second denominator: what the generator actually wrote, not what 30 fps
     // over the wall-clock window says it should have written. Each iteration
@@ -301,7 +469,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // forward (the layer-switch keyframe gate).
     let writes_ok: u64 = outs.iter().map(|o| o.video_writes_ok).sum();
     let written_frames = writes_ok / 2;
-    let expected_from_writes = written_frames * cfg.peers.saturating_sub(1) as u64;
+    let expected_from_writes = written_frames * per_room.saturating_sub(1) as u64;
     let lost_to_switching = expected_from_writes.saturating_sub(sfu_video);
     let switches = stats_json["switches_total"].as_u64().unwrap_or(0);
     let switch_gap_ms = if switches > 0 {
@@ -313,6 +481,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let summary = json!({
         "config": {
             "peers": cfg.peers,
+            "peers_per_room": per_room,
+            "rooms": rooms,
+            "total_peers": labels.len(),
             "seconds": cfg.seconds,
             "fps": cfg.fps,
             "low_bps": cfg.low_bps,
@@ -378,6 +549,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "media_thread_share": if cpu_run_s > 0.0 { media_run_s / cpu_run_s } else { 0.0 },
         },
         "memory": { "rss_kb": rss_kb(), "soak": soak },
+        "teardown": teardown,
+        "churn": {
+            "enabled": churn_on,
+            "interval_s": cfg.churn_secs,
+            "relabels": outs.iter().map(|o| o.churns).sum::<u64>(),
+            "publisher_reconnects": outs.iter().map(|o| o.reconnects).sum::<u64>(),
+        },
         "sfu": stats,
         "per_peer": outs.iter().map(|o| json!({
             "label": o.label,
@@ -408,6 +586,206 @@ fn avg(v: &[f64]) -> f64 {
     }
 }
 
+fn count_dir(path: &str) -> usize {
+    std::fs::read_dir(path).map(|d| d.count()).unwrap_or(0)
+}
+
+/// One JSON request. The harness is a local instrument: plain HTTP to the
+/// product on the same machine or across the WSL boundary, bearer token in,
+/// JSON out.
+fn http_json(
+    url: &str,
+    method: &str,
+    token: Option<&str>,
+    body: Option<&serde_json::Value>,
+) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+    let mut req = if method == "POST" {
+        ureq::post(url)
+    } else {
+        ureq::get(url)
+    };
+    if let Some(t) = token {
+        req = req.set("Authorization", &format!("Bearer {t}"));
+    }
+    let resp = match body {
+        Some(b) => req.send_json(b.clone()),
+        None => req.call(),
+    };
+    match resp {
+        Ok(r) => Ok(r.into_json::<serde_json::Value>()?),
+        Err(ureq::Error::Status(code, r)) => {
+            let text = r.into_string().unwrap_or_default();
+            Err(format!("HTTP {code} from {url}: {text}").into())
+        }
+        Err(e) => Err(format!("{url}: {e}").into()),
+    }
+}
+
+/// Publish into a running product, one joined participant per publisher.
+///
+/// This is the mode a browser measurement needs: the SFU must see real
+/// members of the room, because the server derives a subscriber's `wanted`
+/// list from the roster, and a browser can only subscribe to labels the roster
+/// names. Nothing here subscribes or decodes.
+fn run_api_publishers(cfg: &Cfg) -> Result<(), Box<dyn std::error::Error>> {
+    let base = cfg
+        .api_base
+        .as_deref()
+        .ok_or("--api-base is required")?
+        .trim_end_matches('/')
+        .to_string();
+    let room = cfg
+        .room_id
+        .as_deref()
+        .ok_or("--room-id is required with --api-base")?;
+    let n = cfg.peers;
+    let stop = Arc::new(AtomicBool::new(false));
+    let start = Instant::now();
+    let mut handles = Vec::with_capacity(n);
+    let mut labels = Vec::with_capacity(n);
+    for i in 0..n {
+        let name = format!("synth-{i:02}");
+        let joined = http_json(
+            &format!("{base}/api/rooms/{room}/join"),
+            "POST",
+            None,
+            Some(&json!({ "display_name": name, "passcode": "" })),
+        )?;
+        let token = joined["token"]
+            .as_str()
+            .ok_or("join returned no token")?
+            .to_string();
+        let label = joined["participant_id"]
+            .as_str()
+            .ok_or("join returned no participant_id")?
+            .to_string();
+        let (mut leg, offer, pending) = Leg::publisher()?;
+        let body = json!({ "kind": "pub", "sdp": serde_json::to_value(&offer)? });
+        let answer = http_json(
+            &format!("{base}/api/rooms/{room}/offer"),
+            "POST",
+            Some(&token),
+            Some(&body),
+        )?;
+        let answer: str0m::change::SdpAnswer = serde_json::from_value(answer)?;
+        leg.accept(pending, answer)?;
+        labels.push(label.clone());
+        let stop = stop.clone();
+        let cfg = cfg.clone();
+        handles.push(std::thread::spawn(move || {
+            run_publisher(leg, cfg, start, stop, label)
+        }));
+    }
+    // Let ICE settle before the clock starts, so the browser is not asked to
+    // measure a first minute of handshakes.
+    std::thread::sleep(Duration::from_secs(2));
+    eprintln!(
+        "{n} publishers joined room {room}; running {} s",
+        cfg.seconds
+    );
+    std::thread::sleep(Duration::from_secs(cfg.seconds));
+    stop.store(true, Ordering::Relaxed);
+    let mut writes_ok = 0u64;
+    let mut writes_fail = 0u64;
+    let mut connected = 0usize;
+    for h in handles {
+        let (ok, fail, up) = h.join().expect("publisher thread panicked");
+        writes_ok += ok;
+        writes_fail += fail;
+        connected += up as usize;
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&json!({
+            "mode": "api-publishers",
+            "api_base": base,
+            "room": room,
+            "publishers": n,
+            "labels": labels,
+            "connected": connected,
+            "run_s": start.elapsed().as_secs_f64(),
+            "video_writes_ok": writes_ok,
+            "video_writes_fail": writes_fail,
+            "rss_kb": rss_kb(),
+            "cpu_s": process_cpu_s(),
+        }))?
+    );
+    Ok(())
+}
+
+/// One publisher against an external SFU: same frame pattern as the in-process
+/// peers, no subscriber leg.
+fn run_publisher(
+    mut leg: Leg,
+    cfg: Cfg,
+    start: Instant,
+    stop: Arc<AtomicBool>,
+    label: String,
+) -> (u64, u64, bool) {
+    let mut buf = vec![0u8; 2048];
+    let period = Duration::from_secs_f64(1.0 / cfg.fps as f64);
+    let audio_period = Duration::from_millis(20);
+    let q = str0m::media::Rid::from("q");
+    let h = str0m::media::Rid::from("h");
+    let q_bytes = (cfg.low_bps as f64 / 8.0 / cfg.fps as f64) as usize;
+    let h_bytes = (cfg.high_bps as f64 / 8.0 / cfg.fps as f64) as usize;
+    let salt = label.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
+        (h ^ b as u64).wrapping_mul(0x100_0000_01b3)
+    });
+    let mut next_video = Instant::now();
+    let mut next_audio = Instant::now();
+    let mut last_idr = start - Duration::from_secs(10);
+    let mut vseq = 0u64;
+    let mut aseq = 0u64;
+    let mut ok = 0u64;
+    let mut fail = 0u64;
+    while !stop.load(Ordering::Relaxed) {
+        let now = Instant::now();
+        if now >= next_video {
+            let elapsed = start.elapsed();
+            let kf =
+                leg.keyframe_requested || now.duration_since(last_idr) >= Duration::from_secs(2);
+            if kf {
+                last_idr = now;
+            }
+            leg.keyframe_requested = false;
+            for (bytes, rid) in [(q_bytes, Some(q)), (h_bytes, Some(h))] {
+                if leg.write_frame(
+                    MediaKind::Video,
+                    elapsed,
+                    h264_frame(vseq, bytes, kf, salt),
+                    rid,
+                ) {
+                    ok += 1;
+                } else {
+                    fail += 1;
+                }
+            }
+            vseq += 1;
+            next_video += period;
+            if next_video < now {
+                next_video = now + period;
+            }
+        }
+        if now >= next_audio {
+            leg.write_frame(
+                MediaKind::Audio,
+                start.elapsed(),
+                opus_frame(aseq, cfg.audio_bytes, salt),
+                None,
+            );
+            aseq += 1;
+            next_audio += audio_period;
+            if next_audio < now {
+                next_audio = now + audio_period;
+            }
+        }
+        leg.pump(&mut buf, Duration::from_millis(1));
+    }
+    (ok, fail, leg.connected)
+}
+
 fn row_time() -> f64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -415,7 +793,14 @@ fn row_time() -> f64 {
         .unwrap_or(0.0)
 }
 
-fn run_peer(mut p: Peer, cfg: Cfg, start: Instant, stop: Arc<AtomicBool>) -> PeerOut {
+fn run_peer(
+    mut p: Peer,
+    cfg: Cfg,
+    start: Instant,
+    stop: Arc<AtomicBool>,
+    handle: MediaHandle,
+    rx: Option<std::sync::mpsc::Receiver<Cmd>>,
+) -> PeerOut {
     let mut buf = vec![0u8; 2048];
     let period = Duration::from_secs_f64(1.0 / cfg.fps as f64);
     // Opus frames are 20 ms, so audio runs at 50 pps independently of video.
@@ -437,8 +822,28 @@ fn run_peer(mut p: Peer, cfg: Cfg, start: Instant, stop: Arc<AtomicBool>) -> Pee
     let salt = p.label.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
         (h ^ b as u64).wrapping_mul(0x100_0000_01b3)
     });
+    let mut label = p.label.clone();
+    let mut churns = 0u64;
+    let mut reconnects = 0u64;
+    // Only churn seats pay for a runtime; the steady path never builds one.
+    let mut thread_rt: Option<tokio::runtime::Runtime> = None;
 
     while !stop.load(Ordering::Relaxed) {
+        if let Some(rx) = &rx {
+            while let Ok(cmd) = rx.try_recv() {
+                let rt = thread_rt.get_or_insert_with(|| {
+                    tokio::runtime::Builder::new_current_thread()
+                        .build()
+                        .expect("churn thread runtime")
+                });
+                match renegotiate(&handle, rt, &mut p, cmd, &mut label) {
+                    Ok(Touch::Both) => churns += 1,
+                    Ok(Touch::Pub) => reconnects += 1,
+                    Ok(Touch::Sub) => {}
+                    Err(e) => eprintln!("{label}: renegotiation failed: {e}"),
+                }
+            }
+        }
         let now = Instant::now();
         if now >= next_video {
             let elapsed = start.elapsed();
@@ -489,7 +894,9 @@ fn run_peer(mut p: Peer, cfg: Cfg, start: Instant, stop: Arc<AtomicBool>) -> Pee
     }
 
     PeerOut {
-        label: p.label.clone(),
+        label,
+        churns,
+        reconnects,
         connected: p.sub_leg.connected,
         frames: p.sub_leg.frames,
         video_frames: p.sub_leg.video_frames,
@@ -504,6 +911,67 @@ fn run_peer(mut p: Peer, cfg: Cfg, start: Instant, stop: Arc<AtomicBool>) -> Pee
             .first_frame_at
             .map(|t| (t.duration_since(start).as_secs_f64() * 1000.0 * 1000.0).round() / 1000.0),
     }
+}
+
+/// Which legs a renegotiation replaced.
+enum Touch {
+    Both,
+    Pub,
+    Sub,
+}
+
+/// Re-negotiate one seat while the rest of the room keeps running. The new
+/// session is offered first and swapped in only if the SFU accepts it, so a
+/// refused renegotiation costs one lost stream, not the seat.
+fn renegotiate(
+    handle: &MediaHandle,
+    rt: &tokio::runtime::Runtime,
+    p: &mut Peer,
+    cmd: Cmd,
+    label: &mut String,
+) -> Result<Touch, String> {
+    let (new_label, roster, touch) = match cmd {
+        Cmd::Relabel { new_label, roster } => (new_label, roster, Touch::Both),
+        Cmd::Resub { roster } => (label.clone(), roster, Touch::Sub),
+        Cmd::Repub { roster } => (label.clone(), roster, Touch::Pub),
+    };
+    let wanted: Vec<String> = roster
+        .iter()
+        .filter(|l| **l != new_label)
+        .cloned()
+        .collect();
+    let same_label_pub = matches!(touch, Touch::Both | Touch::Pub) && new_label == *label;
+    // A publisher reconnect keeps its label, and the SFU resolves routes by
+    // label, so the old session must be gone before the new one lands.
+    if same_label_pub {
+        p.pub_leg.rtc.disconnect();
+    }
+    let mut new_pub = None;
+    if matches!(touch, Touch::Both | Touch::Pub) {
+        let (mut leg, offer, pending) = Leg::publisher()?;
+        let answer = rt.block_on(handle.accept(offer, Role::Pub, new_label.clone(), vec![]))?;
+        leg.accept(pending, answer)?;
+        new_pub = Some(leg);
+    }
+    let mut new_sub = None;
+    if matches!(touch, Touch::Both | Touch::Sub) {
+        let (mut leg, offer, pending) = Leg::subscriber(wanted.len())?;
+        let answer = rt.block_on(handle.accept(offer, Role::Sub, new_label.clone(), wanted))?;
+        leg.accept(pending, answer)?;
+        new_sub = Some(leg);
+    }
+    if let Some(pub_leg) = new_pub {
+        if !same_label_pub {
+            p.pub_leg.rtc.disconnect();
+        }
+        p.pub_leg = pub_leg;
+    }
+    if let Some(sub_leg) = new_sub {
+        p.sub_leg.rtc.disconnect();
+        p.sub_leg = sub_leg;
+    }
+    *label = new_label;
+    Ok(touch)
 }
 
 /// "0", "1-15", "0,2,4-7" -> the CPU list. Sorted and deduplicated so the
