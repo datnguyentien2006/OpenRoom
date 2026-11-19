@@ -1,0 +1,61 @@
+Rune rev: 4adb0518d49df48db58f21b0dc635c9f8eb02480
+Rune date: 2026-11-18 21:23:25 -0600
+Generated: 2026-11-19T05:12:39Z
+
+===== cargo deny check licenses =====
+     │   │   └── rune-spell v0.0.1
+     │   │       └── rune v0.0.1 (*)
+     │   ├── wgpu v30.0.2 (*)
+     │   ├── wgpu-core v30.0.2 (*)
+     │   └── wgpu-hal v30.0.1 (*)
+     └── spellbook v0.4.2 (*)
+error[rejected]: failed to satisfy license requirements
+   ┌─ /home/usertiendat/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/slotmap-1.1.1/Cargo.toml:38:12
+   │
+38 │ license = "Zlib"
+   │            ━━━━
+   │            │
+   │            rejected: license is not explicitly allowed
+   │
+   ├ Zlib - zlib License:
+   ├   - OSI approved
+   ├   - FSF Free/Libre
+   ├ slotmap v1.1.1
+     └── taffy v0.15.1
+         ├── rune v0.0.1
+         │   └── s7-rune-app v0.1.0
+         └── rune-taffy v0.0.1
+             └── rune v0.0.1 (*)
+error[rejected]: failed to satisfy license requirements
+   ┌─ /home/usertiendat/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/spellbook-0.4.2/Cargo.toml:30:12
+   │
+30 │ license = "MPL-2.0"
+   │            ━━━━━━━
+   │            │
+   │            rejected: license is not explicitly allowed
+   │
+   ├ MPL-2.0 - Mozilla Public License 2.0:
+   ├   - OSI approved
+   ├   - FSF Free/Libre
+   ├   - Copyleft
+   ├ spellbook v0.4.2
+     └── rune-spell v0.0.1
+         └── rune v0.0.1
+             └── s7-rune-app v0.1.0
+licenses FAILED
+
+===== cargo deny check bans sources advisories =====
+          ├── same-file v1.0.6
+          │   └── walkdir v2.5.0
+          │       └── (build) jni v0.22.4
+          │           └── android-activity v0.6.1
+          │               └── winit v0.30.13 (*)
+          └── walkdir v2.5.0 (*)
+
+advisories ok, bans ok, sources ok
+
+===== cargo audit =====
+    Fetching advisory database from `https://github.com/RustSec/advisory-db.git`
+      Loaded 1533 security advisories (from /home/usertiendat/.cargo/advisory-db)
+    Updating crates.io index
+    Scanning Cargo.lock for vulnerabilities (359 crate dependencies)

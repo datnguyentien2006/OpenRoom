@@ -21,6 +21,7 @@ crate docs already cite).
 | [0018](0018-host-mute-mode.md) | A host mute is per-meeting: allow self-unmute by default, strict on request | accepted |
 | [0019](0019-anonymous-identity-and-host-chosen-ids.md) | Identity is a participant credential; the host chooses the room ID; anonymous by default | accepted |
 | [0020](0020-deployment-limits.md) | Deployment limits: live-room ceiling, idle release, per-address attempt windows | accepted |
+| [0021](0021-rune-canvas-web-frontend.md) | Rune WebGPU-canvas frontend: NO-GO, keep the DOM | proposed (evidence: S7) |
 
 Evidence: the SFU numbers behind 0009 are in
 [`../perf/s1-sfu-spike.md`](../perf/s1-sfu-spike.md); the per-packet cost and the
@@ -29,4 +30,6 @@ single-thread ceiling behind 0010 are in
 behind the 0001/0002 proposals is in
 [`../perf/w0-preflight.md`](../perf/w0-preflight.md); the WASM-vs-JS UI numbers
 behind 0013 are in [`../perf/s2-ui.md`](../perf/s2-ui.md); the screen structure
-0002 and 0013 assume is in [`../ui/apk-ui-study.md`](../ui/apk-ui-study.md).
+0002 and 0013 assume is in [`../ui/apk-ui-study.md`](../ui/apk-ui-study.md); the
+canvas-frontend numbers behind 0021 are in
+[`../perf/s7-rune.md`](../perf/s7-rune.md).

@@ -1,0 +1,649 @@
+{
+ "url": "http://127.0.0.1:63496/",
+ "args": [
+  "--enable-unsafe-webgpu",
+  "--enable-unsafe-swiftshader",
+  "--ignore-gpu-blocklist",
+  "--use-angle=default"
+ ],
+ "gpu": {
+  "canWebGpu": true,
+  "webgl2": true,
+  "adapter": {
+   "vendor": "intel",
+   "architecture": "gen-12lp",
+   "device": "",
+   "description": "",
+   "isFallback": null,
+   "maxTexture2D": 16384,
+   "features": [
+    "depth32float-stencil8",
+    "rg11b10ufloat-renderable",
+    "bgra8unorm-storage",
+    "texture-formats-tier1",
+    "chromium-experimental-multi-draw-indirect",
+    "texture-compression-bc",
+    "dual-source-blending",
+    "core-features-and-limits"
+   ]
+  }
+ },
+ "load": {
+  "wallMs": 1049,
+  "paints": [
+   [
+    "first-paint",
+    364
+   ],
+   [
+    "first-contentful-paint",
+    364
+   ]
+  ],
+  "navigation": {
+   "dcl": 66,
+   "load": 67
+  },
+  "firstSubmitMs": 1042
+ },
+ "frames": {
+  "idle": {
+   "rafs": 0,
+   "submits": 0
+  },
+  "firstFrame": {
+   "rafsToFirstSubmit": 102,
+   "firstSubmitMs": 1042
+  }
+ },
+ "dom": {
+  "children": [
+   "canvas",
+   "canvas#app",
+   "video#remote",
+   "script",
+   "div",
+   "div",
+   "textarea",
+   "input",
+   "div"
+  ],
+  "text": "Start or join a meeting\n\nNo account needed. The host chooses the meeting ID and, if they want, a passcode.\n\nYour name\n\nStart a meeting\n\nYou become the host. The ID is yours to choose; a passcode is op",
+  "canvases": [
+   {
+    "id": null,
+    "pixels": [
+     1280,
+     800
+    ],
+    "css": [
+     1280,
+     800
+    ]
+   },
+   {
+    "id": "app",
+    "pixels": [
+     1280,
+     800
+    ],
+    "css": [
+     1280,
+     800
+    ]
+   }
+  ],
+  "textarea": {
+   "present": true,
+   "visible": true,
+   "w": 1
+  },
+  "fonts": [
+   "Inter-Regular.ttf",
+   "Inter-Medium.ttf",
+   "Inter-SemiBold.ttf"
+  ],
+  "resources": [
+   {
+    "name": "app.js",
+    "bytes": 129952
+   },
+   {
+    "name": "bridge.js",
+    "bytes": 49875
+   },
+   {
+    "name": "health.js",
+    "bytes": 1976
+   },
+   {
+    "name": "web.js",
+    "bytes": 231
+   },
+   {
+    "name": "platform.js",
+    "bytes": 9396
+   },
+   {
+    "name": "browser_platform.js",
+    "bytes": 340
+   },
+   {
+    "name": "platform_text.js",
+    "bytes": 3219
+   },
+   {
+    "name": "web.js",
+    "bytes": 866
+   },
+   {
+    "name": "inline0.js",
+    "bytes": 913
+   },
+   {
+    "name": "pipelines.js",
+    "bytes": 2088
+   },
+   {
+    "name": "app_bg.wasm",
+    "bytes": 6915010
+   },
+   {
+    "name": "favicon.ico",
+    "bytes": 0
+   },
+   {
+    "name": "Inter-Regular.ttf",
+    "bytes": 292856
+   },
+   {
+    "name": "Inter-Medium.ttf",
+    "bytes": 297888
+   },
+   {
+    "name": "Inter-SemiBold.ttf",
+    "bytes": 297952
+   }
+  ]
+ },
+ "axe": {
+  "violations": [
+   {
+    "id": "meta-viewport",
+    "impact": "moderate",
+    "nodes": 1
+   },
+   {
+    "id": "region",
+    "impact": "moderate",
+    "nodes": 15
+   }
+  ],
+  "incomplete": [
+   {
+    "id": "color-contrast",
+    "impact": "serious",
+    "nodes": 15
+   }
+  ],
+  "passes": 26,
+  "rulesEvaluated": 29
+ },
+ "ax": {
+  "total": 92,
+  "kept": [
+   {
+    "role": "RootWebArea",
+    "name": "Zoom Rust — Rune spike",
+    "focusable": true
+   },
+   {
+    "role": "Canvas",
+    "name": "",
+    "focusable": true
+   },
+   {
+    "role": "textbox",
+    "name": "Text input",
+    "focusable": true
+   },
+   {
+    "role": "textbox",
+    "name": "Password input",
+    "focusable": true
+   },
+   {
+    "role": "document",
+    "name": "",
+    "focusable": false
+   },
+   {
+    "role": "paragraph",
+    "name": "",
+    "focusable": false
+   },
+   {
+    "role": "paragraph",
+    "name": "",
+    "focusable": false
+   },
+   {
+    "role": "paragraph",
+    "name": "",
+    "focusable": false
+   },
+   {
+    "role": "paragraph",
+    "name": "",
+    "focusable": false
+   },
+   {
+    "role": "paragraph",
+    "name": "",
+    "focusable": false
+   },
+   {
+    "role": "paragraph",
+    "name": "",
+    "focusable": false
+   },
+   {
+    "role": "button",
+    "name": "Random ID",
+    "focusable": true
+   },
+   {
+    "role": "paragraph",
+    "name": "",
+    "focusable": false
+   },
+   {
+    "role": "button",
+    "name": "Create and share",
+    "focusable": true
+   },
+   {
+    "role": "paragraph",
+    "name": "",
+    "focusable": false
+   },
+   {
+    "role": "paragraph",
+    "name": "",
+    "focusable": false
+   },
+   {
+    "role": "paragraph",
+    "name": "",
+    "focusable": false
+   },
+   {
+    "role": "button",
+    "name": "Join",
+    "focusable": true
+   },
+   {
+    "role": "paragraph",
+    "name": "",
+    "focusable": false
+   },
+   {
+    "role": "paragraph",
+    "name": "",
+    "focusable": false
+   },
+   {
+    "role": "StaticText",
+    "name": "Start or join a meeting",
+    "focusable": false
+   },
+   {
+    "role": "StaticText",
+    "name": "No account needed. The host chooses the meeting ",
+    "focusable": false
+   },
+   {
+    "role": "StaticText",
+    "name": "Your name",
+    "focusable": false
+   },
+   {
+    "role": "StaticText",
+    "name": "Start a meeting",
+    "focusable": false
+   },
+   {
+    "role": "StaticText",
+    "name": "You become the host. The ID is yours to choose; ",
+    "focusable": false
+   },
+   {
+    "role": "StaticText",
+    "name": "Meeting ID",
+    "focusable": false
+   },
+   {
+    "role": "StaticText",
+    "name": "Random ID",
+    "focusable": false
+   },
+   {
+    "role": "StaticText",
+    "name": "4-64 characters, no spaces",
+    "focusable": false
+   },
+   {
+    "role": "StaticText",
+    "name": "Create and share",
+    "focusable": false
+   },
+   {
+    "role": "StaticText",
+    "name": "Join a meeting",
+    "focusable": false
+   },
+   {
+    "role": "StaticText",
+    "name": "Type the meeting ID you were given, or open the ",
+    "focusable": false
+   },
+   {
+    "role": "StaticText",
+    "name": "Meeting ID",
+    "focusable": false
+   },
+   {
+    "role": "StaticText",
+    "name": "Join",
+    "focusable": false
+   },
+   {
+    "role": "StaticText",
+    "name": "Tiếng Việt: ẮẰẲẴẶ ắằẳẵặ ẤẦẨẪẬ ấầẩẫậ ẾỀỂỄỆ ếềểễệ ",
+    "focusable": false
+   },
+   {
+    "role": "StaticText",
+    "name": "Sample text for glyph coverage; typing Vietnames",
+    "focusable": false
+   },
+   {
+    "role": "InlineTextBox",
+    "name": "Start or join a meeting",
+    "focusable": false
+   },
+   {
+    "role": "InlineTextBox",
+    "name": "No account needed. The host chooses the meeting ",
+    "focusable": false
+   },
+   {
+    "role": "InlineTextBox",
+    "name": "Your name",
+    "focusable": false
+   },
+   {
+    "role": "InlineTextBox",
+    "name": "Start a meeting",
+    "focusable": false
+   },
+   {
+    "role": "InlineTextBox",
+    "name": "You become the host. The ID is yours to choose; ",
+    "focusable": false
+   },
+   {
+    "role": "InlineTextBox",
+    "name": " ",
+    "focusable": false
+   },
+   {
+    "role": "InlineTextBox",
+    "name": "optional.",
+    "focusable": false
+   },
+   {
+    "role": "InlineTextBox",
+    "name": "Meeting ID",
+    "focusable": false
+   },
+   {
+    "role": "InlineTextBox",
+    "name": "Random ID",
+    "focusable": false
+   },
+   {
+    "role": "InlineTextBox",
+    "name": "4-64 characters, no spaces",
+    "focusable": false
+   },
+   {
+    "role": "InlineTextBox",
+    "name": "Create and share",
+    "focusable": false
+   },
+   {
+    "role": "InlineTextBox",
+    "name": "Join a meeting",
+    "focusable": false
+   },
+   {
+    "role": "InlineTextBox",
+    "name": "Type the meeting ID you were given, or open the ",
+    "focusable": false
+   },
+   {
+    "role": "InlineTextBox",
+    "name": "Meeting ID",
+    "focusable": false
+   },
+   {
+    "role": "InlineTextBox",
+    "name": "Join",
+    "focusable": false
+   },
+   {
+    "role": "InlineTextBox",
+    "name": "Tiếng Việt: ẮẰẲẴẶ ắằẳẵặ ẤẦẨẪẬ ấầẩẫậ ẾỀỂỄỆ ếềểễệ ",
+    "focusable": false
+   },
+   {
+    "role": "InlineTextBox",
+    "name": "Sample text for glyph coverage; typing Vietnames",
+    "focusable": false
+   }
+  ],
+  "roles": [
+   "RootWebArea",
+   "Canvas",
+   "textbox",
+   "document",
+   "generic",
+   "paragraph",
+   "button",
+   "StaticText",
+   "InlineTextBox"
+  ]
+ },
+ "engines": {},
+ "typing": {
+  "afterKeys": "Nguyen",
+  "composition": {
+   "duringFirstComposition": "Nguyen",
+   "duringSecondComposition": "Nguyen",
+   "committed": "NguyenTiếng Việt"
+  }
+ },
+ "welcome": {
+  "randomRoomId": "Relay-hpj6@rsc",
+  "randomMatchesPolicy": true
+ },
+ "share": {
+  "room": "Relay-hpj6@rsc",
+  "passcode": "",
+  "link": "http://127.0.0.1:63496/#join=Relay-hpj6%40rsc",
+  "qr": {
+   "version": 4,
+   "modules": 33,
+   "text": "http://127.0.0.1:63496/#join=Relay-hpj6%40rsc",
+   "matrixRows": 33
+  },
+  "rects": [
+   "b-random",
+   "b-create",
+   "b-join",
+   "share-qr",
+   "b-enter",
+   "b-share-back",
+   "b-copy-link"
+  ],
+  "qrDecoded": {
+   "decoder": "jsQR (npm, local install)",
+   "matrix": {
+    "width": 246,
+    "text": "http://127.0.0.1:63496/#join=Relay-hpj6%40rsc",
+    "matchesLink": true
+   },
+   "rendered": {
+    "rect": {
+     "x": 432,
+     "y": 145.8,
+     "width": 240,
+     "height": 240
+    },
+    "shotPx": [
+     240,
+     240
+    ],
+    "text": "http://127.0.0.1:63496/#join=Relay-hpj6%40rsc",
+    "version": 4,
+    "matchesLink": true
+   }
+  },
+  "clipboard": "http://127.0.0.1:63496/#join=Relay-hpj6%40rsc"
+ },
+ "hybrid": {
+  "samples": [
+   {
+    "width": 1280,
+    "height": 800,
+    "withoutRedrive": {
+     "dx": 0,
+     "dy": -0.01,
+     "dw": 0,
+     "dh": 0
+    },
+    "afterRedrive": {
+     "dx": 0,
+     "dy": -0.01,
+     "dw": 0,
+     "dh": 0
+    }
+   },
+   {
+    "width": 1024,
+    "height": 700,
+    "withoutRedrive": {
+     "dx": 0,
+     "dy": -0.01,
+     "dw": 256,
+     "dh": 0
+    },
+    "afterRedrive": {
+     "dx": 0,
+     "dy": -0.01,
+     "dw": 0,
+     "dh": 0
+    }
+   },
+   {
+    "width": 900,
+    "height": 620,
+    "withoutRedrive": {
+     "dx": 0,
+     "dy": -0.01,
+     "dw": 124,
+     "dh": 0
+    },
+    "afterRedrive": {
+     "dx": 0,
+     "dy": -0.01,
+     "dw": 0,
+     "dh": 0
+    }
+   },
+   {
+    "width": 1440,
+    "height": 900,
+    "withoutRedrive": {
+     "dx": 0,
+     "dy": -0.01,
+     "dw": -540,
+     "dh": 0
+    },
+    "afterRedrive": {
+     "dx": 0,
+     "dy": -0.01,
+     "dw": 0,
+     "dh": 0
+    }
+   },
+   {
+    "width": 1280,
+    "height": 800,
+    "withoutRedrive": {
+     "dx": 0,
+     "dy": -0.01,
+     "dw": 160,
+     "dh": 0
+    },
+    "afterRedrive": {
+     "dx": 0,
+     "dy": -0.01,
+     "dw": 0,
+     "dh": 0
+    }
+   }
+  ],
+  "videoReady": {
+   "readyState": 4,
+   "videoWidth": 640,
+   "paused": false,
+   "rect": {
+    "x": 20,
+    "y": 90.1875,
+    "width": 1240,
+    "height": 360,
+    "top": 90.1875,
+    "right": 1260,
+    "bottom": 450.1875,
+    "left": 20
+   }
+  }
+ },
+ "errors": [
+  "error: Failed to load resource: the server responded with a status of 404 (Not Found)",
+  "warning: The powerPreference option is currently ignored when calling requestAdapter() on Windows. See https://crbug.com/369219127"
+ ],
+ "fragment": {
+  "prefilled": true,
+  "join_room": "Huddle-Meet#2026",
+  "join_pass": "bảo mật 1",
+  "expected": {
+   "room": "Huddle-Meet#2026",
+   "pass": "bảo mật 1"
+  },
+  "hashKept": ""
+ },
+ "dpr2": {
+  "dpr": 2,
+  "canvas": [
+   2200,
+   1560
+  ],
+  "css": [
+   1100,
+   780
+  ]
+ }
+}

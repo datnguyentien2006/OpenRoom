@@ -80,6 +80,7 @@
   - Spike S2b chứng minh Rust/WASM qua `web-sys` chậm hơn 1.25x - 1.6x so với Native DOM JS khi thao tác hàng nghìn node giao diện gallery, đồng thời tăng kích thước bundle.
   - Tổng kích thước JS + CSS + HTML gzipped chỉ ~20 KB (thấp hơn rất nhiều so với trần ngân sách 150 KB gzip).
   - Không dùng các framework nặng (React/Vue/Angular). Giữ logic UI độc lập với CSS để tương lai nếu cần chuyển sang Leptos/Dioxus (Rust WASM) thì toàn bộ CSS vẫn tái sử dụng được 100%.
+  - **Spike S7 + ADR-0021 (Rune WebGPU-canvas) — NO-GO**: `docs/perf/s7-rune.md` đo được wasm 2,49 MB gzip (16,6× trần 150 KB), canvas trắng trên WebKit (proxy Safari), a11y là mirror DOM sinh tự động (axe 2 lỗi + 1 incomplete `color-contrast`), còn input/video vẫn phải là DOM. Đo kèm hai khung **DOM-Rust** cho cùng form welcome (cùng profile, cùng `--remove-name-section`): **Leptos CSR = 45 KB gzip (0,30× trần, axe 0 lỗi)** và **Dioxus web = 200 KB gzip (1,33×)**. Kết luận: nếu muốn "frontend là Rust" thì đi theo **framework DOM-Rust (Leptos)**, KHÔNG port sang WebGPU canvas; port vẫn chưa bắt đầu và cần phê duyệt của operator.
 
 ---
 
@@ -199,3 +200,7 @@ Mọi Agent khi thực hiện công việc trên repo này **BẮT BUỘC** ph�
    - 20 client tổng hợp, mỗi client nhận 19 stream theo layer policy: 0.24 core media thread, 144.6 Mbps, 31.7k pps, 0 mất gói; soak 30 phút ở 0.232 core phẳng, RSS 345 -> 349 MB.
    - Các mốc 30/40/60 người: 0.59 / 0.99 / 1.00 core; trần ~100k pps ở 40 người; 60 người rớt phiên.
    - Báo cáo đầy đủ: `docs/perf/s6-load.md`.
+4. **Quyết định đường đi "frontend là Rust"** — **ĐÃ ĐO, CHỜ PHÊ DUYỆT** (spike S7, ADR-0021):
+   - Rune (WebGPU canvas) bị loại: 2,49 MB gzip, WebKit trắng, a11y phải bridge, input/video vẫn là DOM.
+   - Nếu chuyển: dùng **framework DOM-Rust**, ứng viên đạt trần là **Leptos CSR** (45 KB gzip, axe 0 lỗi); Dioxus vượt trần (200 KB).
+   - Đây là quyết định riêng, **chưa port**; giữ TypeScript (ADR-0013) làm mặc định cho tới khi operator chốt.

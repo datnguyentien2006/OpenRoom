@@ -1,0 +1,39 @@
+{
+ "url": "http://127.0.0.1:60247/",
+ "args": [
+  "--enable-unsafe-webgpu",
+  "--enable-unsafe-swiftshader",
+  "--ignore-gpu-blocklist",
+  "--use-angle=default"
+ ],
+ "gpu": null,
+ "load": {},
+ "frames": {},
+ "dom": {},
+ "axe": null,
+ "ax": null,
+ "engines": {
+  "firefox": {
+   "launch": "ok",
+   "rendered": true,
+   "gpu": {
+    "canWebGpu": true,
+    "webgl2": true,
+    "adapter": null
+   },
+   "errors": []
+  },
+  "webkit": {
+   "launch": "ok",
+   "rendered": true,
+   "gpu": {
+    "canWebGpu": false,
+    "webgl2": true
+   },
+   "errors": [
+    "ReferenceError: Can't find variable: OffscreenCanvas",
+    "RuntimeError: Unreachable code should not be executed (evaluating 'wasm.wasm_bindgen_a16a9fe2aae5987___convert__closures_____invoke_______true__1_(arg0, arg1)')"
+   ]
+  }
+ }
+}
