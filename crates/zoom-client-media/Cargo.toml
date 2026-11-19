@@ -1,0 +1,13 @@
+[package]
+name = "zoom-client-media"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "The desktop client's media half: frame formats, capture/playback traits, and — from M2 — str0m and the codec backends behind those traits."
+
+[dependencies]
+# `zoom-client-core` joins this list at M2, when the media client starts driving
+# the join state machine, and `zoom-proto` when a decoded frame needs a wire
+# type. Until then an unused dependency is a warning, and the gate turns
+# warnings into errors.

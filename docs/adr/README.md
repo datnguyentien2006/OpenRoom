@@ -23,6 +23,7 @@ crate docs already cite).
 | [0020](0020-deployment-limits.md) | Deployment limits: live-room ceiling, idle release, per-address attempt windows | accepted |
 | [0021](0021-rune-canvas-web-frontend.md) | Rune WebGPU-canvas frontend: NO-GO, keep the DOM | accepted (evidence: S7) |
 | [0022](0022-qr-encoding.md) | QR encoding: the library, not a port of the spike's encoder | accepted |
+| [0023](0023-native-desktop-client.md) | A native desktop client: iced, layered, no web runtime (amends 0013) | accepted |
 
 Evidence: the SFU numbers behind 0009 are in
 [`../perf/s1-sfu-spike.md`](../perf/s1-sfu-spike.md); the per-packet cost and the
@@ -33,4 +34,8 @@ behind the 0001/0002 proposals is in
 behind 0013 are in [`../perf/s2-ui.md`](../perf/s2-ui.md); the screen structure
 0002 and 0013 assume is in [`../ui/apk-ui-study.md`](../ui/apk-ui-study.md); the
 canvas-frontend numbers behind 0021 are in
-[`../perf/s7-rune.md`](../perf/s7-rune.md).
+[`../perf/s7-rune.md`](../perf/s7-rune.md). The browser's measured cost at 20
+participants — the bar 0023's desktop client is judged against — is in
+[`../perf/client-load.md`](../perf/client-load.md); its own budgets and the
+honest state of each one are in
+[`../perf/desktop-budgets.md`](../perf/desktop-budgets.md).

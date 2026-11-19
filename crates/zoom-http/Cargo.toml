@@ -9,6 +9,7 @@ publish = false
 zoom-app = { workspace = true }
 zoom-domain = { workspace = true }
 zoom-media = { workspace = true }
+zoom-proto = { workspace = true }
 axum = { workspace = true }
 tokio = { workspace = true }
 futures-util = "0.3"

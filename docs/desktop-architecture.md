@@ -1,0 +1,90 @@
+# Desktop client — architecture and milestone plan
+
+**Status:** M0 in progress. This file is the plan; [`adr/0023`](adr/0023-native-desktop-client.md)
+is the decision.
+**Client:** `crates/zoom-desktop`, iced 0.14.0, WSL2/WSLg for development.
+**Server:** unchanged, except that wire types move to `crates/zoom-proto`.
+
+## 1. Crates and the arrows between them
+
+| Crate | Holds | Must not hold |
+|---|---|---|
+| `zoom-proto` | every type that crosses the wire, `serde` only | rules, business logic, `tokio` |
+| `zoom-client-core` | join/leave state machine, reconnect, roster, chat/hand, signalling client over injected transports | UI, iced, winit, wgpu, OS APIs, a window |
+| `zoom-client-media` | str0m client against our ICE-lite SFU, layer policy, `Capture`/`Playback`/`Decoder`/`Encoder` traits, per-OS adapters behind `cfg` | iced, window handles, a mandatory camera |
+| `zoom-desktop` | iced app, theme, screens, the 25-tile grid, binary | network protocol knowledge, raw str0m |
+
+The graph is enforced by `crates/zoom-client-core/tests/layering.rs`, which reads
+every member's `Cargo.toml`, builds the actual dependency graph and fails on a
+forbidden edge — in either direction, including `[target.'cfg(..)'.dependencies]`.
+The table is an allow-list, so a new crate or edge has to be added deliberately.
+
+M0 status: the crates exist and the graph is enforced, but the arrows from
+`zoom-desktop` are drawn when there is code travelling on them. Cargo warns on an
+unused dependency and the gate turns warnings into errors, so M1 adds
+`zoom-client-core` and `zoom-client-media` to the app's manifest with the first
+screen that reads a join phase and the first tile that reads a frame.
+
+**No async runtime.** Core is blocking, media is sans-io (`str0m`), iced owns the
+main loop, and the app talks to both through channels. Rationale: start-up and
+idle cost, and every layer stays testable without an executor.
+
+## 2. Screens (M1)
+
+```
+welcome ──create──> share ──join (QR / code)──> pre-join ──> meeting (M2+)
+   └────join (code)─────────────────────────────┘
+```
+
+- **welcome** — create a meeting, or join by code. Room-ID rules read from
+  `/api/mode`, not hard-coded (`require_all_classes`, min/max length).
+- **share** — the meeting code as QR (iced's `qr_code` widget) plus Copy buttons
+  (link, code). One copy button per thing, feedback in the button label for 2 s.
+- **pre-join** — display name, camera/mic state, "join as receiver" path. In M1
+  there is no camera device yet, so the toggle exists and says so.
+- **meeting** — M2. M1 builds the **25-tile grid** as a component and feeds it
+  synthetic animated frames, so the grid's frame budget is measurable before any
+  decoder exists.
+
+Identity: anonymous mode only in M1 (`/api/mode` → `auth_mode: "anonymous"`).
+The participant token lives in memory, never on disk; the password field (accounts
+mode, later) is never logged.
+
+## 3. Threads
+
+| Thread | Owns | Talks to the UI by |
+|---|---|---|
+| iced main | model, view, theme | — |
+| signalling | HTTP + WebSocket (core) | `mpsc` events, UI sends commands |
+| media (M2) | str0m, sockets, decode, playback | frame handles + stats snapshots |
+
+A stalled socket must not stall a frame: the UI never blocks on either worker.
+
+## 4. Milestones
+
+| Milestone | Content | Gate |
+|---|---|---|
+| **M0** | ADR-0023, workspace, `zoom-proto` extraction, layering test, gate wiring, deny/audit, budgets doc + scripts | `gate.ps1` green with the new crates. The Windows half (`cargo check` for `x86_64-pc-windows-gnu`) is **not done**: the host's Application Control policy refuses every freshly built build script (os error 4551), so no `cfg(windows)` path has been compiled. Deferred to the operator or M5's cross-build; see ADR-0023 §Consequences |
+| **M1** | iced shell: theme, welcome, share+QR, pre-join, 25-tile grid on synthetic frames, image-vs-shader decision, iced_test snapshots, one e2e flow, keyboard nav, Vietnamese, a11y gap | budgets measured on welcome + grid; **STOP** |
+| **M2** | receive path: str0m client vs the ICE-lite SFU, H.264/Opus decode, audio out, layer policy, CPU/RSS against `perf/client-load.md` | decode-report split (software vs hardware) |
+| **M3** | send path: capture traits, v4l2 + Media Foundation, simulcast q/h, mute/camera, PLI, host-mute, reconnect, AEC decision | manual checklist written, Windows parts UNVERIFIED |
+| **M4** | roster, host controls, chat/hand/reactions (server side checked first), meeting clock | — |
+| **M5** | Windows packaging: cross-build, installer, signing per ADR-0001, tray/notifications | installer ≤ 30 MB |
+| **M6** | 20-participant soak of the native client, a11y status, docs | soak report in `docs/perf/` |
+
+Stop rules: a missed budget or a failed gate stops the milestone and is reported
+with the number; no toolkit change, no silent workaround.
+
+## 5. Design tokens
+
+`docs/ui/design.md` is the source. The desktop theme is a translation of its
+tokens (colour ramp, radii, type scale, spacing) into an iced `Theme`, not a
+second design. One module, `theme.rs`, holds the tokens; screens reference
+semantic names (`theme::surface`, `theme::text_muted`), never raw hex.
+
+## 6. What M1 deliberately does not do
+
+No real camera, no microphone, no echo cancellation, no remote video, no
+recording, no E2EE (never claimed), no packaging. The grid is fed synthetic
+frames on purpose: it isolates the renderer's budget from the codec's, which is
+exactly what M2 then adds.

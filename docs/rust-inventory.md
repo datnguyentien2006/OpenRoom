@@ -7,31 +7,47 @@ disagree, the code is right and this file is a bug.
 The point of the file is to make one sentence defensible and to stop any stronger
 sentence from being written. That sentence is in §6.
 
-## 1. The backend is five Rust crates
+## 1. The backend is six Rust crates
 
 | Crate | Role | Rust lines in `src/` | Rust lines in `tests/`+`benches/` | Total |
 |---|---|---:|---:|---:|
 | `zoom-domain` | rooms, seats, identity, display names — no I/O | 2 562 | 0 | 2 562 |
-| `zoom-app` | use-cases, auth, session cookie, ports | 3 370 | 0 | 3 370 |
-| `zoom-media` | str0m SFU: RTP fan-out, seats, RTCP | 1 833 | 712 | 2 545 |
-| `zoom-http` | axum router, API, WebSocket signalling | 1 924 | 1 198 | 3 122 |
+| `zoom-app` | use-cases, auth, session cookie, ports | 3 279 | 0 | 3 279 |
+| `zoom-media` | str0m SFU: RTP fan-out, seats, RTCP | 1 883 | 712 | 2 595 |
+| `zoom-http` | axum router, API, WebSocket signalling | 1 977 | 1 198 | 3 175 |
 | `zoomd` | the binary: config, TLS, wiring | 535 | 856 | 1 391 |
-| **total** | | **10 224** | **2 766** | **12 990** |
+| `zoom-proto` | the wire: REST bodies and socket messages, shared with the clients ([ADR-0023](adr/0023-native-desktop-client.md)) | 270 | 143 | 413 |
+| **total** | | **10 506** | **2 909** | **13 415** |
 
-24 `.rs` files. `zoom-domain` and `zoom-app` keep their tests in `#[cfg(test)]`
+28 `.rs` files. `zoom-domain` and `zoom-app` keep their tests in `#[cfg(test)]`
 modules inside `src/`, which is why their `tests/` column is zero rather than
 missing.
 
-## 2. Non-Rust source inside the backend crates: none
+### The desktop client: three more crates, counted separately
 
-`find crates -type f ! -name '*.rs'` returns exactly five files, all of them
+They are not backend code and are not part of the "backend is Rust" claim; they
+are measured here so the file stays a measurement rather than a memory.
+
+| Crate | Role | `src/` | `tests/` | Total |
+|---|---|---:|---:|---:|
+| `zoom-client-core` | join state machine, room-ID rules, signalling over injected transports | 658 | 354 | 1 012 |
+| `zoom-client-media` | I420 frame, capture/playback traits, synthetic source | 420 | 0 | 420 |
+| `zoom-desktop` | the iced app: window, theme tokens | 288 | 0 | 288 |
+| **total** | | **1 366** | **354** | **1 720** |
+
+12 `.rs` files. The client's screens, grid and media path are M1–M3; these are
+the M0 foundations only.
+
+## 2. Non-Rust source inside the crates: none
+
+`find crates -type f ! -name '*.rs'` returns exactly nine files, all of them
 manifests:
 
 ```
-crates/zoom-app/Cargo.toml
-crates/zoom-domain/Cargo.toml
-crates/zoom-http/Cargo.toml
-crates/zoom-media/Cargo.toml
+crates/zoom-app/Cargo.toml         crates/zoom-client-core/Cargo.toml
+crates/zoom-domain/Cargo.toml      crates/zoom-client-media/Cargo.toml
+crates/zoom-http/Cargo.toml        crates/zoom-desktop/Cargo.toml
+crates/zoom-media/Cargo.toml       crates/zoom-proto/Cargo.toml
 crates/zoomd/Cargo.toml
 ```
 
@@ -41,8 +57,9 @@ link.
 
 ## 3. Dependencies that carry native code
 
-The product lock has 226 packages. Five of them involve machine code that is not
-Rust, and each has a reason:
+The product lock has 486 packages (the iced tree for the desktop client is most
+of the growth: 226 → 486 at ADR-0023). Five of them involve machine code that is
+not Rust, and each has a reason:
 
 | Package | Version | Why it is in the tree | What it compiles / links |
 |---|---|---|---|
@@ -57,13 +74,30 @@ Two more appear in `Cargo.lock` but are **not** in the Linux build:
 `wasm32` by `getrandom`'s JS backend. `cargo tree -i wasm-bindgen` prints
 "nothing to print", so no wasm reaches the product binary.
 
-The practical consequence: **the build machine needs system OpenSSL 3 headers**
-(`libssl-dev`) and a C compiler (`cc`). It does not need cmake, a vendored
-OpenSSL, or `aws-lc`.
+### The desktop client adds bindings, not a compiled library
+
+`cargo tree --workspace -e normal` finds exactly four `-sys` crates on Linux:
+
+| Crate | What it is | Compiled by us? |
+|---|---|---|
+| `openssl-sys` | OpenSSL's C headers, for `str0m` | no — the *system* library is linked dynamically |
+| `linux-raw-sys` | kernel UAPI constants and structs | no — bindings only |
+| `wayland-sys` | the Wayland client protocol | no — bindings only; `dlopen`ed at runtime |
+| `renderdoc-sys` | wgpu's optional renderdoc hook | no — bindings only, and it is not opened unless a capture is requested |
+
+The measurable claim is `ldd` on the release binary: it lists
+`libc.so.6`, `libm.so.6`, `libgcc_s.so.1` and nothing else. Wayland, X11,
+`xkbcommon`, EGL and the Vulkan loader are opened at runtime by `winit` and
+`wgpu`, which is what lets the app build with no `-dev` packages
+([`desktop-rust-inventory.md`](desktop-rust-inventory.md)).
+
+The practical consequence for the **server** build: **the build machine needs
+system OpenSSL 3 headers** (`libssl-dev`) and a C compiler (`cc`). It does not
+need cmake, a vendored OpenSSL, or `aws-lc`.
 
 ## 4. `unsafe` in our own code
 
-Zero.
+Zero — measured across all nine crates, including the desktop client's.
 
 ```
 $ grep -rn '\bunsafe\b' crates --include='*.rs' | wc -l
@@ -97,11 +131,17 @@ What the project may say, and now does say in
 [`../README.md`](../README.md) and
 [`../architecture.md`](../architecture.md):
 
-> **Our backend code is Rust** — five crates, ~13 000 lines, no `unsafe` and no
+> **Our backend code is Rust** — six crates, ~13 400 lines, no `unsafe` and no
 > non-Rust source. Its dependencies include two crates that bring native code:
 > `openssl-sys` (linking the system OpenSSL 3 for WebRTC DTLS) and `ring`
 > (compiling its own C and assembly for TLS). The browser UI is TypeScript in
 > `web/`; `esbuild` and Node are build and test tooling only.
+
+And, separately, the desktop client:
+
+> **The desktop client is Rust too** — three crates, ~1 700 lines at M0, an iced
+> application with no web runtime and no JS engine, and a release binary that
+> links only the C runtime.
 
 What the project may **not** say, because it is false:
 
@@ -122,6 +162,9 @@ for c in crates/*/; do
   find "$c" -name '*.rs' -print0 | xargs -0 cat | wc -l
 done
 
+# packages in the lock
+grep -c '^name = ' Cargo.lock
+
 # non-Rust source under crates/
 find crates -type f ! -name '*.rs'
 
@@ -131,13 +174,16 @@ grep -rn '\bunsafe\b' crates --include='*.rs' | wc -l
 # native dependencies: who pulls them, and do they build C
 cargo tree -e normal -i openssl-sys
 cargo tree -e normal -i ring
+cargo tree --workspace -e normal --prefix none | grep -E '\-sys$'
+cargo tree --workspace -e normal,build --prefix none -i cc
 cargo metadata --format-version 1 \
   | python3 -c 'import json,sys; m=json.load(sys.stdin); \
       print([p["name"] for p in m["packages"] \
              if "cc" in [d["name"] for d in p.get("dependencies",[]) if d.get("kind")=="build"]])'
 
-# the binary really links the system OpenSSL
+# the binaries really link what the table says
 ldd "$HOME/zoomrs-target/release/zoomd" | grep -Ei 'ssl|crypto'
+ldd "$HOME/zoomrs-target/release/zoom-desktop"
 
 # wasm crates are target-gated, not built
 cargo tree -e normal -i wasm-bindgen   # -> "nothing to print"

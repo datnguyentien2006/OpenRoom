@@ -56,7 +56,9 @@
 - `zoom-domain`: Thực thể nghiệp vụ thuần túy (User, Room, Entitlements, Roles, MuteMode). Không I/O, không network, không hardcode bất kỳ con số giới hạn nào.
 - `zoom-app`: Xử lý nghiệp vụ ứng dụng: Argon2id hashing, quản lý phòng, hub fan-out sự kiện không nghẽn, kiểm tra quyền hạn server-side cho mọi thao tác của Host.
 - `zoom-http`: Adapter giao tiếp mạng: HTTP API, WebSocket signaling qua Axum, trao đổi SDP, phục vụ web static asset kèm bộ lọc chống tấn công Path Traversal.
+- `zoom-proto`: Hợp đồng wire dùng chung — mọi body REST và message WebSocket, chỉ phụ thuộc `serde` + `serde_json`. Server và cả hai client đọc cùng một định nghĩa, nên một field đổi tên là lỗi biên dịch chứ không phải lỗi im lặng (ADR-0023).
 - `zoomd`: Binary daemon thực thi chính, khởi tạo qua cấu hình `zoomd.toml`.
+- `zoom-client-core` / `zoom-client-media` / `zoom-desktop`: Client desktop Rust (iced, không web runtime) chạy song song với client web, không thay thế. Ở M0 mới có nền móng — state machine join, frame I420, trait capture/playback, cửa sổ + token thiết kế; đồ thị phụ thuộc giữa các crate được **test cưỡng chế**, không chỉ ghi trong tài liệu (ADR-0023).
 - `web/`: Toàn bộ mã nguồn giao diện người dùng.
 
 ### 4.2. SFU Media Plane (WebRTC)

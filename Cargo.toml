@@ -1,11 +1,15 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/zoom-proto",
     "crates/zoom-domain",
     "crates/zoom-app",
     "crates/zoom-media",
     "crates/zoom-http",
     "crates/zoomd",
+    "crates/zoom-client-core",
+    "crates/zoom-client-media",
+    "crates/zoom-desktop",
 ]
 # Measurement harnesses are standalone workspaces of their own; excluding the
 # tree makes that explicit so nothing here can pick them up by accident. In
@@ -18,10 +22,41 @@ edition = "2024"
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
+zoom-proto = { path = "crates/zoom-proto" }
 zoom-domain = { path = "crates/zoom-domain" }
 zoom-app = { path = "crates/zoom-app" }
 zoom-media = { path = "crates/zoom-media" }
 zoom-http = { path = "crates/zoom-http" }
+
+# The desktop client (ADR-0023). iced 0.14.0 is the latest stable release
+# (crates.io, 2025-12-07).
+#
+# Features are iced's default set minus `linux-theme-detection`, plus `qr_code`:
+#
+# - `qr_code` is the share screen's encoder widget.
+# - `wgpu` + `tiny-skia` are the GPU renderer and its software fallback;
+#   `x11` + `wayland` are both Linux surfaces; `crisp`, `web-colors` and
+#   `thread-pool` are iced's default quality/rendering switches.
+# - `linux-theme-detection` is dropped on purpose: it pulls `mundy` -> `zbus` ->
+#   `zvariant`, three crates whose RustSec advisories are "unmaintained" with no
+#   upgrade path, for a light/dark query this app answers from its own token
+#   table (`theme::PREFERRED_MODE`). Revisit if system theme following is wanted
+#   and the zbus tree has moved on.
+#
+# `zoom-client-core` and `zoom-client-media` are workspace members but get their
+# shared entry here in M1, with the first edge that uses them: cargo warns on a
+# workspace dependency no member declares, and the gate turns warnings into
+# errors.
+iced = { version = "0.14", default-features = false, features = [
+    "wgpu",
+    "tiny-skia",
+    "crisp",
+    "web-colors",
+    "thread-pool",
+    "x11",
+    "wayland",
+    "qr_code",
+] }
 
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal", "io-util"] }
 axum = { version = "0.8", features = ["ws"] }

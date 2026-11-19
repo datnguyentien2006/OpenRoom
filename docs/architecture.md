@@ -44,23 +44,27 @@ put a media plane and an HTTP surface on top of it.
 
 ## 3. Crate map
 
-Five crates, layered downward only (ADR-0011), with tokio/axum/str0m at the
-adapters and nothing transport-shaped in the domain.
+Six crates, layered downward only (ADR-0011), with tokio/axum/str0m at the
+adapters and nothing transport-shaped in the domain. Sizes are deliberately not
+repeated here: [`rust-inventory.md`](rust-inventory.md) is the one place that
+measures them, and a second copy is a second thing to drift.
 
-| Crate | Lines | Responsibility |
-|-------|------:|----------------|
-| `zoom-domain` | ~750 | The rules, transport-free: accounts (`user`), sessions (`session`), rooms and participants with their lifecycle (`room`), plan limits (`entitle`). Knows nothing about HTTP, WebSockets, tokio or str0m. |
-| `zoom-app` | ~1,280 | Product policy over the domain: authentication and password hashing (`auth`, `crypto`), plan enforcement (`entitle`), room services (`rooms`), and the signalling hub that fans roster events out to member channels (`hub`). |
-| `zoom-media` | ~1,580 | The SFU, productised from the S1/S5 spikes: UDP, DTLS/SRTP, simulcast forwarding, rid-scoped PLY/keyframe handling, per-receiver layer policy and stats (`sfu`). |
-| `zoom-http` | ~630 | The adapters a browser talks to: REST (`api`), the signalling WebSocket (`ws`), and static serving of the built UI (`staticfiles`). Thin by design — authenticate, authorise via `zoom-app`, delegate. |
-| `zoomd` | ~245 | The binary: configuration, logging, wiring, TLS (ADR-0012), graceful shutdown. |
+| Crate | Responsibility |
+|-------|----------------|
+| `zoom-domain` | The rules, transport-free: accounts (`user`), sessions (`session`), rooms and participants with their lifecycle (`room`), plan limits (`entitle`). Knows nothing about HTTP, WebSockets, tokio or str0m. |
+| `zoom-app` | Product policy over the domain: authentication and password hashing (`auth`, `crypto`), plan enforcement (`entitle`), room services (`rooms`), and the signalling hub that fans roster events out to member channels (`hub`). |
+| `zoom-media` | The SFU, productised from the S1/S5 spikes: UDP, DTLS/SRTP, simulcast forwarding, rid-scoped PLY/keyframe handling, per-receiver layer policy and stats (`sfu`). |
+| `zoom-http` | The adapters a browser talks to: REST (`api`), the signalling WebSocket (`ws`), and static serving of the built UI (`staticfiles`). Thin by design — authenticate, authorise via `zoom-app`, delegate. |
+| `zoomd` | The binary: configuration, logging, wiring, TLS (ADR-0012), graceful shutdown. |
+| `zoom-proto` | The wire contract itself: every REST body and socket message, with `serde` and `serde_json` as its only dependencies. Moved out of `zoom-http` when the desktop client needed the same JSON (ADR-0023); the server's rules did not move with it. |
 
 ```
 zoomd
  ├── zoom-http ──┐
  └── zoom-media ─┤
                  ├── zoom-app ── zoom-domain
-                 └───────────────┘
+                 │                  ^
+                 └── zoom-proto ────┘  (the wire; depends on serde only)
 ```
 
 Both adapters ask the same `zoom-app` service whether someone may join, publish
@@ -141,13 +145,21 @@ icon set (ADR-0014). `esbuild` produces three artefacts — `main.js`, `main.css
 `index.html` — and `zoomd` serves them from `http.web_dir`. Total shipped size is
 **20.0 KB gzip** (measured by `npm run size`).
 
-**Where Rust stops.** The backend is Rust — the five crates in §2, ~13 000 lines,
+**Where Rust stops.** The backend is Rust — the six crates in §2, ~13 400 lines,
 no `unsafe`, no non-Rust source. Two dependencies carry native code:
 `openssl-sys` links the **system** OpenSSL 3 (WebRTC DTLS via `str0m`) and `ring`
 compiles its own C and assembly (TLS via rustls). The browser bundle is
 TypeScript; Node, `esbuild` and Playwright are build and test tooling. The
 measured inventory is [`rust-inventory.md`](rust-inventory.md); it is the only
 place allowed to state the dependency numbers.
+
+A **desktop client** in Rust is being built beside the browser one: three crates
+under `crates/zoom-client-*`, an iced application with no web runtime, whose
+crate graph is enforced by a test (ADR-0023,
+[`desktop-architecture.md`](desktop-architecture.md)). It is a second client of
+the same backend, not a replacement for the web one, and its own budget numbers
+are in [`perf/desktop-budgets.md`](perf/desktop-budgets.md) — currently stated as
+unmeasured.
 
 Screens: sign-in (`screens/auth`), home with start/join (`screens/home`), a real
 pre-join step with preview and device choice (`screens/prejoin`), the meeting

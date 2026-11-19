@@ -1,0 +1,17 @@
+[package]
+name = "zoom-client-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "The desktop client's protocol half: join state machine, room-ID rules, credentials held in memory. No UI, no window, no OS API."
+
+[dependencies]
+zoom-proto = { workspace = true }
+unicode-normalization = { workspace = true }
+unicode-general-category = { workspace = true }
+
+[dev-dependencies]
+# The layering test reads every member's manifest; the workspace already pins
+# this version for the gate's own tooling.
+toml = { workspace = true }

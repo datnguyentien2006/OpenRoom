@@ -56,13 +56,16 @@ The UI build is `esbuild` + TypeScript, no framework (ADR-0013); it also writes
 then type-checks; `npm run size` prints the shipped bytes (currently **19.8 KB
 gzip**).
 
-**What is actually Rust.** Our backend code is Rust: five crates, ~13 000 lines,
+**What is actually Rust.** Our backend code is Rust: six crates, ~13 400 lines,
 no `unsafe` and no non-Rust source. Its dependencies include two crates that
 bring native code — `openssl-sys`, which links the **system** OpenSSL 3 for
 WebRTC DTLS, and `ring`, which compiles its own C and assembly for TLS. The
 browser UI is TypeScript in `web/`; `esbuild` and Node are build and test
-tooling only. The measured inventory, including the numbers and the commands
-that produce them, is [`docs/rust-inventory.md`](docs/rust-inventory.md).
+tooling only. A Rust **desktop client** (iced, no web runtime) is being built
+beside the browser one — three more crates, ~1 700 lines at M0
+([ADR-0023](docs/adr/0023-native-desktop-client.md)). The measured inventory,
+including the numbers and the commands that produce them, is
+[`docs/rust-inventory.md`](docs/rust-inventory.md).
 
 On this repository's dev machine the release build and the browser gates run
 under WSL2 — see [`docs/network/second-device.md`](docs/network/second-device.md)
