@@ -35,9 +35,10 @@ allow = [
 ]
 
 [sources]
-# The product workspace depends only on crates.io. The S7 Rune spike
-# (spikes/s7-rune) takes Rune by exact rev, so its one git source is allowed
-# here by name; `unknown-git` stays at its deny default, so any *other* git
-# dependency fails the check instead of slipping in silently. See
-# docs/perf/s7-rune.md and ADR-0021.
-allow-git = ["https://github.com/anomalyco/rune"]
+# The product workspace depends only on crates.io. The S7 Rune spike was
+# rejected (ADR-0021) and its git dependency removed, so no git source is
+# allowed: `unknown-git` stays at its deny default. The two licence failures
+# the spike reported (Zlib via taffy->slotmap, MPL-2.0 via rune-spell->
+# spellbook) belonged to that rejected tree only; neither package is in the
+# product lock.
+unknown-git = "deny"

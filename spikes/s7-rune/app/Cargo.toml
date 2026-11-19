@@ -13,15 +13,11 @@ publish = false
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-# Rune, by exact revision — never a branch. Full hash and date in spikes/s7-rune/README.md.
-# `dev`, `hot` and `native-file-dialog` are off because WEB.md says the web target
-# does not build them; the fonts stay embedded, which is what the size is measured with.
-rune = { git = "https://github.com/anomalyco/rune", rev = "4adb0518d49df48db58f21b0dc635c9f8eb02480", default-features = false, features = [
-    "embedded-fonts",
-] }
-# `svg` is left out: the spike loads no SVG, and resolving it fresh pulls a
-# `tiny-skia`/`usvg` newer than the `tiny-skia-path` fork under Rune's `vendor/`
-# expects (the port would pin the versions in Rune's own Cargo.lock instead).
+# ARCHIVED after ADR-0021 (NO-GO). The upstream Rune dependency was removed so
+# that nothing in this tree can fetch the Rune repository; the source is kept
+# only as the record the S7 write-up cites. It does not build, by design.
+# rune = { git = "https://github.com/anomalyco/rune", rev = "4adb0518...", ... }
+# `svg` was left out: the spike loaded no SVG (see docs/perf/s7-rune.md).
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 # Pinned to the version in Rune's own Cargo.lock (and so the installed CLI).
