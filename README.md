@@ -31,6 +31,10 @@ and screen maps back to that evidence is in
 - **Controls that are honest** — chat, reactions, polls, whiteboard, host tools
   and dial pad are visible, disabled, and labelled "not wired yet". Nothing is
   faked.
+- **Meeting length** — unlimited meeting duration is configured; memory
+  stability is verified only up to 30 minutes (slope +9.3 MB/h, unexplained).
+  The 4-hour soak is the measurement that would change that sentence; the
+  procedure is [`docs/perf/soak-howto.md`](docs/perf/soak-howto.md).
 
 ## Build
 
