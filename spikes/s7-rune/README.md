@@ -1,15 +1,14 @@
-# S7 — Rune feasibility spike
+# S7 — Rune feasibility spike (archived)
 
-A standalone Rust crate that draws the Zoom Rust welcome/share screens on Rune's
-WebGPU canvas, plus a Playwright probe that measures what a browser can actually
-do with it. This is a measurement harness, **not** a port: the TypeScript UI on
-`main` is unchanged, and nothing here joins the product workspace (`[workspace]`
-in `app/Cargo.toml`).
+**Archived after ADR-0021: Rune is rejected (NO-GO), and the upstream dependency
+has been removed so nothing in this tree can fetch the Rune repository.** The
+source is kept only as the record the S7 write-up cites; **it does not build**
+and is not part of any workspace, gate or `cargo deny`/`cargo audit` run.
 
 Full write-up: [`../../docs/perf/s7-rune.md`](../../docs/perf/s7-rune.md).
 Verdict: [`../../docs/adr/0021-rune-canvas-web-frontend.md`](../../docs/adr/0021-rune-canvas-web-frontend.md).
 
-## The pinned dependency
+## The rejected dependency (record only)
 
 | Field | Value |
 |---|---|
@@ -18,13 +17,12 @@ Verdict: [`../../docs/adr/0021-rune-canvas-web-frontend.md`](../../docs/adr/0021
 | Commit date | 2026-11-18 21:23:25 −0600 |
 | Licence | MIT (Copyright (c) 2026 Anomaly) |
 
-The clone lives **outside the repo** in WSL at `~/rune-src` (a throwaway
-location; a 200 MB upstream tree is not committed). It must be at exactly the
-revision above — `../target/s7/cargo.sh` refuses to run otherwise, and it points
-Rune's seven `[patch.crates-io]` forks (under Rune's `vendor/`) at the clone,
-which a consumer manifest cannot inherit.
-
-`deny.toml` allows this one git source (`[sources] allow-git`).
+The throwaway clone at `~/rune-src` in WSL was **deleted** after the verdict.
+`deny.toml` now allows **no** git source (`unknown-git = "deny"`), and
+`app/Cargo.toml` no longer declares the dependency, so re-fetching it takes a
+deliberate revert of both. The two licence failures the spike hit — `Zlib`
+(taffy→slotmap) and `MPL-2.0` (rune-spell→spellbook) — were in that rejected tree
+only and are not in the product lock.
 
 ## Files
 
@@ -37,7 +35,10 @@ which a consumer manifest cannot inherit.
 | `dom-audit.mjs` | dumps the DOM Rune creates beside the canvas (input/a11y mirrors) |
 | `alt/` | the DOM-framework size comparison (Leptos CSR, Dioxus web): `leptos/`, `dioxus/`, `build.sh`, `alt-smoke.mjs` |
 
-## How to run
+## How it was run (before archiving)
+
+**It does not build now** — the Rune dependency was removed. These are the
+commands that produced the evidence, kept so the numbers can be audited:
 
 ```bash
 # 1. build the wasm into target/s7/web (gitignored). Needs the pinned clone.

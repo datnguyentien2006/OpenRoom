@@ -7,6 +7,10 @@ members = [
     "crates/zoom-http",
     "crates/zoomd",
 ]
+# Measurement harnesses are standalone workspaces of their own; excluding the
+# tree makes that explicit so nothing here can pick them up by accident. In
+# particular spikes/s7-rune is archived after ADR-0021 and must never build.
+exclude = ["spikes"]
 
 [workspace.package]
 version = "0.1.0"
