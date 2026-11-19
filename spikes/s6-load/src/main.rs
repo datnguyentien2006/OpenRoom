@@ -23,7 +23,7 @@ use serde_json::{Value, json};
 use str0m::media::MediaKind;
 use zoom_media::sfu::{Config, Role, spawn};
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Cfg {
     peers: usize,
     seconds: u64,
@@ -32,6 +32,15 @@ struct Cfg {
     high_bps: u64,
     audio_bytes: usize,
     port: u16,
+    /// Pin the SFU's media thread to this logical CPU. None = the scheduler
+    /// decides (the S6 run before this option existed).
+    sfu_cpu: Option<usize>,
+    /// Pin the generator (main thread and every peer thread) to this CPU set,
+    /// e.g. "1-15". The two sets must be disjoint.
+    gen_cpus: Option<String>,
+    /// How often the soak sampler writes a row. 10 s for a minute-long run,
+    /// 60 s for the four-hour one.
+    sample_secs: u64,
 }
 
 struct Peer {
@@ -72,6 +81,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         high_bps: 700_000,
         audio_bytes: 80,
         port: 7700,
+        sfu_cpu: None,
+        gen_cpus: None,
+        sample_secs: 10,
     };
     let mut out_file: Option<String> = None;
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -87,14 +99,42 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "--high-bps" => cfg.high_bps = val.parse()?,
             "--audio-bytes" => cfg.audio_bytes = val.parse()?,
             "--port" => cfg.port = val.parse()?,
+            "--sfu-cpu" => cfg.sfu_cpu = Some(val.parse()?),
+            "--gen-cpus" => cfg.gen_cpus = Some(val),
+            "--sample-secs" => cfg.sample_secs = val.parse()?,
             "--out" => out_file = Some(val),
             other => return Err(format!("unknown argument: {other}").into()),
         }
         i += 2;
     }
 
+    // The two masks must be disjoint, or "separated" is a word, not a
+    // measurement. Checked before either is installed.
+    let gen_cpus = match &cfg.gen_cpus {
+        Some(spec) => Some(parse_cpus(spec)?),
+        None => None,
+    };
+    if let (Some(sfu_cpu), Some(cpus)) = (cfg.sfu_cpu, &gen_cpus)
+        && cpus.contains(&sfu_cpu)
+    {
+        return Err(format!(
+            "--sfu-cpu {sfu_cpu} is inside --gen-cpus {:?}",
+            cfg.gen_cpus
+        )
+        .into());
+    }
+    // Install the generator mask first: every thread spawned afterwards
+    // inherits it, including the SFU's media thread, which is moved off it
+    // explicitly below.
+    if let Some(cpus) = &gen_cpus {
+        pin_current(cpus)?;
+    }
+
     let advertise: std::net::SocketAddr = format!("127.0.0.1:{}", cfg.port).parse()?;
     let sfu = std::sync::Arc::new(spawn(advertise, cfg.port, Config::default())?);
+    if let Some(cpu) = cfg.sfu_cpu {
+        pin_media_thread(cpu)?;
+    }
     let rt = tokio::runtime::Builder::new_current_thread().build()?;
 
     let labels: Vec<String> = (0..cfg.peers).map(|n| format!("p{n:03}")).collect();
@@ -161,6 +201,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut handles = Vec::new();
     for peer in peers {
         let stop = stop.clone();
+        let cfg = cfg.clone();
         handles.push(std::thread::spawn(move || run_peer(peer, cfg, start, stop)));
     }
 
@@ -174,7 +215,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::thread::spawn(move || {
             let mut rows: Vec<Value> = Vec::new();
             while !stop.load(Ordering::Relaxed) {
-                std::thread::sleep(Duration::from_secs(10));
+                std::thread::sleep(Duration::from_secs(cfg.sample_secs));
                 if stop.load(Ordering::Relaxed) {
                     break;
                 }
@@ -233,6 +274,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let sfu_datagrams: u64 = stats_json["datagrams_out"].as_u64().unwrap_or(0);
     let expected_video = (cfg.peers * cfg.peers.saturating_sub(1)) as u64 * cfg.fps * cfg.seconds;
 
+    // Second denominator: what the generator actually wrote, not what 30 fps
+    // over the wall-clock window says it should have written. Each iteration
+    // writes both rids, so `writes_ok / 2` is access units per publisher.
+    // The gap between the two is generator pacing, and the gap between
+    // `expected_from_writes` and `sfu_video` is frames the SFU chose not to
+    // forward (the layer-switch keyframe gate).
+    let writes_ok: u64 = outs.iter().map(|o| o.video_writes_ok).sum();
+    let written_frames = writes_ok / 2;
+    let expected_from_writes = written_frames * cfg.peers.saturating_sub(1) as u64;
+    let lost_to_switching = expected_from_writes.saturating_sub(sfu_video);
+    let switches = stats_json["switches_total"].as_u64().unwrap_or(0);
+    let switch_gap_ms = if switches > 0 {
+        lost_to_switching as f64 / switches as f64 / cfg.fps as f64 * 1000.0
+    } else {
+        0.0
+    };
+
     let summary = json!({
         "config": {
             "peers": cfg.peers,
@@ -246,6 +304,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "simulcast": "q,h",
         },
         "timing": { "signalling_s": signalling_s, "connect_s": connect_s, "run_s": elapsed },
+        "pinning": {
+            "sfu_cpu": cfg.sfu_cpu,
+            "gen_cpus": cfg.gen_cpus,
+            "disjoint": cfg.sfu_cpu.is_some() && gen_cpus.is_some(),
+        },
         "peers": {
             "total": outs.len(),
             "pub_connected": connected_pub,
@@ -273,6 +336,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "sfu_datagrams_out": sfu_datagrams,
             "video_delivered_frac": if sfu_video > 0 { rx_video as f64 / sfu_video as f64 } else { 0.0 },
             "video_forwarded_frac_of_nominal": if expected_video > 0 { sfu_video as f64 / expected_video as f64 } else { 0.0 },
+            "video_forwarded_frac_of_written": if expected_from_writes > 0 { sfu_video as f64 / expected_from_writes as f64 } else { 0.0 },
+            // Total access units every publisher wrote, summed (not per publisher):
+            // the denominator, before the per-route fan-out.
+            "publisher_video_frames_written_total": written_frames,
+            "video_frames_lost_to_switching": lost_to_switching,
+            "switch_gap_ms_avg": switch_gap_ms,
             "datagram_delivered_frac": if sfu_datagrams > 0 { rx_datagrams as f64 / sfu_datagrams as f64 } else { 0.0 },
             "publisher_video_writes_ok": outs.iter().map(|o| o.video_writes_ok).sum::<u64>(),
             "publisher_video_writes_fail": outs.iter().map(|o| o.video_writes_fail).sum::<u64>(),
@@ -280,6 +349,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "cpu": {
             "process_s": cpu_run_s,
             "media_thread_s": media_run_s,
+            // Everything that is not the SFU thread: the peer generator
+            // threads, the sampler and the main thread. With disjoint pinning
+            // this is the generator's own CPU, not contention with the SFU.
+            "generator_s": (cpu_run_s - media_run_s).max(0.0),
+            "process_cores": cpu_run_s / elapsed.max(0.001),
+            "media_thread_cores": media_run_s / elapsed.max(0.001),
+            "generator_cores": (cpu_run_s - media_run_s).max(0.0) / elapsed.max(0.001),
             "media_thread_share": if cpu_run_s > 0.0 { media_run_s / cpu_run_s } else { 0.0 },
         },
         "memory": { "rss_kb": rss_kb(), "soak": soak },
@@ -409,6 +485,102 @@ fn run_peer(mut p: Peer, cfg: Cfg, start: Instant, stop: Arc<AtomicBool>) -> Pee
             .first_frame_at
             .map(|t| (t.duration_since(start).as_secs_f64() * 1000.0 * 1000.0).round() / 1000.0),
     }
+}
+
+/// "0", "1-15", "0,2,4-7" -> the CPU list. Sorted and deduplicated so the
+/// disjointness check is exact.
+fn parse_cpus(spec: &str) -> Result<Vec<usize>, Box<dyn std::error::Error>> {
+    let mut out = Vec::new();
+    for part in spec.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        match part.split_once('-') {
+            Some((lo, hi)) => {
+                let lo: usize = lo.trim().parse()?;
+                let hi: usize = hi.trim().parse()?;
+                if lo > hi {
+                    return Err(format!("bad CPU range {part:?}").into());
+                }
+                out.extend(lo..=hi);
+            }
+            None => out.push(part.parse()?),
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    if out.is_empty() {
+        return Err("empty CPU set".into());
+    }
+    Ok(out)
+}
+
+#[cfg(target_os = "linux")]
+fn set_affinity(who: libc::pid_t, cpus: &[usize]) -> std::io::Result<()> {
+    if cpus.iter().any(|c| *c >= libc::CPU_SETSIZE as usize) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("CPU index outside 0..{}", libc::CPU_SETSIZE),
+        ));
+    }
+    // SAFETY: cpu_set_t is a plain bitmask; CPU_ZERO/CPU_SET stay inside
+    // its own storage and the size passed matches the type.
+    unsafe {
+        let mut set: libc::cpu_set_t = std::mem::zeroed();
+        libc::CPU_ZERO(&mut set);
+        for c in cpus {
+            libc::CPU_SET(*c, &mut set);
+        }
+        if libc::sched_setaffinity(who, std::mem::size_of::<libc::cpu_set_t>(), &set) != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn set_affinity(_who: i32, _cpus: &[usize]) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "CPU pinning is Linux-only",
+    ))
+}
+
+/// Pin the calling thread. Called before any peer thread exists, so the
+/// whole generator inherits the mask.
+fn pin_current(cpus: &[usize]) -> std::io::Result<()> {
+    set_affinity(0, cpus)
+}
+
+/// Pin the SFU's media thread by TID. The name is set by `zoom_media` when
+/// it spawns the thread; poll briefly in case we beat it to `comm`.
+fn pin_media_thread(cpu: usize) -> std::io::Result<()> {
+    for _ in 0..200 {
+        if let Some(tid) = find_tid("media") {
+            return set_affinity(tid, &[cpu]);
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::NotFound,
+        "the media thread did not appear; pinning failed",
+    ))
+}
+
+fn find_tid(name: &str) -> Option<i32> {
+    for entry in std::fs::read_dir("/proc/self/task").ok()?.flatten() {
+        let Ok(tid) = entry.file_name().to_string_lossy().parse::<i32>() else {
+            continue;
+        };
+        let Ok(comm) = std::fs::read_to_string(entry.path().join("comm")) else {
+            continue;
+        };
+        if comm.trim() == name {
+            return Some(tid);
+        }
+    }
+    None
 }
 
 fn rss_kb() -> u64 {
