@@ -22,6 +22,7 @@ crate docs already cite).
 | [0019](0019-anonymous-identity-and-host-chosen-ids.md) | Identity is a participant credential; the host chooses the room ID; anonymous by default | accepted |
 | [0020](0020-deployment-limits.md) | Deployment limits: live-room ceiling, idle release, per-address attempt windows | accepted |
 | [0021](0021-rune-canvas-web-frontend.md) | Rune WebGPU-canvas frontend: NO-GO, keep the DOM | accepted (evidence: S7) |
+| [0022](0022-qr-encoding.md) | QR encoding: the library, not a port of the spike's encoder | accepted |
 
 Evidence: the SFU numbers behind 0009 are in
 [`../perf/s1-sfu-spike.md`](../perf/s1-sfu-spike.md); the per-packet cost and the
