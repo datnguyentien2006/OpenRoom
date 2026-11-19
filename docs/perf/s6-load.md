@@ -1,6 +1,7 @@
 # S6 — Load test: how many participants one media thread carries
 
-**Status:** complete — the 20/30/40/60 sweep is §2–§3, the 30-minute soak §4.
+**Status:** complete — the 20/30/40/60 sweep is §2–§3, the 30-minute soak §4,
+the 4-hour soak §4.1.
 **Date:** 2026-11-19
 **Code:** `spikes/s6-load/` (throwaway; ~700 lines of Rust, not product code) —
 driving the **product** SFU, `crates/zoom-media`, not a spike copy of it. Every
@@ -266,19 +267,19 @@ cores — the signature of the old freeze. Loss does not accumulate either:
 0 sequence gaps in 59 M datagrams, and the per-receiver frame counts agree to
 within 0.07 %.
 
-**Memory plateaus, and that is the limit of what 30 minutes can say.** RSS climbs
-291 MB → 345 MB in the first five minutes, then moves 345 → 349 MB over the next
-25. A least-squares fit over the post-warm-up window (t > 10 min, the fit
-`scripts/soak-analyze.ps1` performs) gives **+9.3 MB/h with R² = 0.80** — small,
-reproducible, and unexplained. That is above the leak-suspect rule the soak
-analyzer applies (+3 MB/h with R² > 0.5), so this series is already a suspect;
-what it is not is proof, because 25 minutes cannot separate a slow allocator from
-a slow leak. The number to hold it to is a multi-hour run
-([`soak-howto.md`](soak-howto.md)), not this one.
+**Memory plateaus — and the plateau is the answer.** RSS climbs 291 MB → 345 MB
+in the first five minutes, then moves 345 → 349 MB over the next 25. A
+least-squares fit over the post-warm-up window (t > 10 min) gives **+9.3 MB/h
+with R² = 0.80**, above the leak-suspect rule (+3 MB/h with R² > 0.5). That
+looked like a suspect when this was the longest run that existed. §4.1 shows what
+it actually was: the fill phase. The process is still allocating its pools at
+minute 10 and does not reach a stable footprint until roughly minute 60, so a fit
+that starts at minute 10 measures the tail of the fill and calls it a trend.
 
-Until that run exists, the honest product statement is: **unlimited meeting
-duration is configured; memory stability is verified only up to 30 minutes
-(slope +9.3 MB/h, unexplained).**
+**The product statement this supports:** *unlimited meeting duration is
+configured; memory stability is verified for 4 hours at 20 participants — RSS
+fills to ≈406 MB in the first hour and does not trend afterwards (+0.6 MB/h,
+R² 0.48, over the last three hours; +0.1 MB/h over the last two).*
 
 **The policy churns continuously and the CPU does not notice.** 1,172
 demote-then-probe cycles is one every 31 s per subscriber, each holding that
@@ -291,6 +292,51 @@ start-up artefact.
 
 What the soak does not prove: that memory is flat for hours, that membership
 churn (joins, leaves, reconnects) behaves, or that any of it holds off loopback.
+The first of those three is §4.1.
+
+## 4.1 Four hours: the plateau holds
+
+The 30-minute run left one question open — is +9.3 MB/h the start of a leak, or
+the tail of start-up? This run answers it. Same 20 participants, 14,400 s
+requested, samples every 60 s, SFU pinned to cpu 0 and the generator to 1–15.
+239 samples landed: no gap over twice the interval, no loop stall, and 40/40
+clients at every single sample.
+
+| Metric | 4 hours |
+|---|---|
+| Samples | 239 over 14,337 s (3.98 h), interval 60 s |
+| RSS | 311 MB at the first sample → **406 MB** at the last; max 406.2 MB at t = 3 h 7 m |
+| RSS, first hour | 311 → 403.5 MB — the fill phase, and the whole of the apparent trend |
+| RSS, after t = 60 min | 403.5 → 405.7 MB over three hours; peak-to-trough spread **3.5 MB** |
+| Fit, whole run | +8.2 MB/h (R² 0.45) |
+| Fit, post-warm-up (t > 24 min, 215 pts) | +4.8 MB/h (R² 0.34) |
+| Fit, last half (t > 2 h, 120 pts) | **+0.1 MB/h (R² 0.01)** |
+| Fit, after t = 60 min (179 pts) | +0.6 MB/h (R² 0.48) |
+| Media-thread CPU | 0.307 cores mean, p95 0.385, peak 0.833 (start-up ramp) |
+| CPU drift | 0.512 first 5 min → 0.240 last 5 min; 0.298 over the last hour |
+| SFU egress | 150.8 Mbps, 33,162 pps |
+| Sessions / loop stalls / time jumps | 0 lost / 0 / 0 |
+
+**The three fits disagree in a way that identifies the cause.** The analyzer's
+warm-up rule is `clamp(10% of the run, 10 min, 30 min)`, which for a 4-hour run
+is 24 minutes — shorter than the process takes to fill its pools. So the
+post-warm-up window still contains the tail of the fill and reads +4.8 MB/h with
+R² 0.34: above the +3 MB/h bar, below the 0.5 that would make it a trend, and
+therefore "no leak suspected" but not a clean answer. The last half cannot
+contain the fill, and it reads **+0.1 MB/h with R² 0.01** over 120 samples.
+Restricting to everything after minute 60 — where the series is visibly flat in
+the buckets — gives +0.6 MB/h over 179 samples with R² 0.48, i.e. 1.8 MB of
+apparent rise against a 3.5 MB peak-to-trough spread. The 30-minute run's
++9.3 MB/h was not a slow leak; it was 25 minutes of a process still allocating.
+
+**What this does and does not establish.** It bounds any trend over the last
+three hours to well under 1 MB/h, so a leak would need days of uptime to be
+visible — which is what "unlimited meeting duration is configured" now means.
+It does not make the workload exhaustive, and this run was flagged dirty: Edge
+was closed but 28 Node processes (the editor host) were running, so media-thread
+CPU reads 0.307 mean against 0.232 in the 30-minute reference and 0.298 over the
+last hour. The memory series is unaffected by that contention; the CPU
+comparison is weaker, and `meta.json` in the run directory says `forced`.
 
 ## 5. Bugs found by running it (not by reading it)
 
@@ -438,10 +484,11 @@ churn (joins, leaves, reconnects) behaves, or that any of it holds off loopback.
   surviving run paid 137k stalls instead). Every headline number is a median of
   three, and the 30-minute soak is the one long sample — but a laptop's clock and
   scheduler are part of the measurement, and a ±20 % band on CPU is honest.
-- **The 30-minute soak is short for a memory verdict.** RSS is flat to 4 MB over
-  the last 25 minutes, but a leak under ~10 MB/h would not show at this length.
-  The soak also has no membership churn: no joins, leaves or reconnects, so
-  per-session teardown under load is unmeasured.
+- **The memory question is closed to four hours, not forever.** RSS fills to
+  ≈406 MB by minute 60 and then moves 3.5 MB peak-to-trough over the next three
+  hours (§4.1): no leak at this workload, and a trend below ~1 MB/h would still
+  need days of uptime to show. The soaks have no membership churn either: no
+  joins, leaves or reconnects, so per-session teardown under load is unmeasured.
 - **Layer policy is exercised but not stressed**: `rank_period = 5 s` gives
   worst-case churn, but there is no audio-activity ranking, no pinning, and no
   budget that varies per receiver.
