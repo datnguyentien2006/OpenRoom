@@ -1,8 +1,19 @@
 # ADR-0013 — UI shell: TypeScript over native DOM, no framework
 
-**Status:** accepted (2026-11-17)
-**Decision owner:** operator (the S2b verdict supplied the evidence)
+**Status:** accepted (2026-11-17); **amended 2026-11-19** to record the frontend decision after S7
+**Decision owner:** operator (the S2b verdict supplied the evidence; S7 tested the Rust alternative)
 **Supersedes:** none
+
+## Current decision (2026-11-19)
+
+- **Backend: Rust.** **Frontend: the four prototypes' HTML/CSS rendered by the
+  thin TypeScript layer** — this is the decision, not a fallback.
+- **Rune's WebGPU canvas is rejected** ([ADR-0021](0021-rune-canvas-web-frontend.md)).
+- **Leptos CSR is only a candidate for a later Rust frontend**, not adopted.
+  Revisit it only if all three hold, measured the same way as S2b:
+  1. gallery cost at **25 tiles** is not worse than the TypeScript shell;
+  2. **full-app** wasm gzip stays inside the **150 KB** budget;
+  3. our **Playwright and axe gates pass unchanged** on the real DOM.
 
 ## Context
 

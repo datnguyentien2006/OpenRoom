@@ -1,9 +1,9 @@
 # ADR-0021 — Rune WebGPU-canvas frontend: NO-GO, keep the DOM
 
-**Status:** proposed (2026-11-19) — awaiting the operator's decision
-**Decision owner:** operator
+**Status:** accepted (2026-11-19) — NO-GO on Rune's WebGPU canvas
+**Decision owner:** operator (the S7 evidence supplied the verdict)
 **Evidence:** [`../perf/s7-rune.md`](../perf/s7-rune.md) (S7 spike)
-**Supersedes:** none. **Related:** [0013](0013-ui-shell-typescript-native-dom.md) (the current shell)
+**Supersedes:** none. **Related:** [0013](0013-ui-shell-typescript-native-dom.md) (the current shell, amended 2026-11-19)
 
 ## Context
 
@@ -22,11 +22,11 @@ The canvas approach is admissible only as a *hybrid* (Rust-drawn chrome + DOM
 for the parts that must be DOM), and that hybrid is strictly worse than a
 DOM-based Rust framework, so it is not recommended either.
 
-The recommended way to satisfy "the frontend is Rust" is the alternative the
-brief itself names: **a DOM-based Rust framework (Leptos CSR or Dioxus web)**,
-which keeps the native DOM and therefore our HTML/CSS, our accessibility tree
-and our Playwright/axe gates. That is a separate decision with its own evidence
-(§comparison in the perf doc) and is **not** started here.
+The frontend therefore stays **HTML/CSS from the four prototypes plus the thin
+TypeScript layer** (ADR-0013, amended 2026-11-19). **Leptos CSR** is recorded as
+the *candidate* for a future Rust frontend — it is the measured alternative that
+keeps the native DOM and our gates — but it is not adopted: a promise, not a
+port. No port of either kind is started here.
 
 ## Evidence (each number is from the S7 probe)
 
@@ -76,16 +76,16 @@ artefact.
 |---|---|
 | **GO — port the UI to Rune as-is** | 2.49 MB gzip and a blank canvas on WebKit, for a phone-targeted flow; re-does text/input/a11y in a framework trying to remove the DOM. |
 | **HYBRID — Rune chrome + DOM video/input/a11y** | Admissible in principle and measured to align, but it keeps the whole Rune wasm *and* re-adds the DOM for input, accessibility and video, with a second render pipeline to keep in sync. Strictly more machinery than a DOM framework for the same result. |
-| **DOM-based Rust framework (Leptos CSR / Dioxus web)** | Recommended direction, and now measured: Leptos CSR = **45 KB gzip** (0.30× the 150 KB ceiling, 101 lines for the welcome form), Dioxus = **200 KB gzip** (1.33×); both return **axe 0 violations** on the real DOM. Keeps CSS, the accessibility tree and the Playwright/axe gates. A real port needs the operator's approval and its own measurement at app scope. |
-| **Keep TypeScript (ADR-0013)** | Still the safe baseline; the operator's goal is a Rust frontend, so this is the fallback, not the answer. |
+| **DOM-based Rust framework (Leptos CSR / Dioxus web)** | **Not adopted — recorded as the candidate for a later Rust frontend.** Measured: Leptos CSR = **45 KB gzip** (0.30× the 150 KB ceiling, 101 lines for the welcome form), Dioxus = **200 KB gzip** (1.33×); both return **axe 0 violations** on the real DOM. Keeps CSS, the accessibility tree and the Playwright/axe gates. Adopting it would need its own full-app measurement and the operator's approval. |
+| **HTML/CSS + thin TypeScript (ADR-0013)** | **The current decision** (backend Rust; frontend the prototypes' HTML/CSS with the thin TypeScript layer). It ships today at 19.8 KB gzip and passes every gate; it is what stays on `main`. |
 
 ## Consequences
 
-**If accepted (NO-GO).** The TypeScript UI stays; the S7 spike stays a spike and
-is not wired into the product build. We keep a measured reason to decline future
-"rewrite the UI in a GPU canvas" proposals, and a pinned supply-chain record of
-what Rune is. We spend the "Rust frontend" budget on a DOM-based framework
-instead, where our existing gates keep working.
+**With this decision.** The HTML/CSS + thin TypeScript UI stays; the S7 spike is
+archived and its Rune dependency is removed, so nothing in the tree can fetch
+the Rune repository. We keep a measured reason to decline future "rewrite the UI
+in a GPU canvas" proposals. Leptos CSR remains the documented candidate if the
+operator later chooses a Rust frontend, where our existing gates keep working.
 
 **Costs / risks.** A DOM-based Rust framework still costs a framework
 dependency and a build step we do not have today; its size and effort must be
