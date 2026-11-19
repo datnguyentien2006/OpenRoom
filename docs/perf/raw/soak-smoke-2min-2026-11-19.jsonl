@@ -1,0 +1,6 @@
+{"cpu_s":33.67,"media_cpu_s":15.1,"rss_kb":296356,"sfu_bytes_out":379304026,"sfu_clients":40,"sfu_datagrams_out":666764,"sfu_frames_in":41383,"sfu_loop_iters":339,"t_s":1795077229.4235594}
+{"cpu_s":75.01,"media_cpu_s":33.62,"rss_kb":320956,"sfu_bytes_out":775414758,"sfu_clients":40,"sfu_datagrams_out":1353090,"sfu_frames_in":82854,"sfu_loop_iters":478,"t_s":1795077249.4253306}
+{"cpu_s":115.71,"media_cpu_s":51.85,"rss_kb":336260,"sfu_bytes_out":1193742714,"sfu_clients":40,"sfu_datagrams_out":2065636,"sfu_frames_in":124884,"sfu_loop_iters":619,"t_s":1795077269.4267569}
+{"cpu_s":156.15,"media_cpu_s":69.79,"rss_kb":346260,"sfu_bytes_out":1603447146,"sfu_clients":40,"sfu_datagrams_out":2771641,"sfu_frames_in":167184,"sfu_loop_iters":761,"t_s":1795077289.427637}
+{"cpu_s":197.05,"media_cpu_s":87.95,"rss_kb":351528,"sfu_bytes_out":2013689774,"sfu_clients":40,"sfu_datagrams_out":3476495,"sfu_frames_in":209244,"sfu_loop_iters":903,"t_s":1795077309.4283333}
+{"cpu_s":236.89,"media_cpu_s":105.75,"rss_kb":354644,"sfu_bytes_out":2437369094,"sfu_clients":40,"sfu_datagrams_out":4200552,"sfu_frames_in":252035,"sfu_loop_iters":1048,"t_s":1795077329.429377}

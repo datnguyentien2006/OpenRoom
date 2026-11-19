@@ -268,10 +268,17 @@ within 0.07 %.
 
 **Memory plateaus, and that is the limit of what 30 minutes can say.** RSS climbs
 291 MB → 345 MB in the first five minutes, then moves 345 → 349 MB over the next
-25. A linear fit over that window is ~7 MB/h, which is sampler resolution against
-a steady allocator; the series looks like a plateau, not a ramp. A leak slower
-than ~10 MB/h is not excluded by a run this short — the number to hold it to is
-a multi-hour run, not this one.
+25. A least-squares fit over the post-warm-up window (t > 10 min, the fit
+`scripts/soak-analyze.ps1` performs) gives **+9.3 MB/h with R² = 0.80** — small,
+reproducible, and unexplained. That is above the leak-suspect rule the soak
+analyzer applies (+3 MB/h with R² > 0.5), so this series is already a suspect;
+what it is not is proof, because 25 minutes cannot separate a slow allocator from
+a slow leak. The number to hold it to is a multi-hour run
+([`soak-howto.md`](soak-howto.md)), not this one.
+
+Until that run exists, the honest product statement is: **unlimited meeting
+duration is configured; memory stability is verified only up to 30 minutes
+(slope +9.3 MB/h, unexplained).**
 
 **The policy churns continuously and the CPU does not notice.** 1,172
 demote-then-probe cycles is one every 31 s per subscriber, each holding that
