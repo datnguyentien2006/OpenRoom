@@ -63,3 +63,50 @@ test("login over TLS from a non-localhost origin stores and uses the Secure cook
     await ctx.close();
   }
 });
+
+// The anonymous flow has no cookie at all: its credential is a bearer token in
+// sessionStorage, so the accounts test above proves nothing about it. What it
+// does need from TLS is the *secure context* itself — `getUserMedia` is refused
+// on a plain-http origin that is not loopback, which would make the shipped
+// default unusable from any other machine on the LAN. This test is the proof.
+test("anonymous flow over TLS from a non-localhost origin: capture, wss and a room", async ({
+  browser,
+  baseURL,
+}) => {
+  const origin = baseURL ?? "";
+  test.skip(!origin.startsWith("https://"), "TLS gate: run scripts/e2e.ps1 -Tls");
+  const host = new URL(origin).hostname;
+  expect(["localhost", "127.0.0.1", "::1"].includes(host), `non-loopback origin required, got ${host}`).toBe(
+    false,
+  );
+
+  const ctx = await browser.newContext();
+  const page = await ctx.newPage();
+  try {
+    const mode = await h.apiJson(page, "/api/mode");
+    test.skip(
+      (mode.json as { auth_mode?: string }).auth_mode === "accounts",
+      "anonymous mode only: run scripts/e2e.ps1 -Tls against the default deployment",
+    );
+
+    await h.signIn(page, h.accountId("tlson"));
+    expect(await page.evaluate(() => window.isSecureContext), "secure context over TLS").toBe(true);
+
+    const room = await h.createRoom(page);
+    const capture = await h.capture(page);
+    expect(capture.error, "getUserMedia over TLS").toBeNull();
+    expect(capture.video, "a video track is live").toBe(true);
+
+    const ros = await h.poll(() => h.roster(page), (r) => r.length === 1, 20_000, "roster over wss");
+    expect(ros[0]?.role, "the anonymous host is seated").toBe("host");
+    expect((await page.evaluate(() => location.protocol)), "wss namespace").toBe("https:");
+
+    // The credential is held by the tab, not by a cookie jar.
+    const cookies = await ctx.cookies();
+    expect(cookies.find((c) => c.name === "zr_session"), "no session cookie in anonymous mode").toBeUndefined();
+
+    console.log(`PASS: ${origin} (room ${room}) — secure context, capture, wss roster 1, no cookie`);
+  } finally {
+    await ctx.close();
+  }
+});
