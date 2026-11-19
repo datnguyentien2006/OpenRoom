@@ -17,6 +17,9 @@ serde_json = "1"
 tokio = { version = "1", features = ["rt", "sync"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+# Plain-HTTP JSON to the product's signalling API, for the mode that publishes
+# into a running zoomd instead of an in-process SFU.
+ureq = { version = "2", features = ["json"] }
 
 # CPU pinning for the separated measurement. Linux-only on purpose: the
 # harness is a WSL2 instrument, and a no-op elsewhere is better than a

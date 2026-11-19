@@ -381,6 +381,14 @@ pub struct Stats {
     pub publishers: usize,
     pub subscribers: usize,
     pub clients: usize,
+    /// Media sessions accepted since start, one per offer (a participant's
+    /// publisher and subscriber legs are separate sessions).
+    pub sessions_created: u64,
+    /// Sessions reaped after ICE teardown.
+    pub sessions_closed: u64,
+    /// Subscriber routes whose publisher no longer resolves to a session.
+    /// Zero at rest after a churn run means no route outlived its publisher.
+    pub stale_routes: u64,
     pub receiver_streams: usize,
     pub high_streams: usize,
     pub datagrams_in: u64,
@@ -447,6 +455,7 @@ pub struct Sfu {
     by_addr: HashMap<SocketAddr, u64>,
     pub cfg: Config,
     next_id: u64,
+    sessions_closed: u64,
     started: Instant,
     datagrams_in: u64,
     datagrams_out: u64,
@@ -498,6 +507,7 @@ impl Sfu {
             by_addr: HashMap::new(),
             cfg,
             next_id: 0,
+            sessions_closed: 0,
             started: Instant::now(),
             datagrams_in: 0,
             datagrams_out: 0,
@@ -635,6 +645,21 @@ impl Sfu {
     pub fn drop_label(&mut self, label: &str) {
         for c in self.clients.iter_mut().filter(|c| c.label == label) {
             tracing::info!(client = c.id, label = %c.label, "dropping on request");
+            c.rtc.disconnect();
+        }
+    }
+
+    /// Disconnect only the sessions of one `role` carrying `label`: a
+    /// publisher whose transport reconnected (new socket, same seat) while its
+    /// subscriber leg stayed up. The subscriber's routes re-bind to the new
+    /// publisher by label through `refresh_pub_ids`, so nothing else changes.
+    pub fn drop_role(&mut self, label: &str, role: Role) {
+        for c in self
+            .clients
+            .iter_mut()
+            .filter(|c| c.label == label && c.role == role)
+        {
+            tracing::info!(client = c.id, label = %c.label, ?role, "dropping role on request");
             c.rtc.disconnect();
         }
     }
@@ -1414,6 +1439,7 @@ impl Sfu {
         }
         self.clients.retain(|c| c.rtc.is_alive());
         if !dead.is_empty() {
+            self.sessions_closed += dead.len() as u64;
             for c in self.clients.iter_mut().filter(|c| c.role == Role::Sub) {
                 c.routes.retain(|r| !dead.contains(&r.pub_id));
             }
@@ -1477,6 +1503,15 @@ impl Sfu {
             rss_hwm_kb: proc_kb("VmHWM:"),
             cpu_ticks: cpu_ticks(),
             clients: self.clients.len(),
+            sessions_created: self.next_id,
+            sessions_closed: self.sessions_closed,
+            stale_routes: self
+                .clients
+                .iter()
+                .filter(|c| c.role == Role::Sub)
+                .flat_map(|c| c.routes.iter())
+                .filter(|r| r.pub_id == 0)
+                .count() as u64,
             ..Default::default()
         };
 
@@ -1627,6 +1662,9 @@ pub enum MediaJob {
     /// Disconnect every session carrying `label` (a participant left the
     /// room). ICE teardown happens on the media thread.
     Drop { label: String },
+    /// Disconnect one role's sessions for `label` (publisher transport
+    /// reconnect: same seat, new socket, subscriber leg untouched).
+    DropRole { label: String, role: Role },
     /// Host-mute enforcement at the media plane: drop (or release) the audio
     /// of publisher `label`, regardless of client cooperation.
     GateAudio { label: String, muted: bool },
@@ -1672,6 +1710,15 @@ impl MediaHandle {
     pub fn drop_label(&self, label: &str) {
         let _ = self.jobs.send(MediaJob::Drop {
             label: label.to_string(),
+        });
+    }
+
+    /// Disconnect one role's sessions for `label`: the publisher reconnected
+    /// its transport while its subscriber leg stayed up.
+    pub fn drop_role(&self, label: &str, role: Role) {
+        let _ = self.jobs.send(MediaJob::DropRole {
+            label: label.to_string(),
+            role,
         });
     }
 
@@ -1771,6 +1818,9 @@ fn media_loop(
                 }
                 MediaJob::Drop { label } => {
                     sfu.drop_label(&label);
+                }
+                MediaJob::DropRole { label, role } => {
+                    sfu.drop_role(&label, role);
                 }
                 MediaJob::GateAudio { label, muted } => {
                     sfu.gate_audio(&label, muted);
