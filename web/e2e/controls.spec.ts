@@ -5,7 +5,8 @@
 // the dock carries only controls that act.
 //
 // One meeting, controls in meeting order: clock, mic, camera, layout, people panel,
-// copy link, settings, leave. Each verdict is a DOM state the server's
+// copy link, settings, the dock's own naming and focus, the overflow's unwired
+// rows, leave. Each verdict is a DOM state the server's
 // fan-out confirms (roster flags, pressed states), not "no error".
 
 import { test, expect } from "@playwright/test";
@@ -127,6 +128,70 @@ test.describe.serial("enabled room controls", () => {
     await expect(alice.locator("#view-settings")).toBeVisible();
     await alice.click("#b-settings-back");
     await expect(alice.locator("#view-room")).toBeVisible();
+  });
+
+  test("every dock circle names itself, tooltips itself, and draws a focus ring", async () => {
+    const alice = fixture.pair.alice;
+    // The dock is icon-only, so the name exists nowhere but in the attributes:
+    // a circle without an accessible name is unlabelled in a screen reader, one
+    // without a title has no hover affordance, and one without a focus ring
+    // cannot be found by a keyboard. All three are asserted here, because the
+    // design removed the visible labels that used to carry the name.
+    for (const id of ["b-mic", "b-cam", "b-share", "b-people", "b-more", "b-leave"]) {
+      const el = alice.locator(`#${id}`);
+      await expect(el).toBeVisible();
+      const label = ((await el.getAttribute("aria-label")) ?? "").trim();
+      const title = ((await el.getAttribute("title")) ?? "").trim();
+      expect(label, `${id}: an accessible name`).not.toBe("");
+      expect(title, `${id}: a hover tooltip`).toBe(label);
+      // Nothing visible inside: a label that came back as text would defeat the
+      // design, and this is what tells the two apart.
+      expect(((await el.innerText()) ?? "").trim(), `${id}: no visible label`).toBe("");
+    }
+
+    // Keyboard focus, not programmatic focus: `:focus-visible` only matches the
+    // former, and it is the path a keyboard user takes.
+    await alice.focus("#b-share");
+    await alice.keyboard.press("Shift+Tab");
+    await alice.keyboard.press("Tab");
+    const ring = await alice.evaluate(() => {
+      const el = document.activeElement as HTMLElement | null;
+      const cs = el ? getComputedStyle(el) : null;
+      return { id: el?.id ?? "", style: cs?.outlineStyle ?? "", width: cs?.outlineWidth ?? "" };
+    });
+    expect(ring.id).toBe("b-share");
+    expect(ring.style).not.toBe("none");
+    expect(Number.parseFloat(ring.width)).toBeGreaterThanOrEqual(2);
+  });
+
+  test("the overflow lists what is not wired, disabled and labelled as such", async () => {
+    const alice = fixture.pair.alice;
+    await alice.click("#b-more");
+    await expect(alice.locator("#dlg-more")).toBeVisible();
+
+    const rows = alice.locator("#more-list .more-item");
+    const count = await rows.count();
+    expect(count, "the eight controls the room does not implement").toBe(8);
+    for (let i = 0; i < count; i += 1) {
+      const row = rows.nth(i);
+      // Inert in the DOM, not merely greyed: a disabled button cannot take focus
+      // or fire, so "not wired" cannot be clicked into something that looks
+      // live.
+      expect(await row.isDisabled(), `row ${i} is disabled`).toBe(true);
+      await expect(row.locator(".badge.notwired")).toHaveText("not wired yet");
+      expect(((await row.getAttribute("title")) ?? "").trim()).not.toBe("");
+    }
+
+    // The three this report names, by their visible words.
+    for (const label of ["Chat", "Screen share", "Reactions"]) {
+      const row = alice.locator("#more-list .more-item", { hasText: label });
+      await expect(row, `${label} is in the overflow`).toHaveCount(1);
+      expect(await row.isDisabled(), `${label} is disabled`).toBe(true);
+    }
+
+    // The one row that does act is enabled, in the same list.
+    await expect(alice.locator("#more-list .btn")).toBeEnabled();
+    await alice.click("#b-more-close");
   });
 
   test("leave asks, then returns both to the lobby", async () => {
