@@ -352,6 +352,9 @@ pub struct Stats {
     pub frames_in: u64,
     pub writes_forwarded: u64,
     pub write_errors: u64,
+    /// Access units str0m could not depacketize (a malformed payload from one
+    /// publisher). Dropped individually: a bad frame is not a dead session.
+    pub parse_errors: u64,
     pub send_drops: u64,
     pub cap_drops: u64,
     pub unaccepted_datagrams: u64,
@@ -409,6 +412,7 @@ pub struct Sfu {
     frames_in: u64,
     writes_forwarded: u64,
     write_errors: u64,
+    parse_errors: u64,
     send_drops: u64,
     cap_drops: u64,
     unaccepted: u64,
@@ -458,6 +462,7 @@ impl Sfu {
             frames_in: 0,
             writes_forwarded: 0,
             write_errors: 0,
+            parse_errors: 0,
             send_drops: 0,
             cap_drops: 0,
             unaccepted: 0,
@@ -768,7 +773,12 @@ impl Sfu {
             },
         );
         if let Err(e) = self.clients[i].rtc.handle_input(input) {
-            tracing::debug!(client = self.clients[i].id, "input error: {e:?}");
+            tracing::info!(
+                client = self.clients[i].id,
+                label = %self.clients[i].label,
+                role = ?self.clients[i].role,
+                "input error, disconnecting: {e:?}"
+            );
             self.clients[i].rtc.disconnect();
         } else {
             self.clients[i].dirty = true;
@@ -793,6 +803,7 @@ impl Sfu {
         let cap_bps = self.cfg.cap_bps;
         let pub_ids = &self.pub_ids;
         let (mut dg_out, mut b_out, mut drops, mut capped) = (0u64, 0u64, 0u64, 0u64);
+        let mut parse_errs = 0u64;
         let mut bwe_events = 0u64;
         let mut send_ns = 0u64;
         let mut rounds_total = 0u64;
@@ -953,6 +964,13 @@ impl Sfu {
                                 }
                             }
                             Event::IceConnectionStateChange(s) => {
+                                tracing::info!(
+                                    client = c.id,
+                                    label = %c.label,
+                                    role = ?c.role,
+                                    state = ?s,
+                                    "ice state"
+                                );
                                 if s == IceConnectionState::Connected {
                                     c.disconnected_at = None;
                                 } else if s == IceConnectionState::Disconnected
@@ -964,7 +982,24 @@ impl Sfu {
                             _ => {}
                         },
                         Err(e) => {
-                            tracing::debug!(client = c.id, "poll_output error: {e:?}");
+                            // A malformed payload is one bad access unit, not a
+                            // dead participant. str0m reports it after popping
+                            // the sample, so the session is still usable and the
+                            // frame is simply lost — the same outcome a receiver
+                            // would get from a corrupt packet, without costing
+                            // the room a publish. Everything else (ICE, DTLS,
+                            // SRTP) is session-fatal and disconnects.
+                            if matches!(e, str0m::error::RtcError::Packet(..)) {
+                                parse_errs += 1;
+                                c.dirty = true;
+                                break;
+                            }
+                            tracing::info!(
+                                client = c.id,
+                                label = %c.label,
+                                role = ?c.role,
+                                "poll_output error, disconnecting: {e:?}"
+                            );
                             c.rtc.disconnect();
                             break;
                         }
@@ -989,6 +1024,7 @@ impl Sfu {
         self.bytes_out += b_out;
         self.send_drops += drops;
         self.cap_drops += capped;
+        self.parse_errors += parse_errs;
         self.bwe_events_total += bwe_events;
         self.send_ns_total += send_ns;
         self.rounds_total += rounds_total;
@@ -1278,6 +1314,14 @@ impl Sfu {
             // is terminal. Only the latter should cost the session.
             let grace = if c.connected { 30 } else { 15 };
             if now.duration_since(since) > Duration::from_secs(grace) {
+                tracing::info!(
+                    client = c.id,
+                    label = %c.label,
+                    role = ?c.role,
+                    connected = c.connected,
+                    grace,
+                    "ice grace expired, disconnecting"
+                );
                 c.rtc.disconnect();
             }
         }
@@ -1295,7 +1339,12 @@ impl Sfu {
             .collect();
         for id in &dead {
             if let Some(c) = self.clients.iter().find(|c| c.id == *id) {
-                tracing::info!(client = id, label = %c.label, "client removed");
+                tracing::info!(
+                    client = id,
+                    label = %c.label,
+                    role = ?c.role,
+                    "client removed"
+                );
             }
         }
         self.clients.retain(|c| c.rtc.is_alive());
@@ -1321,6 +1370,7 @@ impl Sfu {
             frames_in: self.frames_in,
             writes_forwarded: self.writes_forwarded,
             write_errors: self.write_errors,
+            parse_errors: self.parse_errors,
             send_drops: self.send_drops,
             cap_drops: self.cap_drops,
             unaccepted_datagrams: self.unaccepted,

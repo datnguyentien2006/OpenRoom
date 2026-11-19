@@ -28,7 +28,10 @@ struct Peer {
     /// Our own audio m-line — where a publisher writes and a subscriber
     /// receives (the spike's slot model: same ordered media set everywhere).
     own_audio: Option<Mid>,
+    /// Our own video m-line, same slot model.
+    own_video: Option<Mid>,
     audio_frames_in: u64,
+    video_frames_in: u64,
     written: u64,
     connected: bool,
 }
@@ -46,10 +49,13 @@ impl Peer {
 
         let mut change = rtc.sdp_api();
         let mut own_audio = None;
+        let mut own_video = None;
         for kind in [MediaKind::Video, MediaKind::Audio] {
             let mid = change.add_media(kind, Direction::SendRecv, None, None, None);
             if kind.is_audio() {
                 own_audio = Some(mid);
+            } else {
+                own_video = Some(mid);
             }
         }
         let (offer, pending) = change.apply().expect("offer changes");
@@ -67,7 +73,9 @@ impl Peer {
             sock,
             label: label.to_string(),
             own_audio,
+            own_video,
             audio_frames_in: 0,
+            video_frames_in: 0,
             written: 0,
             connected: false,
         }
@@ -111,6 +119,8 @@ impl Peer {
                     Event::MediaData(d) => {
                         if Some(d.mid) == self.own_audio {
                             self.audio_frames_in += 1;
+                        } else if Some(d.mid) == self.own_video {
+                            self.video_frames_in += 1;
                         }
                     }
                     Event::Connected => self.connected = true,
@@ -141,6 +151,24 @@ impl Peer {
         {
             self.written += 1;
         }
+    }
+
+    /// Write one raw Annex-B access unit into our sending video mid. Used to
+    /// hand the SFU a payload it must reject without rejecting the session.
+    fn write_video_raw(&mut self, data: Vec<u8>, started: Instant) -> bool {
+        let Some(mid) = self.own_video else {
+            return false;
+        };
+        let Some(w) = self.rtc.writer(mid) else {
+            return false;
+        };
+        let pt = w
+            .payload_params()
+            .find(|p| p.spec().codec == Codec::H264)
+            .map(|p| p.pt());
+        let Some(pt) = pt else { return false };
+        w.write(pt, Instant::now(), started.elapsed().into(), data)
+            .is_ok()
     }
 }
 
@@ -324,6 +352,76 @@ async fn releasing_the_gate_after_a_self_unmute_forwards_audio_again() {
         handle.stats().publishers,
         1,
         "the release must not have rebuilt the session"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_malformed_video_payload_costs_one_frame_not_the_session() {
+    // S6's soak, in miniature. A publisher wrote an H.264 access unit whose
+    // NAL header was a type nothing defines (str0m's depacketizer rejects it),
+    // and the SFU treated the resulting error as session-fatal: the publisher
+    // was disconnected, then reaped, and every subscriber's route to it was
+    // dropped. One bad frame took a participant out of the room. It must cost
+    // the frame and nothing else.
+    str0m::crypto::from_feature_flags().install_process_default();
+    let started = Instant::now();
+    let (handle, _port) = spawn_sfu();
+
+    let mut peers = vec![
+        Peer::connect(&handle, "p1", Role::Pub, vec![]).await,
+        Peer::connect(&handle, "s1", Role::Sub, vec!["p1".into(), "p1".into()]).await,
+    ];
+    wait_connected(&mut peers, Duration::from_secs(10));
+
+    pump_for(
+        &mut peers,
+        Instant::now() + Duration::from_millis(600),
+        true,
+        started,
+    );
+    assert!(peers[1].audio_frames_in > 10, "audio never flowed");
+
+    // Annex-B start code + NAL header 0x1b = nal_unit_type 27.
+    let mut bad = vec![0x00, 0x00, 0x00, 0x01, 0x1b];
+    bad.resize(300, 0x5a);
+    assert!(
+        peers[0].write_video_raw(bad, started),
+        "the publisher could not write the frame, so nothing was exercised"
+    );
+
+    // Give the media thread time to depacketize it and keep running.
+    pump_for(
+        &mut peers,
+        Instant::now() + Duration::from_millis(1200),
+        true,
+        started,
+    );
+
+    let stats = handle.stats();
+    assert_eq!(
+        stats.parse_errors, 1,
+        "the malformed access unit was not counted"
+    );
+    assert_eq!(
+        stats.publishers, 1,
+        "one malformed frame killed the publisher's session"
+    );
+    assert_eq!(
+        peers[1].video_frames_in, 0,
+        "the malformed frame reached a subscriber"
+    );
+
+    // And the same session still carries media afterwards.
+    let after_bad = peers[1].audio_frames_in;
+    pump_for(
+        &mut peers,
+        Instant::now() + Duration::from_millis(600),
+        true,
+        started,
+    );
+    assert!(
+        peers[1].audio_frames_in > after_bad + 10,
+        "the publisher's media stopped after the parse error"
     );
 }
 
