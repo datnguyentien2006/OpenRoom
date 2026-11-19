@@ -13,7 +13,7 @@ crate docs already cite).
 | [0010](0010-media-plane-sharding.md) | Media plane: shard by subscriber, separate ingest | proposed (evidence: S5) |
 | [0011](0011-workspace-layering.md) | Workspace layering: domain ← app ← adapters ← binaries | accepted |
 | [0012](0012-tls-dev-ca.md) | TLS for the dev deployment: local mkcert CA, key outside the repo | accepted (dev only) |
-| [0013](0013-ui-shell-typescript-native-dom.md) | UI shell: TypeScript over native DOM, no framework | accepted (evidence: S2b) |
+| [0013](0013-ui-shell-typescript-native-dom.md) | UI shell: TypeScript over native DOM, no framework | accepted (evidence: S2b); amended 2026-11-19 |
 | [0014](0014-icons-owned-set.md) | Icons: an owned 24×24 stroke set | accepted |
 | [0015](0015-meeting-capacity-fixed-at-creation.md) | Meeting capacity: a property of the meeting, fixed at creation | accepted |
 | [0016](0016-seat-is-membership-restart-reattach.md) | A seat is the membership: crash restarts re-attach, leaves give up | accepted |
@@ -21,7 +21,7 @@ crate docs already cite).
 | [0018](0018-host-mute-mode.md) | A host mute is per-meeting: allow self-unmute by default, strict on request | accepted |
 | [0019](0019-anonymous-identity-and-host-chosen-ids.md) | Identity is a participant credential; the host chooses the room ID; anonymous by default | accepted |
 | [0020](0020-deployment-limits.md) | Deployment limits: live-room ceiling, idle release, per-address attempt windows | accepted |
-| [0021](0021-rune-canvas-web-frontend.md) | Rune WebGPU-canvas frontend: NO-GO, keep the DOM | proposed (evidence: S7) |
+| [0021](0021-rune-canvas-web-frontend.md) | Rune WebGPU-canvas frontend: NO-GO, keep the DOM | accepted (evidence: S7) |
 
 Evidence: the SFU numbers behind 0009 are in
 [`../perf/s1-sfu-spike.md`](../perf/s1-sfu-spike.md); the per-packet cost and the
