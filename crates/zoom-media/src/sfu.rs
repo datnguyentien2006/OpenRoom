@@ -112,6 +112,12 @@ pub struct Config {
     pub low_bps: u64,
     pub high_bps: u64,
     pub audio_bps: u64,
+    /// Malformed access units one session may send inside
+    /// `parse_error_window` before it is disconnected. 0 = unlimited (the
+    /// parser still drops each frame; only the budget is off). A hostile or
+    /// broken client must not be able to spend the room's CPU forever.
+    pub parse_error_limit: u32,
+    pub parse_error_window: Duration,
     /// str0m keeps a 1000-packet ring buffer per sending stream by default;
     /// at 2,500 receiver-streams that is ~3 GB of RSS on its own.
     pub send_buffer_video: usize,
@@ -134,6 +140,11 @@ impl Default for Config {
             low_bps: 250_000,
             high_bps: 700_000,
             audio_bps: 32_000,
+            // 120/min is two bad access units a second sustained: far above
+            // any real encoder's error rate, far below what it takes to keep a
+            // core busy parsing garbage.
+            parse_error_limit: 120,
+            parse_error_window: Duration::from_secs(60),
             send_buffer_video: 1000,
             send_buffer_audio: 50,
         }
@@ -274,6 +285,10 @@ pub struct Client {
 
     pub bucket: Bucket,
     disconnected_at: Option<Instant>,
+    /// Malformed access units counted in the current budget window, and when
+    /// that window opened.
+    parse_errors_in_window: u32,
+    parse_window_started: Instant,
 }
 
 impl Client {
@@ -282,6 +297,32 @@ impl Client {
             .iter_mut()
             .find(|r| r.video_mid == mid || r.audio_mid == Some(mid))
     }
+}
+
+/// One malformed packet is still one packet. This counts it against the
+/// session's budget and disconnects only when the session keeps exceeding it;
+/// returns whether the session was disconnected. Shared by the receive path
+/// (a corrupt datagram) and the poll path (a payload str0m cannot depacketize),
+/// because both are `RtcError::Packet` and neither says anything about ICE,
+/// DTLS or the SRTP association itself.
+fn note_parse_error(c: &mut Client, cfg: &Config, now: Instant) -> bool {
+    if now.saturating_duration_since(c.parse_window_started) >= cfg.parse_error_window {
+        c.parse_window_started = now;
+        c.parse_errors_in_window = 0;
+    }
+    c.parse_errors_in_window += 1;
+    if cfg.parse_error_limit > 0 && c.parse_errors_in_window > cfg.parse_error_limit {
+        tracing::warn!(
+            client = c.id,
+            label = %c.label,
+            errors = c.parse_errors_in_window,
+            window_s = cfg.parse_error_window.as_secs(),
+            "parse-error budget exhausted, disconnecting"
+        );
+        c.rtc.disconnect();
+        return true;
+    }
+    false
 }
 
 #[derive(Serialize, Clone, Default)]
@@ -355,6 +396,8 @@ pub struct Stats {
     /// Access units str0m could not depacketize (a malformed payload from one
     /// publisher). Dropped individually: a bad frame is not a dead session.
     pub parse_errors: u64,
+    /// Sessions closed because they kept exceeding the parse-error budget.
+    pub parse_error_disconnects: u64,
     pub send_drops: u64,
     pub cap_drops: u64,
     pub unaccepted_datagrams: u64,
@@ -413,6 +456,7 @@ pub struct Sfu {
     writes_forwarded: u64,
     write_errors: u64,
     parse_errors: u64,
+    parse_error_disconnects: u64,
     send_drops: u64,
     cap_drops: u64,
     unaccepted: u64,
@@ -463,6 +507,7 @@ impl Sfu {
             writes_forwarded: 0,
             write_errors: 0,
             parse_errors: 0,
+            parse_error_disconnects: 0,
             send_drops: 0,
             cap_drops: 0,
             unaccepted: 0,
@@ -574,6 +619,8 @@ impl Sfu {
             dirty: true,
             bucket: Bucket::new(Instant::now()),
             disconnected_at: None,
+            parse_errors_in_window: 0,
+            parse_window_started: Instant::now(),
         });
         self.dirty_map = true;
         Ok((id, answer))
@@ -773,13 +820,24 @@ impl Sfu {
             },
         );
         if let Err(e) = self.clients[i].rtc.handle_input(input) {
-            tracing::info!(
-                client = self.clients[i].id,
-                label = %self.clients[i].label,
-                role = ?self.clients[i].role,
-                "input error, disconnecting: {e:?}"
-            );
-            self.clients[i].rtc.disconnect();
+            // Same split as the poll path: a datagram str0m cannot parse is
+            // one bad packet, counted against the session's budget; anything
+            // else (and an exhausted budget) tears the session down.
+            if matches!(e, str0m::error::RtcError::Packet(..)) {
+                self.parse_errors += 1;
+                if note_parse_error(&mut self.clients[i], &self.cfg, Instant::now()) {
+                    self.parse_error_disconnects += 1;
+                }
+                self.clients[i].dirty = true;
+            } else {
+                tracing::info!(
+                    client = self.clients[i].id,
+                    label = %self.clients[i].label,
+                    role = ?self.clients[i].role,
+                    "input error, disconnecting: {e:?}"
+                );
+                self.clients[i].rtc.disconnect();
+            }
         } else {
             self.clients[i].dirty = true;
         }
@@ -801,9 +859,11 @@ impl Sfu {
         let mut kf_relay: Vec<(u64, Rid)> = Vec::new();
         let sock = self.socket.clone();
         let cap_bps = self.cfg.cap_bps;
+        let cfg = &self.cfg;
         let pub_ids = &self.pub_ids;
         let (mut dg_out, mut b_out, mut drops, mut capped) = (0u64, 0u64, 0u64, 0u64);
         let mut parse_errs = 0u64;
+        let mut parse_disconnects = 0u64;
         let mut bwe_events = 0u64;
         let mut send_ns = 0u64;
         let mut rounds_total = 0u64;
@@ -991,6 +1051,10 @@ impl Sfu {
                             // SRTP) is session-fatal and disconnects.
                             if matches!(e, str0m::error::RtcError::Packet(..)) {
                                 parse_errs += 1;
+                                if note_parse_error(c, cfg, now) {
+                                    parse_disconnects += 1;
+                                    break;
+                                }
                                 c.dirty = true;
                                 break;
                             }
@@ -1025,6 +1089,7 @@ impl Sfu {
         self.send_drops += drops;
         self.cap_drops += capped;
         self.parse_errors += parse_errs;
+        self.parse_error_disconnects += parse_disconnects;
         self.bwe_events_total += bwe_events;
         self.send_ns_total += send_ns;
         self.rounds_total += rounds_total;
@@ -1371,6 +1436,7 @@ impl Sfu {
             writes_forwarded: self.writes_forwarded,
             write_errors: self.write_errors,
             parse_errors: self.parse_errors,
+            parse_error_disconnects: self.parse_error_disconnects,
             send_drops: self.send_drops,
             cap_drops: self.cap_drops,
             unaccepted_datagrams: self.unaccepted,

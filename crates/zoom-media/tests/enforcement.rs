@@ -153,6 +153,25 @@ impl Peer {
         }
     }
 
+    /// Write arbitrary bytes into our sending audio mid. Opus has no NAL
+    /// framing, so "malformed" here means a payload no decoder would accept;
+    /// the SFU must forward or drop it, never panic or kill the session.
+    fn write_audio_raw(&mut self, data: Vec<u8>, started: Instant) -> bool {
+        let Some(mid) = self.own_audio else {
+            return false;
+        };
+        let Some(w) = self.rtc.writer(mid) else {
+            return false;
+        };
+        let pt = w
+            .payload_params()
+            .find(|p| p.spec().codec == Codec::Opus)
+            .map(|p| p.pt());
+        let Some(pt) = pt else { return false };
+        w.write(pt, Instant::now(), started.elapsed().into(), data)
+            .is_ok()
+    }
+
     /// Write one raw Annex-B access unit into our sending video mid. Used to
     /// hand the SFU a payload it must reject without rejecting the session.
     fn write_video_raw(&mut self, data: Vec<u8>, started: Instant) -> bool {
@@ -178,17 +197,20 @@ fn free_port() -> u16 {
     s.local_addr().unwrap().port()
 }
 
-fn spawn_sfu() -> (MediaHandle, u16) {
+fn spawn_sfu_with(cfg: Config) -> (MediaHandle, u16) {
     let port = free_port();
     let advertise: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
-    let cfg = Config {
+    let handle = zoom_media::spawn(advertise, port, cfg).expect("spawn sfu");
+    (handle, port)
+}
+
+fn spawn_sfu() -> (MediaHandle, u16) {
+    spawn_sfu_with(Config {
         // Long rank period: the layer policy is not what these tests are
         // about, and a mid-test re-rank would only add noise to the counts.
         rank_period: Duration::from_secs(3600),
         ..Config::default()
-    };
-    let handle = zoom_media::spawn(advertise, port, cfg).expect("spawn sfu");
-    (handle, port)
+    })
 }
 
 /// Pump every peer, writing audio every pass. Returns when `until` passes.
@@ -479,4 +501,212 @@ async fn a_removed_publisher_session_is_torn_down_and_forwarding_stops() {
         0,
         "routes pointing at the removed publisher were not dropped"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_that_keeps_sending_malformed_frames_is_disconnected() {
+    // S6's follow-up: one bad frame must cost one frame, but a client that
+    // never stops sending them must not be able to spend the room's CPU
+    // forever. The budget is per session, and three bad access units inside
+    // the window are tolerated; the fourth ends the session.
+    str0m::crypto::from_feature_flags().install_process_default();
+    let started = Instant::now();
+    let (handle, _port) = spawn_sfu_with(Config {
+        rank_period: Duration::from_secs(3600),
+        parse_error_limit: 3,
+        ..Config::default()
+    });
+
+    let mut peers = vec![
+        Peer::connect(&handle, "p1", Role::Pub, vec![]).await,
+        Peer::connect(&handle, "s1", Role::Sub, vec!["p1".into(), "p1".into()]).await,
+    ];
+    wait_connected(&mut peers, Duration::from_secs(10));
+
+    pump_for(
+        &mut peers,
+        Instant::now() + Duration::from_millis(600),
+        true,
+        started,
+    );
+    assert!(peers[1].audio_frames_in > 10, "audio never flowed");
+
+    // Annex-B start code + NAL header 0x1b = nal_unit_type 27, which str0m
+    // rejects. Three are inside the budget.
+    for n in 0..3 {
+        let mut bad = vec![0x00, 0x00, 0x00, 0x01, 0x1b];
+        bad.resize(300, 0x5a + n as u8);
+        assert!(peers[0].write_video_raw(bad, started));
+        pump_for(
+            &mut peers,
+            Instant::now() + Duration::from_millis(150),
+            true,
+            started,
+        );
+    }
+    // The stats snapshot is refreshed every 500 ms; wait past one refresh so
+    // the last write is definitely in the count.
+    pump_for(
+        &mut peers,
+        Instant::now() + Duration::from_millis(700),
+        false,
+        started,
+    );
+    let within = handle.stats();
+    assert_eq!(within.parse_errors, 3, "the three frames were not counted");
+    assert_eq!(
+        within.parse_error_disconnects, 0,
+        "a session inside its budget was disconnected"
+    );
+    assert_eq!(within.publishers, 1, "the publisher was reaped too early");
+
+    // The fourth crosses the limit.
+    let mut bad = vec![0x00, 0x00, 0x00, 0x01, 0x1b];
+    bad.resize(300, 0x7f);
+    assert!(peers[0].write_video_raw(bad, started));
+    pump_for(
+        &mut peers,
+        Instant::now() + Duration::from_millis(800),
+        true,
+        started,
+    );
+
+    let after = handle.stats();
+    assert_eq!(
+        after.parse_error_disconnects, 1,
+        "the over-budget session was not disconnected"
+    );
+    assert_eq!(
+        after.publishers, 0,
+        "the over-budget publisher is still in the room"
+    );
+    assert_eq!(
+        after.receiver_streams, 0,
+        "the disconnected publisher's routes were not dropped"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn malformed_payloads_and_packets_cost_at_most_the_frame() {
+    // A small property fuzz over the three inputs a publisher controls:
+    // H.264 access units, Opus payloads, and raw datagrams addressed to the
+    // SFU's socket. A single bad packet may be dropped or counted, but it must
+    // never panic and never end the session. The budget is disabled here so
+    // the test measures the parser's behaviour, not the budget's.
+    str0m::crypto::from_feature_flags().install_process_default();
+    let started = Instant::now();
+    let (handle, port) = spawn_sfu_with(Config {
+        rank_period: Duration::from_secs(3600),
+        parse_error_limit: 0,
+        ..Config::default()
+    });
+
+    let mut peers = vec![
+        Peer::connect(&handle, "p1", Role::Pub, vec![]).await,
+        Peer::connect(&handle, "s1", Role::Sub, vec!["p1".into(), "p1".into()]).await,
+    ];
+    wait_connected(&mut peers, Duration::from_secs(10));
+    // Let the media thread publish at least one stats snapshot before the
+    // first assertion; otherwise every field reads as its default (zero).
+    pump_for(
+        &mut peers,
+        Instant::now() + Duration::from_millis(700),
+        true,
+        started,
+    );
+
+    let mut seed = 0x243f_6a88_85a3_08d3u64;
+    let mut next = move || {
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (seed >> 33) as u32
+    };
+
+    for round in 0..36 {
+        match round % 6 {
+            0 => {
+                // Random Annex-B with a valid start code and random NAL type.
+                let n = 1 + (next() as usize % 600);
+                let mut v = vec![0x00, 0x00, 0x00, 0x01, (next() % 256) as u8];
+                v.extend((0..n).map(|_| (next() % 256) as u8));
+                let _ = peers[0].write_video_raw(v, started);
+            }
+            1 => {
+                // A frame that is only a start code and an undefined NAL type.
+                let mut v = vec![0x00, 0x00, 0x00, 0x01, 0x1b];
+                v.resize(1 + next() as usize % 400, 0xa5);
+                let _ = peers[0].write_video_raw(v, started);
+            }
+            2 => {
+                // Arbitrary Opus payload; the SFU does not decode it.
+                let n = next() as usize % 80;
+                let v: Vec<u8> = (0..n).map(|_| (next() % 256) as u8).collect();
+                let _ = peers[0].write_audio_raw(v, started);
+            }
+            3 => {
+                // A datagram that is not RTP, not STUN, not DTLS.
+                let n = 1 + next() as usize % 1200;
+                let v: Vec<u8> = (0..n).map(|_| (next() % 256) as u8).collect();
+                let _ = peers[0].sock.send_to(&v, format!("127.0.0.1:{port}"));
+            }
+            4 => {
+                // An RTP-shaped datagram with a random body: valid version and
+                // payload type, invalid SRTP authentication.
+                let mut v = vec![0x80, 96, (next() % 256) as u8, (next() % 256) as u8];
+                v.extend(next().to_be_bytes());
+                v.extend(next().to_be_bytes());
+                let n = next() as usize % 800;
+                v.extend((0..n).map(|_| (next() % 256) as u8));
+                let _ = peers[0].sock.send_to(&v, format!("127.0.0.1:{port}"));
+            }
+            _ => {
+                // An Opus TOC byte with no payload at all.
+                let _ = peers[0].write_audio_raw(vec![0xff], started);
+            }
+        }
+
+        pump_for(
+            &mut peers,
+            Instant::now() + Duration::from_millis(40),
+            true,
+            started,
+        );
+        // The snapshot lags by up to 500 ms; the round that matters is the final
+        // one, where the whole run is visible at once.
+        let _ = round;
+    }
+
+    // The session survived every round; wait past a stats refresh before the
+    // assertions so the whole run is in one snapshot.
+    pump_for(
+        &mut peers,
+        Instant::now() + Duration::from_millis(700),
+        true,
+        started,
+    );
+    let after_fuzz = handle.stats();
+    assert_eq!(
+        after_fuzz.publishers, 1,
+        "a malformed packet in the fuzz took the publisher's session down"
+    );
+    assert_eq!(
+        after_fuzz.parse_error_disconnects, 0,
+        "a session was disconnected although the budget is disabled"
+    );
+
+    // The session still carries media afterwards, which is the property that
+    // matters: a bad packet is a packet, not a participant.
+    let before = peers[1].audio_frames_in;
+    pump_for(
+        &mut peers,
+        Instant::now() + Duration::from_millis(600),
+        true,
+        started,
+    );
+    assert!(
+        peers[1].audio_frames_in > before + 5,
+        "the publisher's audio stopped after the fuzz"
+    );
+    assert!(handle.stats().parse_errors > 0, "no payload was rejected");
 }
