@@ -97,3 +97,7 @@ port = 7000
 # cap_bps = 3_000_000
 # budget_bps = 0
 # rank_period_ms = 3000
+# Malformed access units per session per minute before the media plane
+# disconnects it. Default 120; 0 disables the budget (each frame is still
+# dropped, the session is never closed for it).
+# parse_errors_per_minute = 120

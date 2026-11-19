@@ -224,6 +224,10 @@ struct MediaCfg {
     budget_bps: Option<u64>,
     #[serde(default)]
     rank_period_ms: Option<u64>,
+    /// Malformed access units a session may send per minute before the media
+    /// plane disconnects it. 0 disables the budget.
+    #[serde(default)]
+    parse_errors_per_minute: Option<u32>,
 }
 
 async fn serve(cfg: FileConfig) -> Result<(), String> {
@@ -306,6 +310,9 @@ async fn serve(cfg: FileConfig) -> Result<(), String> {
     }
     if let Some(ms) = cfg.media.rank_period_ms {
         media_cfg.rank_period = Duration::from_millis(ms);
+    }
+    if let Some(v) = cfg.media.parse_errors_per_minute {
+        media_cfg.parse_error_limit = v;
     }
     let media = zoom_media::spawn(advertise, cfg.media.port, media_cfg)
         .map_err(|e| format!("media bind :{}: {e}", cfg.media.port))?;
