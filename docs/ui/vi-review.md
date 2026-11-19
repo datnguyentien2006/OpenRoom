@@ -1,6 +1,6 @@
 # Vietnamese catalog review
 
-Every user-visible string the shell can render, in Vietnamese: **114 keys**, the complete catalog and nothing else. Generated from `web/src/catalog.vi.ts` by `python scripts/gen-vi-review.py`; the English column is the same key from `catalog.en.ts` and is there only to say what the string is for, not to be reviewed.
+Every user-visible string the shell can render, in Vietnamese: **156 keys**, the complete catalog and nothing else. Generated from `web/src/catalog.vi.ts` by `python scripts/gen-vi-review.py`; the English column is the same key from `catalog.en.ts` and is there only to say what the string is for, not to be reviewed.
 
 `{n}`, `{name}` and similar braces are runtime substitutions and are replaced before the string reaches the screen. Review the Vietnamese around them.
 
@@ -33,38 +33,19 @@ Every user-visible string the shell can render, in Vietnamese: **114 keys**, the
 | `auth.signin` | Đăng nhập |
 | `auth.register` | Tạo tài khoản |
 
-## Validation errors (5)
+## Validation errors (7)
 
 | key | text |
 |---|---|
 | `err.required` | Hãy điền các trường được đánh dấu. |
 | `err.userIdPattern` | Mã người dùng chỉ gồm chữ thường, chữ số, dấu chấm, gạch ngang hoặc gạch dưới. |
 | `err.userIdMin` | Mã người dùng có ít nhất 3 ký tự. |
-| `err.nameTooLong` | Tên hiển thị quá dài (tối đa 32 ký tự). |
 | `err.passwordMin` | Mật khẩu có ít nhất 8 ký tự. |
+| `err.nameRequired` | Hãy nhập tên của bạn trước. |
+| `err.roomRequired` | Hãy nhập mã cuộc họp. |
+| `err.joinAgain` | Tab này không còn phiếu vào cuộc họp đó. Hãy tham gia lại. |
 
-## Home (16)
-
-| key | text |
-|---|---|
-| `home.welcome` | Đã đăng nhập với tên |
-| `home.subtitle` | Bắt đầu cuộc họp, hoặc tham gia bằng mã. |
-| `home.create.title` | Bắt đầu cuộc họp |
-| `home.create.note` | Bạn trở thành chủ trì. Mật khẩu là không bắt buộc. |
-| `home.passcode` | Mật khẩu phòng |
-| `home.passcodePlaceholder` | không bắt buộc |
-| `home.create.button` | Bắt đầu |
-| `home.join.title` | Tham gia cuộc họp |
-| `home.join.note` | Dán mã cuộc họp bạn được cung cấp. |
-| `home.roomId` | Mã cuộc họp |
-| `home.roomIdPlaceholder` | ví dụ 1a2b-3c4d |
-| `home.joinPasscode` | Mật khẩu phòng |
-| `home.join.button` | Tham gia |
-| `home.rooms.title` | Cuộc họp của bạn |
-| `home.rooms.note` | Danh sách này sẽ lấy từ máy chủ; điểm cuối chưa nằm trong phạm vi lần này. |
-| `home.rooms.empty` | Không có cuộc họp nào để hiển thị. |
-
-## Pre-join (12)
+## Pre-join (13)
 
 | key | text |
 |---|---|
@@ -78,6 +59,7 @@ Every user-visible string the shell can render, in Vietnamese: **114 keys**, the
 | `prejoin.camDevice` | Camera |
 | `prejoin.cameraOff` | Camera đang tắt |
 | `prejoin.starting` | Đang khởi động camera… |
+| `prejoin.joining` | Đang tham gia… |
 | `prejoin.join` | Tham gia ngay |
 | `prejoin.joinReceiver` | Tham gia không camera |
 
@@ -90,7 +72,7 @@ Every user-visible string the shell can render, in Vietnamese: **114 keys**, the
 | `conn.reconnecting` | Đang kết nối lại |
 | `conn.closed` | Mất kết nối |
 
-## In the meeting (44)
+## In the meeting (62)
 
 | key | text |
 |---|---|
@@ -103,6 +85,7 @@ Every user-visible string the shell can render, in Vietnamese: **114 keys**, the
 | `room.controls` | Điều khiển cuộc họp |
 | `room.mic` | Tắt tiếng |
 | `room.micOff` | Bật tiếng |
+| `room.mutedByHost` | Bị chủ trì tắt tiếng |
 | `room.cam` | Tắt video |
 | `room.camOff` | Bật video |
 | `room.share` | Chia sẻ |
@@ -126,9 +109,12 @@ Every user-visible string the shell can render, in Vietnamese: **114 keys**, the
 | `room.socketClosed` | Kết nối tới máy chủ đã đóng. |
 | `room.ended` | Cuộc họp này đã kết thúc. |
 | `room.removedByHost` | Chủ trì đã đưa bạn ra khỏi cuộc họp. |
+| `room.elapsed` | Thời gian đã trôi qua {time} |
+| `room.endsIn` | Kết thúc sau {time} |
 | `room.expiring` | Cuộc họp sẽ kết thúc sau {minutes} phút. |
 | `room.raiseHand` | Giơ tay |
 | `room.reactions` | Cảm xúc |
+| `room.shareScreen` | Chia sẻ màn hình |
 | `room.polls` | Bình chọn |
 | `room.whiteboard` | Bảng trắng |
 | `room.hostTools` | Công cụ chủ trì |
@@ -138,6 +124,20 @@ Every user-visible string the shell can render, in Vietnamese: **114 keys**, the
 | `room.muted` | micrô đang tắt |
 | `room.camOffFlag` | camera đang tắt |
 | `room.handRaised` | đã giơ tay |
+| `room.lockRoom` | Khóa cuộc họp |
+| `room.unlockRoom` | Mở khóa cuộc họp |
+| `room.locked` | đã khóa |
+| `room.lockedAnnounce` | Cuộc họp đã khóa. Người mới không thể vào. |
+| `room.unlockedAnnounce` | Cuộc họp đã mở khóa. |
+| `room.muteMember` | Tắt micrô của {name} |
+| `room.removeMember` | Đưa {name} ra khỏi cuộc họp |
+| `room.removeTitle` | Đưa {name} ra khỏi cuộc họp? |
+| `room.removeBody` | Họ sẽ trở về màn hình chính và được biết rằng chủ trì đã đưa họ ra. |
+| `room.removeConfirm` | Đưa ra |
+| `room.makeCohost` | Cho {name} làm đồng chủ trì |
+| `room.revokeCohost` | Thu hồi đồng chủ trì của {name} |
+| `room.makeHost` | Trao quyền chủ trì cho {name} |
+| `room.actionRefused` | Máy chủ đã từ chối hành động đó ({status}). |
 
 ## Settings (11)
 
@@ -155,10 +155,47 @@ Every user-visible string the shell can render, in Vietnamese: **114 keys**, the
 | `settings.camera.note` | Thiết bị thu hình ưu tiên. |
 | `settings.about` | Giới thiệu |
 
-## Other (8)
+## Other (45)
 
 | key | text |
 |---|---|
+| `welcome.eyebrow` | Không cần tài khoản |
+| `welcome.title` | Tạo hoặc tham gia cuộc họp |
+| `welcome.subtitle` | Chủ trì tự chọn mã cuộc họp và mật khẩu (không bắt buộc). Khách chỉ cần mã — hoặc mở liên kết mời. |
+| `welcome.name` | Tên của bạn |
+| `welcome.namePlaceholder` | Tên người khác sẽ thấy |
+| `welcome.roomId` | Mã cuộc họp |
+| `welcome.roomIdPlaceholder` | ví dụ Rust-Sync#2026 |
+| `welcome.passcode` | Mật khẩu phòng |
+| `welcome.passcodePlaceholder` | không bắt buộc |
+| `welcome.roomIdHint` | {min}–{max} ký tự. Mọi ký tự in được — chữ, số, ký hiệu — nhưng không có dấu cách hay ký tự vô hình. |
+| `welcome.random` | Mã ngẫu nhiên |
+| `welcome.create.title` | Bắt đầu cuộc họp |
+| `welcome.create.note` | Bạn trở thành chủ trì. Mã do bạn chọn; mật khẩu là không bắt buộc. |
+| `welcome.create.button` | Tạo và chia sẻ |
+| `welcome.join.title` | Tham gia cuộc họp |
+| `welcome.join.note` | Nhập mã cuộc họp bạn được cấp, hoặc mở liên kết mời. |
+| `welcome.join.button` | Tham gia |
+| `share.eyebrow` | Phòng đã sẵn sàng |
+| `share.title` | Chia sẻ cuộc họp |
+| `share.subtitle` | Gửi liên kết hoặc đưa mã QR. Mật khẩu (nếu có) nằm trong liên kết và không bao giờ tới máy chủ. |
+| `share.creds.title` | Thông tin phòng |
+| `share.roomId` | Mã cuộc họp |
+| `share.passcode` | Mật khẩu phòng |
+| `share.link` | Liên kết mời |
+| `share.linkNote` | Phần sau dấu # chỉ trình duyệt đọc: nó không tới máy chủ, nhật ký hay referrer. |
+| `share.host` | Chủ trì: |
+| `share.enter` | Vào cuộc họp |
+| `share.done` | Xong |
+| `share.copy` | Sao chép |
+| `share.copyDenied` | Không sao chép tự động được. Giá trị đang hiện trên màn hình — hãy chọn và sao chép. |
+| `share.qr.title` | Mã QR |
+| `share.qr.alt` | Mã QR chứa liên kết mời |
+| `share.qr.note` | Quét mã này sẽ mở cuộc họp với mã và mật khẩu đã điền sẵn. |
+| `share.qr.download` | Tải PNG |
+| `share.qr.print` | In |
+| `invite.title` | Mời mọi người |
+| `invite.copy` | Sao chép liên kết |
 | `common.notWired` | chưa kết nối |
 | `common.back` | Quay lại |
 | `common.close` | Đóng |
@@ -172,6 +209,6 @@ Every user-visible string the shell can render, in Vietnamese: **114 keys**, the
 
 ## What is not in this table
 
-- Nothing. `en` and `vi` hold the same 114 keys, and every string the shell renders is one of them: the only other literals in `web/src` are internal (SVG path data in `icons.ts`, DOM selectors, CSS class names, thrown diagnostics).
+- Nothing. `en` and `vi` hold the same 156 keys, and every string the shell renders is one of them: the only other literals in `web/src` are internal (SVG path data in `icons.ts`, DOM selectors, CSS class names, thrown diagnostics).
 
 Regenerate with `python scripts/gen-vi-review.py`; `--check` exits non-zero if this file no longer matches the catalog.
