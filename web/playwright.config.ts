@@ -27,6 +27,18 @@ const args = [
 // asserts energy on the *receiver*, and a deterministic signal keeps that
 // measurable (fixtures/make-tone.mjs).
 if (audioFile) args.push(`--use-file-for-fake-audio-capture=${audioFile}`);
+// The fair software-path baseline (docs/perf/desktop-budgets.md): force Chrome
+// onto the software rasteriser and software video decode, so a *browser* CPU
+// number is comparable to the Rust client's lavapipe run instead of to a browser
+// that had both hardware graphics and hardware decode. Off unless the measuring
+// run asks for it — the media gates keep the default hardware path.
+if (process.env.ZR_CHROME_SOFTWARE_GL === "1") {
+  args.push(
+    "--disable-gpu",
+    "--disable-accelerated-video-decode",
+    "--disable-accelerated-2d-canvas",
+  );
+}
 // Trust exactly the dev certificate's key instead of bluntly ignoring every
 // certificate error (the mkcert CA is not in the Windows root store of a
 // non-interactive session — see docs/adr/0012).
