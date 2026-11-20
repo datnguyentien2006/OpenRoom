@@ -21,6 +21,13 @@
     zoomd and N publishers on loopback, then joins the client to the room (see
     scripts/desktop-meeting-run.sh). It needs the room stack, so it is slower.
 
+.PARAMETER Renderer
+    Which renderer to measure: auto (default, the runner's own choice = software),
+    sw (Vulkan -> lavapipe) or hw (GL over Mesa's D3D12 gallium driver, which
+    draws on the host GPU through /dev/dxg). The renderer is named in the probe's
+    `machine` field (`wsl2-lavapipe` or `wsl2-d3d12`), and the run itself
+    corroborates it, so a hardware number cannot wear a software label.
+
 .PARAMETER TimeoutSec
     How long to wait for the probe JSON. Default 180 (meeting runs add the
     client's own window to this internally).
@@ -39,12 +46,17 @@
 
 .EXAMPLE
     .\scripts\desktop-budget.ps1 -Screen meeting -Peers 19
+
+.EXAMPLE
+    .\scripts\desktop-budget.ps1 -Screen meeting -Peers 19 -Renderer hw
 #>
 [CmdletBinding()]
 param(
     [string]$Distro = "Ubuntu-24.04",
     [ValidateSet("welcome", "share", "prejoin", "grid", "meeting")]
     [string]$Screen = "welcome",
+    [ValidateSet("auto", "sw", "hw")]
+    [string]$Renderer = "auto",
     [int]$TimeoutSec = 180,
     [int]$Peers = 19,
     [int]$Seconds = 0
@@ -100,6 +112,17 @@ $runner = if ($isMeeting) {
 }
 $probe = "/tmp/zr-desktop-probe-$([guid]::NewGuid().ToString('N').Substring(0,8)).json"
 
+# The renderer is pinned the way the runners document. `sw` is software
+# (Vulkan -> lavapipe, this host's default); `hw` adds Mesa's D3D12 gallium
+# driver, the only hardware path WSL has here. The variables travel through
+# `env` inside WSL because WSL does not hand arbitrary Windows environment
+# variables to the Linux process (see the note on the commit label below).
+$rendererEnv = switch ($Renderer) {
+    "hw" { @("WGPU_BACKEND=gl", "GALLIUM_DRIVER=d3d12", "ZR_BUDGET_MACHINE=wsl2-d3d12") }
+    "sw" { @("WGPU_BACKEND=vulkan", "ZR_BUDGET_MACHINE=wsl2-lavapipe") }
+    default { @() }
+}
+
 # Provenance goes into the JSON, not just onto the console: the file that lands
 # in docs/perf/raw is what a report cites later, and a number whose commit is
 # "unknown" cannot be traced back. A dirty tree is marked, because the binary
@@ -136,9 +159,9 @@ if ($LASTEXITCODE -ne 0) {
 if ($isMeeting) {
     $window = if ($Seconds -gt 0) { $Seconds } else { 120 }
     $limit = [Math]::Max($TimeoutSec, $window + 60)
-    $run = & wsl -d $Distro -- bash $runner run $probe $limit $commitLabel $Peers $window 2>&1
+    $run = & wsl -d $Distro -- env @rendererEnv bash $runner run $probe $limit $commitLabel $Peers $window 2>&1
 } else {
-    $run = & wsl -d $Distro -- bash $runner run $Screen $probe $TimeoutSec $commitLabel 2>&1
+    $run = & wsl -d $Distro -- env @rendererEnv bash $runner run $Screen $probe $TimeoutSec $commitLabel 2>&1
 }
 if ($LASTEXITCODE -ne 0) {
     Write-Host ($run | Out-String)
