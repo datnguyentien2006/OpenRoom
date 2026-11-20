@@ -543,18 +543,39 @@ Three things in that table are the point:
   software figure is a rasteriser bill; the pipeline's own share is the 0.26-core
   term above. Nothing here relaxes a budget.
 
-**And the throttle itself fixed.** The 1 162–1 222 errors above were the visible
-cost of `Throttle` halving on the *access unit*: dropping every other unit severs
-H.264's reference chain, so the decoder refuses the orphans and the client asks the
-publisher to repair a stream it tore. ADR-0027 made this host's `pressure` 0, so
-no tile throttles here and that symptom does not appear in the runs above — but the
-defect stayed latent for any host that really runs out of its core, which is
-exactly where a governor earns its keep.
+**And the throttle itself fixed, then measured.** The 1 162–1 222 errors above were
+the visible cost of `Throttle` halving on the *access unit*: dropping every other
+unit severs H.264's reference chain, so the decoder refuses the orphans and the
+client asks the publisher to repair a stream it tore. ADR-0027 made this host's
+`pressure` 0, so no tile throttles in the runs above and that symptom does not
+appear — but the defect stayed latent for any host that really runs out of its
+core, which is exactly where a governor earns its keep.
 [ADR-0028](../adr/0028-throttling-drops-whole-gops.md) makes `Throttle` drop
 **whole GOPs**, chosen once at each keyframe, so a policy drop can never produce a
-decoder refusal. It is **not measured here** — a GOP-aligned throttle cannot be
-exercised on a machine that never reaches `Throttle` — so it is pinned by unit
-tests and stated as such, not claimed as a meeting number.
+decoder refusal. It is proved twice, because the schedule is not the claim:
+
+- **Deterministically** (`crates/zoom-client-media/tests/throttle.rs`, in the
+  gate): a real clip with P-frames driven through **40** decoders under
+  `Throttle` produces **0 decode errors** and exactly half the frames, and a
+  stream that drops resumes at the next IDR — one GOP, 1.0 s at 30 fps — never
+  before. The same file runs the unit-alternating scheme over the same clip and
+  asserts it *does* tear.
+- **Live, forced into `Throttle`.** The governor is pinned at level 2 for the
+  run (`ZR_GOVERNOR_PIN=2`, a measurement knob on the media thread that the
+  product never sets), so every visible tile throttles on a host whose own load
+  would not. 40 publishers, 60 s,
+  `desktop-budget-throttle-2026-11-20T22-49-55.json`:
+
+  | | forced `Throttle` (40 publishers) |
+  |---|---|
+  | `pressure` / governor `load_cores` | 2 (pinned) / 0.35 (budget 1.0) |
+  | video units / frames / **errors** | 35 981 / 35 981 / **0** |
+  | **keyframe requests** / gaps | **0** / 0 |
+  | frame p95 / over budget | 3.16 ms / 0 % |
+
+  A throttled stream decoded at ~15 fps/slot (half of 30 — whole GOPs kept and
+  whole GOPs frozen), and **not one** unit was refused: the errors that made the
+  old scheme a repair loop are gone, not hidden.
 
 ## Probe contract
 
