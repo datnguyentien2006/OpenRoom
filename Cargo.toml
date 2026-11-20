@@ -33,21 +33,17 @@ zoom-client-media = { path = "crates/zoom-client-media" }
 # The desktop client (ADR-0023). iced 0.14.0 is the latest stable release
 # (crates.io, 2025-12-07).
 #
-# Features are iced's default set minus `linux-theme-detection`, plus `qr_code`
-# and `image-without-codecs`:
+# Features are iced's default set minus `linux-theme-detection`, plus `qr_code`:
 #
 # - `qr_code` is the share screen's encoder widget.
-# - `image-without-codecs` is the grid's tile path: it makes `iced::widget::image`
-#   available so a `Handle::from_rgba` can be drawn. Deliberately *without*
-#   codecs — the grid hands the renderer decoded RGBA it produced itself, so the
-#   `image` crate's decoders would be dead weight; the feature still declares
-#   `dep:image` at iced's own `default-features = false`, so the crate is built
-#   with none of its format support, which is the honest minimum for a decoded
-#   frame. A later milestone that decodes a JPEG or a PNG (a profile picture, a
-#   pasteboard image) turns on `image` instead.
 # - `wgpu` + `tiny-skia` are the GPU renderer and its software fallback;
 #   `x11` + `wayland` are both Linux surfaces; `crisp`, `web-colors` and
 #   `thread-pool` are iced's default quality/rendering switches.
+# - `image-without-codecs` was M1's tile path and is gone: since ADR-0024 a tile
+#   is a `shader::Program` fed the decoder's I420 planes, so the camera and the
+#   grid need neither the `image` widget nor the `image` crate. A later
+#   milestone that shows a JPEG or a PNG (a profile picture, a pasteboard image)
+#   adds `image` back with the decoders it actually needs.
 # - `linux-theme-detection` is dropped on purpose: it pulls `mundy` -> `zbus` ->
 #   `zvariant`, three crates whose RustSec advisories are "unmaintained" with no
 #   upgrade path, for a light/dark query this app answers from its own token
@@ -69,7 +65,6 @@ iced = { version = "0.14", default-features = false, features = [
     "x11",
     "wayland",
     "qr_code",
-    "image-without-codecs",
 ] }
 
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal", "io-util"] }

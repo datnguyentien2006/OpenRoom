@@ -11,6 +11,7 @@
 //! - [`screens`] — welcome, share, pre-join, meeting; pure functions of the model.
 //! - [`net`] — the signalling worker thread and the channel it answers on.
 //! - [`grid`] — the 25-tile grid and its frame clock.
+//! - [`tile`] — one tile on the GPU: three I420 planes and a shader (ADR-0024).
 //! - [`theme`], [`style`] — the design tokens and the widget styles that spend them.
 //! - [`i18n`] — every sentence, in Vietnamese and English.
 //! - [`link`] — the invitation link's fragment format, shared with the web client.
@@ -34,6 +35,7 @@ mod screens;
 mod stream_once;
 mod style;
 mod theme;
+mod tile;
 mod timer;
 #[cfg(test)]
 mod uitest;

@@ -1,10 +1,11 @@
-//! The 25-tile grid: 25 synthetic sources, one frame clock, one handle per tile.
+//! The 25-tile grid: 25 synthetic sources, one frame clock, one tile per cell.
 //!
-//! This is the component the M1 budget is about. It is deliberately the *naïve*
-//! image path — decode to I420, convert to RGBA on the CPU, hand the renderer a
-//! fresh [`image::Handle`] per tile per frame — because that is the baseline a
-//! video shader would have to beat, and the milestone's decision is taken from
-//! the measurement rather than from taste.
+//! This is the component the M2 budget is about. M1 fed it the naïve path — I420
+//! converted to RGBA on the CPU and uploaded through `image` handles — and
+//! measured 10.5–11.5 ms of a 16.7 ms frame spent on the conversion alone
+//! (ADR-0024). The tile module now hands the renderer the decoder's own planes
+//! and lets the fragment shader do the matrix; what is left here is the source,
+//! the clock, and the numbers the probe reads.
 //!
 //! Two clocks, on purpose:
 //!
@@ -18,16 +19,19 @@
 //! and the thread exits. There is no "stop" message to forget to send.
 
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use iced::Subscription;
 use iced::futures::Stream;
 use iced::futures::channel::mpsc::{UnboundedReceiver, UnboundedSender};
-use iced::widget::image;
 use zoom_client_media::frame::YuvFrame;
 use zoom_client_media::frame_interval;
 use zoom_client_media::synthetic::SyntheticSource;
+
+use crate::tile::Tile;
 
 /// Re-exported so the app's model can name the frame rate without reaching past
 /// this module into the media crate: `Meeting` holds an `Fps`, and the screens
@@ -68,8 +72,8 @@ impl std::hash::Hash for Ticker {
 
 impl Ticker {
     pub fn start(fps: Fps) -> Self {
-        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
         let interval = frame_interval(fps);
         let (tx, rx) = iced::futures::channel::mpsc::unbounded::<Instant>();
 
@@ -119,11 +123,17 @@ fn pace(interval: Duration, tx: UnboundedSender<Instant>) {
 /// The grid's state. Everything the probe needs to know is reachable from here.
 pub struct Grid {
     sources: Vec<SyntheticSource>,
-    handles: Vec<image::Handle>,
-    /// Reused across tiles inside one frame; taken (moved into the handle) for
-    /// each tile, so the allocation the renderer needs is the only one made.
-    rgba: Vec<u8>,
-    frame: YuvFrame,
+    /// One frame per tile, shared with the renderer rather than copied into it.
+    ///
+    /// The source decodes in place: while the renderer still holds the previous
+    /// frame (it does, for as long as a primitive is alive), the `Arc` is not
+    /// unique, so the tick allocates a fresh frame instead of writing into one
+    /// the GPU has been handed. In the steady state the refcount is back to one
+    /// between ticks and no allocation happens at all.
+    frames: Vec<Arc<YuvFrame>>,
+    /// Stable per-tile identity, unique across grids: the shader pipeline keys
+    /// its textures on it, so two meetings cannot share a texture slot.
+    ids: Vec<u64>,
     index: u64,
     ticker: Option<Ticker>,
     /// The last few generation costs, for the on-screen number. A rolling
@@ -135,21 +145,27 @@ pub struct Grid {
 
 impl Grid {
     pub fn new(fps: Fps) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+
         let sources = (0..TILES)
             .map(|i| SyntheticSource::new(TILE_W, TILE_H, fps, i as u32 + 1))
+            .collect();
+        let ids = (0..TILES)
+            .map(|_| NEXT.fetch_add(1, Ordering::Relaxed))
             .collect();
 
         let mut grid = Self {
             sources,
-            handles: Vec::with_capacity(TILES),
-            rgba: Vec::new(),
-            frame: YuvFrame::black(TILE_W, TILE_H),
+            frames: (0..TILES)
+                .map(|_| Arc::new(YuvFrame::black(TILE_W, TILE_H)))
+                .collect(),
+            ids,
             index: 0,
             ticker: None,
             recent_ms: VecDeque::with_capacity(120),
             generated: 0,
         };
-        grid.draw_once();
+        grid.first_picture();
         grid
     }
 
@@ -165,15 +181,22 @@ impl Grid {
     /// screen goes away, so an idle welcome screen holds no textures.
     pub fn close(&mut self) {
         self.ticker = None;
-        self.handles.clear();
+        self.frames.clear();
     }
 
     pub fn ticker(&self) -> Option<&Ticker> {
         self.ticker.as_ref()
     }
 
-    pub fn handles(&self) -> &[image::Handle] {
-        &self.handles
+    /// The tiles to draw, one per cell. Built per frame on purpose: 25 structs
+    /// holding an `Arc` clone is cheaper than the bookkeeping a stable vector
+    /// would need to stay in step with the model.
+    pub fn tiles(&self) -> Vec<Tile> {
+        self.ids
+            .iter()
+            .zip(&self.frames)
+            .map(|(&id, frame)| Tile::new(id, self.index, frame.clone()))
+            .collect()
     }
 
     pub fn generated(&self) -> u64 {
@@ -189,15 +212,23 @@ impl Grid {
     }
 
     /// Advance every tile to frame `index + 1` and return what it cost.
+    ///
+    /// This is now the cost of *generating* the source frame: the conversion
+    /// that used to be here is the GPU's job (ADR-0024), and the probe's
+    /// per-presented-frame CPU is what measures the whole path.
     pub fn tick(&mut self) -> f32 {
         let started = Instant::now();
         self.index = self.index.wrapping_add(1);
 
-        for (tile, source) in self.sources.iter().enumerate() {
-            source.frame_at_into(self.index, &mut self.frame);
-            self.frame.to_rgba_into(&mut self.rgba);
-            let pixels = std::mem::take(&mut self.rgba);
-            self.handles[tile] = image::Handle::from_rgba(TILE_W, TILE_H, pixels);
+        for (source, frame) in self.sources.iter().zip(self.frames.iter_mut()) {
+            let target = match Arc::get_mut(frame) {
+                Some(unique) => unique,
+                None => {
+                    *frame = Arc::new(YuvFrame::black(TILE_W, TILE_H));
+                    Arc::get_mut(frame).expect("a frame created here is unique")
+                }
+            };
+            source.frame_at_into(self.index, target);
         }
 
         let ms = started.elapsed().as_secs_f32() * 1000.0;
@@ -211,14 +242,12 @@ impl Grid {
 
     /// The very first picture, so the grid is not 25 empty boxes before the
     /// first tick.
-    fn draw_once(&mut self) {
-        self.handles.clear();
-        for source in &self.sources {
-            source.frame_at_into(0, &mut self.frame);
-            self.frame.to_rgba_into(&mut self.rgba);
-            let pixels = std::mem::take(&mut self.rgba);
-            self.handles
-                .push(image::Handle::from_rgba(TILE_W, TILE_H, pixels));
+    fn first_picture(&mut self) {
+        for (source, frame) in self.sources.iter().zip(self.frames.iter_mut()) {
+            *frame = Arc::new(YuvFrame::black(TILE_W, TILE_H));
+            if let Some(target) = Arc::get_mut(frame) {
+                source.frame_at_into(0, target);
+            }
         }
     }
 }
@@ -230,7 +259,7 @@ mod tests {
     #[test]
     fn a_new_grid_has_one_picture_per_tile() {
         let grid = Grid::new(30);
-        assert_eq!(grid.handles().len(), TILES);
+        assert_eq!(grid.tiles().len(), TILES);
         assert_eq!(grid.generated(), 0);
         assert!(grid.ticker().is_none(), "the clock waits for the screen");
     }
@@ -238,12 +267,13 @@ mod tests {
     #[test]
     fn a_tick_still_has_one_picture_per_tile() {
         let mut grid = Grid::new(30);
-        let first = grid.handles()[0].id();
+        let first = grid.tiles()[0].generation();
         grid.tick();
-        assert_eq!(grid.handles().len(), TILES);
+        assert_eq!(grid.tiles().len(), TILES);
         assert_eq!(grid.generated(), 1);
-        // A new picture is a new handle: the renderer must upload, not reuse.
-        assert_ne!(grid.handles()[0].id(), first);
+        // A new picture is a new generation: the renderer must upload, not
+        // reuse what is in the texture.
+        assert_ne!(grid.tiles()[0].generation(), first);
     }
 
     #[test]
@@ -255,14 +285,37 @@ mod tests {
     }
 
     #[test]
-    fn tiles_get_different_pictures() {
+    fn tiles_get_different_pictures_and_stable_identity() {
         let mut grid = Grid::new(30);
         grid.tick();
-        let ids: std::collections::BTreeSet<_> = grid
-            .handles()
-            .iter()
-            .map(|h| format!("{:?}", h.id()))
-            .collect();
-        assert_eq!(ids.len(), TILES, "tiles share a texture");
+        let tiles = grid.tiles();
+        let ids: std::collections::BTreeSet<_> = tiles.iter().map(Tile::id).collect();
+        assert_eq!(ids.len(), TILES, "tiles share a texture slot");
+
+        // The id is what the pipeline keys textures on: it must survive a tick,
+        // or every frame would allocate 25 new texture sets.
+        let after = grid.tiles();
+        for (before, after) in tiles.iter().zip(&after) {
+            assert_eq!(before.id(), after.id());
+        }
+    }
+
+    #[test]
+    fn a_tick_does_not_write_into_a_frame_the_renderer_holds() {
+        let mut grid = Grid::new(30);
+        // A primitive alive across a tick is exactly the renderer's situation.
+        let held = grid.tiles()[0].clone();
+        let snapshot = held.frame().clone();
+        grid.tick();
+
+        assert_eq!(
+            held.frame(),
+            &snapshot,
+            "the frame the renderer holds was overwritten in place"
+        );
+        assert!(
+            !std::ptr::eq(held.frame(), grid.tiles()[0].frame()),
+            "the grid kept decoding into the buffer it had already handed out"
+        );
     }
 }

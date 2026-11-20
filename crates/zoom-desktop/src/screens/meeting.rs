@@ -2,18 +2,15 @@
 //!
 //! This is M1's half of the meeting. It has no socket, no roster and no remote
 //! video — M2 adds those — but it has the thing the milestone is measuring: a
-//! 5×5 grid of 640×360 pictures, regenerated at 30 fps, each one converted from
-//! the decoder's I420 to RGBA and handed to the renderer as a fresh texture. The
-//! header reports how many frames the grid has generated and what the last
-//! second of generation cost, so a stalled or expensive grid is visible on the
-//! screen the budget is measured on rather than only in the probe JSON.
-//!
-//! The tile path is deliberately the naïve one (see [`crate::grid`]): it is the
-//! baseline the image-vs-shader decision is taken against, so it is written to
-//! be the obvious thing and not the clever one.
+//! 5×5 grid of 640×360 pictures, regenerated at 30 fps. Since ADR-0024 the tile
+//! is a shader rather than an image: the decoder's I420 planes are uploaded as
+//! three textures and the colour matrix runs on the GPU. The header reports how
+//! many frames the grid has generated and what the last second of generation
+//! cost, so a stalled or expensive grid is visible on the screen the budget is
+//! measured on rather than only in the probe JSON.
 
-use iced::widget::{button, column, container, image, row, text};
-use iced::{Alignment, ContentFit, Element, Length};
+use iced::widget::{button, column, container, row, shader, text};
+use iced::{Alignment, Element, Length};
 
 use crate::app::{App, Message};
 use crate::i18n::{self, K, Lang};
@@ -21,6 +18,7 @@ use crate::screens::Meeting;
 use crate::screens::frame;
 use crate::style;
 use crate::theme::{Tokens, color, size};
+use crate::tile::Tile;
 
 /// Columns in the grid. 25 tiles is 5×5, so the shape is square and every tile
 /// is the same size — a ragged last row would make one tile's cost different
@@ -76,18 +74,19 @@ fn stats(meeting: &Meeting) -> String {
 
 /// The stage: `COLUMNS` tiles per row, as many rows as the tile count needs.
 fn stage<'a>(tokens: Tokens, meeting: &'a Meeting) -> Element<'a, Message> {
+    let tiles = meeting.grid.tiles();
     let mut rows = column![]
         .spacing(size::S2)
         .width(Length::Fill)
         .height(Length::Fill);
 
-    for chunk in meeting.grid.handles().chunks(COLUMNS) {
+    for chunk in tiles.chunks(COLUMNS) {
         let mut line = row![]
             .spacing(size::S2)
             .width(Length::Fill)
             .height(Length::Fill);
-        for handle in chunk {
-            line = line.push(tile(tokens, handle.clone()));
+        for tile in chunk {
+            line = line.push(tile_cell(tokens, tile.clone()));
         }
         // A short last row (only possible if TILES stops being square) is padded
         // with empty space so the tiles above keep their size.
@@ -105,18 +104,18 @@ fn stage<'a>(tokens: Tokens, meeting: &'a Meeting) -> Element<'a, Message> {
         .into()
 }
 
-/// One tile: the frame, filling its cell.
-fn tile<'a>(tokens: Tokens, handle: image::Handle) -> Element<'a, Message> {
-    container(
-        image(handle)
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .content_fit(ContentFit::Cover),
-    )
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .style(move |_| style::tile(tokens))
-    .into()
+/// One cell: the frame, filling its bounds.
+///
+/// `shader` lays out like any other widget, and the primitive gets the viewport
+/// iced assigns it, so the tile fits its cell exactly as the image did. The
+/// cover crop that `ContentFit::Cover` used to do is `tile::cover_scale`, in the
+/// shader's texture coordinates.
+fn tile_cell<'a>(tokens: Tokens, tile: Tile) -> Element<'a, Message> {
+    container(shader(tile).width(Length::Fill).height(Length::Fill))
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(move |_| style::tile(tokens))
+        .into()
 }
 
 /// The floating dock. M1 has one control that acts — leaving — and it is the
@@ -167,7 +166,7 @@ mod tests {
             fps: 30,
             name: "An".into(),
         };
-        assert_eq!(meeting.grid.handles().len(), TILES);
+        assert_eq!(meeting.grid.tiles().len(), TILES);
         // The stats sentence is built from the grid and names its rate.
         let line = stats(&meeting);
         assert!(line.starts_with("30"), "{line}");

@@ -1,6 +1,8 @@
 # ADR-0024 — The grid's pixels: RGBA images in M1, an I420 shader before decode
 
-**Status:** accepted (2026-11-20)
+**Status:** accepted (2026-11-20), implemented and measured the same day in
+`crates/zoom-desktop/src/tile.rs` — 3.19–3.68 ms p95 with 0.00 % of frames over
+budget, against 12.3–17.9 ms on this path. See §Outcome.
 **Decision owner:** operator model of the M1 milestone
 ([`../desktop-architecture.md`](../desktop-architecture.md) §4 lists
 "image-vs-shader decision" as an M1 deliverable).
@@ -9,7 +11,7 @@
 **Evidence:** `crates/zoom-client-media/examples/convert_cost.rs`, run
 2026-11-20 on the machine in
 [`../perf/desktop-budgets.md`](../perf/desktop-budgets.md), plus the grid probe
-runs of the same day.
+runs of the same day before and after the shader.
 
 ## Context
 
@@ -78,9 +80,10 @@ numbers measure decode rather than decode-plus-a-known-symptom.
 
 ## Consequences
 
-- The grid keeps a known 88 %-of-frame cost that is scheduled for deletion in
-  M2. This ADR is where that is written down, so it is not rediscovered as a
-  mystery when M2's frame numbers look worse than M1's.
+- The grid kept a known 88 %-of-frame cost that was scheduled for deletion in
+  M2. It was deleted on 2026-11-20, before decode, and this ADR is where that is
+  written down so it is not rediscovered as a mystery when M2's frame numbers
+  look different from M1's.
 - **The measurements above are software-renderer numbers.** On this machine
   WSLg gives iced lavapipe (Vulkan on llvmpipe) or GL through Zink, never a real
   GPU: the bare-window RSS is dominated by `libLLVM.so` at 58.9 MB and the
@@ -90,4 +93,42 @@ numbers measure decode rather than decode-plus-a-known-symptom.
   target machine has a GPU — but the M2 gate has to be measured where the
   renderer is real, and that is stated as a limitation in the budget file.
 - `to_rgba_into` stays, and stays tested against `to_rgba`; it is the reference
-  the shader will be checked against, tile for tile.
+  the shader is checked against, tile for tile.
+
+## Outcome (measured, 2026-11-20)
+
+`crates/zoom-desktop/src/tile.rs` is the module. `Tile` is the
+`shader::Program` and holds an `Arc<YuvFrame>`; `TilePrimitive` draws a single
+oversized triangle into the viewport iced assigns it; `TilePipeline` owns one
+pipeline and one sampler, plus one slot per live tile id — three textures and a
+uniform buffer — created on first sight and dropped after `KEEP_FRAMES` frames
+without being drawn. The widget tree changed only from `widget::image(handle)` to
+`widget::shader(tile)`.
+`image-without-codecs` left iced's feature list, and `image`, `moxcms`, `pxfm`,
+`kamadak-exif`, `byteorder-lite` and `mutate_once` left `Cargo.lock`.
+
+Two 60 s runs on the same machine and command as M1's:
+
+| | M1, image path | After the shader |
+|---|---|---|
+| Frame p95 | 12.3–17.9 ms | **3.19–3.68 ms** |
+| Frames over 16.7 ms | 0.17–26.4 % | **0.00 %** |
+| Grid RSS | 460–542 MiB | **173 MiB** |
+| Upload per frame | 23.0 MB | 8.6 MB |
+
+The prediction was "~2 ms of frame"; the measurement is 3.2–3.7, and the
+difference is the rasteriser. This machine runs the fragment shader on lavapipe,
+so the matrix is still CPU work: it moved from a scalar walk over every *source*
+pixel on one thread to a vectorised shader over the *displayed* pixels on
+llvmpipe's threads. That explains both the size of the win here and why the
+"measure the M2 gate where the renderer is real" limitation above still stands —
+on a GPU the shader term approaches zero, so 3.2–3.7 ms is a floor for the
+improvement, not a ceiling.
+
+What this machine proves: the conversion loop, the 23 MB/frame of RGBA and the
+image cache behind the RSS plateau are gone, and the grid meets its budget with
+13 ms of headroom. What it cannot show is GPU behaviour. The shader is therefore
+checked twice in the gate — float-for-float against `to_rgba`, and by drawing
+into an off-screen texture and reading the bytes back in both a plain and an
+sRGB target — so a shader that compiles but draws wrongly fails a test rather
+than a screen.

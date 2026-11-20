@@ -1,0 +1,21 @@
+﻿{
+  "commit": "2143314+dirty",
+  "cpu_pct": {
+    "welcome_idle": 0.39
+  },
+  "frames": {},
+  "machine": "linux-x86_64",
+  "profile": "release",
+  "rss_kb": {
+    "welcome_max": 132340
+  },
+  "screen": "welcome",
+  "startup_ms": {
+    "iced_init_to_first_frame": 126.12,
+    "process_to_iced_init": 7.0,
+    "total": 133.11
+  },
+  "tiles": 25,
+  "window_s": 30.0
+}
+
