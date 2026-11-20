@@ -48,3 +48,6 @@ tungstenite = { workspace = true }
 # (`dev_allowed_workspace_deps`), so nothing the client ships can reach the
 # server's SFU crate.
 zoom-media = { workspace = true }
+# The `decode_cost` example reads the clip index that `web/e2e/fixtures/
+# make-video.mjs` writes, which is JSON. Example-only, like the test edge above.
+serde_json = { workspace = true }
