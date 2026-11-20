@@ -96,7 +96,11 @@ grants = {}
 
 [[entitlements.plans]]
 id = "free"
-max_room_participants = 25
+# The instrument room has to hold the load a measurement names: the
+# forced-Throttle run is 40 publishers plus the client, and the room's creator
+# holds a seat of its own. This is the instrument config, not a deployment; the
+# shipped default stays 25.
+max_room_participants = 64
 max_live_rooms_per_user = 2
 max_meeting_duration_secs = 108000
 
