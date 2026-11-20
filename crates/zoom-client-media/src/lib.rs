@@ -25,6 +25,11 @@
 //! - [`audio`] — Opus packet to [`audio::Pcm`], behind an [`audio::AudioDecoder`]
 //!   that reports the same software/hardware split. Pure Rust ([`opus_pure`]),
 //!   with no system library to find.
+//! - [`mixer`] — many decoded streams to the one buffer a speaker can play.
+//!   This is the product's audio policy: sum rather than choose, silence rather
+//!   than stall, bounded latency, and a rail counted rather than exceeded. It
+//!   needs no device, which is why it is the half of "audio out" that is tested
+//!   here ([`playback::NullDevice`] is the other half's placeholder).
 //!
 //! The remaining codec backends and the v4l2 / Media Foundation / VA-API
 //! adapters arrive behind these traits, each one listed in
@@ -34,6 +39,7 @@ pub mod audio;
 pub mod capture;
 pub mod decode;
 pub mod frame;
+pub mod mixer;
 pub mod playback;
 pub mod session;
 pub mod synthetic;

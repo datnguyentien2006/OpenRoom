@@ -26,6 +26,7 @@ crate docs already cite).
 | [0023](0023-native-desktop-client.md) | A native desktop client: iced, layered, no web runtime (amends 0013) | accepted |
 | [0024](0024-yuv-shader-vs-rgba-images.md) | The grid's pixels: RGBA images in M1, an I420 shader before decode | accepted; implemented 2026-11-20 |
 | [0025](0025-opus-in-rust-not-libopus.md) | Opus in Rust, not libopus | accepted; implemented 2026-11-20 |
+| [0026](0026-audio-out-mixer-now-device-later.md) | Audio out: the mixer now, the device behind the trait | accepted; mixer implemented 2026-11-20, device deferred to M3 |
 
 Evidence: the SFU numbers behind 0009 are in
 [`../perf/s1-sfu-spike.md`](../perf/s1-sfu-spike.md); the per-packet cost and the

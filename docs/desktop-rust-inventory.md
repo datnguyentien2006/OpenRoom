@@ -68,7 +68,19 @@ catches up when the app decodes a frame.
 | Media Foundation (OS) | Windows component | hardware decode/encode on Windows | — | M2 |
 | `v4l2` (kernel UAPI) | kernel headers, syscalls only | camera capture on Linux | `nokhwa` wraps the same ioctls | M3 |
 | `webrtc-audio-processing` (AEC3) | BSD-3 | echo cancellation | SpeexDSP (BSD-3, weaker); no AEC + push-to-talk; decision is an ADR at M3 | M3 |
+| OS audio output: `libasound` (ALSA) / PipeWire on Linux, WASAPI on Windows | **LGPL-2.1+** (libasound) / OS component (WASAPI) | the device behind `playback::Playback` — the speaker the mixed buffer goes to | `cpal` (MIT) wraps it uniformly, but on Linux it still links `libasound` and needs `pkg-config --exists alsa` to build; no pure-Rust path exists, because the device is an OS interface and not an algorithm. Deferred, and the LGPL question it raises, in [ADR-0026](adr/0026-audio-out-mixer-now-device-later.md) | M3 |
 | OS trust store (via `rustls-native-certs`) | OS | system roots for TLS | pin one CA and ignore the system — rejected: breaks every real deployment | M1 |
+
+One entry in this table is a *different kind* of dependency from the rest. The
+codec rows can be replaced by Rust because a codec is an algorithm with a
+specification — that is what [ADR-0025](adr/0025-opus-in-rust-not-libopus.md)
+did for Opus. The audio **output device** cannot: ALSA, PipeWire and WASAPI are
+OS interfaces reachable only through their own APIs, so there is nothing to
+reimplement, and the only choice is which wrapper. It is deferred to M3 for the
+reason [ADR-0026](adr/0026-audio-out-mixer-now-device-later.md) records — this
+machine has no card, no `libasound`, and no root with which to get either — and
+because `libasound`'s LGPL-2.1+ is more restrictive than anything else in this
+file and deserves a deliberate decision rather than a reflexive one.
 
 ## Decided against linking
 

@@ -5,6 +5,25 @@
 //! reference, out to one device. The trait here is only the seam: the app hands
 //! the implementation rendered PCM and asks for a buffer size, and never learns
 //! which API is behind it.
+//!
+//! The policy itself is [`crate::mixer`] — the sum, the bounds and the rail —
+//! because that is the part that has to be right on every machine and is
+//! testable on none of them. This module is the device: the part that is
+//! different on every machine.
+//!
+//! # Where the device is
+//!
+//! There is no real device backend yet, and that is a recorded decision rather
+//! than a gap: this project's development and CI machines are headless (no
+//! `libasound`, no `pkg-config --exists alsa`, no sound card, no root to install
+//! one), so an ALSA backend could not be compiled or run by the gate.
+//! [ADR-0026](../../docs/adr/0026-audio-out-mixer-now-device-later.md) records
+//! the options, the choice (a per-OS backend behind this trait, added with M3's
+//! capture) and the exact command a machine with a sound card runs to check it.
+//!
+//! [`NullDevice`] is what exists now, and it is not a stub for the missing one:
+//! it is what the audio thread runs on a machine with no card, so the mixer and
+//! the thread have a valid sink even when nobody can hear them.
 
 /// One device's output. Sample rate and channel count are the implementation's
 /// choice, reported so the mixer can resample once instead of per frame.
@@ -20,4 +39,100 @@ pub trait Playback {
     /// Frames submitted but not yet heard, in device callback units. The mixer
     /// uses it to decide whether to drop or pad.
     fn queued_frames(&self) -> u32;
+}
+
+/// A device that is never heard.
+///
+/// It accepts whatever it is given and plays it nowhere. Two situations need
+/// exactly that and nothing more:
+///
+/// - **A machine with no sound card** — this project's CI and this operator's
+///   WSL — where the audio thread must still run so the mixer's bounds, levels
+///   and stats behave under real timing rather than under a test double's
+///   fiction.
+/// - **A participant with audio off**, where decoding into a sink that discards
+///   is cheaper than growing an `Option<Box<dyn Playback>>` at every call site.
+///
+/// `queued_frames` is always zero because nothing is ever pending: the write is
+/// instantaneous. A caller that paces itself off this number would spin, so the
+/// audio thread paces itself off a clock — which is the right thing to do
+/// anyway, because a device's buffer depth is not a clock either.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NullDevice {
+    sample_rate: u32,
+    channels: u16,
+}
+
+impl NullDevice {
+    /// The rate and width a mixer should be built for. `None` is
+    /// [`NullDevice::default`]: 48 kHz stereo, which is what every Opus stream
+    /// in this product decodes to and what a speaker has.
+    pub fn new(sample_rate: u32, channels: u16) -> Self {
+        debug_assert!(sample_rate > 0, "a device with no sample rate is a bug");
+        debug_assert!(
+            channels == 1 || channels == 2,
+            "a device with {channels} channels is not a speaker"
+        );
+        Self {
+            sample_rate,
+            channels,
+        }
+    }
+}
+
+impl Default for NullDevice {
+    fn default() -> Self {
+        Self::new(48_000, 2)
+    }
+}
+
+impl Playback for NullDevice {
+    fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
+    fn channels(&self) -> u16 {
+        self.channels
+    }
+
+    fn write(&mut self, _samples: &[f32]) {}
+
+    fn queued_frames(&self) -> u32 {
+        0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_null_device_reports_the_format_it_was_built_with() {
+        let d = NullDevice::new(44_100, 1);
+        assert_eq!(d.sample_rate(), 44_100);
+        assert_eq!(d.channels(), 1);
+        // And the default is the format every Opus stream decodes to.
+        let d = NullDevice::default();
+        assert_eq!((d.sample_rate(), d.channels()), (48_000, 2));
+    }
+
+    #[test]
+    fn the_null_device_accepts_any_buffer_and_holds_nothing() {
+        let mut d = NullDevice::default();
+        d.write(&[]);
+        d.write(&[0.0; 960 * 2]);
+        // Nothing is pending because nothing is stored: the mixer must not read
+        // this as "keep ahead by four buffers".
+        assert_eq!(d.queued_frames(), 0);
+    }
+
+    #[test]
+    fn the_null_device_is_usable_where_the_trait_is_all_that_is_known() {
+        // The point of the type: it satisfies the trait, so the audio thread can
+        // hold a `Box<dyn Playback>` on a machine with no card without a `cfg`
+        // at the call site.
+        let mut sink: Box<dyn Playback> = Box::new(NullDevice::default());
+        sink.write(&[0.5; 32]);
+        assert_eq!(sink.sample_rate(), 48_000);
+    }
 }
