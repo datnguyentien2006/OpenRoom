@@ -165,6 +165,13 @@ impl Pipeline {
         self.policy.observe(load_cores, dt)
     }
 
+    /// Fix the governor's decision level, for a measurement run that has to hold
+    /// a state this host cannot reach (see [`LayerPolicy::pin`]). Not called on
+    /// the product path.
+    pub fn pin_governor(&mut self, pressure: u8) {
+        self.policy.pin(pressure);
+    }
+
     /// Pump the session once and decode what arrived.
     pub fn step(&mut self, wait: Duration) -> Step {
         let pump = self.subscriber.pump(wait);

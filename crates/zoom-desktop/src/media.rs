@@ -51,6 +51,27 @@ const MIX_CHANNELS: u16 = 2;
 /// default). It is the pipeline's own CPU, not the process's (ADR-0027).
 const BUDGET_CORES: f32 = 1.0;
 
+/// The budget, overridable for a measurement run with `ZR_BUDGET_CORES`. The
+/// product uses [`BUDGET_CORES`]; a harness that needs the governor to squeeze
+/// on a host whose load would never reach the band can shrink the budget and
+/// watch it step.
+fn budget_cores() -> f32 {
+    std::env::var("ZR_BUDGET_CORES")
+        .ok()
+        .and_then(|v| v.parse::<f32>().ok())
+        .filter(|c| *c > 0.0 && c.is_finite())
+        .unwrap_or(BUDGET_CORES)
+}
+
+/// The pinned decision level for a measurement run, from `ZR_GOVERNOR_PIN`.
+///
+/// `None` is the product: the governor follows the load. `Some(2)` holds the
+/// table's `Visible → Throttle` row so a forced-Throttle run can be measured
+/// without needing a host that actually overruns its budget.
+fn governor_pin() -> Option<u8> {
+    std::env::var("ZR_GOVERNOR_PIN").ok()?.parse().ok()
+}
+
 /// How long between stats snapshots. Half a second is a UI cadence, not a
 /// measurement one: the probe measures per frame, the screen only has to look
 /// alive.
@@ -283,8 +304,12 @@ fn run_inner(
         server: route(&base),
     };
     let subscriber = Subscriber::connect(&publishers, &signaller).map_err(|e| e.to_string())?;
-    let mut pipeline = Pipeline::new(subscriber, MIX_RATE, MIX_CHANNELS, BUDGET_CORES)
+    let mut pipeline = Pipeline::new(subscriber, MIX_RATE, MIX_CHANNELS, budget_cores())
         .map_err(|e| e.to_string())?;
+    if let Some(pressure) = governor_pin() {
+        tracing::warn!(pressure, "governor pinned by ZR_GOVERNOR_PIN (measurement)");
+        pipeline.pin_governor(pressure);
+    }
 
     // One slot per publisher, in offer order.
     if let Ok(mut f) = frames.lock() {

@@ -159,6 +159,11 @@ pub struct LayerPolicy {
     held: Duration,
     /// The load last reported, for the snapshot.
     load: f32,
+    /// True once [`pin`](Self::pin) has fixed the level: `observe` then records
+    /// the load but never steps. A measurement instrument, not product
+    /// behaviour — it lets the harness hold the governor in a state this host
+    /// cannot reach on its own, so a throttled run can be measured directly.
+    pinned: bool,
 }
 
 impl Default for LayerPolicy {
@@ -179,7 +184,19 @@ impl LayerPolicy {
             pressure: 0,
             held: Duration::ZERO,
             load: 0.0,
+            pinned: false,
         }
+    }
+
+    /// Fix the decision level and stop responding to [`observe`](Self::observe).
+    ///
+    /// This exists for one purpose: a measurement harness that has to hold the
+    /// governor in `Throttle` (or any level) to measure what that state does to
+    /// the streams, on a host whose own load would never reach it. It is not
+    /// product behaviour and nothing calls it on the product path.
+    pub fn pin(&mut self, pressure: u8) {
+        self.pinned = true;
+        self.pressure = pressure.min(MAX_PRESSURE);
     }
 
     pub fn budget_cores(&self) -> f32 {
@@ -204,6 +221,9 @@ impl LayerPolicy {
     /// steps the policy.
     pub fn observe(&mut self, load_cores: f32, dt: Duration) -> bool {
         self.load = load_cores;
+        if self.pinned {
+            return false;
+        }
         let above = load_cores > self.budget_cores * HIGH;
         let below = load_cores < self.budget_cores * LOW;
         if !above && !below {
@@ -418,6 +438,22 @@ mod tests {
         assert!(tick(&mut p, 0.1, 1_500));
         assert_eq!(p.pressure(), 1);
         assert_eq!(p.action(Priority::Focused), DecodeAction::Full);
+    }
+
+    #[test]
+    fn a_pinned_policy_holds_its_level_against_the_load() {
+        // The measurement instrument: a harness that has to measure what
+        // `Throttle` does holds the level, and no load moves it.
+        let mut p = LayerPolicy::new(1.0);
+        p.pin(2);
+        assert_eq!(p.pressure(), 2);
+        assert_eq!(p.action(Priority::Visible), DecodeAction::Throttle);
+        for _ in 0..20 {
+            assert!(!tick(&mut p, 9.0, 5_000), "a pinned policy stepped");
+        }
+        assert_eq!(p.pressure(), 2);
+        // The load is still recorded, so the run's snapshot is honest about it.
+        assert_eq!(p.load(), 9.0);
     }
 
     #[test]
