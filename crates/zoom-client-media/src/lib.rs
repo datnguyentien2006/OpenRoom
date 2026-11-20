@@ -30,6 +30,10 @@
 //!   than stall, bounded latency, and a rail counted rather than exceeded. It
 //!   needs no device, which is why it is the half of "audio out" that is tested
 //!   here ([`playback::NullDevice`] is the other half's placeholder).
+//! - [`jitter`] — the network between "a packet arrived" and "the speaker heard
+//!   it": an adaptive jitter buffer, clock-drift compensation on the same
+//!   phase-carrying resampler the mixer uses, and the RTCP lip-sync skew. Value
+//!   in, value out, so a three-hour run is exercised on a virtual clock.
 //! - [`report`] — what was decoded, split by the path the work took. M2's gate
 //!   is exactly this split, so the counters are a value that a snapshot can
 //!   carry rather than a side effect of the media thread.
@@ -47,11 +51,13 @@ pub mod audio;
 pub mod capture;
 pub mod decode;
 pub mod frame;
+pub mod jitter;
 pub mod mixer;
 pub mod pipeline;
 pub mod playback;
 pub mod policy;
 pub mod report;
+mod resample;
 pub mod seat;
 pub mod session;
 pub mod synthetic;
