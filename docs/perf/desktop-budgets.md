@@ -29,10 +29,18 @@ thread, and four 120 s runs agree to within a point — **79 % of it is the
 software rasteriser** (16 llvmpipe threads), **14 % the media thread** that
 decodes 19 video and 19 audio streams and mixes them, 4 % iced's loop, 2.5 %
 unnamed iced/wgpu threads. The miss is therefore the renderer this host has in
-place of a GPU, not the receive path; and because the governor reads the *whole
-process's* CPU against a one-core budget, ~0.84 of that core is spent by the
-rasteriser before decode, which is why `pressure` never recovered. See
+place of a GPU, not the receive path. See
 [Where the CPU goes](#where-the-cpu-goes-the-process-split-by-thread).
+
+**And the governor fixed:** it was reading the whole process's CPU against a
+1-core budget, so the rasteriser spent 0.84 of that core and the policy demoted
+every tile to `Throttle`, decoding ~14 frames a second per slot *and* producing
+1 162–1 222 decode errors. [ADR-0027](../adr/0027-decode-budget-is-the-media-thread.md)
+points it at the media thread's own CPU: `pressure` is now 0, all 20 tiles are
+`Full`, decode is 28 frames a second per slot with **zero** errors, and the
+pipeline costs 0.26 of its 1.0-core budget. The process total rose to 119.2–120.0 %
+— the miss stands, and is now visibly the rasteriser's bill:
+[the runs](#the-governors-input-is-the-media-thread).
 
 **Machine:** WSL2 Ubuntu 24.04 on Windows 11, i7-13620H (16 vCPU), 10 GB RAM,
 WSLg `wayland-0`, **no GPU for wgpu**: Vulkan is lavapipe (LLVM JIT) and GL is
@@ -363,18 +371,56 @@ the rest of this section readable:
   That is a difference of measurement, not of code, and it is why the probe
   reports both.
 
-One consequence is worth naming, because it is a product decision this file does
-not make. **The governor's input is the whole process's CPU** (`media.rs` reads
+One consequence was worth naming, and the operator has since decided it.
+**The governor's input was the whole process's CPU** (`media.rs` read
 `/proc/self/stat`) against a one-core budget, so on this host the rasteriser
-spends ~0.84 of that core before the first frame is decoded: `pressure` sat at 2
-in both archived runs, every tile at `Throttle`, and decode was held to ~14
-frames a second per slot while the screen still presented 30 fps at 2 ms. The
-policy is therefore throttling the thing it *can* throttle rather than the thing
-that costs. On a machine with a GPU the conflation is harmless, because the
-rasteriser term is near zero; here it means the 1-core budget and the 0.82-core
-bar are not being compared like for like. Whether "the app's CPU budget" should
-mean the process or the receive pipeline is a decision for the operator, and this
-file records the measurement rather than making it.
+spent ~0.84 of that core before the first frame was decoded: `pressure` sat at 2,
+every tile was throttled, and decode was held to ~14 frames a second per slot
+while the screen presented 30 fps at 2 ms. The policy was throttling the thing it
+*could* throttle rather than the thing that cost.
+[ADR-0027](../adr/0027-decode-budget-is-the-media-thread.md) changes the input to
+the media thread's own CPU, which is what the budget's name always said it was:
+[the runs below](#the-governors-input-is-the-media-thread) are that change
+measured.
+
+### The governor's input is the media thread
+
+The policy now reads `/proc/thread-self/stat` — the calling thread's `utime +
+stime` — so the 1-core budget is one core of *pipeline*: pump, decoders, mixer.
+The process-wide number keeps its own meaning as a measurement rather than a
+control input: `cpu_pct.meeting` is still the process's CPU over the window, and
+the 0.82-core bar is still judged against it.
+
+Two 120 s runs on each side of the change, 19 publishers, one at a time, commit
+`8337b1b+dirty`:
+
+| | `17-18-16`, `17-20-33` (process CPU) | `17-29-11`, `17-31-31` (media thread) |
+|---|---|---|
+| `pressure` / tile action | 2 / all 20 `Throttle` | **0 / all 20 `Full`** |
+| governor `load_cores` | 1.0, 1.256 | 0.25, 0.458 (budget 1.0) |
+| `zr-media` (probe) | 14.91, 14.93 % | 26.38, 26.87 % |
+| video frames decoded | 35 021, 34 693 (≈14 fps/slot) | **67 696, 67 684 (≈28 fps/slot)** |
+| decode errors / keyframe requests | 1 162, 1 222 | **0, 0** |
+| `llvmpipe` | 83.73, 83.49 % | 85.15, 85.52 % |
+| `cpu_pct.meeting` | 105.92, 105.64 % | 119.20, 120.00 % |
+| frame p95 / over budget | 2.03, 1.97 ms / 0 % | 2.22, 2.14 ms / 0 % |
+| RSS max | 307.4, 328.4 MiB | 335.3, 337.5 MiB |
+
+Three things in that table are the point:
+
+- **The budget reads inside itself once it measures the right thread.** Full
+  decode costs 0.26 of the 1-core budget, so `pressure` stays at 0 and no tile is
+  demoted. The governor's 0.25–0.46 and the probe's independent 26.4–26.9 % are
+  the same quantity by two paths — the claim ADR-0027 makes testable.
+- **The client decodes twice the video, and the decode is clean.** 28 frames a
+  second per slot against 14, and **zero** decode errors: the old throttling
+  dropped units mid-GOP, lost the reference chain and asked the publisher for
+  1 162–1 222 keyframes to repair streams it had damaged itself.
+- **The process total rises ~14 points, and the miss stands.** 119.2–120.0 %
+  against the 82 % bar, with `llvmpipe` at 85 % of it. That is the same finding
+  in a louder form: this host has no GPU, so the meeting's CPU is a rasteriser
+  bill, and M2's hardware-decode gap is where it is addressed. Nothing here
+  relaxes a budget.
 
 ## Probe contract
 
