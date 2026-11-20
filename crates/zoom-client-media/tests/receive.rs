@@ -444,11 +444,21 @@ fn the_answer_maps_mids_to_the_order_the_client_asked_in() {
             }
             match m.slot {
                 0 => {
-                    assert_eq!(m.data.len(), 800, "slot 0 carries `second`'s frames");
+                    assert_eq!(
+                        m.data.len(),
+                        800,
+                        "slot 0 carries `second`'s 800-byte frames, got {} bytes",
+                        m.data.len()
+                    );
                     seen_second = true;
                 }
                 1 => {
-                    assert_eq!(m.data.len(), 400, "slot 1 carries `first`'s frames");
+                    assert_eq!(
+                        m.data.len(),
+                        400,
+                        "slot 1 carries `first`'s 400-byte frames, got {} bytes",
+                        m.data.len()
+                    );
                     seen_first = true;
                 }
                 other => panic!("media arrived for an unoffered slot {other}"),
