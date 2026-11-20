@@ -133,6 +133,15 @@ pub struct OfferBody {
     pub kind: String,
     /// str0m's `SdpOffer`, as produced by the client's `sdp_api`.
     pub sdp: serde_json::Value,
+    /// Which participants a subscriber wants, **in the order it added m-lines**.
+    ///
+    /// The SFU answers one video m-line per entry, in this order, so this is
+    /// what tells a client which mid is which participant. Omitted (old
+    /// clients): the server falls back to roster order. A list the server
+    /// cannot honour exactly is refused rather than trimmed — a silently
+    /// dropped entry would shift every later m-line onto the wrong person.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wanted: Option<Vec<String>>,
 }
 
 /// Force a subscriber onto a layer (`q` or `h` — the SFU's rid names).

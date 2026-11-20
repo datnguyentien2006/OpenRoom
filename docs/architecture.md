@@ -83,8 +83,14 @@ browser gate):
 - **SDP over HTTP**, not over the socket: the browser's `RTCPeerConnection`
   creates the offer, the media thread answers it
   (`POST /api/rooms/{id}/offer`, `kind: "pub" | "sub"`). Two connections per
-  client — one publishing simulcast, one subscribing — which is what lets the
+  client - one publishing simulcast, one subscribing - which is what lets the
   server decide what a receiver gets without renegotiating the publisher.
+  A subscriber offer may carry `wanted`: the participants it built m-lines for,
+  **in order**. The answer's video m-lines are matched to that list
+  positionally, so the server refuses any list it cannot serve exactly rather
+  than trimming it — one dropped entry would silently shift every later
+  participant onto the wrong tile. Without `wanted` (the browser client) the
+  server uses every other member in roster order, as before.
 - **WebSocket** for presence: `joined`, `peer_joined`, `peer_left`,
   `media_state`, `room_ended`, `error`, `pong`. The passcode rides the query
   string because a browser socket cannot carry headers, and a failed join never

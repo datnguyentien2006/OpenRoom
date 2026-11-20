@@ -1707,6 +1707,33 @@ impl MediaHandle {
             .map_err(|_| "media thread dropped the job".to_string())?
     }
 
+    /// The same exchange for a caller with no async runtime — the desktop
+    /// client is blocking by design (ADR-0023), and its tests drive this
+    /// directly.
+    ///
+    /// Panics if called from inside a tokio runtime, which is tokio's own rule
+    /// for `blocking_recv`; the HTTP layer therefore uses [`Self::accept`].
+    pub fn accept_blocking(
+        &self,
+        offer: SdpOffer,
+        role: Role,
+        label: String,
+        wanted: Vec<String>,
+    ) -> Result<SdpAnswer, String> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.jobs
+            .send(MediaJob::Accept {
+                offer,
+                role,
+                label,
+                wanted,
+                reply: tx,
+            })
+            .map_err(|_| "media thread gone".to_string())?;
+        rx.blocking_recv()
+            .map_err(|_| "media thread dropped the job".to_string())?
+    }
+
     pub fn drop_label(&self, label: &str) {
         let _ = self.jobs.send(MediaJob::Drop {
             label: label.to_string(),
