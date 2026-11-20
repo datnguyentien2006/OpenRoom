@@ -783,16 +783,50 @@ async fn offer(
             Err(e) => json_error(StatusCode::BAD_REQUEST, e),
         },
         "sub" => {
-            // The server decides what the subscriber receives: every *other*
-            // member's stream, in roster order. A client cannot subscribe to
-            // a member it should not see.
-            let wanted: Vec<String> = roster
+            // The subscriber says which participants it built m-lines for, in
+            // order. The server checks that list against the roster and against
+            // the offer's own media sections, because the answer's m-lines are
+            // matched to it positionally: one entry the server trimmed, or one
+            // m-line more than there is an entry for, would put a later
+            // participant's stream on the wrong person's tile. Refusing is the
+            // only outcome that cannot do that.
+            //
+            // Without a list (a browser client, or an older one) the server
+            // decides: every *other* member, in roster order.
+            let admitted: Vec<String> = roster
                 .iter()
                 .map(|p| p.id.as_str().to_string())
                 .filter(|p| p != me.as_str())
                 .collect();
+            let wanted = match body.wanted {
+                None => admitted,
+                Some(list) => match checked_wanted(&list, &admitted) {
+                    Ok(list) => list,
+                    Err(e) => return json_error(StatusCode::BAD_REQUEST, e),
+                },
+            };
             if wanted.is_empty() {
                 return json_error(StatusCode::UNPROCESSABLE_ENTITY, "nobody to subscribe to");
+            }
+            let (video, audio) = match offered_media(&body.sdp) {
+                Some(counts) => counts,
+                None => {
+                    return json_error(
+                        StatusCode::BAD_REQUEST,
+                        "the offer has no sdp text to read its media sections from",
+                    );
+                }
+            };
+            let expect = wanted.len();
+            if video != expect || (audio != 0 && audio != expect) {
+                return json_error(
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "an offer for {} participants carries {video} video and {audio} audio \
+                         m-lines; expected {expect} video and 0 or {expect} audio",
+                        expect
+                    ),
+                );
             }
             match app.media.accept(offer, MediaRole::Sub, label, wanted).await {
                 Ok(answer) => Json(answer).into_response(),
@@ -804,6 +838,42 @@ async fn offer(
             format!("kind must be pub or sub, got {other:?}"),
         ),
     }
+}
+
+/// The client's own subscriber list, checked against the room.
+///
+/// Every entry must be a *present, other* participant and must appear exactly
+/// once. The answer carries one video m-line per entry, matched positionally, so
+/// a name the server cannot serve has to fail the whole offer: trimming it
+/// would silently move every later participant's stream onto the wrong mid.
+fn checked_wanted(list: &[String], admitted: &[String]) -> Result<Vec<String>, String> {
+    let mut out: Vec<String> = Vec::with_capacity(list.len());
+    for id in list {
+        if !admitted.iter().any(|a| a == id) {
+            return Err(format!(
+                "{id:?} is not another participant of this room, so it cannot be subscribed to; \
+                 re-read the roster and offer again"
+            ));
+        }
+        if out.contains(id) {
+            return Err(format!("{id:?} appears twice in the subscriber list"));
+        }
+        out.push(id.clone());
+    }
+    Ok(out)
+}
+
+/// `m=video` and `m=audio` section counts of an SDP offer.
+///
+/// str0m serialises an offer as `{"type":"offer","sdp":"…"}`, so the count is
+/// taken from the text the client itself will be answered in. Counting sections
+/// rather than trusting the client's own claim is what makes the positional
+/// mid-to-participant mapping checkable.
+fn offered_media(sdp: &serde_json::Value) -> Option<(usize, usize)> {
+    let text = sdp.get("sdp")?.as_str()?;
+    let video = text.lines().filter(|l| l.starts_with("m=video")).count();
+    let audio = text.lines().filter(|l| l.starts_with("m=audio")).count();
+    Some((video, audio))
 }
 
 /// Diagnostics for the media thread. Authorised by being a real participant
@@ -869,5 +939,68 @@ pub(crate) fn roster_entry(
         mic_muted: media.mic_muted,
         camera_off: media.camera_off,
         host_muted,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{checked_wanted, offered_media};
+
+    fn ids(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn a_subscriber_list_keeps_its_order_and_may_omit_people() {
+        // The client asked for `second` then `first`, and did not ask for
+        // `third`: a subset in the client's own order is exactly what the
+        // positional answer mapping needs, so it is served as given.
+        let admitted = ids(&["first", "second", "third"]);
+        let got = checked_wanted(&ids(&["second", "first"]), &admitted).expect("served");
+        assert_eq!(got, ids(&["second", "first"]));
+        assert_eq!(got.len(), 2);
+    }
+
+    #[test]
+    fn a_stranger_cannot_be_subscribed_to() {
+        // Not in the room at all. Trimming it would shift `p-two` onto the
+        // wrong mid, so the whole offer has to fail.
+        let admitted = ids(&["p-one", "p-two"]);
+        let err = checked_wanted(&ids(&["p-one", "ghost"]), &admitted).expect_err("refused");
+        assert!(err.contains("ghost"), "{err}");
+    }
+
+    #[test]
+    fn the_caller_itself_is_not_a_subscribable_participant() {
+        // `admitted` is the roster minus the caller, so offering oneself is the
+        // same failure as offering a stranger — and it must be, because a
+        // subscriber cannot receive from its own publisher session here.
+        let admitted = ids(&["p-one"]);
+        let err = checked_wanted(&ids(&["me", "p-one"]), &admitted).expect_err("refused");
+        assert!(err.contains("\"me\""), "{err}");
+    }
+
+    #[test]
+    fn a_name_twice_is_refused() {
+        let admitted = ids(&["p-one", "p-two"]);
+        let err = checked_wanted(&ids(&["p-one", "p-one"]), &admitted).expect_err("refused");
+        assert!(err.contains("twice"), "{err}");
+    }
+
+    #[test]
+    fn the_offer_media_sections_are_counted_from_the_sdp_text() {
+        let offer = serde_json::json!({
+            "type": "offer",
+            "sdp": "v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n",
+        });
+        assert_eq!(offered_media(&offer), Some((2, 1)));
+    }
+
+    #[test]
+    fn an_offer_with_no_sdp_text_has_no_countable_sections() {
+        // A body misshaped enough to have no `sdp` string is refused rather
+        // than treated as zero media, which would pass the `wanted` check.
+        assert_eq!(offered_media(&serde_json::json!({ "type": "offer" })), None);
+        assert_eq!(offered_media(&serde_json::json!("v=0\r\n")), None);
     }
 }
