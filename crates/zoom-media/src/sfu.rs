@@ -237,6 +237,28 @@ impl Route {
     }
 }
 
+/// Upper bounds on the SDP the SFU will read. The offer is client-supplied, and
+/// this is the only place the media plane parses it, so the limits live here.
+///
+/// The section ceiling is sized to the largest room the entitlement table can
+/// grant (500 seats, ADR-0015): a subscriber there offers one video and one
+/// audio m-line per other participant, so 1000 sections, and 2048 leaves the
+/// two-to-one ratio room to hold at that size. The byte ceiling is far above
+/// what a 1000-section offer serialises to (about 1 MB) and is the backstop
+/// for a body that reached the media thread by some path other than the HTTP
+/// route's own JSON limit.
+const MAX_SDP_BYTES: usize = 4 * 1024 * 1024;
+/// RFC 4566 bounds an sdp-line at 1024 bytes; str0m does not wrap, so the widest
+/// legitimate line is the `a=group:BUNDLE` line — about 17 KB at the largest
+/// room. 64 KB refuses a pathological unterminated line well under the total.
+const MAX_SDP_LINE: usize = 64 * 1024;
+/// See the section ceiling above.
+const MAX_MEDIA_SECTIONS: usize = 2048;
+/// A mid is 16 bytes in str0m (`str_id!(Mid, "Mid", 16, 3)`). A longer value
+/// would be silently truncated by `Mid::from`, so it is refused instead of
+/// quietly colliding with a short one.
+const MAX_MID_BYTES: usize = 16;
+
 /// The mids of an offer's media sections, split by kind and kept in the
 /// offer's own order.
 ///
@@ -249,27 +271,63 @@ impl Route {
 /// pieces of code, and keeps it right even if the WebRTC stack's event
 /// ordering ever changes.
 ///
+/// The input is untrusted text, so the parse is bounded and validating: a size
+/// cap, a line cap, a section cap, and a refusal for an empty, over-long,
+/// duplicated, or unattached mid. The only allocation is one entry per `a=mid`
+/// line, which the section cap bounds.
+///
 /// `str::lines()` drops the CR of the `\r\n` endings str0m serialises, so the
 /// values need no further trimming.
-fn offer_mids(sdp: &str) -> (Vec<Mid>, Vec<Mid>) {
+fn offer_mids(sdp: &str) -> Result<(Vec<Mid>, Vec<Mid>), String> {
+    if sdp.len() > MAX_SDP_BYTES {
+        return Err(format!(
+            "offer SDP is {} bytes, over the {MAX_SDP_BYTES}-byte limit",
+            sdp.len()
+        ));
+    }
     let (mut video, mut audio) = (Vec::new(), Vec::new());
+    let mut seen: HashSet<Mid> = HashSet::new();
+    let mut sections = 0usize;
     let mut kind = None;
     for line in sdp.lines() {
-        if line.starts_with("m=video") {
-            kind = Some(true);
-        } else if line.starts_with("m=audio") {
-            kind = Some(false);
+        if line.len() > MAX_SDP_LINE {
+            return Err(format!(
+                "offer SDP has a {}-byte line, over the {MAX_SDP_LINE}-byte limit",
+                line.len()
+            ));
+        }
+        if line.starts_with("m=video") || line.starts_with("m=audio") {
+            sections += 1;
+            if sections > MAX_MEDIA_SECTIONS {
+                return Err(format!(
+                    "offer SDP has more than {MAX_MEDIA_SECTIONS} media sections"
+                ));
+            }
+            kind = Some(line.starts_with("m=video"));
         } else if let Some(value) = line.strip_prefix("a=mid:") {
+            if value.is_empty() {
+                return Err("offer SDP has an empty a=mid".to_string());
+            }
+            if value.len() > MAX_MID_BYTES {
+                return Err(format!(
+                    "offer SDP has a {}-byte mid, over the {MAX_MID_BYTES}-byte limit",
+                    value.len()
+                ));
+            }
+            let mid = Mid::from(value);
+            if !seen.insert(mid) {
+                return Err(format!("offer SDP repeats mid {value:?}"));
+            }
             match kind {
-                Some(true) => video.push(Mid::from(value)),
-                Some(false) => audio.push(Mid::from(value)),
-                // An `a=mid` before any `m=` is malformed SDP; skip it rather
-                // than guess which section it belongs to.
-                None => {}
+                // All video and all audio were offered before any mid in this
+                // shape, but keep the split by the section the mid sits in.
+                Some(true) => video.push(mid),
+                Some(false) => audio.push(mid),
+                None => return Err("offer SDP has an a=mid before any m= line".to_string()),
             }
         }
     }
-    (video, audio)
+    Ok((video, audio))
 }
 
 pub struct Client {
@@ -624,11 +682,10 @@ impl Sfu {
         // Refusing is the only outcome that cannot do that. `zoom-http` checks
         // the same count before it gets here; the check lives here too, where
         // the routes are actually built, so no other caller can bypass it.
-        let (offer_video, offer_audio) = if role == Role::Sub {
-            offer_mids(&offer.to_sdp_string())
-        } else {
-            (Vec::new(), Vec::new())
-        };
+        // The parser bounds and validates every accepted offer, either role;
+        // only a subscriber's mids are used (a publisher's single video and
+        // audio m-lines are matched by kind in its `MediaAdded` events).
+        let (offer_video, offer_audio) = offer_mids(&offer.to_sdp_string())?;
         if role == Role::Sub
             && (offer_video.len() != wanted.len()
                 || (!offer_audio.is_empty() && offer_audio.len() != wanted.len()))
@@ -1969,6 +2026,47 @@ fn media_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use str0m::media::{Direction, MediaKind};
+
+    /// An `Sfu` on a bound-but-silent loopback socket. `accept_offer` never
+    /// touches the socket, so the binding tests below are deterministic where
+    /// the UDP integration tests are at the mercy of timing.
+    fn new_sfu() -> Sfu {
+        str0m::crypto::from_feature_flags().install_process_default();
+        let sock = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = sock.local_addr().expect("local");
+        Sfu::new(Arc::new(sock), addr, Config::default())
+    }
+
+    /// An offer with `video` video and `audio` audio m-lines — all video first,
+    /// then all audio, the shape both the client's `Subscriber` and a browser
+    /// send.
+    fn offer(video: usize, audio: usize, dir: Direction) -> SdpOffer {
+        let mut rtc = Rtc::builder().build();
+        let addr: std::net::SocketAddr = "127.0.0.1:0".parse().unwrap();
+        rtc.add_local_candidate(Candidate::host(addr, "udp").expect("host candidate"));
+        let mut change = rtc.sdp_api();
+        for _ in 0..video {
+            change.add_media(MediaKind::Video, dir, None, None, None);
+        }
+        for _ in 0..audio {
+            change.add_media(MediaKind::Audio, dir, None, None, None);
+        }
+        change.apply().expect("offer changes").0
+    }
+
+    fn accept_pub(sfu: &mut Sfu, label: &str) -> u64 {
+        sfu.accept_offer(
+            offer(1, 1, Direction::SendRecv),
+            Role::Pub,
+            label.to_string(),
+            Vec::new(),
+        )
+        .expect("publisher accepted")
+        .0
+    }
+
+    // --- the parser ---------------------------------------------------------
 
     /// Video and audio are split by kind and kept in file order, and the
     /// BUNDLE group line (which also carries mids) is not mistaken for a media
@@ -1985,9 +2083,158 @@ mod tests {
                    a=mid:bbb\r\n\
                    m=audio 9 UDP/TLS/RTP/SAVPF 111\r\n\
                    a=mid:ccc\r\n";
-        let (video, audio) = offer_mids(sdp);
+        let (video, audio) = offer_mids(sdp).expect("well-formed");
         let names = |mids: &[Mid]| mids.iter().map(|m| m.to_string()).collect::<Vec<_>>();
         assert_eq!(names(&video), vec!["aaa", "bbb"]);
         assert_eq!(names(&audio), vec!["ccc"]);
+    }
+
+    /// Each limit is refused, by name, rather than truncated or ignored.
+    #[test]
+    fn malformed_sdp_is_refused() {
+        assert!(
+            offer_mids("m=video 9 x\r\na=mid:\r\n").is_err(),
+            "an empty mid was accepted"
+        );
+        assert!(
+            offer_mids("m=video 9 x\r\na=mid:aaaaaaaaaaaaaaaaa\r\n").is_err(),
+            "an over-long mid was accepted"
+        );
+        assert!(
+            offer_mids("m=video 9 x\r\na=mid:z\r\nm=audio 9 x\r\na=mid:z\r\n").is_err(),
+            "a duplicate mid was accepted"
+        );
+        assert!(
+            offer_mids("a=mid:z\r\n").is_err(),
+            "a mid with no m-line was accepted"
+        );
+        let long = format!("m=video 9 {}\r\n", "9".repeat(MAX_SDP_LINE));
+        assert!(offer_mids(&long).is_err(), "an over-long line was accepted");
+        let many = "m=video 9 x\r\n".repeat(MAX_MEDIA_SECTIONS + 1);
+        assert!(
+            offer_mids(&many).is_err(),
+            "more sections than the cap were accepted"
+        );
+        let big = "v=0\r\n".to_string() + &"a=z\r\n".repeat(MAX_SDP_BYTES / 4);
+        assert!(offer_mids(&big).is_err(), "an over-size SDP was accepted");
+    }
+
+    /// Deterministic pseudo-random text through the parser: it must return Ok
+    /// or Err, never panic, and never hold more mids than the section cap. The
+    /// alphabet includes newlines, colons and CR so multi-line structure is
+    /// exercised, not just a single junk line.
+    #[test]
+    fn adversarial_sdp_never_panics() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) as u32
+        };
+        for _ in 0..4000 {
+            let n = (next() % 300) as usize;
+            let s: String = (0..n)
+                .map(|_| match next() % 24 {
+                    0 => '\n',
+                    1 => ':',
+                    2 => '\r',
+                    _ => (b' ' + (next() % 95) as u8) as char,
+                })
+                .collect();
+            if let Ok((v, a)) = offer_mids(&s) {
+                assert!(
+                    v.len() + a.len() <= MAX_MEDIA_SECTIONS,
+                    "parser held more mids than the section cap"
+                );
+            }
+        }
+    }
+
+    // --- the binding --------------------------------------------------------
+
+    /// The subscriber asks for two publishers in the reverse of the order they
+    /// registered; each route must carry the name and the offer mid of the
+    /// list position, not of registration.
+    #[test]
+    fn routes_follow_the_offer_order_not_the_registration_order() {
+        let mut sfu = new_sfu();
+        let p1 = accept_pub(&mut sfu, "p1");
+        let p2 = accept_pub(&mut sfu, "p2");
+        assert_ne!(p1, p2);
+
+        let wanted = vec!["p2".to_string(), "p1".to_string()];
+        let off = offer(2, 2, Direction::RecvOnly);
+        let (vmids, amids) = offer_mids(&off.to_sdp_string()).expect("well-formed");
+        sfu.accept_offer(off, Role::Sub, "sub".to_string(), wanted)
+            .expect("subscriber accepted");
+        // In production `poll_all` refreshes the label map at the top of every
+        // pass; the test drives `accept_offer` directly, so it does it here.
+        sfu.refresh_pub_ids();
+
+        let sub = sfu.clients.iter().find(|c| c.label == "sub").expect("sub");
+        assert_eq!(sub.routes.len(), 2);
+        assert_eq!(sub.routes[0].pub_label, "p2");
+        assert_eq!(sub.routes[0].pub_id, p2);
+        assert_eq!(sub.routes[0].video_mid, vmids[0]);
+        assert_eq!(sub.routes[0].audio_mid, Some(amids[0]));
+        assert_eq!(sub.routes[1].pub_label, "p1");
+        assert_eq!(sub.routes[1].pub_id, p1);
+        assert_eq!(sub.routes[1].video_mid, vmids[1]);
+        assert_eq!(sub.routes[1].audio_mid, Some(amids[1]));
+    }
+
+    /// Fewer video sections, more video sections, and a wrong audio count are
+    /// all refused, and nothing is registered.
+    #[test]
+    fn an_offer_with_the_wrong_number_of_media_sections_is_refused() {
+        let mut sfu = new_sfu();
+        let two = || vec!["a".to_string(), "b".to_string()];
+
+        for (video, audio, needle) in [(1, 1, "video"), (3, 3, "video"), (2, 1, "audio")] {
+            let err = sfu
+                .accept_offer(
+                    offer(video, audio, Direction::RecvOnly),
+                    Role::Sub,
+                    "s".to_string(),
+                    two(),
+                )
+                .expect_err("a mismatched offer was accepted");
+            assert!(
+                err.contains(needle),
+                "wrong refusal for {video}v/{audio}a: {err}"
+            );
+        }
+        assert_eq!(
+            sfu.client_count(),
+            0,
+            "a refused offer left a session behind"
+        );
+    }
+
+    /// A publisher named in the offer but not yet registered binds to the 0
+    /// sentinel and is re-resolved by label when it joins.
+    #[test]
+    fn a_publisher_that_joins_after_the_offer_binds_when_it_arrives() {
+        let mut sfu = new_sfu();
+        sfu.accept_offer(
+            offer(1, 1, Direction::RecvOnly),
+            Role::Sub,
+            "s".to_string(),
+            vec!["late".to_string()],
+        )
+        .expect("subscriber accepted");
+
+        {
+            let sub = sfu.clients.iter().find(|c| c.label == "s").expect("sub");
+            assert_eq!(sub.routes.len(), 1);
+            assert_eq!(sub.routes[0].pub_label, "late");
+            assert_eq!(sub.routes[0].pub_id, 0, "no publisher yet: the 0 sentinel");
+        }
+
+        let late = accept_pub(&mut sfu, "late");
+        sfu.refresh_pub_ids();
+        let sub = sfu.clients.iter().find(|c| c.label == "s").expect("sub");
+        assert_eq!(sub.routes[0].pub_id, late);
     }
 }
