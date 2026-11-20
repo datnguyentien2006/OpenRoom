@@ -7,6 +7,21 @@
 
 use serde::{Deserialize, Serialize};
 
+/// The subprotocol the socket is answered with. A browser offers it alongside
+/// the credential; the server selects this one so the handshake stays valid.
+///
+/// It lives here, beside the messages, because both ends of one handshake read
+/// it: the adapter that selects it (`zoom-http`) and every client that offers
+/// it. Two copies of the string would be one rename away from a handshake that
+/// fails with no compile error — which is the drift this crate exists to stop.
+pub const SUBPROTOCOL: &str = "zr.v1";
+
+/// The credential, when it travels as a subprotocol name, is prefixed with
+/// this. The prefix keeps the secret self-describing in a list of protocols
+/// (`zr.v1, zr.auth.<token>`) and keeps a bare token from being mistaken for a
+/// protocol name if we ever add another.
+pub const TOKEN_PROTOCOL_PREFIX: &str = "zr.auth.";
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct RosterEntry {
     pub participant_id: String,

@@ -25,15 +25,11 @@ use zoom_domain::room::MediaState;
 use crate::AppShared;
 use crate::api::roster_entry;
 
-/// The subprotocol the socket is answered with. A browser offers it alongside
-/// the credential; the server selects this one so the handshake stays valid.
-pub const SUBPROTOCOL: &str = "zr.v1";
-
-/// The credential, when it travels as a subprotocol name, is prefixed with
-/// this. The prefix keeps the secret self-describing in a list of protocols
-/// (`zr.v1, zr.auth.<token>`) and keeps a bare token from being mistaken for a
-/// protocol name if we ever add another.
-pub const TOKEN_PROTOCOL_PREFIX: &str = "zr.auth.";
+/// The subprotocol the socket is answered with, and the credential prefix the
+/// client offers with it. Defined in `zoom-proto` beside the messages, because
+/// both ends of the handshake read them; re-exported here so the adapter (and
+/// its tests) name them without reaching past the layer they belong to.
+pub use zoom_proto::ws::{SUBPROTOCOL, TOKEN_PROTOCOL_PREFIX};
 
 /// The credential among the offered subprotocol names. The prefixed form is
 /// the product's; a bare token is still accepted, because curl and the test
