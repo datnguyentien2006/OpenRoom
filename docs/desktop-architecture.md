@@ -30,9 +30,15 @@ through the pure-Rust `opus-pure` — no system library to find
 shape `Playback` takes and concealing a lost packet rather than failing. The
 tests that tie these together publish an encoded picture and an encoded tone,
 send them through the real SFU over loopback UDP, and decode both back.
-**Not started:** audio out (a `Playback` impl and a device), a hardware decode
-path, a published decode report, the layer policy in the app, and the CPU/RSS
-measurement against [`perf/client-load.md`](perf/client-load.md).
+Audio *out* is half done: the policy half is the mixer
+(`zoom-client-media::mixer`) — sum every participant, silence rather than a
+stall, bounded latency, a counted rail — and it is tested without a device; the
+device half is `playback::NullDevice` here and a per-OS backend at M3, because
+this machine has no sound card and no root to add one
+([ADR-0026](adr/0026-audio-out-mixer-now-device-later.md)).
+**Not started:** the OS audio device, a hardware decode path, the published
+decode report, the layer policy in the app, and the CPU/RSS measurement against
+[`perf/client-load.md`](perf/client-load.md).
 **Client:** `crates/zoom-desktop`, iced 0.14.0, WSL2/WSLg for development.
 **Server:** unchanged, except that wire types move to `crates/zoom-proto`.
 
@@ -97,7 +103,7 @@ A stalled socket must not stall a frame: the UI never blocks on either worker.
 |---|---|---|
 | **M0** | ADR-0023, workspace, `zoom-proto` extraction, layering test, gate wiring, deny/audit, budgets doc + scripts | `gate.ps1` green with the new crates. The Windows half (`cargo check` for `x86_64-pc-windows-gnu`) is **not done**: the host's Application Control policy refuses every freshly built build script (os error 4551), so no `cfg(windows)` path has been compiled. Deferred to the operator or M5's cross-build; see ADR-0023 §Consequences |
 | **M1** | iced shell: theme, welcome, share+QR, pre-join, 25-tile grid on synthetic frames, image-vs-shader decision, iced_test snapshots, one e2e flow, keyboard nav, Vietnamese, a11y gap | budgets measured on welcome + grid; **STOP** — done at `fa79b9f`: grid inside in 5 of 6 runs and 1 miss, welcome RSS over target and under the hard limit, causes in [`perf/desktop-budgets.md`](perf/desktop-budgets.md). The frame miss was closed immediately afterwards by ADR-0024's shader — 3.2–3.7 ms p95, 0 % over |
-| **M2** | receive path: str0m client vs the ICE-lite SFU, H.264/Opus decode, audio out, layer policy, CPU/RSS against `perf/client-load.md` | decode-report split (software vs hardware). **Done so far:** the I420 shader (ADR-0024), the str0m receive session (`zoom-client-media::session`, tested against the real SFU over loopback UDP), software H.264 decode (`zoom-client-media::decode`, OpenH264) and software Opus decode (`zoom-client-media::audio`, pure-Rust `opus-pure` per ADR-0025) — both codecs round-tripped through the live SFU. **Not started:** audio out, a hardware decode path, the published decode report, the layer policy in the app, and the CPU/RSS measurement |
+| **M2** | receive path: str0m client vs the ICE-lite SFU, H.264/Opus decode, audio out, layer policy, CPU/RSS against `perf/client-load.md` | decode-report split (software vs hardware). **Done so far:** the I420 shader (ADR-0024), the str0m receive session (`zoom-client-media::session`, tested against the real SFU over loopback UDP), software H.264 decode (`zoom-client-media::decode`, OpenH264), software Opus decode (`zoom-client-media::audio`, pure-Rust `opus-pure` per ADR-0025) — both codecs round-tripped through the live SFU — and the audio mixer (`zoom-client-media::mixer`, ADR-0026) with a device-less `playback::NullDevice`. **Not started:** the OS audio device (deferred to M3, ADR-0026), a hardware decode path, the published decode report, the layer policy in the app, and the CPU/RSS measurement |
 | **M3** | send path: capture traits, v4l2 + Media Foundation, simulcast q/h, mute/camera, PLI, host-mute, reconnect, AEC decision | manual checklist written, Windows parts UNVERIFIED |
 | **M4** | roster, host controls, chat/hand/reactions (server side checked first), meeting clock | — |
 | **M5** | Windows packaging: cross-build, installer, signing per ADR-0001, tray/notifications | installer ≤ 30 MB |

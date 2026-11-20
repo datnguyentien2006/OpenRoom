@@ -57,16 +57,17 @@ pub const MAX_FRAME_SAMPLES: usize = 120 * (OPUS_RATE as usize / 1000);
 
 /// Decoded audio: interleaved `f32` samples, at a known rate and width.
 ///
-/// This is the shape [`crate::playback::Playback::write`] wants, so the mixer
-/// can hand it straight on without a conversion step in between that would be
-/// one more place for a channel or a rate to be wrong.
+/// This is the shape the device wants and the shape [`crate::mixer::Mixer::push`]
+/// takes, so the decoded packet can be handed straight on without a conversion
+/// step in between that would be one more place for a channel or a rate to be
+/// wrong.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Pcm {
     pub sample_rate: u32,
     pub channels: u16,
-    /// Interleaved: `frames() * channels` values, nominal range −1.0…1.0 (the
-    /// codec may ring slightly past it — see [`crate::playback`] for the one
-    /// place that matters).
+    /// Interleaved: `frames() * channels` values, nominal range −1.0…1.0. The
+    /// codec may ring slightly past it — [`crate::mixer`] is the one place that
+    /// matters, and it counts the samples it clamps.
     pub samples: Vec<f32>,
 }
 
