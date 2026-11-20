@@ -17,7 +17,6 @@ use std::time::Instant;
 use zoom_client_media::capture::Capture;
 use zoom_client_media::frame::YuvFrame;
 use zoom_client_media::synthetic::SyntheticSource;
-use zoom_client_media::Fps;
 
 /// One tile's picture — the high simulcast layer the grid uses (`grid::TILE_W`
 /// and `grid::TILE_H` in the app crate, which cannot be imported from here).

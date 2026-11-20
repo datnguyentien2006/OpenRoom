@@ -17,3 +17,29 @@ A series is only a result when it is at least 2 hours, has no time jump, and has
 been through `scripts/soak-analyze.ps1`. The analysis is written next to the
 other perf docs as `docs/perf/soak-<date>.md`; this directory only holds the raw
 input so the fit can be re-run.
+
+## Desktop budget runs (M1)
+
+`desktop-budget-*.json` is one budget-probe run each: the app measures itself
+(startup stamps, `VmRSS`, idle CPU, per-frame CPU at the grid's frame clock) and
+the script that ran it compared the numbers against
+[`../desktop-budgets.md`](../desktop-budgets.md). The table in that file says
+which run is which; this is the index.
+
+| File | What it is |
+|---|---|
+| `desktop-budget-2026-11-20T09-09-19.json` | welcome, 30 s idle, first launch after a build: 283 ms startup, 129.7 MiB. The RSS miss. |
+| `desktop-budget-2026-11-20T09-09-51.json` | welcome, warm: 62 ms startup, 127.4 MiB, 0.10 % idle CPU. |
+| `desktop-budget-2026-11-20T09-10-51.json` | grid, 60 s: p95 12.73 ms, 0.66 % over, 537.6 MiB. |
+| `desktop-budget-2026-11-20T09-11-51.json` | grid, 60 s: p95 17.94 ms, 26.4 % over — **the miss**. |
+| `desktop-budget-2026-11-20T09-12-51.json` | grid, 60 s: p95 13.65 ms, exactly 1.00 % over. |
+| `desktop-budget-2026-11-20T09-13-50.json` | grid, 60 s: p95 12.32 ms, 0.17 % over, 460.4 MiB. |
+| `desktop-budget-2026-11-20T09-14-50.json` | grid, 60 s: p95 12.56 ms, 0.17 % over. |
+| `desktop-budget-2026-11-20T09-15-50.json` | grid, 60 s: p95 14.29 ms, exactly 1.00 % over. |
+| `desktop-budget-2026-11-20T09-23-25.json` | grid, 250 s: p95 17.00 ms, 6.4 % over, 372 MiB — the slow mode is not a 60 s artefact, and it is not the highest-RSS run either. |
+
+Every one of those names commit `fa79b9f` and `WGPU_BACKEND=vulkan`: the harness
+pins the renderer and passes the commit through as an argument, because this
+machine's default pick is flaky and WSL does not cross arbitrary environment
+variables. The reasons are in `docs/perf/desktop-budgets.md` §"How a run is made
+comparable".

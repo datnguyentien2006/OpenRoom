@@ -21,18 +21,26 @@ Two numbers decide the question, and both were measured rather than argued:
 
 | What | Measured |
 |---|---|
-| I420 → RGBA, 25 tiles, fresh buffer per tile | **11.52 ms/frame** |
-| Same, one reused buffer | 11.80 ms/frame |
-| Allocating and `memset`ing the 25 RGBA buffers | 2.26 ms/frame |
-| Copy-through floor (touch the same bytes, no colour maths) | 1.13 ms/frame |
+| I420 → RGBA, 25 tiles, fresh buffer per tile | **10.5–11.5 ms/frame** |
+| Same, one reused buffer | 10.7–11.8 ms/frame |
+| Allocating and `memset`ing the 25 RGBA buffers | 2.3–2.6 ms/frame |
+| Copy-through floor (touch the same bytes, no colour maths) | 1.1–1.2 ms/frame |
+| Generating the 25 synthetic I420 frames | 0.28 ms/frame |
 | Upload per frame, RGBA | **23.0 MB** |
 | Upload per frame, I420 | **8.6 MB** |
-| Grid frame CPU, p95 (probe, 60 s) | 13.1 ms |
+| Grid frame CPU, p95 (probe, 60 s) | 12.3–14.3 ms |
+
+The ranges are five runs of the same binary on the same day, not five
+configurations: this machine's core speed moves ±10 % with what else is running,
+and a quiet-run figure quoted to two decimals would be a claim the machine
+cannot keep.
 
 So about 88 % of a frame's CPU is a colour conversion the GPU would do for
-free, and the renderer is handed 2.7× more bytes than the decoder produced.
+free, and the renderer is handed 2.7× more bytes than the decoder produced. The
+synthetic source is 0.28 ms of the frame: the budget is measuring the
+conversion, not the test harness that feeds it.
 
-Reusing the buffer saves nothing measurable (11.80 vs 11.52 ms — inside this
+Reusing the buffer saves nothing measurable (10.7 vs 10.5 ms — inside this
 machine's noise): the cost is the arithmetic, not the allocator. That kills the
 "just keep the buffer" idea that the doc comment on `to_rgba` used to suggest.
 
@@ -50,8 +58,8 @@ matrix in the fragment shader. iced 0.14 has the API for it:
 the `Program` decides what to draw.
 
 **Why before decode, not after:** decode and audio out arrive in M2 and need
-CPU of their own. 11.5 ms of a 16.7 ms budget spent on colour is 69 % of a core
-at 30 fps — affordable while nothing else runs, not affordable next to a
+CPU of their own. 10.5–11.5 ms of a 16.7 ms budget spent on colour is a third of
+a core at 30 fps — affordable while nothing else runs, not affordable next to a
 software H.264 decoder. Fixing the frame path first also means the M2 CPU
 numbers measure decode rather than decode-plus-a-known-symptom.
 
