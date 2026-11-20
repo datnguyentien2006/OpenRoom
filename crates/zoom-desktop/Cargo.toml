@@ -6,10 +6,23 @@ license.workspace = true
 publish = false
 description = "The Zoom Rust desktop application: an iced client of the same backend the web shell uses."
 
-# M0 draws the window and nothing else. `zoom-client-core` and
-# `zoom-client-media` become real dependencies in M1, with the first screen that
-# reads a join phase and the first tile that reads a frame: cargo warns on an
-# unused dependency and the gate turns warnings into errors, which is the
-# behaviour we want — an arrow is drawn when there is code travelling on it.
+# M1 draws the screens: welcome, share (+QR), pre-join and the 25-tile grid.
+# The two client crates are now real edges — `zoom-client-core` carries the join
+# state machine and the blocking HTTP half, `zoom-client-media` the frame format
+# the grid feeds the renderer. `zoom-proto` is reached directly for the REST
+# bodies the worker sends and parses. Cargo warns on an unused dependency and
+# the gate turns warnings into errors, which is the behaviour we want: an arrow
+# is drawn when there is code travelling on it.
 [dependencies]
 iced = { workspace = true }
+zoom-client-core = { workspace = true }
+zoom-client-media = { workspace = true }
+zoom-proto = { workspace = true }
+tracing = { workspace = true }
+serde_json = { workspace = true }
+
+# Headless UI tests (`iced_test`): a `Simulator` renders a screen off-screen so a
+# test can find text, click controls and pin a snapshot, with no window and no
+# compositor. It is a dev-dependency so it never reaches the shipped binary.
+[dev-dependencies]
+iced_test = "0.14"

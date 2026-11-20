@@ -1,68 +1,58 @@
 //! The Zoom Rust desktop application.
 //!
-//! iced's Model-Update-View: [`App`] is the model, [`update`] the only place it
-//! changes, [`view`] a pure function of it. This file is the shell — in M1 it
-//! grows the welcome / share / pre-join screens and the 25-tile grid; the
-//! window, the theme and the frame clock are already the shipped ones.
+//! iced's Model-Update-View: [`app::App`] is the model, [`app::update`] the only
+//! place it changes, [`app::view`] a pure function of it. This file is the shell
+//! — it names the modules and hands iced the four functions — so the wiring is
+//! visible in one screen instead of spread through the app.
+//!
+//! The modules, and why each exists:
+//!
+//! - [`app`] — the model, the messages, the one `update`.
+//! - [`screens`] — welcome, share, pre-join, meeting; pure functions of the model.
+//! - [`net`] — the signalling worker thread and the channel it answers on.
+//! - [`grid`] — the 25-tile grid and its frame clock.
+//! - [`theme`], [`style`] — the design tokens and the widget styles that spend them.
+//! - [`i18n`] — every sentence, in Vietnamese and English.
+//! - [`link`] — the invitation link's fragment format, shared with the web client.
+//! - [`probe`] — the self-measurement a budget run turns on.
+//! - [`timer`], [`stream_once`] — the two small pieces the subscriptions need.
+//! - [`uitest`] (tests only) — each screen rendered headlessly by `iced_test`.
 //!
 //! The app holds no credential of its own: a join attempt lives in
-//! [`zoom_client_core::join::JoinPhase`], and the token inside it is a
-//! `Secret` that cannot be printed. Nothing here writes to disk.
+//! [`zoom_client_core::join::JoinPhase`], and the token inside it is a `Secret`
+//! that cannot be printed. Nothing here writes to disk.
 
+mod app;
+#[cfg(test)]
+mod e2e;
+mod grid;
+mod i18n;
+mod link;
+mod net;
+mod probe;
+mod screens;
+mod stream_once;
+mod style;
 mod theme;
+mod timer;
+#[cfg(test)]
+mod uitest;
 
-use iced::widget::{column, container, text};
-use iced::{Alignment, Element, Length};
+use std::time::Instant;
+
+use app::App;
 
 fn main() -> iced::Result {
-    iced::application(App::new, update, view)
-        .title("Zoom Rust")
-        .theme(|_state: &App| theme::current().theme())
+    // The probe's startup number is the process's own, so the clock starts here
+    // and not in `wsl.exe`. On a normal launch this `Instant` is simply unused.
+    let process_start = Instant::now();
+
+    iced::application(move || App::new(process_start), app::update, app::view)
+        .title(|state: &App| state.title())
+        .theme(|state: &App| state.theme())
+        .subscription(app::subscription)
         .window_size((980.0, 640.0))
         .centered()
         .antialiasing(true)
         .run()
-}
-
-/// The whole application state. Deliberately tiny at M1's start: an expensive
-/// idle state is the thing the RSS budget exists to catch.
-#[derive(Debug, Default)]
-struct App {}
-
-impl App {
-    fn new() -> Self {
-        Self::default()
-    }
-}
-
-/// Nothing is interactive yet. An empty enum is not a placeholder — it is the
-/// statement that the window has no controls, and the compiler keeps `update`
-/// exhaustive when M1 adds the first one.
-#[derive(Debug, Clone)]
-enum Message {}
-
-fn update(_state: &mut App, message: Message) {
-    match message {}
-}
-
-fn view(_state: &App) -> Element<'_, Message> {
-    let t = theme::current();
-    container(
-        column![
-            text("Zoom Rust").size(40),
-            text("Một cuộc họp, một liên kết.").size(16),
-        ]
-        .spacing(theme::size::S3)
-        .align_x(Alignment::Center),
-    )
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .center_x(Length::Fill)
-    .center_y(Length::Fill)
-    .style(move |_theme| container::Style {
-        background: Some(theme::color(t.bg).into()),
-        text_color: Some(theme::color(t.text)),
-        ..container::Style::default()
-    })
-    .into()
 }

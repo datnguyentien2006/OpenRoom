@@ -37,14 +37,22 @@ $ErrorActionPreference = "Continue"
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
 
-# metric, budget, hard limit (0 = none), direction ("<=" always), key path into the probe
+# Metric, budget, hard limit (0 = none), key path into the probe. Only the
+# metrics the budgets document sets a number for are judged here; anything else
+# the probe reports (grid RSS, for one) still lands in the raw JSON, unjudged.
 $BUDGETS = @(
-    @{ name = "startup total";        key = "startup_ms.total";          budget = 1000;  hard = 2000 },
-    @{ name = "idle RSS";             key = "rss_kb.welcome_max";        budget = 122880; hard = 204800 },
-    @{ name = "idle CPU %";           key = "cpu_pct.welcome_idle";      budget = 0.5;   hard = 0.5 },
-    @{ name = "frame p95 ms";         key = "frames.p95_ms";             budget = 16.7;  hard = 16.7 },
-    @{ name = "frames over budget %"; key = "frames.over_budget";        budget = 1.0;   hard = 1.0 }
+    @{ name = "startup total"; key = "startup_ms.total"; budget = 1000; hard = 2000 }
 )
+switch ($Screen) {
+    "welcome" {
+        $BUDGETS += @{ name = "idle RSS";   key = "rss_kb.welcome_max";    budget = 122880; hard = 204800 }
+        $BUDGETS += @{ name = "idle CPU %"; key = "cpu_pct.welcome_idle";  budget = 0.5;    hard = 0.5 }
+    }
+    "grid" {
+        $BUDGETS += @{ name = "frame p95 ms";         key = "frames.p95_ms";      budget = 16.7; hard = 16.7 }
+        $BUDGETS += @{ name = "frames over budget %"; key = "frames.over_budget"; budget = 1.0;  hard = 1.0 }
+    }
+}
 
 function Get-Field($obj, [string]$path) {
     $cur = $obj
@@ -56,13 +64,22 @@ function Get-Field($obj, [string]$path) {
 }
 
 $wslRoot = "/mnt/" + $root.Substring(0, 1).ToLower() + ($root.Substring(2) -replace '\\', '/')
+$runner = "$wslRoot/scripts/desktop-budget-run.sh"
 $probe = "/tmp/zr-desktop-probe-$([guid]::NewGuid().ToString('N').Substring(0,8)).json"
-$envPrefix = 'export PATH="$HOME/.cargo/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"; export CARGO_TARGET_DIR="$HOME/zoomrs-target"; '
 
-Write-Host "commit: $((& git rev-parse --short HEAD).Trim())"
+# Provenance goes into the JSON, not just onto the console: the file that lands
+# in docs/perf/raw is what a report cites later, and a number whose commit is
+# "unknown" cannot be traced back. A dirty tree is marked, because the binary
+# then contains code that is not in that commit.
+$commit = (& git rev-parse --short HEAD).Trim()
+$treeDirty = @(& git status --porcelain).Count -gt 0
+$commitLabel = if ($treeDirty) { "$commit+dirty" } else { $commit }
+$env:ZR_BUDGET_COMMIT = $commitLabel
+
+Write-Host "commit: $commitLabel"
 Write-Host "screen: $Screen"
 
-$build = & wsl -d $Distro -- bash -c "$envPrefix cd $wslRoot && cargo build --release -p zoom-desktop" 2>&1
+$build = & wsl -d $Distro -- bash $runner build 2>&1
 if ($LASTEXITCODE -ne 0) {
     Write-Host ($build | Select-Object -Last 15 | Out-String)
     Write-Host "BUILD FAILED - no measurement, no verdict." -ForegroundColor Red
@@ -70,20 +87,20 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 # The app runs under WSLg; the probe is written inside WSL and read back here.
-# The binary path must match CARGO_TARGET_DIR above — a probe run against a
-# stale `./target/release` copy would measure a different build than the one
-# just made.
-$run = & wsl -d $Distro -- bash -c "$envPrefix cd $wslRoot && ZR_BUDGET_PROBE=$probe ZR_BUDGET_SCREEN=$Screen timeout 60 `$CARGO_TARGET_DIR/release/zoom-desktop >/dev/null 2>&1; echo rc=`$?" 2>&1
-$deadline = (Get-Date).AddSeconds($TimeoutSec)
-while (-not (& wsl -d $Distro -- bash -c "test -s $probe; echo `$?").Trim().EndsWith("0")) {
-    if ((Get-Date) -gt $deadline) {
-        Write-Host "NO PROBE after $TimeoutSec s ($run) - no measurement, no verdict." -ForegroundColor Red
-        exit 1
-    }
-    Start-Sleep -Seconds 2
+# The run blocks until the app writes the probe and exits (or the timeout
+# fires), so a landed probe file is the only success signal worth trusting.
+$run = & wsl -d $Distro -- bash $runner run $Screen $probe $TimeoutSec 2>&1
+if ($LASTEXITCODE -ne 0) {
+    Write-Host ($run | Out-String)
+    Write-Host "NO PROBE - no measurement, no verdict." -ForegroundColor Red
+    exit 1
 }
 
-$json = (& wsl -d $Distro -- bash -c "cat $probe") | Out-String
+$json = (& wsl -d $Distro -- bash -c "cat $probe" 2>$null) | Out-String
+if (-not $json.TrimStart().StartsWith("{")) {
+    Write-Host "PROBE UNREADABLE - no measurement, no verdict." -ForegroundColor Red
+    exit 1
+}
 $data = $json | ConvertFrom-Json
 
 $stamp = (Get-Date).ToString("yyyy-MM-ddTHH-mm-ss")

@@ -51,25 +51,81 @@ impl YuvFrame {
     /// The whole frame as RGBA, for a renderer that wants pixels rather than
     /// planes. Rec.601 limited-range coefficients: the same mapping a video
     /// shader would do, on the CPU, which is the point of measuring it.
+    ///
+    /// Allocates a fresh buffer. A frame loop that converts every frame should
+    /// call [`to_rgba_into`](Self::to_rgba_into) instead and keep the buffer:
+    /// 25 tiles at 640×360 is 23 MB a frame, and re-allocating that at 30 fps
+    /// measures the allocator as much as the conversion.
     pub fn to_rgba(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(self.luma_len() * 4);
-        let stride = self.width as usize;
-        let cstride = (self.width / 2) as usize;
-        for row in 0..self.height as usize {
-            for col in 0..self.width as usize {
-                let y = f32::from(self.y[row * stride + col]);
-                let ci = (row / 2) * cstride + col / 2;
-                let u = f32::from(self.u[ci]) - 128.0;
-                let v = f32::from(self.v[ci]) - 128.0;
-                let c = 1.164 * (y - 16.0);
-                let r = (c + 1.596 * v).clamp(0.0, 255.0);
-                let g = (c - 0.392 * u - 0.813 * v).clamp(0.0, 255.0);
-                let b = (c + 2.017 * u).clamp(0.0, 255.0);
-                out.extend_from_slice(&[r as u8, g as u8, b as u8, 255]);
-            }
-        }
+        let mut out = Vec::new();
+        self.to_rgba_into(&mut out);
         out
     }
+
+    /// The conversion behind [`to_rgba`](Self::to_rgba), writing into an
+    /// existing buffer.
+    ///
+    /// Fixed-point rather than `f32`: the coefficients are the standard's
+    /// 298/409/100/208/516 over 256, which is what a C decoder's colour
+    /// conversion does. The `f32` version this replaced spent most of its time
+    /// on float multiplies for an 8-bit result, and a measurement of the
+    /// *renderer* must not be a measurement of that.
+    pub fn to_rgba_into(&self, out: &mut Vec<u8>) {
+        let pixels = self.luma_len();
+        out.clear();
+        out.resize(pixels * 4, 255);
+        let stride = self.width as usize;
+        let cstride = (self.width / 2) as usize;
+
+        for row in 0..self.height as usize {
+            let y_row = &self.y[row * stride..(row + 1) * stride];
+            let c_row = (row / 2) * cstride;
+            let u_row = &self.u[c_row..c_row + cstride];
+            let v_row = &self.v[c_row..c_row + cstride];
+            let out_row = &mut out[row * stride * 4..(row + 1) * stride * 4];
+
+            // Chroma is one sample per 2×2 luma block, so its three
+            // contributions are computed once and spent on both pixels. Two
+            // pixels per iteration also drops half the index arithmetic; at
+            // 25 tiles this loop is 11.5 ms of a 13 ms frame — 88 % of the
+            // budget, measured by `examples/convert_cost.rs`.
+            for (pair, quad) in out_row.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+                let u = i32::from(u_row[pair]) - 128;
+                let v = i32::from(v_row[pair]) - 128;
+                let r0 = 409 * v + 128;
+                let g0 = 128 - 100 * u - 208 * v;
+                let b0 = 516 * u + 128;
+
+                let y0 = LUMA[y_row[pair * 2] as usize];
+                let y1 = LUMA[y_row[pair * 2 + 1] as usize];
+
+                // Alpha (index 3 and 7) is already 255 from the resize.
+                quad[0] = clamp8((y0 + r0) >> 8);
+                quad[1] = clamp8((y0 + g0) >> 8);
+                quad[2] = clamp8((y0 + b0) >> 8);
+                quad[4] = clamp8((y1 + r0) >> 8);
+                quad[5] = clamp8((y1 + g0) >> 8);
+                quad[6] = clamp8((y1 + b0) >> 8);
+            }
+        }
+    }
+}
+
+/// `298 * (y - 16)` for every luma byte: one table read replaces a multiply and
+/// a subtract for each pixel.
+const LUMA: [i32; 256] = {
+    let mut table = [0i32; 256];
+    let mut i = 0;
+    while i < 256 {
+        table[i] = 298 * (i as i32 - 16);
+        i += 1;
+    }
+    table
+};
+
+#[inline]
+fn clamp8(v: i32) -> u8 {
+    v.clamp(0, 255) as u8
 }
 
 #[cfg(test)]
@@ -101,6 +157,24 @@ mod tests {
     }
 
     #[test]
+    fn the_reused_buffer_says_exactly_what_the_fresh_one_says() {
+        let mut f = YuvFrame::black(8, 4);
+        f.y.iter_mut()
+            .enumerate()
+            .for_each(|(i, b)| *b = (i % 235) as u8);
+        f.u.iter_mut().for_each(|b| *b = 90);
+        f.v.iter_mut().for_each(|b| *b = 180);
+
+        let fresh = f.to_rgba();
+        // A buffer that starts dirty and too large: the contract is that every
+        // byte is rewritten, not just the ones that differ.
+        let mut reused = vec![7u8; fresh.len() + 64];
+        f.to_rgba_into(&mut reused);
+        assert_eq!(reused.len(), fresh.len());
+        assert_eq!(reused, fresh);
+    }
+
+    #[test]
     fn conversion_maps_chroma_to_colour() {
         let mut f = YuvFrame::black(2, 2);
         // Full-range white luma, neutral chroma.
@@ -113,8 +187,12 @@ mod tests {
             "{rgba:?}"
         );
 
-        // Push V up: red should rise above green, and blue should not.
-        let mut warm = f.clone();
+        // Push V up from a mid-grey luma: red should rise above green, and blue
+        // should not. The base is mid-grey on purpose — on the white above, blue
+        // is already saturated at 255, so +V cannot lift red past it and only
+        // drops green. A mid value leaves red, green and blue all free to move.
+        let mut warm = YuvFrame::black(2, 2);
+        warm.y.iter_mut().for_each(|b| *b = 128);
         warm.v.iter_mut().for_each(|b| *b = 200);
         let warm_rgba = warm.to_rgba();
         assert!(warm_rgba[0] >= warm_rgba[1], "red >= green on +V");

@@ -1,0 +1,172 @@
+//! The four screens, and the chrome they share.
+//!
+//! A screen is a pure function of the model: `welcome::view(app)` reads and
+//! draws, and every interaction it offers is a [`crate::app::Message`] the app's
+//! `update` handles. Nothing here mutates and nothing here spawns: a screen that
+//! could do either would be a second place the app's state can change, and the
+//! ADR's "one model, one update" would stop being true.
+//!
+//! The chrome is the top bar every screen carries — the deployment the client is
+//! pointed at, and the two settings toggles — built once here so the screens
+//! cannot drift apart in what they show about where they are talking to.
+
+pub mod meeting;
+pub mod prejoin;
+pub mod share;
+pub mod welcome;
+
+use iced::widget::qr_code;
+use iced::widget::{button, container, row, text};
+use iced::{Alignment, Element, Length};
+
+use crate::app::{App, Message, Notice};
+use crate::style;
+use crate::theme::{Tokens, color, size};
+
+/// Which screen is on the window. Exactly one at a time, which is why it is an
+/// enum and not a set of flags.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Screen {
+    Welcome,
+    Share,
+    Prejoin,
+    Meeting,
+}
+
+/// What the share screen shows. Built once when a room is created or a share is
+/// opened; the QR is encoded once because encoding it is the expensive part.
+pub struct Share {
+    pub room: String,
+    pub passcode: String,
+    pub link: String,
+    pub qr: Option<qr_code::Data>,
+}
+
+/// What the pre-join screen needs: which room, and the two device toggles. M1
+/// has no capture device, so the toggles are the shape a device will fill in M3.
+#[derive(Default)]
+pub struct Prejoin {
+    pub room: String,
+    pub passcode: String,
+    pub mic: bool,
+    pub cam: bool,
+}
+
+/// The meeting. M1's half of it is the grid and the clock that feeds it; the
+/// signalling socket arrives in M2, behind the credential already held.
+pub struct Meeting {
+    pub grid: crate::grid::Grid,
+    pub fps: crate::grid::Fps,
+    pub name: String,
+}
+
+/// The page: the whole window, painted with the palette's background so the
+/// ink iced falls back to and the visible page agree.
+pub fn page<'a>(tokens: Tokens, content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
+    container(content)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .center_x(Length::Fill)
+        .center_y(Length::Fill)
+        .style(move |_| style::page(tokens))
+        .into()
+}
+
+/// The row every screen hangs from: content on the left, chrome on the right.
+pub fn frame<'a>(
+    tokens: Tokens,
+    app: &App,
+    content: impl Into<Element<'a, Message>>,
+) -> Element<'a, Message> {
+    let body = iced::widget::column![chrome(tokens, app), content.into()]
+        .width(Length::Fill)
+        .height(Length::Fill);
+    page(tokens, body)
+}
+
+/// The top bar. It names the client, the deployment it is pointed at (a user who
+/// cannot reach a meeting should be able to see *which* server this build talks
+/// to), and offers the two settings toggles.
+fn chrome<'a>(tokens: Tokens, app: &App) -> Element<'a, Message> {
+    let title = text(crate::i18n::t(app.lang, crate::i18n::K::AppTitle)).size(18);
+    let server = text(format!(
+        "{}: {}",
+        crate::i18n::t(app.lang, crate::i18n::K::CommonServer),
+        app.server
+    ))
+    .size(13)
+    .color(color(tokens.text_muted));
+
+    let language = chip(tokens, tokens_language_label(app), Message::ToggleLanguage);
+    let theme = chip(
+        tokens,
+        if app.dark { "☾" } else { "☀" },
+        Message::ToggleTheme,
+    );
+
+    let bar = row![
+        title,
+        iced::widget::Space::new().width(Length::Fill),
+        server,
+        language,
+        theme
+    ]
+    .spacing(size::S2)
+    .align_y(Alignment::Center)
+    .padding([size::S3, size::S4])
+    .width(Length::Fill);
+
+    container(bar)
+        .width(Length::Fill)
+        .style(move |_| style::bar(tokens))
+        .into()
+}
+
+fn tokens_language_label(app: &App) -> &'static str {
+    // The chip shows the language you would switch *to*, not the one you are in:
+    // a button labelled with its current state is the classic toggle bug.
+    app.lang.toggle().tag()
+}
+
+/// A small bordered button for the chrome.
+fn chip<'a>(tokens: Tokens, label: &'a str, press: Message) -> Element<'a, Message> {
+    button(text(label).size(14))
+        .padding([size::S1, size::S3])
+        .on_press(press)
+        .style(move |_, status| style::quiet(tokens, status))
+        .into()
+}
+
+/// The error banner: a heading and the server's own sentence underneath,
+/// because the server is the authority on why it said no. The heading is
+/// already localised by whoever built the [`Notice`] — a sentence with numbers
+/// in it (`err.roomIdLen`) cannot be a bare key, so the construction site fills
+/// it and this function only draws the string.
+pub fn notice<'a>(
+    tokens: Tokens,
+    lang: crate::i18n::Lang,
+    notice: &Notice,
+) -> Element<'a, Message> {
+    let mut body = iced::widget::column![text(notice.heading.clone()).size(15)].spacing(size::S1);
+    if let Some(detail) = &notice.detail {
+        body = body.push(
+            text(detail.clone())
+                .size(13)
+                .color(color(tokens.text_muted)),
+        );
+    }
+    if notice.retryable {
+        body = body.push(
+            button(text(crate::i18n::t(lang, crate::i18n::K::CommonRetry)).size(13))
+                .padding([size::S1, size::S3])
+                .on_press(Message::DismissError)
+                .style(move |_, status| style::outlined(tokens, status)),
+        );
+    }
+
+    container(body)
+        .padding(size::S3)
+        .width(Length::Fill)
+        .style(move |_| style::inset(tokens))
+        .into()
+}

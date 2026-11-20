@@ -1,0 +1,178 @@
+//! Meeting: the 25-tile grid, fed synthetic frames.
+//!
+//! This is M1's half of the meeting. It has no socket, no roster and no remote
+//! video — M2 adds those — but it has the thing the milestone is measuring: a
+//! 5×5 grid of 640×360 pictures, regenerated at 30 fps, each one converted from
+//! the decoder's I420 to RGBA and handed to the renderer as a fresh texture. The
+//! header reports how many frames the grid has generated and what the last
+//! second of generation cost, so a stalled or expensive grid is visible on the
+//! screen the budget is measured on rather than only in the probe JSON.
+//!
+//! The tile path is deliberately the naïve one (see [`crate::grid`]): it is the
+//! baseline the image-vs-shader decision is taken against, so it is written to
+//! be the obvious thing and not the clever one.
+
+use iced::widget::{button, column, container, image, row, text};
+use iced::{Alignment, ContentFit, Element, Length};
+
+use crate::app::{App, Message};
+use crate::i18n::{self, K, Lang};
+use crate::screens::Meeting;
+use crate::screens::frame;
+use crate::style;
+use crate::theme::{Tokens, color, size};
+
+/// Columns in the grid. 25 tiles is 5×5, so the shape is square and every tile
+/// is the same size — a ragged last row would make one tile's cost different
+/// from its neighbours' and blur the measurement.
+const COLUMNS: usize = 5;
+
+pub fn view<'a>(app: &'a App, tokens: Tokens) -> Element<'a, Message> {
+    let lang = app.lang;
+
+    let Some(meeting) = &app.meeting else {
+        // The screen is only selected once a meeting exists; this is the honest
+        // empty state rather than a panic.
+        return frame(tokens, app, text(i18n::t(lang, K::GridTitle)).size(16));
+    };
+
+    let header = column![
+        text(i18n::t(lang, K::RoomStage))
+            .size(12)
+            .color(color(tokens.text_muted)),
+        text(i18n::t(lang, K::GridTitle)).size(22),
+        text(i18n::t(lang, K::GridNote))
+            .size(12)
+            .color(color(tokens.text_muted)),
+        text(stats(meeting))
+            .size(12)
+            .color(color(tokens.text_muted)),
+    ]
+    .spacing(size::S2);
+
+    let body = column![
+        header,
+        stage(tokens, meeting),
+        dock(tokens, lang, &meeting.name)
+    ]
+    .spacing(size::S4)
+    .width(Length::Fill)
+    .height(Length::Fill);
+
+    frame(tokens, app, body)
+}
+
+/// The running numbers: how many frames the grid has generated and what the
+/// rolling mean generation cost is. Both come from the grid itself, so the
+/// screen cannot report a number the component did not produce.
+fn stats(meeting: &Meeting) -> String {
+    format!(
+        "{} · {} · {:.1} ms",
+        meeting.fps,
+        meeting.grid.generated(),
+        meeting.grid.recent_mean_ms()
+    )
+}
+
+/// The stage: `COLUMNS` tiles per row, as many rows as the tile count needs.
+fn stage<'a>(tokens: Tokens, meeting: &'a Meeting) -> Element<'a, Message> {
+    let mut rows = column![]
+        .spacing(size::S2)
+        .width(Length::Fill)
+        .height(Length::Fill);
+
+    for chunk in meeting.grid.handles().chunks(COLUMNS) {
+        let mut line = row![]
+            .spacing(size::S2)
+            .width(Length::Fill)
+            .height(Length::Fill);
+        for handle in chunk {
+            line = line.push(tile(tokens, handle.clone()));
+        }
+        // A short last row (only possible if TILES stops being square) is padded
+        // with empty space so the tiles above keep their size.
+        for _ in chunk.len()..COLUMNS {
+            line = line.push(iced::widget::Space::new().width(Length::Fill));
+        }
+        rows = rows.push(line);
+    }
+
+    container(rows)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .padding(size::S3)
+        .style(move |_| style::stage(tokens))
+        .into()
+}
+
+/// One tile: the frame, filling its cell.
+fn tile<'a>(tokens: Tokens, handle: image::Handle) -> Element<'a, Message> {
+    container(
+        image(handle)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .content_fit(ContentFit::Cover),
+    )
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .style(move |_| style::tile(tokens))
+    .into()
+}
+
+/// The floating dock. M1 has one control that acts — leaving — and it is the
+/// one a meeting cannot do without; the muted/camera controls arrive with the
+/// devices that would back them (M3). The name on the left is the participant's
+/// own, so a dock with a single control still says who is looking at it.
+fn dock<'a>(tokens: Tokens, lang: Lang, name: &'a str) -> Element<'a, Message> {
+    let leave = button(text(i18n::t(lang, K::RoomLeave)).size(14))
+        .padding([size::S2, size::S6])
+        .on_press(Message::LeaveMeeting)
+        .style(move |_, status| style::dock_button(tokens, status, false));
+
+    container(
+        row![
+            text(name).size(13),
+            iced::widget::Space::new().width(Length::Fill),
+            leave
+        ]
+        .align_y(Alignment::Center)
+        .width(Length::Fill),
+    )
+    .padding(size::S2)
+    .style(move |_| style::dock(tokens))
+    .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::grid::{Grid, TILE_H, TILE_W, TILES};
+
+    #[test]
+    fn the_grid_is_square_at_m1s_tile_count() {
+        // The layout assumes a full last row; if TILES stops dividing evenly
+        // this test is where that is noticed, not on screen.
+        assert_eq!(
+            TILES % COLUMNS,
+            0,
+            "the tile count no longer fills {COLUMNS} columns"
+        );
+        assert_eq!(TILES / COLUMNS, COLUMNS, "the grid is no longer square");
+    }
+
+    #[test]
+    fn a_meeting_builds_from_a_grid_at_the_tile_size() {
+        let meeting = Meeting {
+            grid: Grid::new(30),
+            fps: 30,
+            name: "An".into(),
+        };
+        assert_eq!(meeting.grid.handles().len(), TILES);
+        // The stats sentence is built from the grid and names its rate.
+        let line = stats(&meeting);
+        assert!(line.starts_with("30"), "{line}");
+        assert!(line.contains("ms"), "{line}");
+        // The size the source was built at is the size the decoder will produce.
+        assert_eq!((TILE_W, TILE_H), (640, 360));
+    }
+}

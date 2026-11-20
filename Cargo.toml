@@ -27,13 +27,24 @@ zoom-domain = { path = "crates/zoom-domain" }
 zoom-app = { path = "crates/zoom-app" }
 zoom-media = { path = "crates/zoom-media" }
 zoom-http = { path = "crates/zoom-http" }
+zoom-client-core = { path = "crates/zoom-client-core" }
+zoom-client-media = { path = "crates/zoom-client-media" }
 
 # The desktop client (ADR-0023). iced 0.14.0 is the latest stable release
 # (crates.io, 2025-12-07).
 #
-# Features are iced's default set minus `linux-theme-detection`, plus `qr_code`:
+# Features are iced's default set minus `linux-theme-detection`, plus `qr_code`
+# and `image-without-codecs`:
 #
 # - `qr_code` is the share screen's encoder widget.
+# - `image-without-codecs` is the grid's tile path: it makes `iced::widget::image`
+#   available so a `Handle::from_rgba` can be drawn. Deliberately *without*
+#   codecs — the grid hands the renderer decoded RGBA it produced itself, so the
+#   `image` crate's decoders would be dead weight; the feature still declares
+#   `dep:image` at iced's own `default-features = false`, so the crate is built
+#   with none of its format support, which is the honest minimum for a decoded
+#   frame. A later milestone that decodes a JPEG or a PNG (a profile picture, a
+#   pasteboard image) turns on `image` instead.
 # - `wgpu` + `tiny-skia` are the GPU renderer and its software fallback;
 #   `x11` + `wayland` are both Linux surfaces; `crisp`, `web-colors` and
 #   `thread-pool` are iced's default quality/rendering switches.
@@ -43,8 +54,10 @@ zoom-http = { path = "crates/zoom-http" }
 #   table (`theme::PREFERRED_MODE`). Revisit if system theme following is wanted
 #   and the zbus tree has moved on.
 #
-# `zoom-client-core` and `zoom-client-media` are workspace members but get their
-# shared entry here in M1, with the first edge that uses them: cargo warns on a
+# `zoom-client-core` and `zoom-client-media` are the app's two lower layers
+# (ADR-0023). M0 kept them out of the workspace dependency table because nothing
+# travelled on those edges yet; M1 declares both, with the first screen that
+# reads a join phase and the first tile that reads a frame — cargo warns on a
 # workspace dependency no member declares, and the gate turns warnings into
 # errors.
 iced = { version = "0.14", default-features = false, features = [
@@ -56,6 +69,7 @@ iced = { version = "0.14", default-features = false, features = [
     "x11",
     "wayland",
     "qr_code",
+    "image-without-codecs",
 ] }
 
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal", "io-util"] }
