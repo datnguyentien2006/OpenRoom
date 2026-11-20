@@ -1,0 +1,24 @@
+﻿{
+  "commit": "2143314+dirty",
+  "cpu_pct": {},
+  "frames": {
+    "count": 1802,
+    "over_budget": 0.0,
+    "p95_ms": 3.19,
+    "window_s": 60.0
+  },
+  "machine": "linux-x86_64",
+  "profile": "release",
+  "rss_kb": {
+    "grid_max": 177276
+  },
+  "screen": "grid",
+  "startup_ms": {
+    "iced_init_to_first_frame": 53.79,
+    "process_to_iced_init": 2.81,
+    "total": 56.59
+  },
+  "tiles": 25,
+  "window_s": 60.0
+}
+

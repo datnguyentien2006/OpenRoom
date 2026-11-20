@@ -6,6 +6,14 @@ budget met in most runs but not in all. Nothing in this file has been relaxed;
 [`desktop-architecture.md`](../desktop-architecture.md) §4 is where the
 milestone's verdict lives, and a miss stays a miss until the operator says
 otherwise.
+
+**Later the same day:** ADR-0024's shader landed and the grid was re-measured on
+it — **3.19–3.68 ms p95 with 0.00 % of frames over**, and grid RSS down to
+173 MiB from 460–542. The frame miss is closed by a code change, not by a
+relaxed budget. Idle RSS did not move (129.2 MiB): its cause is the driver, not
+the grid. The M1 rows below stand as what the image path measured; the shader's
+runs are in [After ADR-0024](#after-adr-0024-the-shader-measured).
+
 **Machine:** WSL2 Ubuntu 24.04 on Windows 11, i7-13620H (16 vCPU), 10 GB RAM,
 WSLg `wayland-0`, **no GPU for wgpu**: Vulkan is lavapipe (LLVM JIT) and GL is
 Zink, so every pixel in this file was rasterised on the CPU. Release profile,
@@ -18,21 +26,22 @@ MiB. Where this file quotes the original wording it keeps "MB".
 
 ## The budgets
 
-| Metric | Target | Hard limit | M1 measured |
-|---|---|---|---|
-| Cold start → first frame | ≤ 1 s | 2 s | 62 ms warm, 283 ms on the first run after a build |
-| Idle RSS, welcome screen | ≤ 120 MiB | 200 MiB | **127.3–129.7 MiB — over target, under the hard limit** |
-| Idle CPU, nothing changing | ~0 | 0.5 % of one core | 0.10–0.26 % |
-| Installer size | ≤ 30 MiB | — | M5; the release binary alone is 15.4 MiB |
-| 25 tiles at 30 fps, per-frame time | p95 ≤ 16.7 ms | 1 % of frames over 16.7 ms | 12.3–14.3 ms in five of six 60 s runs (two exactly on the 1 % line); **17.9 ms with 26 % over in one, and 17.0 ms with 6.4 % over a 250 s run** |
-| 20-participant meeting CPU | ≤ Chrome baseline at the same load when hardware decode is used | — | M2; the bar is `client-load.md`'s 0.82 cores |
+| Metric | Target | Hard limit | M1 measured (image path) | After ADR-0024 (shader) |
+|---|---|---|---|---|
+| Cold start → first frame | ≤ 1 s | 2 s | 62 ms warm, 283 ms on the first run after a build | 56.6–66.1 ms on the grid; 133.1 ms on the first welcome run after the build |
+| Idle RSS, welcome screen | ≤ 120 MiB | 200 MiB | **127.3–129.7 MiB — over target, under the hard limit** | 129.2 MiB — unchanged, the driver's floor |
+| Idle CPU, nothing changing | ~0 | 0.5 % of one core | 0.10–0.26 % | 0.39 % (one run) |
+| Installer size | ≤ 30 MiB | — | M5; the release binary alone is 15.4 MiB | M5; not measured |
+| 25 tiles at 30 fps, per-frame time | p95 ≤ 16.7 ms | 1 % of frames over 16.7 ms | 12.3–14.3 ms in five of six 60 s runs (two exactly on the 1 % line); **17.9 ms with 26 % over in one, and 17.0 ms with 6.4 % over a 250 s run** | **3.19–3.68 ms, 0.00 % over (two 60 s runs)** |
+| 20-participant meeting CPU | ≤ Chrome baseline at the same load when hardware decode is used | — | M2; the bar is `client-load.md`'s 0.82 cores | M2; not measured |
 
 How each is taken: startup is stamped inside the process at `main`, at iced's
 boot and at the first presented frame; idle RSS is `VmRSS` sampled through the
 idle window with the maximum kept; idle CPU is `utime + stime` over the same
 window; the frame number is the process's CPU time at each grid frame-clock
-tick, so it covers update, view, layout, the conversion, the uploads and the
-present but not a vsync wait.
+tick, so it covers update, view, layout, the colour work (the CPU conversion in
+M1, the fragment shader after ADR-0024), the uploads and the present, but not a
+vsync wait.
 
 ## M1 results — the runs
 
@@ -129,7 +138,9 @@ on a machine that cannot promise a quiet core.** The milestone's stop rule says
 a miss is reported with the number, which is what this section is. Removing the
 conversion from the CPU is ADR-0024's shader, scheduled for M2 before decode;
 that would leave ~2 ms of frame, and a 50 % slower core would still be inside
-the budget. It is not done in M1, whose job was to measure this path.
+the budget. It is not done in M1, whose job was to measure this path. It was
+done immediately after M1, before any decoder, and is measured below; this
+paragraph stands as what the image path did.
 
 The cost split behind that claim, `examples/convert_cost.rs`, measured the same
 day:
@@ -149,6 +160,53 @@ number, so it is not a leak. 25 tiles of RGBA at 30 fps is 23 MB a frame, so a
 cache holding a dozen frames or so explains the whole figure, and it stops
 there. It is not in the budget table and is reported because a
 multi-hundred-MiB number in a native app should never be discovered later.
+
+### After ADR-0024: the shader, measured
+
+ADR-0024's decision was that M2's first change, before any decoder lands, is a
+`shader::Program` that uploads the decoder's three I420 planes and does the
+colour matrix in the fragment shader. It landed the same day — `tile.rs` — and
+the grid was re-measured on it: same machine, same command, one run at a time.
+
+| Raw file (`desktop-budget-2026-11-20T...`) | Screen | Startup | RSS | p95 | Over 16.7 ms | Verdict |
+|---|---|---|---|---|---|---|
+| `10-20-12` | welcome | 133.1 ms | 129.2 MiB | — | — | RSS over target |
+| `10-21-13` | grid | 66.1 ms | 173.2 MiB | 3.68 ms | 0.00 % | ok |
+| `10-22-14` | grid | 56.6 ms | 173.1 MiB | 3.19 ms | 0.00 % | ok |
+
+The welcome run is the 30 s window; the two grid runs are 60 s and 1 803 / 1 802
+frames (30.05 fps: one present per tick, so the count is not the 60 Hz redraw
+being counted twice). Against the image path's 12.3–17.9 ms and 460–542 MiB.
+
+What changed, and what it means:
+
+- **The conversion is gone.** 25 tiles × 640×360 was 5.8 M pixels of scalar
+  integer maths a frame — 10.5–11.5 ms, 88 % of the frame. The fragment shader
+  does the same matrix, three texture samples per *displayed* pixel.
+- **The upload is 8.6 MB a frame, not 23.0.** Three `R8Unorm` planes, each
+  written straight from the decoder's `Vec<u8>` — no repacking, no RGBA buffer
+  to allocate or memset.
+- **The RGBA cache is why RSS fell 3×.** 460–542 MiB was `iced`'s image cache
+  holding a dozen or so 23 MB frames; with no `image` widget there is no cache,
+  and the grid sits at 173 MiB. This is the "plateau, not a leak" section above,
+  resolved by removing the thing that plateaued.
+
+One thing this machine cannot show. Lavapipe executes the fragment shader on the
+CPU as well, so the frame is not free — it is paid for differently. The old cost
+scaled with the *source* resolution: every source pixel, every frame, on one
+thread. The new cost scales with the pixels that actually reach the display — the
+window, not the source — and llvmpipe spreads those over its worker threads. That
+is why the win is 4× here and why the ADR's prediction of "~2 ms" is 1–2 ms low:
+the rasteriser it left out is still CPU work on this machine. On a real GPU that
+term approaches zero, so this figure is a floor for the improvement and not a
+ceiling; the M2 gate still has to be measured where the renderer is real.
+
+The pixel path is checked twice in the gate, because a shader that compiles and
+draws the wrong thing must not reach a screen: once against the CPU reference as
+float arithmetic (`the_shader_matches_the_cpu_reference`), and once by drawing a
+tile into an off-screen texture and reading the bytes back, in both a plain and
+an sRGB target (`the_shader_draws_the_picture_the_cpu_reference_would`). The
+second test skips itself, loudly, on a machine with no wgpu adapter.
 
 ## Probe contract
 
@@ -206,8 +264,9 @@ budget number without them is a number about the machine of the moment:
   rather than quietly restated.
 - **16.7 ms p95 at 25 tiles** is 60 fps with no dropped frame. The grid is the
   place where a retained-mode toolkit would struggle; iced's Model-Update-View
-  with image handles does not, and the cost that is there is our own colour
-  conversion, not the toolkit.
+  does not, and M1 found that the cost that was there was our own colour
+  conversion, not the toolkit. ADR-0024 moved that conversion into a shader; the
+  grid now sits at 3.2–3.7 ms, and the toolkit's own share is what is left.
 - **Chrome parity** keeps the two clients honest against each other; it is the
   only externally measured bar with the same load.
 

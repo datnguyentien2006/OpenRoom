@@ -1,0 +1,906 @@
+//! The tile path: three I420 planes, three uploads, one shader.
+//!
+//! This is ADR-0024's decision carried out. M1 measured the CPU conversion at
+//! 10.5–11.5 ms of a 16.7 ms frame — 88 % of the grid's cost — and 23 MB of
+//! RGBA uploaded per frame where the decoder had produced 8.6 MB. So the frame
+//! now stays I420 all the way to the GPU: `YuvFrame`'s three `Vec<u8>`s are
+//! uploaded as three single-channel textures with no repacking and no copy, and
+//! the matrix the CPU used to walk runs in the fragment shader instead.
+//!
+//! The reference this has to agree with is [`YuvFrame::to_rgba`], which stays in
+//! the media crate and stays tested. The coefficients below are the same
+//! integers, and `the_shader_matches_the_cpu_reference` runs a float mirror of
+//! the fragment shader over a frame and compares it to the CPU picture.
+//!
+//! Why one texture per plane rather than a packed YUV texture: the frame arrives
+//! as three buffers, so three uploads are zero copies. Packing would mean
+//! touching 1.5 bytes per pixel per frame on the CPU, which is the thing this
+//! module exists to stop doing.
+//!
+//! Why the textures live in the [`shader::Pipeline`] and not in the primitive: iced
+//! creates a primitive per tile per frame — 25 objects at 30 fps — and a texture
+//! per primitive would be 750 GPU allocations a second. The pipeline is created
+//! once per primitive *type*, so it owns one slot per tile id and re-uploads
+//! into it; a slot is dropped when the screen that used it has been gone for
+//! [`KEEP_FRAMES`] frames.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use iced::Rectangle;
+use iced::mouse;
+use iced::wgpu;
+use iced::widget::shader::{self, Program, Viewport};
+use zoom_client_media::frame::YuvFrame;
+
+/// How long a tile's textures survive after the last frame that drew them.
+/// Long enough that a repaint storm does not churn textures, short enough that
+/// leaving a meeting returns the memory while the app is still running.
+const KEEP_FRAMES: u64 = 120;
+
+/// The fragment shader's arithmetic, in Rust: the CPU-side mirror the test
+/// compares the shader's constants and its output against. Test-only, because
+/// the shader is what runs; keeping it beside the shader source is what makes
+/// "the two agree" a claim a test can make.
+#[cfg(test)]
+mod reference {
+    /// Rec.601 limited-range, in the integers [`YuvFrame::to_rgba`] uses:
+    /// `R = (298·(Y−16) + 409·(V−128)) >> 8`, and so on. The fragment shader
+    /// spells the same numbers out — WGSL has no place to import a Rust `const`
+    /// from — and `the_shader_and_the_cpu_agree_on_the_coefficients` reads them
+    /// back out of the shader source so the two cannot drift quietly.
+    pub const Y: f32 = 298.0;
+    pub const RV: f32 = 409.0;
+    pub const GU: f32 = 100.0;
+    pub const GV: f32 = 208.0;
+    pub const BU: f32 = 516.0;
+    pub const SHIFT: f32 = 256.0;
+
+    /// Every coefficient the shader must spell, in the order the test walks.
+    pub const ALL: [f32; 5] = [Y, RV, GU, GV, BU];
+
+    /// Floats and no rounding bias, which is what the GPU does.
+    /// [`YuvFrame::to_rgba`] rounds (`+128 >> 8`), so the two may differ by one
+    /// least-significant bit — the test allows exactly that and no more.
+    pub fn shade(y: u8, u: u8, v: u8) -> [u8; 3] {
+        let yy = f32::from(y) - 16.0;
+        let uu = f32::from(u) - 128.0;
+        let vv = f32::from(v) - 128.0;
+
+        let channel = |value: f32| value.clamp(0.0, 255.0) as u8;
+
+        [
+            channel((Y * yy + RV * vv) / SHIFT),
+            channel((Y * yy - GU * uu - GV * vv) / SHIFT),
+            channel((Y * yy + BU * uu) / SHIFT),
+        ]
+    }
+}
+
+/// The fragment shader. Not a file: it is nine lines of arithmetic whose
+/// constants `the_shader_and_the_cpu_agree_on_the_coefficients` checks against
+/// the test-only `reference` mirror below.
+const SHADER_WGSL: &str = r#"
+struct Uniforms {
+    uv_scale: vec2<f32>,
+    linearize: f32,
+    _pad: f32,
+};
+
+@group(0) @binding(0) var y_plane: texture_2d<f32>;
+@group(0) @binding(1) var u_plane: texture_2d<f32>;
+@group(0) @binding(2) var v_plane: texture_2d<f32>;
+@group(0) @binding(3) var plane_sampler: sampler;
+@group(0) @binding(4) var<uniform> uniforms: Uniforms;
+
+struct VertexOutput {
+    @builtin(position) position: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+
+@vertex
+fn vs_main(@builtin(vertex_index) index: u32) -> VertexOutput {
+    // One triangle large enough to cover the clip volume: no vertex buffer, and
+    // the viewport iced sets for this primitive is exactly the tile.
+    var corners = array<vec2<f32>, 3>(
+        vec2<f32>(-1.0, -1.0),
+        vec2<f32>(3.0, -1.0),
+        vec2<f32>(-1.0, 3.0),
+    );
+
+    let corner = corners[index];
+
+    var out: VertexOutput;
+    out.position = vec4<f32>(corner, 0.0, 1.0);
+    // Clip space has +y up and a texture has +v down.
+    out.uv = vec2<f32>((corner.x + 1.0) * 0.5, (1.0 - corner.y) * 0.5);
+    return out;
+}
+
+fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
+    let low = c / 12.92;
+    let high = pow((c + vec3<f32>(0.055)) / 1.055, vec3<f32>(2.4));
+    return select(low, high, c > vec3<f32>(0.04045));
+}
+
+@fragment
+fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
+    let uv = clamp(
+        (in.uv - vec2<f32>(0.5)) * uniforms.uv_scale + vec2<f32>(0.5),
+        vec2<f32>(0.0),
+        vec2<f32>(1.0),
+    );
+
+    let y = textureSample(y_plane, plane_sampler, uv).r;
+    let u = textureSample(u_plane, plane_sampler, uv).r;
+    let v = textureSample(v_plane, plane_sampler, uv).r;
+
+    let yy = y * 255.0 - 16.0;
+    let uu = u * 255.0 - 128.0;
+    let vv = v * 255.0 - 128.0;
+
+    let rgb = clamp(
+        vec3<f32>(
+            (298.0 * yy + 409.0 * vv) / 256.0,
+            (298.0 * yy - 100.0 * uu - 208.0 * vv) / 256.0,
+            (298.0 * yy + 516.0 * uu) / 256.0,
+        ) / 255.0,
+        vec3<f32>(0.0),
+        vec3<f32>(1.0),
+    );
+
+    // An sRGB target applies its transfer function when the shader writes, so
+    // the shader owes it light-linear values; a plain target takes the bytes as
+    // they are. `linearize` is decided once, from the target format.
+    let out = mix(rgb, srgb_to_linear(rgb), uniforms.linearize);
+    return vec4<f32>(out, 1.0);
+}
+"#;
+
+/// One tile's picture, as the widget tree holds it.
+///
+/// `Arc` rather than a copy: the grid keeps the frame it is decoding into, and
+/// the primitive that reaches the GPU is a pointer, not 345 KB. `generation`
+/// changes when the pixels do, which is what tells the pipeline to upload
+/// again — the texture is otherwise reused across frames.
+#[derive(Debug, Clone)]
+pub struct Tile {
+    id: u64,
+    generation: u64,
+    frame: Arc<YuvFrame>,
+}
+
+impl Tile {
+    pub fn new(id: u64, generation: u64, frame: Arc<YuvFrame>) -> Self {
+        Self {
+            id,
+            generation,
+            frame,
+        }
+    }
+
+    /// The slot this tile owns in the pipeline. Stable for the life of a grid,
+    /// unique across grids, so a second meeting cannot reuse a first one's
+    /// textures by accident.
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// Which picture is in the frame. A renderer uploads when this changes.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// The frame this tile is showing, for tests and for a caller that wants the
+    /// pixels back.
+    pub fn frame(&self) -> &YuvFrame {
+        &self.frame
+    }
+}
+
+impl<Message> Program<Message> for Tile {
+    type State = ();
+    type Primitive = TilePrimitive;
+
+    fn draw(
+        &self,
+        _state: &Self::State,
+        _cursor: mouse::Cursor,
+        bounds: Rectangle,
+    ) -> Self::Primitive {
+        let frame = self.frame();
+        TilePrimitive {
+            id: self.id(),
+            generation: self.generation(),
+            uv_scale: cover_scale(frame.width, frame.height, bounds),
+            frame: self.frame.clone(),
+        }
+    }
+}
+
+/// What reaches the renderer: the tile, the frame it shows, and how the picture
+/// is fitted into the cell it was given.
+#[derive(Debug)]
+pub struct TilePrimitive {
+    id: u64,
+    generation: u64,
+    uv_scale: [f32; 2],
+    frame: Arc<YuvFrame>,
+}
+
+impl shader::Primitive for TilePrimitive {
+    type Pipeline = TilePipeline;
+
+    fn prepare(
+        &self,
+        pipeline: &mut Self::Pipeline,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        _bounds: &Rectangle,
+        _viewport: &Viewport,
+    ) {
+        pipeline.upload(device, queue, self);
+    }
+
+    fn draw(&self, pipeline: &Self::Pipeline, render_pass: &mut wgpu::RenderPass<'_>) -> bool {
+        // The slot is created in `prepare`, which the renderer calls before
+        // `draw` for every primitive; a missing one would mean iced broke that
+        // order, and drawing nothing beats panicking mid-frame.
+        let Some(slot) = pipeline.slots.get(&self.id) else {
+            return true;
+        };
+
+        render_pass.set_pipeline(&pipeline.pipeline);
+        render_pass.set_bind_group(0, &slot.bind_group, &[]);
+        render_pass.draw(0..3, 0..1);
+        true
+    }
+}
+
+/// How to fit a picture into a cell without distorting it: the same thing
+/// `ContentFit::Cover` did for the image widget, as a texture-coordinate scale.
+///
+/// The ratio of the bounds is all that is needed, so it does not matter whether
+/// iced handed `draw` logical or physical pixels — the scale factor cancels.
+fn cover_scale(source_width: u32, source_height: u32, bounds: Rectangle) -> [f32; 2] {
+    let source = source_width.max(1) as f32 / source_height.max(1) as f32;
+    let cell = bounds.width.max(1.0) / bounds.height.max(1.0);
+
+    if cell > source {
+        // The cell is wider than the picture: fill the width and crop the top
+        // and bottom.
+        [1.0, source / cell]
+    } else {
+        [cell / source, 1.0]
+    }
+}
+
+/// The shared GPU state: one pipeline, one sampler, one slot per live tile.
+pub struct TilePipeline {
+    pipeline: wgpu::RenderPipeline,
+    layout: wgpu::BindGroupLayout,
+    sampler: wgpu::Sampler,
+    /// Whether the render target applies an sRGB transfer function, which
+    /// decides the last instruction of the fragment shader.
+    linearize: f32,
+    slots: HashMap<u64, Slot>,
+    /// Frames since the pipeline was created, for [`KEEP_FRAMES`].
+    clock: u64,
+}
+
+impl shader::Pipeline for TilePipeline {
+    fn new(device: &wgpu::Device, _queue: &wgpu::Queue, format: wgpu::TextureFormat) -> Self {
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("tile-plane-sampler"),
+            // Linear on both planes: chroma is half resolution, so bilinear
+            // sampling is the upscale — a better one than the CPU path's
+            // nearest-neighbour replication, and free.
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::FilterMode::Nearest,
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            ..Default::default()
+        });
+
+        let texture = |binding: u32| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        };
+
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("tile-plane-layout"),
+            entries: &[
+                texture(0),
+                texture(1),
+                texture(2),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("tile-i420"),
+            source: wgpu::ShaderSource::Wgsl(SHADER_WGSL.into()),
+        });
+
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("tile-plane-pipeline-layout"),
+            bind_group_layouts: &[&layout],
+            push_constant_ranges: &[],
+        });
+
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("tile-plane-pipeline"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    // The tile is opaque and covers its bounds: no blending is
+                    // both cheaper and the thing the image widget did.
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview: None,
+            cache: None,
+        });
+
+        Self {
+            pipeline,
+            layout,
+            sampler,
+            linearize: if format.is_srgb() { 1.0 } else { 0.0 },
+            slots: HashMap::new(),
+            clock: 0,
+        }
+    }
+
+    fn trim(&mut self) {
+        self.clock = self.clock.wrapping_add(1);
+        let clock = self.clock;
+        self.slots
+            .retain(|_, slot| clock.wrapping_sub(slot.used_at) <= KEEP_FRAMES);
+    }
+}
+
+impl TilePipeline {
+    /// Put this frame's planes on the GPU, creating the slot on first sight and
+    /// whenever the picture's size changes. The upload is skipped when the
+    /// generation has not moved: a repaint of an unchanged frame must not cost
+    /// 8.6 MB of bus traffic.
+    fn upload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, tile: &TilePrimitive) {
+        let size = (tile.frame.width, tile.frame.height);
+        let stale = self
+            .slots
+            .get(&tile.id)
+            .is_none_or(|slot| slot.size != size);
+
+        if stale {
+            let slot = Slot::new(device, &self.layout, &self.sampler, size);
+            self.slots.insert(tile.id, slot);
+        }
+
+        let Some(slot) = self.slots.get_mut(&tile.id) else {
+            return;
+        };
+
+        slot.used_at = self.clock;
+        if slot.generation != Some(tile.generation) {
+            slot.upload(queue, &tile.frame);
+            slot.generation = Some(tile.generation);
+        }
+        slot.write_uniform(queue, tile.uv_scale, self.linearize);
+    }
+}
+
+/// One tile's textures and the bind group that names them.
+struct Slot {
+    size: (u32, u32),
+    textures: [wgpu::Texture; 3],
+    uniform: wgpu::Buffer,
+    bind_group: wgpu::BindGroup,
+    /// The frame generation currently in the textures; `None` until the first
+    /// upload, so a generation of 0 still uploads.
+    generation: Option<u64>,
+    used_at: u64,
+}
+
+impl Slot {
+    fn new(
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        sampler: &wgpu::Sampler,
+        (width, height): (u32, u32),
+    ) -> Self {
+        let textures = [
+            plane(device, "y", width, height),
+            plane(device, "u", width / 2, height / 2),
+            plane(device, "v", width / 2, height / 2),
+        ];
+        let views = textures
+            .each_ref()
+            .map(|t| t.create_view(&Default::default()));
+
+        let uniform = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("tile-uniform"),
+            size: 16,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("tile-planes"),
+            layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&views[0]),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&views[1]),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&views[2]),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::Sampler(sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: uniform.as_entire_binding(),
+                },
+            ],
+        });
+
+        Self {
+            size: (width, height),
+            textures,
+            uniform,
+            bind_group,
+            generation: None,
+            used_at: 0,
+        }
+    }
+
+    fn upload(&self, queue: &wgpu::Queue, frame: &YuvFrame) {
+        let (width, height) = self.size;
+        let planes = [
+            (&frame.y, width, height),
+            (&frame.u, width / 2, height / 2),
+            (&frame.v, width / 2, height / 2),
+        ];
+
+        for (texture, (data, plane_width, plane_height)) in self.textures.iter().zip(planes) {
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                data,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    // An R8Unorm plane is already row-tight: `write_texture`
+                    // has no 256-byte alignment rule (that is for buffer
+                    // copies), so the frame goes up with no padding pass.
+                    bytes_per_row: Some(plane_width),
+                    rows_per_image: Some(plane_height),
+                },
+                wgpu::Extent3d {
+                    width: plane_width,
+                    height: plane_height,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+    }
+
+    fn write_uniform(&self, queue: &wgpu::Queue, uv_scale: [f32; 2], linearize: f32) {
+        let mut bytes = [0u8; 16];
+        bytes[0..4].copy_from_slice(&uv_scale[0].to_le_bytes());
+        bytes[4..8].copy_from_slice(&uv_scale[1].to_le_bytes());
+        bytes[8..12].copy_from_slice(&linearize.to_le_bytes());
+        queue.write_buffer(&self.uniform, 0, &bytes);
+    }
+}
+
+fn plane(device: &wgpu::Device, name: &str, width: u32, height: u32) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(name),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        // Not `R8UnormSrgb`: a luma sample is not a colour, and letting the
+        // hardware decode it would put the matrix in the wrong domain.
+        format: wgpu::TextureFormat::R8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::reference::{self, shade};
+    use super::*;
+
+    fn cell(width: f32, height: f32) -> Rectangle {
+        Rectangle {
+            x: 0.0,
+            y: 0.0,
+            width,
+            height,
+        }
+    }
+
+    #[test]
+    fn a_square_cell_crops_the_sides_of_a_wide_picture() {
+        // 640×360 (16:9) in a square cell: fill the height, take the middle
+        // 9/16 of the width.
+        let scale = cover_scale(640, 360, cell(300.0, 300.0));
+        assert!((scale[0] - 0.5625).abs() < 1e-6, "{scale:?}");
+        assert_eq!(scale[1], 1.0);
+    }
+
+    #[test]
+    fn a_wide_cell_crops_the_top_and_bottom_of_a_wide_picture() {
+        // A 32:9 cell for a 16:9 picture: the width fills, the height is halved.
+        let scale = cover_scale(640, 360, cell(1280.0, 360.0));
+        assert_eq!(scale[0], 1.0);
+        assert!((scale[1] - 0.5).abs() < 1e-6, "{scale:?}");
+    }
+
+    #[test]
+    fn a_matching_aspect_changes_nothing() {
+        let scale = cover_scale(640, 360, cell(320.0, 180.0));
+        assert_eq!(scale, [1.0, 1.0]);
+    }
+
+    #[test]
+    fn a_zero_sized_cell_does_not_produce_a_nan() {
+        let scale = cover_scale(640, 360, cell(0.0, 0.0));
+        assert!(scale.iter().all(|s| s.is_finite()), "{scale:?}");
+    }
+
+    #[test]
+    fn the_shader_and_the_cpu_agree_on_the_coefficients() {
+        // The shader spells its constants out because WGSL cannot read a Rust
+        // `const`. This is the seam: change one and the other is still here.
+        for value in reference::ALL {
+            let spelled = format!("{value:.1}");
+            assert!(
+                SHADER_WGSL.contains(&spelled),
+                "the shader does not use {spelled}"
+            );
+        }
+        assert!(SHADER_WGSL.contains("256.0"), "the shader's shift moved");
+    }
+
+    #[test]
+    fn the_shader_matches_the_cpu_reference() {
+        // A frame with every luma value and a spread of chroma, converted by
+        // both paths. The float mirror truncates where the CPU rounds, so a
+        // difference of one is the contract; two would be a real disagreement.
+        let mut frame = YuvFrame::black(16, 8);
+        for (i, b) in frame.y.iter_mut().enumerate() {
+            *b = (i * 7) as u8;
+        }
+        for (i, b) in frame.u.iter_mut().enumerate() {
+            *b = (16 + i * 13) as u8;
+        }
+        for (i, b) in frame.v.iter_mut().enumerate() {
+            *b = (240 + i * 11) as u8;
+        }
+
+        let cpu = frame.to_rgba();
+        let stride = frame.width as usize;
+
+        for row in 0..frame.height as usize {
+            for col in 0..frame.width as usize {
+                let i = row * stride + col;
+                // Nearest chroma sample, which is what the CPU reference does;
+                // the shader's bilinear upscale is a deliberate difference and
+                // not part of this comparison.
+                let c = (row / 2) * (stride / 2) + col / 2;
+                let got = shade(frame.y[i], frame.u[c], frame.v[c]);
+                let want = &cpu[i * 4..i * 4 + 3];
+
+                for channel in 0..3 {
+                    let delta = i32::from(got[channel]) - i32::from(want[channel]);
+                    assert!(
+                        delta.abs() <= 1,
+                        "pixel ({col},{row}) channel {channel}: shader {} vs cpu {} \
+                         (y={} u={} v={})",
+                        got[channel],
+                        want[channel],
+                        frame.y[i],
+                        frame.u[c],
+                        frame.v[c],
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn black_and_white_land_where_the_standard_puts_them() {
+        assert_eq!(shade(16, 128, 128), [0, 0, 0]);
+        let white = shade(235, 128, 128);
+        assert!(white.iter().all(|c| *c >= 254), "{white:?}");
+    }
+
+    #[test]
+    fn a_tile_is_a_clone_of_the_frame_not_a_copy() {
+        let frame = Arc::new(YuvFrame::black(4, 2));
+        let tile = Tile::new(7, 3, frame.clone());
+        assert_eq!(tile.id(), 7);
+        assert_eq!(tile.generation(), 3);
+        assert_eq!(tile.frame().width, 4);
+        // The primitive points at the same bytes: uploading is the only copy.
+        let drawn =
+            <Tile as Program<()>>::draw(&tile, &(), mouse::Cursor::Unavailable, cell(4.0, 2.0));
+        assert!(Arc::ptr_eq(&drawn.frame, &frame));
+    }
+
+    /// One wgpu device, or `None` where the machine has no adapter at all.
+    ///
+    /// The test below compiles the shader and reads its pixels back, so it wants
+    /// a GPU; a headless box without one is not a red test, it is a box where
+    /// this claim is unchecked — which the test says out loud.
+    fn gpu() -> Option<(wgpu::Device, wgpu::Queue)> {
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
+        let adapter = iced::futures::executor::block_on(instance.request_adapter(
+            &wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::LowPower,
+                force_fallback_adapter: false,
+                compatible_surface: None,
+            },
+        ))
+        .ok()?;
+        iced::futures::executor::block_on(
+            adapter.request_device(&wgpu::DeviceDescriptor::default()),
+        )
+        .ok()
+    }
+
+    /// Draw one tile into an off-screen texture and read the bytes back.
+    fn render(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        format: wgpu::TextureFormat,
+        frame: &YuvFrame,
+    ) -> Vec<u8> {
+        let (width, height) = (frame.width, frame.height);
+        let tile = Tile::new(1, 1, Arc::new(frame.clone()));
+        let primitive = <Tile as Program<()>>::draw(
+            &tile,
+            &(),
+            mouse::Cursor::Unavailable,
+            cell(width as f32, height as f32),
+        );
+
+        let mut pipeline = <TilePipeline as shader::Pipeline>::new(device, queue, format);
+        <TilePrimitive as shader::Primitive>::prepare(
+            &primitive,
+            &mut pipeline,
+            device,
+            queue,
+            &cell(width as f32, height as f32),
+            &Viewport::with_physical_size(iced::Size::new(width, height), 1.0),
+        );
+
+        let target = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("tile-test-target"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("tile-test"),
+        });
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("tile-test"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            <TilePrimitive as shader::Primitive>::draw(&primitive, &pipeline, &mut pass);
+        }
+
+        // A buffer copy's rows must be 256-byte aligned, unlike a texture write.
+        let unpadded = width * 4;
+        let padded = unpadded.div_ceil(256) * 256;
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("tile-test-readback"),
+            size: u64::from(padded * height),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &target,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded),
+                    rows_per_image: Some(height),
+                },
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit([encoder.finish()]);
+
+        let slice = readback.slice(..);
+        let (done, wait) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |result| {
+            let _ = done.send(result);
+        });
+        device
+            .poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: None,
+            })
+            .expect("poll the device");
+        wait.recv().expect("the map callback runs").expect("map");
+
+        let mapped = slice.get_mapped_range();
+        let mut pixels = Vec::with_capacity((unpadded * height) as usize);
+        for row in 0..height as usize {
+            let start = row * padded as usize;
+            pixels.extend_from_slice(&mapped[start..start + unpadded as usize]);
+        }
+        drop(mapped);
+        readback.unmap();
+        pixels
+    }
+
+    #[test]
+    fn the_shader_draws_the_picture_the_cpu_reference_would() {
+        let Some((device, queue)) = gpu() else {
+            eprintln!("no wgpu adapter: the shader's pixels are unchecked on this machine");
+            return;
+        };
+
+        // A flat colour, so bilinear chroma sampling and nearest replication give
+        // the same answer and the comparison is about the matrix alone.
+        let mut warm = YuvFrame::black(64, 32);
+        warm.y.fill(81);
+        warm.u.fill(90);
+        warm.v.fill(240);
+        let cpu = warm.to_rgba();
+
+        // Both target formats: an sRGB surface makes the shader linearise its
+        // output, a plain one does not, and both must land on the same bytes.
+        for format in [
+            wgpu::TextureFormat::Rgba8Unorm,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+        ] {
+            let pixels = render(&device, &queue, format, &warm);
+            assert_eq!(pixels.len(), cpu.len(), "{format:?}");
+            for (i, (got, want)) in pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(cpu.as_chunks::<4>().0)
+                .enumerate()
+            {
+                for channel in 0..3 {
+                    let delta = i32::from(got[channel]) - i32::from(want[channel]);
+                    assert!(
+                        delta.abs() <= 2,
+                        "{format:?} pixel {i} channel {channel}: gpu {} vs cpu {}",
+                        got[channel],
+                        want[channel]
+                    );
+                }
+                assert_eq!(got[3], 255, "{format:?} pixel {i} is not opaque");
+            }
+        }
+    }
+
+    #[test]
+    fn the_shader_puts_the_top_of_the_picture_at_the_top() {
+        let Some((device, queue)) = gpu() else {
+            eprintln!("no wgpu adapter: the shader's orientation is unchecked on this machine");
+            return;
+        };
+
+        // White above black, and chroma neutral so only the luma plane matters.
+        let (width, height) = (32u32, 16u32);
+        let mut frame = YuvFrame::black(width, height);
+        for (i, y) in frame.y.iter_mut().enumerate() {
+            let row = i / width as usize;
+            *y = if row < height as usize / 2 { 235 } else { 16 };
+        }
+
+        let pixels = render(&device, &queue, wgpu::TextureFormat::Rgba8UnormSrgb, &frame);
+        let at = |col: u32, row: u32| {
+            let i = ((row * width + col) * 4) as usize;
+            [pixels[i], pixels[i + 1], pixels[i + 2]]
+        };
+
+        // Sampling the middle of each half, away from the edge.
+        let top = at(width / 2, 2);
+        let bottom = at(width / 2, height - 3);
+        assert!(top.iter().all(|c| *c >= 250), "top is not white: {top:?}");
+        assert!(
+            bottom.iter().all(|c| *c <= 5),
+            "bottom is not black: {bottom:?}"
+        );
+    }
+}
