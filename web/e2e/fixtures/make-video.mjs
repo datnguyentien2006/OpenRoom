@@ -1,5 +1,6 @@
 // Generates the media fixtures the client-load harness replays into a real
-// browser: two H.264 simulcast layers and one Opus track.
+// browser: two H.264 simulcast layers, a high-entropy H.264 worst case, and one
+// Opus track.
 //
 // Why a fixture at all: the load generator's synthetic frames are random bytes
 // inside a well-formed NAL. An SFU forwards them happily, but a browser cannot
@@ -13,9 +14,11 @@
 //
 //   node e2e/fixtures/make-video.mjs      (cwd = web/)
 //
-// Deterministic: the canvas pattern is a function of the frame number, the
-// encoder settings are pinned, and `VideoEncoder` is fed one frame at a time
-// with no lookahead, so re-running replaces the assets with equivalents.
+// Reproducible in content, not byte-for-byte. The canvas pattern is a function
+// of the frame number and the encoder settings are pinned, so every run encodes
+// the same pictures; the bytes a given Chrome build emits are stable across runs
+// on that build, but not across builds. Treat the clips as equivalent, not
+// identical — a re-run on a new Chrome replaces them with equivalents.
 import { chromium } from "@playwright/test";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -30,18 +33,34 @@ const FRAMES = 60; // two seconds: long enough for two GOPs
 const LAYERS = [
   { name: "video-q", width: 320, height: 180, bitrate: 250_000 },
   { name: "video-h", width: 640, height: 360, bitrate: 700_000 },
+  // The high-entropy worst case: full-frame noise plus a moving bar, at the high
+  // layer's size. The two gradient layers above are what an encoder compresses
+  // to almost nothing, so they understate decode cost; this one spends the bits
+  // (Chrome's encoder, a 3 Mbit/s cap) and is what a screen-share or heavy motion
+  // looks like to the decoder.
+  { name: "video-he", width: 640, height: 360, bitrate: 3_000_000, entropy: true },
 ];
 
 /** Encode one clip in the page, return access units as base64 + metadata. */
-async function encodeVideo(page, { width, height, bitrate }) {
+async function encodeVideo(page, { width, height, bitrate, entropy }) {
   return page.evaluate(
-    async ({ width, height, bitrate, fps, frames }) => {
+    async ({ width, height, bitrate, fps, frames, entropy }) => {
       const b64 = (bytes) => {
         let s = "";
         for (let i = 0; i < bytes.length; i += 8192) {
           s += String.fromCharCode(...bytes.subarray(i, i + 8192));
         }
         return btoa(s);
+      };
+      // A seeded PRNG, so the noise is the same on every run and two runs of the
+      // harness compare like for like.
+      let seed = 0x1234567;
+      const rand = () => {
+        seed |= 0;
+        seed = (seed + 0x6d2b79f5) | 0;
+        let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+        return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
       };
       const canvas = new OffscreenCanvas(width, height);
       const ctx = canvas.getContext("2d");
@@ -66,19 +85,35 @@ async function encodeVideo(page, { width, height, bitrate }) {
         latencyMode: "quality",
         avc: { format: "annexb" },
       });
+      const noise = entropy ? ctx.createImageData(width, height) : null;
       for (let i = 0; i < frames; i++) {
-        // A moving gradient plus a counter bar: enough motion that the
-        // encoder emits real inter frames rather than a frozen picture.
-        const t = i / fps;
-        const g = ctx.createLinearGradient(0, 0, width, height);
-        g.addColorStop(0, `hsl(${(i * 7) % 360} 70% 45%)`);
-        g.addColorStop(1, `hsl(${(i * 7 + 120) % 360} 70% 25%)`);
-        ctx.fillStyle = g;
-        ctx.fillRect(0, 0, width, height);
-        ctx.fillStyle = "#fff";
-        ctx.fillRect((i * 3) % width, height - height / 6, width / 8, height / 6);
-        ctx.font = `${Math.round(height / 8)}px sans-serif`;
-        ctx.fillText(`${t.toFixed(2)}s`, 8, height / 8 + 4);
+        if (noise) {
+          // Full-frame noise: incompressible residual in every macroblock, which
+          // is the decoder worst case the low-complexity fixture cannot show.
+          const d = noise.data;
+          for (let p = 0; p < d.length; p += 4) {
+            d[p] = (rand() * 256) | 0;
+            d[p + 1] = (rand() * 256) | 0;
+            d[p + 2] = (rand() * 256) | 0;
+            d[p + 3] = 255;
+          }
+          ctx.putImageData(noise, 0, 0);
+          ctx.fillStyle = "#fff";
+          ctx.fillRect((i * 3) % width, height - height / 6, width / 8, height / 6);
+        } else {
+          // A moving gradient plus a counter bar: enough motion that the
+          // encoder emits real inter frames rather than a frozen picture.
+          const t = i / fps;
+          const g = ctx.createLinearGradient(0, 0, width, height);
+          g.addColorStop(0, `hsl(${(i * 7) % 360} 70% 45%)`);
+          g.addColorStop(1, `hsl(${(i * 7 + 120) % 360} 70% 25%)`);
+          ctx.fillStyle = g;
+          ctx.fillRect(0, 0, width, height);
+          ctx.fillStyle = "#fff";
+          ctx.fillRect((i * 3) % width, height - height / 6, width / 8, height / 6);
+          ctx.font = `${Math.round(height / 8)}px sans-serif`;
+          ctx.fillText(`${t.toFixed(2)}s`, 8, height / 8 + 4);
+        }
         const frame = new VideoFrame(canvas, {
           timestamp: Math.round((i * 1e6) / fps),
           duration: Math.round(1e6 / fps),
@@ -91,7 +126,7 @@ async function encodeVideo(page, { width, height, bitrate }) {
       if (error) throw new Error(error);
       return chunks;
     },
-    { width, height, bitrate, fps: FPS, frames: FRAMES },
+    { width, height, bitrate, fps: FPS, frames: FRAMES, entropy: entropy ?? false },
   );
 }
 
