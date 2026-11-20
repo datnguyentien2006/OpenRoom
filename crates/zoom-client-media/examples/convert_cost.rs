@@ -14,7 +14,10 @@
 
 use std::time::Instant;
 
+use zoom_client_media::capture::Capture;
 use zoom_client_media::frame::YuvFrame;
+use zoom_client_media::synthetic::SyntheticSource;
+use zoom_client_media::Fps;
 
 /// One tile's picture — the high simulcast layer the grid uses (`grid::TILE_W`
 /// and `grid::TILE_H` in the app crate, which cannot be imported from here).
@@ -62,6 +65,27 @@ fn main() {
     println!(
         "25 tiles, reused buffer:      {:.2} ms/frame",
         reuse_total / frames as f64
+    );
+
+    // The grid's other per-frame cost: making the 25 synthetic frames. It is part
+    // of the M1 number and part of no real pipeline — a decoder produces frames
+    // on a worker and the render loop only consumes them — so the split decides
+    // how much of a grid frame the budget is actually measuring.
+    let mut sources: Vec<SyntheticSource> = (0..25)
+        .map(|i| SyntheticSource::new(TILE_W, TILE_H, 30, i as u32 + 1))
+        .collect();
+    let mut gen_total = 0.0f64;
+    for f in 0..frames {
+        let started = Instant::now();
+        let now = std::time::Duration::from_secs_f64(f as f64 / 30.0);
+        for source in &mut sources {
+            std::hint::black_box(source.frame(now));
+        }
+        gen_total += started.elapsed().as_secs_f64() * 1000.0;
+    }
+    println!(
+        "25 tiles, generate I420:      {:.2} ms/frame",
+        gen_total / frames as f64
     );
 
     // How much data that is, which is the other half of the shader argument:
