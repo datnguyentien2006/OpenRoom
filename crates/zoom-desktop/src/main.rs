@@ -17,6 +17,7 @@
 //! - [`i18n`] — every sentence, in Vietnamese and English.
 //! - [`link`] — the invitation link's fragment format, shared with the web client.
 //! - [`probe`] — the self-measurement a budget run turns on.
+//! - [`procstat`] — CPU ticks from `/proc`, for the governor and the probe.
 //! - [`timer`], [`stream_once`] — the two small pieces the subscriptions need.
 //! - [`uitest`] (tests only) — each screen rendered headlessly by `iced_test`.
 //!
@@ -33,6 +34,7 @@ mod link;
 mod media;
 mod net;
 mod probe;
+mod procstat;
 mod screens;
 mod stream_once;
 mod style;

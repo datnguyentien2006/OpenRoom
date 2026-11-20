@@ -47,7 +47,8 @@ use zoom_client_media::session::{Signaller, Subscriber};
 const MIX_RATE: u32 = 48_000;
 const MIX_CHANNELS: u16 = 2;
 
-/// The decode budget the governor holds the app to, in cores (M2's default).
+/// The decode budget the governor holds this thread to, in cores (M2's
+/// default). It is the pipeline's own CPU, not the process's (ADR-0027).
 const BUDGET_CORES: f32 = 1.0;
 
 /// How long between stats snapshots. Half a second is a UI cadence, not a
@@ -296,7 +297,7 @@ fn run_inner(
     let mut generation: u64 = 0;
     let mut last_snapshot = Instant::now();
     let mut last_load = Instant::now();
-    let mut last_cpu = cpu_ticks();
+    let mut last_cpu = thread_ticks();
 
     loop {
         match commands.try_recv() {
@@ -335,10 +336,15 @@ fn run_inner(
             return Ok(());
         }
 
-        // The governor: the app's own CPU, averaged over the interval, in cores.
+        // The governor: this thread's own CPU, averaged over the interval, in
+        // cores. Not the process's: the policy's budget is the *decode* budget
+        // (ADR-0027), and on a host without a GPU the process's CPU is mostly
+        // the rasteriser, which no decode decision can reduce. Feeding it the
+        // process total made it throttle every tile to protect a cost it could
+        // not touch (measured: 79 % of the window in llvmpipe, 14 % here).
         let now = Instant::now();
         if now.duration_since(last_load) >= LOAD_INTERVAL {
-            if let Some(ticks) = cpu_ticks()
+            if let Some(ticks) = thread_ticks()
                 && let Some(previous) = last_cpu
             {
                 let dt = now.duration_since(last_load);
@@ -349,7 +355,7 @@ fn run_inner(
                     pipeline.observe_load(cores, dt);
                 }
             }
-            last_cpu = cpu_ticks();
+            last_cpu = thread_ticks();
             last_load = now;
         }
 
@@ -367,17 +373,17 @@ fn run_inner(
     }
 }
 
-/// `se.sum_exec_runtime` equivalents are not needed: the app's CPU budget is the
-/// whole process's, so `utime + stime` from `/proc/self/stat` is the right
-/// number. `None` on a host without `/proc` (Windows), where the governor has no
+/// This thread's own CPU: `utime + stime` from `/proc/thread-self/stat`.
+///
+/// `thread-self` is the kernel's symlink to the calling thread's `/proc` entry,
+/// so the number is the pipeline's cost — session pump, decoders, mixer — and
+/// not the process's. That is what the governor's budget is in cores of, per
+/// ADR-0027; see [`crate::procstat`] for the file format and the tick rate.
+///
+/// `None` on a host without `/proc` (Windows), where the governor has no
 /// measurement and therefore does nothing — the honest behaviour.
-fn cpu_ticks() -> Option<u64> {
-    let raw = std::fs::read_to_string("/proc/self/stat").ok()?;
-    let close = raw.rfind(')')?;
-    let fields: Vec<&str> = raw[close + 1..].split_whitespace().collect();
-    let utime: u64 = fields.get(11)?.parse().ok()?;
-    let stime: u64 = fields.get(12)?.parse().ok()?;
-    Some(utime + stime)
+fn thread_ticks() -> Option<u64> {
+    crate::procstat::ticks("/proc/thread-self/stat")
 }
 
 /// The server's address, from the base URL. Only the route is used, so the HTTP

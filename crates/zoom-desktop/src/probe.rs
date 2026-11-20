@@ -1,4 +1,4 @@
-//! The budget probe: what the app measures about itself, and when it stops.
+﻿//! The budget probe: what the app measures about itself, and when it stops.
 //!
 //! Contract (docs/perf/desktop-budgets.md §Probe contract): when
 //! `ZR_BUDGET_PROBE` names a path, the app writes one JSON object there and
@@ -35,12 +35,12 @@
 //! - **per-thread CPU** is `/proc/self/task/*/stat` (`utime + stime`) read once
 //!   when the window opens and once when it closes, grouped by thread name. The
 //!   window CPU says how much the process spent; this says which thread spent
-//!   it. It exists because a meeting run published two CPU numbers that
-//!   disagreed: the governor's `load_cores` is the *last* half-second sample,
-//!   while `cpu_pct.meeting` is the *mean* over two minutes, so a window whose
-//!   cost was front-loaded reads low in the first and high in the second. Only
-//!   the breakdown can say which thread made the mean, and it is reported for
-//!   the screens that already report a window CPU.
+//!   it — measured here, four fifths of a meeting's CPU is the software
+//!   rasteriser and one seventh the media thread. It also cross-checks the
+//!   governor: since ADR-0027 its `load_cores` is the media thread's own CPU, so
+//!   it should sit near this report's `zr-media` row rather than near
+//!   `cpu_pct.meeting`, and a report where it does not is a measurement to look
+//!   at, not a budget to relax.
 //!
 //! On a non-Linux host `/proc` does not exist. The frame and CPU numbers are
 //! then omitted from the JSON, which the script reports as MISSING — the honest
@@ -317,7 +317,7 @@ impl Probe {
         let ready = !self.screen.waits_for_media() || shared.media_live;
         if ready && shared.first_frame_ms.is_some() && shared.window_started.is_none() {
             shared.window_started = Some(Instant::now());
-            shared.cpu_ticks_at_start = cpu_ticks();
+            shared.cpu_ticks_at_start = process_cpu_ticks();
             shared.threads_at_start = thread_cpu();
             // Start the per-frame CPU clock here, so the first tick's delta is
             // a frame's work rather than the startup's.
@@ -420,7 +420,7 @@ fn report(meta: &Sampler, state: &Shared) -> serde_json::Value {
     {
         let elapsed = started.elapsed().as_secs_f64();
         if elapsed > 0.0
-            && let Some(end_ticks) = cpu_ticks()
+            && let Some(end_ticks) = process_cpu_ticks()
         {
             // USER_HZ is 100 on every Linux this runs on; reading the file's own
             // value would need `sysconf`, i.e. a libc call this crate does not
@@ -527,22 +527,9 @@ fn parse_schedstat(raw: &str) -> Option<u64> {
     raw.split_whitespace().next()?.parse().ok()
 }
 
-/// `utime + stime` from `/proc/self/stat`, in clock ticks.
-fn cpu_ticks() -> Option<u64> {
-    let raw = std::fs::read_to_string("/proc/self/stat").ok()?;
-    parse_stat_ticks(&raw)
-}
-
-/// The stat file's second field is `(comm)` and may contain spaces and parens,
-/// so the fields are counted from the *last* `)`, not from the start.
-fn parse_stat_ticks(raw: &str) -> Option<u64> {
-    let close = raw.rfind(')')?;
-    let rest = &raw[close + 1..];
-    let fields: Vec<&str> = rest.split_whitespace().collect();
-    // After `)`: state is field 3, so utime (14) and stime (15) are at 11 and 12.
-    let utime: u64 = fields.get(11)?.parse().ok()?;
-    let stime: u64 = fields.get(12)?.parse().ok()?;
-    Some(utime + stime)
+/// `utime + stime` for the whole process, in clock ticks.
+fn process_cpu_ticks() -> Option<u64> {
+    crate::procstat::ticks("/proc/self/stat")
 }
 
 /// One live thread's CPU, as `/proc/self/task` reports it.
@@ -573,7 +560,7 @@ fn thread_cpu() -> Option<BTreeMap<u32, ThreadCpu>> {
         let Ok(stat) = std::fs::read_to_string(format!("/proc/self/task/{tid}/stat")) else {
             continue;
         };
-        let Some(ticks) = parse_stat_ticks(&stat) else {
+        let Some(ticks) = crate::procstat::parse_stat_ticks(&stat) else {
             continue;
         };
         let name = if tid == pid {
@@ -774,15 +761,6 @@ mod tests {
     fn schedstat_is_read_from_its_first_field() {
         assert_eq!(parse_schedstat("123456789 42 7\n"), Some(123_456_789));
         assert_eq!(parse_schedstat(""), None);
-    }
-
-    #[test]
-    fn stat_ticks_are_counted_after_the_command_name() {
-        // A comm with spaces and parentheses is legal and would shift every
-        // field if the parser counted from the left.
-        let raw = "1234 (zoom (desk) top) S 1 2 3 4 5 6 7 8 9 10 111 222 13 14";
-        assert_eq!(parse_stat_ticks(raw), Some(333));
-        assert_eq!(parse_stat_ticks("garbage"), None);
     }
 
     #[test]
