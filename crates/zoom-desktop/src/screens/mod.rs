@@ -52,12 +52,66 @@ pub struct Prejoin {
     pub cam: bool,
 }
 
-/// The meeting. M1's half of it is the grid and the clock that feeds it; the
-/// signalling socket arrives in M2, behind the credential already held.
+/// The meeting. The grid and the clock that feeds it are M1's half; `live` is
+/// M2's — a media thread subscribed to everyone else, whose decoded pictures
+/// replace the synthetic ones once they arrive. `stats` is the newest snapshot
+/// that thread published (the decode report and the governor's decision).
 pub struct Meeting {
     pub grid: crate::grid::Grid,
     pub fps: crate::grid::Fps,
     pub name: String,
+    /// `None` when this client holds no seat to subscribe with — a budget probe,
+    /// or a screen reached without a credential — in which case the grid stays
+    /// synthetic and nothing is decoded.
+    pub live: Option<Live>,
+    /// The last media snapshot, or `None` before the first arrives.
+    pub stats: Option<Box<zoom_client_media::pipeline::Stats>>,
+}
+
+impl Meeting {
+    /// The tiles to draw: decoded participant pictures once the media thread has
+    /// produced any, and the synthetic grid before that (or when there is no
+    /// session). A live participant with no picture yet is drawn black rather
+    /// than missing, so the grid does not renumber itself mid-call.
+    pub fn tiles(&self) -> Vec<crate::tile::Tile> {
+        let Some(live) = &self.live else {
+            return self.grid.tiles();
+        };
+        let Ok(frames) = live.frames.lock() else {
+            return self.grid.tiles();
+        };
+        if !frames.iter().any(|cell| cell.is_some()) {
+            return self.grid.tiles();
+        }
+        frames
+            .iter()
+            .enumerate()
+            .map(|(slot, cell)| match cell {
+                Some((generation, frame)) => {
+                    crate::tile::Tile::new(crate::media::live_id(slot), *generation, frame.clone())
+                }
+                None => crate::tile::Tile::new(
+                    crate::media::live_id(slot),
+                    0,
+                    std::sync::Arc::new(zoom_client_media::frame::YuvFrame::black(
+                        crate::grid::TILE_W,
+                        crate::grid::TILE_H,
+                    )),
+                ),
+            })
+            .collect()
+    }
+
+    /// The tile count the stage currently draws.
+    pub fn tile_count(&self) -> usize {
+        self.tiles().len()
+    }
+}
+
+/// The live media thread and the buffer of newest decoded pictures per slot.
+pub struct Live {
+    pub handle: crate::media::Handle,
+    pub frames: crate::media::Frames,
 }
 
 /// The page: the whole window, painted with the palette's background so the

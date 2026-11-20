@@ -106,6 +106,8 @@ keys! {
     ErrJoinEnded => "err.joinEnded",
     ErrJoinRemoved => "err.joinRemoved",
     ErrJoinDisconnected => "err.joinDisconnected",
+    ErrMedia => "err.media",
+    ErrMediaEnded => "err.mediaEnded",
 
     ShareEyebrow => "share.eyebrow",
     ShareTitle => "share.title",
@@ -143,6 +145,8 @@ keys! {
     RoomYou => "room.you",
     GridTitle => "grid.title",
     GridNote => "grid.note",
+    GridLiveTitle => "grid.live.title",
+    GridLiveNote => "grid.live.note",
 
     CommonBack => "common.back",
     CommonClose => "common.close",
@@ -216,6 +220,11 @@ const EN: &[(&str, &str)] = &[
         "err.joinDisconnected",
         "The connection to the meeting dropped.",
     ),
+    ("err.media", "The meeting's video could not start."),
+    (
+        "err.mediaEnded",
+        "The video session ended. You are still in the meeting and can leave with the button below.",
+    ),
     ("share.eyebrow", "Room ready"),
     ("share.title", "Share the meeting"),
     (
@@ -270,6 +279,11 @@ const EN: &[(&str, &str)] = &[
     (
         "grid.note",
         "Each tile is generated on this machine at 640×360 and converted to RGBA for the renderer. No codec is involved yet.",
+    ),
+    ("grid.live.title", "Live participants"),
+    (
+        "grid.live.note",
+        "Each tile is a picture decoded from the room, uploaded as I420 planes and colour-converted on the GPU.",
     ),
     ("common.back", "Back"),
     ("common.close", "Close"),
@@ -340,6 +354,14 @@ const VI: &[(&str, &str)] = &[
     ("err.joinEnded", "Cuộc họp này đã kết thúc."),
     ("err.joinRemoved", "Chủ trì đã mời bạn ra khỏi cuộc họp."),
     ("err.joinDisconnected", "Kết nối tới cuộc họp đã bị ngắt."),
+    (
+        "err.media",
+        "Không khởi động được phần hình ảnh của cuộc họp.",
+    ),
+    (
+        "err.mediaEnded",
+        "Phiên hình ảnh đã kết thúc. Bạn vẫn đang ở trong cuộc họp và có thể rời bằng nút bên dưới.",
+    ),
     ("share.eyebrow", "Phòng đã sẵn sàng"),
     ("share.title", "Chia sẻ cuộc họp"),
     (
@@ -394,6 +416,11 @@ const VI: &[(&str, &str)] = &[
     (
         "grid.note",
         "Mỗi ô được tạo ngay trên máy này ở 640×360 rồi đổi sang RGBA cho bộ dựng hình. Chưa có bộ giải mã nào tham gia.",
+    ),
+    ("grid.live.title", "Người tham gia trực tiếp"),
+    (
+        "grid.live.note",
+        "Mỗi ô là một khung hình giải mã từ phòng, tải lên dưới dạng ba mặt phẳng I420 và đổi màu trên GPU.",
     ),
     ("common.back", "Quay lại"),
     ("common.close", "Đóng"),

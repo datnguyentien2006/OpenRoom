@@ -33,6 +33,11 @@
 //! - [`report`] — what was decoded, split by the path the work took. M2's gate
 //!   is exactly this split, so the counters are a value that a snapshot can
 //!   carry rather than a side effect of the media thread.
+//! - [`policy`] — the decode-budget governor: which tiles to decode in full, at
+//!   half rate, or not at all when the CPU runs out. Pure logic with hysteresis,
+//!   testable at any load.
+//! - [`pipeline`] — `session → decoders → mixer` held together, so the meeting
+//!   screen drives one thing and reads one thing.
 //!
 //! The remaining codec backends and the v4l2 / Media Foundation / VA-API
 //! adapters arrive behind these traits, each one listed in
@@ -43,7 +48,9 @@ pub mod capture;
 pub mod decode;
 pub mod frame;
 pub mod mixer;
+pub mod pipeline;
 pub mod playback;
+pub mod policy;
 pub mod report;
 pub mod session;
 pub mod synthetic;
