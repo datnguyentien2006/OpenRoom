@@ -72,7 +72,11 @@ $probe = "/tmp/zr-desktop-probe-$([guid]::NewGuid().ToString('N').Substring(0,8)
 # "unknown" cannot be traced back. A dirty tree is marked, because the binary
 # then contains code that is not in that commit.
 $commit = (& git rev-parse --short HEAD).Trim()
-$treeDirty = @(& git status --porcelain).Count -gt 0
+# Dirty means "the binary contains code that is not in the commit", so only the
+# paths that can change the binary count. `git status` on the whole tree made
+# every run after the first one report +dirty, because the first run's own raw
+# JSON lands in docs/perf/raw — the same trap the gate receipt documents.
+$treeDirty = @(& git status --porcelain -- crates Cargo.toml Cargo.lock).Count -gt 0
 $commitLabel = if ($treeDirty) { "$commit+dirty" } else { $commit }
 $env:ZR_BUDGET_COMMIT = $commitLabel
 
