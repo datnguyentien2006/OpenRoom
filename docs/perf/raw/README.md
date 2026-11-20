@@ -9,6 +9,7 @@ browser rather than appending samples of its own.
 | File | What it is |
 |---|---|
 | `clientload-2026-11-19T22-37-57-141Z.json` | **The client-load result.** 19 real publisher streams into one real Chrome for 612 s: 0.819 cores across the browser's processes, of which our own script is 0.069 s (0.014 %). Analysis: [`../client-load.md`](../client-load.md). |
+| `clientload-2026-11-20T16-56-23-338Z.json` | **The fair Chromium baseline (M2.5).** The same audit with Chrome forced onto the software path (`ZR_CHROME_SOFTWARE_GL=1` → `--disable-gpu --disable-accelerated-video-decode`): **0.719 cores** for 608.8 s — not dearer than the hardware 0.819, so the browser's software client costs the same and the Rust client's software miss is a real one. Analysis: [`../desktop-budgets.md`](../desktop-budgets.md#the-fair-chromium-baseline-software-graphics-software-decode). |
 | `soak-4h-2026-11-19.jsonl` | **The 4-hour soak. This is the result.** 239 samples at 60 s, 20 participants, SFU on cpu 0 and the generator on 1–15. RSS fills to ≈406 MB by minute 60 and is flat after (+0.1 MB/h over the last two hours, R² 0.01). Analysis: [`../soak-2026-11-19.md`](../soak-2026-11-19.md). Started with `-Force` (28 Node processes were running), which is recorded in its `meta.json` and only weakens the CPU comparison, not the memory series. |
 | `soak-4h-aborted-103min.jsonl` | **Aborted. 103 minutes. NOT a result.** The earlier 4-hour attempt was stopped on purpose so the machine could be shut down; 104 samples at 60 s. Kept because it is the series that first showed the trend sitting on the leak-suspect line (+3.2 MB/h, R² 0.75) instead of the +9.3 MB/h the 30-minute run suggested. Do not quote it as a 4-hour soak. |
 | `soak-smoke-2min-2026-11-19.jsonl` | **Not a result.** The 2-minute run that exercised `scripts/soak.ps1` and `scripts/soak-analyze.ps1` end to end. |
@@ -71,3 +72,33 @@ does not damage streams: **video 35 981 units / 35 981 frames / 0 errors,
 0 keyframe requests, 0 gaps**, where the old unit-alternating scheme produced
 1 162–1 222 errors and the same number of keyframe requests. Analysis:
 [`../desktop-budgets.md`](../desktop-budgets.md#the-governors-input-is-the-media-thread).
+
+## Desktop budget runs (M2.5): the forced render-pin grid pair
+
+Two `grid` runs are a matched pair on the *synthetic* grid (25 tiles, no live
+meeting), same commit, 60 s, software renderer (`WGPU_BACKEND=vulkan`,
+`wsl2-lavapipe`), one after the other. They measure the render governor's action
+(ADR-0029): the base run leaves the level at the product 0, the pinned run holds
+it at 4 so every non-speaker tile is drawn as its held last picture at half rate.
+
+| File | `render.level` | `render.load` | frame p95 | over 16.7 ms | grid RSS max |
+|---|---|---|---|---|---|
+| `desktop-budget-grid-base-2026-11-21.json` | 0 (product) | 0.98 | 3.25 ms | 0 % | 175 MiB |
+| `desktop-budget-grid-pin4-2026-11-21.json` | 4 (`ZR_RENDER_PIN=4`) | 0.72 | **1.02 ms** | 0 % | 153 MiB |
+
+Level 4 cuts the grid's frame cost **3.2×** and sheds 22 MiB. The base run's
+`load = 0.98` is one small step under the 1.0 budget — this host's software
+rasteriser is close to firing the axis on its own, which is why the synthetic grid
+is pinned off in the product. Analysis:
+[`../desktop-budgets.md`](../desktop-budgets.md#the-render-axis-and-why-the-grid-keeps-it-off).
+
+## Decode cost per frame (M2.5): `decode-cost-2026-11-20.txt`
+
+`decode-cost-2026-11-20.txt` is the output of
+`crates/zoom-client-media/examples/decode_cost` — the client's own decoder
+(OpenH264) on the three fixture clips, CPU time from `/proc/self/schedstat`, best
+of five passes. It is the per-frame decode number the meeting's whole-process
+split is made of, and it prices the high-entropy worst case: **0.207 ms/frame**
+at the low layer, **0.761** at the gradient high layer, **0.899** at the
+noise high layer (`video-he`, new this round). Analysis:
+[`../desktop-budgets.md`](../desktop-budgets.md#content-realism-what-the-fixture-understates).

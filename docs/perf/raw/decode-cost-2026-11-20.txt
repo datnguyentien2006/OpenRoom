@@ -1,0 +1,41 @@
+decode_cost — one OpenH264 decode per access unit, software path
+================================================================
+
+Machine: WSL2 Ubuntu 24.04 on the i7-13620H host, no VA-API device (see
+../desktop-budgets.md §"Content realism"). OpenH264 0.9.10, the software
+decoder the client ships. CPU is `se.exec_runtime` from /proc/self/schedstat,
+so the numbers are CPU time, not wall time under a shared machine.
+
+Clip index: spikes/s6-load/assets/*.json, written by
+web/e2e/fixtures/make-video.mjs (Chrome WebCodecs, Annex-B + JSON frame index).
+Each clip is 60 access units at 30 fps (2 s, 2 keyframes). video-q and video-h
+are the committed fixtures (81 KiB / 217 KiB); video-he is the new high-entropy
+worst case (1154 KiB).
+
+Command (per clip):
+  cargo run --release -p zoom-client-media --example decode_cost -- \
+      spikes/s6-load/assets/<clip>.json --streams 1 --repeat 5
+
+----- video-q (low layer, 320x180, low-complexity gradient) -----
+  0.207 ms/frame (cpu), 4824.1 frames/s aggregate, best 0.012 s/pass, 0 decode errors
+  19 streams at 30 fps would cost 0.12 cores
+
+----- video-h (high layer, 640x360, low-complexity gradient) -----
+  0.761 ms/frame (cpu), 1313.7 frames/s aggregate, best 0.046 s/pass, 0 decode errors
+  19 streams at 30 fps would cost 0.43 cores
+
+----- video-he (high layer, 640x360, full-frame noise — worst case) -----
+  0.899 ms/frame (cpu), 1112.0 frames/s aggregate, best 0.054 s/pass, 0 decode errors
+  19 streams at 30 fps would cost 0.51 cores
+
+----- same three, 19 decoders interleaved (--streams 19 --repeat 3) -----
+video-q  x19: 0.210 ms/frame, 0 decode errors -> 0.12 cores
+video-h  x19: 0.849 ms/frame, 0 decode errors -> 0.48 cores
+video-he x19: 0.958 ms/frame, 0 decode errors -> 0.55 cores
+
+Reading: one stream's frame is 0.21 / 0.76 / 0.90 ms at the low layer, the high
+layer and the high-entropy worst case. The 19-stream interleave is <13 % higher
+per frame than the single-stream pass (cache pressure), and per-slot cost is flat
+in the stream count, so a 20-participant meeting is 0.12–0.55 cores of decode
+depending on the layer mix and the content — inside the 1-core media budget, and
+the reason the decode-budget governor stays at `pressure = 0` on this host.

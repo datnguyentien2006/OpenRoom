@@ -1,0 +1,27 @@
+{
+  "commit": "ccfbddb+dirty",
+  "cpu_pct": {},
+  "frames": {
+    "count": 1806,
+    "over_budget": 0.0,
+    "p95_ms": 3.25,
+    "window_s": 60.0
+  },
+  "machine": "wsl2-lavapipe",
+  "profile": "release",
+  "render": {
+    "level": 0,
+    "load": 0.98
+  },
+  "rss_kb": {
+    "grid_max": 179480
+  },
+  "screen": "grid",
+  "startup_ms": {
+    "iced_init_to_first_frame": 114.71,
+    "process_to_iced_init": 4.95,
+    "total": 119.67
+  },
+  "tiles": 25,
+  "window_s": 60.0
+}

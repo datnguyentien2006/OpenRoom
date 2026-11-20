@@ -577,6 +577,245 @@ decoder refusal. It is proved twice, because the schedule is not the claim:
   whole GOPs frozen), and **not one** unit was refused: the errors that made the
   old scheme a repair loop are gone, not hidden.
 
+### Content realism: what the fixture understates
+
+Every number above decodes the **shipped fixtures** — a moving gradient and a
+counter bar, which an encoder compresses almost to nothing. Real frames cost
+more, so the meeting's decode term above is a floor. The M2.5 round adds the
+missing worst case: `video-he`, a third clip at the high layer's 640×360 encoded
+from **full-frame noise plus a moving bar** (a screen-share or heavy motion, not
+a talking head), by the same Chrome `VideoEncoder` at a 3 Mbit/s cap.
+
+| Fixture (`spikes/s6-load/assets/`) | Layer | Content | Size | Keyframes |
+|---|---|---|---|---|
+| `video-q` | low, 320×180 | gradient | 81 KiB | 2 |
+| `video-h` | high, 640×360 | gradient | 217 KiB | 2 |
+| `video-he` | high, 640×360 | **noise + bar** | **1 154 KiB** | 2 |
+
+The noise clip is **5.3×** the bits of the gradient high layer — the encoder
+spends them, which is the point. `crates/zoom-client-media/examples/decode_cost`
+then decodes each clip through the client's own decoder (OpenH264, the software
+path) and reports CPU-ms per frame, best of five passes, CPU time from
+`/proc/self/schedstat`:
+
+| Clip | ms / frame | 19 streams at 30 fps |
+|---|---|---|
+| `video-q` (low) | **0.207** | 0.12 cores |
+| `video-h` (high) | **0.761** | 0.43 cores |
+| `video-he` (high, worst case) | **0.899** | **0.51 cores** |
+
+(Raw: [`raw/decode-cost-2026-11-20.txt`](raw/decode-cost-2026-11-20.txt).)
+
+Three readings, and the third is the one that matters:
+
+- **The measured meeting term cross-checks the model.** The shipped layer mix is
+  6 high + 13 low, so 6×0.761 + 13×0.207 = 7.3 ms a frame set = 0.22 cores of
+  video; adding the ~0.05 cores of audio decode, mix and pump the probe charges
+  to `zr-media` gives ~0.27 cores — the 26.4 % the live runs measured. The
+  per-frame numbers are consistent with the whole-process split.
+- **The worst case inflates a high-layer frame 18 %**, not the order of
+  magnitude a "real video" worry would suggest: the decode is cheap because the
+  frames are small, whatever the content. 0.899 ms against 0.761 ms is the whole
+  of the noise penalty at 640×360.
+- **The verdict does not move.** At the shipped mix, swapping the high-layer
+  content for the worst case takes the meeting term from ~0.27 to **~0.29 cores**;
+  if *every* tile were high-entropy at the high layer it would be 0.51 cores.
+  Both are inside the 1-core media budget, so the governor stays at
+  `pressure = 0` and no tile is demoted — the same conclusion the four-fifths-
+  rasteriser split already reached, now with the content pessimism priced in.
+
+Honesty note: full-frame noise is a worst case for **bitrate and residual
+decode**, not a proven maximum. A pathological all-intra or all-motion clip
+could cost more per macroblock; this measures the content the operator named.
+
+### The M2.5 report, in one table
+
+The fixes of this round were the governor's **input** (the media thread's own
+CPU, ADR-0027), the throttle's **schedule** (whole GOPs, ADR-0028) and the
+governor's **second axis** (render pressure). Side by side, before and after,
+for the software renderer and the hardware one — every column an archived run:
+
+| | before: process-CPU governor, software | after: media-thread governor, software | after: media-thread governor, **hardware** |
+|---|---|---|---|
+| run (`desktop-budget-2026-11-20T…`) | `17-18-16`, `17-20-33` | `17-29-11`, `17-31-31` | `22-03-03` |
+| `zr-media` (probe) | 14.9 % | 26.4–26.9 % | 24.5 % |
+| `llvmpipe` (16 threads) | 83.5 % | 85.4 % | — *(none)* |
+| `cpu_pct.meeting` (bar 82 %) | 105.6–105.9 % *miss* | 119.2–120.0 % *miss* | **28.9 %** *ok* |
+| video frames / **per-tile fps** | 34 693–35 021 / 14.5 | 67 684–67 696 / 28.2 | 67 655 / 28.2 |
+| **UI frame p95 / over 16.7 ms** | 1.97–2.03 ms / 0 % | 2.14–2.22 ms / 0 % | 2.25 ms / 0.11 % |
+| decode errors / keyframe requests | 1 162–1 222 | **0 / 0** | **0 / 0** |
+| RSS max | 307–328 MiB | 335–338 MiB | 284 MiB |
+| **CPU-ms per decoded frame**, low / high | 0.207 / 0.761 (content matter, not a governor term) | | |
+
+The render axis is not a row here because at 19 publishers it does not fire: the
+UI frame cost is 2.2 ms against a 16.7 ms budget and the non-media CPU is
+fractions of a core, so `render_load` stays under budget and level 0 draws every
+tile natively. It is exercised where it is the bottleneck — the grid's forced
+runs (`ZR_RENDER_PIN`, below) and its unit tests — and held *off* on the
+synthetic grid precisely so the M2 frame budget cannot pass by drawing fewer
+tiles.
+
+### The render axis, and why the grid keeps it off
+
+The decode budget bounds one thread's CPU; it cannot reduce a rasteriser's bill.
+The render governor is the second axis (ADR-0029): the UI frame cost (p95 over a
+window) and the CPU spent *outside* the media thread, whichever is worse, drive
+the same HIGH/LOW/HOLD hysteresis as the decode side and act on each tile through
+`RenderAction` — three levers, in class order (non-speaker first, the focused
+tile last): **draw fewer tiles**, **draw at `1/scale` resolution**, **redraw at
+`1/divisor` the rate**. A tile dropped at level 4 holds its last picture rather
+than showing a torn one. `crates/zoom-client-media/src/policy.rs` carries the
+policy and its hysteresis tests; `crates/zoom-desktop/src/grid.rs` applies the
+per-tile action on each frame-clock tick and publishes the level and load to the
+probe (`render.level`, `render.load`) and to the on-screen stat.
+
+Two properties make it safe to leave in the product:
+
+- **The synthetic grid is pinned off.** `Grid::pin_render_off` holds the level at
+  0 on the measurement path (`enter_meeting` when there is no live meeting), so
+  the M2 frame budget cannot be met by drawing fewer than 25 tiles. A run that
+  sets `ZR_RENDER_PIN` overrides it and measures the governor instead
+  (`ZR_RENDER_BUDGET_MS`/`ZR_RENDER_BUDGET_CORES` likewise replace the budget).
+  The regression test `a_baseline_grid_never_degrades_because_the_budget_must_stay_honest`
+  pins that: 20 s of sustained 60 ms frames on a pinned-off grid degrades nothing.
+- **A live meeting lets it act.** When the client holds a seat and real
+  publishers drive the tiles, the level follows the measured load, so a host whose
+  rasteriser cannot keep 30 fps sheds drawn resolution and redraw rate instead of
+  dropping frames.
+
+The product never pins the level; the pin exists so a level this host cannot reach
+can still be read off the probe. The forced run measures the action. Two 60 s grid
+windows on the software renderer, one after the other, one commit, identical
+except for the pin:
+
+| Raw (`docs/perf/raw/...`) | `render.level` | `render.load` | frame p95 | frames over 16.7 ms | grid RSS max |
+|---|---|---|---|---|---|
+| `desktop-budget-grid-base-2026-11-21.json` | **0** (product) | 0.98 | 3.25 ms | 0 % | 175 MiB |
+| `desktop-budget-grid-pin4-2026-11-21.json` | **4** (pinned) | 0.72 | **1.02 ms** | 0 % | 153 MiB |
+
+Level 4 draws every non-speaker tile as its held last picture at half rate, so
+the rasteriser's per-frame bill falls **3.2×** (3.25 → 1.02 ms) and the grid's
+resident set sheds **22 MiB** (175 → 153) — the cost the axis exists to cut. Two
+honest notes: the pinned `load` reads *lower* (0.72) than the base run's 0.98
+because the load is the governor's own signal, which the action then drives down
+— the level is not free-running, it converges; and the base run's `load = 0.98`
+sits *just* under the 1.0 budget, so this host's software rasteriser is one small
+step from firing the axis on its own, which is the whole reason the synthetic grid
+is pinned off (so the M2 frame budget cannot pass by drawing fewer tiles).
+
+### The fair Chromium baseline: software graphics, software decode
+
+The M2 verdict compares the Rust client's 105–120 % — software rasteriser, no
+hardware decode — against [`client-load.md`](client-load.md)'s **0.819 cores**
+for Chrome. That Chrome number is not the fair one: it was measured with
+**hardware graphics** (ANGLE/D3D11 over the Intel UHD) *and* **hardware decode**,
+so the comparison gave the browser both advantages and the client neither. The
+same audit, same fixtures, same 19 publishers, re-run with Chrome forced onto the
+software path (`ZR_CHROME_SOFTWARE_GL=1` adds `--disable-gpu
+--disable-accelerated-video-decode --disable-accelerated-2d-canvas`):
+
+```powershell
+$env:ZR_CLIENTLOAD="1"; $env:ZR_CHROME_SOFTWARE_GL="1"; .\scripts\e2e.ps1 -Spec clientload.spec.ts
+```
+
+The flags landed: with them Chrome's WebGL reports
+`ANGLE (Microsoft, Microsoft Basic Render Driver … D3D11)` — the **WARP**
+software rasteriser — where without them it reports
+`ANGLE (Intel, Intel(R) UHD Graphics … D3D11)`. Ten minutes, 19 publishers,
+608.8 s, raw `clientload-2026-11-20T16-56-23-338Z.json`, side by side with the
+original hardware run (`clientload-2026-11-19T22-37-57-141Z.json`):
+
+| Process | hardware (ANGLE/D3D11 + D3D11 decode) | software (WARP + software decode) |
+|---|---|---|
+| GPU (compositing / raster) | 0.366 | 0.266 |
+| renderer (page + video decode) | 0.316 | **0.353** |
+| video capture (fake camera + publish) | 0.062 | 0.026 |
+| network | 0.036 | 0.035 |
+| audio | 0.027 | 0.027 |
+| browser (UI thread) | 0.014 | 0.011 |
+| **total** | **0.819 cores** | **0.719 cores** |
+
+The honest reading is not the one the correction was expected to give:
+
+- **Chrome's software path is not dearer than its hardware path here.** 0.719
+  against 0.819 cores: for 19 small, low-complexity tiles, WARP plus software
+  decode costs no more than hardware compositing plus hardware decode, and the
+  renderer's rise (+0.037, the decode moving onto the page's thread) is more than
+  offset by the GPU process's fall (−0.10). So the bar is ~0.72–0.82 cores
+  **either way**, and correcting the comparison does not move it much.
+- **On the same software basis the Rust client is the more expensive one.** 1.18
+  cores (the software meeting runs) against Chrome's 0.719 — about **1.6×**. The
+  real miss is therefore bigger than "any software renderer would pay it", and
+  its residual is a real difference: **lavapipe** (a Vulkan software rasteriser)
+  against **WARP/Skia**, and a **windowed WSLg compositor** against **headless**
+  Chrome. That is a painter-strategy question for M3, not a receive-path bug.
+- **On hardware the client still wins, with a handicap.** 0.289 cores against
+  Chrome's 0.819, while decoding in software (no VA-API) where the browser had
+  hardware decode — so the win is if anything larger than the numbers show.
+
+Net: the M2 verdict stands and sharpens. The bar is met on the hardware
+renderer; the software number is a miss, and comparing like with like does not
+excuse it — it locates it in the client's software rasteriser specifically.
+
+### VA-API: there is no device to call, so the decode is software on both renderers
+
+`hardware_share` is **0.0** in every client run, and that is a fact about the
+host, not the code. Checked directly:
+
+| Probe | Result |
+|---|---|
+| `/dev/dri/card0`, `/dev/dri/renderD128` | exist, but the driver is WSLg's **`faux_driver`** (`/sys/class/drm/*/device/uevent` → `DRIVER=faux_driver`) — not a decode device |
+| `dpkg -l` for `libva*` / `*-va-driver` | **none installed**; no `vainfo` |
+| Vulkan ICDs (`/usr/share/vulkan/icd.d/`) | `lvp` (lavapipe), `intel`/`intel_hasvk` — **no `dzn`**, so no D3D12 Vulkan device; the Intel ICDs need a real `/dev/dri` render node and cannot open the faux one |
+| `/dev/dxg` | present — this is the D3D12 bridge Mesa's gallium uses for *rendering*, not a VA-API decode entry |
+
+Hardware decode here would need **both** a real render node (WSLg exposes none;
+it exposes D3D12 through `/dev/dxg`, which is a render path) **and** the VA-API
+userspace. Installing the userspace alone — `libva2`, `libva-drm2`,
+`intel-media-va-driver-non-free` (an official Ubuntu package, **not** installed;
+would need the operator's approval) — would not make a device appear. So the
+client decodes in software on the hardware renderer too, which is why its 28.9 %
+is a *conservative* number: it beats the browser's 0.819 cores on hardware
+graphics while paying for decode the browser got for free.
+
+### The by-design reductions: what is already done, and what M3 would add
+
+Three reductions were named. Each is either already the design, or has a measured
+headroom that does not clear the bar at the M2 target of 20 participants:
+
+| Reduction | State | Measured headroom | When it earns its keep |
+|---|---|---|---|
+| **Decode only visible tiles** | **by design** — the policy already has `Priority::Hidden` and demotes it first (`policy.rs`); the grid's focus marks the speaker | none on a 25-tile grid (every tile is visible); the fold is real only when tiles are *off-screen* | M3's speaker view and a scrolled gallery, where most tiles leave the viewport |
+| **Layer chosen by rendered tile size** | **not done** — the SFU promotes `top_h = 6` streams to the high layer regardless of how big the tile is drawn | up to **0.10 cores** and ~55 % of the video bits (0.22 → 0.12 cores/cap: every tile at the low layer) on this window, where each cell is far below 640×360 | when the client can tell the publisher the *drawn* size; a small change once a speaker view exists |
+| **Parallel decode** | **not done** — `Pipeline::step` decodes the slots in one loop on the media thread | would move 0.22–0.51 cores (worst case) off the single thread | the 30–40 participant range S6 found the SFU's own ceiling in, and any host with fewer than ~2 fast cores |
+
+The first is not a task — it is the shipped behaviour, and the reason a hidden
+tile costs nothing. The other two are real levers that the measurements say are
+**not needed at 20 participants**: decode is 0.26–0.29 cores against a 1-core
+budget, so parallelising removes a term that is not the bottleneck, and the layer
+saving is 0.1 cores against a budget with 0.7 to spare. Spending either now would
+be optimising the part of the split that is already the small one — the same
+mistake the old decode governor made when it throttled the media thread while the
+rasteriser spent four fifths of the core.
+
+### Decision table
+
+| Option | Benefit | Cost | Risk | Recommendation |
+|---|---|---|---|---|
+| Keep the current governors (decode = media thread + render axis) | removes the only two costs the client controls; both stay at level 0 at 20 participants | none — shipped | none measured | **do now: done** |
+| Layer chosen by rendered tile size | up to 0.10 cores and ~55 % of video bits at M2's window | a drawn-size signal from the view to the pipeline and the SFU | a too-eager demotion blurs a tile the user is watching; needs the speaker to stay at `Focused` | **M3, with the speaker view** — it is the largest cheap win, and the speaker view is what makes "rendered size" well defined |
+| Parallel decode | removes the last serial term on the media thread | threads, per-slot decoder ownership, lock-free handoff of frames | a decoder is per-stream state; a wrong sharing model decodes garbage | **M3, at the 30–40 participant target**, not before — the measurements do not justify it at 20 |
+| VA-API / hardware decode | moves the whole decode term off the CPU | a real render node WSLg does not provide | none (blocked) | **not actionable on this host**; revisit on a machine with a real `/dev/dri` node + `libva` |
+| Relax a budget to make the software number pass | — | — | hides a real rasteriser cost | **never** — the software miss is reported as a miss |
+
+**Recommendation.** M2.5 closes with the budget unchanged. The client meets the
+live-meeting bar on the hardware renderer this host has (28.9 % against 82 %) and
+misses it on the software one, and the miss is the rasteriser's bill, now with
+the fair browser baseline beside it. The remaining reductions — layer-by-size and
+parallel decode — are M3 work with measured headroom, to be taken when the
+speaker view and the 30–40 participant range make them the bottleneck. No budget
+is relaxed.
+
 ## Probe contract
 
 The app writes one JSON object when `ZR_BUDGET_PROBE` names a path:
@@ -589,6 +828,7 @@ The app writes one JSON object when `ZR_BUDGET_PROBE` names a path:
   "cpu_pct": {"welcome_idle": 0.0},
   "cpu_threads": {"window_s": 30, "other_pct": 0.0, "threads": [{"name": "main", "threads": 1, "pct": 0.0}]},
   "frames": {"count": 0, "p95_ms": 0.0, "over_budget": 0, "window_s": 60},
+  "render": {"level": 0, "load": 0.0},
   "screen": "welcome|share|prejoin|grid|meeting",
   "machine": "...", "tiles": 25, "window_s": 60
 }
@@ -604,6 +844,13 @@ rows plus `other_pct` are the window's CPU, so a thread that exited mid-window
 lands in `other` instead of vanishing. It is published for the screens that
 report a window CPU (`welcome`, `meeting`) and is absent, not empty, on a host
 without `/proc`.
+
+`render` is the render governor's decision on a screen with a frame clock:
+`level` is the pressure (0 nothing … 4 only a throttled speaker tile) and `load`
+the normalized signal that drove it (1.0 is the budget). It is absent on the idle
+welcome screen, which has no frames, rather than reported as a zero that would
+read as "a quiet renderer". The level is applied per tile through
+`RenderAction` — fewer tiles, lower drawn resolution, lower redraw rate (ADR-0029).
 
 A `meeting` run adds one key, `media` — the media thread's last `Stats`
 snapshot — and does not open its window until that snapshot first arrives:
