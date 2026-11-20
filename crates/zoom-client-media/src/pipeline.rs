@@ -31,7 +31,7 @@ use crate::audio::{AudioDecoder, OPUS_RATE, OpusPure, Pcm};
 use crate::decode::{OpenH264, VideoDecoder};
 use crate::frame::YuvFrame;
 use crate::mixer::{MixError, MixStats, Mixer};
-use crate::policy::{DecodeAction, LayerPolicy, Priority};
+use crate::policy::{DecodeAction, DecodeState, LayerPolicy, Priority};
 use crate::report::DecodeReport;
 use crate::session::{Event, Kind, Media, Slot, Subscriber};
 
@@ -93,6 +93,9 @@ pub struct Pipeline {
     report: DecodeReport,
     policy: LayerPolicy,
     counters: Vec<Counter>,
+    /// Per-slot GOP/chain history for the policy's throttle decision: which GOP
+    /// is in progress and whether the decoder's chain reaches the last unit.
+    states: Vec<DecodeState>,
     priorities: Vec<Priority>,
     /// A reusable device buffer, sized once from the mixer's format.
     mix_buf: Vec<f32>,
@@ -120,6 +123,7 @@ impl Pipeline {
             report: DecodeReport::default(),
             policy: LayerPolicy::new(budget_cores),
             counters: vec![Counter::default(); n],
+            states: vec![DecodeState::default(); n],
             priorities: vec![Priority::Visible; n],
             mix_buf: Vec::new(),
             connected: false,
@@ -235,7 +239,6 @@ impl Pipeline {
         let slot = m.slot;
         let priority = self.priorities[slot];
         let action = self.policy.action(priority);
-        let index = self.counters[slot].offered;
         self.counters[slot].offered += 1;
 
         if !m.contiguous {
@@ -243,7 +246,11 @@ impl Pipeline {
         }
 
         if m.kind == Kind::Video {
-            if action.skips(index) {
+            // The decision carries per-stream GOP/chain state: `Throttle` drops
+            // whole GOPs and `Skip` drops everything, either of which leaves the
+            // decoder to resume on a keyframe rather than on a unit whose
+            // reference went with it.
+            if !action.decode(m.keyframe, &mut self.states[slot]) {
                 self.counters[slot].skipped += 1;
                 return;
             }

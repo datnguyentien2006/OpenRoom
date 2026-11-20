@@ -9,7 +9,7 @@
 //! is worth the most. This module is that decision as pure logic, so it can be
 //! tested at any load without a codec or a window.
 //!
-//! Two properties are the whole design:
+//! Three properties are the whole design:
 //!
 //! - **Monotone degradation.** As pressure rises, every class of tile is
 //!   demoted in a fixed order — hidden first, then visible, then focused — and
@@ -21,6 +21,14 @@
 //!   hovering on the budget cannot oscillate between two levels — the failure
 //!   that makes a governor worse than no governor, because a tile that skips
 //!   every other frame is a stutter, not a degradation.
+//! - **Whole-GOP throttling, so no unit loses its reference.** A throttled
+//!   stream decodes whole GOPs and drops whole GOPs, alternating, and the
+//!   decision is taken once — at each keyframe — so a dropped unit is never a
+//!   non-keyframe whose reference was dropped. The unit-alternating scheme this
+//!   replaced broke exactly that rule: the decoder kept meeting non-keyframes
+//!   whose references it had skipped, refused them, and asked the publisher to
+//!   repair a stream the client had damaged itself (ADR-0027's 1 162–1 222
+//!   decode errors).
 //!
 //! The unit of load is *cores*: the app's own measurement of how much CPU the
 //! decoders are using, averaged over a window. The policy does not measure it —
@@ -59,24 +67,61 @@ impl Priority {
 pub enum DecodeAction {
     /// Decode everything.
     Full,
-    /// Decode every other frame: half the CPU, half the motion.
+    /// Decode every other GOP: half the CPU, half the motion.
     Throttle,
     /// Decode nothing; the tile holds its last picture.
     Skip,
 }
 
+/// The history a stream's decode decision needs between access units: which GOP
+/// is in progress, whether it is being decoded, and whether the last unit the
+/// policy handed this stream's decoder was decoded.
+///
+/// The policy is pure and holds no stream state, so the caller keeps one of
+/// these per slot and hands it back with every unit. `Default` is a stream that
+/// has seen nothing yet, which is the same thing as a stream waiting for its
+/// first keyframe.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DecodeState {
+    /// Whether the GOP in progress is scheduled for decode. Chosen once, at the
+    /// GOP's keyframe, so a kept GOP is kept whole and a dropped one dropped
+    /// whole.
+    gop: bool,
+    /// Whether the last unit this policy handed the decoder was decoded. A chain
+    /// this policy broke can only be resumed by a keyframe.
+    chain: bool,
+}
+
 impl DecodeAction {
-    /// Whether the `index`-th access unit of this stream should be dropped.
+    /// Whether to decode one access unit, advancing the stream's `state`.
     ///
-    /// `Throttle` keeps the even units rather than every other *keyframe*: it
-    /// halves the work without needing to inspect the bitstream, and the next
-    /// keyframe re-syncs the decoders that were skipped.
-    pub fn skips(self, index: u64) -> bool {
-        match self {
-            Self::Full => false,
-            Self::Throttle => !index.is_multiple_of(2),
-            Self::Skip => true,
+    /// `Full` decodes everything and `Skip` nothing; `Throttle` decodes **whole
+    /// GOPs, alternating** — one in full, the next dropped in full. The GOP's
+    /// decision is taken once, at its keyframe, and a unit is decoded only if
+    /// its GOP is scheduled *and* the unit this policy last handed the decoder
+    /// was decoded (or this unit is a keyframe). A stream this policy has just
+    /// dropped from therefore resumes at its next keyframe, never on a
+    /// non-keyframe whose reference it took away — the tear the unit-alternating
+    /// scheme produced (ADR-0027's 1 162–1 222 decode errors, each one a
+    /// keyframe request).
+    ///
+    /// This governs only the units *the policy* drops. A unit lost on the wire
+    /// is the network's, and the session's own gap handling already asks for a
+    /// keyframe; `state` says nothing about it.
+    pub fn decode(self, keyframe: bool, state: &mut DecodeState) -> bool {
+        if keyframe {
+            state.gop = match self {
+                Self::Full => true,
+                Self::Throttle => !state.gop,
+                Self::Skip => false,
+            };
         }
+        let keep = match self {
+            Self::Skip => false,
+            Self::Full | Self::Throttle => state.gop && (keyframe || state.chain),
+        };
+        state.chain = keep;
+        keep
     }
 
     pub fn as_str(self) -> &'static str {
@@ -229,14 +274,56 @@ mod tests {
     }
 
     #[test]
-    fn throttle_drops_every_other_unit_and_skip_drops_all() {
-        assert!(!DecodeAction::Full.skips(0));
-        assert!(!DecodeAction::Full.skips(1));
-        assert!(!DecodeAction::Throttle.skips(0));
-        assert!(DecodeAction::Throttle.skips(1));
-        assert!(!DecodeAction::Throttle.skips(2));
-        assert!(DecodeAction::Skip.skips(0));
-        assert!(DecodeAction::Skip.skips(1));
+    fn full_decodes_everything_and_skip_decodes_nothing() {
+        // A stream's first unit is a keyframe: the SFU opens a route on one and
+        // forwards nothing until it arrives.
+        let mut f = DecodeState::default();
+        assert!(DecodeAction::Full.decode(true, &mut f));
+        assert!(DecodeAction::Full.decode(false, &mut f));
+
+        let mut s = DecodeState::default();
+        assert!(!DecodeAction::Skip.decode(true, &mut s));
+        assert!(!DecodeAction::Skip.decode(false, &mut s));
+    }
+
+    #[test]
+    fn throttle_decodes_whole_gops_alternately() {
+        let mut s = DecodeState::default();
+        let mut decoded = Vec::new();
+        // Four GOPs of four units each: a throttled stream keeps the first,
+        // drops the second, and never half of either.
+        for _ in 0..4 {
+            let keep = DecodeAction::Throttle.decode(true, &mut s);
+            decoded.push(keep);
+            for _ in 1..4 {
+                assert_eq!(
+                    DecodeAction::Throttle.decode(false, &mut s),
+                    keep,
+                    "a GOP was decoded only in part"
+                );
+            }
+        }
+        assert_eq!(decoded, [true, false, true, false]);
+    }
+
+    #[test]
+    fn a_stream_that_has_just_dropped_resumes_only_on_a_keyframe() {
+        // The property the unit-alternating scheme broke. Mid-GOP the action
+        // changes to `Skip` and back: `Full` must not decode a non-keyframe
+        // whose reference the skip took with it, and only the next keyframe may
+        // start the stream again.
+        let mut s = DecodeState::default();
+        assert!(DecodeAction::Full.decode(true, &mut s));
+        assert!(DecodeAction::Full.decode(false, &mut s));
+        assert!(!DecodeAction::Skip.decode(false, &mut s));
+        assert!(
+            !DecodeAction::Full.decode(false, &mut s),
+            "Full resumed on a unit whose reference was dropped"
+        );
+        assert!(
+            DecodeAction::Full.decode(true, &mut s),
+            "the keyframe did not resume the stream"
+        );
     }
 
     #[test]

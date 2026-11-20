@@ -53,7 +53,10 @@ and shows the report and the governor's pressure in its header; the synthetic
 grid stays the fallback when there is no credential to subscribe with, so the M1
 budget still measures the renderer alone. The layer policy
 (`zoom-client-media::policy`) is a pure, hysteresis-driven governor — hidden
-tiles are throttled and skipped before visible ones, visible before focused — and
+tiles are throttled and skipped before visible ones, visible before focused, and
+a throttled stream drops whole GOPs rather than every other frame
+([ADR-0028](adr/0028-throttling-drops-whole-gops.md)), so a degraded stream never
+loses its reference chain — and
 the app feeds it the *media thread's* own measured CPU
 ([ADR-0027](adr/0027-decode-budget-is-the-media-thread.md)), so a pipeline that
 outruns its one-core budget degrades instead of stuttering, while a renderer bill
@@ -77,7 +80,11 @@ is visibly the rasteriser's bill. See
 [Where the CPU goes](perf/desktop-budgets.md#where-the-cpu-goes-the-process-split-by-thread).
 **Not started:** the OS audio device (deferred to M3,
 [ADR-0026](adr/0026-audio-out-mixer-now-device-later.md)) and a hardware decode
-path.
+path — which this host cannot supply: it has no `/dev/dri` for VA-API, and no
+hardware renderer for a window either (Mesa's D3D12 driver reaches the WSLg
+adapter surfaceless but not through a window surface, and there is no `dzn`
+Vulkan ICD). Both are ruled out rather than assumed; see
+[budgets](perf/desktop-budgets.md#the-hardware-renderer-this-host-does-not-have-and-how-it-was-ruled-out).
 **Client:** `crates/zoom-desktop`, iced 0.14.0, WSL2/WSLg for development.
 **Server:** unchanged, except that wire types move to `crates/zoom-proto`.
 

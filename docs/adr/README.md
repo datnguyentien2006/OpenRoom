@@ -28,6 +28,7 @@ crate docs already cite).
 | [0025](0025-opus-in-rust-not-libopus.md) | Opus in Rust, not libopus | accepted; implemented 2026-11-20 |
 | [0026](0026-audio-out-mixer-now-device-later.md) | Audio out: the mixer now, the device behind the trait | accepted; mixer implemented 2026-11-20, device deferred to M3 |
 | [0027](0027-decode-budget-is-the-media-thread.md) | The decode budget is the media thread's CPU, not the process's | accepted; implemented 2026-11-20 |
+| [0028](0028-throttling-drops-whole-gops.md) | Throttling drops whole GOPs, not every other frame | accepted; implemented 2026-11-20 |
 
 Evidence: the SFU numbers behind 0009 are in
 [`../perf/s1-sfu-spike.md`](../perf/s1-sfu-spike.md); the per-packet cost and the
