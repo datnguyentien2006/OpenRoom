@@ -160,10 +160,15 @@ TOML
     # client that joins first would offer against an empty room and fail.
     sleep 8
 
+    # The machine label must be corroborated by the run, not asserted by the
+    # harness (a software run under a hardware label is worse than no label). So
+    # it is overridable: a caller measuring the hardware GL path
+    # (`WGPU_BACKEND=gl GALLIUM_DRIVER=d3d12`) passes its own name and the probe
+    # carries it; the default names the software case this file was written for.
     echo "client joining $room with $peers publishers, window ${window}s" >&2
     WGPU_BACKEND="${WGPU_BACKEND:-vulkan}" \
       ZR_SERVER="http://127.0.0.1:8080" ZR_ROOM="$room" ZR_NAME="Probe" \
-      ZR_BUDGET_COMMIT="$commit" ZR_BUDGET_MACHINE="wsl2-lavapipe" \
+      ZR_BUDGET_COMMIT="$commit" ZR_BUDGET_MACHINE="${ZR_BUDGET_MACHINE:-wsl2-lavapipe}" \
       ZR_BUDGET_PROBE="$probe" ZR_BUDGET_SCREEN="meeting" \
       ZR_BUDGET_SECONDS="$window" \
       timeout "$limit" "$BIN" > "$LOG/client.log" 2>&1
