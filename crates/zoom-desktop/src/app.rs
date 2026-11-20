@@ -256,12 +256,21 @@ impl App {
         let mut grid = crate::grid::Grid::new(MEETING_FPS);
         grid.open(MEETING_FPS);
         let live = self.start_media();
+        // The render governor acts on a live meeting — the product path — and is
+        // held off on the synthetic grid, which is the renderer's 25-tile
+        // throughput baseline: the M2 frame budget asks whether 25 tiles fit in a
+        // frame, and a governor that drew fewer would meet it dishonestly. A run
+        // that sets `ZR_RENDER_PIN` opts into measuring the governor itself.
+        if live.is_none() {
+            grid.pin_render_off();
+        }
         self.meeting = Some(Meeting {
             grid,
             fps: MEETING_FPS,
             name: name.to_string(),
             live,
             stats: None,
+            render: Default::default(),
         });
         self.screen = Screen::Meeting;
         self.notice = None;
@@ -367,8 +376,16 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
             if let Some(probe) = &app.probe {
                 probe.ticked();
             }
+            let mut render = None;
             if let Some(meeting) = &mut app.meeting {
+                // Measure this tick's frame cost and, once per interval, step the
+                // render governor; then apply its decision to the tiles.
+                meeting.sample_render();
                 meeting.grid.tick();
+                render = Some((meeting.grid.render_pressure(), meeting.grid.render_load()));
+            }
+            if let (Some(probe), Some((level, load))) = (&app.probe, render) {
+                probe.render(level, load);
             }
         }
         Message::Presented(at) => {

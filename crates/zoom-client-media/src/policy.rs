@@ -34,6 +34,29 @@
 //! decoders are using, averaged over a window. The policy does not measure it —
 //! it is told — because the measurement is platform-specific and the decision is
 //! not.
+//!
+//! ## The second axis: render pressure
+//!
+//! The decode budget bounds one thread's CPU, and a decode decision cannot
+//! reduce a rasteriser's bill — ADR-0027 said as much and named the missing
+//! piece: *"total-CPU protection, when it is wanted, belongs to a product
+//! decision (render less, at 30 fps → 15 fps) rather than to the video layer
+//! policy."* [`RenderPolicy`] is that decision. It takes the signals the media
+//! policy cannot see — the UI's frame cost (p95 over a window) and the CPU spent
+//! outside the media thread — and answers with render actions instead of decode
+//! actions: draw a tile at a lower resolution, redraw a non-speaker tile less
+//! often, or draw fewer tiles. It is a separate governor because it is measured
+//! on a different thread and moves a different lever; it shares the same
+//! hysteresis (`HIGH`/`LOW`/`HOLD`) and the same monotone, class-ordered table,
+//! so a render squeeze degrades the least important tiles first exactly as a
+//! decode squeeze does.
+//!
+//! Why the worse of the two signals decides, rather than their sum: they measure
+//! different costs (a latency and a utilisation), and a window that is slow while
+//! the CPU is idle is a renderer problem just as a window whose CPU is saturated
+//! is. Taking the maximum of the two normalized loads means either signal alone
+//! can raise the pressure and neither can hold it up once both are quiet, which
+//! is the same "one band, one timer" rule the decode axis uses.
 
 use std::fmt;
 use std::time::Duration;
@@ -148,22 +171,74 @@ pub const HOLD: Duration = Duration::from_secs(2);
 /// The event ticks each step: all-full down to all-skip.
 const MAX_PRESSURE: u8 = 4;
 
-/// The governor. Cheap and `Clone` because the app holds one and a snapshot of
-/// its decision is published without lending the live one out.
+/// The render budget's per-frame term, in milliseconds: the product's 60 fps
+/// frame. A frame cost above this is a render pressure signal.
+pub const RENDER_BUDGET_MS: f32 = 16.7;
+/// The render budget's CPU term, in cores: how much CPU the app may spend
+/// outside the media thread before the render governor acts. It is the product
+/// bar's non-media share — the media thread has its own budget (ADR-0027).
+pub const RENDER_BUDGET_CORES: f32 = 1.0;
+
+/// One governor axis's hysteresis: a level, a timer, and the band that decides
+/// whether a normalized load is high, low or inside. Kept in one place so the
+/// decode and render axes cannot drift apart in how they step.
+#[derive(Clone, Debug)]
+struct Stepper {
+    level: u8,
+    max: u8,
+    /// Time accumulated outside the band, in the current direction.
+    held: Duration,
+    pinned: bool,
+}
+
+impl Stepper {
+    fn new(max: u8) -> Self {
+        Self {
+            level: 0,
+            max,
+            held: Duration::ZERO,
+            pinned: false,
+        }
+    }
+
+    /// One observation of a *normalized* load (1.0 is the budget). Returns true
+    /// if the level changed.
+    fn observe(&mut self, load: f32, dt: Duration) -> bool {
+        if self.pinned {
+            return false;
+        }
+        let above = load > HIGH;
+        let below = load < LOW;
+        if !above && !below {
+            // Inside the band: hold steady and forget how long we have been
+            // near the edge, so a load that dips out and back cannot add up.
+            self.held = Duration::ZERO;
+            return false;
+        }
+        self.held += dt;
+        if self.held < HOLD {
+            return false;
+        }
+        self.held = Duration::ZERO;
+        let before = self.level;
+        if above {
+            self.level = (self.level + 1).min(self.max);
+        } else {
+            self.level = self.level.saturating_sub(1);
+        }
+        self.level != before
+    }
+}
+
+/// The decode governor. Cheap and `Clone` because the app holds one and a
+/// snapshot of its decision is published without lending the live one out.
 #[derive(Clone, Debug)]
 pub struct LayerPolicy {
     /// The decode budget, in cores. The default is the product's: one core.
     budget_cores: f32,
-    pressure: u8,
-    /// Time accumulated since the last step, in the current direction.
-    held: Duration,
+    step: Stepper,
     /// The load last reported, for the snapshot.
     load: f32,
-    /// True once [`pin`](Self::pin) has fixed the level: `observe` then records
-    /// the load but never steps. A measurement instrument, not product
-    /// behaviour — it lets the harness hold the governor in a state this host
-    /// cannot reach on its own, so a throttled run can be measured directly.
-    pinned: bool,
 }
 
 impl Default for LayerPolicy {
@@ -181,10 +256,8 @@ impl LayerPolicy {
         );
         Self {
             budget_cores,
-            pressure: 0,
-            held: Duration::ZERO,
+            step: Stepper::new(MAX_PRESSURE),
             load: 0.0,
-            pinned: false,
         }
     }
 
@@ -195,8 +268,8 @@ impl LayerPolicy {
     /// the streams, on a host whose own load would never reach it. It is not
     /// product behaviour and nothing calls it on the product path.
     pub fn pin(&mut self, pressure: u8) {
-        self.pinned = true;
-        self.pressure = pressure.min(MAX_PRESSURE);
+        self.step.pinned = true;
+        self.step.level = pressure.min(MAX_PRESSURE);
     }
 
     pub fn budget_cores(&self) -> f32 {
@@ -206,7 +279,7 @@ impl LayerPolicy {
     /// How hard the policy is currently squeezing, 0 (nothing) to
     /// [`MAX_PRESSURE`] (everything skipped). A number a stats panel can show.
     pub fn pressure(&self) -> u8 {
-        self.pressure
+        self.step.level
     }
 
     pub fn load(&self) -> f32 {
@@ -221,29 +294,7 @@ impl LayerPolicy {
     /// steps the policy.
     pub fn observe(&mut self, load_cores: f32, dt: Duration) -> bool {
         self.load = load_cores;
-        if self.pinned {
-            return false;
-        }
-        let above = load_cores > self.budget_cores * HIGH;
-        let below = load_cores < self.budget_cores * LOW;
-        if !above && !below {
-            // Inside the band: hold steady and forget how long we have been
-            // near the edge, so a load that dips out and back cannot add up.
-            self.held = Duration::ZERO;
-            return false;
-        }
-        self.held += dt;
-        if self.held < HOLD {
-            return false;
-        }
-        self.held = Duration::ZERO;
-        let before = self.pressure;
-        if above {
-            self.pressure = (self.pressure + 1).min(MAX_PRESSURE);
-        } else {
-            self.pressure = self.pressure.saturating_sub(1);
-        }
-        self.pressure != before
+        self.step.observe(load_cores / self.budget_cores, dt)
     }
 
     /// What to do with a stream of this class right now.
@@ -272,7 +323,188 @@ impl LayerPolicy {
             ],
             [DecodeAction::Skip, DecodeAction::Skip, DecodeAction::Skip],
         ];
-        TABLE[self.pressure as usize][priority.index()]
+        TABLE[self.step.level as usize][priority.index()]
+    }
+}
+
+/// What to do with one tile's *drawing* for now, under render pressure.
+///
+/// This is the render-side twin of [`DecodeAction`], and its fields are the
+/// three levers the product has when the renderer is the bottleneck: draw fewer
+/// tiles, draw each one at a lower resolution, or redraw the less important ones
+/// less often.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RenderAction {
+    /// Whether to draw the tile at all. `false` is "show fewer tiles": the cell
+    /// is left empty rather than shown badly.
+    pub draw: bool,
+    /// Draw from a picture `1/scale` of the cell's resolution: 1 is native, 2 is
+    /// half on each axis, i.e. a quarter of the texture and the generation cost.
+    pub scale: u8,
+    /// Redraw once every `redraw_divisor` ticks: 1 every tick. A non-speaker tile
+    /// at 2 redraws at half rate and keeps its last picture in between.
+    pub redraw_divisor: u8,
+}
+
+impl RenderAction {
+    /// Everything on, at native resolution.
+    pub const FULL: Self = Self {
+        draw: true,
+        scale: 1,
+        redraw_divisor: 1,
+    };
+    /// Drawn, but redrawn at half rate: the first render step.
+    const HALF_RATE: Self = Self {
+        draw: true,
+        scale: 1,
+        redraw_divisor: 2,
+    };
+    /// Drawn at half resolution and half rate: the second render step.
+    const HALF_RES: Self = Self {
+        draw: true,
+        scale: 2,
+        redraw_divisor: 2,
+    };
+    /// Not drawn: the last render step.
+    const NONE: Self = Self {
+        draw: false,
+        scale: 1,
+        redraw_divisor: 1,
+    };
+
+    /// Whether this tile is drawn on the tick with the given `phase`. A tile at
+    /// a half redraw rate is drawn on every other tick.
+    pub fn redraws_on(self, phase: u64) -> bool {
+        self.draw && self.redraw_divisor > 0 && phase.is_multiple_of(u64::from(self.redraw_divisor))
+    }
+}
+
+/// The render governor: what to draw when the *renderer*, not the media thread,
+/// is the bottleneck.
+///
+/// Its inputs are the UI's own frame cost (p95 over a window, in milliseconds)
+/// and the CPU spent outside the media thread (in cores), both measured by the
+/// app. The worse of the two normalized loads drives the level, so either signal
+/// alone can raise the pressure and both must be quiet to release it. The level
+/// steps through the same `HIGH`/`LOW`/`HOLD` band and timer the decode policy
+/// uses, so a render squeeze cannot flap either.
+///
+/// It is a separate type from [`LayerPolicy`] because it is measured and applied
+/// on a different thread: the media thread owns the decoders and the decode
+/// budget, the UI thread owns the frames and the render budget. Both are the
+/// same kind of decision — degrade the least important tile first, never
+/// promote while a more important one is still worse off — which is why they
+/// share [`Stepper`] and the same shape of table.
+#[derive(Clone, Debug)]
+pub struct RenderPolicy {
+    budget_ms: f32,
+    budget_cores: f32,
+    step: Stepper,
+    /// The normalized render load last observed (1.0 is the budget).
+    load: f32,
+}
+
+impl Default for RenderPolicy {
+    fn default() -> Self {
+        Self::new(RENDER_BUDGET_MS, RENDER_BUDGET_CORES)
+    }
+}
+
+impl RenderPolicy {
+    /// A policy that acts when a frame costs more than `budget_ms` or the app
+    /// spends more than `budget_cores` cores outside the media thread.
+    pub fn new(budget_ms: f32, budget_cores: f32) -> Self {
+        debug_assert!(
+            budget_ms > 0.0 && budget_ms.is_finite(),
+            "a frame budget of {budget_ms} ms is not a budget"
+        );
+        debug_assert!(
+            budget_cores > 0.0 && budget_cores.is_finite(),
+            "a CPU budget of {budget_cores} cores is not a budget"
+        );
+        Self {
+            budget_ms,
+            budget_cores,
+            step: Stepper::new(MAX_PRESSURE),
+            load: 0.0,
+        }
+    }
+
+    /// Fix the render level, for a measurement harness (see [`LayerPolicy::pin`]).
+    pub fn pin(&mut self, pressure: u8) {
+        self.step.pinned = true;
+        self.step.level = pressure.min(MAX_PRESSURE);
+    }
+
+    /// Whether [`pin`](Self::pin) has fixed the level.
+    pub fn is_pinned(&self) -> bool {
+        self.step.pinned
+    }
+
+    pub fn budget_ms(&self) -> f32 {
+        self.budget_ms
+    }
+
+    pub fn budget_cores(&self) -> f32 {
+        self.budget_cores
+    }
+
+    /// How hard the render policy is currently squeezing, 0 (nothing) to
+    /// [`MAX_PRESSURE`] (only a throttled speaker tile left).
+    pub fn pressure(&self) -> u8 {
+        self.step.level
+    }
+
+    /// The normalized render load last reported; 1.0 is the budget.
+    pub fn load(&self) -> f32 {
+        self.load
+    }
+
+    /// Report the UI's frame cost (p95 over the window, in ms) and the CPU spent
+    /// outside the media thread (in cores), with the interval they cover.
+    /// Returns true if the level changed.
+    ///
+    /// The load is the worse of the two signals: a frame that misses its budget
+    /// or a CPU that overruns it, whichever is further past. `dt` is the wall
+    /// time since the previous call, so a sustained excursion — and only a
+    /// sustained one — steps the level.
+    pub fn observe(&mut self, frame_ms: f32, non_media_cores: f32, dt: Duration) -> bool {
+        let by_frame = finite(frame_ms) / self.budget_ms;
+        let by_cpu = finite(non_media_cores) / self.budget_cores;
+        self.load = by_frame.max(by_cpu);
+        self.step.observe(self.load, dt)
+    }
+
+    /// What to do with a tile of this class right now.
+    ///
+    /// The same shape as the decode table: rows are pressure 0..=4, columns are
+    /// Hidden, Visible, Focused, and the least important class takes each step
+    /// first. Hidden is redrawn at half rate, then at half resolution, then not
+    /// drawn at all; Visible follows one step behind; the focused tile — the
+    /// speaker — is touched last and only ever throttled, never dropped.
+    pub fn action(&self, priority: Priority) -> RenderAction {
+        const FULL: RenderAction = RenderAction::FULL;
+        const HALF_RATE: RenderAction = RenderAction::HALF_RATE;
+        const HALF_RES: RenderAction = RenderAction::HALF_RES;
+        const NONE: RenderAction = RenderAction::NONE;
+        const TABLE: [[RenderAction; 3]; 5] = [
+            [FULL, FULL, FULL],
+            [HALF_RATE, FULL, FULL],
+            [HALF_RES, HALF_RATE, FULL],
+            [NONE, HALF_RES, HALF_RATE],
+            [NONE, NONE, HALF_RES],
+        ];
+        TABLE[self.step.level as usize][priority.index()]
+    }
+}
+
+/// A reported value with a non-finite input turned into 0, so an unmeasurable
+/// signal reads as "no pressure" rather than as a NaN that pins the level.
+fn finite(value: f32) -> f32 {
+    if value.is_finite() {
+        value.max(0.0)
+    } else {
+        0.0
     }
 }
 
@@ -471,5 +703,162 @@ mod tests {
             0,
             "the policy oscillated on a load at the budget"
         );
+    }
+
+    // -- the render axis -----------------------------------------------------
+
+    fn rstep(p: &mut RenderPolicy, frame_ms: f32, cores: f32, ms: u64) -> bool {
+        p.observe(frame_ms, cores, Duration::from_millis(ms))
+    }
+
+    #[test]
+    fn an_idle_render_policy_draws_everything_natively() {
+        let p = RenderPolicy::default();
+        assert_eq!(p.pressure(), 0);
+        for class in [Priority::Hidden, Priority::Visible, Priority::Focused] {
+            assert_eq!(p.action(class), RenderAction::FULL);
+        }
+    }
+
+    #[test]
+    fn a_sustained_render_overload_steps_one_level_at_a_time() {
+        let mut p = RenderPolicy::default();
+        // A spike shorter than HOLD does nothing.
+        assert!(!rstep(&mut p, 30.0, 0.0, 500));
+        assert_eq!(p.pressure(), 0);
+        // Sustained: the hidden class is redrawn at half rate first.
+        assert!(rstep(&mut p, 30.0, 0.0, 1_500));
+        assert_eq!(p.pressure(), 1);
+        assert_eq!(p.action(Priority::Hidden).redraw_divisor, 2);
+        assert_eq!(p.action(Priority::Visible), RenderAction::FULL);
+        assert_eq!(p.action(Priority::Focused), RenderAction::FULL);
+    }
+
+    #[test]
+    fn the_worse_of_the_two_render_signals_sets_the_level() {
+        // The frame time alone is over budget...
+        let mut by_frame = RenderPolicy::default();
+        rstep(&mut by_frame, RENDER_BUDGET_MS * 2.0, 0.0, 2_000);
+        assert_eq!(by_frame.pressure(), 1);
+        // ...and so is the non-media CPU alone, with a comfortable frame time.
+        let mut by_cpu = RenderPolicy::default();
+        rstep(&mut by_cpu, 1.0, RENDER_BUDGET_CORES * 2.0, 2_000);
+        assert_eq!(by_cpu.pressure(), 1);
+        // Both quiet releases it, with the same hold.
+        assert!(rstep(&mut by_cpu, 1.0, 0.0, 2_000));
+        assert_eq!(by_cpu.pressure(), 0);
+    }
+
+    #[test]
+    fn render_degradation_is_monotone_across_classes() {
+        let mut p = RenderPolicy::default();
+        let mut order = Vec::new();
+        for _ in 0..MAX_PRESSURE {
+            rstep(&mut p, 40.0, 4.0, 2_000);
+            order.push((
+                p.action(Priority::Hidden),
+                p.action(Priority::Visible),
+                p.action(Priority::Focused),
+            ));
+        }
+        // Hidden takes the first cut, and every class is at least as degraded as
+        // the one above it at every level.
+        assert_eq!(
+            order[0],
+            (
+                RenderAction::HALF_RATE,
+                RenderAction::FULL,
+                RenderAction::FULL
+            )
+        );
+        assert_eq!(
+            order[1],
+            (
+                RenderAction::HALF_RES,
+                RenderAction::HALF_RATE,
+                RenderAction::FULL
+            )
+        );
+        assert_eq!(
+            order[2],
+            (
+                RenderAction::NONE,
+                RenderAction::HALF_RES,
+                RenderAction::HALF_RATE
+            )
+        );
+        assert_eq!(
+            order[3],
+            (
+                RenderAction::NONE,
+                RenderAction::NONE,
+                RenderAction::HALF_RES
+            )
+        );
+        // The speaker is never dropped, only ever throttled.
+        assert!(p.action(Priority::Focused).draw);
+        // And it stays pinned at the top.
+        rstep(&mut p, 40.0, 4.0, 2_000);
+        assert_eq!(p.pressure(), MAX_PRESSURE);
+    }
+
+    #[test]
+    fn a_render_load_at_the_budget_does_not_flap() {
+        // Alternating just above and just below the frame budget — the classic
+        // flapping input — must leave the level where it started.
+        let mut p = RenderPolicy::default();
+        for i in 0..40 {
+            let frame = if i % 2 == 0 { 13.0 } else { 17.0 };
+            rstep(&mut p, frame, 0.0, 1_000);
+        }
+        assert_eq!(
+            p.pressure(),
+            0,
+            "the render policy oscillated at the budget"
+        );
+        // 17.0 is inside the band (below HIGH = 1.10·16.7): it never even
+        // accumulated time.
+        assert!(p.load() < HIGH);
+    }
+
+    #[test]
+    fn a_half_rate_tile_redraws_on_every_other_tick() {
+        let drawn: Vec<bool> = (0..6)
+            .map(|phase| RenderAction::HALF_RATE.redraws_on(phase))
+            .collect();
+        assert_eq!(drawn, [true, false, true, false, true, false]);
+        // A dropped tile redraws never, whatever the phase.
+        assert!(!RenderAction::NONE.redraws_on(0));
+        // A full tile redraws every tick.
+        assert!((0..3).all(|phase| RenderAction::FULL.redraws_on(phase)));
+    }
+
+    #[test]
+    fn a_pinned_render_policy_holds_its_level() {
+        let mut p = RenderPolicy::default();
+        p.pin(3);
+        assert_eq!(p.pressure(), 3);
+        assert_eq!(p.action(Priority::Hidden), RenderAction::NONE);
+        for _ in 0..20 {
+            assert!(
+                !rstep(&mut p, 100.0, 9.0, 5_000),
+                "a pinned render policy stepped"
+            );
+        }
+        assert_eq!(p.pressure(), 3);
+        // The load is still recorded, so a run's snapshot is honest about it.
+        assert!(p.load() > 1.0);
+    }
+
+    #[test]
+    fn an_unmeasurable_signal_is_no_pressure_not_a_nan() {
+        // The app has no `/proc` on some hosts and reports NaN or a negative;
+        // neither may pin the level.
+        let mut p = RenderPolicy::default();
+        for _ in 0..20 {
+            rstep(&mut p, f32::NAN, -1.0, 5_000);
+        }
+        assert_eq!(p.pressure(), 0);
+        assert!(p.load().is_finite());
     }
 }

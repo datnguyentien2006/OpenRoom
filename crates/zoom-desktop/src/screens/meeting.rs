@@ -86,20 +86,29 @@ pub fn view<'a>(app: &'a App, tokens: Tokens) -> Element<'a, Message> {
 /// component that produced them, so the screen cannot report a number nobody
 /// measured.
 fn stats(meeting: &Meeting) -> String {
+    // The render governor only says something when it is acting; a "render 0" on
+    // every quiet frame would be noise. When it steps, the level appears beside
+    // the decode pressure so a slow grid under render squeeze is visible.
+    let render = match meeting.grid.render_pressure() {
+        0 => String::new(),
+        p => format!(" · render {p}"),
+    };
     match &meeting.stats {
         Some(s) => format!(
-            "{} · {} tiles · {:.2} cores · pressure {} · mix {}",
+            "{} · {} tiles · {:.2} cores · pressure {} · mix {}{}",
             meeting.fps,
             meeting.tile_count(),
             s.load_cores,
             s.pressure,
             s.mix.frames_mixed,
+            render,
         ),
         None => format!(
-            "{} · {} · {:.1} ms",
+            "{} · {} · {:.1} ms{}",
             meeting.fps,
             meeting.grid.generated(),
-            meeting.grid.recent_mean_ms()
+            meeting.grid.recent_mean_ms(),
+            render,
         ),
     }
 }
@@ -199,6 +208,7 @@ mod tests {
             name: "An".into(),
             live: None,
             stats: None,
+            render: Default::default(),
         };
         assert_eq!(meeting.tiles().len(), TILES);
         // The stats sentence is built from the grid and names its rate.
