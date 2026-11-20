@@ -5067,7 +5067,10 @@ dependencies = [
  "serde_json",
  "socket2 0.5.10",
  "str0m",
+ "tungstenite 0.28.0",
+ "zoom-client-core",
  "zoom-media",
+ "zoom-proto",
 ]
 
 [[package]]

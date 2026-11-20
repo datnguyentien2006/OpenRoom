@@ -52,6 +52,7 @@ pub mod pipeline;
 pub mod playback;
 pub mod policy;
 pub mod report;
+pub mod seat;
 pub mod session;
 pub mod synthetic;
 
