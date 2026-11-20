@@ -25,6 +25,21 @@ pub fn ticks(path: &str) -> Option<u64> {
     parse_stat_ticks(&raw)
 }
 
+/// `se.sum_exec_runtime` from the `schedstat` file at `path`, in nanoseconds.
+///
+/// This is the reading *task's* own CPU, not the process total (`stat` above):
+/// `/proc/self/schedstat` follows the calling thread, which is what a per-frame
+/// cost wants — the work the frame did, not the sum of every thread's. The probe
+/// and the render governor both read it this way.
+pub fn schedstat_ns(path: &str) -> Option<u64> {
+    parse_schedstat(&std::fs::read_to_string(path).ok()?)
+}
+
+/// The `schedstat` line's first field, `se.sum_exec_runtime`, in nanoseconds.
+pub fn parse_schedstat(raw: &str) -> Option<u64> {
+    raw.split_whitespace().next()?.parse().ok()
+}
+
 /// The stat file's second field is `(comm)` and may contain spaces and parens,
 /// so the fields are counted from the *last* `)`, not from the start.
 pub fn parse_stat_ticks(raw: &str) -> Option<u64> {
@@ -53,5 +68,15 @@ mod tests {
     #[test]
     fn an_unreadable_path_is_no_measurement_not_zero() {
         assert_eq!(ticks("/proc/does-not-exist/stat"), None);
+        assert_eq!(schedstat_ns("/proc/does-not-exist/schedstat"), None);
+    }
+
+    #[test]
+    fn schedstat_is_read_from_its_first_field() {
+        // Field 1 is `se.sum_exec_runtime`, the task's own CPU in nanoseconds;
+        // the rest of the line is scheduling counters this crate does not use.
+        assert_eq!(parse_schedstat("123456789 42 7\n"), Some(123_456_789));
+        assert_eq!(parse_schedstat(""), None);
+        assert_eq!(parse_schedstat("not-a-number 1"), None);
     }
 }

@@ -154,6 +154,10 @@ struct Shared {
     /// snapshot. Only a meeting run sets these.
     media_live: bool,
     media: Option<serde_json::Value>,
+    /// The render governor's latest level and load, pushed by the app on each
+    /// frame tick. Only a screen with frames sets them.
+    render_level: u8,
+    render_load: f32,
 }
 
 /// The probe, held by the app. `None` in every normal run.
@@ -272,6 +276,16 @@ impl Probe {
             shared.frame_cpu_ms.push(delta);
         }
         shared.last_cpu_ns = Some(cpu);
+    }
+
+    /// Record the render governor's latest level and load. Called on each frame
+    /// tick, so a run's report says whether the renderer was under pressure.
+    pub fn render(&self, level: u8, load: f32) {
+        let Ok(mut shared) = self.shared.lock() else {
+            return;
+        };
+        shared.render_level = level;
+        shared.render_load = load;
     }
 
     /// Stamp a presented frame. Called from `update` on `Message::Presented`.
@@ -488,6 +502,19 @@ fn report(meta: &Sampler, state: &Shared) -> serde_json::Value {
     {
         object.insert("media".into(), media.clone());
     }
+    // The render governor's decision, when a screen with frames drove one. An
+    // idle screen has no frame clock and therefore no render pressure to report.
+    if meta.screen.has_frames()
+        && let Some(object) = report.as_object_mut()
+    {
+        object.insert(
+            "render".into(),
+            serde_json::json!({
+                "level": state.render_level,
+                "load": round(state.render_load),
+            }),
+        );
+    }
     report
 }
 
@@ -518,13 +545,11 @@ fn write_and_exit(path: &std::path::Path, json: &serde_json::Value) -> ! {
 // -- the measurements ---------------------------------------------------------
 
 /// `se.sum_exec_runtime` from `/proc/self/schedstat`, in nanoseconds.
+///
+/// One reader for the file, in [`crate::procstat`]; the probe and the render
+/// governor must agree on what "the frame's CPU" is.
 fn cpu_ns() -> Option<u64> {
-    let raw = std::fs::read_to_string("/proc/self/schedstat").ok()?;
-    parse_schedstat(&raw)
-}
-
-fn parse_schedstat(raw: &str) -> Option<u64> {
-    raw.split_whitespace().next()?.parse().ok()
+    crate::procstat::schedstat_ns("/proc/self/schedstat")
 }
 
 /// `utime + stime` for the whole process, in clock ticks.
@@ -758,9 +783,34 @@ mod tests {
     }
 
     #[test]
-    fn schedstat_is_read_from_its_first_field() {
-        assert_eq!(parse_schedstat("123456789 42 7\n"), Some(123_456_789));
-        assert_eq!(parse_schedstat(""), None);
+    fn a_frame_screen_reports_the_render_governor_and_an_idle_one_does_not() {
+        let meta = Sampler {
+            screen: Screen::Grid,
+            window_s: GRID_WINDOW_S,
+            shared: Arc::new(Mutex::new(Shared::default())),
+            iced_init_ms: 0.0,
+            commit: "test".into(),
+            machine: "test".into(),
+            tiles: 25,
+            path: PathBuf::from("unused"),
+        };
+        let state = Shared {
+            render_level: 2,
+            render_load: 1.5,
+            ..Shared::default()
+        };
+        let j = report(&meta, &state);
+        assert_eq!(j["render"]["level"], 2);
+        assert_eq!(j["render"]["load"], 1.5);
+
+        // A welcome run has no frame clock, so there is no render governor to
+        // report — absent rather than a zero that reads like a quiet renderer.
+        let idle = Sampler {
+            screen: Screen::Welcome,
+            ..meta
+        };
+        let j = report(&idle, &state);
+        assert!(j.get("render").is_none());
     }
 
     #[test]

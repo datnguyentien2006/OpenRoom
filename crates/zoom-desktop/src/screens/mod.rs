@@ -66,13 +66,35 @@ pub struct Meeting {
     pub live: Option<Live>,
     /// The last media snapshot, or `None` before the first arrives.
     pub stats: Option<Box<zoom_client_media::pipeline::Stats>>,
+    /// The UI-side measurement the render governor runs on: the frame cost and
+    /// the non-media CPU. Sampled on the frame clock, so it lives with the
+    /// meeting rather than only with the grid's frames.
+    pub render: crate::grid::RenderSignal,
 }
 
 impl Meeting {
+    /// Sample this tick's frame cost and, once per interval, step the render
+    /// governor on the worse of the frame time and the non-media CPU.
+    ///
+    /// The media thread's own CPU (the decode governor's `load_cores`) is
+    /// subtracted from the process rate before it is handed over: that CPU is
+    /// already charged to the media budget (ADR-0027), and reading it as render
+    /// pressure too would throttle the renderer for the decoder's cost.
+    pub fn sample_render(&mut self) {
+        self.render.ticked();
+        let media_cores = self.stats.as_ref().map_or(0.0, |s| s.load_cores);
+        if let Some((frame_ms, non_media_cores, dt)) =
+            self.render.due(std::time::Instant::now(), media_cores)
+        {
+            self.grid.observe_render(frame_ms, non_media_cores, dt);
+        }
+    }
     /// The tiles to draw: decoded participant pictures once the media thread has
     /// produced any, and the synthetic grid before that (or when there is no
     /// session). A live participant with no picture yet is drawn black rather
-    /// than missing, so the grid does not renumber itself mid-call.
+    /// than missing, so the grid does not renumber itself mid-call. The render
+    /// governor's "show fewer tiles" applies to both paths: a tile it dropped is
+    /// left out, so the stage draws fewer cells rather than empty ones.
     pub fn tiles(&self) -> Vec<crate::tile::Tile> {
         let Some(live) = &self.live else {
             return self.grid.tiles();
@@ -86,6 +108,7 @@ impl Meeting {
         frames
             .iter()
             .enumerate()
+            .filter(|(slot, _)| self.grid.render_action(*slot).draw)
             .map(|(slot, cell)| match cell {
                 Some((generation, frame)) => {
                     crate::tile::Tile::new(crate::media::live_id(slot), *generation, frame.clone())
