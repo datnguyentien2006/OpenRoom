@@ -1,0 +1,265 @@
+{
+  "commit": "6d409f6",
+  "cpu_pct": {
+    "meeting": 118.11
+  },
+  "cpu_threads": {
+    "other_pct": 0.16,
+    "threads": [
+      {
+        "name": "llvmpipe",
+        "pct": 83.98,
+        "threads": 16
+      },
+      {
+        "name": "zr-media",
+        "pct": 26.72,
+        "threads": 1
+      },
+      {
+        "name": "main",
+        "pct": 4.33,
+        "threads": 1
+      },
+      {
+        "name": "zoom-desktop",
+        "pct": 2.62,
+        "threads": 33
+      },
+      {
+        "name": "smithay-clipboa",
+        "pct": 0.16,
+        "threads": 1
+      },
+      {
+        "name": "zr-tick-1",
+        "pct": 0.09,
+        "threads": 1
+      },
+      {
+        "name": "zr-probe",
+        "pct": 0.04,
+        "threads": 1
+      },
+      {
+        "name": "zr-room",
+        "pct": 0.01,
+        "threads": 1
+      },
+      {
+        "name": "zoom-de:disk$0",
+        "pct": 0.0,
+        "threads": 1
+      },
+      {
+        "name": "zr-net",
+        "pct": 0.0,
+        "threads": 1
+      }
+    ],
+    "window_s": 120.0
+  },
+  "frames": {
+    "count": 3617,
+    "over_budget": 0.0,
+    "p95_ms": 2.07,
+    "window_s": 120.0
+  },
+  "machine": "wsl2-lavapipe",
+  "media": {
+    "budget_cores": 1.0,
+    "connected": true,
+    "decode": {
+      "audio": {
+        "hardware": {
+          "errors": 0,
+          "frames": 0,
+          "units": 0
+        },
+        "software": {
+          "errors": 0,
+          "frames": 113873,
+          "units": 113873
+        }
+      },
+      "gaps": 0,
+      "hardware_share": 0.0,
+      "keyframe_requests": 0,
+      "video": {
+        "hardware": {
+          "errors": 0,
+          "frames": 0,
+          "units": 0
+        },
+        "software": {
+          "errors": 0,
+          "frames": 67739,
+          "units": 67739
+        }
+      }
+    },
+    "load_cores": 0.11541055887937546,
+    "mix": {
+      "clipped_samples": 1080770,
+      "dropped_frames": 3896640,
+      "frames_mixed": 5895360,
+      "starved_frames": 6422400
+    },
+    "per_slot": [
+      {
+        "action": "Full",
+        "label": "b008dae7419f26e2f3484734c37b2129",
+        "offered": 0,
+        "priority": "Visible",
+        "skipped": 0
+      },
+      {
+        "action": "Full",
+        "label": "c523b2d288edb1546934ec809311e328",
+        "offered": 9572,
+        "priority": "Visible",
+        "skipped": 0
+      },
+      {
+        "action": "Full",
+        "label": "780e8907d3f5694d2bc38f116911c95c",
+        "offered": 9543,
+        "priority": "Visible",
+        "skipped": 0
+      },
+      {
+        "action": "Full",
+        "label": "1801705e5a17f3fefd1cc844ecf0923c",
+        "offered": 9553,
+        "priority": "Visible",
+        "skipped": 0
+      },
+      {
+        "action": "Full",
+        "label": "3a0c5b1603ef65faf8fdcc491ffe8571",
+        "offered": 9571,
+        "priority": "Visible",
+        "skipped": 0
+      },
+      {
+        "action": "Full",
+        "label": "15047a81c9e2c3a17000357eb18aa9ad",
+        "offered": 9541,
+        "priority": "Visible",
+        "skipped": 0
+      },
+      {
+        "action": "Full",
+        "label": "4e8067589dbe285a86ed56449e95da2f",
+        "offered": 9584,
+        "priority": "Visible",
+        "skipped": 0
+      },
+      {
+        "action": "Full",
+        "label": "0c947d872f8148728ef031abb99b7eef",
+        "offered": 9574,
+        "priority": "Visible",
+        "skipped": 0
+      },
+      {
+        "action": "Full",
+        "label": "ab48816149dace784668e66121d4800a",
+        "offered": 9559,
+        "priority": "Visible",
+        "skipped": 0
+      },
+      {
+        "action": "Full",
+        "label": "ac5166c169baf16aadd9429464eae14c",
+        "offered": 9554,
+        "priority": "Visible",
+        "skipped": 0
+      },
+      {
+        "action": "Full",
+        "label": "d526bd8f6db0fefdc6678f6af059dd8b",
+        "offered": 9579,
+        "priority": "Visible",
+        "skipped": 0
+      },
+      {
+        "action": "Full",
+        "label": "db5ae6d1f206039f3c8cac6b00ab97b1",
+        "offered": 9557,
+        "priority": "Visible",
+        "skipped": 0
+      },
+      {
+        "action": "Full",
+        "label": "a678022141bc773a09dc496f876c9961",
+        "offered": 9557,
+        "priority": "Visible",
+        "skipped": 0
+      },
+      {
+        "action": "Full",
+        "label": "9454f5330594349ee6661c4db18a24e7",
+        "offered": 9554,
+        "priority": "Visible",
+        "skipped": 0
+      },
+      {
+        "action": "Full",
+        "label": "b11bf1e143224be200d6c6a6f37f34f1",
+        "offered": 9548,
+        "priority": "Visible",
+        "skipped": 0
+      },
+      {
+        "action": "Full",
+        "label": "08496294188993d5856911bb813ada7b",
+        "offered": 9573,
+        "priority": "Visible",
+        "skipped": 0
+      },
+      {
+        "action": "Full",
+        "label": "056de81fe669560b2938756741431232",
+        "offered": 9535,
+        "priority": "Visible",
+        "skipped": 0
+      },
+      {
+        "action": "Full",
+        "label": "644a98a2b93c05f5381fb2460784b8f8",
+        "offered": 9561,
+        "priority": "Visible",
+        "skipped": 0
+      },
+      {
+        "action": "Full",
+        "label": "3700135a0a28d3c2d7458dc62ed9447b",
+        "offered": 9544,
+        "priority": "Visible",
+        "skipped": 0
+      },
+      {
+        "action": "Full",
+        "label": "d8291a435d1222e4bc50841325325964",
+        "offered": 9553,
+        "priority": "Visible",
+        "skipped": 0
+      }
+    ],
+    "pressure": 0,
+    "slots": 20
+  },
+  "profile": "release",
+  "rss_kb": {
+    "meeting_max": 346040
+  },
+  "screen": "meeting",
+  "startup_ms": {
+    "iced_init_to_first_frame": 57.85,
+    "process_to_iced_init": 2.97,
+    "total": 60.82
+  },
+  "tiles": 25,
+  "window_s": 120.0
+}

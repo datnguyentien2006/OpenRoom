@@ -1,9 +1,11 @@
 # Desktop client — budgets and how they are measured
 
 **Status:** budgets agreed (operator, 2026-11-20); **M1 and M2 measured**
-2026-11-20. Two targets are missed — idle RSS, and the 20-participant meeting CPU
-bar — each with the cause measured and named; the frame budget is met in most
-runs but not in all. Nothing in this file has been relaxed;
+2026-11-20. One target is missed — idle RSS; the frame budget is met in most runs
+but not in all. The 20-participant meeting CPU bar is missed on the software
+renderer this host defaults to and **met on its hardware path** — 28.9 % against
+82 %, the two measured back to back at `6d409f6`. Nothing in this file has been
+relaxed;
 [`desktop-architecture.md`](../desktop-architecture.md) §4 is where the
 milestone's verdict lives, and a miss stays a miss until the operator says
 otherwise.
@@ -17,19 +19,21 @@ runs are in [After ADR-0024](#after-adr-0024-the-shader-measured).
 
 **M2 measured:** the live meeting — 19 publishers and one client receiver —
 reads **98.5–109.0 % of one core in five of six 120 s runs** (55.9 % once, the
-first 19-publisher run), against the 0.82-core bar taken from
-[`client-load.md`](client-load.md). It is a miss, and this machine cannot put the
-bar as written to the test: it has no hardware decode and no GPU, so the client
-decodes H.264 in software and rasterises on lavapipe, where the browser's
-0.82 cores came from hardware decode on an Intel UHD. The runs are in
+first 19-publisher run) on the software renderer, against the 0.82-core bar taken
+from [`client-load.md`](client-load.md). The same client, same load, on this
+host's **hardware** renderer reads **28.9–30.5 %** — inside the bar. The bar was
+itself taken on hardware graphics (`client-load.md`: ANGLE/D3D11 over an Intel
+UHD, "graphics stack confirmed hardware"), so the two are comparable and the
+software figure is the rasteriser's bill, not the receive path's. The runs are in
 [M2 results: the live meeting](#m2-results-the-live-meeting).
 
 **Then measured, and the miss attributed:** the probe splits a window's CPU by
 thread, and four 120 s runs agree to within a point — **79 % of it is the
 software rasteriser** (16 llvmpipe threads), **14 % the media thread** that
 decodes 19 video and 19 audio streams and mixes them, 4 % iced's loop, 2.5 %
-unnamed iced/wgpu threads. The miss is therefore the renderer this host has in
-place of a GPU, not the receive path. See
+unnamed iced/wgpu threads. The miss is therefore the **software** renderer, not
+the receive path — and on the hardware renderer that 79 % term leaves the total
+entirely ([the pair](#the-same-client-on-the-hardware-renderer-inside-the-bar)). See
 [Where the CPU goes](#where-the-cpu-goes-the-process-split-by-thread).
 
 **And the governor fixed:** it was reading the whole process's CPU against a
@@ -39,25 +43,29 @@ every tile to `Throttle`, decoding ~14 frames a second per slot *and* producing
 points it at the media thread's own CPU: `pressure` is now 0, all 20 tiles are
 `Full`, decode is 28 frames a second per slot with **zero** errors, and the
 pipeline costs 0.26 of its 1.0-core budget. The process total rose to 119.2–120.0 %
-— the miss stands, and is now visibly the rasteriser's bill:
+— a taller rasteriser bill, and on the hardware renderer the same client reads
+28.9 % ([the pair](#the-same-client-on-the-hardware-renderer-inside-the-bar)):
 [the runs](#the-governors-input-is-the-media-thread).
 
-**And the hardware path ruled out:** the miss is only closable on a real
-renderer, so the machine was checked for one. WSLg ships a D3D12 runtime and
-Mesa ships a D3D12 driver, and wgpu *can* reach that adapter surfaceless — but a
-windowed client still falls back to llvmpipe (the D3D12 driver has no
-window-system path here), there is no `dzn` Vulkan ICD to give hardware Vulkan
-instead, and there is no `/dev/dri` for hardware decode at all. So the miss is a
-host limit, ruled out rather than assumed; see
-[The hardware renderer this host does not have](#the-hardware-renderer-this-host-does-not-have-and-how-it-was-ruled-out).
+**And the hardware path found:** the miss is closable on a real renderer, and
+this host has one. WSLg ships a D3D12 runtime (`/dev/dxg`) and Mesa ships a D3D12
+gallium driver; under `WGPU_BACKEND=gl GALLIUM_DRIVER=d3d12` a **windowed** client
+enumerates and draws on `D3D12 (Intel(R) UHD Graphics)`. There is still no
+hardware *decode* (no `/dev/dri` render node for VA-API) and no `dzn` ICD, so
+wgpu's default Vulkan path stays lavapipe — which is why this host's *default*
+renderer is software, and why the miss appeared at all. See
+[The hardware renderer this host has](#the-hardware-renderer-this-host-has-and-the-two-ways-in).
 
 **Machine:** WSL2 Ubuntu 24.04 on Windows 11, i7-13620H (16 vCPU), 10 GB RAM,
-WSLg `wayland-0`, **no GPU for wgpu**: Vulkan is lavapipe (LLVM JIT) and GL
-falls back to the same llvmpipe — Mesa does try Zink, but Zink is GL *over*
-Vulkan and there is no hardware Vulkan device for it to build on — so every
-pixel in this file was rasterised on the CPU. That claim is measured, not
-assumed: the D3D12 route WSLg looks like it offers was tried and ruled out
-[below](#the-hardware-renderer-this-host-does-not-have-and-how-it-was-ruled-out).
+WSLg `wayland-0`, Intel UHD graphics. The host has **two renderers**: a
+**software** one, which is wgpu's default here (Vulkan on lavapipe; GL on
+llvmpipe when Zink cannot find a hardware Vulkan device to build on), and a
+**hardware** one reachable through Mesa's D3D12 gallium driver
+(`WGPU_BACKEND=gl GALLIUM_DRIVER=d3d12`), which draws on the UHD through
+`/dev/dxg`. Every run names the renderer it used in the probe's `machine` field
+(`wsl2-lavapipe` or `wsl2-d3d12`), so a hardware number cannot wear a software
+label or the reverse. Both routes are measured, not assumed — see
+[the hardware renderer this host has](#the-hardware-renderer-this-host-has-and-the-two-ways-in).
 Release profile, `lto = "thin"`, `codegen-units = 1`.
 **Units:** sizes are MiB, because the probe reads `VmRSS` in KiB and dividing
 by 1024 is the whole conversion. The budgets were agreed as "120 MB" and "200
@@ -74,7 +82,7 @@ MiB. Where this file quotes the original wording it keeps "MB".
 | Idle CPU, nothing changing | ~0 | 0.5 % of one core | 0.10–0.26 % | 0.39 % (one run) |
 | Installer size | ≤ 30 MiB | — | M5; the release binary alone is 15.4 MiB | M5; not measured |
 | 25 tiles at 30 fps, per-frame time | p95 ≤ 16.7 ms | 1 % of frames over 16.7 ms | 12.3–14.3 ms in five of six 60 s runs (two exactly on the 1 % line); **17.9 ms with 26 % over in one, and 17.0 ms with 6.4 % over a 250 s run** | **3.19–3.68 ms, 0.00 % over (two 60 s runs)** |
-| 20-participant meeting CPU | ≤ Chrome baseline at the same load when hardware decode is used | — | M2; the bar is `client-load.md`'s 0.82 cores | **98.5–109.0 % of one core in five of six 120 s runs (one 55.9 %) — a miss against 82 %, software decode on a machine with no hardware decode path** |
+| 20-participant meeting CPU | ≤ Chrome baseline at the same load when hardware decode is used | - | M2; the bar is `client-load.md`'s 0.82 cores | **software: 98.5–109.0 % of one core in five of six 120 s runs (one 55.9 %) — a miss against 82 %; hardware: 28.9–30.5 % — inside the bar** |
 
 How each is taken: startup is stamped inside the process at `main`, at iced's
 boot and at the first presented frame; idle RSS is `VmRSS` sampled through the
@@ -232,15 +240,18 @@ What changed, and what it means:
   and the grid sits at 173 MiB. This is the "plateau, not a leak" section above,
   resolved by removing the thing that plateaued.
 
-One thing this machine cannot show. Lavapipe executes the fragment shader on the
-CPU as well, so the frame is not free — it is paid for differently. The old cost
-scaled with the *source* resolution: every source pixel, every frame, on one
-thread. The new cost scales with the pixels that actually reach the display — the
-window, not the source — and llvmpipe spreads those over its worker threads. That
-is why the win is 4× here and why the ADR's prediction of "~2 ms" is 1–2 ms low:
-the rasteriser it left out is still CPU work on this machine. On a real GPU that
-term approaches zero, so this figure is a floor for the improvement and not a
-ceiling; the M2 gate still has to be measured where the renderer is real.
+One thing the software renderer cannot show. Lavapipe executes the fragment
+shader on the CPU as well, so the frame is not free — it is paid for differently.
+The old cost scaled with the *source* resolution: every source pixel, every
+frame, on one thread. The new cost scales with the pixels that actually reach the
+display — the window, not the source — and llvmpipe spreads those over its worker
+threads. That is why the win is 4× here and why the ADR's prediction of "~2 ms" is
+1–2 ms low: the rasteriser it left out is still CPU work on this renderer. On the
+hardware renderer the grid's *frame time* is the same (~3.1 ms p95, 0 % over on
+both), but the rasteriser's CPU and memory are not — grid RSS is 124.8 vs
+179.4 MiB, and in the live meeting the process falls from 118 % to 29 % of a core
+([below](#the-same-client-on-the-hardware-renderer-inside-the-bar)). The frame
+budget does not see the difference here; the CPU budget does.
 
 The pixel path is checked twice in the gate, because a shader that compiles and
 draws the wrong thing must not reach a screen: once against the CPU reference as
@@ -289,16 +300,18 @@ inside the budget — the meeting screen draws its 19 real tiles for about what 
 grid spends on 25 synthetic ones (1.9–2.5 ms against 3.2–3.7 ms), because the
 shader's cost scales with the window, not the source.
 
-### The verdict: a miss, against a bar this machine cannot run
+### The verdict on the software renderer: a miss, and it is the rasteriser
 
 Five of the six runs sit in a tight band at **98.5–109.0 % of one core**; the
 budget is 82 %. The bar is [`client-load.md`](client-load.md)'s 0.819 cores for a
 20-participant meeting in Chrome — measured on an **Intel UHD with hardware
-decode** (ANGLE/D3D11, its graphics stack confirmed hardware). This machine has
-no hardware decode path at all: `hardware_share` is **0.0** in every run, the
-hardware counters are all zero, and wgpu has no GPU (Vulkan is lavapipe), so
-every pixel and every macroblock here is CPU work the browser gave to the UHD and
-its compositor.
+decode** (ANGLE/D3D11, its graphics stack confirmed hardware). These six runs
+rasterised on **lavapipe** — wgpu's default Vulkan backend here has no hardware
+device (`dzn` is absent) — and this host has no hardware decode path at all:
+`hardware_share` is **0.0** in every run and the hardware counters are all zero.
+So every pixel and every macroblock in them is CPU work the browser gave to the
+UHD and its compositor. The next section runs the same client, on the same UHD,
+and gets a different answer.
 
 That the miss is real is not the same as the Rust client being worse than the
 browser, and this file does not say which it is:
@@ -326,46 +339,99 @@ the least-important tiles instead of dropping a participant, and the `load` it
 reacted to agrees with the probe's independently measured `cpu_pct.meeting`
 (0.98 vs 98.5 %, 1.18 vs 109 %), which is the point of keeping both.
 
-### The hardware renderer this host does not have, and how it was ruled out
+### The same client on the hardware renderer: inside the bar
 
-The attribution above — the miss is the rasteriser, not the receive path — rests
-on one claim: this host has no GPU for wgpu. That claim was verified rather than
-assumed, because WSLg *does* ship a D3D12 runtime and Mesa ships a D3D12 driver,
-so a hardware adapter looked reachable and would have let the gate be measured
-where the renderer is real. It is not reachable, and this is where that stops
-being a suspicion:
+The bar conditions its number on hardware graphics, and this host turns out to
+have a hardware renderer — the section after this is how. Running the identical
+meeting, same commit, same 19 publishers, same 120 s window, one after the other,
+on each of the two renderers:
 
-- **D3D12 is present.** `/dev/dxg` exists and Microsoft's runtime is installed
+| Raw file (`desktop-budget-2026-11-20T...`) | `machine` | renderer | `cpu_pct.meeting` (bar 82 %) | `zr-media` | `llvmpipe` | video frames / errors | p95 / over | RSS max |
+|---|---|---|---|---|---|---|---|---|
+| `22-03-03` | `wsl2-d3d12` | **hardware** (GL → Mesa D3D12 → Intel UHD) | **28.91 %** *ok* | 24.47 % | — | 67 655 / 0 | 2.25 ms / 0.11 % | 284.4 MiB |
+| `22-05-21` | `wsl2-lavapipe` | software (Vulkan → lavapipe) | **118.11 %** *MISS* | 26.72 % | 83.98 % | 67 739 / 0 | 2.07 ms / 0.00 % | 346.0 MiB |
+
+Each setting was run twice; the hardware pair read 28.91 % and 30.5 %, the
+software pair 118.11 % and 119.2–120.0 % (the table uses the archived run of
+each). Three things fall out of the pair:
+
+- **The whole ~89-point gap is the rasteriser.** `zr-media` — the one thread that
+  pumps the socket, decodes 19 H.264 and 19 Opus streams and mixes them — is
+  24.5 % on hardware and 26.7 % on software: the same work, within noise. The
+  hardware run has **no `llvmpipe` thread at all**; the software run has 16 of
+  them spending 84 % of a core. The receive path did not change; the painter did.
+- **On hardware the meeting is inside the bar, and still decoding in software.**
+  28.9 % against 82 %, with `hardware_share` **0.0** in both columns — this host
+  has no VA-API device, so the client decodes in software on *both* renderers.
+  The browser's 0.819 cores came from hardware graphics *and* hardware decode;
+  the client beats that number on hardware graphics alone, with the decode it
+  cannot accelerate still on the CPU. The comparison is therefore, if anything,
+  conservative for the client.
+- **Memory and startup track the renderer too.** RSS drops 346 → 284 MiB
+  (lavapipe keeps a 16-thread pool and a JIT), while startup *rises* 60.8 →
+  463.8 ms on the first D3D12 launch — the D3D12 driver's cold init is inside the
+  `iced_init_to_first_frame` stamp. Neither is judged by a live meeting's budget
+  row; both are reported for the record.
+
+The corrected verdict: **the M2 miss is a software-renderer miss.** The bar is met
+on the hardware path this host can reach, and the software number measures the
+cost of the renderer, not a defect in the receive path — which is what the
+per-thread split already said, and this pair now shows directly.
+
+### The hardware renderer this host has, and the two ways in
+
+The pair above rests on one claim: the same host has a hardware renderer, and a
+*windowed* client can use it. That claim was verified rather than assumed, because
+WSLg ships a D3D12 runtime and Mesa ships a D3D12 driver, so the UHD the browser
+used is reachable from inside WSL too. Three things had to line up, and one of them
+was wrong in an earlier revision of this file:
+
+- **D3D12 is present.** `/dev/dxg` exists, Microsoft's runtime is installed
   (`/usr/lib/wsl/lib/libd3d12core.so`), and Mesa 25.2.8 ships `d3d12_dri.so`.
-- **Hardware Vulkan is not.** `mesa-vulkan-drivers` ships no `dzn` ICD
-  (`libvulkan_dzn.so`, `dzn_icd.json`), and `apt-cache search dzn` finds nothing
-  in the archive. Without dzn, `VK_ICD_FILENAMES` has no real device to select,
-  so wgpu's Vulkan is lavapipe by construction.
-- **wgpu can *enumerate* the D3D12 device, surfaceless.** With
-  `MESA_LOADER_DRIVER_OVERRIDE=d3d12 LIBGL_ALWAYS_SOFTWARE=0 WGPU_BACKEND=gl`,
-  `enumerate_adapters` returns a real adapter — `D3D12 (Intel(R) UHD Graphics),
-  IntegratedGpu` — and `request_adapter` picks it. That is the only hardware
-  adapter wgpu can reach here.
-- **A window does not get it.** The client run under that same environment
-  renders on llvmpipe: the probe's own thread split shows 16 `llvmpipe` threads
-  spending 107 % of one core painting the meeting window, exactly the software
-  rasteriser of the default runs, while Mesa logs `egl: failed to create dri2
-  screen`. The D3D12 gallium driver has no window-system integration on WSLg's
-  Wayland compositor — it will render off-screen but not to a window surface —
-  so wgpu's GL compositor falls back to llvmpipe. A harness option that ran the
-  client labelled `wsl2-d3d12` therefore produced a *software* number wearing a
-  *hardware* label (a 144 % process total whose largest thread was llvmpipe),
-  which is why that option is not in the scripts: a machine label the run itself
-  cannot corroborate is worse than no label.
-- **Hardware decode is absent for the same reason.** VA-API needs a
-  `/dev/dri` render node and this host has none — `card0` is a WSLg
-  `faux_driver` — so `hardware_share` is 0.0 because there is no device to call,
-  not because the code declines to.
+- **Vulkan is lavapipe, and that is expected.** `mesa-vulkan-drivers` ships no
+  `dzn` ICD (`libvulkan_dzn.so`, `dzn_icd.json`), so `VK_ICD_FILENAMES` has no
+  real device to select and wgpu's Vulkan backend is lavapipe by construction.
+  This is the whole of the "wgpu sees no GPU while Chromium saw one" puzzle: the
+  S7 probe read its hardware adapter through **Windows Chrome** — `probe.mjs`
+  drives the installed Chrome on the Windows side, outside WSL, on the Windows
+  driver stack — so nothing WSL's Vulkan loader could see was ever involved.
+- **The selector is `GALLIUM_DRIVER=d3d12`, not `MESA_LOADER_DRIVER_OVERRIDE`.**
+  The probe `crates/zoom-desktop/examples/adapters.rs` calls wgpu's own
+  `enumerate_adapters`; run under WSL it reports:
 
-The verdict: **the M2 gate cannot be measured on hardware on this host, and that
-is now ruled out rather than assumed.** Closing the miss needs a machine with a
-real adapter; the number in this file is that machine's floor, not a defect in
-the receive path.
+  | `WGPU_BACKEND=gl` plus | adapter wgpu enumerates |
+  |---|---|
+  | *(nothing)* | `llvmpipe (LLVM 20.1.2, 256 bits)` — `Cpu` |
+  | `MESA_LOADER_DRIVER_OVERRIDE=d3d12` | `llvmpipe` — `Cpu` (does **not** reach hardware) |
+  | `GALLIUM_DRIVER=d3d12` | **`D3D12 (Intel(R) UHD Graphics)` — `IntegratedGpu`** |
+
+- **A window really does render on it.** Under `GALLIUM_DRIVER=d3d12` the running
+  client has **zero `llvmpipe` threads**, exactly one open `/dev/dxg` file
+  descriptor and `libdxcore.so` (the D3D12 adapter bridge) mapped; under
+  `WGPU_BACKEND=vulkan` it has 16 `llvmpipe` threads, no `/dev/dxg` handle and
+  `libvulkan_lvp.so`. The window draws the full 25-tile grid — the same screen the
+  meeting runs use — the grid probe reads p95 3.1 ms, and the tile shader's pixel
+  comparison against the CPU reference (`the_shader_matches_the_cpu_reference`)
+  passes on the hardware adapter exactly as it does on lavapipe.
+- **Hardware decode is still absent.** VA-API needs a `/dev/dri` render node and
+  this host has none — `card0` is a WSLg `faux_driver` — so `hardware_share` is
+  0.0 because there is no device to call, not because the code declines to. This
+  is the one part of the browser's advantage the client does not yet share.
+
+The earlier "ruled out" revision was wrong on one point: it used
+`MESA_LOADER_DRIVER_OVERRIDE=d3d12`, saw llvmpipe, and concluded that "a window
+does not get it". The correct selector is `GALLIUM_DRIVER=d3d12`, and the
+`wsl2-d3d12` label the old text distrusted is a label the run now corroborates —
+through the probe's `machine` field and the absence of `llvmpipe` threads. The
+harness names the renderer; the run proves the name.
+
+The command, for the record — and it is now a switch on the harness,
+`.\scripts\desktop-budget.ps1 -Screen meeting -Peers 19 -Renderer hw`:
+
+```bash
+WGPU_BACKEND=gl GALLIUM_DRIVER=d3d12 ZR_BUDGET_MACHINE=wsl2-d3d12 \
+  bash scripts/desktop-meeting-run.sh run <probe> 260 <commit> 19 120
+```
 
 ### The one run that does not fit, reported as such
 
@@ -470,11 +536,12 @@ Three things in that table are the point:
   second per slot against 14, and **zero** decode errors: the old throttling
   dropped units mid-GOP, lost the reference chain and asked the publisher for
   1 162–1 222 keyframes to repair streams it had damaged itself.
-- **The process total rises ~14 points, and the miss stands.** 119.2–120.0 %
-  against the 82 % bar, with `llvmpipe` at 85 % of it. That is the same finding
-  in a louder form: this host has no GPU, so the meeting's CPU is a rasteriser
-  bill, and M2's hardware-decode gap is where it is addressed. Nothing here
-  relaxes a budget.
+- **The process total rises ~14 points, and the rasteriser is the whole of it.**
+  119.2–120.0 % against the 82 % bar, with `llvmpipe` at 85 % of the total — and on
+  the hardware renderer the same client reads 28.9 %
+  ([the pair](#the-same-client-on-the-hardware-renderer-inside-the-bar)). The
+  software figure is a rasteriser bill; the pipeline's own share is the 0.26-core
+  term above. Nothing here relaxes a budget.
 
 **And the throttle itself fixed.** The 1 162–1 222 errors above were the visible
 cost of `Throttle` halving on the *access unit*: dropping every other unit severs
@@ -545,7 +612,7 @@ traced to a run and to the code in it.
 
 ## How a run is made comparable
 
-Five things were learned the hard way and are now part of the harness, because a
+Six things were learned the hard way and are now part of the harness, because a
 budget number without them is a number about the machine of the moment:
 
 1. **One run at a time.** A `cargo build` beside a grid run moved its p95 from
@@ -567,6 +634,13 @@ budget number without them is a number about the machine of the moment:
    list is drawn from the room roster, so a client that joined before the
    publishers would offer against an empty room and measure nothing. The meeting
    runner sleeps after starting the publishers and before starting the client.
+6. **The renderer is named by the run, not asserted by the harness.** The default
+   here is software (Vulkan → lavapipe); the hardware path is
+   `WGPU_BACKEND=gl GALLIUM_DRIVER=d3d12`, and the caller names it with
+   `ZR_BUDGET_MACHINE`. The name travels in the probe's `machine` field and the
+   run corroborates it — a hardware run has no `llvmpipe` thread and one
+   `/dev/dxg` handle — so a number cannot be quoted under the wrong renderer. A
+   label the run cannot corroborate is worse than no label.
 
 ## Why these numbers
 
@@ -584,10 +658,13 @@ budget number without them is a number about the machine of the moment:
   conversion, not the toolkit. ADR-0024 moved that conversion into a shader; the
   grid now sits at 3.2–3.7 ms, and the toolkit's own share is what is left.
 - **Chrome parity** keeps the two clients honest against each other; it is the
-  only externally measured bar with the same load. Its limit is stated in the
-  bar itself: it holds only where the client decodes like Chrome did, i.e. in
-  hardware. M2 measured the native client where it could not honour that premise,
-  and reports the number against the bar anyway.
+  only externally measured bar with the same load. Its limit is stated in the bar
+  itself: it holds only where the client decodes like Chrome did, i.e. in
+  hardware. M2 first measured the native client where it could not honour that
+  premise — software graphics *and* software decode, 118 % of a core, a miss —
+  then re-measured it on this host's hardware renderer, where the graphics term
+  matches the bar's even though the decode still does not: 28.9 %, inside the bar.
+  Both numbers are reported; neither relaxes the bar.
 
 ## M0 status — the instrument exists, the numbers do not
 
@@ -607,6 +684,11 @@ so "it opens under WSLg" was the whole claim.
 5. A run measures the app only if nothing else is running. A number taken beside
    a build is not a measurement, and the harness cannot detect the mistake for
    you.
-6. Rendering here is software. A frame number from this machine is a CPU
-   rasteriser's number and a memory number includes the driver's compiler; any
-   claim about GPU behaviour has to be measured where a GPU exists.
+6. Rendering here has two paths, and a number has to say which. The default is
+   software (Vulkan → lavapipe): a frame number from it is a CPU rasteriser's
+   number and a memory number includes the driver's compiler. The hardware path
+   (`WGPU_BACKEND=gl GALLIUM_DRIVER=d3d12`) draws on the Intel UHD through
+   `/dev/dxg`; the probe's `machine` field names the renderer and the run proves
+   it (no `llvmpipe` threads, one `/dev/dxg` handle). Hardware *decode* is still
+   absent (no `/dev/dri`), so a claim about hardware decode still has to be
+   measured where a VA-API device exists.

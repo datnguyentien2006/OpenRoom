@@ -78,10 +78,11 @@ on a gap; `DecodeState` deliberately knows nothing about it.
   freeze to the next keyframe rather than a stutter. That is the intended trade:
   a correct half-stream, not a broken full one.
 - **Nothing changes where the governor is healthy.** `Full` and `Skip` behave as
-  before, and on this host (no GPU, `pressure` 0) no tile throttles, so no
-  measured M2 number moves. The change is exercised by unit tests here, not by a
-  meeting run — a GOP-aligned throttle cannot be measured on a machine that never
-  reaches `Throttle`, and that gap is stated rather than papered over.
+  before, and on this host (software renderer here, `pressure` 0) no tile
+  throttles, so no measured M2 number moves. The change is exercised by unit
+  tests here, not by a meeting run — a GOP-aligned throttle cannot be measured on
+  a machine that never reaches `Throttle`, and that gap is stated rather than
+  papered over.
 
 ## Verification
 
