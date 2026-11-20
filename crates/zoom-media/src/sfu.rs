@@ -237,6 +237,41 @@ impl Route {
     }
 }
 
+/// The mids of an offer's media sections, split by kind and kept in the
+/// offer's own order.
+///
+/// A subscriber's offer is the contract for which publisher lands on which
+/// slot: it adds one video m-line per wanted participant, in the order it
+/// listed them, and the client reads its slot map back in that same order.
+/// Reading the order out of the offer here — rather than inferring it from the
+/// order str0m happens to fire `MediaAdded` events in — makes the binding a
+/// checked fact instead of a convention between two independently-correct
+/// pieces of code, and keeps it right even if the WebRTC stack's event
+/// ordering ever changes.
+///
+/// `str::lines()` drops the CR of the `\r\n` endings str0m serialises, so the
+/// values need no further trimming.
+fn offer_mids(sdp: &str) -> (Vec<Mid>, Vec<Mid>) {
+    let (mut video, mut audio) = (Vec::new(), Vec::new());
+    let mut kind = None;
+    for line in sdp.lines() {
+        if line.starts_with("m=video") {
+            kind = Some(true);
+        } else if line.starts_with("m=audio") {
+            kind = Some(false);
+        } else if let Some(value) = line.strip_prefix("a=mid:") {
+            match kind {
+                Some(true) => video.push(Mid::from(value)),
+                Some(false) => audio.push(Mid::from(value)),
+                // An `a=mid` before any `m=` is malformed SDP; skip it rather
+                // than guess which section it belongs to.
+                None => {}
+            }
+        }
+    }
+    (video, audio)
+}
+
 pub struct Client {
     pub id: u64,
     pub label: String,
@@ -255,11 +290,9 @@ pub struct Client {
     pub pub_unmatched_frames: u64,
 
     // Subscriber side.
+    /// One route per publisher this subscriber asked for, built at accept time
+    /// from the offer's own m-line order — never from event order.
     pub routes: Vec<Route>,
-    /// Publisher labels this subscriber asked for, in m-line order.
-    pub wanted: Vec<String>,
-    pub video_ords: usize,
-    pub audio_ords: usize,
     pub bwe_bps: u64,
     pub bwe_events: u64,
     pub egress_bps: u64,
@@ -583,6 +616,35 @@ impl Sfu {
         label: String,
         wanted: Vec<String>,
     ) -> Result<(u64, SdpAnswer), String> {
+        // A subscriber's routes are bound from its offer's own m-line order, so
+        // the offer and the wanted list have to agree. The answer carries one
+        // video m-line per wanted participant, matched to that list
+        // positionally: a trimmed list or one m-line more than there is an
+        // entry for would put a later participant's stream on the wrong slot.
+        // Refusing is the only outcome that cannot do that. `zoom-http` checks
+        // the same count before it gets here; the check lives here too, where
+        // the routes are actually built, so no other caller can bypass it.
+        let (offer_video, offer_audio) = if role == Role::Sub {
+            offer_mids(&offer.to_sdp_string())
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        if role == Role::Sub
+            && (offer_video.len() != wanted.len()
+                || (!offer_audio.is_empty() && offer_audio.len() != wanted.len()))
+        {
+            return Err(format!(
+                "a subscriber offer for {} participants carries {} video and {} audio \
+                 m-lines; the answer is matched to the list positionally, so it needs \
+                 exactly {} video and 0 or {} audio",
+                wanted.len(),
+                offer_video.len(),
+                offer_audio.len(),
+                wanted.len(),
+                wanted.len()
+            ));
+        }
+
         let mut rtc = self.build_rtc(role);
         let cand = Candidate::host(self.advertise, "udp")
             .map_err(|e| format!("bad advertise addr {:?}: {e}", self.advertise))?;
@@ -591,6 +653,29 @@ impl Sfu {
             .sdp_api()
             .accept_offer(offer)
             .map_err(|e| format!("accept_offer: {e:?}"))?;
+
+        // One route per wanted publisher: its video mid is the k-th video
+        // m-line of the offer, its audio mid the k-th audio m-line when the
+        // subscriber offered any. `pub_id` is resolved by label, so a publisher
+        // that has not joined yet sits at 0 until `refresh_pub_ids` fills it in
+        // (the same sentinel a label with no session has always used).
+        let routes = if role == Role::Sub {
+            wanted
+                .iter()
+                .enumerate()
+                .map(|(k, lbl)| {
+                    let mut r = Route::new(
+                        lbl.clone(),
+                        self.pub_ids.get(lbl).copied().unwrap_or(0),
+                        offer_video[k],
+                    );
+                    r.audio_mid = offer_audio.get(k).copied();
+                    r
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
 
         self.next_id += 1;
         let id = self.next_id;
@@ -608,10 +693,7 @@ impl Sfu {
             pub_video_frames: 0,
             pub_audio_frames: 0,
             pub_unmatched_frames: 0,
-            routes: Vec::with_capacity(wanted.len()),
-            wanted,
-            video_ords: 0,
-            audio_ords: 0,
+            routes,
             bwe_bps: 0,
             bwe_events: 0,
             egress_bps: 0,
@@ -885,7 +967,6 @@ impl Sfu {
         let sock = self.socket.clone();
         let cap_bps = self.cfg.cap_bps;
         let cfg = &self.cfg;
-        let pub_ids = &self.pub_ids;
         let (mut dg_out, mut b_out, mut drops, mut capped) = (0u64, 0u64, 0u64, 0u64);
         let mut parse_errs = 0u64;
         let mut parse_disconnects = 0u64;
@@ -958,6 +1039,10 @@ impl Sfu {
                         }
                         Ok(Output::Event(e)) => match e {
                             Event::MediaAdded(m) => {
+                                // Only a publisher learns anything here now: a
+                                // subscriber's routes were bound from its offer
+                                // at accept time, so this event's order is no
+                                // longer consulted for routing.
                                 if c.role == Role::Pub {
                                     if m.kind.is_video() {
                                         c.pub_video = Some(m.mid);
@@ -971,18 +1056,6 @@ impl Sfu {
                                         video = m.kind.is_video(),
                                         "publisher media added"
                                     );
-                                } else if m.kind.is_video() {
-                                    let k = c.video_ords;
-                                    c.video_ords += 1;
-                                    let wanted = c.wanted.get(k).cloned().unwrap_or_default();
-                                    let pub_id = pub_ids.get(&wanted).copied().unwrap_or(0);
-                                    c.routes.push(Route::new(wanted, pub_id, m.mid));
-                                } else {
-                                    let k = c.audio_ords;
-                                    c.audio_ords += 1;
-                                    if let Some(r) = c.routes.get_mut(k) {
-                                        r.audio_mid = Some(m.mid);
-                                    }
                                 }
                             }
                             Event::MediaData(d) => {
@@ -1890,5 +1963,31 @@ fn media_loop(
             .saturating_duration_since(Instant::now())
             .min(Duration::from_millis(2));
         let _ = sock.set_read_timeout(Some(wait.max(Duration::from_micros(100))));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Video and audio are split by kind and kept in file order, and the
+    /// BUNDLE group line (which also carries mids) is not mistaken for a media
+    /// section.
+    #[test]
+    fn offer_mids_splits_by_kind_in_offer_order() {
+        let sdp = "v=0\r\n\
+                   o=- 1 2 IN IP4 0.0.0.0\r\n\
+                   s=-\r\n\
+                   a=group:BUNDLE aaa bbb\r\n\
+                   m=video 9 UDP/TLS/RTP/SAVPF 96\r\n\
+                   a=mid:aaa\r\n\
+                   m=video 9 UDP/TLS/RTP/SAVPF 96\r\n\
+                   a=mid:bbb\r\n\
+                   m=audio 9 UDP/TLS/RTP/SAVPF 111\r\n\
+                   a=mid:ccc\r\n";
+        let (video, audio) = offer_mids(sdp);
+        let names = |mids: &[Mid]| mids.iter().map(|m| m.to_string()).collect::<Vec<_>>();
+        assert_eq!(names(&video), vec!["aaa", "bbb"]);
+        assert_eq!(names(&audio), vec!["ccc"]);
     }
 }
