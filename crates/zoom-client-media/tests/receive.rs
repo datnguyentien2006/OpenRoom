@@ -428,11 +428,18 @@ fn the_answer_maps_mids_to_the_order_the_client_asked_in() {
     // asked for them in that order: slot 0 must be `second`, slot 1 `first`.
     // That is the whole claim — the answer's m-lines follow the client's list,
     // not the server's roster order (which is `first`, `second`).
-    let mut seen_second = false;
-    let mut seen_first = false;
+    //
+    // Every size each slot carried is recorded and asserted once at the end.
+    // Asserting per frame fails on the first mismatch and reports one number,
+    // which cannot tell a *swap* (slot 0 is only ever 400) from *crosstalk*
+    // (slot 0 carries both) from *silence and then a swap*. The table below
+    // tells them apart, and this test has flaked before, so the distinction is
+    // the difference between "routing is wrong" and "routing is right and the
+    // frames are wrong".
+    let mut sizes: [Vec<usize>; 2] = [Vec::new(), Vec::new()];
     let until = Instant::now() + Duration::from_secs(5);
     let mut seq = 0u64;
-    while Instant::now() < until && !(seen_first && seen_second) {
+    while Instant::now() < until && (sizes[0].is_empty() || sizes[1].is_empty()) {
         a.send_video(seq, 0xaaaa, 400, seq.is_multiple_of(5));
         b.send_video(seq, 0xbbbb, 800, seq.is_multiple_of(5));
         a.pump();
@@ -443,32 +450,41 @@ fn the_answer_maps_mids_to_the_order_the_client_asked_in() {
                 continue;
             }
             match m.slot {
-                0 => {
-                    assert_eq!(
-                        m.data.len(),
-                        800,
-                        "slot 0 carries `second`'s 800-byte frames, got {} bytes",
-                        m.data.len()
-                    );
-                    seen_second = true;
-                }
-                1 => {
-                    assert_eq!(
-                        m.data.len(),
-                        400,
-                        "slot 1 carries `first`'s 400-byte frames, got {} bytes",
-                        m.data.len()
-                    );
-                    seen_first = true;
-                }
+                0 | 1 => sizes[m.slot].push(m.data.len()),
                 other => panic!("media arrived for an unoffered slot {other}"),
             }
         }
         seq += 1;
         std::thread::sleep(Duration::from_millis(5));
     }
-    assert!(seen_second, "no video reached slot 0");
-    assert!(seen_first, "no video reached slot 1");
+    // A tally like "800x37" — distinct sizes with counts, in first-seen order.
+    fn tally(sizes: &[usize]) -> String {
+        let mut seen: Vec<(usize, usize)> = Vec::new();
+        for &s in sizes {
+            match seen.iter_mut().find(|(len, _)| *len == s) {
+                Some((_, count)) => *count += 1,
+                None => seen.push((s, 1)),
+            }
+        }
+        if seen.is_empty() {
+            return "nothing".to_string();
+        }
+        seen.iter()
+            .map(|(len, count)| format!("{len}x{count}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+    assert!(
+        !sizes[0].is_empty()
+            && !sizes[1].is_empty()
+            && sizes[0].iter().all(|&s| s == 800)
+            && sizes[1].iter().all(|&s| s == 400),
+        "each publisher's video must arrive on the slot it was asked for:\n\
+         \x20 slot 0 = `second` (want 800): {}\n\
+         \x20 slot 1 = `first`  (want 400): {}",
+        tally(&sizes[0]),
+        tally(&sizes[1])
+    );
 }
 
 #[test]
