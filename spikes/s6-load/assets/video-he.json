@@ -1,0 +1,308 @@
+{
+  "stream": "video-he.h264",
+  "width": 640,
+  "height": 360,
+  "fps": 30,
+  "frames": [
+    {
+      "key": true,
+      "offset": 0,
+      "size": 138102
+    },
+    {
+      "key": false,
+      "offset": 138102,
+      "size": 26545
+    },
+    {
+      "key": false,
+      "offset": 164647,
+      "size": 18344
+    },
+    {
+      "key": false,
+      "offset": 182991,
+      "size": 16573
+    },
+    {
+      "key": false,
+      "offset": 199564,
+      "size": 16095
+    },
+    {
+      "key": false,
+      "offset": 215659,
+      "size": 16365
+    },
+    {
+      "key": false,
+      "offset": 232024,
+      "size": 16337
+    },
+    {
+      "key": false,
+      "offset": 248361,
+      "size": 16707
+    },
+    {
+      "key": false,
+      "offset": 265068,
+      "size": 17343
+    },
+    {
+      "key": false,
+      "offset": 282411,
+      "size": 17958
+    },
+    {
+      "key": false,
+      "offset": 300369,
+      "size": 16057
+    },
+    {
+      "key": false,
+      "offset": 316426,
+      "size": 17614
+    },
+    {
+      "key": false,
+      "offset": 334040,
+      "size": 17141
+    },
+    {
+      "key": false,
+      "offset": 351181,
+      "size": 16883
+    },
+    {
+      "key": false,
+      "offset": 368064,
+      "size": 17540
+    },
+    {
+      "key": false,
+      "offset": 385604,
+      "size": 16812
+    },
+    {
+      "key": false,
+      "offset": 402416,
+      "size": 16549
+    },
+    {
+      "key": false,
+      "offset": 418965,
+      "size": 17727
+    },
+    {
+      "key": false,
+      "offset": 436692,
+      "size": 16026
+    },
+    {
+      "key": false,
+      "offset": 452718,
+      "size": 15363
+    },
+    {
+      "key": false,
+      "offset": 468081,
+      "size": 17616
+    },
+    {
+      "key": false,
+      "offset": 485697,
+      "size": 16285
+    },
+    {
+      "key": false,
+      "offset": 501982,
+      "size": 16170
+    },
+    {
+      "key": false,
+      "offset": 518152,
+      "size": 16468
+    },
+    {
+      "key": false,
+      "offset": 534620,
+      "size": 17620
+    },
+    {
+      "key": false,
+      "offset": 552240,
+      "size": 18279
+    },
+    {
+      "key": false,
+      "offset": 570519,
+      "size": 18600
+    },
+    {
+      "key": false,
+      "offset": 589119,
+      "size": 19058
+    },
+    {
+      "key": false,
+      "offset": 608177,
+      "size": 19083
+    },
+    {
+      "key": false,
+      "offset": 627260,
+      "size": 19146
+    },
+    {
+      "key": true,
+      "offset": 646406,
+      "size": 27811
+    },
+    {
+      "key": false,
+      "offset": 674217,
+      "size": 18301
+    },
+    {
+      "key": false,
+      "offset": 692518,
+      "size": 16136
+    },
+    {
+      "key": false,
+      "offset": 708654,
+      "size": 15770
+    },
+    {
+      "key": false,
+      "offset": 724424,
+      "size": 16334
+    },
+    {
+      "key": false,
+      "offset": 740758,
+      "size": 15405
+    },
+    {
+      "key": false,
+      "offset": 756163,
+      "size": 15364
+    },
+    {
+      "key": false,
+      "offset": 771527,
+      "size": 15354
+    },
+    {
+      "key": false,
+      "offset": 786881,
+      "size": 16490
+    },
+    {
+      "key": false,
+      "offset": 803371,
+      "size": 17667
+    },
+    {
+      "key": false,
+      "offset": 821038,
+      "size": 16891
+    },
+    {
+      "key": false,
+      "offset": 837929,
+      "size": 17366
+    },
+    {
+      "key": false,
+      "offset": 855295,
+      "size": 17626
+    },
+    {
+      "key": false,
+      "offset": 872921,
+      "size": 16697
+    },
+    {
+      "key": false,
+      "offset": 889618,
+      "size": 18151
+    },
+    {
+      "key": false,
+      "offset": 907769,
+      "size": 17342
+    },
+    {
+      "key": false,
+      "offset": 925111,
+      "size": 18430
+    },
+    {
+      "key": false,
+      "offset": 943541,
+      "size": 16728
+    },
+    {
+      "key": false,
+      "offset": 960269,
+      "size": 18243
+    },
+    {
+      "key": false,
+      "offset": 978512,
+      "size": 16958
+    },
+    {
+      "key": false,
+      "offset": 995470,
+      "size": 18276
+    },
+    {
+      "key": false,
+      "offset": 1013746,
+      "size": 18852
+    },
+    {
+      "key": false,
+      "offset": 1032598,
+      "size": 18954
+    },
+    {
+      "key": false,
+      "offset": 1051552,
+      "size": 18980
+    },
+    {
+      "key": false,
+      "offset": 1070532,
+      "size": 18541
+    },
+    {
+      "key": false,
+      "offset": 1089073,
+      "size": 18764
+    },
+    {
+      "key": false,
+      "offset": 1107837,
+      "size": 17548
+    },
+    {
+      "key": false,
+      "offset": 1125385,
+      "size": 18090
+    },
+    {
+      "key": false,
+      "offset": 1143475,
+      "size": 18792
+    },
+    {
+      "key": false,
+      "offset": 1162267,
+      "size": 19134
+    }
+  ]
+}
