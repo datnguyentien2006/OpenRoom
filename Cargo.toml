@@ -75,6 +75,11 @@ axum-server = { version = "0.9", features = ["tls-rustls-ring"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 str0m = { version = "0.15", default-features = false }
+# H.264 software decode/encode for the desktop client (ADR-0023, M2). BSD-2,
+# Cisco's own implementation, built from the vendored source by
+# `openh264-sys2` - the only C in the client, and the reason the inventory
+# records its licence. Pure-Rust H.264 decoders are still incomplete.
+openh264 = "0.9"
 argon2 = "0.5"
 getrandom = "0.3"
 toml = "0.9"

@@ -111,6 +111,37 @@ impl YuvFrame {
     }
 }
 
+/// The plane layout `YuvFrame` already has, said in the terms a codec library
+/// speaks: dimensions, a stride per plane, and three slices.
+///
+/// Both directions use it — the decoder's output is copied into a `YuvFrame`
+/// through these accessors, and the encoder (M3) takes a `YuvFrame` through
+/// them. The stride is the frame's width because a `YuvFrame` is packed: no
+/// row padding, which is the point of owning a frame instead of borrowing a
+/// decoder's buffer.
+impl openh264::formats::YUVSource for YuvFrame {
+    fn dimensions(&self) -> (usize, usize) {
+        (self.width as usize, self.height as usize)
+    }
+
+    fn strides(&self) -> (usize, usize, usize) {
+        let w = self.width as usize;
+        (w, w / 2, w / 2)
+    }
+
+    fn y(&self) -> &[u8] {
+        &self.y
+    }
+
+    fn u(&self) -> &[u8] {
+        &self.u
+    }
+
+    fn v(&self) -> &[u8] {
+        &self.v
+    }
+}
+
 /// `298 * (y - 16)` for every luma byte: one table read replaces a multiply and
 /// a subtract for each pixel.
 const LUMA: [i32; 256] = {

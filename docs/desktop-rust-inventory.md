@@ -45,17 +45,30 @@ Font rasterising is **not** on this list: iced 0.14 uses `cosmic-text` /
 earlier draft of this table guessed that it would; `ldd` says otherwise, which
 is why the table is now measured.
 
+## Linked since M0
+
+| Library | Licence | Why | How it is linked | Rust alternative considered |
+|---|---|---|---|---|
+| `openssl` (via `str0m`) | Apache-2.0 | DTLS-SRTP in the media client | dynamic, through `str0m`'s `openssl` feature | `str0m`'s pure-Rust crypto backend (`ring`). Not taken: the server already links OpenSSL (ADR-0012's rustls-only rule is about TLS termination, not DTLS), and two crypto stacks in one product means a failure report has to say which one. Revisit if the deployment story wants OpenSSL gone |
+| `openh264` (OpenH264 2.6.0 source, built by `openh264-sys2`) | BSD-2-Clause (Cisco) | software H.264 decode (M2) and encode (M3) | **static**: `cc` compiles the vendored C at build time into four archives (`openh264_decoder` 2.8 MB, `openh264_encoder` 4.4 MB, `common` 0.7 MB, `processing` 0.9 MB, debug sizes). No `pkg-config`, no system package, and nothing extra in `ldd` | Rust H.264 decoders are incomplete (no reference-frame management at the profile the SFU negotiates); "none that works" was the M0 answer and is still the M2 answer |
+
+The licence above is read from the crate's own `Cargo.toml`
+(`license = "BSD-2-Clause"`), not from memory. The static archive is why the
+`ldd` list at the top of this file still looks the same on a machine that
+decodes: a static library adds no shared object. Note also that at this commit
+`zoom-desktop` does not call the decoder yet, so the linker drops it from the
+binary entirely — the table records what is in the *build*, and the binary
+catches up when the app decodes a frame.
+
 ## Planned, with the decision milestone
 
 | Library | Licence | Why | Rust alternative considered | When |
 |---|---|---|---|---|
 | `libopus` (via `audiopus`) | BSD-3 | Opus decode/encode for the meeting audio | no mature pure-Rust Opus decoder; re-check before linking | M2 |
-| `openh264` | BSD-2 (Cisco) | software H.264 decode/encode where no hardware path exists | Rust H.264 decoders are incomplete; no | M2 |
 | `libva` (VA-API) | MIT | hardware decode on Linux | — (it *is* the hardware path) | M2 |
 | Media Foundation (OS) | Windows component | hardware decode/encode on Windows | — | M2 |
 | `v4l2` (kernel UAPI) | kernel headers, syscalls only | camera capture on Linux | `nokhwa` wraps the same ioctls | M3 |
 | `webrtc-audio-processing` (AEC3) | BSD-3 | echo cancellation | SpeexDSP (BSD-3, weaker); no AEC + push-to-talk; decision is an ADR at M3 | M3 |
-| `openssl` (via `str0m`) | Apache-2.0 | DTLS-SRTP in the media client | `str0m`'s pure-Rust crypto backend (`ring`) — verify the feature name at M2 before assuming it removes OpenSSL | M2 |
 | OS trust store (via `rustls-native-certs`) | OS | system roots for TLS | pin one CA and ignore the system — rejected: breaks every real deployment | M1 |
 
 ## Unmaintained crates in the tree, and what we decided

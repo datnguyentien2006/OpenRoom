@@ -20,6 +20,7 @@
 //! They are the same structs the server parses. A field renamed on either side
 //! is a compile error, not a silently-empty form.
 
+use std::fmt;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::time::Duration;
@@ -29,14 +30,37 @@ use serde::de::DeserializeOwned;
 use zoom_proto::api::{CreateRoom, Issued, JoinRoom, Mode};
 
 use crate::join::JoinFailure;
+use crate::secret::Secret;
 
 /// One request, as the transport sees it. `path` includes the query string, if
 /// any, and is already percent-encoded by the caller.
-#[derive(Clone, Debug, PartialEq, Eq)]
+///
+/// `bearer` is the participant credential, and it is a `String` rather than a
+/// [`Secret`] for two reasons: a request has to be `Clone` for a transport to
+/// retry it, and `Secret` is deliberately not; and the bytes have to exist as
+/// bytes to be written to a socket. What `Secret` buys is kept anyway — this
+/// type has no `Serialize` impl, and its `Debug` prints the credential as
+/// `<redacted>` — so the two leaks `Secret` exists to stop are both closed by
+/// construction. Reading the value out of a `Secret` still happens at exactly
+/// one place: [`Api::offer`].
+#[derive(Clone, PartialEq, Eq)]
 pub struct Request {
     pub method: &'static str,
     pub path: String,
     pub body: Option<Vec<u8>>,
+    /// Presented as `Authorization: Bearer <value>`; never printed.
+    pub bearer: Option<String>,
+}
+
+impl fmt::Debug for Request {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Request")
+            .field("method", &self.method)
+            .field("path", &self.path)
+            .field("body", &self.body)
+            .field("bearer", &self.bearer.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
 }
 
 /// One response, before interpretation. The body is kept as bytes: an error
@@ -148,6 +172,25 @@ impl TcpTransport {
 
 impl Transport for TcpTransport {
     fn request(&self, request: &Request) -> Result<Response, TransportError> {
+        // Built before the socket is opened, so a credential the transport
+        // refuses fails as a request and not as a connection.
+        let authorization = match &request.bearer {
+            Some(token) => {
+                // A token comes from the server, so a line break in it would be
+                // a server bug — but a header is built by concatenation, and a
+                // value that can split it is a request-splitting hole either
+                // way, so it is refused rather than escaped.
+                if token.bytes().any(|b| b == b'\r' || b == b'\n') {
+                    return Err(TransportError::Unsupported(
+                        "the participant token contains a line break; refusing to build a header from it"
+                            .into(),
+                    ));
+                }
+                Some(format!("Authorization: Bearer {token}\r\n"))
+            }
+            None => None,
+        };
+
         let addr = (self.host.as_str(), self.port)
             .to_socket_addrs()
             .map_err(|e| TransportError::Connect(format!("{}:{}: {e}", self.host, self.port)))?
@@ -175,6 +218,9 @@ impl Transport for TcpTransport {
         );
         if request.body.is_some() {
             head.push_str("Content-Type: application/json\r\n");
+        }
+        if let Some(line) = authorization {
+            head.push_str(&line);
         }
         head.push_str(&format!("Content-Length: {}\r\n\r\n", body.len()));
 
@@ -295,6 +341,30 @@ impl From<TransportError> for ApiError {
     }
 }
 
+/// Which of the two media sessions an offer opens.
+///
+/// The SFU holds one of each per participant (ADR-0023: the two-session layout
+/// the browser gate validated), so a participant with a camera and a speaker
+/// has a publisher session and a subscriber session, not one of each direction
+/// per track.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OfferKind {
+    /// This participant's camera and microphone, sent.
+    Pub,
+    /// Everyone else's streams, received.
+    Sub,
+}
+
+impl OfferKind {
+    /// The wire's word for it (`OfferBody::kind`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pub => "pub",
+            Self::Sub => "sub",
+        }
+    }
+}
+
 /// The typed calls. `T` is the transport; the binary uses [`TcpTransport`].
 pub struct Api<T: Transport> {
     transport: T,
@@ -327,11 +397,50 @@ impl<T: Transport> Api<T> {
         )
     }
 
+    /// `POST /api/rooms/{id}/offer` — one media session's SDP exchange.
+    ///
+    /// `kind` picks the session shape: the SFU holds one publisher and one
+    /// subscriber session per participant. The SDP is str0m's own JSON in both
+    /// directions — `str0m` lives in `zoom-client-media` and this crate must not
+    /// depend on it (ADR-0023), so the offer crosses as a `serde_json::Value`
+    /// and the answer comes back the same way, unparsed.
+    ///
+    /// `wanted` is the subscriber's list of participants, in the order it added
+    /// its m-lines; the SFU answers in that order, which is how a mid becomes a
+    /// person. A publisher passes `None`. The server refuses a list it cannot
+    /// serve exactly, so a stale roster fails loudly instead of crossing streams.
+    pub fn offer(
+        &self,
+        room_id: &str,
+        kind: OfferKind,
+        sdp: &serde_json::Value,
+        wanted: Option<&[String]>,
+        token: &Secret,
+    ) -> Result<serde_json::Value, ApiError> {
+        // The one place a `Secret` is read out for the wire. Everything this
+        // crate sends without a credential says so by passing `None`, not by
+        // forgetting to pass one.
+        let body = serde_json::to_vec(&zoom_proto::api::OfferBody {
+            kind: kind.as_str().to_string(),
+            sdp: sdp.clone(),
+            wanted: wanted.map(<[String]>::to_vec),
+        })
+        .map_err(|e| ApiError::Decode(format!("cannot encode the offer: {e}")))?;
+
+        self.exchange(Request {
+            method: "POST",
+            path: format!("/api/rooms/{}/offer", encode_segment(room_id)),
+            body: Some(body),
+            bearer: Some(token.expose().to_string()),
+        })
+    }
+
     fn get_json<R: DeserializeOwned>(&self, path: &str) -> Result<R, ApiError> {
         self.exchange(Request {
             method: "GET",
             path: path.to_string(),
             body: None,
+            bearer: None,
         })
     }
 
@@ -346,6 +455,7 @@ impl<T: Transport> Api<T> {
             method: "POST",
             path: path.to_string(),
             body: Some(encoded),
+            bearer: None,
         })
     }
 
@@ -439,6 +549,97 @@ mod tests {
         .unwrap();
         let seen = api.transport().seen.lock().unwrap();
         assert_eq!(seen[0].path, "/api/rooms/a%23b%3Fc%2Fd/join");
+    }
+
+    #[test]
+    fn an_offer_goes_to_the_room_as_a_subscription_with_the_credential() {
+        let answer = serde_json::json!({ "type": "answer", "sdp": "v=0\r\n" });
+        let api = Api::new(Fake::new(200, &answer.to_string()));
+        let sdp = serde_json::json!({
+            "type": "offer",
+            "sdp": "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\n",
+        });
+        let wanted = vec!["p-one".to_string(), "p-two".to_string()];
+
+        let returned = api
+            .offer(
+                "hop#1",
+                OfferKind::Sub,
+                &sdp,
+                Some(&wanted),
+                &Secret::new("tok_live_9f3a"),
+            )
+            .unwrap();
+
+        assert_eq!(returned, answer);
+        let seen = api.transport().seen.lock().unwrap();
+        assert_eq!(seen[0].method, "POST");
+        assert_eq!(seen[0].path, "/api/rooms/hop%231/offer");
+        assert_eq!(seen[0].bearer.as_deref(), Some("tok_live_9f3a"));
+        let sent: serde_json::Value =
+            serde_json::from_slice(seen[0].body.as_ref().unwrap()).unwrap();
+        assert_eq!(sent["kind"], "sub");
+        assert_eq!(sent["sdp"], sdp);
+        // Positional, not a set: the order is what maps an answer's m-lines
+        // back onto people.
+        assert_eq!(sent["wanted"], serde_json::json!(["p-one", "p-two"]));
+    }
+
+    #[test]
+    fn a_publishers_offer_carries_no_subscriber_list_at_all() {
+        let api = Api::new(Fake::new(200, "{}"));
+        let sdp = serde_json::json!({ "type": "offer", "sdp": "v=0\r\n" });
+
+        api.offer(
+            "hop-1",
+            OfferKind::Pub,
+            &sdp,
+            None,
+            &Secret::new("tok_live_9f3a"),
+        )
+        .unwrap();
+
+        let seen = api.transport().seen.lock().unwrap();
+        let sent: serde_json::Value =
+            serde_json::from_slice(seen[0].body.as_ref().unwrap()).unwrap();
+        // Omitted rather than null: an absent field is what older servers and
+        // the browser client already send.
+        assert!(sent.get("wanted").is_none(), "{sent}");
+    }
+
+    #[test]
+    fn the_two_session_shapes_carry_the_words_the_server_parses() {
+        assert_eq!(OfferKind::Pub.as_str(), "pub");
+        assert_eq!(OfferKind::Sub.as_str(), "sub");
+    }
+
+    #[test]
+    fn a_request_prints_its_credential_as_redacted() {
+        let request = Request {
+            method: "POST",
+            path: "/api/rooms/hop-1/offer".into(),
+            body: None,
+            bearer: Some("tok_live_9f3a".into()),
+        };
+        let shown = format!("{request:?}");
+        assert!(!shown.contains("9f3a"), "{shown}");
+        assert!(shown.contains("<redacted>"), "{shown}");
+    }
+
+    #[test]
+    fn a_credential_that_would_split_a_header_is_refused_before_connecting() {
+        // Port 9 is discard: nothing listens. The refusal must come from the
+        // header, not from the connect, or a hostile token would be reported as
+        // a network problem.
+        let transport = TcpTransport::parse("http://127.0.0.1:9").unwrap();
+        let request = Request {
+            method: "POST",
+            path: "/api/rooms/hop-1/offer".into(),
+            body: None,
+            bearer: Some("tok\r\nX-Injected: 1".into()),
+        };
+        let error = transport.request(&request).unwrap_err();
+        assert!(matches!(error, TransportError::Unsupported(_)), "{error:?}");
     }
 
     #[test]

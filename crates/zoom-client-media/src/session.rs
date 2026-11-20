@@ -1,0 +1,572 @@
+//! The receive session: this client as a str0m *subscriber*, against the SFU.
+//!
+//! The shape is the one the S5 spike proved and the browser client already uses:
+//! one session per participant, per direction. This module is the receiving one.
+//! It offers one `recvonly` video m-line per participant it wants to watch, plus
+//! one `recvonly` audio m-line per participant, sends the offer through a
+//! [`Signaller`] (the app owns HTTP; this crate does not), applies the answer and
+//! then runs a plain blocking pump over a real UDP socket.
+//!
+//! Three things are deliberate:
+//!
+//! - **Blocking, not async.** The client has no async runtime by decision
+//!   (ADR-0023); the media thread blocks in [`Subscriber::pump`] with a timeout
+//!   and the UI thread never waits on it. One thread, one socket, no executor.
+//! - **Order is meaning.** The answer's video m-lines are matched to the
+//!   participant list positionally, which is why the same list travels in the
+//!   offer (`OfferBody::wanted`) and is checked there rather than guessed.
+//! - **The payload is opaque here.** This module moves access units; it does not
+//!   know H.264 from Opus. Decoding is a separate, testable step (M2's next
+//!   piece), so a transport bug cannot hide behind a decoder and a decode bug
+//!   cannot look like packet loss.
+//!
+//! What it does not do: send. The publisher session is the other half of M2/M3
+//! and its own module, because a sender has policy (layers, bitrate, keyframes)
+//! that a receiver does not.
+
+use std::collections::HashMap;
+use std::fmt;
+use std::net::{SocketAddr, UdpSocket};
+use std::time::{Duration, Instant};
+
+use str0m::change::{SdpAnswer, SdpPendingOffer};
+use str0m::media::{Direction, KeyframeRequestKind, MediaKind, MediaTime, Mid};
+use str0m::net::{Protocol, Receive};
+use str0m::{Candidate, Event as RtcEvent, Input, Output, Rtc};
+
+/// How often one track may ask for a keyframe because of loss. The SFU throttles
+/// the same request per route at 250 ms; asking faster only adds upstream work.
+const KEYFRAME_INTERVAL: Duration = Duration::from_millis(300);
+
+/// How long ICE may stay `Disconnected` before the session is given up on.
+///
+/// str0m says that state "may trigger intermittently and resolve just as
+/// spontaneously", so a single report is not a dead call: the socket is kept and
+/// the caller is told. Past this window the session is ended — a reconnect is a
+/// fresh offer, and pretending a dead one is alive only delays it.
+const ICE_GRACE: Duration = Duration::from_secs(5);
+
+/// Where the offer goes and the answer comes back from.
+///
+/// The app implements this with its typed HTTP client and the participant token;
+/// tests implement it against a live SFU. Returning `serde_json::Value` keeps
+/// str0m's SDP types on this side of the seam — `zoom-client-core` must not
+/// depend on str0m (ADR-0023).
+pub trait Signaller {
+    /// Post this SDP offer for `wanted`, in that order, and return the server's
+    /// answer unchanged. An `Err` is shown to the user, so it should be a
+    /// sentence rather than a status code alone.
+    fn offer(&self, sdp: serde_json::Value, wanted: &[String])
+    -> Result<serde_json::Value, String>;
+
+    /// Any address on the server, port irrelevant: only the route matters.
+    ///
+    /// ICE needs a host candidate, and this client has no STUN to discover one,
+    /// so the source address the kernel would use towards the server is the
+    /// address to advertise. The HTTP endpoint's own host:port is enough — the
+    /// route to a host does not depend on the port or the protocol. `None`
+    /// means loopback, which is right for tests and for a same-machine dev
+    /// stack, and wrong for a call between two machines.
+    fn server(&self) -> Option<SocketAddr> {
+        None
+    }
+}
+
+/// Why a session could not start. Nothing here is retryable except by the
+/// caller's own decision: a bind failure is the machine, an answer refusal is
+/// the room.
+#[derive(Debug)]
+pub enum SessionError {
+    /// The socket could not be bound or configured.
+    Socket(std::io::Error),
+    /// str0m refused our own candidate (a bad local address).
+    Candidate(String),
+    /// No participants were asked for; there is nothing to offer.
+    NoPublishers,
+    /// The SDP library produced an offer with no media in it.
+    NoChanges,
+    /// The offer could not be serialised into the wire's JSON.
+    Encode(String),
+    /// The signaller failed — the sentence it returned is the one to show.
+    Signalling(String),
+    /// The answer was not an SDP answer, or was one str0m refused.
+    Answer(String),
+}
+
+impl fmt::Display for SessionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Socket(e) => write!(f, "media socket: {e}"),
+            Self::Candidate(e) => write!(f, "local candidate: {e}"),
+            Self::NoPublishers => write!(f, "nobody to subscribe to"),
+            Self::NoChanges => write!(f, "the offer contains no media"),
+            Self::Encode(e) => write!(f, "cannot encode the offer: {e}"),
+            Self::Signalling(e) => write!(f, "signalling: {e}"),
+            Self::Answer(e) => write!(f, "the server's answer could not be applied: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for SessionError {}
+
+/// Video or audio. Audio carries no layers; video carries `q`/`h` rids.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Video,
+    Audio,
+}
+
+/// One participant's slot: its label and what actually arrived for it.
+pub struct Slot {
+    /// The participant ID the m-line was offered for.
+    pub label: String,
+    pub stats: SlotStats,
+    video: Mid,
+}
+
+/// Counters for one participant's stream. `gaps` counts discontinuities, which
+/// on video is the only local evidence that a keyframe is due.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SlotStats {
+    pub frames: u64,
+    pub bytes: u64,
+    pub gaps: u64,
+    pub keyframe_requests: u64,
+}
+
+/// One received access unit, still encoded.
+pub struct Media {
+    /// Index into [`Subscriber::slots`].
+    pub slot: usize,
+    pub kind: Kind,
+    /// `Some("q")` or `Some("h")` only if the sender signalled a rid for this
+    /// stream. The SFU forwards one stream per subscription with no rid of its
+    /// own, so against this server it is always `None`: the layer is chosen
+    /// upstream and is not re-exposed on the wire.
+    pub rid: Option<String>,
+    /// Whether the access unit is a keyframe, as str0m parsed it. Audio always
+    /// reports false: Opus has no keyframes.
+    pub keyframe: bool,
+    /// False when the sequence numbers had a hole before this unit.
+    pub contiguous: bool,
+    /// The RTP timestamp: 90 kHz on video, 48 kHz on audio, per the payload.
+    pub time: MediaTime,
+    /// Arrival time of the first packet of this unit, str0m's clock.
+    pub network_time: Instant,
+    pub data: Vec<u8>,
+}
+
+/// What a pump produced.
+pub enum Event {
+    /// ICE and DTLS are up; media may flow.
+    Connected,
+    /// The session is over. The caller decides whether to re-offer.
+    Disconnected,
+    Media(Media),
+}
+
+/// The result of one pump.
+pub struct Pump {
+    pub events: Vec<Event>,
+    /// The instant str0m next needs the loop, so the caller can sleep exactly
+    /// that long instead of polling.
+    pub next: Instant,
+    /// False once the session has ended. Events still describe how it ended.
+    pub alive: bool,
+}
+
+/// A subscriber session. One per participant: it holds one UDP socket, one str0m
+/// instance and one slot per publisher it asked for.
+pub struct Subscriber {
+    rtc: Rtc,
+    socket: UdpSocket,
+    local: SocketAddr,
+    slots: Vec<Slot>,
+    video: HashMap<Mid, usize>,
+    audio: HashMap<Mid, usize>,
+    /// Per-slot time after which another loss-driven keyframe request is worth
+    /// sending. Indexed like `slots`.
+    keyframe_due: Vec<Instant>,
+    connected: bool,
+    /// When ICE last said `Disconnected`, if it has not recovered since.
+    disconnected_at: Option<Instant>,
+}
+
+impl Subscriber {
+    /// Offer `publishers` (in that order) and complete the answer exchange.
+    ///
+    /// The order is the contract: the server answers one video m-line per entry
+    /// in the same order, and [`Media::slot`] indexes this list.
+    pub fn connect<S: Signaller + ?Sized>(
+        publishers: &[String],
+        signaller: &S,
+    ) -> Result<Self, SessionError> {
+        if publishers.is_empty() {
+            return Err(SessionError::NoPublishers);
+        }
+
+        let socket = bind_socket()?;
+        let bound = socket.local_addr().map_err(SessionError::Socket)?;
+        // The socket is bound to the wildcard so it accepts the server's
+        // datagrams; the *candidate* has to name a concrete address or the SFU
+        // has nowhere to send. Ask the kernel which address it would use to
+        // reach the server — a connected UDP socket discovers that without a
+        // packet on the wire.
+        let advertise = SocketAddr::new(local_ip_for(signaller.server())?, bound.port());
+
+        let mut rtc = Rtc::builder().build();
+        let candidate = Candidate::host(advertise, "udp")
+            .map_err(|e| SessionError::Candidate(format!("{e:?}")))?;
+        rtc.add_local_candidate(candidate);
+
+        let mut change = rtc.sdp_api();
+        let mut video = Vec::with_capacity(publishers.len());
+        let mut audio = Vec::with_capacity(publishers.len());
+        // Video first, then audio, for every participant. The SFU counts the
+        // two kinds separately (`video_ords`/`audio_ords`), so this interleaving
+        // is legal — but offering it in one predictable order is what lets the
+        // slot map be built here without reading the answer's SDP back.
+        for _ in publishers {
+            video.push(change.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None));
+        }
+        for _ in publishers {
+            audio.push(change.add_media(MediaKind::Audio, Direction::RecvOnly, None, None, None));
+        }
+        let (offer, pending) = change.apply().ok_or(SessionError::NoChanges)?;
+        let answer = signaller
+            .offer(
+                serde_json::to_value(&offer).map_err(|e| SessionError::Encode(e.to_string()))?,
+                publishers,
+            )
+            .map_err(SessionError::Signalling)?;
+        accept_answer(&mut rtc, pending, answer)?;
+
+        let mut slots = Vec::with_capacity(publishers.len());
+        let mut video_map = HashMap::with_capacity(publishers.len());
+        let mut audio_map = HashMap::with_capacity(publishers.len());
+        for (i, label) in publishers.iter().enumerate() {
+            video_map.insert(video[i], i);
+            audio_map.insert(audio[i], i);
+            slots.push(Slot {
+                label: label.clone(),
+                stats: SlotStats::default(),
+                video: video[i],
+            });
+        }
+
+        Ok(Self {
+            rtc,
+            socket,
+            local: advertise,
+            slots,
+            video: video_map,
+            audio: audio_map,
+            keyframe_due: vec![Instant::now(); publishers.len()],
+            connected: false,
+            disconnected_at: None,
+        })
+    }
+
+    /// The participants, in offer order. Also the index space of [`Media::slot`].
+    pub fn slots(&self) -> &[Slot] {
+        &self.slots
+    }
+
+    /// The socket's local address, for a probe or a bug report.
+    pub fn local_addr(&self) -> SocketAddr {
+        self.local
+    }
+
+    pub fn is_connected(&self) -> bool {
+        self.connected
+    }
+
+    /// Receive, advance the clock, and collect what str0m produced.
+    ///
+    /// Blocks up to `wait` for the first datagram, then drains whatever queued
+    /// behind it — one `recv` per call would cap a 25-stream session at the poll
+    /// rate. Media is handed over as it arrives, still encoded.
+    pub fn pump(&mut self, wait: Duration) -> Pump {
+        let mut events = Vec::new();
+        let mut buf = [0u8; 2048];
+        let mut burst = 0usize;
+
+        let wait = wait.max(Duration::from_millis(1));
+        if self.socket.set_read_timeout(Some(wait)).is_err() {
+            return self.ended(events);
+        }
+
+        while let Ok((n, source)) = self.socket.recv_from(&mut buf) {
+            if let Ok(contents) = buf[..n].try_into() {
+                let input = Input::Receive(
+                    Instant::now(),
+                    Receive {
+                        proto: Protocol::Udp,
+                        source,
+                        destination: self.local,
+                        contents,
+                    },
+                );
+                if self.rtc.handle_input(input).is_err() {
+                    return self.ended(events);
+                }
+            }
+            burst += 1;
+            if burst == 1 {
+                // Non-blocking for the rest of the burst, so a busy socket is
+                // drained in one call and an idle one costs one wait.
+                let _ = self.socket.set_nonblocking(true);
+            }
+            if burst >= 256 {
+                break;
+            }
+        }
+        if burst > 0 {
+            let _ = self.socket.set_nonblocking(false);
+        }
+
+        let now = Instant::now();
+        if self.rtc.handle_input(Input::Timeout(now)).is_err() {
+            return self.ended(events);
+        }
+        // ICE may have been down for long enough that this is a dead call rather
+        // than a blip; a re-offer is the caller's next step either way.
+        if let Some(since) = self.disconnected_at
+            && now.saturating_duration_since(since) > ICE_GRACE
+        {
+            return self.ended(events);
+        }
+
+        let next = loop {
+            match self.rtc.poll_output() {
+                Ok(Output::Timeout(t)) => break t,
+                Ok(Output::Transmit(t)) => {
+                    // A failed send is a datagram lost on the wire, which is
+                    // what ICE retransmission exists for; the session is not
+                    // over because one write failed.
+                    let _ = self.socket.send_to(&t.contents, t.destination);
+                }
+                Ok(Output::Event(event)) => {
+                    if !self.on_rtc(event, &mut events) {
+                        return self.ended(events);
+                    }
+                }
+                Err(_) => return self.ended(events),
+            }
+        };
+
+        Pump {
+            events,
+            next,
+            alive: true,
+        }
+    }
+
+    /// Ask one participant's publisher for a fresh keyframe.
+    ///
+    /// The local decoder needs this after a gap or a layer switch: the SFU gates
+    /// a route on a keyframe and forwards nothing until one arrives.
+    pub fn request_keyframe(&mut self, slot: usize) -> Result<(), String> {
+        let Some(s) = self.slots.get_mut(slot) else {
+            return Err(format!("no such slot: {slot}"));
+        };
+        let mid = s.video;
+        let mut writer = self
+            .rtc
+            .writer(mid)
+            .ok_or_else(|| format!("slot {slot} has no receiver yet"))?;
+        writer
+            .request_keyframe(None, KeyframeRequestKind::Pli)
+            .map_err(|e| format!("cannot request a keyframe on slot {slot}: {e:?}"))?;
+        s.stats.keyframe_requests += 1;
+        Ok(())
+    }
+
+    /// Tear the session down. Idempotent.
+    pub fn disconnect(&mut self) {
+        self.rtc.disconnect();
+        self.connected = false;
+    }
+
+    fn ended(&mut self, mut events: Vec<Event>) -> Pump {
+        self.connected = false;
+        events.push(Event::Disconnected);
+        Pump {
+            events,
+            next: Instant::now(),
+            alive: false,
+        }
+    }
+
+    /// Translate one str0m event. Returns false when the session is over.
+    fn on_rtc(&mut self, event: RtcEvent, out: &mut Vec<Event>) -> bool {
+        match event {
+            RtcEvent::Connected => {
+                self.connected = true;
+                self.disconnected_at = None;
+                out.push(Event::Connected);
+                true
+            }
+            RtcEvent::MediaData(data) => {
+                self.media(data, out);
+                true
+            }
+            // `Connected` is the event that says media may flow; this one says
+            // the path is down. str0m can come back from it, so the socket stays
+            // open and the caller is told the call is interrupted; `pump` ends
+            // the session once `ICE_GRACE` has passed without a recovery.
+            RtcEvent::IceConnectionStateChange(state) if state.is_disconnected() => {
+                self.connected = false;
+                self.disconnected_at = Some(Instant::now());
+                out.push(Event::Disconnected);
+                true
+            }
+            RtcEvent::IceConnectionStateChange(state) if state.is_connected() => {
+                self.connected = true;
+                self.disconnected_at = None;
+                out.push(Event::Connected);
+                true
+            }
+            _ => true,
+        }
+    }
+
+    /// One access unit: find its slot, count it, and hand it over.
+    fn media(&mut self, data: str0m::media::MediaData, out: &mut Vec<Event>) {
+        let (slot, kind) = match self.video.get(&data.mid) {
+            Some(&slot) => (slot, Kind::Video),
+            None => match self.audio.get(&data.mid) {
+                Some(&slot) => (slot, Kind::Audio),
+                // A mid the answer added that we did not offer. str0m does not
+                // produce these for our own offer, so this is a bug, not a
+                // network condition; dropping it silently beats guessing a slot.
+                None => return,
+            },
+        };
+
+        let keyframe = data.is_keyframe();
+        {
+            let stats = &mut self.slots[slot].stats;
+            stats.frames += 1;
+            stats.bytes += data.data.len() as u64;
+            if !data.contiguous {
+                stats.gaps += 1;
+            }
+        }
+
+        // Loss on video means the decoder has lost its reference and cannot use
+        // anything but a keyframe, so ask now — throttled, because a burst of
+        // losses would otherwise be a burst of PLIs. Audio is self-contained.
+        if kind == Kind::Video && !data.contiguous {
+            let now = data.network_time;
+            if now >= self.keyframe_due[slot] {
+                self.keyframe_due[slot] = now + KEYFRAME_INTERVAL;
+                let _ = self.request_keyframe(slot);
+            }
+        }
+
+        let rid = data.rid.map(|rid| {
+            let s: &str = &rid;
+            s.to_string()
+        });
+        out.push(Event::Media(Media {
+            slot,
+            kind,
+            rid,
+            keyframe,
+            contiguous: data.contiguous,
+            time: data.time,
+            network_time: data.network_time,
+            data: data.data,
+        }));
+    }
+}
+
+/// The address this machine would send from to reach `server`.
+///
+/// Connecting a UDP socket sends nothing; it only asks the kernel to resolve the
+/// route, after which `local_addr` names the interface address that route uses.
+/// That is the address the SFU must send to, and it is not knowable any other
+/// way in a client with no STUN: "the machine's IP" is a guess that is wrong on
+/// every machine with more than one interface.
+///
+/// `None` (the trait default) means loopback, which is correct for the tests and
+/// for a single-machine dev stack.
+fn local_ip_for(server: Option<SocketAddr>) -> Result<std::net::IpAddr, SessionError> {
+    let Some(server) = server else {
+        return Ok(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+    };
+    let probe = UdpSocket::bind("0.0.0.0:0").map_err(SessionError::Socket)?;
+    probe.connect(server).map_err(SessionError::Socket)?;
+    let addr = probe.local_addr().map_err(SessionError::Socket)?;
+    Ok(addr.ip())
+}
+
+/// A UDP socket sized for a call, not for a control channel.
+///
+/// 4 MB of receive buffer is the same figure the S5 subscriber used: at 25
+/// streams the kernel's 200 KB default is a fraction of one frame, and a dropped
+/// datagram costs a retransmission at best and a visible tile at worst.
+fn bind_socket() -> Result<UdpSocket, SessionError> {
+    let s = socket2::Socket::new(
+        socket2::Domain::IPV4,
+        socket2::Type::DGRAM,
+        Some(socket2::Protocol::UDP),
+    )
+    .map_err(SessionError::Socket)?;
+    s.set_recv_buffer_size(4 * 1024 * 1024)
+        .map_err(SessionError::Socket)?;
+    s.set_send_buffer_size(1024 * 1024)
+        .map_err(SessionError::Socket)?;
+    s.bind(&"0.0.0.0:0".parse::<SocketAddr>().expect("literal").into())
+        .map_err(SessionError::Socket)?;
+    Ok(UdpSocket::from(s))
+}
+
+/// Apply the server's answer to the pending offer.
+fn accept_answer(
+    rtc: &mut Rtc,
+    pending: SdpPendingOffer,
+    answer: serde_json::Value,
+) -> Result<(), SessionError> {
+    let answer: SdpAnswer = serde_json::from_value(answer)
+        .map_err(|e| SessionError::Answer(format!("not an SDP answer: {e}")))?;
+    rtc.sdp_api()
+        .accept_answer(pending, answer)
+        .map_err(|e| SessionError::Answer(format!("{e:?}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A signaller that answers with whatever it was given, so the parts of
+    /// `connect` that do not need a peer can be exercised.
+    struct Echo(serde_json::Value);
+
+    impl Signaller for Echo {
+        fn offer(
+            &self,
+            _sdp: serde_json::Value,
+            _wanted: &[String],
+        ) -> Result<serde_json::Value, String> {
+            Ok(self.0.clone())
+        }
+    }
+
+    #[test]
+    fn no_publishers_is_refused_before_a_socket_is_opened() {
+        let echo = Echo(serde_json::Value::Null);
+        let err = Subscriber::connect(&[], &echo).err().expect("refused");
+        assert!(matches!(err, SessionError::NoPublishers), "{err}");
+    }
+
+    #[test]
+    fn an_answer_that_is_not_an_answer_is_named_as_such() {
+        let echo = Echo(serde_json::json!({ "not": "an answer" }));
+        let err = Subscriber::connect(&["p1".to_string()], &echo)
+            .err()
+            .expect("refused");
+        assert!(matches!(err, SessionError::Answer(_)), "{err}");
+    }
+}
