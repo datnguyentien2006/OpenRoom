@@ -222,10 +222,11 @@ impl Subscriber {
         let mut change = rtc.sdp_api();
         let mut video = Vec::with_capacity(publishers.len());
         let mut audio = Vec::with_capacity(publishers.len());
-        // Video first, then audio, for every participant. The SFU counts the
-        // two kinds separately (`video_ords`/`audio_ords`), so this interleaving
-        // is legal — but offering it in one predictable order is what lets the
-        // slot map be built here without reading the answer's SDP back.
+        // Video first, then audio, for every participant. The order is the
+        // contract: the SFU binds each route from the k-th video (and k-th
+        // audio) m-line of this offer, and the slot map below indexes the same
+        // order — so both ends derive the same mapping without either reading
+        // the answer's SDP back.
         for _ in publishers {
             video.push(change.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None));
         }

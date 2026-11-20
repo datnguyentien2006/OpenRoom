@@ -251,7 +251,7 @@ async fn a_host_muted_publisher_audio_is_dropped_at_the_sfu() {
 
     let mut peers = vec![
         Peer::connect(&handle, "p1", Role::Pub, vec![]).await,
-        Peer::connect(&handle, "s1", Role::Sub, vec!["p1".into(), "p1".into()]).await,
+        Peer::connect(&handle, "s1", Role::Sub, vec!["p1".into()]).await,
     ];
     wait_connected(&mut peers, Duration::from_secs(10));
 
@@ -313,7 +313,7 @@ async fn releasing_the_gate_after_a_self_unmute_forwards_audio_again() {
 
     let mut peers = vec![
         Peer::connect(&handle, "p1", Role::Pub, vec![]).await,
-        Peer::connect(&handle, "s1", Role::Sub, vec!["p1".into(), "p1".into()]).await,
+        Peer::connect(&handle, "s1", Role::Sub, vec!["p1".into()]).await,
     ];
     wait_connected(&mut peers, Duration::from_secs(10));
 
@@ -391,7 +391,7 @@ async fn a_malformed_video_payload_costs_one_frame_not_the_session() {
 
     let mut peers = vec![
         Peer::connect(&handle, "p1", Role::Pub, vec![]).await,
-        Peer::connect(&handle, "s1", Role::Sub, vec!["p1".into(), "p1".into()]).await,
+        Peer::connect(&handle, "s1", Role::Sub, vec!["p1".into()]).await,
     ];
     wait_connected(&mut peers, Duration::from_secs(10));
 
@@ -455,7 +455,7 @@ async fn a_removed_publisher_session_is_torn_down_and_forwarding_stops() {
 
     let mut peers = vec![
         Peer::connect(&handle, "p1", Role::Pub, vec![]).await,
-        Peer::connect(&handle, "s1", Role::Sub, vec!["p1".into(), "p1".into()]).await,
+        Peer::connect(&handle, "s1", Role::Sub, vec!["p1".into()]).await,
     ];
     wait_connected(&mut peers, Duration::from_secs(10));
 
@@ -519,7 +519,7 @@ async fn a_session_that_keeps_sending_malformed_frames_is_disconnected() {
 
     let mut peers = vec![
         Peer::connect(&handle, "p1", Role::Pub, vec![]).await,
-        Peer::connect(&handle, "s1", Role::Sub, vec!["p1".into(), "p1".into()]).await,
+        Peer::connect(&handle, "s1", Role::Sub, vec!["p1".into()]).await,
     ];
     wait_connected(&mut peers, Duration::from_secs(10));
 
@@ -603,7 +603,7 @@ async fn malformed_payloads_and_packets_cost_at_most_the_frame() {
 
     let mut peers = vec![
         Peer::connect(&handle, "p1", Role::Pub, vec![]).await,
-        Peer::connect(&handle, "s1", Role::Sub, vec!["p1".into(), "p1".into()]).await,
+        Peer::connect(&handle, "s1", Role::Sub, vec!["p1".into()]).await,
     ];
     wait_connected(&mut peers, Duration::from_secs(10));
     // Let the media thread publish at least one stats snapshot before the
@@ -709,4 +709,58 @@ async fn malformed_payloads_and_packets_cost_at_most_the_frame() {
         "the publisher's audio stopped after the fuzz"
     );
     assert!(handle.stats().parse_errors > 0, "no payload was rejected");
+}
+
+/// An offer carrying `video` video and `audio` audio m-lines, for exercising the
+/// SFU's positional binding check directly (no HTTP in front of it).
+fn offer_with(video: usize, audio: usize) -> zoom_media::sfu::SdpOffer {
+    let mut rtc = Rtc::builder().build();
+    let addr: std::net::SocketAddr = "127.0.0.1:0".parse().unwrap();
+    rtc.add_local_candidate(Candidate::host(addr, "udp").expect("host candidate"));
+    let mut change = rtc.sdp_api();
+    for _ in 0..video {
+        change.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None);
+    }
+    for _ in 0..audio {
+        change.add_media(MediaKind::Audio, Direction::RecvOnly, None, None, None);
+    }
+    change.apply().expect("offer changes").0
+}
+
+/// The SFU binds a subscriber's wanted list to the offer's m-lines
+/// positionally, so an offer that does not carry exactly one video m-line per
+/// name (and 0 or one audio m-line per name) must be refused rather than bound
+/// to the wrong slots. `zoom-http` checks the count first; this proves the check
+/// also lives where the routes are built, so no other caller can bypass it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_subscriber_offer_that_does_not_match_its_wanted_list_is_refused() {
+    str0m::crypto::from_feature_flags().install_process_default();
+    let (handle, _port) = spawn_sfu();
+    let two = vec!["p1".to_string(), "p2".to_string()];
+
+    // One video m-line for two names: the second name has no slot to land on.
+    let err = handle
+        .accept(offer_with(1, 1), Role::Sub, "s1".into(), two.clone())
+        .await
+        .expect_err("an offer shorter than the wanted list was accepted");
+    assert!(
+        err.contains("video"),
+        "the refusal does not name the mismatch: {err}"
+    );
+
+    // Two video but only one audio: a partial audio set is not one per name.
+    let err = handle
+        .accept(offer_with(2, 1), Role::Sub, "s1".into(), two)
+        .await
+        .expect_err("a half-audio offer was accepted");
+    assert!(
+        err.contains("audio"),
+        "the refusal does not name the mismatch: {err}"
+    );
+
+    assert_eq!(
+        handle.stats().receiver_streams,
+        0,
+        "a refused offer left a session behind"
+    );
 }
