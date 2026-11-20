@@ -1,13 +1,16 @@
-//! Meeting: the 25-tile grid, fed synthetic frames.
+//! Meeting: the tile grid, fed synthetic frames or a live session.
 //!
-//! This is M1's half of the meeting. It has no socket, no roster and no remote
-//! video — M2 adds those — but it has the thing the milestone is measuring: a
-//! 5×5 grid of 640×360 pictures, regenerated at 30 fps. Since ADR-0024 the tile
-//! is a shader rather than an image: the decoder's I420 planes are uploaded as
-//! three textures and the colour matrix runs on the GPU. The header reports how
-//! many frames the grid has generated and what the last second of generation
-//! cost, so a stalled or expensive grid is visible on the screen the budget is
-//! measured on rather than only in the probe JSON.
+//! This is the meeting the milestone is measuring: a 5×5 grid of 640×360
+//! pictures at 30 fps. With no credential the tiles are synthetic — the frame
+//! budget is isolated from the codec, which is what the budget run needs. When
+//! the client holds a seat the media thread subscribes to the room and the tiles
+//! are the decoded H.264 pictures of the people actually in it. Since ADR-0024
+//! the tile is a shader rather than an image: the decoder's I420 planes are
+//! uploaded as three textures and the colour matrix runs on the GPU. The header
+//! reports the decode report and the governor's decision when a session is live,
+//! and the generation cost when it is not, so a stalled or expensive grid is
+//! visible on the screen the budget is measured on rather than only in the probe
+//! JSON.
 
 use iced::widget::{button, column, container, row, shader, text};
 use iced::{Alignment, Element, Length};
@@ -34,19 +37,36 @@ pub fn view<'a>(app: &'a App, tokens: Tokens) -> Element<'a, Message> {
         return frame(tokens, app, text(i18n::t(lang, K::GridTitle)).size(16));
     };
 
-    let header = column![
+    let live = meeting.live.is_some();
+    let mut header = column![
         text(i18n::t(lang, K::RoomStage))
             .size(12)
             .color(color(tokens.text_muted)),
-        text(i18n::t(lang, K::GridTitle)).size(22),
-        text(i18n::t(lang, K::GridNote))
-            .size(12)
-            .color(color(tokens.text_muted)),
+        text(i18n::t(
+            lang,
+            if live { K::GridLiveTitle } else { K::GridTitle }
+        ))
+        .size(22),
+        text(i18n::t(
+            lang,
+            if live { K::GridLiveNote } else { K::GridNote }
+        ))
+        .size(12)
+        .color(color(tokens.text_muted)),
         text(stats(meeting))
             .size(12)
             .color(color(tokens.text_muted)),
     ]
     .spacing(size::S2);
+    // The decode report is the milestone's own number, shown where the load is
+    // produced rather than only in a log.
+    if let Some(snapshot) = &meeting.stats {
+        header = header.push(
+            text(format!("{}", snapshot.report))
+                .size(11)
+                .color(color(tokens.text_muted)),
+        );
+    }
 
     let body = column![
         header,
@@ -60,21 +80,33 @@ pub fn view<'a>(app: &'a App, tokens: Tokens) -> Element<'a, Message> {
     frame(tokens, app, body)
 }
 
-/// The running numbers: how many frames the grid has generated and what the
-/// rolling mean generation cost is. Both come from the grid itself, so the
-/// screen cannot report a number the component did not produce.
+/// The running numbers. With a live session the media thread's own snapshot is
+/// the source — tiles, mix load and the governor's pressure — and without one the
+/// grid's generation cost is, exactly as M1 reported it. Both come from the
+/// component that produced them, so the screen cannot report a number nobody
+/// measured.
 fn stats(meeting: &Meeting) -> String {
-    format!(
-        "{} · {} · {:.1} ms",
-        meeting.fps,
-        meeting.grid.generated(),
-        meeting.grid.recent_mean_ms()
-    )
+    match &meeting.stats {
+        Some(s) => format!(
+            "{} · {} tiles · {:.2} cores · pressure {} · mix {}",
+            meeting.fps,
+            meeting.tile_count(),
+            s.load_cores,
+            s.pressure,
+            s.mix.frames_mixed,
+        ),
+        None => format!(
+            "{} · {} · {:.1} ms",
+            meeting.fps,
+            meeting.grid.generated(),
+            meeting.grid.recent_mean_ms()
+        ),
+    }
 }
 
 /// The stage: `COLUMNS` tiles per row, as many rows as the tile count needs.
 fn stage<'a>(tokens: Tokens, meeting: &'a Meeting) -> Element<'a, Message> {
-    let tiles = meeting.grid.tiles();
+    let tiles = meeting.tiles();
     let mut rows = column![]
         .spacing(size::S2)
         .width(Length::Fill)
@@ -165,8 +197,10 @@ mod tests {
             grid: Grid::new(30),
             fps: 30,
             name: "An".into(),
+            live: None,
+            stats: None,
         };
-        assert_eq!(meeting.grid.tiles().len(), TILES);
+        assert_eq!(meeting.tiles().len(), TILES);
         // The stats sentence is built from the grid and names its rate.
         let line = stats(&meeting);
         assert!(line.starts_with("30"), "{line}");

@@ -27,7 +27,7 @@ use std::time::Duration;
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use zoom_proto::api::{CreateRoom, Issued, JoinRoom, Mode};
+use zoom_proto::api::{CreateRoom, Issued, JoinRoom, Mode, Roster};
 
 use crate::join::JoinFailure;
 use crate::secret::Secret;
@@ -395,6 +395,20 @@ impl<T: Transport> Api<T> {
             &format!("/api/rooms/{}/join", encode_segment(room_id)),
             request,
         )
+    }
+
+    /// `GET /api/rooms/{id}/roster` — the seated members, for the subscriber's
+    /// offer list and for a client that reconnected.
+    ///
+    /// Authenticated: only a seated member may read the roster, so this is one
+    /// of the calls that presents the participant credential.
+    pub fn roster(&self, room_id: &str, token: &Secret) -> Result<Roster, ApiError> {
+        self.exchange(Request {
+            method: "GET",
+            path: format!("/api/rooms/{}/roster", encode_segment(room_id)),
+            body: None,
+            bearer: Some(token.expose().to_string()),
+        })
     }
 
     /// `POST /api/rooms/{id}/offer` — one media session's SDP exchange.

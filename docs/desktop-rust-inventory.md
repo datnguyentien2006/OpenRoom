@@ -55,10 +55,10 @@ is why the table is now measured.
 The licence above is read from the crate's own `Cargo.toml`
 (`license = "BSD-2-Clause"`), not from memory. The static archive is why the
 `ldd` list at the top of this file still looks the same on a machine that
-decodes: a static library adds no shared object. Note also that at this commit
-`zoom-desktop` does not call the decoder yet, so the linker drops it from the
-binary entirely — the table records what is in the *build*, and the binary
-catches up when the app decodes a frame.
+decodes: a static library adds no shared object. Since the meeting screen runs
+the receive pipeline (`zoom-desktop::media` → `zoom-client-media::pipeline`), the
+app calls `OpenH264::new` on the first video access unit, so the linker now keeps
+the decoder's objects in the binary instead of dropping them.
 
 ## Planned, with the decision milestone
 

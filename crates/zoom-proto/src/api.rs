@@ -104,6 +104,19 @@ pub struct RoomStateDto {
     pub mute_mode: String,
 }
 
+// -- roster ------------------------------------------------------------------
+
+/// `GET /api/rooms/{id}/roster` — the seated members and their roles.
+///
+/// A subscriber needs this before it can offer: it names, in order, the
+/// participants it wants media from, and the server answers one m-line per name.
+/// The entries are the WebSocket's own [`RosterEntry`](crate::ws::RosterEntry),
+/// so a reconnecting client and a live one describe a member identically.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Roster {
+    pub members: Vec<crate::ws::RosterEntry>,
+}
+
 // -- moderation --------------------------------------------------------------
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]

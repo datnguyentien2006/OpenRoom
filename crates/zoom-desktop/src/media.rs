@@ -1,0 +1,446 @@
+//! The meeting's media thread: subscribe, decode, mix — and publish what it did.
+//!
+//! This is the app-side half of M2's "one unit". It owns a thread that runs the
+//! whole receive pipeline ([`zoom_client_media::pipeline::Pipeline`]) against a
+//! real room, and it is driven exactly as the rest of the app is: commands in
+//! over a channel, events out over a channel that iced streams into the message
+//! queue, frames published through a shared buffer rather than as messages
+//! (25 tiles at 30 fps is 750 messages a second the UI does not need). The
+//! meeting screen reads the shared frames on its own frame clock and the stats
+//! snapshot whenever one arrives, so a stalled socket can never stall a frame.
+//!
+//! Three things are deliberate, and they mirror [`crate::net`]:
+//!
+//! - **No async runtime.** The thread blocks on a socket with a timeout; the
+//!   only future in the app is the channel that wakes iced (ADR-0023).
+//! - **Failure is a value.** A room the client cannot subscribe to, a base URL
+//!   the transport refuses, an empty roster — each becomes [`Event::Failed`]
+//!   with a sentence, shown to the user, rather than a panic on a worker thread.
+//! - **The thread exits when the meeting does.** Dropping the [`Handle`] closes
+//!   the command channel and the loop returns; there is no "stop" message to
+//!   forget, though [`Command::Stop`] exists so a leave is immediate rather than
+//!   at the next pump.
+//!
+//! The layer policy is *this thread's* job, not the screen's: the governor needs
+//! the measured CPU and the decoders, both of which live here. The screen sets a
+//! tile's priority and reads the policy's decision back out of the snapshot.
+
+use std::net::{SocketAddr, ToSocketAddrs};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use iced::futures::Stream;
+use iced::futures::channel::mpsc::{UnboundedReceiver, UnboundedSender};
+
+use zoom_client_core::http::{Api, OfferKind, TcpTransport};
+use zoom_client_core::secret::Secret;
+use zoom_client_media::frame::YuvFrame;
+use zoom_client_media::pipeline::{Pipeline, Stats};
+use zoom_client_media::policy::Priority;
+use zoom_client_media::session::{Signaller, Subscriber};
+
+/// The mixer's rate and width: what every Opus stream decodes to and what a
+/// speaker has. A device backend at M3 reports its own and the mixer resamples.
+const MIX_RATE: u32 = 48_000;
+const MIX_CHANNELS: u16 = 2;
+
+/// The decode budget the governor holds the app to, in cores (M2's default).
+const BUDGET_CORES: f32 = 1.0;
+
+/// How long between stats snapshots. Half a second is a UI cadence, not a
+/// measurement one: the probe measures per frame, the screen only has to look
+/// alive.
+const SNAPSHOT_EVERY: Duration = Duration::from_millis(500);
+
+/// How long the loop blocks on the socket before checking its commands. Short
+/// enough that a leave is prompt, long enough that an idle meeting is not a
+/// spin.
+const PUMP_WAIT: Duration = Duration::from_millis(20);
+
+/// How often the process's CPU is sampled for the governor.
+const LOAD_INTERVAL: Duration = Duration::from_millis(500);
+
+/// The base for live tiles' texture ids, so they can never collide with the
+/// synthetic grid's (which counts from one).
+const LIVE_ID_BASE: u64 = 1 << 40;
+
+/// Where the newest decoded picture for each slot lives, shared with the UI.
+///
+/// `(generation, frame)`: the generation is what tells the renderer the picture
+/// changed, exactly as the synthetic grid's frame index does, so one tile is not
+/// re-uploaded when only its neighbour moved.
+pub type Frames = Arc<Mutex<Vec<Option<(u64, Arc<YuvFrame>)>>>>;
+
+/// Everything the thread needs to start: the deployment, the room, who we are.
+pub struct Start {
+    /// The deployment's base URL (`http://host:port`).
+    pub base: String,
+    pub room: String,
+    /// This client's own participant id, so it does not subscribe to itself.
+    pub me: String,
+    pub token: Secret,
+}
+
+/// What the UI asks the media thread to do.
+///
+/// `Priority` and `Gain` are not constructed yet: the screen controls that would
+/// send them — a focused tile for the speaker, a per-participant volume — arrive
+/// with the speaker view and the device half (M3). They are handled in the loop
+/// below and the governor and mixer already act on them, so the seam exists and
+/// is exercised by the media crate's own tests.
+#[derive(Clone, Debug)]
+pub enum Command {
+    /// Leave now rather than at the next pump.
+    Stop,
+    /// This tile's stream is (or is no longer) the one the user is looking at.
+    #[allow(dead_code)]
+    Priority { slot: usize, priority: Priority },
+    /// This participant's level, `0.0` for mute.
+    #[allow(dead_code)]
+    Gain { slot: usize, gain: f32 },
+}
+
+/// What came back.
+#[derive(Clone, Debug)]
+pub enum Event {
+    /// Everything the screen shows about the media, as one value.
+    Snapshot(Box<Stats>),
+    /// The meeting could not be joined to the media at all, or the session is
+    /// over. Either way the sentence is for the user.
+    Failed(String),
+    /// The session ended cleanly (a leave, or the SFU dropped us).
+    Ended,
+}
+
+/// A cheap, shareable handle to the media thread, in the shape of
+/// [`crate::net::Handle`] so the two subscriptions are installed the same way.
+#[derive(Clone)]
+pub struct Handle {
+    commands: Sender<Command>,
+    events: Arc<Mutex<Option<UnboundedReceiver<Event>>>>,
+    frames: Frames,
+    id: u64,
+}
+
+impl std::fmt::Debug for Handle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("media::Handle").finish_non_exhaustive()
+    }
+}
+
+impl std::hash::Hash for Handle {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.id.hash(state);
+    }
+}
+
+impl Handle {
+    /// Start the media thread for `start`.
+    ///
+    /// This never fails: a thread that cannot reach the room reports
+    /// [`Event::Failed`] and exits, and the meeting screen shows the sentence
+    /// while the grid stays synthetic. A spawn failure is the only thing that
+    /// panics, and it means the OS could not give us a thread at all.
+    pub fn start(start: Start, slots: usize) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let (command_tx, command_rx) = mpsc::channel::<Command>();
+        let (event_tx, event_rx) = iced::futures::channel::mpsc::unbounded::<Event>();
+        let frames: Frames = Arc::new(Mutex::new(vec![None; slots]));
+
+        let thread_frames = Arc::clone(&frames);
+        std::thread::Builder::new()
+            .name("zr-media".into())
+            .spawn(move || run(start, command_rx, event_tx, thread_frames))
+            .expect("the media thread could not be started");
+
+        Self {
+            commands: command_tx,
+            events: Arc::new(Mutex::new(Some(event_rx))),
+            frames,
+            id: NEXT.fetch_add(1, Ordering::Relaxed),
+        }
+    }
+
+    /// The shared newest-frame-per-slot buffer. The UI clones this, not the
+    /// frames inside it.
+    pub fn frames(&self) -> Frames {
+        Arc::clone(&self.frames)
+    }
+
+    pub fn send(&self, command: Command) {
+        // A closed channel means the thread has exited, which a leave does on
+        // purpose; a command after that is not an error.
+        let _ = self.commands.send(command);
+    }
+
+    /// Take the event stream once, without iced. Same single-consumer rule as
+    /// [`crate::net::Handle::take_events`].
+    #[cfg(test)]
+    pub(crate) fn take_events(&self) -> Option<UnboundedReceiver<Event>> {
+        self.events.lock().expect("event receiver lock").take()
+    }
+}
+
+/// The subscription the app installs while a meeting is open.
+pub fn subscription(handle: &Handle) -> iced::Subscription<Event> {
+    iced::Subscription::run_with(handle.clone(), listen)
+}
+
+fn listen(handle: &Handle) -> impl Stream<Item = Event> + use<> {
+    crate::stream_once::take_or_spent(handle.events.lock().expect("event receiver lock").take())
+}
+
+/// The signaller the media thread uses: `zoom-client-core`'s typed HTTP client.
+///
+/// It lives here rather than in `zoom-client-media` because the media crate must
+/// not depend on `zoom-client-core` (ADR-0023, enforced by a layering test), and
+/// here rather than in the UI thread because the offer is a blocking call the UI
+/// must not make.
+struct Http {
+    api: Api<TcpTransport>,
+    room: String,
+    token: Secret,
+    /// Any address on the server, for the local-candidate route. The HTTP port
+    /// is enough — only the route matters, not the port.
+    server: Option<SocketAddr>,
+}
+
+impl Signaller for Http {
+    fn offer(
+        &self,
+        sdp: serde_json::Value,
+        wanted: &[String],
+    ) -> Result<serde_json::Value, String> {
+        self.api
+            .offer(&self.room, OfferKind::Sub, &sdp, Some(wanted), &self.token)
+            .map_err(|e| e.to_string())
+    }
+
+    fn server(&self) -> Option<SocketAddr> {
+        self.server
+    }
+}
+
+fn run(start: Start, commands: Receiver<Command>, events: UnboundedSender<Event>, frames: Frames) {
+    match run_inner(start, &commands, &events, &frames) {
+        Ok(()) => {}
+        Err(message) => {
+            let _ = events.unbounded_send(Event::Failed(message));
+        }
+    }
+    let _ = events.unbounded_send(Event::Ended);
+}
+
+fn run_inner(
+    start: Start,
+    commands: &Receiver<Command>,
+    events: &UnboundedSender<Event>,
+    frames: &Frames,
+) -> Result<(), String> {
+    // The token has exactly one owner: it moves into the signaller, which is the
+    // only thing that puts it on the wire. A copy would be a second place to leak
+    // from, which is why `Secret` is not `Clone`.
+    let Start {
+        base,
+        room,
+        me,
+        token,
+    } = start;
+
+    let transport = TcpTransport::parse(&base).map_err(|e| e.to_string())?;
+    let api = Api::new(transport);
+    let roster = api
+        .roster(&room, &token)
+        .map_err(|e| format!("cannot read the room's roster: {e}"))?;
+    // Everyone but us, in roster order. The order is the contract: the SFU
+    // answers one video m-line per name, in this order, and `slot` indexes it.
+    let publishers: Vec<String> = roster
+        .members
+        .iter()
+        .map(|m| m.participant_id.clone())
+        .filter(|id| *id != me)
+        .collect();
+    if publishers.is_empty() {
+        return Err("nobody else is in the room yet".to_string());
+    }
+
+    let signaller = Http {
+        api,
+        room,
+        token,
+        server: route(&base),
+    };
+    let subscriber = Subscriber::connect(&publishers, &signaller).map_err(|e| e.to_string())?;
+    let mut pipeline = Pipeline::new(subscriber, MIX_RATE, MIX_CHANNELS, BUDGET_CORES)
+        .map_err(|e| e.to_string())?;
+
+    // One slot per publisher, in offer order.
+    if let Ok(mut f) = frames.lock() {
+        f.clear();
+        f.resize(publishers.len(), None);
+    } else {
+        return Err("the frame buffer was poisoned".to_string());
+    }
+
+    let mut generation: u64 = 0;
+    let mut last_snapshot = Instant::now();
+    let mut last_load = Instant::now();
+    let mut last_cpu = cpu_ticks();
+
+    loop {
+        match commands.try_recv() {
+            Ok(Command::Stop) | Err(mpsc::TryRecvError::Disconnected) => return Ok(()),
+            Ok(Command::Priority { slot, priority }) => pipeline.set_priority(slot, priority),
+            Ok(Command::Gain { slot, gain }) => pipeline.set_gain(slot, gain),
+            Err(mpsc::TryRecvError::Empty) => {}
+        }
+
+        let step = pipeline.step(PUMP_WAIT);
+
+        if !step.frames.is_empty()
+            && let Ok(mut f) = frames.lock()
+        {
+            for (slot, frame) in step.frames {
+                generation += 1;
+                if let Some(cell) = f.get_mut(slot) {
+                    *cell = Some((generation, frame));
+                }
+            }
+        }
+
+        // Pull one device buffer's worth of the mix every loop, so the mixer's
+        // queues stay bounded and its stats mean something even with no device.
+        pipeline.mix_frames(MIX_RATE as usize / 50);
+
+        if !step.alive {
+            return Ok(());
+        }
+
+        // The governor: the app's own CPU, averaged over the interval, in cores.
+        let now = Instant::now();
+        if now.duration_since(last_load) >= LOAD_INTERVAL {
+            if let Some(ticks) = cpu_ticks()
+                && let Some(previous) = last_cpu
+            {
+                let dt = now.duration_since(last_load);
+                if dt.as_secs_f32() > 0.0 {
+                    // USER_HZ is 100 on every Linux this runs on; the constant is
+                    // stated rather than read with a libc call this crate avoids.
+                    let cores = (ticks.saturating_sub(previous)) as f32 / 100.0 / dt.as_secs_f32();
+                    pipeline.observe_load(cores, dt);
+                }
+            }
+            last_cpu = cpu_ticks();
+            last_load = now;
+        }
+
+        if now.duration_since(last_snapshot) >= SNAPSHOT_EVERY {
+            last_snapshot = now;
+            let stats = pipeline.stats();
+            tracing::debug!(report = %stats.report, pressure = stats.pressure, "media snapshot");
+            if events
+                .unbounded_send(Event::Snapshot(Box::new(stats)))
+                .is_err()
+            {
+                return Ok(());
+            }
+        }
+    }
+}
+
+/// `se.sum_exec_runtime` equivalents are not needed: the app's CPU budget is the
+/// whole process's, so `utime + stime` from `/proc/self/stat` is the right
+/// number. `None` on a host without `/proc` (Windows), where the governor has no
+/// measurement and therefore does nothing — the honest behaviour.
+fn cpu_ticks() -> Option<u64> {
+    let raw = std::fs::read_to_string("/proc/self/stat").ok()?;
+    let close = raw.rfind(')')?;
+    let fields: Vec<&str> = raw[close + 1..].split_whitespace().collect();
+    let utime: u64 = fields.get(11)?.parse().ok()?;
+    let stime: u64 = fields.get(12)?.parse().ok()?;
+    Some(utime + stime)
+}
+
+/// The server's address, from the base URL. Only the route is used, so the HTTP
+/// port is a fine stand-in for the SFU's UDP one.
+fn route(base: &str) -> Option<SocketAddr> {
+    let rest = base.strip_prefix("http://")?;
+    let authority = rest.split('/').next()?;
+    let hostport = if authority.contains(':') {
+        authority.to_string()
+    } else {
+        format!("{authority}:80")
+    };
+    hostport.to_socket_addrs().ok()?.next()
+}
+
+/// The texture id a live tile uses, so it cannot collide with the synthetic
+/// grid's ids (which count from one).
+pub fn live_id(slot: usize) -> u64 {
+    LIVE_ID_BASE + slot as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_route_comes_from_the_base_url_not_a_guess() {
+        assert_eq!(
+            route("http://127.0.0.1:8080"),
+            Some("127.0.0.1:8080".parse().unwrap())
+        );
+        // A base with a path prefix still routes by authority.
+        assert_eq!(
+            route("http://127.0.0.1:9000/zr"),
+            Some("127.0.0.1:9000".parse().unwrap())
+        );
+        // https is not a base this client speaks; no route, no candidate.
+        assert_eq!(route("https://meet.example"), None);
+    }
+
+    #[test]
+    fn live_and_synthetic_tile_ids_cannot_collide() {
+        // The synthetic grid allocates ids from one, incrementing; the live base
+        // is far above any count of grids that could ever run.
+        assert!(live_id(0) > 1_000_000);
+        assert_ne!(live_id(0), live_id(1));
+    }
+
+    #[test]
+    fn a_handle_that_cannot_start_still_reports_a_sentence() {
+        // The base URL is refused by the transport, so the thread reports
+        // `Failed` without ever opening a socket. This exercises the event
+        // plumbing without a server.
+        let handle = Handle::start(
+            Start {
+                base: "https://meet.example".to_string(),
+                room: "hop-1".to_string(),
+                me: "me".to_string(),
+                token: Secret::new("tok_test"),
+            },
+            0,
+        );
+        let mut events = handle.take_events().expect("first taker owns the stream");
+        let mut got = None;
+        let until = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < until && got.is_none() {
+            if let Ok(event) = events.try_recv() {
+                got = Some(event);
+            } else {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        match got {
+            Some(Event::Failed(message)) => {
+                assert!(
+                    message.contains("TLS") || message.contains("http"),
+                    "{message}"
+                )
+            }
+            other => panic!("expected a failure sentence, got {other:?}"),
+        }
+    }
+}

@@ -29,7 +29,8 @@ use zoom_client_media::session::{Event, Kind, SessionError, Signaller, Subscribe
 use zoom_client_media::synthetic::SyntheticSource;
 use zoom_client_media::{
     audio, audio::AudioDecoder, audio::OpusPure, audio::Pcm, decode::DecodePath, decode::OpenH264,
-    decode::VideoDecoder, frame::YuvFrame, report::DecodeReport,
+    decode::VideoDecoder, frame::YuvFrame, pipeline::Pipeline, policy::DecodeAction,
+    policy::Priority, report::DecodeReport,
 };
 use zoom_media::sfu::SdpOffer;
 use zoom_media::{Config, MediaHandle, Role};
@@ -621,4 +622,116 @@ impl Signaller for Unused {
     ) -> Result<serde_json::Value, String> {
         panic!("the signaller must not be reached");
     }
+}
+
+/// The whole M2 pipeline in one test: a real SFU, a real publisher, the
+/// session, the decoders, the mixer and the governor, driven exactly as the
+/// meeting screen drives them. This is the "one unit" the milestone asks for,
+/// and it is asserted end to end rather than piecewise.
+#[test]
+fn the_pipeline_turns_one_session_into_pictures_a_mix_and_a_policy_decision() {
+    let (handle, _addr) = spawn_sfu();
+    let signaller = Direct {
+        handle: handle.clone(),
+        label: "watcher".to_string(),
+    };
+    let mut publisher = Publisher::connect(&handle, "camera");
+    let subscriber = Subscriber::connect(&["camera".to_string()], &signaller).expect("session up");
+    let mut pipeline = Pipeline::new(subscriber, 48_000, 1, 1.0).expect("pipeline");
+    assert_eq!(pipeline.slots().len(), 1);
+    assert_eq!(pipeline.slots()[0].label, "camera");
+
+    // Connect: the pipeline owns the session now, so it pumps it; the publisher
+    // pumps itself. `connected` comes from the pipeline's own report.
+    let until = Instant::now() + Duration::from_secs(10);
+    let mut connected = false;
+    while Instant::now() < until && !(publisher.connected && connected) {
+        publisher.pump();
+        let step = pipeline.step(Duration::from_millis(2));
+        connected = step.connected;
+        assert!(step.alive, "the pipeline died while connecting");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(connected, "the pipeline never connected");
+
+    // A real picture and a real tone, driven through the pipeline.
+    let source = SyntheticSource::new(96, 64, 30, 0x0f0f);
+    let picture = source.frame_at(0);
+    let mut frames = 0u64;
+    let mut mixed = false;
+    let mut phase = 0usize;
+    let until = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < until && frames == 0 {
+        publisher.send_picture(&picture);
+        let block: Vec<f32> = (0..960)
+            .map(|i| {
+                (2.0 * std::f32::consts::PI * 440.0 * (phase + i) as f32 / 48_000.0).sin() * 0.5
+            })
+            .collect();
+        phase += 960;
+        publisher.send_audio(&block, 960);
+        publisher.pump();
+
+        let step = pipeline.step(Duration::from_millis(2));
+        frames += step.frames.len() as u64;
+        assert!(
+            step.frames.is_empty() || step.frames[0].0 == 0,
+            "wrong slot"
+        );
+
+        if !mixed && pipeline.stats().report.audio_frames() > 0 {
+            // The decoder pushed a packet into the mixer; one device buffer of
+            // it must not be silence.
+            let mix = pipeline.mix_frames(480);
+            assert!(
+                mix.iter().any(|s| s.abs() > 1e-4),
+                "the mixer produced silence from decoded audio"
+            );
+            mixed = true;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    let stats = pipeline.stats();
+    assert!(frames > 0, "no picture came out of the pipeline");
+    assert_eq!(
+        stats.report.video_frames(),
+        frames,
+        "the report's picture count is the pipeline's"
+    );
+    assert_eq!(stats.report.hardware_share(), 0.0);
+    assert!(stats.report.audio_frames() > 0, "no audio decoded");
+    assert!(mixed, "the mixer never saw a decoded packet");
+    assert_eq!(
+        stats.slots[0].action,
+        DecodeAction::Full,
+        "an idle policy decodes"
+    );
+
+    // Now the governor: demote the tile and hold the load over budget. The
+    // policy steps down to `Skip` and the pipeline stops decoding — the tile
+    // holds its last picture, which is the whole point of the degradation.
+    pipeline.set_priority(0, Priority::Hidden);
+    for _ in 0..8 {
+        pipeline.observe_load(9.0, Duration::from_secs(3));
+    }
+    assert_eq!(pipeline.stats().slots[0].action, DecodeAction::Skip);
+
+    let frames_before = pipeline.stats().report.video_frames();
+    let until = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < until {
+        publisher.send_picture(&picture);
+        publisher.pump();
+        let step = pipeline.step(Duration::from_millis(2));
+        assert!(step.frames.is_empty(), "a skipped tile decoded a picture");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let after = pipeline.stats();
+    assert_eq!(
+        after.report.video_frames(),
+        frames_before,
+        "the governor skipped but frames still decoded"
+    );
+    assert!(after.slots[0].skipped > 0, "the skip was not counted");
+    assert_eq!(after.pressure, 4, "the policy did not reach full pressure");
 }

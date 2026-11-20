@@ -32,9 +32,10 @@ use zoom_proto::api::{CreateRoom, Issued, JoinRoom, Mode, RoomIdRules};
 
 use crate::grid::Fps;
 use crate::i18n::{self, K, Lang};
+use crate::media;
 use crate::net;
 use crate::probe::{Probe, Screen as ProbeScreen};
-use crate::screens::{Meeting, Prejoin, Screen, Share, meeting, prejoin, share, welcome};
+use crate::screens::{Live, Meeting, Prejoin, Screen, Share, meeting, prejoin, share, welcome};
 use crate::theme;
 use crate::timer::Delay;
 use crate::{link, theme::Tokens};
@@ -221,24 +222,58 @@ impl App {
         self.screen = Screen::Share;
     }
 
-    /// Enter the meeting: build the grid and open its frame clock.
+    /// Enter the meeting: build the grid, open its frame clock, and — when this
+    /// client holds a seat — start the media thread that subscribes to everyone
+    /// else.
     fn enter_meeting(&mut self, name: &str) {
         let mut grid = crate::grid::Grid::new(MEETING_FPS);
         grid.open(MEETING_FPS);
+        let live = self.start_media();
         self.meeting = Some(Meeting {
             grid,
             fps: MEETING_FPS,
             name: name.to_string(),
+            live,
+            stats: None,
         });
         self.screen = Screen::Meeting;
         self.notice = None;
     }
 
+    /// The media thread, when there is a credential to subscribe with.
+    ///
+    /// `None` for a budget probe or any other path to the screen without a seat:
+    /// without a token there is no roster to read and nobody to offer to, so the
+    /// grid stays synthetic. The token is read out with `expose` and re-wrapped
+    /// because `Secret` is deliberately not `Clone`, and this is the sanctioned
+    /// shape of that: the media thread is the one thing that will put it on the
+    /// wire.
+    fn start_media(&self) -> Option<Live> {
+        let JoinPhase::Seated(seat) = &self.phase else {
+            return None;
+        };
+        let handle = media::Handle::start(
+            media::Start {
+                base: self.server.clone(),
+                room: seat.room_id.clone(),
+                me: seat.participant_id.clone(),
+                token: Secret::new(seat.token.expose()),
+            },
+            0,
+        );
+        let frames = handle.frames();
+        Some(Live { handle, frames })
+    }
+
     /// Leave the meeting and stop the frame clock. Dropping the ticker is what
-    /// stops the thread; there is no "stop" message to forget.
+    /// stops the thread; there is no "stop" message to forget. The media thread
+    /// is told first, so a leave does not wait for its next pump.
     fn leave_meeting(&mut self) {
         if let Some(meeting) = &mut self.meeting {
             meeting.grid.close();
+            if let Some(live) = &meeting.live {
+                live.handle.send(media::Command::Stop);
+            }
         }
         self.meeting = None;
         self.screen = Screen::Welcome;
@@ -262,6 +297,8 @@ impl App {
 pub enum Message {
     /// An answer from the signalling worker.
     Net(net::Event),
+    /// An event from the meeting's media thread.
+    Media(media::Event),
     /// One frame-clock tick from the grid's ticker.
     Tick,
     /// A presented frame, for the budget probe.
@@ -298,6 +335,7 @@ pub enum Message {
 pub fn update(app: &mut App, message: Message) -> Task<Message> {
     match message {
         Message::Net(event) => on_net(app, event),
+        Message::Media(event) => on_media(app, event),
         Message::Tick => {
             if let Some(probe) = &app.probe {
                 probe.ticked();
@@ -374,6 +412,9 @@ pub fn subscription(app: &App) -> Subscription<Message> {
     if let Some(handle) = &app.net {
         subs.push(net::subscription(handle).map(Message::Net));
     }
+    if let Some(live) = app.meeting.as_ref().and_then(|m| m.live.as_ref()) {
+        subs.push(media::subscription(&live.handle).map(Message::Media));
+    }
     if let Some(meeting) = &app.meeting
         && let Some(ticker) = meeting.grid.ticker()
     {
@@ -432,6 +473,45 @@ fn on_net(app: &mut App, event: net::Event) {
                 app.screen = Screen::Prejoin;
             }
         },
+    }
+}
+
+/// The media thread's answers.
+///
+/// The grid keeps drawing through all three outcomes. A snapshot is stored for
+/// the header; a failure becomes a banner carrying the thread's own sentence and
+/// drops the live handle so the `Ended` that follows is not a second notice; an
+/// ended session falls back to synthetic tiles with a banner saying so. Nothing
+/// here tears the meeting down — the user decides when to leave — because a
+/// screen whose media could not start is still a screen.
+fn on_media(app: &mut App, event: media::Event) {
+    match event {
+        media::Event::Snapshot(stats) => {
+            if let Some(meeting) = &mut app.meeting {
+                meeting.stats = Some(stats);
+            }
+        }
+        media::Event::Failed(message) => {
+            if let Some(meeting) = &mut app.meeting {
+                meeting.live = None;
+            }
+            app.notice = Some(Notice {
+                heading: i18n::t(app.lang, K::ErrMedia).to_string(),
+                detail: Some(message),
+                retryable: false,
+            });
+        }
+        media::Event::Ended => {
+            if let Some(meeting) = &mut app.meeting
+                && meeting.live.take().is_some()
+            {
+                app.notice = Some(Notice {
+                    heading: i18n::t(app.lang, K::ErrMedia).to_string(),
+                    detail: Some(i18n::t(app.lang, K::ErrMediaEnded).to_string()),
+                    retryable: false,
+                });
+            }
+        }
     }
 }
 

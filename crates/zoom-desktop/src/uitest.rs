@@ -102,6 +102,8 @@ fn the_meeting_screen_lays_out_the_grid() {
         grid: Grid::new(30),
         fps: 30,
         name: "An".into(),
+        live: None,
+        stats: None,
     });
     let mut ui = simulator(app::view(&app));
 

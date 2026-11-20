@@ -10,6 +10,7 @@
 //! - [`app`] — the model, the messages, the one `update`.
 //! - [`screens`] — welcome, share, pre-join, meeting; pure functions of the model.
 //! - [`net`] — the signalling worker thread and the channel it answers on.
+//! - [`media`] — the meeting's media thread: subscribe, decode, mix, publish.
 //! - [`grid`] — the 25-tile grid and its frame clock.
 //! - [`tile`] — one tile on the GPU: three I420 planes and a shader (ADR-0024).
 //! - [`theme`], [`style`] — the design tokens and the widget styles that spend them.
@@ -29,6 +30,7 @@ mod e2e;
 mod grid;
 mod i18n;
 mod link;
+mod media;
 mod net;
 mod probe;
 mod screens;
