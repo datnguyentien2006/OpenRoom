@@ -27,9 +27,13 @@ case "${1:-}" in
     cargo build --release -p zoom-desktop
     ;;
   run)
-    screen="${2:?usage: $0 run <screen> <probe-path> <timeout-s>}"
-    probe="${3:?usage: $0 run <screen> <probe-path> <timeout-s>}"
+    screen="${2:?usage: $0 run <screen> <probe-path> <timeout-s> [commit]}"
+    probe="${3:?usage: $0 run <screen> <probe-path> <timeout-s> [commit]}"
     limit="${4:-90}"
+    # WSL does not hand arbitrary Windows environment variables to the Linux
+    # process (only WSLENV's list crosses), so the commit travels as an argument
+    # rather than in the environment. Without it every raw file says "unknown".
+    commit="${5:-unknown}"
     if [ ! -x "$BIN" ]; then
       echo "desktop-budget-run: no release binary at $BIN" >&2
       exit 3
@@ -43,6 +47,7 @@ case "${1:-}" in
     # mood, so the harness asks for Vulkan explicitly; on a machine with a real
     # GPU that is what it would have chosen anyway.
     WGPU_BACKEND="${WGPU_BACKEND:-vulkan}" \
+      ZR_BUDGET_COMMIT="$commit" \
       ZR_BUDGET_PROBE="$probe" ZR_BUDGET_SCREEN="$screen" \
       timeout "$limit" "$BIN" >/dev/null 2>&1
     rc=$?

@@ -78,7 +78,9 @@ $commit = (& git rev-parse --short HEAD).Trim()
 # JSON lands in docs/perf/raw — the same trap the gate receipt documents.
 $treeDirty = @(& git status --porcelain -- crates Cargo.toml Cargo.lock).Count -gt 0
 $commitLabel = if ($treeDirty) { "$commit+dirty" } else { $commit }
-$env:ZR_BUDGET_COMMIT = $commitLabel
+# The label is passed to the runner as an argument, not through the
+# environment: WSL only crosses the variables listed in WSLENV, so an exported
+# ZR_BUDGET_COMMIT never reached the probe and every raw file said "unknown".
 
 Write-Host "commit: $commitLabel"
 Write-Host "screen: $Screen"
@@ -93,7 +95,7 @@ if ($LASTEXITCODE -ne 0) {
 # The app runs under WSLg; the probe is written inside WSL and read back here.
 # The run blocks until the app writes the probe and exits (or the timeout
 # fires), so a landed probe file is the only success signal worth trusting.
-$run = & wsl -d $Distro -- bash $runner run $Screen $probe $TimeoutSec 2>&1
+$run = & wsl -d $Distro -- bash $runner run $Screen $probe $TimeoutSec $commitLabel 2>&1
 if ($LASTEXITCODE -ne 0) {
     Write-Host ($run | Out-String)
     Write-Host "NO PROBE - no measurement, no verdict." -ForegroundColor Red
