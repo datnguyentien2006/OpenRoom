@@ -32,11 +32,21 @@
 //!   presented frame would spend most of itself on the empty grid: for a meeting
 //!   run the clock starts when the first snapshot lands, i.e. when the session
 //!   is connected and the pipeline is running.
+//! - **per-thread CPU** is `/proc/self/task/*/stat` (`utime + stime`) read once
+//!   when the window opens and once when it closes, grouped by thread name. The
+//!   window CPU says how much the process spent; this says which thread spent
+//!   it. It exists because a meeting run published two CPU numbers that
+//!   disagreed: the governor's `load_cores` is the *last* half-second sample,
+//!   while `cpu_pct.meeting` is the *mean* over two minutes, so a window whose
+//!   cost was front-loaded reads low in the first and high in the second. Only
+//!   the breakdown can say which thread made the mean, and it is reported for
+//!   the screens that already report a window CPU.
 //!
 //! On a non-Linux host `/proc` does not exist. The frame and CPU numbers are
 //! then omitted from the JSON, which the script reports as MISSING — the honest
 //! outcome, rather than a zero that looks like a pass.
 
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -133,6 +143,9 @@ struct Shared {
     frame_cpu_ms: Vec<f32>,
     last_cpu_ns: Option<u64>,
     cpu_ticks_at_start: Option<u64>,
+    /// Every live thread's CPU at the window's start, so the report can name
+    /// the threads the window's CPU went to.
+    threads_at_start: Option<BTreeMap<u32, ThreadCpu>>,
     rss_max_kb: u64,
     /// Set when `/proc` is not readable, so the writer can omit the numbers
     /// instead of writing zeros.
@@ -305,6 +318,7 @@ impl Probe {
         if ready && shared.first_frame_ms.is_some() && shared.window_started.is_none() {
             shared.window_started = Some(Instant::now());
             shared.cpu_ticks_at_start = cpu_ticks();
+            shared.threads_at_start = thread_cpu();
             // Start the per-frame CPU clock here, so the first tick's delta is
             // a frame's work rather than the startup's.
             shared.last_cpu_ns = cpu_ns();
@@ -400,6 +414,7 @@ fn report(meta: &Sampler, state: &Shared) -> serde_json::Value {
     );
 
     let mut cpu = serde_json::Map::new();
+    let mut cpu_threads = serde_json::Map::new();
     if let Some(key) = meta.screen.cpu_key()
         && let (Some(start_ticks), Some(started)) = (state.cpu_ticks_at_start, state.window_started)
     {
@@ -410,9 +425,29 @@ fn report(meta: &Sampler, state: &Shared) -> serde_json::Value {
             // USER_HZ is 100 on every Linux this runs on; reading the file's own
             // value would need `sysconf`, i.e. a libc call this crate does not
             // make. The constant is stated here rather than assumed silently.
-            let ticks = end_ticks.saturating_sub(start_ticks) as f64;
-            let pct = (ticks / 100.0) / elapsed * 100.0;
+            let ticks = end_ticks.saturating_sub(start_ticks);
+            let pct = (ticks as f64 / 100.0) / elapsed * 100.0;
             cpu.insert(key.into(), round(pct as f32).into());
+
+            // The same window, split by thread. A thread that exited mid-window
+            // cannot be matched to its start row, so its ticks land in `other`
+            // rather than vanishing: the rows plus `other` are the window CPU.
+            if let (Some(start), Some(end)) = (state.threads_at_start.as_ref(), thread_cpu()) {
+                let (rows, other) = thread_rows(start, &end, ticks, elapsed);
+                let list: Vec<serde_json::Value> = rows
+                    .into_iter()
+                    .map(|(name, count, pct)| {
+                        serde_json::json!({
+                            "name": name,
+                            "threads": count,
+                            "pct": round(pct as f32),
+                        })
+                    })
+                    .collect();
+                cpu_threads.insert("window_s".into(), round(meta.window_s).into());
+                cpu_threads.insert("threads".into(), list.into());
+                cpu_threads.insert("other_pct".into(), round(other as f32).into());
+            }
         }
     }
 
@@ -438,6 +473,13 @@ fn report(meta: &Sampler, state: &Shared) -> serde_json::Value {
         "tiles": meta.tiles,
         "window_s": round(meta.window_s),
     });
+    // Which threads spent the window's CPU. Absent on a host without `/proc`
+    // and for a screen with no window CPU, rather than present and empty.
+    if !cpu_threads.is_empty()
+        && let Some(object) = report.as_object_mut()
+    {
+        object.insert("cpu_threads".into(), cpu_threads.into());
+    }
     // A meeting run publishes what the pipeline did. Absent (rather than an
     // empty object) when the media thread never reported, so a missing
     // measurement cannot read as a measurement of nothing.
@@ -501,6 +543,120 @@ fn parse_stat_ticks(raw: &str) -> Option<u64> {
     let utime: u64 = fields.get(11)?.parse().ok()?;
     let stime: u64 = fields.get(12)?.parse().ok()?;
     Some(utime + stime)
+}
+
+/// One live thread's CPU, as `/proc/self/task` reports it.
+struct ThreadCpu {
+    /// `comm`, or `main` for the thread that called `main`. Linux truncates
+    /// `comm` to 15 bytes, so this is a label, not a unique key.
+    name: String,
+    /// `utime + stime`, in clock ticks.
+    ticks: u64,
+}
+
+/// Every live thread's CPU. `None` when `/proc/self/task` is unreadable, which
+/// is what a non-Linux host looks like here.
+fn thread_cpu() -> Option<BTreeMap<u32, ThreadCpu>> {
+    let pid = std::process::id();
+    let mut threads = BTreeMap::new();
+    for entry in std::fs::read_dir("/proc/self/task").ok()? {
+        let Ok(entry) = entry else { continue };
+        let Some(tid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|raw| raw.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        // A thread can exit between `readdir` and the reads below. That is a
+        // thread that is no longer running, not an error: it simply has no row.
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/self/task/{tid}/stat")) else {
+            continue;
+        };
+        let Some(ticks) = parse_stat_ticks(&stat) else {
+            continue;
+        };
+        let name = if tid == pid {
+            // The main thread's `comm` is the process name, i.e. the binary's:
+            // `main` is the label that reads correctly next to the workers.
+            "main".to_string()
+        } else {
+            std::fs::read_to_string(format!("/proc/self/task/{tid}/comm"))
+                .map(|raw| raw.trim().to_string())
+                .unwrap_or_default()
+        };
+        let name = if name.is_empty() {
+            format!("tid-{tid}")
+        } else {
+            name
+        };
+        threads.insert(tid, ThreadCpu { name, ticks });
+    }
+    Some(threads)
+}
+
+/// The name with its instance suffix removed, so identical workers read as one
+/// row: `llvmpipe-0` → `llvmpipe`, `zr-tick-12` → `zr-tick`, `worker3` →
+/// `worker`. A name with no digits is its own group.
+fn fold_instance(name: &str) -> &str {
+    let without_digits = name.trim_end_matches(|c: char| c.is_ascii_digit());
+    if without_digits.len() == name.len() {
+        return name;
+    }
+    let folded = without_digits.strip_suffix('-').unwrap_or(without_digits);
+    if folded.is_empty() { name } else { folded }
+}
+
+/// The window's CPU by thread: `(name, thread count, pct)` sorted by `pct`
+/// descending, plus the share no live thread accounts for.
+///
+/// `process_ticks` is the process's own delta over the same window, so
+/// `sum(rows) + other` is that window's CPU. A thread that exited mid-window
+/// has no end row and its ticks land in `other`; so does any tick the two scans
+/// disagree about. Reporting the pair together is what keeps the rows from
+/// looking like the whole process when they are not.
+fn thread_rows(
+    start: &BTreeMap<u32, ThreadCpu>,
+    end: &BTreeMap<u32, ThreadCpu>,
+    process_ticks: u64,
+    elapsed_s: f64,
+) -> (Vec<(String, usize, f64)>, f64) {
+    let mut groups: BTreeMap<String, Vec<(String, f64)>> = BTreeMap::new();
+    let mut accounted: u64 = 0;
+    for (tid, after) in end {
+        // A thread born during the window has no start row; its whole CPU was
+        // spent inside the window, so counting from zero is correct.
+        let before = start.get(tid).map_or(0, |row| row.ticks);
+        let delta = after.ticks.saturating_sub(before);
+        accounted += delta;
+        let pct = (delta as f64 / 100.0) / elapsed_s * 100.0;
+        groups
+            .entry(fold_instance(&after.name).to_string())
+            .or_default()
+            .push((after.name.clone(), pct));
+    }
+
+    let mut rows: Vec<(String, usize, f64)> = groups
+        .into_iter()
+        .map(|(folded, members)| {
+            // A single thread keeps its own name: `worker0` reads better than
+            // `worker` when there is only one of them.
+            let label = if members.len() == 1 {
+                members[0].0.clone()
+            } else {
+                folded
+            };
+            let pct = members.iter().map(|(_, pct)| pct).sum();
+            (label, members.len(), pct)
+        })
+        .collect();
+    // Equal shares fall back to the map's name order, so two runs of the same
+    // build do not swap rows.
+    rows.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal));
+
+    let other_ticks = process_ticks.saturating_sub(accounted);
+    let other = (other_ticks as f64 / 100.0) / elapsed_s * 100.0;
+    (rows, other)
 }
 
 fn rss_kb() -> Option<u64> {
@@ -627,6 +783,104 @@ mod tests {
         let raw = "1234 (zoom (desk) top) S 1 2 3 4 5 6 7 8 9 10 111 222 13 14";
         assert_eq!(parse_stat_ticks(raw), Some(333));
         assert_eq!(parse_stat_ticks("garbage"), None);
+    }
+
+    #[test]
+    fn an_instance_suffix_is_folded_but_a_bare_name_is_not() {
+        assert_eq!(fold_instance("llvmpipe-0"), "llvmpipe");
+        assert_eq!(fold_instance("zr-tick-12"), "zr-tick");
+        assert_eq!(fold_instance("worker3"), "worker");
+        assert_eq!(fold_instance("zr-media"), "zr-media");
+        assert_eq!(fold_instance("main"), "main");
+        // A name that is only digits has no stem to fold to, so it stays.
+        assert_eq!(fold_instance("42"), "42");
+    }
+
+    #[test]
+    fn the_thread_rows_add_up_to_the_process_cpu() {
+        let mut start = BTreeMap::new();
+        let mut end = BTreeMap::new();
+        // Four render workers at 25 ticks each, plus the media thread at 10.
+        for tid in 1..=4u32 {
+            start.insert(
+                tid,
+                ThreadCpu {
+                    name: format!("llvmpipe-{tid}"),
+                    ticks: 100,
+                },
+            );
+            end.insert(
+                tid,
+                ThreadCpu {
+                    name: format!("llvmpipe-{tid}"),
+                    ticks: 125,
+                },
+            );
+        }
+        start.insert(
+            9,
+            ThreadCpu {
+                name: "zr-media".into(),
+                ticks: 500,
+            },
+        );
+        end.insert(
+            9,
+            ThreadCpu {
+                name: "zr-media".into(),
+                ticks: 510,
+            },
+        );
+
+        // 120 ticks over two seconds: 60 % of one core, of which the rows
+        // account for 55 and `other` for the remaining 5.
+        let (rows, other) = thread_rows(&start, &end, 120, 2.0);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].0, "llvmpipe");
+        assert_eq!(rows[0].1, 4, "four workers are one row");
+        assert!((rows[0].2 - 50.0).abs() < 1e-9);
+        assert_eq!(rows[1].0, "zr-media");
+        assert_eq!(rows[1].1, 1, "a lone thread keeps its own name");
+        assert!((rows[1].2 - 5.0).abs() < 1e-9);
+        assert!((other - 5.0).abs() < 1e-9);
+        let total: f64 = rows.iter().map(|row| row.2).sum::<f64>() + other;
+        assert!(
+            (total - 60.0).abs() < 1e-9,
+            "rows + other is the window CPU"
+        );
+    }
+
+    #[test]
+    fn an_exited_thread_lands_in_other_instead_of_vanishing() {
+        // A thread that was running at the start is gone by the end, so there
+        // is no end row to attribute its ticks to; the process still spent them.
+        let mut start = BTreeMap::new();
+        start.insert(
+            3,
+            ThreadCpu {
+                name: "zr-room".into(),
+                ticks: 1_000,
+            },
+        );
+        let (rows, other) = thread_rows(&start, &BTreeMap::new(), 50, 2.0);
+        assert!(rows.is_empty());
+        assert!((other - 25.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_thread_born_inside_the_window_counts_from_zero() {
+        let mut end = BTreeMap::new();
+        end.insert(
+            7,
+            ThreadCpu {
+                name: "zr-delay-1".into(),
+                ticks: 40,
+            },
+        );
+        let (rows, other) = thread_rows(&BTreeMap::new(), &end, 40, 2.0);
+        assert_eq!(rows.len(), 1);
+        assert!((rows[0].2 - 20.0).abs() < 1e-9);
+        assert!(other.abs() < 1e-9);
     }
 
     #[test]

@@ -24,6 +24,16 @@ decodes H.264 in software and rasterises on lavapipe, where the browser's
 0.82 cores came from hardware decode on an Intel UHD. The runs are in
 [M2 results: the live meeting](#m2-results-the-live-meeting).
 
+**Then measured, and the miss attributed:** the probe splits a window's CPU by
+thread, and four 120 s runs agree to within a point — **79 % of it is the
+software rasteriser** (16 llvmpipe threads), **14 % the media thread** that
+decodes 19 video and 19 audio streams and mixes them, 4 % iced's loop, 2.5 %
+unnamed iced/wgpu threads. The miss is therefore the renderer this host has in
+place of a GPU, not the receive path; and because the governor reads the *whole
+process's* CPU against a one-core budget, ~0.84 of that core is spent by the
+rasteriser before decode, which is why `pressure` never recovered. See
+[Where the CPU goes](#where-the-cpu-goes-the-process-split-by-thread).
+
 **Machine:** WSL2 Ubuntu 24.04 on Windows 11, i7-13620H (16 vCPU), 10 GB RAM,
 WSLg `wayland-0`, **no GPU for wgpu**: Vulkan is lavapipe (LLVM JIT) and GL is
 Zink, so every pixel in this file was rasterised on the CPU. Release profile,
@@ -301,12 +311,70 @@ reacted to agrees with the probe's independently measured `cpu_pct.meeting`
 run that decoded the most: **45 087** video frames against 3 906–12 612, over
 eleven times the smallest run's work at half its CPU. It is also the one run where
 the governor stayed at `pressure = 0` (it saw 0.16 cores) and where the two CPU
-readings — the media thread's own average and the process's `utime + stime` —
-disagree (0.16 vs 0.56). This file does not explain the spread and will not invent
-a mechanism to close it. What it records is the caveat the grid section already
-carries: this machine runs on 8 physical cores shared with a Windows host it
-cannot see or quiet, and here, as there, a run measures the moment as much as the
-code. The miss stands on the five that agree.
+readings disagree (0.16 vs 0.56). The two are not the same measurement: `load` is
+the governor's **last half-second sample** (`LayerPolicy::observe` stores the
+interval's measurement as `self.load`), while `cpu_pct.meeting` is the **mean over
+the whole window**. A window that is busy early and quiet in its final half-second
+reads high in one and low in the other, and neither number is wrong. The section
+below is the breakdown that says which thread spent the window; the run itself
+predates it, so nothing here attributes that run's 55.9 % after the fact. What
+stands is the caveat the grid section already carries: this machine runs on 8
+physical cores shared with a Windows host it cannot see or quiet, and a run
+measures the moment as much as the code. The miss stands on the five that agree.
+
+### Where the CPU goes: the process split by thread
+
+The open question above is *which* thread spends the meeting's CPU. The probe now
+answers it: it reads `/proc/self/task/*/stat` (`utime + stime`) when the window
+opens and again when it closes, groups the threads by name and publishes the
+result as `cpu_threads`. Two 120 s runs, one at a time, at the same load as the
+table above, commit `9f9c83d+dirty` (the probe change is in that binary):
+
+| Raw file (`desktop-budget-2026-11-20T…`) | `cpu_pct.meeting` | `llvmpipe` (16 threads) | `zr-media` | `main` (iced) | unnamed iced/wgpu (33) | `other` |
+|---|---|---|---|---|---|---|
+| `17-18-16` | 105.64 % | **83.49** (79.0 %) | 14.93 (14.1 %) | 4.18 | 2.54 | 0.21 |
+| `17-20-33` | 105.92 % | **83.73** (79.1 %) | 14.91 (14.1 %) | 4.17 | 2.59 | 0.22 |
+
+Two more runs at the same settings were not archived and read the same shape —
+105.39 % with 84.69 llvmpipe / 13.31 media, and 105.48 % with 83.16 / 14.91 — so
+the split is stable across four windows. The rows plus `other` equal
+`cpu_pct.meeting` to within 0.01 point in every one of them, which is what makes
+the rest of this section readable:
+
+- **Four fifths of a meeting's CPU on this host is the software rasteriser.** 16
+  llvmpipe threads spend 83.2–84.7 % of one core painting the window. The frame
+  cost agrees: 1.97–2.03 ms p95, 0 % over budget, ~30 presents a second. This is
+  the term the M1 section predicted ("the rasteriser it left out is still CPU
+  work on this machine") and it is not a media cost at all. On a hardware GPU
+  this term is what the 0.82-core browser baseline gave to the UHD and its
+  compositor.
+- **Decode and the mix are one seventh.** `zr-media` — the thread that pumps the
+  session, decodes 19 H.264 and 19 Opus streams and runs the mixer — is
+  13.3–14.9 %. That is the number the milestone's "CPU against `client-load.md`"
+  is really about, and it is the smallest large cost in the window.
+- **iced's event loop is 4 %** (`main`) and the threads that never call
+  `set_name` — 33 of them, inheriting the binary's `comm` — are 2.5 % together.
+  Nothing else is above 0.2 %.
+- **The two readings that disagreed measure different intervals**, which is the
+  mechanism behind the 0.16 vs 0.56 spread: in these four runs the governor's
+  final sample read 0.945, 0.96, 1.0 and 1.256 cores against window means of
+  105.4–105.9 %. The two agree when the closing half-second is typical of the
+  window and disagree when it is not, which is what a last-sample measure does.
+  That is a difference of measurement, not of code, and it is why the probe
+  reports both.
+
+One consequence is worth naming, because it is a product decision this file does
+not make. **The governor's input is the whole process's CPU** (`media.rs` reads
+`/proc/self/stat`) against a one-core budget, so on this host the rasteriser
+spends ~0.84 of that core before the first frame is decoded: `pressure` sat at 2
+in both archived runs, every tile at `Throttle`, and decode was held to ~14
+frames a second per slot while the screen still presented 30 fps at 2 ms. The
+policy is therefore throttling the thing it *can* throttle rather than the thing
+that costs. On a machine with a GPU the conflation is harmless, because the
+rasteriser term is near zero; here it means the 1-core budget and the 0.82-core
+bar are not being compared like for like. Whether "the app's CPU budget" should
+mean the process or the receive pipeline is a decision for the operator, and this
+file records the measurement rather than making it.
 
 ## Probe contract
 
@@ -318,11 +386,23 @@ The app writes one JSON object when `ZR_BUDGET_PROBE` names a path:
   "startup_ms": {"process_to_iced_init": 0, "iced_init_to_first_frame": 0, "total": 0},
   "rss_kb": {"welcome_max": 0},
   "cpu_pct": {"welcome_idle": 0.0},
+  "cpu_threads": {"window_s": 30, "other_pct": 0.0, "threads": [{"name": "main", "threads": 1, "pct": 0.0}]},
   "frames": {"count": 0, "p95_ms": 0.0, "over_budget": 0, "window_s": 60},
   "screen": "welcome|share|prejoin|grid|meeting",
   "machine": "...", "tiles": 25, "window_s": 60
 }
 ```
+
+`cpu_threads` is the same window split by thread: `/proc/self/task/*/stat`
+(`utime + stime`) read at both ends of the window, grouped by `comm`, sorted by
+share descending. Instance suffixes are folded so identical workers share a row
+(`llvmpipe-0`…`llvmpipe-15` → `llvmpipe`, `threads: 16`) and a group of one keeps
+its own name; the thread that called `main` is labelled `main` rather than the
+binary's name, and threads that never set one inherit the binary's `comm`. The
+rows plus `other_pct` are the window's CPU, so a thread that exited mid-window
+lands in `other` instead of vanishing. It is published for the screens that
+report a window CPU (`welcome`, `meeting`) and is absent, not empty, on a host
+without `/proc`.
 
 A `meeting` run adds one key, `media` — the media thread's last `Stats`
 snapshot — and does not open its window until that snapshot first arrives:
