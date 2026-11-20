@@ -1,0 +1,21 @@
+﻿{
+  "commit": "fa79b9f",
+  "cpu_pct": {
+    "welcome_idle": 0.26
+  },
+  "frames": {},
+  "machine": "linux-x86_64",
+  "profile": "release",
+  "rss_kb": {
+    "welcome_max": 132772
+  },
+  "screen": "welcome",
+  "startup_ms": {
+    "iced_init_to_first_frame": 276.48,
+    "process_to_iced_init": 6.66,
+    "total": 283.14
+  },
+  "tiles": 25,
+  "window_s": 30.0
+}
+

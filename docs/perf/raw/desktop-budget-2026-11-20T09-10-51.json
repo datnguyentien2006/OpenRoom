@@ -1,0 +1,24 @@
+﻿{
+  "commit": "fa79b9f",
+  "cpu_pct": {},
+  "frames": {
+    "count": 1805,
+    "over_budget": 0.66,
+    "p95_ms": 12.73,
+    "window_s": 60.0
+  },
+  "machine": "linux-x86_64",
+  "profile": "release",
+  "rss_kb": {
+    "grid_max": 550472
+  },
+  "screen": "grid",
+  "startup_ms": {
+    "iced_init_to_first_frame": 66.61,
+    "process_to_iced_init": 2.67,
+    "total": 69.28
+  },
+  "tiles": 25,
+  "window_s": 60.0
+}
+
