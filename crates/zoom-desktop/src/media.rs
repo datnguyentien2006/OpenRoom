@@ -39,6 +39,7 @@ use zoom_client_core::secret::Secret;
 use zoom_client_media::frame::YuvFrame;
 use zoom_client_media::pipeline::{Pipeline, Stats};
 use zoom_client_media::policy::Priority;
+use zoom_client_media::seat::Seat;
 use zoom_client_media::session::{Signaller, Subscriber};
 
 /// The mixer's rate and width: what every Opus stream decodes to and what a
@@ -194,10 +195,12 @@ fn listen(handle: &Handle) -> impl Stream<Item = Event> + use<> {
 
 /// The signaller the media thread uses: `zoom-client-core`'s typed HTTP client.
 ///
-/// It lives here rather than in `zoom-client-media` because the media crate must
-/// not depend on `zoom-client-core` (ADR-0023, enforced by a layering test), and
-/// here rather than in the UI thread because the offer is a blocking call the UI
-/// must not make.
+/// It lives in the app rather than in `zoom-client-media` because it is the
+/// app's token and the app's transport policy: the media crate learns the SDP
+/// through the `Signaller` seam and never reads the credential itself for the
+/// offer (the room socket reads it once, in `seat`), and the offer is a blocking
+/// call the UI thread must not make — so the app owns the client and hands the
+/// media thread only the seam.
 struct Http {
     api: Api<TcpTransport>,
     room: String,
@@ -251,6 +254,12 @@ fn run_inner(
 
     let transport = TcpTransport::parse(&base).map_err(|e| e.to_string())?;
     let api = Api::new(transport);
+
+    // The room socket is the seat: `POST /join` only minted a ticket, and until
+    // this socket attaches the roster and every offer are refused with 403.
+    // Held for the life of the meeting; dropping it leaves the room.
+    let seat = Seat::open(&base, &room, &token).map_err(|e| e.to_string())?;
+
     let roster = api
         .roster(&room, &token)
         .map_err(|e| format!("cannot read the room's roster: {e}"))?;
@@ -295,6 +304,14 @@ fn run_inner(
             Ok(Command::Priority { slot, priority }) => pipeline.set_priority(slot, priority),
             Ok(Command::Gain { slot, gain }) => pipeline.set_gain(slot, gain),
             Err(mpsc::TryRecvError::Empty) => {}
+        }
+
+        // The seat is the membership. If the server closed the room socket —
+        // the meeting ended, or a host removed this member — there is nobody
+        // left to receive from and every later call would be refused, so the
+        // meeting is over; the screen shows the session-ended notice.
+        if !seat.is_alive() {
+            return Ok(());
         }
 
         let step = pipeline.step(PUMP_WAIT);

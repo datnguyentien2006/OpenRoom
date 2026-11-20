@@ -7,6 +7,15 @@ publish = false
 description = "The desktop client's media half: frame formats, capture/playback traits, and - from M2 - str0m and the codec backends behind those traits."
 
 [dependencies]
+# The protocol half of the client: the room-ID rules and the path encoding the
+# room socket needs, and the credential newtype that keeps a token out of a log.
+# ADR-0023 rule 3 draws this arrow ("only through the wire types"); `Signaller`
+# still returns raw JSON so the SDP seam stays free of core's HTTP client.
+zoom-client-core = { workspace = true }
+# The wire contract. `src/seat.rs` reads the handshake's subprotocol names from
+# here — the same constants the server's adapter answers with, so the two ends
+# of one handshake cannot drift apart.
+zoom-proto = { workspace = true }
 # str0m is the WebRTC stack, the same one the SFU answers with, so both sides of
 # the offer/answer are written against one implementation of ICE/DTLS/SRTP.
 # `openssl` is the provider the server already links; using the same one means a
@@ -27,6 +36,10 @@ openh264 = { workspace = true }
 # link (libopus). BSD-3, the same class as libopus's own licence. See
 # `src/audio.rs` for why this and not `audiopus`.
 opus-pure = { workspace = true }
+# The room's signalling socket (M2). Blocking, like everything else in the
+# client: `src/seat.rs`. It is what makes a joined credential a seated member —
+# the roster and every offer are refused with 403 until the socket is up.
+tungstenite = { workspace = true }
 
 [dev-dependencies]
 # Tests run the client against the *real* SFU over loopback UDP, not a mock: the
