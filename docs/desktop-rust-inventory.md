@@ -64,12 +64,17 @@ catches up when the app decodes a frame.
 
 | Library | Licence | Why | Rust alternative considered | When |
 |---|---|---|---|---|
-| `libopus` (via `audiopus`) | BSD-3 | Opus decode/encode for the meeting audio | no mature pure-Rust Opus decoder; re-check before linking | M2 |
 | `libva` (VA-API) | MIT | hardware decode on Linux | — (it *is* the hardware path) | M2 |
 | Media Foundation (OS) | Windows component | hardware decode/encode on Windows | — | M2 |
 | `v4l2` (kernel UAPI) | kernel headers, syscalls only | camera capture on Linux | `nokhwa` wraps the same ioctls | M3 |
 | `webrtc-audio-processing` (AEC3) | BSD-3 | echo cancellation | SpeexDSP (BSD-3, weaker); no AEC + push-to-talk; decision is an ADR at M3 | M3 |
 | OS trust store (via `rustls-native-certs`) | OS | system roots for TLS | pin one CA and ignore the system — rejected: breaks every real deployment | M1 |
+
+## Decided against linking
+
+| Library | Licence | Why it was planned | The re-check, and what was chosen instead |
+|---|---|---|---|
+| `libopus` (via `audiopus`) | BSD-3 | Opus decode/encode for the meeting audio | The M0 note was "no mature pure-Rust Opus decoder; re-check before linking" — and the re-check found one. `opus-pure` 0.2.3 is a complete Opus codec (SILK, CELT, hybrid; every frame size and rate) in Rust: no C, no `build.rs`, no FFI, and an **empty** `[dependencies]`, so it adds no system package and no `pkg-config` step. Licence BSD-3-Clause, read from the crate's own `Cargo.toml` — the same class as libopus's, so §"no GPL" is unaffected. It holds itself byte-exact against libopus 1.6.1 where the format allows by its own tests; the price is decode speed (0.84–1.02× libopus by its own measurement), which the M2 gate will check rather than assume. Decided in [ADR-0025](adr/0025-opus-in-rust-not-libopus.md) |
 
 ## Unmaintained crates in the tree, and what we decided
 

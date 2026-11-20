@@ -27,7 +27,10 @@ use str0m::{Candidate, Event as RtcEvent, Input, Output, Rtc};
 
 use zoom_client_media::session::{Event, Kind, SessionError, Signaller, Subscriber};
 use zoom_client_media::synthetic::SyntheticSource;
-use zoom_client_media::{decode::OpenH264, decode::VideoDecoder, frame::YuvFrame};
+use zoom_client_media::{
+    audio, audio::AudioDecoder, audio::OpusPure, audio::Pcm, decode::OpenH264,
+    decode::VideoDecoder, frame::YuvFrame,
+};
 use zoom_media::sfu::SdpOffer;
 use zoom_media::{Config, MediaHandle, Role};
 
@@ -98,14 +101,18 @@ struct Publisher {
     sock: UdpSocket,
     local: SocketAddr,
     video: Mid,
+    audio: Mid,
     connected: bool,
     keyframe_requests: u64,
     /// Present so the coded test can send a real picture. A fresh IDR is forced
     /// per frame, so the encoder's rate control and reference frames never enter
     /// the assertions.
     encoder: openh264::encoder::Encoder,
-    /// MediaTime source, 30 fps of wallclock.
+    /// The video MediaTime source, 30 fps of wallclock.
     seq: u64,
+    /// The audio encoder and its own MediaTime source (20 ms packets).
+    audio_encoder: opus_pure::OpusEncoder,
+    audio_seq: u64,
 }
 
 impl Publisher {
@@ -129,8 +136,8 @@ impl Publisher {
             Some(simulcast),
         );
         // The audio m-line exists so the offer is the shape every participant
-        // sends; these tests do not assert on audio.
-        let _audio = change.add_media(
+        // sends; the coded test sends a real Opus tone on it.
+        let audio = change.add_media(
             MediaKind::Audio,
             Direction::SendOnly,
             Some(format!("{label}-a")),
@@ -151,10 +158,18 @@ impl Publisher {
             sock,
             local,
             video,
+            audio,
             connected: false,
             keyframe_requests: 0,
             encoder: openh264::encoder::Encoder::new().expect("encoder"),
             seq: 0,
+            audio_encoder: opus_pure::OpusEncoder::new(
+                zoom_client_media::audio::OPUS_RATE as i32,
+                1,
+                opus_pure::Application::Audio,
+            )
+            .expect("audio encoder"),
+            audio_seq: 0,
         }
     }
 
@@ -236,6 +251,30 @@ impl Publisher {
         let _ = writer
             .rid(Rid::from(RID_Q))
             .write(pt, Instant::now(), time, bitstream.to_vec());
+    }
+
+    /// Encode and send one Opus packet: `frames` samples per channel of mono
+    /// `f32`. A real codec, so the audio test proves the SFU's audio relay and
+    /// the client's decoder agree, not only that bytes moved.
+    fn send_audio(&mut self, samples: &[f32], frames: usize) {
+        let Some(writer) = self.rtc.writer(self.audio) else {
+            return;
+        };
+        let Some(pt) = writer
+            .payload_params()
+            .find(|p| p.spec().codec == Codec::Opus)
+            .map(|p| p.pt())
+        else {
+            return;
+        };
+        let mut packet = vec![0u8; opus_pure::MAX_PACKET_BYTES];
+        let Ok(n) = self.audio_encoder.encode(samples, frames, &mut packet) else {
+            return;
+        };
+        // 20 ms on the 48 kHz audio clock, str0m's conversion from wallclock.
+        let time: MediaTime = Duration::from_millis(self.audio_seq * 20).into();
+        self.audio_seq += 1;
+        let _ = writer.write(pt, Instant::now(), time, packet[..n].to_vec());
     }
 }
 
@@ -486,6 +525,64 @@ fn what_the_sfu_forwards_decodes_into_the_publishers_picture() {
         left.abs_diff(right) > 40,
         "the horizontal structure did not survive: left {left}, right {right}"
     );
+}
+
+#[test]
+fn what_the_sfu_forwards_decodes_into_the_publishers_tone() {
+    let (handle, _addr) = spawn_sfu();
+    let signaller = Direct {
+        handle: handle.clone(),
+        label: "listener".to_string(),
+    };
+    let mut publisher = Publisher::connect(&handle, "speaker");
+    let mut subscriber =
+        Subscriber::connect(&["speaker".to_string()], &signaller).expect("session up");
+    connect_both(&mut publisher, &mut subscriber);
+
+    // A 440 Hz tone on the publisher, decoded back on the client. The crossings
+    // survive the codec where sample equality would not (Opus is lossy and
+    // delays by its lookahead), and they fail a decoder that returned silence.
+    let mut decoder = OpusPure::new(audio::OPUS_RATE, 1).expect("decoder");
+    let mut pcm = Pcm::new(audio::OPUS_RATE, 1);
+
+    let mut phase = 0usize;
+    let mut decoded: Vec<f32> = Vec::new();
+    let want = audio::OPUS_RATE as usize / 5; // 200 ms
+    let until = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < until && decoded.len() < want {
+        let block: Vec<f32> = (0..960)
+            .map(|i| {
+                (2.0 * std::f32::consts::PI * 440.0 * (phase + i) as f32 / 48_000.0).sin() * 0.5
+            })
+            .collect();
+        phase += 960;
+        publisher.send_audio(&block, 960);
+        publisher.pump();
+        for event in subscriber.pump(Duration::from_millis(2)).events {
+            let Event::Media(m) = event else { continue };
+            if m.kind != Kind::Audio {
+                continue;
+            }
+            if let Ok(frames) = decoder.decode(&m.data, &mut pcm) {
+                decoded.extend_from_slice(&pcm.samples[..frames]);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    assert!(!decoded.is_empty(), "no audio reached the client");
+    let seconds = decoded.len() as f32 / audio::OPUS_RATE as f32;
+    let got = decoded
+        .windows(2)
+        .filter(|w| (w[0] < 0.0) != (w[1] < 0.0))
+        .count() as f32;
+    let expected = 2.0 * 440.0 * seconds;
+    assert!(
+        (got - expected).abs() / expected < 0.25,
+        "the tone did not survive the relay: {got} crossings over {seconds}s, expected {expected}"
+    );
+    let rms = (decoded.iter().map(|s| s * s).sum::<f32>() / decoded.len() as f32).sqrt();
+    assert!(rms > 0.1, "decoded audio is near-silent: rms {rms}");
 }
 
 #[test]

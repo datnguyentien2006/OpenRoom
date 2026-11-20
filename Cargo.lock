@@ -2563,6 +2563,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "opus-pure"
+version = "0.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5afacd236411dddcc284983066ef66b27e306e53ce4de85cd745b3da9be8a0be"
+
+[[package]]
 name = "orbclient"
 version = "0.3.55"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5057,6 +5063,7 @@ name = "zoom-client-media"
 version = "0.1.0"
 dependencies = [
  "openh264",
+ "opus-pure",
  "serde_json",
  "socket2 0.5.10",
  "str0m",

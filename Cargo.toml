@@ -80,6 +80,11 @@ str0m = { version = "0.15", default-features = false }
 # `openh264-sys2` - the only C in the client, and the reason the inventory
 # records its licence. Pure-Rust H.264 decoders are still incomplete.
 openh264 = "0.9"
+# Opus decode (M2). Pure Rust, so nothing to find at build time and cross-builds
+# anywhere: no `pkg-config`, no system package, no entry in the native
+# inventory. Chosen over `audiopus`/libopus for exactly that reason; the trade
+# is a few percent of decode speed, and `src/audio.rs` records it.
+opus-pure = "0.2"
 argon2 = "0.5"
 getrandom = "0.3"
 toml = "0.9"
