@@ -33,6 +33,11 @@ pub struct Tokens {
     pub border_strong: [u8; 3],
     pub border_dark: [u8; 3],
     pub accent: [u8; 3],
+    /// The filled button's hover fill. Not in `design.md`'s token table but in
+    /// its source (`web/src/styles/base.css`): `--accent-hover`. Ink on ink
+    /// cannot express hover by going *lighter* only in one mode, so it is its
+    /// own value rather than a blend of `accent` and `on_accent`.
+    pub accent_hover: [u8; 3],
     pub on_accent: [u8; 3],
     pub stage: [u8; 3],
     pub tile_bg: [u8; 3],
@@ -60,6 +65,7 @@ pub const LIGHT: Tokens = Tokens {
     border_strong: [0xbd, 0xbd, 0xbd],
     border_dark: [0x00, 0x00, 0x00],
     accent: [0x00, 0x00, 0x00],
+    accent_hover: [0x22, 0x22, 0x22],
     on_accent: [0xff, 0xff, 0xff],
     stage: [0x00, 0x00, 0x00],
     tile_bg: [0x09, 0x09, 0x0b],
@@ -82,6 +88,7 @@ pub const DARK: Tokens = Tokens {
     border_strong: [0x3f, 0x3f, 0x46],
     border_dark: [0xff, 0xff, 0xff],
     accent: [0xff, 0xff, 0xff],
+    accent_hover: [0xe4, 0xe4, 0xe7],
     on_accent: [0x00, 0x00, 0x00],
     stage: [0x00, 0x00, 0x00],
     tile_bg: [0x11, 0x11, 0x13],
@@ -148,15 +155,15 @@ impl Tokens {
 }
 
 /// The mode the app starts in. The design's default is light, and the operator's
-/// prototypes are light; the settings toggle that switches this is M1 work. The
-/// constant exists so the dark table is a live choice, not dead data.
-const PREFERRED_MODE: Mode = Mode::Light;
+/// prototypes are light; the top bar's switch flips `App::dark`, and this is the
+/// value it starts from.
+pub const PREFERRED_MODE: Mode = Mode::Light;
 
-pub fn current() -> Tokens {
-    match PREFERRED_MODE {
-        Mode::Light => LIGHT,
-        Mode::Dark => DARK,
-    }
+/// The table for a mode. The app holds a bool (`App::dark`) rather than a
+/// `Mode`, so a screen never reaches for a global: the tokens it draws with are
+/// an argument, which is what makes a snapshot test able to pin both modes.
+pub fn tokens(dark: bool) -> Tokens {
+    if dark { DARK } else { LIGHT }
 }
 
 #[cfg(test)]

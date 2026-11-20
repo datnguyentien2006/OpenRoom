@@ -1,0 +1,848 @@
+//! The model, the messages, and the one place either changes.
+//!
+//! iced's Model-Update-View, taken literally: [`App`] is the whole state,
+//! [`update`] is the only function that mutates it, [`view`] is a pure function
+//! of it. A screen under [`crate::screens`] draws and returns messages; it never
+//! touches a socket and never changes state, so "one model, one update" stays a
+//! fact about the code rather than a rule someone remembers.
+//!
+//! Three things about the model are deliberate:
+//!
+//! - **The credential is not here.** A join attempt lives in
+//!   [`JoinPhase`]; once it succeeds, the seat (and the [`Secret`] token) is the
+//!   only thing that holds it, and nothing in this file prints it.
+//! - **The network is a thread, not a future.** [`net::Handle`] posts commands
+//!   and answers arrive as [`Message::Net`]; the UI never waits on a socket.
+//! - **Every screen is reachable from `Screen`.** A probe run jumps straight to
+//!   the screen it is measuring, so `scripts/desktop-budget.ps1` measures the
+//!   real screen without a script driving the UI.
+
+use std::time::{Duration, Instant};
+
+use iced::keyboard::{self, Key, key::Named};
+use iced::widget::operation;
+use iced::widget::qr_code;
+use iced::{Element, Subscription, Task};
+
+use zoom_client_core::http::ApiError;
+use zoom_client_core::join::{JoinFailure, JoinPhase, Role, Seated};
+use zoom_client_core::roomid::{self, RoomIdError};
+use zoom_client_core::secret::Secret;
+use zoom_proto::api::{CreateRoom, Issued, JoinRoom, Mode, RoomIdRules};
+
+use crate::grid::Fps;
+use crate::i18n::{self, K, Lang};
+use crate::net;
+use crate::probe::{Probe, Screen as ProbeScreen};
+use crate::screens::{Meeting, Prejoin, Screen, Share, meeting, prejoin, share, welcome};
+use crate::theme;
+use crate::timer::Delay;
+use crate::{link, theme::Tokens};
+
+/// Where the client is pointed when nothing says otherwise. A dev deployment is
+/// `zoomd` on the loopback interface; `ZR_SERVER` overrides it.
+pub const DEFAULT_SERVER: &str = "http://localhost:8080";
+
+/// The frame rate the grid is fed when the meeting screen opens. The product's
+/// target (ADR-0020) and the rate the budget is stated at.
+pub const MEETING_FPS: Fps = 30;
+
+/// The room-ID rules assumed before `GET /api/mode` answers. They are the web
+/// client's defaults (`web/src/screens/welcome.ts`), and the server is still the
+/// authority: these only decide what the form says while the user types.
+const DEFAULT_RULES: RoomIdRules = RoomIdRules {
+    min_len: 4,
+    max_len: 64,
+    require_all_classes: false,
+};
+
+/// How long a copy button says "Copied" before it says "Copy" again.
+const COPY_FEEDBACK: Duration = Duration::from_secs(2);
+
+/// A refusal or failure, ready to show. The heading is already localised — a
+/// sentence with numbers in it (`err.roomIdLen`) cannot be a bare `K`, so the
+/// construction site fills it and the banner just draws the string.
+#[derive(Debug)]
+pub struct Notice {
+    pub heading: String,
+    pub detail: Option<String>,
+    /// A retry button is offered only when retrying could change the answer.
+    pub retryable: bool,
+}
+
+/// What the client knows about the deployment it is talking to.
+pub enum ModeState {
+    /// The `GET /api/mode` call is in flight or has not been made.
+    Loading,
+    Ready(Mode),
+    /// The call failed. The form keeps working against the default rules and the
+    /// server still gets the last word when a button is pressed. The reason is
+    /// not kept here: it is already the [`Notice`] on screen, and a second copy
+    /// would be a second thing to keep in step.
+    Failed,
+}
+
+/// Which of the three copyable things a button copies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CopyKind {
+    Link,
+    Room,
+    Passcode,
+}
+
+/// The whole application state.
+pub struct App {
+    pub lang: Lang,
+    pub dark: bool,
+    pub server: String,
+    /// `None` when the deployment the app was pointed at is one this client
+    /// cannot speak (an `https://` base in M1, a malformed one). The reason is
+    /// shown instead of failing on every button.
+    pub net: Option<net::Handle>,
+    pub mode: ModeState,
+    pub screen: Screen,
+    pub form: welcome::Form,
+    pub share: Option<Share>,
+    pub prejoin: Prejoin,
+    pub meeting: Option<Meeting>,
+    pub phase: JoinPhase,
+    pub notice: Option<Notice>,
+    /// The copy button whose label is currently "Copied", and the clock that
+    /// puts it back.
+    pub copy: Option<(CopyKind, Delay)>,
+    /// `Some` only in a budget run; `None` in every normal launch.
+    pub probe: Option<Probe>,
+}
+
+impl App {
+    /// Build the model. `process_start` is stamped in `main` so the probe's
+    /// startup number is the process's own, not `wsl.exe`'s.
+    pub fn new(process_start: Instant) -> Self {
+        let wanted = std::env::var("ZR_SERVER").unwrap_or_else(|_| DEFAULT_SERVER.to_string());
+        let (net, server, boot_notice) = match net::Handle::spawn(&wanted) {
+            Ok(handle) => {
+                let server = handle.base().to_string();
+                (Some(handle), server, None)
+            }
+            Err(error) => (
+                None,
+                wanted,
+                Some(Notice {
+                    heading: i18n::t(Lang::Vi, K::ErrNetwork).to_string(),
+                    detail: Some(error.to_string()),
+                    retryable: false,
+                }),
+            ),
+        };
+
+        let mut form = welcome::Form::default();
+        if let Some((room, passcode)) = invitation_arg() {
+            form.join_room = room;
+            form.join_passcode = passcode;
+        }
+
+        let mut app = Self {
+            lang: Lang::Vi,
+            dark: theme::PREFERRED_MODE == theme::Mode::Dark,
+            server,
+            net,
+            mode: ModeState::Loading,
+            screen: Screen::Welcome,
+            form,
+            share: None,
+            prejoin: Prejoin::default(),
+            meeting: None,
+            phase: JoinPhase::Idle,
+            notice: boot_notice,
+            copy: None,
+            probe: None,
+        };
+
+        app.probe = Probe::from_env(process_start, Instant::now());
+        if let Some(probe) = &app.probe {
+            app.present_for_probe(probe.screen());
+        }
+        if let Some(handle) = &app.net {
+            handle.send(net::Command::Mode);
+        }
+        app
+    }
+
+    /// The deployment's room-ID rules, or the defaults until it has answered.
+    pub fn rules(&self) -> &RoomIdRules {
+        match &self.mode {
+            ModeState::Ready(mode) => &mode.room_id,
+            _ => &DEFAULT_RULES,
+        }
+    }
+
+    /// The window title, in the app's language.
+    pub fn title(&self) -> String {
+        i18n::t(self.lang, K::AppTitle).to_string()
+    }
+
+    /// The iced theme, derived from the token table (see `theme.rs`).
+    pub fn theme(&self) -> iced::Theme {
+        theme::tokens(self.dark).theme()
+    }
+
+    /// Jump straight to the screen a budget run is measuring, so the script sees
+    /// the real screen without driving the UI. Called once, at boot.
+    fn present_for_probe(&mut self, screen: ProbeScreen) {
+        match screen {
+            ProbeScreen::Welcome => {}
+            ProbeScreen::Share => self.open_share("DEMO-1234", "", "Probe"),
+            ProbeScreen::Prejoin => {
+                self.prejoin = Prejoin {
+                    room: "DEMO-1234".into(),
+                    passcode: String::new(),
+                    mic: true,
+                    cam: true,
+                };
+                self.screen = Screen::Prejoin;
+            }
+            ProbeScreen::Grid => self.enter_meeting("Probe"),
+        }
+    }
+
+    /// Show the share screen for a room the client now holds a seat in.
+    fn open_share(&mut self, room: &str, passcode: &str, name: &str) {
+        let link = link::invitation(&self.server, room, passcode);
+        // Encoding can fail only for input larger than a QR code can hold; the
+        // screen then shows the link without a code rather than a wrong one.
+        let qr = qr_code::Data::new(link.as_bytes()).ok();
+        self.share = Some(Share {
+            room: room.to_string(),
+            passcode: passcode.to_string(),
+            link,
+            qr,
+        });
+        self.form.name = name.to_string();
+        self.screen = Screen::Share;
+    }
+
+    /// Enter the meeting: build the grid and open its frame clock.
+    fn enter_meeting(&mut self, name: &str) {
+        let mut grid = crate::grid::Grid::new(MEETING_FPS);
+        grid.open(MEETING_FPS);
+        self.meeting = Some(Meeting {
+            grid,
+            fps: MEETING_FPS,
+            name: name.to_string(),
+        });
+        self.screen = Screen::Meeting;
+        self.notice = None;
+    }
+
+    /// Leave the meeting and stop the frame clock. Dropping the ticker is what
+    /// stops the thread; there is no "stop" message to forget.
+    fn leave_meeting(&mut self) {
+        if let Some(meeting) = &mut self.meeting {
+            meeting.grid.close();
+        }
+        self.meeting = None;
+        self.screen = Screen::Welcome;
+        self.phase = JoinPhase::Idle;
+        self.notice = None;
+        self.copy = None;
+    }
+
+    /// Re-check the deployment after a failed `GET /api/mode`.
+    fn reload_mode(&mut self) {
+        if let Some(handle) = &self.net {
+            self.mode = ModeState::Loading;
+            handle.send(net::Command::Mode);
+        }
+    }
+}
+
+/// Every interaction the app understands. A screen returns one of these; it
+/// never mutates the model itself.
+#[derive(Clone, Debug)]
+pub enum Message {
+    /// An answer from the signalling worker.
+    Net(net::Event),
+    /// One frame-clock tick from the grid's ticker.
+    Tick,
+    /// A presented frame, for the budget probe.
+    Presented(Instant),
+    /// A key press, for the two navigation shortcuts (Esc).
+    Key(keyboard::Event),
+
+    ToggleLanguage,
+    ToggleTheme,
+    DismissError,
+
+    WelcomeName(String),
+    WelcomeRoom(String),
+    WelcomePasscode(String),
+    WelcomeJoinRoom(String),
+    WelcomeJoinPasscode(String),
+    WelcomeRandom,
+    WelcomeCreate,
+    WelcomeJoin,
+
+    ShareCopy(CopyKind),
+    CopyExpired,
+    ShareEnter,
+    ShareDone,
+
+    PrejoinMic(bool),
+    PrejoinCam(bool),
+    PrejoinJoin,
+    PrejoinBack,
+
+    LeaveMeeting,
+}
+
+pub fn update(app: &mut App, message: Message) -> Task<Message> {
+    match message {
+        Message::Net(event) => on_net(app, event),
+        Message::Tick => {
+            if let Some(probe) = &app.probe {
+                probe.ticked();
+            }
+            if let Some(meeting) = &mut app.meeting {
+                meeting.grid.tick();
+            }
+        }
+        Message::Presented(at) => {
+            if let Some(probe) = &app.probe {
+                probe.presented(at);
+            }
+        }
+        Message::Key(event) => return on_key(app, event),
+
+        Message::ToggleLanguage => app.lang = app.lang.toggle(),
+        Message::ToggleTheme => app.dark = !app.dark,
+        Message::DismissError => {
+            app.notice = None;
+            if matches!(app.mode, ModeState::Failed) {
+                app.reload_mode();
+            }
+        }
+
+        Message::WelcomeName(value) => app.form.name = value,
+        Message::WelcomeRoom(value) => app.form.room = value,
+        Message::WelcomePasscode(value) => app.form.passcode = value,
+        Message::WelcomeJoinRoom(value) => app.form.join_room = value,
+        Message::WelcomeJoinPasscode(value) => app.form.join_passcode = value,
+        Message::WelcomeRandom => app.form.room = welcome::random_room_id(),
+        Message::WelcomeCreate => create(app),
+        Message::WelcomeJoin => to_prejoin(app),
+
+        Message::ShareCopy(kind) => return copy(app, kind),
+        Message::CopyExpired => app.copy = None,
+        Message::ShareEnter => {
+            let name = app.form.name.trim().to_string();
+            app.enter_meeting(&name);
+        }
+        Message::ShareDone => {
+            app.share = None;
+            app.screen = Screen::Welcome;
+            app.phase = JoinPhase::Idle;
+            app.notice = None;
+        }
+
+        Message::PrejoinMic(on) => app.prejoin.mic = on,
+        Message::PrejoinCam(on) => app.prejoin.cam = on,
+        Message::PrejoinJoin => join_now(app),
+        Message::PrejoinBack => {
+            app.screen = Screen::Welcome;
+            app.notice = None;
+            app.phase = JoinPhase::Idle;
+        }
+
+        Message::LeaveMeeting => app.leave_meeting(),
+    }
+    Task::none()
+}
+
+pub fn view(app: &App) -> Element<'_, Message> {
+    let tokens: Tokens = theme::tokens(app.dark);
+    match app.screen {
+        Screen::Welcome => welcome::view(app, tokens),
+        Screen::Share => share::view(app, tokens),
+        Screen::Prejoin => prejoin::view(app, tokens),
+        Screen::Meeting => meeting::view(app, tokens),
+    }
+}
+
+pub fn subscription(app: &App) -> Subscription<Message> {
+    let mut subs = Vec::new();
+
+    if let Some(handle) = &app.net {
+        subs.push(net::subscription(handle).map(Message::Net));
+    }
+    if let Some(meeting) = &app.meeting
+        && let Some(ticker) = meeting.grid.ticker()
+    {
+        // The tick's timestamp is not needed: the grid counts its own frames,
+        // and the probe reads the wall clock when a frame is presented.
+        subs.push(ticker.subscription().map(|_| Message::Tick));
+    }
+    if let Some((_, delay)) = &app.copy {
+        subs.push(delay.subscription().map(|_| Message::CopyExpired));
+    }
+    if let Some(probe) = &app.probe
+        && probe.wants_frame_events()
+    {
+        subs.push(iced::window::frames().map(Message::Presented));
+    }
+    // Esc is the one key the app handles; the subscription only sees keys no
+    // widget consumed, so it never steals a keystroke from a text field.
+    subs.push(iced::keyboard::listen().map(Message::Key));
+
+    Subscription::batch(subs)
+}
+
+// -- the update branches ------------------------------------------------------
+
+fn on_net(app: &mut App, event: net::Event) {
+    match event {
+        net::Event::Mode(result) => match result {
+            Ok(mode) => app.mode = ModeState::Ready(mode),
+            Err(error) => {
+                app.mode = ModeState::Failed;
+                app.notice = Some(notice_for_api(app.lang, &error));
+            }
+        },
+        net::Event::Created(result) => match result {
+            Ok(issued) => {
+                let name = app.form.name.trim().to_string();
+                app.phase = JoinPhase::Seated(seat(&issued, Role::Host, &name));
+                let passcode = app.form.passcode.clone();
+                app.open_share(&issued.room_id, &passcode, &name);
+            }
+            Err(error) => {
+                app.phase = JoinPhase::Failed(net::describe(&error));
+                app.notice = Some(notice_for_api(app.lang, &error));
+                app.screen = Screen::Welcome;
+            }
+        },
+        net::Event::Joined(result) => match result {
+            Ok(issued) => {
+                let name = app.form.name.trim().to_string();
+                app.phase = JoinPhase::Seated(seat(&issued, Role::Guest, &name));
+                app.enter_meeting(&name);
+            }
+            Err(error) => {
+                app.phase = JoinPhase::Failed(net::describe(&error));
+                app.notice = Some(notice_for_api(app.lang, &error));
+                app.screen = Screen::Prejoin;
+            }
+        },
+    }
+}
+
+/// The keys the app handles itself.
+///
+/// Both are whole-window keys, not widget keys: Escape goes back one screen, and
+/// Tab moves the focus ring between the text fields. Tab has to be handled here
+/// because iced 0.14 does not move focus on Tab by itself — `focus_next` is a
+/// public operation, and nothing calls it unless the app does. Buttons are not
+/// focusable in this toolkit at all, so the ring stops at the fields; that is
+/// the gap `docs/desktop-a11y.md` records rather than hides.
+fn on_key(app: &mut App, event: keyboard::Event) -> Task<Message> {
+    let keyboard::Event::KeyPressed { key, modifiers, .. } = event else {
+        return Task::none();
+    };
+
+    if key == Key::Named(Named::Tab) {
+        return if modifiers.shift() {
+            operation::focus_previous()
+        } else {
+            operation::focus_next()
+        };
+    }
+
+    if key != Key::Named(Named::Escape) {
+        return Task::none();
+    }
+    match app.screen {
+        // The welcome screen is the root: there is nowhere to go back to.
+        Screen::Welcome => {}
+        Screen::Share => {
+            app.share = None;
+            app.screen = Screen::Welcome;
+            app.phase = JoinPhase::Idle;
+        }
+        Screen::Prejoin => {
+            app.screen = Screen::Welcome;
+            app.notice = None;
+            app.phase = JoinPhase::Idle;
+        }
+        Screen::Meeting => app.leave_meeting(),
+    }
+    Task::none()
+}
+
+/// The welcome screen's create button: validate, then ask the worker.
+fn create(app: &mut App) {
+    if app.phase.is_busy() {
+        return;
+    }
+    let (name, room, passcode) = match validate(app, false) {
+        Ok(parts) => parts,
+        Err(notice) => {
+            app.notice = Some(notice);
+            return;
+        }
+    };
+    let Some(handle) = &app.net else {
+        app.notice = Some(offline_notice(app.lang));
+        return;
+    };
+    app.notice = None;
+    app.phase = JoinPhase::Joining {
+        room_id: room.clone(),
+    };
+    handle.send(net::Command::Create(CreateRoom {
+        room_id: room,
+        display_name: name,
+        passcode,
+        mute_mode: None,
+    }));
+}
+
+/// The welcome screen's join button: validate, then go to pre-join. The
+/// credential is minted there, so a wrong passcode is answered with the form
+/// still on screen.
+fn to_prejoin(app: &mut App) {
+    if app.phase.is_busy() {
+        return;
+    }
+    let (name, room, passcode) = match validate(app, true) {
+        Ok(parts) => parts,
+        Err(notice) => {
+            app.notice = Some(notice);
+            return;
+        }
+    };
+    app.form.name = name;
+    app.prejoin = Prejoin {
+        room,
+        passcode,
+        mic: true,
+        cam: true,
+    };
+    app.screen = Screen::Prejoin;
+    app.notice = None;
+    app.phase = JoinPhase::Idle;
+}
+
+/// The pre-join screen's join button: mint the credential.
+fn join_now(app: &mut App) {
+    if app.phase.is_busy() {
+        return;
+    }
+    let Some(handle) = &app.net else {
+        app.notice = Some(offline_notice(app.lang));
+        return;
+    };
+    app.notice = None;
+    app.phase = JoinPhase::Joining {
+        room_id: app.prejoin.room.clone(),
+    };
+    handle.send(net::Command::Join {
+        room_id: app.prejoin.room.clone(),
+        body: JoinRoom {
+            display_name: app.form.name.trim().to_string(),
+            passcode: app.prejoin.passcode.clone(),
+            token: None,
+        },
+    });
+}
+
+/// Copy one of the three shareable strings. Writing to the clipboard is a task,
+/// so this is the one branch that returns something other than `Task::none()`.
+fn copy(app: &mut App, kind: CopyKind) -> Task<Message> {
+    let Some(share) = &app.share else {
+        return Task::none();
+    };
+    let text = match kind {
+        CopyKind::Link => share.link.clone(),
+        CopyKind::Room => share.room.clone(),
+        CopyKind::Passcode => share.passcode.clone(),
+    };
+    app.copy = Some((kind, Delay::start(COPY_FEEDBACK)));
+    iced::clipboard::write(text)
+}
+
+// -- validation ---------------------------------------------------------------
+
+/// Validate the welcome form. `joining` picks the join card's two fields;
+/// otherwise the create card's are used. Returns the trimmed name, the
+/// NFC-normalised room ID and the passcode.
+fn validate(app: &App, joining: bool) -> Result<(String, String, String), Notice> {
+    let name = app.form.name.trim();
+    if name.is_empty() {
+        return Err(Notice {
+            heading: i18n::t(app.lang, K::ErrNameRequired).to_string(),
+            detail: None,
+            retryable: false,
+        });
+    }
+    let (typed_room, passcode) = if joining {
+        (app.form.join_room.trim(), app.form.join_passcode.clone())
+    } else {
+        (app.form.room.trim(), app.form.passcode.clone())
+    };
+    if typed_room.is_empty() {
+        return Err(Notice {
+            heading: i18n::t(app.lang, K::ErrRoomRequired).to_string(),
+            detail: None,
+            retryable: false,
+        });
+    }
+    let rules = app.rules();
+    let room = roomid::parse_room_id(typed_room, rules)
+        .map_err(|error| room_notice(app.lang, error, rules))?;
+    Ok((name.to_string(), room, passcode))
+}
+
+/// The banner for a room ID the form refuses, in the app's language.
+fn room_notice(lang: Lang, error: RoomIdError, rules: &RoomIdRules) -> Notice {
+    let heading = match error {
+        RoomIdError::Empty => K::ErrRoomRequired,
+        RoomIdError::TooShort { .. } | RoomIdError::TooLong { .. } => K::ErrRoomIdLen,
+        RoomIdError::BadCharacter(_) => K::ErrRoomIdChar,
+        RoomIdError::BidiControl => K::ErrRoomIdBidi,
+        RoomIdError::NeedsAllClasses => K::ErrRoomIdClasses,
+    };
+    // The length sentence carries the numbers; the others do not.
+    let detail = match error {
+        RoomIdError::TooShort { .. } | RoomIdError::TooLong { .. } => Some(i18n::fill(
+            i18n::t(lang, K::ErrRoomIdLen),
+            &[
+                ("min", rules.min_len.to_string()),
+                ("max", rules.max_len.to_string()),
+            ],
+        )),
+        _ => None,
+    };
+    Notice {
+        heading: i18n::t(lang, heading).to_string(),
+        detail,
+        retryable: false,
+    }
+}
+
+/// The banner for a failed call: the recognised class as the heading, the
+/// server's own sentence (when it has one) as the detail.
+fn notice_for_api(lang: Lang, error: &ApiError) -> Notice {
+    notice_for_failure(lang, &net::describe(error))
+}
+
+fn notice_for_failure(lang: Lang, failure: &JoinFailure) -> Notice {
+    let (heading, detail) = match failure {
+        JoinFailure::Network(detail) => (K::ErrNetwork, Some(detail.clone())),
+        JoinFailure::Ended => (K::ErrJoinEnded, None),
+        JoinFailure::Removed => (K::ErrJoinRemoved, None),
+        JoinFailure::Disconnected => (K::ErrJoinDisconnected, None),
+        JoinFailure::WrongRoomOrPassword { server_says }
+        | JoinFailure::Locked { server_says }
+        | JoinFailure::Full { server_says }
+        | JoinFailure::RateLimited { server_says }
+        | JoinFailure::AtCapacity { server_says }
+        | JoinFailure::InvalidInput { server_says }
+        | JoinFailure::Refused { server_says }
+        | JoinFailure::Server { server_says, .. } => (K::ErrJoinFailed, Some(server_says.clone())),
+    };
+    Notice {
+        heading: i18n::t(lang, heading).to_string(),
+        detail,
+        retryable: failure.is_retryable(),
+    }
+}
+
+fn offline_notice(lang: Lang) -> Notice {
+    Notice {
+        heading: i18n::t(lang, K::ErrNetwork).to_string(),
+        detail: None,
+        retryable: true,
+    }
+}
+
+/// The seat a successful create or join produced. `name` is what the user
+/// typed; the token is the server's, kept inside a [`Secret`].
+fn seat(issued: &Issued, role: Role, name: &str) -> Seated {
+    Seated {
+        room_id: issued.room_id.clone(),
+        participant_id: issued.participant_id.clone(),
+        display_name: name.to_string(),
+        role,
+        token: Secret::new(issued.token.clone()),
+    }
+}
+
+/// An invitation link handed to the app by the OS on the command line, e.g.
+/// `zoom-desktop 'http://host/#join=Rust-Sync%232026&passcode=s3cret'`. Both a
+/// full URL and a bare fragment are accepted; anything without a `join` key is
+/// not a link this client can use.
+fn invitation_arg() -> Option<(String, String)> {
+    let arg = std::env::args().nth(1)?;
+    let fragment = arg.split_once('#').map(|(_, f)| f).unwrap_or(arg.as_str());
+    link::parse_fragment(fragment)
+}
+
+/// A model with no socket, no probe and no window: what a test drives.
+///
+/// Fields are set directly instead of through [`App::new`], which spawns the
+/// signalling thread and reads the environment. A render test wants neither;
+/// the end-to-end test builds its own handles so it controls when a socket
+/// opens.
+#[cfg(test)]
+pub(crate) fn test_model(screen: Screen) -> App {
+    App {
+        lang: Lang::Vi,
+        dark: false,
+        server: DEFAULT_SERVER.to_string(),
+        net: None,
+        mode: ModeState::Loading,
+        screen,
+        form: crate::screens::welcome::Form::default(),
+        share: None,
+        prejoin: crate::screens::Prejoin::default(),
+        meeting: None,
+        phase: JoinPhase::Idle,
+        notice: None,
+        copy: None,
+        probe: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::screens::welcome;
+
+    fn app_for_tests() -> App {
+        // Built by hand rather than through `App::new`: no socket, no probe.
+        App {
+            lang: Lang::Vi,
+            dark: false,
+            server: DEFAULT_SERVER.to_string(),
+            net: None,
+            mode: ModeState::Loading,
+            screen: Screen::Welcome,
+            form: welcome::Form::default(),
+            share: None,
+            prejoin: Prejoin::default(),
+            meeting: None,
+            phase: JoinPhase::Idle,
+            notice: None,
+            copy: None,
+            probe: None,
+        }
+    }
+
+    #[test]
+    fn a_missing_name_is_refused_before_anything_else() {
+        let app = app_for_tests();
+        let notice = validate(&app, false).unwrap_err();
+        assert_eq!(notice.heading, i18n::t(Lang::Vi, K::ErrNameRequired));
+    }
+
+    #[test]
+    fn a_missing_room_is_refused_once_the_name_is_there() {
+        let mut app = app_for_tests();
+        app.form.name = "An".into();
+        let notice = validate(&app, false).unwrap_err();
+        assert_eq!(notice.heading, i18n::t(Lang::Vi, K::ErrRoomRequired));
+    }
+
+    #[test]
+    fn the_room_id_is_normalised_before_it_travels() {
+        let mut app = app_for_tests();
+        app.form.name = "An".into();
+        // "e" + combining acute is two code points, one character.
+        app.form.room = "e\u{301}abc".into();
+        let (_, room, _) = validate(&app, false).unwrap();
+        assert_eq!(room, "\u{e9}abc");
+    }
+
+    #[test]
+    fn the_join_card_validates_its_own_field() {
+        let mut app = app_for_tests();
+        app.form.name = "An".into();
+        app.form.join_room = "ab".into(); // under the 4-char default
+        let notice = validate(&app, true).unwrap_err();
+        assert!(
+            notice.detail.is_some(),
+            "the length sentence carries numbers"
+        );
+    }
+
+    #[test]
+    fn the_room_length_notice_carries_the_numbers_it_names() {
+        let notice = room_notice(Lang::Vi, RoomIdError::TooShort { min: 4 }, &DEFAULT_RULES);
+        let detail = notice.detail.unwrap();
+        assert!(detail.contains('4'), "{detail}");
+        assert!(!detail.contains('{'), "{detail}");
+    }
+
+    #[test]
+    fn a_network_failure_is_retryable_and_a_refusal_is_not() {
+        let net = notice_for_failure(
+            Lang::Vi,
+            &JoinFailure::Network("127.0.0.1:1: refused".into()),
+        );
+        assert!(net.retryable);
+        assert_eq!(net.heading, i18n::t(Lang::Vi, K::ErrNetwork));
+
+        let locked = notice_for_failure(
+            Lang::Vi,
+            &JoinFailure::Locked {
+                server_says: "the room is locked".into(),
+            },
+        );
+        assert!(!locked.retryable);
+        assert_eq!(locked.detail.as_deref(), Some("the room is locked"));
+    }
+
+    #[test]
+    fn a_seated_host_and_guest_differ_only_in_role() {
+        let issued = Issued {
+            room_id: "hop-1".into(),
+            participant_id: "p-1".into(),
+            token: "tok_secret".into(),
+            has_passcode: false,
+        };
+        let host = seat(&issued, Role::Host, "An");
+        let guest = seat(&issued, Role::Guest, "An");
+        assert_eq!(host.role, Role::Host);
+        assert_eq!(guest.role, Role::Guest);
+        assert!(!format!("{host:?}").contains("tok_secret"));
+    }
+
+    #[test]
+    fn the_random_id_satisfies_the_strict_policy_it_demonstrates() {
+        let strict = RoomIdRules {
+            min_len: 4,
+            max_len: 64,
+            require_all_classes: true,
+        };
+        for _ in 0..64 {
+            let id = welcome::random_room_id();
+            assert!(
+                roomid::parse_room_id(&id, &strict).is_ok(),
+                "generated id `{id}` fails the policy it advertises"
+            );
+        }
+    }
+
+    #[test]
+    fn an_invitation_argument_names_a_room() {
+        // A full URL, a bare fragment and a fragment with no room.
+        let cases = [
+            ("http://host/#join=hop-1", Some("hop-1".to_string())),
+            ("join=hop-1&passcode=x", Some("hop-1".to_string())),
+            ("http://host/", None),
+        ];
+        for (arg, want) in cases {
+            let fragment = arg.split_once('#').map(|(_, f)| f).unwrap_or(arg);
+            assert_eq!(link::parse_fragment(fragment).map(|(room, _)| room), want);
+        }
+    }
+}

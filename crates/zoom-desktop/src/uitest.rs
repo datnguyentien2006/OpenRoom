@@ -1,0 +1,170 @@
+//! Headless renders: each screen, built and laid out by the real renderer.
+//!
+//! The unit tests beside each module check the *model* — a form validates, the
+//! grid counts frames — and they do it without ever drawing anything. That
+//! leaves one gap: a screen whose view panics, mis-types a widget or lays out to
+//! nothing passes every one of those tests. This module closes it by handing the
+//! view to `iced_test`'s [`Simulator`](iced_test::Simulator), which builds the
+//! widget tree off-screen, lays it out at a real size and lets us query it — no
+//! window, no compositor, no GPU required.
+//!
+//! Why the assertions are `find` (the screen shows this text) and not pixel
+//! hashes: a PNG hash depends on the fonts and the rasteriser installed on the
+//! machine, not on our view. A committed baseline would go red on a host with a
+//! different font stack, which is a fact about the host and not about the code.
+//! The one pixel assertion is *self-referential* — the same view rendered twice
+//! must produce the same bytes, and two themes must not — which is deterministic
+//! on any host and still proves the renderer is painting what we style.
+//!
+//! These run in the ordinary `cargo test` pass, so a screen that cannot draw is
+//! a red test in the same run as everything else.
+
+use iced_test::simulator;
+
+use crate::app;
+use crate::grid::Grid;
+use crate::i18n::{self, K, Lang};
+use crate::screens::{Meeting, Prejoin, Screen, Share};
+
+// The model comes from `app::test_model`: one constructor for every test that
+// needs an app without a socket, so a new field is added in one place.
+
+#[test]
+fn the_welcome_screen_lays_out_both_cards() {
+    let app = app::test_model(Screen::Welcome);
+    let mut ui = simulator(app::view(&app));
+
+    for key in [
+        K::WelcomeTitle,
+        K::WelcomeCreateTitle,
+        K::WelcomeJoinTitle,
+        K::WelcomeRandom,
+    ] {
+        assert!(
+            ui.find(i18n::t(Lang::Vi, key)).is_ok(),
+            "the welcome screen does not show {key:?}"
+        );
+    }
+}
+
+#[test]
+fn the_share_screen_shows_the_room_code() {
+    let mut app = app::test_model(Screen::Share);
+    app.share = Some(Share {
+        room: "HOP-1234".into(),
+        passcode: String::new(),
+        link: "http://localhost:8080/#join=HOP-1234".into(),
+        // No QR data: encoding is exercised elsewhere, and this test is about
+        // the screen laying out the code, not the encoder.
+        qr: None,
+    });
+    let mut ui = simulator(app::view(&app));
+
+    assert!(
+        ui.find("HOP-1234").is_ok(),
+        "the room code is not on screen"
+    );
+    assert!(ui.find(i18n::t(Lang::Vi, K::ShareTitle)).is_ok());
+}
+
+#[test]
+fn the_prejoin_screen_shows_the_room_and_both_toggles() {
+    let mut app = app::test_model(Screen::Prejoin);
+    app.prejoin = Prejoin {
+        room: "HOP-1234".into(),
+        passcode: String::new(),
+        mic: true,
+        cam: false,
+    };
+    let mut ui = simulator(app::view(&app));
+
+    assert!(ui.find(i18n::t(Lang::Vi, K::PrejoinTitle)).is_ok());
+    assert!(ui.find("HOP-1234").is_ok(), "the room is not on screen");
+    // The toggles carry their own state word, so it is queried as one string.
+    let mic = format!(
+        "{}: {}",
+        i18n::t(Lang::Vi, K::PrejoinMic),
+        i18n::t(Lang::Vi, K::CommonOn)
+    );
+    let cam = format!(
+        "{}: {}",
+        i18n::t(Lang::Vi, K::PrejoinCamera),
+        i18n::t(Lang::Vi, K::CommonOff)
+    );
+    assert!(ui.find(mic).is_ok(), "the microphone toggle is missing");
+    assert!(ui.find(cam).is_ok(), "the camera toggle is missing");
+}
+
+#[test]
+fn the_meeting_screen_lays_out_the_grid() {
+    let mut app = app::test_model(Screen::Meeting);
+    app.meeting = Some(Meeting {
+        grid: Grid::new(30),
+        fps: 30,
+        name: "An".into(),
+    });
+    let mut ui = simulator(app::view(&app));
+
+    assert!(ui.find(i18n::t(Lang::Vi, K::GridTitle)).is_ok());
+    assert!(ui.find(i18n::t(Lang::Vi, K::RoomLeave)).is_ok());
+    assert!(
+        ui.find("An").is_ok(),
+        "the participant's name is not on the dock"
+    );
+}
+
+#[test]
+fn a_rendered_screen_is_deterministic_and_theme_sensitive() {
+    // Two renders of one view must agree byte for byte, and the dark theme must
+    // not — that is what proves the renderer is painting our tokens rather than
+    // a constant, without pinning a hash to this host's fonts. `matches_image`
+    // writes the file on first use and compares on the next, which is exactly a
+    // two-render comparison.
+    let app = app::test_model(Screen::Welcome);
+    let theme = app.theme();
+
+    let path = std::env::temp_dir().join(format!("zr-ui-snapshot-{}.png", std::process::id()));
+
+    let first = simulator(app::view(&app))
+        .snapshot(&theme)
+        .expect("render the welcome screen");
+    assert!(
+        first.matches_image(&path).expect("write the baseline"),
+        "the baseline write should report a match"
+    );
+
+    let second = simulator(app::view(&app))
+        .snapshot(&theme)
+        .expect("render the welcome screen again");
+    assert!(
+        second
+            .matches_image(&path)
+            .expect("compare to the baseline"),
+        "the same view rendered twice differs — the renderer is not deterministic"
+    );
+
+    let mut dark = app::test_model(Screen::Welcome);
+    dark.dark = true;
+    let dark = simulator(app::view(&dark))
+        .snapshot(&dark.theme())
+        .expect("render the dark theme");
+    assert!(
+        !dark.matches_image(&path).expect("compare the dark theme"),
+        "the light and dark themes render identically — the tokens are not reaching the renderer"
+    );
+
+    // The baseline is a working file, not an artifact: leave the tree as found.
+    let written = std::fs::read_dir(std::env::temp_dir())
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("zr-ui-snapshot-"))
+        });
+    for file in written {
+        let _ = std::fs::remove_file(file);
+    }
+}

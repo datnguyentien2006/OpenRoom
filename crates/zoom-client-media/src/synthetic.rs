@@ -53,7 +53,27 @@ impl SyntheticSource {
 
     /// The frame for a given index. Pure: same index, same bytes.
     pub fn frame_at(&self, index: u64) -> YuvFrame {
-        let mut f = YuvFrame::black(self.width, self.height);
+        let mut frame = YuvFrame::black(self.width, self.height);
+        self.frame_at_into(index, &mut frame);
+        frame
+    }
+
+    /// [`frame_at`](Self::frame_at), writing into a frame the caller already
+    /// owns.
+    ///
+    /// The grid holds 25 frames and regenerates them 30 times a second. A
+    /// generator that allocates 75 planes per tick and writes every pixel with
+    /// a division in it would be the slowest thing on the screen, and the
+    /// renderer's budget would be measured through it. So the rows are filled
+    /// with `fill` (a memset) and only the moving bar and block are written
+    /// per pixel — the same picture, at a cost that disappears next to a
+    /// texture upload.
+    pub fn frame_at_into(&self, index: u64, frame: &mut YuvFrame) {
+        assert_eq!(
+            (frame.width, frame.height),
+            (self.width, self.height),
+            "frame_at_into needs a frame of the source's size"
+        );
         let w = self.width as usize;
         let h = self.height as usize;
         let i = index as usize;
@@ -62,33 +82,29 @@ impl SyntheticSource {
         // that sweeps left to right, and a block that moves diagonally.
         let drift = (i * 3) % 120;
         for row in 0..h {
-            for col in 0..w {
-                let base = ((row * 100 / h) + drift) % 110 + 24;
-                f.y[row * w + col] = base as u8;
-            }
+            let base = ((row * 100 / h) + drift) % 110 + 24;
+            frame.y[row * w..(row + 1) * w].fill(base as u8);
         }
+
         let bar_x = (i * 11) % w;
         let bar_w = (w / 20).max(4);
+        let bar_end = (bar_x + bar_w).min(w);
         for row in 0..h {
-            for col in bar_x..(bar_x + bar_w).min(w) {
-                f.y[row * w + col] = 235;
-            }
+            frame.y[row * w + bar_x..row * w + bar_end].fill(235);
         }
+
         let (bx, by) = ((i * 7) % w, (i * 5) % h);
         let block = (w / 12).max(8);
         for row in by..(by + block).min(h) {
-            for col in bx..(bx + block).min(w) {
-                f.y[row * w + col] = 32;
-            }
+            frame.y[row * w + bx..row * w + (bx + block).min(w)].fill(32);
         }
 
         // Chroma: a constant tint per source, so 25 tiles are 25 colours.
         let seed = self.seed;
         let u = (128 + (seed % 5) * 12) as u8;
         let v = (128 + (seed % 7) * 9) as u8;
-        f.u.iter_mut().for_each(|b| *b = u);
-        f.v.iter_mut().for_each(|b| *b = v);
-        f
+        frame.u.fill(u);
+        frame.v.fill(v);
     }
 }
 
@@ -139,6 +155,18 @@ mod tests {
     fn the_same_index_is_the_same_bytes() {
         let src = SyntheticSource::hd(3);
         assert_eq!(src.frame_at(42), src.frame_at(42));
+    }
+
+    #[test]
+    fn writing_into_an_owned_frame_rewrites_every_plane() {
+        let src = SyntheticSource::hd(2);
+        let mut frame = YuvFrame::black(640, 360);
+        // Dirty every byte, so a generator that skipped a row would show up.
+        frame.y.fill(0xAA);
+        frame.u.fill(0xAA);
+        frame.v.fill(0xAA);
+        src.frame_at_into(7, &mut frame);
+        assert_eq!(frame, src.frame_at(7));
     }
 
     #[test]

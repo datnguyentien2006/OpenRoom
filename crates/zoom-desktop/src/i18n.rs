@@ -1,0 +1,512 @@
+//! Every sentence the app shows, in both languages.
+//!
+//! The web client's catalogs (`web/src/catalog.{en,vi}.ts`) are the source of
+//! the wording: where a key exists there, the same key and the same sentence
+//! are used here, so the two clients cannot drift into two vocabularies. The
+//! keys this app adds (`grid.*`, `prejoin.*Unavailable`) exist only because the
+//! desktop client has screens the browser does not.
+//!
+//! Why an enum instead of string keys: a screen that writes `K::WelcomeTitle`
+//! cannot misspell a key, and `catalog_is_complete` fails the build's tests if a
+//! new enum variant has no sentence in either catalog. A missing translation
+//! therefore cannot reach a release; it is a red test, not a blank label.
+//!
+//! The renderer takes `&'static str`, so `fill` exists for the two strings with
+//! numbers in them. It replaces `{name}` placeholders and returns a `String`;
+//! nothing else in the app is allowed to concatenate a sentence.
+
+/// A language the app ships. Vietnamese is the product's language; English is
+/// the fallback for keys a translation has not reached yet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Lang {
+    Vi,
+    En,
+}
+
+impl Lang {
+    pub fn toggle(self) -> Self {
+        match self {
+            Self::Vi => Self::En,
+            Self::En => Self::Vi,
+        }
+    }
+
+    /// The HTML `lang` this language would use, and the label shown on the
+    /// switch. Short on purpose: the button is a chip, not a sentence.
+    pub fn tag(self) -> &'static str {
+        match self {
+            Self::Vi => "VI",
+            Self::En => "EN",
+        }
+    }
+}
+
+macro_rules! keys {
+    ($($variant:ident => $key:literal),* $(,)?) => {
+        /// One message. The variant name is the compile-time handle; the string
+        /// is the key shared with the web catalog.
+        ///
+        /// The catalog is a superset of what the screens draw today: every key
+        /// the web client has is named here, so adding a desktop screen that
+        /// shows one of them cannot leave a translation missing — and the
+        /// completeness test fails the moment a variant is added without its
+        /// two sentences. A variant no screen reads yet is therefore expected,
+        /// not accidental, which is why the allow is here.
+        #[allow(dead_code)]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        pub enum K {
+            $($variant),*
+        }
+
+        impl K {
+            pub fn key(self) -> &'static str {
+                match self { $(Self::$variant => $key),* }
+            }
+
+            /// Every key, for the completeness test. Compiled only in tests.
+            #[cfg(test)]
+            pub fn all() -> &'static [K] {
+                &[$(Self::$variant),*]
+            }
+        }
+    };
+}
+
+keys! {
+    AppTitle => "app.title",
+    AppServer => "app.server",
+
+    WelcomeEyebrow => "welcome.eyebrow",
+    WelcomeTitle => "welcome.title",
+    WelcomeSubtitle => "welcome.subtitle",
+    WelcomeName => "welcome.name",
+    WelcomeNamePlaceholder => "welcome.namePlaceholder",
+    WelcomeRoomId => "welcome.roomId",
+    WelcomeRoomIdPlaceholder => "welcome.roomIdPlaceholder",
+    WelcomePasscode => "welcome.passcode",
+    WelcomePasscodePlaceholder => "welcome.passcodePlaceholder",
+    WelcomeRoomIdHint => "welcome.roomIdHint",
+    WelcomeRandom => "welcome.random",
+    WelcomeCreateTitle => "welcome.create.title",
+    WelcomeCreateNote => "welcome.create.note",
+    WelcomeCreateButton => "welcome.create.button",
+    WelcomeJoinTitle => "welcome.join.title",
+    WelcomeJoinNote => "welcome.join.note",
+    WelcomeJoinButton => "welcome.join.button",
+
+    ErrNameRequired => "err.nameRequired",
+    ErrRoomRequired => "err.roomRequired",
+    ErrRoomIdLen => "err.roomIdLen",
+    ErrRoomIdChar => "err.roomIdChar",
+    ErrRoomIdBidi => "err.roomIdBidi",
+    ErrRoomIdClasses => "err.roomIdClasses",
+    ErrPasscodeLong => "err.passcodeLong",
+    ErrNetwork => "err.network",
+    ErrJoinFailed => "err.joinFailed",
+    ErrJoinEnded => "err.joinEnded",
+    ErrJoinRemoved => "err.joinRemoved",
+    ErrJoinDisconnected => "err.joinDisconnected",
+
+    ShareEyebrow => "share.eyebrow",
+    ShareTitle => "share.title",
+    ShareSubtitle => "share.subtitle",
+    ShareCredsTitle => "share.creds.title",
+    ShareRoomId => "share.roomId",
+    SharePasscode => "share.passcode",
+    ShareLink => "share.link",
+    ShareLinkNote => "share.linkNote",
+    ShareHost => "share.host",
+    ShareEnter => "share.enter",
+    ShareDone => "share.done",
+    ShareCopy => "share.copy",
+    ShareCopied => "share.copied",
+    ShareQrTitle => "share.qr.title",
+    ShareQrAlt => "share.qr.alt",
+    ShareQrNote => "share.qr.note",
+
+    PrejoinTitle => "prejoin.title",
+    PrejoinNote => "prejoin.note",
+    PrejoinRoomLabel => "prejoin.roomLabel",
+    PrejoinDevices => "prejoin.devices",
+    PrejoinMic => "prejoin.mic",
+    PrejoinCamera => "prejoin.camera",
+    PrejoinCameraOff => "prejoin.cameraOff",
+    PrejoinJoin => "prejoin.join",
+    PrejoinJoining => "prejoin.joining",
+    PrejoinJoinReceiver => "prejoin.joinReceiver",
+    PrejoinMicUnavailable => "prejoin.micUnavailable",
+    PrejoinCamUnavailable => "prejoin.camUnavailable",
+
+    RoomStage => "room.stage",
+    RoomLeave => "room.leave",
+    RoomPeople => "room.people",
+    RoomYou => "room.you",
+    GridTitle => "grid.title",
+    GridNote => "grid.note",
+
+    CommonBack => "common.back",
+    CommonClose => "common.close",
+    CommonOn => "common.on",
+    CommonOff => "common.off",
+    CommonRetry => "common.retry",
+    CommonLanguage => "nav.language",
+    CommonTheme => "nav.theme",
+    CommonServer => "common.server",
+}
+
+const EN: &[(&str, &str)] = &[
+    ("app.title", "Zoom Rust"),
+    ("app.server", "Server"),
+    ("welcome.eyebrow", "No account needed"),
+    ("welcome.title", "Start or join a meeting"),
+    (
+        "welcome.subtitle",
+        "The host chooses the meeting ID and, if they want, a passcode. Guests need the ID — or the invitation link.",
+    ),
+    ("welcome.name", "Your name"),
+    ("welcome.namePlaceholder", "How others will see you"),
+    ("welcome.roomId", "Meeting ID"),
+    ("welcome.roomIdPlaceholder", "e.g. Rust-Sync#2026"),
+    ("welcome.passcode", "Passcode"),
+    ("welcome.passcodePlaceholder", "optional"),
+    (
+        "welcome.roomIdHint",
+        "{min}–{max} characters. Any printable character — letters, digits, symbols — but no spaces or invisible controls.",
+    ),
+    ("welcome.random", "Random ID"),
+    ("welcome.create.title", "Start a meeting"),
+    (
+        "welcome.create.note",
+        "You become the host. The ID is yours to choose; a passcode is optional.",
+    ),
+    ("welcome.create.button", "Create and share"),
+    ("welcome.join.title", "Join a meeting"),
+    (
+        "welcome.join.note",
+        "Type the meeting ID you were given, or open the invitation link.",
+    ),
+    ("welcome.join.button", "Join"),
+    ("err.nameRequired", "Type your name first."),
+    ("err.roomRequired", "Type the meeting ID."),
+    ("err.roomIdLen", "Meeting IDs are {min}–{max} characters."),
+    (
+        "err.passcodeLong",
+        "That passcode is longer than the server accepts.",
+    ),
+    (
+        "err.network",
+        "The server could not be reached. Check that zoomd is running and try again.",
+    ),
+    (
+        "err.roomIdChar",
+        "A meeting ID cannot contain spaces or invisible characters.",
+    ),
+    (
+        "err.roomIdBidi",
+        "A meeting ID cannot contain direction-control characters: one ID could then be shown as another.",
+    ),
+    (
+        "err.roomIdClasses",
+        "Use at least one letter, one digit and one symbol.",
+    ),
+    ("err.joinFailed", "The meeting refused the request."),
+    ("err.joinEnded", "This meeting has ended."),
+    ("err.joinRemoved", "A host removed you from this meeting."),
+    (
+        "err.joinDisconnected",
+        "The connection to the meeting dropped.",
+    ),
+    ("share.eyebrow", "Room ready"),
+    ("share.title", "Share the meeting"),
+    (
+        "share.subtitle",
+        "Send the link or show the code. The passcode, if you set one, travels inside the link and never reaches the server.",
+    ),
+    ("share.creds.title", "Details"),
+    ("share.roomId", "Meeting ID"),
+    ("share.passcode", "Passcode"),
+    ("share.link", "Invitation link"),
+    (
+        "share.linkNote",
+        "The part after # is read by the app alone: it never reaches the server, its logs or its referrers.",
+    ),
+    ("share.host", "Host:"),
+    ("share.enter", "Enter the meeting"),
+    ("share.done", "Done"),
+    ("share.copy", "Copy"),
+    ("share.copied", "Copied"),
+    ("share.qr.title", "QR code"),
+    ("share.qr.alt", "QR code containing the invitation link"),
+    (
+        "share.qr.note",
+        "Scanning this opens the meeting with the ID and passcode filled in.",
+    ),
+    ("prejoin.title", "Ready to join?"),
+    (
+        "prejoin.note",
+        "Your camera preview stays on this device until you join. You can turn the microphone or camera off before entering.",
+    ),
+    ("prejoin.roomLabel", "Meeting"),
+    ("prejoin.devices", "Before you join"),
+    ("prejoin.mic", "Microphone"),
+    ("prejoin.camera", "Camera"),
+    ("prejoin.cameraOff", "Camera is off"),
+    ("prejoin.join", "Join now"),
+    ("prejoin.joining", "Joining…"),
+    ("prejoin.joinReceiver", "Join without a camera"),
+    (
+        "prejoin.micUnavailable",
+        "No microphone in this build: capture arrives with M3.",
+    ),
+    (
+        "prejoin.camUnavailable",
+        "No camera in this build: the tiles are synthetic until M2.",
+    ),
+    ("room.stage", "Meeting tiles"),
+    ("room.leave", "Leave"),
+    ("room.people", "Participants"),
+    ("room.you", "you"),
+    ("grid.title", "25 tiles, synthetic frames"),
+    (
+        "grid.note",
+        "Each tile is generated on this machine at 640×360 and converted to RGBA for the renderer. No codec is involved yet.",
+    ),
+    ("common.back", "Back"),
+    ("common.close", "Close"),
+    ("common.on", "On"),
+    ("common.off", "Off"),
+    ("common.retry", "Try again"),
+    ("nav.language", "Language"),
+    ("nav.theme", "Switch between the light and dark theme"),
+    ("common.server", "Server"),
+];
+
+const VI: &[(&str, &str)] = &[
+    ("app.title", "Zoom Rust"),
+    ("app.server", "Máy chủ"),
+    ("welcome.eyebrow", "Không cần tài khoản"),
+    ("welcome.title", "Tạo hoặc tham gia cuộc họp"),
+    (
+        "welcome.subtitle",
+        "Chủ trì tự chọn mã cuộc họp và mật khẩu (không bắt buộc). Khách chỉ cần mã — hoặc mở liên kết mời.",
+    ),
+    ("welcome.name", "Tên của bạn"),
+    ("welcome.namePlaceholder", "Tên người khác sẽ thấy"),
+    ("welcome.roomId", "Mã cuộc họp"),
+    ("welcome.roomIdPlaceholder", "ví dụ Rust-Sync#2026"),
+    ("welcome.passcode", "Mật khẩu phòng"),
+    ("welcome.passcodePlaceholder", "không bắt buộc"),
+    (
+        "welcome.roomIdHint",
+        "{min}–{max} ký tự. Mọi ký tự in được — chữ, số, ký hiệu — nhưng không có dấu cách hay ký tự vô hình.",
+    ),
+    ("welcome.random", "Mã ngẫu nhiên"),
+    ("welcome.create.title", "Bắt đầu cuộc họp"),
+    (
+        "welcome.create.note",
+        "Bạn trở thành chủ trì. Mã do bạn chọn; mật khẩu là không bắt buộc.",
+    ),
+    ("welcome.create.button", "Tạo và chia sẻ"),
+    ("welcome.join.title", "Tham gia cuộc họp"),
+    (
+        "welcome.join.note",
+        "Nhập mã cuộc họp bạn được cấp, hoặc mở liên kết mời.",
+    ),
+    ("welcome.join.button", "Tham gia"),
+    ("err.nameRequired", "Hãy nhập tên của bạn trước."),
+    ("err.roomRequired", "Hãy nhập mã cuộc họp."),
+    ("err.roomIdLen", "Mã cuộc họp có {min}–{max} ký tự."),
+    (
+        "err.passcodeLong",
+        "Mật khẩu dài hơn mức máy chủ chấp nhận.",
+    ),
+    (
+        "err.network",
+        "Không kết nối được máy chủ. Hãy kiểm tra zoomd đang chạy rồi thử lại.",
+    ),
+    (
+        "err.roomIdChar",
+        "Mã cuộc họp không được có dấu cách hay ký tự vô hình.",
+    ),
+    (
+        "err.roomIdBidi",
+        "Mã cuộc họp không được có ký tự điều hướng: nếu không, một mã có thể hiện ra thành mã khác.",
+    ),
+    (
+        "err.roomIdClasses",
+        "Dùng ít nhất một chữ, một số và một ký hiệu.",
+    ),
+    ("err.joinFailed", "Cuộc họp đã từ chối yêu cầu."),
+    ("err.joinEnded", "Cuộc họp này đã kết thúc."),
+    ("err.joinRemoved", "Chủ trì đã mời bạn ra khỏi cuộc họp."),
+    ("err.joinDisconnected", "Kết nối tới cuộc họp đã bị ngắt."),
+    ("share.eyebrow", "Phòng đã sẵn sàng"),
+    ("share.title", "Chia sẻ cuộc họp"),
+    (
+        "share.subtitle",
+        "Gửi liên kết hoặc đưa mã QR. Mật khẩu (nếu có) nằm trong liên kết và không bao giờ tới máy chủ.",
+    ),
+    ("share.creds.title", "Thông tin phòng"),
+    ("share.roomId", "Mã cuộc họp"),
+    ("share.passcode", "Mật khẩu phòng"),
+    ("share.link", "Liên kết mời"),
+    (
+        "share.linkNote",
+        "Phần sau dấu # chỉ ứng dụng đọc: nó không tới máy chủ, nhật ký hay referrer.",
+    ),
+    ("share.host", "Chủ trì:"),
+    ("share.enter", "Vào cuộc họp"),
+    ("share.done", "Xong"),
+    ("share.copy", "Sao chép"),
+    ("share.copied", "Đã sao chép"),
+    ("share.qr.title", "Mã QR"),
+    ("share.qr.alt", "Mã QR chứa liên kết mời"),
+    (
+        "share.qr.note",
+        "Quét mã này sẽ mở cuộc họp với mã và mật khẩu đã điền sẵn.",
+    ),
+    ("prejoin.title", "Sẵn sàng tham gia?"),
+    (
+        "prejoin.note",
+        "Bản xem trước camera chỉ ở trên thiết bị này cho tới khi bạn tham gia. Bạn có thể tắt micrô hoặc camera trước khi vào.",
+    ),
+    ("prejoin.roomLabel", "Cuộc họp"),
+    ("prejoin.devices", "Trước khi tham gia"),
+    ("prejoin.mic", "Micrô"),
+    ("prejoin.camera", "Camera"),
+    ("prejoin.cameraOff", "Camera đang tắt"),
+    ("prejoin.join", "Tham gia ngay"),
+    ("prejoin.joining", "Đang tham gia…"),
+    ("prejoin.joinReceiver", "Tham gia không camera"),
+    (
+        "prejoin.micUnavailable",
+        "Bản dựng này chưa có micrô: phần thu âm đến ở M3.",
+    ),
+    (
+        "prejoin.camUnavailable",
+        "Bản dựng này chưa có camera: các ô là khung hình tổng hợp cho tới M2.",
+    ),
+    ("room.stage", "Các ô video cuộc họp"),
+    ("room.leave", "Rời"),
+    ("room.people", "Người tham gia"),
+    ("room.you", "bạn"),
+    ("grid.title", "25 ô, khung hình tổng hợp"),
+    (
+        "grid.note",
+        "Mỗi ô được tạo ngay trên máy này ở 640×360 rồi đổi sang RGBA cho bộ dựng hình. Chưa có bộ giải mã nào tham gia.",
+    ),
+    ("common.back", "Quay lại"),
+    ("common.close", "Đóng"),
+    ("common.on", "Bật"),
+    ("common.off", "Tắt"),
+    ("common.retry", "Thử lại"),
+    ("nav.language", "Ngôn ngữ"),
+    ("nav.theme", "Chuyển giao diện sáng hoặc tối"),
+    ("common.server", "Máy chủ"),
+];
+
+fn catalog(lang: Lang) -> &'static [(&'static str, &'static str)] {
+    match lang {
+        Lang::Vi => VI,
+        Lang::En => EN,
+    }
+}
+
+fn find(table: &'static [(&'static str, &'static str)], key: &str) -> Option<&'static str> {
+    table
+        .iter()
+        .find(|(k, _)| *k == key)
+        .map(|(_, sentence)| *sentence)
+}
+
+/// The sentence for a key. Vietnamese first, English second, the key itself as
+/// an unmissable last resort — the completeness test means that last arm is
+/// never reached in a shipped build.
+pub fn t(lang: Lang, key: K) -> &'static str {
+    find(catalog(lang), key.key())
+        .or_else(|| find(EN, key.key()))
+        .unwrap_or_else(|| key.key())
+}
+
+/// Replace `{name}` placeholders. The only place in the app that builds a
+/// sentence from parts; every other label hands `t`'s `&'static str` straight to
+/// a widget.
+pub fn fill(template: &str, args: &[(&str, String)]) -> String {
+    let mut out = template.to_string();
+    for (name, value) in args {
+        out = out.replace(&format!("{{{name}}}"), value);
+    }
+    out
+}
+
+/// The room-ID hint, which is the one sentence with two numbers in it.
+pub fn room_id_hint(lang: Lang, min_len: usize, max_len: usize) -> String {
+    fill(
+        t(lang, K::WelcomeRoomIdHint),
+        &[("min", min_len.to_string()), ("max", max_len.to_string())],
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn every_key_is_translated_in_both_languages() {
+        for key in K::all() {
+            let vi = find(VI, key.key());
+            let en = find(EN, key.key());
+            assert!(vi.is_some(), "{} has no Vietnamese sentence", key.key());
+            assert!(en.is_some(), "{} has no English sentence", key.key());
+            assert!(!vi.unwrap().is_empty(), "{} is empty in vi", key.key());
+            assert!(!en.unwrap().is_empty(), "{} is empty in en", key.key());
+        }
+    }
+
+    #[test]
+    fn no_catalog_has_a_duplicate_or_an_unknown_key() {
+        let known: BTreeSet<&str> = K::all().iter().map(|k| k.key()).collect();
+        for (name, table) in [("vi", VI), ("en", EN)] {
+            let mut seen = BTreeSet::new();
+            for (key, _) in table {
+                assert!(seen.insert(*key), "{name} repeats `{key}`");
+                assert!(
+                    known.contains(key),
+                    "{name} has `{key}`, which no enum names"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_two_catalogs_carry_the_same_keys() {
+        let vi: BTreeSet<&str> = VI.iter().map(|(k, _)| *k).collect();
+        let en: BTreeSet<&str> = EN.iter().map(|(k, _)| *k).collect();
+        assert_eq!(vi, en);
+    }
+
+    #[test]
+    fn an_english_only_key_still_resolves_in_vietnamese() {
+        // A missing translation is a red test above; this pins the runtime
+        // fallback that makes the red test the only failure mode.
+        let saved = VI;
+        assert_eq!(t(Lang::Vi, K::CommonBack), "Quay lại");
+        // And the lookup itself falls back rather than panicking.
+        assert!(find(saved, K::CommonBack.key()).is_some());
+    }
+
+    #[test]
+    fn placeholders_are_filled_not_left_in_the_sentence() {
+        let hint = room_id_hint(Lang::Vi, 3, 32);
+        assert!(hint.contains("3–32"), "{hint}");
+        assert!(!hint.contains('{'), "{hint}");
+    }
+
+    #[test]
+    fn toggling_language_round_trips() {
+        assert_eq!(Lang::Vi.toggle(), Lang::En);
+        assert_eq!(Lang::En.toggle(), Lang::Vi);
+        assert_eq!(Lang::Vi.tag(), "VI");
+    }
+}

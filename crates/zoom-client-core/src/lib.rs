@@ -17,11 +17,13 @@
 //! | [`roomid`] | the deployment's room-ID rules, mirrored so a form can refuse what the server would refuse |
 //! | [`secret`] | a credential that cannot be printed, formatted or serialised by accident |
 //! | [`join`] | the join/leave state machine and the errors it can end in |
+//! | [`http`] | the typed REST calls, over an injected transport |
 //!
 //! The token never touches the disk. That is not a comment on a struct, it is
 //! the shape of the type: [`secret::Secret`] implements no `Display`, no
 //! `Serialize`, and a redacting `Debug`.
 
+pub mod http;
 pub mod join;
 pub mod roomid;
 pub mod secret;
