@@ -42,10 +42,23 @@ pipeline costs 0.26 of its 1.0-core budget. The process total rose to 119.2–12
 — the miss stands, and is now visibly the rasteriser's bill:
 [the runs](#the-governors-input-is-the-media-thread).
 
+**And the hardware path ruled out:** the miss is only closable on a real
+renderer, so the machine was checked for one. WSLg ships a D3D12 runtime and
+Mesa ships a D3D12 driver, and wgpu *can* reach that adapter surfaceless — but a
+windowed client still falls back to llvmpipe (the D3D12 driver has no
+window-system path here), there is no `dzn` Vulkan ICD to give hardware Vulkan
+instead, and there is no `/dev/dri` for hardware decode at all. So the miss is a
+host limit, ruled out rather than assumed; see
+[The hardware renderer this host does not have](#the-hardware-renderer-this-host-does-not-have-and-how-it-was-ruled-out).
+
 **Machine:** WSL2 Ubuntu 24.04 on Windows 11, i7-13620H (16 vCPU), 10 GB RAM,
-WSLg `wayland-0`, **no GPU for wgpu**: Vulkan is lavapipe (LLVM JIT) and GL is
-Zink, so every pixel in this file was rasterised on the CPU. Release profile,
-`lto = "thin"`, `codegen-units = 1`.
+WSLg `wayland-0`, **no GPU for wgpu**: Vulkan is lavapipe (LLVM JIT) and GL
+falls back to the same llvmpipe — Mesa does try Zink, but Zink is GL *over*
+Vulkan and there is no hardware Vulkan device for it to build on — so every
+pixel in this file was rasterised on the CPU. That claim is measured, not
+assumed: the D3D12 route WSLg looks like it offers was tried and ruled out
+[below](#the-hardware-renderer-this-host-does-not-have-and-how-it-was-ruled-out).
+Release profile, `lto = "thin"`, `codegen-units = 1`.
 **Units:** sizes are MiB, because the probe reads `VmRSS` in KiB and dividing
 by 1024 is the whole conversion. The budgets were agreed as "120 MB" and "200
 MB"; they are enforced at 122 880 and 204 800 KiB, so the target is read as
@@ -313,6 +326,47 @@ the least-important tiles instead of dropping a participant, and the `load` it
 reacted to agrees with the probe's independently measured `cpu_pct.meeting`
 (0.98 vs 98.5 %, 1.18 vs 109 %), which is the point of keeping both.
 
+### The hardware renderer this host does not have, and how it was ruled out
+
+The attribution above — the miss is the rasteriser, not the receive path — rests
+on one claim: this host has no GPU for wgpu. That claim was verified rather than
+assumed, because WSLg *does* ship a D3D12 runtime and Mesa ships a D3D12 driver,
+so a hardware adapter looked reachable and would have let the gate be measured
+where the renderer is real. It is not reachable, and this is where that stops
+being a suspicion:
+
+- **D3D12 is present.** `/dev/dxg` exists and Microsoft's runtime is installed
+  (`/usr/lib/wsl/lib/libd3d12core.so`), and Mesa 25.2.8 ships `d3d12_dri.so`.
+- **Hardware Vulkan is not.** `mesa-vulkan-drivers` ships no `dzn` ICD
+  (`libvulkan_dzn.so`, `dzn_icd.json`), and `apt-cache search dzn` finds nothing
+  in the archive. Without dzn, `VK_ICD_FILENAMES` has no real device to select,
+  so wgpu's Vulkan is lavapipe by construction.
+- **wgpu can *enumerate* the D3D12 device, surfaceless.** With
+  `MESA_LOADER_DRIVER_OVERRIDE=d3d12 LIBGL_ALWAYS_SOFTWARE=0 WGPU_BACKEND=gl`,
+  `enumerate_adapters` returns a real adapter — `D3D12 (Intel(R) UHD Graphics),
+  IntegratedGpu` — and `request_adapter` picks it. That is the only hardware
+  adapter wgpu can reach here.
+- **A window does not get it.** The client run under that same environment
+  renders on llvmpipe: the probe's own thread split shows 16 `llvmpipe` threads
+  spending 107 % of one core painting the meeting window, exactly the software
+  rasteriser of the default runs, while Mesa logs `egl: failed to create dri2
+  screen`. The D3D12 gallium driver has no window-system integration on WSLg's
+  Wayland compositor — it will render off-screen but not to a window surface —
+  so wgpu's GL compositor falls back to llvmpipe. A harness option that ran the
+  client labelled `wsl2-d3d12` therefore produced a *software* number wearing a
+  *hardware* label (a 144 % process total whose largest thread was llvmpipe),
+  which is why that option is not in the scripts: a machine label the run itself
+  cannot corroborate is worse than no label.
+- **Hardware decode is absent for the same reason.** VA-API needs a
+  `/dev/dri` render node and this host has none — `card0` is a WSLg
+  `faux_driver` — so `hardware_share` is 0.0 because there is no device to call,
+  not because the code declines to.
+
+The verdict: **the M2 gate cannot be measured on hardware on this host, and that
+is now ruled out rather than assumed.** Closing the miss needs a machine with a
+real adapter; the number in this file is that machine's floor, not a defect in
+the receive path.
+
 ### The one run that does not fit, reported as such
 
 `15-31-29` reads 55.9 % while the other five read 98.5–109.0 %, and it is the
@@ -421,6 +475,19 @@ Three things in that table are the point:
   in a louder form: this host has no GPU, so the meeting's CPU is a rasteriser
   bill, and M2's hardware-decode gap is where it is addressed. Nothing here
   relaxes a budget.
+
+**And the throttle itself fixed.** The 1 162–1 222 errors above were the visible
+cost of `Throttle` halving on the *access unit*: dropping every other unit severs
+H.264's reference chain, so the decoder refuses the orphans and the client asks the
+publisher to repair a stream it tore. ADR-0027 made this host's `pressure` 0, so
+no tile throttles here and that symptom does not appear in the runs above — but the
+defect stayed latent for any host that really runs out of its core, which is
+exactly where a governor earns its keep.
+[ADR-0028](../adr/0028-throttling-drops-whole-gops.md) makes `Throttle` drop
+**whole GOPs**, chosen once at each keyframe, so a policy drop can never produce a
+decoder refusal. It is **not measured here** — a GOP-aligned throttle cannot be
+exercised on a machine that never reaches `Throttle` — so it is pinned by unit
+tests and stated as such, not claimed as a meeting number.
 
 ## Probe contract
 

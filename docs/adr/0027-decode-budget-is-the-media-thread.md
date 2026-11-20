@@ -102,6 +102,12 @@ process's `utime + stime` over the window, and the 0.82-core bar from
 - `zoom-desktop::procstat` is now the single parser for `/proc/*/stat`, shared by
   the governor and the probe, so the tick rate and the `(comm)` quoting rule are
   stated once.
+- This fixed the governor's **input**, not the throttle's **mechanism**: the
+  1 162–1 222 decode errors were `Throttle` dropping units mid-GOP and severing
+  the reference chain. That defect is untouched here (this host's `pressure` fell
+  to 0, so no tile throttles) and is closed by
+  [0028](0028-throttling-drops-whole-gops.md), which makes `Throttle` drop whole
+  GOPs.
 
 ## Verification
 
