@@ -1,8 +1,9 @@
 # Desktop client — budgets and how they are measured
 
-**Status:** budgets agreed (operator, 2026-11-20); **M1 measured** 2026-11-20.
-One target missed — idle RSS, with the cause measured and named — and the frame
-budget met in most runs but not in all. Nothing in this file has been relaxed;
+**Status:** budgets agreed (operator, 2026-11-20); **M1 and M2 measured**
+2026-11-20. Two targets are missed — idle RSS, and the 20-participant meeting CPU
+bar — each with the cause measured and named; the frame budget is met in most
+runs but not in all. Nothing in this file has been relaxed;
 [`desktop-architecture.md`](../desktop-architecture.md) §4 is where the
 milestone's verdict lives, and a miss stays a miss until the operator says
 otherwise.
@@ -13,6 +14,15 @@ it — **3.19–3.68 ms p95 with 0.00 % of frames over**, and grid RSS down to
 relaxed budget. Idle RSS did not move (129.2 MiB): its cause is the driver, not
 the grid. The M1 rows below stand as what the image path measured; the shader's
 runs are in [After ADR-0024](#after-adr-0024-the-shader-measured).
+
+**M2 measured:** the live meeting — 19 publishers and one client receiver —
+reads **98.5–109.0 % of one core in five of six 120 s runs** (55.9 % once, the
+first 19-publisher run), against the 0.82-core bar taken from
+[`client-load.md`](client-load.md). It is a miss, and this machine cannot put the
+bar as written to the test: it has no hardware decode and no GPU, so the client
+decodes H.264 in software and rasterises on lavapipe, where the browser's
+0.82 cores came from hardware decode on an Intel UHD. The runs are in
+[M2 results: the live meeting](#m2-results-the-live-meeting).
 
 **Machine:** WSL2 Ubuntu 24.04 on Windows 11, i7-13620H (16 vCPU), 10 GB RAM,
 WSLg `wayland-0`, **no GPU for wgpu**: Vulkan is lavapipe (LLVM JIT) and GL is
@@ -33,7 +43,7 @@ MiB. Where this file quotes the original wording it keeps "MB".
 | Idle CPU, nothing changing | ~0 | 0.5 % of one core | 0.10–0.26 % | 0.39 % (one run) |
 | Installer size | ≤ 30 MiB | — | M5; the release binary alone is 15.4 MiB | M5; not measured |
 | 25 tiles at 30 fps, per-frame time | p95 ≤ 16.7 ms | 1 % of frames over 16.7 ms | 12.3–14.3 ms in five of six 60 s runs (two exactly on the 1 % line); **17.9 ms with 26 % over in one, and 17.0 ms with 6.4 % over a 250 s run** | **3.19–3.68 ms, 0.00 % over (two 60 s runs)** |
-| 20-participant meeting CPU | ≤ Chrome baseline at the same load when hardware decode is used | — | M2; the bar is `client-load.md`'s 0.82 cores | M2; not measured |
+| 20-participant meeting CPU | ≤ Chrome baseline at the same load when hardware decode is used | — | M2; the bar is `client-load.md`'s 0.82 cores | **98.5–109.0 % of one core in five of six 120 s runs (one 55.9 %) — a miss against 82 %, software decode on a machine with no hardware decode path** |
 
 How each is taken: startup is stamped inside the process at `main`, at iced's
 boot and at the first presented frame; idle RSS is `VmRSS` sampled through the
@@ -208,6 +218,96 @@ tile into an off-screen texture and reading the bytes back, in both a plain and
 an sRGB target (`the_shader_draws_the_picture_the_cpu_reference_would`). The
 second test skips itself, loudly, on a machine with no wgpu adapter.
 
+## M2 results: the live meeting
+
+M2's gate is the one number M1 could not take: a real meeting. The load is the
+product's own — 19 publisher streams into one room, one desktop client
+subscribing to all of them — because a synthetic grid cannot show what the
+receive path costs.
+
+The harness is [`scripts/desktop-meeting-run.sh`](../../scripts/desktop-meeting-run.sh),
+reached through the same entry point (`scripts/desktop-budget.ps1 -Screen meeting`).
+It brings the whole stack up on loopback: `zoomd` from a generated anonymous
+config, 19 `spikes/s6-load` publishers replaying the committed encoded fixtures
+(`video-q`/`video-h`/`audio.opus` — the same ones `client-load.md` used), and the
+desktop client, told to join that room (`ZR_ROOM`) and measure itself
+(`ZR_BUDGET_SCREEN=meeting`). The client is a receiver only; the room's host is
+the harness's own, seated at creation. The window does not open until the media
+thread reports its first snapshot (`Screen::meeting` waits for media), so it
+covers a live subscription and not a seat warming up. The client subscribes at
+the shipped SFU policy (`top_h = 6`): 6 streams at 640×360, 13 at 320×180, plus
+19 audio — the same mix the browser baseline received.
+
+Six 120 s runs, one at a time, commit `6d22e66+dirty`:
+
+| Raw file (`desktop-budget-2026-11-20T...`) | Startup | RSS (max) | p95 | Over 16.7 | CPU | governor `load` | `pressure` | video frames decoded | Verdict |
+|---|---|---|---|---|---|---|---|---|---|
+| `15-31-29` | 52.3 ms | 338.8 MiB | 1.87 ms | 0.00 % | **55.94 %** | 0.16 | 0 | 45 087 | ok |
+| `15-39-43` | 140.9 ms | 320.7 MiB | 1.95 ms | 0.06 % | **98.51 %** | 0.98 | 3 | 3 906 | **MISS** |
+| `15-41-58` | 52.7 ms | 326.6 MiB | 2.38 ms | 0.00 % | **109.00 %** | 1.18 | 4 | 12 612 | **MISS** |
+| `15-44-18` | 54.8 ms | 325.6 MiB | 2.39 ms | 0.00 % | **107.54 %** | 0.93 | 4 | 5 621 | **MISS** |
+| `15-46-57` | 163.3 ms | 323.1 MiB | 2.45 ms | 0.03 % | **107.09 %** | 1.11 | 4 | 9 510 | **MISS** |
+| `15-49-10` | 72.0 ms | 322.3 MiB | 2.20 ms | 0.00 % | **102.45 %** | 0.91 | 4 | 4 854 | **MISS** |
+
+RSS is `rss_kb.meeting_max`; the meeting screen holds decoded pictures and the
+mixer's buffers, so it sits well above the grid's 173 MiB. It is reported and not
+budgeted: this file sets no memory target for a live meeting, and inventing one
+from these numbers would be a number without a reason. The frame number is the
+client's own present clock (~30 fps, 3 615–3 619 frames), and it is comfortably
+inside the budget — the meeting screen draws its 19 real tiles for about what the
+grid spends on 25 synthetic ones (1.9–2.5 ms against 3.2–3.7 ms), because the
+shader's cost scales with the window, not the source.
+
+### The verdict: a miss, against a bar this machine cannot run
+
+Five of the six runs sit in a tight band at **98.5–109.0 % of one core**; the
+budget is 82 %. The bar is [`client-load.md`](client-load.md)'s 0.819 cores for a
+20-participant meeting in Chrome — measured on an **Intel UHD with hardware
+decode** (ANGLE/D3D11, its graphics stack confirmed hardware). This machine has
+no hardware decode path at all: `hardware_share` is **0.0** in every run, the
+hardware counters are all zero, and wgpu has no GPU (Vulkan is lavapipe), so
+every pixel and every macroblock here is CPU work the browser gave to the UHD and
+its compositor.
+
+That the miss is real is not the same as the Rust client being worse than the
+browser, and this file does not say which it is:
+
+- `client-load.md`'s own honesty list draws the line: "If a machine falls back to
+  software decode, its total is higher — 0.82 cores is this hardware's number, and
+  a floor for weaker ones." No software-decode browser number exists in this repo,
+  so there is nothing to compare the client against on equal footing.
+- The budget row's own target is conditioned on hardware decode ("at the same
+  load when hardware decode is used"). That premise is false on this machine, so
+  the target is decided here the way the idle-RSS target was: reported against
+  the number it misses rather than quietly restated.
+- The two are not even the same workload. The browser baseline includes the
+  client's own fake-camera capture and encode (`client-load.md` counts
+  `video capture` and part of the renderer) and renders a 1280×720 self-preview;
+  the native client measured here is a **receiver only**. So the native run is
+  the cheaper job, and the gap against the bar is if anything understated.
+
+What the runs establish, and what M2 contributes, is the number itself: **decoding
+19 H.264 streams and 19 Opus streams in software, and rasterising 19 tiles on the
+CPU, costs ~1.0–1.1 cores of one i7-13620H vCPU, with the governor held near its
+ceiling.** The `pressure` column is the decode-budget governor working as
+designed — it climbed to 3–4 (its 0–4 range) in the five high-CPU runs, demoting
+the least-important tiles instead of dropping a participant, and the `load` it
+reacted to agrees with the probe's independently measured `cpu_pct.meeting`
+(0.98 vs 98.5 %, 1.18 vs 109 %), which is the point of keeping both.
+
+### The one run that does not fit, reported as such
+
+`15-31-29` reads 55.9 % while the other five read 98.5–109.0 %, and it is the
+run that decoded the most: **45 087** video frames against 3 906–12 612, over
+eleven times the smallest run's work at half its CPU. It is also the one run where
+the governor stayed at `pressure = 0` (it saw 0.16 cores) and where the two CPU
+readings — the media thread's own average and the process's `utime + stime` —
+disagree (0.16 vs 0.56). This file does not explain the spread and will not invent
+a mechanism to close it. What it records is the caveat the grid section already
+carries: this machine runs on 8 physical cores shared with a Windows host it
+cannot see or quiet, and here, as there, a run measures the moment as much as the
+code. The miss stands on the five that agree.
+
 ## Probe contract
 
 The app writes one JSON object when `ZR_BUDGET_PROBE` names a path:
@@ -219,10 +319,29 @@ The app writes one JSON object when `ZR_BUDGET_PROBE` names a path:
   "rss_kb": {"welcome_max": 0},
   "cpu_pct": {"welcome_idle": 0.0},
   "frames": {"count": 0, "p95_ms": 0.0, "over_budget": 0, "window_s": 60},
-  "screen": "welcome|share|prejoin|grid",
-  "machine": "...", "tiles": 25
+  "screen": "welcome|share|prejoin|grid|meeting",
+  "machine": "...", "tiles": 25, "window_s": 60
 }
 ```
+
+A `meeting` run adds one key, `media` — the media thread's last `Stats`
+snapshot — and does not open its window until that snapshot first arrives:
+
+```json
+"media": {
+  "slots": 20, "connected": true, "budget_cores": 1.0, "load_cores": 1.06, "pressure": 4,
+  "decode": {"video": {"software": {...}, "hardware": {...}}, "audio": {...},
+             "gaps": 0, "keyframe_requests": 0, "hardware_share": 0.0},
+  "mix": {"frames_mixed": 0, "starved_frames": 0, "dropped_frames": 0, "clipped_samples": 0},
+  "per_slot": [{"label": "…", "action": "Decode", "priority": "Focused", "offered": 0, "skipped": 0}]
+}
+```
+
+`decode` is the `DecodeReport`'s own JSON — the software/hardware split the
+milestone's gate names — `mix` is the mixer's counters and `per_slot` the
+governor's per-tile decision. `media` is absent, not empty, when the media thread
+never reported, so a missing measurement cannot read as a measurement of
+nothing.
 
 `rss_kb` is keyed by the screen that was measured, because a share run's RSS is
 not a welcome run's and a report that conflated them could cite the wrong one.
@@ -233,7 +352,7 @@ traced to a run and to the code in it.
 
 ## How a run is made comparable
 
-Four things were learned the hard way and are now part of the harness, because a
+Five things were learned the hard way and are now part of the harness, because a
 budget number without them is a number about the machine of the moment:
 
 1. **One run at a time.** A `cargo build` beside a grid run moved its p95 from
@@ -251,6 +370,10 @@ budget number without them is a number about the machine of the moment:
    hands only `WSLENV`'s list of Windows variables to the Linux process, so
    `ZR_BUDGET_COMMIT` exported in PowerShell never arrived and every raw file
    said `"commit": "unknown"`.
+5. **In a meeting run, the publishers join first.** The subscriber's `wanted`
+   list is drawn from the room roster, so a client that joined before the
+   publishers would offer against an empty room and measure nothing. The meeting
+   runner sleeps after starting the publishers and before starting the client.
 
 ## Why these numbers
 
@@ -268,7 +391,10 @@ budget number without them is a number about the machine of the moment:
   conversion, not the toolkit. ADR-0024 moved that conversion into a shader; the
   grid now sits at 3.2–3.7 ms, and the toolkit's own share is what is left.
 - **Chrome parity** keeps the two clients honest against each other; it is the
-  only externally measured bar with the same load.
+  only externally measured bar with the same load. Its limit is stated in the
+  bar itself: it holds only where the client decodes like Chrome did, i.e. in
+  hardware. M2 measured the native client where it could not honour that premise,
+  and reports the number against the bar anyway.
 
 ## M0 status — the instrument exists, the numbers do not
 

@@ -1,0 +1,210 @@
+﻿{
+  "commit": "6d22e66+dirty",
+  "cpu_pct": {
+    "meeting": 107.09
+  },
+  "frames": {
+    "count": 3616,
+    "over_budget": 0.03,
+    "p95_ms": 2.45,
+    "window_s": 120.0
+  },
+  "machine": "wsl2-lavapipe",
+  "media": {
+    "budget_cores": 1.0,
+    "connected": true,
+    "decode": {
+      "audio": {
+        "hardware": {
+          "errors": 0,
+          "frames": 0,
+          "units": 0
+        },
+        "software": {
+          "errors": 0,
+          "frames": 113982,
+          "units": 113982
+        }
+      },
+      "gaps": 0,
+      "hardware_share": 0.0,
+      "keyframe_requests": 198,
+      "video": {
+        "hardware": {
+          "errors": 0,
+          "frames": 0,
+          "units": 0
+        },
+        "software": {
+          "errors": 198,
+          "frames": 9510,
+          "units": 9708
+        }
+      }
+    },
+    "load_cores": 1.105039358139038,
+    "mix": {
+      "clipped_samples": 1134610,
+      "dropped_frames": 288960,
+      "frames_mixed": 10320000,
+      "starved_frames": 86750400
+    },
+    "per_slot": [
+      {
+        "action": "Skip",
+        "label": "8b594c41cb8edf4f61034097ec474e18",
+        "offered": 0,
+        "priority": "Visible",
+        "skipped": 0
+      },
+      {
+        "action": "Skip",
+        "label": "7c2a52b585e7c4b1a93a80a11ba564b4",
+        "offered": 9584,
+        "priority": "Visible",
+        "skipped": 3074
+      },
+      {
+        "action": "Skip",
+        "label": "9d576865ce9496d699d59e8464d07141",
+        "offered": 9578,
+        "priority": "Visible",
+        "skipped": 3067
+      },
+      {
+        "action": "Skip",
+        "label": "f6404d5db0eb74437f46427264c38132",
+        "offered": 9504,
+        "priority": "Visible",
+        "skipped": 3004
+      },
+      {
+        "action": "Skip",
+        "label": "cd42c4f27b827e51b5e60d43a98d450c",
+        "offered": 9508,
+        "priority": "Visible",
+        "skipped": 3007
+      },
+      {
+        "action": "Skip",
+        "label": "c16298fed928cfd641d86a1ef4e6aa8a",
+        "offered": 9582,
+        "priority": "Visible",
+        "skipped": 3068
+      },
+      {
+        "action": "Skip",
+        "label": "b1050afdbb0f98c7006ce3d31011ebbe",
+        "offered": 9514,
+        "priority": "Visible",
+        "skipped": 2999
+      },
+      {
+        "action": "Skip",
+        "label": "eed04a9ca4448d0df6e970a5b10c8323",
+        "offered": 9512,
+        "priority": "Visible",
+        "skipped": 3004
+      },
+      {
+        "action": "Skip",
+        "label": "5cc550f0af8e791fddd9b5685a0dc1d6",
+        "offered": 9523,
+        "priority": "Visible",
+        "skipped": 3021
+      },
+      {
+        "action": "Skip",
+        "label": "49f921447f8eac5e5dbad8437db74880",
+        "offered": 9577,
+        "priority": "Visible",
+        "skipped": 3066
+      },
+      {
+        "action": "Skip",
+        "label": "16de5f99b713315efc9a825dfe6f2f96",
+        "offered": 9580,
+        "priority": "Visible",
+        "skipped": 3072
+      },
+      {
+        "action": "Skip",
+        "label": "71681018d5385fec40432f73dee78ae1",
+        "offered": 9517,
+        "priority": "Visible",
+        "skipped": 3006
+      },
+      {
+        "action": "Skip",
+        "label": "37a03cbf7db8089da6e1b878e47ce873",
+        "offered": 9512,
+        "priority": "Visible",
+        "skipped": 3006
+      },
+      {
+        "action": "Skip",
+        "label": "235c74be0721f23b45cda94b25d0a7a0",
+        "offered": 9508,
+        "priority": "Visible",
+        "skipped": 2997
+      },
+      {
+        "action": "Skip",
+        "label": "f14cedc92a0afda1853f3ec58de84a9e",
+        "offered": 9582,
+        "priority": "Visible",
+        "skipped": 3077
+      },
+      {
+        "action": "Skip",
+        "label": "3d660bce38f22cf686ff581ca4785c58",
+        "offered": 9515,
+        "priority": "Visible",
+        "skipped": 3004
+      },
+      {
+        "action": "Skip",
+        "label": "7e143c2151e1361ee747407ceba71276",
+        "offered": 9571,
+        "priority": "Visible",
+        "skipped": 3058
+      },
+      {
+        "action": "Skip",
+        "label": "b3cff831dbe95f068551106a5b1f87a4",
+        "offered": 9508,
+        "priority": "Visible",
+        "skipped": 3004
+      },
+      {
+        "action": "Skip",
+        "label": "4f1444abec08ec34a3f7e6f2bd32abec",
+        "offered": 9580,
+        "priority": "Visible",
+        "skipped": 3045
+      },
+      {
+        "action": "Skip",
+        "label": "d1615cb1ec6e17cc6242062110efd89d",
+        "offered": 9518,
+        "priority": "Visible",
+        "skipped": 3004
+      }
+    ],
+    "pressure": 4,
+    "slots": 20
+  },
+  "profile": "release",
+  "rss_kb": {
+    "meeting_max": 330900
+  },
+  "screen": "meeting",
+  "startup_ms": {
+    "iced_init_to_first_frame": 156.36,
+    "process_to_iced_init": 6.97,
+    "total": 163.33
+  },
+  "tiles": 25,
+  "window_s": 120.0
+}
+
