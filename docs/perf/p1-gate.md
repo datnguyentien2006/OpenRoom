@@ -413,3 +413,42 @@ accepting B as a reachability-only demo.
   installed and WSL2 running.
 - `Secure` is unconditional and there is no insecure-cookie switch: plain HTTP
   outside loopback is a supported *failure*, not a mode.
+
+## 6. Re-run on the committed tree (2026-11-20)
+
+The media path changed (SFU route binding, the SDP-bound work, the GOP throttle),
+so the suite was re-run against `zoomd` built from `1097671`, real Chrome 158 on
+the host via `scripts/e2e.ps1`. Receipts, in the order the decision owner asked
+for them:
+
+| Command | Result | Time |
+|---|---|---|
+| `.\scripts\e2e.ps1` | **25 passed, 4 skipped** (the 2 TLS and 2 LAN specs self-skip on plain loopback) | 50.7 s |
+| `.\scripts\e2e.ps1 -Audio -Repeat 3` | **3 passed** (both directions each run: ~40 800 samples decoded per receiver in ~0.9 s, energy 3–7e-2, both playing via a live unmuted element) | 18.4 s |
+| `.\scripts\e2e.ps1 -Drill -Repeat 3` | **flaky: 4 of 6 passed over two invocations** (run A: 1 passed, 2 failed; run B: 3 passed) | 1.9 m + 1.2 m |
+
+**The drill is flaky, and the failure is named.** Both failures timed out at the
+**up-switch** (`q -> h`): the route stayed gated on `waiting_kf`, the tile stayed
+320×180, and `sent_frames` stopped advancing for the full 25 s. The SFU's own
+counters show the shape — `keyframe_requests` climbing into the hundreds
+(retries churning, one dump read 104) while almost no `h` frames arrived
+(`skips.stalled` stayed ~0), i.e. a rid-scoped PLI was issued repeatedly and the
+encoder produced no fresh `h` keyframe in time. The down-switch and the baseline
+never failed; only the return to the high layer did, and only in some runs.
+
+This is the same *class* of stall ADR/p1-gate §2.1 fixed (a route gated on a
+keyframe that did not arrive) reappearing intermittently, now on the up-switch.
+It is **not** masked with a retry or a longer timeout, and no product change is
+made for it here: the observed frequency is 2 in 6 on a loaded host, the failing
+stage is one of five, and the fix needs its own root cause. It is reported, not
+papered over.
+
+**What this re-run does not claim**
+
+- No audio-quality claim (echo, artefacts, codec tuning) — the gate is the
+  decoded-energy assertion documented in §3b.
+- One machine, loopback, fake devices; no loss/congestion claim (Phase 2,
+  ADR-0010).
+- The `-Repeat` invocations share one `zoomd`, so leftover sessions from an
+  earlier repeat are present during a later one; the failure rate is quoted as
+  measured under that condition.
