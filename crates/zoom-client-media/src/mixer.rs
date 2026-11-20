@@ -43,6 +43,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 
 use crate::audio::Pcm;
+use crate::resample::{Resampler, append_frame};
 
 /// How much audio one stream may hold before the oldest frames are dropped.
 ///
@@ -99,12 +100,9 @@ struct Stream {
     gain: f32,
     /// Interleaved, device rate, device channels: what the next `mix` hears.
     queue: VecDeque<f32>,
-    /// Only used when the stream's rate differs from the device's: the leftover
-    /// source frames of a straddled interpolation, and where the next output
-    /// frame sits among them. Kept between pushes so a stage boundary is not a
-    /// click.
-    pending: Vec<f32>,
-    phase: f64,
+    /// Only used when the stream's rate differs from the device's. It carries
+    /// its phase across pushes so a stage boundary is not a click.
+    resampler: Resampler,
 }
 
 impl Stream {
@@ -112,8 +110,9 @@ impl Stream {
         Self {
             gain,
             queue: VecDeque::new(),
-            pending: Vec::new(),
-            phase: 0.0,
+            // A placeholder channel count; replaced on the first rate mismatch,
+            // which is the only time it is used.
+            resampler: Resampler::new(1),
         }
     }
 
@@ -127,10 +126,15 @@ impl Stream {
             // does every device this product targets — and the exact one: no
             // interpolation, no rounding, no carried phase.
             for frame in pcm.samples.chunks_exact(src_ch) {
-                append_frame(&mut self.queue, frame, dst_ch);
+                append_frame(&mut self.queue, frame, dst_ch as usize);
             }
         } else {
-            self.resample(pcm, dst_rate, dst_ch);
+            if self.resampler.src_ch() != src_ch {
+                self.resampler = Resampler::new(src_ch);
+            }
+            let ratio = f64::from(pcm.sample_rate) / f64::from(dst_rate);
+            self.resampler
+                .push(&pcm.samples, ratio, dst_ch as usize, &mut self.queue);
         }
 
         let cap = max_frames * dst_ch as usize;
@@ -141,69 +145,6 @@ impl Stream {
         } else {
             0
         }
-    }
-
-    /// Linear-interpolating resampler, one stage at a time, remembering where
-    /// it stopped.
-    ///
-    /// A single box filter per push would be simpler and wrong: at 48 kHz in and
-    /// 44.1 kHz out the ratio is not rational over a 20 ms packet, so every
-    /// stage boundary would land mid-sample and the speaker would hear 50 clicks
-    /// a second. Keeping the fractional position (and the one source frame the
-    /// interpolation straddles) across pushes is what makes the output a
-    /// continuous signal.
-    fn resample(&mut self, pcm: &Pcm, dst_rate: u32, dst_ch: u16) {
-        self.pending.extend_from_slice(&pcm.samples);
-        let stride = pcm.channels as usize;
-        let total = self.pending.len() / stride;
-        if total < 2 {
-            return;
-        }
-        let ratio = f64::from(pcm.sample_rate) / f64::from(dst_rate);
-        let mut pos = self.phase;
-        // `ceil(pos)` is the second frame of the pair being interpolated, so
-        // the loop runs while that frame exists.
-        while (pos.ceil() as usize) < total {
-            let i = pos.floor() as usize;
-            let frac = (pos - i as f64) as f32;
-            let base = i * stride;
-            // Two channels is the widest this mixer accepts, so the frame is a
-            // stack array: the resampler is on the audio thread and must not
-            // allocate per sample.
-            let mut frame = [0.0f32; 2];
-            for c in 0..stride {
-                let a = self.pending[base + c];
-                let b = self.pending[base + stride + c];
-                frame[c] = a + (b - a) * frac;
-            }
-            append_frame(&mut self.queue, &frame[..stride], dst_ch);
-            pos += ratio;
-        }
-        // Everything before the interpolated frame is consumed; the fractional
-        // part is where the next push resumes.
-        let consumed = pos.floor() as usize;
-        self.pending.drain(..consumed * stride);
-        self.phase = pos - consumed as f64;
-    }
-}
-
-/// Append one source-format frame to a device-format queue.
-///
-/// The channel maps are the two that exist on the machines this runs on: mono
-/// and stereo. Downmixing averages so that panning a participant to the left is
-/// still audible in a mono render; upmixing duplicates, which is what a mono
-/// speaker feeding two drivers should do.
-fn append_frame(queue: &mut VecDeque<f32>, frame: &[f32], dst_ch: u16) {
-    match (frame.len(), dst_ch as usize) {
-        (1, 1) | (2, 2) => queue.extend(frame.iter().copied()),
-        (1, 2) => {
-            queue.push_back(frame[0]);
-            queue.push_back(frame[0]);
-        }
-        (2, 1) => queue.push_back((frame[0] + frame[1]) * 0.5),
-        // `Mixer::new` and `Mixer::push` reject everything else, so this is
-        // unreachable rather than a silent passthrough.
-        _ => unreachable!("channel counts are validated on the way in"),
     }
 }
 
