@@ -1,0 +1,510 @@
+//! The receive session, against the **real** SFU over loopback UDP.
+//!
+//! What is worth testing here is not our own bookkeeping but agreement with the
+//! server: this client's offer, its ICE agent and its RTP demux against the
+//! answer the SFU actually produces. So nothing is mocked — `zoom_media::spawn`
+//! runs the product media thread, a synthetic publisher sends real H.264-shaped
+//! access units through real DTLS/SRTP, and the assertions are about what reached
+//! [`Subscriber::pump`].
+//!
+//! Everything here is synchronous, like the client itself (ADR-0023): the media
+//! thread is a plain thread and the session is a blocking object, so the test
+//! needs no runtime — only `accept_blocking` on the SFU's handle.
+//!
+//! The payloads are synthetic: SPS + PPS + an IDR NAL with filler bytes, which is
+//! what the S5 spike used and what the SFU's depayloader accepts as a keyframe.
+//! They are *not* decodable video; decoding is the next M2 step and its own test,
+//! so a transport bug cannot hide behind a codec here, or a codec bug behind
+//! packet loss.
+
+use std::net::{SocketAddr, UdpSocket};
+use std::time::{Duration, Instant};
+
+use str0m::format::Codec;
+use str0m::media::{Direction, MediaKind, MediaTime, Mid, Rid, Simulcast, SimulcastLayer};
+use str0m::net::{Protocol, Receive};
+use str0m::{Candidate, Event as RtcEvent, Input, Output, Rtc};
+
+use zoom_client_media::session::{Event, Kind, SessionError, Signaller, Subscriber};
+use zoom_client_media::synthetic::SyntheticSource;
+use zoom_client_media::{decode::OpenH264, decode::VideoDecoder, frame::YuvFrame};
+use zoom_media::sfu::SdpOffer;
+use zoom_media::{Config, MediaHandle, Role};
+
+const RID_Q: &str = "q";
+
+// ---------------------------------------------------------------------------
+// Synthetic H.264, the shapes the SFU's depayloader recognises
+// ---------------------------------------------------------------------------
+
+const SPS: &[u8] = &[
+    0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xc0, 0x1f, 0x1a, 0x32, 0x35, 0x01, 0x40, 0x7a, 0x40, 0x3c,
+    0x22, 0x11, 0xa8,
+];
+const PPS: &[u8] = &[0x00, 0x00, 0x00, 0x01, 0x68, 0x1a, 0x34, 0xe3, 0xc8];
+
+/// An Annex-B access unit of exactly `target` bytes. The filler is derived from
+/// `seed`, so two publishers' payloads are distinguishable by content as well as
+/// by size.
+fn h264_frame(seed: u64, target: usize, keyframe: bool) -> Vec<u8> {
+    let mut v = Vec::with_capacity(target + 32);
+    if keyframe {
+        v.extend_from_slice(SPS);
+        v.extend_from_slice(PPS);
+    }
+    v.extend_from_slice(&[0x00, 0x00, 0x00, 0x01]);
+    v.push(if keyframe { 0x65 } else { 0x41 });
+    let mut state = seed | 1;
+    while v.len() < target {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        v.push((state >> 33) as u8);
+    }
+    v
+}
+
+// ---------------------------------------------------------------------------
+// The SFU
+// ---------------------------------------------------------------------------
+
+fn spawn_sfu() -> (MediaHandle, SocketAddr) {
+    // Probe-bind for a free port, then hand it to the SFU.
+    let probe = UdpSocket::bind("127.0.0.1:0").expect("probe bind");
+    let addr = probe.local_addr().expect("probe addr");
+    drop(probe);
+    let handle = zoom_media::spawn(
+        addr,
+        addr.port(),
+        Config {
+            // The layer policy is not what this test is about: keep every route
+            // on the low layer, so "which rid arrived" is a fact and not a race
+            // against the ranker and its bandwidth estimator.
+            top_h: 0,
+            rank_period: Duration::from_secs(3600),
+            ..Config::default()
+        },
+    )
+    .expect("spawn the media thread");
+    (handle, addr)
+}
+
+// ---------------------------------------------------------------------------
+// A publisher: real str0m, synthetic frames
+// ---------------------------------------------------------------------------
+
+struct Publisher {
+    rtc: Rtc,
+    sock: UdpSocket,
+    local: SocketAddr,
+    video: Mid,
+    connected: bool,
+    keyframe_requests: u64,
+    /// Present so the coded test can send a real picture. A fresh IDR is forced
+    /// per frame, so the encoder's rate control and reference frames never enter
+    /// the assertions.
+    encoder: openh264::encoder::Encoder,
+    /// MediaTime source, 30 fps of wallclock.
+    seq: u64,
+}
+
+impl Publisher {
+    fn connect(handle: &MediaHandle, label: &str) -> Self {
+        let sock = UdpSocket::bind("127.0.0.1:0").expect("bind");
+        let local = sock.local_addr().expect("local");
+        sock.set_read_timeout(Some(Duration::from_millis(1)))
+            .expect("timeout");
+
+        let mut rtc = Rtc::builder().build();
+        rtc.add_local_candidate(Candidate::host(local, "udp").expect("candidate"));
+
+        let mut change = rtc.sdp_api();
+        let mut simulcast = Simulcast::new();
+        simulcast.add_send_layer(SimulcastLayer::new(RID_Q));
+        let video = change.add_media(
+            MediaKind::Video,
+            Direction::SendOnly,
+            Some(format!("{label}-v")),
+            Some(format!("{label}-v")),
+            Some(simulcast),
+        );
+        // The audio m-line exists so the offer is the shape every participant
+        // sends; these tests do not assert on audio.
+        let _audio = change.add_media(
+            MediaKind::Audio,
+            Direction::SendOnly,
+            Some(format!("{label}-a")),
+            Some(format!("{label}-a")),
+            None,
+        );
+        let (offer, pending) = change.apply().expect("offer");
+
+        let answer = handle
+            .accept_blocking(offer, Role::Pub, label.to_string(), Vec::new())
+            .expect("the SFU accepted the publisher");
+        rtc.sdp_api()
+            .accept_answer(pending, answer)
+            .expect("accept answer");
+
+        Self {
+            rtc,
+            sock,
+            local,
+            video,
+            connected: false,
+            keyframe_requests: 0,
+            encoder: openh264::encoder::Encoder::new().expect("encoder"),
+            seq: 0,
+        }
+    }
+
+    /// One round: receive what is pending, advance the clock, send what str0m
+    /// queued.
+    fn pump(&mut self) {
+        let mut buf = [0u8; 2048];
+        while let Ok((n, source)) = self.sock.recv_from(&mut buf) {
+            if let Ok(contents) = buf[..n].try_into() {
+                let _ = self.rtc.handle_input(Input::Receive(
+                    Instant::now(),
+                    Receive {
+                        proto: Protocol::Udp,
+                        source,
+                        destination: self.local,
+                        contents,
+                    },
+                ));
+            }
+        }
+        let _ = self.rtc.handle_input(Input::Timeout(Instant::now()));
+        loop {
+            match self.rtc.poll_output() {
+                Ok(Output::Timeout(_)) => break,
+                Ok(Output::Transmit(t)) => {
+                    let _ = self.sock.send_to(&t.contents, t.destination);
+                }
+                Ok(Output::Event(RtcEvent::Connected)) => self.connected = true,
+                Ok(Output::Event(RtcEvent::KeyframeRequest(_))) => self.keyframe_requests += 1,
+                Ok(Output::Event(_)) => {}
+                Err(_) => break,
+            }
+        }
+    }
+
+    /// Write one video access unit on the low layer.
+    fn send_video(&mut self, seq: u64, seed: u64, target: usize, keyframe: bool) {
+        let Some(writer) = self.rtc.writer(self.video) else {
+            return;
+        };
+        let Some(pt) = writer
+            .payload_params()
+            .find(|p| p.spec().codec == Codec::H264)
+            .map(|p| p.pt())
+        else {
+            return;
+        };
+        // 30 fps as wallclock and RTP time: str0m converts the fraction to the
+        // codec's 90 kHz clock.
+        let time: MediaTime = Duration::from_millis(seq * 33).into();
+        let _ = writer.rid(Rid::from(RID_Q)).write(
+            pt,
+            Instant::now(),
+            time,
+            h264_frame(seed, target, keyframe),
+        );
+    }
+
+    /// Encode one real picture and send it: a decodable access unit, not a
+    /// shaped one. This is what makes the decode test end-to-end — the same
+    /// encoder, the same RTP path and the same SFU as the synthetic frames.
+    fn send_picture(&mut self, source: &YuvFrame) {
+        let Some(writer) = self.rtc.writer(self.video) else {
+            return;
+        };
+        let Some(pt) = writer
+            .payload_params()
+            .find(|p| p.spec().codec == Codec::H264)
+            .map(|p| p.pt())
+        else {
+            return;
+        };
+        self.encoder.force_intra_frame();
+        let Ok(bitstream) = self.encoder.encode(source) else {
+            return;
+        };
+        let time: MediaTime = Duration::from_millis(self.seq * 33).into();
+        self.seq += 1;
+        let _ = writer
+            .rid(Rid::from(RID_Q))
+            .write(pt, Instant::now(), time, bitstream.to_vec());
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The client's signaller, pointed straight at the media thread
+// ---------------------------------------------------------------------------
+
+struct Direct {
+    handle: MediaHandle,
+    label: String,
+}
+
+impl Signaller for Direct {
+    fn offer(
+        &self,
+        sdp: serde_json::Value,
+        wanted: &[String],
+    ) -> Result<serde_json::Value, String> {
+        let offer: SdpOffer = serde_json::from_value(sdp).map_err(|e| e.to_string())?;
+        let answer =
+            self.handle
+                .accept_blocking(offer, Role::Sub, self.label.clone(), wanted.to_vec())?;
+        serde_json::to_value(answer).map_err(|e| e.to_string())
+    }
+}
+
+/// Drive the publisher and the client until both have connected, or fail.
+fn connect_both(publisher: &mut Publisher, subscriber: &mut Subscriber) {
+    let until = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < until && !(publisher.connected && subscriber.is_connected()) {
+        publisher.pump();
+        let pump = subscriber.pump(Duration::from_millis(2));
+        assert!(pump.alive, "the subscriber session died while connecting");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(publisher.connected, "the publisher never connected");
+    assert!(subscriber.is_connected(), "the subscriber never connected");
+}
+
+// ---------------------------------------------------------------------------
+// The tests
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_subscriber_receives_what_the_sfu_forwards_and_can_ask_for_a_keyframe() {
+    let (handle, _addr) = spawn_sfu();
+    let signaller = Direct {
+        handle: handle.clone(),
+        label: "watcher".to_string(),
+    };
+    let wanted = vec!["camera".to_string()];
+
+    let mut publisher = Publisher::connect(&handle, "camera");
+    let mut subscriber = Subscriber::connect(&wanted, &signaller).expect("session up");
+    assert_eq!(subscriber.slots().len(), 1);
+    assert_eq!(subscriber.slots()[0].label, "camera");
+
+    connect_both(&mut publisher, &mut subscriber);
+
+    // Every fifth frame is a keyframe; the SFU forwards nothing until it has
+    // seen one, which is why the first frames are expected to be dropped.
+    let until = Instant::now() + Duration::from_secs(4);
+    let mut video: Vec<(Vec<u8>, bool, Option<String>, usize)> = Vec::new();
+    let mut seq = 0u64;
+    while Instant::now() < until && video.is_empty() {
+        publisher.send_video(seq, 0xc0ffee, 400, seq.is_multiple_of(5));
+        publisher.pump();
+        for event in subscriber.pump(Duration::from_millis(2)).events {
+            if let Event::Media(m) = event
+                && m.kind == Kind::Video
+            {
+                video.push((m.data, m.keyframe, m.rid, m.slot));
+            }
+        }
+        seq += 1;
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    assert!(!video.is_empty(), "no video reached the client");
+    let first = &video[0];
+    assert!(first.1, "the first unit a receiver gets must be a keyframe");
+    // The SFU forwards one stream per subscription with no rid of its own —
+    // layer selection happens upstream, and the receiver sees a plain stream.
+    assert_eq!(first.2, None, "the forwarded stream carries no rid");
+    assert_eq!(first.3, 0, "slot 0 is the only participant asked for");
+    assert_eq!(
+        first.0.len(),
+        400,
+        "the access unit is the publisher's, byte for byte"
+    );
+    assert!(
+        first.0.windows(4).any(|w| w == [0, 0, 0, 1]),
+        "an Annex-B start code survived the relay"
+    );
+
+    assert!(
+        subscriber.slots()[0].stats.frames >= video.len() as u64,
+        "the counters saw at least what the events described"
+    );
+    assert!(
+        subscriber.slots()[0].stats.bytes >= first.0.len() as u64,
+        "bytes are counted"
+    );
+
+    // A receiver's PLI reaches the publisher through the SFU.
+    let before = publisher.keyframe_requests;
+    subscriber.request_keyframe(0).expect("PLI sent");
+    assert_eq!(subscriber.slots()[0].stats.keyframe_requests, 1);
+    let until = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < until && publisher.keyframe_requests == before {
+        subscriber.pump(Duration::from_millis(2));
+        publisher.pump();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(
+        publisher.keyframe_requests > before,
+        "the publisher never saw the keyframe request"
+    );
+}
+
+#[test]
+fn the_answer_maps_mids_to_the_order_the_client_asked_in() {
+    let (handle, _addr) = spawn_sfu();
+    // Deliberately not roster order: the client names the two participants in
+    // reverse, and its slots must follow *its* list, not the server's.
+    let wanted = vec!["second".to_string(), "first".to_string()];
+    let signaller = Direct {
+        handle: handle.clone(),
+        label: "watcher".to_string(),
+    };
+    let mut a = Publisher::connect(&handle, "first");
+    let mut b = Publisher::connect(&handle, "second");
+    let mut subscriber = Subscriber::connect(&wanted, &signaller).expect("session up");
+    assert_eq!(subscriber.slots()[0].label, "second");
+    assert_eq!(subscriber.slots()[1].label, "first");
+
+    // Connect all three: each publisher needs pumping for ICE to finish.
+    let until = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < until && !(a.connected && b.connected && subscriber.is_connected()) {
+        a.pump();
+        b.pump();
+        let pump = subscriber.pump(Duration::from_millis(2));
+        assert!(pump.alive, "the subscriber session died while connecting");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(a.connected && b.connected, "a publisher never connected");
+    assert!(subscriber.is_connected(), "the subscriber never connected");
+
+    // `second` is b (800-byte frames) and `first` is a (400), and the client
+    // asked for them in that order: slot 0 must be `second`, slot 1 `first`.
+    // That is the whole claim — the answer's m-lines follow the client's list,
+    // not the server's roster order (which is `first`, `second`).
+    let mut seen_second = false;
+    let mut seen_first = false;
+    let until = Instant::now() + Duration::from_secs(5);
+    let mut seq = 0u64;
+    while Instant::now() < until && !(seen_first && seen_second) {
+        a.send_video(seq, 0xaaaa, 400, seq.is_multiple_of(5));
+        b.send_video(seq, 0xbbbb, 800, seq.is_multiple_of(5));
+        a.pump();
+        b.pump();
+        for event in subscriber.pump(Duration::from_millis(2)).events {
+            let Event::Media(m) = event else { continue };
+            if m.kind != Kind::Video {
+                continue;
+            }
+            match m.slot {
+                0 => {
+                    assert_eq!(m.data.len(), 800, "slot 0 carries `second`'s frames");
+                    seen_second = true;
+                }
+                1 => {
+                    assert_eq!(m.data.len(), 400, "slot 1 carries `first`'s frames");
+                    seen_first = true;
+                }
+                other => panic!("media arrived for an unoffered slot {other}"),
+            }
+        }
+        seq += 1;
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(seen_second, "no video reached slot 0");
+    assert!(seen_first, "no video reached slot 1");
+}
+
+#[test]
+fn what_the_sfu_forwards_decodes_into_the_publishers_picture() {
+    let (handle, _addr) = spawn_sfu();
+    let signaller = Direct {
+        handle: handle.clone(),
+        label: "watcher".to_string(),
+    };
+    let mut publisher = Publisher::connect(&handle, "camera");
+    let mut subscriber =
+        Subscriber::connect(&["camera".to_string()], &signaller).expect("session up");
+    connect_both(&mut publisher, &mut subscriber);
+
+    // A synthetic source rather than a camera: real I420 structure (a moving
+    // gradient per tile seed), no device, and identical on every machine.
+    let source = SyntheticSource::new(96, 64, 30, 0x51ed);
+    let picture = source.frame_at(0);
+    let mut decoder = OpenH264::new().expect("decoder");
+
+    let mut decoded = None;
+    let until = Instant::now() + Duration::from_secs(6);
+    let mut units = 0u32;
+    while Instant::now() < until && decoded.is_none() {
+        publisher.send_picture(&picture);
+        publisher.pump();
+        for event in subscriber.pump(Duration::from_millis(2)).events {
+            let Event::Media(m) = event else { continue };
+            if m.kind != Kind::Video {
+                continue;
+            }
+            units += 1;
+            // A unit that does not decode is a dropped frame, not a failed
+            // stream: keep going until the deadline, exactly as the app will.
+            if let Ok(Some(frame)) = decoder.decode(&m.data) {
+                decoded = Some(frame);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    let frame = decoded.unwrap_or_else(|| panic!("no picture came out of {units} access units"));
+    assert_eq!(
+        (frame.width, frame.height),
+        (picture.width, picture.height),
+        "the decoded picture is the publisher's geometry"
+    );
+    assert_eq!(frame.y.len(), picture.luma_len());
+    assert_eq!(frame.u.len(), picture.chroma_len());
+
+    // Not byte-equal — H.264 is lossy and the encoder chose its own quantiser —
+    // but the source's structure has to be there. A decoder returning black
+    // fails the spread; a sheared conversion fails the column comparison.
+    let lo = *frame.y.iter().min().expect("non-empty");
+    let hi = *frame.y.iter().max().expect("non-empty");
+    assert!(hi > lo + 20, "luma came back flat: {lo}..{hi}");
+
+    let row = 8 * frame.width as usize;
+    let left: u32 = frame.y[row..row + 16].iter().map(|&b| u32::from(b)).sum();
+    let right: u32 = frame.y[row + 32..row + 48]
+        .iter()
+        .map(|&b| u32::from(b))
+        .sum();
+    assert!(
+        left.abs_diff(right) > 40,
+        "the horizontal structure did not survive: left {left}, right {right}"
+    );
+}
+
+#[test]
+fn an_offer_for_nobody_is_refused_before_a_socket_is_opened() {
+    let err = match Subscriber::connect(&[], &Unused) {
+        Ok(_) => panic!("no publishers, no session"),
+        Err(e) => e,
+    };
+    assert!(matches!(err, SessionError::NoPublishers), "{err}");
+}
+
+struct Unused;
+
+impl Signaller for Unused {
+    fn offer(
+        &self,
+        _sdp: serde_json::Value,
+        _wanted: &[String],
+    ) -> Result<serde_json::Value, String> {
+        panic!("the signaller must not be reached");
+    }
+}

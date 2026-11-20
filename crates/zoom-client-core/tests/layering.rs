@@ -72,6 +72,22 @@ fn external_allowlist(member: &str) -> Option<&'static [&'static str]> {
     }
 }
 
+/// Workspace crates a member may depend on from `[dev-dependencies]` **only**.
+///
+/// A test is allowed to reach for a crate the product must not ship, because
+/// what is being tested is agreement with that crate, not a dependence on it: the
+/// client's receive session is worth testing against the real SFU, and nothing
+/// `zoom-client-media` ships may link the server. The distinction is enforced
+/// rather than documented — the manifest is read table by table, so declaring one
+/// of these under `[dependencies]` is still a violation, and a crate declared in
+/// both tables is refused outright.
+fn allowed_dev_workspace_deps(member: &str) -> &'static [&'static str] {
+    match member {
+        "zoom-client-media" => &["zoom-media"],
+        _ => &[],
+    }
+}
+
 /// External crates a member must not depend on directly, by prefix.
 ///
 /// Prefixes catch the family (`iced`, `iced_wgpu`, `iced_winit`, ...) without
@@ -122,7 +138,14 @@ fn forbidden_external(prefixes_of: &str) -> &'static [&'static str] {
 
 struct Member {
     name: String,
+    /// Everything a dependency-shaped table can hold: normal, build and dev.
     deps: BTreeSet<String>,
+    /// What `[dependencies]` and `[build-dependencies]` hold. A build script is
+    /// part of the shipped build, so it is judged like a runtime edge.
+    normal: BTreeSet<String>,
+    /// What `[dev-dependencies]` holds. Judged against `allowed_workspace_deps`
+    /// plus `allowed_dev_workspace_deps`.
+    dev: BTreeSet<String>,
 }
 
 fn repo_root() -> PathBuf {
@@ -136,25 +159,27 @@ fn repo_root() -> PathBuf {
 }
 
 /// Every key of every `[...dependencies]`-shaped table in the manifest,
-/// including target-specific ones (`[target.'cfg(unix)'.dependencies]`).
-fn dependency_keys(value: &toml::Value, out: &mut BTreeSet<String>) {
+/// including target-specific ones (`[target.'cfg(unix)'.dependencies]`), split
+/// by whether the table ships or is test-only.
+fn dependency_keys(value: &toml::Value, normal: &mut BTreeSet<String>, dev: &mut BTreeSet<String>) {
     let Some(table) = value.as_table() else {
         return;
     };
     for (key, child) in table {
-        if matches!(
-            key.as_str(),
-            "dependencies" | "dev-dependencies" | "build-dependencies"
-        ) {
+        if matches!(key.as_str(), "dependencies" | "build-dependencies") {
             if let Some(deps) = child.as_table() {
-                out.extend(deps.keys().cloned());
+                normal.extend(deps.keys().cloned());
+            }
+        } else if key == "dev-dependencies" {
+            if let Some(deps) = child.as_table() {
+                dev.extend(deps.keys().cloned());
             }
         } else if key == "target" {
             // `[target.'cfg(unix)'.dependencies]` — a cfg-gated edge is still an
             // edge, and one that only exists on the platform nobody tests is
             // exactly the one that would slip through.
             for spec in child.as_table().into_iter().flat_map(|t| t.values()) {
-                dependency_keys(spec, out);
+                dependency_keys(spec, normal, dev);
             }
         }
     }
@@ -185,13 +210,24 @@ fn load_members() -> BTreeMap<String, Member> {
             .as_str()
             .unwrap_or_else(|| panic!("{} has no package.name", manifest_path.display()))
             .to_string();
-        let mut deps = BTreeSet::new();
-        dependency_keys(&manifest, &mut deps);
+        let mut normal = BTreeSet::new();
+        let mut dev = BTreeSet::new();
+        dependency_keys(&manifest, &mut normal, &mut dev);
+        let mut deps = normal.clone();
+        deps.extend(dev.iter().cloned());
         // `package.name` of a path dependency is what the graph edge is called,
         // and every workspace edge here is written as `zoom-*`, so the key and
         // the crate name coincide. If one ever is not, this assertion says so
         // rather than letting the edge escape the table.
-        members.insert(name.clone(), Member { name, deps });
+        members.insert(
+            name.clone(),
+            Member {
+                name,
+                deps,
+                normal,
+                dev,
+            },
+        );
     }
     members
 }
@@ -199,19 +235,48 @@ fn load_members() -> BTreeMap<String, Member> {
 /// Every declared edge, checked. Split out of the test so the rules can be
 /// exercised on a fabricated graph: a rule that is never seen to refuse anything
 /// is a rule nobody has evidence for.
-fn violations(member: &str, deps: &BTreeSet<String>, workspace: &BTreeSet<String>) -> Vec<String> {
+///
+/// `normal` and `dev` are separate because the table they came from is part of
+/// the rule: a test-only edge may point somewhere the shipped crate may not.
+fn violations(
+    member: &str,
+    normal: &BTreeSet<String>,
+    dev: &BTreeSet<String>,
+    workspace: &BTreeSet<String>,
+) -> Vec<String> {
     let mut out = Vec::new();
     let allowed: BTreeSet<&str> = allowed_workspace_deps(member).iter().copied().collect();
+    let dev_allowed: BTreeSet<&str> = allowed_dev_workspace_deps(member).iter().copied().collect();
+    let mut deps = normal.clone();
+    deps.extend(dev.iter().cloned());
 
-    for dep in deps {
+    for dep in &deps {
+        if !workspace.contains(dep) {
+            continue;
+        }
         // A workspace crate that is not declared allowed is a forbidden arrow —
         // including the reverse direction (a server crate reaching for a client
         // crate), which would make the server ship a GUI.
-        if workspace.contains(dep) && !allowed.contains(dep.as_str()) {
-            let legal = if allowed.is_empty() {
+        let declared_both = normal.contains(dep) && dev.contains(dep);
+        let ok = !declared_both
+            && (allowed.contains(dep.as_str())
+                || (dev.contains(dep) && dev_allowed.contains(dep.as_str())));
+        if !ok {
+            let legal = if allowed.is_empty() && dev_allowed.is_empty() {
                 "none".to_string()
             } else {
-                allowed.iter().copied().collect::<Vec<_>>().join(", ")
+                let mut names: Vec<&str> = allowed.iter().copied().collect();
+                names.extend(dev_allowed.iter().copied());
+                names.sort_unstable();
+                names.dedup();
+                let mut shown = names.join(", ");
+                if !dev_allowed.is_empty() {
+                    shown.push_str(
+                        " (the last only from [dev-dependencies]; declaring one in both \
+                         tables is refused, because the shipped crate would then depend on it)",
+                    );
+                }
+                shown
             };
             out.push(format!(
                 "{member} depends on {dep}, which ADR-0023 does not allow (allowed: {legal})"
@@ -220,7 +285,7 @@ fn violations(member: &str, deps: &BTreeSet<String>, workspace: &BTreeSet<String
     }
 
     for prefix in forbidden_external(member) {
-        for dep in deps {
+        for dep in &deps {
             if dep.starts_with(prefix) {
                 out.push(format!(
                     "{member} depends on {dep}; `{prefix}*` is forbidden in this layer (ADR-0023)"
@@ -230,7 +295,7 @@ fn violations(member: &str, deps: &BTreeSet<String>, workspace: &BTreeSet<String
     }
 
     if let Some(exactly) = external_allowlist(member) {
-        for dep in deps {
+        for dep in &deps {
             if workspace.contains(dep) {
                 continue; // already judged by the arrow rule above
             }
@@ -252,7 +317,12 @@ fn every_member_declares_only_the_arrows_it_is_allowed() {
 
     let mut failures = Vec::new();
     for member in members.values() {
-        failures.extend(violations(&member.name, &member.deps, &workspace));
+        failures.extend(violations(
+            &member.name,
+            &member.normal,
+            &member.dev,
+            &workspace,
+        ));
     }
 
     assert!(
@@ -281,40 +351,78 @@ fn the_rules_refuse_the_edges_they_exist_for() {
 
     let set =
         |items: &[&str]| -> BTreeSet<String> { items.iter().map(|s| s.to_string()).collect() };
+    let none = BTreeSet::new();
+    // Fabricated graphs are normal dependencies unless a case says otherwise.
+    let denies = |member: &str, items: &[&str]| {
+        !violations(member, &set(items), &none, &workspace).is_empty()
+    };
 
     // The core reaching for a UI toolkit.
+    assert!(denies("zoom-client-core", &["zoom-proto", "iced"]));
+    // The core reaching for a window.
+    assert!(denies("zoom-client-core", &["winit"]));
+    // The wire crate reaching for the server's app layer.
+    assert!(denies("zoom-proto", &["zoom-app"]));
+    // A server crate reaching for a client crate.
+    assert!(denies("zoom-http", &["zoom-client-core"]));
+    // The desktop app reaching into the server's HTTP crate.
+    assert!(denies("zoom-desktop", &["zoom-http"]));
+    // The wire crate growing a dependency that is not serde or serde_json.
+    assert!(denies("zoom-proto", &["serde", "rand"]));
+    assert!(denies("zoom-proto", &["chrono"]));
+    // The client's *shipped* crate reaching for the server's SFU: the dev edge
+    // that exists for the receive-session test does not license this one.
+    assert!(denies("zoom-client-media", &["zoom-media"]));
+    // Nor does declaring it in both tables launder it.
     assert!(
         !violations(
-            "zoom-client-core",
-            &set(&["zoom-proto", "iced"]),
+            "zoom-client-media",
+            &set(&["zoom-client-core", "zoom-media"]),
+            &set(&["zoom-media"]),
             &workspace
         )
         .is_empty()
     );
-    // The core reaching for a window.
-    assert!(!violations("zoom-client-core", &set(&["winit"]), &workspace).is_empty());
-    // The wire crate reaching for the server's app layer.
-    assert!(!violations("zoom-proto", &set(&["zoom-app"]), &workspace).is_empty());
-    // A server crate reaching for a client crate.
-    assert!(!violations("zoom-http", &set(&["zoom-client-core"]), &workspace).is_empty());
-    // The desktop app reaching into the server's HTTP crate.
-    assert!(!violations("zoom-desktop", &set(&["zoom-http"]), &workspace).is_empty());
-    // The wire crate growing a dependency that is not serde or serde_json.
-    assert!(!violations("zoom-proto", &set(&["serde", "rand"]), &workspace).is_empty());
-    assert!(!violations("zoom-proto", &set(&["chrono"]), &workspace).is_empty());
+    // And the test-only edge the receive-session test actually uses is allowed.
+    assert!(
+        violations(
+            "zoom-client-media",
+            &set(&["zoom-client-core", "zoom-proto"]),
+            &set(&["zoom-media"]),
+            &workspace
+        )
+        .is_empty()
+    );
 
     // And the edges that must be allowed stay allowed.
     assert!(
         violations(
             "zoom-client-core",
             &set(&["zoom-proto", "serde"]),
+            &none,
             &workspace
         )
         .is_empty()
     );
-    assert!(violations("zoom-http", &set(&["zoom-app", "zoom-proto"]), &workspace).is_empty());
+    assert!(
+        violations(
+            "zoom-http",
+            &set(&["zoom-app", "zoom-proto"]),
+            &none,
+            &workspace
+        )
+        .is_empty()
+    );
     // The wire crate's real dependency set is the allow-list, no more.
-    assert!(violations("zoom-proto", &set(&["serde", "serde_json"]), &workspace).is_empty());
+    assert!(
+        violations(
+            "zoom-proto",
+            &set(&["serde", "serde_json"]),
+            &none,
+            &workspace
+        )
+        .is_empty()
+    );
 }
 
 #[test]

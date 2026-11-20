@@ -13,7 +13,19 @@ image-vs-shader decision is
 **Since M1:** ADR-0024's shader landed (`crates/zoom-desktop/src/tile.rs`) and
 closed the frame miss — 3.19–3.68 ms p95 with 0.00 % of frames over budget, grid
 RSS down to 173 MiB from 460–542. Idle RSS is unchanged at 129.2 MiB, which is
-its named cause and not the grid. M2's receive path is next.
+its named cause and not the grid.
+
+**M2 so far:** the receive path exists and is tested end to end. A subscriber
+session (`zoom-client-media::session`) offers one video and one audio m-line per
+participant it names, exchanges SDP through a `Signaller` the app implements,
+then pumps a real UDP socket. The SFU answers in the *client's* order — the offer
+carries the participant list (`OfferBody::wanted`) and the server refuses a list
+it cannot serve exactly, because the answer's m-lines map to people positionally.
+Software H.264 decode (`zoom-client-media::decode`) turns the forwarded Annex-B
+access units into `YuvFrame`s through Cisco's OpenH264, reporting
+`DecodePath::Software` so the milestone's software/hardware split has a place to
+count from. The test that ties them together publishes an encoded picture, sends
+it through the real SFU over loopback UDP, and decodes it back.
 **Client:** `crates/zoom-desktop`, iced 0.14.0, WSL2/WSLg for development.
 **Server:** unchanged, except that wire types move to `crates/zoom-proto`.
 
@@ -78,7 +90,7 @@ A stalled socket must not stall a frame: the UI never blocks on either worker.
 |---|---|---|
 | **M0** | ADR-0023, workspace, `zoom-proto` extraction, layering test, gate wiring, deny/audit, budgets doc + scripts | `gate.ps1` green with the new crates. The Windows half (`cargo check` for `x86_64-pc-windows-gnu`) is **not done**: the host's Application Control policy refuses every freshly built build script (os error 4551), so no `cfg(windows)` path has been compiled. Deferred to the operator or M5's cross-build; see ADR-0023 §Consequences |
 | **M1** | iced shell: theme, welcome, share+QR, pre-join, 25-tile grid on synthetic frames, image-vs-shader decision, iced_test snapshots, one e2e flow, keyboard nav, Vietnamese, a11y gap | budgets measured on welcome + grid; **STOP** — done at `fa79b9f`: grid inside in 5 of 6 runs and 1 miss, welcome RSS over target and under the hard limit, causes in [`perf/desktop-budgets.md`](perf/desktop-budgets.md). The frame miss was closed immediately afterwards by ADR-0024's shader — 3.2–3.7 ms p95, 0 % over |
-| **M2** | receive path: str0m client vs the ICE-lite SFU, H.264/Opus decode, audio out, layer policy, CPU/RSS against `perf/client-load.md` | decode-report split (software vs hardware). Its first change, the I420 shader (ADR-0024), is **done**; decode and audio are not started |
+| **M2** | receive path: str0m client vs the ICE-lite SFU, H.264/Opus decode, audio out, layer policy, CPU/RSS against `perf/client-load.md` | decode-report split (software vs hardware). **Done so far:** the I420 shader (ADR-0024), the str0m receive session (`zoom-client-media::session`, tested against the real SFU over loopback UDP) and software H.264 decode (`zoom-client-media::decode`, OpenH264, round-tripped through the SFU). **Not started:** Opus, audio out, a hardware decode path, the layer policy in the app, and the CPU/RSS measurement |
 | **M3** | send path: capture traits, v4l2 + Media Foundation, simulcast q/h, mute/camera, PLI, host-mute, reconnect, AEC decision | manual checklist written, Windows parts UNVERIFIED |
 | **M4** | roster, host controls, chat/hand/reactions (server side checked first), meeting clock | — |
 | **M5** | Windows packaging: cross-build, installer, signing per ADR-0001, tray/notifications | installer ≤ 30 MB |

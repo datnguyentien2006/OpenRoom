@@ -16,14 +16,22 @@
 //! - [`capture`], [`playback`] — the traits a per-OS adapter implements. They
 //!   are small on purpose; an adapter that needs more is telling us the
 //!   abstraction is wrong.
+//! - [`session`] — the receive path (M2): this client as a str0m subscriber
+//!   against the SFU. Real ICE/DTLS/SRTP over a real socket; encoded access
+//!   units out, one per [`session::Media`].
+//! - [`decode`] — H.264 access unit to [`frame::YuvFrame`], behind a
+//!   [`decode::VideoDecoder`] trait that reports whether the work was software
+//!   or hardware. One decoder per stream, because H.264 state is per stream.
 //!
-//! `str0m`, the codec backends and the v4l2 / Media Foundation / VA-API
-//! adapters arrive in M2 and M3, behind these traits, each one listed in
+//! The remaining codec backends and the v4l2 / Media Foundation / VA-API
+//! adapters arrive behind these traits, each one listed in
 //! `docs/desktop-rust-inventory.md` with its licence before it is linked.
 
 pub mod capture;
+pub mod decode;
 pub mod frame;
 pub mod playback;
+pub mod session;
 pub mod synthetic;
 
 /// Frames per second, as a whole number. The product's targets are 15 and 30;

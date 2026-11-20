@@ -4,10 +4,29 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish = false
-description = "The desktop client's media half: frame formats, capture/playback traits, and — from M2 — str0m and the codec backends behind those traits."
+description = "The desktop client's media half: frame formats, capture/playback traits, and - from M2 - str0m and the codec backends behind those traits."
 
 [dependencies]
-# `zoom-client-core` joins this list at M2, when the media client starts driving
-# the join state machine, and `zoom-proto` when a decoded frame needs a wire
-# type. Until then an unused dependency is a warning, and the gate turns
-# warnings into errors.
+# str0m is the WebRTC stack, the same one the SFU answers with, so both sides of
+# the offer/answer are written against one implementation of ICE/DTLS/SRTP.
+# `openssl` is the provider the server already links; using the same one means a
+# capture in a failure report describes one crypto stack, not two.
+str0m = { workspace = true, features = ["openssl"] }
+serde_json = { workspace = true }
+# The receive socket's kernel buffers: at 25 streams the 200 KB default is a
+# fraction of a frame, and a dropped datagram is a dropped tile. Same reason and
+# same sizes as the SFU's own socket (zoom-media/src/sfu.rs).
+socket2 = { workspace = true }
+# H.264 decode (M2). Cisco's OpenH264, built from source by `openh264-sys2`, so
+# there is no system library to find and no `pkg-config` step: one `cc`
+# invocation at build time and a static archive. The *trait* is the seam; this
+# is the software backend the decode report names when no hardware path exists.
+openh264 = { workspace = true }
+
+[dev-dependencies]
+# Tests run the client against the *real* SFU over loopback UDP, not a mock: the
+# thing worth testing is whether our offer, our ICE agent and our RTP demux agree
+# with the server's. This edge is test-only and the layering test enforces that
+# (`dev_allowed_workspace_deps`), so nothing the client ships can reach the
+# server's SFU crate.
+zoom-media = { workspace = true }
