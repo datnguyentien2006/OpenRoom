@@ -203,7 +203,34 @@ impl App {
                 self.screen = Screen::Prejoin;
             }
             ProbeScreen::Grid => self.enter_meeting("Probe"),
+            ProbeScreen::Meeting => self.enter_live_meeting(),
         }
+    }
+
+    /// Join the room `ZR_ROOM` names, for a measurement run.
+    ///
+    /// This is the pre-join path with no user in it: the same `Join` command
+    /// the join button sends, so the media thread starts when the server answers
+    /// and the probe's window opens when the first snapshot arrives. With no
+    /// `ZR_ROOM` there is nothing to join and the synthetic grid is shown
+    /// instead — the M1 measurement — rather than a probe that hangs on a room
+    /// that does not exist. `ZR_NAME` and `ZR_PASSCODE` are optional.
+    fn enter_live_meeting(&mut self) {
+        let Ok(room) = std::env::var("ZR_ROOM") else {
+            self.enter_meeting("Probe");
+            return;
+        };
+        let name = std::env::var("ZR_NAME").unwrap_or_else(|_| "Probe".to_string());
+        let passcode = std::env::var("ZR_PASSCODE").unwrap_or_default();
+        self.form.name = name;
+        self.prejoin = Prejoin {
+            room,
+            passcode,
+            mic: true,
+            cam: true,
+        };
+        self.screen = Screen::Prejoin;
+        join_now(self);
     }
 
     /// Show the share screen for a room the client now holds a seat in.
@@ -487,6 +514,12 @@ fn on_net(app: &mut App, event: net::Event) {
 fn on_media(app: &mut App, event: media::Event) {
     match event {
         media::Event::Snapshot(stats) => {
+            // The probe reads every snapshot, so a measurement run's window
+            // opens on the first one and its report carries the last. This is
+            // a no-op outside a probe run.
+            if let Some(probe) = &app.probe {
+                probe.media_live(&stats);
+            }
             if let Some(meeting) = &mut app.meeting {
                 meeting.stats = Some(stats);
             }

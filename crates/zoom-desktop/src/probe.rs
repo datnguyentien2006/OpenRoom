@@ -24,7 +24,14 @@
 //!   its message causes another redraw, so a 30 fps grid presents ~56 times a
 //!   second — the same CPU over twice the frames measures half the cost.
 //! - **idle CPU** is `utime + stime` from `/proc/self/stat` over the idle
-//!   window, as a percentage of one core.
+//!   window, as a percentage of one core. A live-meeting run reports the same
+//!   measurement over its own window under the `meeting` key.
+//! - **the meeting's media** is the media thread's [`Stats`] — the decode
+//!   report, the mixer's counters, the governor's load and pressure — as of the
+//!   last snapshot before the window closed. A window that opens on the first
+//!   presented frame would spend most of itself on the empty grid: for a meeting
+//!   run the clock starts when the first snapshot lands, i.e. when the session
+//!   is connected and the pipeline is running.
 //!
 //! On a non-Linux host `/proc` does not exist. The frame and CPU numbers are
 //! then omitted from the JSON, which the script reports as MISSING — the honest
@@ -35,10 +42,16 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use zoom_client_media::pipeline::Stats;
+
 /// How long the idle screens are watched.
 const IDLE_WINDOW_S: f32 = 30.0;
 /// How long the grid is watched. The budget's "60 s of synthetic frames".
 const GRID_WINDOW_S: f32 = 60.0;
+/// How long a live meeting is watched. Longer than the grid's window because
+/// the streams arrive a few seconds after the window opens and a meeting has to
+/// settle before its CPU is a steady-state number.
+const MEETING_WINDOW_S: f32 = 120.0;
 /// The budget's per-frame limit, in milliseconds.
 const FRAME_BUDGET_MS: f32 = 16.7;
 
@@ -49,6 +62,10 @@ pub enum Screen {
     Share,
     Prejoin,
     Grid,
+    /// A real meeting: the app joined a room (`ZR_ROOM`) and is decoding the
+    /// people in it. The window opens when the session connects, not at the
+    /// first frame — see [`Screen::waits_for_media`].
+    Meeting,
 }
 
 impl Screen {
@@ -58,6 +75,7 @@ impl Screen {
             "share" => Some(Self::Share),
             "prejoin" => Some(Self::Prejoin),
             "grid" => Some(Self::Grid),
+            "meeting" => Some(Self::Meeting),
             _ => None,
         }
     }
@@ -68,19 +86,41 @@ impl Screen {
             Self::Share => "share",
             Self::Prejoin => "prejoin",
             Self::Grid => "grid",
+            Self::Meeting => "meeting",
         }
     }
 
     /// Whether the run has a frame clock and therefore per-frame numbers.
     pub fn has_frames(self) -> bool {
-        matches!(self, Self::Grid)
+        matches!(self, Self::Grid | Self::Meeting)
+    }
+
+    /// Whether the measurement window opens only once media is live.
+    ///
+    /// The idle screens and the synthetic grid start their window at the first
+    /// presented frame: what they measure is on screen from the start. A real
+    /// meeting is different — the first frame is an empty grid, and the streams
+    /// under test arrive seconds later, once ICE and DTLS are up. Measuring from
+    /// the first frame would spend most of the window on an idle app.
+    pub fn waits_for_media(self) -> bool {
+        matches!(self, Self::Meeting)
+    }
+
+    /// The `cpu_pct` key this screen reports, or `None` for a screen that does
+    /// not report a window CPU.
+    fn cpu_key(self) -> Option<&'static str> {
+        match self {
+            Self::Welcome => Some("welcome_idle"),
+            Self::Meeting => Some("meeting"),
+            Self::Share | Self::Prejoin | Self::Grid => None,
+        }
     }
 
     fn window_s(self) -> f32 {
-        if self.has_frames() {
-            GRID_WINDOW_S
-        } else {
-            IDLE_WINDOW_S
+        match self {
+            Self::Meeting => MEETING_WINDOW_S,
+            _ if self.has_frames() => GRID_WINDOW_S,
+            _ => IDLE_WINDOW_S,
         }
     }
 }
@@ -97,6 +137,10 @@ struct Shared {
     /// Set when `/proc` is not readable, so the writer can omit the numbers
     /// instead of writing zeros.
     cpu_available: bool,
+    /// Whether the media thread has reported anything yet, and its latest
+    /// snapshot. Only a meeting run sets these.
+    media_live: bool,
+    media: Option<serde_json::Value>,
 }
 
 /// The probe, held by the app. `None` in every normal run.
@@ -218,6 +262,11 @@ impl Probe {
     }
 
     /// Stamp a presented frame. Called from `update` on `Message::Presented`.
+    ///
+    /// The first presented frame ends the startup clock. It also opens the
+    /// measurement window for the screens that are measurable from the start; a
+    /// meeting run waits for [`media_live`](Self::media_live) instead, because
+    /// its first frame is an empty grid.
     pub fn presented(&self, at: Instant) {
         let Ok(mut shared) = self.shared.lock() else {
             return;
@@ -226,13 +275,71 @@ impl Probe {
         if shared.first_frame_ms.is_none() {
             shared.first_frame_ms =
                 Some(at.duration_since(self.process_start).as_secs_f64() * 1000.0);
+            self.start_window(&mut shared);
+        }
+    }
+
+    /// Record a media snapshot; the first one opens a meeting run's window.
+    ///
+    /// Called for every [`Stats`] the media thread publishes, so the last one
+    /// before the window closes is what the report carries. A snapshot means
+    /// the session is connected and the pipeline is stepping — the point at
+    /// which a meeting is doing the work the run is about, rather than waiting
+    /// for ICE.
+    pub fn media_live(&self, stats: &Stats) {
+        let Ok(mut shared) = self.shared.lock() else {
+            return;
+        };
+        shared.media = Some(media_json(stats));
+        shared.media_live = true;
+        self.start_window(&mut shared);
+    }
+
+    /// Open the measurement window, once, when this screen is ready for it.
+    ///
+    /// Idle and synthetic-grid runs are ready at the first presented frame; a
+    /// meeting run is ready only once media is live. Either way the startup
+    /// clock has to have started, so the report's window is a real interval.
+    fn start_window(&self, shared: &mut Shared) {
+        let ready = !self.screen.waits_for_media() || shared.media_live;
+        if ready && shared.first_frame_ms.is_some() && shared.window_started.is_none() {
             shared.window_started = Some(Instant::now());
             shared.cpu_ticks_at_start = cpu_ticks();
-            // Start the per-frame CPU clock at the first frame, so the first
-            // tick's delta is a frame's work rather than the startup's.
+            // Start the per-frame CPU clock here, so the first tick's delta is
+            // a frame's work rather than the startup's.
             shared.last_cpu_ns = cpu_ns();
         }
     }
+}
+
+/// The media thread's snapshot, as the shape it is published in.
+///
+/// The decode report brings its own [`to_json`](zoom_client_media::report::DecodeReport::to_json)
+/// because those numbers are its meaning; the mixer and the governor are
+/// hand-shaped here so a renamed field is a deliberate change to the published
+/// contract rather than a side effect of a rename.
+fn media_json(stats: &Stats) -> serde_json::Value {
+    serde_json::json!({
+        "slots": stats.slots.len(),
+        "connected": stats.connected,
+        "budget_cores": f64::from(stats.budget_cores),
+        "load_cores": f64::from(stats.load_cores),
+        "pressure": stats.pressure,
+        "decode": stats.report.to_json(),
+        "mix": {
+            "frames_mixed": stats.mix.frames_mixed,
+            "starved_frames": stats.mix.starved_frames,
+            "dropped_frames": stats.mix.dropped_frames,
+            "clipped_samples": stats.mix.clipped_samples,
+        },
+        "per_slot": stats.slots.iter().map(|slot| serde_json::json!({
+            "label": slot.label,
+            "action": format!("{:?}", slot.action),
+            "priority": format!("{:?}", slot.priority),
+            "offered": slot.offered,
+            "skipped": slot.skipped,
+        })).collect::<Vec<_>>(),
+    })
 }
 
 // -- sampling thread ----------------------------------------------------------
@@ -293,21 +400,23 @@ fn report(meta: &Sampler, state: &Shared) -> serde_json::Value {
     );
 
     let mut cpu = serde_json::Map::new();
-    if meta.screen == Screen::Welcome
+    if let Some(key) = meta.screen.cpu_key()
         && let (Some(start_ticks), Some(started)) = (state.cpu_ticks_at_start, state.window_started)
     {
         let elapsed = started.elapsed().as_secs_f64();
-        if let Some(end_ticks) = cpu_ticks() {
+        if elapsed > 0.0
+            && let Some(end_ticks) = cpu_ticks()
+        {
             // USER_HZ is 100 on every Linux this runs on; reading the file's own
             // value would need `sysconf`, i.e. a libc call this crate does not
             // make. The constant is stated here rather than assumed silently.
             let ticks = end_ticks.saturating_sub(start_ticks) as f64;
             let pct = (ticks / 100.0) / elapsed * 100.0;
-            cpu.insert("welcome_idle".into(), round(pct as f32).into());
+            cpu.insert(key.into(), round(pct as f32).into());
         }
     }
 
-    serde_json::json!({
+    let mut report = serde_json::json!({
         "commit": meta.commit,
         "profile": if cfg!(debug_assertions) { "debug" } else { "release" },
         "startup_ms": {
@@ -328,7 +437,16 @@ fn report(meta: &Sampler, state: &Shared) -> serde_json::Value {
         "machine": meta.machine,
         "tiles": meta.tiles,
         "window_s": round(meta.window_s),
-    })
+    });
+    // A meeting run publishes what the pipeline did. Absent (rather than an
+    // empty object) when the media thread never reported, so a missing
+    // measurement cannot read as a measurement of nothing.
+    if let Some(media) = &state.media
+        && let Some(object) = report.as_object_mut()
+    {
+        object.insert("media".into(), media.clone());
+    }
+    report
 }
 
 fn write_and_exit(path: &std::path::Path, json: &serde_json::Value) -> ! {
@@ -436,6 +554,64 @@ mod tests {
         assert!(Screen::Grid.has_frames());
         assert_eq!(Screen::parse("grid"), Some(Screen::Grid));
         assert_eq!(Screen::parse("nope"), None);
+    }
+
+    #[test]
+    fn a_meeting_run_measures_frames_and_waits_for_media() {
+        assert_eq!(Screen::parse("meeting"), Some(Screen::Meeting));
+        assert!(Screen::Meeting.has_frames());
+        assert_eq!(Screen::Meeting.window_s(), MEETING_WINDOW_S);
+        // The window opens on the first snapshot, not the first frame...
+        assert!(Screen::Meeting.waits_for_media());
+        // ...and it reports the window's CPU under its own key.
+        assert_eq!(Screen::Meeting.cpu_key(), Some("meeting"));
+        // The others do not wait: what they measure is on screen immediately.
+        assert!(!Screen::Grid.waits_for_media());
+        assert!(!Screen::Welcome.waits_for_media());
+    }
+
+    #[test]
+    fn only_the_screens_with_a_window_report_its_cpu() {
+        assert_eq!(Screen::Welcome.cpu_key(), Some("welcome_idle"));
+        assert_eq!(Screen::Share.cpu_key(), None);
+        assert_eq!(Screen::Prejoin.cpu_key(), None);
+        assert_eq!(Screen::Grid.cpu_key(), None);
+    }
+
+    #[test]
+    fn the_media_snapshot_names_the_report_and_the_governor() {
+        // A hand-built `Stats` with one decoded video frame, so the published
+        // shape is the one the report's own `to_json` produces, not a copy.
+        use zoom_client_media::pipeline::SlotView;
+        use zoom_client_media::policy::{DecodeAction, Priority};
+        use zoom_client_media::report::DecodeReport;
+        let stats = Stats {
+            report: DecodeReport::default(),
+            mix: zoom_client_media::mixer::MixStats {
+                frames_mixed: 960,
+                starved_frames: 40,
+                dropped_frames: 0,
+                clipped_samples: 2,
+            },
+            budget_cores: 1.0,
+            load_cores: 0.5,
+            pressure: 1,
+            connected: true,
+            slots: vec![SlotView {
+                label: "p1".into(),
+                priority: Priority::Visible,
+                action: DecodeAction::Full,
+                offered: 10,
+                skipped: 0,
+            }],
+        };
+        let j = media_json(&stats);
+        assert_eq!(j["slots"], 1);
+        assert_eq!(j["load_cores"], 0.5);
+        assert_eq!(j["pressure"], 1);
+        assert_eq!(j["mix"]["frames_mixed"], 960);
+        assert_eq!(j["decode"]["hardware_share"], 0.0);
+        assert_eq!(j["per_slot"][0]["label"], "p1");
     }
 
     #[test]

@@ -16,21 +16,38 @@
     WSL distribution. Default Ubuntu-24.04.
 
 .PARAMETER Screen
-    Which screen to measure: welcome (default), share, prejoin, grid.
-    Passed to the app as ZR_BUDGET_SCREEN.
+    Which screen to measure: welcome (default), share, prejoin, grid, meeting.
+    Passed to the app as ZR_BUDGET_SCREEN. `meeting` is the live run: it starts
+    zoomd and N publishers on loopback, then joins the client to the room (see
+    scripts/desktop-meeting-run.sh). It needs the room stack, so it is slower.
 
 .PARAMETER TimeoutSec
-    How long to wait for the probe JSON. Default 180.
+    How long to wait for the probe JSON. Default 180 (meeting runs add the
+    client's own window to this internally).
+
+.PARAMETER Peers
+    Meeting runs only: how many publishers to stream into the room. The client
+    is one more receiver; the room's host is the harness's own, seated by
+    creation.
+
+.PARAMETER Seconds
+    Meeting runs only: the client's measurement window. Default 0 = the app's
+    own default (120 s).
 
 .EXAMPLE
     .\scripts\desktop-budget.ps1 -Screen grid
+
+.EXAMPLE
+    .\scripts\desktop-budget.ps1 -Screen meeting -Peers 19
 #>
 [CmdletBinding()]
 param(
     [string]$Distro = "Ubuntu-24.04",
-    [ValidateSet("welcome", "share", "prejoin", "grid")]
+    [ValidateSet("welcome", "share", "prejoin", "grid", "meeting")]
     [string]$Screen = "welcome",
-    [int]$TimeoutSec = 180
+    [int]$TimeoutSec = 180,
+    [int]$Peers = 19,
+    [int]$Seconds = 0
 )
 
 $ErrorActionPreference = "Continue"
@@ -52,6 +69,14 @@ switch ($Screen) {
         $BUDGETS += @{ name = "frame p95 ms";         key = "frames.p95_ms";      budget = 16.7; hard = 16.7 }
         $BUDGETS += @{ name = "frames over budget %"; key = "frames.over_budget"; budget = 1.0;  hard = 1.0 }
     }
+    "meeting" {
+        # The bar is perf/client-load.md's 0.82 cores for a 20-participant
+        # meeting - a share of one core, so 82 % on the probe's own scale. RSS is
+        # reported in the raw JSON but not judged: the budgets document sets no
+        # target for a live meeting's memory, and inventing one here would be a
+        # number without a reason.
+        $BUDGETS += @{ name = "meeting CPU %"; key = "cpu_pct.meeting"; budget = 82; hard = 82 }
+    }
 }
 
 function Get-Field($obj, [string]$path) {
@@ -64,7 +89,15 @@ function Get-Field($obj, [string]$path) {
 }
 
 $wslRoot = "/mnt/" + $root.Substring(0, 1).ToLower() + ($root.Substring(2) -replace '\\', '/')
-$runner = "$wslRoot/scripts/desktop-budget-run.sh"
+# A meeting run is a different machine: it brings up zoomd and N publishers
+# itself, so it has its own runner and its own argument shape. The plain
+# screens keep the runner that only knows how to launch the app.
+$isMeeting = $Screen -eq "meeting"
+$runner = if ($isMeeting) {
+    "$wslRoot/scripts/desktop-meeting-run.sh"
+} else {
+    "$wslRoot/scripts/desktop-budget-run.sh"
+}
 $probe = "/tmp/zr-desktop-probe-$([guid]::NewGuid().ToString('N').Substring(0,8)).json"
 
 # Provenance goes into the JSON, not just onto the console: the file that lands
@@ -84,6 +117,9 @@ $commitLabel = if ($treeDirty) { "$commit+dirty" } else { $commit }
 
 Write-Host "commit: $commitLabel"
 Write-Host "screen: $Screen"
+if ($isMeeting) {
+    Write-Host "publishers: $Peers   window: $(if ($Seconds -gt 0) { $Seconds } else { 120 }) s"
+}
 
 $build = & wsl -d $Distro -- bash $runner build 2>&1
 if ($LASTEXITCODE -ne 0) {
@@ -95,7 +131,15 @@ if ($LASTEXITCODE -ne 0) {
 # The app runs under WSLg; the probe is written inside WSL and read back here.
 # The run blocks until the app writes the probe and exits (or the timeout
 # fires), so a landed probe file is the only success signal worth trusting.
-$run = & wsl -d $Distro -- bash $runner run $Screen $probe $TimeoutSec $commitLabel 2>&1
+# A meeting run's arguments differ: it names the probe, then the client's own
+# deadline, the commit, the publisher count and the client's window.
+if ($isMeeting) {
+    $window = if ($Seconds -gt 0) { $Seconds } else { 120 }
+    $limit = [Math]::Max($TimeoutSec, $window + 60)
+    $run = & wsl -d $Distro -- bash $runner run $probe $limit $commitLabel $Peers $window 2>&1
+} else {
+    $run = & wsl -d $Distro -- bash $runner run $Screen $probe $TimeoutSec $commitLabel 2>&1
+}
 if ($LASTEXITCODE -ne 0) {
     Write-Host ($run | Out-String)
     Write-Host "NO PROBE - no measurement, no verdict." -ForegroundColor Red
