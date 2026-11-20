@@ -22,11 +22,15 @@
 //! - [`decode`] — H.264 access unit to [`frame::YuvFrame`], behind a
 //!   [`decode::VideoDecoder`] trait that reports whether the work was software
 //!   or hardware. One decoder per stream, because H.264 state is per stream.
+//! - [`audio`] — Opus packet to [`audio::Pcm`], behind an [`audio::AudioDecoder`]
+//!   that reports the same software/hardware split. Pure Rust ([`opus_pure`]),
+//!   with no system library to find.
 //!
 //! The remaining codec backends and the v4l2 / Media Foundation / VA-API
 //! adapters arrive behind these traits, each one listed in
 //! `docs/desktop-rust-inventory.md` with its licence before it is linked.
 
+pub mod audio;
 pub mod capture;
 pub mod decode;
 pub mod frame;

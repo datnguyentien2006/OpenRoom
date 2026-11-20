@@ -22,6 +22,11 @@ socket2 = { workspace = true }
 # invocation at build time and a static archive. The *trait* is the seam; this
 # is the software backend the decode report names when no hardware path exists.
 openh264 = { workspace = true }
+# Opus decode (M2). A pure-Rust codec: no C, no `build.rs`, no FFI, no system
+# library, and it drops the one native dependency M2's inventory expected to
+# link (libopus). BSD-3, the same class as libopus's own licence. See
+# `src/audio.rs` for why this and not `audiopus`.
+opus-pure = { workspace = true }
 
 [dev-dependencies]
 # Tests run the client against the *real* SFU over loopback UDP, not a mock: the

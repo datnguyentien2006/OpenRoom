@@ -1,0 +1,346 @@
+//! Audio decoding: one Opus packet in, one PCM buffer out.
+//!
+//! The transport hands over Opus packets exactly as the publisher sent them,
+//! one per RTP timestamp (WebRTC carries 20 ms frames; 10 and 60 ms are legal).
+//! Turning those into samples is a separate step from receiving them, with its
+//! own failure modes, so — as with video — it has its own module, trait and
+//! tests: a transport bug must not be mistakable for a codec bug.
+//!
+//! # Why a pure-Rust codec, and not libopus
+//!
+//! Opus is Xiph's format and libopus is its reference; the M0 inventory
+//! therefore listed `libopus` (via `audiopus`) as the expected M2 dependency and
+//! said "no mature pure-Rust Opus decoder; re-check before linking". The
+//! re-check answered differently: [`opus_pure`] is a complete Opus codec —
+//! encoder and decoder for SILK, CELT and hybrid, every frame size — written in
+//! Rust, with no C, no `build.rs`, no FFI and no dependencies at all, and its
+//! own tests hold it byte-exact against libopus 1.6.1 where the format allows.
+//! Its licence is BSD-3, the same class as libopus's, so nothing about the
+//! licence argument changes. What changes is the cost of shipping: libopus is a
+//! system library this project would have to require (and a `pkg-config` step,
+//! and a native entry in the inventory), while this crate is one line in
+//! `Cargo.toml` that cross-compiles wherever Rust does. That is worth more here
+//! than the last few percent of libopus's decode speed, and it is the one
+//! dependency M2 expected to have to link natively that it now does not.
+//!
+//! # One decoder per stream
+//!
+//! Opus decoder state — the SILK LPC history, the CELT overlap — belongs to a
+//! *stream*, not to a session. A [`AudioDecoder`] therefore belongs to one
+//! participant's audio, and sharing one across two participants would decode
+//! garbage the moment their packets interleaved. The same property the video
+//! decoder has, for the same reason.
+//!
+//! # Loss is not an error
+//!
+//! Audio is self-contained per packet: there is no keyframe, so a lost packet
+//! does not poison the stream the way a lost video reference does. Opus has
+//! packet-loss concealment built in — decode an *empty* slice and the decoder
+//! extrapolates from its history — so [`AudioDecoder::decode`] treats an empty
+//! packet as concealment and returns samples, not an error. The caller's job is
+//! to notice the gap (the session reports `contiguous`) and pass `&[]`.
+
+use opus_pure::{Error as PureError, OpusDecoder as Pure};
+
+use crate::decode::DecodePath;
+
+/// The rate every Opus stream is decoded at. Opus decodes to whatever the caller
+/// asks for regardless of the encoder's rate, and 48 kHz — the rate WebRTC
+/// negotiates — is always a safe answer, so the client does not resample and the
+/// mixer sees one rate from every participant.
+pub const OPUS_RATE: u32 = 48_000;
+
+/// The most audio one Opus packet may carry: 120 ms at [`OPUS_RATE`]. It is the
+/// ceiling handed to the decoder, which returns how much the packet actually
+/// held (2.5–120 ms); a caller sizing a buffer needs this, not the packet.
+pub const MAX_FRAME_SAMPLES: usize = 120 * (OPUS_RATE as usize / 1000);
+
+/// Decoded audio: interleaved `f32` samples, at a known rate and width.
+///
+/// This is the shape [`crate::playback::Playback::write`] wants, so the mixer
+/// can hand it straight on without a conversion step in between that would be
+/// one more place for a channel or a rate to be wrong.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Pcm {
+    pub sample_rate: u32,
+    pub channels: u16,
+    /// Interleaved: `frames() * channels` values, nominal range −1.0…1.0 (the
+    /// codec may ring slightly past it — see [`crate::playback`] for the one
+    /// place that matters).
+    pub samples: Vec<f32>,
+}
+
+impl Pcm {
+    /// An empty buffer for `sample_rate`/`channels`, for a decoder to fill.
+    pub fn new(sample_rate: u32, channels: u16) -> Self {
+        Self {
+            sample_rate,
+            channels,
+            samples: Vec::new(),
+        }
+    }
+
+    /// Frames per channel currently held — the number a device clock counts in.
+    pub fn frames(&self) -> usize {
+        if self.channels == 0 {
+            0
+        } else {
+            self.samples.len() / self.channels as usize
+        }
+    }
+}
+
+/// Why a packet could not be decoded.
+#[derive(Debug)]
+pub enum AudioError {
+    /// The decoder could not be created — a bad rate or channel count, which is
+    /// a construction fault rather than anything that arrived on the wire.
+    Unavailable(String),
+    /// The packet was rejected: truncated, self-inconsistent, or too long to be
+    /// Opus. One bad packet is not a dead stream; the caller drops it and lets
+    /// concealment cover the gap.
+    Packet(String),
+    /// The output buffer does not match the decoder — a caller bug, since both
+    /// are built from the same rate and channel count.
+    Shape(String),
+}
+
+impl std::fmt::Display for AudioError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unavailable(e) => write!(f, "no audio decoder: {e}"),
+            Self::Packet(e) => write!(f, "undecodable Opus packet: {e}"),
+            Self::Shape(e) => write!(f, "unusable audio buffer: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for AudioError {}
+
+/// One stream's audio decoder.
+pub trait AudioDecoder {
+    /// Which path this implementation uses, for the same software/hardware split
+    /// the video decoder reports through [`DecodePath`].
+    fn path(&self) -> DecodePath;
+
+    fn sample_rate(&self) -> u32;
+    fn channels(&self) -> u16;
+
+    /// Decode one Opus packet into `out`, replacing its contents, and return the
+    /// frames per channel produced.
+    ///
+    /// An empty `packet` is a lost packet: the decoder conceals it and returns
+    /// samples rather than an error. `out` must have this decoder's rate and
+    /// channel count — one [`Pcm`] per stream, kept between calls so the hot
+    /// path does not allocate at 50 packets a second per participant.
+    fn decode(&mut self, packet: &[u8], out: &mut Pcm) -> Result<usize, AudioError>;
+}
+
+/// The pure-Rust Opus decoder.
+pub struct OpusPure {
+    inner: Pure,
+    sample_rate: u32,
+    channels: u16,
+}
+
+impl OpusPure {
+    pub fn new(sample_rate: u32, channels: u16) -> Result<Self, AudioError> {
+        let inner = Pure::new(sample_rate as i32, channels as usize)
+            .map_err(|e| AudioError::Unavailable(e.to_string()))?;
+        Ok(Self {
+            inner,
+            sample_rate,
+            channels,
+        })
+    }
+}
+
+impl AudioDecoder for OpusPure {
+    fn path(&self) -> DecodePath {
+        // Opus has no hardware path anywhere the product runs; the split exists
+        // so that a platform decoder, if one is ever wired, is a new impl.
+        DecodePath::Software
+    }
+
+    fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
+    fn channels(&self) -> u16 {
+        self.channels
+    }
+
+    fn decode(&mut self, packet: &[u8], out: &mut Pcm) -> Result<usize, AudioError> {
+        if out.sample_rate != self.sample_rate || out.channels != self.channels {
+            return Err(AudioError::Shape(format!(
+                "buffer is {} Hz/{}ch, decoder is {} Hz/{}ch",
+                out.sample_rate, out.channels, self.sample_rate, self.channels
+            )));
+        }
+        // The decoder is handed the *ceiling* and returns the packet's real
+        // duration; the buffer is trimmed to that afterwards, so a caller that
+        // reuses one `Pcm` sees a correct `frames()` every time.
+        let want = MAX_FRAME_SAMPLES * self.channels as usize;
+        out.samples.resize(want, 0.0);
+        let frames = self
+            .inner
+            .decode(packet, MAX_FRAME_SAMPLES, &mut out.samples)
+            .map_err(|e| match e {
+                // A channel or rate mismatch is a construction fault on our
+                // side, not a bad packet; everything else is the wire.
+                PureError::InvalidArgument(m) => AudioError::Shape(m.to_string()),
+                other => AudioError::Packet(other.to_string()),
+            })?;
+        out.samples.truncate(frames * self.channels as usize);
+        Ok(frames)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use opus_pure::{Application, MAX_PACKET_BYTES, OpusEncoder};
+
+    /// A sine at `hz`: the one thing a lossy codec must not lose is the pitch,
+    /// and a zero-crossing count measures pitch without needing the encoder's
+    /// delay, which a sample-for-sample comparison would trip over.
+    fn tone(hz: f32, frames: usize) -> Vec<f32> {
+        (0..frames)
+            .map(|i| {
+                let t = i as f32 / OPUS_RATE as f32;
+                (2.0 * std::f32::consts::PI * hz * t).sin() * 0.5
+            })
+            .collect()
+    }
+
+    /// Zero crossings of a signal: 2 per cycle, so `crossings` halves to a
+    /// frequency once divided by the duration.
+    fn crossings(samples: &[f32]) -> usize {
+        samples
+            .windows(2)
+            .filter(|w| (w[0] < 0.0) != (w[1] < 0.0))
+            .count()
+    }
+
+    /// Encode `frames` frames of a mono tone, returning the packets.
+    fn encode_tone(hz: f32, frames: usize) -> Vec<Vec<u8>> {
+        let mut encoder =
+            OpusEncoder::new(OPUS_RATE as i32, 1, Application::Audio).expect("encoder");
+        let pcm = tone(hz, frames);
+        let mut packets = Vec::new();
+        let mut packet = vec![0u8; MAX_PACKET_BYTES];
+        for block in pcm.as_chunks::<960>().0 {
+            let n = encoder.encode(block, 960, &mut packet).expect("encode");
+            packets.push(packet[..n].to_vec());
+        }
+        packets
+    }
+
+    #[test]
+    fn a_tone_survives_encode_and_decode() {
+        // 200 ms of a 440 Hz tone: 10 packets of 20 ms.
+        let packets = encode_tone(440.0, OPUS_RATE as usize / 5);
+        assert_eq!(packets.len(), 10, "ten 20 ms packets");
+
+        let mut decoder = OpusPure::new(OPUS_RATE, 1).expect("decoder");
+        assert_eq!(decoder.path(), DecodePath::Software);
+        assert_eq!(decoder.channels(), 1);
+
+        let mut pcm = Pcm::new(OPUS_RATE, 1);
+        let mut decoded = Vec::new();
+        for packet in &packets {
+            let frames = decoder.decode(packet, &mut pcm).expect("decode");
+            assert_eq!(frames, 960, "a 20 ms packet is 960 frames at 48 kHz");
+            assert_eq!(pcm.frames(), 960);
+            decoded.extend_from_slice(&pcm.samples);
+        }
+
+        // 440 Hz over 200 ms is 88 cycles, i.e. 176 zero crossings. The encoder's
+        // delay shifts the signal but cannot change its pitch, so a wide ±20 %
+        // window still fails a decoder that returned silence or the wrong mode.
+        let got = crossings(&decoded);
+        let expected = 2.0 * 440.0 * 0.2;
+        let err = (got as f32 - expected).abs() / expected;
+        assert!(err < 0.20, "crossing rate is off: {got} vs {expected}");
+
+        // And the signal has real amplitude, not just the right shape of noise.
+        let rms = (decoded.iter().map(|s| s * s).sum::<f32>() / decoded.len() as f32).sqrt();
+        assert!(rms > 0.1, "decoded audio is near-silent: rms {rms}");
+    }
+
+    #[test]
+    fn stereo_round_trips_at_the_buffer_width_the_mixer_wants() {
+        let mut encoder =
+            OpusEncoder::new(OPUS_RATE as i32, 2, Application::Audio).expect("encoder");
+        let mono = tone(660.0, 960);
+        // Interleave the same tone into both channels.
+        let stereo: Vec<f32> = mono.iter().flat_map(|&s| [s, s]).collect();
+        let mut packet = vec![0u8; MAX_PACKET_BYTES];
+        let n = encoder.encode(&stereo, 960, &mut packet).expect("encode");
+
+        let mut decoder = OpusPure::new(OPUS_RATE, 2).expect("decoder");
+        assert_eq!(decoder.channels(), 2);
+        let mut pcm = Pcm::new(OPUS_RATE, 2);
+        let frames = decoder.decode(&packet[..n], &mut pcm).expect("decode");
+        assert_eq!(frames, 960);
+        assert_eq!(pcm.samples.len(), 960 * 2, "interleaved stereo");
+        assert_eq!(pcm.frames(), 960);
+    }
+
+    #[test]
+    fn a_lost_packet_is_concealed_rather_than_refused() {
+        let packets = encode_tone(300.0, 960);
+        let mut decoder = OpusPure::new(OPUS_RATE, 1).expect("decoder");
+        let mut pcm = Pcm::new(OPUS_RATE, 1);
+
+        decoder.decode(&packets[0], &mut pcm).expect("first packet");
+        // The packet in the gap never arrived: an empty slice asks for
+        // concealment, which must produce a frame, not an error.
+        let frames = decoder.decode(&[], &mut pcm).expect("concealment");
+        assert!(frames > 0, "concealment produced nothing");
+        assert_eq!(pcm.frames(), frames);
+        // And the stream continues afterwards.
+        assert_eq!(decoder.decode(&packets[0], &mut pcm).expect("resume"), 960);
+    }
+
+    #[test]
+    fn a_bad_packet_is_an_error_rather_than_a_panic() {
+        let mut decoder = OpusPure::new(OPUS_RATE, 1).expect("decoder");
+        let mut pcm = Pcm::new(OPUS_RATE, 1);
+        // 0xFF begins an Opus frame-length field that cannot be satisfied, and
+        // 200 bytes of it is not a valid packet by any reading.
+        let junk = vec![0xffu8; 200];
+        match decoder.decode(&junk, &mut pcm) {
+            Err(AudioError::Packet(_)) => {}
+            other => panic!("garbage decoded: {other:?}"),
+        }
+        // One bad packet does not poison the stream.
+        let packets = encode_tone(880.0, 960);
+        assert_eq!(decoder.decode(&packets[0], &mut pcm).expect("recover"), 960);
+    }
+
+    #[test]
+    fn a_buffer_of_the_wrong_shape_is_refused() {
+        let mut decoder = OpusPure::new(OPUS_RATE, 1).expect("decoder");
+        let packets = encode_tone(440.0, 960);
+        // The caller built the buffer for stereo; handing it to a mono decoder
+        // is a bug on our side and has to be said so, not decoded into garbage.
+        let mut stereo = Pcm::new(OPUS_RATE, 2);
+        match decoder.decode(&packets[0], &mut stereo) {
+            Err(AudioError::Shape(_)) => {}
+            other => panic!("mismatched buffer accepted: {other:?}"),
+        }
+        let mut wrong_rate = Pcm::new(24_000, 1);
+        assert!(matches!(
+            decoder.decode(&packets[0], &mut wrong_rate),
+            Err(AudioError::Shape(_))
+        ));
+    }
+
+    #[test]
+    fn an_impossible_decoder_is_refused_at_construction() {
+        // 44100 is not an Opus rate.
+        let err = OpusPure::new(44_100, 1).err().expect("refused");
+        assert!(matches!(err, AudioError::Unavailable(_)), "{err}");
+    }
+}
