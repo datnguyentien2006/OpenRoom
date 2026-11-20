@@ -43,3 +43,20 @@ pins the renderer and passes the commit through as an argument, because this
 machine's default pick is flaky and WSL does not cross arbitrary environment
 variables. The reasons are in `docs/perf/desktop-budgets.md` §"How a run is made
 comparable".
+
+## Desktop budget runs (M2): the renderer pair
+
+Two `desktop-budget-*.json` files are a matched pair: the same 19-publisher
+meeting, same commit (`6d409f6`), 120 s, run once on each of this host's two
+renderers. They are the evidence for the corrected M2 verdict — the miss is the
+*software* renderer's, and the hardware renderer is inside the bar.
+
+| File | Renderer (probe `machine`) | `cpu_pct.meeting` (bar 82 %) |
+|---|---|---|
+| `desktop-budget-2026-11-20T22-03-03.json` | hardware: `WGPU_BACKEND=gl GALLIUM_DRIVER=d3d12` (`wsl2-d3d12`) | **28.91 %** — ok |
+| `desktop-budget-2026-11-20T22-05-21.json` | software: `WGPU_BACKEND=vulkan` (`wsl2-lavapipe`) | **118.11 %** — MISS |
+
+The hardware file has no `llvmpipe` thread at all; the software file spends
+83.98 % of a core in 16 of them. Both have `hardware_share` 0.0 — the decode is
+software on both, because this host has no VA-API device. Analysis:
+[`../desktop-budgets.md`](../desktop-budgets.md#the-same-client-on-the-hardware-renderer-inside-the-bar).

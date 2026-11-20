@@ -24,7 +24,7 @@ crate docs already cite).
 | [0021](0021-rune-canvas-web-frontend.md) | Rune WebGPU-canvas frontend: NO-GO, keep the DOM | accepted (evidence: S7) |
 | [0022](0022-qr-encoding.md) | QR encoding: the library, not a port of the spike's encoder | accepted |
 | [0023](0023-native-desktop-client.md) | A native desktop client: iced, layered, no web runtime (amends 0013) | accepted |
-| [0024](0024-yuv-shader-vs-rgba-images.md) | The grid's pixels: RGBA images in M1, an I420 shader before decode | accepted; implemented 2026-11-20 |
+| [0024](0024-yuv-shader-vs-rgba-images.md) | The grid's pixels: RGBA images in M1, an I420 shader before decode | accepted; implemented 2026-11-20; amended 2026-11-20 (this host does reach a hardware renderer) |
 | [0025](0025-opus-in-rust-not-libopus.md) | Opus in Rust, not libopus | accepted; implemented 2026-11-20 |
 | [0026](0026-audio-out-mixer-now-device-later.md) | Audio out: the mixer now, the device behind the trait | accepted; mixer implemented 2026-11-20, device deferred to M3 |
 | [0027](0027-decode-budget-is-the-media-thread.md) | The decode budget is the media thread's CPU, not the process's | accepted; implemented 2026-11-20 |

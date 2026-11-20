@@ -63,28 +63,36 @@ outruns its one-core budget degrades instead of stuttering, while a renderer bil
 it cannot influence no longer demotes tiles.
 **Measured:** the CPU/RSS half of the gate, against
 [`perf/client-load.md`](perf/client-load.md) — a 19-publisher room with one
-native receiver, six 120 s runs. It reads **98.5–109.0 % of one core in five of
-the six (55.9 % once)**, a **miss** against the 0.82-core bar, and the bar's own
-premise is unmet here: this machine has no GPU and no hardware decode
-(`hardware_share` is 0.0 in every run), so the software decoder and the CPU
-rasteriser carry work Chrome gave to an Intel UHD. The runs and the cause are in
-[`perf/desktop-budgets.md`](perf/desktop-budgets.md#m2-results-the-live-meeting).
+native receiver, 120 s runs on each of this host's two renderers. On the
+**software** renderer (wgpu's default here, Vulkan → lavapipe) it reads
+**98.5–109.0 % of one core in five of the six (55.9 % once)** — a **miss** against
+the 0.82-core bar. On the **hardware** renderer this host also has
+(`WGPU_BACKEND=gl GALLIUM_DRIVER=d3d12`, drawing on the Intel UHD) the same
+client, same load, reads **28.9–30.5 %** — **inside the bar**, while still
+decoding in software (`hardware_share` is 0.0 in every run; there is no VA-API
+device). The bar was itself taken on hardware graphics, so the pair is
+comparable, and the software miss is the rasteriser's bill rather than the
+receive path's. Both runs, and the cause, are in
+[`perf/desktop-budgets.md`](perf/desktop-budgets.md#the-same-client-on-the-hardware-renderer-inside-the-bar).
 **Attributed, and the governor fixed:** the probe's per-thread split puts
-**79 % of that CPU in the software rasteriser** and **14 % in the media thread**;
-the governor had been reading the whole process, so it demoted every tile to
-protect a cost it could not touch — 14 fps/slot and 1 162–1 222 decode errors.
-With ADR-0027's thread-scoped input, `pressure` is 0, all 20 tiles are `Full`,
-decode runs at 28 fps/slot with **zero** errors, and the pipeline costs 0.26 of
-its 1.0-core budget; the process total rises to 119–120 %, so the miss stands and
-is visibly the rasteriser's bill. See
+**79 % of the software run's CPU in the software rasteriser** (16 llvmpipe
+threads) and **14 % in the media thread** — and on hardware the rasteriser term
+leaves the total entirely (the media thread reads 24.5 vs 26.7 %, with no
+llvmpipe threads at all), which is the direct proof. The governor had been
+reading the whole process, so it demoted every tile to protect a cost it could
+not touch — 14 fps per slot and 1 162–1 222 decode errors. With ADR-0027's
+thread-scoped input, `pressure` is 0, all 20 tiles are `Full`, decode runs at
+28 fps/slot with **zero** errors, and the pipeline costs 0.26 of its 1.0-core
+budget. See
 [Where the CPU goes](perf/desktop-budgets.md#where-the-cpu-goes-the-process-split-by-thread).
 **Not started:** the OS audio device (deferred to M3,
 [ADR-0026](adr/0026-audio-out-mixer-now-device-later.md)) and a hardware decode
-path — which this host cannot supply: it has no `/dev/dri` for VA-API, and no
-hardware renderer for a window either (Mesa's D3D12 driver reaches the WSLg
-adapter surfaceless but not through a window surface, and there is no `dzn`
-Vulkan ICD). Both are ruled out rather than assumed; see
-[budgets](perf/desktop-budgets.md#the-hardware-renderer-this-host-does-not-have-and-how-it-was-ruled-out).
+path — which this host cannot supply: it has no `/dev/dri` render node for
+VA-API, so `hardware_share` is 0.0 for lack of a device. Hardware *rendering* is
+no longer on this list: Mesa's D3D12 driver reaches the WSLg UHD through a window
+under `GALLIUM_DRIVER=d3d12` (the default Vulkan path is lavapipe, which is why
+the miss first appeared). See
+[budgets](perf/desktop-budgets.md#the-hardware-renderer-this-host-has-and-the-two-ways-in).
 **Client:** `crates/zoom-desktop`, iced 0.14.0, WSL2/WSLg for development.
 **Server:** unchanged, except that wire types move to `crates/zoom-proto`.
 
@@ -149,7 +157,7 @@ A stalled socket must not stall a frame: the UI never blocks on either worker.
 |---|---|---|
 | **M0** | ADR-0023, workspace, `zoom-proto` extraction, layering test, gate wiring, deny/audit, budgets doc + scripts | `gate.ps1` green with the new crates. The Windows half (`cargo check` for `x86_64-pc-windows-gnu`) is **not done**: the host's Application Control policy refuses every freshly built build script (os error 4551), so no `cfg(windows)` path has been compiled. Deferred to the operator or M5's cross-build; see ADR-0023 §Consequences |
 | **M1** | iced shell: theme, welcome, share+QR, pre-join, 25-tile grid on synthetic frames, image-vs-shader decision, iced_test snapshots, one e2e flow, keyboard nav, Vietnamese, a11y gap | budgets measured on welcome + grid; **STOP** — done at `fa79b9f`: grid inside in 5 of 6 runs and 1 miss, welcome RSS over target and under the hard limit, causes in [`perf/desktop-budgets.md`](perf/desktop-budgets.md). The frame miss was closed immediately afterwards by ADR-0024's shader — 3.2–3.7 ms p95, 0 % over |
-| **M2** | receive path: str0m client vs the ICE-lite SFU, H.264/Opus decode, audio out, layer policy, CPU/RSS against `perf/client-load.md` | decode-report split (software vs hardware). **Done so far:** the I420 shader (ADR-0024), the str0m receive session (`zoom-client-media::session`, tested against the real SFU over loopback UDP), software H.264 decode (`zoom-client-media::decode`, OpenH264), software Opus decode (`zoom-client-media::audio`, pure-Rust `opus-pure` per ADR-0025) — both codecs round-tripped through the live SFU — and the audio mixer (`zoom-client-media::mixer`, ADR-0026) with a device-less `playback::NullDevice`, plus the decode report (`zoom-client-media::report`) whose software/hardware split is asserted against the live SFU, the receive pipeline (`zoom-client-media::pipeline`) that holds session, decoders and mixer together, the decode-budget governor (`zoom-client-media::policy`), and the app's media thread (`zoom-desktop::media`) that runs the pipeline against a real room, publishes the report and the governor's decision to the meeting screen, and draws decoded pictures in place of the synthetic grid. **Done, and a miss reported:** the CPU/RSS measurement against [`perf/client-load.md`](perf/client-load.md) — a 19-publisher room, six 120 s runs: **98.5–109.0 % of one core in five (55.9 % once), a MISS against the 0.82-core bar**, whose hardware-decode premise this machine cannot meet; see [`perf/desktop-budgets.md`](perf/desktop-budgets.md#m2-results-the-live-meeting). **Attributed:** the probe now splits a window's CPU by thread, and four runs agree — **79 % is the software rasteriser** (16 llvmpipe threads), **14 % the media thread** (decode + mix), 4 % iced's loop — so the miss is the renderer this GPU-less host has in place of a GPU; see [`perf/desktop-budgets.md`](perf/desktop-budgets.md#where-the-cpu-goes-the-process-split-by-thread). **Fixed:** the governor was fed the whole process's CPU, so the rasteriser consumed its budget and it demoted every tile; [ADR-0027](adr/0027-decode-budget-is-the-media-thread.md) points it at the media thread's own CPU — `pressure` 0, all tiles `Full`, 28 fps/slot, zero decode errors, 0.26 of the 1.0-core budget. **Not started:** the OS audio device (deferred to M3, ADR-0026) and a hardware decode path |
+| **M2** | receive path: str0m client vs the ICE-lite SFU, H.264/Opus decode, audio out, layer policy, CPU/RSS against `perf/client-load.md` | decode-report split (software vs hardware). **Done so far:** the I420 shader (ADR-0024), the str0m receive session (`zoom-client-media::session`, tested against the real SFU over loopback UDP), software H.264 decode (`zoom-client-media::decode`, OpenH264), software Opus decode (`zoom-client-media::audio`, pure-Rust `opus-pure` per ADR-0025) — both codecs round-tripped through the live SFU — and the audio mixer (`zoom-client-media::mixer`, ADR-0026) with a device-less `playback::NullDevice`, plus the decode report (`zoom-client-media::report`) whose software/hardware split is asserted against the live SFU, the receive pipeline (`zoom-client-media::pipeline`) that holds session, decoders and mixer together, the decode-budget governor (`zoom-client-media::policy`), and the app's media thread (`zoom-desktop::media`) that runs the pipeline against a real room, publishes the report and the governor's decision to the meeting screen, and draws decoded pictures in place of the synthetic grid. **Measured, and the miss resolved:** the CPU/RSS measurement against [`perf/client-load.md`](perf/client-load.md) — a 19-publisher room, 120 s runs on both renderers. **Software** (Vulkan → lavapipe, the default): **98.5–109.0 % of one core in five of six (55.9 % once), a MISS against the 0.82-core bar. Hardware** (`WGPU_BACKEND=gl GALLIUM_DRIVER=d3d12`, the UHD through `/dev/dxg`): **28.9–30.5 %, inside the bar** — while still decoding in software; see [`perf/desktop-budgets.md`](perf/desktop-budgets.md#the-same-client-on-the-hardware-renderer-inside-the-bar). **Attributed:** the probe splits a window's CPU by thread — **79 % of the software run is the software rasteriser** (16 llvmpipe threads), **14 % the media thread** (decode + mix), and on hardware the rasteriser term leaves the total entirely — so the miss was the software renderer, not the receive path; see [`perf/desktop-budgets.md`](perf/desktop-budgets.md#where-the-cpu-goes-the-process-split-by-thread). **Fixed:** the governor was fed the whole process's CPU, so the rasteriser consumed its budget and it demoted every tile; [ADR-0027](adr/0027-decode-budget-is-the-media-thread.md) points it at the media thread's own CPU — `pressure` 0, all tiles `Full`, 28 fps/slot, zero decode errors, 0.26 of the 1.0-core budget. **Not started:** the OS audio device (deferred to M3, ADR-0026) and a hardware decode path (no `/dev/dri` for VA-API) |
 | **M3** | send path: capture traits, v4l2 + Media Foundation, simulcast q/h, mute/camera, PLI, host-mute, reconnect, AEC decision | manual checklist written, Windows parts UNVERIFIED |
 | **M4** | roster, host controls, chat/hand/reactions (server side checked first), meeting clock | — |
 | **M5** | Windows packaging: cross-build, installer, signing per ADR-0001, tray/notifications | installer ≤ 30 MB |

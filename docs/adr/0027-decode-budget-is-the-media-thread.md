@@ -31,8 +31,9 @@ not.
 
 The probe now splits a window's CPU by thread
 ([`desktop-budgets.md` §Where the CPU goes](../perf/desktop-budgets.md#where-the-cpu-goes-the-process-split-by-thread)).
-Four 120 s runs at 19 publishers, on a host with no GPU for wgpu (Vulkan is
-lavapipe):
+Four 120 s runs at 19 publishers, on a host whose wgpu default is software
+(Vulkan is lavapipe; this host's later-measured hardware GL path is not the case
+here — see [`perf/desktop-budgets.md`](../perf/desktop-budgets.md#the-hardware-renderer-this-host-has-and-the-two-ways-in)):
 
 | Share of the window | Thread | What it is |
 |---|---|---|

@@ -84,14 +84,16 @@ numbers measure decode rather than decode-plus-a-known-symptom.
   M2. It was deleted on 2026-11-20, before decode, and this ADR is where that is
   written down so it is not rediscovered as a mystery when M2's frame numbers
   look different from M1's.
-- **The measurements above are software-renderer numbers.** On this machine
-  WSLg gives iced lavapipe (Vulkan on llvmpipe) or GL through Zink, never a real
-  GPU: the bare-window RSS is dominated by `libLLVM.so` at 58.9 MB and the
-  lavapipe/gallium drivers. A fragment shader here runs on the same CPU the
-  conversion does, so on this machine the shader buys the upload reduction
-  (2.7× fewer bytes) and not the arithmetic. The decision holds anyway — the
-  target machine has a GPU — but the M2 gate has to be measured where the
-  renderer is real, and that is stated as a limitation in the budget file.
+- **The measurements above are software-renderer numbers.** On this renderer
+  WSLg gives iced lavapipe (Vulkan on llvmpipe) or GL through Zink, so by default
+  the renderer is software: the bare-window RSS is dominated by `libLLVM.so` at
+  58.9 MB and the lavapipe/gallium drivers. A fragment shader here runs on the
+  same CPU the conversion does, so on this renderer the shader buys the upload
+  reduction (2.7× fewer bytes) and not the arithmetic. The decision holds
+  anyway — the target machine has a GPU — and the M2 gate was later measured on a
+  hardware renderer this host does reach (`WGPU_BACKEND=gl GALLIUM_DRIVER=d3d12`;
+  see [`perf/desktop-budgets.md` §The hardware renderer this host
+  has](../perf/desktop-budgets.md#the-hardware-renderer-this-host-has-and-the-two-ways-in)).
 - `to_rgba_into` stays, and stays tested against `to_rgba`; it is the reference
   the shader is checked against, tile for tile.
 
