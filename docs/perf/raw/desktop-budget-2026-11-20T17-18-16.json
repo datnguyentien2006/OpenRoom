@@ -1,0 +1,266 @@
+﻿{
+  "commit": "9f9c83d+dirty",
+  "cpu_pct": {
+    "meeting": 105.64
+  },
+  "cpu_threads": {
+    "other_pct": 0.21,
+    "threads": [
+      {
+        "name": "llvmpipe",
+        "pct": 83.49,
+        "threads": 16
+      },
+      {
+        "name": "zr-media",
+        "pct": 14.93,
+        "threads": 1
+      },
+      {
+        "name": "main",
+        "pct": 4.18,
+        "threads": 1
+      },
+      {
+        "name": "zoom-desktop",
+        "pct": 2.54,
+        "threads": 33
+      },
+      {
+        "name": "smithay-clipboa",
+        "pct": 0.15,
+        "threads": 1
+      },
+      {
+        "name": "zr-tick-1",
+        "pct": 0.08,
+        "threads": 1
+      },
+      {
+        "name": "zr-probe",
+        "pct": 0.04,
+        "threads": 1
+      },
+      {
+        "name": "zr-room",
+        "pct": 0.01,
+        "threads": 1
+      },
+      {
+        "name": "zoom-de:disk$0",
+        "pct": 0.0,
+        "threads": 1
+      },
+      {
+        "name": "zr-net",
+        "pct": 0.0,
+        "threads": 1
+      }
+    ],
+    "window_s": 120.0
+  },
+  "frames": {
+    "count": 3617,
+    "over_budget": 0.0,
+    "p95_ms": 1.97,
+    "window_s": 120.0
+  },
+  "machine": "wsl2-lavapipe",
+  "media": {
+    "budget_cores": 1.0,
+    "connected": true,
+    "decode": {
+      "audio": {
+        "hardware": {
+          "errors": 0,
+          "frames": 0,
+          "units": 0
+        },
+        "software": {
+          "errors": 0,
+          "frames": 113875,
+          "units": 113875
+        }
+      },
+      "gaps": 0,
+      "hardware_share": 0.0,
+      "keyframe_requests": 1222,
+      "video": {
+        "hardware": {
+          "errors": 0,
+          "frames": 0,
+          "units": 0
+        },
+        "software": {
+          "errors": 1222,
+          "frames": 34693,
+          "units": 35915
+        }
+      }
+    },
+    "load_cores": 1.2559864521026611,
+    "mix": {
+      "clipped_samples": 81816,
+      "dropped_frames": 322560,
+      "frames_mixed": 6594240,
+      "starved_frames": 16054080
+    },
+    "per_slot": [
+      {
+        "action": "Throttle",
+        "label": "a89f4c66ed4f4109352a7bc0fc8e968b",
+        "offered": 0,
+        "priority": "Visible",
+        "skipped": 0
+      },
+      {
+        "action": "Throttle",
+        "label": "d2c460fc07c5e5bf3071c3db418f4839",
+        "offered": 9559,
+        "priority": "Visible",
+        "skipped": 1672
+      },
+      {
+        "action": "Throttle",
+        "label": "97fe68c197a772be42015ba6454d028f",
+        "offered": 9467,
+        "priority": "Visible",
+        "skipped": 1673
+      },
+      {
+        "action": "Throttle",
+        "label": "13e2a0fa91623e89ffc6ab47dafcbcc5",
+        "offered": 9560,
+        "priority": "Visible",
+        "skipped": 1635
+      },
+      {
+        "action": "Throttle",
+        "label": "c9f9ac9930a14ad5afbdc84711694178",
+        "offered": 9463,
+        "priority": "Visible",
+        "skipped": 1644
+      },
+      {
+        "action": "Throttle",
+        "label": "ffebe01a381744d7dc9a14506acb9013",
+        "offered": 9559,
+        "priority": "Visible",
+        "skipped": 1633
+      },
+      {
+        "action": "Throttle",
+        "label": "80a65a9d60ef435c16fe0cf20b16c70f",
+        "offered": 9558,
+        "priority": "Visible",
+        "skipped": 1641
+      },
+      {
+        "action": "Throttle",
+        "label": "c0c18fb5262cc935b3ca00b96fe1a27f",
+        "offered": 9573,
+        "priority": "Visible",
+        "skipped": 1653
+      },
+      {
+        "action": "Throttle",
+        "label": "fb524bd0de0eb901848b96b95f5a4c7f",
+        "offered": 9581,
+        "priority": "Visible",
+        "skipped": 1656
+      },
+      {
+        "action": "Throttle",
+        "label": "cec721a6b6aa718f598c0c2ab1e02ab5",
+        "offered": 9558,
+        "priority": "Visible",
+        "skipped": 1632
+      },
+      {
+        "action": "Throttle",
+        "label": "27f0e75a05dec2205dd668528d4ca290",
+        "offered": 9475,
+        "priority": "Visible",
+        "skipped": 1683
+      },
+      {
+        "action": "Throttle",
+        "label": "fee8af376c6132304b6b546d6dbf2eec",
+        "offered": 9488,
+        "priority": "Visible",
+        "skipped": 1673
+      },
+      {
+        "action": "Throttle",
+        "label": "36eccfa75efd4aaf17593ef137367b9a",
+        "offered": 9478,
+        "priority": "Visible",
+        "skipped": 1664
+      },
+      {
+        "action": "Throttle",
+        "label": "489967a0442d9556ce796bf924812a56",
+        "offered": 9559,
+        "priority": "Visible",
+        "skipped": 1654
+      },
+      {
+        "action": "Throttle",
+        "label": "a44a8385b40a58fa4f7cabe661205ede",
+        "offered": 9571,
+        "priority": "Visible",
+        "skipped": 1653
+      },
+      {
+        "action": "Throttle",
+        "label": "2925546f5f2d35a8092083ee84178468",
+        "offered": 9567,
+        "priority": "Visible",
+        "skipped": 1644
+      },
+      {
+        "action": "Throttle",
+        "label": "c223328d949c122397931d1ca8f4ef7a",
+        "offered": 9552,
+        "priority": "Visible",
+        "skipped": 1658
+      },
+      {
+        "action": "Throttle",
+        "label": "a26e8086c85b7cba71089796e0abb2b9",
+        "offered": 9561,
+        "priority": "Visible",
+        "skipped": 1651
+      },
+      {
+        "action": "Throttle",
+        "label": "3692501c31f65f0f00b9ba79769a731a",
+        "offered": 9568,
+        "priority": "Visible",
+        "skipped": 1650
+      },
+      {
+        "action": "Throttle",
+        "label": "0885b8365badf499441c60e5e216ac1e",
+        "offered": 9484,
+        "priority": "Visible",
+        "skipped": 1622
+      }
+    ],
+    "pressure": 2,
+    "slots": 20
+  },
+  "profile": "release",
+  "rss_kb": {
+    "meeting_max": 336288
+  },
+  "screen": "meeting",
+  "startup_ms": {
+    "iced_init_to_first_frame": 129.32,
+    "process_to_iced_init": 7.5,
+    "total": 136.82
+  },
+  "tiles": 25,
+  "window_s": 120.0
+}
+
