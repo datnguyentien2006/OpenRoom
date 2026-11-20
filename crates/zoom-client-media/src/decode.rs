@@ -41,6 +41,17 @@ pub enum DecodePath {
 }
 
 impl DecodePath {
+    /// Every path, in the order [`crate::report::DecodeReport`]'s arrays use.
+    pub const ALL: [Self; 2] = [Self::Software, Self::Hardware];
+
+    /// This path's slot in a per-path array.
+    pub fn index(self) -> usize {
+        match self {
+            Self::Software => 0,
+            Self::Hardware => 1,
+        }
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Software => "software",

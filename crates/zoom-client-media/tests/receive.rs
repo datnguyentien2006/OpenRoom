@@ -28,8 +28,8 @@ use str0m::{Candidate, Event as RtcEvent, Input, Output, Rtc};
 use zoom_client_media::session::{Event, Kind, SessionError, Signaller, Subscriber};
 use zoom_client_media::synthetic::SyntheticSource;
 use zoom_client_media::{
-    audio, audio::AudioDecoder, audio::OpusPure, audio::Pcm, decode::OpenH264,
-    decode::VideoDecoder, frame::YuvFrame,
+    audio, audio::AudioDecoder, audio::OpusPure, audio::Pcm, decode::DecodePath, decode::OpenH264,
+    decode::VideoDecoder, frame::YuvFrame, report::DecodeReport,
 };
 use zoom_media::sfu::SdpOffer;
 use zoom_media::{Config, MediaHandle, Role};
@@ -481,6 +481,7 @@ fn what_the_sfu_forwards_decodes_into_the_publishers_picture() {
     let mut decoded = None;
     let until = Instant::now() + Duration::from_secs(6);
     let mut units = 0u32;
+    let mut report = DecodeReport::default();
     while Instant::now() < until && decoded.is_none() {
         publisher.send_picture(&picture);
         publisher.pump();
@@ -492,7 +493,7 @@ fn what_the_sfu_forwards_decodes_into_the_publishers_picture() {
             units += 1;
             // A unit that does not decode is a dropped frame, not a failed
             // stream: keep going until the deadline, exactly as the app will.
-            if let Ok(Some(frame)) = decoder.decode(&m.data) {
+            if let Some(frame) = report.record_video(decoder.path(), decoder.decode(&m.data)) {
                 decoded = Some(frame);
             }
         }
@@ -525,6 +526,22 @@ fn what_the_sfu_forwards_decodes_into_the_publishers_picture() {
         left.abs_diff(right) > 40,
         "the horizontal structure did not survive: left {left}, right {right}"
     );
+
+    // M2's gate, measured on real pictures rather than assumed: every unit that
+    // reached the decoder is accounted for on the path the decoder reported, and
+    // that path is software because no hardware decoder exists. The report is
+    // what will make "we added a hardware path" checkable later.
+    assert_eq!(
+        report.video_frames(),
+        1,
+        "one picture, then the loop stopped"
+    );
+    assert_eq!(
+        report.video_on(DecodePath::Software).units + report.video_on(DecodePath::Hardware).units,
+        u64::from(units),
+        "the report accounted for every unit the transport delivered"
+    );
+    assert_eq!(report.hardware_share(), 0.0);
 }
 
 #[test]

@@ -30,6 +30,9 @@
 //!   than stall, bounded latency, and a rail counted rather than exceeded. It
 //!   needs no device, which is why it is the half of "audio out" that is tested
 //!   here ([`playback::NullDevice`] is the other half's placeholder).
+//! - [`report`] — what was decoded, split by the path the work took. M2's gate
+//!   is exactly this split, so the counters are a value that a snapshot can
+//!   carry rather than a side effect of the media thread.
 //!
 //! The remaining codec backends and the v4l2 / Media Foundation / VA-API
 //! adapters arrive behind these traits, each one listed in
@@ -41,6 +44,7 @@ pub mod decode;
 pub mod frame;
 pub mod mixer;
 pub mod playback;
+pub mod report;
 pub mod session;
 pub mod synthetic;
 
