@@ -1,0 +1,412 @@
+{
+  "commit": "1097671",
+  "cpu_pct": {
+    "meeting": 125.07
+  },
+  "cpu_threads": {
+    "other_pct": 0.43,
+    "threads": [
+      {
+        "name": "llvmpipe",
+        "pct": 82.11,
+        "threads": 16
+      },
+      {
+        "name": "zr-media",
+        "pct": 32.76,
+        "threads": 1
+      },
+      {
+        "name": "main",
+        "pct": 5.89,
+        "threads": 1
+      },
+      {
+        "name": "zoom-desktop",
+        "pct": 3.58,
+        "threads": 33
+      },
+      {
+        "name": "smithay-clipboa",
+        "pct": 0.17,
+        "threads": 1
+      },
+      {
+        "name": "zr-tick-1",
+        "pct": 0.1,
+        "threads": 1
+      },
+      {
+        "name": "zr-probe",
+        "pct": 0.03,
+        "threads": 1
+      },
+      {
+        "name": "zoom-de:disk$0",
+        "pct": 0.0,
+        "threads": 1
+      },
+      {
+        "name": "zr-net",
+        "pct": 0.0,
+        "threads": 1
+      },
+      {
+        "name": "zr-room",
+        "pct": 0.0,
+        "threads": 1
+      }
+    ],
+    "window_s": 60.0
+  },
+  "frames": {
+    "count": 1818,
+    "over_budget": 0.0,
+    "p95_ms": 3.16,
+    "window_s": 60.0
+  },
+  "machine": "wsl2-lavapipe+pin2",
+  "media": {
+    "budget_cores": 1.0,
+    "connected": true,
+    "decode": {
+      "audio": {
+        "hardware": {
+          "errors": 0,
+          "frames": 0,
+          "units": 0
+        },
+        "software": {
+          "errors": 0,
+          "frames": 120101,
+          "units": 120101
+        }
+      },
+      "gaps": 0,
+      "hardware_share": 0.0,
+      "keyframe_requests": 0,
+      "video": {
+        "hardware": {
+          "errors": 0,
+          "frames": 0,
+          "units": 0
+        },
+        "software": {
+          "errors": 0,
+          "frames": 35981,
+          "units": 35981
+        }
+      }
+    },
+    "load_cores": 0.3548513650894165,
+    "mix": {
+      "clipped_samples": 606330,
+      "dropped_frames": 154560,
+      "frames_mixed": 3779520,
+      "starved_frames": 35835840
+    },
+    "per_slot": [
+      {
+        "action": "Throttle",
+        "label": "520f7950fad012eefbe1188ae9743598",
+        "offered": 0,
+        "priority": "Visible",
+        "skipped": 0
+      },
+      {
+        "action": "Throttle",
+        "label": "3de3d0996f46c04516462845ae6c732b",
+        "offered": 4799,
+        "priority": "Visible",
+        "skipped": 896
+      },
+      {
+        "action": "Throttle",
+        "label": "e06dc044099035f08423291b16b2ad14",
+        "offered": 4799,
+        "priority": "Visible",
+        "skipped": 928
+      },
+      {
+        "action": "Throttle",
+        "label": "41333296c7943a3e98cf02bc44065d25",
+        "offered": 4799,
+        "priority": "Visible",
+        "skipped": 899
+      },
+      {
+        "action": "Throttle",
+        "label": "6fbfc138b00a42e4c325c3e4363c4890",
+        "offered": 4797,
+        "priority": "Visible",
+        "skipped": 922
+      },
+      {
+        "action": "Throttle",
+        "label": "c3405430a9318dc5c43803179c53226e",
+        "offered": 4801,
+        "priority": "Visible",
+        "skipped": 899
+      },
+      {
+        "action": "Throttle",
+        "label": "359e61217b155199b2394ca7065dd85f",
+        "offered": 4802,
+        "priority": "Visible",
+        "skipped": 899
+      },
+      {
+        "action": "Throttle",
+        "label": "2d3d01db00ff5a4fc70e030e175af84a",
+        "offered": 4804,
+        "priority": "Visible",
+        "skipped": 900
+      },
+      {
+        "action": "Throttle",
+        "label": "4005db9527107e3548bf95aa64db1bca",
+        "offered": 4802,
+        "priority": "Visible",
+        "skipped": 876
+      },
+      {
+        "action": "Throttle",
+        "label": "45ee6397aef72c1fc5be9c26c804367c",
+        "offered": 4798,
+        "priority": "Visible",
+        "skipped": 871
+      },
+      {
+        "action": "Throttle",
+        "label": "b4c33bc6584dcf0fdf21bd54da36e4a7",
+        "offered": 4803,
+        "priority": "Visible",
+        "skipped": 900
+      },
+      {
+        "action": "Throttle",
+        "label": "61e69c126d6581187f6f403b9ec3ae79",
+        "offered": 4802,
+        "priority": "Visible",
+        "skipped": 952
+      },
+      {
+        "action": "Throttle",
+        "label": "d935a53ea16618d7bd2a7f8fa2696c6e",
+        "offered": 4800,
+        "priority": "Visible",
+        "skipped": 901
+      },
+      {
+        "action": "Throttle",
+        "label": "1d7c23a4e6659d48264fe7c3847be0ed",
+        "offered": 4799,
+        "priority": "Visible",
+        "skipped": 846
+      },
+      {
+        "action": "Throttle",
+        "label": "5a12a6b2df7d2b5f765c7120a4b72293",
+        "offered": 4798,
+        "priority": "Visible",
+        "skipped": 872
+      },
+      {
+        "action": "Throttle",
+        "label": "92517cd5b9c1ff1ac57eb700436efac0",
+        "offered": 4799,
+        "priority": "Visible",
+        "skipped": 899
+      },
+      {
+        "action": "Throttle",
+        "label": "784b4f97d20f48733f43353a0b678754",
+        "offered": 4800,
+        "priority": "Visible",
+        "skipped": 896
+      },
+      {
+        "action": "Throttle",
+        "label": "00088de095a1f90d49057c47df806aad",
+        "offered": 4777,
+        "priority": "Visible",
+        "skipped": 873
+      },
+      {
+        "action": "Throttle",
+        "label": "a49aeaf577b7509e0a6d67c7a85e318a",
+        "offered": 4796,
+        "priority": "Visible",
+        "skipped": 836
+      },
+      {
+        "action": "Throttle",
+        "label": "72e7974abcb423dd9736a81c3fe59930",
+        "offered": 4799,
+        "priority": "Visible",
+        "skipped": 870
+      },
+      {
+        "action": "Throttle",
+        "label": "b0316f43231e5b8f3e147567a63c8562",
+        "offered": 4776,
+        "priority": "Visible",
+        "skipped": 875
+      },
+      {
+        "action": "Throttle",
+        "label": "3d138d34565e90e543b004ceef39d412",
+        "offered": 4801,
+        "priority": "Visible",
+        "skipped": 898
+      },
+      {
+        "action": "Throttle",
+        "label": "aeb1c25b84a2c9c113bc091dc0ea4de1",
+        "offered": 4801,
+        "priority": "Visible",
+        "skipped": 869
+      },
+      {
+        "action": "Throttle",
+        "label": "cbffae57af38a56a921653ca5a107a25",
+        "offered": 4801,
+        "priority": "Visible",
+        "skipped": 899
+      },
+      {
+        "action": "Throttle",
+        "label": "de3fc71a018cd85b1404b0f91575e7a5",
+        "offered": 4779,
+        "priority": "Visible",
+        "skipped": 847
+      },
+      {
+        "action": "Throttle",
+        "label": "ee6a93265b70d8cbc2c238e7056f3f1b",
+        "offered": 4801,
+        "priority": "Visible",
+        "skipped": 871
+      },
+      {
+        "action": "Throttle",
+        "label": "314306754bc600cb602e4c46d4170390",
+        "offered": 4800,
+        "priority": "Visible",
+        "skipped": 923
+      },
+      {
+        "action": "Throttle",
+        "label": "6c6333e5596235bef640ca6ccbb0c027",
+        "offered": 4798,
+        "priority": "Visible",
+        "skipped": 924
+      },
+      {
+        "action": "Throttle",
+        "label": "940ee353852cb260182780f2ffc049e3",
+        "offered": 4800,
+        "priority": "Visible",
+        "skipped": 925
+      },
+      {
+        "action": "Throttle",
+        "label": "b89f5f79935832840dc12f15830abb1c",
+        "offered": 4802,
+        "priority": "Visible",
+        "skipped": 871
+      },
+      {
+        "action": "Throttle",
+        "label": "a8080285c779a23d0ea94eed1cc33efe",
+        "offered": 4800,
+        "priority": "Visible",
+        "skipped": 876
+      },
+      {
+        "action": "Throttle",
+        "label": "f5614b5749ea93f057574de90a06156e",
+        "offered": 4799,
+        "priority": "Visible",
+        "skipped": 899
+      },
+      {
+        "action": "Throttle",
+        "label": "a89c08f2eafdba019bb63d4b72919f2f",
+        "offered": 4775,
+        "priority": "Visible",
+        "skipped": 901
+      },
+      {
+        "action": "Throttle",
+        "label": "ab8279b5b2a4ed164e2bb71b2b841311",
+        "offered": 4802,
+        "priority": "Visible",
+        "skipped": 928
+      },
+      {
+        "action": "Throttle",
+        "label": "26028f49ae0f8a04614c0e27a4fd3be2",
+        "offered": 4801,
+        "priority": "Visible",
+        "skipped": 869
+      },
+      {
+        "action": "Throttle",
+        "label": "b0b52e4b73ae887ca57e585252714c5e",
+        "offered": 4781,
+        "priority": "Visible",
+        "skipped": 873
+      },
+      {
+        "action": "Throttle",
+        "label": "d405a7bd1e7fb7386969a7a60962fea5",
+        "offered": 4777,
+        "priority": "Visible",
+        "skipped": 900
+      },
+      {
+        "action": "Throttle",
+        "label": "f80f835ef6ba0dd4c249c3a00cd6cea9",
+        "offered": 4800,
+        "priority": "Visible",
+        "skipped": 923
+      },
+      {
+        "action": "Throttle",
+        "label": "d508ac8fc2f7cd89788860234e10b662",
+        "offered": 4793,
+        "priority": "Visible",
+        "skipped": 955
+      },
+      {
+        "action": "Throttle",
+        "label": "e9e322b09b08749056bd4654f6864ed1",
+        "offered": 4800,
+        "priority": "Visible",
+        "skipped": 895
+      },
+      {
+        "action": "Throttle",
+        "label": "e169437a3f27f3cd4a62972d313c84cd",
+        "offered": 4776,
+        "priority": "Visible",
+        "skipped": 899
+      }
+    ],
+    "pressure": 2,
+    "slots": 41
+  },
+  "profile": "release",
+  "rss_kb": {
+    "meeting_max": 464512
+  },
+  "screen": "meeting",
+  "startup_ms": {
+    "iced_init_to_first_frame": 129.56,
+    "process_to_iced_init": 6.32,
+    "total": 135.88
+  },
+  "tiles": 25,
+  "window_s": 60.0
+}

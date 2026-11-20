@@ -60,3 +60,14 @@ The hardware file has no `llvmpipe` thread at all; the software file spends
 83.98 % of a core in 16 of them. Both have `hardware_share` 0.0 — the decode is
 software on both, because this host has no VA-API device. Analysis:
 [`../desktop-budgets.md`](../desktop-budgets.md#the-same-client-on-the-hardware-renderer-inside-the-bar).
+
+## Desktop budget runs (M2): the forced-`Throttle` run
+
+`desktop-budget-throttle-2026-11-20T22-49-55.json` is a 40-publisher, 60 s
+meeting with the governor pinned at level 2 (`ZR_GOVERNOR_PIN=2`; the probe
+`machine` reads `wsl2-lavapipe+pin2`), so every visible tile throttles on a host
+whose own load would not. It is the evidence that ADR-0028's whole-GOP throttle
+does not damage streams: **video 35 981 units / 35 981 frames / 0 errors,
+0 keyframe requests, 0 gaps**, where the old unit-alternating scheme produced
+1 162–1 222 errors and the same number of keyframe requests. Analysis:
+[`../desktop-budgets.md`](../desktop-budgets.md#the-governors-input-is-the-media-thread).

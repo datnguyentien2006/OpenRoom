@@ -3,7 +3,9 @@
 **Status:** accepted (2026-11-20), implemented the same day in
 `crates/zoom-client-media/src/policy.rs` (`DecodeAction::decode` +
 `DecodeState`) and `.../src/pipeline.rs` (one `DecodeState` per slot). The
-property is pinned by three unit tests in `policy.rs`.
+property is pinned by three unit tests in `policy.rs`, a deterministic 40-stream
+integration test (`tests/throttle.rs`), and a live run forced into `Throttle` at
+40 publishers (both in Verification).
 **Decision owner:** the named follow-up in [0027](0027-decode-budget-is-the-media-thread.md),
 which fixed the governor's *input* and left this defect latent underneath it.
 **Relates to:** [0027](0027-decode-budget-is-the-media-thread.md) (the budget the
@@ -78,19 +80,38 @@ on a gap; `DecodeState` deliberately knows nothing about it.
   freeze to the next keyframe rather than a stutter. That is the intended trade:
   a correct half-stream, not a broken full one.
 - **Nothing changes where the governor is healthy.** `Full` and `Skip` behave as
-  before, and on this host (software renderer here, `pressure` 0) no tile
-  throttles, so no measured M2 number moves. The change is exercised by unit
-  tests here, not by a meeting run — a GOP-aligned throttle cannot be measured on
-  a machine that never reaches `Throttle`, and that gap is stated rather than
-  papered over.
+  before, and on this host, at the product budget, `pressure` is 0, so no measured
+  M2 number moves. The claim is nonetheless measured, twice — a deterministic test
+  where the host cannot reach `Throttle`, and a live run forced into it (see
+  Verification) — because "the bug is hidden, not fixed" is the right thing to say
+  about a defect that only shows on a host that runs out of its core.
 
 ## Verification
 
-`cargo test -p zoom-client-media` (64 unit + 6 SFU-backed + 2 seat tests) and
-`cargo fmt --check`, green. Three tests own the property:
+`cargo test -p zoom-client-media` and `cargo fmt --check`, green. Three unit tests
+own the *schedule*:
 
 - `throttle_decodes_whole_gops_alternately` — four GOPs of four units each decode
   as `[keep, drop, keep, drop]`, never half of either.
 - `a_stream_that_has_just_dropped_resumes_only_on_a_keyframe` — after a `Skip`
   mid-GOP, `Full` refuses the next non-keyframe and resumes on the keyframe.
 - `full_decodes_everything_and_skip_decodes_nothing` — the two ends.
+
+The schedule is not the claim. The claim is that a throttled stream produces **no
+self-inflicted decode errors**, and that needs a real H.264 reference chain to
+break. It is proved twice:
+
+- **Deterministically, no UDP and no timing** (`tests/throttle.rs`, in the gate):
+  an OpenH264 encoder produces a clip with real P-frames (an IDR every 30) and
+  **40** independent decoders — one per slot, as `Pipeline` holds them — are
+  driven through it under `Throttle`: **0 decode errors**, exactly half the frames,
+  and a stream that just dropped resumes only at the next IDR (one GOP, 1.0 s at
+  30 fps). The same file runs the unit-alternating scheme over the same clip and
+  asserts it **does** tear, so the control shows the clip has a chain to break.
+- **Live, forced into `Throttle`:** the governor is pinned at level 2 with
+  `ZR_GOVERNOR_PIN=2` — a measurement knob on the media thread that the product
+  never sets — so a host whose own load never reaches `Throttle` can hold it. A
+  40-publisher, 60 s run reads **video 35 981 units / 35 981 frames / 0 errors,
+  0 keyframe requests, 0 gaps** (`docs/perf/raw/desktop-budget-throttle-2026-11-20T22-49-55.json`,
+  probe `machine` `wsl2-lavapipe+pin2`). The 1 162–1 222 errors of ADR-0027 do
+  not reappear: they were the tear, and the tear is gone.
