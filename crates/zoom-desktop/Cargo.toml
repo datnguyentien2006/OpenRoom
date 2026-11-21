@@ -21,6 +21,14 @@ zoom-proto = { workspace = true }
 tracing = { workspace = true }
 serde_json = { workspace = true }
 
+[features]
+# The real audio output device, forwarded to the media crate (M2 item 2). Off by
+# default: it pulls `cpal`, which on Linux needs `libasound2-dev` at build time,
+# and the default build must stay buildable on a headless machine. With it on,
+# the meeting thread writes its mix to the machine's speaker instead of the null
+# sink. See docs/adr/0026 and docs/audio-listening-checklist.md.
+audio-device = ["zoom-client-media/audio-device"]
+
 # Headless UI tests (`iced_test`): a `Simulator` renders a screen off-screen so a
 # test can find text, click controls and pin a snapshot, with no window and no
 # compositor. It is a dev-dependency so it never reaches the shipped binary.

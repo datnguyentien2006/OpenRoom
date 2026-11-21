@@ -97,6 +97,12 @@ socket2 = "0.5"
 # The server reaches the same protocol through `tokio-tungstenite`; the client
 # takes the synchronous crate because it has no executor to drive the async one.
 tungstenite = "0.28"
+# Real audio devices (M2 item 2): the cpal backend behind the playback and
+# capture seams in `zoom-client-media`. Optional and off by default, so the
+# default build links no ALSA and a headless CI machine still builds and tests;
+# `--features audio-device` turns it on. On Linux it needs `libasound2-dev` at
+# build time (cpal's ALSA host), which is why it is not on by default.
+cpal = "0.18"
 unicode-normalization = "0.1"
 unicode-general-category = "1"
 sha2 = "0.10"
