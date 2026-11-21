@@ -16,11 +16,8 @@ zoom-client-core = { workspace = true }
 # here — the same constants the server's adapter answers with, so the two ends
 # of one handshake cannot drift apart.
 zoom-proto = { workspace = true }
-# str0m is the WebRTC stack, the same one the SFU answers with, so both sides of
-# the offer/answer are written against one implementation of ICE/DTLS/SRTP.
-# `openssl` is the provider the server already links; using the same one means a
-# capture in a failure report describes one crypto stack, not two.
-str0m = { workspace = true, features = ["openssl"] }
+# str0m is the WebRTC stack (per-target provider below); `serde_json` is the
+# signalling seam's body encoding.
 serde_json = { workspace = true }
 # The receive socket's kernel buffers: at 25 streams the 200 KB default is a
 # fraction of a frame, and a dropped datagram is a dropped tile. Same reason and
@@ -40,6 +37,39 @@ opus-pure = { workspace = true }
 # client: `src/seat.rs`. It is what makes a joined credential a seated member —
 # the roster and every offer are refused with 403 until the socket is up.
 tungstenite = { workspace = true }
+# Real audio devices, behind the playback/capture seams (M2 item 2). Optional:
+# the default build links no ALSA; `--features audio-device` pulls cpal and the
+# backend in `src/device.rs`. See ADR-0026.
+cpal = { workspace = true, optional = true }
+
+# The WebRTC stack, per platform. The same implementation of ICE/DTLS/SRTP as
+# the SFU, so both ends of one offer/answer are one codebase. The crypto
+# provider is the platform's: `openssl` on unix, the provider the server already
+# links (ADR-0009/0010), so a capture in a failure report describes one crypto
+# stack; Windows uses str0m's native `wincrypto` (CNG), so a Windows build needs
+# no OpenSSL headers or DLL. (ADR-0001's Phase 5, the MSVC product build, is
+# where the Windows provider is finally confirmed; this is what makes the target
+# checkable before then.)
+[target.'cfg(unix)'.dependencies]
+str0m = { workspace = true, features = ["openssl"] }
+
+[target.'cfg(windows)'.dependencies]
+str0m = { workspace = true, features = ["wincrypto"] }
+
+[features]
+# The cpal device backend. Off by default because on Linux it needs
+# `libasound2-dev` and a `pkg-config` that finds ALSA, which the headless build
+# machines this project measures on do not have. Turning it on adds
+# `src/device.rs`; nothing else in the crate changes.
+audio-device = ["dep:cpal"]
+
+[[example]]
+# The M2 item 2 device drill. It is the only thing in the crate that needs the
+# feature, so it carries it here rather than a plain `cargo test` pulling cpal
+# and ALSA in: `cargo run -p zoom-client-media --features audio-device
+# --example audio_device -- caps`.
+name = "audio_device"
+required-features = ["audio-device"]
 
 [dev-dependencies]
 # Tests run the client against the *real* SFU over loopback UDP, not a mock: the

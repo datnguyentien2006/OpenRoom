@@ -50,6 +50,8 @@
 pub mod audio;
 pub mod capture;
 pub mod decode;
+#[cfg(feature = "audio-device")]
+pub mod device;
 pub mod frame;
 pub mod jitter;
 pub mod mixer;

@@ -13,17 +13,15 @@
 //!
 //! # Where the device is
 //!
-//! There is no real device backend yet, and that is a recorded decision rather
-//! than a gap: this project's development and CI machines are headless (no
-//! `libasound`, no `pkg-config --exists alsa`, no sound card, no root to install
-//! one), so an ALSA backend could not be compiled or run by the gate.
+//! [`NullDevice`] is what the audio thread runs on a machine with no card, so
+//! the mixer and the thread have a valid sink even when nobody can hear them.
+//! On a machine with a card, [`crate::device::CpalPlayback`] implements this
+//! trait with cpal's ALSA host (M2 item 2) — behind the `audio-device` feature,
+//! because on Linux cpal needs `libasound2-dev` at build time and the headless
+//! build machines this project measures on do not have it. The seam is the
+//! trait, so the choice is a `cfg` at one call site, not a rewrite.
 //! [ADR-0026](../../docs/adr/0026-audio-out-mixer-now-device-later.md) records
-//! the options, the choice (a per-OS backend behind this trait, added with M3's
-//! capture) and the exact command a machine with a sound card runs to check it.
-//!
-//! [`NullDevice`] is what exists now, and it is not a stub for the missing one:
-//! it is what the audio thread runs on a machine with no card, so the mixer and
-//! the thread have a valid sink even when nobody can hear them.
+//! the options and the choice.
 
 /// One device's output. Sample rate and channel count are the implementation's
 /// choice, reported so the mixer can resample once instead of per frame.
@@ -39,6 +37,26 @@ pub trait Playback {
     /// Frames submitted but not yet heard, in device callback units. The mixer
     /// uses it to decide whether to drop or pad.
     fn queued_frames(&self) -> u32;
+}
+
+/// One device's input, the mirror of [`Playback`]: the microphone side.
+///
+/// The trait is the seam the same way `Playback`'s is — the app reads samples
+/// and a level, and never learns which API is behind it. `M3`'s echo canceller
+/// will consume the same `read`/`level` pair; the level is the number a
+/// pre-join meter draws.
+pub trait AudioCapture {
+    fn sample_rate(&self) -> u32;
+    fn channels(&self) -> u16;
+
+    /// Drain up to `out.len()` interleaved samples; returns how many were
+    /// written. Fewer than `out.len()` means the device had nothing ready,
+    /// which is not an error.
+    fn read(&mut self, out: &mut [f32]) -> usize;
+
+    /// The most recent block's RMS level in `0.0..=1.0`, for a meter. `0.0`
+    /// before any block has arrived.
+    fn level(&self) -> f32;
 }
 
 /// A device that is never heard.

@@ -38,14 +38,21 @@ use zoom_client_core::http::{Api, OfferKind, TcpTransport};
 use zoom_client_core::secret::Secret;
 use zoom_client_media::frame::YuvFrame;
 use zoom_client_media::pipeline::{Pipeline, Stats};
+use zoom_client_media::playback::{NullDevice, Playback};
 use zoom_client_media::policy::Priority;
 use zoom_client_media::seat::Seat;
 use zoom_client_media::session::{Signaller, Subscriber};
 
-/// The mixer's rate and width: what every Opus stream decodes to and what a
-/// speaker has. A device backend at M3 reports its own and the mixer resamples.
+/// The mixer's rate and width on a machine with no device: what every Opus
+/// stream decodes to and what the null sink accepts. With the `audio-device`
+/// feature [`open_playback`] returns the real speaker instead, and the mixer
+/// takes the device's own rate and width — resampling once, on the way in.
 const MIX_RATE: u32 = 48_000;
 const MIX_CHANNELS: u16 = 2;
+
+/// One twentieth of a second at [`MIX_RATE`]: the device buffer the loop pulls
+/// from the mixer each pass, the same order as a real device period.
+const MIX_BLOCK_MS: u32 = 20;
 
 /// The decode budget the governor holds this thread to, in cores (M2's
 /// default). It is the pipeline's own CPU, not the process's (ADR-0027).
@@ -304,7 +311,14 @@ fn run_inner(
         server: route(&base),
     };
     let subscriber = Subscriber::connect(&publishers, &signaller).map_err(|e| e.to_string())?;
-    let mut pipeline = Pipeline::new(subscriber, MIX_RATE, MIX_CHANNELS, budget_cores())
+
+    // The speaker, or the null sink. Opening it *before* the pipeline is what
+    // lets the mixer run at the device's own rate and width instead of
+    // resampling the sum downstream.
+    let mut playback = open_playback();
+    let mix_rate = playback.sample_rate();
+    let mix_channels = playback.channels();
+    let mut pipeline = Pipeline::new(subscriber, mix_rate, mix_channels, budget_cores())
         .map_err(|e| e.to_string())?;
     if let Some(pressure) = governor_pin() {
         tracing::warn!(pressure, "governor pinned by ZR_GOVERNOR_PIN (measurement)");
@@ -353,9 +367,12 @@ fn run_inner(
             }
         }
 
-        // Pull one device buffer's worth of the mix every loop, so the mixer's
-        // queues stay bounded and its stats mean something even with no device.
-        pipeline.mix_frames(MIX_RATE as usize / 50);
+        // Pull one device buffer's worth of the mix every loop and hand it to
+        // the speaker, so the mixer's queues stay bounded and its stats mean
+        // something even with the null sink. `mix_frames` sizes the buffer once,
+        // so this allocates nothing per pass.
+        let block = pipeline.mix_frames(mix_rate as usize * MIX_BLOCK_MS as usize / 1000);
+        playback.write(block);
 
         if !step.alive {
             return Ok(());
@@ -396,6 +413,34 @@ fn run_inner(
             }
         }
     }
+}
+
+/// The speaker this meeting plays through.
+///
+/// With the `audio-device` feature the machine's real output device is opened
+/// and its own rate and width become the mixer's — so the mix is converted once,
+/// on the way in, and the speaker gets the buffer it asked for. If the device
+/// cannot be opened (no card, no sound server, a permission) the null sink takes
+/// over and the meeting is silent rather than broken: the mixer still runs under
+/// real timing and its counters still mean something, which is what a machine
+/// that cannot make a sound needs. Without the feature the null sink is the
+/// build's only option, and nothing about the default build changes.
+fn open_playback() -> Box<dyn Playback> {
+    #[cfg(feature = "audio-device")]
+    match zoom_client_media::device::CpalPlayback::open() {
+        Ok(device) => {
+            tracing::info!(
+                rate = device.sample_rate(),
+                channels = device.channels(),
+                "audio output device opened"
+            );
+            return Box::new(device);
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "no audio output device; mixing to a null sink");
+        }
+    }
+    Box::new(NullDevice::new(MIX_RATE, MIX_CHANNELS))
 }
 
 /// This thread's own CPU: `utime + stime` from `/proc/thread-self/stat`.
