@@ -1,0 +1,81 @@
+# Windows CI for the desktop client - PREPARED, NOT PUSHED.
+#
+# The operator's M2 item C.4: a GitHub-hosted `windows-latest` runner that
+# compiles and headless-tests the desktop crates, so the `cfg(windows)` paths run
+# on a real Windows toolchain (MSVC) instead of only being `cargo check`ed for
+# the GNU target from WSL (docs/perf/m2-closure.md §4). Do NOT push until the
+# operator confirms GitHub Actions is enabled for the private repository and
+# accepts the minutes; the audit row is in docs/system-changes.md.
+#
+# Shape the directive requires, all below: `permissions: contents: read`, no
+# secrets, every third-party action pinned to a commit SHA (only
+# actions/checkout), `concurrency` with cancel-in-progress, and timeouts.
+#
+# Minutes, ESTIMATED - no Windows venue has run this, so it is an estimate, not
+# a measurement: a cold `windows-latest` build of the iced/wgpu tree is the long
+# pole, and `cargo check` then `cargo test` share the job's `target/` cache, so
+# the job is roughly 20-30 runner-minutes cold and ~8 warm. The step and job
+# timeouts bound a runaway. Two risks worth knowing before enabling: `openh264`
+# compiles Cisco's C++ with MSVC (fine, but a first-time cost), and the media
+# tests build the server SFU as a dev-dependency, whose `ring`/rustls build on
+# MSVC is the least-certain step.
+
+name: windows
+
+on:
+  # Manual first: dispatch-only does nothing on its own, which matches "not
+  # pushed until Actions is enabled and the minutes are accepted".
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "crates/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/windows.yml"
+  pull_request:
+    paths:
+      - "crates/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+
+# One run per ref; a new push cancels the one in flight.
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  desktop:
+    name: desktop crates (check + headless test)
+    runs-on: windows-latest
+    timeout-minutes: 50
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Toolchain
+        # The windows-latest image ships Rust stable (MSVC) and rustup, so no
+        # third-party toolchain action is needed - one fewer SHA to pin.
+        shell: pwsh
+        run: |
+          rustup show active-toolchain
+          rustc -vV
+
+      - name: cargo check (desktop crates)
+        timeout-minutes: 25
+        # `--locked`: the checked-in lock file must not move. The Windows graph
+        # resolves str0m's `wincrypto` provider, so no OpenSSL is needed.
+        run: cargo check --locked -p zoom-client-core -p zoom-client-media -p zoom-desktop
+
+      - name: cargo test (headless)
+        timeout-minutes: 30
+        # The desktop UI tests use iced_test's off-screen `Simulator` and the
+        # media tests run the client against the real SFU over loopback UDP, so
+        # the job needs no window, no display and no sound card.
+        run: cargo test --locked -p zoom-client-core -p zoom-client-media -p zoom-desktop
