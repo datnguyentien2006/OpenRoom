@@ -18,6 +18,8 @@
 //! - [`link`] — the invitation link's fragment format, shared with the web client.
 //! - [`probe`] — the self-measurement a budget run turns on.
 //! - [`procstat`] — CPU ticks from `/proc`, for the governor and the probe.
+//! - [`logging`] — the process's one `tracing` subscriber: stderr and a bounded,
+//!   rotated file, with every line redacted of SDP credentials and tokens.
 //! - [`timer`], [`stream_once`] — the two small pieces the subscriptions need.
 //! - [`uitest`] (tests only) — each screen rendered headlessly by `iced_test`.
 //!
@@ -31,6 +33,7 @@ mod e2e;
 mod grid;
 mod i18n;
 mod link;
+mod logging;
 mod media;
 mod net;
 mod probe;
@@ -49,6 +52,11 @@ use std::time::Instant;
 use app::App;
 
 fn main() -> iced::Result {
+    // The process's one subscriber, first thing: every `tracing::` call below is
+    // silent without it, and the audio-path line is what a latency defect leaves
+    // behind. Idempotent, so a test that installed one first is not replaced.
+    logging::init();
+
     // The probe's startup number is the process's own, so the clock starts here
     // and not in `wsl.exe`. On a normal launch this `Instant` is simply unused.
     let process_start = Instant::now();
