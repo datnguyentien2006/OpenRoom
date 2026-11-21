@@ -1,10 +1,13 @@
-# Windows CI for the desktop client - PREPARED, NOT PUSHED.
+# Windows CI for the desktop client - PREPARED: dispatch-only, never triggered
+# by a push. The file itself is already in history (commit 10011de) and on
+# origin/main, so the earlier "not pushed" wording was wrong; what is true is
+# that it has no push/PR trigger, so it cannot run on its own or spend minutes.
 #
 # The operator's M2 item C.4: a GitHub-hosted `windows-latest` runner that
 # compiles and headless-tests the desktop crates, so the `cfg(windows)` paths run
 # on a real Windows toolchain (MSVC) instead of only being `cargo check`ed for
-# the GNU target from WSL (docs/perf/m2-closure.md §4). Do NOT push until the
-# operator confirms GitHub Actions is enabled for the private repository and
+# the GNU target from WSL (docs/perf/m2-closure.md §4). It must not run until
+# the operator confirms GitHub Actions is enabled for the private repository and
 # accepts the minutes; the audit row is in docs/system-changes.md.
 #
 # Shape the directive requires, all below: `permissions: contents: read`, no
@@ -23,21 +26,9 @@
 name: windows
 
 on:
-  # Manual first: dispatch-only does nothing on its own, which matches "not
-  # pushed until Actions is enabled and the minutes are accepted".
+  # Manual only. No push/PR trigger: this workflow cannot run on its own, so it
+  # spends no runner minutes until dispatch is used deliberately.
   workflow_dispatch:
-  push:
-    branches: [main]
-    paths:
-      - "crates/**"
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - ".github/workflows/windows.yml"
-  pull_request:
-    paths:
-      - "crates/**"
-      - "Cargo.toml"
-      - "Cargo.lock"
 
 # One run per ref; a new push cancels the one in flight.
 concurrency:
