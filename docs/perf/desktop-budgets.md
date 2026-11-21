@@ -891,24 +891,33 @@ no start click, first syllable after a 10 s and a 30 s silence clean. So the wir
 fix holds, but the **≤ 0.5 s** bar is still missed, and the miss is **not in the
 app**.
 
-The ~0.8 s above the pipeline is the **WSLg RDP audio leg to Windows**, which the
-drill cannot see at all — it captures `RDPSink.monitor`, which is *upstream* of
-the RDP transport. Measured directly on this host:
+The residual above the pipeline is **host-side**, and where exactly it sits is
+**partly unattributed**: the earlier reading that "the ~0.8 s is WSLg's RDP audio
+leg" does **not** follow from the data and is **withdrawn**. What is measured on
+this host — including the 2026-11-21 `PULSE_LATENCY_MSEC=40` run
+(`raw/ear-retest-2026-11-21.md`) — is:
 
-| Leg | Measured | Where it comes from |
-|---|---|---|
-| pipeline, capture → device ring | **192–211 ms**, flat | the client's own `audio path` line, fresh 120 s run 2026-11-21 |
-| device ring alone | **12–47 ms** (20 ms in that run) | `audio path` `device_ms` |
-| WSLg sink's own reported latency | **231–385 ms** (p50 339), buffer configured 1.96 s | `pactl`, sampled *during* the same run |
-| the same sink under a trivial `paplay` | **0.9–1.0 s** | `pactl` — no Zoom code in the path at all |
-| the ear (this host) | **≈1.0 s**, flat | operator |
+| Leg | Measured | Where it comes from | Status |
+|---|---|---|---|
+| pipeline, capture → device ring | **192–211 ms**, flat | the client's own `audio path` line, fresh 120 s run 2026-11-21 | measured |
+| device ring alone | **12–47 ms** (20 ms in that run) | `audio path` `device_ms` | measured |
+| WSLg sink's own reported latency, default (Pulse request 1.96 s) | **231–385 ms** (p50 339) | `pactl`, sampled *during* the same run | measured |
+| the same sink under `paplay --latency-msec=40` | Buffer 30.2 ms, **sink 45.4 ms**; ear instantaneous | `pactl` + operator | measured |
+| the same sink under a default `paplay` | **0.9–1.0 s** | `pactl` — no Zoom code in the path at all | measured |
+| the ear, default buffer | **≈1.0 s**, flat | operator | measured |
+| the ear, `PULSE_LATENCY_MSEC=40` | **0.6–0.8 s**, constant, faint buzz | operator | measured |
+| the WSLg/RDP transport leg itself | — | none | **UNMEASURED** |
 
-The last two lines are the finding: a **trivial** `paplay` of the marker WAV —
-no Zoom code involved — makes the same sink report up to a second, so the host
-buffers it, not us. A host leg that is ≥ 0.34 s on its own number means the 0.5 s
-bar cannot be met from inside WSL, whatever the pipeline does; the acceptance has
-to be taken on a machine with a native audio device (or M3's Windows/Media
-Foundation path). The 120 s corroboration is
+The ear **moved** from ~1.0 s to 0.6–0.8 s when the Pulse *sink buffer* request
+dropped from 1.96 s to 40 ms — while `pactl` reported a **150.7 ms** sink latency
+against an `RDPSink` configured at **10 ms**, and a `paplay` with no Zoom code can
+produce up to a second on its own. So the delay is host-side: **part of it is
+PulseAudio's own buffering** (it responds to the request), and the remainder is
+the WSLg/RDP path, whose own share no instrument here reaches. The 0.5 s bar
+cannot be judged inside WSL, but the honest statement is "host-side, split
+unattributed", not "a 570 ms RDP constant". The acceptance has to be taken on a
+machine with a native audio device (or M3's Windows/Media Foundation path). The
+120 s corroboration is
 `raw/audio-latency-rootcause-2026-11-21T04-25-00-762Z.txt` — note its analyzer
 verdict reads FAIL because one marker was missed and shifted the `k` index by one
 15 s period: each cluster is internally flat (`+8.9 s` and `−5.9 s`) and the two
@@ -916,10 +925,13 @@ are exactly one period apart, which is the artefact, not drift — the 600 s run
 (40/40 markers) stays the authoritative drift number.
 
 **Device underruns.** The earlier `mix` acceptance measured 3 device underruns in
-10 minutes, above the ≤ 2-per-hour-after-the-first-minute target. The producer's
-mutex ring was replaced by a **bounded lock-free SPSC** ring and the pacer primes
-two blocks before play, which is the plausible cause; whether it closes the
-underruns is for the next real `mix` run to say, not this table. The `tone` path's
+10 minutes, above the ≤ 2-per-hour-after-the-first-minute **raw** target. **The
+current device ring is a bounded lock-free SPSC ring** (`device::Ring`: two
+atomics and an `UnsafeCell` buffer, single producer / single consumer, oldest
+samples dropped and counted) — the old producer mutex ring is gone, and no
+document describes a mutex ring as current. The pacer primes two blocks before
+play, which is the plausible cause of the closed gap; whether it does is for the
+next real `mix` run to say, not this table. The `tone` path's
 38 `snd_pcm_avail_delay` I/O errors are the ALSA `pulse` plugin's start-up
 transient — counted, logged the first time then rate-limited, never fatal — and are
 reproduced in the checklist's §2.
@@ -933,13 +945,16 @@ made the last round read as a failure of the app. Separated:
 |---|---|---|---|
 | **(a) app-side latency**, measured | `mouth_to_ear_ms` p95 from the client's own `audio path` line, with its stage breakdown (arrival delay → jitter depth → resampler → mixer → device ring) | **p95 ≤ 250 ms** | measured every run; the pipeline sits at 192–211 ms p95 |
 | **(a′) sink latency**, reported **separately** | the WSLg sink's own latency from `pactl`, sampled during the run | reported, **not summed** into (a) — it is the host's leg | 231–385 ms p50 339 with the 1.96 s default; 30–45 ms under `paplay --latency-msec=40` |
-| **(b) ear test**, native Windows audio device | a human counts aloud and hears the return | **≤ 0.5 s**, no buzz | **UNVERIFIED** — no venue on this host; WSLg's RDP leg alone is ~0.8 s and no app change moves it |
+| **(b) ear test**, native Windows audio device | a human counts aloud and hears the return | **≤ 0.5 s**, no buzz | **UNVERIFIED** — no venue on this host; the host-side residual is ~0.6–1.0 s by ear and **moves with the Pulse sink request** (1.96 s default → 40 ms drops the ear to 0.6–0.8 s), so it is not one fixed "RDP leg"; no app change moves it |
 
 The point of the split: **(a) is ours and is a number the drill measures**; (a′)
 is the host's and is reported beside it rather than added into it; **(b) cannot
-be taken here at all** and is not a wall-clock calibration task. When a native
-Windows audio venue exists, (b) is re-run and only then is the ≤ 0.5 s line
-judged ([`../audio-listening-checklist.md`](../audio-listening-checklist.md) §3a).
+be taken here at all** and is not a wall-clock calibration task. The residual
+(a) + (a′) leaves is host-side and **unsplit** between PulseAudio's buffer and the
+WSLg/RDP transport; the earlier "~0.8 s is WSLg's RDP leg" reading is withdrawn
+(§"The ear re-test"). When a native Windows audio venue exists, (b) is re-run and
+only then is the ≤ 0.5 s line judged
+([`../audio-listening-checklist.md`](../audio-listening-checklist.md) §3a).
 
 ## The latency budget of one run
 
@@ -961,15 +976,26 @@ the window):
 | device ring | **22.7** | `audio path` `device_ms` | **measured** |
 | **app-side mouth-to-ear** | **253.8** | the client's own sum of the four above | **measured** (this is the run's own `mouth_to_ear_ms`) |
 | WSLg sink latency | **177.1** (p95 216.8) | `pactl`, sampled during the window | **measured, reported separately** |
-| WSLg RDP leg → Windows | ≈ **570** (inferred) | none | **UNMEASURED** — the ear hears ≈1.0 s; this is 1000 − (253.8 + 177.1) and nothing smaller measures it |
+| host remainder: Pulse buffer + WSLg/RDP transport | ≈ **570** (residual) | derived = ear − (app + sink) | **UNMEASURED and UNSPLIT** — it is *not* one RDP constant: at `PULSE_LATENCY_MSEC=40` the ear fell to 0.6–0.8 s while `pactl` read **150.7 ms** against a 10 ms `RDPSink`, so Pulse's own buffer is part of it and the transport's share is not separated here |
 | **ear (this host)** | **≈ 1000** | operator | the acceptance figure |
 
 The two bold sums are the finding: the app-side term is **253.8 ms** (measured,
 and over the 250 ms p95 sub-line at this setting because the *arrival* term grew
-— the queue, not the jitter), the sink adds **177 ms** in front of RDP, and the
-~570 ms the ear hears beyond both lives in the RDP transport, which no
-instrument on this host reaches. The order's budget asked for exactly this split,
-so a reader can see which line is ours.
+— the queue, not the jitter), the sink adds **177 ms**, and the ~570 ms the ear
+hears beyond both is **host-side and unsplit** — it responds to the Pulse sink
+request (1.96 s → 40 ms drops the ear to 0.6–0.8 s), so it is not a single
+transport constant, and no instrument here separates Pulse's share from the
+WSLg/RDP leg's. The order's budget asked for exactly this split, so a reader can
+see which line is ours — and which is host-side and unattributed.
+
+**`arrival_delay_ms`, defined precisely.** It is `now − (the smallest
+arrival-versus-RTP delay seen on this stream)`, i.e. the **queueing** delay on the
+network path, in milliseconds — not the whole network delay (that would need a
+clock shared with the sender). The origin is the stream's own minimum, set by the
+first packets, so the trend starts near zero and stays there unless something
+upstream starts buffering. It is a *trend* reading, not a one-way latency, and it
+is why the budget row above is marked "relative to the stream's own minimum, not
+a shared clock". Source: `zoom-client-media::jitter` (`JitterStats::arrival_delay_ms`).
 
 ## The sweep: is a bigger buffer the fix?
 
