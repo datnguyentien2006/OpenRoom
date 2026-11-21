@@ -53,7 +53,7 @@ slower to start, and 45 KiB heavier, for byte-identical DOM work. The gap widens
 with tile count. That is the opposite of the media plane, where S1/S5 showed
 Rust winning.
 
-The shipped shell's own budget, from `npm run size` (`scripts/size.mjs`), is
+The shipped shell's own budget, from `npm run size` (`web/scripts/size.mjs`), is
 **19.8 KB gzip total** — 12.8 KB of JS, 3.5 KB of CSS, 3.5 KB of HTML — against
 a 150 KB gzip ceiling. Adding a framework would have to buy something the
 19.8 KB does not already do; nothing in the screen set requires it.

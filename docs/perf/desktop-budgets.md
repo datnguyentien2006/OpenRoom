@@ -96,7 +96,7 @@ vsync wait.
 
 Eight runs, one at a time, `WGPU_BACKEND=vulkan` pinned, on commit `fa79b9f`:
 
-| Raw file (`docs/perf/raw/desktop-budget-2026-11-20T…`) | Screen | Startup | RSS | p95 | Over 16.7 ms | Verdict |
+| Raw file (`docs/perf/raw/desktop-budget-2026-11-20T*.json`) | Screen | Startup | RSS | p95 | Over 16.7 ms | Verdict |
 |---|---|---|---|---|---|---|
 | `09-09-19` | welcome | 283.1 ms | 129.7 MiB | — | — | RSS over target |
 | `09-09-51` | welcome | 62.3 ms | 127.4 MiB | — | — | RSS over target |
@@ -593,7 +593,7 @@ a talking head), by the same Chrome `VideoEncoder` at a 3 Mbit/s cap.
 | `video-he` | high, 640×360 | **noise + bar** | **1 154 KiB** | 2 |
 
 The noise clip is **5.3×** the bits of the gradient high layer — the encoder
-spends them, which is the point. `crates/zoom-client-media/examples/decode_cost`
+spends them, which is the point. `crates/zoom-client-media/examples/decode_cost.rs`
 then decodes each clip through the client's own decoder (OpenH264, the software
 path) and reports CPU-ms per frame, best of five passes, CPU time from
 `/proc/self/schedstat`:

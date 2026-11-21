@@ -96,7 +96,7 @@ is pinned off in the product. Analysis:
 ## Decode cost per frame (M2.5): `decode-cost-2026-11-20.txt`
 
 `decode-cost-2026-11-20.txt` is the output of
-`crates/zoom-client-media/examples/decode_cost` — the client's own decoder
+`crates/zoom-client-media/examples/decode_cost.rs` — the client's own decoder
 (OpenH264) on the three fixture clips, CPU time from `/proc/self/schedstat`, best
 of five passes. It is the per-frame decode number the meeting's whole-process
 split is made of, and it prices the high-entropy worst case: **0.207 ms/frame**

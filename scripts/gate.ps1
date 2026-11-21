@@ -4,9 +4,9 @@
 
 .DESCRIPTION
     Runs fmt --check, clippy --workspace --all-targets -D warnings,
-    the audio-latency and audio-detector steps, test --workspace twice (once
-    per auth mode), deny and audit inside WSL, and
-    writes docs/perf/gate-latest.txt containing:
+    the audio-latency and audio-detector steps, the doc-reference check,
+    test --workspace twice (once per auth mode), deny and audit inside WSL,
+    and writes docs/perf/gate-latest.txt containing:
 
       - the git HEAD (sha + subject) and branch, and whether the tree was
         clean or dirty (with the dirty paths)
@@ -26,6 +26,14 @@
     A report that claims a gate result cites this file. The script exits
     non-zero if any step fails, so it cannot print a receipt for a red gate.
 
+    Two tiers. The default is the fast Rust gate and runs **no browser tests**
+    (the receipt says so). `-Full` adds the browser gates after it: e2e plain,
+    `-Audio -Repeat 3`, `-Drill -Repeat 3`, `-Parity` and `-Audit`.
+
+.PARAMETER Full
+    Also run the browser gates. Slow (they build the web shell and start a real
+    `zoomd`), and one at a time.
+
 .PARAMETER Distro
     WSL distribution to run under. Default Ubuntu-24.04 (same as e2e.ps1).
 
@@ -38,6 +46,7 @@
 #>
 [CmdletBinding()]
 param(
+    [switch]$Full,
     [string]$Distro = "Ubuntu-24.04",
     [string]$Out = "docs/perf/gate-latest.txt"
 )
@@ -65,11 +74,26 @@ $steps = @(
     # The audible-dropout detector's own controls (NEGATIVE + POSITIVE), so a
     # claim about criterion 4's numbers rests on a calibrated detector.
     @{ name = "audio-detector"; cmd = "python3 scripts/audio-dropout-scan.py --selftest"; env = "" },
+    # Every repository path a doc/README/ADR names must exist. This is the
+    # doc-reference check; the same script also checks a report (`claims-check`).
+    @{ name = "doc-refs";     cmd = "python3 scripts/claims-check.py";                  env = "" },
     @{ name = "test-anon";     cmd = "cargo test --workspace";                          env = "ZR_AUTH_MODE=anonymous" },
     @{ name = "test-accounts"; cmd = "cargo test --workspace";                          env = "ZR_AUTH_MODE=accounts" },
     @{ name = "deny";          cmd = "cargo deny --workspace check";                    env = "" },
     @{ name = "audit";         cmd = "cargo audit";                                     env = "" }
 )
+
+# The browser tier is opt-in: it builds the web shell and starts a real `zoomd`
+# for each gate, so the default receipt can honestly say it ran none of it.
+if ($Full) {
+    $steps += @(
+        @{ name = "e2e-plain";  win = $true; file = "scripts/e2e.ps1"; args = @() },
+        @{ name = "e2e-audio";  win = $true; file = "scripts/e2e.ps1"; args = @("-Audio", "-Repeat", "3") },
+        @{ name = "e2e-drill";  win = $true; file = "scripts/e2e.ps1"; args = @("-Drill", "-Repeat", "3") },
+        @{ name = "e2e-parity"; win = $true; file = "scripts/e2e.ps1"; args = @("-Parity") },
+        @{ name = "e2e-audit";  win = $true; file = "scripts/e2e.ps1"; args = @("-Audit") }
+    )
+}
 
 function ToWslPath([string]$p) {
     # C:\Zoom-Rust -> /mnt/c/Zoom-Rust
@@ -102,20 +126,34 @@ Add "tree:      $(if ($dirty) { "DIRTY ($($porcelain.Count) path(s))" } else { '
 if ($dirty) {
     foreach ($p in $porcelain) { Add "  $p" }
 }
+Add "tier:      $(if ($Full) { 'full (Rust + browser: plain, audio, drill, parity, audit)' } else { 'default (Rust only; NO browser tests - use -Full)' })"
 Add ""
 
 $results = @()
 foreach ($step in $steps) {
     $name = $step.name
-    $cmd = $step.cmd
-    $stepEnv = if ($step.env) { "export $($step.env); " } else { "" }
+    if ($step.win) {
+        $cmd = "powershell -NoProfile -ExecutionPolicy Bypass -File $($step.file) $($step.args -join ' ')".Trim()
+        $stepEnv = ""
+    } else {
+        $cmd = $step.cmd
+        $stepEnv = if ($step.env) { "export $($step.env); " } else { "" }
+    }
     $t0 = Get-Date
-    $output = @(& wsl -d $Distro -- bash -c "$envPrefix$stepEnv cd $wslRoot && $cmd" 2>&1 | ForEach-Object { "$_" })
+    if ($step.win) {
+        $output = @(& powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $root $step.file) @($step.args) 2>&1 | ForEach-Object { "$_" })
+    } else {
+        $output = @(& wsl -d $Distro -- bash -c "$envPrefix$stepEnv cd $wslRoot && $cmd" 2>&1 | ForEach-Object { "$_" })
+    }
     $rc = $LASTEXITCODE
     $ms = [int]((Get-Date) - $t0).TotalMilliseconds
 
     Add "---- $name ----"
-    Add "command:   $cmd   (in WSL: $Distro, PATH as gate.sh, cwd $wslRoot$(if ($step.env) { ", $($step.env)" }))"
+    if ($step.win) {
+        Add "command:   $cmd   (on Windows, cwd $root)"
+    } else {
+        Add "command:   $cmd   (in WSL: $Distro, PATH as gate.sh, cwd $wslRoot$(if ($step.env) { ", $($step.env)" }))"
+    }
     Add "rc:        $rc"
     Add "duration:  $($ms) ms"
 
@@ -137,6 +175,18 @@ foreach ($step in $steps) {
             foreach ($p in $problems) { Add "  $p" }
         }
         $results += [pscustomobject]@{ name = $name; rc = $rc; ms = $ms; passed = $passed; failed = $failed }
+    }
+    elseif ($step.win) {
+        # Browser output is long; keep the verdict lines and a short tail, which
+        # is what a receipt needs to prove the run happened and how it ended.
+        $keep = @($output | Where-Object { $_ -match '(?i)(\bpassed\b|\bfailed\b|exit code|^error|PASS:|FAIL:)' })
+        if ($keep.Count -gt 0) {
+            Add "result lines:"
+            foreach ($o in $keep) { Add "  $o" }
+        }
+        Add "tail:"
+        foreach ($o in ($output | Select-Object -Last 6)) { Add "  $o" }
+        $results += [pscustomobject]@{ name = $name; rc = $rc; ms = $ms; passed = $null; failed = $null }
     }
     else {
         if ($output.Count -gt 0) {
