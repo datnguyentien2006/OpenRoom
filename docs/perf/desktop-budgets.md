@@ -1134,6 +1134,52 @@ drill drives the installed Windows Chrome only (`web/playwright.config.ts`,
 `channel: "chrome"`); `scripts/audio-jitter-attribution.sh` refuses that case by
 name. The runnable split is (i) versus (iii), above.
 
+## The mix drill: device xruns and audible dropouts
+
+`scripts/audio-mix-drill.sh` runs the client against 20 synthetic publishers for
+30 minutes on loopback, captures the sink monitor beside the run, and prints (a)
+the client's per-minute device-ring deltas and an xrun histogram, and (b)
+`audio-dropout-scan.py`'s audible-dropout rate and click test on the capture. It
+is the shorter, repeatable form of criterion 4's clean-evidence item, and it was
+run three times after the audio-first fix (`raw/audio-mix-2026-11-21T*.txt`), all
+1800 s, 20 publishers:
+
+| run (2026-11-21) | device xruns/h | path underruns per participant | forced skips | audible dropouts/h (≤ 2) | click test (25 % FS) | capture |
+|---|---|---|---|---|---|---|
+| 17:43 | 1601 | 3010/h (one participant's endpoint) | 553 k/h | **364 MISS** | **108.3 % MISS** | yes |
+| 18:16 | 200.7 | median **18**, max 32 | 0 (one 6.8 k at teardown) | — no capture | — | **no** (drill bug, since fixed) |
+| 18:47 | 219.3 | median **251**, max 875 | 0 | **187 MISS** | **70.9 % MISS** | yes |
+
+The **device ring** is steady in the two clean runs — **200–220 xruns/h**, an
+0–7/min histogram, no capped or dropped frames — where the first run carries a
+one-minute host stall at minute 17 (695 of its 774 xruns, 101 device resyncs, both
+backend I/O errors). The binding half is the **audible** one, and it misses: 187/h
+and 364/h against ≤ 2/h, and both captures contain a partial- or full-scale step
+(70.9 % and 108.3 % FS) that the click test rejects.
+
+The two clean runs differ by **14×** on path underruns (median 18 vs 251 per
+participant) with the *same* arrival process — arrival delay p50 16.7 vs 16.1 ms,
+`jitter_p95_ms` 16.0 vs 16.1 — so the variable is the buffer's **held depth**, not
+the arrivals: run 2 held p90 77 ms (max 156) and rarely starved, run 3 held p90
+52 ms (max 73) and starved continuously. The controller's steady state is
+**bistable** on this host, which is the client-side form of the sweep's
+non-monotonic rates and is worth its own investigation; it is not the audio-first
+fix, which moved the SFU term, not the buffer.
+
+Two calibration facts belong beside the MISS. First, the detector's events are
+dominated by **11–22 ms** gaps (15 of the first 20 in the 18:47 run), with a tail
+to 561 ms; the ≤ 2/h bar counts all of them. Second, the operator's ear counted
+**6–15 glitches per five minutes** on the Chrome path — 72–180/h — and called the
+audio clean, so the ≤ 2/h bar is ~40–90× stricter than what the ear accepted on
+this host. The wired detector agrees with the ear's rate, not with the bar: either
+the bar is not calibrated to what the ear calls clean, or this host cannot meet it
+and criterion 4's audible half joins the ≤ 0.5 s ear bar as a **native-venue**
+item. It is not a green number and is not quoted as one.
+
+The 347 MB capture is not committed; the per-run summary beside it is, and it
+carries the per-minute histogram and the first-20 event list that the thresholds
+were read from.
+
 ## Probe contract
 
 The app writes one JSON object when `ZR_BUDGET_PROBE` names a path:

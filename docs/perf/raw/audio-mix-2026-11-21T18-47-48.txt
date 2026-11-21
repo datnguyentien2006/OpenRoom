@@ -1,0 +1,47 @@
+audio mix drill: window 1800s, 20 synthetic publishers, room loopback
+commit=65422d4  2026-11-21T11:47:48Z
+per-minute (deltas; minute 1 is the warm-up, excluded from the rates):
+  min  device_  catchup  resyncs   capped  dropped    xruns   errors  ring_dr
+    1     -6.7       16        0        0        0        3        0        0
+    2    -12.0       13        0        0        0        5        0        0
+    3     17.4       18        0        0        0        6        0        0
+    4      8.0       14        0        0        0        5        0        0
+    5     -1.4       31        0        0        0        5        0        0
+    6     -4.0       13        0        0        0        3        0        0
+    7      6.7       20        0        0        0        4        0        0
+    8    -32.0       17        0        0        0        4        0        0
+    9      4.0       12        0        0        0        4        0        0
+   10     -1.3       16        0        0        0        4        0        0
+   11     30.6       14        0        0        0        4        0        0
+   12    -28.0       20        0        0        0        2        0        0
+   13     14.7       17        0        0        0        4        0        0
+   14     18.7       23        0        0        0        4        0        0
+   15    -29.4       11        0        0        0        2        0        0
+   16     -1.3       22        0        0        0        3        0        0
+   17      9.3       27        0        0        0        4        0        0
+   18     24.0       36        0        0        0        2        0        0
+   19    -42.6       29        0        0        0        0        0        0
+   20     10.6       28        0        0        0        3        0        0
+   21     24.0       16        0        0        0        2        0        0
+   22     -4.0       15        0        0        0        2        0        0
+   23      0.0       18        0        0        0        7        0        0
+   24    -17.3       22        0        0        0        4        0        0
+   25     13.3       23        0        0        0        2        0        0
+   26    -17.3       15        0        0        0        3        0        0
+   27     22.7       22        0        0        0        7        0        0
+   28    -13.4       29        0        0        0        4        0        0
+   29     17.4       25        0        0        0        4        0        0
+
+device xruns: 106 over 29 min after the first minute = 219.3/hour
+backend I/O errors: 0 (0.0/hour)
+per-minute xrun histogram (xruns -> minutes): 0->1, 2->6, 3->5, 4->11, 5->3, 6->1, 7->2
+path underruns 527 (1090.3/hour), forced skips 0 (0.0/hour)
+acceptance (raw, <=2/h after minute 1 for both): MISS
+
+--- audible-dropout scan of the sink-monitor capture ---
+/tmp/zr-meeting/mix-capture.raw: 1810.0 s @ 48000 Hz x2 ch
+signal floor: 983 (3% of p95 envelope 32768); dropout threshold: >10 ms; step threshold: 8191 (25% FS)
+audible dropouts: 93 total, 91 after minute 1 = 187.2/hour  (bound <=2/hour -> MISS)
+  first 20 after the warm-up (start_s, length_ms): (93.10, 11), (94.72, 12), (98.09, 15), (114.11, 16), (120.70, 38), (120.77, 21), (121.16, 35), (137.65, 11), (151.51, 22), (151.57, 57), (167.22, 11), (193.96, 12), (227.05, 19), (231.73, 17), (231.88, 76), (243.46, 11), (247.96, 22), (248.03, 19), (248.11, 561), (263.07, 12)
+click test: largest sample step 23247 (70.9% FS) at t=358.29s; threshold 8191 -> MISS
+per-minute histogram (min -> dropouts): 0->2, 1->4, 2->7, 3->4, 4->6, 5->5, 6->4, 7->2, 9->1, 10->3, 11->4, 12->1, 13->2, 14->5, 15->1, 16->10, 17->2, 20->1, 21->6, 22->2, 23->3, 24->3, 25->1, 26->3, 27->3, 28->4, 29->3, 30->1

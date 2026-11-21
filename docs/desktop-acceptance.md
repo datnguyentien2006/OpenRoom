@@ -56,7 +56,12 @@ diagnostic. The two are different measurements and must not be conflated:
   merging). Reported **per hour after minute 1**; the proposed acceptance bound is
   **≤ 2 audible dropouts/hour**. The 10 ms threshold is deliberate: one 20 ms
   Opus packet concealed by PLC is under the ear's notice, and anything that
-  survives PLC shows up here as a gap or a click.
+  survives PLC shows up here as a gap or a click. **On this host the drill does
+  not meet it**: three 30-minute loopback runs measured **187–364 audible
+  dropouts/h**, dominated by 11–22 ms gaps, and both captures failed the click
+  test (70.9 % and 108.3 % FS) — see
+  [`perf/desktop-budgets.md`](perf/desktop-budgets.md#the-mix-drill-device-xruns-and-audible-dropouts).
+  It is reported as a miss, not a green number.
 - **The click test** — the **largest sample-to-sample step in the capture**,
   against a stated threshold of **25 % of full scale** (`32767 * 0.25 = 8191` on
   s16). A clean marker is a 1 kHz burst at 0.5 FS, whose own largest step is
@@ -178,7 +183,12 @@ Honesty about the instrument, before the numbers:
   Raw underruns and forced skips are counters; the wired half of criterion 4 is
   the **audible-dropout detector** on the sink-monitor capture (§3a), and the ear
   is still [`audio-listening-checklist.md`](audio-listening-checklist.md). Do not
-  claim 4 from counters alone if the run also has to sound right.
+  claim 4 from counters alone if the run also has to sound right. The steady,
+  repeatable form is `scripts/audio-mix-drill.sh` (20 synthetic publishers, 30
+  minutes): it captures the sink monitor beside the device counters and prints
+  both the per-hour audible-dropout rate and the per-minute **xrun histogram**
+  after the first minute — the two things the order's clean-evidence item asks for
+  without the three-hour window.
 - **"No session loss" is two-sided.** The client's exit code and log say the
   client kept its seat; `zoomd`'s log says the server never lost it. Both are
   read, because a client that reconnects silently would pass a one-sided check.
