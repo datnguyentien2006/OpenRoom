@@ -31,7 +31,7 @@ and the sources are the files each section names.
 |---|---|---|---|
 | 1 | Real-encoder interop: the native client ← a **real Chrome** publisher | **PASS** | §1 below |
 | 2 | Real audio through WSLg (cpal ALSA → PulseAudio) | **PASS, with one WSLg caveat** | §2 below |
-| 3 | Long-run audio: jitter buffer, drift, PLC, lip-sync (virtual time) | **PASS withdrawn; re-closed with the latency fix** | §3 below; the bounds are in the new tests |
+| 3 | Long-run audio: jitter buffer, drift, PLC, lip-sync (virtual time, then the real run) | **PASS withdrawn; re-closed with the latency fix** | §3 below; the bounds are in the new tests, the real before/after in `raw/audio-latency-*` |
 | 4 | `desktop-acceptance.md`, phone checklist, `windows.yml` | **written; accept run NOT DONE** | `../desktop-acceptance.md`, `../phone-test-checklist.md`, `../../.github/workflows/windows.yml` |
 | 5 | `cargo check --target x86_64-pc-windows-gnu` for the desktop crates | **PASS** (check only; no run) | §4 below |
 | 6 | The two report answers, and the throttle counters | **answered / implemented + tested** | §5 below |
@@ -127,8 +127,10 @@ acceptance length), and `a_fuzzed_wire_never_panics_and_never_grows_a_queue`
 regression test that fails on the old behaviour is
 `pacing::tests::a_thousand_passes_a_second_produce_one_second_of_audio`. The
 virtual check is a gate step (`scripts/audio-latency.sh`, added to `gate.ps1` and
-`gate.sh`), and `scripts/audio-latency-run.sh` is the real run: a marker-chirp WAV
-into Chrome, captured off the sink monitor, with the residual drift printed.
+`gate.sh`), and the real run is `scripts/audio-latency-real.ps1`: a marker-chirp
+WAV into Chrome, captured off the sink monitor, with the residual drift printed
+(the analyzer is `scripts/audio-latency-run.sh analyze`, the drill is
+`web/e2e/audio-latency.spec.ts`).
 
 **Measured (virtual time, this tree).** Reading run: 290 s of media, peak
 **100 ms**, p95 **40 ms** over the active ticks; three-hour soak: 10 875 s of
@@ -137,6 +139,24 @@ five to six *minutes* here; the full before/after is in
 [`desktop-budgets.md`](desktop-budgets.md) §"The audio latency bound". The ALSA
 start-up `snd_pcm_avail_delay` errors are explained and handled in
 [`../audio-listening-checklist.md`](../audio-listening-checklist.md) §2.
+
+**Measured (real hardware, this tree).** The real run is no longer pending.
+`scripts/audio-latency-real.ps1` drives the same 600 s drill — Windows Chrome
+publishing the marker WAV, `zoomd` in WSL as the SFU, the shipped client playing
+through the real cpal device, the sink monitor captured — and both binaries were
+measured: the **pre-fix** client drifts **−760.4 s** over ten minutes (0.69× real
+time, FAIL), the **shipped** client **+0.10 s** with a largest marker step of
+**0.16 s** (PASS). The residual's constant ≈9.6 s is the capture-vs-marker phase
+offset the drill cannot know; what it measures is the drift, and the shipped
+drift is flat. The absolute figure is the client's own once-a-minute line —
+`mouth_to_ear_ms` sat at 160–380 ms, dominated by the Chrome→WSL loopback's
+arrival delay, not trending upward. Both analysis texts and probes are committed
+under `raw/audio-latency-*`; the failure and the fix, and why the last binary's
+`audio path` line never printed before (it used `tracing::info!`, and the desktop
+app installs no subscriber — it is a `stderr` line now), are in
+[`desktop-budgets.md`](desktop-budgets.md) §"The real run". What remains is the
+operator's **ear** re-test (checklist §3a): the drill checks the wire; only the
+operator can confirm the sound.
 
 ## 4. The Windows cross-check (item 5)
 
@@ -216,17 +236,19 @@ The table and the reader-facing numbers are in
   explained and handled; item 5 being a `cargo check`, not a run), the documents
   of item 4, the throttle counters and the two report answers of item 6; and
   item 3 **re-closed**: the latency fix is verified in virtual time (max and p95
-  asserted, a regression test that fails on the old behaviour), the once-a-minute
-  probe/log instrumentation names every queue, and the ALSA start-up errors are
-  counted and rate-limited.
+  asserted, a regression test that fails on the old behaviour) **and on real
+  hardware** (the pre-fix binary drifts −760.4 s over ten minutes, the shipped one
+  +0.10 s; both analysis texts committed), the once-a-minute probe/log
+  instrumentation names every queue, and the ALSA start-up errors are counted and
+  rate-limited.
 - **Implemented but simplified / unverified:** the device ring is now a bounded
   lock-free SPSC (the old mutex priority-inversion trade is gone); the Windows
   audio adapter is M3 and UNVERIFIED; the phone checklist and the acceptance run
-  are protocols, not results; the **real** latency run
-  (`scripts/audio-latency-run.sh`) is written and its analyzer is proved on a
-  synthetic capture, but it has **not** been run against a real Chrome + device;
-  `wincrypto` is confirmed only at M6's MSVC build — no `cfg(windows)` path has run.
+  are protocols, not results; the real drill's marker WAV is generated, not
+  committed (only the window's analysis text is small enough); `wincrypto` is
+  confirmed only at M6's MSVC build — no `cfg(windows)` path has run.
 - **Not done / blocked:** the operator's **ear re-test** of the real path (the
-  one that found the defect), the three-hour acceptance run (operator's machine),
-  the phone test (blocked on LAN routing + secure context — `../phone-test-checklist.md`
+  one that found the defect — the drill has since measured the wire, but only the
+  ear settles the sound), the three-hour acceptance run (operator's machine), the
+  phone test (blocked on LAN routing + secure context — `../phone-test-checklist.md`
   §1), and `windows.yml` is written but **not pushed** by instruction.

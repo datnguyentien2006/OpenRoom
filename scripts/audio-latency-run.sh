@@ -148,6 +148,10 @@ print(f"latency drift over the run: {resid[-1] - resid[0]:+.3f} s "
       f"(min {min(resid):.3f}, max {max(resid):.3f})")
 print(f"largest residual step between markers: {max(steps):.3f} s "
       f"(a talkspurt jump would show here)")
+# The measurement itself, so an analysis text is a complete record and the
+# numbers can be re-derived without the 100 MB capture.
+print("onsets_s: " + ",".join(f"{o:.3f}" for o in onsets))
+print("residual_s: " + ",".join(f"{r:.3f}" for r in resid))
 verdict = "PASS" if abs(resid[-1] - resid[0]) < 0.5 and max(steps) < 0.5 else "FAIL"
 print(f"verdict: {verdict}  (want |drift| < 0.5 s and no step >= 0.5 s)")
 PY

@@ -439,37 +439,50 @@ fn run_inner(
 /// upstream queue produces), while the depacketiser and the decoder output hold
 /// nothing — str0m hands up one whole unit per packet and the decode goes
 /// straight into the jitter buffer.
+///
+/// Printed with `eprintln!`, like the device's non-fatal error lines and the
+/// probe's own "wrote" line: the desktop app installs no tracing subscriber, so
+/// a `tracing::info!` here would be written nowhere. A defect that takes minutes
+/// of real traffic to appear has to be readable in the log the operator has.
 fn log_audio(pipeline: &Pipeline) {
     let stats = pipeline.stats();
     let rate = f64::from(pipeline.sample_rate());
-    tracing::info!(
-        device_ms = f64::from(stats.device_queued_frames) / rate * 1000.0,
-        blocks = stats.pacer.blocks,
-        catchups = stats.pacer.catchups,
-        resyncs = stats.pacer.resyncs,
-        capped = stats.pacer.capped,
-        dropped_frames = stats.mix.dropped_frames,
-        "audio device ring"
+    eprintln!(
+        "audio device ring device_ms={:.1} blocks={} catchups={} resyncs={} capped={} dropped_frames={}",
+        f64::from(stats.device_queued_frames) / rate * 1000.0,
+        stats.pacer.blocks,
+        stats.pacer.catchups,
+        stats.pacer.resyncs,
+        stats.pacer.capped,
+        stats.mix.dropped_frames,
     );
     for slot in &stats.slots {
         let Some(a) = &slot.audio else {
             continue;
         };
-        tracing::info!(
-            participant = %slot.label,
-            packets = a.packets,
-            arrival_delay_ms = a.jitter.arrival_delay_ms,
-            peak_arrival_ms = a.jitter.peak_arrival_delay_ms,
-            jitter_ms = a.jitter_frames as f64 / f64::from(zoom_client_media::jitter::RATE) * 1000.0,
-            target_ms = a.target_frames as f64 / f64::from(zoom_client_media::jitter::RATE) * 1000.0,
-            mixer_ms = a.mixer_frames as f64 / rate * 1000.0,
-            plc_frames = a.plc_frames,
-            plc_bursts = a.plc_bursts,
-            ratio = a.jitter.ratio,
-            resyncs = a.jitter.resyncs,
-            underruns = a.jitter.underruns,
-            mouth_to_ear_ms = a.mouth_to_ear_ms,
-            "audio path"
+        let jitter_rate = f64::from(zoom_client_media::jitter::RATE);
+        eprintln!(
+            "audio path participant={} packets={} arrival_delay_ms={:.1} peak_arrival_ms={:.1} \
+jitter_ms={:.1} target_ms={:.1} mixer_ms={:.1} plc_frames={} plc_bursts={} concealed_frames={} \
+forced_skip_frames={} talkspurts={} ratio={:.6} ratio_clamped={} resyncs={} underruns={} \
+mouth_to_ear_ms={:.1}",
+            slot.label,
+            a.packets,
+            a.jitter.arrival_delay_ms,
+            a.jitter.peak_arrival_delay_ms,
+            a.jitter_frames as f64 / jitter_rate * 1000.0,
+            a.target_frames as f64 / jitter_rate * 1000.0,
+            a.mixer_frames as f64 / rate * 1000.0,
+            a.plc_frames,
+            a.plc_bursts,
+            a.jitter.concealed_frames,
+            a.jitter.forced_skip_frames,
+            a.talkspurts,
+            a.jitter.ratio,
+            a.jitter.ratio_clamped,
+            a.jitter.resyncs,
+            a.jitter.underruns,
+            a.mouth_to_ear_ms,
         );
     }
 }

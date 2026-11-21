@@ -1,0 +1,24 @@
+audio-latency real run: label=smoke5 room=roommwpu17fvk5 window=130s
+server=http://localhost:8099 client=/home/usertiendat/zoomrs-target/release/zoom-desktop.new
+sink=RDPSink monitor=RDPSink.monitor
+markers: C:\Users\USER\AppData\Local\Temp\zr-markers-195s.wav (15s period)
+sfu while the receiver was connected: publisher audio frames 331, audio writes to the receiver 110
+sfu at exit: clients 2 (the receiver's row is gone once it leaves)
+
+capture: 134.4 s, 12901592 samples, 2 ch, peak envelope 21761
+markers detected: 9 (period 15 s, expected ~9)
+residual (onset - k*15s): first 10.000s  last 10.010s
+latency drift over the run: +0.010 s (min 9.980, max 10.010)
+largest residual step between markers: 0.020 s (a talkspurt jump would show here)
+verdict: PASS  (want |drift| < 0.5 s and no step >= 0.5 s)
+
+--- the client's own once-a-minute audio path lines ---
+audio path participant=9aa2d7d103d962216347d0bb7f652de6 packets=3000 arrival_delay_ms=136.1 peak_arrival_ms=160.1 jitter_ms=19.9 target_ms=80.2 mixer_ms=0.0 plc_frames=0 plc_bursts=0 concealed_frames=581 forced_skip_frames=0 talkspurts=0 ratio=0.999427 ratio_clamped=2311 resyncs=0 underruns=20 mouth_to_ear_ms=188.0
+audio path participant=9aa2d7d103d962216347d0bb7f652de6 packets=6002 arrival_delay_ms=96.1 peak_arrival_ms=160.2 jitter_ms=63.1 target_ms=49.6 mixer_ms=0.0 plc_frames=0 plc_bursts=0 concealed_frames=1787 forced_skip_frames=0 talkspurts=0 ratio=0.999155 ratio_clamped=3732 resyncs=0 underruns=44 mouth_to_ear_ms=197.9
+
+--- client log tail ---
+audio device ring device_ms=32.0 blocks=3000 catchups=171 resyncs=0 capped=0 dropped_frames=0
+audio path participant=9aa2d7d103d962216347d0bb7f652de6 packets=3000 arrival_delay_ms=136.1 peak_arrival_ms=160.1 jitter_ms=19.9 target_ms=80.2 mixer_ms=0.0 plc_frames=0 plc_bursts=0 concealed_frames=581 forced_skip_frames=0 talkspurts=0 ratio=0.999427 ratio_clamped=2311 resyncs=0 underruns=20 mouth_to_ear_ms=188.0
+audio device ring device_ms=38.7 blocks=6000 catchups=353 resyncs=0 capped=0 dropped_frames=0
+audio path participant=9aa2d7d103d962216347d0bb7f652de6 packets=6002 arrival_delay_ms=96.1 peak_arrival_ms=160.2 jitter_ms=63.1 target_ms=49.6 mixer_ms=0.0 plc_frames=0 plc_bursts=0 concealed_frames=1787 forced_skip_frames=0 talkspurts=0 ratio=0.999155 ratio_clamped=3732 resyncs=0 underruns=44 mouth_to_ear_ms=197.9
+probe: wrote /mnt/c/Users/USER/AppData/Local/Temp/zr-latency-smoke5-1795230743677.json

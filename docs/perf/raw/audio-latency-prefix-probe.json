@@ -1,0 +1,148 @@
+{
+  "commit": "latency-prefix",
+  "cpu_pct": {
+    "meeting": 59.04
+  },
+  "cpu_threads": {
+    "other_pct": 0.03,
+    "threads": [
+      {
+        "name": "llvmpipe",
+        "pct": 49.94,
+        "threads": 16
+      },
+      {
+        "name": "main",
+        "pct": 3.84,
+        "threads": 1
+      },
+      {
+        "name": "zoom-desktop.ol",
+        "pct": 2.23,
+        "threads": 33
+      },
+      {
+        "name": "zr-media",
+        "pct": 1.95,
+        "threads": 1
+      },
+      {
+        "name": "threaded-ml",
+        "pct": 0.39,
+        "threads": 1
+      },
+      {
+        "name": "cpal_alsa_out",
+        "pct": 0.33,
+        "threads": 1
+      },
+      {
+        "name": "smithay-clipboa",
+        "pct": 0.17,
+        "threads": 1
+      },
+      {
+        "name": "zr-tick-1",
+        "pct": 0.09,
+        "threads": 1
+      },
+      {
+        "name": "zr-probe",
+        "pct": 0.05,
+        "threads": 1
+      },
+      {
+        "name": "zr-room",
+        "pct": 0.01,
+        "threads": 1
+      },
+      {
+        "name": "zoom-de:disk$0",
+        "pct": 0.0,
+        "threads": 1
+      },
+      {
+        "name": "zr-net",
+        "pct": 0.0,
+        "threads": 1
+      }
+    ],
+    "window_s": 600.0
+  },
+  "frames": {
+    "count": 18017,
+    "over_budget": 0.0,
+    "p95_ms": 1.82,
+    "window_s": 600.0
+  },
+  "machine": "wsl2-audio-device",
+  "media": {
+    "budget_cores": 1.0,
+    "connected": true,
+    "decode": {
+      "audio": {
+        "hardware": {
+          "errors": 0,
+          "frames": 0,
+          "units": 0
+        },
+        "software": {
+          "errors": 0,
+          "frames": 30016,
+          "units": 30016
+        }
+      },
+      "gaps": 0,
+      "hardware_share": 0.0,
+      "keyframe_requests": 0,
+      "video": {
+        "hardware": {
+          "errors": 0,
+          "frames": 0,
+          "units": 0
+        },
+        "software": {
+          "errors": 0,
+          "frames": 9928,
+          "units": 9928
+        }
+      }
+    },
+    "load_cores": 0.019843371585011482,
+    "mix": {
+      "clipped_samples": 8,
+      "dropped_frames": 0,
+      "frames_mixed": 41860800,
+      "starved_frames": 13040640
+    },
+    "per_slot": [
+      {
+        "action": "Full",
+        "frozen_frames": 0,
+        "label": "4031ccef7541fbac9cb40b0c19127f31",
+        "offered": 39944,
+        "priority": "Visible",
+        "skipped": 0,
+        "skipped_gops": 0
+      }
+    ],
+    "pressure": 0,
+    "slots": 1
+  },
+  "profile": "release",
+  "render": {
+    "level": 0,
+    "load": 0.54
+  },
+  "rss_kb": {
+    "meeting_max": 348356
+  },
+  "screen": "meeting",
+  "startup_ms": {
+    "iced_init_to_first_frame": 58.88,
+    "process_to_iced_init": 3.1,
+    "total": 61.98
+  },
+  "tiles": 25,
+  "window_s": 600.0
+}

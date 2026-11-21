@@ -1,0 +1,21 @@
+audio-latency real run: label=prefix130 room=roommwpu64qnz8 window=130s
+server=http://localhost:8099 client=/home/usertiendat/zoomrs-target/release/zoom-desktop.old
+sink=RDPSink monitor=RDPSink.monitor
+markers: C:\Users\USER\AppData\Local\Temp\zr-markers-195s.wav (15s period)
+sfu while the receiver was connected: publisher audio frames 345, audio writes to the receiver 109
+sfu at exit: clients 2 (the receiver's row is gone once it leaves)
+
+capture: 134.8 s, 12940884 samples, 2 ch, peak envelope 21525
+markers detected: 20 (period 15 s, expected ~9)
+residual (onset - k*15s): first 11.240s  last -162.880s
+latency drift over the run: -174.120 s (min -162.880, max 11.240)
+largest residual step between markers: 14.970 s (a talkspurt jump would show here)
+onsets_s: 11.240,11.280,11.380,32.970,33.020,33.080,33.120,55.030,55.140,55.180,78.010,78.120,99.710,99.760,99.820,121.930,121.960,122.000,122.060,122.120
+residual_s: 11.240,-3.720,-18.620,-12.030,-26.980,-41.920,-56.880,-49.970,-64.860,-79.820,-71.990,-86.880,-80.290,-95.240,-110.180,-103.070,-118.040,-133.000,-147.940,-162.880
+verdict: FAIL  (want |drift| < 0.5 s and no step >= 0.5 s)
+
+--- the client's own once-a-minute audio path lines ---
+(none: the client never logged an audio path line)
+
+--- client log tail ---
+probe: wrote /mnt/c/Users/USER/AppData/Local/Temp/zr-latency-prefix130-1795230973394.json

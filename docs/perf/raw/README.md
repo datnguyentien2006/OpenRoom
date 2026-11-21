@@ -102,3 +102,24 @@ split is made of, and it prices the high-entropy worst case: **0.207 ms/frame**
 at the low layer, **0.761** at the gradient high layer, **0.899** at the
 noise high layer (`video-he`, new this round). Analysis:
 [`../desktop-budgets.md`](../desktop-budgets.md#content-realism-what-the-fixture-understates).
+
+## The real mouth-to-ear latency runs (M2): `audio-latency-*`
+
+`audio-latency-<label>-<time>.txt` is one run of
+`scripts/audio-latency-real.ps1`: Windows Chrome publishing a marker train as its
+fake microphone, `zoomd` in WSL as the SFU, the chosen native binary playing
+through the real cpal device, the sink monitor captured, and the analyzer's
+residual `onset − k·15 s` printed. The `.txt` is the analysis plus the client's own
+log lines; the matching `*-probe.json` is that client's budget probe. The drill
+measures **drift**, not absolute mouth-to-ear — the residual's constant is the
+capture-vs-marker phase offset, which the run cannot know.
+
+| File | What it is |
+|---|---|
+| `audio-latency-prefix-2026-11-21T03-29-08-561Z.txt` | **The failure, 600 s.** The pre-fix binary: 91 marker onsets where ~40 were sent (each smeared into 2–5 repeats), **−760.4 s** of drift, a 14.97 s step, **FAIL**. This is the M2 listening defect as a number. |
+| `audio-latency-fixed-2026-11-21T03-39-55-143Z.txt` | **The fix, 600 s. This is the result.** The shipped binary: 40 onsets, **+0.10 s** of drift, largest step 0.16 s, **PASS**. |
+| `audio-latency-prefix130-2026-11-21T03-18-36-401Z.txt` | **Not a result.** A 130 s smoke of the same failure while the harness was being wired; superseded by the 600 s pair. |
+| `audio-latency-smoke5-2026-11-21T03-14-44-890Z.txt` | **Not a result.** A 130 s smoke of the shipped binary, run while the drill was being brought up. |
+
+Analysis: [`../desktop-budgets.md`](../desktop-budgets.md#the-real-run-this-host)
+and [`../m2-closure.md`](../m2-closure.md) §3.
