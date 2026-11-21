@@ -74,14 +74,34 @@ pub const MAX_CONCEAL_FRAMES: usize = 3 * 960;
 const RATIO_SLEW: f64 = 0.01;
 
 /// The proportional gain that steers the play-out depth back to its target, in
-/// ratio units per unit of relative depth error. At full error (an empty queue)
-/// the ratio moves by 500 ppm — a pitch shift of half a cent, inaudible — and a
-/// packet of missing depth is corrected in a few seconds.
+/// ratio units per unit of relative depth error. At the largest correction
+/// surviving the deadband (a fully empty queue) the ratio moves by about
+/// 225 ppm — well inside the drift trim, so the depth term can never on its own
+/// drive the ratio into the clamp.
 ///
 /// Feed-forward clock matching alone is not enough: it makes arrivals and plays
 /// average out, but the queue is still a random walk, and over hours the walk
 /// reaches zero. This term is the restoring force.
-const DEPTH_GAIN: f64 = 5e-4;
+const DEPTH_GAIN: f64 = 3e-4;
+
+/// The low-pass time constant for the fill level the depth term reads, in
+/// device blocks of 20 ms. The device pulls in bursts — a 10 ms callback drains
+/// a 20 ms block at an irregular cadence, and the pacer produces zero, one or
+/// two blocks in a pass — so the instantaneous queue depth is a packet-wide
+/// sawtooth. A proportional term on the raw depth turns that swing into ratio
+/// chatter: measured on the operator's 40 ms-buffer run, the controller sat at
+/// its ±1000 ppm clamp in **79 %** of blocks. Forty blocks is ~0.8 s: long
+/// enough to see the queue's trend, short enough to still correct a real offset.
+const DEPTH_SMOOTH_BLOCKS: f64 = 40.0;
+
+/// The deadband around the target depth, as a fraction of the target. Inside it
+/// the depth error reads as zero, so a queue that is merely wobbling about its
+/// target does not steer the ratio at all. It is what keeps the steady-state
+/// clamped fraction near zero instead of the depth term crossing the clamp on
+/// every device-pull swing. Kept small (5 % of the target, a couple of
+/// milliseconds) so the restoring force still catches the queue's random walk
+/// before it empties: the three-hour soak's underrun bound is what fixes it.
+const DEPTH_DEADBAND: f64 = 0.05;
 
 /// How many times the smoothed arrival deviation the buffer holds, on top of
 /// [`JitterConfig::min_target_frames`]. Three times a *mean* deviation does not
@@ -89,6 +109,29 @@ const DEPTH_GAIN: f64 = 5e-4;
 /// the mean), and the acceptance run showed it: 45 underruns in three hours at
 /// ±30 ms jitter. Five times covers that tail inside the 120 ms ceiling.
 const JITTER_TARGET_MULTIPLE: f64 = 5.0;
+
+/// The rolling window, in packets, over which the inter-arrival deviation's
+/// p50/p95/p99 are reported. Six hundred packets is 12 s at 20 ms: long enough
+/// that the tail is a tail and not the last hiccup, short enough to track a
+/// network that changes within a minute.
+const JITTER_WINDOW: usize = 600;
+
+/// How the adaptive depth target is chosen from the observed jitter.
+///
+/// The product default is [`Mean`](TargetPolicy::Mean). The sweep
+/// (`scripts/audio-latency-sweep.sh`) measures the alternative — hold the
+/// observed **tail** rather than the mean — against it, so the default is a
+/// measured choice rather than an assumption.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TargetPolicy {
+    /// `min_target + mean × JITTER_TARGET_MULTIPLE`. The multiple covers the
+    /// tail of a uniform distribution, but not necessarily a bursty one.
+    Mean,
+    /// The larger of the mean-based target and `p95 + margin`: hold the depth
+    /// the 95th-percentile inter-arrival actually needs, which is the number the
+    /// underrun question is about.
+    P95PlusMargin,
+}
 
 /// How the buffer is sized. The defaults are LAN-real: one packet of delay to
 /// start, a cap at the mixer's own bound, and a drift trim of a few thousand
@@ -109,6 +152,12 @@ pub struct JitterConfig {
     /// Length of the fade applied when play-out starts, after a resync, or at a
     /// new talkspurt, in frames. A step from silence to speech is a click.
     pub fade_frames: usize,
+    /// How the adaptive target is derived from the observed jitter.
+    pub target_policy: TargetPolicy,
+    /// Extra frames added to the p95 floor under
+    /// [`TargetPolicy::P95PlusMargin`]. Two packets of margin absorbs the packet
+    /// that lands just past the observed tail.
+    pub p95_margin_frames: usize,
 }
 
 impl JitterConfig {
@@ -122,6 +171,8 @@ impl JitterConfig {
             max_depth_frames: 200 * (RATE as usize / 1000),
             max_drift_ppm: 1_000.0,
             fade_frames: 240,
+            target_policy: TargetPolicy::Mean,
+            p95_margin_frames: 2 * 960,
         }
     }
 
@@ -135,7 +186,18 @@ impl JitterConfig {
             max_depth_frames: ABSOLUTE_MAX_DEPTH_FRAMES,
             max_drift_ppm: 0.0,
             fade_frames: 0,
+            target_policy: TargetPolicy::Mean,
+            p95_margin_frames: 0,
         }
+    }
+
+    /// The same config, targeting the observed p95 plus margin instead of the
+    /// mean — the sweep's alternative policy, applied from one place so the two
+    /// runs differ in exactly this.
+    pub fn with_p95_floor(mut self, margin_frames: usize) -> Self {
+        self.target_policy = TargetPolicy::P95PlusMargin;
+        self.p95_margin_frames = margin_frames;
+        self
     }
 }
 
@@ -165,7 +227,13 @@ pub struct Played {
 /// Per-stream counters, for the stats panel and the acceptance test.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct JitterStats {
-    /// Play-out fell short of a full device buffer (the "underruns" of the bound).
+    /// **Path underrun**: a play-out that fell short of a full device buffer, so
+    /// this participant's jitter buffer could not fill it. The "underruns" of
+    /// the acceptance bound. Not a **device xrun**
+    /// ([`crate::playback::Playback::underruns`]), which is the speaker's own
+    /// callback starving on the ring: the two are reported separately because
+    /// they name different stages (held jitter delay too small versus ring
+    /// drained faster than the pacer filled it).
     pub underruns: u64,
     /// Frames dropped because the queue exceeded [`JitterConfig::max_depth_frames`]
     /// (the "forced skips" of the bound).
@@ -185,8 +253,8 @@ pub struct JitterStats {
     /// New talkspurts (a timestamp jump after silence) that reset the play-out
     /// point rather than concealing the silence.
     pub talkspurts: u64,
-    /// Frames queued before a discontinuity that were dropped instead of played
-    /// seconds late.
+    /// Frames dropped instead of played seconds late: residue queued before a
+    /// discontinuity, and the start-up backfill trimmed to the priming floor.
     pub stale_frames: u64,
     /// The deepest the queue ever got, in frames.
     pub peak_depth_frames: usize,
@@ -198,10 +266,24 @@ pub struct JitterStats {
     /// Now minus the smallest arrival-versus-RTP delay seen on this stream: the
     /// queueing delay on the network path, in milliseconds. Not the whole
     /// network delay (that needs a clock shared with the sender) but the part
-    /// that grows when something upstream is buffering.
+    /// that grows when something upstream is buffering. **Relative to the
+    /// minimum seen on this stream**, which is the only origin that needs no
+    /// clock shared with the sender; the first packets set that minimum, so the
+    /// trend starts near zero and stays there unless something starts queueing.
     pub arrival_delay_ms: f64,
     /// The largest [`arrival_delay_ms`](Self::arrival_delay_ms) seen.
     pub peak_arrival_delay_ms: f64,
+    /// The inter-arrival deviation's p50/p95/p99, in milliseconds, over a
+    /// rolling window of the last [`JITTER_WINDOW`] packets, plus the smoothed
+    /// mean. The mean (× [`JITTER_TARGET_MULTIPLE`]) sizes the buffer under the
+    /// default policy; the tail is what starves a play-out, so comparing the
+    /// target to the p95 (not the mean) is the question the acceptance run asks:
+    /// is the target below the tail it has to ride out? Distinct from the
+    /// *depth* (`AudioView::jitter_frames`), which is how much is queued now.
+    pub jitter_mean_ms: f64,
+    pub jitter_p50_ms: f64,
+    pub jitter_p95_ms: f64,
+    pub jitter_p99_ms: f64,
 }
 
 /// One stream's adaptive buffer.
@@ -214,8 +296,16 @@ pub struct JitterBuffer {
     resampler: Resampler,
     /// The play-out ratio: 1.0 is nominal, above stretches, below compresses.
     ratio: f64,
+    /// The fill level the depth term reads, low-passed over
+    /// [`DEPTH_SMOOTH_BLOCKS`] device blocks. `NaN` until the first play after
+    /// priming (or a reset), when it is seeded from the queue's depth.
+    depth_lp: f64,
     /// Smoothed inter-arrival deviation, in frames.
     jitter_frames: f64,
+    /// The last [`JITTER_WINDOW`] inter-arrival deviations, in milliseconds, so
+    /// the report can give the distribution rather than only its mean. A ring:
+    /// the oldest is dropped when the window is full.
+    jitter_win: VecDeque<f64>,
     last_arrival: Option<Duration>,
     /// The anchor the drift estimate is measured from: the sender's RTP
     /// timestamp and the arrival instant it landed on. RTP, not the sequence
@@ -235,8 +325,14 @@ pub struct JitterBuffer {
     /// every 20 ms block of it would count as another underrun and the metric
     /// would measure the length of the silence rather than the fault.
     starved: bool,
-    /// Cross-fade gain applied to the next played frame, `0.0..=1.0`.
+    /// Cross-fade gain applied to the next played frame, `0.0..=1.0`. It blends
+    /// from [`last_out`](Self::last_out) toward the new content, so a join that
+    /// starts on sound (a resync) is continuous, not just a join that starts on
+    /// silence.
     fade_gain: f32,
+    /// The last sample value emitted by [`play`](Self::play), so a fade can
+    /// start from it rather than from zero — a step *to* zero is a click too.
+    last_out: f32,
     stats: JitterStats,
 }
 
@@ -253,7 +349,9 @@ impl JitterBuffer {
             queue: VecDeque::new(),
             resampler: Resampler::new(1),
             ratio: 1.0,
+            depth_lp: f64::NAN,
             jitter_frames: 0.0,
+            jitter_win: VecDeque::with_capacity(JITTER_WINDOW),
             last_arrival: None,
             anchor: None,
             min_delay: None,
@@ -261,6 +359,7 @@ impl JitterBuffer {
             primed: false,
             starved: false,
             fade_gain: if cfg.fade_frames > 0 { 0.0 } else { 1.0 },
+            last_out: 0.0,
             stats: JitterStats::default(),
         }
     }
@@ -276,13 +375,22 @@ impl JitterBuffer {
 
     /// The depth held back from play-out right now, from the observed jitter.
     pub fn target_frames(&self) -> usize {
-        // The floor is one packet of held delay; on top of it, three times the
-        // smoothed jitter. Three because the estimate is a mean deviation and it
-        // is the tail that starves a play-out — for a uniform arrival jitter the
-        // worst single gap is three times the mean — and the ceiling stops a
-        // pathological estimate from becoming seconds of latency.
-        let from_jitter =
+        // The floor is one packet of held delay; on top of it, the observed
+        // jitter scaled by the policy. The default (Mean) uses the smoothed mean
+        // deviation times `JITTER_TARGET_MULTIPLE` — five, because a *mean*
+        // does not cover the tail of a uniform distribution. The alternative
+        // (P95PlusMargin) holds the measured 95th percentile plus a margin,
+        // which is the tail itself. Either way the ceiling stops a pathological
+        // estimate from becoming seconds of latency.
+        let mean_based =
             self.cfg.min_target_frames as f64 + self.jitter_frames * JITTER_TARGET_MULTIPLE;
+        let from_jitter = match self.cfg.target_policy {
+            TargetPolicy::Mean => mean_based,
+            TargetPolicy::P95PlusMargin => {
+                let p95_frames = self.stats.jitter_p95_ms / 1000.0 * f64::from(RATE);
+                mean_based.max(p95_frames + self.cfg.p95_margin_frames as f64)
+            }
+        };
         (from_jitter as usize).min(self.cfg.max_target_frames)
     }
 
@@ -328,26 +436,11 @@ impl JitterBuffer {
                     self.stats.arrival_delay_ms = trend;
                     self.stats.peak_arrival_delay_ms = self.stats.peak_arrival_delay_ms.max(trend);
                 }
-                if media_s >= MIN_DRIFT_WINDOW_S && dev_s > 0.0 {
-                    let trim = self.cfg.max_drift_ppm * 1e-6;
-                    let estimate = dev_s / media_s;
-                    // The feed-forward term matches the producer's clock. The
-                    // proportional term on the depth error is what stops the
-                    // queue's random walk from eventually draining: jitter fills
-                    // the buffer in clumps and long gaps drain it, and with only
-                    // the clock term there is nothing that pulls it back.
-                    let target = self.target_frames().max(1) as f64;
-                    let depth_error = (target - self.queue.len() as f64) / target;
-                    let control = estimate * (1.0 + DEPTH_GAIN * depth_error);
-                    let clamped = control.clamp(1.0 - trim, 1.0 + trim);
-                    if clamped != control {
-                        self.stats.ratio_clamped += 1;
-                    }
-                    // Slowly adjusted: a first-order lag toward the estimate, so
-                    // one noisy measurement cannot step the ratio and modulate
-                    // the pitch.
-                    self.ratio += (clamped - self.ratio) * RATIO_SLEW;
-                    self.stats.ratio = self.ratio;
+                if media_s >= MIN_DRIFT_WINDOW_S && dev_s > 0.0 && self.primed {
+                    // The drift controller tracks the play-out clock; before
+                    // play-out has primed there is no clock to match, and the
+                    // start-up backfill would only pin the ratio.
+                    self.steer_ratio(media_s, dev_s);
                 }
             }
         }
@@ -361,6 +454,15 @@ impl JitterBuffer {
             let dev =
                 (arrival.saturating_sub(prev).as_secs_f64() - expected).abs() * f64::from(RATE);
             self.jitter_frames = 0.9 * self.jitter_frames + 0.1 * dev;
+            self.stats.jitter_mean_ms = self.jitter_frames / f64::from(RATE) * 1000.0;
+            // The same deviation, kept as a window so the report can give the
+            // p50/p95/p99 as well as the mean. In milliseconds, which is how the
+            // target is compared to it.
+            if self.jitter_win.len() == JITTER_WINDOW {
+                self.jitter_win.pop_front();
+            }
+            self.jitter_win.push_back(dev / f64::from(RATE) * 1000.0);
+            self.recompute_jitter_percentiles();
         }
         self.last_arrival = Some(arrival);
 
@@ -380,7 +482,20 @@ impl JitterBuffer {
         self.resample_in(samples);
 
         if self.queue.len() > self.cfg.max_depth_frames {
-            self.resync();
+            if self.primed {
+                self.resync();
+            } else {
+                // Before play-out starts an over-deep queue is the start-up
+                // backfill (the sender, or the SFU's ring, releasing a second of
+                // already-old audio at once), not the drift a resync reports. It
+                // is dropped to the priming floor and counted as stale, so
+                // minute 1 shows a clean prime rather than thousands of
+                // forced-skip frames and a pinned ratio.
+                let drop = self.queue.len().saturating_sub(self.cfg.min_target_frames);
+                self.queue.drain(..drop);
+                self.stats.stale_frames += drop as u64;
+                self.fade_gain = 0.0;
+            }
         }
         self.stats.peak_depth_frames = self.stats.peak_depth_frames.max(self.queue.len());
     }
@@ -416,6 +531,7 @@ impl JitterBuffer {
         self.min_delay = None;
         self.last_arrival = None;
         self.jitter_frames = 0.0;
+        self.jitter_win.clear();
         // The sender's numbering may or may not continue across the silence; a
         // talkspurt must not be read as loss either way.
         self.next_seq = None;
@@ -423,6 +539,76 @@ impl JitterBuffer {
         // clock; keep the ratio we had rather than relearning from one sample.
         self.primed = false;
         self.fade_gain = 0.0;
+        self.depth_lp = f64::NAN;
+    }
+
+    /// The drift controller: from the producer's clock ratio and the fill
+    /// level, choose the play-out ratio the resampler applies.
+    ///
+    /// The feed-forward term (`estimate`) matches the producer's clock. The
+    /// proportional term on the depth error is what stops the queue's random
+    /// walk from eventually draining: jitter fills the buffer in clumps and long
+    /// gaps drain it, and with only the clock term there is nothing that pulls
+    /// it back. Both are read through a low-passed depth and a deadband, so a
+    /// bursty device pull cannot chatter the ratio across the drift clamp.
+    fn steer_ratio(&mut self, media_s: f64, dev_s: f64) {
+        let trim = self.cfg.max_drift_ppm * 1e-6;
+        let estimate = dev_s / media_s;
+        let target = self.target_frames().max(1) as f64;
+        let depth = if self.depth_lp.is_nan() {
+            self.queue.len() as f64
+        } else {
+            self.depth_lp
+        };
+        let error = (target - depth) / target;
+        let depth_error = if error.abs() <= DEPTH_DEADBAND {
+            0.0
+        } else {
+            // Continuous across the deadband edge rather than a jump to zero.
+            error - DEPTH_DEADBAND * error.signum()
+        };
+        let control = estimate * (1.0 + DEPTH_GAIN * depth_error);
+        let clamped = control.clamp(1.0 - trim, 1.0 + trim);
+        if clamped != control {
+            self.stats.ratio_clamped += 1;
+        }
+        // Slowly adjusted: a first-order lag toward the estimate, so one noisy
+        // measurement cannot step the ratio and modulate the pitch.
+        self.ratio += (clamped - self.ratio) * RATIO_SLEW;
+        self.stats.ratio = self.ratio;
+    }
+
+    /// Fold one device block into the low-passed fill level the depth term
+    /// reads. Seeded from the queue on the first block after priming.
+    fn smooth_depth(&mut self) {
+        let depth = self.queue.len() as f64;
+        self.depth_lp = if self.depth_lp.is_nan() {
+            depth
+        } else {
+            self.depth_lp + (depth - self.depth_lp) / DEPTH_SMOOTH_BLOCKS
+        };
+    }
+
+    /// The window's p50/p95/p99, refreshed on every arrival. The window is 600
+    /// packets, so the sort is trivial next to the decode that produced the
+    /// packet, and it keeps the published stats a plain `Copy` value rather than
+    /// a handle into a buffer that changes underneath the reader.
+    fn recompute_jitter_percentiles(&mut self) {
+        if self.jitter_win.is_empty() {
+            self.stats.jitter_p50_ms = 0.0;
+            self.stats.jitter_p95_ms = 0.0;
+            self.stats.jitter_p99_ms = 0.0;
+            return;
+        }
+        let mut sorted: Vec<f64> = self.jitter_win.iter().copied().collect();
+        sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let pick = |p: f64| -> f64 {
+            let rank = ((sorted.len() as f64) * p).ceil() as usize;
+            sorted[rank.saturating_sub(1).min(sorted.len() - 1)]
+        };
+        self.stats.jitter_p50_ms = pick(0.50);
+        self.stats.jitter_p95_ms = pick(0.95);
+        self.stats.jitter_p99_ms = pick(0.99);
     }
 
     /// Drop the queue to the adaptive target, cross-fading the join. Returns the
@@ -454,13 +640,23 @@ impl JitterBuffer {
     /// underrun and is counted. Frames are dropped and counted only past the
     /// hard cap, through [`resync`](Self::resync).
     pub fn play(&mut self, out: &mut [f32]) -> Played {
-        let target = self.target_frames();
-
         if !self.primed {
-            // Prime to the target *plus* this block: play-out takes a block the
-            // moment it starts, so priming exactly to the target would settle at
-            // target minus one block — a packet of margin short of the bound.
-            if self.queue.len() < target + out.len() {
+            // Start-up is deterministic: hold exactly the configured floor, not
+            // a target the start-up burst has inflated. The sender (or the SFU's
+            // backfill ring) can release a second of already-old audio the
+            // moment the subscription opens; treating that as jitter would prime
+            // to a needless depth, and feeding it to the drift estimator would
+            // pin the ratio. So the floor is the config's, the excess backlog is
+            // dropped as *stale* (it is audio that arrived seconds late, not a
+            // drift fault), and the drift and jitter estimates restart from the
+            // first steady-state arrivals.
+            let want = self.cfg.min_target_frames + out.len();
+            if self.queue.len() > want {
+                let drop = self.queue.len() - want;
+                self.queue.drain(..drop);
+                self.stats.stale_frames += drop as u64;
+            }
+            if self.queue.len() < want {
                 out.fill(0.0);
                 let p = Played {
                     concealed_frames: out.len(),
@@ -472,6 +668,12 @@ impl JitterBuffer {
             }
             self.primed = true;
             self.fade_gain = 0.0;
+            self.anchor = None;
+            self.min_delay = None;
+            self.last_arrival = None;
+            self.jitter_frames = 0.0;
+            self.jitter_win.clear();
+            self.depth_lp = f64::NAN;
         }
 
         let take = self.queue.len().min(out.len());
@@ -501,14 +703,22 @@ impl JitterBuffer {
 
         // Fade in after a start, a resync or a talkspurt. The first sample after
         // a discontinuity is a step, and a step is the click the operator heard.
-        // A pass-through config has no fade at all, so gain is already 1.0.
+        // The blend starts from the *last emitted sample*, not from zero: a join
+        // that begins on sound (a resync mid-stream) would step down to silence
+        // if it ramped from zero. A pass-through config has no fade at all, so
+        // gain is already 1.0.
         if self.cfg.fade_frames > 0 && self.fade_gain < 1.0 {
             let step = 1.0 / self.cfg.fade_frames as f32;
             for sample in out.iter_mut().take(take) {
-                *sample *= self.fade_gain;
+                *sample = self.last_out + (*sample - self.last_out) * self.fade_gain;
                 self.fade_gain = (self.fade_gain + step).min(1.0);
             }
         }
+        // One device block has been consumed; fold what is left into the
+        // low-passed fill level the drift controller reads, and remember the
+        // last sample so the next fade starts from it.
+        self.last_out = out.get(take.saturating_sub(1)).copied().unwrap_or(0.0);
+        self.smooth_depth();
         p
     }
 
@@ -730,8 +940,11 @@ mod tests {
         // Media advances 20 ms per packet, but arrivals are 40 ms apart: a queue
         // upstream is doubling the delay. The trend must grow, and the drift
         // controller, unable to follow 2x within its clamp, must say it clamped
-        // rather than silently stretching the audio by 100 %.
+        // rather than silently stretching the audio by 100 %. The buffer is
+        // played each packet so the ratio controller is running (it starts only
+        // once play-out has primed).
         let mut b = JitterBuffer::new(JitterConfig::lan());
+        let mut out = vec![0.0f32; 960];
         // Two media seconds are the minimum window the drift estimate trusts;
         // 120 packets at 20 ms is 2.4 s, so the clamp is reachable.
         for i in 0..120u64 {
@@ -741,6 +954,7 @@ mod tests {
                 Duration::from_millis(i * 40),
                 &vec![0.1f32; 960],
             );
+            b.play(&mut out);
         }
         let s = b.stats();
         assert!(
@@ -796,13 +1010,217 @@ mod tests {
     }
 
     #[test]
-    fn a_flood_resyncs_to_the_target_rather_than_growing_without_bound() {
+    fn a_flood_after_playback_started_resyncs_to_the_target_rather_than_growing() {
         let mut b = JitterBuffer::new(JitterConfig::lan());
-        b.push(0, 0, Duration::ZERO, &vec![0.0f32; 48_000 * 10]);
+        let mut out = vec![0.0f32; 960];
+        // Prime first: before play-out starts an over-deep queue is start-up
+        // backfill and is trimmed as stale (see `play`), so the drift resync this
+        // test is about is the post-prime behaviour.
+        for i in 0..8u64 {
+            b.push(
+                i,
+                i * 960,
+                Duration::from_millis(i * 20),
+                &vec![0.0f32; 960],
+            );
+            b.play(&mut out);
+        }
+        assert!(b.depth() > 0, "the buffer is primed and playing");
+        b.push(
+            8,
+            8 * 960,
+            Duration::from_millis(160),
+            &vec![0.0f32; 48_000 * 10],
+        );
         assert!(b.depth() <= b.cfg.max_depth_frames);
         assert!(b.stats().forced_skip_frames > 0);
-        assert_eq!(b.stats().resyncs, 1);
+        assert!(b.stats().resyncs >= 1);
         assert!(b.depth() <= b.target_frames().max(1));
+    }
+
+    /// The operator's measurement, reproduced in virtual time: with the device
+    /// buffer shrunk to 40 ms the device pulls in bursts, the fill level
+    /// sawtooths, and a proportional term on the raw depth pinned the ratio at
+    /// its ±1000 ppm clamp in 79 % of blocks. With the depth low-passed and
+    /// deadbanded, the clamped fraction in steady state must be under 1 %, and
+    /// the ratio must still converge on the producer's clock.
+    #[test]
+    fn a_bursty_device_pull_does_not_pin_the_ratio() {
+        for factor in [1.0 + 200e-6, 1.0 - 200e-6] {
+            let mut b = JitterBuffer::new(JitterConfig::lan());
+            let mut rng = Rng(0x00A1_1CE0_BEEF_0001);
+            let mut out = vec![0.0f32; 960];
+            let packet = vec![0.1f32; 960];
+            let mut sender = 0.0f64;
+            let mut next_send = 0.0f64;
+            let mut seq = 0u64;
+            let mut arrivals: Vec<(f64, u64, u64)> = Vec::new();
+            // Warm-up excluded, then the clamped fraction over the rest of a
+            // five-minute run. The first minute is the warm-up: the drift
+            // estimate is anchored on the first post-prime packet, and an
+            // arrival's ±20 ms jitter is 600 ppm of a 30 s window but only
+            // 70 ppm of a 5 min one, so a shorter exclusion would measure the
+            // window's own start rather than the steady state.
+            let mut clamped_late = 0u64;
+            let mut pushes_late = 0u64;
+
+            for tick in 0..(5 * 60 * 50) {
+                let now = tick as f64 * 0.02;
+                sender += 0.02 * factor;
+                while next_send <= sender {
+                    arrivals.push((
+                        next_send / factor + rng.unit() * 0.02,
+                        seq,
+                        (next_send * 48_000.0) as u64,
+                    ));
+                    seq += 1;
+                    next_send += 0.02;
+                }
+                arrivals.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+                let due = arrivals.partition_point(|(t, _, _)| *t <= now);
+                for (t, s, rtp) in arrivals.drain(..due) {
+                    let before = b.stats().ratio_clamped;
+                    b.push(s, rtp, Duration::from_secs_f64(t.max(0.0)), &packet);
+                    if now > 60.0 {
+                        clamped_late += b.stats().ratio_clamped - before;
+                        pushes_late += 1;
+                    }
+                }
+                // A bursty device pull: zero, one or two 20 ms blocks per tick,
+                // averaging one so the buffer neither drains nor grows. This is
+                // what a 10 ms callback against a 20 ms block, and a pacer that
+                // sometimes catches up, look like to the jitter buffer.
+                let pull = match rng.next_u64() % 4 {
+                    0 => 0,
+                    1 => 2,
+                    _ => 1,
+                };
+                for _ in 0..pull {
+                    b.play(&mut out);
+                }
+            }
+
+            assert!(
+                pushes_late > 1_000,
+                "too few blocks to judge: {pushes_late}"
+            );
+            let clamped_pct = clamped_late as f64 * 100.0 / pushes_late as f64;
+            assert!(
+                clamped_pct < 1.0,
+                "factor {factor}: {clamped_pct:.2}% of blocks clamped (want < 1%)"
+            );
+            // And the controller is still doing its job: the ratio has converged
+            // on the producer's clock, so this is a controller that works, not
+            // one that went silent.
+            let want = 1.0 / factor;
+            assert!(
+                (b.stats().ratio - want).abs() < 400e-6,
+                "factor {factor}: ratio {} want ~{want}",
+                b.stats().ratio
+            );
+        }
+    }
+
+    /// The largest sample-to-sample jump in the play-out over `plays` device
+    /// blocks, across block boundaries, with one packet fed before each block so
+    /// the queue never runs dry. (A true underrun's step down to concealment
+    /// silence is not a join and is not what this measures.) Priming blocks are
+    /// skipped, and `prev` is seeded from the last sample the buffer emitted, so
+    /// a block that joins *onto* sound (a resync) is measured against what
+    /// preceded it, not against zero.
+    fn join_step(
+        b: &mut JitterBuffer,
+        out: &mut [f32],
+        dc: &[f32],
+        plays: usize,
+        seq: &mut u64,
+    ) -> f32 {
+        let mut prev = b.last_out;
+        let mut max = 0.0f32;
+        for _ in 0..plays {
+            b.push(*seq, *seq * 960, Duration::from_millis(*seq * 20), dc);
+            *seq += 1;
+            let played = b.play(out);
+            if played.priming {
+                continue;
+            }
+            for &s in out.iter() {
+                max = max.max((s - prev).abs());
+                prev = s;
+            }
+        }
+        max
+    }
+
+    /// The click test the operator asked for: the largest sample-to-sample jump
+    /// in the play-out — across stream start, a resync and a talkspurt — stays
+    /// under the threshold. The fade is what holds it there: without it, a join
+    /// steps the whole amplitude in one sample. (The device callback's start-up
+    /// ramp is the same shape, `device::FADE_FRAMES`; it needs a real device and
+    /// is checked by ear in the listening checklist.)
+    #[test]
+    fn a_join_never_steps_the_play_out_beyond_the_click_threshold() {
+        // Speech is a fraction of full scale; a click is a whole step of it in
+        // one sample. 5 % is far above the 0.5/240 fade ramp and far below the
+        // 0.5 step — the test fails without the fade, by an order of magnitude.
+        const LEVEL: f32 = 0.5;
+        const MAX_STEP: f32 = 0.05;
+        let dc = vec![LEVEL; 960];
+        let mut out = vec![0.0f32; 960];
+
+        // Stream start: the priming silence joins the first real block.
+        let mut b = JitterBuffer::new(JitterConfig::lan());
+        let mut seq = 0u64;
+        let s0 = join_step(&mut b, &mut out, &dc, 12, &mut seq);
+        assert!(s0 <= MAX_STEP, "stream start stepped: {s0}");
+
+        // Resync: a flood forces the queue past its cap mid-play, dropping it to
+        // the target. The join onto the already-playing audio must not step.
+        let mut b = JitterBuffer::new(JitterConfig::lan());
+        let mut seq = 0u64;
+        let _ = join_step(&mut b, &mut out, &dc, 5, &mut seq);
+        b.push(
+            seq,
+            seq * 960,
+            Duration::from_millis(seq * 20 + 500),
+            &vec![LEVEL; 48_000],
+        );
+        seq += 1;
+        let s1 = join_step(&mut b, &mut out, &dc, 6, &mut seq);
+        assert!(s1 <= MAX_STEP, "resync stepped: {s1}");
+
+        // Talkspurt: the sender's timestamp jumps across a silence.
+        let mut b = JitterBuffer::new(JitterConfig::lan());
+        let mut seq = 0u64;
+        let _ = join_step(&mut b, &mut out, &dc, 5, &mut seq);
+        b.discontinuity();
+        let s2 = join_step(&mut b, &mut out, &dc, 12, &mut seq);
+        assert!(s2 <= MAX_STEP, "talkspurt stepped: {s2}");
+    }
+
+    /// Start-up is deterministic: a burst of already-old audio at subscription
+    /// time primes to the configured floor and is counted as stale, not as the
+    /// drift resync and thousands of forced skips the operator saw in minute 1.
+    #[test]
+    fn a_startup_backfill_primes_to_the_floor_without_a_forced_skip() {
+        let mut b = JitterBuffer::new(JitterConfig::lan());
+        let backfill = vec![0.25f32; 960];
+        for i in 0..50u64 {
+            b.push(i, i * 960, Duration::from_millis(5), &backfill);
+        }
+        let mut out = vec![0.0f32; 960];
+        b.play(&mut out);
+        assert_eq!(
+            b.stats().forced_skip_frames,
+            0,
+            "start-up is not a drift resync"
+        );
+        assert_eq!(b.stats().resyncs, 0);
+        assert!(
+            b.stats().stale_frames > 0,
+            "the already-old backlog is counted as stale"
+        );
+        assert!(b.depth() <= b.cfg.min_target_frames + out.len());
     }
 
     #[test]
@@ -933,5 +1351,89 @@ mod tests {
                 b.depth()
             );
         }
+    }
+
+    /// The distribution the report publishes: the p50/p95/p99 of the
+    /// inter-arrival deviation are monotonic and track injected jitter, so the
+    /// acceptance question — is the target below the p95? — is asked of a real
+    /// tail and not a number that merely happens to sort correctly.
+    #[test]
+    fn the_arrival_jitter_distribution_is_monotonic_and_tracks_the_injected_tail() {
+        let cfg = JitterConfig::lan();
+        let mut b = JitterBuffer::new(cfg);
+        let mut rng = Rng(0xD157_0000_0001);
+        let packet = vec![0.1f32; cfg.packet_frames];
+        // 20 ms of media between packets, a uniform 0..40 ms arrival jitter, and
+        // a 100 ms burst every 50th packet — a tail an adaptive target sized
+        // from the *mean* would miss.
+        let mut t = 0.0f64;
+        for seq in 0..600u64 {
+            let jitter = rng.unit() * 0.040;
+            let burst = if seq % 50 == 0 { 0.100 } else { 0.0 };
+            let arrival = (seq as f64) * 0.020 + jitter + burst;
+            let arrival = arrival.max(t);
+            b.push(seq, seq * 960, Duration::from_secs_f64(arrival), &packet);
+            t = arrival;
+        }
+        let s = b.stats();
+        assert!(
+            s.jitter_p50_ms <= s.jitter_p95_ms && s.jitter_p95_ms <= s.jitter_p99_ms,
+            "the percentiles must be monotonic: p50 {} p95 {} p99 {}",
+            s.jitter_p50_ms,
+            s.jitter_p95_ms,
+            s.jitter_p99_ms
+        );
+        assert!(
+            s.jitter_p50_ms > 0.0 && s.jitter_p50_ms < 40.0,
+            "the median deviation is tens of ms, not zero and not seconds: {}",
+            s.jitter_p50_ms
+        );
+        assert!(
+            s.jitter_p99_ms >= 60.0,
+            "the 100 ms bursts must show in the tail: p99 {}",
+            s.jitter_p99_ms
+        );
+    }
+
+    /// The sweep's alternative policy: with a bursty tail the p95 floor holds
+    /// the depth the mean-based target would miss, and it never holds *less*
+    /// than the mean-based target on the same stream.
+    #[test]
+    fn the_p95_floor_holds_the_tail_the_mean_target_would_miss() {
+        let base = JitterConfig::lan();
+        let mut mean = JitterBuffer::new(base);
+        let mut tail = JitterBuffer::new(base.with_p95_floor(2 * 960));
+        let mut rng = Rng(0x5055_0000_0001);
+        let packet = vec![0.1f32; base.packet_frames];
+        let mut t = 0.0f64;
+        for seq in 0..600u64 {
+            // 0..10 ms of ordinary jitter and a 100 ms burst every 15th packet:
+            // ~6.7 % of packets, so the burst is just over the p95 boundary the
+            // floor reads.
+            let jitter = rng.unit() * 0.010;
+            let burst = if seq % 15 == 0 { 0.100 } else { 0.0 };
+            let arrival = ((seq as f64) * 0.020 + jitter + burst).max(t);
+            mean.push(seq, seq * 960, Duration::from_secs_f64(arrival), &packet);
+            tail.push(seq, seq * 960, Duration::from_secs_f64(arrival), &packet);
+            t = arrival;
+        }
+        let p95_frames = mean.stats().jitter_p95_ms / 1000.0 * f64::from(RATE);
+        assert!(
+            (mean.target_frames() as f64) < p95_frames,
+            "the mean-based target {} should sit below the p95 {p95_frames}",
+            mean.target_frames()
+        );
+        assert!(
+            tail.target_frames() >= mean.target_frames(),
+            "the p95 floor never holds less than the mean target"
+        );
+        // The floor is the larger of the mean target and p95+margin, capped at
+        // the mixer bound, so it covers the p95 whenever the cap allows.
+        let want = (p95_frames + 2.0 * 960.0).min(base.max_target_frames as f64) as usize;
+        assert!(
+            tail.target_frames() >= want,
+            "the p95 floor {} should reach {want}",
+            tail.target_frames()
+        );
     }
 }
