@@ -45,6 +45,22 @@ function toWsl(p: string): string {
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
+/**
+ * The measurement knobs the sweep passes through to the native client, as
+ * `KEY='value'` assignments to prefix its command. `PULSE_LATENCY_MSEC` asks
+ * WSLg's PulseAudio for a smaller sink buffer; `ZR_AUDIO_JITTER` picks the
+ * jitter-buffer target policy. Empty/unset means the product default, so a plain
+ * run is unchanged.
+ */
+function clientEnv(): string {
+  const parts: string[] = [];
+  for (const key of ["PULSE_LATENCY_MSEC", "ZR_AUDIO_JITTER"]) {
+    const value = process.env[key];
+    if (value) parts.push(`${key}='${value}'`);
+  }
+  return parts.length ? parts.join(" ") + " " : "";
+}
+
 /** Run a bash script in WSL and collect stdout+stderr (never throws). */
 function wsl(cmd: string, timeout = 120_000): { code: number | null; out: string } {
   const r = spawnSync("wsl", ["-d", DISTRO, "--", "bash", "-lc", cmd], {
@@ -138,7 +154,7 @@ test("the real path: Chrome publisher → zoomd → native client → the device
       `ZR_BUDGET_COMMIT='latency-${LABEL}' ZR_BUDGET_MACHINE='wsl2-audio-device' ` +
       `ZR_BUDGET_PROBE='${probeWsl}' ZR_BUDGET_SCREEN='meeting' ` +
       `ZR_BUDGET_SECONDS='${WINDOW_S}' WGPU_BACKEND=vulkan ` +
-      `timeout ${WINDOW_S + 120} '${CLIENT}' > ${LOG}/client-${LABEL}.log 2>&1`;
+      `${clientEnv()}timeout ${WINDOW_S + 120} '${CLIENT}' > ${LOG}/client-${LABEL}.log 2>&1`;
     native = spawn("wsl", ["-d", DISTRO, "--", "bash", "-lc", cmd], { stdio: "ignore" });
     native.on("error", (e) => console.log(`native spawn error: ${e.message}`));
 
