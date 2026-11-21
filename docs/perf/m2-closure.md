@@ -93,6 +93,12 @@ the RDP transport, it self-clears once the stream is flowing, and the mix — th
 path the product uses — is clean. It is reported here because "works on my
 machine" is exactly what the operator cannot hear from the other side.
 
+**The input side (not part of this gate, but no longer unverified).** WSLg *does*
+expose the microphone: the operator's 2026-11-21 run of the drill's `$BIN mic 5`
+moved the level meter with a **peak block RMS of 0.078**, so the Windows default
+input reaches an ALSA client through WSLg's `RDPSource`. The product's own capture
+path is still M3, but "WSLg does not expose the mic" is false and is not claimed.
+
 ## 3. Long-run audio (item 3, re-closed)
 
 **The root cause, in three lines.** The receive loop woke on a datagram and, on
@@ -166,11 +172,17 @@ to Windows, so it cannot see the leg the ear hears. Measured directly: the
 client's own path is ~0.2 s and flat (`mouth_to_ear_ms` 192–211 ms, device ring
 `device_ms` 20 ms); the sink's own reported latency, sampled with `pactl` during
 that run, is **231–385 ms** (p50 339); and a trivial `paplay` of the marker WAV —
-no Zoom code in the path — makes the same sink report **0.9–1.0 s**. A host leg
-≥ 0.34 s on its own number means 0.5 s cannot be met from inside WSL; the
-acceptance has to move to a native audio device (or M3's Windows path). The 120 s
-corroboration is `raw/audio-latency-rootcause-2026-11-21T04-25-00-762Z.txt` (its
-analyzer FAIL is a one-missed-marker `k`-shift artefact, not drift). Full detail:
+no Zoom code in the path — makes the same sink report **0.9–1.0 s**. So the
+residual is host-side; but **where it sits is partly unattributed** and the
+earlier "the ~0.8 s is WSLg's RDP leg" reading is **withdrawn**: with
+`PULSE_LATENCY_MSEC=40` the ear fell to **0.6–0.8 s** while `pactl` read
+**150.7 ms** against a 10 ms `RDPSink`, so PulseAudio's own buffer is part of it
+and the transport's share is not separated here
+(`raw/ear-retest-2026-11-21.md`). The honest statement is "host-side, split
+unattributed". The acceptance has to move to a native audio device (or M3's
+Windows path). The 120 s corroboration is
+`raw/audio-latency-rootcause-2026-11-21T04-25-00-762Z.txt` (its analyzer FAIL is a
+one-missed-marker `k`-shift artefact, not drift). Full detail:
 [`desktop-budgets.md`](desktop-budgets.md) §"The ear re-test, and where the
 remaining delay is".
 
@@ -281,9 +293,10 @@ The table and the reader-facing numbers are in
   committed (only the window's analysis text is small enough); `wincrypto` is
   confirmed only at M6's MSVC build — no `cfg(windows)` path has run.
 - **Not done / blocked:** the **≤ 0.5 s** acceptance itself — the ear re-test is
-  now **done and FAILED** (~1.0 s, constant), and the remaining delay is WSLg's
-  RDP audio leg, outside the product, so the bar can only be met on a native
-  device (M3's Windows path). Also blocked on the same host stack: the
+  now **done and FAILED** (~1.0 s, constant), and the remaining delay is
+  host-side (PulseAudio's sink buffer plus the untraced WSLg/RDP transport),
+  outside the product and **unattributed in split**, so the bar can only be met on
+  a native device (M3's Windows path). Also blocked on the same host stack: the
   **≤ 2 path-underruns-per-participant-hour** audio bound — the 12-run sweep
   measured **615–2280/h** across every sink-buffer × target-policy setting
   (best 615/h, ~300× over), the underrun rate uncorrelated with either knob, so
