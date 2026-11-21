@@ -117,6 +117,23 @@ with open(raw, "rb") as f:
     data.frombytes(f.read())
 data = data[: len(data) - (len(data) % ch)]
 frames = len(data) // ch
+# Click test: the largest sample-to-sample step in the whole capture, against a
+# stated threshold. A clean marker is a 1 kHz burst at 0.5 FS, whose own largest
+# step is ~2*pi*1000/48000*16383 = 2144 (< 25% FS); a failed fade at stream
+# start, device start or a resync is a full-scale discontinuity and shows here
+# even when the marker residual is flat.
+step_thr = int(0.25 * 32767)
+click_max, click_at, prev = 0, 0.0, None
+for idx in range(0, len(data), ch):
+    v = data[idx]
+    if prev is not None:
+        d = v - prev
+        if d < 0:
+            d = -d
+        if d > click_max:
+            click_max = d
+            click_at = idx / (rate * ch)
+    prev = v
 win = rate // 100  # 10 ms
 env = []
 for i in range(0, frames, win):
@@ -137,6 +154,9 @@ for i, e in enumerate(env):
     elif in_burst and e < thr * 0.5:
         in_burst = False
 print(f"capture: {frames/rate:.1f} s, {len(data)} samples, {ch} ch, peak envelope {peak:.0f}")
+print(f"click test: largest sample step {click_max} ({click_max/32767*100:.1f}% FS) at "
+      f"t={click_at:.2f}s; threshold {step_thr} ({step_thr/32767*100:.0f}% FS) -> "
+      f"{'PASS' if click_max <= step_thr else 'MISS'}")
 print(f"markers detected: {len(onsets)} (period {period:.0f} s, expected ~{frames/rate/period:.0f})")
 if len(onsets) < 2:
     print("no marker train found: the sink monitor did not carry the client's playback")
