@@ -52,7 +52,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use zoom_client_media::pipeline::Stats;
+use zoom_client_media::pipeline::{AudioView, SlotView, Stats};
 
 /// How long the idle screens are watched.
 const IDLE_WINDOW_S: f32 = 30.0;
@@ -360,15 +360,68 @@ fn media_json(stats: &Stats) -> serde_json::Value {
             "dropped_frames": stats.mix.dropped_frames,
             "clipped_samples": stats.mix.clipped_samples,
         },
-        "per_slot": stats.slots.iter().map(|slot| serde_json::json!({
-            "label": slot.label,
-            "action": format!("{:?}", slot.action),
-            "priority": format!("{:?}", slot.priority),
-            "offered": slot.offered,
-            "skipped": slot.skipped,
-            "skipped_gops": slot.skipped_gops,
-            "frozen_frames": slot.frozen_frames,
-        })).collect::<Vec<_>>(),
+        // The audio clock and the device ring: the two stages every participant
+        // shares, as opposed to their own jitter and mixer queues below.
+        "audio": {
+            "device_queued_frames": stats.device_queued_frames,
+            "pacer": {
+                "blocks": stats.pacer.blocks,
+                "catchups": stats.pacer.catchups,
+                "resyncs": stats.pacer.resyncs,
+                "capped": stats.pacer.capped,
+            },
+        },
+        "per_slot": stats.slots.iter().map(slot_json).collect::<Vec<_>>(),
+    })
+}
+
+/// One participant's row: the policy counters and, once its first packet has
+/// arrived, every queue on its audio path.
+fn slot_json(slot: &SlotView) -> serde_json::Value {
+    serde_json::json!({
+        "label": slot.label,
+        "action": format!("{:?}", slot.action),
+        "priority": format!("{:?}", slot.priority),
+        "offered": slot.offered,
+        "skipped": slot.skipped,
+        "skipped_gops": slot.skipped_gops,
+        "frozen_frames": slot.frozen_frames,
+        // Every queue between the wire and the speaker, plus the counters that
+        // say whether one of them is growing. Absent until the first audio
+        // packet, rather than a row of zeros that reads like a measured silence.
+        "audio": slot.audio.as_ref().map(audio_json),
+    })
+}
+
+/// The audio path of one participant: network → depacketiser → decoder → jitter
+/// buffer → resampler → mixer, with the depth (or the ratio, for the resampler)
+/// of each stage and the counters that say whether any of them is growing.
+fn audio_json(a: &AudioView) -> serde_json::Value {
+    serde_json::json!({
+        "packets": a.packets,
+        "plc_frames": a.plc_frames,
+        "plc_bursts": a.plc_bursts,
+        "talkspurts": a.talkspurts,
+        "resets": a.resets,
+        "reorder_packets": a.reorder_packets,
+        "reorder_flushes": a.reorder_flushes,
+        "duplicates": a.duplicates,
+        "jitter_frames": a.jitter_frames,
+        "target_frames": a.target_frames,
+        "mixer_frames": a.mixer_frames,
+        "arrival_delay_ms": a.jitter.arrival_delay_ms,
+        "peak_arrival_delay_ms": a.jitter.peak_arrival_delay_ms,
+        "ratio": a.jitter.ratio,
+        "ratio_clamped": a.jitter.ratio_clamped,
+        "jitter_resyncs": a.jitter.resyncs,
+        "underruns": a.jitter.underruns,
+        "forced_skip_frames": a.jitter.forced_skip_frames,
+        "concealed_frames": a.jitter.concealed_frames,
+        "lost_packets": a.jitter.lost_packets,
+        "late_packets": a.jitter.late_packets,
+        "jitter_duplicates": a.jitter.duplicates,
+        "peak_depth_frames": a.jitter.peak_depth_frames,
+        "mouth_to_ear_ms": a.mouth_to_ear_ms,
     })
 }
 
@@ -752,7 +805,6 @@ mod tests {
     fn the_media_snapshot_names_the_report_and_the_governor() {
         // A hand-built `Stats` with one decoded video frame, so the published
         // shape is the one the report's own `to_json` produces, not a copy.
-        use zoom_client_media::pipeline::SlotView;
         use zoom_client_media::policy::{DecodeAction, Priority};
         use zoom_client_media::report::DecodeReport;
         let stats = Stats {
@@ -763,6 +815,13 @@ mod tests {
                 dropped_frames: 0,
                 clipped_samples: 2,
             },
+            pacer: zoom_client_media::pacing::PaceStats {
+                blocks: 50,
+                catchups: 1,
+                resyncs: 0,
+                capped: 0,
+            },
+            device_queued_frames: 1_920,
             budget_cores: 1.0,
             load_cores: 0.5,
             pressure: 1,
@@ -775,6 +834,7 @@ mod tests {
                 skipped: 3,
                 skipped_gops: 1,
                 frozen_frames: 2,
+                audio: None,
             }],
         };
         let j = media_json(&stats);
@@ -782,10 +842,70 @@ mod tests {
         assert_eq!(j["load_cores"], 0.5);
         assert_eq!(j["pressure"], 1);
         assert_eq!(j["mix"]["frames_mixed"], 960);
+        assert_eq!(j["audio"]["device_queued_frames"], 1_920);
+        assert_eq!(j["audio"]["pacer"]["blocks"], 50);
         assert_eq!(j["decode"]["hardware_share"], 0.0);
         assert_eq!(j["per_slot"][0]["label"], "p1");
         assert_eq!(j["per_slot"][0]["skipped_gops"], 1);
         assert_eq!(j["per_slot"][0]["frozen_frames"], 2);
+        // No audio arrived for this slot, so the audio measurement is absent
+        // rather than a zero-filled row that would read as a measured silence.
+        assert!(j["per_slot"][0]["audio"].is_null());
+    }
+
+    /// The audio path names every queue the operator asked to see, so a defect
+    /// that takes minutes to become audible leaves a series of numbers rather
+    /// than one symptom.
+    #[test]
+    fn the_audio_path_names_every_queue_and_its_counters() {
+        use zoom_client_media::jitter::JitterStats;
+        use zoom_client_media::pipeline::AudioView;
+        let a = AudioView {
+            packets: 1_000,
+            plc_frames: 960,
+            plc_bursts: 1,
+            talkspurts: 4,
+            resets: 4,
+            jitter_frames: 1_920,
+            target_frames: 2_400,
+            mixer_frames: 960,
+            reorder_packets: 1,
+            reorder_flushes: 2,
+            duplicates: 3,
+            jitter: JitterStats {
+                underruns: 0,
+                forced_skip_frames: 0,
+                concealed_frames: 960,
+                lost_packets: 1,
+                late_packets: 0,
+                duplicates: 3,
+                resyncs: 0,
+                talkspurts: 4,
+                stale_frames: 480,
+                peak_depth_frames: 2_400,
+                ratio: 1.000_2,
+                ratio_clamped: 0,
+                arrival_delay_ms: 8.0,
+                peak_arrival_delay_ms: 12.0,
+            },
+            mouth_to_ear_ms: 62.0,
+        };
+        let j = audio_json(&a);
+        // The network trend, and its peak: the stage no buffer of ours bounds.
+        assert_eq!(j["arrival_delay_ms"], 8.0);
+        assert_eq!(j["peak_arrival_delay_ms"], 12.0);
+        // The reorder stage, the jitter buffer and the mixer: three depths.
+        assert_eq!(j["reorder_packets"], 1);
+        assert_eq!(j["jitter_frames"], 1_920);
+        assert_eq!(j["target_frames"], 2_400);
+        assert_eq!(j["mixer_frames"], 960);
+        // The resampler has a ratio rather than a depth, and the estimate.
+        assert_eq!(j["ratio"], 1.000_2);
+        assert_eq!(j["mouth_to_ear_ms"], 62.0);
+        // The two duplicate counters are distinct fields, not one key written
+        // twice: the reorder stage's stragglers and the jitter buffer's.
+        assert_eq!(j["duplicates"], 3);
+        assert_eq!(j["jitter_duplicates"], 3);
     }
 
     #[test]
