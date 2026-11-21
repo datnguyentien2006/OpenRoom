@@ -80,7 +80,7 @@ feature, and ADR-0026's amendment is the record.
 | device underruns | **3** (≈0.005 a second; the ring holds a constant 160 ms, so a miss is the device's, not a drained queue) |
 | backend errors | **0** |
 | mixer starved / dropped / clipped | **0 / 0 / 0** (28 808 192 frames mixed) |
-| output latency (ring depth) | **160.0 ms** peak (7680 frames; bound `MAX_QUEUED_MS` = 200 ms) |
+| output latency (ring depth) | **160.0 ms** peak (7680 frames; bound `MAX_QUEUED_MS` = 200 ms). This is the **`audio_device` example's** ring, not the client's: the client caps its device ring at the pacer's 80 ms and its `audio path` line measured **12–47 ms** |
 | process CPU | **0.02** of one core (13.00 s over 600.1 s wall) |
 
 **The caveat, stated rather than hidden:** on WSLg's `RDPSink` the short `tone`
@@ -154,9 +154,24 @@ arrival delay, not trending upward. Both analysis texts and probes are committed
 under `raw/audio-latency-*`; the failure and the fix, and why the last binary's
 `audio path` line never printed before (it used `tracing::info!`, and the desktop
 app installs no subscriber — it is a `stderr` line now), are in
-[`desktop-budgets.md`](desktop-budgets.md) §"The real run". What remains is the
-operator's **ear** re-test (checklist §3a): the drill checks the wire; only the
-operator can confirm the sound.
+[`desktop-budgets.md`](desktop-budgets.md) §"The real run".
+
+**The ear re-test, and where the remaining delay is.** The operator listened
+again on the shipped binary (2026-11-21): the voice returned about **1.0 s** late,
+**constant** — no growth, no buzz, no click, clean after silence. So the wire fix
+holds but the **≤ 0.5 s** bar is still missed, and the miss is **not in the app**:
+the drill captures `RDPSink.monitor`, which is *upstream* of WSLg's RDP transport
+to Windows, so it cannot see the leg the ear hears. Measured directly: the
+client's own path is ~0.2 s and flat (`mouth_to_ear_ms` 192–211 ms, device ring
+`device_ms` 20 ms); the sink's own reported latency, sampled with `pactl` during
+that run, is **231–385 ms** (p50 339); and a trivial `paplay` of the marker WAV —
+no Zoom code in the path — makes the same sink report **0.9–1.0 s**. A host leg
+≥ 0.34 s on its own number means 0.5 s cannot be met from inside WSL; the
+acceptance has to move to a native audio device (or M3's Windows path). The 120 s
+corroboration is `raw/audio-latency-rootcause-2026-11-21T04-25-00-762Z.txt` (its
+analyzer FAIL is a one-missed-marker `k`-shift artefact, not drift). Full detail:
+[`desktop-budgets.md`](desktop-budgets.md) §"The ear re-test, and where the
+remaining delay is".
 
 ## 4. The Windows cross-check (item 5)
 
@@ -247,8 +262,10 @@ The table and the reader-facing numbers are in
   are protocols, not results; the real drill's marker WAV is generated, not
   committed (only the window's analysis text is small enough); `wincrypto` is
   confirmed only at M6's MSVC build — no `cfg(windows)` path has run.
-- **Not done / blocked:** the operator's **ear re-test** of the real path (the
-  one that found the defect — the drill has since measured the wire, but only the
-  ear settles the sound), the three-hour acceptance run (operator's machine), the
-  phone test (blocked on LAN routing + secure context — `../phone-test-checklist.md`
-  §1), and `windows.yml` is written but **not pushed** by instruction.
+- **Not done / blocked:** the **≤ 0.5 s** acceptance itself — the ear re-test is
+  now **done and FAILED** (~1.0 s, constant), and the remaining delay is WSLg's
+  RDP audio leg, outside the product, so the bar can only be met on a native
+  device (M3's Windows path). Also not done: the three-hour acceptance run
+  (operator's machine), the phone test (blocked on LAN routing + secure context —
+  `../phone-test-checklist.md` §1); `windows.yml` is written but **not pushed** by
+  instruction.

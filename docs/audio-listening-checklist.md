@@ -166,6 +166,18 @@ trended upward — what must not grow is the trend, not the constant. **What the
 drill cannot do is listen**: steps 5–7 below are the ear's, and they remain the
 acceptance test.
 
+**Result (2026-11-21, build post-`d607d1d`).** The operator ran steps 5–7: the
+voice returned about **1.0 s** late and **constant** over a six-minute burst run
+— no growth, no buzz or robotic artefact, no start click, and the first syllable
+after a 10 s and a 30 s silence was clean. So the fix holds on the wire **and** by
+ear, but this checklist's own **≤ 0.5 s** line is **not met on this host**: the
+client's pipeline is ~0.2 s (flat), and the remaining ~0.8 s is WSLg's RDP audio
+leg to Windows — a trivial `paplay` of the same WAV reports the same sink at
+**0.9–1.0 s**, with no Zoom code in the path. The delay is the host's, not the
+app's; the bar has to be re-taken on a machine with a native audio device. Full
+detail: [`perf/desktop-budgets.md`](perf/desktop-budgets.md) §"The ear re-test,
+and where the remaining delay is".
+
 ### 3b. With the loopback harness (no microphone, no Chrome)
 
 If you cannot get to a microphone, the same path runs end to end on loopback

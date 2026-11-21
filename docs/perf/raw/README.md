@@ -120,6 +120,7 @@ capture-vs-marker phase offset, which the run cannot know.
 | `audio-latency-fixed-2026-11-21T03-39-55-143Z.txt` | **The fix, 600 s. This is the result.** The shipped binary: 40 onsets, **+0.10 s** of drift, largest step 0.16 s, **PASS**. |
 | `audio-latency-prefix130-2026-11-21T03-18-36-401Z.txt` | **Not a result.** A 130 s smoke of the same failure while the harness was being wired; superseded by the 600 s pair. |
 | `audio-latency-smoke5-2026-11-21T03-14-44-890Z.txt` | **Not a result.** A 130 s smoke of the shipped binary, run while the drill was being brought up. |
+| `audio-latency-rootcause-2026-11-21T04-25-00-762Z.txt` | **The host-leg root cause, 120 s.** A fresh shipped run whose analyzer verdict reads **FAIL as an artefact**: one marker was missed, shifting the `k` index by one 15 s period (the two clusters are internally flat at `+8.9 s` and `−5.9 s`, exactly one period apart). Its value is the client's own lines — `mouth_to_ear_ms` 192–211 ms, `device_ms` 20 ms. The 600 s pair stays the drift result. Analysis: [`../desktop-budgets.md`](../desktop-budgets.md#the-ear-re-test-and-where-the-remaining-delay-is). |
 
 Analysis: [`../desktop-budgets.md`](../desktop-budgets.md#the-real-run-this-host)
 and [`../m2-closure.md`](../m2-closure.md) §3.

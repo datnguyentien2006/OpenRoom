@@ -879,8 +879,41 @@ the **drift**, and the drift is a tenth of a second over ten minutes with no ste
 above 0.16 s. The absolute figure is the client's own `mouth_to_ear_ms`, which sat
 at **160–380 ms** across the run — dominated by the upstream arrival delay of the
 Chrome→WSL loopback (the `arrival_delay_ms` term) — and did not trend upward. The
-drill checks the wire; the operator's ear re-test (checklist §3a) is still the
-acceptance and is the one thing here that is **not** done.
+drill checks the wire; the operator's ear re-test (checklist §3a) is the
+acceptance.
+
+### The ear re-test, and where the remaining delay is
+
+On 2026-11-21 the operator listened again on the shipped binary (post-`d607d1d`),
+counting aloud in ten-second bursts for six minutes. The verdict: the voice came
+back about **1.0 s** late, **constant** — no growth, no buzz or robotic artefact,
+no start click, first syllable after a 10 s and a 30 s silence clean. So the wire
+fix holds, but the **≤ 0.5 s** bar is still missed, and the miss is **not in the
+app**.
+
+The ~0.8 s above the pipeline is the **WSLg RDP audio leg to Windows**, which the
+drill cannot see at all — it captures `RDPSink.monitor`, which is *upstream* of
+the RDP transport. Measured directly on this host:
+
+| Leg | Measured | Where it comes from |
+|---|---|---|
+| pipeline, capture → device ring | **192–211 ms**, flat | the client's own `audio path` line, fresh 120 s run 2026-11-21 |
+| device ring alone | **12–47 ms** (20 ms in that run) | `audio path` `device_ms` |
+| WSLg sink's own reported latency | **231–385 ms** (p50 339), buffer configured 1.96 s | `pactl`, sampled *during* the same run |
+| the same sink under a trivial `paplay` | **0.9–1.0 s** | `pactl` — no Zoom code in the path at all |
+| the ear (this host) | **≈1.0 s**, flat | operator |
+
+The last two lines are the finding: a **trivial** `paplay` of the marker WAV —
+no Zoom code involved — makes the same sink report up to a second, so the host
+buffers it, not us. A host leg that is ≥ 0.34 s on its own number means the 0.5 s
+bar cannot be met from inside WSL, whatever the pipeline does; the acceptance has
+to be taken on a machine with a native audio device (or M3's Windows/Media
+Foundation path). The 120 s corroboration is
+`raw/audio-latency-rootcause-2026-11-21T04-25-00-762Z.txt` — note its analyzer
+verdict reads FAIL because one marker was missed and shifted the `k` index by one
+15 s period: each cluster is internally flat (`+8.9 s` and `−5.9 s`) and the two
+are exactly one period apart, which is the artefact, not drift — the 600 s run
+(40/40 markers) stays the authoritative drift number.
 
 **Device underruns.** The earlier `mix` acceptance measured 3 device underruns in
 10 minutes, above the ≤ 2-per-hour-after-the-first-minute target. The producer's
