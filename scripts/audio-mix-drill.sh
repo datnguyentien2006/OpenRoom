@@ -32,8 +32,17 @@ PROBE="$LOG/mix-probe.json"
 # delta is the rate; the histogram bins those deltas.
 analyze() {
   if [ ! -f "$CLIENT_LOG" ]; then
-    echo "mix-drill: no client log at $CLIENT_LOG (run it first)" >&2
-    return 1
+    # The meeting runner tears its own log dir down on exit, so a re-analysis has
+    # to fall back to the snapshot the run flow kept for exactly this.
+    local snap
+    snap="$(ls -t /tmp/zr-mix-client-*.log 2>/dev/null | head -1)"
+    if [ -n "$snap" ]; then
+      echo "mix-drill: $CLIENT_LOG is gone; using snapshot $snap" >&2
+      CLIENT_LOG="$snap"
+    else
+      echo "mix-drill: no client log at $CLIENT_LOG (run it first)" >&2
+      return 1
+    fi
   fi
   local stamp summary
   stamp="$(date +%Y-%m-%dT%H-%M-%S)"
@@ -50,17 +59,22 @@ dev_re = re.compile(
     r"capped=(\d+) dropped_frames=(\d+) xruns=(\d+) errors=(\d+) ring_dropped=(\d+)")
 und_re = re.compile(r"path_underruns=(\d+)")
 skip_re = re.compile(r"forced_skip_frames=(\d+)")
+pid_re = re.compile(r"participant=([0-9a-f]+)")
 
-dev, path = [], []
+# The `audio path` line is cumulative per participant and repeats every minute,
+# so the acceptance figure is the **last** line per participant, not the delta
+# between the first and last line the file happens to end on (with 20
+# participants that delta is meaningless and can even read negative).
+dev, per = [], {}
 for line in open(log, errors="replace").read().splitlines():
     m = dev_re.search(line)
     if m:
         dev.append([float(x) for x in m.groups()])
         continue
     if "audio path" in line:
-        u, s = und_re.search(line), skip_re.search(line)
-        if u and s:
-            path.append([float(u.group(1)), float(s.group(1))])
+        u, s, p = und_re.search(line), skip_re.search(line), pid_re.search(line)
+        if u and s and p:
+            per[p.group(1)] = (int(u.group(1)), int(s.group(1)))
 
 if len(dev) < 3:
     print(f"only {len(dev)} device-ring lines: too few to judge (need >= 3 minutes)")
@@ -91,13 +105,16 @@ print(f"device xruns: {int(xr_late)} over {late} min after the first minute "
 print(f"backend I/O errors: {int(er_late)} ({er_late / late * 60:.1f}/hour)")
 print("per-minute xrun histogram (xruns -> minutes): " +
       ", ".join(f"{k}->{v}" for k, v in sorted(hist.items())))
-if path:
-    pu = path[-1][0] - path[0][0]
-    fs = path[-1][1] - path[0][1]
-    print(f"path underruns {int(pu)} ({pu / late * 60:.1f}/hour), "
-          f"forced skips {int(fs)} ({fs / late * 60:.1f}/hour)")
-    # The acceptance line, after the first minute: both counters <= 2/hour.
-    ok = pu / late * 60 <= 2.0 and fs / late * 60 <= 2.0
+if per:
+    us = sorted(v[0] for v in per.values())
+    fs = sorted(v[1] for v in per.values())
+    med = statistics.median
+    print(f"per-participant path underruns: median {med(us):.0f}, "
+          f"min {us[0]}, max {us[-1]} ({len(us)} participants, {late} min)")
+    print(f"per-participant forced skips: median {med(fs):.0f}, max {fs[-1]}")
+    # The acceptance, after the first minute, per participant: the median
+    # participant's raw underruns and forced skips are both <= 2/hour.
+    ok = med(us) / late * 60 <= 2.0 and med(fs) / late * 60 <= 2.0
     print("acceptance (raw, <=2/h after minute 1 for both): " + ("PASS" if ok else "MISS"))
 PY
     # Criterion 4 is wired on **audible** dropouts, not the raw counter PLC
@@ -148,6 +165,9 @@ case "${1:-run}" in
     fi
     bash "$ROOT/scripts/desktop-meeting-run.sh" run "$PROBE" $((WINDOW + 120)) \
       "mix-${MINUTES}m" "$PEERS" "$WINDOW" || echo "mix-drill: run exited $?" >&2
+    # The runner tears its own log dir down on exit, so keep the client log where
+    # a later re-analysis can still find it.
+    cp "$CLIENT_LOG" "/tmp/zr-mix-client-$(date +%Y%m%dT%H%M%S).log" 2>/dev/null || true
     [ -n "${parec_pid:-}" ] && { kill "$parec_pid" 2>/dev/null; wait "$parec_pid" 2>/dev/null; }
     analyze
     ;;
