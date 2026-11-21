@@ -149,6 +149,10 @@ pub struct Media {
     pub keyframe: bool,
     /// False when the sequence numbers had a hole before this unit.
     pub contiguous: bool,
+    /// The first RTP sequence number in this unit, so a consumer can count what
+    /// the hole cost rather than only that there was one. Audio uses it to bound
+    /// concealment; video ignores it.
+    pub seq: u64,
     /// The RTP timestamp: 90 kHz on video, 48 kHz on audio, per the payload.
     pub time: MediaTime,
     /// Arrival time of the first packet of this unit, str0m's clock.
@@ -476,6 +480,7 @@ impl Subscriber {
             rid,
             keyframe,
             contiguous: data.contiguous,
+            seq: **data.seq_range.start(),
             time: data.time,
             network_time: data.network_time,
             data: data.data,

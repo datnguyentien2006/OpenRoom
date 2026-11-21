@@ -55,6 +55,18 @@ pub const OPUS_RATE: u32 = 48_000;
 /// held (2.5–120 ms); a caller sizing a buffer needs this, not the packet.
 pub const MAX_FRAME_SAMPLES: usize = 120 * (OPUS_RATE as usize / 1000);
 
+/// One packet of this product's Opus stream: 20 ms at [`OPUS_RATE`]. A *real*
+/// packet says its own duration and the decoder returns exactly that; an empty
+/// packet carries no duration, so concealment uses this.
+///
+/// It matters more than it looks. Concealment was asked for [`MAX_FRAME_SAMPLES`]
+/// (the output buffer's ceiling) and the decoder obliged: one call for a lost
+/// 20 ms packet synthesised 120 ms of extrapolation — six times the hole. Three
+/// PLC calls per loss became 360 ms of decaying buzz, and across a talkspurt it
+/// was the sound the operator described. Concealment is one packet, so it asks
+/// the decoder for one packet.
+pub const CONCEAL_FRAMES: usize = OPUS_RATE as usize / 50;
+
 /// Decoded audio: interleaved `f32` samples, at a known rate and width.
 ///
 /// This is the shape the device wants and the shape [`crate::mixer::Mixer::push`]
@@ -135,6 +147,16 @@ pub trait AudioDecoder {
     /// channel count — one [`Pcm`] per stream, kept between calls so the hot
     /// path does not allocate at 50 packets a second per participant.
     fn decode(&mut self, packet: &[u8], out: &mut Pcm) -> Result<usize, AudioError>;
+
+    /// Drop the codec's history, as at a new talkspurt after a long silence.
+    ///
+    /// Concealment is extrapolation: it is right for the 20 ms after a lost
+    /// packet and wrong across ten seconds of silence, where the decoder would
+    /// continue the last syllable as a buzz. Resetting is the alternative, and
+    /// the default is a no-op for a decoder that has no history to drop.
+    fn reset(&mut self) -> Result<(), AudioError> {
+        Ok(())
+    }
 }
 
 /// The pure-Rust Opus decoder.
@@ -180,12 +202,19 @@ impl AudioDecoder for OpusPure {
         }
         // The decoder is handed the *ceiling* and returns the packet's real
         // duration; the buffer is trimmed to that afterwards, so a caller that
-        // reuses one `Pcm` sees a correct `frames()` every time.
+        // reuses one `Pcm` sees a correct `frames()` every time. An empty packet
+        // is concealment and carries no duration, so the request is one packet:
+        // asking for the ceiling would synthesise 120 ms for a 20 ms hole.
         let want = MAX_FRAME_SAMPLES * self.channels as usize;
+        let frame_size = if packet.is_empty() {
+            CONCEAL_FRAMES
+        } else {
+            MAX_FRAME_SAMPLES
+        };
         out.samples.resize(want, 0.0);
         let frames = self
             .inner
-            .decode(packet, MAX_FRAME_SAMPLES, &mut out.samples)
+            .decode(packet, frame_size, &mut out.samples)
             .map_err(|e| match e {
                 // A channel or rate mismatch is a construction fault on our
                 // side, not a bad packet; everything else is the wire.
@@ -194,6 +223,12 @@ impl AudioDecoder for OpusPure {
             })?;
         out.samples.truncate(frames * self.channels as usize);
         Ok(frames)
+    }
+
+    fn reset(&mut self) -> Result<(), AudioError> {
+        self.inner = Pure::new(self.sample_rate as i32, self.channels as usize)
+            .map_err(|e| AudioError::Unavailable(e.to_string()))?;
+        Ok(())
     }
 }
 
@@ -302,6 +337,23 @@ mod tests {
         assert_eq!(pcm.frames(), frames);
         // And the stream continues afterwards.
         assert_eq!(decoder.decode(&packets[0], &mut pcm).expect("resume"), 960);
+    }
+
+    /// Concealment is exactly one packet, not the output buffer's ceiling.
+    ///
+    /// An empty packet carries no duration, so the decoder conceals whatever it
+    /// is asked for. This was asked for [`MAX_FRAME_SAMPLES`] — 120 ms — and one
+    /// lost 20 ms packet became six times its hole of extrapolated buzz; three
+    /// per loss was 360 ms of it. The request is now [`CONCEAL_FRAMES`].
+    #[test]
+    fn one_lost_packet_conceals_one_packet_not_the_buffer_ceiling() {
+        let packets = encode_tone(300.0, 960);
+        let mut decoder = OpusPure::new(OPUS_RATE, 1).expect("decoder");
+        let mut pcm = Pcm::new(OPUS_RATE, 1);
+        decoder.decode(&packets[0], &mut pcm).expect("first packet");
+        let frames = decoder.decode(&[], &mut pcm).expect("concealment");
+        assert_eq!(frames, CONCEAL_FRAMES, "concealment longer than the hole");
+        const _: () = assert!(MAX_FRAME_SAMPLES > CONCEAL_FRAMES);
     }
 
     #[test]

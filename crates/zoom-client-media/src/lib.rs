@@ -55,6 +55,7 @@ pub mod device;
 pub mod frame;
 pub mod jitter;
 pub mod mixer;
+pub mod pacing;
 pub mod pipeline;
 pub mod playback;
 pub mod policy;

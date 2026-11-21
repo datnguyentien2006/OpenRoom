@@ -706,14 +706,17 @@ fn the_pipeline_turns_one_session_into_pictures_a_mix_and_a_policy_decision() {
         );
 
         if !mixed && pipeline.stats().report.audio_frames() > 0 {
-            // The decoder pushed a packet into the mixer; one device buffer of
-            // it must not be silence.
-            let mix = pipeline.mix_frames(480);
-            assert!(
-                mix.iter().any(|s| s.abs() > 1e-4),
-                "the mixer produced silence from decoded audio"
-            );
-            mixed = true;
+            // The decoder handed the packet to the jitter buffer, which holds a
+            // target before it plays; pull blocks the way the device would until
+            // the tone emerges.
+            for _ in 0..30 {
+                let mix = pipeline.mix_block().expect("the mixer takes its own block");
+                if mix.iter().any(|s| s.abs() > 1e-4) {
+                    mixed = true;
+                    break;
+                }
+            }
+            assert!(mixed, "the mixer produced silence from decoded audio");
         }
         std::thread::sleep(Duration::from_millis(5));
     }

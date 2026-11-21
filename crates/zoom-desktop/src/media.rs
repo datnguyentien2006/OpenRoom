@@ -50,10 +50,6 @@ use zoom_client_media::session::{Signaller, Subscriber};
 const MIX_RATE: u32 = 48_000;
 const MIX_CHANNELS: u16 = 2;
 
-/// One twentieth of a second at [`MIX_RATE`]: the device buffer the loop pulls
-/// from the mixer each pass, the same order as a real device period.
-const MIX_BLOCK_MS: u32 = 20;
-
 /// The decode budget the governor holds this thread to, in cores (M2's
 /// default). It is the pipeline's own CPU, not the process's (ADR-0027).
 const BUDGET_CORES: f32 = 1.0;
@@ -91,6 +87,11 @@ const PUMP_WAIT: Duration = Duration::from_millis(20);
 
 /// How often the process's CPU is sampled for the governor.
 const LOAD_INTERVAL: Duration = Duration::from_millis(500);
+
+/// How often the audio path is summarised in the log. A defect that takes
+/// minutes to become audible must leave a series of measurements, not one
+/// snapshot at the end.
+const AUDIO_LOG_EVERY: Duration = Duration::from_secs(60);
 
 /// The base for live tiles' texture ids, so they can never collide with the
 /// synthetic grid's (which counts from one).
@@ -336,6 +337,7 @@ fn run_inner(
     let mut generation: u64 = 0;
     let mut last_snapshot = Instant::now();
     let mut last_load = Instant::now();
+    let mut last_audio_log = Instant::now();
     let mut last_cpu = thread_ticks();
 
     loop {
@@ -367,15 +369,29 @@ fn run_inner(
             }
         }
 
-        // Pull one device buffer's worth of the mix every loop and hand it to
-        // the speaker, so the mixer's queues stay bounded and its stats mean
-        // something even with the null sink. `mix_frames` sizes the buffer once,
-        // so this allocates nothing per pass.
-        let block = pipeline.mix_frames(mix_rate as usize * MIX_BLOCK_MS as usize / 1000);
-        playback.write(block);
+        // The audio clock. Producing a device block per loop pass is the M2
+        // defect: a loop that decodes on every datagram runs several times
+        // faster than real time, and everything it produces is delay. The pacer
+        // answers "how many blocks are due", with the speaker's own backlog as
+        // its ceiling; one `mix_block` pulls one block out of every
+        // participant's jitter buffer, so the jitter buffer is the only place
+        // audio waits and it waits a bounded time.
+        let now = Instant::now();
+        let due = pipeline.audio_due(now, playback.queued_frames());
+        for _ in 0..due {
+            match pipeline.mix_block() {
+                Ok(block) => playback.write(block),
+                Err(e) => tracing::warn!(error = %e, "the mixer rejected a block"),
+            }
+        }
 
         if !step.alive {
             return Ok(());
+        }
+
+        if now.duration_since(last_audio_log) >= AUDIO_LOG_EVERY {
+            last_audio_log = now;
+            log_audio(&pipeline);
         }
 
         // The governor: this thread's own CPU, averaged over the interval, in
@@ -384,7 +400,6 @@ fn run_inner(
         // the rasteriser, which no decode decision can reduce. Feeding it the
         // process total made it throttle every tile to protect a cost it could
         // not touch (measured: 79 % of the window in llvmpipe, 14 % here).
-        let now = Instant::now();
         if now.duration_since(last_load) >= LOAD_INTERVAL {
             if let Some(ticks) = thread_ticks()
                 && let Some(previous) = last_cpu
@@ -412,6 +427,50 @@ fn run_inner(
                 return Ok(());
             }
         }
+    }
+}
+
+/// One line per minute of the audio path: every queue between the wire and the
+/// speaker, the PLC rate, the drift ratio, the resyncs and the mouth-to-ear
+/// estimate.
+///
+/// The stages no buffer of ours owns are named rather than faked: the network
+/// shows as `arrival_delay_ms` (growth of `arrival - media`, which is what an
+/// upstream queue produces), while the depacketiser and the decoder output hold
+/// nothing — str0m hands up one whole unit per packet and the decode goes
+/// straight into the jitter buffer.
+fn log_audio(pipeline: &Pipeline) {
+    let stats = pipeline.stats();
+    let rate = f64::from(pipeline.sample_rate());
+    tracing::info!(
+        device_ms = f64::from(stats.device_queued_frames) / rate * 1000.0,
+        blocks = stats.pacer.blocks,
+        catchups = stats.pacer.catchups,
+        resyncs = stats.pacer.resyncs,
+        capped = stats.pacer.capped,
+        dropped_frames = stats.mix.dropped_frames,
+        "audio device ring"
+    );
+    for slot in &stats.slots {
+        let Some(a) = &slot.audio else {
+            continue;
+        };
+        tracing::info!(
+            participant = %slot.label,
+            packets = a.packets,
+            arrival_delay_ms = a.jitter.arrival_delay_ms,
+            peak_arrival_ms = a.jitter.peak_arrival_delay_ms,
+            jitter_ms = a.jitter_frames as f64 / f64::from(zoom_client_media::jitter::RATE) * 1000.0,
+            target_ms = a.target_frames as f64 / f64::from(zoom_client_media::jitter::RATE) * 1000.0,
+            mixer_ms = a.mixer_frames as f64 / rate * 1000.0,
+            plc_frames = a.plc_frames,
+            plc_bursts = a.plc_bursts,
+            ratio = a.jitter.ratio,
+            resyncs = a.jitter.resyncs,
+            underruns = a.jitter.underruns,
+            mouth_to_ear_ms = a.mouth_to_ear_ms,
+            "audio path"
+        );
     }
 }
 
