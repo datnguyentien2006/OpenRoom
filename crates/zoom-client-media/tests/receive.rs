@@ -704,22 +704,38 @@ fn the_pipeline_turns_one_session_into_pictures_a_mix_and_a_policy_decision() {
             step.frames.is_empty() || step.frames[0].0 == 0,
             "wrong slot"
         );
-
-        if !mixed && pipeline.stats().report.audio_frames() > 0 {
-            // The decoder handed the packet to the jitter buffer, which holds a
-            // target before it plays; pull blocks the way the device would until
-            // the tone emerges.
-            for _ in 0..30 {
-                let mix = pipeline.mix_block().expect("the mixer takes its own block");
-                if mix.iter().any(|s| s.abs() > 1e-4) {
-                    mixed = true;
-                    break;
-                }
-            }
-            assert!(mixed, "the mixer produced silence from decoded audio");
-        }
         std::thread::sleep(Duration::from_millis(5));
     }
+
+    // The tone, driven the way the device drives it: one 20 ms block sent per
+    // device block pulled, with the clock advancing between pulls. Pulling in a
+    // tight loop without the sender would drain a buffer that is still priming
+    // and read silence — which is a fault in the test, not in the pipeline.
+    let until = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < until && !mixed {
+        let block: Vec<f32> = (0..960)
+            .map(|i| {
+                (2.0 * std::f32::consts::PI * 440.0 * (phase + i) as f32 / 48_000.0).sin() * 0.5
+            })
+            .collect();
+        phase += 960;
+        publisher.send_audio(&block, 960);
+        publisher.pump();
+        // Pumping the session here can also deliver the picture the publisher
+        // sent above, so those frames are counted into the same tally the report
+        // is checked against.
+        let step = pipeline.step(Duration::from_millis(2));
+        frames += step.frames.len() as u64;
+        // The device clock: what is due now, from the speaker's own backlog (the
+        // test has no speaker, so zero, and the wall clock paces it).
+        let _ = pipeline.audio_due(Instant::now(), 0);
+        let mix = pipeline.mix_block().expect("the mixer takes its own block");
+        if mix.iter().any(|s| s.abs() > 1e-4) {
+            mixed = true;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(mixed, "the mixer produced silence from decoded audio");
 
     let stats = pipeline.stats();
     assert!(frames > 0, "no picture came out of the pipeline");
