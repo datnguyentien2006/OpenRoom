@@ -1,6 +1,8 @@
 # ADR-0023 — A native desktop client: iced, layered, no web runtime
 
-**Status:** accepted (2026-11-20)
+**Status:** accepted (2026-11-20), **amended 2026-11-21** — the Windows
+cross-check now compiles for `x86_64-pc-windows-gnu`, so the "cannot be built"
+limitation below is narrowed to "cannot be *run*" (see the amendment).
 **Decision owner:** operator (binding instruction, 2026-11-20)
 **Supersedes:** nothing. **Amends:** [0013](0013-ui-shell-typescript-native-dom.md) —
 the web shell stays, for QR and phone guests; this ADR adds a second client.
@@ -94,7 +96,8 @@ first commit; measurement harnesses stay in `spikes/` and out of the workspace.
 - **Codecs are the licensing risk.** No GPL, no x264, no bundled ffmpeg.
   Decode/encode paths are behind traits so the backend (openh264, VA-API,
   Media Foundation) is a build-time and a runtime decision, recorded in M2/M3.
-- **Windows cannot be built or executed in this venue.** Measured at M0, not
+- **Windows cannot be built or executed in this venue.** *Partly superseded
+  2026-11-21; see the amendment below.* Measured at M0, not
   assumed: `cargo check --workspace --all-targets` on the host (rustc 1.99.1,
   `x86_64-pc-windows-gnu`) fails before any of our code is compiled — every
   build script is refused with `An Application Control policy has blocked this
@@ -108,3 +111,28 @@ first commit; measurement harnesses stay in `spikes/` and out of the workspace.
   from WSL, which needs a mingw-w64 linker this WSL image does not have).
 - **Budgets are measured, not asserted** — [`../perf/desktop-budgets.md`](../perf/desktop-budgets.md).
   A miss is reported as a miss.
+
+## Amendment — the Windows target compiles (2026-11-21)
+
+The consequence above, that "no `cfg(windows)` code path in this client has been
+compiled", no longer holds. `cargo check --target x86_64-pc-windows-gnu` from
+WSL — with the mingw-w64 linker the earlier note said the image lacked — now
+compiles all four client crates, including the whole iced/wgpu tree in
+`zoom-desktop`. Full result and the one fix it needed:
+[`../perf/m2-closure.md`](../perf/m2-closure.md) §4.
+
+The fix was the crypto provider, and it belongs here because it is a decision,
+not a build flag. It was refused first inside a *dependency's* build script:
+`openssl-sys`, pulled by str0m's `openssl` feature (ADR-0009/0010), tried to
+expand the Linux OpenSSL headers with the mingw compiler and the host has no
+Windows OpenSSL. Rather than cross-build OpenSSL, `zoom-client-media` now selects
+str0m's provider per platform — `openssl` on unix, unchanged, and the
+Windows-native **`wincrypto`** (CNG) on Windows — so a Windows build needs no
+OpenSSL headers or DLL.
+
+What the amendment does **not** claim: a Windows build has still never *run*.
+`cargo check` buys compile-correctness of the `cfg(windows)` paths, nothing
+about a window opening or audio playing, and the Application Control block above
+still stands for executing a Windows binary in this venue. The per-platform
+provider is confirmed for real at M5's MSVC product build (ADR-0001), which is
+also where the Windows decode backend (Media Foundation) is chosen.

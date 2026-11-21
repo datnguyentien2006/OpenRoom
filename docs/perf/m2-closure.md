@@ -1,0 +1,173 @@
+# M2 closure — the receive path, and what is left to send
+
+M2 is "meetings with no time limit", and the pieces it was accepted on — the
+mixer, the decode report, ADR-0026 deferring the audio device — were already in
+the tree. What closed here is the **gate list** the operator set around them: the
+missing interop proof, the real device, the long-run audio path, the acceptance
+protocol and the CI/workflow paperwork. This file is the honest summary: the
+measured numbers live in [`desktop-budgets.md`](desktop-budgets.md), the audio
+drill in [`../audio-listening-checklist.md`](../audio-listening-checklist.md),
+and the sources are the files each section names.
+
+## The gate list, and where each one landed
+
+| # | Gate item | Result | Evidence |
+|---|---|---|---|
+| 1 | Real-encoder interop: the native client ← a **real Chrome** publisher | **PASS** | §1 below |
+| 2 | Real audio through WSLg (cpal ALSA → PulseAudio) | **PASS, with one WSLg caveat** | §2 below |
+| 3 | Long-run audio: jitter buffer, drift, PLC, lip-sync (virtual time) | **PASS** | commit `61390a2`; the bounds are in the test |
+| 4 | `desktop-acceptance.md`, phone checklist, `windows.yml` | **written; accept run NOT DONE** | `../desktop-acceptance.md`, `../phone-test-checklist.md`, `../../.github/workflows/windows.yml` |
+| 5 | `cargo check --target x86_64-pc-windows-gnu` for the desktop crates | **PASS** (check only; no run) | §4 below |
+| 6 | The two report answers, and the throttle counters | **answered / implemented + tested** | §5 below |
+
+The one item that is **not** a pass is item 4's acceptance run: the three-hour,
+twenty-participant run is a protocol with an empty results block, on purpose. It
+is a measurement only the operator can leave a machine alone for; §3 of
+`../desktop-acceptance.md` is the receipt a completed run leaves.
+
+## 1. Real-encoder interop (item 1)
+
+The native client (WSL, `WGPU_BACKEND=vulkan`) subscribed through the **shipped
+SFU** to a **real Chrome on Windows** publishing camera-shaped media with **2
+simulcast rids, H.264 + Opus**, driven by the existing Playwright harness. The
+receipt the run leaves is the client's own decode report, read back from the
+probe file the harness points the client at:
+
+| From the decode report | Value |
+|---|---|
+| video frames / errors | **900 / 0** |
+| audio frames / errors | **3010 / 0** |
+| forced rid switches handled | **2** — the SFU's switch total and the receiver's route each advanced by the two forced switches, and the SFU kept forwarding across them |
+| publisher rids the encoder produced | `h`, `q` (asserted, not assumed) |
+
+What the drill deliberately does **not** assert is per-layer packetisation
+internals — FU-A vs STAP-A, in-band SPS/PPS, slice boundaries, B-frames. Those
+are the H.264 depacketiser's business and the decode report already falsifies
+them: a wrong reassembly shows up as a decoder error or a missing frame, and both
+were zero over 900 frames. If receive had failed, the drill's job is to report
+the failure *name* from the client log, not to re-assert the packet format. The
+spec is `web/e2e/native-interop.spec.ts`, env-gated so the default suite still
+skips it (`ZR_INTEROP=1`), and the audit row is in
+[`../system-changes.md`](../system-changes.md).
+
+## 2. Real audio through WSLg (item 2)
+
+Packages, the user-level `~/.asoundrc` bridge and the revert are in
+[`../system-changes.md`](../system-changes.md); the device is
+`crates/zoom-client-media/src/device.rs`, behind the default-off `audio-device`
+feature, and ADR-0026's amendment is the record.
+
+| Measurement (this host, 20 synthetic streams, 10 min) | Value |
+|---|---|
+| output device | `Default Audio Device`, 48000 Hz, 2 ch, F32 |
+| sink | WSLg `RDPSink` (RDP audio → Windows) |
+| device underruns | **3** (≈0.005 a second; the ring holds a constant 160 ms, so a miss is the device's, not a drained queue) |
+| backend errors | **0** |
+| mixer starved / dropped / clipped | **0 / 0 / 0** (28 808 192 frames mixed) |
+| output latency (ring depth) | **160.0 ms** peak (7680 frames; bound `MAX_QUEUED_MS` = 200 ms) |
+| process CPU | **0.02** of one core (13.00 s over 600.1 s wall) |
+
+**The caveat, stated rather than hidden:** on WSLg's `RDPSink` the short `tone`
+path raises `snd_pcm_avail_delay` "I/O error (5)" from the ALSA `pulse` plugin —
+**35** of them — at stream start (then steady audio, 2 device underruns, 0
+backend errors, and the ring still peaked at 160 ms); the long `mix` path, which
+runs the same cpal stream, raised **none**. That is WSLg's RDP sink plugin, not
+the client: the error comes from the `pulse` ALSA plugin's delay query against
+the RDP transport, it self-clears once the stream is flowing, and the mix — the
+path the product uses — is clean. It is reported here because "works on my
+machine" is exactly what the operator cannot hear from the other side.
+
+## 3. Long-run audio (item 3)
+
+Committed as `61390a2` (adaptive jitter buffer, drift trim with the
+phase-carrying resampler, Opus PLC, RTCP lip-sync skew). The test runs the path
+in **virtual time** — a fake clock, no waiting — over a simulated three hours of
+±200 ppm drift with random loss and jitter, and the bounds are written in the
+test: underruns + forced skips ≤ 2 per participant-hour after the first minute,
+max latency inside the mixer bound, no unbounded queue growth.
+
+## 4. The Windows cross-check (item 5)
+
+`cargo check --target x86_64-pc-windows-gnu` from WSL, toolchain in
+[`../system-changes.md`](../system-changes.md) row 3. **PASS** — after one real
+fix, and the fix is the finding.
+
+The first run failed, and not in our code: `zoom-proto` and `zoom-client-core`
+checked clean, but `zoom-client-media` and `zoom-desktop` stopped inside a
+*dependency's* build script — `openssl-sys`, reached through str0m's `openssl`
+crypto feature — because it was told to expand OpenSSL headers for the **Linux**
+include path (`-I /usr/include`, from the workspace `.cargo/config.toml`) with
+the mingw compiler, and this host has no OpenSSL built for the Windows target.
+The block landed before a single line of `cfg(windows)` code was reached, so the
+check said nothing about the client either way.
+
+The fix is the provider, not a build flag. str0m takes its crypto backend as a
+feature, and its **`wincrypto`** backend is Windows-native (CNG), so a Windows
+build needs no OpenSSL headers or DLL at all. `zoom-client-media` now declares
+str0m per target — `openssl` on unix (the provider the server links, ADR-0009/
+0010), `wincrypto` on Windows — and both previously-blocked crates then check
+clean:
+
+| crate | `cargo check --target x86_64-pc-windows-gnu` |
+|---|---|
+| `zoom-proto` | PASS |
+| `zoom-client-core` | PASS |
+| `zoom-client-media` | **PASS** (str0m `wincrypto` v0.3.2) |
+| `zoom-desktop` | **PASS** (the whole iced/wgpu tree) |
+
+So the client's `cfg(windows)` paths compile. What this is **not**: a run.
+`cargo check` proves the code builds for the target, not that a window opens or
+that audio plays; those stay UNVERIFIED until a Windows machine runs the binary.
+That gate — ADR-0023's Application Control block, and M5's MSVC *product* build —
+is also where the per-platform provider is finally confirmed with the real
+toolchain. No `cfg(windows)` path is called working on the strength of this check
+alone.
+
+## 5. The two report answers (item 6)
+
+**Software decode at 20 participants.** Keep the shipped governors; do **not**
+take layer-by-size or parallel decode yet. They are the right next reductions
+(+0.10 cores and 0.22–0.51 cores respectively, measured), but the budget has 0.7
+cores of spare on the hardware renderer and the software miss is the rasteriser's
+bill, not the decode term's — so spending either now optimises the part of the
+split that is already the small one. Both are M3, with the speaker view, where
+"rendered size" becomes well defined.
+
+**Why 127–130 MiB idle RSS misses its 120 MiB target.** Because the target was
+set for a machine with a GPU. On this host the floor is the toolkit plus the
+software renderer, and an `smaps` breakdown of a bare iced window puts
+`libLLVM.so.20.1` (llvmpipe's shader JIT) at 58.9 MiB, gallium 10.1, the binary
+9.9 and lavapipe 7.3 — the driver alone is over half the budget. On a machine
+with a real Vulkan device the same window is 123.6 MiB, and the app's own share
+is 4–6 MiB. No budget is relaxed; the miss is reported as a miss
+([`desktop-budgets.md`](desktop-budgets.md) §"Idle RSS").
+
+**The throttle counters.** `per_slot` now carries `skipped_gops` (whole GOPs the
+governor dropped) and `frozen_frames` (pump steps a tile kept a stale picture).
+Before them, `skipped` alone could not tell "the governor acted" from "the
+publisher went quiet": a `Skip` that refuses whole GOPs looks the same as a
+stream that stopped. The governor-to-`Skip` path and both counters are asserted
+deterministically in `crates/zoom-client-media/tests/receive.rs` — a tile driven
+to `Skip` counts `skipped > 0`, `skipped_gops > 0` and `frozen_frames > 0` while
+the decode report's `video_frames()` does not move — so a forced run shows the
+governor *acted* rather than only that it produced no errors. The archived live
+forced-`Throttle` receipt
+(`raw/desktop-budget-throttle-2026-11-20T22-49-55.json`) predates the two new
+columns, so its per-slot rows carry only `action: Throttle`, `offered ≈ 4800`
+and `skipped ≈ 900` per tile; the next forced run carries the GOP/frozen split.
+The table and the reader-facing numbers are in
+[`desktop-budgets.md`](desktop-budgets.md) §"the governor's action".
+
+## Honesty lists, one line each
+
+- **Done and verified:** items 1, 2, 3 and 5 (with two stated limits: item 2's
+  WSLg tone caveat, and item 5 being a `cargo check`, not a run), the documents
+  of item 4, the throttle counters and the two report answers of item 6.
+- **Implemented but simplified / unverified:** the device is a mutex ring with a
+  documented priority-inversion trade; the Windows audio adapter is M3 and
+  UNVERIFIED; the phone checklist and the acceptance run are protocols, not
+  results; the Windows crypto provider (`wincrypto`) is what makes item 5 check
+  clean and is confirmed only at M5's MSVC build — no `cfg(windows)` path has run.
+- **Not done / blocked:** the three-hour acceptance run (operator's machine), the
+  phone test (blocked on LAN routing + secure context — `../phone-test-checklist.md`
+  §1), and `windows.yml` is written but **not pushed** by instruction.

@@ -51,6 +51,7 @@ is why the table is now measured.
 |---|---|---|---|---|
 | `openssl` (via `str0m`) | Apache-2.0 | DTLS-SRTP in the media client | dynamic, through `str0m`'s `openssl` feature | `str0m`'s pure-Rust crypto backend (`ring`). Not taken: the server already links OpenSSL (ADR-0012's rustls-only rule is about TLS termination, not DTLS), and two crypto stacks in one product means a failure report has to say which one. Revisit if the deployment story wants OpenSSL gone |
 | `openh264` (OpenH264 2.6.0 source, built by `openh264-sys2`) | BSD-2-Clause (Cisco) | software H.264 decode (M2) and encode (M3) | **static**: `cc` compiles the vendored C at build time into four archives (`openh264_decoder` 2.8 MB, `openh264_encoder` 4.4 MB, `common` 0.7 MB, `processing` 0.9 MB, debug sizes). No `pkg-config`, no system package, and nothing extra in `ldd` | Rust H.264 decoders are incomplete (no reference-frame management at the profile the SFU negotiates); "none that works" was the M0 answer and is still the M2 answer |
+| `libasound` (ALSA) via `cpal` 0.18.2 | **LGPL-2.1+** (libasound); `cpal` is MIT | the real speaker and microphone behind `playback::Playback` and `playback::AudioCapture` (M2 item 2) | dynamic, through `cpal`'s ALSA host, and **only** with `--features audio-device` — off by default, so the shipped default and every gate build link no ALSA at all. Build-time needs `libasound2-dev` + `pkg-config`. Moved out of *Planned* on 2026-11-21 | none: ALSA, PipeWire and WASAPI are OS interfaces reachable only through their own APIs, so there is nothing to reimplement — the only choice is which wrapper. Reasoning and the licence trade in [ADR-0026](adr/0026-audio-out-mixer-now-device-later.md) |
 
 The licence above is read from the crate's own `Cargo.toml`
 (`license = "BSD-2-Clause"`), not from memory. The static archive is why the
@@ -68,7 +69,6 @@ the decoder's objects in the binary instead of dropping them.
 | Media Foundation (OS) | Windows component | hardware decode/encode on Windows | — | M2 |
 | `v4l2` (kernel UAPI) | kernel headers, syscalls only | camera capture on Linux | `nokhwa` wraps the same ioctls | M3 |
 | `webrtc-audio-processing` (AEC3) | BSD-3 | echo cancellation | SpeexDSP (BSD-3, weaker); no AEC + push-to-talk; decision is an ADR at M3 | M3 |
-| OS audio output: `libasound` (ALSA) / PipeWire on Linux, WASAPI on Windows | **LGPL-2.1+** (libasound) / OS component (WASAPI) | the device behind `playback::Playback` — the speaker the mixed buffer goes to | `cpal` (MIT) wraps it uniformly, but on Linux it still links `libasound` and needs `pkg-config --exists alsa` to build; no pure-Rust path exists, because the device is an OS interface and not an algorithm. Deferred, and the LGPL question it raises, in [ADR-0026](adr/0026-audio-out-mixer-now-device-later.md) | M3 |
 | OS trust store (via `rustls-native-certs`) | OS | system roots for TLS | pin one CA and ignore the system — rejected: breaks every real deployment | M1 |
 
 One entry in this table is a *different kind* of dependency from the rest. The
@@ -76,11 +76,17 @@ codec rows can be replaced by Rust because a codec is an algorithm with a
 specification — that is what [ADR-0025](adr/0025-opus-in-rust-not-libopus.md)
 did for Opus. The audio **output device** cannot: ALSA, PipeWire and WASAPI are
 OS interfaces reachable only through their own APIs, so there is nothing to
-reimplement, and the only choice is which wrapper. It is deferred to M3 for the
-reason [ADR-0026](adr/0026-audio-out-mixer-now-device-later.md) records — this
-machine has no card, no `libasound`, and no root with which to get either — and
-because `libasound`'s LGPL-2.1+ is more restrictive than anything else in this
-file and deserves a deliberate decision rather than a reflexive one.
+reimplement, and the only choice is which wrapper.
+
+That row was *Planned* for the reason [ADR-0026](adr/0026-audio-out-mixer-now-device-later.md)
+recorded — this machine had no card, no `libasound`, and no root to get either —
+and because `libasound`'s LGPL-2.1+ is more restrictive than anything else in this
+file and deserves a deliberate decision rather than a reflexive one. **It was
+linked on 2026-11-21, behind a default-off feature**, and that is how the licence
+question was answered rather than dodged: a build that must not carry LGPL does
+not enable `audio-device`, and the default build's dependency graph is unchanged.
+The device itself (WSLg's PulseAudio, through `cpal`'s ALSA host) is still
+reachable only on Linux; the Windows adapter is M3 and UNVERIFIED.
 
 ## Decided against linking
 
