@@ -1,0 +1,26 @@
+audio-latency real run: label=rootcause room=roommwpwjqwb23t window=120s
+server=http://localhost:8080 client=/home/usertiendat/zoomrs-target/release/zoom-desktop
+sink=RDPSink monitor=RDPSink.monitor
+markers: C:\Users\USER\AppData\Local\Temp\zr-markers-180s.wav (15s period)
+sfu while the receiver was connected: publisher audio frames 350, audio writes to the receiver 101
+sfu at exit: clients 2 (the receiver's row is gone once it leaves)
+
+capture: 125.0 s, 12003540 samples, 2 ch, peak envelope 21384
+markers detected: 9 (period 15 s, expected ~8)
+residual (onset - k*15s): first 8.980s  last -5.940s
+latency drift over the run: -14.920 s (min -6.080, max 9.070)
+largest residual step between markers: 14.870 s (a talkspurt jump would show here)
+onsets_s: 8.980,24.070,38.940,39.070,54.050,68.920,84.050,99.070,114.060
+residual_s: 8.980,9.070,8.940,-5.930,-5.950,-6.080,-5.950,-5.930,-5.940
+verdict: FAIL  (want |drift| < 0.5 s and no step >= 0.5 s)
+
+--- the client's own once-a-minute audio path lines ---
+audio path participant=268cf62073e93fa1a202973aee34a582 packets=2996 arrival_delay_ms=56.0 peak_arrival_ms=188.1 jitter_ms=133.7 target_ms=50.2 mixer_ms=0.0 plc_frames=0 plc_bursts=0 concealed_frames=11450 forced_skip_frames=7292 talkspurts=0 ratio=1.000307 ratio_clamped=2210 resyncs=1 underruns=15 mouth_to_ear_ms=211.1
+audio path participant=268cf62073e93fa1a202973aee34a582 packets=5994 arrival_delay_ms=100.0 peak_arrival_ms=188.1 jitter_ms=72.4 target_ms=57.1 mixer_ms=0.0 plc_frames=0 plc_bursts=0 concealed_frames=23995 forced_skip_frames=22556 talkspurts=0 ratio=1.000579 ratio_clamped=3741 resyncs=3 underruns=52 mouth_to_ear_ms=192.4
+
+--- client log tail ---
+audio device ring device_ms=21.3 blocks=3000 catchups=165 resyncs=0 capped=0 dropped_frames=0
+audio path participant=268cf62073e93fa1a202973aee34a582 packets=2996 arrival_delay_ms=56.0 peak_arrival_ms=188.1 jitter_ms=133.7 target_ms=50.2 mixer_ms=0.0 plc_frames=0 plc_bursts=0 concealed_frames=11450 forced_skip_frames=7292 talkspurts=0 ratio=1.000307 ratio_clamped=2210 resyncs=1 underruns=15 mouth_to_ear_ms=211.1
+audio device ring device_ms=20.0 blocks=6001 catchups=345 resyncs=0 capped=0 dropped_frames=0
+audio path participant=268cf62073e93fa1a202973aee34a582 packets=5994 arrival_delay_ms=100.0 peak_arrival_ms=188.1 jitter_ms=72.4 target_ms=57.1 mixer_ms=0.0 plc_frames=0 plc_bursts=0 concealed_frames=23995 forced_skip_frames=22556 talkspurts=0 ratio=1.000579 ratio_clamped=3741 resyncs=3 underruns=52 mouth_to_ear_ms=192.4
+probe: wrote /mnt/c/Users/USER/AppData/Local/Temp/zr-latency-rootcause-1795234967944.json
