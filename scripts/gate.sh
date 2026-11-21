@@ -9,6 +9,8 @@ case "$1" in
   clippy) cargo clippy --workspace --all-targets -- -D warnings ;;
   # The virtual-time audio-latency bound, alone, so its measured numbers show.
   audio-latency) bash scripts/audio-latency.sh ;;
+  # The audible-dropout detector's own controls (NEGATIVE + POSITIVE).
+  audio-detector) python3 scripts/audio-dropout-scan.py --selftest ;;
   # The deployment mode is a product variable: the suite runs once per mode.
   # `gate.ps1` is the receipt-writing entry point and does both; this is the
   # by-hand equivalent.
@@ -18,6 +20,6 @@ case "$1" in
   test-accounts) ZR_AUTH_MODE=accounts  cargo test --workspace ;;
   deny)   cargo deny --workspace check 2>&1 ;;
   audit)  cargo audit 2>&1 ;;
-  *) echo "usage: $0 fmt|fmtfix|clippy|audio-latency|test|test-anon|test-accounts|deny|audit" >&2; exit 2 ;;
+  *) echo "usage: $0 fmt|fmtfix|clippy|audio-latency|audio-detector|test|test-anon|test-accounts|deny|audit" >&2; exit 2 ;;
 esac
 echo "RC=$?"
