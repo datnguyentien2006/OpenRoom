@@ -366,6 +366,8 @@ fn media_json(stats: &Stats) -> serde_json::Value {
             "priority": format!("{:?}", slot.priority),
             "offered": slot.offered,
             "skipped": slot.skipped,
+            "skipped_gops": slot.skipped_gops,
+            "frozen_frames": slot.frozen_frames,
         })).collect::<Vec<_>>(),
     })
 }
@@ -770,7 +772,9 @@ mod tests {
                 priority: Priority::Visible,
                 action: DecodeAction::Full,
                 offered: 10,
-                skipped: 0,
+                skipped: 3,
+                skipped_gops: 1,
+                frozen_frames: 2,
             }],
         };
         let j = media_json(&stats);
@@ -780,6 +784,8 @@ mod tests {
         assert_eq!(j["mix"]["frames_mixed"], 960);
         assert_eq!(j["decode"]["hardware_share"], 0.0);
         assert_eq!(j["per_slot"][0]["label"], "p1");
+        assert_eq!(j["per_slot"][0]["skipped_gops"], 1);
+        assert_eq!(j["per_slot"][0]["frozen_frames"], 2);
     }
 
     #[test]
