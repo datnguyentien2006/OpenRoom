@@ -18,9 +18,9 @@ says which parts of the milestone this blocks.
 | 1 | No crash and no session loss | zero | the client's exit code, its log, and the plugin's own socket state; the run is only valid if the process is still the one that started |
 | 2 | RSS does not climb | slope over the **last half** ≤ **1 MB/h**, after the fill phase | the sampled `VmRSS` series (§3), fit by least squares over the last half only |
 | 3 | CPU is stable | no upward trend; the last five minutes within the first five minutes' p95 | the same series, `utime + stime` per sample |
-| 4 | Audio stays clean | **path underruns** + forced skips ≤ **2 per participant-hour after the first minute** (path underruns are the jitter buffer's; device xruns are the speaker ring's and are reported separately) | the mixer's and the device's counters, via the probe (§2) and the client log |
+| 4 | Audio stays clean | **audible dropouts ≤ 2 per participant-hour after the first minute** (the wired bound, below). The **raw path underruns** counter and forced skips are kept as **diagnostics** with the old ≤ 2/participant-hour target marked "raw" — PLC conceals most raw underruns, so they are reported, not gated | the audible-dropout detector on the sink-monitor capture (§4), plus the mixer's and the device's counters via the probe (§2) and the client log |
 | 4a | App-side latency, **measured** | `mouth_to_ear_ms` **p95 ≤ 250 ms**, with its stage breakdown (arrival → jitter → resampler → mixer → device ring). The **sink latency from `pactl` is reported separately** and never added into the app number — it is the host's leg, not ours | the client's `audio path` line (§2) and `pactl`, sampled during the run |
-| 4b | Ear test on a **native Windows audio device** | **UNVERIFIED** — no venue on this host; whatever the app-side 4a says, the ear cannot be taken here, and the residual delay here is WSLg's RDP leg, not the app's | `audio-listening-checklist.md` §3a, by ear |
+| 4b | Ear test on a **native Windows audio device** | **UNVERIFIED** — no venue on this host; whatever the app-side 4a says, the ear cannot be taken here, and the residual delay is host-side (PulseAudio's sink buffer plus the untraced WSLg/RDP transport), **unattributed in split**, not the app's | `audio-listening-checklist.md` §3a, by ear |
 | 5 | Nothing grows without bound | queues bounded (mixer `dropped`/`starved` flat after the fill phase); log size bounded; GPU memory bounded | the probe's `media` block, the log file's size, and `VmRSS` as the proxy on a software renderer (§5) |
 | 6 | The run was a run | no sleep, no clock jump, nothing else on the machine | the validity gate in §4 — a violated gate marks the run **INVALID** and no verdict is given |
 
@@ -30,10 +30,41 @@ usually fails first, and criterion 4 is the one that fails *quietly*.
 Criterion 4's latency is split deliberately: **4a** is what the app's own code
 does from RTP arrival to the device ring, and **4b** is the ear on a machine with
 a real speaker. They are not the same test and must not be merged — on this host
-4a can pass while 4b cannot even be run, because the ~0.8 s the ear hears sits in
-WSLg's RDP audio leg, which the app neither owns nor can measure from inside
-(pactl reports that leg separately, as §2 and the `audio path` line's `device_ms`
-and `sink` siblings do).
+4a can pass while 4b cannot even be run, because the host-side residual the ear
+hears (≈0.6–1.0 s, and it moves with the Pulse sink request) sits outside the app,
+which neither owns nor can measure from inside. `pactl` reports the sink's own leg
+separately (§2), but the split between PulseAudio's buffer and the WSLg/RDP
+transport is **unattributed** — the earlier "~0.8 s is WSLg's RDP leg" reading is
+withdrawn ([`perf/desktop-budgets.md`](perf/desktop-budgets.md) §"The ear
+re-test").
+
+## 3a. The two audio counters, defined
+
+Criterion 4 gates **audible dropouts**; the raw underrun counter stays a
+diagnostic. The two are different measurements and must not be conflated:
+
+- **Raw path underruns** — the jitter buffer asked for a block it did not have.
+  This is the client log's `path_underruns` (and the probe's per-slot audio
+  object). PLC conceals a short loss, so the ear often hears nothing: on this host
+  the sweep measured **615–2280 raw underruns/h** while the operator heard clean
+  audio at 6–15 per five minutes. The old ≤ 2/participant-hour-after-minute-1
+  target is kept **and marked "raw"**: it is reported, not used as the wired bar.
+- **Audible dropouts** — a **silence gap or discontinuity longer than 10 ms**
+  inside the continuous test signal, found on the **sink-monitor capture** by
+  `scripts/audio-dropout-scan.py` (a run of samples below the signal's own floor,
+  or a sample-to-sample step above the click threshold, each ≥ 10 ms after
+  merging). Reported **per hour after minute 1**; the proposed acceptance bound is
+  **≤ 2 audible dropouts/hour**. The 10 ms threshold is deliberate: one 20 ms
+  Opus packet concealed by PLC is under the ear's notice, and anything that
+  survives PLC shows up here as a gap or a click.
+- **The click test** — the **largest sample-to-sample step in the capture**,
+  against a stated threshold of **25 % of full scale** (`32767 * 0.25 = 8191` on
+  s16). A clean marker is a 1 kHz burst at 0.5 FS, whose own largest step is
+  ~`2π·1000/48000·16383 ≈ 2144` (< the threshold), so a passing capture has
+  margin; a failed fade at **stream start, device start, or after a resync** is a
+  full-scale discontinuity and trips it. Both `scripts/audio-dropout-scan.py`
+  (continuous signals) and `scripts/audio-latency-run.sh analyze` (marker drills)
+  print it, so the same threshold covers both.
 
 ## 1. The run
 
@@ -143,11 +174,11 @@ Honesty about the instrument, before the numbers:
   `~/.../client.log` (or wherever stderr was sent) at the start, middle and end.
   A client that logs per frame would show it here and nowhere else; a bounded one
   grows in steps (joins, errors) and not linearly.
-- **Audio glitches are counted, not heard.** Underruns and forced skips are
-  counters; whether a glitch is *audible* is
-  [`audio-listening-checklist.md`](audio-listening-checklist.md), which is a
-  separate, short, by-ear check. Do not claim 4 from counters alone if the run
-  also has to sound right.
+- **Audio glitches are counted, and the audible ones are detected on the capture.**
+  Raw underruns and forced skips are counters; the wired half of criterion 4 is
+  the **audible-dropout detector** on the sink-monitor capture (§3a), and the ear
+  is still [`audio-listening-checklist.md`](audio-listening-checklist.md). Do not
+  claim 4 from counters alone if the run also has to sound right.
 - **"No session loss" is two-sided.** The client's exit code and log say the
   client kept its seat; `zoomd`'s log says the server never lost it. Both are
   read, because a client that reconnects silently would pass a one-sided check.
@@ -182,7 +213,7 @@ publishers / participants:      run seconds:      exit code:
 validity: gaps ___  clock jumps ___  competing processes ___
 RSS: first __ MiB  last __ MiB  peak __ MiB   last-half slope __ MB/h   verdict:
 CPU: mean __ cores  p95 __  peak __  first 5 min __  last 5 min __  stalls __
-audio: underruns ___  forced skips ___  per participant-hour ___  latency __ ms
+audio: audible dropouts/h ___ (bound ≤2)  raw underruns/h ___  forced skips/h ___  latency __ ms
 queues: dropped ___  starved ___  (flat? y/n)     log size: __ -> __ -> __
 sessions: reconnects ___   keyframe_requests ___   frozen_frames (max slot) ___
 anything that felt wrong:
