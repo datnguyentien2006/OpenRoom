@@ -14,7 +14,7 @@ use std::net::UdpSocket;
 use std::time::{Duration, Instant};
 
 use str0m::format::Codec;
-use str0m::media::{Direction, MediaKind, Mid};
+use str0m::media::{Direction, MediaKind, Mid, Rid, Simulcast, SimulcastLayer};
 use str0m::net::{Protocol, Receive};
 use str0m::{Candidate, Event, Input, Output, Rtc};
 use zoom_media::{Config, MediaHandle, Role};
@@ -30,32 +30,104 @@ struct Peer {
     own_audio: Option<Mid>,
     /// Our own video m-line, same slot model.
     own_video: Option<Mid>,
+    /// The simulcast rids this peer writes video on, when it offered simulcast.
+    /// Empty for a plain publisher, which is never video-forwarded (no rid).
+    own_rids: Vec<Rid>,
     audio_frames_in: u64,
     video_frames_in: u64,
     written: u64,
     connected: bool,
+    /// Every video and audio mid this peer offered. The SFU binds a subscriber's
+    /// wanted list to these m-lines, but the order the browser-shaped offer
+    /// serialises them in is not the order `add_media` was called, so receive
+    /// accounting classifies by membership rather than by "the first slot".
+    video_mids: Vec<Mid>,
+    audio_mids: Vec<Mid>,
 }
 
 impl Peer {
     /// Offer [Video, Audio] (the shape every participant offers) and complete
     /// signalling directly against the media thread — no HTTP in these tests.
     async fn connect(handle: &MediaHandle, label: &str, role: Role, wanted: Vec<String>) -> Peer {
-        let sock = UdpSocket::bind("127.0.0.1:0").expect("bind loopback");
+        Peer::connect_with(handle, label, role, wanted, false, 1).await
+    }
+
+    /// The same offer, optionally with two simulcast video rids (`q`, `h` — the
+    /// names `zoom-media`'s policy selects by) and `slots` video/audio m-lines.
+    /// A simulcast publisher is what a subscriber's video route forwards, so a
+    /// test that needs video to move at all needs that shape; a subscriber that
+    /// wants N publishers must offer N video and N audio m-lines, because the
+    /// SFU binds the wanted list to the offer positionally.
+    async fn connect_with(
+        handle: &MediaHandle,
+        label: &str,
+        role: Role,
+        wanted: Vec<String>,
+        simulcast: bool,
+        slots: usize,
+    ) -> Peer {
+        // 8 MB receive buffer, the size `spikes/s6-load` sets: a default 200 KB
+        // drops a forwarded video burst in the kernel, which reads as loss the
+        // SFU did not cause.
+        let raw = socket2::Socket::new(
+            socket2::Domain::IPV4,
+            socket2::Type::DGRAM,
+            Some(socket2::Protocol::UDP),
+        )
+        .expect("socket");
+        raw.set_recv_buffer_size(8 * 1024 * 1024).expect("rcvbuf");
+        raw.bind(
+            &"127.0.0.1:0"
+                .parse::<std::net::SocketAddr>()
+                .unwrap()
+                .into(),
+        )
+        .expect("bind loopback");
+        let sock: UdpSocket = raw.into();
         let local = sock.local_addr().unwrap();
 
         let mut rtc = Rtc::builder().build();
         let cand = Candidate::host(local, "udp").expect("host candidate");
         rtc.add_local_candidate(cand);
 
+        // A subscriber receives; only a publisher sends. Offering RecvOnly for a
+        // subscriber is the shape a browser and the s6-load harness both use.
+        let dir = if role == Role::Sub {
+            Direction::RecvOnly
+        } else {
+            Direction::SendRecv
+        };
         let mut change = rtc.sdp_api();
         let mut own_audio = None;
         let mut own_video = None;
+        let mut own_rids: Vec<Rid> = Vec::new();
+        let mut video_mids: Vec<Mid> = Vec::new();
+        let mut audio_mids: Vec<Mid> = Vec::new();
         for kind in [MediaKind::Video, MediaKind::Audio] {
-            let mid = change.add_media(kind, Direction::SendRecv, None, None, None);
-            if kind.is_audio() {
-                own_audio = Some(mid);
-            } else {
-                own_video = Some(mid);
+            for slot in 0..slots {
+                let sim = if simulcast && kind.is_video() && slot == 0 {
+                    let mut s = Simulcast::new();
+                    s.add_send_layer(SimulcastLayer::new("q"));
+                    s.add_send_layer(SimulcastLayer::new("h"));
+                    Some(s)
+                } else {
+                    None
+                };
+                let mid = change.add_media(kind, dir, None, None, sim);
+                if kind.is_audio() {
+                    own_audio.get_or_insert(mid);
+                    audio_mids.push(mid);
+                } else {
+                    own_video.get_or_insert(mid);
+                    video_mids.push(mid);
+                    if simulcast && own_rids.is_empty() {
+                        // Both advertised rids; the room's policy picks one per
+                        // receiver (a small room promotes every stream to `h`),
+                        // so the publisher writes on both.
+                        own_rids.push(Rid::from("q"));
+                        own_rids.push(Rid::from("h"));
+                    }
+                }
             }
         }
         let (offer, pending) = change.apply().expect("offer changes");
@@ -74,10 +146,13 @@ impl Peer {
             label: label.to_string(),
             own_audio,
             own_video,
+            own_rids,
             audio_frames_in: 0,
             video_frames_in: 0,
             written: 0,
             connected: false,
+            video_mids,
+            audio_mids,
         }
     }
 
@@ -86,20 +161,22 @@ impl Peer {
     fn pump(&mut self) -> bool {
         let mut buf = vec![0u8; 2048];
         let _ = self.sock.set_read_timeout(Some(Duration::from_millis(1)));
-        if let Ok((n, source)) = self.sock.recv_from(&mut buf)
-            && let Ok(contents) = buf[..n].try_into()
-        {
-            let input = Input::Receive(
-                Instant::now(),
-                Receive {
-                    proto: Protocol::Udp,
-                    source,
-                    destination: self.sock.local_addr().unwrap(),
-                    contents,
-                },
-            );
-            if self.rtc.handle_input(input).is_err() {
-                return false;
+        // Drain everything queued, not one datagram: a burst left in the kernel
+        // buffer is a burst str0m cannot depayload until the next tick, and a
+        // video access unit split across packets is dropped whole if its tail is
+        // still in the socket. `spikes/s6-load`'s Leg::pump does the same.
+        while let Ok((n, source)) = self.sock.recv_from(&mut buf) {
+            if let Ok(contents) = buf[..n].try_into() {
+                let input = Input::Receive(
+                    Instant::now(),
+                    Receive {
+                        proto: Protocol::Udp,
+                        source,
+                        destination: self.sock.local_addr().unwrap(),
+                        contents,
+                    },
+                );
+                let _ = self.rtc.handle_input(input);
             }
         }
         if self
@@ -109,24 +186,47 @@ impl Peer {
         {
             return false;
         }
-        loop {
-            match self.rtc.poll_output() {
-                Ok(Output::Timeout(_)) => break,
-                Ok(Output::Transmit(t)) => {
-                    let _ = self.sock.send_to(&t.contents, t.destination);
-                }
-                Ok(Output::Event(e)) => match e {
-                    Event::MediaData(d) => {
-                        if Some(d.mid) == self.own_audio {
-                            self.audio_frames_in += 1;
-                        } else if Some(d.mid) == self.own_video {
-                            self.video_frames_in += 1;
+        // str0m payloads at most one queued access unit per media per
+        // `Input::Timeout`, then reports a deadline already in the past while it
+        // still has work queued. Draining that backlog needs repeated clock
+        // ticks, not one — `spikes/s6-load`'s Leg::pump does the same, and
+        // without it a two-rid video publisher flushes only half its frames.
+        for _ in 0..64 {
+            let mut more = false;
+            loop {
+                match self.rtc.poll_output() {
+                    Ok(Output::Timeout(t)) => {
+                        if t <= Instant::now() {
+                            more = true;
                         }
+                        break;
                     }
-                    Event::Connected => self.connected = true,
-                    _ => {}
-                },
-                Err(_) => return false,
+                    Ok(Output::Transmit(t)) => {
+                        let _ = self.sock.send_to(&t.contents, t.destination);
+                    }
+                    Ok(Output::Event(e)) => match e {
+                        Event::MediaData(d) => {
+                            if self.audio_mids.contains(&d.mid) {
+                                self.audio_frames_in += 1;
+                            } else if self.video_mids.contains(&d.mid) {
+                                self.video_frames_in += 1;
+                            }
+                        }
+                        Event::Connected => self.connected = true,
+                        _ => {}
+                    },
+                    Err(_) => return false,
+                }
+            }
+            if !more {
+                break;
+            }
+            if self
+                .rtc
+                .handle_input(Input::Timeout(Instant::now()))
+                .is_err()
+            {
+                return false;
             }
         }
         true
@@ -151,6 +251,39 @@ impl Peer {
         {
             self.written += 1;
         }
+    }
+
+    /// Write one Annex-B H.264 access unit into our sending video mid, on every
+    /// advertised simulcast rid. `keyframe` writes NAL type 5 (IDR), which is
+    /// what clears a subscriber route's initial keyframe gate. Returns whether
+    /// at least one rid accepted the write.
+    fn write_video(&mut self, seq: u64, keyframe: bool, started: Instant) -> bool {
+        let Some(mid) = self.own_video else {
+            return false;
+        };
+        let rids = self.own_rids.clone();
+        let mut wrote = false;
+        for rid in rids {
+            let Some(w) = self.rtc.writer(mid) else {
+                continue;
+            };
+            let Some(pt) = w
+                .payload_params()
+                .find(|p| p.spec().codec == Codec::H264)
+                .map(|p| p.pt())
+            else {
+                continue;
+            };
+            let writer = w.rid(rid);
+            let data = h264_frame(seq, 1200, keyframe);
+            if writer
+                .write(pt, Instant::now(), started.elapsed().into(), data)
+                .is_ok()
+            {
+                wrote = true;
+            }
+        }
+        wrote
     }
 
     /// Write arbitrary bytes into our sending audio mid. Opus has no NAL
@@ -189,6 +322,34 @@ impl Peer {
         w.write(pt, Instant::now(), started.elapsed().into(), data)
             .is_ok()
     }
+}
+
+/// One Annex-B H.264 access unit of roughly `target_bytes`. A keyframe carries
+/// the SPS and PPS before the IDR, and the filler never emits a zero byte — the
+/// `0x000001` start-code pattern inside random filler splits the access unit on
+/// a bogus NAL that str0m rejects. Mirrors `spikes/s6-load`'s `h264_frame`, which
+/// is the shape the SFU's own load test proves is forwardable.
+fn h264_frame(seq: u64, target_bytes: usize, keyframe: bool) -> Vec<u8> {
+    const SPS: &[u8] = &[
+        0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xc0, 0x1f, 0x1a, 0x32, 0x35, 0x01, 0x40, 0x7a, 0x40,
+        0x3c, 0x22, 0x11, 0xa8,
+    ];
+    const PPS: &[u8] = &[0x00, 0x00, 0x00, 0x01, 0x68, 0x1a, 0x34, 0xe3, 0xc8];
+    let mut v = Vec::with_capacity(target_bytes + 32);
+    if keyframe {
+        v.extend_from_slice(SPS);
+        v.extend_from_slice(PPS);
+    }
+    v.extend_from_slice(&[0x00, 0x00, 0x00, 0x01]);
+    v.push(if keyframe { 0x65 } else { 0x41 });
+    let mut seed = seq ^ if keyframe { 0xdead_beef } else { 0 };
+    while v.len() < target_bytes {
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        v.push(((seed >> 33) as u8) | 1);
+    }
+    v
 }
 
 /// Free loopback port for the SFU socket. Probe-bind, then hand the port on.
@@ -762,5 +923,165 @@ async fn a_subscriber_offer_that_does_not_match_its_wanted_list_is_refused() {
         handle.stats().receiver_streams,
         0,
         "a refused offer left a session behind"
+    );
+}
+
+/// Drive the peers on a fixed media cadence, the way `spikes/s6-load` does:
+/// video at 30 fps on the `vid` peer (both simulcast rids) and audio at 50 pps
+/// on the two publishers, with the schedule — not a sleep — deciding the rate.
+/// Writing far faster than the media clock does not make the SFU forward more:
+/// str0m paces the m-line, so an over-driven publisher only fills and drops its
+/// own queue. `extra` runs once per turn after the baseline writes, which is
+/// where the flood lives. Peers are pumped after writing.
+fn drive_cadence(
+    peers: &mut [Peer],
+    dur: Duration,
+    started: Instant,
+    mut seq: u64,
+    mut extra: impl FnMut(&mut [Peer], &mut u64),
+) -> u64 {
+    let video_period = Duration::from_millis(33);
+    let audio_period = Duration::from_millis(20);
+    let mut next_video = Instant::now();
+    let mut next_audio = Instant::now();
+    let until = Instant::now() + dur;
+    while Instant::now() < until {
+        let now = Instant::now();
+        if now >= next_video {
+            let _ = peers[0].write_video(seq, true, started);
+            seq += 1;
+            next_video = (next_video + video_period).max(now);
+        }
+        if now >= next_audio {
+            for p in peers.iter_mut().take(2) {
+                p.write_audio(seq, started);
+            }
+            seq += 1;
+            next_audio = (next_audio + audio_period).max(now);
+        }
+        extra(peers, &mut seq);
+        for p in peers.iter_mut() {
+            let _ = p.pump();
+        }
+    }
+    seq
+}
+
+/// Item 1c: the audio-first ordering and the ~2 ms receive deadline must not let
+/// one publisher starve another. A publisher floods audio — a high rate of Opus
+/// access units plus raw datagrams the SFU must reject — while a second
+/// publisher's video keeps being forwarded to a common subscriber.
+///
+/// Two properties are proved. (1) The flood does not stop the video: the SFU
+/// keeps forwarding the video publisher's frames and the subscriber keeps
+/// receiving them across the flood window, so audio-first is not "audio-only".
+/// (2) A flood is bounded per loop pass: `max_batch` — the most datagrams drained
+/// in one pass — never exceeds the media loop's 512 cap, so no pass can be
+/// monopolised by the flood and the poll cadence stays off the packet rate. The
+/// flood's own session must also survive inside its budget.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_audio_flood_does_not_starve_another_publishers_video() {
+    str0m::crypto::from_feature_flags().install_process_default();
+    let started = Instant::now();
+    let (handle, port) = spawn_sfu_with(Config {
+        rank_period: Duration::from_secs(3600),
+        // Generous budget: the malformed share is small and the point is that a
+        // flood does not take the session down, not that it is disciplined.
+        parse_error_limit: 400,
+        ..Config::default()
+    });
+
+    let mut peers = vec![
+        Peer::connect_with(&handle, "vid", Role::Pub, vec![], true, 1).await,
+        Peer::connect(&handle, "flood", Role::Pub, vec![]).await,
+        Peer::connect_with(
+            &handle,
+            "s1",
+            Role::Sub,
+            vec!["vid".into(), "flood".into()],
+            false,
+            2,
+        )
+        .await,
+    ];
+    wait_connected(&mut peers, Duration::from_secs(10));
+
+    // Warm-up: let the subscriber's video route clear its keyframe gate. The
+    // loop stops as soon as frames land, so the flood window is not padded with
+    // time the route spent stalled.
+    let warm_deadline = Instant::now() + Duration::from_secs(4);
+    let mut seq = 0u64;
+    while peers[2].video_frames_in < 5 && Instant::now() < warm_deadline {
+        seq = drive_cadence(
+            &mut peers,
+            Duration::from_millis(100),
+            started,
+            seq,
+            |_, _| {},
+        );
+    }
+    let video_before = peers[2].video_frames_in;
+    let sent_before: u64 = handle.stats().per_sub.iter().map(|x| x.sent_frames).sum();
+    assert!(
+        video_before >= 5,
+        "video never flowed ({video_before} frames); the flood test needs a live route"
+    );
+
+    // The flood: the second publisher sends a burst of audio AUs and raw
+    // datagrams every turn while the video publisher keeps its 30 fps cadence.
+    // Two seconds, then a short drain for the last in-flight frames.
+    let garbage = [0x80u8; 300];
+    seq = drive_cadence(
+        &mut peers,
+        Duration::from_millis(2000),
+        started,
+        seq,
+        |peers, seq| {
+            for _ in 0..24 {
+                peers[1].write_audio(*seq, started);
+                *seq += 1;
+            }
+            // Not RTP, not STUN, not DTLS: the SFU must reject and move on.
+            for _ in 0..400 {
+                let _ = peers[1].sock.send_to(&garbage, format!("127.0.0.1:{port}"));
+            }
+        },
+    );
+    drive_cadence(
+        &mut peers,
+        Duration::from_millis(600),
+        started,
+        seq,
+        |_, _| {},
+    );
+
+    let video_during = peers[2].video_frames_in - video_before;
+    let stats = handle.stats();
+    let sent_during: u64 = stats.per_sub.iter().map(|x| x.sent_frames).sum::<u64>() - sent_before;
+    assert!(
+        video_during > 20,
+        "the audio flood starved the other publisher's video: {video_during} frames through it"
+    );
+    assert!(
+        sent_during > 20,
+        "the SFU stopped forwarding the video publisher ({sent_during} frames forwarded)"
+    );
+    assert_eq!(
+        stats.publishers, 2,
+        "the flood took a session down (parse_error_disconnects {})",
+        stats.parse_error_disconnects
+    );
+    assert_eq!(
+        stats.parse_error_disconnects, 0,
+        "a session inside its budget was disconnected by the flood"
+    );
+    assert!(
+        stats.max_batch <= 512,
+        "a single loop pass drained {} datagrams, over the 512 cap",
+        stats.max_batch
+    );
+    assert!(
+        peers[1].written > 0,
+        "the flooder never wrote anything, so nothing was exercised"
     );
 }
