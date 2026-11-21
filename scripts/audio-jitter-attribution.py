@@ -102,7 +102,7 @@ def main() -> int:
               "no 'sfu audio residence' line in the zoomd log")
     if arr:
         print(f"  client inter-arrival dev.      {med(j50):7.2f} {med(j95):8.2f} "
-              f"{med(j99):8.2f}   client 'audio path' jitter_*_ms, median over {len(arr)} min")
+              f"{med(j99):8.2f}   client 'audio path' jitter_*_ms, median over {len(arr)} per-minute lines")
         print(f"  client arrival delay (queue)   {med(arr):7.2f} {max(arr):8.2f} "
               f"{'':>8}   client arrival_delay_ms, median/max")
     else:
