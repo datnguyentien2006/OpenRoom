@@ -154,3 +154,17 @@ not own are read together. Analysis:
 | `audio-jitter-synthetic-prefix-2026-11-21.txt` | **The before.** 20 synthetic publishers on an instrumentation-only build: SFU residence **92.8 ms p50**, of which 45.4 ms is before `str0m`. |
 | `audio-jitter-synthetic-2026-11-21T16-44-49.txt` | **The after.** The same case once audio is forwarded before video: residence **16.1 ms p50**, client inter-arrival deviation 7.6 ms p50. |
 | `audio-jitter-chrome-win-2026-11-21T16-48-55.txt` | **The browser leg.** One Windows-Chrome publisher: SFU residence 24.0 ms p50, the client's arrival queue **146 ms p50** — the large term is the browser-plus-forwarding leg, not the SFU. |
+
+## The audio mix drill (M2): `audio-mix-*`
+
+`audio-mix-<stamp>.txt` is one run of `scripts/audio-mix-drill.sh` (20 synthetic
+publishers, 30 minutes, loopback): the client's once-a-minute device counters as a
+per-minute table and xrun histogram, then `scripts/audio-dropout-scan.py`'s
+audible-dropout rate and click test on the sink-monitor capture taken beside it.
+Analysis: [`../desktop-budgets.md`](../desktop-budgets.md#the-mix-drill-device-xruns-and-audible-dropouts).
+
+| File | What it is |
+|---|---|
+| `audio-mix-2026-11-21T17-43-27.txt` | **MISS.** device xruns 1601/h (a one-minute host stall holds 695 of them), audible dropouts 364/h, click 108.3 % FS. |
+| `audio-mix-2026-11-21T18-16-04.txt` | **No capture** (the drill started `parec` before its log dir existed; fixed in `65422d4`). Device xruns 200.7/h, path underruns median 18 per participant — the healthy mode. |
+| `audio-mix-2026-11-21T18-47-48.txt` | **MISS, clean capture.** Device xruns 219.3/h but a shallow buffer (held p90 52 ms) starves: audible dropouts 187/h, click 70.9 % FS. The other side of the bistable buffer. |

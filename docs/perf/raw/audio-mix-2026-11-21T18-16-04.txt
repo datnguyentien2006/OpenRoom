@@ -1,0 +1,42 @@
+audio mix drill: window 1800s, 20 synthetic publishers, room loopback
+commit=7d65b8e  2026-11-21T11:16:04Z
+per-minute (deltas; minute 1 is the warm-up, excluded from the rates):
+  min  device_  catchup  resyncs   capped  dropped    xruns   errors  ring_dr
+    1    -14.7       18        0        0        0        2        0        0
+    2     -4.0       11        0        0        0        3        0        0
+    3    -17.3        8        0        0        0        2        0        0
+    4     18.6        7        0        0        0        2        0        0
+    5      9.4       13        0        0        0        3        0        0
+    6     10.6       18        0        0        0        5        0        0
+    7     -5.3       19        0        0        0        4        0        0
+    8    -14.7       11        0        0        0        1        0        0
+    9      1.4       13        0        0        0        6        0        0
+   10     -8.0       11        0        0        0        2        0        0
+   11      0.0       10        0        0        0        6        0        0
+   12      8.0        8        0        0        0        3        0        0
+   13     17.3        9        0        0        0        4        0        0
+   14     -4.0       10        0        0        0        5        0        0
+   15      1.3       13        0        0        0        5        0        0
+   16     -4.0        7        0        0        0        4        0        0
+   17    -12.0       10        0        0        0        6        0        0
+   18      8.0        5        0        0        0        4        0        0
+   19    -10.6       14        0        0        0        5        0        0
+   20      6.6        9        0        0        0        2        0        0
+   21      8.0        8        0        0        0        1        0        0
+   22     16.0       14        0        0        0        2        0        0
+   23    -26.6       10        0        0        0        2        0        0
+   24      5.3       10        0        0        0        4        0        0
+   25     25.3       10        0        0        0        2        0        0
+   26    -12.0       10        0        0        0        4        0        0
+   27     -5.3        6        0        0        0        3        0        0
+   28    -24.0        7        0        0        0        2        0        0
+   29     26.7       11        0        0        0        3        0        0
+
+device xruns: 97 over 29 min after the first minute = 200.7/hour
+backend I/O errors: 0 (0.0/hour)
+per-minute xrun histogram (xruns -> minutes): 1->2, 2->9, 3->5, 4->6, 5->4, 6->3
+path underruns 9 (18.6/hour), forced skips 0 (0.0/hour)
+acceptance (raw, <=2/h after minute 1 for both): MISS
+
+--- audible-dropout scan of the sink-monitor capture ---
+no sink-monitor capture at /tmp/zr-meeting/mix-capture.raw (the run did not capture the device)
