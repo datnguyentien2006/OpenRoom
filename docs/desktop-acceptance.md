@@ -18,12 +18,22 @@ says which parts of the milestone this blocks.
 | 1 | No crash and no session loss | zero | the client's exit code, its log, and the plugin's own socket state; the run is only valid if the process is still the one that started |
 | 2 | RSS does not climb | slope over the **last half** ≤ **1 MB/h**, after the fill phase | the sampled `VmRSS` series (§3), fit by least squares over the last half only |
 | 3 | CPU is stable | no upward trend; the last five minutes within the first five minutes' p95 | the same series, `utime + stime` per sample |
-| 4 | Audio stays clean | underruns + forced skips ≤ **2 per participant-hour after the first minute**, and output latency inside the mixer's bound | the mixer's and the device's counters, via the probe (§2) and the client log |
+| 4 | Audio stays clean | **path underruns** + forced skips ≤ **2 per participant-hour after the first minute** (path underruns are the jitter buffer's; device xruns are the speaker ring's and are reported separately) | the mixer's and the device's counters, via the probe (§2) and the client log |
+| 4a | App-side latency, **measured** | `mouth_to_ear_ms` **p95 ≤ 250 ms**, with its stage breakdown (arrival → jitter → resampler → mixer → device ring). The **sink latency from `pactl` is reported separately** and never added into the app number — it is the host's leg, not ours | the client's `audio path` line (§2) and `pactl`, sampled during the run |
+| 4b | Ear test on a **native Windows audio device** | **UNVERIFIED** — no venue on this host; whatever the app-side 4a says, the ear cannot be taken here, and the residual delay here is WSLg's RDP leg, not the app's | `audio-listening-checklist.md` §3a, by ear |
 | 5 | Nothing grows without bound | queues bounded (mixer `dropped`/`starved` flat after the fill phase); log size bounded; GPU memory bounded | the probe's `media` block, the log file's size, and `VmRSS` as the proxy on a software renderer (§5) |
 | 6 | The run was a run | no sleep, no clock jump, nothing else on the machine | the validity gate in §4 — a violated gate marks the run **INVALID** and no verdict is given |
 
 Criteria 2, 3 and 5 are the ones that need hours. Criterion 1 is the one that
 usually fails first, and criterion 4 is the one that fails *quietly*.
+
+Criterion 4's latency is split deliberately: **4a** is what the app's own code
+does from RTP arrival to the device ring, and **4b** is the ear on a machine with
+a real speaker. They are not the same test and must not be merged — on this host
+4a can pass while 4b cannot even be run, because the ~0.8 s the ear hears sits in
+WSLg's RDP audio leg, which the app neither owns nor can measure from inside
+(pactl reports that leg separately, as §2 and the `audio path` line's `device_ms`
+and `sink` siblings do).
 
 ## 1. The run
 

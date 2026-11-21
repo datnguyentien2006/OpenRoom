@@ -145,12 +145,20 @@ ZR_SERVER=http://127.0.0.1:8080 ZR_ROOM=<the room id> ZR_NAME=Listen \
 | 6 | **Speak in bursts**: count for ten seconds, then go **silent for ten seconds**, then count again. Do this at least **six times** over two minutes | The **first syllable after each silence** is clean and prompt — not clipped, and not buzzy, choppy or "robotic" for its first second. The gap between your mouth and the speaker does not widen from one burst to the next. |
 | 7 | Watch and listen across the whole window | No clicks, no crackle at the start of playback, no buzz, no drift from speech to robotic. A repeating buzz, or a delay that grows, is a failure — note whether it is worst right after a silence. |
 
-**Acceptance, written down:** with headphones, counting aloud in ten-second bursts
-over two minutes, the delay is **≤ 0.5 s** and the first syllable after each
-silence is **clean with no buzz**. This is exactly the test the earlier listening
-pass failed — the voice arrived five to six *minutes* late and buzzy — so it is
-the test that has to pass now. Speak before you trust a green log line: the
-numbers below are the wire's, this is the ear's.
+**Acceptance, written down.** Two tests, not one:
+
+- **(a) app-side latency, measured** — the client's `mouth_to_ear_ms` **p95 ≤ 250 ms**,
+  read off its own once-a-minute `audio path` line with its stage breakdown. The
+  **sink latency from `pactl` is reported separately** and is *not* part of this
+  number (it is WSLg's RDP leg, not the client's).
+- **(b) ear test, native Windows audio device** — with headphones, counting aloud
+  in ten-second bursts over two minutes, the delay is **≤ 0.5 s** and the first
+  syllable after each silence is **clean with no buzz**. **UNVERIFIED on this
+  host**: it has no native audio device, and the residual here is WSLg's RDP leg.
+  This is exactly the test the earlier listening pass failed — the voice arrived
+  five to six *minutes* late and buzzy — so it is the test that has to pass, but
+  it can only be judged on a machine with a real speaker. Speak before you trust
+  a green log line: the numbers are the wire's, this is the ear's.
 
 The same traffic, without a microphone, is what `scripts/audio-latency-real.ps1`
 drives (the drill is `web/e2e/audio-latency.spec.ts`, opt-in under `ZR_LATENCY=1`):
