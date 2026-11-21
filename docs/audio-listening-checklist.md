@@ -94,6 +94,23 @@ What the numbers mean, so a wrong one is recognisable:
 - **cpu** is the whole process, and should be well under one core: this is a sum
   of 20 preallocated queues, not 20 decodes.
 
+**The `tone` start-up I/O errors, explained.** `$BIN tone 2` raises about 38
+`snd_pcm_avail_delay` `I/O error (5)` lines at stream start and none afterwards;
+`$BIN mix` raises none. That is the ALSA `pulse` plugin, not the client: cpal
+starts the stream and the plugin polls the sink before PulseAudio has moved it to
+RUNNING, so the first few polls return `EIO` and ALSA's recover path re-arms the
+stream. It is now handled as what it is — non-fatal, counted, the first line then
+a rate-limited one per 10 s — so the `backend errors` count above *includes* them
+and a real fault is still distinguishable. Reproduce: `$BIN tone 2` and read the
+`device underruns ... backend errors N` line; re-run `$BIN mix 1` and see it
+stay at the mixer's own clean number.
+
+**The device's backlog is bounded now.** The example still reports a ~160 ms ring,
+but the client's audio path caps the device ring at the pacer's 80 ms and the
+jitter buffer at 120 ms, so the mouth-to-ear budget is ~200 ms and a queue that
+grows past it resyncs instead of accumulating. The real client's own numbers come
+from `scripts/audio-latency-run.sh` and its once-a-minute `audio path` log lines.
+
 ## 3. The real path: a real publisher, out of the native client's speaker
 
 The drill proves the device. This proves the product path — network, jitter
@@ -123,9 +140,22 @@ ZR_SERVER=http://127.0.0.1:8080 ZR_ROOM=<the room id> ZR_NAME=Listen \
 | # | Do | Expect |
 |---|---|---|
 | 4 | Let the meeting screen come up | The Chrome tile appears as a live video tile; its log line says `audio output device opened` with the rate and channel count |
-| 5 | **Headphones on**, talk into the Windows microphone | Your voice comes out of the WSL client's speaker, roughly a third of a second behind the Windows window — audible delay, no echo (headphones), no robotic artefacts, no dropouts over a minute of continuous speech |
-| 6 | Stop talking for ten seconds, then talk again | The first syllable is not clipped and does not "pop" on; that is the jitter buffer and the mixer's silence handling |
-| 7 | Watch a full minute | No clicks, no buzzing, no drift from speech to robotic. A repeating buzz is the rail (`clipped` in the mixer counters) or a starved stream being repeated; note which. |
+| 5 | **Headphones on.** Watch a wall clock and **count aloud** — "one, two, three…" at a steady pace — for a full minute | Your own count comes back only a **fraction of a second** behind (well under half a second), at the same steady pace. It is not a word late, and it does not drift later as the minute goes on. |
+| 6 | **Speak in bursts**: count for ten seconds, then go **silent for ten seconds**, then count again. Do this at least **six times** over two minutes | The **first syllable after each silence** is clean and prompt — not clipped, and not buzzy, choppy or "robotic" for its first second. The gap between your mouth and the speaker does not widen from one burst to the next. |
+| 7 | Watch and listen across the whole window | No clicks, no crackle at the start of playback, no buzz, no drift from speech to robotic. A repeating buzz, or a delay that grows, is a failure — note whether it is worst right after a silence. |
+
+**Acceptance, written down:** with headphones, counting aloud in ten-second bursts
+over two minutes, the delay is **≤ 0.5 s** and the first syllable after each
+silence is **clean with no buzz**. This is exactly the test the earlier listening
+pass failed — the voice arrived five to six *minutes* late and buzzy — so it is
+the test that has to pass now. Speak before you trust a green log line: the
+numbers below are the wire's, this is the ear's.
+
+The same traffic, without a microphone, is what `scripts/audio-latency-run.sh`
+drives: a marker-chirp WAV as Chrome's fake microphone, captured off the sink
+monitor, with the residual `onset − k·15s` printed and its drift judged. The
+client's own once-a-minute `audio path` line carries `mouth_to_ear_ms`; on a
+passing run it sits in the tens of milliseconds and never trends upward.
 
 ### 3b. With the loopback harness (no microphone, no Chrome)
 
@@ -154,6 +184,7 @@ mix 10 min: underruns ___  starved ___  dropped ___  clipped ___
             output latency ___ ms      cpu ___ of one core
 tones audible in the mix (distinct?):    dropouts/buzz over 10 min:
 3a: tile live ___  log line ___  voice audible ___  delay (s) ___
+    bursts done (need 6): __   first syllable after silence clean:  y/n
     artefacts / clipping / drift:
 3b: tone audible for the full window:    x-runs heard as clicks:  y/n
 anything that felt wrong:

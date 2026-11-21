@@ -816,6 +816,46 @@ parallel decode — are M3 work with measured headroom, to be taken when the
 speaker view and the 30–40 participant range make them the bottleneck. No budget
 is relaxed.
 
+## The audio latency bound — the M2 listening defect
+
+The listening test on real hardware — [`../audio-listening-checklist.md`](../audio-listening-checklist.md)
+§3a — found what no synthetic test could: speech arrived **five to six minutes**
+late, distorted, choppy and buzzy, worst on the first syllable after a silence,
+against a claimed "200 ms per-stream bound". The cause was not the codec. It was a
+**queue that grew**: the receive loop produced one 20 ms block per network pass
+and the device ring accepted without bound, so a call with video produced several
+times real time and the excess accumulated as delay. The instrument that names it
+— the depth of every stage, per participant — is the once-a-minute `audio path`
+log line and the probe's `per_slot[].audio` object.
+
+| Measurement | Before (M2 listening test, real hardware) | After (virtual time, this tree) |
+|---|---|---|
+| Mouth-to-ear latency, speech in bursts | **5–6 minutes**, growing | reading run (290 s media): peak **100 ms**, p95 **40 ms** |
+| Three-hour soak | not measured | 10 875 s media: peak **140 ms**, p95 **100 ms** |
+| Bound on the path | none; "200 ms per stream" was per-buffer, not end to end | hard cap **200 ms**; jitter target ≤ 120 ms, device ring ≤ 80 ms, mixer ≤ 200 ms |
+| Queue growth | unbounded device ring | every stage bounded, drops counted, resync past the cap |
+| First syllable after a 10 s silence | buzzy, choppy | new-talkspurt reset; **no PLC** across the gap; 5 ms fade-in |
+| Concealment for one lost 20 ms packet | 120 ms (the output-buffer ceiling) | **60 ms cap**, one 20 ms packet per loss |
+| Virtual-time evidence | none — continuous audio, no latency assertion | max **and** p95 asserted, plus a 3-hour bursty soak and a fuzz |
+| Regression guard | none | `a_thousand_passes_a_second_produce_one_second_of_audio` (1 000 passes → 1 s) |
+
+The **before** column is the operator's ear, not a probe number: no instrumentation
+existed then. The **after** column is virtual time, where the whole path — reorder
+stage, Opus decoder, adaptive jitter buffer, resampler — is driven by fixed traffic
+(bursts over 2–30 s silences, timestamp jumps, loss, jitter, reordering,
+duplicates) on a fake clock, so it costs seconds and is reproducible. The **real**
+after-number is the operator's ear re-test and `scripts/audio-latency-run.sh`; both
+are **PENDING** and this table does not claim them.
+
+**Device underruns.** The earlier `mix` acceptance measured 3 device underruns in
+10 minutes, above the ≤ 2-per-hour-after-the-first-minute target. The producer's
+mutex ring was replaced by a **bounded lock-free SPSC** ring and the pacer primes
+two blocks before play, which is the plausible cause; whether it closes the
+underruns is for the next real `mix` run to say, not this table. The `tone` path's
+38 `snd_pcm_avail_delay` I/O errors are the ALSA `pulse` plugin's start-up
+transient — counted, logged the first time then rate-limited, never fatal — and are
+reproduced in the checklist's §2.
+
 ## Probe contract
 
 The app writes one JSON object when `ZR_BUDGET_PROBE` names a path:

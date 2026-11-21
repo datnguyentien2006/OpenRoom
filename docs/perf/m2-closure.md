@@ -9,13 +9,29 @@ measured numbers live in [`desktop-budgets.md`](desktop-budgets.md), the audio
 drill in [`../audio-listening-checklist.md`](../audio-listening-checklist.md),
 and the sources are the files each section names.
 
+> **Amendment — item 3's PASS was WITHDRAWN, and the audio path re-closed.**
+> The operator's own listening test on real hardware (Windows Chrome microphone
+> → `zoomd` in WSL → the native client in WSLg → a real device) heard the voice
+> **five to six minutes late, distorted, choppy and buzzy**, worst on the first
+> syllable after a silence — against a claimed "200 ms per-stream bound". The
+> synthetic device and mixer passed; the *real* path did not. The earlier
+> virtual-time PASS is therefore withdrawn as evidence for real traffic: the
+> interop test used **continuous fake audio** and the old virtual-time test had
+> **no silence, gap or timestamp jump** and asserted **no end-to-end latency**,
+> so neither could see the defect. The root cause was a queue, not a codec:
+> the receive loop produced one 20 ms block **per network pump pass**, and the
+> device ring accepted without bound, so a call with video produced several
+> times real time and the backlog grew into minutes. The path is re-closed in
+> [§3](#3-long-run-audio-item-3-re-closed) below, and the before/after numbers
+> are in [`desktop-budgets.md`](desktop-budgets.md) — "The audio latency bound".
+
 ## The gate list, and where each one landed
 
 | # | Gate item | Result | Evidence |
 |---|---|---|---|
 | 1 | Real-encoder interop: the native client ← a **real Chrome** publisher | **PASS** | §1 below |
 | 2 | Real audio through WSLg (cpal ALSA → PulseAudio) | **PASS, with one WSLg caveat** | §2 below |
-| 3 | Long-run audio: jitter buffer, drift, PLC, lip-sync (virtual time) | **PASS** | commit `61390a2`; the bounds are in the test |
+| 3 | Long-run audio: jitter buffer, drift, PLC, lip-sync (virtual time) | **PASS withdrawn; re-closed with the latency fix** | §3 below; the bounds are in the new tests |
 | 4 | `desktop-acceptance.md`, phone checklist, `windows.yml` | **written; accept run NOT DONE** | `../desktop-acceptance.md`, `../phone-test-checklist.md`, `../../.github/workflows/windows.yml` |
 | 5 | `cargo check --target x86_64-pc-windows-gnu` for the desktop crates | **PASS** (check only; no run) | §4 below |
 | 6 | The two report answers, and the throttle counters | **answered / implemented + tested** | §5 below |
@@ -77,14 +93,50 @@ the RDP transport, it self-clears once the stream is flowing, and the mix — th
 path the product uses — is clean. It is reported here because "works on my
 machine" is exactly what the operator cannot hear from the other side.
 
-## 3. Long-run audio (item 3)
+## 3. Long-run audio (item 3, re-closed)
 
-Committed as `61390a2` (adaptive jitter buffer, drift trim with the
-phase-carrying resampler, Opus PLC, RTCP lip-sync skew). The test runs the path
-in **virtual time** — a fake clock, no waiting — over a simulated three hours of
-±200 ppm drift with random loss and jitter, and the bounds are written in the
-test: underruns + forced skips ≤ 2 per participant-hour after the first minute,
-max latency inside the mixer bound, no unbounded queue growth.
+**The root cause, in three lines.** The receive loop woke on a datagram and, on
+every pass, decoded whatever had arrived and *pushed* it into the mixer and then
+the device ring; the device consumed one block per its own period and the ring
+had no ceiling, so a meeting with video — more than one packet per device period
+— produced several times real time and the excess accumulated as delay. A pump
+that outruns the speaker is not a fault until something downstream accepts
+without bound; the ring did. That is the minutes the operator heard, and it is
+the same defect the `pacing.rs` regression test states numerically: a thousand
+network passes in one second produced **20 s** of audio before, **1 s** after.
+
+**The fix, behaviour by behaviour.**
+
+| Required behaviour | Where |
+|---|---|
+| end-to-end latency has a hard cap; resync by **dropping to the target**, never by playing concealment | `pacing::AudioPacer` (cap `PaceConfig::cap_blocks = 4`, 80 ms at 20 ms); `JitterBuffer::resync` drops the queue to `target_frames` and cross-fades; audio is *pulled* one block per device block (`Pipeline::mix_block`), never pushed per packet |
+| an RTP timestamp gap (or marker) after silence is a **new talkspurt**: reset the play-out point, no PLC across long gaps (PLC for short losses, then past it) | `TALKSPURT_JUMP_MS = 200`; `AudioStream::accept → reset_timeline → JitterBuffer::discontinuity`; PLC bounded by `MAX_PLC_PACKETS = 3`, concealment by `MAX_CONCEAL_FRAMES = 60 ms`; `CONCEAL_FRAMES` is one 20 ms packet, not the buffer ceiling |
+| resampler ratio **clamped** (1000 ppm) and non-oscillating; outside the bounds, **resync** rather than chase | `JitterConfig::max_drift_ppm = 1000`, `RATIO_SLEW` + `DEPTH_GAIN` (a proportional term that stops the queue's random walk draining); `ratio_clamped` is reported; past `max_depth_frames` the buffer resyncs |
+| cross-fade after a resync; fade in at stream start and device start (the click/pop) | `JitterConfig::fade_frames = 240`; `device::FADE_FRAMES = 240` in the cpal callback |
+| Opus decoder state reset after a long gap | `AudioDecoder::reset` → `OpusPure::reset` (a fresh decoder), called by `reset_timeline` |
+| every queue bounded, every drop counted; the device ring lock-free | `device::Ring` (bounded SPSC, drops the oldest and counts); `pipeline::AudioView` names each stage's depth |
+
+**The tests that would have caught it, and now do.** The traffic the old evidence
+lacked is a first-class fixture: `pipeline::tests::bursty_speech` sends speech
+bursts separated by silences of 2–30 s, with the sender's RTP timestamp carrying
+the silence, plus loss, jitter, reordering and duplicates. Three tests sit on it —
+`speech_bursts_over_silences_never_accumulate_latency` (max **and** p95, reading
+length), `three_hours_of_bursty_speech_stay_inside_the_latency_bound` (the
+acceptance length), and `a_fuzzed_wire_never_panics_and_never_grows_a_queue`
+(random jumps, reordering and duplicates; no panic, no queue grows). The
+regression test that fails on the old behaviour is
+`pacing::tests::a_thousand_passes_a_second_produce_one_second_of_audio`. The
+virtual check is a gate step (`scripts/audio-latency.sh`, added to `gate.ps1` and
+`gate.sh`), and `scripts/audio-latency-run.sh` is the real run: a marker-chirp WAV
+into Chrome, captured off the sink monitor, with the residual drift printed.
+
+**Measured (virtual time, this tree).** Reading run: 290 s of media, peak
+**100 ms**, p95 **40 ms** over the active ticks; three-hour soak: 10 875 s of
+media, peak **140 ms**, p95 **100 ms**, against a 200 ms bound. The old path put
+five to six *minutes* here; the full before/after is in
+[`desktop-budgets.md`](desktop-budgets.md) §"The audio latency bound". The ALSA
+start-up `snd_pcm_avail_delay` errors are explained and handled in
+[`../audio-listening-checklist.md`](../audio-listening-checklist.md) §2.
 
 ## 4. The Windows cross-check (item 5)
 
@@ -160,14 +212,21 @@ The table and the reader-facing numbers are in
 
 ## Honesty lists, one line each
 
-- **Done and verified:** items 1, 2, 3 and 5 (with two stated limits: item 2's
-  WSLg tone caveat, and item 5 being a `cargo check`, not a run), the documents
-  of item 4, the throttle counters and the two report answers of item 6.
-- **Implemented but simplified / unverified:** the device is a mutex ring with a
-  documented priority-inversion trade; the Windows audio adapter is M3 and
-  UNVERIFIED; the phone checklist and the acceptance run are protocols, not
-  results; the Windows crypto provider (`wincrypto`) is what makes item 5 check
-  clean and is confirmed only at M6's MSVC build — no `cfg(windows)` path has run.
-- **Not done / blocked:** the three-hour acceptance run (operator's machine), the
-  phone test (blocked on LAN routing + secure context — `../phone-test-checklist.md`
+- **Done and verified:** items 1, 2 and 5 (item 2 with the WSLg tone caveat, now
+  explained and handled; item 5 being a `cargo check`, not a run), the documents
+  of item 4, the throttle counters and the two report answers of item 6; and
+  item 3 **re-closed**: the latency fix is verified in virtual time (max and p95
+  asserted, a regression test that fails on the old behaviour), the once-a-minute
+  probe/log instrumentation names every queue, and the ALSA start-up errors are
+  counted and rate-limited.
+- **Implemented but simplified / unverified:** the device ring is now a bounded
+  lock-free SPSC (the old mutex priority-inversion trade is gone); the Windows
+  audio adapter is M3 and UNVERIFIED; the phone checklist and the acceptance run
+  are protocols, not results; the **real** latency run
+  (`scripts/audio-latency-run.sh`) is written and its analyzer is proved on a
+  synthetic capture, but it has **not** been run against a real Chrome + device;
+  `wincrypto` is confirmed only at M6's MSVC build — no `cfg(windows)` path has run.
+- **Not done / blocked:** the operator's **ear re-test** of the real path (the
+  one that found the defect), the three-hour acceptance run (operator's machine),
+  the phone test (blocked on LAN routing + secure context — `../phone-test-checklist.md`
   §1), and `windows.yml` is written but **not pushed** by instruction.
