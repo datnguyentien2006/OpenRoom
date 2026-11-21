@@ -365,6 +365,11 @@ pub struct Client {
     pub promotions: u64,
     pub cap_drops: u64,
     pub sent_audio: u64,
+    /// `network_time` of the most recent audio access unit written to this
+    /// subscriber's send queue and not yet counted. The next time this session
+    /// is polled, the residence from UDP receive to that turn is recorded: the
+    /// audio is transmitted inside that turn, so this is "receive to send".
+    audio_pending_net: Option<Instant>,
     last_route_bytes: u64,
     last_measure: Instant,
     /// When this session next needs any attention. str0m reports it through
@@ -528,12 +533,48 @@ pub struct Stats {
     pub rounds_per_client: f64,
     /// Microseconds per transmitted datagram, send side only.
     pub send_us_per_pkt: f64,
+    /// SFU-side audio residence: UDP receive of the access unit to the
+    /// subscriber's turn in which it is transmitted (`audio_res_*`), and the
+    /// receive-to-hand-off sub-leg (`audio_handoff_*`), in microseconds. A
+    /// bounded reservoir, so the percentiles describe the run's start.
+    pub audio_res_n: u64,
+    pub audio_res_p50_us: f64,
+    pub audio_res_p95_us: f64,
+    pub audio_res_p99_us: f64,
+    pub audio_res_max_us: f64,
+    pub audio_handoff_p50_us: f64,
+    pub audio_handoff_p95_us: f64,
+    pub audio_handoff_max_us: f64,
     pub bwe_events_total: u64,
     pub rss_kb: u64,
     pub rss_hwm_kb: u64,
     pub cpu_ticks: u64,
     pub per_pub: Vec<PubStat>,
     pub per_sub: Vec<SubStat>,
+}
+
+/// How many residence samples the SFU keeps. At 20 audio streams x 50 pps this
+/// covers ~200 s — long enough for the distribution — and is bounded so a
+/// multi-hour run cannot grow the media thread's memory.
+const AUDIO_RES_CAP: usize = 200_000;
+
+/// The audio-first ordering key for one pass: `true` for a video access unit,
+/// which sorts *after* audio. An audio unit that must go out must not wait
+/// behind a burst of video in the same pass, or it lands late in the
+/// subscriber's send queue — the tens of milliseconds the residence probe
+/// measures. `pub_audio` maps a publisher id to its negotiated audio mid.
+fn is_video(from: u64, mid: Mid, pub_audio: &HashMap<u64, Mid>) -> bool {
+    pub_audio.get(&from) != Some(&mid)
+}
+
+/// Nearest-rank percentile of an ascending slice of nanosecond samples,
+/// returned in microseconds. Zero for an empty slice.
+fn pct_us(sorted_ns: &[u64], p: f64) -> f64 {
+    if sorted_ns.is_empty() {
+        return 0.0;
+    }
+    let rank = ((sorted_ns.len() as f64 - 1.0) * p).round() as usize;
+    sorted_ns[rank.min(sorted_ns.len() - 1)] as f64 / 1000.0
 }
 
 pub struct Sfu {
@@ -579,6 +620,12 @@ pub struct Sfu {
     send_ns_total: u64,
     rounds_total: u64,
     transmits_total: u64,
+    /// Bounded reservoirs for the SFU-side audio residence measurement (see
+    /// `Stats::audio_res_*`). Capped so a long run cannot grow memory; once
+    /// full, further samples are counted but not stored.
+    audio_res_ns: Vec<u64>,
+    audio_handoff_ns: Vec<u64>,
+    audio_res_dropped: u64,
     /// Publisher label -> id, refreshed whenever the client set changes.
     pub_ids: HashMap<String, u64>,
     dirty_map: bool,
@@ -629,6 +676,9 @@ impl Sfu {
             send_ns_total: 0,
             rounds_total: 0,
             transmits_total: 0,
+            audio_res_ns: Vec::new(),
+            audio_handoff_ns: Vec::new(),
+            audio_res_dropped: 0,
             pub_ids: HashMap::new(),
             dirty_map: true,
             audio_gated: HashSet::new(),
@@ -762,6 +812,7 @@ impl Sfu {
             promotions: 0,
             cap_drops: 0,
             sent_audio: 0,
+            audio_pending_net: None,
             last_route_bytes: 0,
             last_measure: Instant::now(),
             next_poll: Instant::now(),
@@ -1031,6 +1082,7 @@ impl Sfu {
         let mut send_ns = 0u64;
         let mut rounds_total = 0u64;
         let mut transmits = 0u64;
+        let mut audio_res: Vec<u64> = Vec::new();
 
         for c in self.clients.iter_mut() {
             if !c.rtc.is_alive() {
@@ -1044,6 +1096,11 @@ impl Sfu {
                 continue;
             }
             c.dirty = false;
+            // Audio written to this session since its last turn is transmitted
+            // in this turn, so the receive-to-send residence lands here.
+            if let Some(net) = c.audio_pending_net.take() {
+                audio_res.push(Instant::now().saturating_duration_since(net).as_nanos() as u64);
+            }
             // str0m payloads at most one queued access unit per media per
             // `Input::Timeout`. When more than one frame is pending it reports a
             // timeout that has already passed — the documented signal to advance
@@ -1250,10 +1307,28 @@ impl Sfu {
         self.rounds_total += rounds_total;
         self.transmits_total += transmits;
 
+        for v in audio_res {
+            if self.audio_res_ns.len() < AUDIO_RES_CAP {
+                self.audio_res_ns.push(v);
+            } else {
+                self.audio_res_dropped += 1;
+            }
+        }
+
+        // Audio first: a pass that carries both must not let a burst of video
+        // access units push the audio behind them in the subscriber's send
+        // queue. `inbox` holds one entry per access unit, so this is cheap, and
+        // the sort is stable so each publisher's own order is kept.
+        let pub_audio: HashMap<u64, Mid> = self
+            .clients
+            .iter()
+            .filter(|c| c.role == Role::Pub)
+            .filter_map(|c| c.pub_audio.map(|m| (c.id, m)))
+            .collect();
+        inbox.sort_by_key(|(from, d)| is_video(*from, d.mid, &pub_audio));
         for (from, data) in inbox {
             self.forward(from, &data);
         }
-
         // Subscriber keyframe requests, answered upstream on the rid each
         // route is currently forwarding (never on a rid nobody asked for).
         for (pub_id, rid) in kf_relay {
@@ -1296,6 +1371,9 @@ impl Sfu {
         let n = self.clients.len();
         let mut writes = 0u64;
         let mut errors = 0u64;
+        // Receive-to-hand-off residence for this access unit, recorded once.
+        let mut handoff_ns: Option<u64> = None;
+        let now = Instant::now();
 
         for si in 0..n {
             if self.clients[si].role != Role::Sub {
@@ -1355,6 +1433,14 @@ impl Sfu {
                         r.sent_bytes += data.data.len() as u64;
                     } else {
                         c.sent_audio += 1;
+                        // The audio is transmitted on this subscriber's next
+                        // poll turn; that turn's residence is measured there.
+                        c.audio_pending_net = Some(data.network_time);
+                        if handoff_ns.is_none() {
+                            handoff_ns =
+                                Some(now.saturating_duration_since(data.network_time).as_nanos()
+                                    as u64);
+                        }
                     }
                     writes += 1;
                 } else {
@@ -1366,6 +1452,14 @@ impl Sfu {
         self.writes_forwarded += writes;
         self.write_errors += errors;
         self.frames_in += 1;
+
+        if let Some(v) = handoff_ns {
+            if self.audio_handoff_ns.len() < AUDIO_RES_CAP {
+                self.audio_handoff_ns.push(v);
+            } else {
+                self.audio_res_dropped += 1;
+            }
+        }
     }
 
     /// Re-rank every subscriber, decide the layer per stream, request a
@@ -1579,6 +1673,12 @@ impl Sfu {
 
     pub fn snapshot(&self) -> Stats {
         let uptime = self.started.elapsed().as_secs_f64();
+        // Percentiles want the samples ordered; the clone is bounded by
+        // `AUDIO_RES_CAP`, so this stays cheap at the once-per-500 ms cadence.
+        let mut res = self.audio_res_ns.clone();
+        res.sort_unstable();
+        let mut ho = self.audio_handoff_ns.clone();
+        ho.sort_unstable();
         let mut s = Stats {
             uptime_s: uptime,
             datagrams_in: self.datagrams_in,
@@ -1625,6 +1725,14 @@ impl Sfu {
             } else {
                 0.0
             },
+            audio_res_n: res.len() as u64 + self.audio_res_dropped,
+            audio_res_p50_us: pct_us(&res, 0.50),
+            audio_res_p95_us: pct_us(&res, 0.95),
+            audio_res_p99_us: pct_us(&res, 0.99),
+            audio_res_max_us: res.last().copied().unwrap_or(0) as f64 / 1000.0,
+            audio_handoff_p50_us: pct_us(&ho, 0.50),
+            audio_handoff_p95_us: pct_us(&ho, 0.95),
+            audio_handoff_max_us: ho.last().copied().unwrap_or(0) as f64 / 1000.0,
             policy_ticks: self.policy_ticks,
             switches_total: self.switches_total,
             degrade_transitions: self.degrade_transitions,
@@ -1949,6 +2057,7 @@ fn media_loop(
     let mut buf = vec![0u8; 2048];
     let mut next_wake = Instant::now();
     let mut last_stats = Instant::now();
+    let mut last_audio_log = Instant::now();
 
     // Must be set before the first recv: without a timeout the very first
     // iteration blocks forever, and the first thing that would have woken it
@@ -1994,12 +2103,24 @@ fn media_loop(
 
         let now = Instant::now();
         let mut got = 0usize;
-        // Bounded batch: a flood must not starve timers or the HTTP queue.
+        // Bounded batch: a flood must not starve timers or the HTTP queue, and
+        // the *time* bound below keeps the poll cadence from following the
+        // packet rate.
+        let batch_deadline = now + Duration::from_millis(2);
         while got < 512 {
             match sock.recv_from(&mut buf) {
                 Ok((n, src)) => {
                     sfu.handle_datagram(&buf[..n], src);
                     got += 1;
+                    // A *time* bound, not just a count: under ~20 publishers the
+                    // 512-datagram batch is ~40 ms of arrivals, and an audio
+                    // access unit then waits a batch to be forwarded and another
+                    // to be sent. That is the tens of milliseconds the residence
+                    // probe measured. Breaking every ~2 ms keeps the fan-out
+                    // cadence near the socket timeout instead of the packet rate.
+                    if got.is_multiple_of(64) && Instant::now() >= batch_deadline {
+                        break;
+                    }
                 }
                 Err(_) => break,
             }
@@ -2012,7 +2133,24 @@ fn media_loop(
         }
 
         if last_stats.elapsed() >= Duration::from_millis(500) {
-            *stats.lock().unwrap() = sfu.snapshot();
+            let snap = sfu.snapshot();
+            // Once a minute, the SFU's own audio residence so a run can attribute
+            // jitter without an authenticated HTTP call.
+            if last_audio_log.elapsed() >= Duration::from_secs(60) && snap.audio_res_n > 0 {
+                tracing::info!(
+                    audio_res_n = snap.audio_res_n,
+                    p50_us = snap.audio_res_p50_us,
+                    p95_us = snap.audio_res_p95_us,
+                    p99_us = snap.audio_res_p99_us,
+                    max_us = snap.audio_res_max_us,
+                    handoff_p50_us = snap.audio_handoff_p50_us,
+                    handoff_p95_us = snap.audio_handoff_p95_us,
+                    handoff_max_us = snap.audio_handoff_max_us,
+                    "sfu audio residence (udp receive to send turn)"
+                );
+                last_audio_log = Instant::now();
+            }
+            *stats.lock().unwrap() = snap;
             last_stats = Instant::now();
         }
 
@@ -2036,6 +2174,40 @@ mod tests {
         let sock = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind loopback");
         let addr = sock.local_addr().expect("local");
         Sfu::new(Arc::new(sock), addr, Config::default())
+    }
+
+    #[test]
+    fn audio_residence_percentiles_are_nearest_rank() {
+        assert_eq!(pct_us(&[], 0.5), 0.0);
+        // 1..=100 us: p50 -> index 50 -> 51 us, p95 -> index 94 -> 95 us,
+        // p99 -> index 98 -> 99 us, max -> 100 us.
+        let ns: Vec<u64> = (1..=100).map(|us| us * 1000).collect();
+        assert_eq!(pct_us(&ns, 0.50), 51.0);
+        assert_eq!(pct_us(&ns, 0.95), 95.0);
+        assert_eq!(pct_us(&ns, 0.99), 99.0);
+        assert_eq!(pct_us(&ns, 1.0), 100.0);
+    }
+
+    /// Audio that must go out in a pass is forwarded before video from the same
+    /// pass. Regression for the residence probe's before-fix numbers: a video
+    /// burst ahead of the audio unit pushed it tens of ms late in the
+    /// subscriber's send queue.
+    #[test]
+    fn audio_is_forwarded_before_video_in_a_shared_pass() {
+        let audio_mid = Mid::from("a0");
+        let video_mid = Mid::from("v0");
+        let pub_audio: HashMap<u64, Mid> = [(7u64, audio_mid)].into_iter().collect();
+
+        // A mixed pass for one publisher, video first as the network delivered
+        // it, plus a second publisher's video that must stay behind both.
+        let mut inbox: Vec<(u64, Mid)> = vec![(7, video_mid), (9, video_mid), (7, audio_mid)];
+        inbox.sort_by_key(|(from, mid)| is_video(*from, *mid, &pub_audio));
+
+        assert_eq!(inbox[0].1, audio_mid, "audio was not forwarded first");
+        assert_eq!(inbox[0].0, 7);
+        // The two video units keep their relative order (the sort is stable).
+        assert_eq!(inbox[1].0, 7);
+        assert_eq!(inbox[2].0, 9);
     }
 
     /// An offer with `video` video and `audio` audio m-lines — all video first,
