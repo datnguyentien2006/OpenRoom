@@ -141,19 +141,44 @@ print(f"markers detected: {len(onsets)} (period {period:.0f} s, expected ~{frame
 if len(onsets) < 2:
     print("no marker train found: the sink monitor did not carry the client's playback")
     sys.exit(0)
-resid = [o - k * period for k, o in enumerate(onsets)]
+# The residual, robust to a MISSED marker. The detector can drop one burst (a
+# faint onset, a dropout in the capture); indexing by enumeration then shifts
+# every later marker by exactly one period, which reads as a 15 s step and a
+# false FAIL — the artefact in audio-latency-rootcause-*. Stated tolerance: **one
+# marker may be missed**. Instead of counting, each onset's index is recovered
+# from its own time (`round((onset-first)/period)`), so a single miss leaves the
+# series intact, and a real drift would have to exceed half a period to round the
+# wrong way. A drift verdict also needs at least 3 markers to be meaningful.
+first = onsets[0]
+# One point per marker: the detector can fire twice inside one burst (a dip in
+# the 120 ms tone re-triggers it), and both hits recover the same index. Keep the
+# first per index, so the series is one point per marker and `missed` is exact.
+by_k = {}
+for o in onsets:
+    k = round((o - first) / period)
+    by_k.setdefault(k, o)
+ks = sorted(by_k)
+resid = [by_k[k] - first - k * period for k in ks]
 steps = [abs(resid[i + 1] - resid[i]) for i in range(len(resid) - 1)]
-print(f"residual (onset - k*{period:.0f}s): first {resid[0]:.3f}s  last {resid[-1]:.3f}s")
+missed = (ks[-1] + 1) - len(ks)  # markers the train should have had but the detector did not
+print(f"residual (onset - onset_0 - k*{period:.0f}s): first {resid[0]:.3f}s  last {resid[-1]:.3f}s")
+print(f"markers missed by the detector: {missed} (tolerated: <= 1; k recovered per onset)")
 print(f"latency drift over the run: {resid[-1] - resid[0]:+.3f} s "
       f"(min {min(resid):.3f}, max {max(resid):.3f})")
-print(f"largest residual step between markers: {max(steps):.3f} s "
-      f"(a talkspurt jump would show here)")
+if steps:
+    print(f"largest residual step between markers: {max(steps):.3f} s "
+          f"(a talkspurt jump would show here)")
 # The measurement itself, so an analysis text is a complete record and the
 # numbers can be re-derived without the 100 MB capture.
 print("onsets_s: " + ",".join(f"{o:.3f}" for o in onsets))
 print("residual_s: " + ",".join(f"{r:.3f}" for r in resid))
-verdict = "PASS" if abs(resid[-1] - resid[0]) < 0.5 and max(steps) < 0.5 else "FAIL"
-print(f"verdict: {verdict}  (want |drift| < 0.5 s and no step >= 0.5 s)")
+if len(resid) < 3:
+    print("verdict: INCONCLUSIVE  (fewer than 3 markers: too few for a drift)")
+elif missed > 1:
+    print(f"verdict: INCONCLUSIVE  ({missed} markers missed, tolerance is 1)")
+else:
+    verdict = "PASS" if abs(resid[-1] - resid[0]) < 0.5 and max(steps) < 0.5 else "FAIL"
+    print(f"verdict: {verdict}  (want |drift| < 0.5 s and no step >= 0.5 s)")
 PY
 }
 

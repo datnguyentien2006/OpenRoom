@@ -29,6 +29,11 @@ param(
   [string]$Markers = "",
   [int]$Port = 8080,
   [string]$Distro = "Ubuntu-24.04",
+  # Extra environment for the *client*, as `KEY=VALUE KEY=VALUE`. The sweep sets
+  # PULSE_LATENCY_MSEC (the WSLg sink buffer) and ZR_AUDIO_JITTER (the
+  # jitter-buffer policy) here; they are passed explicitly rather than relying on
+  # WSL->Windows->WSL environment inheritance, which is not reliable.
+  [string]$ClientEnv = "",
   [switch]$SkipBuild
 )
 
@@ -187,6 +192,17 @@ $env:ZR_LATENCY_CLIENT = $Client
 $env:ZR_LATENCY_WINDOW = "$Window"
 $env:ZR_LATENCY_LABEL = $Label
 $env:ZR_WSL_DISTRO = $Distro
+
+# The client-side knobs the sweep varies. Set here (not in the parent shell) so
+# the value the run used is in the script that started it; the drill forwards
+# them into the client command.
+foreach ($pair in ($ClientEnv -split '\s+' | Where-Object { $_ -ne "" })) {
+  $kv = $pair -split '=', 2
+  if ($kv.Count -eq 2) {
+    Set-Item -Path "env:$($kv[0])" -Value $kv[1]
+    Write-Host "client env: $($kv[0])=$($kv[1])"
+  }
+}
 
 Push-Location $web
 try {
