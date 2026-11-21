@@ -128,6 +128,9 @@ case "${1:-run}" in
     # client, so the cpal backend is added on top here.
     cargo build --release -p zoom-desktop --features audio-device || exit 1
     mkdir -p "$OUTDIR"
+    # parec writes straight into $CAPTURE; the meeting runner creates $LOG only
+    # later, so make it here or a fresh host silently captures nothing.
+    mkdir -p "$LOG"
     echo "running the mix drill: ${MINUTES} min, ${PEERS} publishers" >&2
     # Capture the sink's monitor alongside the run: the mix publishers replay a
     # steady 440 Hz tone, so the capture is a *continuous* signal and a silence
