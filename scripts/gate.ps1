@@ -4,7 +4,8 @@
 
 .DESCRIPTION
     Runs fmt --check, clippy --workspace --all-targets -D warnings,
-    test --workspace twice (once per auth mode), deny and audit inside WSL, and
+    the audio-latency and audio-detector steps, test --workspace twice (once
+    per auth mode), deny and audit inside WSL, and
     writes docs/perf/gate-latest.txt containing:
 
       - the git HEAD (sha + subject) and branch, and whether the tree was
@@ -61,6 +62,9 @@ $steps = @(
     # The virtual-time latency bound, run alone so the receipt carries the
     # measured max/p95 lines rather than only a pass inside the test step.
     @{ name = "audio-latency"; cmd = "bash scripts/audio-latency.sh";                  env = "" },
+    # The audible-dropout detector's own controls (NEGATIVE + POSITIVE), so a
+    # claim about criterion 4's numbers rests on a calibrated detector.
+    @{ name = "audio-detector"; cmd = "python3 scripts/audio-dropout-scan.py --selftest"; env = "" },
     @{ name = "test-anon";     cmd = "cargo test --workspace";                          env = "ZR_AUTH_MODE=anonymous" },
     @{ name = "test-accounts"; cmd = "cargo test --workspace";                          env = "ZR_AUTH_MODE=accounts" },
     @{ name = "deny";          cmd = "cargo deny --workspace check";                    env = "" },
