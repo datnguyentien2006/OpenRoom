@@ -50,7 +50,7 @@ $BIN mic 5       # a level meter; speak or tap the desk
 |---|---|---|
 | 1 | `$BIN caps` | `output:` and `input:` lines naming `Default Audio Device`, `48000 Hz, 2 ch, F32`. A `none (…)` on the output line means stop here. |
 | 2 | `$BIN tone 2`, headphones on | A steady, quiet 440 Hz tone for two seconds, no clicks at start or end. The line after it must read `device underruns 1..2` — the callbacks that fire between opening the stream and the first buffer are expected; anything in the dozens is a real x-run. |
-| 3 | `$BIN mic 5`, speak normally | The `level` bars move with your voice and fall to near-zero between words; `peak block RMS` should be roughly `0.01–0.2`. Silence for the whole five seconds means WSLg is not carrying the Windows input — enable the Windows input device (Settings → System → Sound → Input) and re-run. |
+| 3 | `$BIN mic 5`, speak normally | The `level` bars move with your voice and fall to near-zero between words; `peak block RMS` should be roughly `0.01–0.2`. **WSLg does expose the microphone** — the operator's run on 2026-11-21 moved the meter with a **peak block RMS of 0.078** — so this step works on this host. If the bars stay flat, the *Windows* input device is muted or the wrong one (Settings → System → Sound → Input); it is not that WSLg carries no input. |
 
 **How loud the tone should be**: the drill writes at 0.2 full scale, so it is
 deliberately quiet but clearly audible. If you hear nothing at all, the problem
@@ -150,11 +150,12 @@ ZR_SERVER=http://127.0.0.1:8080 ZR_ROOM=<the room id> ZR_NAME=Listen \
 - **(a) app-side latency, measured** — the client's `mouth_to_ear_ms` **p95 ≤ 250 ms**,
   read off its own once-a-minute `audio path` line with its stage breakdown. The
   **sink latency from `pactl` is reported separately** and is *not* part of this
-  number (it is WSLg's RDP leg, not the client's).
+  number (it is the host's leg, not the client's).
 - **(b) ear test, native Windows audio device** — with headphones, counting aloud
   in ten-second bursts over two minutes, the delay is **≤ 0.5 s** and the first
   syllable after each silence is **clean with no buzz**. **UNVERIFIED on this
-  host**: it has no native audio device, and the residual here is WSLg's RDP leg.
+  host**: it has no native audio device, and the residual here is host-side
+  (PulseAudio's sink buffer plus the untraced WSLg/RDP path — see §3a's result).
   This is exactly the test the earlier listening pass failed — the voice arrived
   five to six *minutes* late and buzzy — so it is the test that has to pass, but
   it can only be judged on a machine with a real speaker. Speak before you trust
@@ -178,15 +179,66 @@ acceptance test.
 voice returned about **1.0 s** late and **constant** over a six-minute burst run
 — no growth, no buzz or robotic artefact, no start click, and the first syllable
 after a 10 s and a 30 s silence was clean. So the fix holds on the wire **and** by
-ear, but this checklist's own **≤ 0.5 s** line is **not met on this host**: the
-client's pipeline is ~0.2 s (flat), and the remaining ~0.8 s is WSLg's RDP audio
-leg to Windows — a trivial `paplay` of the same WAV reports the same sink at
-**0.9–1.0 s**, with no Zoom code in the path. The delay is the host's, not the
-app's; the bar has to be re-taken on a machine with a native audio device. Full
-detail: [`perf/desktop-budgets.md`](perf/desktop-budgets.md) §"The ear re-test,
-and where the remaining delay is".
+ear; the **≤ 0.5 s** line is **not met on this host**, and the residual is
+**host-side, not the app's** — but where exactly it sits is **partly
+unattributed**, and the earlier "the ~0.8 s is WSLg's RDP leg" reading is
+**withdrawn**. What is measured:
 
-### 3b. With the loopback harness (no microphone, no Chrome)
+| Setting | ear | `pactl` (the sink's own number) |
+|---|---|---|
+| default (Pulse request 1.96 s) | **≈1.0 s** | 231–385 ms (p50 339) |
+| `PULSE_LATENCY_MSEC=40` | **0.6–0.8 s**, constant, a faint buzz | Buffer 32.2 ms, **sink 150.7 ms** (RDPSink configured 10 ms) |
+| `paplay --latency-msec=40` of the same WAV (no Zoom code) | instantaneous | Buffer 30.2 ms, sink 45.4 ms |
+| `paplay` of the same WAV (default) | — | 0.9–1.0 s |
+
+So the residual **moved** when the Pulse *sink buffer* request dropped from
+1.96 s to 40 ms, while `pactl` reported 150.7 ms against a 10 ms RDPSink and
+`paplay` alone can produce up to a second with no Zoom code: the host path is
+capable of the delay, and part of it is PulseAudio's own buffering rather than an
+RDP transport constant. The transport leg's own share is **not measured by any
+instrument here** — it is the unattributed remainder. The bar still has to be
+re-taken on a machine with a native audio device (or M3's Windows/Media
+Foundation path). Full detail: [`perf/desktop-budgets.md`](perf/desktop-budgets.md)
+§"The ear re-test, and where the remaining delay is".
+
+### 3b. The ear re-test commands (the two sweep candidates, plus the default)
+
+Five minutes each, ten-second speech bursts with ten-second silences; one run at a
+time, headphones on, and the machine otherwise idle. The sweep (`perf/desktop-budgets.md`
+§"The sweep") ranked by `sink_p50 + mouth_to_ear_p50`; none met the ≤ 2/h raw-underrun
+bound, so these are the two Pareto points plus the shipped default:
+
+| Candidate | Env | Expected |
+|---|---|---|
+| **default (shipped)** | *unset* (`PULSE_LATENCY_MSEC` unset, `ZR_AUDIO_JITTER` unset = mean) | the reference: ~1.0 s by ear, the cleanest sound, ~1230 raw underruns/h |
+| **A — lowest latency** | `PULSE_LATENCY_MSEC=40 ZR_AUDIO_JITTER=mean` | ear ~0.6–0.8 s constant (a faint buzz was heard at 40 ms), ~2280 raw underruns/h — already heard in the 2026-11-21 test |
+| **B — fewest underruns** | `PULSE_LATENCY_MSEC=60 ZR_AUDIO_JITTER=mean` | best raw-underrun row (**615/h**), total p50 527 ms; the ear should be between the default and A |
+
+Each is the same drill the sweep drives; the only variable is the client's
+environment:
+
+```bash
+# A: build the client once, with the device feature
+bash scripts/wsl-cargo.sh build --release -p zoom-desktop --features audio-device
+BIN=$HOME/zoomrs-target/release/zoom-desktop
+
+# For each candidate: start zoomd + publish, then the client with its env, and
+# sample the sink's own latency beside it.
+ZR_AUDIO_JITTER=mean PULSE_LATENCY_MSEC=40 \
+  ZR_SERVER=http://127.0.0.1:8080 ZR_ROOM=<room-id> ZR_NAME=Listen \
+  $BIN
+# B: swap the env for  PULSE_LATENCY_MSEC=60 ZR_AUDIO_JITTER=mean
+# default: drop PULSE_LATENCY_MSEC and ZR_AUDIO_JITTER entirely
+```
+
+The full harness (Chrome publisher + sink-monitor capture + `pactl` sampler) is
+`scripts/audio-latency-sweep.sh`; a single candidate is one row of it, e.g.
+`ZR_SWEEP_WINDOW=300 ZR_SWEEP_LATENCIES="40 60 default" ZR_SWEEP_POLICIES="mean"
+bash scripts/audio-latency-sweep.sh`. Speak in bursts (10 s on / 10 s off) and
+judge the two things the numbers cannot: the **constant** delay and the **first
+syllable after each silence** being clean.
+
+### 3c. With the loopback harness (no microphone, no Chrome)
 
 If you cannot get to a microphone, the same path runs end to end on loopback
 with three synthetic publishers replaying a checked-in 440 Hz Opus stream:
@@ -242,20 +294,20 @@ anything that felt wrong:
 
 ## 6. When you are done
 
-Delete the delegated sudo rule when you have no more sudo work for this
-milestone — it is a standing grant, and it should not outlive the task that
-needed it:
+The delegated apt rule **`/etc/sudoers.d/zoomrs-apt` was deleted by the operator
+on 2026-11-21**; `sudo -n -l` now shows only the normal user rule and no
+`NOPASSWD` entry. It was a standing grant for the VA-API packages and was removed
+when the VA-API work stopped, exactly as this section previously asked:
 
 ```bash
-# What it currently permits (read it first):
-sudo -n -l | grep NOPASSWD
-# /etc/sudoers.d/zoomrs-apt — granted for the VA-API packages only:
-#   (root) NOPASSWD: /usr/bin/apt-get install -y mesa-va-drivers vainfo mesa-utils vulkan-tools
-sudo rm -f /etc/sudoers.d/zoomrs-apt
+sudo -n -l | grep NOPASSWD    # -> no matches
 ```
 
-Note what that rule does **not** cover: the audio packages in step 0 were
-installed with your own sudo, so removing the file does not affect them.
+If it ever has to come back, the rule it held was
+`(root) NOPASSWD: /usr/bin/apt-get install -y mesa-va-drivers vainfo mesa-utils vulkan-tools`.
+
+Note what that rule never covered: the audio packages in step 0 were installed
+with your own sudo, so its removal does not affect them.
 
 Nothing else in this checklist needs elevated rights, and `~/.asoundrc` is a
 user-level file (deleting it reverts ALSA to having no default device — the
