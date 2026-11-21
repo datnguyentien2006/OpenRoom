@@ -21,6 +21,7 @@ export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/zoomrs-target}"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)" || exit 1
 LOG="/tmp/zr-meeting"
 CLIENT_LOG="$LOG/client.log"
+CAPTURE="$LOG/mix-capture.raw"
 OUTDIR="$ROOT/docs/perf/raw"
 MINUTES="${ZR_MIX_MINUTES:-30}"
 PEERS="${ZR_MIX_PEERS:-20}"
@@ -97,8 +98,18 @@ if path:
           f"forced skips {int(fs)} ({fs / late * 60:.1f}/hour)")
     # The acceptance line, after the first minute: both counters <= 2/hour.
     ok = pu / late * 60 <= 2.0 and fs / late * 60 <= 2.0
-    print("acceptance (<=2/h after minute 1 for both): " + ("PASS" if ok else "MISS"))
+    print("acceptance (raw, <=2/h after minute 1 for both): " + ("PASS" if ok else "MISS"))
 PY
+    # Criterion 4 is wired on **audible** dropouts, not the raw counter PLC
+    # conceals; the sink-monitor capture is scanned for gaps/steps > 10 ms.
+    echo ""
+    echo "--- audible-dropout scan of the sink-monitor capture ---"
+    if [ -f "$CAPTURE" ]; then
+      python3 "$ROOT/scripts/audio-dropout-scan.py" "$CAPTURE" \
+        --rate 48000 --channels 2 --skip 60
+    else
+      echo "no sink-monitor capture at $CAPTURE (the run did not capture the device)"
+    fi
   } | tee "$summary"
   echo ""
   echo "summary: $summary (commit it)"
@@ -118,8 +129,23 @@ case "${1:-run}" in
     cargo build --release -p zoom-desktop --features audio-device || exit 1
     mkdir -p "$OUTDIR"
     echo "running the mix drill: ${MINUTES} min, ${PEERS} publishers" >&2
+    # Capture the sink's monitor alongside the run: the mix publishers replay a
+    # steady 440 Hz tone, so the capture is a *continuous* signal and a silence
+    # gap or a step burst in it is an audible dropout, not a programming silence.
+    rm -f "$CAPTURE"
+    parec_pid=""
+    if command -v parec >/dev/null 2>&1; then
+      monitor="$(pactl get-default-sink 2>/dev/null || pactl info 2>/dev/null | sed -n 's/^Default Sink: //p').monitor"
+      echo "capturing sink monitor $monitor for $((WINDOW + 60))s" >&2
+      timeout "$((WINDOW + 60))" parec -d "$monitor" --format=s16le --rate=48000 \
+        --channels=2 >"$CAPTURE" 2>"$LOG/parec.log" &
+      parec_pid=$!
+    else
+      echo "mix-drill: parec not found; no audible-dropout capture this run" >&2
+    fi
     bash "$ROOT/scripts/desktop-meeting-run.sh" run "$PROBE" $((WINDOW + 120)) \
       "mix-${MINUTES}m" "$PEERS" "$WINDOW" || echo "mix-drill: run exited $?" >&2
+    [ -n "${parec_pid:-}" ] && { kill "$parec_pid" 2>/dev/null; wait "$parec_pid" 2>/dev/null; }
     analyze
     ;;
 esac
