@@ -46,8 +46,8 @@ diagnostic. The two are different measurements and must not be conflated:
 - **Raw path underruns** — the jitter buffer asked for a block it did not have.
   This is the client log's `path_underruns` (and the probe's per-slot audio
   object). PLC conceals a short loss, so the ear often hears nothing: on this host
-  the sweep measured **615–2280 raw underruns/h** while the operator heard clean
-  audio at 6–15 per five minutes. The old ≤ 2/participant-hour-after-minute-1
+  the sweep measured **615–2280 raw underruns/h** (585–1665/h on the post-fix
+  re-run) while the operator heard clean audio at 6–15 per five minutes. The old ≤ 2/participant-hour-after-minute-1
   target is kept **and marked "raw"**: it is reported, not used as the wired bar.
 - **Audible dropouts** — a **silence gap or discontinuity longer than 10 ms**
   inside the continuous test signal, found on the **sink-monitor capture** by
