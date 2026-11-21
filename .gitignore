@@ -30,6 +30,12 @@ __pycache__/
 # zoomd's local run configuration (advertise IP is machine-specific).
 /zoomd.toml
 
+# The operator's ear-test recordings: raw captures and WAVs of the operator's
+# voice. They are calibration evidence, never product, and the voice must never
+# be committed. `scripts/sensitive-scan.ps1` rejects the path and *.wav/*.raw
+# as a second line of defence.
+/zr-ear/
+
 # Study inputs: the APKs are third-party binaries, ~286 MB, and are evidence,
 # not product. They stay on disk, out of version control.
 /Zoom-APK/
