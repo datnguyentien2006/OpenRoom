@@ -80,7 +80,7 @@ MiB. Where this file quotes the original wording it keeps "MB".
 | Cold start → first frame | ≤ 1 s | 2 s | 62 ms warm, 283 ms on the first run after a build | 56.6–66.1 ms on the grid; 133.1 ms on the first welcome run after the build |
 | Idle RSS, welcome screen | ≤ 120 MiB | 200 MiB | **127.3–129.7 MiB — over target, under the hard limit** | 129.2 MiB — unchanged, the driver's floor |
 | Idle CPU, nothing changing | ~0 | 0.5 % of one core | 0.10–0.26 % | 0.39 % (one run) |
-| Installer size | ≤ 30 MiB | — | M5; the release binary alone is 15.4 MiB | M5; not measured |
+| Installer size | ≤ 30 MiB | — | M6; the release binary alone is 15.4 MiB | M6; not measured |
 | 25 tiles at 30 fps, per-frame time | p95 ≤ 16.7 ms | 1 % of frames over 16.7 ms | 12.3–14.3 ms in five of six 60 s runs (two exactly on the 1 % line); **17.9 ms with 26 % over in one, and 17.0 ms with 6.4 % over a 250 s run** | **3.19–3.68 ms, 0.00 % over (two 60 s runs)** |
 | 20-participant meeting CPU | ≤ Chrome baseline at the same load when hardware decode is used | - | M2; the bar is `client-load.md`'s 0.82 cores | **software: 98.5–109.0 % of one core in five of six 120 s runs (one 55.9 %) — a miss against 82 %; hardware: 28.9–30.5 % — inside the bar** |
 

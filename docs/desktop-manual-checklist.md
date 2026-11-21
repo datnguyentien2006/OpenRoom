@@ -1,0 +1,122 @@
+# Desktop manual checklist — the things with no venue
+
+Every automated check in this repo runs without a window, a camera, a
+microphone, a speaker or a second machine. This file is the other half: the
+checks that need real hardware, run by you, because this venue has none of it.
+No `cfg(windows)` binary has ever *executed* here ([ADR-0023](adr/0023-native-desktop-client.md)
+— the host's Application Control policy refuses freshly built build scripts),
+and WSL2 exposes no camera at all. Until a row below is filled in and signed by
+you, the part it covers is **UNVERIFIED** — not "working", not "probably fine".
+
+Rows marked **not runnable yet** have no tooling in the tree: the milestone in
+the last column adds it. Do not spend time trying them before then.
+
+The lists that already exist, so nothing here is duplicated:
+
+| Already written | Covers | Runnable now |
+|---|---|---|
+| [`audio-listening-checklist.md`](audio-listening-checklist.md) | the WSLg speaker and microphone drill, tone, the 10-minute 20-stream mix | **yes** |
+| [`desktop-acceptance.md`](desktop-acceptance.md) | the 3-hour, 20-participant acceptance protocol | M5 |
+| [`phone-test-checklist.md`](phone-test-checklist.md) | Android Chrome and iOS Safari as a real second device | no (§1 of that file) |
+| [`phase1-manual-checklist.md`](phase1-manual-checklist.md) | the web client in two windows, real camera and mic | **yes** |
+
+## 0. What this checklist needs that this laptop does not have
+
+| Need | Why it cannot be faked here |
+|---|---|
+| A camera | WSL2 has no `/dev/video*`, and WSLg does not forward the Windows camera. A synthetic source proves the encode path, never the adapter. |
+| A microphone other than the Windows default | WSLg's capture *is* the Windows default input through RDP; device selection, gain and mute are the OS's, not ours. |
+| A Windows machine that can run an unsigned local `.exe` | This host refuses every freshly built build script (`os error 4551`). GitHub's `windows-latest` runner (`.github/workflows/windows.yml`) can build and test, but it has no camera, no sound card and no desktop to look at. |
+| Distance between speaker and microphone | Echo cancellation is judged on a real acoustic path. The synthetic path (50–200 ms delay, gain, noise) is the *gate*; the ear is the acceptance. |
+
+## 1. Real camera (M3 — not runnable yet)
+
+The v4l2 adapter on Linux and the Media Foundation adapter on Windows are
+compile-checked only. These rows are the first time either runs against a device.
+
+| # | Do | Expect | Status |
+|---|---|---|---|
+| 1 | `v4l2-ctl --list-devices`, then `v4l2-ctl -d /dev/video0 --list-formats-ext` | the camera's formats and rates, so the adapter's request can be checked against reality | UNVERIFIED |
+| 2 | Run the capture example against `/dev/video0` | frames arrive at the negotiated format; `dropped` stays at 0 over 60 s | UNVERIFIED |
+| 3 | Unplug the camera mid-capture | a clean error on the tile, no panic, no spinning thread; replug recovers on the next attempt | UNVERIFIED |
+| 4 | A second camera (or the phone as a USB webcam) | device selection lists both and switches without a restart | UNVERIFIED |
+
+## 2. Real microphone (M3 — not runnable yet)
+
+| # | Do | Expect | Status |
+|---|---|---|---|
+| 5 | Speak at a normal level; watch the level meter | the meter tracks speech, sits near silence between phrases, and does not pin | UNVERIFIED |
+| 6 | Mute, then speak | the meter stops and the far end receives nothing; unmute restores it within a frame | UNVERIFIED |
+| 7 | Move the input gain slider to both ends | audible/visible change with no clipping at the top and no abrupt jump | UNVERIFIED |
+| 8 | Switch input device while in a meeting | capture restarts on the new device; the meeting is not dropped | UNVERIFIED |
+
+## 3. Echo cancellation, by ear (M3 decision)
+
+The choice is made by *measurement* on a synthetic echo path (ERLE ≥ 20 dB with
+no audible near-end damage) or a headset-only mode with a visible warning. This
+is the check the measurement cannot make:
+
+| # | Do | Expect | Status |
+|---|---|---|---|
+| 9 | Speakers on (no headphones), far end talking continuously | no echo returned to them; your own voice is not chopped into syllables | UNVERIFIED |
+| 10 | Same, with the speaker volume high and the mic close to it | the canceller holds, or the app falls back to the documented headset-only mode **with its warning visible** | UNVERIFIED |
+| 11 | Type while the far end talks | no keyboard clatter reaches them | UNVERIFIED |
+
+## 4. Windows execution (M6 — the compile is proven, the run is not)
+
+`cargo check --target x86_64-pc-windows-gnu` compiles every client crate
+([`perf/m2-closure.md`](perf/m2-closure.md) §4). Nothing below has ever happened.
+
+| # | Do | Expect | Status |
+|---|---|---|---|
+| 12 | Build the release binary on a Windows machine without the Application Control block, and start it | a window opens; wgpu picks a device; no console window | UNVERIFIED |
+| 13 | Join a room and receive one publisher | video decodes and draws; the decode report's `video_frames` climbs | UNVERIFIED |
+| 14 | Play audio through WASAPI | sound, and the device's own rate/width is what the mixer runs at | UNVERIFIED |
+| 15 | Change Windows display scaling 100 % → 150 % → 200 %, and move between two monitors | text and tiles scale without a blurry bitmap stretch; no clipped layout | UNVERIFIED |
+| 16 | Vietnamese: type in the chat/name field with Telex and VNI | preedit renders in place, diacritics compose, no dropped characters | UNVERIFIED |
+| 17 | Keyboard only: Tab through welcome → pre-join → meeting | focus is visible and ordered; Enter activates; Escape does not strand focus | UNVERIFIED |
+| 18 | Sleep the machine mid-meeting, wake it | the documented resilience behaviour (M5) — a reconnect or a clear failure, never a frozen window | UNVERIFIED |
+| 19 | Run the installer, then uninstall | installs under the expected path, registers the protocol/tray entry, and uninstall removes both; installer ≤ 30 MB | UNVERIFIED |
+| 20 | Launch the signed build with the signature checked by SmartScreen | no "unknown publisher" prompt once signing (ADR-0001) is in place | UNVERIFIED |
+
+## 5. Screen sharing (M4 — not runnable yet)
+
+| # | Do | Expect | Status |
+|---|---|---|---|
+| 21 | Windows: share a window, then the whole screen, then stop | the far end sees the right surface at a readable resolution; stop restores the camera tile | UNVERIFIED |
+| 22 | Linux/Wayland: share through the PipeWire portal | the picker appears once, the chosen surface is shared, and cancelling does not hang the meeting | UNVERIFIED |
+| 23 | Share a window that is playing video | frame rate and motion are usable; the share does not stall the receive path | UNVERIFIED |
+| 24 | Share while a second monitor is attached, then unplug it | the share survives or degrades to a documented fallback, not a black tile | UNVERIFIED |
+
+## 6. What to report back
+
+Failures are worth more than passes. Copy and fill:
+
+```
+machine (CPU/GPU/RAM, Windows build):     commit:
+rows run: ___-___            date:
+camera: model, format @ rate ___          dropped over 60 s: ___
+mic: device, level at speech ___          mute/unmute: ok / ___
+echo: rows 9-11 pass/fail, headset-only mode shown: y/n
+windows: rows 12-20 pass/fail; scaling; IME; installer size ___ MB
+screen share: rows 21-24 pass/fail; which surface
+anything that felt wrong (and what you expected):
+```
+
+Two things make a report actionable: the **commit**, and the **exact device
+name** as the OS lists it. A "camera does not work" without those cannot be
+reproduced and will be filed as UNVERIFIED again.
+
+## 7. Known limits going in, so you do not spend time re-finding them
+
+- **The synthetic source is not a substitute for any row here.** It proves the
+  encode, the mux and the SFU path; it cannot prove a driver, a permission
+  dialog, or a device that changes format mid-stream.
+- **GitHub's Windows runner is not a venue for rows 12–24.** It builds and runs
+  headless tests; it has no camera, no sound card, no desktop and no signer.
+- **`windows-latest` cannot tell you anything about WASAPI, tray, notifications
+  or the installer** — those are Windows *product* concerns and need a machine
+  you can look at.
+- **A row that passes once is not a pass.** Rows 9–11 and 12–20 are checked on
+  the release build, and the run's commit goes in the report; a later change can
+  silently break a device path that no automated test covers.

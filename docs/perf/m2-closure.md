@@ -118,7 +118,7 @@ clean:
 So the client's `cfg(windows)` paths compile. What this is **not**: a run.
 `cargo check` proves the code builds for the target, not that a window opens or
 that audio plays; those stay UNVERIFIED until a Windows machine runs the binary.
-That gate — ADR-0023's Application Control block, and M5's MSVC *product* build —
+That gate — ADR-0023's Application Control block, and M6's MSVC *product* build —
 is also where the per-platform provider is finally confirmed with the real
 toolchain. No `cfg(windows)` path is called working on the strength of this check
 alone.
@@ -167,7 +167,7 @@ The table and the reader-facing numbers are in
   documented priority-inversion trade; the Windows audio adapter is M3 and
   UNVERIFIED; the phone checklist and the acceptance run are protocols, not
   results; the Windows crypto provider (`wincrypto`) is what makes item 5 check
-  clean and is confirmed only at M5's MSVC build — no `cfg(windows)` path has run.
+  clean and is confirmed only at M6's MSVC build — no `cfg(windows)` path has run.
 - **Not done / blocked:** the three-hour acceptance run (operator's machine), the
   phone test (blocked on LAN routing + secure context — `../phone-test-checklist.md`
   §1), and `windows.yml` is written but **not pushed** by instruction.
