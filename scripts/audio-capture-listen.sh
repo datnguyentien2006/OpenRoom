@@ -1,0 +1,142 @@
+#!/usr/bin/env bash
+# Ear calibration: record the client's *own* output — the sink monitor, which is
+# the signal as it leaves the app and **before** the WSLg/RDP leg — to a WAV
+# while the operator speaks into Chrome in bursts, and write the detector's event
+# list beside it.
+#
+# Why this separates the app from the leg: Windows playback carries the RDP leg,
+# so a dropout heard on Windows is only the app's if it is also in this WAV. The
+# WAV is the app's output; the ear on Windows judges the leg.
+#
+#   # 1. On Windows: bring up the server and the web shell, and print the URL.
+#   .\scripts\e2e.ps1 -Serve
+#   # 2. In Chrome: register, start/join a meeting, allow the microphone, and
+#   #    copy the room id out of the URL.
+#   # 3. In WSL: record that room while you speak in bursts.
+#   ZR_ROOM=<room-id> bash scripts/audio-capture-listen.sh           # default
+#   ZR_ROOM=<room-id> PULSE_LATENCY_MSEC=40 bash scripts/audio-capture-listen.sh
+#   ZR_ROOM=<room-id> PULSE_LATENCY_MSEC=60 bash scripts/audio-capture-listen.sh
+#
+# Speak in **10 s bursts with 10 s silences** for the whole window (at least six
+# bursts). The WAV and the list land OUTSIDE the repo (the voice must never be
+# committed) under `OUT`, which defaults to the Windows user profile; the script
+# prints the Windows path when it is done.
+#
+#   OUT=/some/dir   override the output directory
+#   ZR_SERVER       the server the client joins (default http://127.0.0.1:8080)
+set -uo pipefail
+
+export PATH="$HOME/.cargo/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/zoomrs-target}"
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)" || exit 1
+BIN="$CARGO_TARGET_DIR/release/zoom-desktop"
+LOG="/tmp/zr-ear"
+MINUTES="${1:-5}"
+RATE=48000
+CHANNELS=2
+
+server="${ZR_SERVER:-http://127.0.0.1:8080}"
+room="${ZR_ROOM:-}"
+if [ -z "$room" ]; then
+  echo "audio-capture-listen: ZR_ROOM is unset." >&2
+  echo "  1) on Windows:  .\\scripts\\e2e.ps1 -Serve" >&2
+  echo "  2) in Chrome:   join a meeting, allow the microphone, copy the room id" >&2
+  echo "  3) in WSL:      ZR_ROOM=<room-id> bash scripts/audio-capture-listen.sh" >&2
+  exit 2
+fi
+if ! command -v parec >/dev/null 2>&1 || ! command -v pactl >/dev/null 2>&1; then
+  echo "audio-capture-listen: parec/pactl not found (pulseaudio-utils)" >&2
+  exit 2
+fi
+
+# Outside the repo by default: a Windows path so the operator can play it, or the
+# Linux home if the Windows profile cannot be resolved.
+default_out() {
+  local p
+  p="$(wslpath -u "$(cmd.exe /c echo %USERPROFILE% 2>/dev/null | tr -d '\r')" 2>/dev/null)"
+  if [ -n "$p" ] && [ -d "$p" ]; then echo "$p/zr-ear"; else echo "$HOME/zr-ear"; fi
+}
+OUT="${OUT:-$(default_out)}"
+mkdir -p "$OUT" "$LOG"
+stamp="$(date +%Y-%m-%dT%H-%M-%S)"
+raw="$OUT/ear-$stamp.raw"
+wav="$OUT/ear-$stamp.wav"
+events="$OUT/ear-$stamp.events.txt"
+pulse="${PULSE_LATENCY_MSEC:-default}"
+
+echo "audio-capture-listen: $MINUTES min, Pulse=$pulse, room=$room"
+echo "  out: $OUT  (play the WAV on Windows with headphones)"
+echo "  speak in 10 s bursts with 10 s silences, at least six bursts" >&2
+
+# --- build the client with the device backend --------------------------------
+cd "$ROOT" || exit 1
+cargo build --release -p zoom-desktop --features audio-device || exit 1
+[ -x "$BIN" ] || { echo "audio-capture-listen: $BIN missing" >&2; exit 3; }
+
+# --- capture the sink monitor and run the client -----------------------------
+sink="$(pactl get-default-sink 2>/dev/null)"
+if [ -z "$sink" ]; then
+  sink="$(pactl info 2>/dev/null | sed -n 's/^Default Sink: //p')"
+fi
+if [ -z "$sink" ]; then
+  echo "audio-capture-listen: no default sink (is WSLg's PulseAudio up?)" >&2
+  exit 3
+fi
+monitor="$sink.monitor"
+echo "capturing $monitor for $((MINUTES + 1)) min" >&2
+rm -f "$raw"
+timeout "$((MINUTES * 60 + 60))" parec -d "$monitor" --format=s16le --rate="$RATE" \
+  --channels="$CHANNELS" >"$raw" 2>"$LOG/parec.log" &
+parec_pid=$!
+
+# The client is a pure receiver: whatever Chrome publishes is what it plays, and
+# therefore what the monitor carries. The Pulse request is the only variable the
+# three candidate commands change.
+client_env=(ZR_SERVER="$server" ZR_ROOM="$room" ZR_NAME="Listen"
+            ZR_AUDIO_JITTER="${ZR_AUDIO_JITTER:-mean}")
+if [ -n "${PULSE_LATENCY_MSEC:-}" ]; then
+  client_env+=(PULSE_LATENCY_MSEC="$PULSE_LATENCY_MSEC")
+fi
+env "${client_env[@]}" \
+  timeout "$((MINUTES * 60 + 30))" "$BIN" >"$LOG/client.log" 2>&1
+rc=$?
+kill "$parec_pid" 2>/dev/null
+wait "$parec_pid" 2>/dev/null
+echo "audio-capture-listen: client exited $rc (124 = its own window closed first)" >&2
+
+# --- WAV, so the operator can play it on Windows -----------------------------
+if command -v ffmpeg >/dev/null 2>&1; then
+  ffmpeg -y -loglevel error -f s16le -ar "$RATE" -ac "$CHANNELS" -i "$raw" "$wav" || true
+elif command -v sox >/dev/null 2>&1; then
+  sox -t raw -e signed -b 16 -r "$RATE" -c "$CHANNELS" "$raw" "$wav" || true
+else
+  python3 - "$raw" "$wav" "$RATE" "$CHANNELS" <<'PY'
+import sys, wave
+raw, wav, rate, ch = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4])
+with open(raw, "rb") as f, wave.open(wav, "wb") as w:
+    w.setnchannels(ch); w.setsampwidth(2); w.setframerate(rate)
+    while True:
+        block = f.read(1 << 20)
+        if not block:
+            break
+        w.writeframes(block)
+PY
+fi
+
+# --- the detector's event list -----------------------------------------------
+python3 "$ROOT/scripts/audio-dropout-scan.py" "$raw" --rate "$RATE" \
+  --channels "$CHANNELS" --skip 30 --events-out "$events" \
+  >"$OUT/ear-$stamp.scan.txt" 2>&1 || true
+
+win_raw="$(wslpath -w "$raw" 2>/dev/null || echo "$raw")"
+win_wav="$(wslpath -w "$wav" 2>/dev/null || echo "$wav")"
+win_events="$(wslpath -w "$events" 2>/dev/null || echo "$events")"
+echo ""
+echo "audio-capture-listen: done"
+echo "  WAV    (play this on Windows): $win_wav"
+echo "  events (timestamp, size):       $win_events"
+echo "  raw    (for re-scanning):       $win_raw"
+echo "  scan   (the detector's report): $(wslpath -w "$OUT/ear-$stamp.scan.txt" 2>/dev/null || echo "$OUT/ear-$stamp.scan.txt")"
+echo ""
+echo "Listen with headphones and note the timestamps where you hear a dropout."
+echo "The events file is the detector's candidates; your notes are the ground truth."
