@@ -330,9 +330,9 @@ confirmation. It was rebuilt within the same behaviour contract.
   is a key, and a missing key falls back to English rather than showing the key.
 - **Owned icons** (ADR-0014): 24×24 stroke glyphs in `icons.ts`, inherited
   colour, `[data-icon]` slots hydrated once.
-- **Identity from file**: `scripts/build.mjs` reads `IDENTITY.toml` and generates
+- **Identity from file**: `web/scripts/build.mjs` reads `IDENTITY.toml` and generates
   `src/identity.gen.ts`; `index.html` no longer hardcodes the product name.
-- **Build**: one command (`node scripts/build.mjs`) writes `dist/index.html`,
+- **Build**: one command (`node web/scripts/build.mjs`) writes `dist/index.html`,
   `dist/main.js`, `dist/main.css`; `npm run typecheck` builds then type-checks.
 
 **Measured**

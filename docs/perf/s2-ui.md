@@ -52,7 +52,7 @@ mute/hand toggles, per-tile quality class + bitrate text), implemented twice
 with the same write-only-on-change discipline:
 
 - `src/lib.rs` — Rust → `wasm32-unknown-unknown`, DOM via `web-sys`
-- `web/gallery.js` — plain JS, same tile model, same update rule
+- `spikes/s2-ui/web/gallery.js` — plain JS, same tile model, same update rule
 
 The page drives one implementation per load through an identical `setTimeout`
 tick chain in real headless Chrome and posts `performance.now()` timings plus
@@ -116,5 +116,5 @@ measured then, promoted only if the numbers say so.
 ## Files
 
 - `spikes/s5-simulcast/browser-simulcast.ps1` — real-browser gate (S2a)
-- `spikes/s2-ui/` — Cargo.toml, src/lib.rs (wasm), web/gallery.js (js twin),
-  web/index.html (harness page), serve.py, build.sh, run.ps1 (S2b)
+- `spikes/s2-ui/` — Cargo.toml, src/lib.rs (wasm), spikes/s2-ui/web/gallery.js (js twin),
+  spikes/s2-ui/web/index.html (harness page), serve.py, build.sh, run.ps1 (S2b)
