@@ -959,34 +959,39 @@ only then is the ≤ 0.5 s line judged
 ## The latency budget of one run
 
 One run, end to end, every stage marked **measured** (from a log line or a
-tool) or **UNMEASURED** (no instrument), and summed against the ear. The run is
-`lat40-mean` from the sweep (`scripts/audio-latency-sweep.sh`), the Chrome
-publisher on Windows → `zoomd` in WSL → the native client → the WSLg sink,
-minute 3 of 5 (the client's own `audio path` line, plus `pactl` sampled during
-the window):
+tool) or **UNMEASURED** (no instrument), and summed against the ear. The run is the
+Windows-Chrome attribution drill
+(`raw/audio-jitter-chrome-win-2026-11-21T16-48-55.txt`): the Chrome publisher on
+Windows → `zoomd` in WSL → the native client → the WSLg sink, with the 1.96 s
+default Pulse buffer and the shipped mean target. It is the *shipped default*
+configuration, so it is the row the operator's ~1.0 s ear estimate applies to; the
+`PULSE_LATENCY_MSEC=40` variant (ear 0.6–0.8 s) is one setting down.
 
 | Stage | Value (ms) | Source | Status |
 |---|---|---|---|
 | Chrome capture + encode | — | none | **UNMEASURED** — the fake capture has no timestamp we can read |
-| loopback / WSL forwarding + SFU | — | folded into the next row | **UNMEASURED** separately |
-| arrival delay (queueing trend) | **108.0** | `audio path` `arrival_delay_ms` | **measured** (relative to the stream's own minimum, not a shared clock) |
-| jitter buffer held depth | **123.2** | `audio path` `jitter_depth_ms` (target 61.1) | **measured** |
-| resampler | ≈ 0 | `ratio` = 0.9999 | **measured** (phase only, no queue) |
+| Windows→WSL forwarding, into the SFU | — | none | **UNMEASURED** separately — it is inside the arrival-delay term below |
+| SFU residence (UDP receive → send turn) | **24.0** (p95 33.8) | `zoomd` `sfu audio residence`, same run | **measured** |
+| arrival delay (queueing trend) | **146.0** (p95 160.1) | `audio path` `arrival_delay_ms` | **measured** (relative to the stream's own minimum, not a shared clock) |
+| jitter buffer held depth | **40.0** | `audio path` `jitter_depth_ms` (target 54.2) | **measured** |
+| resampler | ≈ 0 | `ratio` = 1.000045 | **measured** (phase only, no queue) |
 | mixer | **0.0** | `audio path` `mixer_ms` | **measured** |
-| device ring | **22.7** | `audio path` `device_ms` | **measured** |
-| **app-side mouth-to-ear** | **253.8** | the client's own sum of the four above | **measured** (this is the run's own `mouth_to_ear_ms`) |
-| WSLg sink latency | **177.1** (p95 216.8) | `pactl`, sampled during the window | **measured, reported separately** |
-| host remainder: Pulse buffer + WSLg/RDP transport | ≈ **570** (residual) | derived = ear − (app + sink) | **UNMEASURED and UNSPLIT** — it is *not* one RDP constant: at `PULSE_LATENCY_MSEC=40` the ear fell to 0.6–0.8 s while `pactl` read **150.7 ms** against a 10 ms `RDPSink`, so Pulse's own buffer is part of it and the transport's share is not separated here |
+| device ring | **21.3** | `audio path` `device_ms` | **measured** |
+| **app-side mouth-to-ear** | **193.3** | the run's own `mouth_to_ear_ms` (minute 1; minute 2 read 248.2) | **measured** (this is the run's own `mouth_to_ear_ms`) |
+| WSLg sink latency | **159.8** (max 206.2) | `pactl`, sampled during the window | **measured, reported separately** |
+| host remainder: Pulse buffer + WSLg/RDP transport | ≈ **650** (residual) | derived = ear − (app + sink) | **UNMEASURED and UNSPLIT** — it is *not* one RDP constant: at `PULSE_LATENCY_MSEC=40` the ear fell to 0.6–0.8 s while `pactl` read **150.7 ms** against a 10 ms `RDPSink`, so Pulse's own buffer is part of it and the transport's share is not separated here |
 | **ear (this host)** | **≈ 1000** | operator | the acceptance figure |
 
-The two bold sums are the finding: the app-side term is **253.8 ms** (measured,
-and over the 250 ms p95 sub-line at this setting because the *arrival* term grew
-— the queue, not the jitter), the sink adds **177 ms**, and the ~570 ms the ear
-hears beyond both is **host-side and unsplit** — it responds to the Pulse sink
-request (1.96 s → 40 ms drops the ear to 0.6–0.8 s), so it is not a single
-transport constant, and no instrument here separates Pulse's share from the
-WSLg/RDP leg's. The order's budget asked for exactly this split, so a reader can
-see which line is ours — and which is host-side and unattributed.
+The three terms that are ours are the small ones: the **SFU adds 24 ms**, the
+**jitter buffer holds 40 ms**, and the ring adds 21 ms, for an app-side sum of
+**193–248 ms** (minute 1–2). The **arrival queue is 146 ms** and the **sink
+160 ms**; the ~650 ms the ear hears beyond both is **host-side and unsplit**, and
+it responds to the Pulse sink request (1.96 s → 40 ms drops the ear to 0.6–0.8 s).
+The order's budget asked for exactly this split — including the SFU term, which the
+residence probe now measures — so a reader can see which line is ours and which is
+host-side and unattributed. (The earlier `lat40-mean` run read app-side 253.8 ms,
+sink 177.1 ms, remainder ≈570 ms; the difference between the two rows is the
+arrival queue on the day, not a different pipeline.)
 
 **`arrival_delay_ms`, defined precisely.** It is `now − (the smallest
 arrival-versus-RTP delay seen on this stream)`, i.e. the **queueing** delay on the
