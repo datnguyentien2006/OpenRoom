@@ -58,6 +58,9 @@ $envPrefix = 'export PATH="$HOME/.cargo/bin:/usr/local/bin:/usr/bin:/bin:/usr/sb
 $steps = @(
     @{ name = "fmt";           cmd = "cargo fmt --all -- --check";                      env = "" },
     @{ name = "clippy";        cmd = "cargo clippy --workspace --all-targets -- -D warnings"; env = "" },
+    # The virtual-time latency bound, run alone so the receipt carries the
+    # measured max/p95 lines rather than only a pass inside the test step.
+    @{ name = "audio-latency"; cmd = "bash scripts/audio-latency.sh";                  env = "" },
     @{ name = "test-anon";     cmd = "cargo test --workspace";                          env = "ZR_AUTH_MODE=anonymous" },
     @{ name = "test-accounts"; cmd = "cargo test --workspace";                          env = "ZR_AUTH_MODE=accounts" },
     @{ name = "deny";          cmd = "cargo deny --workspace check";                    env = "" },
