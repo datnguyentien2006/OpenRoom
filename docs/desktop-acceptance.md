@@ -58,18 +58,31 @@ diagnostic. The two are different measurements and must not be conflated:
   Opus packet concealed by PLC is under the ear's notice, and anything that
   survives PLC shows up here as a gap or a click. **On this host the drill does
   not meet it**: three 30-minute loopback runs measured **187–364 audible
-  dropouts/h**, dominated by 11–22 ms gaps, and both captures failed the click
-  test (70.9 % and 108.3 % FS) — see
+  dropouts/h**, dominated by 11–22 ms gaps, and the two clean runs after the
+  phase fix measured **201.6/h and 203.7/h** — see
   [`perf/desktop-budgets.md`](perf/desktop-budgets.md#the-mix-drill-device-xruns-and-audible-dropouts).
   It is reported as a miss, not a green number.
-- **The click test** — the **largest sample-to-sample step in the capture**,
-  against a stated threshold of **25 % of full scale** (`32767 * 0.25 = 8191` on
-  s16). A clean marker is a 1 kHz burst at 0.5 FS, whose own largest step is
-  ~`2π·1000/48000·16383 ≈ 2144` (< the threshold), so a passing capture has
-  margin; a failed fade at **stream start, device start, or after a resync** is a
-  full-scale discontinuity and trips it. Both `scripts/audio-dropout-scan.py`
-  (continuous signals) and `scripts/audio-latency-run.sh analyze` (marker drills)
-  print it, so the same threshold covers both.
+- **The click test** — a **discontinuity above 0.30× the local signal envelope**
+  (not an absolute %FS threshold). This replaced the old 25 % FS absolute step: a
+  summed-tone signal's own steps can exceed 100 % FS, so an absolute threshold
+  both missed real clicks in a loud mix and flagged the signal's own sum. The
+  detector now measures the deviation from the signal's *local* envelope, so it
+  is independent of how loud the signal happens to be at that instant. A clean
+  marker is a 1 kHz burst at 0.5 FS, whose own largest step is
+  ~`2π·1000/48000·16383 ≈ 2144` — well under the relative threshold — so a
+  passing capture has margin; a failed fade at **stream start, device start, or
+  after a resync** is a full-scale discontinuity and trips it. `--selftest` runs
+  the controls the detector needs to be trusted: **NEGATIVE** (the offline render
+  at the drill's **20 publishers** through the same detector → 0 events, worst
+  step 0.08× the local envelope) and **POSITIVE** (known 5/11/22/50 ms gaps and a
+  one-frame drop, each detected at its true size, plus a one-sample full-scale
+  jump). Because the render's own summed steps sit at 0.08× envelope, the
+  **0.79–0.82×** step seen on the two clean captures is a real discontinuity, not
+  the mix: the relative test can tell them apart where the old absolute 25 %FS
+  threshold could not. Both `scripts/audio-dropout-scan.py` (continuous signals) and
+  `scripts/audio-latency-run.sh analyze` (marker drills) print it, and
+  `gate.ps1`/`gate.sh` run the selftest, so the same calibrated detector covers
+  both.
 
 ## 1. The run
 

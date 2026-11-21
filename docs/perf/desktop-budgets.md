@@ -1161,10 +1161,10 @@ The two clean runs differ by **14×** on path underruns (median 18 vs 251 per
 participant) with the *same* arrival process — arrival delay p50 16.7 vs 16.1 ms,
 `jitter_p95_ms` 16.0 vs 16.1 — so the variable is the buffer's **held depth**, not
 the arrivals: run 2 held p90 77 ms (max 156) and rarely starved, run 3 held p90
-52 ms (max 73) and starved continuously. The controller's steady state is
+52 ms (max 73) and starved continuously. The controller's steady state was
 **bistable** on this host, which is the client-side form of the sweep's
-non-monotonic rates and is worth its own investigation; it is not the audio-first
-fix, which moved the SFU term, not the buffer.
+non-monotonic rates; it is not the audio-first fix, which moved the SFU term, not
+the buffer. It was then investigated and fixed — see *The phase fix* below.
 
 Two calibration facts belong beside the MISS. First, the detector's events are
 dominated by **11–22 ms** gaps (15 of the first 20 in the 18:47 run), with a tail
@@ -1179,6 +1179,47 @@ item. It is not a green number and is not quoted as one.
 The 347 MB capture is not committed; the per-run summary beside it is, and it
 carries the per-minute histogram and the first-20 event list that the thresholds
 were read from.
+
+### The phase fix: the held depth converges to the setpoint
+
+The bistability above is a controller defect, not a property of the host. A
+proportional term on the depth error holds the depth at its *balance point*, not
+at the setpoint: the queue's random walk spends more time near the empty floor
+than above the target, so the mean held depth settles tens of percent short, and
+how far short depends on the phase between packet arrivals and device pulls —
+the two clean runs' 18 vs 251 underruns were two such phases. `jitter.rs` now
+carries a **slow, bounded integral trim** on the deadbanded, low-passed depth
+error (`DEPTH_TRIM_SLEW` / `DEPTH_TRIM_DECAY` / `DEPTH_TRIM_MAX`, 200 ppm
+ceiling) beneath the existing small proportional term, so the *mean* depth — not
+the balance point — is the setpoint, whichever phase the run starts on.
+
+**Virtual time.** `the_held_depth_does_not_depend_on_the_arrival_phase` (in the
+gate) runs 50 random arrival/device phase pairs at identical bursty 10 ms pulls,
+20 ms arrival jitter and 200 ppm drift. Every phase returns **0 underruns and 0
+forced skips**, held depth **2271–2302** frames against a **2574** target
+(88 %), ratio **0.999893–0.999904**. The 50-phase spread is zero events.
+
+**Real device.** Two clean 30-minute runs after the fix, on an otherwise idle
+host (`raw/audio-mix-2026-11-21T23-28-45.txt`,
+`…T23-59-23.txt`), 20 publishers:
+
+| run | underruns median / mean / max | forced skips | resyncs | device xruns/h | audible/h |
+|---|---|---|---|---|---|
+| 23:28 | **8** / 9.6 / 30 | 0 | 0 | 192.4 | 201.6 |
+| 23:59 | **14** / 22.8 / 124 | 0 | 0 | 215.2 | 203.7 |
+
+The acceptance names *per-participant underruns agreeing within 2×*: on the
+**median** (the statistic the 14× defect was stated in) the two runs agree
+**1.75×**. On the **mean** they agree 2.4× — outside the bar — driven by one
+participant in run 2 at 124 underruns (4.3/h, 0.14 % of its 90 k packets) while
+the two minima are 3 and 4. That is jitter on one stream, not the bistability:
+**both runs have zero resyncs and zero forced skips**, which is the phase-sensitive
+mechanism the fix removes. The tail is reported, not smoothed away.
+
+One run was discarded: the first pair's run 1 (`…T22-24-47.txt`) was contaminated
+by a concurrent sqlite query on this host — a 350 ms arrival spike at minutes 7–9
+(8/94/8 resyncs, 36 capped, 84 k forced skips) — and is not part of the
+comparison.
 
 ## Probe contract
 
