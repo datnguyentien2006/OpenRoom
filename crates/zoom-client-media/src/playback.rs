@@ -44,6 +44,26 @@ pub trait Playback {
     fn dropped_frames(&self) -> u64 {
         0
     }
+
+    /// Device callbacks that starved: the ring did not hold the frames the
+    /// callback asked for, so it played silence early. This is the **device
+    /// xrun**, distinct from a jitter-buffer underrun
+    /// ([`crate::jitter::JitterStats::underruns`], a play-out the queue could
+    /// not fill). The two are the split the measurement needs: a path underrun
+    /// says the held delay was too small, an xrun says the ring was drained
+    /// faster than the producer filled it. Zero on a sink with no callback.
+    fn underruns(&self) -> u64 {
+        0
+    }
+
+    /// Errors the backend itself reported — ALSA x-runs and the like, the
+    /// device's own account of a fault below this crate. Zero on a sink with no
+    /// backend. Not the same as [`underruns`](Self::underruns): a backend can
+    /// x-run without the ring having starved, and the ring can starve on a
+    /// backend that never reports one.
+    fn errors(&self) -> u64 {
+        0
+    }
 }
 
 /// One device's input, the mirror of [`Playback`]: the microphone side.

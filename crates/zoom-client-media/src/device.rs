@@ -361,6 +361,14 @@ impl Playback for CpalPlayback {
     fn dropped_frames(&self) -> u64 {
         self.dropped_frames()
     }
+
+    fn underruns(&self) -> u64 {
+        self.underruns()
+    }
+
+    fn errors(&self) -> u64 {
+        self.errors()
+    }
 }
 
 /// A live input device, implementing [`AudioCapture`].

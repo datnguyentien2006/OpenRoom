@@ -37,6 +37,7 @@ use iced::futures::channel::mpsc::{UnboundedReceiver, UnboundedSender};
 use zoom_client_core::http::{Api, OfferKind, TcpTransport};
 use zoom_client_core::secret::Secret;
 use zoom_client_media::frame::YuvFrame;
+use zoom_client_media::jitter::JitterConfig;
 use zoom_client_media::pipeline::{Pipeline, Stats};
 use zoom_client_media::playback::{NullDevice, Playback};
 use zoom_client_media::policy::Priority;
@@ -73,6 +74,39 @@ fn budget_cores() -> f32 {
 /// without needing a host that actually overruns its budget.
 fn governor_pin() -> Option<u8> {
     std::env::var("ZR_GOVERNOR_PIN").ok()?.parse().ok()
+}
+
+/// The jitter-buffer policy, overridable for a measurement run with
+/// `ZR_AUDIO_JITTER`.
+///
+/// The product default is the mean-based adaptive target. The sweep's
+/// alternative holds the observed p95 plus a margin:
+///
+/// - `mean` (or unset) — [`JitterConfig::lan`] unchanged.
+/// - `p95` — the p95 floor with the default [`JitterConfig::p95_margin_frames`].
+/// - `p95:<ms>` — the p95 floor with this margin in milliseconds.
+///
+/// Anything unrecognised falls back to the product default rather than failing a
+/// meeting on a typo.
+fn jitter_config() -> JitterConfig {
+    let mut cfg = JitterConfig::lan();
+    let Ok(raw) = std::env::var("ZR_AUDIO_JITTER") else {
+        return cfg;
+    };
+    let raw = raw.trim();
+    if raw == "mean" || raw.is_empty() {
+        return cfg;
+    }
+    if let Some(rest) = raw.strip_prefix("p95") {
+        let margin = rest
+            .strip_prefix(':')
+            .and_then(|ms| ms.trim().parse::<f64>().ok())
+            .filter(|ms| *ms >= 0.0 && ms.is_finite())
+            .map(|ms| (ms / 1000.0 * f64::from(zoom_client_media::jitter::RATE)).round() as usize)
+            .unwrap_or(cfg.p95_margin_frames);
+        cfg = cfg.with_p95_floor(margin);
+    }
+    cfg
 }
 
 /// How long between stats snapshots. Half a second is a UI cadence, not a
@@ -320,7 +354,8 @@ fn run_inner(
     let mix_rate = playback.sample_rate();
     let mix_channels = playback.channels();
     let mut pipeline = Pipeline::new(subscriber, mix_rate, mix_channels, budget_cores())
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.to_string())?
+        .with_jitter(jitter_config());
     if let Some(pressure) = governor_pin() {
         tracing::warn!(pressure, "governor pinned by ZR_GOVERNOR_PIN (measurement)");
         pipeline.pin_governor(pressure);
@@ -378,6 +413,15 @@ fn run_inner(
         // audio waits and it waits a bounded time.
         let now = Instant::now();
         let due = pipeline.audio_due(now, playback.queued_frames());
+        // The speaker's own health, alongside its backlog: device xruns (a
+        // callback that starved), backend errors, and ring frames the producer
+        // could not fit. Cheap atomic reads, so they are current for the
+        // per-minute line rather than only at the snapshot.
+        pipeline.observe_device(
+            playback.underruns(),
+            playback.errors(),
+            playback.dropped_frames(),
+        );
         for _ in 0..due {
             match pipeline.mix_block() {
                 Ok(block) => playback.write(block),
@@ -440,36 +484,47 @@ fn run_inner(
 /// nothing — str0m hands up one whole unit per packet and the decode goes
 /// straight into the jitter buffer.
 ///
-/// Printed with `eprintln!`, like the device's non-fatal error lines and the
-/// probe's own "wrote" line: the desktop app installs no tracing subscriber, so
-/// a `tracing::info!` here would be written nowhere. A defect that takes minutes
-/// of real traffic to appear has to be readable in the log the operator has.
+/// Logged at `info`, through the process subscriber [`crate::logging::init`]
+/// installs: stderr, and the rotating file beside it, so a defect that takes
+/// minutes of real traffic to appear is readable after the meeting. It used to
+/// be an `eprintln!` because the desktop app had no subscriber; now that it has
+/// one, the line belongs on the same path as every other log line (and gets the
+/// redaction pass for free).
 fn log_audio(pipeline: &Pipeline) {
     let stats = pipeline.stats();
     let rate = f64::from(pipeline.sample_rate());
-    eprintln!(
-        "audio device ring device_ms={:.1} blocks={} catchups={} resyncs={} capped={} dropped_frames={}",
+    tracing::info!(
+        "audio device ring device_ms={:.1} blocks={} catchups={} resyncs={} capped={} \
+dropped_frames={} xruns={} errors={} ring_dropped={}",
         f64::from(stats.device_queued_frames) / rate * 1000.0,
         stats.pacer.blocks,
         stats.pacer.catchups,
         stats.pacer.resyncs,
         stats.pacer.capped,
         stats.mix.dropped_frames,
+        stats.device_underruns,
+        stats.device_errors,
+        stats.device_dropped_frames,
     );
     for slot in &stats.slots {
         let Some(a) = &slot.audio else {
             continue;
         };
         let jitter_rate = f64::from(zoom_client_media::jitter::RATE);
-        eprintln!(
+        tracing::info!(
             "audio path participant={} packets={} arrival_delay_ms={:.1} peak_arrival_ms={:.1} \
-jitter_ms={:.1} target_ms={:.1} mixer_ms={:.1} plc_frames={} plc_bursts={} concealed_frames={} \
-forced_skip_frames={} talkspurts={} ratio={:.6} ratio_clamped={} resyncs={} underruns={} \
-mouth_to_ear_ms={:.1}",
+jitter_mean_ms={:.1} jitter_p50_ms={:.1} jitter_p95_ms={:.1} jitter_p99_ms={:.1} \
+jitter_depth_ms={:.1} target_ms={:.1} mixer_ms={:.1} plc_frames={} plc_bursts={} \
+concealed_frames={} forced_skip_frames={} talkspurts={} ratio={:.6} ratio_clamped={} \
+resyncs={} path_underruns={} mouth_to_ear_ms={:.1}",
             slot.label,
             a.packets,
             a.jitter.arrival_delay_ms,
             a.jitter.peak_arrival_delay_ms,
+            a.jitter.jitter_mean_ms,
+            a.jitter.jitter_p50_ms,
+            a.jitter.jitter_p95_ms,
+            a.jitter.jitter_p99_ms,
             a.jitter_frames as f64 / jitter_rate * 1000.0,
             a.target_frames as f64 / jitter_rate * 1000.0,
             a.mixer_frames as f64 / rate * 1000.0,

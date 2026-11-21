@@ -45,6 +45,25 @@
 //! On a non-Linux host `/proc` does not exist. The frame and CPU numbers are
 //! then omitted from the JSON, which the script reports as MISSING — the honest
 //! outcome, rather than a zero that looks like a pass.
+//!
+//! # Which starved: two counters, two stages
+//!
+//! The report carries **two** starvation counters and they are not
+//! interchangeable:
+//!
+//! - `per_slot[..].audio.path_underruns` is a **path** underrun: one play-out on
+//!   that participant's jitter buffer that the held queue could not fill. Its
+//!   companion is `target_frames` and the jitter distribution
+//!   (`jitter_p50_ms`/`jitter_p95_ms`/`jitter_p99_ms`); the acceptance question
+//!   is whether the target sits below the p95, i.e. the tail it has to ride out.
+//! - `audio.device_underruns` is a **device xrun**: one speaker callback that
+//!   asked for frames the ring did not hold, so the device played silence early.
+//!   `audio.device_errors` is the backend's own fault report (ALSA x-runs and
+//!   the like) and `audio.device_dropped_frames` is the ring discarding because
+//!   the producer outran the device. None of these is a path underrun.
+//!
+//! The per-minute audio line (`media::log_audio`) prints both, so a run that
+//! starves says which stage starved.
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -364,6 +383,14 @@ fn media_json(stats: &Stats) -> serde_json::Value {
         // shares, as opposed to their own jitter and mixer queues below.
         "audio": {
             "device_queued_frames": stats.device_queued_frames,
+            // The device's own health: callbacks that starved (device xruns),
+            // backend errors, and ring frames the producer could not fit. Kept
+            // apart from `per_slot[..].audio.path_underruns`, which is the jitter
+            // buffer's: an xrun is the ring draining faster than the pacer
+            // filled it, an underrun is the held jitter delay being too small.
+            "device_underruns": stats.device_underruns,
+            "device_errors": stats.device_errors,
+            "device_dropped_frames": stats.device_dropped_frames,
             "pacer": {
                 "blocks": stats.pacer.blocks,
                 "catchups": stats.pacer.catchups,
@@ -409,12 +436,30 @@ fn audio_json(a: &AudioView) -> serde_json::Value {
         "jitter_frames": a.jitter_frames,
         "target_frames": a.target_frames,
         "mixer_frames": a.mixer_frames,
+        // **Relative**, not absolute: now minus the smallest `arrival − media`
+        // delay this stream has ever seen, so the first packets set the origin
+        // near zero and the number reads as the *queueing* delay that has built
+        // up on the path since then, in ms. It is not the whole network delay
+        // (that would need a clock shared with the sender) and it is not a wall
+        // clock — it cannot be added to `mouth_to_ear_ms`.
         "arrival_delay_ms": a.jitter.arrival_delay_ms,
         "peak_arrival_delay_ms": a.jitter.peak_arrival_delay_ms,
+        // The inter-arrival deviation's distribution: the mean sizes the target
+        // under the default policy, the p95 is what the target must cover to
+        // avoid starving. `jitter_frames` above is the current *depth*, not the
+        // jitter; the two are different quantities.
+        "jitter_mean_ms": a.jitter.jitter_mean_ms,
+        "jitter_p50_ms": a.jitter.jitter_p50_ms,
+        "jitter_p95_ms": a.jitter.jitter_p95_ms,
+        "jitter_p99_ms": a.jitter.jitter_p99_ms,
         "ratio": a.jitter.ratio,
         "ratio_clamped": a.jitter.ratio_clamped,
         "jitter_resyncs": a.jitter.resyncs,
-        "underruns": a.jitter.underruns,
+        // **Path underrun**: a play-out this participant's jitter buffer could
+        // not fill. The mean/p95 comparison to `target_frames` is the question
+        // this counter answers. Distinct from the pipeline-level `device_xruns`
+        // (a speaker callback that starved), which is under `audio` above.
+        "path_underruns": a.jitter.underruns,
         "forced_skip_frames": a.jitter.forced_skip_frames,
         "concealed_frames": a.jitter.concealed_frames,
         "lost_packets": a.jitter.lost_packets,
@@ -822,6 +867,9 @@ mod tests {
                 capped: 0,
             },
             device_queued_frames: 1_920,
+            device_underruns: 7,
+            device_errors: 2,
+            device_dropped_frames: 0,
             budget_cores: 1.0,
             load_cores: 0.5,
             pressure: 1,
@@ -843,6 +891,9 @@ mod tests {
         assert_eq!(j["pressure"], 1);
         assert_eq!(j["mix"]["frames_mixed"], 960);
         assert_eq!(j["audio"]["device_queued_frames"], 1_920);
+        assert_eq!(j["audio"]["device_underruns"], 7);
+        assert_eq!(j["audio"]["device_errors"], 2);
+        assert_eq!(j["audio"]["device_dropped_frames"], 0);
         assert_eq!(j["audio"]["pacer"]["blocks"], 50);
         assert_eq!(j["decode"]["hardware_share"], 0.0);
         assert_eq!(j["per_slot"][0]["label"], "p1");
@@ -887,6 +938,10 @@ mod tests {
                 ratio_clamped: 0,
                 arrival_delay_ms: 8.0,
                 peak_arrival_delay_ms: 12.0,
+                jitter_mean_ms: 9.0,
+                jitter_p50_ms: 6.0,
+                jitter_p95_ms: 20.0,
+                jitter_p99_ms: 137.0,
             },
             mouth_to_ear_ms: 62.0,
         };
@@ -894,6 +949,12 @@ mod tests {
         // The network trend, and its peak: the stage no buffer of ours bounds.
         assert_eq!(j["arrival_delay_ms"], 8.0);
         assert_eq!(j["peak_arrival_delay_ms"], 12.0);
+        // The jitter distribution: the mean sizes the target, the tail is what
+        // the target has to ride out.
+        assert_eq!(j["jitter_p50_ms"], 6.0);
+        assert_eq!(j["jitter_p95_ms"], 20.0);
+        assert_eq!(j["jitter_p99_ms"], 137.0);
+        assert_eq!(j["jitter_mean_ms"], 9.0);
         // The reorder stage, the jitter buffer and the mixer: three depths.
         assert_eq!(j["reorder_packets"], 1);
         assert_eq!(j["jitter_frames"], 1_920);

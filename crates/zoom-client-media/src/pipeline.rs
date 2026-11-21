@@ -209,6 +209,15 @@ pub struct Stats {
     pub pacer: PaceStats,
     /// The device's backlog at the last [`Pipeline::audio_due`] call, in frames.
     pub device_queued_frames: u32,
+    /// The device's own health, from [`Pipeline::observe_device`]: callbacks that
+    /// starved (device xruns), backend errors, and ring frames dropped because
+    /// the producer outran the device. A **device xrun** is not a jitter-buffer
+    /// underrun: the first says the ring was drained faster than the pacer
+    /// filled it, the second says the held delay in the jitter buffer was too
+    /// small. Both are reportable, separately.
+    pub device_underruns: u64,
+    pub device_errors: u64,
+    pub device_dropped_frames: u64,
     pub budget_cores: f32,
     pub load_cores: f32,
     pub pressure: u8,
@@ -269,8 +278,20 @@ pub struct Pipeline {
     /// The device's backlog at the last [`Pipeline::audio_due`] call. The
     /// pipeline cannot ask the device itself; the caller that owns it says.
     device_queued_frames: u32,
+    /// The device's own health counters, reported by
+    /// [`observe_device`](Self::observe_device) from the caller that owns the
+    /// speaker: callbacks that starved (the device xrun), backend errors, and
+    /// ring frames the producer could not fit. Kept apart from the jitter
+    /// buffer's underruns so the audio line can say *which* stage starved.
+    device_underruns: u64,
+    device_errors: u64,
+    device_dropped_frames: u64,
     /// Scratch for pulling one block out of one participant's jitter buffer.
     pull_buf: Vec<f32>,
+    /// The jitter-buffer sizing every participant's stream is built with. The
+    /// product default; [`with_jitter`](Self::with_jitter) swaps it for a
+    /// measurement run.
+    jitter_cfg: JitterConfig,
     connected: bool,
 }
 
@@ -305,9 +326,21 @@ impl Pipeline {
             block_frames,
             elapsed: Duration::ZERO,
             device_queued_frames: 0,
+            device_underruns: 0,
+            device_errors: 0,
+            device_dropped_frames: 0,
             pull_buf: vec![0.0; block_frames],
+            jitter_cfg: JitterConfig::lan(),
             connected: false,
         })
+    }
+
+    /// Size every participant's jitter buffer with `cfg` instead of the product
+    /// default. The streams are built lazily on their first packet, so this must
+    /// be called before the pipeline steps; the sweep applies its policy here.
+    pub fn with_jitter(mut self, cfg: JitterConfig) -> Self {
+        self.jitter_cfg = cfg;
+        self
     }
 
     /// The participants being watched, in offer order. Also the index space of
@@ -402,6 +435,17 @@ impl Pipeline {
         self.pacer.due(now, queued_frames)
     }
 
+    /// Record the speaker's own health counters, for the per-minute audio line
+    /// and the probe: callbacks that starved (the device xrun), backend errors,
+    /// and ring frames the producer could not fit. The pipeline cannot ask the
+    /// device; the caller that owns it says, exactly as for
+    /// [`audio_due`](Self::audio_due)'s backlog.
+    pub fn observe_device(&mut self, underruns: u64, errors: u64, dropped_frames: u64) {
+        self.device_underruns = underruns;
+        self.device_errors = errors;
+        self.device_dropped_frames = dropped_frames;
+    }
+
     /// Frames in one block [`mix_block`](Self::mix_block) produces.
     pub fn block_frames(&self) -> usize {
         self.block_frames
@@ -494,6 +538,9 @@ impl Pipeline {
             mix: self.mixer.stats(),
             pacer: self.pacer.stats(),
             device_queued_frames: self.device_queued_frames,
+            device_underruns: self.device_underruns,
+            device_errors: self.device_errors,
+            device_dropped_frames: self.device_dropped_frames,
             budget_cores: self.policy.budget_cores(),
             load_cores: self.policy.load(),
             pressure: self.policy.pressure(),
@@ -583,7 +630,7 @@ impl Pipeline {
                     next_seq: None,
                     last_rtp: None,
                     newest_arrival: Duration::ZERO,
-                    jitter: JitterBuffer::new(JitterConfig::lan()),
+                    jitter: JitterBuffer::new(self.jitter_cfg),
                     packets: 0,
                     plc_frames: 0,
                     plc_bursts: 0,
