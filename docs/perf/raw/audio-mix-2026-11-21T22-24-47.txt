@@ -1,0 +1,48 @@
+audio mix drill: window 1800s, 20 synthetic publishers, room loopback
+commit=83335c4  2026-11-21T15:24:47Z
+per-minute (deltas; minute 1 is the warm-up, excluded from the rates):
+  min  device_  catchup  resyncs   capped  dropped    xruns   errors  ring_dr
+    1      1.3       17        0        0        0        2        0        0
+    2    -10.6       28        0        0        0        0        0        0
+    3    -16.0       22        0        0        0        3        0        0
+    4     14.6       32        0        0        0        4        0        0
+    5      4.0       19        0        0        0        2        0        0
+    6     16.0       18        0        0        0        4        0        0
+    7    -32.0       31        8        0        0       47        0        0
+    8     20.0       39       94       36        0       46        0        0
+    9      1.4       41        8        0        0       54        0        0
+   10      2.6       41        0        0        0        1        0        0
+   11     -2.6       19        0        0        0        4        0        0
+   12    -12.0       16        0        0        0        3        0        0
+   13     -5.4       25        0        0        0        3        0        0
+   14      1.4       28        0        0        0        3        0        0
+   15      8.0       28        0        0        0        2        0        0
+   16     16.0       19        0        0        0        3        0        0
+   17    -33.4       31        0        0        0        3        0        0
+   18     17.4       17        0        0        0        3        0        0
+   19     -2.7       32        0        0        0        3        0        0
+   20    -21.3       24        0        0        0        3        0        0
+   21     13.3       16        0        0        0        1        0        0
+   22     -4.0       17        0        0        0        2        0        0
+   23     -2.7       25        0        0        0        4        0        0
+   24     18.7       14        0        0        0        5        0        0
+   25      8.0       11        0        0        0        4        0        0
+   26    -24.0        9        0        0        0        4        0        0
+   27     -2.7       12        0        0        0        3        0        0
+   28     20.0       21        0        0        0        3        0        0
+   29    -14.6       18        0        0        0        1        0        0
+
+device xruns: 220 over 29 min after the first minute = 455.2/hour
+backend I/O errors: 0 (0.0/hour)
+per-minute xrun histogram (xruns -> minutes): 0->1, 1->3, 2->4, 3->11, 4->6, 5->1, 46->1, 47->1, 54->1
+path underruns 6 (12.4/hour), forced skips 57502 (118969.7/hour)
+acceptance (raw, <=2/h after minute 1 for both): MISS
+
+--- audible-dropout scan of the sink-monitor capture ---
+/tmp/zr-meeting/mix-capture.raw: 1809.7 s @ 48000 Hz x2 ch
+signal floor: 983 (3% of p95 envelope 32768); dropout threshold: >10 ms; discontinuity threshold: step > 0.30 x local envelope
+  the signal's own step at 440 Hz / 48000 Hz is 5.8% of envelope (~1887 at p95); the threshold is 5.2x that, so loud-but-clean signal cannot trip it
+audible dropouts: 236 raw, 100 after minute 1 = 205.8/hour  (bound <=2/hour -> MISS)
+  first 20 after the warm-up (start_s, length_ms, kind): (123.43, 12, gap+disc), (177.21, 30, gap), (190.72, 18, gap), (212.30, 31, gap), (213.37, 11, disc), (244.95, 11, gap+disc), (255.65, 21, gap), (256.51, 12, gap+disc), (257.52, 12, gap+disc), (339.63, 12, disc), (368.79, 11, gap+disc), (374.89, 12, gap+disc), (375.02, 41, gap), (384.95, 11, gap), (414.80, 11, gap+disc), (420.90, 11, gap+disc), (433.74, 12, gap+disc), (451.44, 19, gap), (457.32, 108, gap), (459.25, 12, gap+disc)
+click test: largest step 25646 (78.3% FS, 0.86x local envelope) at t=1072.13s; the signal's own p95 step is 1887 (5.8% FS) -> MISS
+per-minute histogram (min -> dropouts): 0->43, 1->5, 2->2, 3->7, 4->7, 5->3, 6->9, 7->18, 8->11, 9->10, 10->4, 11->4, 12->8, 13->4, 14->4, 15->5, 16->11, 17->8, 18->8, 19->4, 20->8, 21->4, 22->5, 23->7, 24->7, 25->8, 26->6, 27->5, 28->7, 29->3, 30->1
