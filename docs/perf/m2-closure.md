@@ -111,7 +111,8 @@ network passes in one second produced **20 s** of audio before, **1 s** after.
 |---|---|
 | end-to-end latency has a hard cap; resync by **dropping to the target**, never by playing concealment | `pacing::AudioPacer` (cap `PaceConfig::cap_blocks = 4`, 80 ms at 20 ms); `JitterBuffer::resync` drops the queue to `target_frames` and cross-fades; audio is *pulled* one block per device block (`Pipeline::mix_block`), never pushed per packet |
 | an RTP timestamp gap (or marker) after silence is a **new talkspurt**: reset the play-out point, no PLC across long gaps (PLC for short losses, then past it) | `TALKSPURT_JUMP_MS = 200`; `AudioStream::accept → reset_timeline → JitterBuffer::discontinuity`; PLC bounded by `MAX_PLC_PACKETS = 3`, concealment by `MAX_CONCEAL_FRAMES = 60 ms`; `CONCEAL_FRAMES` is one 20 ms packet, not the buffer ceiling |
-| resampler ratio **clamped** (1000 ppm) and non-oscillating; outside the bounds, **resync** rather than chase | `JitterConfig::max_drift_ppm = 1000`, `RATIO_SLEW` + `DEPTH_GAIN` (a proportional term that stops the queue's random walk draining); `ratio_clamped` is reported; past `max_depth_frames` the buffer resyncs |
+| resampler ratio **clamped** (1000 ppm) and non-oscillating; outside the bounds, **resync** rather than chase | `JitterConfig::max_drift_ppm = 1000`, `RATIO_SLEW` + `DEPTH_GAIN` (a proportional term that stops the queue's random walk draining), the depth **low-passed** (`DEPTH_SMOOTH_BLOCKS`) and **deadbanded** (`DEPTH_DEADBAND`) so a bursty device pull cannot chatter the ratio; `ratio_clamped` is reported; past `max_depth_frames` the buffer resyncs |
+| start-up is a **deterministic prime**, not a drift resync | `JitterBuffer::play` holds the queue to `target_frames` while unprimed (`primed`), and an over-deep pre-prime queue is trimmed to `min_target_frames` and counted as **stale**, so minute 1 has no forced skips and no pinned ratio (`a_startup_backfill_primes_to_the_floor_without_a_forced_skip`) |
 | cross-fade after a resync; fade in at stream start and device start (the click/pop) | `JitterConfig::fade_frames = 240`; `device::FADE_FRAMES = 240` in the cpal callback |
 | Opus decoder state reset after a long gap | `AudioDecoder::reset` → `OpusPure::reset` (a fresh decoder), called by `reset_timeline` |
 | every queue bounded, every drop counted; the device ring lock-free | `device::Ring` (bounded SPSC, drops the oldest and counts); `pipeline::AudioView` names each stage's depth |
@@ -172,6 +173,23 @@ corroboration is `raw/audio-latency-rootcause-2026-11-21T04-25-00-762Z.txt` (its
 analyzer FAIL is a one-missed-marker `k`-shift artefact, not drift). Full detail:
 [`desktop-budgets.md`](desktop-budgets.md) §"The ear re-test, and where the
 remaining delay is".
+
+**The sweep: the shipped default is a measured choice, and the buffer is not the
+defect.** The diagnosis above left two knobs open — the WSLg sink buffer
+(`PULSE_LATENCY_MSEC`) and the jitter target policy (mean vs the observed p95
+plus margin). `scripts/audio-latency-sweep.sh` ran the real drill 12 times across
+both, 5 minutes each (`raw/audio-sweep-2026-11-21T12-50-43.txt`). **No setting met
+the ≤ 2 path-underruns-per-participant-hour bound**; the best row is 615/h, and
+neither knob moves the rate consistently (the sink buffer is downstream of the
+jitter buffer, so it cannot). The target already sat ~3× the observed
+`jitter_p95_ms` and the buffer still starved — because the arrival stream carries
+130–138 ms of depth and whole resync cycles against a 47–61 ms target, i.e. the
+bursts are wider than any held depth that fits the 200 ms latency bound. So the
+product default stays (mean target), the p95 floor is kept only as the
+measured-against alternative (`JitterConfig::with_p95_floor`, `ZR_AUDIO_JITTER`),
+and the ≤ 2/h audio bound joins the ≤ 0.5 s ear bar as a **native-venue** item on
+this host. Full table and reasoning:
+[`desktop-budgets.md`](desktop-budgets.md) §"The sweep".
 
 ## 4. The Windows cross-check (item 5)
 
@@ -265,7 +283,11 @@ The table and the reader-facing numbers are in
 - **Not done / blocked:** the **≤ 0.5 s** acceptance itself — the ear re-test is
   now **done and FAILED** (~1.0 s, constant), and the remaining delay is WSLg's
   RDP audio leg, outside the product, so the bar can only be met on a native
-  device (M3's Windows path). Also not done: the three-hour acceptance run
-  (operator's machine), the phone test (blocked on LAN routing + secure context —
-  `../phone-test-checklist.md` §1); `windows.yml` is written but **not pushed** by
-  instruction.
+  device (M3's Windows path). Also blocked on the same host stack: the
+  **≤ 2 path-underruns-per-participant-hour** audio bound — the 12-run sweep
+  measured **615–2280/h** across every sink-buffer × target-policy setting
+  (best 615/h, ~300× over), the underrun rate uncorrelated with either knob, so
+  it is a native-venue item and not a client defect. Also not done: the
+  three-hour acceptance run (operator's machine), the phone test (blocked on LAN
+  routing + secure context — `../phone-test-checklist.md` §1); `windows.yml` is
+  written but **not pushed** by instruction.

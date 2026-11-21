@@ -924,6 +924,113 @@ underruns is for the next real `mix` run to say, not this table. The `tone` path
 transient — counted, logged the first time then rate-limited, never fatal — and are
 reproduced in the checklist's §2.
 
+## The latency acceptance, split
+
+The audio acceptance is two tests with the same name, and merging them is what
+made the last round read as a failure of the app. Separated:
+
+| Half | What it is | Threshold | Status on this host |
+|---|---|---|---|
+| **(a) app-side latency**, measured | `mouth_to_ear_ms` p95 from the client's own `audio path` line, with its stage breakdown (arrival delay → jitter depth → resampler → mixer → device ring) | **p95 ≤ 250 ms** | measured every run; the pipeline sits at 192–211 ms p95 |
+| **(a′) sink latency**, reported **separately** | the WSLg sink's own latency from `pactl`, sampled during the run | reported, **not summed** into (a) — it is the host's leg | 231–385 ms p50 339 with the 1.96 s default; 30–45 ms under `paplay --latency-msec=40` |
+| **(b) ear test**, native Windows audio device | a human counts aloud and hears the return | **≤ 0.5 s**, no buzz | **UNVERIFIED** — no venue on this host; WSLg's RDP leg alone is ~0.8 s and no app change moves it |
+
+The point of the split: **(a) is ours and is a number the drill measures**; (a′)
+is the host's and is reported beside it rather than added into it; **(b) cannot
+be taken here at all** and is not a wall-clock calibration task. When a native
+Windows audio venue exists, (b) is re-run and only then is the ≤ 0.5 s line
+judged ([`../audio-listening-checklist.md`](../audio-listening-checklist.md) §3a).
+
+## The latency budget of one run
+
+One run, end to end, every stage marked **measured** (from a log line or a
+tool) or **UNMEASURED** (no instrument), and summed against the ear. The run is
+`lat40-mean` from the sweep (`scripts/audio-latency-sweep.sh`), the Chrome
+publisher on Windows → `zoomd` in WSL → the native client → the WSLg sink,
+minute 3 of 5 (the client's own `audio path` line, plus `pactl` sampled during
+the window):
+
+| Stage | Value (ms) | Source | Status |
+|---|---|---|---|
+| Chrome capture + encode | — | none | **UNMEASURED** — the fake capture has no timestamp we can read |
+| loopback / WSL forwarding + SFU | — | folded into the next row | **UNMEASURED** separately |
+| arrival delay (queueing trend) | **108.0** | `audio path` `arrival_delay_ms` | **measured** (relative to the stream's own minimum, not a shared clock) |
+| jitter buffer held depth | **123.2** | `audio path` `jitter_depth_ms` (target 61.1) | **measured** |
+| resampler | ≈ 0 | `ratio` = 0.9999 | **measured** (phase only, no queue) |
+| mixer | **0.0** | `audio path` `mixer_ms` | **measured** |
+| device ring | **22.7** | `audio path` `device_ms` | **measured** |
+| **app-side mouth-to-ear** | **253.8** | the client's own sum of the four above | **measured** (this is the run's own `mouth_to_ear_ms`) |
+| WSLg sink latency | **177.1** (p95 216.8) | `pactl`, sampled during the window | **measured, reported separately** |
+| WSLg RDP leg → Windows | ≈ **570** (inferred) | none | **UNMEASURED** — the ear hears ≈1.0 s; this is 1000 − (253.8 + 177.1) and nothing smaller measures it |
+| **ear (this host)** | **≈ 1000** | operator | the acceptance figure |
+
+The two bold sums are the finding: the app-side term is **253.8 ms** (measured,
+and over the 250 ms p95 sub-line at this setting because the *arrival* term grew
+— the queue, not the jitter), the sink adds **177 ms** in front of RDP, and the
+~570 ms the ear hears beyond both lives in the RDP transport, which no
+instrument on this host reaches. The order's budget asked for exactly this split,
+so a reader can see which line is ours.
+
+## The sweep: is a bigger buffer the fix?
+
+The M2 diagnosis left two knobs open, and the shipped default should be a
+*measured* choice, not an assumption. `scripts/audio-latency-sweep.sh` drives the
+real drill 12 times — `PULSE_LATENCY_MSEC` ∈ {40, 60, 80, 100, 150, default} ms
+(the WSLg sink buffer the operator shrank from 1.96 s) crossed with
+`ZR_AUDIO_JITTER` ∈ {mean, p95} (the product's mean-based adaptive target, or the
+observed p95 plus a two-packet margin) — 5 minutes each, 300 s windows. The rows
+are `raw/audio-sweep-2026-11-21T12-50-43.txt`; `total_p50` is the sink's p50 plus
+the client's own `mouth_to_ear_ms` p50, and the underrun/xrun rates are per hour
+after the first minute (the acceptance unit):
+
+| label | total_p50 (ms) | path underruns/h | device xruns/h | ratio clamped |
+|---|---|---|---|---|
+| lat60-p95 | 332.4 | **1830** | 75 | 94.4 % |
+| lat100-p95 | 404.7 | **1710** | 90 | 1.2 % |
+| lat150-mean | 413.8 | **2010** | 60 | 6.3 % |
+| lat40-mean | 424.7 | **2280** | 210 | 2.5 % |
+| lat80-mean | 445.2 | **690** | 45 | 4.3 % |
+| latdefault-p95 | 459.4 | **810** | 225 | 6.7 % |
+| lat100-mean | 468.2 | **945** | 75 | 4.8 % |
+| lat80-p95 | 483.2 | **1140** | 60 | 14.8 % |
+| lat40-p95 | 509.8 | **1605** | 150 | 9.9 % |
+| lat60-mean | 527.5 | **615** | 90 | 23.9 % |
+| latdefault-mean | 572.5 | **1230** | 195 | 3.3 % |
+| lat150-p95 | 736.7 | **900** | 60 | 66.5 % |
+
+**No setting met the ≤ 2 path-underruns-per-participant-hour bound** — the best
+row is **615/h**, still ~300× over it. The sweep's own pick line says so
+("no config met <= 2 underruns/hour; keep the default conservative and report the
+blocking jitter source with data"), and this is that report.
+
+**The blocking source is the arrival process, not the target.** Three things in
+the table say the tuning is not what is failing:
+
+1. *Neither knob moves the rate consistently.* Across the six sink-buffer values
+   the mean-policy rate is 2280, 615, 690, 945, 2010, 1230/h — non-monotonic,
+   i.e. noise, and the sink buffer sits **downstream** of the jitter buffer, so it
+   cannot change a path underrun anyway. The p95 policy beats the mean in three
+   buffer settings and loses in three (40: 1605 < 2280, but 60: 1830 > 615, 80:
+   1140 > 690) — no win to take.
+2. *The target already covers the measured tail.* The median `jitter_p95_ms`
+   across the runs is 16–20 ms and the median `target_ms` 47–61 ms — the target
+   sits ~3× the observed p95, and the buffer still starves. A target that is
+   already three times the 95th percentile is not the term that is short.
+3. *The stream is bursty past what fits the bound.* `jitter_depth_ms` runs
+   130–138 ms against a 47–61 ms target, `forced_skip_frames` reaches 1.8k–14.6k
+   frames/min (the queue hitting `max_depth_frames` and resyncing), and
+   `ratio_clamped` is up to 94 % of blocks — overruns and underruns alternating as
+   the buffer resyncs to the target, drains, and starves again. The arrival tail
+   from this host's stack (Chrome on Windows → WSL loopback → the SFU → WSLg) is
+   wider than any held depth that fits inside the 200 ms latency bound.
+
+So the **product default stays** (mean target, LAN config): the p95 floor is kept
+as a measured-against alternative (`JitterConfig::with_p95_floor`, `ZR_AUDIO_JITTER`),
+not promoted, because it buys nothing here. The ≤ 2/h audio bound, like the ≤ 0.5 s
+ear bar, is a **native-venue** item on this host — the same WSLg/loopback chain
+that puts ~570 ms in front of RDP also puts the arrival bursts that starve the
+buffer. It is not a defect the client can buffer its way out of.
+
 ## Probe contract
 
 The app writes one JSON object when `ZR_BUDGET_PROBE` names a path:
@@ -978,6 +1085,18 @@ milestone's gate names — `mix` is the mixer's counters and `per_slot` the
 governor's per-tile decision. `media` is absent, not empty, when the media thread
 never reported, so a missing measurement cannot read as a measurement of
 nothing.
+
+Each `per_slot` entry carries the participant's whole audio path under `audio`
+(once its first packet has arrived): `jitter_frames` and `target_frames` are the
+held **depths**, `ratio`/`ratio_clamped` the resampler's drift trim, and
+`path_underruns` is the participant's own jitter-buffer underrun — reported apart
+from the pipeline-level `device_underruns` (the client log's `xruns=` field),
+which is the speaker's ring starving; the two name different stages. `arrival_delay_ms` is **not** an absolute network
+delay: it is measured **relative to the smallest `arrival − media` delay seen on
+that stream**, so it starts near zero and grows only when something upstream
+begins queueing; it needs no clock shared with the sender, and neither it nor the
+`jitter_*_ms` deviation is the module depth (`jitter_frames`), which is what is
+*queued now*.
 
 `rss_kb` is keyed by the screen that was measured, because a share run's RSS is
 not a welcome run's and a report that conflated them could cite the wrong one.

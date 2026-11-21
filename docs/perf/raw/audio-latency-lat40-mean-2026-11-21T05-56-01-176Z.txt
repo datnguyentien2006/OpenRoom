@@ -1,0 +1,46 @@
+audio-latency real run: label=lat40-mean room=roommwpzox9c2uu window=300s
+server=http://localhost:8080 client=/home/usertiendat/zoomrs-target/release/zoom-desktop
+sink=RDPSink monitor=RDPSink.monitor
+markers: C:\Users\USER\AppData\Local\Temp\zr-markers-360s.wav (15s period)
+sfu while the receiver was connected: publisher audio frames 343, audio writes to the receiver 104
+sfu at exit: clients 2 (the receiver's row is gone once it leaves)
+
+capture: 304.6 s, 29237336 samples, 2 ch, peak envelope 21708
+markers detected: 21 (period 15 s, expected ~20)
+residual (onset - onset_0 - k*15s): first 0.000s  last 0.030s
+markers missed by the detector: -1 (tolerated: <= 1; k recovered per onset)
+latency drift over the run: +0.030 s (min -0.060, max 0.070)
+largest residual step between markers: 0.120 s (a talkspurt jump would show here)
+onsets_s: 9.480,24.470,39.460,54.470,69.470,84.480,99.470,114.520,129.440,144.520,159.420,159.460,174.540,189.420,204.530,219.530,234.550,249.550,264.530,279.540,294.510
+residual_s: 0.000,-0.010,-0.020,-0.010,-0.010,0.000,-0.010,0.040,-0.040,0.040,-0.060,-0.020,0.060,-0.060,0.050,0.050,0.070,0.070,0.050,0.060,0.030
+verdict: PASS  (want |drift| < 0.5 s and no step >= 0.5 s)
+
+--- the client's own once-a-minute audio path lines ---
+2026-11-21T05:50:56.934879Z  INFO zoom_desktop::media: audio output device opened rate=48000 channels=2
+2026-11-21T05:51:56.937591Z  INFO zoom_desktop::media: audio path participant=d392489319df317888f27f8834df969d packets=2999 arrival_delay_ms=48.1 peak_arrival_ms=168.0 jitter_mean_ms=6.3 jitter_p50_ms=8.0 jitter_p95_ms=18.7 jitter_p99_ms=24.0 jitter_depth_ms=113.7 target_ms=51.5 mixer_ms=0.0 plc_frames=0 plc_bursts=0 concealed_frames=3141 forced_skip_frames=0 talkspurts=0 ratio=0.999004 ratio_clamped=1623 resyncs=0 path_underruns=3 mouth_to_ear_ms=204.5
+2026-11-21T05:52:56.945381Z  INFO zoom_desktop::media: audio path participant=d392489319df317888f27f8834df969d packets=5999 arrival_delay_ms=56.2 peak_arrival_ms=192.0 jitter_mean_ms=7.2 jitter_p50_ms=8.0 jitter_p95_ms=20.0 jitter_p99_ms=28.1 jitter_depth_ms=140.6 target_ms=56.0 mixer_ms=0.0 plc_frames=0 plc_bursts=0 concealed_frames=5762 forced_skip_frames=0 talkspurts=0 ratio=0.999438 ratio_clamped=1919 resyncs=0 path_underruns=7 mouth_to_ear_ms=212.8
+2026-11-21T05:53:56.945391Z  INFO zoom_desktop::media: audio path participant=d392489319df317888f27f8834df969d packets=8997 arrival_delay_ms=108.0 peak_arrival_ms=216.1 jitter_mean_ms=8.2 jitter_p50_ms=8.0 jitter_p95_ms=20.0 jitter_p99_ms=28.1 jitter_depth_ms=123.2 target_ms=61.1 mixer_ms=0.0 plc_frames=0 plc_bursts=0 concealed_frames=16906 forced_skip_frames=14217 talkspurts=0 ratio=0.999893 ratio_clamped=1925 resyncs=2 path_underruns=80 mouth_to_ear_ms=253.8
+2026-11-21T05:54:56.957366Z  INFO zoom_desktop::media: audio path participant=d392489319df317888f27f8834df969d packets=11996 arrival_delay_ms=140.0 peak_arrival_ms=216.1 jitter_mean_ms=7.7 jitter_p50_ms=8.0 jitter_p95_ms=16.1 jitter_p99_ms=20.1 jitter_depth_ms=103.0 target_ms=58.6 mixer_ms=0.0 plc_frames=0 plc_bursts=0 concealed_frames=22975 forced_skip_frames=21359 talkspurts=0 ratio=1.000124 ratio_clamped=1925 resyncs=3 path_underruns=109 mouth_to_ear_ms=279.0
+2026-11-21T05:55:56.957407Z  INFO zoom_desktop::media: audio path participant=d392489319df317888f27f8834df969d packets=14995 arrival_delay_ms=152.1 peak_arrival_ms=216.1 jitter_mean_ms=6.8 jitter_p50_ms=8.0 jitter_p95_ms=16.1 jitter_p99_ms=24.0 jitter_depth_ms=62.2 target_ms=54.2 mixer_ms=0.0 plc_frames=0 plc_bursts=0 concealed_frames=32351 forced_skip_frames=35652 talkspurts=0 ratio=1.000266 ratio_clamped=1926 resyncs=5 path_underruns=155 mouth_to_ear_ms=247.6
+
+--- client log tail ---
+],
+    ),
+}
+2026-11-21T05:50:56.813273Z  INFO iced_wgpu::window::compositor: Available alpha modes: [
+    Opaque,
+    PreMultiplied,
+]
+2026-11-21T05:50:56.813288Z  INFO iced_wgpu::window::compositor: Selected format: Bgra8Unorm with alpha mode: PreMultiplied
+2026-11-21T05:50:56.934879Z  INFO zoom_desktop::media: audio output device opened rate=48000 channels=2
+2026-11-21T05:51:56.937494Z  INFO zoom_desktop::media: audio device ring device_ms=42.7 blocks=2999 catchups=195 resyncs=0 capped=0 dropped_frames=0 xruns=9 errors=0 ring_dropped=0
+2026-11-21T05:51:56.937591Z  INFO zoom_desktop::media: audio path participant=d392489319df317888f27f8834df969d packets=2999 arrival_delay_ms=48.1 peak_arrival_ms=168.0 jitter_mean_ms=6.3 jitter_p50_ms=8.0 jitter_p95_ms=18.7 jitter_p99_ms=24.0 jitter_depth_ms=113.7 target_ms=51.5 mixer_ms=0.0 plc_frames=0 plc_bursts=0 concealed_frames=3141 forced_skip_frames=0 talkspurts=0 ratio=0.999004 ratio_clamped=1623 resyncs=0 path_underruns=3 mouth_to_ear_ms=204.5
+2026-11-21T05:52:56.945341Z  INFO zoom_desktop::media: audio device ring device_ms=16.0 blocks=6000 catchups=370 resyncs=0 capped=0 dropped_frames=0 xruns=11 errors=0 ring_dropped=0
+2026-11-21T05:52:56.945381Z  INFO zoom_desktop::media: audio path participant=d392489319df317888f27f8834df969d packets=5999 arrival_delay_ms=56.2 peak_arrival_ms=192.0 jitter_mean_ms=7.2 jitter_p50_ms=8.0 jitter_p95_ms=20.0 jitter_p99_ms=28.1 jitter_depth_ms=140.6 target_ms=56.0 mixer_ms=0.0 plc_frames=0 plc_bursts=0 concealed_frames=5762 forced_skip_frames=0 talkspurts=0 ratio=0.999438 ratio_clamped=1919 resyncs=0 path_underruns=7 mouth_to_ear_ms=212.8
+2026-11-21T05:53:56.945352Z  INFO zoom_desktop::media: audio device ring device_ms=22.7 blocks=9000 catchups=545 resyncs=0 capped=0 dropped_frames=0 xruns=15 errors=0 ring_dropped=0
+2026-11-21T05:53:56.945391Z  INFO zoom_desktop::media: audio path participant=d392489319df317888f27f8834df969d packets=8997 arrival_delay_ms=108.0 peak_arrival_ms=216.1 jitter_mean_ms=8.2 jitter_p50_ms=8.0 jitter_p95_ms=20.0 jitter_p99_ms=28.1 jitter_depth_ms=123.2 target_ms=61.1 mixer_ms=0.0 plc_frames=0 plc_bursts=0 concealed_frames=16906 forced_skip_frames=14217 talkspurts=0 ratio=0.999893 ratio_clamped=1925 resyncs=2 path_underruns=80 mouth_to_ear_ms=253.8
+2026-11-21T05:54:56.957323Z  INFO zoom_desktop::media: audio device ring device_ms=36.0 blocks=12000 catchups=705 resyncs=0 capped=0 dropped_frames=0 xruns=18 errors=0 ring_dropped=0
+2026-11-21T05:54:56.957366Z  INFO zoom_desktop::media: audio path participant=d392489319df317888f27f8834df969d packets=11996 arrival_delay_ms=140.0 peak_arrival_ms=216.1 jitter_mean_ms=7.7 jitter_p50_ms=8.0 jitter_p95_ms=16.1 jitter_p99_ms=20.1 jitter_depth_ms=103.0 target_ms=58.6 mixer_ms=0.0 plc_frames=0 plc_bursts=0 concealed_frames=22975 forced_skip_frames=21359 talkspurts=0 ratio=1.000124 ratio_clamped=1925 resyncs=3 path_underruns=109 mouth_to_ear_ms=279.0
+2026-11-21T05:55:56.957360Z  INFO zoom_desktop::media: audio device ring device_ms=33.3 blocks=15000 catchups=891 resyncs=0 capped=0 dropped_frames=0 xruns=23 errors=0 ring_dropped=0
+2026-11-21T05:55:56.957407Z  INFO zoom_desktop::media: audio path participant=d392489319df317888f27f8834df969d packets=14995 arrival_delay_ms=152.1 peak_arrival_ms=216.1 jitter_mean_ms=6.8 jitter_p50_ms=8.0 jitter_p95_ms=16.1 jitter_p99_ms=24.0 jitter_depth_ms=62.2 target_ms=54.2 mixer_ms=0.0 plc_frames=0 plc_bursts=0 concealed_frames=32351 forced_skip_frames=35652 talkspurts=0 ratio=1.000266 ratio_clamped=1926 resyncs=5 path_underruns=155 mouth_to_ear_ms=247.6
+probe: wrote /mnt/c/Users/USER/AppData/Local/Temp/zr-latency-lat40-mean-1795240248296.json
