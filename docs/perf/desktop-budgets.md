@@ -1057,6 +1057,54 @@ ear bar, is a **native-venue** item on this host — the same WSLg/loopback chai
 that puts ~570 ms in front of RDP also puts the arrival bursts that starve the
 buffer. It is not a defect the client can buffer its way out of.
 
+## Where the audio jitter is: the SFU, or the leg the SFU does not own
+
+The sweep left the arrival process as the suspect and the SFU unmeasured: the
+underrun rate did not move with either knob, so something upstream of the jitter
+buffer had to be adding the delay. `scripts/audio-jitter-attribution.sh` reads the
+SFU's own residence — the UDP receive of an audio access unit to the subscriber's
+send turn, logged once a minute by `zoomd` — beside the client's arrival numbers,
+so the two legs can be separated: the SFU's own term in one column, the client's
+total (SFU + browser encode + transport + forwarding) in another.
+
+**Before the fix** (`raw/audio-jitter-synthetic-prefix-2026-11-21.txt`, 20
+synthetic publishers, instrumentation-only build): the SFU held each audio unit
+**92.8 ms p50 / 117.4 p95**, and **45.4 ms** of that was before the unit even
+reached str0m — a receive pass collected up to 512 datagrams (≈40 ms of arrivals
+at 20 publishers) before forwarding, and video queued ahead of audio in that same
+pass. The client saw the consequence: **19.9 ms p50 / 81.4 p95** inter-arrival
+deviation, with its queueing delay at 69.9 ms.
+
+**After** (`raw/audio-jitter-synthetic-2026-11-21T16-44-49.txt`): break the
+receive batch on a 2 ms deadline and forward audio before video in each pass
+(`crates/zoom-media/src/sfu.rs`, `is_video` + the sort; regression test
+`audio_is_forwarded_before_video_in_a_shared_pass`). The residence falls to
+**16.1 ms p50 / 24.3 p95**, and the client's deviation to **7.6 ms p50 / 16.0
+p95** — the SFU's own contribution drops from ~93 ms to ~16 ms.
+
+| Case | Publishers | SFU residence p50/p95/p99 (ms) | client inter-arrival dev. p50/p95 (ms) | client arrival queue p50 (ms) |
+|---|---|---|---|---|
+| synthetic, pre-fix | 20 synthetic | 92.8 / 117.4 / 125.2 | 19.9 / 81.4 | 69.9 |
+| synthetic, after | 20 synthetic | **16.1 / 24.3 / 28.2** | **7.6 / 16.0** | 21.3 |
+| Windows Chrome, after | 1 Chrome (drill) | 24.0 / 33.8 / 45.9 | 8.0 / 18.1 | 146.1 |
+
+(`raw/audio-jitter-chrome-win-2026-11-21T16-48-55.txt` is the third row; its sink
+reports 159.8 ms of its own latency beside it.)
+
+The three rows are the attribution the order asked for: the **SFU's own share is
+now the smallest term** (16–24 ms p50, and the 20-publisher case no longer holds
+anything behind a long receive pass), while the **Chrome/Windows-WSL leg is the
+large one** — with a single Chrome publisher the client's queueing delay is
+146 ms p50, ~7× the synthetic case. So the arrival bursts that starve the jitter
+buffer are generated on the browser-plus-forwarding side, not inside the SFU; the
+fix removed the part the SFU really did own.
+
+**The Chromium-inside-WSL case is not available on this host** and is not reported
+as if it were: there is no Linux Node or Chromium inside WSL, and the Playwright
+drill drives the installed Windows Chrome only (`web/playwright.config.ts`,
+`channel: "chrome"`); `scripts/audio-jitter-attribution.sh` refuses that case by
+name. The runnable split is (i) versus (iii), above.
+
 ## Probe contract
 
 The app writes one JSON object when `ZR_BUDGET_PROBE` names a path:

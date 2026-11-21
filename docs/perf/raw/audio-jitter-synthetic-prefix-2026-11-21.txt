@@ -1,0 +1,16 @@
+audio jitter attribution: case=synthetic-prefix window=180s
+build=instrumentation-only (pre-audio-first forwarding); commit not recorded
+zoomd log:  /tmp/zr-attr/zoomd-before.log
+client log: /tmp/zr-attr/client-before.log
+
+# audio jitter attribution: synthetic-prefix
+# leg                            p50_ms   p95_ms   p99_ms   how
+  SFU residence (recv->send)       92.78   117.41   125.18   zoomd 'sfu audio residence', n=2338
+    of which recv->hand-off        45.37    90.48            zoomd handoff_* (same line)
+  SFU added spread (p95-p50)       24.63    40.49            the residence's own variation
+  client inter-arrival dev.        19.90    81.40   156.80   client 'audio path' jitter_*_ms, median over 60 per-minute lines
+  client arrival delay (queue)     69.90    95.10            client arrival_delay_ms, median/max
+# The SFU holds each packet for its residence; the client's deviation is
+# |inter-arrival - 20 ms|. The SFU's *contribution* to the client's
+# deviation is its residence spread, not its absolute value, so the two
+# columns are read together, not subtracted.
