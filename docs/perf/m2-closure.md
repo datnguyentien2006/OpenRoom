@@ -193,7 +193,13 @@ plus margin). `scripts/audio-latency-sweep.sh` ran the real drill 12 times acros
 both, 5 minutes each (`raw/audio-sweep-2026-11-21T12-50-43.txt`). **No setting met
 the ≤ 2 path-underruns-per-participant-hour bound**; the best row is 615/h, and
 neither knob moves the rate consistently (the sink buffer is downstream of the
-jitter buffer, so it cannot). The target already sat ~3× the observed
+jitter buffer, so it cannot). The three rows that ranked worst were re-run after
+the audio-first SFU fix (`raw/audio-sweep-after-2026-11-21T16-53-00.txt`): every
+one gains **40–108 ms p50** of mouth-to-ear and clears the click test, but the
+underrun rate is **585–1665/h** — unchanged, which is the confirmation that the
+blocking term is the host arrival process and not the SFU. After the fix the
+sweep's own pick is the **shipped default** (lowest total, 357 ms p50). The target
+already sat ~3× the observed
 `jitter_p95_ms` and the buffer still starved — because the arrival stream carries
 130–138 ms of depth and whole resync cycles against a 47–61 ms target, i.e. the
 bursts are wider than any held depth that fits the 200 ms latency bound. So the
@@ -299,7 +305,8 @@ The table and the reader-facing numbers are in
   a native device (M3's Windows path). Also blocked on the same host stack: the
   **≤ 2 path-underruns-per-participant-hour** audio bound — the 12-run sweep
   measured **615–2280/h** across every sink-buffer × target-policy setting
-  (best 615/h, ~300× over), the underrun rate uncorrelated with either knob, so
+  (best 615/h, ~300× over; **585–1665/h** on the post-fix re-run), the underrun
+  rate uncorrelated with either knob, so
   it is a native-venue item and not a client defect. Also not done: the
   three-hour acceptance run (operator's machine), the phone test (blocked on LAN
   routing + secure context — `../phone-test-checklist.md` §1); `windows.yml` is
