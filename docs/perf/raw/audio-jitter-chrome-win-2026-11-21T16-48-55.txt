@@ -1,0 +1,17 @@
+audio jitter attribution: case=chrome-win window=120s
+commit=1aa3296  2026-11-21T09:51:15Z
+zoomd log:  /mnt/c/Users/USER/AppData/Local/Temp/zoom-rust-e2e/zoomd.latency.log
+client log: /tmp/zr-latency/client-attr-chrome-win.log
+
+# audio jitter attribution: chrome-win
+# leg                            p50_ms   p95_ms   p99_ms   how
+  SFU residence (recv->send)       23.98    33.84    45.94   zoomd 'sfu audio residence', n=5208
+    of which recv->hand-off         7.42    16.14            zoomd handoff_* (same line)
+  SFU added spread (p95-p50)        9.86    30.68            the residence's own variation
+  client inter-arrival dev.         7.95    18.05    30.10   client 'audio path' jitter_*_ms, median over 2 per-minute lines
+  client arrival delay (queue)    146.05   160.10            client arrival_delay_ms, median/max
+# The SFU holds each packet for its residence; the client's deviation is
+# |inter-arrival - 20 ms|. The SFU's *contribution* to the client's
+# deviation is its residence spread, not its absolute value, so the two
+# columns are read together, not subtracted.
+# sink's own reported latency: 159.8 ms p50 (206.2 max) over 120 pctl samples — reported separately
