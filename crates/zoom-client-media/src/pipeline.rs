@@ -24,22 +24,140 @@
 //! returns are the same [`YuvFrame`] the renderer already draws. Both seams are
 //! the traits, so a device backend is a new implementation, not a rewrite.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::audio::{AudioDecoder, OPUS_RATE, OpusPure, Pcm};
 use crate::decode::{OpenH264, VideoDecoder};
 use crate::frame::YuvFrame;
+use crate::jitter::{JitterBuffer, JitterConfig, JitterStats, RATE};
 use crate::mixer::{MixError, MixStats, Mixer};
+use crate::pacing::{AudioPacer, PaceConfig, PaceStats};
 use crate::policy::{DecodeAction, DecodeState, LayerPolicy, Priority};
 use crate::report::DecodeReport;
 use crate::session::{Event, Kind, Media, Slot, Subscriber};
+
+/// An RTP timestamp jump longer than this starts a new talkspurt. Chrome's
+/// marker bit is not exposed by str0m 0.15's `MediaData`, so the timestamp is
+/// the signal we have; 200 ms is comfortably longer than any loss burst we
+/// conceal (60 ms) and shorter than any silence a person leaves between words.
+const TALKSPURT_JUMP_MS: u64 = 200;
+
+/// How many packets of Opus concealment one loss burst gets. Past ~60 ms the
+/// extrapolation is a decaying buzz, and playing it only delays the speech that
+/// follows; the rest of the gap is skipped, not filled.
+const MAX_PLC_PACKETS: usize = 3;
+
+/// A sequence gap larger than this is not loss; it is a discontinuity, and the
+/// play-out point resets rather than concealing half a second of nothing.
+const MAX_LOSS_PACKETS: usize = 25;
+
+/// The audio block: 20 ms, the same period as one Opus packet. It is the unit
+/// the pacer produces and the jitter buffer plays, so a block boundary is a
+/// packet boundary and the two stages never disagree about how much time one
+/// call moved.
+const BLOCK_MS: u32 = 20;
+
+/// How long a packet waits in the reorder stage for an earlier one before the
+/// hole is treated as loss. Forty milliseconds is two packets: long enough for
+/// the reordering a WiFi queue produces, short enough not to become latency of
+/// its own. Past it, the hole is repaired (PLC, then skip) and the waiting
+/// packets are decoded.
+const REORDER_HOLD_MS: u64 = 40;
+
+/// At most this many packets are held for reordering. Beyond it the stage
+/// flushes rather than grow: a reorder buffer that grows is the same defect as
+/// an unbounded jitter buffer, one stage earlier.
+const MAX_REORDER_PENDING: usize = 32;
+
+/// A packet waiting for an earlier one. Encoded, with its own arrival instant so
+/// the jitter and drift estimates still measure the wire rather than the hold.
+struct Pending {
+    rtp: u64,
+    arrival: Duration,
+    data: Vec<u8>,
+}
 
 /// One participant's decoded audio, kept between packets so the hot path does
 /// not allocate at 50 packets a second.
 struct AudioStream {
     decoder: OpusPure,
     pcm: Pcm,
+    /// The bounded reorder stage: packets that arrived ahead of a gap, keyed by
+    /// sequence number.
+    pending: BTreeMap<u64, Pending>,
+    /// The next sequence number to decode, or `None` until the first packet.
+    next_seq: Option<u64>,
+    /// The largest RTP timestamp seen, which is what a talkspurt is a jump from.
+    last_rtp: Option<u64>,
+    /// The latest arrival among everything received, for the reorder hold.
+    newest_arrival: Duration,
+    /// The bounded play-out buffer between the decoder and the mixer: the stage
+    /// that holds the jitter margin and enforces the latency cap.
+    jitter: JitterBuffer,
+    packets: u64,
+    plc_frames: u64,
+    plc_bursts: u64,
+    resets: u64,
+    duplicates: u64,
+    reorder_flushes: u64,
+}
+
+/// One participant's audio path, as the probe reports it: every queue on the
+/// way from the wire to the speaker, and the counters that say whether any of
+/// them is growing.
+///
+/// The stages are, in order: network → depacketiser → decoder → jitter buffer
+/// → resampler → mixer → device ring. Only some of them are queues this crate
+/// owns, and the shape says which is which:
+///
+/// - **Network** is [`jitter.arrival_delay_ms`](JitterStats::arrival_delay_ms),
+///   the growth of `arrival - media` over the best this stream has seen. It is
+///   the stage that produced the M2 defect, and it is the one no buffer of ours
+///   can bound.
+/// - **Depacketiser and decoder output** hold nothing: str0m hands up one whole
+///   access unit per packet and the decode goes straight into the jitter
+///   buffer, so `0` is the honest depth rather than a missing measurement.
+/// - **Jitter buffer** is [`jitter_frames`](Self::jitter_frames), held at
+///   [`target_frames`](Self::target_frames) and hard-capped at
+///   [`JitterConfig::max_depth_frames`].
+/// - **Resampler** is stateless in the queue sense; its phase is the
+///   [`ratio`](JitterStats::ratio), so a drifting clock is visible without a
+///   depth to report.
+/// - **Mixer** is [`mixer_frames`](Self::mixer_frames), never past
+///   [`crate::mixer::MAX_QUEUED_MS`].
+/// - **Device ring** is the pipeline-level `device_queued_frames`, bounded by
+///   the pacer at its cap and by the ring at its size.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct AudioView {
+    /// Opus packets handed to the jitter buffer.
+    pub packets: u64,
+    /// Frames synthesised by Opus packet-loss concealment.
+    pub plc_frames: u64,
+    /// Loss bursts that got concealment.
+    pub plc_bursts: u64,
+    /// Timestamp jumps treated as a new talkspurt.
+    pub talkspurts: u64,
+    /// Decoder history resets (after a talkspurt or a numbering break).
+    pub resets: u64,
+    /// Depth of the jitter buffer now, and the target it is held at.
+    pub jitter_frames: usize,
+    pub target_frames: usize,
+    /// Depth of this participant's slice of the mixer, in device frames.
+    pub mixer_frames: usize,
+    /// Encoded packets held by the reorder stage now, and how many times it gave
+    /// up on a hole and repaired it.
+    pub reorder_packets: usize,
+    pub reorder_flushes: u64,
+    /// Duplicates and stragglers the timeline had already passed.
+    pub duplicates: u64,
+    /// Every jitter-buffer counter: loss, concealment, the drift ratio, resyncs.
+    pub jitter: JitterStats,
+    /// Estimated mouth-to-ear latency, ms: the arrival-delay trend plus the
+    /// held jitter, mixer and device-ring depths. It excludes the network's
+    /// base one-way delay, which needs a clock shared with the sender.
+    pub mouth_to_ear_ms: f64,
 }
 
 /// Per-slot counters the decode report does not carry: how many units were
@@ -86,6 +204,11 @@ pub struct Step {
 pub struct Stats {
     pub report: DecodeReport,
     pub mix: MixStats,
+    /// The audio clock's counters: blocks produced, catch-ups, resyncs, and the
+    /// calls it refused because the device was at its cap.
+    pub pacer: PaceStats,
+    /// The device's backlog at the last [`Pipeline::audio_due`] call, in frames.
+    pub device_queued_frames: u32,
     pub budget_cores: f32,
     pub load_cores: f32,
     pub pressure: u8,
@@ -108,6 +231,8 @@ pub struct SlotView {
     /// of a decoder that stopped. One per step, not per frame, so it does not
     /// depend on the publisher's frame rate.
     pub frozen_frames: u64,
+    /// The participant's audio path, `None` until its first packet arrives.
+    pub audio: Option<AudioView>,
 }
 
 /// The pipeline. Built from a connected [`Subscriber`]; the session owns the
@@ -126,6 +251,26 @@ pub struct Pipeline {
     priorities: Vec<Priority>,
     /// A reusable device buffer, sized once from the mixer's format.
     mix_buf: Vec<f32>,
+    /// The instant arrival times are measured from. str0m's `network_time` is
+    /// on the process's monotonic clock, so subtracting this gives a packet's
+    /// journey time without a second clock to keep in step.
+    start: Instant,
+    /// The audio clock. The receive loop wakes on the network; the speaker
+    /// consumes on its own clock, and this is what stops production from
+    /// running at the loop's rate instead of the device's (the M2 defect).
+    pacer: AudioPacer,
+    /// Frames in one device block: [`BLOCK_MS`] at the mixer's rate.
+    block_frames: usize,
+    /// The device clock at the last [`Pipeline::audio_due`] call, measured from
+    /// [`Pipeline::start`]. The play-out stage needs a clock that ticks even
+    /// when no packet arrives — that is what expires a reorder hold at the end
+    /// of a talkspurt — and the pacer already computes it.
+    elapsed: Duration,
+    /// The device's backlog at the last [`Pipeline::audio_due`] call. The
+    /// pipeline cannot ask the device itself; the caller that owns it says.
+    device_queued_frames: u32,
+    /// Scratch for pulling one block out of one participant's jitter buffer.
+    pull_buf: Vec<f32>,
     connected: bool,
 }
 
@@ -141,7 +286,9 @@ impl Pipeline {
         budget_cores: f32,
     ) -> Result<Self, MixError> {
         let mixer = Mixer::new(mix_rate, mix_channels)?;
+        let block_frames = (mix_rate * BLOCK_MS / 1000).max(1) as usize;
         let n = subscriber.slots().len();
+        let now = Instant::now();
         Ok(Self {
             subscriber,
             video: (0..n).map(|_| None).collect(),
@@ -153,6 +300,12 @@ impl Pipeline {
             states: vec![DecodeState::default(); n],
             priorities: vec![Priority::Visible; n],
             mix_buf: Vec::new(),
+            start: now,
+            pacer: AudioPacer::new(now, PaceConfig::audio(mix_rate, block_frames)),
+            block_frames,
+            elapsed: Duration::ZERO,
+            device_queued_frames: 0,
+            pull_buf: vec![0.0; block_frames],
             connected: false,
         })
     }
@@ -236,43 +389,111 @@ impl Pipeline {
         }
     }
 
-    /// Fill `out` with one device buffer of the mix, ready to play.
-    pub fn mix(&mut self, out: &mut [f32]) -> Result<(), MixError> {
-        self.mixer.mix(out)
+    /// How many device blocks may be produced now, from the audio clock.
+    ///
+    /// `queued_frames` is the speaker's own backlog
+    /// ([`Playback::queued_frames`](crate::playback::Playback::queued_frames)).
+    /// At most [`MAX_CATCHUP_BLOCKS`](crate::pacing::MAX_CATCHUP_BLOCKS) are due
+    /// after a late wake-up, and none while the device is at its cap. A caller
+    /// with a null sink passes zero and the wall clock alone paces it.
+    pub fn audio_due(&mut self, now: Instant, queued_frames: u32) -> usize {
+        self.device_queued_frames = queued_frames;
+        self.elapsed = now.saturating_duration_since(self.start);
+        self.pacer.due(now, queued_frames)
     }
 
-    /// Fill an internally-sized buffer for `frames` frames and return it. For a
-    /// caller with no device that still wants the mixer exercised every tick.
-    pub fn mix_frames(&mut self, frames: usize) -> &[f32] {
-        let want = frames * self.mixer.channels() as usize;
+    /// Frames in one block [`mix_block`](Self::mix_block) produces.
+    pub fn block_frames(&self) -> usize {
+        self.block_frames
+    }
+
+    /// Produce exactly one device block: pull one block from every participant's
+    /// jitter buffer into the mixer, then mix.
+    ///
+    /// Pulling here rather than pushing at arrival is the fix for the M2 defect.
+    /// A network-driven loop decodes faster than real time whenever more than
+    /// one packet arrives per device period; a push per decoded packet fills the
+    /// mixer (and then the device ring) with audio that has nowhere to go until
+    /// the speaker catches up, which is minutes of delay in ten minutes of
+    /// speech. Pulling one block per *device* block makes the jitter buffer the
+    /// only place audio waits, and it waits a bounded time there.
+    pub fn mix_block(&mut self) -> Result<&[f32], MixError> {
+        if self.pull_buf.len() != self.block_frames {
+            self.pull_buf.resize(self.block_frames, 0.0);
+        }
+        for i in 0..self.audio.len() {
+            let Some(stream) = self.audio[i].as_mut() else {
+                continue;
+            };
+            // The device clock ticks the reorder stage before the pull, so a
+            // hole at the end of the last talkspurt is repaired now rather than
+            // waiting for a packet that may be seconds away.
+            stream.tick(self.elapsed, &mut self.report);
+            let _ = stream.jitter.play(&mut self.pull_buf);
+            let label = &self.subscriber.slots()[i].label;
+            // A mono 48 kHz block into the device's format. A format error would
+            // be a bug in this crate, not in the stream: the jitter buffer is
+            // built at `RATE` with one channel.
+            let _ = self.mixer.push_mono(label, &self.pull_buf, RATE);
+        }
+        let want = self.block_frames * usize::from(self.mixer.channels());
         if self.mix_buf.len() != want {
             self.mix_buf.resize(want, 0.0);
         }
-        // A shape error cannot happen here: `want` is a whole number of frames.
-        let _ = self.mixer.mix(&mut self.mix_buf);
-        &self.mix_buf
+        self.mixer.mix(&mut self.mix_buf)?;
+        Ok(&self.mix_buf)
     }
 
     /// Everything the screen shows, as one value.
     pub fn stats(&self) -> Stats {
+        let rate = f64::from(self.mixer.sample_rate());
+        let device_ms = f64::from(self.device_queued_frames) / rate * 1000.0;
         let slots = self
             .subscriber
             .slots()
             .iter()
             .enumerate()
-            .map(|(i, slot)| SlotView {
-                label: slot.label.clone(),
-                priority: self.priorities[i],
-                action: self.policy.action(self.priorities[i]),
-                offered: self.counters[i].offered,
-                skipped: self.counters[i].skipped,
-                skipped_gops: self.counters[i].skipped_gops,
-                frozen_frames: self.counters[i].frozen_frames,
+            .map(|(i, slot)| {
+                let audio = self.audio[i].as_ref().map(|stream| {
+                    let jitter = stream.jitter.stats();
+                    let jitter_frames = stream.jitter.depth();
+                    let mixer_frames = self.mixer.queued_frames(&slot.label).unwrap_or(0);
+                    AudioView {
+                        packets: stream.packets,
+                        plc_frames: stream.plc_frames,
+                        plc_bursts: stream.plc_bursts,
+                        talkspurts: stream.jitter.stats().talkspurts,
+                        resets: stream.resets,
+                        jitter_frames,
+                        target_frames: stream.jitter.target_frames(),
+                        mixer_frames,
+                        reorder_packets: stream.pending.len(),
+                        reorder_flushes: stream.reorder_flushes,
+                        duplicates: stream.duplicates,
+                        jitter,
+                        mouth_to_ear_ms: jitter.arrival_delay_ms
+                            + jitter_frames as f64 / f64::from(RATE) * 1000.0
+                            + mixer_frames as f64 / rate * 1000.0
+                            + device_ms,
+                    }
+                });
+                SlotView {
+                    label: slot.label.clone(),
+                    priority: self.priorities[i],
+                    action: self.policy.action(self.priorities[i]),
+                    offered: self.counters[i].offered,
+                    skipped: self.counters[i].skipped,
+                    skipped_gops: self.counters[i].skipped_gops,
+                    frozen_frames: self.counters[i].frozen_frames,
+                    audio,
+                }
             })
             .collect();
         Stats {
             report: self.report,
             mix: self.mixer.stats(),
+            pacer: self.pacer.stats(),
+            device_queued_frames: self.device_queued_frames,
             budget_cores: self.policy.budget_cores(),
             load_cores: self.policy.load(),
             pressure: self.policy.pressure(),
@@ -358,6 +579,17 @@ impl Pipeline {
                 Ok(decoder) => Some(AudioStream {
                     decoder,
                     pcm: Pcm::new(OPUS_RATE, 1),
+                    pending: BTreeMap::new(),
+                    next_seq: None,
+                    last_rtp: None,
+                    newest_arrival: Duration::ZERO,
+                    jitter: JitterBuffer::new(JitterConfig::lan()),
+                    packets: 0,
+                    plc_frames: 0,
+                    plc_bursts: 0,
+                    resets: 0,
+                    duplicates: 0,
+                    reorder_flushes: 0,
                 }),
                 Err(_) => None,
             };
@@ -370,23 +602,189 @@ impl Pipeline {
             self.audio[slot] = stream;
         }
 
+        let arrival = m.network_time.saturating_duration_since(self.start);
+        let rtp = rtp_48k(m);
         let stream = self.audio[slot].as_mut().expect("just built");
-        let path = stream.decoder.path();
-        // A gap on the wire is concealment, not an error: decode an empty packet
-        // and the codec extrapolates from its history (see `crate::audio`).
-        let packet: &[u8] = if m.contiguous { &m.data } else { &[] };
-        let decoded = stream.decoder.decode(packet, &mut stream.pcm);
-        let produced = self.report.record_audio(path, decoded);
-        if produced.is_some() {
-            let label = self.subscriber.slots()[slot].label.clone();
-            let pcm = Pcm {
-                sample_rate: stream.pcm.sample_rate,
-                channels: stream.pcm.channels,
-                samples: stream.pcm.samples.clone(),
+        stream.accept(m.seq, rtp, arrival, &m.data, &mut self.report);
+    }
+}
+
+impl AudioStream {
+    /// Accept one received packet: reorder it, decode it, feed the jitter
+    /// buffer, and repair a hole once the reorder hold expires.
+    ///
+    /// This is the stage the M2 defect was missing. Packets arrive on the wire's
+    /// order; the decoder needs the sender's, and the jitter buffer needs a
+    /// timeline. The hold is bounded ([`REORDER_HOLD_MS`]) and so is the number
+    /// of packets in it ([`MAX_REORDER_PENDING`]), so a sender that reorders
+    /// more than that costs a counted repair rather than a growing delay.
+    fn accept(
+        &mut self,
+        seq: u64,
+        rtp: u64,
+        arrival: Duration,
+        payload: &[u8],
+        report: &mut DecodeReport,
+    ) {
+        // A jump in the sender's own media timeline is a talkspurt: it was
+        // silent, and unlike the sequence number, the RTP timestamp includes the
+        // silence it did not send packets for. The residue queued before the
+        // silence must not be played in front of the speech, and the codec must
+        // not extrapolate its pre-silence history across the gap — that is the
+        // buzz the operator heard when speech resumed.
+        let talkspurt = self
+            .last_rtp
+            .is_some_and(|last| rtp > last + TALKSPURT_JUMP_MS * u64::from(RATE) / 1000);
+        if talkspurt {
+            self.reset_timeline();
+            self.next_seq = Some(seq);
+        }
+
+        // A packet the timeline has already passed, or one already waiting: a
+        // duplicate, not audio. Dropping it is the bounded choice; queueing it
+        // would add a packet of delay for no audio.
+        if let Some(next) = self.next_seq
+            && (seq < next || self.pending.contains_key(&seq))
+        {
+            self.duplicates += 1;
+            return;
+        }
+        if self.next_seq.is_none() {
+            self.next_seq = Some(seq);
+        }
+
+        self.last_rtp = Some(self.last_rtp.map_or(rtp, |last| last.max(rtp)));
+        self.newest_arrival = self.newest_arrival.max(arrival);
+        self.pending.insert(
+            seq,
+            Pending {
+                rtp,
+                arrival,
+                data: payload.to_vec(),
+            },
+        );
+
+        self.flush_holes(report);
+    }
+
+    /// Advance the reorder stage's clock.
+    ///
+    /// [`accept`](Self::accept) runs the same repair on every arrival, so a hole
+    /// whose packet arrives inside [`REORDER_HOLD_MS`] is filled by the drain and
+    /// nothing is repaired. But a hole at the *end* of a talkspurt — the last
+    /// packet lost, or the burst simply stopping — has no later arrival to
+    /// trigger the repair, and without this it would sit in `pending` until the
+    /// next talkspurt, seconds later. The device clock is what says the hold has
+    /// expired, exactly as it is what clocks the jitter buffer's play-out.
+    fn tick(&mut self, now: Duration, report: &mut DecodeReport) {
+        self.newest_arrival = self.newest_arrival.max(now);
+        self.flush_holes(report);
+    }
+
+    /// Decode everything contiguous, then repair a hole the reorder hold has
+    /// given up on. The loop is bounded: the first branch makes progress, and the
+    /// repair branch either drops the pending packet (a numbering jump) or
+    /// advances `next_seq` past the hole, so `pending` shrinks every pass.
+    fn flush_holes(&mut self, report: &mut DecodeReport) {
+        loop {
+            // Everything contiguous can be decoded now.
+            while let Some(next) = self.next_seq
+                && let Some(p) = self.pending.remove(&next)
+            {
+                self.decode_and_queue(next, p.rtp, p.arrival, &p.data, report);
+                self.next_seq = Some(next + 1);
+            }
+            let Some((&first, oldest)) = self.pending.first_key_value() else {
+                break;
             };
-            let _ = self.mixer.push(&label, &pcm);
+            let oldest_arrival = oldest.arrival;
+            // A packet ahead of a hole is held for the reorder window. If the
+            // hole's packet arrives inside it, the drain above will pick it up on
+            // that arrival and nothing is repaired.
+            if self.newest_arrival.saturating_sub(oldest_arrival)
+                < Duration::from_millis(REORDER_HOLD_MS)
+                && self.pending.len() <= MAX_REORDER_PENDING
+            {
+                break;
+            }
+            // The hole is loss now. Opus PLC for the first few missing slots —
+            // a real extrapolation where silence would be a hole — and the rest
+            // is left to the jitter buffer's own bounded concealment, which
+            // skips past it rather than synthesising a tone. The hold's expiry is
+            // the concealment's arrival instant, so its delay trend stays honest
+            // and monotone.
+            let next = self.next_seq.expect("a pending packet implies a cursor");
+            let missing = (first - next) as usize;
+            self.reorder_flushes += 1;
+            if missing > MAX_LOSS_PACKETS {
+                // Not loss: the numbering itself jumped. Reset both histories
+                // rather than conceal a half-second hole; the packet that proved
+                // it is the new timeline's first.
+                let p = self.pending.remove(&first).expect("first key was read");
+                self.reset_timeline();
+                self.next_seq = Some(first + 1);
+                self.decode_and_queue(first, p.rtp, p.arrival, &p.data, report);
+            } else {
+                let plc = missing.min(MAX_PLC_PACKETS);
+                let step = u64::from(RATE) / 50; // one 20 ms packet
+                let mut time = oldest.rtp.saturating_sub(missing as u64 * step);
+                for _ in 0..plc {
+                    // The empty packet is the codec's own concealment: it
+                    // extrapolates from the history before the hole.
+                    self.decode_and_queue(next, time, oldest_arrival, &[], report);
+                    time += step;
+                }
+                self.plc_bursts += 1;
+                // Only the first few slots are synthesised. The cursor jumps to
+                // the packet that proved the hole, so the rest of the gap is the
+                // jitter buffer's own bounded concealment — silence it skips
+                // past — rather than hundreds of milliseconds of decaying tone.
+                self.next_seq = Some(first);
+            }
+            // If PLC covered less than the hole, the remaining sequence gap is
+            // real: the jitter buffer conceals its bounded share and skips the
+            // rest, so the play-out point stays on the sender's timeline.
         }
     }
+
+    /// Reset the jitter buffer and the codec's history at a discontinuity.
+    fn reset_timeline(&mut self) {
+        self.pending.clear();
+        self.jitter.discontinuity();
+        let _ = self.decoder.reset();
+        self.resets += 1;
+    }
+
+    /// Decode one packet — empty for PLC — and push it into the jitter buffer.
+    fn decode_and_queue(
+        &mut self,
+        seq: u64,
+        rtp: u64,
+        arrival: Duration,
+        payload: &[u8],
+        report: &mut DecodeReport,
+    ) {
+        let path = self.decoder.path();
+        let decoded = self.decoder.decode(payload, &mut self.pcm);
+        if report.record_audio(path, decoded).is_some() {
+            if payload.is_empty() {
+                self.plc_frames += self.pcm.samples.len() as u64;
+            } else {
+                self.packets += 1;
+            }
+            // Into the jitter buffer, not the mixer: the mixer is fed one block
+            // per device block by `mix_block`, and a packet pushed here would be
+            // audio with no clock.
+            self.jitter.push(seq, rtp, arrival, &self.pcm.samples);
+        }
+    }
+}
+
+/// An audio unit's RTP timestamp on the 48 kHz media clock the jitter buffer
+/// works in, whatever clock rate the payload declared.
+fn rtp_48k(m: &Media) -> u64 {
+    let freq = u64::from(m.time.frequency().get()).max(1);
+    (u128::from(m.time.numer()) * u128::from(RATE) / u128::from(freq)) as u64
 }
 
 #[cfg(test)]
@@ -417,5 +815,451 @@ mod tests {
         assert_eq!(p.action(Priority::Focused), DecodeAction::Skip);
         // ...which is the whole squeeze the policy can apply.
         assert_eq!(p.action(Priority::Hidden), DecodeAction::Skip);
+    }
+
+    /// What a bursty run measured. Shared by the reading-length run and the
+    /// three-hour soak, so both assert on the same traffic and the same stages.
+    struct Bursty {
+        media_s: f64,
+        sent_frames: u64,
+        played_frames: u64,
+        injected_dups: u64,
+        injected_lates: u64,
+        injected_losses: u64,
+        silences: u64,
+        peak_latency_ms: f64,
+        p95_latency_ms: f64,
+        peak_pending: usize,
+        peak_arrival_ms: f64,
+        resets: u64,
+        duplicates: u64,
+        plc_frames: u64,
+        plc_bursts: u64,
+        jitter_talkspurts: u64,
+    }
+
+    /// What may wait ahead of the speaker, in ms. The reorder hold (40 ms), the
+    /// adaptive jitter target (capped at 120 ms) and one block of priming sum to
+    /// well under this; the old defect put five to six *minutes* here, so the
+    /// bound is written to be impossible to satisfy by accident.
+    const LATENCY_BOUND_MS: f64 = 200.0;
+
+    /// The tail bound. A defect that accumulates a little on every talkspurt —
+    /// the M2 shape — can hide under a max that never quite spikes, so the 95th
+    /// percentile of the *active* ticks (those with audio buffered) is asserted
+    /// too. Silence is not latency, so a tick with nothing queued is excluded
+    /// rather than counted as a zero.
+    const P95_LATENCY_BOUND_MS: f64 = 150.0;
+
+    /// The bound on the network stage's trend. The trend is `arrival - media`
+    /// against the best this stream has seen, and the traffic injects a 65 ms
+    /// late copy every so often to force reordering, so the trend reaches that
+    /// and no further. It must not grow past the injected jitter.
+    const ARRIVAL_BOUND_MS: f64 = 80.0;
+
+    /// Drive the whole audio path — the reorder stage, the Opus decoder, the
+    /// adaptive jitter buffer — with the traffic the interop test and the old
+    /// virtual-time test both lacked: speech bursts separated by silences from
+    /// two to thirty seconds, with the sender's RTP timestamp carrying the
+    /// silence it sent no packets for (the talkspurt signal a marker bit would
+    /// also give), plus loss, jitter, reordering and duplicates already folded
+    /// into each arrival instant.
+    ///
+    /// `cycles` bursts are sent and the run is clocked at `tick_ms`; the caller
+    /// picks both, so the reading-length run and the three-hour soak share this
+    /// traffic rather than each inventing its own.
+    fn bursty_speech(cycles: u64, tick_ms: f64) -> Bursty {
+        use opus_pure::{Application, MAX_PACKET_BYTES, OpusEncoder};
+
+        const BLOCK: usize = 960;
+        const RATE_F: f64 = 48_000.0;
+        const BASE_DELAY_MS: f64 = 12.0;
+        const JITTER_MS: f64 = 40.0;
+        // Loss by count, so the run is reproducible; one packet in forty-seven.
+        const LOSS_EVERY: u64 = 47;
+        // A duplicate every so often, delivered just after its original.
+        const DUP_EVERY: u64 = 131;
+        // A late copy every so often, delivered after its successor: reordering.
+        const LATE_EVERY: u64 = 97;
+        const BURST_MS: f64 = 2_000.0;
+        // Silences from two to thirty seconds — the operator's own range —
+        // cycled so every length appears and the last burst follows the longest.
+        const SILENCES_MS: [f64; 6] = [2_000.0, 5_000.0, 12_000.0, 30_000.0, 2_500.0, 9_000.0];
+
+        // One 20 ms packet of speech-like audio, encoded once and sent every
+        // burst: the codec's own history carries across bursts the way a real
+        // stream's does, which is what makes concealment across a silence buzz.
+        let mut encoder = OpusEncoder::new(48_000, 1, Application::Audio).expect("encoder");
+        let tone: Vec<f32> = (0..BLOCK)
+            .map(|i| {
+                let t = i as f32 / RATE_F as f32;
+                (2.0 * std::f32::consts::PI * 320.0 * t).sin() * 0.3
+                    + (2.0 * std::f32::consts::PI * 640.0 * t).sin() * 0.1
+            })
+            .collect();
+        let mut packet = vec![0u8; MAX_PACKET_BYTES];
+        let n = encoder.encode(&tone, BLOCK, &mut packet).expect("encode");
+        let speech = packet[..n].to_vec();
+
+        let mut stream = AudioStream {
+            decoder: OpusPure::new(OPUS_RATE, 1).expect("decoder"),
+            pcm: Pcm::new(OPUS_RATE, 1),
+            pending: BTreeMap::new(),
+            next_seq: None,
+            last_rtp: None,
+            newest_arrival: Duration::ZERO,
+            jitter: JitterBuffer::new(JitterConfig::lan()),
+            packets: 0,
+            plc_frames: 0,
+            plc_bursts: 0,
+            resets: 0,
+            duplicates: 0,
+            reorder_flushes: 0,
+        };
+        let mut report = DecodeReport::default();
+
+        // The sender's timeline: bursts of packets and the silences between
+        // them. `(arrival_ms, seq, rtp)`.
+        let mut arrivals: Vec<(f64, u64, u64)> = Vec::new();
+        let mut seq = 0u64;
+        let mut send_ms = 0.0f64;
+        let mut injected_dups = 0u64;
+        let mut injected_lates = 0u64;
+        let mut injected_losses = 0u64;
+        for cycle in 0..cycles {
+            let burst_packets = (BURST_MS / 20.0) as u64;
+            for _ in 0..burst_packets {
+                let rtp = (send_ms / 1000.0 * RATE_F) as u64;
+                // A deterministic pseudo-jitter, plus a much later copy every
+                // LATE_EVERY packets so a packet routinely arrives after its
+                // successor.
+                let base = ((seq.wrapping_mul(2_654_435_761)) % 100) as f64 / 100.0 * JITTER_MS;
+                let jitter = if seq.is_multiple_of(LATE_EVERY) {
+                    injected_lates += 1;
+                    JITTER_MS + 25.0
+                } else {
+                    base
+                };
+                if seq.is_multiple_of(LOSS_EVERY) {
+                    injected_losses += 1;
+                } else {
+                    arrivals.push((send_ms + BASE_DELAY_MS + jitter, seq, rtp));
+                    if seq.is_multiple_of(DUP_EVERY) {
+                        arrivals.push((send_ms + BASE_DELAY_MS + jitter + 0.5, seq, rtp));
+                        injected_dups += 1;
+                    }
+                }
+                seq += 1;
+                send_ms += 20.0;
+            }
+            // The silence: no packets, but the media clock runs on, so the next
+            // burst's timestamp jumps by the length of the silence.
+            send_ms += SILENCES_MS[(cycle as usize) % SILENCES_MS.len()];
+        }
+        // Delivery is in arrival order, which is not sequence order.
+        arrivals.sort_by(|a, b| {
+            a.0.partial_cmp(&b.0)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then(a.1.cmp(&b.1))
+        });
+        let end_ms = send_ms;
+
+        let mut out = vec![0.0f32; BLOCK];
+        let mut index = 0usize;
+        let mut played_frames = 0u64;
+        let mut latencies_ms: Vec<f64> = Vec::new();
+        let mut peak_pending = 0usize;
+        let mut peak_arrival_ms = 0.0f64;
+        let ticks = (end_ms / tick_ms) as u64;
+        for tick in 0..ticks {
+            let now_ms = tick as f64 * tick_ms;
+            while index < arrivals.len() && arrivals[index].0 <= now_ms {
+                let (arrival_ms, s, rtp) = arrivals[index];
+                index += 1;
+                let arrival = Duration::from_secs_f64(arrival_ms / 1000.0);
+                stream.accept(s, rtp, arrival, &speech, &mut report);
+            }
+            let now = Duration::from_secs_f64(now_ms / 1000.0);
+            stream.tick(now, &mut report);
+            played_frames += stream.jitter.play(&mut out).real_frames as u64;
+
+            // What is buffered ahead of the speaker right now: the packets held
+            // by the reorder stage plus the frames in the jitter buffer. This is
+            // the mouth-to-ear latency the client owns (the base one-way delay
+            // and the pacer's device ring are bounded elsewhere).
+            let latency_ms =
+                (stream.pending.len() * BLOCK + stream.jitter.depth()) as f64 / RATE_F * 1000.0;
+            // Only ticks with audio waiting are a latency; a silence between
+            // talkspurts has nothing queued and would drag the p95 to zero.
+            if latency_ms > 0.0 {
+                latencies_ms.push(latency_ms);
+            }
+            peak_pending = peak_pending.max(stream.pending.len());
+            peak_arrival_ms = peak_arrival_ms.max(stream.jitter.stats().arrival_delay_ms);
+        }
+        latencies_ms.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let p95_index = latencies_ms.len() * 95 / 100;
+        let p95_latency_ms = latencies_ms[p95_index.min(latencies_ms.len() - 1)];
+        let peak_latency_ms = *latencies_ms.last().expect("the run had ticks");
+        let sent_frames = seq * BLOCK as u64 - injected_losses * BLOCK as u64;
+
+        Bursty {
+            media_s: end_ms / 1000.0,
+            sent_frames,
+            played_frames,
+            injected_dups,
+            injected_lates,
+            injected_losses,
+            silences: cycles,
+            peak_latency_ms,
+            p95_latency_ms,
+            peak_pending,
+            peak_arrival_ms,
+            resets: stream.resets,
+            duplicates: stream.duplicates,
+            plc_frames: stream.plc_frames,
+            plc_bursts: stream.plc_bursts,
+            jitter_talkspurts: stream.jitter.stats().talkspurts,
+        }
+    }
+
+    /// The M2 defect as traffic. The old evidence failed exactly here and the
+    /// report said so: the interop test used continuous fake audio and the
+    /// virtual-time test had no silence, gap or timestamp-jump traffic, so
+    /// neither could see the minutes of delay the operator heard. This drives
+    /// the missing traffic and asserts the mouth-to-ear latency stays inside its
+    /// bound through every talkspurt, including the first syllable after a
+    /// thirty second silence, at both the max and the 95th percentile.
+    #[test]
+    fn speech_bursts_over_silences_never_accumulate_latency() {
+        let r = bursty_speech(24, 5.0);
+        eprintln!(
+            "audio-latency: reading {:.0}s media, peak {:.0}ms, p95 {:.0}ms, \
+             peak arrival {:.0}ms, {} resets, {} duplicate packets",
+            r.media_s,
+            r.peak_latency_ms,
+            r.p95_latency_ms,
+            r.peak_arrival_ms,
+            r.resets,
+            r.duplicates
+        );
+        assert!(
+            r.media_s > 200.0,
+            "the run is too short to be evidence: {:.1} s",
+            r.media_s
+        );
+        assert!(
+            r.peak_latency_ms < LATENCY_BOUND_MS,
+            "latency grew to {:.0} ms over {:.0} s of media \
+             (bound {} ms, peak reorder {} packets)",
+            r.peak_latency_ms,
+            r.media_s,
+            LATENCY_BOUND_MS,
+            r.peak_pending
+        );
+        assert!(
+            r.p95_latency_ms < P95_LATENCY_BOUND_MS,
+            "p95 latency {:.0} ms over {:.0} s of media (bound {} ms)",
+            r.p95_latency_ms,
+            r.media_s,
+            P95_LATENCY_BOUND_MS
+        );
+        // The network stage: the trend of `arrival - media` is the upstream
+        // queue. With bounded jitter it must not grow at all.
+        assert!(
+            r.peak_arrival_ms < ARRIVAL_BOUND_MS,
+            "upstream arrival delay grew to {:.0} ms",
+            r.peak_arrival_ms
+        );
+        // Every silence but the last is followed by a talkspurt, and each one
+        // resets the timeline rather than concealing the silence.
+        assert_eq!(
+            r.resets,
+            r.silences - 1,
+            "one talkspurt reset per silence that a burst follows"
+        );
+        assert_eq!(r.jitter_talkspurts, r.resets);
+        // The duplicates were dropped, not queued. The count is at least the
+        // injected duplicates and at most those plus the late arrivals whose slot
+        // the reorder hold had already repaired: both are stragglers the timeline
+        // passed, and the field counts both.
+        assert!(
+            r.duplicates >= r.injected_dups && r.duplicates <= r.injected_dups + r.injected_lates,
+            "duplicates {} outside [{}, {}]",
+            r.duplicates,
+            r.injected_dups,
+            r.injected_dups + r.injected_lates
+        );
+        assert!(r.injected_dups > 0, "the run never exercised a duplicate");
+        // Reordering never blew the pending bound.
+        assert!(r.peak_pending <= MAX_REORDER_PENDING, "reorder stage grew");
+        // Concealment is bounded by the codec's own limit, one burst per loss.
+        assert!(
+            r.plc_frames <= (MAX_PLC_PACKETS * 960) as u64 * r.plc_bursts,
+            "PLC {} frames over {} bursts exceeds the per-burst bound",
+            r.plc_frames,
+            r.plc_bursts
+        );
+        assert!(
+            r.plc_bursts >= r.injected_losses / 4,
+            "losses were not repaired"
+        );
+        // And the audio actually came out: the play-out is within a hair of what
+        // was sent, so nothing was silently dropped past the jitter cap either.
+        assert!(
+            r.played_frames as f64 >= 0.97 * r.sent_frames as f64,
+            "played {} of {} sent frames",
+            r.played_frames,
+            r.sent_frames
+        );
+    }
+
+    /// The same traffic for three hours, because the acceptance run is three
+    /// hours and a defect that leaks a millisecond a talkspurt only becomes
+    /// minutes after enough of them. The virtual clock makes it cost seconds;
+    /// the max and the p95 are both asserted, so a slow accumulation cannot hide
+    /// under a mean.
+    #[test]
+    fn three_hours_of_bursty_speech_stay_inside_the_latency_bound() {
+        let r = bursty_speech(900, 20.0);
+        eprintln!(
+            "audio-latency: soak {:.0}s media, peak {:.0}ms, p95 {:.0}ms, \
+             peak arrival {:.0}ms, {} resets",
+            r.media_s, r.peak_latency_ms, r.p95_latency_ms, r.peak_arrival_ms, r.resets
+        );
+        assert!(
+            r.media_s > 10_000.0,
+            "the soak is not three hours: {:.0} s",
+            r.media_s
+        );
+        assert!(
+            r.peak_latency_ms < LATENCY_BOUND_MS,
+            "soak: latency grew to {:.0} ms over {:.0} s (bound {} ms)",
+            r.peak_latency_ms,
+            r.media_s,
+            LATENCY_BOUND_MS
+        );
+        assert!(
+            r.p95_latency_ms < P95_LATENCY_BOUND_MS,
+            "soak: p95 latency {:.0} ms over {:.0} s (bound {} ms)",
+            r.p95_latency_ms,
+            r.media_s,
+            P95_LATENCY_BOUND_MS
+        );
+        assert!(
+            r.peak_arrival_ms < ARRIVAL_BOUND_MS,
+            "soak: upstream arrival delay grew to {:.0} ms",
+            r.peak_arrival_ms
+        );
+        assert!(
+            r.peak_pending <= MAX_REORDER_PENDING,
+            "soak: the reorder stage grew"
+        );
+        assert_eq!(r.resets, r.silences - 1, "soak: one reset per talkspurt");
+    }
+
+    /// A deterministic fuzz over what the wire can hand the reorder stage and
+    /// the jitter buffer: timestamp jumps (talkspurts), reordering, duplicates,
+    /// sequence-number jumps, loss and an occasionally undecodable payload, in
+    /// random order. It asserts the properties that must hold for *any* input —
+    /// no panic, and no queue that grows — rather than a specific outcome,
+    /// because a fuzz's value is the inputs nobody imagined.
+    #[test]
+    fn a_fuzzed_wire_never_panics_and_never_grows_a_queue() {
+        use opus_pure::{Application, MAX_PACKET_BYTES, OpusEncoder};
+
+        /// SplitMix64, so a failure is reproducible byte for byte.
+        struct Rng(u64);
+        impl Rng {
+            fn next(&mut self) -> u64 {
+                self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                let mut z = self.0;
+                z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                z ^ (z >> 31)
+            }
+            fn below(&mut self, n: u64) -> u64 {
+                if n == 0 { 0 } else { self.next() % n }
+            }
+        }
+
+        const BLOCK: usize = 960;
+        let cfg = JitterConfig::lan();
+        let mut encoder = OpusEncoder::new(48_000, 1, Application::Audio).expect("encoder");
+        let tone: Vec<f32> = (0..BLOCK).map(|i| (i as f32 * 0.1).sin() * 0.3).collect();
+        let mut buf = vec![0u8; MAX_PACKET_BYTES];
+        let n = encoder.encode(&tone, BLOCK, &mut buf).expect("encode");
+        let speech = buf[..n].to_vec();
+
+        let mut stream = AudioStream {
+            decoder: OpusPure::new(OPUS_RATE, 1).expect("decoder"),
+            pcm: Pcm::new(OPUS_RATE, 1),
+            pending: BTreeMap::new(),
+            next_seq: None,
+            last_rtp: None,
+            newest_arrival: Duration::ZERO,
+            jitter: JitterBuffer::new(cfg),
+            packets: 0,
+            plc_frames: 0,
+            plc_bursts: 0,
+            resets: 0,
+            duplicates: 0,
+            reorder_flushes: 0,
+        };
+        let mut report = DecodeReport::default();
+        let mut out = vec![0.0f32; BLOCK];
+        let mut rng = Rng(0xC0FF_EE00_1234_5678);
+        let mut now = Duration::ZERO;
+        let mut seq = 0u64;
+        let mut rtp = 0u64;
+        for step in 0..20_000u64 {
+            // The device clock advances a little, or a lot for a stall.
+            now += Duration::from_millis(if rng.below(50) == 0 {
+                rng.below(5_000)
+            } else {
+                rng.below(25)
+            });
+            for _ in 0..rng.below(4) {
+                // The sequence number either continues, jumps forward (a
+                // numbering break), or goes backwards (a duplicate).
+                seq = match rng.below(10) {
+                    0 => seq.saturating_sub(rng.below(5)),
+                    1 => seq + rng.below(80),
+                    _ => seq + rng.below(2),
+                };
+                // The timestamp repeats (jitter), advances one packet, or jumps
+                // forward up to a minute (a talkspurt after silence).
+                rtp = match rng.below(10) {
+                    0 => rtp,
+                    1 => rtp + rng.below(60) * u64::from(RATE),
+                    _ => rtp + u64::from(RATE) / 50,
+                };
+                let payload: &[u8] = match rng.below(20) {
+                    0 => &[],
+                    1 => &buf[..rng.below(n as u64 + 1) as usize],
+                    _ => &speech,
+                };
+                let arrival = now + Duration::from_millis(rng.below(60));
+                stream.accept(seq, rtp, arrival, payload, &mut report);
+                seq += 1;
+                // Bounded, always: the reorder stage never grows past its cap and
+                // the jitter buffer resyncs rather than accumulating.
+                assert!(
+                    stream.pending.len() <= MAX_REORDER_PENDING,
+                    "the reorder stage grew to {} at step {step}",
+                    stream.pending.len()
+                );
+                assert!(
+                    stream.jitter.depth() <= cfg.max_depth_frames,
+                    "the jitter buffer grew to {} at step {step}",
+                    stream.jitter.depth()
+                );
+            }
+            stream.tick(now, &mut report);
+            let _ = stream.jitter.play(&mut out);
+            assert!(stream.pending.len() <= MAX_REORDER_PENDING);
+            assert!(stream.jitter.depth() <= cfg.max_depth_frames);
+        }
+        assert!(stream.packets > 0, "the fuzz never decoded a packet");
     }
 }

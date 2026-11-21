@@ -37,6 +37,13 @@ pub trait Playback {
     /// Frames submitted but not yet heard, in device callback units. The mixer
     /// uses it to decide whether to drop or pad.
     fn queued_frames(&self) -> u32;
+
+    /// Frames the device had to discard because the producer outran it. Zero on
+    /// a sink that stores nothing; a rising number on a real device means the
+    /// pacer is not keeping up with the format it was built for.
+    fn dropped_frames(&self) -> u64 {
+        0
+    }
 }
 
 /// One device's input, the mirror of [`Playback`]: the microphone side.

@@ -116,25 +116,32 @@ impl Stream {
         }
     }
 
-    /// Convert `pcm` into the device's format and append it, trimming the
+    /// Convert `samples` into the device's format and append it, trimming the
     /// oldest frames if that takes the queue past `max_frames`. Returns the
     /// frames dropped.
-    fn accept(&mut self, pcm: &Pcm, dst_rate: u32, dst_ch: u16, max_frames: usize) -> u64 {
-        let src_ch = pcm.channels as usize;
-        if pcm.sample_rate == dst_rate {
+    fn accept(
+        &mut self,
+        samples: &[f32],
+        src_rate: u32,
+        src_ch: usize,
+        dst_rate: u32,
+        dst_ch: u16,
+        max_frames: usize,
+    ) -> u64 {
+        if src_rate == dst_rate {
             // The common case by a wide margin — Opus decodes at 48 kHz and so
             // does every device this product targets — and the exact one: no
             // interpolation, no rounding, no carried phase.
-            for frame in pcm.samples.chunks_exact(src_ch) {
+            for frame in samples.chunks_exact(src_ch) {
                 append_frame(&mut self.queue, frame, dst_ch as usize);
             }
         } else {
             if self.resampler.src_ch() != src_ch {
                 self.resampler = Resampler::new(src_ch);
             }
-            let ratio = f64::from(pcm.sample_rate) / f64::from(dst_rate);
+            let ratio = f64::from(src_rate) / f64::from(dst_rate);
             self.resampler
-                .push(&pcm.samples, ratio, dst_ch as usize, &mut self.queue);
+                .push(samples, ratio, dst_ch as usize, &mut self.queue);
         }
 
         let cap = max_frames * dst_ch as usize;
@@ -213,10 +220,38 @@ impl Mixer {
     /// stream on the spot: the first packet from someone is all the
     /// introduction a mixer needs.
     pub fn push(&mut self, label: &str, pcm: &Pcm) -> Result<(), MixError> {
+        self.accept_stream(
+            label,
+            &pcm.samples,
+            pcm.sample_rate,
+            usize::from(pcm.channels),
+        )
+    }
+
+    /// Add one participant's audio when it is already mono and at a known rate.
+    ///
+    /// The receive path decodes mono at 48 kHz and pulls it through the jitter
+    /// buffer on the device's block clock; wrapping that slice in a [`Pcm`]
+    /// would clone 20 ms of audio per participant per block for nothing.
+    pub fn push_mono(
+        &mut self,
+        label: &str,
+        samples: &[f32],
+        sample_rate: u32,
+    ) -> Result<(), MixError> {
+        self.accept_stream(label, samples, sample_rate, 1)
+    }
+
+    fn accept_stream(
+        &mut self,
+        label: &str,
+        samples: &[f32],
+        sample_rate: u32,
+        src_ch: usize,
+    ) -> Result<(), MixError> {
         // Validated before the entry is created, so a malformed buffer cannot
         // leave an empty stream behind that a UI would draw as a participant.
-        let src_ch = usize::from(pcm.channels);
-        if pcm.sample_rate == 0 {
+        if sample_rate == 0 {
             return Err(MixError::Format(format!("{label}: no sample rate")));
         }
         if src_ch == 0 || src_ch > 2 {
@@ -224,10 +259,10 @@ impl Mixer {
                 "{label}: {src_ch} channels; one or two is what a decoder produces"
             )));
         }
-        if !pcm.samples.len().is_multiple_of(src_ch) {
+        if !samples.len().is_multiple_of(src_ch) {
             return Err(MixError::Format(format!(
                 "{label}: {} samples is not a whole number of {src_ch}-channel frames",
-                pcm.samples.len()
+                samples.len()
             )));
         }
 
@@ -239,7 +274,7 @@ impl Mixer {
             self.streams.insert(label.to_string(), Stream::new(1.0));
         }
         let stream = self.streams.get_mut(label).expect("just inserted");
-        let dropped = stream.accept(pcm, dst_rate, dst_ch, max_frames);
+        let dropped = stream.accept(samples, sample_rate, src_ch, dst_rate, dst_ch, max_frames);
         self.stats.dropped_frames += dropped;
         Ok(())
     }
