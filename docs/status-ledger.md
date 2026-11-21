@@ -1,0 +1,52 @@
+# Status ledger — closure task before M3 and the LAN setup
+
+Reconstructed from the repo, `docs/` and `git log` on 2026-11-22. Status is
+**done** only when a path in this tree proves it; anything I could not prove is
+**not done** (or **UNVERIFIED** when it ran but left no receipt). The "commit"
+column is the commit that carries the evidence, or `step 1` for this pass.
+
+| # | Item | Status | Evidence | Commit |
+|---|---|---|---|---|
+| 0 | `zr-ear/` ignored, never committed; scan rejects `*.wav`/`*.raw` and the path | done | `.gitignore`; `scripts/sensitive-scan.ps1`; `git rev-list --all -- zr-ear` = 0 | 5003157 |
+| 1a-i | TLS gate for the anonymous flow (`-Tls -Repeat 3`), current tree | not done | `docs/perf/p1-gate.md` records 9 passed on an older tree; deferred until after step 3 so the moderation race is fixed | — |
+| 1a-ii | `-Audio -Repeat 3`, current tree | UNVERIFIED | ran rc=0 on 7ba910c in the prior session, but no receipt file was written | — |
+| 1a-iii | `-Drill -Repeat 3`, current tree | UNVERIFIED | ran rc=0 on 7ba910c in the prior session, but no receipt file was written | — |
+| 1a-iv | `-Parity`, current tree | not done | scheduled in step 8 `gate.ps1 -Full` | — |
+| 1a-v | `-Audit` (axe), current tree | not done | scheduled in step 8 `gate.ps1 -Full` | — |
+| 1b-i | Clean-room audit re-run on current CSS/markup | done | `docs/ui/clean-room-audit.md` — REVIEW: 2 phrase-level, 5 colour, 0 identifier overlaps | step 1 |
+| 1b-ii | `vi-review --check` | done | `docs/ui/vi-review.md`; `python scripts/gen-vi-review.py --check` rc=0 | step 1 |
+| 1b-iii | QR encoder ADR: names, versions, licences, sizes | done | `docs/adr/0022-qr-encoding.md`; `web/package.json` (`qrcode-generator` 1.4.4 MIT, `jsqr` 1.4.0 Apache-2.0) | historic |
+| 1b-iv | Bundle size vs the 150 KB gzip budget | done | 34.17 KB gzip total (index 4.6 + CSS 5.1 + JS 25.3), 22.8 % of budget | step 1 |
+| 1c-i | Share-screen warnings: anyone with the QR can join; localhost/127.0.0.1/WSL-address warning | not done | none in `web/src/screens/share.ts` | — |
+| 1c-ii | Password masked by default with reveal | not done | masked by `input[type=password]` in `web/src/styles/components.css`; no reveal control in `web/src/screens/share.ts` | — |
+| 1c-iii | Room-ID generator uses `crypto.getRandomValues` | done | `web/src/screens/welcome.ts` (`block()` seeds a `Uint32Array`) | historic |
+| 1c-iv | Password generator | not done | no password generator found in `web/src` | — |
+| 1c-v | Copy fallback | not done | `navigator.clipboard` only, error message on denial (`web/src/screens/share.ts` `copy()`) | — |
+| 1c-vi | `docs/phase1-manual-checklist.md` for the anonymous flow | not done | the checklist is the accounts flow only | — |
+| 1d-i | `parity/index.html` with prototype/product diffs | done | `docs/ui/parity/index.html`; `docs/ui/parity.md` | historic |
+| 1d-ii | ADR-0021 Accepted; ADR-0013 amended | done | `docs/adr/0021-rune-canvas-web-frontend.md`; `docs/adr/0013-ui-shell-typescript-native-dom.md` | historic |
+| 1d-iii | `deny.toml` and the Rune clone cleaned | done | `deny.toml` ignores only `paste`/`ttf-parser`; `Cargo.toml` has `exclude = ["spikes"]` | historic |
+| 1d-iv | `docs/rust-inventory.md` and README/architecture wording | done | `docs/rust-inventory.md` exists; no E2EE/P2P claim in `README.md` or `docs/architecture.md` | historic |
+| 1e-i | Rate-limiter pruning with the 100,000-address test | done | `crates/zoom-http/src/ratelimit.rs` `a_hundred_thousand_addresses_leave_a_table_that_is_bounded_and_expires` | historic |
+| 1e-ii | Capacity defaults: ~20, unlimited; large plan 100/30 h; both auth modes | done | `crates/zoomd/src/main.rs` asserts 20/0 and 100/108000; the gate runs both modes | historic |
+| 1f-i | 30-minute churn run | not done | no evidence file in `docs/perf/raw/README.md` | — |
+| 1f-ii | 1-room vs 2-rooms RSS | not done | no evidence file in `docs/perf/raw/README.md` | — |
+| 1g-i | Chat / raise-hand / reactions: status only | done (status) | not implemented; rendered disabled with the "not wired yet" badge in `web/src/screens/room.ts` | historic |
+| 1h-i | `docs/m3-plan.md` exists (refresh in step 7a) | done | `docs/m3-plan.md` | historic |
+| 1h-ii | `docs/m4-plan.md` exists | done | `docs/m4-plan.md` | historic |
+| 1h-iii | `docs/project-memory.md` is canonical; what was merged | done | repo copy is a 7-line strict superset of the Downloads original (`zoom-proto`, the desktop-client bullet, S7/ADR-0021, Next-Step 4); 0 lines missing, nothing merged | step 1 |
+| 1h-iv | `.github/workflows/windows.yml` is `workflow_dispatch`-only | done | `.github/workflows/windows.yml` — the `push`/`pull_request` triggers were removed | step 1 |
+| 1h-v | `.github/workflows/windows.yml` is **not pushed** | not met | tracked at 10011de and present on `origin/main`; cannot be un-pushed without a history rewrite, which the standing rules forbid | 10011de |
+| 1i-i | `docs/desktop-acceptance.md` | done | path exists | historic |
+| 1i-ii | `docs/desktop-manual-checklist.md` | done | path exists | historic |
+| 1i-iii | `docs/phone-test-checklist.md` | done | path exists | historic |
+| 1i-iv | `docs/network/second-device.md` | done | path exists | historic |
+
+**Counts: 34 rows — 20 done, 10 not done, 2 UNVERIFIED, 1 not met, 1 done (status).**
+
+Open P0/P1: none. The `windows.yml` "not pushed" clause is a P2 history fact,
+not an open defect: the workflow is dispatch-only, so it cannot run on its own.
+The clean-room result is REVIEW, not PASS: the second phrase-level overlap is
+`crates/zoom-desktop/src/i18n.rs` "Start or join a meeting" (also in the APK and
+already in `web/src/catalog.en.ts`). It is generic UI vocabulary, not copied
+prose — recorded as P2.

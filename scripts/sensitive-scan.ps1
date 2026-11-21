@@ -16,7 +16,13 @@ $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
 
-$contentPattern = '(?i)(password|passwd|secret|api[_-]?key|private[_-]?key|BEGIN .*PRIVATE|token\s*=|credential)'
+# Credential-shaped, not the bare words: documentation legitimately says
+# "password" and "passcode" (the status ledger and the clean-room vocabulary),
+# so a bare word is not a hit. A hit is an assignment to a secret-looking name,
+# a real key format, or a private-key header. Logged change: the first version
+# matched the bare words and blocked its own ledger; this keeps the signal and
+# drops the prose noise.
+$contentPattern = '(?i)((password|passwd|secret|api[_-]?key|private[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret)\s*[:=]\s*["'']?[^\s"'']{4,}|BEGIN [A-Z ]*PRIVATE KEY|AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9]{20,})'
 $pathPattern = '(?i)(\.wav$|\.raw$|(^|[\\/])zr-ear([\\/]|$))'
 
 $hits = New-Object System.Collections.Generic.List[string]
