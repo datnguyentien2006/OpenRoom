@@ -74,15 +74,37 @@ pub const MAX_CONCEAL_FRAMES: usize = 3 * 960;
 const RATIO_SLEW: f64 = 0.01;
 
 /// The proportional gain that steers the play-out depth back to its target, in
-/// ratio units per unit of relative depth error. At the largest correction
-/// surviving the deadband (a fully empty queue) the ratio moves by about
-/// 225 ppm — well inside the drift trim, so the depth term can never on its own
-/// drive the ratio into the clamp.
-///
-/// Feed-forward clock matching alone is not enough: it makes arrivals and plays
-/// average out, but the queue is still a random walk, and over hours the walk
-/// reaches zero. This term is the restoring force.
-const DEPTH_GAIN: f64 = 3e-4;
+/// ratio units per unit of relative depth error. It is the restoring force: it
+/// stops the queue's random walk from drifting off before the slow trim below
+/// completes a lap. Kept small so the proportional term on its own never reaches
+/// the drift clamp even at a fully empty queue.
+const DEPTH_GAIN: f64 = 6e-4;
+
+/// The gain of the slow depth trim, in ratio units per unit of relative depth
+/// error per packet. A proportional term alone holds the depth at its balance
+/// point, not at the setpoint: the queue's random walk spends more time near the
+/// empty floor than above the target, so the *mean* held depth settles tens of
+/// percent short, and how far short depends on the phase between arrivals and
+/// device pulls — the bistability this controller exists to remove. This
+/// integral term accumulates the (deadbanded) depth error slowly and trims the
+/// ratio until the mean held depth is the setpoint, whichever phase the run
+/// started on. It is a bounded-rate integrator, which is what keeps it from
+/// winding up across a talkspurt discontinuity.
+const DEPTH_TRIM_SLEW: f64 = 1e-6;
+/// The per-packet leak of the slow trim. It bounds the integrator's DC authority
+/// (`DEPTH_TRIM_SLEW / DEPTH_TRIM_DECAY`) so a start-up transient that drains the
+/// queue cannot wind it up and freeze the ratio off the producer's clock, and it
+/// makes the trim a *finite-DC-gain* term: the loop still reaches zero mean depth
+/// error (the plant itself is an integrator, so the loop gain is unbounded at
+/// DC), but a transient cannot be stored as a permanent bias. 5e-4/packet at 50
+/// packets/s is a ~40 s time constant: long against the buffer's dynamics, short
+/// against a run.
+const DEPTH_TRIM_DECAY: f64 = 5e-4;
+/// The most the slow trim may contribute, in ratio units (200 ppm). Bounded well
+/// under the drift clamp so the trim alone cannot drag the ratio into it, and so
+/// the trim's own limit cycle (a bounded-rate integrator on a bounded plant)
+/// stays inside the deadband.
+const DEPTH_TRIM_MAX: f64 = 2e-4;
 
 /// The low-pass time constant for the fill level the depth term reads, in
 /// device blocks of 20 ms. The device pulls in bursts — a 10 ms callback drains
@@ -300,6 +322,11 @@ pub struct JitterBuffer {
     /// [`DEPTH_SMOOTH_BLOCKS`] device blocks. `NaN` until the first play after
     /// priming (or a reset), when it is seeded from the queue's depth.
     depth_lp: f64,
+    /// The slow depth trim: an integral of the deadbanded depth error, in ratio
+    /// units, bounded by [`DEPTH_TRIM_MAX`]. It is what makes the *mean* held
+    /// depth converge to the setpoint instead of to the proportional balance
+    /// point. Reset wherever the depth estimate restarts.
+    depth_trim: f64,
     /// Smoothed inter-arrival deviation, in frames.
     jitter_frames: f64,
     /// The last [`JITTER_WINDOW`] inter-arrival deviations, in milliseconds, so
@@ -350,6 +377,7 @@ impl JitterBuffer {
             resampler: Resampler::new(1),
             ratio: 1.0,
             depth_lp: f64::NAN,
+            depth_trim: 0.0,
             jitter_frames: 0.0,
             jitter_win: VecDeque::with_capacity(JITTER_WINDOW),
             last_arrival: None,
@@ -540,6 +568,7 @@ impl JitterBuffer {
         self.primed = false;
         self.fade_gain = 0.0;
         self.depth_lp = f64::NAN;
+        self.depth_trim = 0.0;
     }
 
     /// The drift controller: from the producer's clock ratio and the fill
@@ -549,10 +578,14 @@ impl JitterBuffer {
     /// proportional term on the depth error is what stops the queue's random
     /// walk from eventually draining: jitter fills the buffer in clumps and long
     /// gaps drain it, and with only the clock term there is nothing that pulls
-    /// it back. Both are read through a low-passed depth and a deadband, so a
-    /// bursty device pull cannot chatter the ratio across the drift clamp.
+    /// it back. The slow integral trim removes the offset the proportional term
+    /// leaves — it is what makes the *mean* depth the setpoint rather than the
+    /// balance point, and so what makes the held depth independent of the phase
+    /// between arrivals and device pulls. All three read through a low-passed
+    /// depth and a deadband, so a bursty device pull cannot chatter the ratio
+    /// across the drift clamp.
     fn steer_ratio(&mut self, media_s: f64, dev_s: f64) {
-        let trim = self.cfg.max_drift_ppm * 1e-6;
+        let drift_limit = self.cfg.max_drift_ppm * 1e-6;
         let estimate = dev_s / media_s;
         let target = self.target_frames().max(1) as f64;
         let depth = if self.depth_lp.is_nan() {
@@ -567,8 +600,15 @@ impl JitterBuffer {
             // Continuous across the deadband edge rather than a jump to zero.
             error - DEPTH_DEADBAND * error.signum()
         };
-        let control = estimate * (1.0 + DEPTH_GAIN * depth_error);
-        let clamped = control.clamp(1.0 - trim, 1.0 + trim);
+        // Accumulate the deadbanded error into the slow trim, then leak it. The
+        // leak is what keeps a start-up transient from becoming a permanent bias:
+        // the rate bound keeps it off the clamp, the magnitude bound keeps it off
+        // the drift limit, and the leak keeps its DC authority finite.
+        self.depth_trim = (self.depth_trim + DEPTH_TRIM_SLEW * depth_error)
+            .clamp(-DEPTH_TRIM_MAX, DEPTH_TRIM_MAX)
+            * (1.0 - DEPTH_TRIM_DECAY);
+        let control = estimate * (1.0 + DEPTH_GAIN * depth_error + self.depth_trim);
+        let clamped = control.clamp(1.0 - drift_limit, 1.0 + drift_limit);
         if clamped != control {
             self.stats.ratio_clamped += 1;
         }
@@ -674,6 +714,7 @@ impl JitterBuffer {
             self.jitter_frames = 0.0;
             self.jitter_win.clear();
             self.depth_lp = f64::NAN;
+            self.depth_trim = 0.0;
         }
 
         let take = self.queue.len().min(out.len());
@@ -972,15 +1013,24 @@ mod tests {
         // The feed-forward estimate: a producer whose crystal runs fast stamps
         // 20 ms of media on each packet but emits packets sooner than 20 ms of
         // our clock apart, so the play-out ratio settles below 1.0 (compress); a
-        // slow producer is the mirror image. Two minutes is enough for the window
-        // to hold the answer to a few tens of ppm.
+        // slow producer is the mirror image.
+        //
+        // The *mean* ratio is what tracks the clock. The instantaneous ratio also
+        // carries the bounded depth trim, which oscillates around the clock ratio
+        // at this loop's slow mode (the depth has no jitter here to hold it, so
+        // the trim's own limit cycle is the only motion), so a single-instant
+        // sample a few hundred ppm off is the trim, not a feed-forward error. Ten
+        // minutes is enough for the window to hold the mean answer to a few tens
+        // of ppm.
         for (factor, want_below) in [(1.0 + 200e-6f64, true), (1.0 - 200e-6, false)] {
             let mut b = JitterBuffer::new(JitterConfig::lan());
             let mut sender = 0.0f64;
             let mut next_send = 0.0f64;
             let mut seq = 0u64;
             let mut out = vec![0.0f32; 960];
-            for _ in 0..6_000 {
+            let mut ratio_sum = 0.0f64;
+            let mut ratio_n = 0u64;
+            for tick in 0..30_000 {
                 sender += 0.02 * factor; // the producer's clock, running at `factor`
                 while next_send <= sender {
                     // A packet stamped `next_send` on the producer's clock lands
@@ -995,16 +1045,21 @@ mod tests {
                     next_send += 0.02;
                 }
                 b.play(&mut out);
+                // The steady mean excludes the first minute's warm-up.
+                if tick > 3_000 {
+                    ratio_sum += b.stats().ratio;
+                    ratio_n += 1;
+                }
             }
-            let r = b.stats().ratio;
+            let r = ratio_sum / ratio_n as f64;
             assert!(
                 if want_below { r < 1.0 } else { r > 1.0 },
-                "factor {factor}: ratio {r} on the wrong side of 1.0"
+                "factor {factor}: mean ratio {r} on the wrong side of 1.0"
             );
             let want = 1.0 / factor;
             assert!(
-                (r - want).abs() < 200e-6,
-                "factor {factor}: ratio {r}, want {want}"
+                (r - want).abs() < 100e-6,
+                "factor {factor}: mean ratio {r}, want {want}"
             );
         }
     }
@@ -1434,6 +1489,159 @@ mod tests {
             tail.target_frames() >= want,
             "the p95 floor {} should reach {want}",
             tail.target_frames()
+        );
+    }
+
+    /// One virtual-clock run of the buffer on a bursty 10 ms device pull, with
+    /// the packet train and the device pull started at unrelated phases. The
+    /// arrival process is the same for every run (one jitter seed is reused);
+    /// only the two clock offsets change, which is exactly the uncontrolled
+    /// variable the bistable-buffer defect named. Returns the steady-state
+    /// underruns+skips after the warm-up and the mean held depth.
+    fn phase_run(
+        cfg: JitterConfig,
+        dev_phase: f64,
+        arr_phase: f64,
+        seed: u64,
+    ) -> (u64, f64, f64, f64, u64) {
+        const RUN_S: f64 = 300.0;
+        const WARMUP_S: f64 = 60.0;
+        const JITTER_MS: f64 = 20.0;
+        const DEVICE_MS: f64 = 10.0;
+        const PPM: f64 = 200.0;
+
+        let factor = 1.0 + PPM * 1e-6;
+        let out_len = (DEVICE_MS / 1000.0 * f64::from(RATE)) as usize;
+        let mut out = vec![0.0f32; out_len];
+        let packet = vec![0.25f32; cfg.packet_frames];
+        let mut jrng = Rng(seed);
+
+        // The packet train, on the producer's clock (running fast by `factor`),
+        // with a uniform 0..20 ms arrival jitter. A packet stamped `txt` on the
+        // producer's clock lands on ours at `txt / factor`.
+        let mut arrivals: Vec<(f64, u64, u64)> = Vec::new();
+        let mut txt = 0.0f64;
+        let mut seq = 0u64;
+        while txt / factor + arr_phase <= RUN_S {
+            let jitter = jrng.unit() * JITTER_MS / 1000.0;
+            arrivals.push((
+                arr_phase + txt / factor + jitter,
+                seq,
+                (txt * 48_000.0) as u64,
+            ));
+            seq += 1;
+            txt += 0.020;
+        }
+        arrivals.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+
+        let mut b = JitterBuffer::new(cfg);
+        let mut idx = 0usize;
+        let mut m = 0u64;
+        let mut events = 0u64;
+        let mut depth_sum = 0.0f64;
+        let mut target_sum = 0.0f64;
+        let mut ratio_sum = 0.0f64;
+        let mut n = 0u64;
+        loop {
+            let t = dev_phase + m as f64 * (DEVICE_MS / 1000.0);
+            if t > RUN_S {
+                break;
+            }
+            while idx < arrivals.len() && arrivals[idx].0 <= t {
+                let (at, s, rtp) = arrivals[idx];
+                b.push(s, rtp, Duration::from_secs_f64(at.max(0.0)), &packet);
+                idx += 1;
+            }
+            let before = b.stats();
+            b.play(&mut out);
+            let after = b.stats();
+            if t >= WARMUP_S {
+                events += (after.underruns - before.underruns)
+                    + (after.forced_skip_frames - before.forced_skip_frames);
+                depth_sum += b.depth() as f64;
+                target_sum += b.target_frames() as f64;
+                ratio_sum += b.stats().ratio;
+                n += 1;
+            }
+            if std::env::var("ZR_TRACE").is_ok() && m.is_multiple_of(3000) {
+                eprintln!(
+                    "t={t:6.1} depth={:5} target={:5} ratio={:.6} lp={:.0} trim={:.2e}",
+                    b.depth(),
+                    b.target_frames(),
+                    b.stats().ratio,
+                    b.depth_lp,
+                    b.depth_trim
+                );
+            }
+            m += 1;
+        }
+        (
+            events,
+            depth_sum / n as f64,
+            target_sum / n as f64,
+            ratio_sum / n as f64,
+            b.stats().ratio_clamped,
+        )
+    }
+
+    /// The bistable-buffer defect, in virtual time: with identical bursty
+    /// arrivals, the packet train and the device pull are started at unrelated
+    /// phases (the client controls neither), and the steady-state underrun
+    /// count must not depend on that phase. Acceptance: across fifty random
+    /// phases the per-run underruns+skips agree within 2x, and the mean held
+    /// depth lands near the target rather than at either extreme.
+    #[test]
+    fn the_held_depth_does_not_depend_on_the_arrival_phase() {
+        const PHASES: usize = 50;
+        let cfg = JitterConfig::lan();
+        let mut rng = Rng(0x0FA5_E123_0000_0001);
+        let jitter_seed = rng.next_u64();
+
+        let mut events: Vec<u64> = Vec::with_capacity(PHASES);
+        let mut depths: Vec<f64> = Vec::with_capacity(PHASES);
+        let mut targets: Vec<f64> = Vec::with_capacity(PHASES);
+        let mut ratios: Vec<f64> = Vec::with_capacity(PHASES);
+        let mut clamped = 0u64;
+        for _ in 0..PHASES {
+            let dev_phase = rng.unit() * 0.010;
+            let arr_phase = rng.unit() * 0.020;
+            let (e, d, tg, r, c) = phase_run(cfg, dev_phase, arr_phase, jitter_seed);
+            events.push(e);
+            depths.push(d);
+            targets.push(tg);
+            ratios.push(r);
+            clamped = c;
+        }
+
+        let mn = *events.iter().min().unwrap();
+        let mx = *events.iter().max().unwrap();
+        let dmin = depths.iter().cloned().fold(f64::INFINITY, f64::min);
+        let dmax = depths.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+        // The mean held depth as a fraction of the mean target, worst phase.
+        let ratio_of = depths
+            .iter()
+            .zip(&targets)
+            .map(|(d, t)| d / t)
+            .fold(f64::INFINITY, f64::min);
+        let rmin = ratios.iter().cloned().fold(f64::INFINITY, f64::min);
+        let rmax = ratios.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+        eprintln!(
+            "phase: events {mn}..{mx}  depth {dmin:.0}..{dmax:.0}  target {:.0}  depth/target {ratio_of:.3}  ratio {rmin:.6}..{rmax:.6}  clamped {clamped}",
+            targets.iter().sum::<f64>() / PHASES as f64,
+        );
+        // The acceptance: the worst phase is not more than twice the best. The
+        // +1 keeps a zero-event best from demanding a zero worst.
+        assert!(
+            mx <= 2 * mn + 1,
+            "phase-dependent: events {mn}..{mx} over {PHASES} phases (depth {dmin:.0}..{dmax:.0} frames)"
+        );
+        // And the slow trim does reach the setpoint: the mean held depth is
+        // within a fifth of the target in every phase, so the held depth is the
+        // target rather than wherever the arrival phase left it.
+        assert!(
+            ratio_of >= 0.80,
+            "the depth does not reach the setpoint: worst phase {ratio_of:.3} of target (depth {dmin:.0}..{dmax:.0}, target {:.0})",
+            targets.iter().sum::<f64>() / PHASES as f64,
         );
     }
 }
