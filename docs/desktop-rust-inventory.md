@@ -136,6 +136,6 @@ following is wanted *and* the zbus tree has moved on.
 ## Keeping this honest
 
 `cargo deny` (gate step) covers the Rust side. The native side is covered by this
-file plus a packaging review at M5: the installer's dependency list is checked
+file plus a packaging review at M6: the installer's dependency list is checked
 against this table, and an entry that is not here is a bug. Anything that turns
 out to be linked but unlisted is reported as a defect, not quietly added.

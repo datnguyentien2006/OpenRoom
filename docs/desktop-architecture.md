@@ -33,9 +33,11 @@ send them through the real SFU over loopback UDP, and decode both back.
 Audio *out* is half done: the policy half is the mixer
 (`zoom-client-media::mixer`) — sum every participant, silence rather than a
 stall, bounded latency, a counted rail — and it is tested without a device; the
-device half is `playback::NullDevice` here and a per-OS backend at M3, because
-this machine has no sound card and no root to add one
-([ADR-0026](adr/0026-audio-out-mixer-now-device-later.md)).
+device half landed at M2 behind the default-off `audio-device` feature — cpal's
+ALSA host through WSLg's PulseAudio, 20 streams for ten minutes with 3 device
+underruns ([ADR-0026](adr/0026-audio-out-mixer-now-device-later.md)'s amendment)
+— so `playback::NullDevice` is what the default build links and the real speaker
+is one feature flag away.
 The decode report the milestone's gate names also exists, as a value
 (`zoom-client-media::report`): units, frames and errors per codec per path, plus
 the gaps and keyframe requests around them, with the split asserted on real
@@ -85,10 +87,11 @@ thread-scoped input, `pressure` is 0, all 20 tiles are `Full`, decode runs at
 28 fps/slot with **zero** errors, and the pipeline costs 0.26 of its 1.0-core
 budget. See
 [Where the CPU goes](perf/desktop-budgets.md#where-the-cpu-goes-the-process-split-by-thread).
-**Not started:** the OS audio device (deferred to M3,
-[ADR-0026](adr/0026-audio-out-mixer-now-device-later.md)) and a hardware decode
-path — which this host cannot supply: it has no `/dev/dri` render node for
-VA-API, so `hardware_share` is 0.0 for lack of a device. Hardware *rendering* is
+**Not started:** the Windows halves — a WASAPI audio backend (the device is
+cpal's ALSA host, so the Windows build has no audio output yet) and the Media
+Foundation adapters — plus a hardware decode path, which this host cannot
+supply: it has no `/dev/dri` render node for VA-API, so `hardware_share` is 0.0
+for lack of a device. Hardware *rendering* is
 no longer on this list: Mesa's D3D12 driver reaches the WSLg UHD through a window
 under `GALLIUM_DRIVER=d3d12` (the default Vulkan path is lavapipe, which is why
 the miss first appeared). See
@@ -160,8 +163,15 @@ A stalled socket must not stall a frame: the UI never blocks on either worker.
 | **M2** | receive path: str0m client vs the ICE-lite SFU, H.264/Opus decode, audio out, layer policy, CPU/RSS against `perf/client-load.md` | decode-report split (software vs hardware). **Done so far:** the I420 shader (ADR-0024), the str0m receive session (`zoom-client-media::session`, tested against the real SFU over loopback UDP), software H.264 decode (`zoom-client-media::decode`, OpenH264), software Opus decode (`zoom-client-media::audio`, pure-Rust `opus-pure` per ADR-0025) — both codecs round-tripped through the live SFU — and the audio mixer (`zoom-client-media::mixer`, ADR-0026) with a device-less `playback::NullDevice`, plus the decode report (`zoom-client-media::report`) whose software/hardware split is asserted against the live SFU, the receive pipeline (`zoom-client-media::pipeline`) that holds session, decoders and mixer together, the decode-budget governor (`zoom-client-media::policy`), and the app's media thread (`zoom-desktop::media`) that runs the pipeline against a real room, publishes the report and the governor's decision to the meeting screen, and draws decoded pictures in place of the synthetic grid. **Measured, and the miss resolved:** the CPU/RSS measurement against [`perf/client-load.md`](perf/client-load.md) — a 19-publisher room, 120 s runs on both renderers. **Software** (Vulkan → lavapipe, the default): **98.5–109.0 % of one core in five of six (55.9 % once), a MISS against the 0.82-core bar. Hardware** (`WGPU_BACKEND=gl GALLIUM_DRIVER=d3d12`, the UHD through `/dev/dxg`): **28.9–30.5 %, inside the bar** — while still decoding in software; see [`perf/desktop-budgets.md`](perf/desktop-budgets.md#the-same-client-on-the-hardware-renderer-inside-the-bar). **Attributed:** the probe splits a window's CPU by thread — **79 % of the software run is the software rasteriser** (16 llvmpipe threads), **14 % the media thread** (decode + mix), and on hardware the rasteriser term leaves the total entirely — so the miss was the software renderer, not the receive path; see [`perf/desktop-budgets.md`](perf/desktop-budgets.md#where-the-cpu-goes-the-process-split-by-thread). **Fixed:** the governor was fed the whole process's CPU, so the rasteriser consumed its budget and it demoted every tile; [ADR-0027](adr/0027-decode-budget-is-the-media-thread.md) points it at the media thread's own CPU — `pressure` 0, all tiles `Full`, 28 fps/slot, zero decode errors, 0.26 of the 1.0-core budget. **Closed:** the OS audio device (ADR-0026 amendment, behind `audio-device`) and the M2 gate list — interop, long-run audio, the acceptance protocol and the Windows cross-check ([`perf/m2-closure.md`](perf/m2-closure.md)). **Still open:** a hardware decode path (no `/dev/dri` for VA-API) |
 | **M3** | send path: capture traits, v4l2 + Media Foundation, simulcast q/h, mute/camera, PLI, host-mute, reconnect, AEC decision | manual checklist written, Windows parts UNVERIFIED |
 | **M4** | roster, host controls, chat/hand/reactions (server side checked first), meeting clock | — |
-| **M5** | Windows packaging: cross-build, installer, signing per ADR-0001, tray/notifications | installer ≤ 30 MB |
-| **M6** | 20-participant soak of the native client, a11y status, docs | soak report in `docs/perf/` |
+| **M5** | long-meeting resilience: WebSocket reconnect, ICE restart, network change, OS sleep/resume, log rotation, mixed native+web rooms, the 20-participant soak, a11y status, docs | soak report in `docs/perf/`; the protocol is [`desktop-acceptance.md`](desktop-acceptance.md) |
+| **M6** | Windows: cross-build, installer, signing per ADR-0001, tray/notifications | installer ≤ 30 MB |
+
+The last two numbers follow the directive that closed M2: **M5 is resilience,
+M6 is Windows**. The M0 plan had them the other way round (Windows as M5,
+hardening as M6), and [ADR-0023](adr/0023-native-desktop-client.md) and
+[ADR-0025](adr/0025-opus-in-rust-not-libopus.md) still read that way — those are
+decision records and are not rewritten, so where either says M5 for packaging,
+read M6.
 
 Stop rules: a missed budget or a failed gate stops the milestone and is reported
 with the number; no toolkit change, no silent workaround.

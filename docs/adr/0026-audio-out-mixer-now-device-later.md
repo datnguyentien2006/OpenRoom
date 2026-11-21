@@ -179,7 +179,7 @@ a clamp is audibly awful exactly when it is wrong.
   breakdown is still open and is M3's, with the encode cost it will sit beside.)*
 - Verification for the machine that has a card, so "deferred" cannot quietly
   become "forgotten": the M3 backend is accepted when `cargo test -p
-  zoom-client-media` passes with the device compiled in **and** the M2/M6 soak
+  zoom-client-media` passes with the device compiled in **and** the M2/M5 soak
   hears all participants on one speaker, and when the new shared object appears
   in `ldd` and in the inventory's table in the same commit. *(2026-11-21: the
   first and third of those now hold — `cargo clippy --features audio-device` and
