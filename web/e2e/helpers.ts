@@ -320,6 +320,8 @@ export async function apiJson(
 }
 
 export type SfuStats = {
+  uptime_s: number;
+  clients?: number;
   keyframe_requests: number;
   keyframe_relayed?: number;
   switches_total: number;

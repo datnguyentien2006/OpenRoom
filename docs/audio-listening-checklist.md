@@ -109,7 +109,8 @@ stay at the mixer's own clean number.
 but the client's audio path caps the device ring at the pacer's 80 ms and the
 jitter buffer at 120 ms, so the mouth-to-ear budget is ~200 ms and a queue that
 grows past it resyncs instead of accumulating. The real client's own numbers come
-from `scripts/audio-latency-run.sh` and its once-a-minute `audio path` log lines.
+from `scripts/audio-latency-real.ps1` (or `audio-latency-run.sh` by hand) and its
+once-a-minute `audio path` log lines.
 
 ## 3. The real path: a real publisher, out of the native client's speaker
 
@@ -151,11 +152,19 @@ pass failed — the voice arrived five to six *minutes* late and buzzy — so it
 the test that has to pass now. Speak before you trust a green log line: the
 numbers below are the wire's, this is the ear's.
 
-The same traffic, without a microphone, is what `scripts/audio-latency-run.sh`
-drives: a marker-chirp WAV as Chrome's fake microphone, captured off the sink
-monitor, with the residual `onset − k·15s` printed and its drift judged. The
-client's own once-a-minute `audio path` line carries `mouth_to_ear_ms`; on a
-passing run it sits in the tens of milliseconds and never trends upward.
+The same traffic, without a microphone, is what `scripts/audio-latency-real.ps1`
+drives (the drill is `web/e2e/audio-latency.spec.ts`, opt-in under `ZR_LATENCY=1`):
+a marker-chirp WAV as Chrome's fake microphone, captured off the sink monitor,
+with the residual `onset − k·15s` printed and its drift judged. It has been run
+on this host against both the pre-fix and the shipped client — the pre-fix binary
+drifts **−760.4 s** over ten minutes (0.69× real time, FAIL), the shipped one
+**+0.10 s** with no marker step above 0.16 s (PASS) — and the committed analysis
+texts are in `docs/perf/raw/audio-latency-*.txt`. The client's own once-a-minute
+`audio path` line carries `mouth_to_ear_ms`; on the passing run it sat at
+**160–380 ms**, dominated by the Chrome→WSL loopback's arrival delay, and never
+trended upward — what must not grow is the trend, not the constant. **What the
+drill cannot do is listen**: steps 5–7 below are the ear's, and they remain the
+acceptance test.
 
 ### 3b. With the loopback harness (no microphone, no Chrome)
 

@@ -828,6 +828,8 @@ times real time and the excess accumulated as delay. The instrument that names i
 — the depth of every stage, per participant — is the once-a-minute `audio path`
 log line and the probe's `per_slot[].audio` object.
 
+### Virtual time
+
 | Measurement | Before (M2 listening test, real hardware) | After (virtual time, this tree) |
 |---|---|---|
 | Mouth-to-ear latency, speech in bursts | **5–6 minutes**, growing | reading run (290 s media): peak **100 ms**, p95 **40 ms** |
@@ -843,9 +845,42 @@ The **before** column is the operator's ear, not a probe number: no instrumentat
 existed then. The **after** column is virtual time, where the whole path — reorder
 stage, Opus decoder, adaptive jitter buffer, resampler — is driven by fixed traffic
 (bursts over 2–30 s silences, timestamp jumps, loss, jitter, reordering,
-duplicates) on a fake clock, so it costs seconds and is reproducible. The **real**
-after-number is the operator's ear re-test and `scripts/audio-latency-run.sh`; both
-are **PENDING** and this table does not claim them.
+duplicates) on a fake clock, so it costs seconds and is reproducible.
+
+### The real run (this host)
+
+The virtual-time column is now backed by the real path, measured end to end on
+this host: Windows Chrome publishes a marker-chirp WAV
+(`web/e2e/fixtures/make-markers.mjs`) as its fake microphone, `zoomd` in WSL is
+the SFU, and the native client plays through the real cpal device while `parec`
+captures the sink monitor for the window. `scripts/audio-latency-real.ps1` drives
+it (`web/e2e/audio-latency.spec.ts`, opt-in under `ZR_LATENCY=1`) and the
+analyzer in `scripts/audio-latency-run.sh` prints the residual `onset − k·15 s`.
+The same 600 s drill was run against the **pre-fix** binary and the **shipped**
+one; the two analysis texts are the committed evidence
+(`raw/audio-latency-prefix-2026-11-21T03-29-08-561Z.txt`,
+`raw/audio-latency-fixed-2026-11-21T03-39-55-143Z.txt`, with the matching
+`*-probe.json` runs beside them).
+
+| Real run: 600 s window, 15 s markers | Pre-fix client | Shipped client |
+|---|---|---|
+| markers detected (≈40 expected) | **91** — each marker smeared into 2–5 repeats | **40** |
+| latency drift over the run | **−760.4 s** | **+0.10 s** |
+| largest step between markers | **14.97 s** | **0.16 s** |
+| analyzer verdict | **FAIL** | **PASS** |
+| the client's own `audio path` line | never printed | printed once a minute |
+
+The pre-fix client played the marker train at **0.69× real time** (median
+cluster-to-cluster spacing 21.62 s where the file has one marker every 15 s),
+which is the minutes-long queue the operator heard, seen as a number. The shipped
+client's residual is **flat at ≈9.6 s**; that constant is the capture-vs-marker
+phase offset, which the drill cannot know and does not claim. What it measures is
+the **drift**, and the drift is a tenth of a second over ten minutes with no step
+above 0.16 s. The absolute figure is the client's own `mouth_to_ear_ms`, which sat
+at **160–380 ms** across the run — dominated by the upstream arrival delay of the
+Chrome→WSL loopback (the `arrival_delay_ms` term) — and did not trend upward. The
+drill checks the wire; the operator's ear re-test (checklist §3a) is still the
+acceptance and is the one thing here that is **not** done.
 
 **Device underruns.** The earlier `mix` acceptance measured 3 device underruns in
 10 minutes, above the ≤ 2-per-hour-after-the-first-minute target. The producer's
