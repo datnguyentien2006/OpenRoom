@@ -550,3 +550,61 @@ It does not mean: that any of this holds off loopback, that a real encoder
 behaves the same way at these loads, that memory is flat for hours on the
 strength of 30 minutes, or that 60 participants is a number the product should
 ever advertise on one thread.
+
+## 9. Re-run after the audio-first loop change (2026-11-21)
+
+`b7e5614` changed the media loop itself — audio is forwarded before video and
+the receive batch is bounded in **time** (~2 ms), not only in count — so the
+capacity points are re-measured rather than assumed unchanged. One 180 s run per
+point, `--sfu-cpu 0 --gen-cpus 1-15` (the separated control, §2.1), on the tree
+at the time of writing. Raw: `raw/s6-load-rerun-2026-11-21-{20,30,40}.json`.
+
+| Peers | Egress Mbps | pps out | **Media-thread cores** | Fwd of written | RTP gaps | parse/write/send errors | RSS |
+|---|---|---|---|---|---|---|---|
+| **20** | 160.9 | 32,055 | **0.253** | 99.5 % | 0 | 0 / 0 / 0 | 172 MB |
+| **30** | 321.8 | 67,591 | **0.568** | 99.5 % | 0 | 0 / 0 / 0 | 308 MB |
+| **40** | 423.0 | 100,030 | **0.999** | 75.5 % | 0 | 0 / 0 / 0 | 752 MB |
+
+Against §2.1/§3, nothing moved beyond run-to-run noise:
+
+| Peers | media cores this / before | pps out this / before | fwd of written this / before |
+|---|---|---|---|
+| 20 | 0.253 / 0.260 (§2.1) and 0.24 (§3) | 32,055 / 31,797 | 99.5 % / 98.6 % |
+| 30 | 0.568 / 0.666 (§2.1) and 0.59 (§3) | 67,591 / 71,657 | 99.5 % / 98.5 % |
+| 40 | 0.999 / 0.99 (§3) | 100,030 / 100,231 | 75.5 % / 80.2 % |
+
+- **The ceiling is where it was.** At 40 the media thread still pegs a core
+  (0.999), egress still stops growing (423 vs 429 Mbps), pps out matches
+  (100,030 vs 100,231), and the same mechanism is visible: `switch_gap_ms_avg`
+  blows up to **4,746 ms** and **2.06 M frames are lost to switching**
+  (`video_frames_lost_to_switching` = 2,055,993) while the keyframe gate waits,
+  so 75.5 % of written frames get out — the classic overload collapse, not a new
+  one. At 20 and 30 the thread is 0.25 and 0.57 cores against 0.24/0.26 and
+  0.59/0.67, i.e. inside the band the three-run medians already quoted.
+- **Zero loss still.** 0 RTP gaps at all three points and `parse_errors = 0`,
+  `write_errors = 0`, `send_drops = 0`, `unaccepted = 0`. The 5-s re-ranking's
+  keyframe gate is a *policy* cost (unsent frames), exactly as in §2.2: a
+  withheld frame never consumes an outgoing sequence number, so it is not a gap.
+- **The 20-peer egress reads 160.9 vs 143.6 Mbps (+12 %).** That is the delivered
+  mix, not new work: `video_forwarded_frac_of_written` is 99.5 % here against
+  98.6 %, so this run held less time at `q` and delivered 151.4 Mbps against
+  §2's 137.8. It is the same policy deciding the same way on a different
+  re-ranking shuffle — the difference is the layer mix over three minutes, which
+  is the variable §2 already says ranges 79–89 % at 40.
+- **RSS is lower because the run is shorter.** 172 / 308 / 752 MB against
+  247 / 502 / 844 MB. §4.1 shows the footprint fills over roughly an hour, so a
+  180 s sample sits below the plateau; the ordering (20 < 30 < 40) is unchanged.
+- **The audio-first change is visible where it should be.** `audio_res_p50` —
+  the SFU's UDP-receive-to-send residence — is **27.5 / 26.6 ms** at 20 and 30
+  peers, and jumps to **92.8 ms at 40**, where the media thread has no CPU left.
+  That is the same shape the fix targets: audio residence is tens of
+  milliseconds while there is headroom, and only degrades with the thread.
+
+**One harness flake, named.** The first 30-peer attempt (and its first retry)
+aborted at signalling with `offer SDP repeats mid "Pz6"`. This is not the SFU:
+str0m's `add_media` draws a random 3-char `Mid` (60³ values) and checks it only
+against the **session**, not the pending changes, so with 58 m-lines offered
+before one `apply()` a duplicate is possible (~1 % per subscriber at 29 wanted);
+the SFU is right to reject a duplicate mid (RFC 8830). The run that is reported
+is the one that got a clean offer set. It is a load-generator defect, recorded
+here rather than fixed in the throwaway spike.
