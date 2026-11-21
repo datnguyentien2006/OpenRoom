@@ -204,15 +204,18 @@ Foundation path). Full detail: [`perf/desktop-budgets.md`](perf/desktop-budgets.
 ### 3b. The ear re-test commands (the two sweep candidates, plus the default)
 
 Five minutes each, ten-second speech bursts with ten-second silences; one run at a
-time, headphones on, and the machine otherwise idle. The sweep (`perf/desktop-budgets.md`
-§"The sweep") ranked by `sink_p50 + mouth_to_ear_p50`; none met the ≤ 2/h raw-underrun
-bound, so these are the two Pareto points plus the shipped default:
+time, headphones on, and the machine otherwise idle. The sweep
+(`perf/desktop-budgets.md` §"The same three rows after the SFU fix") ranked by
+`sink_p50 + mouth_to_ear_p50`; none met the ≤ 2/h raw-underrun bound, so these are
+the two Pareto points plus the shipped default. The numbers below are the
+**post-fix** re-run (`raw/audio-sweep-after-2026-11-21T16-53-00.txt`); the fix is in
+`zoomd`, so **rebuild it (the harness does) before re-listening**.
 
-| Candidate | Env | Expected |
+| Candidate | Env | Expected (post-fix) |
 |---|---|---|
-| **default (shipped)** | *unset* (`PULSE_LATENCY_MSEC` unset, `ZR_AUDIO_JITTER` unset = mean) | the reference: ~1.0 s by ear, the cleanest sound, ~1230 raw underruns/h |
-| **A — lowest latency** | `PULSE_LATENCY_MSEC=40 ZR_AUDIO_JITTER=mean` | ear ~0.6–0.8 s constant (a faint buzz was heard at 40 ms), ~2280 raw underruns/h — already heard in the 2026-11-21 test |
-| **B — fewest underruns** | `PULSE_LATENCY_MSEC=60 ZR_AUDIO_JITTER=mean` | best raw-underrun row (**615/h**), total p50 527 ms; the ear should be between the default and A |
+| **default (shipped)** | *unset* (`PULSE_LATENCY_MSEC` unset, `ZR_AUDIO_JITTER` unset = mean) | the reference: ~1.0 s by ear, the cleanest sound; **203.8 ms** mouth-to-ear p50, **1305** raw underruns/h, and now the **lowest total** (357 ms p50) |
+| **A — lowest latency** | `PULSE_LATENCY_MSEC=40 ZR_AUDIO_JITTER=mean` | ear ~0.6–0.8 s constant (a faint buzz was heard at 40 ms); **208.0 ms** p50, **1665** raw underruns/h — already heard in the 2026-11-21 test |
+| **B — fewest underruns** | `PULSE_LATENCY_MSEC=60 ZR_AUDIO_JITTER=mean` | still the best raw-underrun row (**585/h**), but **230.7 ms** p50 and total 390 ms p50; the ear should be between the default and A |
 
 Each is the same drill the sweep drives; the only variable is the client's
 environment:

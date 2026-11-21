@@ -121,6 +121,36 @@ capture-vs-marker phase offset, which the run cannot know.
 | `audio-latency-prefix130-2026-11-21T03-18-36-401Z.txt` | **Not a result.** A 130 s smoke of the same failure while the harness was being wired; superseded by the 600 s pair. |
 | `audio-latency-smoke5-2026-11-21T03-14-44-890Z.txt` | **Not a result.** A 130 s smoke of the shipped binary, run while the drill was being brought up. |
 | `audio-latency-rootcause-2026-11-21T04-25-00-762Z.txt` | **The host-leg root cause, 120 s.** A fresh shipped run whose analyzer verdict reads **FAIL as an artefact**: one marker was missed, shifting the `k` index by one 15 s period (the two clusters are internally flat at `+8.9 s` and `−5.9 s`, exactly one period apart). Its value is the client's own lines — `mouth_to_ear_ms` 192–211 ms, `device_ms` 20 ms. The 600 s pair stays the drift result. Analysis: [`../desktop-budgets.md`](../desktop-budgets.md#the-ear-re-test-and-where-the-remaining-delay-is). |
+| `audio-latency-lat40-mean-2026-11-21T09-58-19-991Z.txt` | **A post-fix sweep cell, 300 s.** After `b7e5614`: 0 markers missed, drift **+0.060 s**, click **14.4 % FS**, **PASS**. Row in `audio-sweep-after-2026-11-21T16-53-00.txt`. |
+| `audio-latency-lat60-mean-2026-11-21T10-03-41-485Z.txt` | **A post-fix sweep cell, 300 s.** Drift **+0.050 s**, click **14.5 % FS**, **PASS**. |
+| `audio-latency-latdefault-mean-2026-11-21T10-09-00-427Z.txt` | **A post-fix sweep cell, 300 s.** The shipped default: drift **+0.040 s**, click **14.1 % FS**, **PASS**; it is the budget run in [`../desktop-budgets.md`](../desktop-budgets.md) §"The latency budget of one run". |
 
 Analysis: [`../desktop-budgets.md`](../desktop-budgets.md#the-real-run-this-host)
 and [`../m2-closure.md`](../m2-closure.md) §3.
+
+## The sweep rows (M2): `audio-sweep-*`
+
+`audio-sweep-<stamp>.txt` is one full sweep of `scripts/audio-latency-sweep.sh`: the
+header, one row per (sink buffer × jitter policy) cell, and the script's pick line.
+These rows are the source of [`../desktop-budgets.md`](../desktop-budgets.md) §"The
+sweep" and §"The same three rows after the SFU fix"; each cell's own analysis is the
+`audio-latency-<label>-<time>.txt` beside it.
+
+| File | What it is |
+|---|---|
+| `audio-sweep-2026-11-21T12-50-43.txt` | **The 12-run sweep.** 6 sink buffers × 2 jitter policies, 300 s each, pre-fix. **No cell met ≤ 2 underruns/h** (best 615/h, ~300× over). |
+| `audio-sweep-after-2026-11-21T16-53-00.txt` | **The post-fix re-run.** The same three rows, after `b7e5614`: mouth-to-ear falls 40–108 ms p50 and all three clear the click test, but the underrun rate does not move. |
+
+## Where the audio jitter is (M2): `audio-jitter-*`
+
+`audio-jitter-<case>-<stamp>.txt` is one run of `scripts/audio-jitter-attribution.sh`:
+the SFU's own residence (UDP receive → subscriber send turn, logged once a minute by
+`zoomd`) beside the client's arrival numbers, so the SFU's term and the leg it does
+not own are read together. Analysis:
+[`../desktop-budgets.md`](../desktop-budgets.md#where-the-audio-jitter-is-the-sfu-or-the-leg-the-sfu-does-not-own).
+
+| File | What it is |
+|---|---|
+| `audio-jitter-synthetic-prefix-2026-11-21.txt` | **The before.** 20 synthetic publishers on an instrumentation-only build: SFU residence **92.8 ms p50**, of which 45.4 ms is before `str0m`. |
+| `audio-jitter-synthetic-2026-11-21T16-44-49.txt` | **The after.** The same case once audio is forwarded before video: residence **16.1 ms p50**, client inter-arrival deviation 7.6 ms p50. |
+| `audio-jitter-chrome-win-2026-11-21T16-48-55.txt` | **The browser leg.** One Windows-Chrome publisher: SFU residence 24.0 ms p50, the client's arrival queue **146 ms p50** — the large term is the browser-plus-forwarding leg, not the SFU. |

@@ -1,0 +1,24 @@
+# audio-latency sweep  2026-11-21T16-53-00
+# re-run AFTER the audio-first SFU fix (b7e5614). Same drill and window as the
+# pre-fix 12-run sweep (raw/audio-sweep-2026-11-21T12-50-43.txt); the three rows
+# kept are the same labels, so they compare row-for-row.
+# window=300s  latencies='40 60 default'  policies='mean'
+label	sink_p50_ms	sink_p95_ms	mte_p50_ms	mte_p95_ms	jitter_p95_med	target_med	path_underruns_per_min	device_xruns_per_min	device_errors_per_min	forced_skips_per_min	ratio_clamped_pct	resyncs_per_min	minutes
+lat40-mean	165.7	207.6	208.0	226.0	16.1	58.9	27.75	1.75	0.00	3795.8	8.09	0.50	5
+lat60-mean	159.7	201.2	230.7	251.3	16.0	52.2	9.75	0.75	0.00	1694.5	7.92	0.25	5
+latdefault-mean	153.3	199.1	203.8	211.0	16.0	64.7	21.75	4.25	0.00	1902.8	11.10	0.25	5
+
+# summary: sink_p50 + mte_p50, then underruns/hour after minute 1
+label	total_p50_ms	underruns_per_hour	xruns_per_hour	clamped_pct
+latdefault-mean	357.1	1305.0	255.0	11.10
+lat40-mean	373.7	1665.0	105.0	8.09
+lat60-mean	390.4	585.0	45.0	7.92
+
+no config met <= 2 underruns/hour; keep the default conservative and report the blocking jitter source with data
+
+# drill verdicts (marker drift and click test), from the per-run analyses:
+#   audio-latency-lat40-mean-2026-11-21T09-58-19-991Z.txt       drift +0.060 s  0 markers missed  click 4717 = 14.4% FS  PASS
+#   audio-latency-lat60-mean-2026-11-21T10-03-41-485Z.txt       drift +0.050 s  0 markers missed  click 4738 = 14.5% FS  PASS
+#   audio-latency-latdefault-mean-2026-11-21T10-09-00-427Z.txt  drift +0.040 s  0 markers missed  click 4606 = 14.1% FS  PASS
+# All three clear the 25% FS click threshold with margin, where the 120 s
+# Chrome drill of the same day tripped it (a 46.5% FS step at t=53.56 s).

@@ -1062,6 +1062,30 @@ ear bar, is a **native-venue** item on this host — the same WSLg/loopback chai
 that puts ~570 ms in front of RDP also puts the arrival bursts that starve the
 buffer. It is not a defect the client can buffer its way out of.
 
+### The same three rows after the SFU fix
+
+The three knobs the fix could plausibly move were re-run on the same drill after
+`b7e5614` (audio forwarded before video, 2 ms receive deadline), 300 s each, mean
+policy only (`raw/audio-sweep-after-2026-11-21T16-53-00.txt`). The row-for-row
+comparison:
+
+| label | total_p50 pre → post (ms) | client `mouth_to_ear_ms` p50 pre → post | path underruns/h pre → post | click test |
+|---|---|---|---|---|
+| latdefault-mean | 572.5 → **357.1** | 312.1 → **203.8** | 1230 → 1305 | 14.1 % FS **PASS** |
+| lat40-mean | 424.7 → **373.7** | 247.6 → **208.0** | 2280 → 1665 | 14.4 % FS **PASS** |
+| lat60-mean | 527.5 → **390.4** | 239.4 → **230.7** | 615 → 585 | 14.5 % FS **PASS** |
+
+The fix removed **40–108 ms p50** of client-side mouth-to-ear (the SFU's own 45 ms
+pre-`str0m` hold and part of the residence that fed the client's arrival queue),
+and the same-day 120 s Chrome drill that **tripped** the click test (46.5 % FS at
+t=53.56 s) is **cleared** by all three 300 s runs (14.1–14.5 % FS) — the failed step
+was a start/resync transient, not a steady-state fade. But the **path-underrun rate
+does not move** (585–1665/h, still ~300× the ≤ 2/h bound), which is the whole
+finding: the SFU was a real term (and is now the smallest), and the arrival process
+that starves the buffer is **host-side**, so no knob here — and nothing the client
+can buffer — meets the bound on this host. The pick line still reads "no config met
+<= 2 underruns/hour", and the product default still stays.
+
 ## Where the audio jitter is: the SFU, or the leg the SFU does not own
 
 The sweep left the arrival process as the suspect and the SFU unmeasured: the
