@@ -43,11 +43,31 @@ struct AudioStream {
 }
 
 /// Per-slot counters the decode report does not carry: how many units were
-/// *offered* (including the ones the policy skipped) and how many were skipped.
+/// *offered* (including the ones the policy skipped), how many were skipped, how
+/// many whole GOPs that cost, and how many ticks a tile showed the picture it
+/// already had while new content went past it.
+///
+/// `skipped` alone does not say whether the governor *acted*: a throttled slot
+/// drops whole GOPs, so its unit count is large while its picture changes at
+/// half rate, and a `Skip`ped slot's count is large while its picture never
+/// changes at all. `skipped_gops` and `frozen_frames` separate those.
 #[derive(Clone, Copy, Debug, Default)]
 struct Counter {
     offered: u64,
     skipped: u64,
+    /// Skips that opened a GOP (a keyframe the policy refused). One per whole
+    /// GOP dropped.
+    skipped_gops: u64,
+    /// Pictures this slot has ever produced, so "frozen" can exclude a tile that
+    /// has never had one (a stream that failed to decode is a different fault).
+    pictures: u64,
+    /// Video units offered in the step being run.
+    offered_tick: u64,
+    /// Pictures produced in the step being run.
+    decoded_tick: u64,
+    /// Steps where video was offered, none of it produced a picture, and there
+    /// was a picture to keep: the tile was frozen for that step's worth of time.
+    frozen_frames: u64,
 }
 
 /// What one pump produced. `frames` are the pictures decoded this step; the UI
@@ -81,6 +101,13 @@ pub struct SlotView {
     pub action: DecodeAction,
     pub offered: u64,
     pub skipped: u64,
+    /// Of `skipped`, the ones that opened a GOP: whole GOPs the governor dropped.
+    pub skipped_gops: u64,
+    /// Pump steps this tile kept the picture it already had while video kept
+    /// arriving for it — the visible symptom of a governor that went too far, or
+    /// of a decoder that stopped. One per step, not per frame, so it does not
+    /// depend on the publisher's frame rate.
+    pub frozen_frames: u64,
 }
 
 /// The pipeline. Built from a connected [`Subscriber`]; the session owns the
@@ -191,6 +218,17 @@ impl Pipeline {
             .iter()
             .map(|s| s.stats.keyframe_requests)
             .sum();
+        // Freeze accounting, once per step: a tile that was offered video, took
+        // none of it, and already had a picture to keep was frozen for this
+        // step. Counting steps rather than frames keeps it independent of the
+        // publisher's frame rate.
+        for c in &mut self.counters {
+            if c.offered_tick > 0 && c.decoded_tick == 0 && c.pictures > 0 {
+                c.frozen_frames += 1;
+            }
+            c.offered_tick = 0;
+            c.decoded_tick = 0;
+        }
         Step {
             frames,
             connected: self.connected,
@@ -228,6 +266,8 @@ impl Pipeline {
                 action: self.policy.action(self.priorities[i]),
                 offered: self.counters[i].offered,
                 skipped: self.counters[i].skipped,
+                skipped_gops: self.counters[i].skipped_gops,
+                frozen_frames: self.counters[i].frozen_frames,
             })
             .collect();
         Stats {
@@ -253,15 +293,31 @@ impl Pipeline {
         }
 
         if m.kind == Kind::Video {
+            // Offered, whether or not the governor lets it through. A tile whose
+            // video is dropped is exactly the tile that can end the step frozen,
+            // so this counts offer-before-decision, not decode-after.
+            self.counters[slot].offered_tick += 1;
             // The decision carries per-stream GOP/chain state: `Throttle` drops
             // whole GOPs and `Skip` drops everything, either of which leaves the
             // decoder to resume on a keyframe rather than on a unit whose
             // reference went with it.
             if !action.decode(m.keyframe, &mut self.states[slot]) {
                 self.counters[slot].skipped += 1;
+                if m.keyframe {
+                    // A refused keyframe is a refused GOP: `Throttle` drops whole
+                    // GOPs and `Skip` drops everything, so this is the point at
+                    // which the governor's decision became a missing picture
+                    // rather than a smaller one.
+                    self.counters[slot].skipped_gops += 1;
+                }
                 return;
             }
+            let before = frames.len();
             self.decode_video(slot, &m, frames);
+            if frames.len() > before {
+                self.counters[slot].pictures += 1;
+                self.counters[slot].decoded_tick += 1;
+            }
         } else {
             // Audio is never skipped: it is a few percent of the load and a
             // dropped word is worse than a dropped frame. The policy's pressure

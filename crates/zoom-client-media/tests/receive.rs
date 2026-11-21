@@ -759,5 +759,19 @@ fn the_pipeline_turns_one_session_into_pictures_a_mix_and_a_policy_decision() {
         "the governor skipped but frames still decoded"
     );
     assert!(after.slots[0].skipped > 0, "the skip was not counted");
+    // The counters the throttle report needs: `Skip` refuses whole GOPs, so the
+    // skips include keyframes, and every step that refused one left the tile on
+    // the picture it already had. Without these two, `skipped` alone cannot
+    // distinguish "the governor acted" from "the publisher stopped".
+    assert!(
+        after.slots[0].skipped_gops > 0,
+        "no skipped GOP was counted: {} skips over {} units",
+        after.slots[0].skipped,
+        after.slots[0].offered
+    );
+    assert!(
+        after.slots[0].frozen_frames > 0,
+        "a tile that decoded nothing was not counted as frozen"
+    );
     assert_eq!(after.pressure, 4, "the policy did not reach full pressure");
 }
