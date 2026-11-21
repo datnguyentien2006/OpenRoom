@@ -1,0 +1,44 @@
+audio-latency real run: label=attr-chrome-win room=roommwq879ngna window=120s
+server=http://localhost:8080 client=/home/usertiendat/zoomrs-target/release/zoom-desktop
+sink=RDPSink monitor=RDPSink.monitor
+markers: C:\Users\USER\AppData\Local\Temp\zr-markers-180s.wav (15s period)
+sfu while the receiver was connected: publisher audio frames 356, audio writes to the receiver 101
+sfu at exit: clients 2 (the receiver's row is gone once it leaves)
+
+capture: 124.7 s, 11974998 samples, 2 ch, peak envelope 21650
+click test: largest sample step 15246 (46.5% FS) at t=53.56s; threshold 8191 (25% FS) -> MISS
+markers detected: 8 (period 15 s, expected ~8)
+residual (onset - onset_0 - k*15s): first 0.000s  last 0.040s
+markers missed by the detector: 0 (tolerated: <= 1; k recovered per onset)
+latency drift over the run: +0.040 s (min -0.020, max 0.050)
+largest residual step between markers: 0.040 s (a talkspurt jump would show here)
+onsets_s: 8.510,23.490,38.530,53.520,68.530,83.530,98.560,113.550
+residual_s: 0.000,-0.020,0.020,0.010,0.020,0.020,0.050,0.040
+verdict: PASS  (want |drift| < 0.5 s and no step >= 0.5 s)
+
+--- the client's own once-a-minute audio path lines ---
+2026-11-21T09:49:10.602692Z  INFO zoom_desktop::media: audio output device opened rate=48000 channels=2
+2026-11-21T09:50:10.607927Z  INFO zoom_desktop::media: audio path participant=c7073b9dba579eb6bf80b49a79b7a5e5 packets=2998 arrival_delay_ms=132.0 peak_arrival_ms=164.3 jitter_mean_ms=6.8 jitter_p50_ms=7.9 jitter_p95_ms=16.1 jitter_p99_ms=28.0 jitter_depth_ms=40.0 target_ms=54.2 mixer_ms=0.0 plc_frames=0 plc_bursts=0 concealed_frames=2588 forced_skip_frames=0 talkspurts=0 ratio=1.000045 ratio_clamped=1678 resyncs=0 path_underruns=23 mouth_to_ear_ms=193.3
+2026-11-21T09:51:10.615384Z  INFO zoom_desktop::media: audio path participant=c7073b9dba579eb6bf80b49a79b7a5e5 packets=5997 arrival_delay_ms=160.1 peak_arrival_ms=188.1 jitter_mean_ms=9.8 jitter_p50_ms=8.0 jitter_p95_ms=20.0 jitter_p99_ms=32.2 jitter_depth_ms=40.1 target_ms=69.2 mixer_ms=0.0 plc_frames=0 plc_bursts=0 concealed_frames=3860 forced_skip_frames=0 talkspurts=0 ratio=1.000132 ratio_clamped=2416 resyncs=0 path_underruns=25 mouth_to_ear_ms=248.2
+
+--- client log tail ---
+}
+2026-11-21T09:49:10.519076Z  INFO iced_wgpu::window::compositor: Available formats: Copied {
+    it: Iter(
+        [
+            Bgra8UnormSrgb,
+            Bgra8Unorm,
+        ],
+    ),
+}
+2026-11-21T09:49:10.519103Z  INFO iced_wgpu::window::compositor: Available alpha modes: [
+    Opaque,
+    PreMultiplied,
+]
+2026-11-21T09:49:10.519111Z  INFO iced_wgpu::window::compositor: Selected format: Bgra8Unorm with alpha mode: PreMultiplied
+2026-11-21T09:49:10.602692Z  INFO zoom_desktop::media: audio output device opened rate=48000 channels=2
+2026-11-21T09:50:10.607890Z  INFO zoom_desktop::media: audio device ring device_ms=21.3 blocks=3000 catchups=166 resyncs=0 capped=0 dropped_frames=0 xruns=14 errors=0 ring_dropped=0
+2026-11-21T09:50:10.607927Z  INFO zoom_desktop::media: audio path participant=c7073b9dba579eb6bf80b49a79b7a5e5 packets=2998 arrival_delay_ms=132.0 peak_arrival_ms=164.3 jitter_mean_ms=6.8 jitter_p50_ms=7.9 jitter_p95_ms=16.1 jitter_p99_ms=28.0 jitter_depth_ms=40.0 target_ms=54.2 mixer_ms=0.0 plc_frames=0 plc_bursts=0 concealed_frames=2588 forced_skip_frames=0 talkspurts=0 ratio=1.000045 ratio_clamped=1678 resyncs=0 path_underruns=23 mouth_to_ear_ms=193.3
+2026-11-21T09:51:10.615336Z  INFO zoom_desktop::media: audio device ring device_ms=48.0 blocks=6000 catchups=324 resyncs=0 capped=0 dropped_frames=0 xruns=19 errors=0 ring_dropped=0
+2026-11-21T09:51:10.615384Z  INFO zoom_desktop::media: audio path participant=c7073b9dba579eb6bf80b49a79b7a5e5 packets=5997 arrival_delay_ms=160.1 peak_arrival_ms=188.1 jitter_mean_ms=9.8 jitter_p50_ms=8.0 jitter_p95_ms=20.0 jitter_p99_ms=32.2 jitter_depth_ms=40.1 target_ms=69.2 mixer_ms=0.0 plc_frames=0 plc_bursts=0 concealed_frames=3860 forced_skip_frames=0 talkspurts=0 ratio=1.000132 ratio_clamped=2416 resyncs=0 path_underruns=25 mouth_to_ear_ms=248.2
+probe: wrote /mnt/c/Users/USER/AppData/Local/Temp/zr-latency-attr-chrome-win-1795254541095.json
