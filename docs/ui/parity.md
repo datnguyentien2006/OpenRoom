@@ -50,17 +50,17 @@ The blocks the design fixes, ±4 px. `—` marks an edge the design does not fix
 | welcome / desktop | grid | 1040×640.5 | 1040×455.5 | W 0 |
 | welcome / desktop | card | 504×640.5 | 504×455.5 | W 0 |
 | share / phone | topbar | 390×64 | 390×64 | H 0 |
-| share / phone | hero | 342×255.7 | 342×186.3 | — |
-| share / phone | grid | 342×1042.9 | 342×1075 | — |
+| share / phone | hero | 342×255.7 | 342×259.4 | — |
+| share / phone | grid | 342×1042.9 | 342×1141.1 | — |
 | share / phone | card | 759.9×473.6 | 342×582.3 | — |
 | share / phone | qrFrame | 240×240 | 240×240 | H 0 |
 | share / tablet | topbar | 820×64 | 820×64 | W 0, H 0 |
-| share / tablet | hero | 772×145.1 | 772×160.7 | W 0 |
-| share / tablet | grid | 772×1042.9 | 772×973.8 | W 0 |
+| share / tablet | hero | 772×145.1 | 772×214.8 | W 0 |
+| share / tablet | grid | 772×1042.9 | 772×1020.9 | W 0 |
 | share / tablet | card | 772×473.6 | 772×500.8 | W 0 |
 | share / tablet | qrFrame | 240×240 | 240×240 | W 0, H 0 |
 | share / desktop | topbar | 1440×64 | 1440×64 | W 0, H 0 |
-| share / desktop | hero | 800×145.1 | 800×160.7 | W 0 |
+| share / desktop | hero | 800×145.1 | 800×214.8 | W 0 |
 | share / desktop | grid | 1040×606.2 | 1040×518.3 | W 0 |
 | share / desktop | card | 759.9×606.2 | 504×518.3 | W -255.9 |
 | share / desktop | qrFrame | 240×240 | 240×240 | W 0, H 0 |
@@ -99,9 +99,9 @@ Separate from the regression guard, and the number that answers "does this look 
 | screen | phone | tablet | desktop | measured | why the threshold is where it is |
 |---|---|---|---|---|---|
 | welcome | 4% | 4% | 3% | 0.27% / 0.49% / 0.44% | the bar, the 1040 px two-column grid, the 504 px columns and the card chrome are identical; the number is the vertical offset the hero's extra name field introduces |
-| share | 4% | 4% | 3% | 0.55% / 0.53% / 0.75% | the dashboard is the same 1040 px grid, the same 504 px columns and the same 240 px QR mat; the phone number carries the mockup's 394 px overflow |
+| share | 4% | 4% | 3% | 0.50% / 0.47% / 0.69% | the dashboard is the same 1040 px grid, the same 504 px columns and the same 240 px QR mat; the phone number carries the mockup's 394 px overflow |
 | prejoin | 4% | 4% | 3% | 0.76% / 0.46% / 0.41% | grid columns, gutter, page pad, card chrome and the 16:9 well all match; the phone number carries the mockup's 52 px overflow |
-| meeting | 8% | 8% | 4% | 3.31% / 1.76% / 1.24% | black stage, white-ringed speaker tile, 44 px circles and the dock's own metrics match the mockup — every role row above is equal. The number is the bar's and the grid's drawing, not their style: at 390 px the mockup's bar holds a logo, a chipped code, the P2P/E2EE pill and three labelled buttons where the product's holds the code, a connection dot and two icon buttons, and the mockup's dock runs 432 px into a 390 px viewport so its two tiles sit in a 263 px row against the product's 315 px; at 820 px the mockup stacks two 585 px tiles inside a 732 px stage and overflows its own grid; at 1440 px the same bar arrangement costs less because the bar is a smaller share of a larger screen. The dock's narrower width (358 px against 432 px, two fewer controls) is a declared deviation and is counted here, not waived |
+| meeting | 8% | 8% | 4% | 3.30% / 1.76% / 1.24% | black stage, white-ringed speaker tile, 44 px circles and the dock's own metrics match the mockup — every role row above is equal. The number is the bar's and the grid's drawing, not their style: at 390 px the mockup's bar holds a logo, a chipped code, the P2P/E2EE pill and three labelled buttons where the product's holds the code, a connection dot and two icon buttons, and the mockup's dock runs 432 px into a 390 px viewport so its two tiles sit in a 263 px row against the product's 315 px; at 820 px the mockup stacks two 585 px tiles inside a 732 px stage and overflows its own grid; at 1440 px the same bar arrangement costs less because the bar is a smaller share of a larger screen. The dock's narrower width (358 px against 432 px, two fewer controls) is a declared deviation and is counted here, not waived |
 
 ## Measured drift
 
@@ -112,15 +112,15 @@ Every screen at every viewport, with the baseline the regression guard pins. The
 | welcome | phone | 0.27% | 0.27% | a.brand ↔ span.brand (214 px) |
 | welcome | tablet | 0.49% | 0.49% | spread thin — no 16 px cell dominates |
 | welcome | desktop | 0.44% | 0.44% | div.topbar-inner ↔ svg (726 px); svg ↔ span#product-name (470 px); svg ↔ svg (282 px) |
-| share | phone | 0.55% | 0.55% | spread thin — no 16 px cell dominates |
-| share | tablet | 0.53% | 0.53% | spread thin — no 16 px cell dominates |
-| share | desktop | 0.75% | 0.75% | div.topbar-inner ↔ svg (726 px); svg ↔ span#product-name (462 px); svg ↔ svg (274 px) |
+| share | phone | 0.50% | 0.55% | spread thin — no 16 px cell dominates |
+| share | tablet | 0.47% | 0.53% | spread thin — no 16 px cell dominates |
+| share | desktop | 0.69% | 0.75% | div.topbar-inner ↔ svg (726 px); svg ↔ span#product-name (462 px); svg ↔ svg (274 px) |
 | prejoin | phone | 0.76% | 0.77% | spread thin — no 16 px cell dominates |
 | prejoin | tablet | 0.46% | 0.46% | spread thin — no 16 px cell dominates |
 | prejoin | desktop | 0.41% | 0.41% | div.topbar-inner ↔ svg (726 px); svg ↔ span#product-name (462 px); svg ↔ svg (274 px) |
-| meeting | phone | 3.31% | 3.35% | span#topRoomIdText.room-code-tag ↔ span#conn.badge (1850 px); div.dock-container ↔ button#b-leave.ctl (644 px); button.ctl-btn ↔ div.controlbar (480 px) |
+| meeting | phone | 3.30% | 3.35% | span#topRoomIdText.room-code-tag ↔ span#conn.badge (1882 px); div.dock-container ↔ button#b-leave.ctl (644 px); button.ctl-btn ↔ div.controlbar (480 px) |
 | meeting | tablet | 1.76% | 1.76% | span#topRoomIdText.room-code-tag ↔ span#conn.badge (1119 px); div.room-code-badge ↔ span#conn.badge (795 px); button.ctl-btn ↔ div.controlbar (706 px) |
-| meeting | desktop | 1.24% | 1.24% | span#topRoomIdText.room-code-tag ↔ span#conn.badge (1119 px); div.room-code-badge ↔ span#conn.badge (795 px); div.dock-container ↔ button#b-leave.ctl (712 px) |
+| meeting | desktop | 1.24% | 1.24% | span#topRoomIdText.room-code-tag ↔ span#conn.badge (1239 px); div.room-code-badge ↔ span#conn.badge (742 px); div.dock-container ↔ button#b-leave.ctl (712 px) |
 
 ## Masked regions
 
