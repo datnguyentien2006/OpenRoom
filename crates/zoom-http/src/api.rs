@@ -687,28 +687,21 @@ async fn transfer_host(
     let Some(token) = bearer(&headers) else {
         return json_error(StatusCode::UNAUTHORIZED, "no participant credential");
     };
-    let Some(caller_id) = app.rooms.participant_of(&room_id, &token) else {
-        return json_error(StatusCode::FORBIDDEN, "not a member of this room");
-    };
     let target = ParticipantId::new(body.participant_id.clone());
     match app.rooms.transfer_host(&room_id, &token, &target) {
         Ok(_) => {
-            // Two roles changed. The previous host is known to be the caller.
+            // Two roles changed. One snapshot, so no client can observe the
+            // half-applied pair (old host still host, new host still guest).
+            let Some(roster) = roster_snapshot(&app, &room_id) else {
+                return json_error(StatusCode::NOT_FOUND, "no such room");
+            };
             app.hub.broadcast_all(
                 &room_id,
-                ServerMsg::RoleChanged {
-                    participant_id: caller_id.as_str().to_string(),
-                    role: Role::CoHost.as_str().to_string(),
+                ServerMsg::Roster {
+                    roster: roster.clone(),
                 },
             );
-            app.hub.broadcast_all(
-                &room_id,
-                ServerMsg::RoleChanged {
-                    participant_id: body.participant_id.clone(),
-                    role: Role::Host.as_str().to_string(),
-                },
-            );
-            Json(serde_json::json!({ "host": body.participant_id })).into_response()
+            Json(serde_json::json!({ "roster": roster })).into_response()
         }
         Err(e) => room_error(e),
     }
@@ -729,23 +722,20 @@ async fn set_co_host(
         .set_co_host(&room_id, &token, &target, body.co_host)
     {
         Ok(_) => {
-            let role = if body.co_host {
-                Role::CoHost
-            } else {
-                Role::Guest
+            // The role is in the roster, and the roster is what every client
+            // renders; send the snapshot rather than a delta a client has to
+            // merge. The response carries the same snapshot, so the actor is
+            // never behind its own click.
+            let Some(roster) = roster_snapshot(&app, &room_id) else {
+                return json_error(StatusCode::NOT_FOUND, "no such room");
             };
             app.hub.broadcast_all(
                 &room_id,
-                ServerMsg::RoleChanged {
-                    participant_id: body.participant_id.clone(),
-                    role: role.as_str().to_string(),
+                ServerMsg::Roster {
+                    roster: roster.clone(),
                 },
             );
-            Json(serde_json::json!({
-                "participant_id": body.participant_id,
-                "role": role.as_str()
-            }))
-            .into_response()
+            Json(serde_json::json!({ "roster": roster })).into_response()
         }
         Err(e) => room_error(e),
     }
@@ -940,6 +930,18 @@ pub(crate) fn roster_entry(
         camera_off: media.camera_off,
         host_muted,
     }
+}
+
+/// The room's roster, as the wire sees it: one snapshot for the WS fan-out
+/// and for the moderation responses. `None` only when the room is gone.
+fn roster_snapshot(app: &AppShared, room_id: &str) -> Option<Vec<RosterEntry>> {
+    let (_state, members) = app.rooms.roster(room_id)?;
+    Some(
+        members
+            .iter()
+            .map(|p| roster_entry(p.id.as_str(), &p.name, p.role, p.media, p.host_muted))
+            .collect(),
+    )
 }
 
 #[cfg(test)]

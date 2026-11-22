@@ -41,8 +41,9 @@ column is the commit that carries the evidence, or `step 1` for this pass.
 | 1i-ii | `docs/desktop-manual-checklist.md` | done | path exists | historic |
 | 1i-iii | `docs/phone-test-checklist.md` | done | path exists | historic |
 | 1i-iv | `docs/network/second-device.md` | done | path exists | historic |
+| 1j | e2e `moderation.spec.ts` co-host race (was unlisted in every report) | done | 7/20 on d70e8b9, 9/20 on the pre-fix HEAD, 20/20 after; WS regression in `crates/zoom-http/tests/smoke.rs` (fails on the old fan-out); five plain runs green | step 3 |
 
-**Counts: 34 rows — 20 done, 10 not done, 2 UNVERIFIED, 1 not met, 1 done (status).**
+**Counts: 35 rows — 21 done, 10 not done, 2 UNVERIFIED, 1 not met, 1 done (status).**
 
 Open P0/P1: none. The `windows.yml` "not pushed" clause is a P2 history fact,
 not an open defect: the workflow is dispatch-only, so it cannot run on its own.

@@ -194,10 +194,17 @@ test("the host appoints a co-host: the badge follows, and the co-host gets the c
       15_000,
       "bob: his own badge says co-host",
     );
-    expect(
-      (await h.roster(pair.alice)).find((r) => r.name === pair.bobName)?.role,
+    // The fan-out is a message, not a synchronous side effect: alice's own
+    // window can be a few milliseconds behind bob's even though the server
+    // queued her copy first (her page pays for the HTTP response and the
+    // re-render, his for a small frame). Wait for the same frame every other
+    // assertion in this file waits for; the expected value is unchanged.
+    await h.poll(
+      () => h.roster(pair.alice),
+      (ros) => ros.find((r) => r.name === pair.bobName)?.role === "cohost",
+      15_000,
       "alice: bob's badge says co-host",
-    ).toBe("cohost");
+    );
 
     // The co-host sees the room control too (lock), but may not touch the
     // host: no action buttons on alice's row.

@@ -594,8 +594,13 @@ async fn moderation_is_enforced_over_http_and_fans_out() {
         .await
         .unwrap();
     assert_eq!(transferred.status(), 200);
-    let _ = next_of_type(&mut host_ws, "role_changed").await;
-    let _ = next_of_type(&mut host_ws, "role_changed").await;
+    // One snapshot, not two deltas: neither window can see the transfer
+    // half-applied, and the frame is idempotent if it is ever repeated.
+    for ws in [&mut host_ws, &mut guest_ws] {
+        let frame = next_of_type(ws, "roster").await;
+        assert_eq!(role_in(&frame, "hostuser"), "cohost");
+        assert_eq!(role_in(&frame, "guestuser"), "host");
+    }
 
     // The new host may appoint a co-host; the demoted old host may not.
     let appointed = client()
@@ -606,6 +611,15 @@ async fn moderation_is_enforced_over_http_and_fans_out() {
         .await
         .unwrap();
     assert_eq!(appointed.status(), 200);
+    // Every connected window's next roster says co-host, and the actor's own
+    // response carries that same snapshot (it must not wait for the fan-out
+    // to catch up with its own click).
+    let answer: serde_json::Value = appointed.json().await.unwrap();
+    assert_eq!(role_in(&answer, "hostuser"), "cohost", "the actor's answer");
+    for ws in [&mut guest_ws, &mut host_ws] {
+        let frame = next_of_type(ws, "roster").await;
+        assert_eq!(role_in(&frame, "hostuser"), "cohost");
+    }
     let denied = client()
         .post(format!("{base}/api/rooms/mods/co-host"))
         .header("authorization", host.auth())
@@ -1195,4 +1209,17 @@ where
         }
     }
     panic!("no {wanted:?} frame in 10 frames");
+}
+
+/// The role of the roster entry named `name` in a frame that carries
+/// `roster`, failing loudly when the frame or the entry is missing.
+fn role_in<'a>(frame: &'a serde_json::Value, name: &str) -> &'a str {
+    frame["roster"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no roster array in {frame}"))
+        .iter()
+        .find(|e| e["name"] == name)
+        .unwrap_or_else(|| panic!("no entry named {name:?} in {frame}"))["role"]
+        .as_str()
+        .unwrap_or_else(|| panic!("role is not a string in {frame}"))
 }

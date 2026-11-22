@@ -252,14 +252,13 @@ async function onServer(msg: signal.ServerMsg): Promise<void> {
     case "expiry_warning":
       announce(t("room.expiring", { minutes: msg.minutes_left }));
       break;
-    case "role_changed": {
-      const entry = roster.find((p) => p.participant_id === msg.participant_id);
-      if (entry) {
-        entry.role = msg.role;
-        renderRoster();
-      }
+    case "roster":
+      // A snapshot, not a delta: the room's truth at the moment the server
+      // changed a role. Applying it wholesale means a missed or late frame
+      // can never leave a stale badge behind.
+      roster = msg.roster;
+      renderRoster();
       break;
-    }
     case "room_locked":
       locked = msg.locked;
       paintLock();
@@ -488,7 +487,7 @@ function mayModerate(me: signal.RosterEntry, target: signal.RosterEntry): boolea
 function memberActions(me: signal.RosterEntry, person: signal.RosterEntry): HTMLElement {
   const wrap = h("span", { class: "row-actions" });
   const name = person.name || person.participant_id;
-  const add = (action: string, glyph: IconName, labelKey: string): void => {
+  const add = (action: string, glyph: IconName, labelKey: string, coHost = true): void => {
     const label = t(labelKey, { name });
     const btn = h("button", {
       class: "icon-btn mini",
@@ -506,13 +505,20 @@ function memberActions(me: signal.RosterEntry, person: signal.RosterEntry): HTML
         openDialog(byId<HTMLDialogElement>("dlg-remove"), "b-remove-cancel");
         return;
       }
-      void moderate(action, person.participant_id);
+      void moderate(action, person.participant_id, coHost);
     });
     wrap.append(btn);
   };
   if (me.role === "host") {
     if (person.role !== "host") add("host", "user", "room.makeHost");
-    add("cohost", "shield", person.role === "cohost" ? "room.revokeCohost" : "room.makeCohost");
+    // The row's label already says which way the click goes; the body has to
+    // agree, or "revoke" would appoint again.
+    add(
+      "cohost",
+      "shield",
+      person.role === "cohost" ? "room.revokeCohost" : "room.makeCohost",
+      person.role !== "cohost",
+    );
   }
   add("mute", "micOff", "room.muteMember");
   add("remove", "leave", "room.removeMember");
@@ -520,16 +526,17 @@ function memberActions(me: signal.RosterEntry, person: signal.RosterEntry): HTML
 }
 
 /**
- * POST one moderation action. The verdict is the server's; the UI learns the
- * outcome from the fan-out (media_state / role_changed / peer_left /
- * room_locked), not from this response â€” a 200 here only means the request
- * was heard.
+ * POST one moderation action. The server's answer is the verdict: a role
+ * action returns the room's roster after the change, and the actor applies it
+ * at once rather than waiting for its own fan-out frame (the other windows
+ * still learn from that frame). Actions whose outcome is a media flag (mute)
+ * or a removal arrive through the fan-out alone.
  */
-async function moderate(action: string, target: string): Promise<void> {
+async function moderate(action: string, target: string, coHost = true): Promise<void> {
   if (!room) return;
   const path = `/api/rooms/${encodeURIComponent(room)}/${action === "cohost" ? "co-host" : action}`;
   const body =
-    action === "cohost" ? { participant_id: target, co_host: true } : { participant_id: target };
+    action === "cohost" ? { participant_id: target, co_host: coHost } : { participant_id: target };
   const res = await fetch(path, {
     method: "POST",
     headers: {
@@ -538,7 +545,15 @@ async function moderate(action: string, target: string): Promise<void> {
     },
     body: JSON.stringify(body),
   });
-  if (!res.ok) setRoomError(t("room.actionRefused", { status: res.status }));
+  if (!res.ok) {
+    setRoomError(t("room.actionRefused", { status: res.status }));
+    return;
+  }
+  const answer = (await res.json()) as { roster?: signal.RosterEntry[] };
+  if (answer.roster) {
+    roster = answer.roster;
+    renderRoster();
+  }
 }
 
 async function toggleLock(): Promise<void> {
