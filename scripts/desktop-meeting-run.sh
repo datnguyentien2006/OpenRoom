@@ -170,11 +170,16 @@ TOML
     # (`WGPU_BACKEND=gl GALLIUM_DRIVER=d3d12`) passes its own name and the probe
     # carries it; the default names the software case this file was written for.
     echo "client joining $room with $peers publishers, window ${window}s" >&2
-    WGPU_BACKEND="${WGPU_BACKEND:-vulkan}" \
+    # `env` (not a bare `VAR=...` prefix) so the conditional Pulse request below
+    # is a real assignment: a `${VAR:+VAR=val}` word is produced by expansion and
+    # bash would not treat it as one. Set only when non-empty, so the default is
+    # the product's own Pulse latency.
+    env WGPU_BACKEND="${WGPU_BACKEND:-vulkan}" \
       ZR_SERVER="http://127.0.0.1:8080" ZR_ROOM="$room" ZR_NAME="Probe" \
       ZR_BUDGET_COMMIT="$commit" ZR_BUDGET_MACHINE="${ZR_BUDGET_MACHINE:-wsl2-lavapipe}" \
       ZR_BUDGET_PROBE="$probe" ZR_BUDGET_SCREEN="meeting" \
       ZR_BUDGET_SECONDS="$window" \
+      ${PULSE_LATENCY_MSEC:+PULSE_LATENCY_MSEC=$PULSE_LATENCY_MSEC} \
       timeout "$limit" "$BIN" > "$LOG/client.log" 2>&1
     rc=$?
 

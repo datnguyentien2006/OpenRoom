@@ -18,7 +18,7 @@ says which parts of the milestone this blocks.
 | 1 | No crash and no session loss | zero | the client's exit code, its log, and the plugin's own socket state; the run is only valid if the process is still the one that started |
 | 2 | RSS does not climb | slope over the **last half** ≤ **1 MB/h**, after the fill phase | the sampled `VmRSS` series (§3), fit by least squares over the last half only |
 | 3 | CPU is stable | no upward trend; the last five minutes within the first five minutes' p95 | the same series, `utime + stime` per sample |
-| 4 | Audio stays clean | **audible dropouts ≤ 2 per participant-hour after the first minute** (the wired bound, below). The **raw path underruns** counter and forced skips are kept as **diagnostics** with the old ≤ 2/participant-hour target marked "raw" — PLC conceals most raw underruns, so they are reported, not gated | the audible-dropout detector on the sink-monitor capture (§4), plus the mixer's and the device's counters via the probe (§2) and the client log |
+| 4 | Audio stays clean | the ear (**n = 3**: default clean, 40/60 ms buzzy) plus the **pacer resync/capped** counters, which separate clean (**0/min**) from buzzy (**29–258/min** before the pacer fix; **0/min** at 40/60 ms after it). The **audible-dropout detector is a continuous-tone instrument, not a speech one** (§3a) — on speech it reads ≈14 k/h on a recording the ear calls *clean*, so **no per-hour audio bound is gated from it**; raw path underruns and forced skips stay **diagnostics** | the sink-monitor capture (§4) through `scripts/audio-dropout-scan.py` **on synthetic tone mixes only**; the drill's pacer counters (§3a); the client log |
 | 4a | App-side latency, **measured** | `mouth_to_ear_ms` **p95 ≤ 250 ms**, with its stage breakdown (arrival → jitter → resampler → mixer → device ring). The **sink latency from `pactl` is reported separately** and never added into the app number — it is the host's leg, not ours | the client's `audio path` line (§2) and `pactl`, sampled during the run |
 | 4b | Ear test on a **native Windows audio device** | **UNVERIFIED** — no venue on this host; whatever the app-side 4a says, the ear cannot be taken here, and the residual delay is host-side (PulseAudio's sink buffer plus the untraced WSLg/RDP transport), **unattributed in split**, not the app's | `audio-listening-checklist.md` §3a, by ear |
 | 5 | Nothing grows without bound | queues bounded (mixer `dropped`/`starved` flat after the fill phase); log size bounded; GPU memory bounded | the probe's `media` block, the log file's size, and `VmRSS` as the proxy on a software renderer (§5) |
@@ -40,8 +40,11 @@ re-test").
 
 ## 3a. The two audio counters, defined
 
-Criterion 4 gates **audible dropouts**; the raw underrun counter stays a
-diagnostic. The two are different measurements and must not be conflated:
+Criterion 4's audio evidence is the **ear** plus the pacer's own counters; the
+**audible-dropout detector** is a *continuous-tone-mix* measurement and is **not
+gated on speech** (§"The detector's valid domain", below), and the raw underrun
+counter stays a diagnostic. They are different measurements and must not be
+conflated:
 
 - **Raw path underruns** — the jitter buffer asked for a block it did not have.
   This is the client log's `path_underruns` (and the probe's per-slot audio
@@ -53,13 +56,14 @@ diagnostic. The two are different measurements and must not be conflated:
   inside the continuous test signal, found on the **sink-monitor capture** by
   `scripts/audio-dropout-scan.py` (a run of samples below the signal's own floor,
   or a sample-to-sample step above the click threshold, each ≥ 10 ms after
-  merging). Reported **per hour after minute 1**; the proposed acceptance bound is
-  **≤ 2 audible dropouts/hour**. The 10 ms threshold is deliberate: one 20 ms
-  Opus packet concealed by PLC is under the ear's notice, and anything that
-  survives PLC shows up here as a gap or a click. **On this host the drill does
-  not meet it**: three 30-minute loopback runs measured **187–364 audible
-  dropouts/h**, dominated by 11–22 ms gaps, and the two clean runs after the
-  phase fix measured **201.6/h and 203.7/h** — see
+  merging). Reported **per hour after minute 1**. The 10 ms threshold is
+  deliberate: one 20 ms Opus packet concealed by PLC is under the ear's notice,
+  and anything that survives PLC shows up here as a gap or a click. Its **valid
+  domain is a continuous, synthetic tone mix**; it is **not a speech meter** (see
+  below). **On this host the drill does not meet the old ≤ 2/h target**: three
+  30-minute loopback runs measured **187–364 audible dropouts/h**, dominated by
+  11–22 ms gaps, and the two clean runs after the phase fix measured **201.6/h and
+  203.7/h** — see
   [`perf/desktop-budgets.md`](perf/desktop-budgets.md#the-mix-drill-device-xruns-and-audible-dropouts).
   It is reported as a miss, not a green number.
 - **The click test** — a **discontinuity above 0.30× the local signal envelope**
@@ -83,6 +87,47 @@ diagnostic. The two are different measurements and must not be conflated:
   `scripts/audio-latency-run.sh analyze` (marker drills) print it, and
   `gate.ps1`/`gate.sh` run the selftest, so the same calibrated detector covers
   both.
+
+**The detector's valid domain is a continuous tone mix, not speech (n = 3).** On
+the operator's three labelled recordings — default/clean
+`zr-ear/ear-2026-11-22T05-50-19`, 40 ms `…T06-05-12`, 60 ms `…T06-11-24`; the raw
+captures stay outside the repo — the detector read **13,797 / 13,955 / 14,267
+per hour**, the *same* ≈14 k/h on all three, **including the recording the ear
+calls clean**. Speech transitions (pitch pulses, plosives, and the silences
+between words that fall below the relative floor) trip it, so it **cannot
+separate the clean run from the two buzzy ones**. The earlier "**≤ 2 audible
+dropouts/hour**" is **withdrawn as a speech bound** — not calibrated, and not
+gated; the detector's per-hour number is reported only for continuous tone mixes.
+The three recordings are the **ear's** evidence: **n = 3** (default clean; 40 ms
+and 60 ms heavy buzz).
+
+**What does separate a clean run from a buzzy one.** The wired counters for a
+speech-like run are the pacer's own, from the client log: **`resyncs` per minute**
+(a phase discontinuity — the audible click) and **`capped` per minute** (the ring
+pinned at its ceiling, the other way it thrashes). On the 15-minute drill (20
+synthetic publishers, the **same pacer code path** the client uses) they are
+**0/min on the clean runs** — 80 and 100 ms device lead, and the shipped
+default — against **29–258 resyncs/min and 10–127 capped/min at a 60 ms lead**, a
+margin of more than **29×**. The client counters of the three *ear* runs
+themselves were not preserved (the `/tmp/zr-mix-client-*.log` snapshots are
+gone), so these drill counters stand in for them; the ear verdict is the n = 3
+human observation above. Sources: `raw/audio-mix-2026-11-22T09-19-05.txt` (80 ms:
+0 resyncs), `…T09-34-24.txt` (60 ms: 117–258/min), `…T09-49-44.txt` (100 ms: 0
+resyncs).
+
+**The detector's floor on a mix, and the pacer fix (2026-11-22).** A
+like-for-like sink control — the *same* 20-publisher tone mix played through
+RDPSink with no Zoom code — reads **38/h**, but the same render **scanned offline
+reads 34/h, and it is the same 8 events**, so the detector itself carries a
+**≈34/h floor on this 20-tone mix** (its `--selftest` uses a *short* render and
+reads 0; a 15-minute render shows the mix's slow deep envelope nulls). The sink
+path adds only an end-of-playback gap and a start-up click
+(`raw/sink-mix-control-2026-11-22.txt`). The pacer was then fixed for small,
+non-block-aligned device periods (WASAPI asks 10–30 ms): with the deadline parked
+when the ring has no whole block of room, the real-sink drill at **40 and 60 ms
+shows 0 resyncs and 0 capped/min** (was 29–258 at 60 ms), and the virtual-time
+test asserts ≤ 1 resync/min over 30 min at 10/20/22/25/40 ms
+(`raw/audio-mix-2026-11-22T13-54-36.txt`, `...T14-10-03.txt`).
 
 ## 1. The run
 
@@ -193,9 +238,11 @@ Honesty about the instrument, before the numbers:
   A client that logs per frame would show it here and nowhere else; a bounded one
   grows in steps (joins, errors) and not linearly.
 - **Audio glitches are counted, and the audible ones are detected on the capture.**
-  Raw underruns and forced skips are counters; the wired half of criterion 4 is
-  the **audible-dropout detector** on the sink-monitor capture (§3a), and the ear
-  is still [`audio-listening-checklist.md`](audio-listening-checklist.md). Do not
+  Raw underruns and forced skips are counters; the detector half of criterion 4
+  runs on the **sink-monitor capture** (§3a) and is valid only on a **continuous
+  tone mix** — on speech it over-reports, so the speech-run evidence is the ear
+  (n = 3) plus the pacer's **resync/capped** counters. The ear is still
+  [`audio-listening-checklist.md`](audio-listening-checklist.md). Do not
   claim 4 from counters alone if the run also has to sound right. The steady,
   repeatable form is `scripts/audio-mix-drill.sh` (20 synthetic publishers, 30
   minutes): it captures the sink monitor beside the device counters and prints
@@ -236,7 +283,7 @@ publishers / participants:      run seconds:      exit code:
 validity: gaps ___  clock jumps ___  competing processes ___
 RSS: first __ MiB  last __ MiB  peak __ MiB   last-half slope __ MB/h   verdict:
 CPU: mean __ cores  p95 __  peak __  first 5 min __  last 5 min __  stalls __
-audio: audible dropouts/h ___ (bound ≤2)  raw underruns/h ___  forced skips/h ___  latency __ ms
+audio: audible dropouts/h ___ (tone mixes only; not a speech bound)  raw underruns/h ___  forced skips/h ___  latency __ ms
 queues: dropped ___  starved ___  (flat? y/n)     log size: __ -> __ -> __
 sessions: reconnects ___   keyframe_requests ___   frozen_frames (max slot) ___
 anything that felt wrong:

@@ -7,6 +7,7 @@ jitter-buffer counter that PLC conceals.
                                   [--skip 60] [--min-ms 10] [--slope-ratio 0.30]
                                   [--floor-ratio 0.03] [--tone-hz 440]
     scripts/audio-dropout-scan.py --selftest [--rate 48000]
+    scripts/audio-dropout-scan.py --render-out mix.wav --render-seconds 900
 
 Definitions (also in docs/desktop-acceptance.md section 3a):
   * an **audible dropout** is a maximal interval, **longer than 10 ms**, in which
@@ -275,6 +276,26 @@ def render_mix(seconds, rate, publishers, tone_hz, amp, seed=0xC0FFEE):
     return out
 
 
+def write_render(path, samples, rate, channels=2):
+    """Write the negative-control render as a WAV, so item 2c can play the **same**
+    offline mix through the sink the drill uses (a constant tone is a different
+    signal). Duplicated to `channels`; the interleave is a strided array slice, so
+    it stays in C rather than a per-sample loop."""
+    import wave
+    with wave.open(path, "wb") as w:
+        w.setnchannels(channels)
+        w.setsampwidth(2)
+        w.setframerate(rate)
+        if channels <= 1:
+            w.writeframes(samples.tobytes())
+            return
+        n = len(samples)
+        frame = array.array("h", [0]) * (n * channels)
+        for c in range(channels):
+            frame[c::channels] = samples
+        w.writeframes(frame.tobytes())
+
+
 def _events_of(sig, rate, slope_ratio, min_ms=10):
     env, step_ms, _p, _a = scan_arrays(sig, rate, 1)
     s = sorted(env)
@@ -352,6 +373,15 @@ def selftest(rate):
 
 
 def main() -> int:
+    if args.render_out:
+        sig = render_mix(args.render_seconds, args.rate, args.render_publishers,
+                         args.tone_hz, 0.2)
+        ch = max(args.channels, 1)
+        write_render(args.render_out, sig, args.rate, ch)
+        print(f"wrote {args.render_out}: {args.render_seconds}s @ {args.rate} Hz "
+              f"x{ch} ch, {args.render_publishers} publishers "
+              f"(the detector's negative-control render; play it with paplay)")
+        return 0
     if args.selftest:
         return selftest(args.rate)
     if not args.capture:
@@ -381,5 +411,8 @@ if __name__ == "__main__":
     p.add_argument("--step-fs", type=float, default=0.25,
                    help="(deprecated) the old absolute step threshold; unused")
     p.add_argument("--selftest", action="store_true")
+    p.add_argument("--render-out", help="write the negative-control mix as a WAV here and exit")
+    p.add_argument("--render-seconds", type=int, default=900)
+    p.add_argument("--render-publishers", type=int, default=20)
     args, _ = p.parse_known_args()
     sys.exit(main())
