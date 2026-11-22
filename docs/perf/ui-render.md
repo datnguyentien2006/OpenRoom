@@ -6,11 +6,11 @@ Measured on the shipped build in real headless Chrome (Playwright, `channel: chr
 
 | metric | value |
 |---|---|
-| shell first contentful paint (FCP) | 60 ms |
-| DOMContentLoaded | 74.2 ms |
-| load | 76 ms |
-| home screen shown (`#view-welcome`) from navigation start | 29.7 ms |
-| home screen shown → next painted frame | 25.9 ms |
+| shell first contentful paint (FCP) | 52 ms |
+| DOMContentLoaded | 70.9 ms |
+| load | 73 ms |
+| home screen shown (`#view-welcome`) from navigation start | 29.1 ms |
+| home screen shown → next painted frame | 24 ms |
 
 The welcome screen is in the shell's markup and needs no server round-trip, so "welcome screen shown from navigation start" is the bundle's own boot cost. FCP is the shell's first paint. These numbers swing by several times between runs on this host depending on whether the bundle is in the OS cache (48 ms and 204 ms were both observed for FCP), so read them as "tens of milliseconds", not as a benchmark.
 
@@ -26,8 +26,8 @@ A **synthetic gallery** built through the shell's own tile primitives (`window._
 
 | tiles | build (add N tiles) | p50/tick | p95/tick | max | ticks | logical writes | DOM mutations |
 |---|---|---|---|---|---|---|---|
-| 2 | 0.8 ms | 0.1 ms | 0.2 ms | 0.9 ms | 300 | 1800 | 2700 |
-| 25 | 3.7 ms | 0 ms | 0.1 ms | 0.2 ms | 300 | 1800 | 2700 |
+| 2 | 0.4 ms | 0 ms | 0.1 ms | 0.2 ms | 300 | 1800 | 2700 |
+| 25 | 3 ms | 0 ms | 0.1 ms | 0.4 ms | 300 | 1800 | 2700 |
 
 ## What this does and does not say
 
