@@ -1222,6 +1222,124 @@ by a concurrent sqlite query on this host — a 350 ms arrival spike at minutes 
 (8/94/8 resyncs, 36 capped, 84 k forced skips) — and is not part of the
 comparison.
 
+### The dropout attribution: not the sink, not the timer, not the depth (2026-11-22)
+
+The drill measures **179–204 audible dropouts/h** and **182–219 device xruns/h**
+across the clean 20-seat runs, against the ≤ 2/h bar. Step 6 asked whether either
+number is the app's, the device ring's, or the host's, with three controls, all on
+the committed tree `bcad17b` and an otherwise idle host. The raw summaries are the
+`raw/*-2026-11-22*` files indexed in `raw/README.md`; every run is labelled.
+
+**6A.a Sink control — a constant tone, no Zoom code.** 20 minutes of a constant
+440 Hz tone written straight to `RDPSink` with `paplay`, captured with the
+drill's own `parec` command and scanned by the drill's own detector
+(`raw/sink-control-2026-11-22T08-21-13-default.txt`,
+`raw/sink-control-2026-11-22T08-41-50-80.txt`):
+
+| run | `PULSE_LATENCY_MSEC` | raw events | after minute 1 | genuine mid-run gaps |
+|---|---|---|---|---|
+| default | unset | 3 | 2 → 6.3/h | **1** (94 ms at 410.9 s) |
+| tighter buffer | 80 | 2 | 1 → 3.1/h | **0** |
+
+The one post-warm-up event in each run is the **end of the tone**: the capture
+runs ~2 s past `paplay`'s exit, so a ~2 s silence is counted at t≈1201 s
+(1980 ms in the default run, 2080 ms at 80 ms). Excluding that tail, the sink
+path produced **one 94 ms gap in twenty minutes in one run and none in the
+other**, against the drill's ≈203/h. The idle sink, the Pulse buffer and the
+host are **not** the source: a discontinuity in what the sink receives appears
+only when the Zoom client is also producing.
+
+**6A.b Scheduling control — the 10 ms loop is exact.** `spikes/audio-sched-probe`
+is a zero-dependency 10 ms periodic loop (`raw/sched-probe-*.log`):
+
+| window | ticks | late > 5 ms | late > 10 ms | late > 20 ms | device xruns | xruns aligned |
+|---|---|---|---|---|---|---|
+| idle, 20 min (`sched-probe-idle-2026-11-22.log`) | 120,000 | **0** | 0 | 0 | — | — |
+| beside the 80 ms drill, 15 min | 90,000 | **0** | 0 | 0 | 60 | no late event |
+| beside the 60 ms drill, 15 min | 90,000 | **0** | 0 | 0 | 45 | no late event |
+| beside the 100 ms drill, 15 min | 90,000 | **1** (8 ms) | 0 | 0 | 57 | **0/57** |
+
+Neither the idle nor the loaded host misses the 10 ms deadline in a way that
+matters, and the client's own device xruns (from `ZR_DEVICE_TRACE`, CLOCK_MONOTONIC
+`unix_ms`) **do not coincide with a late wake-up**: in the one run with a late
+event, 0 of 57 xruns fell within ±100 ms of it.
+
+**6A.c Ring depth — the depth is not the lever.** The same 15-minute mix drill
+(20 publishers, loopback, real device) at three device-side leads
+(`ZR_AUDIO_LEAD_MS`; `raw/audio-mix-2026-11-22T09-19-05.txt`,
+`...T09-34-24.txt`, `...T09-49-44.txt`):
+
+| device lead | device xruns/h | audible dropouts/h | mouth_to_ear p95 | path underruns median (min–max) | pacer resyncs/min |
+|---|---|---|---|---|---|
+| 80 ms (product default) | 162.9 | **182.2** | 114 ms | 6 (2–12) | 0 |
+| 60 ms | 94.3 | **144.1** | 136 ms | 10 (4–23) | 29–258 |
+| 100 ms | 175.7 | **173.7** | 120 ms | 6 (2–13) | 0 |
+
+The worst case and the best are **1.26×** apart: no depth removes the dropouts.
+60 ms also makes the pacer **thrash** — 29–258 resyncs a minute (median ≈ 150,
+12 of the 14 measured minutes at or above 117), because its cap
+is one block above the two-block prefill, so the deadline is always behind and is
+reset instead of met — so it is not a candidate whatever its rate. `mouth_to_ear
+p95` is the p95 across the 20 participants of the last minute's `audio path`
+line; it is **not** monotonic in the lead, because the run-to-run jitter-buffer
+depth dominates a 20 ms device-ring change.
+
+**Real-time scheduling is not available without root:** `rtkit-daemon` is absent,
+`chrt -f 90 true` fails with `EPERM`, `ulimit -r` is 0, and the client runs
+`SCHED_OTHER`. Reported, not worked around (no sudo).
+
+**6A.d Where the monitor sits.** `pactl info` → `Server String:
+unix:/mnt/wslg/PulseServer`, `Default Sink: RDPSink`; `pactl list short sinks` →
+`RDPSink module-rdp-sink.c s16le 2ch 44100Hz`; `pactl list sinks` →
+`Monitor Source: RDPSink.monitor` (`raw/audio-sink-info-2026-11-22.txt`). The
+monitor is a Pulse source over the **sink**, created by `module-rdp-sink`, the
+side that forwards to the WSLg/RDP transport. So a gap in the monitor means the
+samples **that reached the sink** were already discontinuous. A gap there can be
+caused by (a) the process writing to the sink, (b) an ALSA/Pulse plugin
+underrun, or (c) the sink module failing to drain; it **cannot** be caused by the
+RDP transport or the Windows receiver, both of which are downstream. The sink
+control (6A.a) rules out (c) at idle.
+
+**6A.e The per-participant tail.** The clean pair's run 2 carried one seat at 124
+underruns (median 14). In the three fresh 15-minute runs that tail **does not
+reproduce**: lead 80 → 2–12, lead 60 → 4–23, lead 100 → 2–13 (per-participant
+lists in each `raw/audio-mix-2026-11-22T09-*` summary). All three have **0
+resyncs on the path**, so the tail is jitter on an individual stream, not the
+phase-sensitive mechanism the fix removed. The large `forced_skip_frames` in the
+80 ms run is a **start-up** artefact: it is constant from minute 1 to minute 15
+(median 4948, max 7367) while `concealed_frames` and `path_underruns` keep
+growing — the client skips forward once to reach live when it joins a room that
+already has 20 publishers.
+
+**6A.f Calibration against the ear (n = 3).** The three labelled recordings the
+operator made (`zr-ear/ear-2026-11-22T05-50-19` default/clean, `...T06-05-12`
+40 ms buzzy, `...T06-11-24` 60 ms buzzy; the raw captures stay outside the repo)
+do **not** separate under the detector: **13,797 / 13,955 / 14,267** events an
+hour, with click steps 74.3 / 27.8 / 21.8 % FS. The detector fires on ordinary
+speech transitions, so it is not a speech-valid meter and the ≤ 2/h bound is
+**not calibrated** by this test. The confound was checked first:
+`PULSE_LATENCY_MSEC` was applied to the client only, never to `parec`
+(`scripts/audio-capture-listen.sh` builds a per-client env at line 97–99 while
+`parec` is launched bare at line 88), so the recorder was not overrunning. The
+bound stays **proposed, not calibrated**.
+
+**6A.g Decision.**
+
+| Question | Answer | Evidence |
+|---|---|---|
+| Is the idle sink/host the cause? | **No** | 6A.a: ≈0 gaps/h with no Zoom code vs ≈203/h with it |
+| Is the 10 ms timer the cause? | **No** | 6A.b: 0–1 late wake-ups in 390,000 ticks; 0/57 xruns aligned |
+| Does the device ring depth fix it? | **No** | 6A.c: 144–182/h at 60/80/100 ms; 60 ms also thrashes |
+| Is real-time scheduling the missing piece? | **Unavailable** | no rtkit, `EPERM`, `ulimit -r` 0 |
+| Does the detector's rate match the ear? | **No — it over-reports** | n = 3: ≈14 k/h on a recording the ear calls clean |
+
+**Decision: STOP the audio work.** The dropouts are 144–182/h at every depth,
+absent with no Zoom process, and not explained by the timer. The app-side figure
+stays clean (mouth_to_ear p95 114–136 ms against the 250 ms budget). Audio
+dropouts are recorded as an **OPEN host-or-app item** with the measurements
+above; the work is not looped further inside this time-box. The **≤ 2/h bound is
+unchanged** and stays *proposed, not calibrated*.
+
 ## Probe contract
 
 The app writes one JSON object when `ZR_BUDGET_PROBE` names a path:

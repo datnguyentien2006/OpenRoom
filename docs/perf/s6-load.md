@@ -1,7 +1,7 @@
 # S6 — Load test: how many participants one media thread carries
 
 **Status:** complete — the 20/30/40/60 sweep is §2–§3, the 30-minute soak §4,
-the 4-hour soak §4.1.
+the 4-hour soak §4.1, membership churn and two rooms §4.2.
 **Date:** 2026-11-19
 **Code:** `spikes/s6-load/` (throwaway; ~700 lines of Rust, not product code) —
 driving the **product** SFU, `crates/zoom-media`, not a spike copy of it. Every
@@ -292,7 +292,7 @@ start-up artefact.
 
 What the soak does not prove: that memory is flat for hours, that membership
 churn (joins, leaves, reconnects) behaves, or that any of it holds off loopback.
-The first of those three is §4.1.
+The first of those three is §4.1 and the second is §4.2.
 
 ## 4.1 Four hours: the plateau holds
 
@@ -337,6 +337,112 @@ was closed but 28 Node processes (the editor host) were running, so media-thread
 CPU reads 0.307 mean against 0.232 in the 30-minute reference and 0.298 over the
 last hour. The memory series is unaffected by that contention; the CPU
 comparison is weaker, and `meta.json` in the run directory says `forced`.
+
+## 4.2 Membership churn, and two rooms in one process (2026-11-22)
+
+§4's honesty list names three things the soak does not prove: memory for hours
+(§4.1), **membership churn**, and off-loopback. This is the churn control. Same
+pinning as §2.1 (`--sfu-cpu 0 --gen-cpus 1-15`), host otherwise idle, on the tree
+at `bcad17b`. Raw: `raw/churn-30min-2026-11-22T09-51-11.json` (with `.jsonl` and
+`.load`), `raw/rss-1room-2026-11-22T10-21-14.json`, `raw/rss-2room-2026-11-22T10-31-18.json`
+(with `.jsonl`); README rows in [`raw/README.md`](raw/README.md).
+
+**The churn model is the product's own.** A subscriber's `wanted` list is fixed at
+offer time (`POST /api/rooms/{id}/offer`), so a newcomer is a **room-wide
+renegotiation**: the harness relabels one seat and has every other seat re-offer
+its subscriber leg, then drops the old one (that is the harness comment in
+`spikes/s6-load/src/main.rs`, lines ~400–414, and it is faithful to the product's
+offer shape). `--churn-secs 20` for 1800 s therefore means **60 relabels (a new
+participant every 30 s) plus 29 publisher-only transport reconnects** — a roster
+event every 20 s.
+
+### The 30-minute churn run
+
+| Metric | Churn, 30 min | Steady, no churn (§4) |
+|---|---|---|
+| Relabels / publisher reconnects | **60 / 29** | 0 / 0 |
+| Sessions created / closed | **1326 / 1326** | — |
+| **Media-thread CPU** | **0.524 cores** | 0.232 |
+| Egress | **387.6 Mbps** (78.9 kpps) | 150.5 Mbps (32.9 kpps) |
+| Publisher frames in | 1976 fps | 1200 fps nominal |
+| Layer switches | 141,671 (78.7/s) | 43,478 (24.2/s) |
+| Media-loop iteration (`poll_avg_us`) | 11.1 ms | 3.6 ms (1-room 10 min) |
+| Audio residence p50 / p95 | 31.9 / 62.1 ms | — |
+| `cap` / `send` / `write` / `parse` errors | 0 / 0 / 0 / 0 | 0 |
+| Stale routes (every 10 s sample) | **0** | 0 |
+| Live clients held | **61–62** for a 40-leg roster | 40 |
+| RSS at the end of the run | **520 MB** (plateau from min 19) | 349 MB |
+| Post-teardown RSS | 432 MB | — |
+| Cleanup | clients 0, fds 46→6, threads 2→2, created == closed | clean |
+
+**No lifecycle leak — the run's real purpose.** All 1326 sessions that were
+created were closed, the final roster is empty (`clients_after = 0`), no route
+outlived its publisher (`stale_routes = 0` in every one of the 179 samples), and
+the process's file descriptors and thread count return to where they started
+(46→6 and 2→2). If a churned session or route leaked, none of those three would
+hold. This is the evidence §4 lacked.
+
+**RSS is bounded under churn.** It fills 160→531 MB in the first 14 minutes and
+then moves 531→520 MB: a least-squares fit over the last half reads
+**−38.0 MB/h (R² 0.55)** — declining, not growing. The whole-run +234 MB/h is the
+same fill phase §4.1 identifies, and churn does not re-open it. The 520 MB
+plateau is higher than the steady 349 MB because a churning room carries the
+surplus below and because the generator shares the process; the *shape* is what
+matters, and it is flat.
+
+**A standing 22-session surplus, reaped to zero.** The SFU holds 61–62 live
+clients for a 40-leg roster throughout: 22 more than the room has seats. These
+are legs whose owner has disconnected but whose session is not yet reaped — the
+SFU removes a client only when `rtc.is_alive()` goes false (`reap` in
+`crates/zoom-media/src/sfu.rs`), and with 43–44 closes a minute that surplus
+implies a close-to-reap lag of **≈30 s** (inferred from the two rates). It is
+bounded, never counted as a stale route, and gone within 1.5 s of the stop.
+
+**Churn is not free: it costs what a ~35-seat steady room costs.** A 20-seat room
+under this churn load spends **0.52 cores and 387.6 Mbps — 2.3× and 2.6×** the
+steady 20-seat figures, and its egress sits in the same band as the §3
+30–40-participant points (315.9 and 428.8 Mbps). The reason is the offer-time
+`wanted`: every join turns over all 20 subscriber legs, and each rebuilt leg
+starts at `q` and waits for a keyframe, so the switch rate more than triples
+(78.7/s against 24.2/s) and the SFU carries 1.65× the publishers' nominal frames
+while the old publisher leg is still draining. That is policy work on the join
+path, not a defect — and it is the price of the product's subscription model,
+which a real client pays too.
+
+**The delivery ratios are not interpretable here, and are named so.** The
+per-subscriber and per-receiver counters die with the leg that carried them:
+1244 of the 1326 sessions were closed mid-run, and `sent_frames`, `video_frames`
+and `gaps` go with them. So `video_forwarded_frac_of_written` (7.5 %),
+`datagram_delivered_frac` (0.47 %) and `first_frame_ms.max` (1,780,290 ms) are
+computed against a roster that no longer holds most of the run, and they are
+**not** a loss figure — the same failure mode as §3's 60-peer
+`video_delivered_frac` reading 132–152 %. What stays valid is what lives on the
+`Sfu` not the leg: egress, `frames_in`, the error counters, the session
+lifecycles and the RSS series.
+
+### Two rooms in one process (10 minutes each)
+
+Same generator, `--rooms 1` and `--rooms 2` at 20 peers a room, 600 s each. Both
+rooms share one `Sfu`, which is the product's shape (rooms are an app concept).
+The subscriber still wants only the 19 other seats **of its own room**, so the
+per-receiver cost is unchanged and only the stream count doubles.
+
+| Metric | 1 room × 20 | 2 rooms × 20 |
+|---|---|---|
+| Peers / receiver-streams | 20 / 380 | 40 / 760 |
+| **Media-thread CPU** | **0.245 cores** | **0.409 cores** |
+| Egress | 162.5 Mbps (32.2 kpps) | 284.5 Mbps (55.2 kpps) |
+| Audio residence p50 / p95 | 28.1 / 38.2 ms | 21.7 / 32.4 ms |
+| RSS at minute 10 | 213 MB | 397 MB |
+| Cleanup | 40/40 sessions, clients 0, clean | 80/80 sessions, clients 0, clean |
+
+Two rooms double the streams and cost **1.67× the CPU and 1.86× the RSS**: the
+SFU measures streams, not rooms, and a room boundary costs nothing by itself.
+The 10-minute RSS tails *do* read positive (+15.9 MB/h, R² 0.83 and +58.5 MB/h,
+R² 0.69) against the +3 MB/h leak bar, but the absolute moves are 1 MB and 7.3 MB
+and ten minutes is inside the fill phase §4.1 measures out to ~60 minutes, so
+these two runs are the *comparison*, not a leak verdict — the churn tail
+(−38.0 MB/h) and the committed four-hour soak are the verdicts.
 
 ## 5. Bugs found by running it (not by reading it)
 
@@ -422,6 +528,17 @@ comparison is weaker, and `meta.json` in the run directory says `forced`.
 - **20 participants for 30 minutes: 0.232 cores flat (first 5 min 0.231, last 5
   min 0.229), 150.5 Mbps egress, 0 RTP gaps in 59,024,185 datagrams, 0 sessions
   lost, per-receiver frame counts within 0.07 %, RSS 345 → 349 MB.** §4.
+- **A 20-seat room survives 30 minutes of membership churn with no leak:** 60
+  relabels and 29 publisher reconnects, 1326 sessions created and 1326 closed,
+  `stale_routes` 0 in all 179 samples, clients and stale routes 0 after teardown,
+  fds 46→6 and threads 2→2 restored, RSS plateaued at 520 MB with a last-half
+  slope of −38.0 MB/h (R² 0.55). The cost is real and measured: 0.524 media-thread
+  cores and 387.6 Mbps — the egress of a ~35-seat steady room, at 2.3× its own CPU
+  — because each join renegotiates the whole room's subscriber legs (§4.2).
+- **Two rooms in one `Sfu` cost what their streams cost, not what their boundary
+  costs:** 40 peers across 2 rooms (760 receiver-streams) run at 0.409 media
+  cores and 397 MB against 0.245 cores and 213 MB for 20 peers in 1 room (380
+  streams) — 1.67× / 1.86× for 2× the streams (§4.2).
 - **A malformed H.264 access unit costs one frame, not the session** — the
   product fix from §5.4, with a test that fails on the old behaviour.
 - **A session that only sends malformed frames is disconnected** after
@@ -488,7 +605,17 @@ comparison is weaker, and `meta.json` in the run directory says `forced`.
   ≈406 MB by minute 60 and then moves 3.5 MB peak-to-trough over the next three
   hours (§4.1): no leak at this workload, and a trend below ~1 MB/h would still
   need days of uptime to show. The soaks have no membership churn either: no
-  joins, leaves or reconnects, so per-session teardown under load is unmeasured.
+  joins, leaves or reconnects — §4.2 is the churn control, and it finds no leak
+  (sessions created == closed, stale routes 0, fds and threads restored) but a
+  real cost (0.52 cores on the media thread, 387 Mbps, for a 20-seat room whose
+  every join renegotiates all 20 subscriber legs).
+- **Under churn the delivery ratios are undefined, not low.** A reconnected leg
+  takes its `sent_frames`, `video_frames` and `gaps` counters with it, so §4.2's
+  `video_forwarded_frac_of_written` (7.5 %), `datagram_delivered_frac` (0.47 %)
+  and `first_frame_ms.max` (1,780,290 ms) are computed against a roster that no
+  longer holds most of the run. Only the counters that live on the `Sfu` — egress,
+  `frames_in`, session lifecycles, the error counters, RSS — are read from the
+  churn run.
 - **Layer policy is exercised but not stressed**: `rank_period = 5 s` gives
   worst-case churn, but there is no audio-activity ranking, no pinning, and no
   budget that varies per receiver.
