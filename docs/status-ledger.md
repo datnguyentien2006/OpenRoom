@@ -9,10 +9,10 @@ column is the commit that carries the evidence, or `step 1` for this pass.
 |---|---|---|---|---|
 | 0 | `zr-ear/` ignored, never committed; scan rejects `*.wav`/`*.raw` and the path | done | `.gitignore`; `scripts/sensitive-scan.ps1`; `git rev-list --all -- zr-ear` = 0 | 5003157 |
 | 1a-i | TLS gate for the anonymous flow (`-Tls -Repeat 3`), current tree | done | both halves on `6310cc4`: accounts `-Tls -Repeat 3` **3 passed** (Secure+HttpOnly cookie stored, `/api/me` 200, wss roster 1) and anonymous `-Tls -AuthMode anonymous -Spec tls.spec.ts -Repeat 3` **3 passed** (secure context, `getUserMedia`, wss roster, no cookie); `scripts/e2e.ps1` gained `-AuthMode` because one server is one mode | step 7 |
-| 1a-ii | `-Audio -Repeat 3`, current tree | UNVERIFIED | ran rc=0 on 7ba910c in the prior session, but no receipt file was written | — |
-| 1a-iii | `-Drill -Repeat 3`, current tree | UNVERIFIED | ran rc=0 on 7ba910c in the prior session, but no receipt file was written | — |
-| 1a-iv | `-Parity`, current tree | not done | scheduled in step 8 `gate.ps1 -Full` | — |
-| 1a-v | `-Audit` (axe), current tree | not done | scheduled in step 8 `gate.ps1 -Full` | — |
+| 1a-ii | `-Audio -Repeat 3`, current tree | done | `gate.ps1 -Full` on `571e98e`: e2e-audio **3 passed** (receipt `docs/perf/gate-latest.txt`) | step 8 |
+| 1a-iii | `-Drill -Repeat 3`, current tree | done | `gate.ps1 -Full` on `571e98e`: e2e-drill **3 passed** | step 8 |
+| 1a-iv | `-Parity`, current tree | done | `gate.ps1 -Full` on `571e98e`: e2e-parity **4 passed** | step 8 |
+| 1a-v | `-Audit` (axe), current tree | done | `gate.ps1 -Full` on `571e98e`: e2e-audit **13 passed** | step 8 |
 | 1b-i | Clean-room audit re-run on current CSS/markup | done | `docs/ui/clean-room-audit.md` — REVIEW: 2 phrase-level, 5 colour, 0 identifier overlaps | step 1 |
 | 1b-ii | `vi-review --check` | done | `docs/ui/vi-review.md`; `python scripts/gen-vi-review.py --check` rc=0 | step 1 |
 | 1b-iii | QR encoder ADR: names, versions, licences, sizes | done | `docs/adr/0022-qr-encoding.md`; `web/package.json` (`qrcode-generator` 1.4.4 MIT, `jsqr` 1.4.0 Apache-2.0) | historic |
@@ -43,10 +43,12 @@ column is the commit that carries the evidence, or `step 1` for this pass.
 | 1i-iv | `docs/network/second-device.md` | done | path exists | historic |
 | 1j | e2e `moderation.spec.ts` co-host race (was unlisted in every report) | done | 7/20 on d70e8b9, 9/20 on the pre-fix HEAD, 20/20 after; WS regression in `crates/zoom-http/tests/smoke.rs` (fails on the old fan-out); five plain runs green | step 3 |
 
-**Counts: 35 rows — 23 done, 8 not done, 2 UNVERIFIED, 1 not met, 1 done (status).**
+**Counts: 35 rows — 28 done, 5 not done, 0 UNVERIFIED, 1 not met, 1 done (status).**
 
-Open P0/P1: none. The `windows.yml` "not pushed" clause is a P2 history fact,
-not an open defect: the workflow is dispatch-only, so it cannot run on its own.
+Open P0/P1: none. The five not-done rows are the `1c-*` share-screen UI items
+(1c-i, 1c-ii, 1c-iv, 1c-v, 1c-vi), all **P2**; the `windows.yml` "not pushed"
+clause is a P2 history fact, not an open defect: the workflow is dispatch-only, so
+it cannot run on its own.
 The clean-room result is REVIEW, not PASS: the second phrase-level overlap is
 `crates/zoom-desktop/src/i18n.rs` "Start or join a meeting" (also in the APK and
 already in `web/src/catalog.en.ts`). It is generic UI vocabulary, not copied
