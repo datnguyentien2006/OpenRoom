@@ -125,6 +125,18 @@ impl AudioPacer {
         self.block
     }
 
+    /// Move the backlog ceiling, in blocks. Measurement only: the product uses
+    /// [`PaceConfig::audio`]'s four blocks (80 ms), and the ring-depth experiment
+    /// drives 60 and 100 ms through this. The prefill must fit, or the first call
+    /// would starve the device it is trying to prime.
+    pub fn set_cap_blocks(&mut self, blocks: usize) {
+        assert!(
+            blocks >= self.cfg.prefill_blocks,
+            "a cap below the prefill starves the device"
+        );
+        self.cfg.cap_blocks = blocks;
+    }
+
     /// How many blocks may be produced now: `0` while the device is ahead of the
     /// deadline or at its cap, `1` in the steady state, and at most
     /// [`MAX_CATCHUP_BLOCKS`] after a late wake-up.
@@ -268,6 +280,24 @@ mod tests {
         let n = pacer.due(t0 + Duration::from_millis(65), 0);
         assert_eq!(n, MAX_CATCHUP_BLOCKS);
         assert_eq!(pacer.stats().catchups, 1);
+    }
+
+    #[test]
+    fn a_measurement_lead_moves_the_cap_in_whole_blocks() {
+        let (mut pacer, t0) = pacer();
+        assert_eq!(pacer.due(t0, 0), 2, "the first call prefills two blocks");
+        pacer.set_cap_blocks(3);
+        // At the 60 ms cap: nothing more, and the deadline moves to now.
+        assert_eq!(
+            pacer.due(t0 + Duration::from_millis(20), 3 * BLOCK as u32),
+            0
+        );
+        assert!(pacer.stats().capped >= 1);
+        // One block of room below the cap: exactly one block.
+        assert_eq!(
+            pacer.due(t0 + Duration::from_millis(40), 2 * BLOCK as u32),
+            1
+        );
     }
 
     #[test]

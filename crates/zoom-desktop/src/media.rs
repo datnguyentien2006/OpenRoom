@@ -109,6 +109,13 @@ fn jitter_config() -> JitterConfig {
     cfg
 }
 
+/// The device-side lead, overridable for the ring-depth experiment with
+/// `ZR_AUDIO_LEAD_MS`. The product default is the pacer's 80 ms; the value is
+/// clamped by `Pipeline::with_lead_ms` to the legal 40–160 ms range.
+fn lead_override_ms() -> Option<u64> {
+    std::env::var("ZR_AUDIO_LEAD_MS").ok()?.parse().ok()
+}
+
 /// How long between stats snapshots. Half a second is a UI cadence, not a
 /// measurement one: the probe measures per frame, the screen only has to look
 /// alive.
@@ -356,6 +363,13 @@ fn run_inner(
     let mut pipeline = Pipeline::new(subscriber, mix_rate, mix_channels, budget_cores())
         .map_err(|e| e.to_string())?
         .with_jitter(jitter_config());
+    if let Some(ms) = lead_override_ms() {
+        tracing::warn!(
+            lead_ms = ms,
+            "device-side lead pinned by ZR_AUDIO_LEAD_MS (measurement)"
+        );
+        pipeline = pipeline.with_lead_ms(ms);
+    }
     if let Some(pressure) = governor_pin() {
         tracing::warn!(pressure, "governor pinned by ZR_GOVERNOR_PIN (measurement)");
         pipeline.pin_governor(pressure);

@@ -343,6 +343,16 @@ impl Pipeline {
         self
     }
 
+    /// Measurement override for the device-side lead: the pacer's backlog cap,
+    /// in milliseconds, rounded down to whole 20 ms blocks and clamped to the
+    /// 40 ms prefill and the 160 ms ring. The product default is 80 ms
+    /// (`PaceConfig::audio`); the ring-depth experiment drives 60 and 100 ms.
+    pub fn with_lead_ms(mut self, ms: u64) -> Self {
+        let blocks = ((ms / u64::from(BLOCK_MS)) as usize).clamp(2, 8);
+        self.pacer.set_cap_blocks(blocks);
+        self
+    }
+
     /// The participants being watched, in offer order. Also the index space of
     /// [`Step::frames`].
     pub fn slots(&self) -> &[Slot] {

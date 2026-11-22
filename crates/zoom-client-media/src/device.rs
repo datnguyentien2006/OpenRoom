@@ -219,10 +219,15 @@ struct Shared {
     birth: Instant,
     /// Milliseconds since `birth` at the last logged error, `u64::MAX` for none.
     last_error_log_ms: AtomicU64,
+    /// Log every ring underrun with its timestamp. Measurement only
+    /// (`ZR_DEVICE_TRACE=1`), for aligning underruns with a scheduling probe.
+    trace: bool,
 }
 
 impl Shared {
     fn new(ring_samples: usize) -> Arc<Self> {
+        // Read once, at open: the audio callback must not call `getenv`.
+        let trace = std::env::var("ZR_DEVICE_TRACE").is_ok_and(|v| v == "1");
         Arc::new(Self {
             ring: Ring::with_capacity(ring_samples),
             underruns: AtomicU64::new(0),
@@ -230,6 +235,7 @@ impl Shared {
             level_bits: AtomicU32::new(0.0f32.to_bits()),
             birth: Instant::now(),
             last_error_log_ms: AtomicU64::new(u64::MAX),
+            trace,
         })
     }
 
@@ -504,7 +510,18 @@ where
                     // The device wanted more than was queued: it played silence
                     // early and the next real sample is a step. Start the ramp
                     // again rather than clicking.
-                    s.underruns.fetch_add(1, Ordering::Relaxed);
+                    let n = s.underruns.fetch_add(1, Ordering::Relaxed) + 1;
+                    if s.trace {
+                        let unix_ms = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_millis())
+                            .unwrap_or(0);
+                        eprintln!(
+                            "audio device underrun #{n} unix_ms={unix_ms} \
+since_open_ms={}",
+                            s.birth.elapsed().as_millis()
+                        );
+                    }
                     ramp = 0.0;
                 }
                 for (frame, slot) in data.chunks_mut(channels).enumerate() {
