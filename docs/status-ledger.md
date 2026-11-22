@@ -8,7 +8,7 @@ column is the commit that carries the evidence, or `step 1` for this pass.
 | # | Item | Status | Evidence | Commit |
 |---|---|---|---|---|
 | 0 | `zr-ear/` ignored, never committed; scan rejects `*.wav`/`*.raw` and the path | done | `.gitignore`; `scripts/sensitive-scan.ps1`; `git rev-list --all -- zr-ear` = 0 | 5003157 |
-| 1a-i | TLS gate for the anonymous flow (`-Tls -Repeat 3`), current tree | not done | `docs/perf/p1-gate.md` records 9 passed on an older tree; deferred until after step 3 so the moderation race is fixed | — |
+| 1a-i | TLS gate for the anonymous flow (`-Tls -Repeat 3`), current tree | done | both halves on `6310cc4`: accounts `-Tls -Repeat 3` **3 passed** (Secure+HttpOnly cookie stored, `/api/me` 200, wss roster 1) and anonymous `-Tls -AuthMode anonymous -Spec tls.spec.ts -Repeat 3` **3 passed** (secure context, `getUserMedia`, wss roster, no cookie); `scripts/e2e.ps1` gained `-AuthMode` because one server is one mode | step 7 |
 | 1a-ii | `-Audio -Repeat 3`, current tree | UNVERIFIED | ran rc=0 on 7ba910c in the prior session, but no receipt file was written | — |
 | 1a-iii | `-Drill -Repeat 3`, current tree | UNVERIFIED | ran rc=0 on 7ba910c in the prior session, but no receipt file was written | — |
 | 1a-iv | `-Parity`, current tree | not done | scheduled in step 8 `gate.ps1 -Full` | — |

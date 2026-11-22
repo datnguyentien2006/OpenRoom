@@ -28,6 +28,10 @@ test("plain http on a LAN origin drops the Secure cookie: register 200, /api/me 
   const ctx = await browser.newContext();
   const page = await ctx.newPage();
   try {
+    // `apiJson` fetches a relative path from inside the page, and a relative URL
+    // cannot resolve on the fresh `about:blank` a new tab starts on. Navigate to
+    // the origin first.
+    await page.goto(origin);
     // The account surface exists only in accounts mode, and that is the mode
     // the -Tls/-Lan gates boot; the anonymous product has no cookie at all.
     const mode = await h.apiJson(page, "/api/mode");

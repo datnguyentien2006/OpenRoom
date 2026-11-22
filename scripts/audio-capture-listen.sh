@@ -17,6 +17,9 @@
 #   ZR_ROOM=<room-id> PULSE_LATENCY_MSEC=40 bash scripts/audio-capture-listen.sh
 #   ZR_ROOM=<room-id> PULSE_LATENCY_MSEC=60 bash scripts/audio-capture-listen.sh
 #
+# PULSE_LATENCY_MSEC is applied to the **client only**; `parec` is launched with
+# `env -u PULSE_LATENCY_MSEC` so the recorder's buffer is constant across runs.
+#
 # Speak in **10 s bursts with 10 s silences** for the whole window (at least six
 # bursts). The WAV and the list land OUTSIDE the repo (the voice must never be
 # committed) under `OUT`, which defaults to the Windows user profile; the script
@@ -85,13 +88,22 @@ fi
 monitor="$sink.monitor"
 echo "capturing $monitor for $((MINUTES + 1)) min" >&2
 rm -f "$raw"
-timeout "$((MINUTES * 60 + 60))" parec -d "$monitor" --format=s16le --rate="$RATE" \
+# `env -u PULSE_LATENCY_MSEC`: the recorder must not inherit the client's Pulse
+# request, or a "tight buffer" run changes two things at once and the ear cannot
+# attribute the buzz. See the client env block below.
+timeout "$((MINUTES * 60 + 60))" env -u PULSE_LATENCY_MSEC \
+  parec -d "$monitor" --format=s16le --rate="$RATE" \
   --channels="$CHANNELS" >"$raw" 2>"$LOG/parec.log" &
 parec_pid=$!
 
 # The client is a pure receiver: whatever Chrome publishes is what it plays, and
 # therefore what the monitor carries. The Pulse request is the only variable the
-# three candidate commands change.
+# three candidate commands change **on the client side**. `parec` above is launched
+# with `env -u PULSE_LATENCY_MSEC`, so the recorder's own buffer is the same in
+# every run: the earlier 40/60 ms captures exported the variable into this shell,
+# where the recorder inherited it too, and the ear reported "buzzy" on a run whose
+# recorder was as tight as the client. The client env below is the only place the
+# variable is applied.
 client_env=(ZR_SERVER="$server" ZR_ROOM="$room" ZR_NAME="Listen"
             ZR_AUDIO_JITTER="${ZR_AUDIO_JITTER:-mean}")
 if [ -n "${PULSE_LATENCY_MSEC:-}" ]; then

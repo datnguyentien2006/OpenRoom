@@ -1316,14 +1316,56 @@ operator made (`zr-ear/ear-2026-11-22T05-50-19` default/clean, `...T06-05-12`
 40 ms buzzy, `...T06-11-24` 60 ms buzzy; the raw captures stay outside the repo)
 do **not** separate under the detector: **13,797 / 13,955 / 14,267** events an
 hour, with click steps 74.3 / 27.8 / 21.8 % FS. The detector fires on ordinary
-speech transitions, so it is not a speech-valid meter and the ≤ 2/h bound is
-**not calibrated** by this test. The confound was checked first:
-`PULSE_LATENCY_MSEC` was applied to the client only, never to `parec`
-(`scripts/audio-capture-listen.sh` builds a per-client env at line 97–99 while
-`parec` is launched bare at line 88), so the recorder was not overrunning. The
-bound stays **proposed, not calibrated**.
+speech transitions, so it is not a speech-valid meter and the "≤ 2 audible
+dropouts/hour" bound is **withdrawn as a speech bound** (reported for continuous
+tone mixes only; see `desktop-acceptance.md` §3a). **The confound was real:**
+`PULSE_LATENCY_MSEC=40 bash scripts/audio-capture-listen.sh` exported the
+variable into the script's own environment, so `parec` — launched bare at line 88
+— **inherited it**, even though the script only env-prefixes the client (lines
+97–99). The recorder's own buffer was shortened too, and the earlier "`parec`
+launched bare ⇒ the recorder was not overrunning" reading is **wrong**;
+`audio-capture-listen.sh` now forces `env -u PULSE_LATENCY_MSEC` on the recorder
+so a repeat of the 40 ms capture measures the client's buffer alone.
 
-**6A.g Decision.**
+**What separates clean from buzzy (the drill's pacer counters).** The ear-run
+client counters were not preserved (`/tmp/zr-mix-client-*.log` is gone), so the
+substituting counters come from the 15-minute drill — the **same pacer code
+path**. **`resyncs`/min and `capped`/min** are 0 on the clean runs (device lead 80
+and 100 ms, and the shipped default) against **29–258 resyncs/min, 10–127
+capped/min at a 60 ms lead**: a margin above **29×**, and each resync is a phase
+discontinuity, i.e. a click. Sources:
+`raw/audio-mix-2026-11-22T09-19-05.txt` (80 ms, 0 resyncs),
+`…T09-34-24.txt` (60 ms, 117–258/min), `…T09-49-44.txt` (100 ms, 0 resyncs).
+
+**6A.g The closure round (2026-11-22): the control falsified, and the fix
+validated.**
+
+*The apples-to-apples control falsified its own premise.* Playing the **same**
+20-publisher tone mix through RDPSink (`paplay` → monitor → `parec`, no Zoom code)
+reads **38.3/h** — but the **same render scanned offline** reads **34.3/h**, and
+they are the **same 8 events**, 2.0 s apart to the millisecond (the script's own
+`sleep 2` before `paplay`). The sink path adds exactly two artifacts and nothing
+else: one **end-of-playback gap** (t = 902 s, the monitor still capturing after
+`paplay` returned) and one **start click** (49.7 % FS at t = 2.0 s, the `paplay`
+open transient). So the detector reads **≈34/h on this 20-tone mix by itself** —
+its `--selftest` negative control is a *short* render (0 events) and does not see
+the mix's slow deep envelope nulls, which a 15-minute render does. Any 20-tone-mix
+number carries a **≈34/h false-positive floor**, and the constant-tone control
+(≈0/h, 6A.a) still stands: **the sink path is clean.** Source:
+`raw/sink-mix-control-2026-11-22.txt`.
+
+*The pacer fix holds on the real device.* With the deadline parked at `now` when
+the ring has no whole block of room (`pacing.rs`; virtual-time regression
+`a_device_whose_period_is_not_a_block_does_not_thrash_the_pacer`: ≤ 1 resync/min
+over 30 virtual minutes at 10/20/22/25/40 ms pull periods, with jitter and ±200
+ppm), the 15-minute drill on the real sink shows **0 resyncs and 0 capped in every
+minute at both 40 and 60 ms** — matching the clean default — against **29–258
+resyncs/min at 60 ms before the fix** (6A.f). Sources:
+`raw/audio-mix-2026-11-22T13-54-36.txt` (40 ms: 0 resyncs, 21 xruns/h, 144.0/h
+detector), `raw/audio-mix-2026-11-22T14-10-03.txt` (60 ms: 0 resyncs, 8 xruns/h,
+101.7/h detector).
+
+**6A.h Decision.**
 
 | Question | Answer | Evidence |
 |---|---|---|
@@ -1332,13 +1374,43 @@ bound stays **proposed, not calibrated**.
 | Does the device ring depth fix it? | **No** | 6A.c: 144–182/h at 60/80/100 ms; 60 ms also thrashes |
 | Is real-time scheduling the missing piece? | **Unavailable** | no rtkit, `EPERM`, `ulimit -r` 0 |
 | Does the detector's rate match the ear? | **No — it over-reports** | n = 3: ≈14 k/h on a recording the ear calls clean |
+| Do the pacer counters separate clean from buzzy? | **Yes** | drill 80/100 ms: **0 resyncs/min**; 60 ms: **29–258/min** — the substitute for the lost ear-run client logs |
+| Does the mix control attribute the ≈203/h? | **No — it falsifies the control** | 6A.g: offline render **34/h** ≈ through-sink **38/h**, the same 8 events; the sink adds only 2 playback artifacts, so any 20-tone-mix number has a ≈34/h floor |
+| Is the pacer thrash fixed at small device buffers? | **Yes** | 6A.g: real sink 40/60 ms: **0 resyncs, 0 capped/min** (was 29–258 at 60 ms); the virtual-time test is ≤ 1/min |
 
 **Decision: STOP the audio work.** The dropouts are 144–182/h at every depth,
-absent with no Zoom process, and not explained by the timer. The app-side figure
-stays clean (mouth_to_ear p95 114–136 ms against the 250 ms budget). Audio
-dropouts are recorded as an **OPEN host-or-app item** with the measurements
-above; the work is not looped further inside this time-box. The **≤ 2/h bound is
-unchanged** and stays *proposed, not calibrated*.
+absent with no Zoom process, and not explained by the timer; the mix control
+(6A.g) shows a **≈34/h** share of that is the detector on the mix signal, so the
+residual is recorded, not resolved. The app-side figure stays clean
+(mouth_to_ear p95 114–136 ms against the 250 ms budget). Audio dropouts are
+recorded as an **OPEN host-or-app item** with the measurements above; the work is
+not looped further inside this time-box. The **"≤ 2/h" number is withdrawn as a
+speech bound** (the detector is a continuous-tone instrument — §6A.f,
+`desktop-acceptance.md` §3a). The **pacer thrash is fixed** (6A.g), and the
+**default Pulse buffer is kept until the operator's ear re-test** (the pre-fix
+ear: default clean, 40/60 ms heavy buzz — but that test's recorder inherited
+`PULSE_LATENCY_MSEC`, so it is re-owed with `audio-capture-listen.sh` fixed;
+commands in §"Ear re-test", below).
+
+## Ear re-test (the commands, owed to the operator)
+
+The pacer now shows **0 resyncs at 40 and 60 ms on the real sink** (6A.g), so the
+ear result is re-owed with the confound fixed (`parec` no longer inherits
+`PULSE_LATENCY_MSEC`). The default stays until this run returns.
+
+```
+# 1. On Windows: bring up the server and the web shell, and print the URL.
+.\scripts\e2e.ps1 -Serve
+# 2. In Chrome: register, join a meeting, allow the microphone, copy the room id.
+# 3. In WSL, one line per run, speaking 10 s bursts with 10 s silences:
+ZR_ROOM=<room-id> bash scripts/audio-capture-listen.sh                     # default
+ZR_ROOM=<room-id> PULSE_LATENCY_MSEC=40 bash scripts/audio-capture-listen.sh
+ZR_ROOM=<room-id> PULSE_LATENCY_MSEC=60 bash scripts/audio-capture-listen.sh
+```
+
+Listen on the Windows output device while each run plays (the client is the
+native `zoom-desktop` receiver on the sink monitor). The verdict — default clean
+vs 40/60 ms buzzy — sets whether the default moves.
 
 ## Probe contract
 

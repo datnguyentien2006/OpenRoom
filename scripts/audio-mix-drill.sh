@@ -173,7 +173,8 @@ case "${1:-run}" in
     if command -v parec >/dev/null 2>&1; then
       monitor="$(pactl get-default-sink 2>/dev/null || pactl info 2>/dev/null | sed -n 's/^Default Sink: //p').monitor"
       echo "capturing sink monitor $monitor for $((WINDOW + 60))s" >&2
-      timeout "$((WINDOW + 60))" parec -d "$monitor" --format=s16le --rate=48000 \
+      timeout "$((WINDOW + 60))" env -u PULSE_LATENCY_MSEC \
+        parec -d "$monitor" --format=s16le --rate=48000 \
         --channels=2 >"$CAPTURE" 2>"$LOG/parec.log" &
       parec_pid=$!
     else

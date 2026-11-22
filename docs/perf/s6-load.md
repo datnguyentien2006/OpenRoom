@@ -444,6 +444,20 @@ and ten minutes is inside the fill phase §4.1 measures out to ~60 minutes, so
 these two runs are the *comparison*, not a leak verdict — the churn tail
 (−38.0 MB/h) and the committed four-hour soak are the verdicts.
 
+**Memory scales with streams too, and the thread binds before the RAM.** The
+1-room run holds **213.3 MB / 20 peers = 10.66 MB/peer** (**≈ 0.56 MB per
+receiver-stream**); the 2-room run holds **396.8 MB / 40 peers = 9.92 MB/peer**
+(**≈ 0.52 MB/stream**). The per-stream cost is nearly flat — the 7 % difference is
+the shared process base — so memory, like CPU, is a function of the **streams**,
+not of the room count. Extrapolating ~10 MB/peer, **8 GB of RAM would allow
+~800 peers**, which is far past what the media thread carries, so on this machine
+**the single media thread binds first**: §3 pins one thread at 40 participants
+(**0.99 cores**) long before memory (844 MB). A **loopback estimate** for
+`max_active_rooms` is therefore a stream budget in disguise — **≈ 2 rooms × 20
+seats ≈ 40 receiver-streams per `Sfu` process** on an 8 GB machine, sized from the
+thread, not the RAM, and met by a second process (ADR-0010 sharding) rather than a
+bigger box.
+
 ## 5. Bugs found by running it (not by reading it)
 
 1. **The harness starved the SFU and the first numbers were wrong.** str0m

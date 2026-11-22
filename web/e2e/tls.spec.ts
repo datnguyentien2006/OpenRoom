@@ -26,6 +26,11 @@ test("login over TLS from a non-localhost origin stores and uses the Secure cook
   const ctx = await browser.newContext();
   const page = await ctx.newPage();
   try {
+    // Navigate to the origin before the first probe: `apiJson` fetches a
+    // *relative* path from inside the page, and a relative URL cannot resolve
+    // on the fresh `about:blank` a new tab starts on ("Failed to parse URL from
+    // /api/mode"). Navigation is what gives the tab its origin.
+    await page.goto(origin);
     const mode = await h.apiJson(page, "/api/mode");
     test.skip(
       (mode.json as { auth_mode?: string }).auth_mode !== "accounts",
@@ -83,6 +88,9 @@ test("anonymous flow over TLS from a non-localhost origin: capture, wss and a ro
   const ctx = await browser.newContext();
   const page = await ctx.newPage();
   try {
+    // Same reason as the accounts test above: the relative `fetch` in `apiJson`
+    // needs the tab to be on the origin first.
+    await page.goto(origin);
     const mode = await h.apiJson(page, "/api/mode");
     test.skip(
       (mode.json as { auth_mode?: string }).auth_mode === "accounts",

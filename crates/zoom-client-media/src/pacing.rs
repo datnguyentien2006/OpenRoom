@@ -188,6 +188,17 @@ impl AudioPacer {
 
         let n = blocks_behind.min(room).min(MAX_CATCHUP_BLOCKS);
         if n == 0 {
+            // Due, but the device has room for less than one whole block (the
+            // ring holds more than `cap - block`). Park the deadline at `now`
+            // instead of leaving it in the past: a deadline left behind while
+            // the ring drains falls one block further behind on every pass, and
+            // the next moment with room then looks like a stall and forces a
+            // resync. Parking is *not* a resync — the pacer produces its one
+            // block the instant room appears, with no phase jump and nothing
+            // counted. A device whose period is not a whole number of blocks
+            // (22 ms against a 20 ms block) lives here most of the time, which
+            // is what used to turn that drift into 29–258 resyncs a minute.
+            self.next = Some(now);
             return 0;
         }
         if n > 1 {
@@ -307,5 +318,92 @@ mod tests {
         let cap = PaceConfig::audio(RATE, BLOCK).cap_frames() as u32;
         let n = pacer.due(t0, cap - BLOCK as u32);
         assert_eq!(n, 1);
+    }
+
+    // ---- 2d: the pacer against a real device's small, jittery periods --------
+
+    /// A virtual device that pulls whole buffers at its **own** period, which is
+    /// not the pacer's 20 ms block: WASAPI asks for 10–30 ms. The ring holds the
+    /// pacer's blocks; the device drains `pull_frames` every `pull_ms`, each
+    /// deadline jittered by ±`jitter_ms` and the clock drifting by `drift_ppm`.
+    /// Returns the pacer's counters after `minutes` of virtual time, driven by a
+    /// 1 ms loop (the network-driven receive loop is faster than the device).
+    fn device_sim(rate: u32, block_frames: usize, cap_blocks: usize, pull_ms: u64,
+                  jitter_ms: u64, drift_ppm: i64, minutes: u64) -> PaceStats {
+        let t0 = Instant::now();
+        let cfg = PaceConfig { rate, block_frames, prefill_blocks: 2, cap_blocks };
+        let cap_frames = cfg.cap_frames() as u64;
+        let mut pacer = AudioPacer::new(t0, cfg);
+        let block_frames = block_frames as u64;
+        let pull_frames = (rate as u64 * pull_ms) / 1000;
+        // Deterministic jitter, so a failure is reproducible.
+        let mut rng: u64 = 0x9E37_79B9_7F4A_7C15 ^ (pull_ms << 8) ^ (drift_ppm as u64);
+        let mut jitter_ns = || {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let span = jitter_ms * 1_000_000;
+            (((rng >> 33) as i64) % (2 * span as i64 + 1)) - span as i64
+        };
+        let period_ns = (pull_ms as i128 * 1_000_000 * (1_000_000 + drift_ppm as i128))
+            / 1_000_000;
+        let mut queued: u64 = 0;
+        let mut next_pull = t0 + Duration::from_nanos(period_ns as u64);
+        let end = t0 + Duration::from_secs(minutes * 60);
+        let step = Duration::from_millis(1);
+        let mut now = t0;
+        while now < end {
+            while next_pull <= now {
+                queued = queued.saturating_sub(pull_frames);
+                let j = jitter_ns();
+                let advance = (period_ns + j as i128).max(1) as u64;
+                next_pull += Duration::from_nanos(advance);
+            }
+            let n = pacer.due(now, queued.min(cap_frames) as u32);
+            queued = (queued + n as u64 * block_frames).min(cap_frames + block_frames);
+            now += step;
+        }
+        pacer.stats()
+    }
+
+    /// The 2d regression: a device whose pull period is **not** a whole number of
+    /// pacer blocks used to make the pacer resync tens to hundreds of times a
+    /// minute. The old `due` left the deadline untouched whenever the ring held
+    /// more than `cap - block` (room < 1), so the deadline drifted into the past
+    /// while the ring drained and the next moment with room was treated as a
+    /// stall. Windows WASAPI asks for 10–30 ms — not 20 ms — so this is the shape
+    /// a real device has. With the deadline parked at `now` when there is no
+    /// room, the rate is 0 in every case; the bound is asserted at ≤ 1/min so a
+    /// future change that reintroduces the drift fails here.
+    #[test]
+    fn a_device_whose_period_is_not_a_block_does_not_thrash_the_pacer() {
+        let cases = [
+            // (cap blocks, pull ms, jitter ms, drift ppm) — 10/20/40 ms are the
+            // aligned periods; 22 and 25 ms are the unaligned shape WASAPI has.
+            (2usize, 10u64, 0u64, 0i64),
+            (3, 10, 2, 200),
+            (4, 10, 2, -200),
+            (2, 20, 0, 0),
+            (4, 20, 2, 200),
+            (5, 20, 2, -200),
+            (2, 22, 0, 0),
+            (3, 22, 2, 200),
+            (4, 22, 2, -200),
+            (2, 25, 0, 0),
+            (3, 25, 2, 200),
+            (4, 25, 2, -200),
+            (2, 40, 0, -200),
+            (4, 40, 2, 200),
+            (5, 40, 2, 0),
+        ];
+        let minutes = 30u64;
+        for (cap, pull, jitter, drift) in cases {
+            let s = device_sim(RATE, BLOCK, cap, pull, jitter, drift, minutes);
+            let per_min = s.resyncs as f64 / minutes as f64;
+            assert!(
+                per_min <= 1.0,
+                "cap={cap} pull={pull}ms jitter={jitter}ms drift={drift}ppm: \
+                 {} resyncs in {minutes} min ({per_min:.1}/min), want <= 1/min",
+                s.resyncs
+            );
+        }
     }
 }

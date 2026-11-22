@@ -19,6 +19,26 @@ test this ADR's evidence came from is replaced (when the UI work lands) by a
 see the operator's measurement brief. Until that runs, ADR-0010's numbers are
 the spike's, not the product's.
 
+## Measurement update (2026-11-22) — cost scales with streams, not rooms
+
+The single-thread SFU has now been measured on the product shape (S6,
+[`../perf/s6-load.md`](../perf/s6-load.md) §3–4.2), and the result that bears on
+this ADR is that **the media plane's cost is a function of the stream count, not
+of the room boundary**:
+
+- **2 rooms × 20 seats = 0.409 media-thread cores, 397 MB**;
+- **1 room × 40 seats = 0.999 cores, 844 MB** (S6 §3, the 40-peer sweep point).
+
+Two rooms of 20 carry the *same* 760 receiver-streams as one room of 40 and cost
+**less than half** the CPU, because the 40-seat room is a single saturated thread
+while the two-room case still fits under it. Memory follows the same rule
+(≈ 0.56 vs ≈ 0.52 MB per receiver-stream). So **sharding by room is the natural
+scaling path**: an extra room is an extra process (or shard), and moving rooms
+onto new threads adds no per-room tax — which is exactly the "unit of sharding =
+subscriber, ingest separate" decision below, reached from the cost side. For an
+8 GB machine the single media thread binds first (≈ 40 receiver-streams), so a
+loopback estimate for `max_active_rooms` is **≈ 2 rooms of 20 per process**.
+
 ## Context
 
 S5 measured what one media thread costs and what it can carry:

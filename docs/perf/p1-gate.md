@@ -452,3 +452,38 @@ papered over.
 - The `-Repeat` invocations share one `zoomd`, so leftover sessions from an
   earlier repeat are present during a later one; the failure rate is quoted as
   measured under that condition.
+
+## 7. Re-run on the closure tree (2026-11-22) - the TLS gate, both modes
+
+The TLS gate has **two halves with contradictory needs in one spec file**: the
+cookie proof needs **accounts** mode (the only mode with a session cookie), and
+the anonymous-flow proof (secure context, `getUserMedia`, `wss`) needs the
+**anonymous** default. One `zoomd` is one mode, so the file cannot be green in
+one server. The gate on `6310cc4` runs each half in its own mode.
+
+Two bugs surfaced while wiring this, both in the gate rather than the product:
+
+1. **`-Tls` alone ran the whole anonymous suite in accounts mode.** The flag
+   booted accounts (correct for the cookie), but the default spec list was every
+   spec, so every anonymous spec failed by construction. Each flag now defaults
+   to **its own spec** (`-Tls` -> `tls.spec.ts`, `-Lan` ->
+   `http-cookie.spec.ts`), exactly as `-Drill`/`-Audio` already did, and a new
+   **`-AuthMode anonymous`** runs the anonymous half of `tls.spec.ts`.
+2. **The TLS/LAN specs probed with a relative `fetch` on a blank tab.** `apiJson`
+   fetches `/api/mode` from inside the page; on the fresh `about:blank` a new tab
+   starts on, a relative URL cannot resolve (`TypeError: Failed to parse URL from
+   /api/mode`). `tls.spec.ts` and `http-cookie.spec.ts` now `page.goto(origin)`
+   before the first probe.
+
+```
+PS> .\scripts\e2e.ps1 -Tls -Repeat 3
+PASS: https://172.19.217.76:8443 (room ...) - Secure+HttpOnly cookie stored, /api/me 200, wss roster 1
+3 passed, 3 skipped (10.7s)   exit 0
+
+PS> .\scripts\e2e.ps1 -Tls -AuthMode anonymous -Spec tls.spec.ts -Repeat 3
+PASS: https://172.19.217.76:8443 (room ...) - secure context, capture, wss roster 1, no cookie
+3 passed, 3 skipped (11.3s)   exit 0
+```
+
+Both halves green on `6310cc4`. The `3 skipped` in each row is the other half,
+which self-skips on the mode it is not in.
