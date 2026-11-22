@@ -61,16 +61,22 @@ dev_re = re.compile(
 und_re = re.compile(r"path_underruns=(\d+)")
 skip_re = re.compile(r"forced_skip_frames=(\d+)")
 pid_re = re.compile(r"participant=([0-9a-f]+)")
+trace_re = re.compile(r"audio device underrun #\d+ unix_ms=(\d+)")
 
 # The `audio path` line is cumulative per participant and repeats every minute,
 # so the acceptance figure is the **last** line per participant, not the delta
 # between the first and last line the file happens to end on (with 20
 # participants that delta is meaningless and can even read negative).
-dev, per = [], {}
+dev, per, trace_times = [], {}, []
 for line in open(log, errors="replace").read().splitlines():
     m = dev_re.search(line)
     if m:
         dev.append([float(x) for x in m.groups()])
+        continue
+    if "audio device underrun" in line:
+        t = trace_re.search(line)
+        if t:
+            trace_times.append(int(t.group(1)))
         continue
     if "audio path" in line:
         u, s, p = und_re.search(line), skip_re.search(line), pid_re.search(line)
@@ -112,6 +118,15 @@ if per:
     med = statistics.median
     print(f"per-participant path underruns: median {med(us):.0f}, "
           f"min {us[0]}, max {us[-1]} ({len(us)} participants, {late} min)")
+    # The per-participant distribution, not just its median: the acceptance
+    # names agreement within 2x and one 124-underrun seat hid behind a median.
+    print("per-participant underruns (id=count, sorted): " +
+          ", ".join(f"{k[:8]}={v[0]}" for k, v in
+                    sorted(per.items(), key=lambda kv: kv[1][0])))
+    if trace_times:
+        ts = sorted(trace_times)
+        print(f"device underrun trace (ZR_DEVICE_TRACE): {len(ts)} events, "
+              f"first unix_ms={ts[0]}, last unix_ms={ts[-1]}")
     print(f"per-participant forced skips: median {med(fs):.0f}, max {fs[-1]}")
     # The acceptance, after the first minute, per participant: the median
     # participant's raw underruns and forced skips are both <= 2/hour.
