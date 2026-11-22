@@ -49,6 +49,7 @@
 
 pub mod audio;
 pub mod capture;
+pub mod conceal;
 pub mod decode;
 #[cfg(feature = "audio-device")]
 pub mod device;

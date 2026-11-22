@@ -30,10 +30,15 @@ fraction of the signal's **own local envelope** — a property of the defect, no
 of the excitation level — and reports the signal's own step bound so the two are
 comparable at a glance.
 
-`--selftest` runs the NEGATIVE and POSITIVE controls: the offline render passes
-through the same detector with 0 events; injected 5/11/22/50 ms gaps and a
-one-frame (20 ms) packet drop are each detected once at the right size; an
-injected full-scale discontinuity trips the click test.
+`--selftest` runs the NEGATIVE and POSITIVE controls: a defect-free *single-source*
+render passes through the same detector with 0 events; the drill's own
+20-publisher **mix** is not clean — twenty detuned tones beat, and the sum's slow
+deep envelope nulls carry a **≈34/h false-positive floor** — so the mix control
+*asserts* only that its **step/click test stays clean** and *reports* the gap
+count over a render long enough to contain a null, instead of hiding the floor
+behind a short render that sees none; injected 5/11/22/50 ms gaps and a one-frame
+(20 ms) packet drop are each detected once at the right size; an injected
+full-scale discontinuity trips the click test.
 
 Exit code is 0 when a report is produced, 1 for a failed control in
 `--selftest`, 2 for a usage error.
@@ -311,18 +316,49 @@ def selftest(rate):
     seconds, frame = 12, max(rate // 1000, 1)
     ok = True
 
-    # NEGATIVE: the offline render, through the same detector, must be clean.
-    # Twenty publishers - the drill's own count, not a gentler ten: the order's
-    # question is whether the *summed* tones trip the relative threshold.
-    clean = render_mix(seconds, rate, 20, 440.0, 0.2)
-    events, env, step_ms, floor, p95 = _events_of(clean, rate, 0.30)
-    sys.stdout.write(f"NEGATIVE clean render: p95 envelope {p95}, floor {floor}, "
+    # NEGATIVE A (clean signal): a defect-free *single-source* render must read 0
+    # events at any length. A lone tone has no envelope nulls, so the relative
+    # floor cannot trip on it; an event here would be a false positive.
+    pristine = render_mix(seconds, rate, 1, 440.0, 0.6)
+    events, env, step_ms, floor, p95 = _events_of(pristine, rate, 0.30)
+    sys.stdout.write(f"NEGATIVE clean tone: p95 envelope {p95}, floor {floor}, "
                      f"peak step {max(step_ms) if step_ms else 0} "
                      f"({max(step_ms) / 32767 * 100 if step_ms else 0:.1f}% FS), "
                      f"events {len(events)} (want 0)\n")
     if events:
         print(f"  FALSE POSITIVE at {[e[0] * frame / rate for e in events][:8]}")
         ok = False
+
+    # NEGATIVE B (the mix floor): the drill's own 20-publisher render is **not** a
+    # clean signal, and the earlier control hid that behind a *short* render. The
+    # twenty detuned tones beat, and when they cancel the sum dips under the
+    # relative floor for ~100-300 ms - a real envelope null, not a dropout. So
+    # twelve seconds read 0 while the drill's fifteen-minute render reads ~34/h
+    # (docs/perf/raw/sink-mix-control-2026-11-22.txt). The control must show the
+    # floor rather than deny it: what is *asserted* on the mix is that the
+    # step/click test stays clean (a defect-free render must not produce a step
+    # event); the gap count is *reported*, and a sample that caught no null is
+    # named as a sample, not a clean bill.
+    mix_seconds = 90
+    clean = render_mix(mix_seconds, rate, 20, 440.0, 0.2)  # also the positives' base
+    events, env, step_ms, floor, p95 = _events_of(clean, rate, 0.30)
+    gaps = [e for e in events if e[2] != "disc"]
+    steps = [e for e in events if e[2] == "disc"]
+    peak = max(step_ms) if step_ms else 0
+    sys.stdout.write(f"NEGATIVE mix floor: {mix_seconds} s x 20 publishers -> "
+                     f"{len(gaps)} gap, {len(steps)} step events, peak step {peak} "
+                     f"({peak / 32767 * 100:.1f}% FS, {peak / max(p95, 1):.2f}x local "
+                     f"envelope) - the drill's render is NOT clean: its envelope "
+                     f"nulls carry a documented ~34/h gap floor (a 12 s render "
+                     f"reads 0, the 15-min render 8)\n")
+    if steps:
+        print("  FALSE POSITIVE: a defect-free mix must not produce a step event")
+        ok = False
+    if not gaps:
+        print(f"  NOTE this {mix_seconds} s sample caught no null; that is not a "
+              f"clean bill - the mix's gap floor is ~34/h, so only the *step* "
+              f"claim is asserted on it")
+    clean = clean[:seconds * rate]  # the positives need only `seconds` of it
 
     # POSITIVE: inject the known gaps and a one-frame (20 ms) packet drop.
     base, cases = 4.0, [("gap", 5), ("gap", 11), ("gap", 22), ("gap", 50),

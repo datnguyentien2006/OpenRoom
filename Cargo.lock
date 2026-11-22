@@ -5330,6 +5330,7 @@ name = "zoom-client-media"
 version = "0.1.0"
 dependencies = [
  "cpal",
+ "libc",
  "openh264",
  "opus-pure",
  "serde_json",

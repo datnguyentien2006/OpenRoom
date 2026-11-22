@@ -42,6 +42,7 @@
 use std::collections::VecDeque;
 use std::time::Duration;
 
+use crate::conceal::decay_tail;
 use crate::resample::Resampler;
 
 /// The device frame rate every stream is handled at. Opus decodes at 48 kHz and
@@ -235,8 +236,9 @@ impl Default for JitterConfig {
 pub struct Played {
     /// Frames copied from the queue.
     pub real_frames: usize,
-    /// Frames the queue could not supply and which were concealed as silence.
-    /// Non-zero on a hiccup; growing without bound means the clock is wrong.
+    /// Frames the queue could not supply and which were concealed by a decaying
+    /// continuation of the last sample. Non-zero on a hiccup; growing without
+    /// bound means the clock is wrong.
     pub concealed_frames: usize,
     /// Whether the queue could not fill the device buffer: a true underrun, the
     /// event the acceptance bounds are written on.
@@ -360,6 +362,10 @@ pub struct JitterBuffer {
     /// The last sample value emitted by [`play`](Self::play), so a fade can
     /// start from it rather than from zero — a step *to* zero is a click too.
     last_out: f32,
+    /// The last emitted step, so a hole at the device boundary — the queue
+    /// running dry at the end of a talkspurt — continues the waveform's slope
+    /// instead of freezing it. See [`crate::conceal::decay_tail`].
+    last_slope: f32,
     stats: JitterStats,
 }
 
@@ -388,6 +394,7 @@ impl JitterBuffer {
             starved: false,
             fade_gain: if cfg.fade_frames > 0 { 0.0 } else { 1.0 },
             last_out: 0.0,
+            last_slope: 0.0,
             stats: JitterStats::default(),
         }
     }
@@ -673,8 +680,9 @@ impl JitterBuffer {
     /// Play one device buffer: up to `out.len()` frames, honest about shortfall.
     ///
     /// Until the queue has reached [`target_frames`] the buffer is *priming*:
-    /// play-out is delayed and filled with silence, which builds the jitter
-    /// margin without counting an underrun. After that, play-out is continuous
+    /// play-out is delayed — filled with the decaying tail of the last sample,
+    /// which is true silence at a stream's start — so the margin builds without
+    /// counting an underrun. After that, play-out is continuous
     /// and the depth hovers around the target because the drift ratio keeps
     /// arrivals matching the device; a buffer that cannot be filled is an
     /// underrun and is counted. Frames are dropped and counted only past the
@@ -697,7 +705,22 @@ impl JitterBuffer {
                 self.stats.stale_frames += drop as u64;
             }
             if self.queue.len() < want {
-                out.fill(0.0);
+                // Priming silence — but not a step to it. The queue may be empty
+                // because the stream is seconds from starting (last_out is zero
+                // and this is a true zero) or because a talkspurt just ended, in
+                // which case the previous sample must decay into the silence
+                // rather than cut. The mixer cannot tell this silence from a
+                // shortfall, so the device boundary would never see the hole and
+                // never conceal it.
+                decay_tail(out, self.last_out, self.last_slope);
+                if let Some(&last) = out.last() {
+                    self.last_slope = if out.len() >= 2 {
+                        last - out[out.len() - 2]
+                    } else {
+                        self.last_slope
+                    };
+                    self.last_out = last;
+                }
                 let p = Played {
                     concealed_frames: out.len(),
                     priming: true,
@@ -724,9 +747,6 @@ impl JitterBuffer {
         }
         p.real_frames = take;
         if take < out.len() {
-            for dst in out.iter_mut().skip(take) {
-                *dst = 0.0;
-            }
             p.concealed_frames = out.len() - take;
             // The device asked for a buffer and the queue could not supply it:
             // the producer is behind the consumer. One episode counts once; a
@@ -755,10 +775,34 @@ impl JitterBuffer {
                 self.fade_gain = (self.fade_gain + step).min(1.0);
             }
         }
+
+        // Fill the hole *after* the fade, from the sample that will actually be
+        // played last. A zero fill here is a step from speech to silence in one
+        // sample, and it never reaches the device boundary's concealment: the
+        // mixer sees a full buffer of zeros and cannot tell them from audio.
+        // Continue that last sample and its slope with a decaying tail instead,
+        // exactly as [`crate::conceal::BoundaryConceal`] does one stage below —
+        // from the *post-fade* value, because the fade has just moved it.
+        if take < out.len() {
+            let (base, slope) = match take {
+                0 => (self.last_out, self.last_slope),
+                1 => (out[0], self.last_slope),
+                _ => (out[take - 1], out[take - 1] - out[take - 2]),
+            };
+            decay_tail(&mut out[take..], base, slope);
+        }
         // One device block has been consumed; fold what is left into the
         // low-passed fill level the drift controller reads, and remember the
-        // last sample so the next fade starts from it.
-        self.last_out = out.get(take.saturating_sub(1)).copied().unwrap_or(0.0);
+        // last sample and step so the next fade or hole starts from where this
+        // one ended.
+        if let Some(&last) = out.last() {
+            self.last_slope = if out.len() >= 2 {
+                last - out[out.len() - 2]
+            } else {
+                self.last_slope
+            };
+            self.last_out = last;
+        }
         self.smooth_depth();
         p
     }
@@ -1195,10 +1239,10 @@ mod tests {
         for _ in 0..plays {
             b.push(*seq, *seq * 960, Duration::from_millis(*seq * 20), dc);
             *seq += 1;
-            let played = b.play(out);
-            if played.priming {
-                continue;
-            }
+            // Every emitted block is measured, priming included: since the
+            // jitter buffer conceals a hole with a decaying tail rather than
+            // zeros, a priming block after a talkspurt carries audio too.
+            let _ = b.play(out);
             for &s in out.iter() {
                 max = max.max((s - prev).abs());
                 prev = s;

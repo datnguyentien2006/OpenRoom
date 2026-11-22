@@ -41,6 +41,11 @@ tungstenite = { workspace = true }
 # the default build links no ALSA; `--features audio-device` pulls cpal and the
 # backend in `src/device.rs`. See ADR-0026.
 cpal = { workspace = true, optional = true }
+# The realtime-priority attempt in the audio callback (`sched_setscheduler` via
+# `pthread_setschedparam`). cpal exposes no hook for the callback's thread, so
+# the thread asks for itself, once; when the kernel refuses (the normal
+# unprivileged case) the refusal is reported and nothing else changes.
+libc = { version = "0.2", optional = true }
 
 # The WebRTC stack, per platform. The same implementation of ICE/DTLS/SRTP as
 # the SFU, so both ends of one offer/answer are one codebase. The crypto
@@ -61,7 +66,7 @@ str0m = { workspace = true, features = ["wincrypto"] }
 # `libasound2-dev` and a `pkg-config` that finds ALSA, which the headless build
 # machines this project measures on do not have. Turning it on adds
 # `src/device.rs`; nothing else in the crate changes.
-audio-device = ["dep:cpal"]
+audio-device = ["dep:cpal", "dep:libc"]
 
 [[example]]
 # The M2 item 2 device drill. It is the only thing in the crate that needs the

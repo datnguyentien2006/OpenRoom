@@ -22,9 +22,11 @@
 //!   that becomes seconds of delay. Past [`MAX_QUEUED_MS`] the oldest frames are
 //!   dropped and counted.
 //! - **One stream cannot silence the room.** Contributions are summed and the
-//!   sum is clamped to ±1.0, with the count of samples that hit the rail
-//!   reported, so a too-hot stream distorts its own contribution and nothing
-//!   else. Gain is per participant for exactly this reason.
+//!   sum goes through a soft limiter that is transparent below 0.9 of full
+//!   scale and approaches 1.0 asymptotically above it, with the count of
+//!   samples the limiter acted on reported. A too-hot stream is bent rather
+//!   than railed, so it cannot spray the broadband harmonics a hard clamp does,
+//!   and gain is per participant for exactly this reason.
 //!
 //! Sample rate and channel count are the *device's*. Every stream is converted
 //! once, on the way in, so [`Mixer::mix`] is a sum over preallocated queues and
@@ -35,9 +37,10 @@
 //! There is no echo canceller here, and no reference signal for one: AEC is M3
 //! and only matters once the client also *captures*. There is no resampling of
 //! the mixer's own output, because the output is already in the device's format.
-//! And there is no limiter with a release time — the rail is a clamp, which is
-//! the one choice that is audibly awful when it is wrong and audibly fine the
-//! rest of the time.
+//! And the limiter is memoryless — a soft knee, not a gain-reduction loop with
+//! an attack and a release — so it has no state to pump. The measured fault was
+//! a hard rail on a hot transient, and a static knee removes it without adding a
+//! second state machine to the device callback.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
@@ -52,6 +55,33 @@ use crate::resample::{Resampler, append_frame};
 /// stream that does is one the device cannot keep up with, and a bounded delay
 /// with a dropped syllable beats an unbounded delay that keeps growing.
 pub const MAX_QUEUED_MS: u32 = 200;
+
+/// The level below which the output limiter is transparent, as a fraction of
+/// full scale.
+pub const LIMIT_KNEE: f32 = 0.9;
+
+/// The largest `f32` below 1.0, so no output can ever reach the rail.
+const BELOW_ONE: f32 = f32::from_bits(0x3F7F_FFFF);
+
+/// The output limiter: identity at or below [`LIMIT_KNEE`], a rational shoulder
+/// `x/(1+x)` above it, C1-continuous at the knee (the slope is 1 on both sides).
+///
+/// The shoulder approaches full scale but never reaches it, and unlike `tanh` it
+/// stays strictly increasing across the whole `f32` range instead of saturating
+/// to 1.0 at a finite input — which matters because several hot streams summed
+/// can be far past anything a single stream produces. It is one division, where
+/// `tanh` is a libm call on the audio thread. A hard clamp adds broadband
+/// harmonics audible as a click on a hot transient; this bends the transient
+/// without a corner.
+fn soft_limit(v: f32) -> f32 {
+    let a = v.abs();
+    if a <= LIMIT_KNEE {
+        return v;
+    }
+    let over = (a - LIMIT_KNEE) / (1.0 - LIMIT_KNEE);
+    let shaped = LIMIT_KNEE + (1.0 - LIMIT_KNEE) * (over / (1.0 + over));
+    shaped.min(BELOW_ONE).copysign(v)
+}
 
 /// Why a stream could not be mixed, or a device buffer not filled.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -87,8 +117,10 @@ pub struct MixStats {
     /// Frames thrown away because a stream outran the device
     /// ([`MAX_QUEUED_MS`]).
     pub dropped_frames: u64,
-    /// Samples that reached the rail at ±1.0, whether from one hot stream or
-    /// from several summing past it.
+    /// Samples the soft limiter acted on: the sum was above the 0.9 knee,
+    /// whether from one hot stream or from several summing past it. Below the
+    /// knee the limiter is transparent, so a well-levelled mix leaves this at
+    /// zero.
     pub clipped_samples: u64,
 }
 
@@ -301,7 +333,7 @@ impl Mixer {
         self.streams.get(label).map(|s| s.gain)
     }
 
-    /// Fill `out` with one device buffer: the sum of every stream, clamped.
+    /// Fill `out` with one device buffer: the sum of every stream, limited.
     ///
     /// Allocates nothing, blocks on nothing. `out.len()` must be a whole number
     /// of device frames, and its length is the device's request — the mixer does
@@ -329,20 +361,17 @@ impl Mixer {
             starved += ((out.len() - take) / ch) as u64;
         }
 
-        let mut clipped = 0u64;
+        let mut limited = 0u64;
         for v in out.iter_mut() {
-            if *v > 1.0 {
-                *v = 1.0;
-                clipped += 1;
-            } else if *v < -1.0 {
-                *v = -1.0;
-                clipped += 1;
+            if v.abs() > LIMIT_KNEE {
+                limited += 1;
             }
+            *v = soft_limit(*v);
         }
 
         self.stats.frames_mixed += (out.len() / ch) as u64;
         self.stats.starved_frames += starved;
-        self.stats.clipped_samples += clipped;
+        self.stats.clipped_samples += limited;
         Ok(())
     }
 }
@@ -435,7 +464,7 @@ mod tests {
     }
 
     #[test]
-    fn overlapping_loud_streams_clip_once_and_are_counted() {
+    fn overlapping_loud_streams_are_bent_by_the_limiter_and_counted() {
         let mut mix = Mixer::new(48_000, 1).expect("mixer");
         mix.push("ann", &constant(0.8, 100)).expect("ann");
         mix.push("bo", &constant(0.8, 100)).expect("bo");
@@ -443,21 +472,54 @@ mod tests {
         let mut out = vec![0.0f32; 100];
         mix.mix(&mut out).expect("mixed");
         assert!(
-            out.iter().all(|&s| s == 1.0),
-            "1.6 must saturate, not wrap or overflow"
+            out.iter().all(|&s| s < 1.0 && s > 0.95),
+            "1.6 must be limited below full scale, not railed: {}",
+            out[0]
         );
-        assert_eq!(mix.stats().clipped_samples, 100);
+        assert_eq!(mix.stats().clipped_samples, 100, "the limiter acted");
 
-        // And a quiet pair is untouched.
+        // And a quiet pair is untouched, sample for sample.
         mix.push("ann", &constant(0.1, 100)).expect("ann");
         mix.push("bo", &constant(0.1, 100)).expect("bo");
         let mut quiet = vec![0.0f32; 100];
         mix.mix(&mut quiet).expect("mixed");
-        assert!(quiet.iter().all(|&s| (s - 0.2).abs() < 1e-6));
+        assert!(
+            quiet.iter().all(|&s| (s - 0.2).abs() < 1e-6),
+            "below the knee the limiter is identity: {}",
+            quiet[0]
+        );
         assert_eq!(
             mix.stats().clipped_samples,
             100,
-            "the quiet sum did not clip"
+            "the quiet sum did not enter the knee"
+        );
+    }
+
+    #[test]
+    fn the_limiter_is_transparent_at_the_knee_and_bounded_above_it() {
+        for &v in &[0.0f32, 0.25, 0.5, LIMIT_KNEE] {
+            assert_eq!(soft_limit(v), v, "transparent at {v}");
+            assert_eq!(soft_limit(-v), -v, "transparent at -{v}");
+        }
+        // Strictly increasing, strictly below full scale, finite, all the way
+        // to an absurd sum.
+        let mut prev = soft_limit(LIMIT_KNEE);
+        for &v in &[0.91f32, 1.0, 1.6, 10.0, 1000.0] {
+            let y = soft_limit(v);
+            assert!(y.is_finite(), "{v} -> {y}");
+            assert!(y < 1.0, "{v} must stay below full scale, got {y}");
+            assert!(y > prev, "{v} -> {y} must exceed {prev}");
+            assert_eq!(soft_limit(-v), -y, "symmetric at {v}");
+            prev = y;
+        }
+        // C1 at the knee: the slope is 1 on both sides, so a signal crossing it
+        // does not acquire a corner.
+        let h = 1e-5f32;
+        let below = (soft_limit(LIMIT_KNEE) - soft_limit(LIMIT_KNEE - h)) / h;
+        let above = (soft_limit(LIMIT_KNEE + h) - soft_limit(LIMIT_KNEE)) / h;
+        assert!(
+            (below - 1.0).abs() < 1e-2 && (above - 1.0).abs() < 1e-2,
+            "slope below {below}, above {above}"
         );
     }
 

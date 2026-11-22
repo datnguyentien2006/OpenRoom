@@ -256,6 +256,36 @@ You should hear a **steady 440 Hz tone for about two minutes**. It is one tone,
 not three, because all three publishers replay the same fixture — that is the
 fixture's design (`audio.opus`, a tone), not a bug.
 
+### 3d. What the click round changed, and what to listen for
+
+The 2026-11-22 round fixed six specific click sources. Each has a virtual-time
+test in `crates/zoom-client-media/tests/click_scenarios.rs` measured with the
+calibrated metric, so this section is about the one thing the tests cannot settle:
+whether *you* hear it.
+
+| Source | What changed | Listen for |
+|---|---|---|
+| Device underrun (a short buffer at the callback) | a decaying, slope-continuing extrapolation instead of a zero fill, then a 5 ms fade back in (`conceal.rs`) | the **first syllable after a hiccup**: no pop before it, no click into it |
+| A talkspurt ending (the jitter queue runs dry) | the same decaying tail instead of zeros (`jitter.rs`) | the **end** of each burst: it should die away, not cut |
+| Lost packets | Opus PLC for short losses, already present; its tail now meets real data | a syllable lost mid-word should smear, not click |
+| Resync / catch-up | a crossfade of at least 5 ms | a buffer change should be inaudible; a click means it is not |
+| A hot mix | a soft knee at 0.9 FS instead of a hard ±1.0 clamp (`mixer.rs`) | a loud moment should **bend**, not rasp |
+| Integer device formats | TPDF dither at one LSB on conversion | a quiet decaying tail should fade to hiss, not to a buzz |
+
+To put a number beside what you hear, record the sink monitor as in 3a and run the
+speech-valid metric on the WAV:
+
+```bash
+python3 scripts/audio-crackle-metric.py /path/to/ear-XXXX.wav
+# events, events/min and peak step; compare with docs/perf/raw/ear-results-2026-11-22.md
+```
+
+The success bound the operator set is: the new default recording's event count is
+**no higher than the Test-1 clean default** in that file (15,133 events over
+330 s), with the margin stated. The metric is relative to the local envelope, so
+compare counts only between runs with the same 10 s-burst speech; the ear decides
+the cross-round judgement.
+
 ## 4. What to report back
 
 Copy this and fill it in. The failures and the "felt wrong" lines are worth more

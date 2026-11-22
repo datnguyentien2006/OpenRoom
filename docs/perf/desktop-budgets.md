@@ -1348,8 +1348,10 @@ they are the **same 8 events**, 2.0 s apart to the millisecond (the script's own
 else: one **end-of-playback gap** (t = 902 s, the monitor still capturing after
 `paplay` returned) and one **start click** (49.7 % FS at t = 2.0 s, the `paplay`
 open transient). So the detector reads **≈34/h on this 20-tone mix by itself** —
-its `--selftest` negative control is a *short* render (0 events) and does not see
-the mix's slow deep envelope nulls, which a 15-minute render does. Any 20-tone-mix
+its `--selftest` negative control used to be a *short* render (0 events) that did
+not see the mix's slow deep envelope nulls; it now asserts only the mix's
+step/click test and reports the gap count over a 90 s render, so the floor is
+measured rather than hidden. Any 20-tone-mix
 number carries a **≈34/h false-positive floor**, and the constant-tone control
 (≈0/h, 6A.a) still stands: **the sink path is clean.** Source:
 `raw/sink-mix-control-2026-11-22.txt`.

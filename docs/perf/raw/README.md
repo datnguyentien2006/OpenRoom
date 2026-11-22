@@ -129,6 +129,30 @@ capture-vs-marker phase offset, which the run cannot know.
 Analysis: [`../desktop-budgets.md`](../desktop-budgets.md#the-real-run-this-host)
 and [`../m2-closure.md`](../m2-closure.md) §3.
 
+## The click round (2026-11-22): `ear-results-*`, `audio-clickfix-*`, `audio-latency-{clickfix,baseline,fixed40,baseline40}-*`
+
+The operator's crackle round. The six labelled ear captures gave the metric its
+calibration ([`../audio-listening-checklist.md`](../audio-listening-checklist.md)
+§3d); the fixes in `crates/zoom-client-media` are proven by the virtual-time
+scenarios in `crates/zoom-client-media/tests/click_scenarios.rs`, and these runs
+put the same speech through the **real** path to check it is not grossly
+clicking. The WAVs stay in `zr-ear/` (gitignored).
+
+| File | What it is |
+|---|---|
+| `ear-results-2026-11-22.md` | **The six labelled ear results** (operator, by ear) and the calibrated metric on them: T1 default 15,133 events (clean), T1 40/60 ms 21,170/20,985; T2 default 10,709 (loudest), 40/60 ms 5,609/3,666. Orderings hold at 1.39× and 1.53×. |
+| `audio-clickfix-2026-11-22.md` | **The click-round write-up.** The four live runs below, the counters, and the honest reading: the defect did not reproduce on this host; the metric does not separate the two builds; the literal bound (fixed default ≤ T1 clean default) is met 3.7× but is confounded by the smoother replayed input. |
+| `audio-latency-clickfix-*.txt` | Fixed build, shipped default: peak step **6.3 % FS**, click test PASS, 0 resyncs. |
+| `audio-latency-clickfix2-*.txt` | Fixed build, shipped default, second run: peak step **6.3 % FS**, PASS — the reproducibility repeat. |
+| `audio-latency-baseline-*.txt` | `HEAD` (`3edae3b`, no fixes) built in a worktree, shipped default: peak step 6.2 % FS, PASS. |
+| `audio-latency-fixed40-*.txt` | Fixed build, `PULSE_LATENCY_MSEC=40`: peak step 15.6 % FS, PASS. This is where the realtime line first appears: `policy 0 priority 0 (realtime refused with errno 1)`. |
+| `audio-latency-baseline40-*.txt` | Baseline build, `PULSE_LATENCY_MSEC=40`: peak step 6.2 % FS, PASS. |
+
+The `verdict: FAIL` line inside each of the five is the **marker-train** verdict;
+a speech file carries no marker train, so it is not a crackle verdict. The
+crackle numbers are the `click test` line and the write-up's table — the Test-1
+defect was a 74.3 % FS step, which none of these reached.
+
 ## The sweep rows (M2): `audio-sweep-*`
 
 `audio-sweep-<stamp>.txt` is one full sweep of `scripts/audio-latency-sweep.sh`: the
