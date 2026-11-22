@@ -80,7 +80,10 @@ anything about the fix.
 `crates/zoom-client-media/tests/click_scenarios.rs` — seven virtual-time runs of
 the real `Mixer`, jitter buffer and `BoundaryConceal`, measured with the same
 metric: each concealed case is **0 events**, and the same case with the old zero
-fill is **> 0**, so the zero is not vacuous. That is the proof that the six
+fill is **> 0**, so the zero is not vacuous. Alongside them, the per-mechanism
+unit tests in `conceal.rs`, `jitter.rs`, `mixer.rs` and `callback.rs` pin each
+fix individually (the soft knee's transparency at 0.9 FS, the dither's one-LSB
+bound, the whole-frame chunk arithmetic). That is the proof that the six
 mechanisms work; this live run is the check that they do not break the real path
 (the peak step above) and the record of the counters.
 

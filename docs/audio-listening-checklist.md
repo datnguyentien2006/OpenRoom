@@ -259,9 +259,11 @@ fixture's design (`audio.opus`, a tone), not a bug.
 ### 3d. What the click round changed, and what to listen for
 
 The 2026-11-22 round fixed six specific click sources. Each has a virtual-time
-test in `crates/zoom-client-media/tests/click_scenarios.rs` measured with the
-calibrated metric, so this section is about the one thing the tests cannot settle:
-whether *you* hear it.
+test measured with the calibrated metric — the seven cross-stage scenarios in
+`crates/zoom-client-media/tests/click_scenarios.rs`, plus the per-mechanism unit
+tests in `conceal.rs`, `jitter.rs`, `mixer.rs` and `callback.rs` (the last being
+the device callback's TPDF dither and whole-frame chunk arithmetic) — so this
+section is about the one thing the tests cannot settle: whether *you* hear it.
 
 | Source | What changed | Listen for |
 |---|---|---|
@@ -270,7 +272,7 @@ whether *you* hear it.
 | Lost packets | Opus PLC for short losses, already present; its tail now meets real data | a syllable lost mid-word should smear, not click |
 | Resync / catch-up | a crossfade of at least 5 ms | a buffer change should be inaudible; a click means it is not |
 | A hot mix | a soft knee at 0.9 FS instead of a hard ±1.0 clamp (`mixer.rs`) | a loud moment should **bend**, not rasp |
-| Integer device formats | TPDF dither at one LSB on conversion | a quiet decaying tail should fade to hiss, not to a buzz |
+| Integer device formats | TPDF dither at one LSB on conversion (`callback.rs`) | a quiet decaying tail should fade to hiss, not to a buzz |
 
 To put a number beside what you hear, record the sink monitor as in 3a and run the
 speech-valid metric on the WAV:

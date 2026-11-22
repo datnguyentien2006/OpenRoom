@@ -48,6 +48,7 @@
 //! `docs/desktop-rust-inventory.md` with its licence before it is linked.
 
 pub mod audio;
+pub mod callback;
 pub mod capture;
 pub mod conceal;
 pub mod decode;
