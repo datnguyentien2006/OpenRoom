@@ -328,10 +328,22 @@ mod tests {
     /// deadline jittered by ±`jitter_ms` and the clock drifting by `drift_ppm`.
     /// Returns the pacer's counters after `minutes` of virtual time, driven by a
     /// 1 ms loop (the network-driven receive loop is faster than the device).
-    fn device_sim(rate: u32, block_frames: usize, cap_blocks: usize, pull_ms: u64,
-                  jitter_ms: u64, drift_ppm: i64, minutes: u64) -> PaceStats {
+    fn device_sim(
+        rate: u32,
+        block_frames: usize,
+        cap_blocks: usize,
+        pull_ms: u64,
+        jitter_ms: u64,
+        drift_ppm: i64,
+        minutes: u64,
+    ) -> PaceStats {
         let t0 = Instant::now();
-        let cfg = PaceConfig { rate, block_frames, prefill_blocks: 2, cap_blocks };
+        let cfg = PaceConfig {
+            rate,
+            block_frames,
+            prefill_blocks: 2,
+            cap_blocks,
+        };
         let cap_frames = cfg.cap_frames() as u64;
         let mut pacer = AudioPacer::new(t0, cfg);
         let block_frames = block_frames as u64;
@@ -343,8 +355,7 @@ mod tests {
             let span = jitter_ms * 1_000_000;
             (((rng >> 33) as i64) % (2 * span as i64 + 1)) - span as i64
         };
-        let period_ns = (pull_ms as i128 * 1_000_000 * (1_000_000 + drift_ppm as i128))
-            / 1_000_000;
+        let period_ns = (pull_ms as i128 * 1_000_000 * (1_000_000 + drift_ppm as i128)) / 1_000_000;
         let mut queued: u64 = 0;
         let mut next_pull = t0 + Duration::from_nanos(period_ns as u64);
         let end = t0 + Duration::from_secs(minutes * 60);
