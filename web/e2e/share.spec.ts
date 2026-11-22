@@ -202,5 +202,93 @@ test("the signalling socket offers zr.v1 and the credential, and the server answ
   }
 });
 
+test("the passcode is masked by default, can be revealed, and can be generated", async ({ browser }) => {
+  const ctx = await browser.newContext();
+  const page = await ctx.newPage();
+  try {
+    await h.signIn(page, "Mask Host");
+
+    // The create form masks the passcode and offers a reveal toggle.
+    await expect(page.locator("#f-passcode")).toHaveAttribute("type", "password");
+    await page.click("#b-pass-gen");
+    const generated = await page.inputValue("#f-passcode");
+    expect(generated, "the generator makes a read-aloud passcode").toMatch(/^[a-z0-9]+-[a-z0-9]+-[a-z0-9]+$/);
+    expect(generated.length, "at least the passcode minimum").toBeGreaterThanOrEqual(8);
+    await page.click("#b-pass-gen");
+    expect(await page.inputValue("#f-passcode"), "two generations differ").not.toBe(generated);
+
+    await page.click("#b-pass-reveal");
+    await expect(page.locator("#f-passcode")).toHaveAttribute("type", "text");
+    await page.click("#b-pass-reveal");
+    await expect(page.locator("#f-passcode")).toHaveAttribute("type", "password");
+
+    // On the share screen the passcode starts masked; Show puts it on screen.
+    const room = `Mask-${h.accountId("sync")}#2026`;
+    await page.fill("#f-new-room", room);
+    await page.fill("#f-passcode", "Room-Pass-1");
+    await page.click("#b-create");
+    await expect(page.locator("#view-share")).toBeVisible();
+    expect(await page.textContent("#share-pass"), "the passcode is not on screen by default").not.toContain(
+      "Room-Pass-1",
+    );
+    await page.click("#b-pass-show");
+    await expect(page.locator("#share-pass")).toHaveText("Room-Pass-1");
+    await expect(page.locator("#b-pass-show")).toHaveAttribute("aria-pressed", "true");
+  } finally {
+    await ctx.close();
+  }
+});
+
+test("copy falls back to a legacy execCommand when the clipboard API is absent", async ({ browser }) => {
+  const ctx = await browser.newContext();
+  // No `navigator.clipboard` (the insecure-context / old-browser case), so the
+  // only way the copy can succeed is the hidden-textarea fallback.
+  await ctx.addInitScript(() => {
+    (window as unknown as { __copyCalls: number }).__copyCalls = 0;
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: undefined });
+    document.execCommand = ((command: string) => {
+      if (command === "copy") (window as unknown as { __copyCalls: number }).__copyCalls += 1;
+      return true;
+    }) as typeof document.execCommand;
+  });
+  const page = await ctx.newPage();
+  try {
+    await h.signIn(page, "Copy Host");
+    await page.fill("#f-new-room", `Copy-${h.accountId("sync")}#2026`);
+    await page.fill("#f-passcode", "Pass#99");
+    await page.click("#b-create");
+    await expect(page.locator("#view-share")).toBeVisible();
+    await page.click("#b-copy-link");
+    const calls = await page.evaluate(() => (window as unknown as { __copyCalls: number }).__copyCalls);
+    expect(calls, "the fallback path ran").toBeGreaterThanOrEqual(1);
+  } finally {
+    await ctx.close();
+  }
+});
+
+test("the share screen warns that anyone with the code can join and that a loopback link is local-only", async ({
+  browser,
+}) => {
+  const ctx = await browser.newContext({ locale: "en-US" });
+  const page = await ctx.newPage();
+  try {
+    await h.signIn(page, "Warn Host");
+    await page.fill("#f-new-room", `Warn-${h.accountId("sync")}#2026`);
+    await page.fill("#f-passcode", "Pass#99");
+    await page.click("#b-create");
+    await expect(page.locator("#view-share")).toBeVisible();
+
+    await expect(page.locator("#share-qr-warn")).toBeVisible();
+    await expect(page.locator("#share-qr-warn")).toContainText("Anyone who sees this code can join");
+
+    // The gate serves from http://localhost:8080, so no other device can open
+    // the link and the screen has to say so.
+    await expect(page.locator("#share-unreachable")).toBeVisible();
+    await expect(page.locator("#share-unreachable")).toContainText("only this computer");
+  } finally {
+    await ctx.close();
+  }
+});
+
 
 

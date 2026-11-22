@@ -43,6 +43,10 @@ export type Mode = {
   auth_mode: AuthMode;
   room_id: RoomIdRules;
   display_name_max: number;
+  /** Media host candidates the server advertises (diagnostic; not needed to connect). */
+  media_advertise: string[];
+  /** Public page URL for invitation links, or null to use the address bar. */
+  public_base_url: string | null;
 };
 
 /** The account, in accounts mode only. */
@@ -83,8 +87,19 @@ export async function api<T>(path: string, body?: unknown, token?: string): Prom
  * product on a sign-in form that could not work.
  */
 export async function fetchMode(): Promise<Mode> {
-  return api<Mode>("/api/mode");
+  const mode = await api<Mode>("/api/mode");
+  // A deployment can pin the page URL its invitation links must use — the LAN
+  // address — even when this browser opened the page on localhost.
+  publicBaseUrl = mode.public_base_url?.trim() || null;
+  return mode;
 }
+
+/** The configured public page URL for invitation links, or null. */
+export function getPublicBaseUrl(): string | null {
+  return publicBaseUrl;
+}
+
+let publicBaseUrl: string | null = null;
 
 /** The signed-in account, or null when there is no valid session. */
 export async function fetchMe(): Promise<Me | null> {

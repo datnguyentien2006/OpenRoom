@@ -89,6 +89,8 @@ async fn mode(State(app): State<AppShared>) -> Json<Mode> {
             require_all_classes: app.room_id_policy.require_all_classes,
         },
         display_name_max: 64,
+        media_advertise: app.media_advertise.clone(),
+        public_base_url: app.public_base_url.clone(),
     })
 }
 

@@ -347,6 +347,25 @@ select {
   color: var(--text);
 }
 
+/* -- notices: static inline warnings (the share screen) ---------------------- */
+
+.notice {
+  display: flex;
+  gap: var(--sp-2);
+  align-items: flex-start;
+  margin: var(--sp-3) 0 0;
+  padding: var(--sp-2) var(--sp-3);
+  border-radius: var(--radius-sm);
+  font-size: 0.82rem;
+  line-height: 1.45;
+  text-align: left;
+}
+
+.notice.warn {
+  background: var(--warn-soft);
+  color: var(--warn);
+}
+
 /* -- panels ----------------------------------------------------------------- */
 
 .panel {

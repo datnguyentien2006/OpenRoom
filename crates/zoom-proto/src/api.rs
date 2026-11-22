@@ -19,6 +19,14 @@ pub struct Mode {
     /// The domain's `DisplayName` cap, so a form can refuse what the server
     /// would refuse instead of round-tripping to be told.
     pub display_name_max: usize,
+    /// The media host candidates this deployment hands out in SDP answers
+    /// (`http.advertise`). Read-only information for a client or a diagnostic
+    /// tool that wants to see where media will be offered; the client does not
+    /// need it to connect.
+    pub media_advertise: Vec<String>,
+    /// The public page URL the invitation link is built on (`http.public_base_url`),
+    /// or `null` to use the browser's own address bar.
+    pub public_base_url: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]

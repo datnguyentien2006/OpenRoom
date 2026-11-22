@@ -720,6 +720,14 @@
   color: var(--text);
 }
 
+/* The two affordances a field header can carry (generate, reveal), kept off the
+   input so the passcode box stays full width. */
+.field-actions {
+  display: inline-flex;
+  align-items: baseline;
+  gap: var(--sp-3);
+}
+
 .link-btn {
   border: none;
   background: none;

@@ -72,6 +72,14 @@ pub struct App {
     pub hub: Hub,
     pub media: MediaHandle,
     pub web_dir: PathBuf,
+    /// The media host candidates `http.advertise` lists, most-preferred first.
+    /// Reported by `GET /api/mode` for diagnostics; the client does not need it
+    /// to connect.
+    pub media_advertise: Vec<String>,
+    /// The public page URL the invitation link is built on, when the deployment
+    /// sets `http.public_base_url`. `None` = build the link from the browser's
+    /// own address bar.
+    pub public_base_url: Option<String>,
     /// Whether the account endpoints and account-gated room creation exist.
     pub auth_mode: AuthMode,
     /// What a host may type as a room ID.
