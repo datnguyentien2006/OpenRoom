@@ -20,13 +20,17 @@ fn mode_is_what_the_shell_reads() {
             require_all_classes: true,
         },
         display_name_max: 64,
+        media_advertise: vec!["192.168.1.20:7000".into(), "127.0.0.1:7000".into()],
+        public_base_url: Some("https://192.168.1.20:8443/".into()),
     };
     assert_eq!(
         serde_json::to_value(&m).unwrap(),
         json!({
             "auth_mode": "anonymous",
             "room_id": { "min_len": 6, "max_len": 32, "require_all_classes": true },
-            "display_name_max": 64
+            "display_name_max": 64,
+            "media_advertise": ["192.168.1.20:7000", "127.0.0.1:7000"],
+            "public_base_url": "https://192.168.1.20:8443/"
         })
     );
 }

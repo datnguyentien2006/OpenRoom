@@ -1,9 +1,13 @@
 # Second device on the LAN — options and trade-offs (Phase 1, item 2)
 
-**Status: BLOCKED.** No option can be executed from this session without one of
-three things only you can give: approval to edit `%USERPROFILE%\.wslconfig`,
-elevation for a firewall rule, or the MSVC toolchain you deferred. Nothing was
-changed. Details below so the decision is yours, not a guess.
+**Status: PREPARED — Option A chosen.** The operator chose Option A (WSL
+mirrored networking). The scripts and documentation are written and committed
+(`scripts/lan-setup.ps1`, `scripts/lan-revert.ps1`, `scripts/lan-verify.ps1`,
+`scripts/dev-cert.ps1`, [`lan-setup-howto.md`](lan-setup-howto.md)); the elevated
+steps are the operator's to run. **Nothing has been applied to this machine
+yet**, and no phone test has been run. The trial protocol (gates under mirrored
+mode, then the phone checklist) runs only after the operator sends
+"LAN applied".
 
 ## What the machine actually looks like (measured)
 
@@ -28,7 +32,7 @@ Two facts follow, and they are the whole problem:
 
 ## The options
 
-### A. WSL mirrored networking (`networkingMode=mirrored`) — recommended for a dev test
+### A. WSL mirrored networking (`networkingMode=mirrored`) — chosen
 
 Add to `%USERPROFILE%\.wslconfig`:
 
@@ -42,13 +46,18 @@ then `wsl --shutdown` (this kills every running WSL process, including the
 build tree's open handles — the next build re-opens them).
 
 - **Fixes both planes:** TCP 8443/8080 *and* UDP 7000, because WSL then shares
-  the host's interfaces; `advertise` becomes `192.168.100.189:7000`.
+  the host's interfaces; `advertise` becomes the host's LAN address.
 - **Still needs** an inbound allow rule for TCP 8443 + UDP 7000 (admin, one
-  time) — the firewall profile blocks inbound by default here.
+  time) — plus TCP 8080 for the Android-Chrome quick path. The firewall profile
+  blocks inbound by default here.
+- **Implemented as scripts:** `scripts/lan-setup.ps1` (idempotent, `-WhatIf`)
+  writes the `.wslconfig` line, the narrow rules on **both** the Windows and
+  Hyper-V firewalls, and a git-ignored `zoomd.local.toml`. `scripts/dev-cert.ps1`
+  adds the LAN address to the dev leaf's SAN. `scripts/lan-revert.ps1` undoes it.
 - **Risks on this box:** VMware's `VMnet1`/`VMnet8` adapters are present and
   mirrored mode has a history of misbehaving alongside third-party virtual
   adapters. If it breaks, it breaks networking, not just the app.
-- **Not run:** needs your approval (you asked to be asked) and it restarts WSL.
+- **Not run:** needs elevation and your `wsl --shutdown`.
 
 ### B. `netsh interface portproxy` — insufficient
 
@@ -83,14 +92,13 @@ A small relay binding `192.168.100.189:7000` and forwarding to
 
 ## What would unblock it
 
-Pick one and I will do it:
+**Chosen: A.** The scripts and docs are in place; the operator runs the elevated
+parts (`lan-setup.ps1`, `dev-cert.ps1`, `wsl --shutdown`) and then the trial
+protocol. See [`lan-setup-howto.md`](lan-setup-howto.md).
 
-1. **A** — you approve the two-line `.wslconfig` change; I make it, restart WSL,
-   add the firewall rules (needs an elevated prompt from you), re-run gates 1–3
-   with `advertise` set to the LAN address, and report.
-2. **C** — you un-defer VS Build Tools; I build the native binary, run it, and
-   the LAN test becomes the packaging test.
-3. **B** — accept a TCP-only reachability demo, explicitly *not* a call.
-
-Until then this item is **BLOCKED**, and the Phase-1 claim stays: two
-participants on **this** machine, real browsers, real encoders.
+The LAN address is no longer a constant anywhere: `lan-setup.ps1` detects it
+from the interface with the default route (today that is the phone-hotspot
+Wi-Fi, `172.20.10.3/28`), writes it into the git-ignored `zoomd.local.toml`, and
+`dev-cert.ps1` adds it to the certificate. **B** (TCP-only) and **D** (a
+hand-rolled relay) remain rejected for the reasons above. **C** stays the
+production path, deferred with MSVC.

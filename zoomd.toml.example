@@ -10,11 +10,18 @@ accounts = "memory"
 [http]
 listen = "0.0.0.0:8080"
 web_dir = "web/dist"
-# The address handed to browsers inside SDP answers — ICE candidates must
+# The address(es) handed to browsers inside SDP answers — ICE candidates must
 # point where the browser can reach the media socket.
 # Dev (WSL2): your eth0 address, e.g. "172.27.144.1:7000".
 # Production: the server's public address.
+# A list advertises several host candidates, most-preferred first. A LAN setup
+# lists the LAN IP for the phone and 127.0.0.1 for a browser on this machine:
+#   advertise = ["192.168.1.20:7000", "127.0.0.1:7000"]
 advertise = "127.0.0.1:7000"
+# The public page URL the invitation link (and its QR) is built on. Optional;
+# absent = the browser builds the link from its own address bar. Set it when the
+# page is opened on localhost but the link must open on the LAN, e.g.
+# public_base_url = "https://192.168.1.20:8443/"
 
 [auth]
 session_ttl_secs = 86400

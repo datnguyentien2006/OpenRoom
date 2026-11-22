@@ -33,7 +33,28 @@ export function initWelcome(deps: WelcomeDeps): void {
     byId<HTMLInputElement>("f-new-room").value = randomRoomId();
     setError("welcome-error", null);
   });
-  document.addEventListener("zr:lang", paintHint);
+  byId("b-pass-gen").addEventListener("click", () => {
+    byId<HTMLInputElement>("f-passcode").value = randomPasscode();
+    setError("welcome-error", null);
+  });
+  byId("b-pass-reveal").addEventListener("click", () => {
+    const input = byId<HTMLInputElement>("f-passcode");
+    input.type = input.type === "password" ? "text" : "password";
+    paintPassReveal();
+  });
+  paintPassReveal();
+  document.addEventListener("zr:lang", () => {
+    paintHint();
+    paintPassReveal();
+  });
+}
+
+/** Keep the passcode reveal control's label and pressed state in step. */
+function paintPassReveal(): void {
+  const hidden = byId<HTMLInputElement>("f-passcode").type === "password";
+  const button = byId("b-pass-reveal");
+  button.textContent = t(hidden ? "welcome.showPass" : "welcome.hidePass");
+  button.setAttribute("aria-pressed", hidden ? "false" : "true");
 }
 
 function paintHint(): void {
@@ -146,6 +167,11 @@ function randomRoomId(): string {
   const words = ["Rust", "Sync", "Node", "Huddle", "Meet", "Relay"];
   const symbols = ["#", "!", "@", "%", "^", "&"];
   return `${pick(words)}-${block(4)}${pick(symbols)}${block(3)}`;
+}
+
+/** A passcode the host can read aloud: three groups, all from the CSPRNG. */
+function randomPasscode(): string {
+  return [block(4), block(4), block(4)].join("-");
 }
 
 function block(length: number): string {

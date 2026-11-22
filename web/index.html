@@ -75,11 +75,17 @@
                  data-i18n-placeholder="welcome.roomIdPlaceholder" placeholder="Rust-Sync#2026">
           <p id="room-hint" class="hint"></p>
         </div>
-        <label class="field" for="f-passcode">
-          <span data-i18n="welcome.passcode"></span>
-          <input id="f-passcode" name="passcode" type="text" autocomplete="off"
+        <div class="field">
+          <div class="field-head">
+            <label for="f-passcode" data-i18n="welcome.passcode"></label>
+            <span class="field-actions">
+              <button type="button" id="b-pass-gen" class="link-btn" data-i18n="welcome.generate"></button>
+              <button type="button" id="b-pass-reveal" class="link-btn" aria-pressed="false"></button>
+            </span>
+          </div>
+          <input id="f-passcode" name="passcode" type="password" autocomplete="off"
                  data-i18n-placeholder="welcome.passcodePlaceholder" placeholder="optional">
-        </label>
+        </div>
         <button type="submit" id="b-create" class="btn" data-i18n="welcome.create.button"></button>
       </form>
 
@@ -111,6 +117,7 @@
       <p class="eyebrow" data-i18n="share.eyebrow"></p>
       <h1 id="share-title" tabindex="-1" data-i18n="share.title"></h1>
       <p class="muted" data-i18n="share.subtitle"></p>
+      <p id="share-unreachable" class="notice warn" hidden data-i18n="share.unreachable"></p>
     </div>
 
     <div class="portal-grid">
@@ -127,6 +134,7 @@
           <span class="info-label" data-i18n="share.passcode"></span>
           <div class="info-row">
             <code id="share-pass"></code>
+            <button type="button" id="b-pass-show" class="btn btn-ghost" aria-pressed="false"></button>
             <button type="button" id="b-copy-pass" class="btn btn-ghost" data-i18n="share.copy"></button>
           </div>
         </div>
@@ -153,6 +161,7 @@
           <canvas id="share-qr" role="img" data-i18n-aria-label="share.qr.alt"></canvas>
         </div>
         <p class="hint" data-i18n="share.qr.note"></p>
+        <p id="share-qr-warn" class="notice warn" data-i18n="share.qr.warn"></p>
         <div class="row">
           <button type="button" id="b-qr-download" class="btn btn-ghost" data-i18n="share.qr.download"></button>
           <button type="button" id="b-qr-print" class="btn btn-ghost" data-i18n="share.qr.print"></button>

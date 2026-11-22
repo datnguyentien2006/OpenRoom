@@ -579,7 +579,12 @@ fn pct_us(sorted_ns: &[u64], p: f64) -> f64 {
 
 pub struct Sfu {
     socket: Arc<std::net::UdpSocket>,
-    advertise: SocketAddr,
+    /// Host candidates this SFU hands out in SDP answers, most-preferred first.
+    /// One address is the normal case; a LAN deployment lists the LAN IP and
+    /// `127.0.0.1` so a phone and a same-machine browser each get an address
+    /// they can reach (docs/network/lan-setup-howto.md). Never empty: `new`
+    /// refuses an empty list.
+    advertises: Vec<SocketAddr>,
     clients: Vec<Client>,
     /// Source address -> client id. Each synthetic peer and each browser uses
     /// its own UDP socket, so this is a stable key and keeps the per-datagram
@@ -637,10 +642,14 @@ pub struct Sfu {
 }
 
 impl Sfu {
-    pub fn new(socket: Arc<std::net::UdpSocket>, advertise: SocketAddr, cfg: Config) -> Self {
+    pub fn new(socket: Arc<std::net::UdpSocket>, advertises: Vec<SocketAddr>, cfg: Config) -> Self {
+        assert!(
+            !advertises.is_empty(),
+            "an SFU needs at least one advertise address to put in SDP answers"
+        );
         Self {
             socket,
-            advertise,
+            advertises,
             clients: Vec::new(),
             by_addr: HashMap::new(),
             cfg,
@@ -684,6 +693,14 @@ impl Sfu {
             audio_gated: HashSet::new(),
             muted_audio_drops: 0,
         }
+    }
+
+    /// The address reported to str0m as the packet's destination. The first
+    /// candidate is used: a datagram arrives on the one socket whichever local
+    /// address the sender aimed at, and str0m needs a destination that matches
+    /// a configured local candidate to route the input.
+    fn primary(&self) -> SocketAddr {
+        self.advertises[0]
     }
 
     pub fn note_loop(&mut self, iter_ns: u64, batch: usize) {
@@ -753,9 +770,11 @@ impl Sfu {
         }
 
         let mut rtc = self.build_rtc(role);
-        let cand = Candidate::host(self.advertise, "udp")
-            .map_err(|e| format!("bad advertise addr {:?}: {e}", self.advertise))?;
-        rtc.add_local_candidate(cand);
+        for addr in &self.advertises {
+            let cand = Candidate::host(*addr, "udp")
+                .map_err(|e| format!("bad advertise addr {addr:?}: {e}"))?;
+            rtc.add_local_candidate(cand);
+        }
         let answer = rtc
             .sdp_api()
             .accept_offer(offer)
@@ -1000,7 +1019,7 @@ impl Sfu {
                     Receive {
                         proto: Protocol::Udp,
                         source,
-                        destination: self.advertise,
+                        destination: self.primary(),
                         contents,
                     },
                 );
@@ -1030,7 +1049,7 @@ impl Sfu {
             Receive {
                 proto: Protocol::Udp,
                 source,
-                destination: self.advertise,
+                destination: self.primary(),
                 contents,
             },
         );
@@ -2023,6 +2042,24 @@ impl MediaHandle {
 /// WSL2 dev setup, the WSL eth0 address (see docs/adr/0011, second-device
 /// notes); in production, the server's public address.
 pub fn spawn(advertise: SocketAddr, port: u16, cfg: Config) -> std::io::Result<MediaHandle> {
+    spawn_multi(vec![advertise], port, cfg)
+}
+
+/// Like [`spawn`], but advertises several host candidates, most-preferred
+/// first. A LAN deployment lists the LAN IP and `127.0.0.1` so a phone and a
+/// same-machine browser each get an address they can reach. An empty list is
+/// refused: an answer with no candidate can never connect.
+pub fn spawn_multi(
+    advertises: Vec<SocketAddr>,
+    port: u16,
+    cfg: Config,
+) -> std::io::Result<MediaHandle> {
+    if advertises.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "at least one advertise address is required",
+        ));
+    }
     // Large socket buffers: without them the limit is the kernel's 200 KB
     // default, not the SFU (S5, socket-drops).
     let s = socket2::Socket::new(
@@ -2036,7 +2073,7 @@ pub fn spawn(advertise: SocketAddr, port: u16, cfg: Config) -> std::io::Result<M
     s.bind(&SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), port).into())?;
     let sock = Arc::new(std::net::UdpSocket::from(s));
 
-    let sfu = Sfu::new(sock.clone(), advertise, cfg);
+    let sfu = Sfu::new(sock.clone(), advertises, cfg);
     let stats: Arc<Mutex<Stats>> = Arc::new(Mutex::new(Stats::default()));
     let (tx, rx) = std::sync::mpsc::channel::<MediaJob>();
 
@@ -2173,7 +2210,7 @@ mod tests {
         str0m::crypto::from_feature_flags().install_process_default();
         let sock = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind loopback");
         let addr = sock.local_addr().expect("local");
-        Sfu::new(Arc::new(sock), addr, Config::default())
+        Sfu::new(Arc::new(sock), vec![addr], Config::default())
     }
 
     #[test]

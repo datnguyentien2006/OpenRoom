@@ -181,9 +181,17 @@ struct HttpCfg {
     listen: String,
     /// Directory the built TS shell is served from.
     web_dir: String,
-    /// The address handed to browsers in SDP answers. Dev: the WSL eth0
-    /// address; prod: the public address (ADR-0011).
-    advertise: String,
+    /// The address(es) handed to browsers in SDP answers. One string, or a list
+    /// to advertise several host candidates (the LAN IP for a phone plus
+    /// `127.0.0.1` for a same-machine browser). Dev: the WSL eth0 address;
+    /// prod: the public address (ADR-0011).
+    #[serde(deserialize_with = "one_or_many_addr")]
+    advertise: Vec<String>,
+    /// The public page URL the invitation link (and its QR) is built on. Absent
+    /// = the browser builds the link from its own address bar, which is wrong
+    /// when the page is opened on `localhost` but the link must open on the LAN.
+    #[serde(default)]
+    public_base_url: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -247,11 +255,15 @@ async fn serve(cfg: FileConfig) -> Result<(), String> {
         .listen
         .parse()
         .map_err(|e| format!("http.listen: {e}"))?;
-    let advertise: SocketAddr = cfg
+    let advertise: Vec<SocketAddr> = cfg
         .http
         .advertise
-        .parse()
-        .map_err(|e| format!("http.advertise: {e}"))?;
+        .iter()
+        .map(|a| a.parse().map_err(|e| format!("http.advertise {a:?}: {e}")))
+        .collect::<Result<Vec<_>, _>>()?;
+    if advertise.is_empty() {
+        return Err("http.advertise must name at least one address".to_string());
+    }
     let web_dir = std::path::PathBuf::from(&cfg.http.web_dir);
     if !web_dir.is_dir() {
         return Err(format!(
@@ -314,7 +326,7 @@ async fn serve(cfg: FileConfig) -> Result<(), String> {
     if let Some(v) = cfg.media.parse_errors_per_minute {
         media_cfg.parse_error_limit = v;
     }
-    let media = zoom_media::spawn(advertise, cfg.media.port, media_cfg)
+    let media = zoom_media::spawn_multi(advertise, cfg.media.port, media_cfg)
         .map_err(|e| format!("media bind :{}: {e}", cfg.media.port))?;
 
     // Room state: the store decides whether a restart resumes the same
@@ -354,6 +366,8 @@ async fn serve(cfg: FileConfig) -> Result<(), String> {
         hub: Hub::new(),
         media,
         web_dir,
+        media_advertise: cfg.http.advertise.clone(),
+        public_base_url: cfg.http.public_base_url.clone(),
         auth_mode: zoom_http::AuthMode::parse(&cfg.meetings.auth_mode)
             .map_err(|e| format!("meetings.auth_mode: {e}"))?,
         room_id_policy: cfg
@@ -430,6 +444,26 @@ async fn serve(cfg: FileConfig) -> Result<(), String> {
     Ok(())
 }
 
+/// Accept `advertise = "host:port"` (one address) or
+/// `advertise = ["host:port", ...]` (several host candidates), so the shipped
+/// example keeps its single address while a LAN deployment can list the LAN IP
+/// and `127.0.0.1` together.
+fn one_or_many_addr<'de, D>(de: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum OneOrMany {
+        One(String),
+        Many(Vec<String>),
+    }
+    Ok(match OneOrMany::deserialize(de)? {
+        OneOrMany::One(one) => vec![one],
+        OneOrMany::Many(many) => many,
+    })
+}
+
 fn auth_config(c: &AuthCfg) -> AuthConfig {
     AuthConfig {
         session_ttl: Duration::from_secs(c.session_ttl_secs),
@@ -492,6 +526,8 @@ mod config_tests {
         let raw = include_str!("../../../zoomd.toml.example");
         let cfg: FileConfig = toml::from_str(raw).expect("zoomd.toml.example must parse");
         assert_eq!(cfg.meetings.auth_mode, "anonymous");
+        assert_eq!(cfg.http.advertise, vec!["127.0.0.1:7000"]);
+        assert_eq!(cfg.http.public_base_url, None);
         assert_eq!(cfg.meetings.max_active_rooms, Some(1000));
         assert_eq!(cfg.meetings.idle_timeout_secs, Some(3600));
         assert_eq!(cfg.meetings.failed_joins_per_room_per_minute, Some(30));
@@ -513,6 +549,30 @@ mod config_tests {
         assert_eq!(plan("free").max_meeting_duration_secs, 0);
         assert_eq!(plan("large-meeting-100").max_room_participants, 100);
         assert_eq!(plan("large-meeting-100").max_meeting_duration_secs, 108_000);
+    }
+
+    #[test]
+    fn advertise_accepts_one_address_or_a_list() {
+        // The shipped example writes a single string; a LAN deployment lists the
+        // LAN IP and 127.0.0.1. Both parse into the same Vec.
+        let one: HttpCfg = toml::from_str(
+            "listen = \"0.0.0.0:8080\"\nweb_dir = \"web/dist\"\nadvertise = \"127.0.0.1:7000\"",
+        )
+        .unwrap();
+        assert_eq!(one.advertise, vec!["127.0.0.1:7000"]);
+        assert_eq!(one.public_base_url, None);
+
+        let many: HttpCfg = toml::from_str(
+            "listen = \"0.0.0.0:8443\"\nweb_dir = \"web/dist\"\n\
+             advertise = [\"192.168.1.20:7000\", \"127.0.0.1:7000\"]\n\
+             public_base_url = \"https://192.168.1.20:8443/\"",
+        )
+        .unwrap();
+        assert_eq!(many.advertise, vec!["192.168.1.20:7000", "127.0.0.1:7000"]);
+        assert_eq!(
+            many.public_base_url.as_deref(),
+            Some("https://192.168.1.20:8443/")
+        );
     }
 
     #[test]

@@ -126,6 +126,8 @@ async fn spawn_with(mode: AuthMode, rate: RateLimitConfig, rate_clock: Clock) ->
         hub: Hub::new(),
         media,
         web_dir,
+        media_advertise: vec!["127.0.0.1:0".into()],
+        public_base_url: None,
         auth_mode: mode,
         room_id_policy: RoomIdPolicy::default(),
         // The default harness is unlimited on purpose: this suite makes dozens
