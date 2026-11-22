@@ -1,0 +1,16 @@
+sched-probe start unix_ms=1795313951430 minutes=20 tick_ms=10
+minute=1 ticks=6000 over5=0 over10=0 over20=0
+minute=2 ticks=12000 over5=0 over10=0 over20=0
+minute=3 ticks=18000 over5=0 over10=0 over20=0
+minute=4 ticks=24000 over5=0 over10=0 over20=0
+minute=5 ticks=30000 over5=0 over10=0 over20=0
+minute=6 ticks=36000 over5=0 over10=0 over20=0
+minute=7 ticks=42000 over5=0 over10=0 over20=0
+minute=8 ticks=48000 over5=0 over10=0 over20=0
+minute=9 ticks=54000 over5=0 over10=0 over20=0
+minute=10 ticks=60000 over5=0 over10=0 over20=0
+minute=11 ticks=66000 over5=0 over10=0 over20=0
+minute=12 ticks=72000 over5=0 over10=0 over20=0
+minute=13 ticks=78000 over5=0 over10=0 over20=0
+minute=14 ticks=84000 over5=0 over10=0 over20=0
+minute=15 ticks=90000 over5=0 over10=0 over20=0

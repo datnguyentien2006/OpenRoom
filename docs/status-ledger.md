@@ -29,8 +29,8 @@ column is the commit that carries the evidence, or `step 1` for this pass.
 | 1d-iv | `docs/rust-inventory.md` and README/architecture wording | done | `docs/rust-inventory.md` exists; no E2EE/P2P claim in `README.md` or `docs/architecture.md` | historic |
 | 1e-i | Rate-limiter pruning with the 100,000-address test | done | `crates/zoom-http/src/ratelimit.rs` `a_hundred_thousand_addresses_leave_a_table_that_is_bounded_and_expires` | historic |
 | 1e-ii | Capacity defaults: ~20, unlimited; large plan 100/30 h; both auth modes | done | `crates/zoomd/src/main.rs` asserts 20/0 and 100/108000; the gate runs both modes | historic |
-| 1f-i | 30-minute churn run | not done | no evidence file in `docs/perf/raw/README.md` | — |
-| 1f-ii | 1-room vs 2-rooms RSS | not done | no evidence file in `docs/perf/raw/README.md` | — |
+| 1f-i | 30-minute churn run | done | `docs/perf/s6-load.md` §4.2; `docs/perf/raw/churn-30min-2026-11-22T09-51-11.json` (+`.jsonl`, `.load`) — 1326 sessions created and closed, stale routes 0, fds/threads restored | step 6 |
+| 1f-ii | 1-room vs 2-rooms RSS | done | `docs/perf/s6-load.md` §4.2; `docs/perf/raw/rss-1room-2026-11-22T10-21-14.json` and `rss-2room-2026-11-22T10-31-18.json` - 213 MB vs 397 MB for 2× the streams | step 6 |
 | 1g-i | Chat / raise-hand / reactions: status only | done (status) | not implemented; rendered disabled with the "not wired yet" badge in `web/src/screens/room.ts` | historic |
 | 1h-i | `docs/m3-plan.md` exists (refresh in step 7a) | done | `docs/m3-plan.md` | historic |
 | 1h-ii | `docs/m4-plan.md` exists | done | `docs/m4-plan.md` | historic |
@@ -43,7 +43,7 @@ column is the commit that carries the evidence, or `step 1` for this pass.
 | 1i-iv | `docs/network/second-device.md` | done | path exists | historic |
 | 1j | e2e `moderation.spec.ts` co-host race (was unlisted in every report) | done | 7/20 on d70e8b9, 9/20 on the pre-fix HEAD, 20/20 after; WS regression in `crates/zoom-http/tests/smoke.rs` (fails on the old fan-out); five plain runs green | step 3 |
 
-**Counts: 35 rows — 21 done, 10 not done, 2 UNVERIFIED, 1 not met, 1 done (status).**
+**Counts: 35 rows — 23 done, 8 not done, 2 UNVERIFIED, 1 not met, 1 done (status).**
 
 Open P0/P1: none. The `windows.yml` "not pushed" clause is a P2 history fact,
 not an open defect: the workflow is dispatch-only, so it cannot run on its own.

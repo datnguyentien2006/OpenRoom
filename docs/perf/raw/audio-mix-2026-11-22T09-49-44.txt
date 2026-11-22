@@ -1,0 +1,37 @@
+audio mix drill: window 900s, 20 synthetic publishers, room loopback
+commit=bcad17b  2026-11-22T02:49:44Z
+device-side lead: 100  device trace: 1
+per-minute (deltas; minute 1 is the warm-up, excluded from the rates):
+  min  device_  catchup  resyncs   capped  dropped    xruns   errors  ring_dr
+    1      2.7       10        0        0        0        2        0        0
+    2    -20.0       17        0        0        0        4        0        0
+    3     -2.7       10        0        0        0        3        0        0
+    4     18.7       22        0        0        0        3        0        0
+    5    -13.3       11        0        0        0        2        0        0
+    6    -12.0       22        0        0        0        5        0        0
+    7      4.0        8        0        0        0        2        0        0
+    8     21.3       22        0        0        0        2        0        0
+    9    -10.7       19        0        0        0        1        0        0
+   10      1.4       20        0        0        0        7        0        0
+   11     17.3       18        0        0        0        1        0        0
+   12    -30.7       14        0        0        0        3        0        0
+   13      5.4        9        0        0        0        2        0        0
+   14     22.6       27        0        0        0        4        0        0
+
+device xruns: 41 over 14 min after the first minute = 175.7/hour
+backend I/O errors: 0 (0.0/hour)
+per-minute xrun histogram (xruns -> minutes): 1->2, 2->5, 3->3, 4->2, 5->1, 7->1
+per-participant path underruns: median 6, min 2, max 13 (20 participants, 14 min)
+per-participant underruns (id=count, sorted): ec3b0186=2, 5853ade1=2, c85f9707=3, 793d973f=3, c51f45f0=3, 29b7d343=3, 9df1422e=4, 879ecb46=4, ed883cc3=5, c30d3a00=6, 77d3b4ef=6, 37d893dd=6, 5f00875d=6, d6a0784c=7, 7e437197=8, 9a862298=8, a403238b=9, ee5a2aca=9, ce5aae50=11, 4e02a494=13
+device underrun trace (ZR_DEVICE_TRACE): 57 events, first unix_ms=1795314884028, last unix_ms=1795315782516
+per-participant forced skips: median 0, max 0
+acceptance (raw, <=2/h after minute 1 for both): MISS
+
+--- audible-dropout scan of the sink-monitor capture ---
+/tmp/zr-meeting/mix-capture.raw: 909.6 s @ 48000 Hz x2 ch
+signal floor: 983 (3% of p95 envelope 32768); dropout threshold: >10 ms; discontinuity threshold: step > 0.30 x local envelope
+  the signal's own step at 440 Hz / 48000 Hz is 5.8% of envelope (~1887 at p95); the threshold is 5.2x that, so loud-but-clean signal cannot trip it
+audible dropouts: 78 raw, 41 after minute 1 = 173.7/hour  (bound <=2/hour -> MISS)
+  first 20 after the warm-up (start_s, length_ms, kind): (60.21, 13, gap), (60.25, 327, gap), (60.63, 34, gap), (108.74, 11, disc), (124.46, 12, gap+disc), (133.81, 12, gap+disc), (164.43, 12, gap+disc), (168.95, 12, gap+disc), (179.27, 16, gap), (193.77, 11, gap+disc), (221.98, 12, gap+disc), (279.68, 11, gap+disc), (299.06, 12, disc), (304.11, 11, gap+disc), (360.08, 11, gap+disc), (369.06, 11, disc), (370.73, 19, gap), (422.49, 19, gap), (428.23, 11, disc), (461.71, 12, gap)
+click test: largest step 23229 (70.9% FS, 0.71x local envelope) at t=621.08s; the signal's own p95 step is 1887 (5.8% FS) -> MISS
+per-minute histogram (min -> dropouts): 0->8, 1->4, 2->6, 3->4, 4->2, 5->2, 6->6, 7->9, 8->3, 9->3, 10->11, 11->4, 12->5, 13->4, 14->5, 15->2

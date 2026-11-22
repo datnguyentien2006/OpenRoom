@@ -173,3 +173,52 @@ Analysis: [`../desktop-budgets.md`](../desktop-budgets.md#the-mix-drill-device-x
 | `audio-mix-2026-11-21T22-55-13.txt` | First pair, run 2 — clean (0 resyncs, 0 forced skips). Analysed before the per-participant fix, so its `path underruns -31` line is the old meaningless aggregate; the device histogram and audible scan are valid. |
 | `audio-mix-2026-11-21T23-28-45.txt` | **Clean pair, run 1** (idle host). Per-participant underruns **median 8** (3–30), 0 forced skips, 0 resyncs, 192.4 device xruns/h, 201.6 audible/h. |
 | `audio-mix-2026-11-21T23-59-23.txt` | **Clean pair, run 2** (idle host). Per-participant underruns **median 14** (4–124), 0 forced skips, 0 resyncs, 215.2 device xruns/h, 203.7 audible/h. The two medians agree 1.75×; the tails do not (see `desktop-budgets.md`). |
+
+## The dropout controls (2026-11-22): `sink-control-*`, `sched-probe-*`
+
+Three controls for the attribution in
+[`../desktop-budgets.md`](../desktop-budgets.md#the-dropout-attribution-not-the-sink-not-the-timer-not-the-depth-2026-11-22):
+the sink with no Zoom code in the path, and a zero-dependency 10 ms periodic loop
+(`spikes/audio-sched-probe`) on the idle and the loaded host. Its logs record the
+tick count and the lateness histogram once a minute; the `beside-*` logs ran
+concurrently with the matching ring-depth drill.
+
+| File | What it is |
+|---|---|
+| `sink-control-2026-11-22T08-21-13-default.txt` | **Sink control, default buffer.** 20 min of a constant 440 Hz tone straight into `RDPSink` via `paplay`, no Zoom code. 2 post-warm-up events = 6.3/h, one of which is the end-of-tone tail at t≈1201 s: **one genuine 94 ms gap** (t=410.9 s). |
+| `sink-control-2026-11-22T08-41-50-80.txt` | **Sink control, `PULSE_LATENCY_MSEC=80`.** 1 post-warm-up event = 3.1/h, and it is the end-of-tone tail: **0 genuine mid-run gaps**. |
+| `audio-sink-info-2026-11-22.txt` | `pactl info` / `list short sinks` / `list sinks`: server `unix:/mnt/wslg/PulseServer`, default sink `RDPSink` (`module-rdp-sink.c`), monitor source `RDPSink.monitor` — i.e. the monitor is over the **sink**, upstream of the RDP transport. |
+| `sched-probe-idle-2026-11-22.log` | **Idle, 20 min:** 120,000 ticks, **0 late > 5 ms**. |
+| `sched-probe-beside-lead-80-2026-11-22.log` | Beside the 80 ms drill, 15 min: 90,000 ticks, 0 late. |
+| `sched-probe-beside-lead-60-2026-11-22.log` | Beside the 60 ms drill, 15 min: 90,000 ticks, 0 late. |
+| `sched-probe-beside-lead-100-2026-11-22.log` | Beside the 100 ms drill, 15 min: 90,000 ticks, **1 late (8 ms)**, and 0 of that run's 57 device xruns fell within ±100 ms of it. |
+
+## The ring-depth runs (2026-11-22): `audio-mix-2026-11-22T09-*`
+
+The same 15-minute mix drill as the `audio-mix-*` rows above, at three device-side
+leads (`ZR_AUDIO_LEAD_MS`), each with the scheduling probe beside it. Analysis:
+[`../desktop-budgets.md`](../desktop-budgets.md#the-dropout-attribution-not-the-sink-not-the-timer-not-the-depth-2026-11-22).
+
+| File | Lead | Device xruns/h | Audible dropouts/h | Path underruns median (min–max) | Pacer resyncs/min |
+|---|---|---|---|---|---|
+| `audio-mix-2026-11-22T09-19-05.txt` | 80 ms (default) | 162.9 | **182.2** | 6 (2–12) | 0 |
+| `audio-mix-2026-11-22T09-34-24.txt` | 60 ms | 94.3 | **144.1** | 10 (4–23) | 29–258 |
+| `audio-mix-2026-11-22T09-49-44.txt` | 100 ms | 175.7 | **173.7** | 6 (2–13) | 0 |
+
+60 ms is not a candidate despite the lower rate: its cap is one block above the
+two-block prefill, so the pacer resets its deadline instead of meeting it
+(29–258 resyncs a minute).
+
+## Server robustness (2026-11-22): `churn-30min-*`, `rss-{1,2}room-*`
+
+The §4.2 churn and rooms runs of
+[`../s6-load.md`](../s6-load.md#42-membership-churn-and-two-rooms-in-one-process-2026-11-22),
+both sides pinned (`--sfu-cpu 0 --gen-cpus 1-15`). `.json` is the summary, `.jsonl`
+the once-a-10-s sampler series (`t_s`, `rss_kb`, `cpu_s`, `media_cpu_s`, the SFU's
+counters); `.load` is the host's `/proc/loadavg` at the start.
+
+| File | What it is |
+|---|---|
+| `churn-30min-2026-11-22T09-51-11.json` (+`.jsonl`, `.load`) | **30 min at 20 seats, churn every 20 s:** 60 relabels + 29 publisher reconnects, **1326 sessions created and 1326 closed**, stale routes 0 in all 179 samples, RSS plateau 520 MB (last-half −38.0 MB/h, R² 0.55), 0.524 media-thread cores, 387.6 Mbps. No leak; the leg-level delivery ratios are undefined under churn (§4.2). |
+| `rss-1room-2026-11-22T10-21-14.json` (+`.jsonl`) | **10 min, 20 peers, 1 room** (380 receiver-streams): 0.245 media-thread cores, 162.5 Mbps, RSS 213 MB at minute 10. |
+| `rss-2room-2026-11-22T10-31-18.json` (+`.jsonl`) | **10 min, 20 peers × 2 rooms** (40 peers, 760 receiver-streams): 0.409 media-thread cores, 284.5 Mbps, RSS 397 MB at minute 10. |

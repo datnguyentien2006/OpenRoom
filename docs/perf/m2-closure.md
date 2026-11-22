@@ -326,9 +326,19 @@ rows that only native Windows can fill in.
   measured **615–2280/h** across every sink-buffer × target-policy setting
   (best 615/h, ~300× over; **585–1665/h** on the post-fix re-run), the underrun
   rate uncorrelated with either knob, so
-  it is a native-venue item and not a client defect. Also not done: the
-  three-hour acceptance run (operator's machine), the phone test (blocked on LAN
-  routing + secure context — `../phone-test-checklist.md` §1); `windows.yml` is
+  it is a native-venue item and not a client defect. Three controls taken on
+  2026-11-22 sharpen that: a constant tone into the same sink with no Zoom code
+  produces **≈0 gaps/h** against the drill's ≈203/h; the host's 10 ms scheduling
+  probe is **0–1 late of 390,000 ticks** and the client's 57 device xruns in the
+  one late run align with **none** of them; and the ring depth (60/80/100 ms)
+  moves the rate only **1.26×** while 60 ms makes the pacer thrash. The rate is
+  therefore not the client's timestamping or the ring depth, and the ≤ 2/h bound
+  stays **proposed, not calibrated** — the detector reads ≈14 k/h on a recording
+  the operator's ear calls clean, so it is not a speech-valid meter. Full tables:
+  [`desktop-budgets.md`](desktop-budgets.md) §"The dropout attribution". Also not
+  done: the three-hour acceptance run (operator's machine), the phone test
+  (blocked on LAN routing + secure context — `../phone-test-checklist.md` §1);
+  `windows.yml` is
   written, committed and pushed (`10011de`) but **dispatch-only** since `83d46dc`
   — no `push`/`pull_request` trigger, so it cannot run on its own. The earlier
   "not pushed" wording was wrong; the un-pushed claim is recorded as a P2
