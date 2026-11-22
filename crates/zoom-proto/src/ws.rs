@@ -88,11 +88,14 @@ pub enum ServerMsg {
     RoomLocked {
         locked: bool,
     },
-    /// A participant's role changed (host transfer, co-host appointment).
-    RoleChanged {
-        participant_id: String,
-        /// "host" | "cohost" | "guest"
-        role: String,
+    /// The room's roster after a role change (host transfer, co-host
+    /// appointment). A snapshot, not a delta: whatever the last one says is
+    /// the room's truth, so a client that missed or reordered an earlier
+    /// frame cannot keep a stale badge. The moderation endpoints return the
+    /// same shape, which lets the actor apply its own request's verdict
+    /// without waiting for the fan-out.
+    Roster {
+        roster: Vec<RosterEntry>,
     },
     /// A moderator removed this member. The socket closes after it.
     Removed {

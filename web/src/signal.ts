@@ -41,7 +41,7 @@ export type ServerMsg =
   | { type: "peer_left"; participant_id: string }
   | { type: "media_state"; participant_id: string; mic_muted: boolean; camera_off: boolean; host_muted: boolean }
   | { type: "room_locked"; locked: boolean }
-  | { type: "role_changed"; participant_id: string; role: string }
+  | { type: "roster"; roster: RosterEntry[] }
   | { type: "removed"; room_id: string }
   | { type: "expiry_warning"; minutes_left: number }
   | { type: "room_ended" }
