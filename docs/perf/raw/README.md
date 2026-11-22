@@ -133,10 +133,12 @@ and [`../m2-closure.md`](../m2-closure.md) §3.
 
 The operator's crackle round. The six labelled ear captures gave the metric its
 calibration ([`../audio-listening-checklist.md`](../audio-listening-checklist.md)
-§3d); the fixes in `crates/zoom-client-media` are proven by the virtual-time
-scenarios in `crates/zoom-client-media/tests/click_scenarios.rs`, and these runs
-put the same speech through the **real** path to check it is not grossly
-clicking. The WAVs stay in `zr-ear/` (gitignored).
+§3d); the fixes in `crates/zoom-client-media` are proven by virtual-time tests —
+the seven cross-stage scenarios in `tests/click_scenarios.rs`, the per-mechanism
+unit tests in `src/conceal.rs`, `src/jitter.rs` and `src/mixer.rs`, and the
+callback's dither and whole-frame chunk arithmetic in `src/callback.rs` — and
+these runs put the same speech through the **real** path to check it is not
+grossly clicking. The WAVs stay in `zr-ear/` (gitignored).
 
 | File | What it is |
 |---|---|

@@ -68,6 +68,7 @@ use std::time::{Duration, Instant};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, Sample, SampleFormat, SizedSample};
 
+use crate::callback::{Tpdf, next_chunk};
 use crate::conceal::BoundaryConceal;
 use crate::playback::{AudioCapture, Playback};
 
@@ -431,8 +432,7 @@ fn spawn_instrument_threads(shared: &Arc<Shared>) {
         .name("audio-underrun-log".into())
         .spawn(move || {
             let mut read = 0u64;
-            loop {
-                let Some(s) = weak.upgrade() else { break };
+            while let Some(s) = weak.upgrade() {
                 let written = s.trace_buf.written();
                 if written.saturating_sub(read) as usize > TRACE_SLOTS {
                     let lost = written - read - TRACE_SLOTS as u64;
@@ -698,10 +698,8 @@ where
     // and a cpal buffer larger than this is processed in whole-frame chunks.
     let mut scratch: Vec<f32> = vec![0.0; MAX_CALLBACK_FRAMES * channels];
     let mut conceal = BoundaryConceal::new(channels);
-    // Xorshift state for the TPDF dither. Any non-zero seed will do; this one
-    // is arbitrary, and the sequence is irrelevant to the measurement because
-    // it is only ever added at the last bit.
-    let mut rng: u32 = 0x9E37_79B9;
+    // The dither generator, seeded once, outside the callback (`callback.rs`).
+    let mut dither = Tpdf::new();
     device
         .build_output_stream(
             *config,
@@ -711,8 +709,7 @@ where
                 s.try_realtime();
                 let mut done = 0usize;
                 while done < data.len() {
-                    let take = (data.len() - done).min(scratch.len());
-                    let take = (take / channels) * channels;
+                    let take = next_chunk(data.len() - done, channels, scratch.len());
                     if take == 0 {
                         break;
                     }
@@ -734,23 +731,10 @@ where
                     // zero fill here is the click at the start of playback.
                     conceal.render(buf, got, channels);
                     for (out, &sample) in data[done..done + take].iter_mut().zip(buf.iter()) {
-                        let v = if dither_lsb > 0.0 {
-                            // TPDF: the difference of two uniforms, one LSB peak
-                            // to peak. It removes the correlated quantisation
-                            // error that a steady quiet tone turns into a buzz.
-                            rng ^= rng << 13;
-                            rng ^= rng >> 17;
-                            rng ^= rng << 5;
-                            let a = (rng >> 8) as f32 / 16_777_216.0;
-                            rng ^= rng << 13;
-                            rng ^= rng >> 17;
-                            rng ^= rng << 5;
-                            let b = (rng >> 8) as f32 / 16_777_216.0;
-                            sample + (a - b) * dither_lsb
-                        } else {
-                            sample
-                        };
-                        *out = T::from_sample(v);
+                        // Dither before truncating to an integer format, so the
+                        // quantisation error does not correlate with a quiet
+                        // tone; a float format adds exactly zero.
+                        *out = T::from_sample(sample + dither.step(dither_lsb));
                     }
                     done += take;
                 }
