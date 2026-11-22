@@ -50,6 +50,7 @@ analyze() {
   {
     echo "audio mix drill: window ${WINDOW}s, ${PEERS} synthetic publishers, room loopback"
     echo "commit=$(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null)  $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    echo "device-side lead: ${ZR_AUDIO_LEAD_MS:-product default 80 ms}  device trace: ${ZR_DEVICE_TRACE:-off}"
     python3 - "$CLIENT_LOG" "$MINUTES" <<'PY'
 import re, statistics, sys
 
