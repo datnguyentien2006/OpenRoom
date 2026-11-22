@@ -76,14 +76,20 @@ conflated:
   ~`2π·1000/48000·16383 ≈ 2144` — well under the relative threshold — so a
   passing capture has margin; a failed fade at **stream start, device start, or
   after a resync** is a full-scale discontinuity and trips it. `--selftest` runs
-  the controls the detector needs to be trusted: **NEGATIVE** (the offline render
-  at the drill's **20 publishers** through the same detector → 0 events, worst
-  step 0.08× the local envelope) and **POSITIVE** (known 5/11/22/50 ms gaps and a
-  one-frame drop, each detected at its true size, plus a one-sample full-scale
-  jump). Because the render's own summed steps sit at 0.08× envelope, the
-  **0.79–0.82×** step seen on the two clean captures is a real discontinuity, not
-  the mix: the relative test can tell them apart where the old absolute 25 %FS
-  threshold could not. Both `scripts/audio-dropout-scan.py` (continuous signals) and
+  the controls the detector needs to be trusted: **NEGATIVE** — a defect-free
+  *single-source* render through the same detector → 0 events — plus the **mix's
+  own floor**, because the drill's **20 publishers** are *not* clean: twenty
+  detuned tones beat, and the sum's slow deep envelope nulls dip under the
+  relative floor, so a 12 s render reads 0 while a 90 s render reaches them and a
+  15-minute render reads **≈34/h**. The control therefore **asserts only the
+  step/click test on the mix** (0 step events, worst step **0.11×** the local
+  envelope) and *reports* the gap count, rather than hiding the floor — and
+  **POSITIVE** (known 5/11/22/50 ms gaps and a one-frame drop, each detected at
+  its true size, plus a one-sample full-scale jump). Because the render's own
+  summed steps sit at **0.11×** envelope, the **0.79–0.82×** step seen on the two
+  clean captures is a real discontinuity, not the mix: the relative test can tell
+  them apart where the old absolute 25 %FS threshold could not. Both
+  `scripts/audio-dropout-scan.py` (continuous signals) and
   `scripts/audio-latency-run.sh analyze` (marker drills) print it, and
   `gate.ps1`/`gate.sh` run the selftest, so the same calibrated detector covers
   both.
@@ -119,8 +125,9 @@ resyncs).
 like-for-like sink control — the *same* 20-publisher tone mix played through
 RDPSink with no Zoom code — reads **38/h**, but the same render **scanned offline
 reads 34/h, and it is the same 8 events**, so the detector itself carries a
-**≈34/h floor on this 20-tone mix** (its `--selftest` uses a *short* render and
-reads 0; a 15-minute render shows the mix's slow deep envelope nulls). The sink
+**≈34/h floor on this 20-tone mix** (its `--selftest` now *asserts* only the
+mix's step/click test and *reports* the gap count, over a 90 s render that reaches
+the first nulls; the floor is what a 15-minute render shows). The sink
 path adds only an end-of-playback gap and a start-up click
 (`raw/sink-mix-control-2026-11-22.txt`). The pacer was then fixed for small,
 non-block-aligned device periods (WASAPI asks 10–30 ms): with the deadline parked

@@ -38,3 +38,30 @@ allowed commands, do not touch the web client or its gates beyond what is logged
 OVERRIDE: do PART A ONLY, then STOP after the M2 closure report and wait for my "go". Do NOT start Part B,
 even if items 1 to 3 pass. Before you stop, copy the text of Part B (the M3 send path, as given in my
 message) verbatim into docs/m3-plan.md and commit it, so a restarted session can resume from the files.
+
+---
+
+## Note from the M2 audio round (2026-11-22) — evidence for the AEC step above
+
+Not part of the directive; measurements the M3 echo-canceller design has to account
+for. The directive says to choose AEC "by MEASUREMENT on a synthetic echo path
+(delay 50 to 200 ms, gain, noise)". Two facts from the receive-path work bound
+that measurement:
+
+- **AEC needs an accurate play-to-capture delay.** The canceller's filter is only
+  valid over the delay it has identified; a canceller given a nominal delay is
+  told a number the hardware is not keeping. The receive path already reports
+  `mouth_to_ear_ms` per minute from the jitter target, the mixer and the device
+  period, and the device-side lead is a configured value
+  (`ZR_AUDIO_LEAD_MS`), so the send path can query it rather than assume it. The
+  50–200 ms sweep above must be run on the *measured* loop delay, and the
+  canceller must re-identify it when the jitter target moves, which it does as
+  arrival jitter changes.
+- **WSLg's long output buffering is not representative.** The Windows leg under
+  WSLg adds output buffering that the ear measures in the 0.6–1.9 s range for the
+  default Pulse request, and it is outside the process: no canceller in this
+  codebase can see or cancel it. An AEC measured through WSLg would be measuring
+  the RDP leg's buffer, not the product's device path. Measure on a native Linux
+  device (or the smallest `PULSE_LATENCY_MSEC` the sink accepts, and state which)
+  and record the leg separately, as `docs/audio-listening-checklist.md` already
+  does for the ear.

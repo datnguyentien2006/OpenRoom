@@ -44,16 +44,31 @@
 //! streams, shows none — and it is handled here as what it is: counted, logged
 //! once per [`ERROR_LOG_EVERY`], never fatal. `docs/audio-listening-checklist.md`
 //! §2 records the reproduction.
+//!
+//! # What the callback is allowed to do
+//!
+//! The output callback copies, and nothing else: no allocation (both buffers are
+//! sized at open against [`MAX_CALLBACK_FRAMES`] and a longer buffer is
+//! processed in chunks), no lock, no logging, no `getenv`, no `Instant::now` on
+//! the hot path except the trace timestamp which is measurement-only and
+//! lock-free. The one syscall it makes is the single realtime-priority request
+//! at its first invocation, whose refusal is reported from a separate thread.
+//!
+//! A shortfall is concealed rather than zero-filled (see [`BoundaryConceal`]),
+//! and conversion to an integer device format is dithered with TPDF at one LSB,
+//! because truncating a quiet decaying tail to 16 bits is exactly the correlated
+//! error that reads as a buzz.
 
 use std::cell::UnsafeCell;
 use std::fmt;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, Sample, SampleFormat, SizedSample};
 
+use crate::conceal::BoundaryConceal;
 use crate::playback::{AudioCapture, Playback};
 
 /// The ring's depth in device blocks. Four blocks is the pacer's cap (80 ms at
@@ -61,9 +76,70 @@ use crate::playback::{AudioCapture, Playback};
 /// has to discard.
 const RING_BLOCKS: usize = 8;
 
-/// The fade applied when the device starts, or after a callback starved. A step
-/// from silence to a non-zero sample is the click at the start of playback.
-const FADE_FRAMES: usize = 240; // 5 ms at 48 kHz
+/// The largest device buffer the callback will see, per channel. cpal's periods
+/// are milliseconds; half a second is two orders of magnitude past any of them,
+/// and it is preallocated so the callback can never allocate.
+const MAX_CALLBACK_FRAMES: usize = 24_000;
+
+/// The realtime priority asked of the audio thread when the kernel allows it.
+/// Under SCHED_OTHER the request is refused with EPERM; that is reported, never
+/// forced, because forcing it needs root and this project does not use sudo.
+const RT_PRIORITY: i32 = 10;
+
+/// [`Shared::rt_state`] when the platform has no `pthread_setschedparam` at all.
+/// Distinct from any negated errno (>= -4095) so the two cannot be confused.
+const RT_NOT_ATTEMPTED: i32 = i32::MIN;
+
+/// The last [`TRACE_SLOTS`] ring underruns, for the measurement instrument.
+///
+/// Logging from a device callback means taking stderr's lock inside the audio
+/// period. The callback therefore only records three relaxed atomics and a
+/// drainer thread prints the rows in the same format the drill parses. 256 rows
+/// is far more than the tens per hour this host shows, and the drainer runs
+/// every 200 ms, so it does not lap the table in practice; if it ever did, it
+/// says so rather than printing a stale timestamp.
+const TRACE_SLOTS: usize = 256;
+
+struct UnderrunTrace {
+    n: [AtomicU64; TRACE_SLOTS],
+    unix_ms: [AtomicU64; TRACE_SLOTS],
+    since_ms: [AtomicU64; TRACE_SLOTS],
+    /// Rows published. Single writer (the callback); stored after the row.
+    written: AtomicU64,
+}
+
+impl UnderrunTrace {
+    fn new() -> Self {
+        Self {
+            n: std::array::from_fn(|_| AtomicU64::new(0)),
+            unix_ms: std::array::from_fn(|_| AtomicU64::new(0)),
+            since_ms: std::array::from_fn(|_| AtomicU64::new(0)),
+            written: AtomicU64::new(0),
+        }
+    }
+
+    fn record(&self, n: u64, unix_ms: u64, since_ms: u64) {
+        let idx = self.written.load(Ordering::Relaxed);
+        let slot = (idx as usize) % TRACE_SLOTS;
+        self.n[slot].store(n, Ordering::Relaxed);
+        self.unix_ms[slot].store(unix_ms, Ordering::Relaxed);
+        self.since_ms[slot].store(since_ms, Ordering::Relaxed);
+        self.written.store(idx + 1, Ordering::Release);
+    }
+
+    fn written(&self) -> u64 {
+        self.written.load(Ordering::Acquire)
+    }
+
+    fn read(&self, idx: u64) -> (u64, u64, u64) {
+        let slot = (idx as usize) % TRACE_SLOTS;
+        (
+            self.n[slot].load(Ordering::Relaxed),
+            self.unix_ms[slot].load(Ordering::Relaxed),
+            self.since_ms[slot].load(Ordering::Relaxed),
+        )
+    }
+}
 
 /// How often a backend error may be logged. The first one is always logged; the
 /// rest are counted and summarised at this interval.
@@ -222,6 +298,17 @@ struct Shared {
     /// Log every ring underrun with its timestamp. Measurement only
     /// (`ZR_DEVICE_TRACE=1`), for aligning underruns with a scheduling probe.
     trace: bool,
+    /// Where the callback records those timestamps; a drainer thread prints them.
+    trace_buf: UnderrunTrace,
+    /// The one-time realtime attempt: `0` not tried, `1` granted, `-errno`
+    /// refused, [`RT_NOT_ATTEMPTED`] when the platform has no such call.
+    rt_state: AtomicI32,
+    /// The policy read back after the attempt (SCHED_FIFO, SCHED_OTHER, ...).
+    rt_policy: AtomicI32,
+    /// The priority read back after the attempt.
+    rt_prio: AtomicI32,
+    /// The attempt happens once, on the audio thread, at its first callback.
+    rt_tried: AtomicBool,
 }
 
 impl Shared {
@@ -236,7 +323,67 @@ impl Shared {
             birth: Instant::now(),
             last_error_log_ms: AtomicU64::new(u64::MAX),
             trace,
+            trace_buf: UnderrunTrace::new(),
+            rt_state: AtomicI32::new(0),
+            rt_policy: AtomicI32::new(-1),
+            rt_prio: AtomicI32::new(0),
+            rt_tried: AtomicBool::new(false),
         })
+    }
+
+    /// Ask the kernel for a realtime priority, once, from the audio thread.
+    ///
+    /// Without CAP_SYS_NICE or an rtkit daemon this returns EPERM, which is the
+    /// normal outcome for an unprivileged process; the result is recorded for
+    /// [`CpalPlayback::open`] to report. Not realtime-safe in the strict sense,
+    /// which is why it runs exactly once and asynchronously to the audio it
+    /// plays: the syscall either returns immediately or not at all.
+    fn try_realtime(&self) {
+        if self.rt_tried.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        #[cfg(unix)]
+        unsafe {
+            let mut want: libc::sched_param = std::mem::zeroed();
+            want.sched_priority = RT_PRIORITY;
+            // POSIX `pthread_*` calls return the error number directly and do
+            // not set `errno`; reading `errno` here would report a stale value.
+            let rc = libc::pthread_setschedparam(libc::pthread_self(), libc::SCHED_FIFO, &want);
+            let mut policy = 0;
+            let mut got: libc::sched_param = std::mem::zeroed();
+            let read = libc::pthread_getschedparam(libc::pthread_self(), &mut policy, &mut got);
+            self.rt_policy
+                .store(if read == 0 { policy } else { -1 }, Ordering::Relaxed);
+            self.rt_prio.store(
+                if read == 0 { got.sched_priority } else { 0 },
+                Ordering::Relaxed,
+            );
+            self.rt_state.store(
+                if rc == 0 { 1 } else { -rc.abs().max(1) },
+                Ordering::Relaxed,
+            );
+        }
+        #[cfg(not(unix))]
+        self.rt_state.store(RT_NOT_ATTEMPTED, Ordering::Relaxed);
+    }
+
+    /// One line for the log: what priority the audio thread actually got.
+    fn realtime_summary(&self) -> String {
+        match self.rt_state.load(Ordering::Relaxed) {
+            0 => "audio thread priority: not measured (no callback ran)".to_owned(),
+            1 => format!(
+                "audio thread priority: SCHED_FIFO {} granted by the kernel",
+                self.rt_prio.load(Ordering::Relaxed)
+            ),
+            RT_NOT_ATTEMPTED => "audio thread priority: not attempted on this platform".to_owned(),
+            refused => format!(
+                "audio thread priority: policy {} priority {} (realtime refused with errno {}); \
+                 the callback runs at the OS default, which is the normal unprivileged outcome",
+                self.rt_policy.load(Ordering::Relaxed),
+                self.rt_prio.load(Ordering::Relaxed),
+                -refused
+            ),
+        }
     }
 
     /// Count one backend error, and log it at most once per [`ERROR_LOG_EVERY`].
@@ -258,6 +405,51 @@ impl Shared {
             eprintln!("audio device error #{count} (non-fatal): {message}");
         }
     }
+}
+
+/// Report the audio thread's scheduling and drain the underrun trace from
+/// ordinary threads, so the device callback never logs.
+///
+/// Both threads hold a `Weak`: when the playback value is dropped the streams
+/// stop and the threads end within one sleep interval.
+fn spawn_instrument_threads(shared: &Arc<Shared>) {
+    let weak = Arc::downgrade(shared);
+    let _ = std::thread::Builder::new()
+        .name("audio-rt-report".into())
+        .spawn(move || {
+            std::thread::sleep(Duration::from_millis(500));
+            if let Some(s) = weak.upgrade() {
+                eprintln!("{}", s.realtime_summary());
+            }
+        });
+
+    if !shared.trace {
+        return;
+    }
+    let weak = Arc::downgrade(shared);
+    let _ = std::thread::Builder::new()
+        .name("audio-underrun-log".into())
+        .spawn(move || {
+            let mut read = 0u64;
+            loop {
+                let Some(s) = weak.upgrade() else { break };
+                let written = s.trace_buf.written();
+                if written.saturating_sub(read) as usize > TRACE_SLOTS {
+                    let lost = written - read - TRACE_SLOTS as u64;
+                    eprintln!("audio device underrun trace: {lost} rows lost (drainer behind)");
+                    read = written - TRACE_SLOTS as u64;
+                }
+                while read < written {
+                    let (n, unix_ms, since_ms) = s.trace_buf.read(read);
+                    eprintln!(
+                        "audio device underrun #{n} unix_ms={unix_ms} since_open_ms={since_ms}"
+                    );
+                    read += 1;
+                }
+                drop(s);
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        });
 }
 
 /// The ring size a device needs: [`RING_BLOCKS`] periods at its own format,
@@ -296,6 +488,7 @@ impl CpalPlayback {
         stream
             .play()
             .map_err(|e| DeviceError(format!("play: {e}")))?;
+        spawn_instrument_threads(&shared);
         Ok(Self {
             _stream: stream,
             rate: config.sample_rate,
@@ -471,11 +664,18 @@ fn build_output(
     format: SampleFormat,
     shared: Arc<Shared>,
 ) -> Result<cpal::Stream, DeviceError> {
+    // One LSB of the device format: the dither amplitude before conversion. A
+    // float device needs none.
+    let lsb = match format {
+        SampleFormat::I16 | SampleFormat::U16 => 1.0 / 32_768.0,
+        SampleFormat::I32 | SampleFormat::U32 => 1.0 / 2_147_483_648.0,
+        _ => 0.0,
+    };
     match format {
-        SampleFormat::F32 => output_typed::<f32>(device, config, shared),
-        SampleFormat::I16 => output_typed::<i16>(device, config, shared),
-        SampleFormat::U16 => output_typed::<u16>(device, config, shared),
-        SampleFormat::I32 => output_typed::<i32>(device, config, shared),
+        SampleFormat::F32 => output_typed::<f32>(device, config, shared, lsb),
+        SampleFormat::I16 => output_typed::<i16>(device, config, shared, lsb),
+        SampleFormat::U16 => output_typed::<u16>(device, config, shared, lsb),
+        SampleFormat::I32 => output_typed::<i32>(device, config, shared, lsb),
         other => Err(DeviceError(format!(
             "unsupported output sample format {other:?}"
         ))),
@@ -486,6 +686,7 @@ fn output_typed<T>(
     device: &cpal::Device,
     config: &cpal::StreamConfig,
     shared: Arc<Shared>,
+    dither_lsb: f32,
 ) -> Result<cpal::Stream, DeviceError>
 where
     T: SizedSample + FromSample<f32>,
@@ -493,48 +694,65 @@ where
     let s = Arc::clone(&shared);
     let errs = Arc::clone(&shared);
     let channels = usize::from(config.channels);
-    let fade_step = 1.0 / FADE_FRAMES as f32;
-    // Reused across callbacks: the audio thread must not allocate once the
-    // stream is running, and cpal hands us a buffer of varying length.
-    let mut scratch: Vec<f32> = Vec::new();
-    let mut ramp = 0.0f32;
+    // Allocated once, before the stream runs: the callback below only copies,
+    // and a cpal buffer larger than this is processed in whole-frame chunks.
+    let mut scratch: Vec<f32> = vec![0.0; MAX_CALLBACK_FRAMES * channels];
+    let mut conceal = BoundaryConceal::new(channels);
+    // Xorshift state for the TPDF dither. Any non-zero seed will do; this one
+    // is arbitrary, and the sequence is irrelevant to the measurement because
+    // it is only ever added at the last bit.
+    let mut rng: u32 = 0x9E37_79B9;
     device
         .build_output_stream(
             *config,
             move |data: &mut [T], _| {
-                if scratch.len() < data.len() {
-                    scratch.resize(data.len(), 0.0);
-                }
-                let got = s.ring.pop_into(&mut scratch[..data.len()]);
-                if got < data.len() {
-                    // The device wanted more than was queued: it played silence
-                    // early and the next real sample is a step. Start the ramp
-                    // again rather than clicking.
-                    let n = s.underruns.fetch_add(1, Ordering::Relaxed) + 1;
-                    if s.trace {
-                        let unix_ms = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map(|d| d.as_millis())
-                            .unwrap_or(0);
-                        eprintln!(
-                            "audio device underrun #{n} unix_ms={unix_ms} \
-since_open_ms={}",
-                            s.birth.elapsed().as_millis()
-                        );
+                // The one-time scheduling request, and nothing else, besides
+                // copying: no allocation, no lock, no logging, no getenv.
+                s.try_realtime();
+                let mut done = 0usize;
+                while done < data.len() {
+                    let take = (data.len() - done).min(scratch.len());
+                    let take = (take / channels) * channels;
+                    if take == 0 {
+                        break;
                     }
-                    ramp = 0.0;
-                }
-                for (frame, slot) in data.chunks_mut(channels).enumerate() {
-                    let gain = if ramp < 1.0 {
-                        let at = ramp;
-                        ramp = (ramp + fade_step).min(1.0);
-                        at
-                    } else {
-                        1.0
-                    };
-                    for (c, out) in slot.iter_mut().enumerate() {
-                        *out = T::from_sample(scratch[frame * channels + c] * gain);
+                    let buf = &mut scratch[..take];
+                    let got = s.ring.pop_into(buf);
+                    if got < take {
+                        let n = s.underruns.fetch_add(1, Ordering::Relaxed) + 1;
+                        if s.trace {
+                            let unix_ms = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map(|d| d.as_millis() as u64)
+                                .unwrap_or(0);
+                            s.trace_buf
+                                .record(n, unix_ms, s.birth.elapsed().as_millis() as u64);
+                        }
                     }
+                    // A shortfall is concealed by decaying the last real sample
+                    // across the gap and fading the next buffer back in; a hard
+                    // zero fill here is the click at the start of playback.
+                    conceal.render(buf, got, channels);
+                    for (out, &sample) in data[done..done + take].iter_mut().zip(buf.iter()) {
+                        let v = if dither_lsb > 0.0 {
+                            // TPDF: the difference of two uniforms, one LSB peak
+                            // to peak. It removes the correlated quantisation
+                            // error that a steady quiet tone turns into a buzz.
+                            rng ^= rng << 13;
+                            rng ^= rng >> 17;
+                            rng ^= rng << 5;
+                            let a = (rng >> 8) as f32 / 16_777_216.0;
+                            rng ^= rng << 13;
+                            rng ^= rng >> 17;
+                            rng ^= rng << 5;
+                            let b = (rng >> 8) as f32 / 16_777_216.0;
+                            sample + (a - b) * dither_lsb
+                        } else {
+                            sample
+                        };
+                        *out = T::from_sample(v);
+                    }
+                    done += take;
                 }
             },
             move |e| {
@@ -573,24 +791,28 @@ where
 {
     let s = Arc::clone(&shared);
     let errs = Arc::clone(&shared);
-    let mut block: Vec<f32> = Vec::new();
+    let channels = usize::from(config.channels).max(1);
+    // Preallocated for the same reason as playback's: no allocation while the
+    // stream runs. A device buffer longer than this is truncated, which cannot
+    // happen with a millisecond-scale period and is counted by the ring as a
+    // dropped block if it ever did.
+    let mut block: Vec<f32> = vec![0.0; MAX_CALLBACK_FRAMES * channels];
     device
         .build_input_stream(
             *config,
             move |data: &[T], _| {
-                block.clear();
-                block.reserve(data.len());
+                s.try_realtime();
+                let n = data.len().min(block.len());
                 let mut sum = 0.0f64;
-                for &sample in data {
+                for (slot, &sample) in block[..n].iter_mut().zip(data.iter()) {
                     let v = f32::from_sample(sample);
+                    *slot = v;
                     sum += f64::from(v) * f64::from(v);
-                    block.push(v);
                 }
-                push_capture(&s, &block);
+                push_capture(&s, &block[..n]);
                 // RMS of this block, so a meter reads the device's level even
                 // before anything drains the ring.
-                let n = data.len().max(1);
-                let rms = (sum / n as f64).sqrt() as f32;
+                let rms = (sum / n.max(1) as f64).sqrt() as f32;
                 s.level_bits.store(rms.to_bits(), Ordering::Relaxed);
             },
             move |e| {
@@ -599,4 +821,31 @@ where
             None,
         )
         .map_err(|e| DeviceError(format!("build input stream: {e}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The underrun trace publishes a whole row before the writer's counter
+    /// moves: a drainer reading `written` never sees a half-written timestamp.
+    #[test]
+    fn the_underrun_trace_publishes_rows_in_order() {
+        let t = UnderrunTrace::new();
+        for k in 0..(TRACE_SLOTS as u64 + 3) {
+            t.record(k + 1, 1_000 + k, k);
+        }
+        let written = t.written();
+        assert_eq!(written, TRACE_SLOTS as u64 + 3);
+        let (n, unix_ms, since_ms) = t.read(written - 1);
+        assert_eq!(
+            (n, unix_ms, since_ms),
+            (written, 1_000 + written - 1, written - 1)
+        );
+        // The table is a ring: the oldest rows are the ones overwritten, and the
+        // reader is told how many were lost by comparing `written` with its own
+        // cursor rather than by reading a slot twice.
+        let (n, _, _) = t.read(written - TRACE_SLOTS as u64);
+        assert_eq!(n, written - TRACE_SLOTS as u64 + 1);
+    }
 }
