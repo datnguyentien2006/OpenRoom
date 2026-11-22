@@ -329,4 +329,8 @@ rows that only native Windows can fill in.
   it is a native-venue item and not a client defect. Also not done: the
   three-hour acceptance run (operator's machine), the phone test (blocked on LAN
   routing + secure context — `../phone-test-checklist.md` §1); `windows.yml` is
-  written but **not pushed** by instruction.
+  written, committed and pushed (`10011de`) but **dispatch-only** since `83d46dc`
+  — no `push`/`pull_request` trigger, so it cannot run on its own. The earlier
+  "not pushed" wording was wrong; the un-pushed claim is recorded as a P2
+  history fact in [`../status-ledger.md`](../status-ledger.md), not as an open
+  defect.
