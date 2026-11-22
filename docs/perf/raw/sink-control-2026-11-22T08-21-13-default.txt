@@ -1,0 +1,11 @@
+sink control (6A.a): window 1200s, tag=default, paplay tone -> RDPSink, no Zoom code
+commit=4295577  2026-11-22T01:21:13Z
+PULSE_LATENCY_MSEC=unset (default)  monitor=RDPSink.monitor  capture=/tmp/zr-meeting/sink-capture-default.raw
+--- audible-dropout scan ---
+/tmp/zr-meeting/sink-capture-default.raw: 1203.0 s @ 48000 Hz x2 ch
+signal floor: 245 (3% of p95 envelope 8192); dropout threshold: >10 ms; discontinuity threshold: step > 0.30 x local envelope
+  the signal's own step at 440 Hz / 48000 Hz is 5.8% of envelope (~471 at p95); the threshold is 5.2x that, so loud-but-clean signal cannot trip it
+audible dropouts: 3 raw, 2 after minute 1 = 6.3/hour  (bound <=2/hour -> MISS)
+  first 20 after the warm-up (start_s, length_ms, kind): (410.94, 94, gap+disc), (1201.04, 1980, gap+disc)
+click test: largest step 4746 (14.5% FS, 0.58x local envelope) at t=410.94s; the signal's own p95 step is 471 (1.4% FS) -> MISS
+per-minute histogram (min -> dropouts): 0->1, 6->1, 20->1
