@@ -104,7 +104,9 @@ impl RoomId {
 /// Unicode bidi controls: embeddings, overrides, isolates and the marks. An ID
 /// is displayed to someone deciding whether to share it; invisible direction
 /// controls let one ID paint itself as another.
-fn is_bidi_control(c: char) -> bool {
+///
+/// Shared with `DisplayName` (both are identity rules), hence `pub(crate)`.
+pub(crate) fn is_bidi_control(c: char) -> bool {
     matches!(
         c,
         '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
@@ -115,7 +117,7 @@ fn is_bidi_control(c: char) -> bool {
 /// width space, zero width joiner and non-joiner, BOM, soft hyphen, the tag
 /// characters. They are neither whitespace nor control characters, so the
 /// checks above miss them, and they let two different IDs display the same.
-fn is_format_char(c: char) -> bool {
+pub(crate) fn is_format_char(c: char) -> bool {
     use unicode_general_category::{GeneralCategory, get_general_category};
     get_general_category(c) == GeneralCategory::Format
 }

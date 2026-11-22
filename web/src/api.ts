@@ -10,6 +10,34 @@ export type AuthMode = "anonymous" | "accounts";
 
 export type RoomIdRules = { min_len: number; max_len: number; require_all_classes: boolean };
 
+/**
+ * The domain's display-name ceiling (`DisplayName::new`), in grapheme
+ * clusters. The server is the authority; this check lets the form say the
+ * same thing without a round trip.
+ */
+export const DISPLAY_NAME_MAX = 64;
+
+/**
+ * The name as the server will store it: NFC, and counted the way a reader
+ * counts. `Intl.Segmenter` counts grapheme clusters, so a combining sequence
+ * ("Nguye" + circumflex + tilde) is one character, not three, and the same
+ * name typed decomposed or precomposed is one name in the room.
+ */
+export function cleanDisplayName(name: string): string {
+  const nfc = name.normalize("NFC");
+  const length = [...new Intl.Segmenter().segment(nfc)].length;
+  if (length === 0) throw new Error("display name must not be empty");
+  if (length > DISPLAY_NAME_MAX) {
+    throw new Error(`display name must be at most ${DISPLAY_NAME_MAX} characters`);
+  }
+  if (/\p{Cc}/u.test(nfc)) throw new Error("display name must not contain control characters");
+  if (/[\u200E\u200F\u202A-\u202E\u2066-\u2069]/u.test(nfc)) {
+    throw new Error("display name must not contain a bidi control");
+  }
+  if (/\p{Cf}/u.test(nfc)) throw new Error("display name must not contain invisible characters");
+  return nfc;
+}
+
 /** What the deployment tells the shell before it paints. */
 export type Mode = {
   auth_mode: AuthMode;
@@ -73,7 +101,7 @@ export async function createRoom(input: {
   passcode: string;
   mute_mode?: string;
 }): Promise<Issued> {
-  return api<Issued>("/api/rooms", input);
+  return api<Issued>("/api/rooms", { ...input, display_name: cleanDisplayName(input.display_name) });
 }
 
 /** Mint (or re-attach) the credential for a room. */
@@ -81,7 +109,10 @@ export async function joinRoom(
   room: string,
   input: { display_name: string; passcode?: string; token?: string },
 ): Promise<Issued> {
-  return api<Issued>(`/api/rooms/${encodeURIComponent(room)}/join`, input);
+  return api<Issued>(`/api/rooms/${encodeURIComponent(room)}/join`, {
+    ...input,
+    display_name: cleanDisplayName(input.display_name),
+  });
 }
 
 export async function offer(

@@ -281,6 +281,25 @@ and `skipped ≈ 900` per tile; the next forced run carries the GOP/frozen split
 The table and the reader-facing numbers are in
 [`desktop-budgets.md`](desktop-budgets.md) §"the governor's action".
 
+## 6. Vietnamese input (operator test, 2026-11-22)
+
+The operator typed Vietnamese with the Windows IME into the iced client under
+WSLg. The first accented letter disappears: the IME's Backspace reaches the app,
+the composed Unicode event does not. Pasting `Nguyễn Văn Ạ` renders correctly.
+
+| Path | Status | Evidence |
+|---|---|---|
+| Rendering and storage of composed Vietnamese | **VERIFIED** | paste of `Nguyễn Văn Ạ`; `DisplayName` stores NFC, counts grapheme clusters, refuses bidi/Cf |
+| Windows IME typing under WSLg | **FAILS** | first accented letter lost; points at WSLg input forwarding, **unconfirmed** |
+| Windows IME on native Windows | **UNVERIFIED** | no venue; TSF → winit → iced `Ime::Preedit`/`Commit`, row 16 of the manual checklist |
+| Telex / VNI | **UNVERIFIED** | needs a real IME; no claim that Vietnamese typing works |
+
+The venue that separates the two causes is `scripts/wslg-ime-venue.sh`: a plain
+`<input>` in Chromium under WSLg, fetched user-locally, no sudo. If it loses the
+same first letter, the cause is the WSLg leg, not this client. The same section
+of [`desktop-manual-checklist.md`](../desktop-manual-checklist.md) records the
+rows that only native Windows can fill in.
+
 ## Honesty lists, one line each
 
 - **Done and verified:** items 1, 2 and 5 (item 2 with the WSLg tone caveat, now

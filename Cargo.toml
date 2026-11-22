@@ -105,6 +105,7 @@ tungstenite = "0.28"
 cpal = "0.18"
 unicode-normalization = "0.1"
 unicode-general-category = "1"
+unicode-segmentation = "1"
 sha2 = "0.10"
 # Constant-time comparison for participant token digests (zoom-domain).
 subtle = "2"
