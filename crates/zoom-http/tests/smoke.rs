@@ -479,6 +479,52 @@ async fn the_room_id_policy_is_enforced_at_creation() {
     server.shutdown.send(()).unwrap();
 }
 
+/// Names are identity too: the stored form is NFC and counted in grapheme
+/// clusters, so the same name typed decomposed is the same name, and an
+/// invisible bidi override or format character is refused exactly as a room ID
+/// that carries one is.
+#[tokio::test]
+async fn display_names_are_composed_and_invisible_formatting_is_refused() {
+    let server = spawn_server().await;
+    let base = &server.base;
+    let decomposed = "Nguye\u{302}\u{303}n";
+    let host = create_room(&server, "vietnamese", decomposed, "", None).await;
+
+    let roster: serde_json::Value = client()
+        .get(format!("{base}/api/rooms/vietnamese/roster"))
+        .header("authorization", host.auth())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        roster["members"][0]["name"], "Nguyễn",
+        "the stored name is NFC, and the roster is what every client sees"
+    );
+
+    for (bad, why) in [
+        ("a\u{202E}b", "a right-to-left override"),
+        ("a\u{200B}b", "a zero width space"),
+        ("a\nb", "a control character"),
+    ] {
+        let res = create_http(
+            &server,
+            json!({ "room_id": "bad-name", "display_name": bad }),
+        )
+        .await;
+        assert_eq!(res.status(), 422, "{bad:?} ({why}) must be refused");
+        let body: serde_json::Value = res.json().await.unwrap();
+        assert!(
+            body["error"].as_str().unwrap().contains("display name"),
+            "the refusal must name the input: {body}"
+        );
+    }
+
+    server.shutdown.send(()).unwrap();
+}
+
 #[tokio::test]
 async fn moderation_is_enforced_over_http_and_fans_out() {
     let server = spawn_server().await;

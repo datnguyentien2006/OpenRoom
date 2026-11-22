@@ -73,11 +73,37 @@ is the check the measurement cannot make:
 | 13 | Join a room and receive one publisher | video decodes and draws; the decode report's `video_frames` climbs | UNVERIFIED |
 | 14 | Play audio through WASAPI | sound, and the device's own rate/width is what the mixer runs at | UNVERIFIED |
 | 15 | Change Windows display scaling 100 % → 150 % → 200 %, and move between two monitors | text and tiles scale without a blurry bitmap stretch; no clipped layout | UNVERIFIED |
-| 16 | Vietnamese: type in the chat/name field with Telex and VNI | preedit renders in place, diacritics compose, no dropped characters | UNVERIFIED |
+| 16 | Vietnamese with a real Windows IME (Telex and VNI): type in the display-name, password and chat fields | preedit underline appears in place; commit composes the word; Backspace removes one composed character, not one scalar; no dropped first letter | UNVERIFIED |
 | 17 | Keyboard only: Tab through welcome → pre-join → meeting | focus is visible and ordered; Enter activates; Escape does not strand focus | UNVERIFIED |
 | 18 | Sleep the machine mid-meeting, wake it | the documented resilience behaviour (M5) — a reconnect or a clear failure, never a frozen window | UNVERIFIED |
 | 19 | Run the installer, then uninstall | installs under the expected path, registers the protocol/tray entry, and uninstall removes both; installer ≤ 30 MB | UNVERIFIED |
 | 20 | Launch the signed build with the signature checked by SmartScreen | no "unknown publisher" prompt once signing (ADR-0001) is in place | UNVERIFIED |
+
+## 4b. Vietnamese input — what WSLg showed, and the venue that separates the causes
+
+Operator test on the iced client under WSLg, 2026-11-22:
+
+| Path | Result | What it means |
+|---|---|---|
+| Paste `Nguyễn Văn Ạ` | **VERIFIED** — renders correctly | rendering and the NFC storage rule are fine |
+| Type with the Windows IME under WSLg | **FAILS** — the first accented letter disappears: the IME's Backspace reaches the app, the composed Unicode event does not | points at WSLg input forwarding; **unconfirmed** |
+| Type with a Windows IME on native Windows (TSF → winit → iced `Ime::Preedit`/`Commit`) | **UNVERIFIED** — no venue | row 16 |
+
+To separate "WSLg" from "the app", type Telex/VNI into a plain Chromium input
+under WSLg, with no app code in the path:
+
+```bash
+bash scripts/wslg-ime-venue.sh
+```
+
+The script opens a `data:` URL with one focused `<input>` in Chrome for Testing.
+If the browser is absent it fetches it, plus `libnspr4`/`libnss3` extracted into
+`$HOME/chrome`, with `apt-get download` and `dpkg-deb -x` — user-local, no sudo,
+no system package. If the same lost-first-letter happens there, the cause is
+WSLg's forwarding, not this client.
+
+**Never claim Vietnamese typing works.** Only row 16, filled in on native
+Windows, can say that.
 
 ## 5. Screen sharing (M4 — not runnable yet)
 

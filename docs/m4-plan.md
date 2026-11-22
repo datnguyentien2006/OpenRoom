@@ -28,3 +28,29 @@ UHD / lavapipe) the choice cannot be told apart, so it is **UNVERIFIED on
 dual-GPU machines**: the acceptance is that a machine with a discrete GPU plus an
 integrated one is observed to select the integrated GPU under the default, and
 that an explicit `HighPerformance` override still selects the discrete one.
+
+## 3. Vietnamese input in chat and every text field
+
+The display name already carries the rule the whole client uses: NFC, length in
+grapheme clusters, bidi controls and Unicode Cf characters refused
+(`crates/zoom-domain/src/user.rs`, mirrored in `web/src/api.ts`). M4 applies it
+to the chat composer and the transcript:
+
+- normalise to NFC on send and on receive; count the limit in grapheme clusters;
+  refuse bidi controls and Cf characters instead of stripping them silently.
+- a multi-line paste is one message with its line breaks preserved; control
+  characters other than tab and newline are refused.
+
+The input path is the open question. Under WSLg, typing with the Windows IME
+loses the first accented letter: the IME's Backspace arrives, the composed
+Unicode event does not (points at WSLg input forwarding, unconfirmed). On native
+Windows, TSF → winit → iced `Ime::Preedit`/`Commit` is UNVERIFIED. Decision rule,
+in order:
+
+1. On a real Windows machine, type Telex and VNI into the iced text field. If
+   preedit and commit work, nothing changes.
+2. If it fails, fix the winit/iced IME integration first — preedit event,
+   `Ime::Commit`, deletion range. That is the product path.
+3. Only if the integration cannot be fixed, ship an in-app Telex/VNI composer.
+   It needs a visible on/off toggle: composing in the app while the OS IME also
+   composes turns `Nguyễn` into `Nguyễễn`.

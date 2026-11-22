@@ -189,3 +189,17 @@ No real camera, no microphone, no echo cancellation, no remote video, no
 recording, no E2EE (never claimed), no packaging. The grid is fed synthetic
 frames on purpose: it isolates the renderer's budget from the codec's, which is
 exactly what M2 then adds.
+
+## 7. Text fields and names
+
+A name is an identity, so `DisplayName` decides its stored form: NFC, counted in
+grapheme clusters, with bidi controls and Unicode Cf format characters refused
+([`zoom-domain`](../crates/zoom-domain/src/user.rs) `user.rs`). The web form mirrors the same rule before it posts, so the label in
+the window and the server's roster agree on the composed form.
+
+The input path is not the same claim. Rendering and paste of Vietnamese are
+VERIFIED; typing with the Windows IME under WSLg FAILS (the first accented letter
+is lost, pointing at WSLg's input forwarding, unconfirmed); the native Windows
+TSF → winit → iced `Ime::Preedit`/`Commit` path is UNVERIFIED. The venue and the
+exact checklist rows are in [`desktop-manual-checklist.md`](desktop-manual-checklist.md)
+§4b. Never describe Vietnamese *typing* as working until row 16 is filled in.

@@ -7,7 +7,7 @@
 // built from the deployment's own room-ID policy, so the two cannot drift.
 
 import { byId, setError } from "../dom";
-import { createRoom, type Issued, type RoomIdRules } from "../api";
+import { cleanDisplayName, createRoom, type Issued, type RoomIdRules } from "../api";
 import { t } from "../i18n";
 import { getDisplayName, saveCredential, setDisplayName, setPendingJoin } from "../session";
 
@@ -75,9 +75,19 @@ function typedName(): string {
 }
 
 function requireName(): string | null {
-  const name = typedName();
-  if (!name) {
+  const typed = typedName();
+  if (!typed) {
     setError("welcome-error", t("err.nameRequired"));
+    byId("f-name").focus();
+    return null;
+  }
+  // The stored name is the cleaned one, so the local label, the credential and
+  // the server's roster agree on the composed form.
+  let name: string;
+  try {
+    name = cleanDisplayName(typed);
+  } catch (error) {
+    setError("welcome-error", (error as Error).message);
     byId("f-name").focus();
     return null;
   }

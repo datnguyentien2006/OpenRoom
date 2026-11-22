@@ -7,6 +7,11 @@
 
 use std::fmt;
 
+use unicode_normalization::UnicodeNormalization;
+use unicode_segmentation::UnicodeSegmentation;
+
+use crate::room::{is_bidi_control, is_format_char};
+
 /// A user's login identity. Opaque string, assigned by the account store.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub struct UserId(String);
@@ -33,13 +38,19 @@ impl fmt::Display for UserId {
 pub struct DisplayName(String);
 
 impl DisplayName {
-    /// Rejects empty names and names past 64 characters (bytes of the scalar
-    /// value — the UI may render fewer glyphs, but no name is *more* than
-    /// this). 64 is a policy constant about identity, not an entitlement
-    /// limit; entitlement numbers come from configuration (`entitle`).
+    /// Rejects empty names and names past 64 grapheme clusters: a combining
+    /// sequence is one character to the person who typed it, so the limit is
+    /// counted the way a reader counts, not in scalars. 64 is a policy
+    /// constant about identity, not an entitlement limit; entitlement numbers
+    /// come from configuration (`entitle`).
+    ///
+    /// The stored form is NFC, so `Nguye\u{302}\u{303}n` and `Nguyễn` are one
+    /// name in every list, log and store. Bidi controls and invisible format
+    /// characters are refused exactly as room IDs refuse them: they let two
+    /// different names render the same.
     pub fn new(s: impl Into<String>) -> Result<Self, InvalidName> {
-        let s = s.into();
-        let len = s.chars().count();
+        let s: String = s.into().nfc().collect();
+        let len = s.graphemes(true).count();
         if len == 0 {
             return Err(InvalidName::Empty);
         }
@@ -50,6 +61,14 @@ impl DisplayName {
         // gallery lie.
         if s.chars().any(|c| c.is_control()) {
             return Err(InvalidName::ControlChars);
+        }
+        // Before the Cf check: a bidi override is Cf too, and the reason it is
+        // refused is worth naming.
+        if s.chars().any(is_bidi_control) {
+            return Err(InvalidName::BidiControl);
+        }
+        if s.chars().any(is_format_char) {
+            return Err(InvalidName::FormatChars);
         }
         Ok(Self(s))
     }
@@ -70,6 +89,8 @@ pub enum InvalidName {
     Empty,
     TooLong,
     ControlChars,
+    BidiControl,
+    FormatChars,
 }
 
 impl fmt::Display for InvalidName {
@@ -78,6 +99,8 @@ impl fmt::Display for InvalidName {
             Self::Empty => f.write_str("display name must not be empty"),
             Self::TooLong => f.write_str("display name must be at most 64 characters"),
             Self::ControlChars => f.write_str("display name must not contain control characters"),
+            Self::BidiControl => f.write_str("display name must not contain a bidi control"),
+            Self::FormatChars => f.write_str("display name must not contain invisible characters"),
         }
     }
 }
@@ -132,6 +155,50 @@ mod tests {
         assert!(DisplayName::new("a".repeat(65).as_str()).is_err());
         assert!(DisplayName::new("ok name ✅").is_ok());
         assert!(DisplayName::new("bad\u{0}name").is_err());
+    }
+
+    #[test]
+    fn the_composed_and_decomposed_forms_are_one_name() {
+        let composed = DisplayName::new("Nguyễn Văn Ạ").unwrap();
+        let decomposed = DisplayName::new("Nguye\u{302}\u{303}n Va\u{306}n A\u{323}").unwrap();
+        assert_eq!(composed.as_str(), decomposed.as_str());
+        assert_eq!(composed.as_str(), "Nguyễn Văn Ạ");
+    }
+
+    #[test]
+    fn the_length_limit_counts_graphemes() {
+        // One grapheme made of 41 scalars is one character, not 41. NFC folds
+        // the first accent into "a", so compare against the normalised form.
+        let combining = format!("a{}", "\u{301}".repeat(40));
+        let stored = DisplayName::new(&combining).unwrap();
+        assert_eq!(stored.as_str(), combining.nfc().collect::<String>());
+        assert_eq!(stored.as_str().graphemes(true).count(), 1);
+        assert!(DisplayName::new("a".repeat(65)).is_err());
+    }
+
+    #[test]
+    fn invisible_formatting_is_refused() {
+        assert_eq!(
+            DisplayName::new("a\u{202E}b"),
+            Err(InvalidName::BidiControl),
+            "RLO: text after it renders reversed"
+        );
+        assert_eq!(
+            DisplayName::new("a\u{200B}b"),
+            Err(InvalidName::FormatChars),
+            "zero width space"
+        );
+        assert_eq!(
+            DisplayName::new("a\u{200D}b"),
+            Err(InvalidName::FormatChars),
+            "ZWJ: also the joiner in family emoji, refused by the same rule"
+        );
+        assert_eq!(
+            DisplayName::new("a\u{FEFF}b"),
+            Err(InvalidName::FormatChars),
+            "BOM"
+        );
+        assert_eq!(DisplayName::new("a\nb"), Err(InvalidName::ControlChars));
     }
 
     #[test]
