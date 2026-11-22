@@ -1059,8 +1059,9 @@ So the **product default stays** (mean target, LAN config): the p95 floor is kep
 as a measured-against alternative (`JitterConfig::with_p95_floor`, `ZR_AUDIO_JITTER`),
 not promoted, because it buys nothing here. The ≤ 2/h audio bound, like the ≤ 0.5 s
 ear bar, is a **native-venue** item on this host — the same WSLg/loopback chain
-that puts ~570 ms in front of RDP also puts the arrival bursts that starve the
-buffer. It is not a defect the client can buffer its way out of.
+whose host-side remainder is ~0.6–1.0 s and **unattributed in split** also puts
+the arrival bursts that starve the buffer. It is not a defect the client can
+buffer its way out of.
 
 ### The same three rows after the SFU fix
 
