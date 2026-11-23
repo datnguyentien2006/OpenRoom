@@ -1,12 +1,12 @@
 # Handoff — resume here after a restart
 
-**Date:** 2026-11-22. **Tree:** `main`, everything in this handoff is committed
+**Date:** 2026-11-23. **Tree:** `main`, everything in this handoff is committed
 and pushed unless a line says otherwise. **Do not start M3.**
 
 ## Where the project is
 
 Phase 1 is closed enough to prepare M3, and the LAN/phone work is *prepared but
-not applied*. Two things are in flight, in this order:
+not applied*. Four things are in flight, in this order:
 
 1. **LAN preparation (done in the repo, not applied to the machine).**
    Option A of [`network/second-device.md`](network/second-device.md): WSL
@@ -29,9 +29,30 @@ not applied*. Two things are in flight, in this order:
      **Private** profile; the hotspot is currently **Public**, so
      `lan-setup.ps1` refuses by design. Nothing has been applied.
 
-2. **Audio crackle (Part 2) — not started.** The ear results and the full plan
-   are in [`perf/raw/`](perf/raw/) and the operator's brief. Time-box: 3 hours
-   of measurement. Do not restart WSL during it.
+2. **Audio crackle (Part 2) — done, committed.** The receive path's click round
+   shipped in five commits: `9e6b98b` (record every stage plus an offline
+   reference), `e522c55` (the record-mode verdict; the ear harness now passes the
+   budget gate it needs to join), `c593bd5`, `1507a7f`, `22fd139`. Evidence:
+   [`perf/raw/`](perf/raw/), [`perf/raw/audio-clickfix-2026-11-22.md`](perf/raw/audio-clickfix-2026-11-22.md),
+   [`audio-listening-checklist.md`](audio-listening-checklist.md).
+   - **One claim is UNPROVEN.** The fixed default reads 743.6 events/min against
+     the Test-1 clean default's 2,750.9/min — 3.7× lower — but every run so far
+     replays the Chrome fake-mic fixture, which is ~3.7× smoother than a live
+     mic, so it cannot be set against a live-mic count. The operator's live-mic
+     capture is what settles it; the checklist has the exact run.
+
+3. **Opus decoder conformance — done, committed.** `scripts/opus-conformance.sh`
+   passes the RFC 8251 vectors 12/12, mono and stereo, against the official
+   reference decodes
+   ([`perf/raw/opus-conformance-2026-11-23.txt`](perf/raw/opus-conformance-2026-11-23.txt)).
+   This is the check the record mode cannot make, because the record mode's
+   offline reference *is* this decoder.
+
+4. **M3 pre-flight — done, committed; M3 itself not started.** The send-path
+   candidates' build-time cost is measured and recorded in
+   [`desktop-rust-inventory.md`](desktop-rust-inventory.md) — openh264 and
+   opus-pure need no system package, while the AEC candidate and the v4l2 camera
+   adapter each need one. Waiting for the operator's explicit "go" before M3.
 
 ## What changed in this pass (LAN)
 
@@ -61,4 +82,7 @@ not applied*. Two things are in flight, in this order:
 2. Then run the trial protocol: gates under mirrored mode (`e2e plain`,
    `-Audio -Repeat 3`, `-Drill -Repeat 3`, `-Tls`, `-Lan`, the self-skipped
    specs, one native-client meeting), then `docs/phone-test-checklist.md`.
-3. Then Part 2 (audio crackle) per the brief.
+3. Operator: the live-mic ear round in `docs/audio-listening-checklist.md` (the
+   record-mode section, `ZR_RECORD=1`) — this is what settles the **UNPROVEN
+   3.7×** claim above.
+4. Then M3, on the operator's explicit "go" (Part B of `docs/m3-plan.md`).
