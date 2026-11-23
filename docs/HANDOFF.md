@@ -85,9 +85,34 @@ work was applied on this machine, its automated mirrored/LAN/TLS gates are
 4. **M3 pre-flight — done; M3 is GO (2026-11-23).** The send-path candidates'
    build-time cost is measured and recorded in
    [`desktop-rust-inventory.md`](desktop-rust-inventory.md) — openh264 and
-   opus-pure need no system package, while the AEC candidate and the v4l2 camera
-   adapter each need one. The operator's "go" has arrived; ADR-0030 and the
-   refreshed [`m3-plan.md`](m3-plan.md) are the first M3 artifacts.
+   opus-pure need no system package. Of the two candidates that would have
+   needed one, the **camera adapter no longer does** (M3 Step 2, below), so the
+   echo canceller is the only one left, and the directive decides it by
+   measurement. The operator's "go" has arrived; ADR-0030 and the refreshed
+   [`m3-plan.md`](m3-plan.md) are the first M3 artifacts.
+
+5. **M3 Step 1 — done, `34ee8bb`.** ADR-0030: OpenH264 built from source for
+   encode (Cisco's grant covers Cisco's *binary*, not a source build — stated,
+   not resolved), `opus-pure` for Opus, the send path's budget inside the media
+   thread's 1.0 core, and the stop rule armed by measurement before any code:
+   **0.020 core** (camera-like) / **0.034 core** (worst-case noise), far under
+   the 0.5-core line, so it does not fire.
+
+6. **M3 Step 2 — done, `69fe5fd` + `ba9dcc9`.** The synthetic send sources
+   (`CounterSource`, `ToneCapture`, `WavReplay`) behind the existing M2 traits,
+   and both camera adapters, `cfg`-gated and **off by default**:
+   - Linux: `camera_v4l.rs` speaks V4L2 through `libc` (open/ioctl/mmap) —
+     **no crate, no package**, because `nokhwa`/`v4l` need `libclang-dev` and
+     this host has no sudo. The struct layouts are measured against the
+     machine's own `<linux/videodev2.h>` and asserted at compile time
+     ([`perf/raw/m3-v4l2-abi-2026-11-23.txt`](perf/raw/m3-v4l2-abi-2026-11-23.txt)).
+   - Windows: `camera_mf.rs` drives Media Foundation through the `windows` crate
+     (a header projection, no `bindgen`); MF is part of Windows, so nothing is
+     installed or shipped.
+   - **Neither has opened a device.** They are compile-checked by
+     `scripts/gate.sh camera` (and a `windows.yml` step for real MSVC), and the
+     device run is `docs/desktop-manual-checklist.md` §1, which now carries the
+     exact command (`examples/camera_probe.rs`) and the two known limits.
 
 ## What changed in this pass (LAN)
 
@@ -133,5 +158,10 @@ work was applied on this machine, its automated mirrored/LAN/TLS gates are
    3.7×** claim above. *(The audio item is otherwise closed by decision: the
    default stays; `PULSE_LATENCY_MSEC=60` + `ZR_AUDIO_JITTER=mean` is the optional
    low-latency profile.)*
-5. **M3 — GO (operator, 2026-11-23).** Start at ADR-0030 (codecs, licences and
-   the send-path budget) and the refreshed `docs/m3-plan.md`; do not start M4.
+5. **M3 — GO (operator, 2026-11-23); Steps 1 and 2 are done.** Next is Step 3:
+   echo cancellation **by measurement** on a synthetic echo path (50–200 ms
+   delay, gain, noise; ERLE ≥ 20 dB with no near-end damage), else the
+   headset-only mode with a visible warning — ADR-0030 gets the amendment. That
+   measurement is also what decides whether `libwebrtc-audio-processing-dev` (or
+   the autotools chain + `libclang-dev`) is ever asked of the operator; nothing
+   installs it. Do not start M4.
