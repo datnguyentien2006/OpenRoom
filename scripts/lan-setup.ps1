@@ -8,10 +8,11 @@
 
     1. back up %USERPROFILE%\.wslconfig to a timestamped copy and add
        networkingMode=mirrored under [wsl2] (nothing else);
-    2. add three narrow inbound firewall rules on the LAN interface, Private
-       profile only, remote scope LocalSubnet: TCP 8443 (HTTPS/WSS), UDP 7000
-       (SFU media) and TCP 8080 (plain HTTP, for the Android-Chrome quick
-       path). Each is added to BOTH firewalls that can drop the packet: Windows
+    2. add two narrow inbound firewall rules on the LAN interface, Private
+       profile only, remote scope LocalSubnet: TCP 8443 (HTTPS/WSS) and UDP 7000
+       (SFU media). `-AllowPlainHttp` adds a third, TCP 8080, for the
+       Android-Chrome quick path (plain HTTP is clear text, so it is opt-in).
+       Each is added to BOTH firewalls that can drop the packet: Windows
        Defender Firewall (host) and the Hyper-V firewall (WSL).
     3. write an untracked zoomd.local.toml carrying the detected LAN address.
 
@@ -26,9 +27,9 @@
 .PARAMETER WhatIf
   Print the plan and make no change.
 
-.PARAMETER HttpsOnly
-  Skip the TCP 8080 rule (plain HTTP carries the passcode and the participant
-  token in clear text over the LAN).
+.PARAMETER AllowPlainHttp
+  Also add the TCP 8080 rule. Plain HTTP carries the passcode and the participant
+  token in clear text over the LAN, so it is off by default.
 
 .PARAMETER NoLocalConfig
   Do not write zoomd.local.toml.
@@ -41,7 +42,7 @@
 #>
 param(
     [switch]$WhatIf,
-    [switch]$HttpsOnly,
+    [switch]$AllowPlainHttp,
     [switch]$NoLocalConfig
 )
 
@@ -73,6 +74,9 @@ if ($profile.NetworkCategory -ne "Private") {
     Write-Host "Private once, elevated, then re-run this script:" -ForegroundColor Red
     Write-Host ""
     Write-Host "  Set-NetConnectionProfile -InterfaceAlias '$($lan.IfAlias)' -NetworkCategory Private" -ForegroundColor Yellow
+    Write-Host ""
+    Write-Host "When the phone test is done, set it back to Public:" -ForegroundColor Yellow
+    Write-Host "  Set-NetConnectionProfile -InterfaceAlias '$($lan.IfAlias)' -NetworkCategory Public" -ForegroundColor Yellow
     Write-Host ""
     exit 1
 }
@@ -121,9 +125,9 @@ if ($existingKey -eq "mirrored") {
     if (-not $WhatIf) { Set-Content -LiteralPath $wslconfig -Value $out.ToArray() -Encoding ASCII }
 }
 
-# --- 2. the two firewalls, three narrow rules ---------------------------------
+# --- 2. the two firewalls, the narrow rules -----------------------------------
 
-$rules = Get-LanRules -HttpsOnly:$HttpsOnly
+$rules = Get-LanRules -AllowPlainHttp:$AllowPlainHttp
 $wslId = Get-WslCreatorId
 Write-Host "WSL VMCreator : $wslId"
 Write-Host ""

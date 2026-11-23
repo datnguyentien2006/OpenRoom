@@ -54,19 +54,18 @@ function Get-WslCreatorId {
     return "{40E0AC32-46A5-438A-A0B2-2B479E8F2E90}"
 }
 
-# The rules the LAN needs, exactly: HTTPS/WSS (8443), the SFU's UDP media port
-# (7000), and plain HTTP (8080) for the Android-Chrome quick path the howto
-# documents. Plain HTTP carries the room passcode and the participant token in
-# clear text over the LAN, so `-HttpsOnly` drops that rule when the phone test
-# does not need it. Each rule is named with the shared prefix so revert can
-# remove exactly what setup added.
+# The rules the LAN needs by default: HTTPS/WSS (8443) and the SFU's UDP media
+# port (7000). Plain HTTP (8080) is behind `-AllowPlainHttp`: it carries the room
+# passcode and the participant token in clear text over the LAN, so it is opt-in,
+# not the default. Each rule is named with the shared prefix so revert can remove
+# exactly what setup added.
 function Get-LanRules {
-    param([switch]$HttpsOnly)
+    param([switch]$AllowPlainHttp)
     $rules = @(
         [pscustomobject]@{ Name = "$LanRulePrefix-Tcp-8443"; Protocol = "TCP"; Port = "8443"; What = "HTTPS/WSS" }
         [pscustomobject]@{ Name = "$LanRulePrefix-Udp-7000"; Protocol = "UDP"; Port = "7000"; What = "SFU media" }
     )
-    if (-not $HttpsOnly) {
+    if ($AllowPlainHttp) {
         $rules += [pscustomobject]@{ Name = "$LanRulePrefix-Tcp-8080"; Protocol = "TCP"; Port = "8080"; What = "plain HTTP (Android Chrome flag)" }
     }
     return $rules
