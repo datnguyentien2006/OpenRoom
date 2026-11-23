@@ -902,10 +902,12 @@ async fn an_allow_mode_room_lets_the_guest_take_their_mic_back() {
 #[tokio::test]
 async fn a_strict_room_and_the_host_release_route_let_the_guest_speak_again() {
     // ADR-0018 names two ways out of a strict host mute: leave, or the host
-    // releases it. The release is a real route (`POST /unmute`) precisely so a
+    // releases it. The release is a real route (`POST /release`) precisely so a
     // strict room is not a dead end. This is that route's server-side proof:
     // the guest's own open-mic claim cannot clear a strict mute, the host's
-    // release clears both flags for every window, and the route keeps `mute`'s
+    // release hands the mic's *control* back without opening it (a host action
+    // must not start the far end hearing someone — ADR-0018's consent rule),
+    // the guest's own unmute is then what speaks, and the route keeps `mute`'s
     // permission matrix (a guest may not release anyone).
     let server = spawn_server().await;
     let base = &server.base;
@@ -946,28 +948,52 @@ async fn a_strict_room_and_the_host_release_route_let_the_guest_speak_again() {
         frame["host_muted"], true,
         "strict holds the host mute against a self-unmute"
     );
+    assert_eq!(frame["mic_muted"], true);
     let _ = next_of_type(&mut host_ws, "media_state").await;
 
-    // The host releases it. Both flags clear, and every window hears the room's
-    // truth — the SFU gate (which follows host_muted) opens with the frame.
+    // The host releases it. The host's rule is gone, but the mic stays down and
+    // the answer says so: the release hands the control back, it does not switch
+    // the microphone on (a host may silence someone, never speak for them).
+    // Opening it is the guest's own act, below.
     let released = client()
-        .post(format!("{base}/api/rooms/sealed/unmute"))
+        .post(format!("{base}/api/rooms/sealed/release"))
         .header("authorization", host.auth())
         .json(&json!({ "participant_id": guest.participant_id }))
         .send()
         .await
         .unwrap();
     assert_eq!(released.status(), 200);
+    let body: serde_json::Value = released.json().await.unwrap();
+    assert_eq!(body["host_muted"], false, "the host's rule lifted");
+    assert_eq!(body["mic_muted"], true, "but the microphone stayed down");
     let frame = next_of_type(&mut guest_ws, "media_state").await;
-    assert_eq!(frame["mic_muted"], false, "the release raised the mic flag");
-    assert_eq!(frame["host_muted"], false, "and cleared the host's");
+    assert_eq!(
+        frame["host_muted"], false,
+        "the release cleared the host's rule"
+    );
+    assert_eq!(frame["mic_muted"], true, "and left the mic down");
+    let frame = next_of_type(&mut host_ws, "media_state").await;
+    assert_eq!(frame["host_muted"], false);
+    assert_eq!(frame["mic_muted"], true);
+
+    // Now the guest's own unmute is theirs again, and the room accepts it: the
+    // release is exactly what stopped strict holding the mic down.
+    guest_ws
+        .send(Message::text(
+            json!({ "type": "media_state", "mic_muted": false, "camera_off": false }).to_string(),
+        ))
+        .await
+        .unwrap();
+    let frame = next_of_type(&mut guest_ws, "media_state").await;
+    assert_eq!(frame["mic_muted"], false, "the guest's own unmute speaks");
+    assert_eq!(frame["host_muted"], false);
     let frame = next_of_type(&mut host_ws, "media_state").await;
     assert_eq!(frame["mic_muted"], false);
     assert_eq!(frame["host_muted"], false);
 
     // A guest may not release anyone's mic: the route reuses `mute`'s matrix.
     let refused = client()
-        .post(format!("{base}/api/rooms/sealed/unmute"))
+        .post(format!("{base}/api/rooms/sealed/release"))
         .header("authorization", guest.auth())
         .json(&json!({ "participant_id": host.participant_id }))
         .send()

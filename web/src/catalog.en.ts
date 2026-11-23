@@ -155,7 +155,7 @@ export const en: Record<string, string> = {
   "room.lockedAnnounce": "Meeting locked. New participants cannot join.",
   "room.unlockedAnnounce": "Meeting unlocked.",
   "room.muteMember": "Mute {name}",
-  "room.unmuteMember": "Unmute {name}",
+  "room.releaseMember": "Allow {name} to speak",
   "room.removeMember": "Remove {name}",
   "room.removeTitle": "Remove {name}?",
   "room.removeBody": "They return to the home screen and are told the host removed them.",

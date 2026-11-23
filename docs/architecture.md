@@ -321,7 +321,7 @@ silently restarting its clock.
 Lock, mute and remove use it; host transfer and co-host appointment are host-only
 on top of it. Transferring the meeting demotes the previous host to co-host, so
 there is always exactly one host and no one loses their controls mid-handover.
-The HTTP surface (`/lock`, `/mute`, `/unmute`, `/remove`, `/host`, `/co-host`,
+The HTTP surface (`/lock`, `/mute`, `/release`, `/remove`, `/host`, `/co-host`,
 `/state`) delegates, so the refusal a browser sees is the domain's own
 `not permitted: <action>`; the integration test drives each allowed and each
 forbidden case through real HTTP and a real WebSocket, including the removed

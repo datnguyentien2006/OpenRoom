@@ -522,12 +522,13 @@ function memberActions(me: signal.RosterEntry, person: signal.RosterEntry): HTML
       person.role !== "cohost",
     );
   }
-  // A member the host muted gets the release instead (ADR-0018): the row's label
-  // says which way the click goes, and the body has to agree, or "unmute" would
-  // mute again. The control is offered only for a *host* mute — the release route
-  // is the mirror of `mute`, and it must not reach into a participant's own
-  // self-mute. A strict-mode participant is therefore not a dead end.
-  if (person.host_muted) add("unmute", "mic", "room.unmuteMember");
+  // A member the host muted gets the release instead (ADR-0018). The label says
+  // what the click actually does — grant the mic back, not switch it on — and
+  // the body has to agree. The control is offered only for a *host* mute: a
+  // release clears the host's rule, it never reaches into a participant's own
+  // self-mute, and it never opens their microphone; they unmute themselves. A
+  // strict-mode participant is therefore not a dead end.
+  if (person.host_muted) add("release", "mic", "room.releaseMember");
   else add("mute", "micOff", "room.muteMember");
   add("remove", "leave", "room.removeMember");
   return wrap;

@@ -158,7 +158,7 @@ export const vi: Record<string, string> = {
   "room.lockedAnnounce": "Cuộc họp đã khóa. Người mới không thể vào.",
   "room.unlockedAnnounce": "Cuộc họp đã mở khóa.",
   "room.muteMember": "Tắt micrô của {name}",
-  "room.unmuteMember": "Bật micrô của {name}",
+  "room.releaseMember": "Cho {name} nói",
   "room.removeMember": "Đưa {name} ra khỏi cuộc họp",
   "room.removeTitle": "Đưa {name} ra khỏi cuộc họp?",
   "room.removeBody": "Họ sẽ trở về màn hình chính và được biết rằng chủ trì đã đưa họ ra.",

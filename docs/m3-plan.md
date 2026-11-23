@@ -235,10 +235,14 @@ land (`5741360` + this pass).
   **strict** holds a host mute until the **host releases it** and **allow** lets a
   self-unmute spend it (`mic.rs`; the loop that folds the change is
   `crates/zoom-desktop/src/media.rs`). The strict release is a real route
-  (`POST /api/rooms/{room_id}/unmute`, the mirror of `/mute`: same permission
-  matrix, both flags cleared, the SFU gate opened because it follows
-  `host_muted`), and the web roster renders it as the row's control, labelled
-  `Unmute {name}` — a strict mute is not a dead end. Compliance is **reported**, not just
+  (`POST /api/rooms/{room_id}/release`, the mirror of `/mute`: same permission
+  matrix), and it clears only the host flag: the mic stays down and the
+  participant unmutes themselves, because the SFU gate follows `mic_muted` and
+  a host must not open someone's microphone (ADR-0018's consent rule). The web
+  roster renders it as the row's control, labelled `Allow {name} to speak` — a
+  strict mute is not a dead end. The route is `dcee6de` ("the way out of a
+  strict mute"); the consent semantics are the correction on top of it.
+  Compliance is **reported**, not just
   applied: `Seat::outbox().set_mic_muted` sends `ClientMsg::MediaState` on a toggle
   (a channel the reader drains, so the media thread never blocks on the socket),
   because under allow mode the server releases its SFU audio gate for a host-muted

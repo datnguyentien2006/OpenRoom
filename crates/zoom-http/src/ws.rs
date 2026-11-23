@@ -113,11 +113,15 @@ async fn member_loop(
         return;
     };
     // Sync the audio gate with the roster: a rejoining participant comes back
-    // with whatever the room last knew (a fresh join is un-muted; a host mute
-    // that survived is still enforced). The gate follows `host_muted`, not
-    // the mic flag: under allow mode the guest's own mute is their choice and
-    // must not be gated at the SFU.
-    app.media.set_audio_muted(me_id.as_str(), me.host_muted);
+    // with whatever the room last knew (a fresh join is un-muted; a mute that
+    // survived is still enforced). The gate follows the room's `mic_muted` flag
+    // — the merged truth of a self-mute and a host mute — so the far end hears
+    // nothing while the room says the mic is down. It opens only when the
+    // participant's own state makes `mic_muted` false; a host *release* alone
+    // does not, because clearing `host_muted` leaves `mic_muted` down and must
+    // not open someone's microphone.
+    app.media
+        .set_audio_muted(me_id.as_str(), me.media.mic_muted);
     let Some(mute_mode) = app.rooms.mute_mode(&room_id) else {
         app.hub.unregister(&room_id, me_id.as_str());
         return;
@@ -186,12 +190,14 @@ async fn member_loop(
                                 // down), and every window must see the
                                 // enforced truth, not a lie that would clobber
                                 // it. Under allow mode the accepted unmute
-                                // also clears `host_muted`, and the SFU gate
-                                // is released with it.
+                                // also clears `host_muted`. The SFU gate
+                                // follows `mic_muted`, so it opens with the
+                                // participant's own unmute and stays closed
+                                // through a host release.
                                 if let Some((_st, roster)) = app.rooms.roster(&room_id)
                                     && let Some(p) = roster.iter().find(|p| p.id == me_id)
                                 {
-                                    app.media.set_audio_muted(me_id.as_str(), p.host_muted);
+                                    app.media.set_audio_muted(me_id.as_str(), p.media.mic_muted);
                                     app.hub.broadcast(&room_id, None, ServerMsg::MediaState {
                                         participant_id: me_id.as_str().to_string(),
                                         mic_muted: p.media.mic_muted,
