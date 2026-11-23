@@ -248,3 +248,18 @@ counters); `.load` is the host's `/proc/loadavg` at the start.
 | `churn-30min-2026-11-22T09-51-11.json` (+`.jsonl`, `.load`) | **30 min at 20 seats, churn every 20 s:** 60 relabels + 29 publisher reconnects, **1326 sessions created and 1326 closed**, stale routes 0 in all 179 samples, RSS plateau 520 MB (last-half −38.0 MB/h, R² 0.55), 0.524 media-thread cores, 387.6 Mbps. No leak; the leg-level delivery ratios are undefined under churn (§4.2). |
 | `rss-1room-2026-11-22T10-21-14.json` (+`.jsonl`) | **10 min, 20 peers, 1 room** (380 receiver-streams): 0.245 media-thread cores, 162.5 Mbps, RSS 213 MB at minute 10. |
 | `rss-2room-2026-11-22T10-31-18.json` (+`.jsonl`) | **10 min, 20 peers × 2 rooms** (40 peers, 760 receiver-streams): 0.409 media-thread cores, 284.5 Mbps, RSS 397 MB at minute 10. |
+
+## Opus conformance (2026-11-23): `opus-conformance-2026-11-23.txt`
+
+`scripts/opus-conformance.sh` is the one check the record mode cannot make. The
+record mode's "offline reference" *is* the client's decoder, so comparing a stage
+tap against it can never expose a decoder defect — both sides would be wrong
+together. The published RFC 8251 vectors ship the official reference decodes, and
+the script compares against them with the Opus sources' own `src/opus_compare.c`,
+decoding each vector both mono and stereo exactly as `tests/run_vectors.sh` does.
+Not a gate step: it needs the network and ~75 MB, and installs nothing (the
+download is a temp dir, checked against Xiph's `SHA256SUMS.txt`).
+
+| File | What it is |
+|---|---|
+| `opus-conformance-2026-11-23.txt` | **The decoder conformance. PASS — 12/12 vectors, mono and stereo (24/24 passes).** Archive sha256 matches Xiph's published sum; **0 packets rejected** in every vector; `opus_compare` quality 96.2–100.0. It is the evidence behind [ADR-0025](../../adr/0025-opus-in-rust-not-libopus.md)'s "Opus in Rust": the decoder is proven against the format's own reference, not merely self-consistent. |
