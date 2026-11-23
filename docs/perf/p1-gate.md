@@ -498,22 +498,46 @@ path rather than caused by it:
 
 1. **The publisher raced its seat.** `enterRoom` sent the pub SDP offer straight
    away, but the server seats a credential only in `ws_handler`'s `attach` — which
-   runs *before* the upgrade. With the WebSocket handshake taking ~300 ms here,
-   the offer arrived first and was refused `403 {"error":"not a member of this
-   room"}`. The client never retried, so the second joiner published nothing and
-   the host had no stream to subscribe to (`room.spec` timed out with
-   `sub.video: []` on the host). The publisher now starts on `onOpen`, which is
-   the seat by construction.
+   runs *before* the upgrade. On this slower path the offer outran the seat and
+   was refused `403 {"error":"not a member of this room"}`. The client never
+   retried, so the second joiner published nothing and the host had no stream to
+   subscribe to (`room.spec` timed out with `sub.video: []` on the host). The
+   publisher now starts on `onOpen`, which is the seat by construction.
 2. **`pidOf` read an eventually-consistent roster once.** `peer_joined` reaches
    the other page only after that side's socket attached; `twoPersonRoom` read it
-   immediately and threw `no roster entry named ...` (9 failures). `pidOf` now
-   waits for the entry.
+   immediately and threw `no roster entry named ...` — ten of the run's eleven
+   failures (the eleventh is `room.spec`, above). `pidOf` now waits for the entry.
 
 ```
 PS> .\scripts\e2e.ps1
 30 passed, 6 skipped (57.1s)   exit 0
 ```
 
-The set is the pre-mirrored baseline (`30 passed, 6 skipped`, §6), and
-`room.spec` now proves **both** sides encode two rids and decode the other's
-video. `-Audio`/`-Drill`/`-Tls`/`-Lan` under mirrored mode are still open.
+The six skips are exactly the opt-in and self-skipping specs (`audio-latency`,
+`clientload`, `http-cookie`, `native-interop`, and both halves of `tls`), and every
+other test passes; `room.spec` now proves **both** sides encode two rids and
+decode the other's video.
+
+For comparison, the last full run on plain (NAT) loopback is
+`e2e-plain-repeat5.log` (2026-11-22, five repeats, media at the NAT address
+`172.19.217.76:7000`): **25 passed, 6 skipped** per repeat, the same six skips. The
+five tests between that count and this one are the ones `3edae3b` added — three
+share-screen tests and two `net-info` tests — so nothing that passed then fails
+under mirrored mode.
+
+The rest of the trial's gates, each against the same tree, all green:
+
+| Command | Result |
+|---|---|
+| `.\scripts\e2e.ps1 -Audio -Repeat 3` | **3 passed** — both directions each run (~40 000 samples decoded per receiver in ~0.8 s, energy 5e-3 to 1.7e-2, both playing through a live unmuted element) |
+| `.\scripts\e2e.ps1 -Drill -Repeat 3` | **3 passed** — 2 forced switches and 4-5 PLIs each run, picture 1280 -> 320 -> 1280; the drill that was flaky on plain loopback (§6, `1097671`) was 3/3 here |
+| `.\scripts\e2e.ps1 -Tls -Repeat 3` | **3 passed, 3 skipped** — accounts half: `https://172.20.10.3:8443`, Secure+HttpOnly cookie stored, `/api/me` 200, wss roster 1 |
+| `.\scripts\e2e.ps1 -Tls -AuthMode anonymous -Spec tls.spec.ts -Repeat 3` | **3 passed, 3 skipped** — anonymous half: secure context, capture, wss roster 1, no cookie |
+| `.\scripts\e2e.ps1 -Lan` | **1 passed** — `http://172.20.10.3:8080` drops the Secure cookie (register 200, `/api/me` 401), which is why the gate runs over TLS |
+| `ZR_INTEROP=1 .\scripts\e2e.ps1 -Spec native-interop.spec.ts` | **1 passed** (1.1 m) — the WSL client decoded the real Chrome publisher: 1209 video frames / 0 errors, 3020 Opus frames / 0 errors, 0 PLIs, 0 gaps, 1->4 SFU switches |
+| `.\scripts\audio-latency-real.ps1 -Label lan-trial` | **PASS** (10.3 m) — the real mouth-to-ear path on the mirrored network: drift **+0.130 s**, largest step 0.030 s, click **14.8 % FS**, 40/40 onsets; the client reads `mouth_to_ear_ms` 137-207 (probe 190.1), 0 decode errors, 0 gaps |
+| `ZR_CLIENTLOAD=1 .\scripts\e2e.ps1 -Spec clientload.spec.ts` (twice) | **1 passed** each (10.2 m) — the 20-tile meeting reads **1.029** and **0.974** browser cores, above the 11-19 baseline's 0.819; recorded in `perf/raw/`, cause unattributed (installed Chrome moved 157 -> 158 and the media path is now mirrored) |
+
+That is every gate and every self-skipped spec of the trial's host-side protocol.
+The phone side (`docs/phone-test-checklist.md`) is the operator's, and nothing
+automated substitutes for it.

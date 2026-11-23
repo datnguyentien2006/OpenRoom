@@ -6,7 +6,7 @@ and pushed unless a line says otherwise. **Do not start M3.**
 ## Where the project is
 
 Phase 1 is closed enough to prepare M3, and the LAN/phone work is *applied on
-this machine and its host-browser gate passes*; the phone itself has not been
+this machine and its host-side gates all pass*; the phone itself has not been
 tried. Four things are in flight, in this order:
 
 1. **LAN preparation (done in the repo; applied on this machine 2026-11-23).**
@@ -49,8 +49,9 @@ tried. Four things are in flight, in this order:
      `web/e2e/helpers.ts`'s `pidOf` waits for the eventually-consistent roster
      instead of reading once.
    - **Gate result:** `.\scripts\e2e.ps1` under mirrored mode is **30 passed, 6
-     skipped, 0 failed** (57.1 s) — the pre-mirrored baseline, with `room.spec`
-     now proving both sides encode *and* decode the other's video.
+     skipped, 0 failed** (57.1 s) — the six skips are the same opt-in and
+     self-skipping specs as always, with `room.spec` now proving both sides encode
+     *and* decode the other's video.
 
 2. **Audio crackle (Part 2) — done, committed.** The receive path's click round
    shipped in five commits: `9e6b98b` (record every stage plus an offline
@@ -103,11 +104,19 @@ tried. Four things are in flight, in this order:
 1. **Done — the operator's "LAN applied".** `lan-setup.ps1` (with
    `hostAddressLoopback`), `dev-cert.ps1`, `wsl --shutdown` and `lan-verify.ps1`
    have been run; the LAN trial is in progress.
-2. Run the rest of the trial protocol: gates under mirrored mode (`e2e plain`
-   **passes: 30 passed, 6 skipped, 0 failed**, plus `-Audio -Repeat 3`,
-   `-Drill -Repeat 3`, `-Tls`, `-Lan`, the self-skipped specs, one native-client
-   meeting), then `docs/phone-test-checklist.md`.
-3. Operator: the live-mic ear round in `docs/audio-listening-checklist.md` (the
+2. **Done — the host-side trial protocol (2026-11-23).** Every gate under
+   mirrored mode is green: `e2e plain` **30 passed, 6 skipped, 0 failed**;
+   `-Audio -Repeat 3` **3 passed**; `-Drill -Repeat 3` **3 passed** (the drill
+   flaky on plain loopback was 3/3 here); `-Tls` both halves **3 passed** each;
+   `-Lan` **1 passed**; the native-client meeting **1 passed**;
+   `audio-latency-real.ps1` **PASS** (drift +0.130 s, click 14.8 % FS).
+   `clientload` **passed** but read **1.029 / 0.974** cores, above the 0.819
+   baseline — recorded in `perf/raw/`, cause unattributed (installed Chrome moved
+   157 -> 158 and the media path is now mirrored). Receipts: `perf/p1-gate.md` §8.
+3. Operator: the **phone test** in `docs/phone-test-checklist.md` — the QR, the
+   phone's route and permission prompts, and audio/video across. It is ready
+   (both former blockers are cleared); it is the one step nothing automated covers.
+4. Operator: the live-mic ear round in `docs/audio-listening-checklist.md` (the
    record-mode section, `ZR_RECORD=1`) — this is what settles the **UNPROVEN
    3.7×** claim above.
-4. Then M3, on the operator's explicit "go" (Part B of `docs/m3-plan.md`).
+5. Then M3, on the operator's explicit "go" (Part B of `docs/m3-plan.md`).
