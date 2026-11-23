@@ -36,7 +36,7 @@
 //! the Windows adapter's synchronous `ReadSample` is its async form (Step 4, when
 //! the camera is wired to a tile), not a larger supervisor.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -52,8 +52,7 @@ use crate::frame::YuvFrame;
 /// error because the two backends' error types differ (`CameraError` on Linux,
 /// a `windows::core::Error` on Windows) and the supervisor only needs to know
 /// that the open failed and to try again later.
-pub type OpenDevice =
-    Box<dyn FnMut() -> Result<Box<dyn Capture + Send>, String> + Send + 'static>;
+pub type OpenDevice = Box<dyn FnMut() -> Result<Box<dyn Capture + Send>, String> + Send + 'static>;
 
 /// Where the camera is, as the UI shows it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -432,8 +431,8 @@ fn run(shared: Arc<Shared>, mut open: OpenDevice) {
 mod tests {
     use super::*;
     use crate::synthetic_send::CounterSource;
-    use std::sync::mpsc;
     use std::sync::atomic::AtomicU64;
+    use std::sync::mpsc;
 
     /// A shared fault schedule and receipt, held across every reopen so a
     /// schedule like "fail once" survives the device being closed and reopened.
@@ -516,7 +515,8 @@ mod tests {
         let events = Arc::clone(events);
         Box::new(move || {
             events.opens.fetch_add(1, Ordering::Relaxed);
-            Ok(Box::new(ScriptedSource::new(Arc::clone(&events), script)) as Box<dyn Capture + Send>)
+            Ok(Box::new(ScriptedSource::new(Arc::clone(&events), script))
+                as Box<dyn Capture + Send>)
         })
     }
 
@@ -546,7 +546,8 @@ mod tests {
         let events = Arc::new(Events::default());
         let mut sup = CameraSupervisor::with_params(scripted(&events, Script::Healthy), fast());
         assert!(
-            wait_until(Duration::from_millis(500), || sup.state() == CameraState::Running),
+            wait_until(Duration::from_millis(500), || sup.state()
+                == CameraState::Running),
             "never reached Running: {:?}",
             sup.state()
         );
@@ -576,8 +577,7 @@ mod tests {
         sup.set_enabled(false);
         assert!(
             wait_until(Duration::from_millis(500), || {
-                sup.state() == CameraState::Off
-                    && events.drops.load(Ordering::Relaxed) >= 1
+                sup.state() == CameraState::Off && events.drops.load(Ordering::Relaxed) >= 1
             }),
             "camera-off did not drop the device: state {:?}, drops {}",
             sup.state(),
@@ -707,7 +707,8 @@ mod tests {
         let events = Arc::new(Events::default());
         let mut sup = CameraSupervisor::with_params(scripted(&events, Script::FailOnce), fast());
         assert!(
-            wait_until(Duration::from_millis(1000), || sup.state() == CameraState::Running
+            wait_until(Duration::from_millis(1000), || sup.state()
+                == CameraState::Running
                 && sup.counters().lost >= 1),
             "never recovered: state {:?}, counters {:?}",
             sup.state(),
@@ -761,7 +762,8 @@ mod tests {
             sup.counters()
         );
         assert!(
-            wait_until(Duration::from_millis(1500), || sup.state() == CameraState::Running),
+            wait_until(Duration::from_millis(1500), || sup.state()
+                == CameraState::Running),
             "never returned to Running: {:?}",
             sup.state()
         );
