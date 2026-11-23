@@ -1,0 +1,12 @@
+# Pin the toolchain so an automatic `stable` update cannot flip the gate.
+#
+# `gate fmt` went red on `main` when this host's WSL `stable` moved from
+# 1.99.1 (rustfmt 1.10.0) to 1.100.0 (rustfmt 1.11.0): 1.11.0's edition-2024
+# style reordered imports and re-wrapped the camera supervisor, which the code
+# formatted under 1.10.0 no longer matched. `f8af30c` re-formatted the tree; this
+# file keeps that result from drifting again. 1.100.0 is the version both venues
+# (this Windows host's `x86_64-pc-windows-gnu` and WSL's `x86_64-unknown-linux-gnu`,
+# where the gate runs) must match.
+[toolchain]
+channel = "1.100.0"
+components = ["rustfmt", "clippy"]
