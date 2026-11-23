@@ -66,14 +66,13 @@ speech-dominated floor of ~3,800, i.e. under 1 %. The metric was calibrated wher
 the defect moved **1.4–1.6×** (the ear recordings); it cannot resolve a handful
 of concealed underruns in a speech count.
 
-**The literal success bound is met, but the margin is confounded.** The fixed
-default reads 743.6 events/min against the Test-1 clean default's 2,750.9/min —
-**3.7× lower** — so "no higher than the clean Test-1 default" holds on the
-numbers. It is not evidence of the fix: the replayed input is 3.7× *smoother*
-than the live-mic recording for the *same* speech (Chrome's AGC/noise
-suppression on the fake-mic file), and the matched baseline reads the same. The
-headline bound is therefore met as written and does not, on its own, prove
-anything about the fix.
+**The "3.7× lower" success claim is UNPROVEN.** The fixed default reads 743.6
+events/min against the Test-1 clean default's 2,750.9/min — **3.7× lower** — but
+the numbers are not the same input type: the replay is a Chrome fake-mic file,
+the Test-1 capture a live microphone, and the replay is 3.7× smoother for the
+*same* speech. The matched baseline reads the same as the fixed run. The bound
+cannot be judged from this replay; only the operator's live-mic run can settle
+it.
 
 ## What the fixes rest on instead
 
@@ -101,8 +100,13 @@ ZR_ROOM=<room-id> PULSE_LATENCY_MSEC=60 ZR_AUDIO_JITTER=mean bash scripts/audio-
 ```
 
 Record each and run `python3 scripts/audio-crackle-metric.py <wav>`; compare with
-`ear-results-2026-11-22.md`. The defect, if it returns, will show as a peak step
-near the Test-1 values (≥ 22 % FS), which the live replay here did not reach.
+`ear-results-2026-11-22.md`. **Peak step is not the defect test:** the
+ear-labelled CLEAN Test-1 default reads **74.3 % FS**, the highest of the six,
+and a buzzy capture reads 27.8 % FS — peak step is one transient over the
+window, not a crackle count. Compare **events/min within one input type**: the
+live-mic captures with each other, the Chrome fake-mic replays with each other.
+The replay here (743.6/min) and the live-mic Test-1 default (2,750.9/min) are
+not comparable.
 
 Raw evidence (harness text, unedited): `audio-latency-clickfix2-*.txt`,
 `audio-latency-baseline-*.txt`, `audio-latency-fixed40-*.txt`,

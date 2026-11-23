@@ -282,11 +282,42 @@ python3 scripts/audio-crackle-metric.py /path/to/ear-XXXX.wav
 # events, events/min and peak step; compare with docs/perf/raw/ear-results-2026-11-22.md
 ```
 
-The success bound the operator set is: the new default recording's event count is
-**no higher than the Test-1 clean default** in that file (15,133 events over
-330 s), with the margin stated. The metric is relative to the local envelope, so
-compare counts only between runs with the same 10 s-burst speech; the ear decides
-the cross-round judgement.
+The success bound the operator set is: the new **live-mic** default recording's
+event count is **no higher than the Test-1 clean default** (15,133 events over
+330 s), with the margin stated. Compare only within one input type — live-mic
+with live-mic, Chrome fake-mic replay with replay; the replay is ~3.7× smoother,
+so it cannot be set against a live-mic count. **Peak step is not a defect test**
+(the CLEAN Test-1 default reads 74.3 % FS, the highest of the six). The "3.7×
+lower" replay result is **UNPROVEN** until this live-mic run; the ear decides the
+cross-round judgement.
+
+### 3e. Record everything (attribute a crackle to a stage)
+
+`ZR_RECORD=1` makes the client tap every receive stage — after Opus decode, after
+the jitter buffer, after the mixer, at the device write — plus the received RTP
+payloads and an offline decode of those same packets. Output lands in
+`zr-ear/rec-<stamp>/` (gitignored; the voice never leaves the machine). The taps
+are lock-free rings; a drainer that falls behind drops blocks and counts them in
+`tap.drops.txt`, so "the taps did not change the callback" is checkable. Disk is
+bounded: a per-stage byte cap (`ZR_RECORD_MAX_MB`, default 200) and a fixed ring;
+a 2-minute run measured **155 MB**.
+
+```bash
+ZR_RECORD=1 ZR_ROOM=<room-id> bash scripts/audio-capture-listen.sh 5
+# same run with the tight buffer:
+ZR_RECORD=1 ZR_ROOM=<room-id> PULSE_LATENCY_MSEC=60 ZR_AUDIO_JITTER=mean \
+  bash scripts/audio-capture-listen.sh 5
+```
+
+The script runs `scripts/audio-record-verdict.py` on the way out. The verdict
+names the FIRST stage whose events/min exceeds the offline reference by 1.5× (plus
+60/min); if the reference is already the noisiest it says **source or network
+(Chrome capture/encode, loss), not the pipeline**. A stage's `disc` column counts
+clusters of events more than 200 ms apart (audible discontinuities, not samples).
+
+**The harness joins from env only in measurement mode.** `audio-capture-listen.sh`
+sets `ZR_BUDGET_PROBE`/`ZR_BUDGET_SCREEN=meeting`; without that gate the client
+stays on the welcome screen and the monitor records silence.
 
 ## 4. What to report back
 
