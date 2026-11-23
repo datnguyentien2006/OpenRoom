@@ -30,6 +30,11 @@
 //! executed. It compiles (`cargo check --features camera-v4l`) and its pure
 //! parts are tested, but opening a real device is a manual step on the
 //! operator's list (`docs/desktop-manual-checklist.md`).
+//!
+//! **One target only.** The measured header is x86_64 Linux's, so `src/lib.rs`
+//! gates this module to `target_arch = "x86_64"` and emits a `compile_error!`
+//! on any other architecture (or OS) that enables the feature: a wrong layout
+//! must be a build error, never a silently wrong ioctl size.
 
 use std::ffi::c_void;
 use std::io;
