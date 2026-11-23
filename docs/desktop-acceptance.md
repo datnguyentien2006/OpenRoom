@@ -107,6 +107,18 @@ gated; the detector's per-hour number is reported only for continuous tone mixes
 The three recordings are the **ear's** evidence: **n = 3** (default clean; 40 ms
 and 60 ms heavy buzz).
 
+**The speech metric's peak step is not a defect threshold, and its counts are
+input-typed (n = 6).** On the six ear-labelled captures
+([`raw/ear-results-2026-11-22.md`](perf/raw/ear-results-2026-11-22.md)) the
+**CLEAN** Test-1 default reads **74.3 % FS**, the *highest* peak step of the six,
+while a buzzy capture reads 27.8 % FS: peak step is one transient over 330 s, so
+it says nothing about crackle. Compare **events/min**, and only within one input
+type — live-mic captures with live-mic captures, Chrome fake-mic replays with
+replays. The replay is ~3.7× smoother than the live-mic capture of the same
+speech (the fake-mic file versus the room/device signal), so a replay count
+cannot be set against a live-mic count. **The "3.7× lower" claim is UNPROVEN**
+until the operator's live-mic run.
+
 **What does separate a clean run from a buzzy one.** The wired counters for a
 speech-like run are the pacer's own, from the client log: **`resyncs` per minute**
 (a phase discontinuity — the audible click) and **`capped` per minute** (the ring
