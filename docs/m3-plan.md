@@ -161,3 +161,33 @@ receipt when it is not.
 prints the negotiated size, how many pulls returned a frame, and whether the
 luma range moved) and states what the adapter cannot do yet (no device picker —
 it takes a path or an index). Nothing in either adapter has opened a device.
+
+---
+
+## Step 3 status (2026-11-23) — the echo canceller, decided by measurement
+
+The directive's echo-canceller half: *"choose by MEASUREMENT on a synthetic echo
+path (delay 50 to 200 ms, gain, noise): ERLE of at least 20 dB with no audible
+near-end damage, or adopt a headset-only mode with a visible warning."* **A
+pure-Rust canceller clears the bar and is adopted; the headset-only canceller stays
+the default and the explicit "off" value.**
+
+- **The candidate** is `crate::aec::Nlms` (`crates/zoom-client-media/src/aec.rs`) —
+  an NLMS filter with a **fast-attack double-talk detector** over the residual
+  floor, plus a 100 ms hangover, so the near end is never learned into the filter.
+  It builds with no system package, which is the directive's "without sudo" half.
+- **The measurement** is `crates/zoom-client-media/examples/aec_measure.rs`. Across
+  the 50–200 ms sweep it reads **ERLE 29–33 dB / preservation 27–31 dB** at noise sd
+  0.002, and **21–24 dB / 21–24 dB** at the noisier sd 0.005; the headset-only
+  control reads 0.0 dB. Receipt:
+  [`perf/raw/m3-aec-2026-11-23.txt`](perf/raw/m3-aec-2026-11-23.txt); the numbers and
+  the path parameters are in [ADR-0030](adr/0030-m3-codecs-and-send-path-budget.md)
+  §"Decision — echo cancellation".
+- **The apt stop-rule output is empty.** The pure-Rust candidate won, so the Step 1
+  status' conditional package (`libwebrtc-audio-processing-dev`, or the autotools
+  chain + `libclang-dev`) is **not** requested; nothing asks the operator for sudo.
+- **UNVERIFIED:** the bar is cleared on a *synthetic* path — an exactly-known delay
+  and a short tail — not a real acoustic loop, and WSLg's ~1 s output buffer (the
+  note above) cannot represent one. Device behaviour stays UNVERIFIED at
+  `docs/desktop-manual-checklist.md` §3 (rows 9–11). Wiring the canceller into the
+  send path — feeding it the receive path's measured `mouth_to_ear_ms` — is Step 4.

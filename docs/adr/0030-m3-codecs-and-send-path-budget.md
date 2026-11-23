@@ -1,8 +1,9 @@
 # ADR-0030 — M3 codecs, licences, and the send-path budget
 
 **Status:** accepted (2026-11-23) for the codecs, the dependencies and the budget;
-the echo-canceller half is *decided by measurement* and lands as an amendment when
-Step 3 runs (see §"Echo cancellation").
+the echo-canceller half was *decided by measurement* and Step 3 has now run — **the
+pure-Rust NLMS canceller is adopted** (§"Decision — echo cancellation"), so the send
+path asks the operator for **no** system package.
 **Decision owner:** the operator's M3 directive ([`../m3-plan.md`](../m3-plan.md),
 Part B), executed by this milestone.
 **Relates to:** [0009](0009-media-codec.md) chooses the room codec (H.264 + Opus)
@@ -84,8 +85,13 @@ encode side of crates already there:
 |---|---|---|
 | OpenH264 (encode) | linked since M2 | the same crate, now on the encode path too (four static archives, already listed) |
 | `opus-pure` (encode) | listed | none — its encoder is used |
-| `webrtc-audio-processing` (AEC3) | planned | taken **only if** the Step 3 measurement selects it (needs apt — below) |
+| `webrtc-audio-processing` (AEC3) | planned | **not taken** — the Step 3 measurement selected the pure-Rust NLMS canceller (§"Decision — echo cancellation"), which needs no package |
 | `v4l`/`nokhwa` (camera) | planned | compile-checked only; needs `libclang-dev` |
+
+**No new library, and no new package.** M3 adds the encode side of crates already
+linked, and the echo canceller is our own Rust. The two "planned" rows above are
+both closed as *not taken*: the camera adapter is hand-written over the kernel UAPI
+(Step 2), and the canceller is the pure-Rust candidate below.
 
 ## Send-path budget and stop rules
 
@@ -122,31 +128,60 @@ client uses — so the SFU needs no special case. A future change that asks the 
 for layers **on demand** is a protocol change and **needs the operator's
 approval**; none is taken here.
 
-## Echo cancellation (decided by measurement — amendment pending)
+## Decision — echo cancellation: pure-Rust NLMS, decided by measurement
 
-The directive: choose by **measurement** on a synthetic echo path (delay 50–200 ms,
-gain, noise, a double-talk segment); a candidate must reach **ERLE ≥ 20 dB** with
-no audible near-end damage, **or** adopt "headset only" with a visible warning.
-Two facts from the M2 audio round bound that measurement and are carried into
-[`../m3-plan.md`](../m3-plan.md): the canceller needs the *measured* play-to-capture
-delay (the receive path reports `mouth_to_ear_ms`), and WSLg's ~1 s output buffer
-makes this venue unrepresentative — **validation on a real device stays
-UNVERIFIED**.
+**The adopted canceller is a pure-Rust NLMS filter with a fast-attack double-talk
+detector (`crates/zoom-client-media/src/aec.rs`); the shipped default stays
+headset-only (`NoCanceller`) for a headset or to turn AEC off.** No system package
+is added — the directive's *"builds without sudo"* is met by construction — so
+**`webrtc-audio-processing` (AEC3) is not taken.**
 
-Candidates, and their build cost on this host:
+The directive's test: on a synthetic echo path (delay 50–200 ms, gain, noise, a
+double-talk segment) reach **ERLE ≥ 20 dB** with no damage to near-end speech, *or*
+adopt headset-only with a visible warning. The measurement
+(`cargo run -p zoom-client-media --example aec_measure`; receipt
+[`perf/raw/m3-aec-2026-11-23.txt`](../perf/raw/m3-aec-2026-11-23.txt)) clears it:
 
-- **`webrtc-audio-processing` (AEC3), BSD-3** — the strongest, but a system
-  package **either way**: without `bundled`, `pkg-config` +
+| background noise | delay sweep | ERLE | near-end preservation |
+|---|---:|---:|---:|
+| sd 0.002 (quiet room) | 50–200 ms | **29–33 dB** | **27–31 dB** |
+| sd 0.005 (noisier) | 50–200 ms | **21–24 dB** | **21–24 dB** |
+
+The path is a pure delay plus a six-tap room tail `[1, .5, .25, .12, .06, .03]`,
+gain 0.50, additive uniform noise at the given sd; the near end speaks over the
+last third (double-talk). ERLE is scored from 0.5 s over the echo-only part and
+preservation over the double-talk part; both metrics are defined in `crate::aec`'s
+module docs. The headset-only control reads **0.0 dB** on every row, as it must.
+
+**Why this one, and not the alternatives.** The candidates and their build cost on
+this host:
+
+- **`webrtc-audio-processing` (AEC3), BSD-3** — the strongest on a real loop, but a
+  system package **either way**: without `bundled`, `pkg-config` +
   `libwebrtc-audio-processing-dev`; with `bundled`, the autotools chain plus
-  `libclang`. Both failed here (measured; inventory §"M3 pre-flight").
-- **SpeexDSP, BSD-3** — weaker, and still a C build.
-- **A pure-Rust canceller** — none identified that meets the ≥ 20 dB bar yet.
-- **Headset only** — the directive's fallback, with a visible warning.
+  `libclang`. Both failed here and this host has no `sudo` to install them
+  (measured; inventory §"M3 pre-flight"). It might clear the bar but cannot build.
+- **SpeexDSP, BSD-3** — weaker, and still a C build with the same obstacle.
+- **A pure-Rust canceller** — this NLMS. It builds with no package and, on the
+  synthetic path the directive specifies, clears the bar across the whole sweep.
+- **Headset only** — the directive's fallback; kept as the *default* canceller and
+  the explicit "off" value, but not forced, because the measured candidate passes.
 
-This ADR gets an **amendment** naming the chosen candidate, the synthetic-path
-parameters, and the measured ERLE (or the headset-only decision) when Step 3 runs.
-The one package the send path would then need, and the single sudoers line for it,
-are printed as the round's stop-rule output; nothing here installs it.
+**The apt stop-rule output is empty.** The directive's package question ("only if
+the AEC measurement picks AEC3") resolves to *no package*: the pure-Rust candidate
+won, so nothing here installs `libwebrtc-audio-processing-dev` (or the autotools
+chain + `libclang-dev`), and the Step 1 status' conditional note is closed as not
+taken.
+
+**What is UNVERIFIED, stated.** The bar was cleared on a **synthetic** path — an
+exactly-known delay and a short tail — not a real acoustic loop, and this host's
+only audio venue (WSLg, ~1 s output buffering) cannot represent one (the receive
+path's note in [`../m3-plan.md`](../m3-plan.md) says why). The canceller also needs
+the *measured* play-to-capture delay: the receive path reports `mouth_to_ear_ms` and
+the send path will feed it to `Nlms::new`, re-identifying it when the jitter target
+moves — that wiring is the send path (Step 4), not this candidate's measurement.
+**Device behaviour stays UNVERIFIED** and carries the
+[`../desktop-manual-checklist.md`](../desktop-manual-checklist.md) §3 rows (9–11).
 
 ## Revisit triggers
 
@@ -158,3 +193,6 @@ are printed as the round's stop-rule output; nothing here installs it.
    ordering (VP8) applies, or the shipping decision links Cisco's covered binary.
 4. **A hardware encoder becomes reachable** on a target (VA-API device, Media
    Foundation) → add `EncodePath::Hardware`, do not change this decision.
+5. **AEC3's package becomes installable** *and* measures materially better than
+   `Nlms` on the same synthetic path *and* on a real device → swap it in behind the
+   `EchoCanceller` seam; the send path does not change.

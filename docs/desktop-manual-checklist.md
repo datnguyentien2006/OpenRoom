@@ -98,8 +98,11 @@ re-filed:
 ## 3. Echo cancellation, by ear (M3 decision)
 
 The choice is made by *measurement* on a synthetic echo path (ERLE ≥ 20 dB with
-no audible near-end damage) or a headset-only mode with a visible warning. This
-is the check the measurement cannot make:
+no audible near-end damage) or a headset-only mode with a visible warning. The
+measurement selected the **pure-Rust `Nlms` canceller** ([ADR-0030](adr/0030-m3-codecs-and-send-path-budget.md)):
+across 50–200 ms it reads **ERLE 21–33 dB** with **21–31 dB** near-end preservation.
+This is the check the measurement cannot make — and it runs only once the send path
+carries the canceller (Step 4), so until then the app is headset-only in practice:
 
 | # | Do | Expect | Status |
 |---|---|---|---|

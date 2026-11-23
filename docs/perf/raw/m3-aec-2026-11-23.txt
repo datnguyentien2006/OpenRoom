@@ -1,0 +1,29 @@
+# M3 Step 3 — echo-canceller measurement (2026-11-23)
+# host: WSL2 Ubuntu-24.04 (16 cpus); rustc 1.100.0 (0ef1bc386 2026-11-09)
+# command: cargo run -q -p zoom-client-media --example aec_measure
+# synthetic path: delay + room tail [1,.5,.25,.12,.06,.03], gain 0.50,
+# additive noise = sd * uniform[-1,1] (variance sd^2/3); 48 kHz, 20 ms blocks;
+# double-talk in the last third; ERLE scored from 0.5 s; preservation over double-talk.
+
+AEC measurement -- synthetic echo path, 48000 Hz, block 960 frames
+signal 4 s; echo path = delay + room tail [1,.5,.25,.12,.06,.03], gain 0.50;
+double-talk from 2.7 s; ERLE scored 0.5-2.7 s; preservation over the double-talk span.
+candidate: NLMS taps 32, mu 0.1, double-talk ratio 9 (fast attack, 100 ms hangover).
+
+== background noise sd 0.002 (quiet room) ==
+| delay | headset-only ERLE | NLMS ERLE | NLMS near-preservation |
+|---|---:|---:|---:|
+| 50 ms | 0.0 dB | 29.1 dB | 29.2 dB |
+| 100 ms | 0.0 dB | 32.9 dB | 27.3 dB |
+| 150 ms | 0.0 dB | 29.8 dB | 30.6 dB |
+| 200 ms | 0.0 dB | 31.8 dB | 30.7 dB |
+
+== background noise sd 0.005 (noisier room) ==
+| delay | headset-only ERLE | NLMS ERLE | NLMS near-preservation |
+|---|---:|---:|---:|
+| 50 ms | 0.0 dB | 21.2 dB | 21.2 dB |
+| 100 ms | 0.0 dB | 23.4 dB | 23.7 dB |
+| 150 ms | 0.0 dB | 21.8 dB | 22.6 dB |
+| 200 ms | 0.0 dB | 23.9 dB | 22.7 dB |
+
+Bar (the directive): ERLE >= 20 dB with no near-end damage (preservation >= 20 dB).
