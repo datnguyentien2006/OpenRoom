@@ -1,0 +1,11 @@
+-- camera-like (moving block + gradient) --
+q 320x180 @0.8Mbps           0.173 ms/frame      62 B avg     304 B max  0.005 cores @30fps
+h 640x360 @2.5Mbps           0.479 ms/frame      69 B avg     433 B max  0.014 cores @30fps
+h 640x360 @1.2Mbps           0.479 ms/frame      69 B avg     433 B max  0.014 cores @30fps
+-- worst case: independent full-frame noise --
+q 320x180 @0.8Mbps noise     0.293 ms/frame    3298 B avg   44363 B max  0.009 cores @30fps
+h 640x360 @2.5Mbps noise     0.852 ms/frame   10192 B avg  175822 B max  0.026 cores @30fps
+
+both layers, camera: q+h@2.5 = 0.020 cores;  q+h@1.2 = 0.020 cores
+both layers, noise:  q+h@2.5 = 0.034 cores
+stop rule: encode alone must stay under 0.500 cores
