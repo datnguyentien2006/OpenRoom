@@ -1,21 +1,24 @@
 # Second device on the LAN — options and trade-offs (Phase 1, item 2)
 
-**Status: APPLIED on this machine — Option A chosen; host-browser gate green.**
-The operator chose Option A (WSL mirrored networking). The scripts and
-documentation are written and committed (`scripts/lan-setup.ps1`,
-`scripts/lan-revert.ps1`, `scripts/lan-verify.ps1`, `scripts/dev-cert.ps1`,
-[`lan-setup-howto.md`](lan-setup-howto.md)); the elevated steps have been run
-(observed 2026-11-23: mirrored `.wslconfig` with `hostAddressLoopback`, the two
-rules in both firewall stores, `zoomd.local.toml`). Under mirrored mode the
-host-browser gate is green — `.\scripts\e2e.ps1` **30 passed, 6 skipped, 0
-failed** (57.1 s) — after fixing two defects the slower path exposed: the
-publisher raced the seat (pub offer sent before the socket's `attach` → `403`),
-and `pidOf` read the roster before `peer_joined` arrived. The rest of the
-host-side protocol is green too — `-Audio`, `-Drill`, `-Tls` (both halves) and
-`-Lan`, the native-client meeting, and the real mouth-to-ear latency drill
-(**PASS**, drift +0.130 s) — with every receipt in
-[`perf/p1-gate.md`](../perf/p1-gate.md) §8. **No phone test has been run yet**;
-`docs/phone-test-checklist.md` is the remaining step.
+**Status: APPLIED then REVERTED on this machine (2026-11-23); automated gates
+accepted, no phone test run.** The operator chose Option A (WSL mirrored
+networking). The scripts and documentation are written and committed
+(`scripts/lan-setup.ps1`, `scripts/lan-revert.ps1`, `scripts/lan-verify.ps1`,
+`scripts/dev-cert.ps1`, [`lan-setup-howto.md`](lan-setup-howto.md)), and it was
+applied and exercised: under mirrored mode the host-browser gate was green —
+`.\scripts\e2e.ps1` **30 passed, 6 skipped, 0 failed** (57.1 s) — after fixing
+two defects the slower path exposed: the publisher raced the seat (pub offer sent
+before the socket's `attach` → `403`), and `pidOf` read the roster before
+`peer_joined` arrived. The rest of the host-side protocol was green too —
+`-Audio`, `-Drill`, `-Tls` (both halves) and `-Lan`, the native-client meeting,
+and the real mouth-to-ear latency drill (**PASS**, drift +0.130 s) — every
+receipt in [`perf/p1-gate.md`](../perf/p1-gate.md) §8; the shipped fixes are
+`ddc195a`, `1441550`, `7482e5a`. The operator then **reverted** the setup
+(`scripts/lan-revert.ps1` + `wsl --shutdown`), returning the machine to NAT;
+`lan-setup.ps1` must be re-run to test a phone. **No phone test has been run**,
+and the revert itself left two desktop-side gaps recorded in
+[`../phone-test-checklist.md`](../phone-test-checklist.md) (elevated removal of
+the `ZoomRS LAN` firewall rules; the dev leaf's SAN still on the LAN address).
 
 ## What the machine looked like when the option was chosen (measured)
 

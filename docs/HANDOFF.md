@@ -1,13 +1,16 @@
 # Handoff — resume here after a restart
 
 **Date:** 2026-11-23. **Tree:** `main`, everything in this handoff is committed
-and pushed unless a line says otherwise. **Do not start M3.**
+and pushed unless a line says otherwise. **M3 is GO (operator, 2026-11-23); do
+not start M4.**
 
 ## Where the project is
 
-Phase 1 is closed enough to prepare M3, and the LAN/phone work is *applied on
-this machine and its host-side gates all pass*; the phone itself has not been
-tried. Four things are in flight, in this order:
+Phase 1 is closed and M3 (the send path) has the operator's go. The LAN/phone
+work was applied on this machine, its automated mirrored/LAN/TLS gates are
+**accepted at `0589362`**, and the operator then **reverted** the LAN setup
+(`lan-revert.ps1` + `wsl --shutdown`) — so the machine is back on NAT and the
+**manual phone test was not run on hardware**. Items in flight, in this order:
 
 1. **LAN preparation (done in the repo; applied on this machine 2026-11-23).**
    Option A of [`network/second-device.md`](network/second-device.md): WSL
@@ -26,11 +29,18 @@ tried. Four things are in flight, in this order:
      restores the `.wslconfig` backup.
    - `docs/network/lan-setup-howto.md` — the operator-facing runbook (read this
      first), including the phone side (Android Chrome flag, iOS `rootCA.pem`).
-   - **Applied on this machine (observed 2026-11-23):** `lan-setup.ps1` was run
-     (Wi-Fi on Private at `172.20.10.3/28`): `.wslconfig` carries
-     `networkingMode=mirrored` and `hostAddressLoopback=true`, both firewall
-     stores hold `ZoomRS-LAN-Tcp-8443` and `ZoomRS-LAN-Udp-7000`, and
-     `zoomd.local.toml` advertises `172.20.10.3:7000`.
+   - **Applied on this machine 2026-11-23 (Wi-Fi on Private at `172.20.10.3/28`),
+     then REVERTED.** `lan-setup.ps1` (with `hostAddressLoopback`) and
+     `dev-cert.ps1` were run; the operator then ran `lan-revert.ps1` +
+     `wsl --shutdown`, so `.wslconfig` is back to `[wsl2] memory=10GB` +
+     `[experimental] autoMemoryReclaim=gradual` (no `networkingMode`) and WSL is
+     on **NAT** (`eth0` `172.19.217.76/20`). Two things the revert **left**, both
+     the operator's to close: the standard firewall store still holds
+     `ZoomRS LAN TCP 8443` and `ZoomRS LAN UDP 7000` (removal needs an elevated
+     shell; the Hyper-V store is clear), and the dev leaf
+     `%LOCALAPPDATA%\mkcert\zoomrs\dev.pem` still carries `172.20.10.3` in its SAN
+     (a pre-LAN backup exists). `zoomd.local.toml` (git-ignored) still advertises
+     `172.20.10.3:7000`.
    - **Gap 1, fixed — `hostAddressLoopback` (2026-11-23).** Mirrored mode alone is
      not enough for a browser **on this machine**. Without `hostAddressLoopback=true`
      (under `[experimental]`) WSL treats the host's own LAN address as local
@@ -72,11 +82,12 @@ tried. Four things are in flight, in this order:
    This is the check the record mode cannot make, because the record mode's
    offline reference *is* this decoder.
 
-4. **M3 pre-flight — done, committed; M3 itself not started.** The send-path
-   candidates' build-time cost is measured and recorded in
+4. **M3 pre-flight — done; M3 is GO (2026-11-23).** The send-path candidates'
+   build-time cost is measured and recorded in
    [`desktop-rust-inventory.md`](desktop-rust-inventory.md) — openh264 and
    opus-pure need no system package, while the AEC candidate and the v4l2 camera
-   adapter each need one. Waiting for the operator's explicit "go" before M3.
+   adapter each need one. The operator's "go" has arrived; ADR-0030 and the
+   refreshed [`m3-plan.md`](m3-plan.md) are the first M3 artifacts.
 
 ## What changed in this pass (LAN)
 
@@ -101,22 +112,26 @@ tried. Four things are in flight, in this order:
 
 ## Next actions
 
-1. **Done — the operator's "LAN applied".** `lan-setup.ps1` (with
-   `hostAddressLoopback`), `dev-cert.ps1`, `wsl --shutdown` and `lan-verify.ps1`
-   have been run; the LAN trial is in progress.
-2. **Done — the host-side trial protocol (2026-11-23).** Every gate under
-   mirrored mode is green: `e2e plain` **30 passed, 6 skipped, 0 failed**;
-   `-Audio -Repeat 3` **3 passed**; `-Drill -Repeat 3` **3 passed** (the drill
-   flaky on plain loopback was 3/3 here); `-Tls` both halves **3 passed** each;
-   `-Lan` **1 passed**; the native-client meeting **1 passed**;
+1. **Done — the LAN round.** Applied, gated, and **reverted by the operator**
+   (2026-11-23). Receipts: `perf/p1-gate.md` §8. The revert left two desktop-side
+   items (elevated firewall-rule removal; the dev leaf's LAN SAN) — see
+   `docs/phone-test-checklist.md`.
+2. **Done — the host-side trial protocol (2026-11-23), accepted at `0589362`.**
+   Every gate under mirrored mode was green: `e2e plain` **30 passed, 6 skipped,
+   0 failed**; `-Audio -Repeat 3` **3 passed**; `-Drill -Repeat 3` **3 passed**
+   (the drill flaky on plain loopback was 3/3 here); `-Tls` both halves **3
+   passed** each; `-Lan` **1 passed**; the native-client meeting **1 passed**;
    `audio-latency-real.ps1` **PASS** (drift +0.130 s, click 14.8 % FS).
    `clientload` **passed** but read **1.029 / 0.974** cores, above the 0.819
    baseline — recorded in `perf/raw/`, cause unattributed (installed Chrome moved
    157 -> 158 and the media path is now mirrored). Receipts: `perf/p1-gate.md` §8.
-3. Operator: the **phone test** in `docs/phone-test-checklist.md` — the QR, the
-   phone's route and permission prompts, and audio/video across. It is ready
-   (both former blockers are cleared); it is the one step nothing automated covers.
+3. Operator (deferred): the **phone test** in `docs/phone-test-checklist.md`. It
+   was **not run on hardware**, and the LAN setup is reverted — re-apply Option A
+   first. It is the one step nothing automated covers.
 4. Operator: the live-mic ear round in `docs/audio-listening-checklist.md` (the
    record-mode section, `ZR_RECORD=1`) — this is what settles the **UNPROVEN
-   3.7×** claim above.
-5. Then M3, on the operator's explicit "go" (Part B of `docs/m3-plan.md`).
+   3.7×** claim above. *(The audio item is otherwise closed by decision: the
+   default stays; `PULSE_LATENCY_MSEC=60` + `ZR_AUDIO_JITTER=mean` is the optional
+   low-latency profile.)*
+5. **M3 — GO (operator, 2026-11-23).** Start at ADR-0030 (codecs, licences and
+   the send-path budget) and the refreshed `docs/m3-plan.md`; do not start M4.

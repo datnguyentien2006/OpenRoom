@@ -6,23 +6,27 @@ that camera and microphone permissions behave, and that audio and video actually
 cross between a phone and the desktop client. It is a **human, on-hardware**
 check; nothing in the automated gate can scan a code with a camera lens.
 
-**Status: READY for the on-hardware run — both blockers are cleared on the
-desktop side; the run below has not been executed.** The LAN trial's host-browser
-gate is green under mirrored networking (`docs/network/second-device.md`), which
-addresses **B1**: `zoomd` now advertises this machine's LAN address and a phone
-on the same subnet can route to it. **B2** is addressed by HTTPS on 8443 with the
-dev leaf whose SAN carries the LAN address (`scripts/dev-cert.ps1`) plus the
-mkcert root installed as a profile on the phone
-([`network/lan-setup-howto.md`](network/lan-setup-howto.md) §"The phone
-side"); the Android plain-HTTP flag remains the no-certificate
-alternative. What §3 onward still proves is the phone's own route and prompts,
-which nothing automated can substitute for.
+**Status: manual phone test NOT RUN on hardware.** The automated
+mirrored/LAN/TLS gates are **accepted at `0589362`** (every receipt in
+[`perf/p1-gate.md`](perf/p1-gate.md) §8); no phone has scanned the code. The
+LAN setup applied on 2026-11-23 was then **reverted by the operator**
+(`scripts/lan-revert.ps1` + `wsl --shutdown`), so this machine is back on WSL's
+NAT networking. §1 below is therefore a *prerequisite to run again*, not a
+statement about the current machine: re-apply Option A before scheduling a
+phone. What §3 onward proves is the phone's own route and prompts, which nothing
+automated can substitute for.
+
+Two desktop-side gaps were found when confirming the clean state on 2026-11-23
+and are the operator's to close: the revert left **two inbound firewall rules**
+(`ZoomRS LAN TCP 8443`, `ZoomRS LAN UDP 7000`) in the standard store (removal
+needs an **elevated** shell), and the dev leaf still carries the LAN address in
+its SAN (`%LOCALAPPDATA%\mkcert\zoomrs\dev.pem`; a pre-LAN backup exists).
 
 ## 1. What must be true first (both of these)
 
 | # | Requirement | Why | Where it is written |
 |---|---|---|---|
-| B1 | The phone can **route** to the server | **Addressed** (Option A, applied 2026-11-23): WSL mirrored networking makes `zoomd` share this machine's LAN address, and `hostAddressLoopback` makes the same address work from this PC's own browser. The media plane advertises that LAN address (`http.advertise`), so a phone on the same subnet can reach both the page and the ice candidates. §3 is what confirms the route from the phone itself | `docs/network/second-device.md` — Option A chosen and applied |
+| B1 | The phone can **route** to the server | Option A (WSL mirrored networking) was applied on 2026-11-23 and made `zoomd` share this machine's LAN address, with `hostAddressLoopback` making that same address work from this PC's own browser. It is a **prerequisite, currently reverted**: re-apply `lan-setup.ps1` (and `wsl --shutdown`), then §3 confirms the route from the phone itself | `docs/network/second-device.md` — Option A; runbook in [`network/lan-setup-howto.md`](network/lan-setup-howto.md) |
 | B2 | The page is a **secure context** | `getUserMedia` (camera + microphone) is refused on a plain `http://` page except on `localhost`. A phone opening `http://192.168.100.189:8080` is **not** `localhost`, so Chrome/Safari will block the prompt and the phone joins with no A/V | [`network/lan-setup-howto.md`](network/lan-setup-howto.md) §"The phone side" — serve the room over the repo's TLS on 8443 with the leaf whose SAN carries the LAN address (`scripts/dev-cert.ps1`), and install the mkcert `rootCA.pem` as a profile on the phone; the Android plain-HTTP flag is the no-certificate alternative |
 
 If B1 is unmet the link loads nothing; if only B2 is unmet the link loads, the
