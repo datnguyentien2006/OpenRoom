@@ -97,10 +97,16 @@ impl MicPolicy {
         self.mode = mode;
     }
 
-    /// A host muted or released this participant. Releasing also lifts any
-    /// self-mute's effect only if the participant had not chosen one — a host
-    /// cannot turn a participant's microphone back on against their silence.
+    /// A host muted or released this participant. A release restores the
+    /// participant's *control*, not their microphone: the capture stays down and
+    /// they unmute themselves (ADR-0018's consent rule). It lands as a self-mute
+    /// the participant can lift, so `sending()` cannot become true from a host
+    /// action alone — a host may silence someone, never speak for them.
     pub fn on_host_mute(&mut self, host_muted: bool, mode: MicMode) {
+        if self.host_muted && !host_muted {
+            // The rule that held the capture down has ended; leave the mic down.
+            self.self_muted = true;
+        }
         self.host_muted = host_muted;
         self.mode = mode;
     }
@@ -158,7 +164,7 @@ mod tests {
     }
 
     #[test]
-    fn a_strict_room_holds_the_host_mute_against_a_self_unmute() {
+    fn a_strict_room_holds_the_host_mute_until_the_host_releases_it() {
         let mut mic = MicPolicy::new();
         mic.on_joined(MicMode::Strict);
         mic.on_host_mute(true, MicMode::Strict);
@@ -169,10 +175,36 @@ mod tests {
         mic.set_self_muted(false);
         assert!(!mic.sending(), "strict holds until the host releases");
         assert!(mic.host_muted());
-        // The host releasing is what restores it.
+        // The host releasing restores the *control*, not the microphone: the
+        // participant is left muted and unmutes themselves (ADR-0018).
         mic.on_host_mute(false, MicMode::Strict);
-        assert!(mic.sending());
         assert!(mic.control_enabled());
+        assert!(!mic.sending(), "a release does not open the mic");
+        mic.set_self_muted(false);
+        assert!(mic.sending(), "the participant's own unmute is what speaks");
+    }
+
+    #[test]
+    fn a_host_release_never_opens_a_microphone_the_participant_did_not_open() {
+        for mode in [MicMode::Allow, MicMode::Strict] {
+            let mut mic = MicPolicy::new();
+            mic.on_joined(mode);
+            mic.on_host_mute(true, mode);
+            assert!(
+                !mic.sending(),
+                "a host mute silences the capture ({mode:?})"
+            );
+            mic.on_host_mute(false, mode);
+            assert!(
+                !mic.sending(),
+                "a host release is not an unmute button ({mode:?})"
+            );
+            mic.set_self_muted(false);
+            assert!(
+                mic.sending(),
+                "the participant's own action is what speaks ({mode:?})"
+            );
+        }
     }
 
     #[test]
@@ -185,6 +217,8 @@ mod tests {
         mic.on_host_mute(true, MicMode::Strict);
         mic.on_host_mute(false, MicMode::Strict);
         assert!(!mic.sending(), "a host release is not an unmute button");
+        mic.set_self_muted(false);
+        assert!(mic.sending(), "the participant's own unmute is what speaks");
     }
 
     #[test]

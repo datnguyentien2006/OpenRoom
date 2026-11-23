@@ -191,8 +191,10 @@ work was applied on this machine, its automated mirrored/LAN/TLS gates are
    send path** (capture → AEC (default `NoCanceller`; `Nlms` is library-only, no
    product switch) → Opus → RTP →
    the publisher, with mute/DTX, host-mute compliance in both modes **and the
-   host's strict release route** (`POST /unmute`, rendered as *Unmute {name}* in
-   the roster), a visible dock control whose echo warning is **acknowledgeable**
+   host's strict release route** (`POST /release`, rendered as *Allow {name} to
+   speak* in the roster; it hands the mic's control back without opening the
+   microphone — the guest unmutes himself), a visible dock control whose echo
+   warning is **acknowledgeable**
    (*I'm on headphones* hides it for the meeting), the `-Native` real-Chrome smoke
    gate, device robustness and the
    unsafe inventory). Status detail: [`m3-plan.md`](m3-plan.md) §"Step 3 send-path

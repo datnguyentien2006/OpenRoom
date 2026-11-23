@@ -54,3 +54,13 @@ in order:
 3. Only if the integration cannot be fixed, ship an in-app Telex/VNI composer.
    It needs a visible on/off toggle: composing in the app while the OS IME also
    composes turns `Nguyễn` into `Nguyễễn`.
+
+## 4. Forced remote unmute (recorded, not built)
+
+ADR-0018's release hands a host-muted participant's mic **control** back; it
+deliberately does **not** open their microphone. A host may silence a
+participant but must not start the far end hearing them, and no room setting
+authorises a forced remote unmute, so none is implemented. If the product ever
+wants one — the "unmute everyone, and they stay unmuted" pattern some meeting
+apps ship — it is a new decision with its own consent question, recorded here
+rather than smuggled in through the release route.

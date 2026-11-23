@@ -8,6 +8,10 @@ membership; "only leaving resets it"), `crates/zoom-domain/src/room.rs`
 sync), `crates/zoom-media/tests/enforcement.rs` (the RTP proof),
 `web/src/screens/room.ts` (the control).
 
+**Landed:** the strict release route is `dcee6de` ("the way out of a strict
+mute"). The consent semantics this page now states — a release hands back the
+*control* and never opens the microphone — are the correction on top of it.
+
 ## Context
 
 The host-mute enforcement shipped with one rule: a host mute forces the
@@ -37,16 +41,22 @@ actually honours.**
 
 - `MuteMode::Allow` (**the default**): the host's `mute` still reports the mic
   down and still gates the audio at the SFU. The participant's own unmute is
-  **accepted** and clears `host_muted` — the flag the SFU gate follows — so the
-  release is real at the media plane, not just on the roster.
+  **accepted** and clears `host_muted`, so the SFU gate — which follows the mic
+  flag (`mic_muted`) — opens with it: the release is real at the media plane,
+  not just on the roster.
 - `MuteMode::Strict` (opt-in): the enforcement rule above, unchanged. The
   domain forces `mic_muted = true` on the participant's own `media_state`
   update while `host_muted` is set, and `host_muted` survives the participant's
   own unmute — it ends when they leave/rejoin **or when the host releases it**
-  (`POST /api/rooms/{room_id}/unmute`, the mirror of `/mute`: same permission
-  matrix, both flags cleared, the SFU gate opened because it follows
-  `host_muted`). The web roster renders the release as the row's control,
-  labelled `Unmute {name}`, so a strict mute is not a dead end.
+  (`POST /api/rooms/{room_id}/release`, the mirror of `/mute`: same permission
+  matrix). The release clears **only** `host_muted`: the mic stays down and the
+  participant unmutes themselves. A host action may silence a participant, but
+  it must **not** open their microphone for them — the far end must not start
+  hearing someone the instant a host clicks, and no room setting authorises a
+  forced remote unmute. Clearing `host_muted` is exactly what lets the
+  participant's own later self-unmute through again. The web roster renders the
+  release as the row's control, labelled `Allow {name} to speak`, so a strict
+  mute is not a dead end.
 - The mode is **fixed at creation** (like the cap, ADR-0015) and persisted with
   the room, so a server configuration change cannot change the meaning of a
   mute mid-meeting, and a restart resumes the policy the meeting started with.
@@ -99,9 +109,10 @@ decides `""`/`absent` → `Strict` on its own.
 | allow at the media plane: releasing the gate after the self-unmute forwards audio again, same session | `zoom-media::tests::enforcement::releasing_the_gate_after_a_self_unmute_forwards_audio_again` |
 | strict UI: the muted guest's control is disabled and reads "Muted by host" | `web/e2e/moderation.spec.ts` — "the host mutes a guest..." (strict room) |
 | allow UI: the default room's muted guest has a live control, his click releases the mute on both windows | `web/e2e/moderation.spec.ts` — "in the default (allow-mode) room..." |
-| the host release route clears both flags for every window and keeps `mute`'s matrix (a guest is refused) | `zoom-http::tests::smoke::a_strict_room_and_the_host_release_route_let_the_guest_speak_again` |
+| the host release route clears only the host flag, leaves the mic down for every window, then accepts the guest's own unmute, and keeps `mute`'s matrix (a guest is refused) | `zoom-http::tests::smoke::a_strict_room_and_the_host_release_route_let_the_guest_speak_again` |
 | the release's domain rule and its permission matrix | `zoom-domain::room::tests::the_host_can_release_a_mute_and_the_permission_matrix_still_applies` |
-| strict UI: the row becomes the release (`Unmute {name}`) and the guest's control comes back | `web/e2e/moderation.spec.ts` — "the host releases a mute in a strict room..." |
+| the client leaves the mic down on a host release; only the participant's own unmute opens it | `zoom-client-media::mic::tests::a_host_release_never_opens_a_microphone_the_participant_did_not_open` |
+| strict UI: the row becomes the release (`Allow {name} to speak`), the guest is left muted, and his own unmute is what speaks | `web/e2e/moderation.spec.ts` — "the host releases a mute in a strict room..." |
 | `joined` and the roster carry `mute_mode` / `host_muted` | `zoom-app::hub::tests::messages_serialize_json` |
 
 ## Consequences
@@ -109,8 +120,10 @@ decides `""`/`absent` → `Strict` on its own.
 **Good** — the default matches what people expect from a meeting app: a host
 mute silences the room, and anyone may take their mic back. Strict is there for
 the meetings that need the enforcement reading, and it no longer looks broken:
-the control states the rule instead of contradicting it. The release is real at
-the media plane because the gate follows `host_muted`, not the mic flag.
+the control states the rule instead of contradicting it. The SFU gate follows
+the mic flag (`mic_muted`), so it is the participant's own unmute — the only
+thing that may open their microphone — that reopens it; the host's release
+restores their control and stops there.
 
 **Costs / risks** — two modes mean two behaviours to test and to explain, and
 the choice is invisible in the create screen while it is API-only; that is the
