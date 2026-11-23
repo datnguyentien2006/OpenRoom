@@ -46,12 +46,29 @@
 //!   RTP payloads, written off the media thread through lock-free rings, so a
 //!   crackle can be attributed to the stage that introduced it. Off by default.
 //!
-//! The remaining codec backends and the v4l2 / Media Foundation / VA-API
-//! adapters arrive behind these traits, each one listed in
-//! `docs/desktop-rust-inventory.md` with its licence before it is linked.
+//! - [`synthetic_send`] — the send path's sources with no device: a picture with
+//!   its frame index drawn into the luma plane (so a receiver can say *which*
+//!   frame it shows), a tone, and a WAV replayed at the rate the capture side
+//!   asks for. A gate cannot own a camera or a microphone, and a source that
+//!   replayed the encoder's own output would make the encoder's test circular.
+//! - [`camera`] — the YUV conversions both camera adapters share (planar,
+//!   packed and semi-planar to I420), pure and tested with no device.
+//! - `camera_v4l` / `camera_mf` — the camera adapters, `cfg`-gated and off by
+//!   default (`camera-v4l` on Linux, `camera-mf` on Windows). Both were written
+//!   **UNVERIFIED**: this venue has no camera, so they are compile-checked and
+//!   the device run is `docs/desktop-manual-checklist.md` §1.
+//!
+//! The remaining codec backends and the VA-API adapter arrive behind these
+//! traits, each one listed in `docs/desktop-rust-inventory.md` with its licence
+//! before it is linked.
 
 pub mod audio;
 pub mod callback;
+pub mod camera;
+#[cfg(all(target_os = "windows", feature = "camera-mf"))]
+pub mod camera_mf;
+#[cfg(all(target_os = "linux", feature = "camera-v4l"))]
+pub mod camera_v4l;
 pub mod capture;
 pub mod conceal;
 pub mod decode;
@@ -70,6 +87,7 @@ mod resample;
 pub mod seat;
 pub mod session;
 pub mod synthetic;
+pub mod synthetic_send;
 
 /// Frames per second, as a whole number. The product's targets are 15 and 30;
 /// nothing here needs a rational rate, and an integer keeps the frame clock

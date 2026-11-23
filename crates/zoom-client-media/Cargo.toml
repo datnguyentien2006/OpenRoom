@@ -60,6 +60,16 @@ str0m = { workspace = true, features = ["openssl"] }
 
 [target.'cfg(windows)'.dependencies]
 str0m = { workspace = true, features = ["wincrypto"] }
+# The Windows camera backend (`src/camera_mf.rs`), behind `camera-mf`. Media
+# Foundation is an OS component, not a redistributable, so this adds no system
+# package to the build: `windows` is the official Rust projection of the Win32
+# headers, pure Rust plus the platform import libraries, with no `bindgen` step.
+# Only the Media Foundation surface and COM's allocator are enabled.
+windows = { version = "0.62", optional = true, features = [
+    "Win32_Foundation",
+    "Win32_Media_MediaFoundation",
+    "Win32_System_Com",
+] }
 
 [features]
 # The cpal device backend. Off by default because on Linux it needs
@@ -67,6 +77,21 @@ str0m = { workspace = true, features = ["wincrypto"] }
 # machines this project measures on do not have. Turning it on adds
 # `src/device.rs`; nothing else in the crate changes.
 audio-device = ["dep:cpal", "dep:libc"]
+
+# The Linux camera backend (`src/camera_v4l.rs`). Off by default and Linux-only.
+# It speaks the V4L2 kernel UAPI through `libc` (open/ioctl/mmap) rather than a
+# binding crate, so it needs no `libclang`/`libclang-dev` and no system package
+# at all — the reason it exists instead of the `v4l`/`nokhwa` crates, whose
+# `v4l2-sys-mit` runs `bindgen` unconditionally (see the inventory's M3
+# pre-flight). `libc` is shared with `audio-device` and adds nothing new.
+camera-v4l = ["dep:libc"]
+
+# The Windows camera backend (`src/camera_mf.rs`). Windows-only, off by default.
+# It uses Media Foundation through the official `windows` crate, which is a
+# Rust projection of the SDK headers rather than a binding generator, so it
+# needs no `libclang` and no system package — the same "nothing to install"
+# property `camera-v4l` has. Media Foundation is part of Windows.
+camera-mf = ["dep:windows"]
 
 [[example]]
 # The M2 item 2 device drill. It is the only thing in the crate that needs the

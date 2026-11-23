@@ -5,14 +5,14 @@
 # command is that echo), so a wrapper that trusted the script's own status would
 # report PASS for a failing gate. This parses the RC line instead.
 #
-# Usage: bash scripts/gate-all.sh [fmt|clippy|test|deny|audit ...]
+# Usage: bash scripts/gate-all.sh [fmt|clippy|camera|test|deny|audit ...]
 #        bash scripts/gate-all.sh all          # the whole gate, in order
 set -u
 cd "$(dirname "$0")/.." || exit 1
 
 steps="${*:-all}"
 if [ "$steps" = "all" ]; then
-  steps="fmt clippy test deny audit"
+  steps="fmt clippy camera test deny audit"
 fi
 
 fail=0

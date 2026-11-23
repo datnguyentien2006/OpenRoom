@@ -5337,6 +5337,7 @@ dependencies = [
  "socket2 0.5.10",
  "str0m",
  "tungstenite 0.28.0",
+ "windows 0.62.2",
  "zoom-client-core",
  "zoom-media",
  "zoom-proto",
