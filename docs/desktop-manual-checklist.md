@@ -37,7 +37,10 @@ are **compile-checked only**: `WSL2` has no `/dev/video*` and this host has no
 Windows venue at all, so neither has ever opened a device. These rows are that
 first run. The probe is in the tree:
 `crates/zoom-client-media/examples/camera_probe.rs`, reachable from neither
-default build because both adapters sit behind a feature.
+default build because both adapters sit behind a feature. The v4l2 module is
+gated to **x86_64** Linux — the only architecture whose V4L2 layouts are
+measured — so on any other target the `camera-v4l` feature is a `compile_error!`
+by name, not an unmeasured binding.
 
 ```bash
 # Linux, on a machine with /dev/video0 (not WSL2)
@@ -57,7 +60,8 @@ stalled device look the same — check the lens before filing it.
 | 2 | Run the probe above | `negotiated` is a size the camera really offers (row 1); `pulled 60/60`; `empty` is 0 or a small startup count, not most of them; the luma range **moves** | UNVERIFIED |
 | 3 | Point the probe at a camera then unplug it (or `Ctrl-C` the device from another shell) | no panic, no hang: the adapter stops the stream and reports no frame, and the camera light goes out. Recovering needs a fresh `open` — the adapter closes a device that errors rather than retrying it, so a re-plug is a new process | UNVERIFIED |
 | 4 | Second camera / phone as USB webcam: `V4l2Camera::open("/dev/video2", w, h)` or `MfCamera::open(1, w, h)` | the named device opens and captures. **No selection UI is exercised**: the adapter takes a path (Linux) or an index (Windows), and the tile's device picker is not built yet — that row belongs to the meeting screen, not to this adapter | UNVERIFIED |
-| 4b | `capture.set_enabled(false)`, then `true` (the camera-off button's seam) | the light goes out and frames stop; on `true` frames resume without a reopen. `Switchable` is implemented on both backends | UNVERIFIED |
+| 4b | Turn the camera **off**, then **on** (the camera button's seam) | off **releases** the device — the light goes out and the camera shows as free to another app (`v4l2-ctl --list-devices` on Linux, Settings on Windows); on opens a fresh device and frames resume. This is [`CameraSupervisor`](../crates/zoom-client-media/src/camera_supervisor.rs), which *drops* the device rather than [`Switchable`](../crates/zoom-client-media/src/capture.rs)'s pause-only toggle | UNVERIFIED |
+| 4c | Cover/stall the camera or unplug it mid-preview, then replug | the tile shows **camera lost — retrying**, then returns to **camera on** by itself within a bounded backoff; the app never freezes while the device is gone | UNVERIFIED |
 
 Two limits of this first version, so a failure here is diagnosed instead of
 re-filed:
@@ -67,9 +71,20 @@ re-filed:
   stalled one it is a hung call, so the probe — which pulls from the main thread
   and prints nothing until it returns — hanging is *evidence*, not a new bug.
   The async form is the fix when the camera is wired to the tile.
-- **A device that errors is closed, not retried**: both adapters mark themselves
-  shut and report no frame afterwards, so a row 3 failure shows as an empty pull
-  count, never as a panic or a spinning thread.
+- **A device that errors is closed by the adapter and retried by the
+  supervisor.** The adapter marks itself shut and reports no frame afterwards, so
+  a row 3 failure shows as an empty pull count, never a panic or a spinning
+  thread. Above it, [`CameraSupervisor`](../crates/zoom-client-media/src/camera_supervisor.rs)
+  drops that device and reopens one on a **bounded backoff**
+  (`Running → Lost → Retrying → Running`), so the camera can return on its own;
+  the status line reads `camera lost — retrying` while it is gone (row 4c).
+- **A hung pull no longer hangs the application — but it cannot be force-closed.**
+  The supervisor pulls on its own thread and bounds its own shutdown, so a
+  stalled `ReadSample` becomes a reported timeout (`Shutdown::TimedOut`) instead
+  of a frozen window, encoder or exit. It still cannot *close* a source whose
+  `frame()` never returns — `frame` takes `&mut self`, so no other thread can
+  reach the object while the call is in flight. The device is dropped the moment
+  the call returns; the async-only fix for the Windows adapter is Step 4.
 
 ## 2. Real microphone (M3 — not runnable yet)
 
@@ -108,6 +123,24 @@ is the check the measurement cannot make:
 | 18 | Sleep the machine mid-meeting, wake it | the documented resilience behaviour (M5) — a reconnect or a clear failure, never a frozen window | UNVERIFIED |
 | 19 | Run the installer, then uninstall | installs under the expected path, registers the protocol/tray entry, and uninstall removes both; installer ≤ 30 MB | UNVERIFIED |
 | 20 | Launch the signed build with the signature checked by SmartScreen | no "unknown publisher" prompt once signing (ADR-0001) is in place | UNVERIFIED |
+
+## 4a. Reading the `windows.yml` result (only you can dispatch it)
+
+`.github/workflows/windows.yml` is **dispatch-only** and has **never run** — no
+desktop crate, and no `camera-mf` build, has met MSVC yet. If you dispatch it
+(Actions is a paid minute budget; ~20–30 runner-minutes cold, never measured),
+read each step like this:
+
+| Step | Green means | Red means |
+|---|---|---|
+| `cargo check (desktop crates)` | the three desktop crates build under MSVC and the checked-in lock resolves on Windows | a `cfg(windows)` path or a dependency does not compile on the real toolchain — that is the receipt to file |
+| `cargo check (Media Foundation camera adapter)` | `camera_mf.rs` compiles against real MSVC and the real SDK headers — the strongest claim the adapter can earn without a device | the `windows` 0.62 projection and this code disagree on a signature; quote the `error[…]`/`HRESULT` line |
+| `cargo test (headless)` | the loopback-SFU and off-screen iced tests pass under MSVC | a test that has only ever run on Linux breaks on Windows |
+
+Green does **not** mean "working": the runner has no camera, no sound card and no
+desktop, so a green run proves **compilation and headless tests**, never a
+device. Paste the run URL and its commit into the report; the adapter rows below
+stay UNVERIFIED until a *device* run, not a CI run.
 
 ## 4b. Vietnamese input — what WSLg showed, and the venue that separates the causes
 
