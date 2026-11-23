@@ -1,0 +1,655 @@
+//! The Linux camera: V4L2 through the kernel UAPI, with nothing to install.
+//!
+//! The plan's inventory row for this adapter is "`v4l2` (kernel UAPI) — kernel
+//! headers, syscalls only", and the pre-flight left one question open: the
+//! `v4l`/`nokhwa` crates reach `v4l2-sys-mit`, whose `build.rs` runs `bindgen`
+//! unconditionally, so they need `libclang.so` (`libclang-dev`) before they
+//! compile at all. This workspace has **no sudo** (`docs/system-changes.md` row
+//! 8), so that package cannot be installed here, and this module takes the
+//! other branch the pre-flight named: **a hand-written ioctl binding over
+//! `libc`**, which builds with the kernel headers already on the machine and
+//! adds no system package.
+//!
+//! The risk of hand-written FFI is a layout that disagrees with the kernel
+//! without saying so, so the layouts are not transcribed by eye: every struct
+//! here is checked against the machine's own `<linux/videodev2.h>` by the
+//! `const` assertions below, and the ioctl request numbers are *computed* from
+//! those sizes with the kernel's own `_IOC` encoding rather than pasted in — a
+//! wrong size then produces a wrong request number, which the assertions catch.
+//!
+//! # What it does, and what it does not
+//!
+//! It opens a device, negotiates `V4L2_PIX_FMT_YUV420` (native, no conversion)
+//! or `V4L2_PIX_FMT_YUYV` (packed, converted to I420 here), maps four
+//! `V4L2_MEMORY_MMAP` buffers, streams, and dequeues one frame per call. It is
+//! deliberately single-planar and pull-based, matching [`Capture`]: it owns no
+//! thread and blocks on nothing — the device is `O_NONBLOCK`, so "no frame yet"
+//! is `None`, which is what the trait asks for.
+//!
+//! **UNVERIFIED.** WSL2 has no webcam, so nothing in this file has ever been
+//! executed. It compiles (`cargo check --features camera-v4l`) and its pure
+//! parts are tested, but opening a real device is a manual step on the
+//! operator's list (`docs/desktop-manual-checklist.md`).
+
+use std::ffi::c_void;
+use std::io;
+use std::mem::size_of;
+use std::time::Duration;
+
+use crate::camera::{packed_yuyv_to_i420, planar_yuv420_to_i420};
+use crate::capture::{Capture, Switchable};
+use crate::frame::YuvFrame;
+
+// -- the ioctl request encoding (asm-generic/ioctl.h) ------------------------
+
+const IOC_NRSHIFT: u64 = 0;
+const IOC_TYPESHIFT: u64 = 8;
+const IOC_SIZESHIFT: u64 = 16;
+const IOC_DIRSHIFT: u64 = 30;
+const IOC_WRITE: u64 = 1;
+const IOC_READ: u64 = 2;
+
+/// `_IOC(dir, type, nr, size)` — the kernel's own encoding, so a request number
+/// is derived from the struct it carries rather than written down.
+const fn ioc(dir: u64, ty: u64, nr: u64, size: u64) -> u64 {
+    (dir << IOC_DIRSHIFT) | (ty << IOC_TYPESHIFT) | (nr << IOC_NRSHIFT) | (size << IOC_SIZESHIFT)
+}
+const fn ior(ty: u64, nr: u64, size: u64) -> u64 {
+    ioc(IOC_READ, ty, nr, size)
+}
+const fn iow(ty: u64, nr: u64, size: u64) -> u64 {
+    ioc(IOC_WRITE, ty, nr, size)
+}
+const fn iowr(ty: u64, nr: u64, size: u64) -> u64 {
+    ioc(IOC_READ | IOC_WRITE, ty, nr, size)
+}
+
+/// The ioctl type letter for video devices: `'V'`.
+const V: u64 = b'V' as u64;
+
+const VIDIOC_QUERYCAP: u64 = ior(V, 0, size_of::<V4l2Capability>() as u64);
+const VIDIOC_S_FMT: u64 = iowr(V, 5, size_of::<V4l2Format>() as u64);
+const VIDIOC_REQBUFS: u64 = iowr(V, 8, size_of::<V4l2RequestBuffers>() as u64);
+const VIDIOC_QUERYBUF: u64 = iowr(V, 9, size_of::<V4l2Buffer>() as u64);
+const VIDIOC_QBUF: u64 = iowr(V, 15, size_of::<V4l2Buffer>() as u64);
+const VIDIOC_DQBUF: u64 = iowr(V, 17, size_of::<V4l2Buffer>() as u64);
+const VIDIOC_STREAMON: u64 = iow(V, 18, size_of::<libc::c_int>() as u64);
+const VIDIOC_STREAMOFF: u64 = iow(V, 19, size_of::<libc::c_int>() as u64);
+
+// -- the UAPI structs ---------------------------------------------------------
+//
+// Field-for-field mirrors of `<linux/videodev2.h>`'s single-planar capture
+// subset. The unions the C keeps unnamed become unions here so the sizes match
+// exactly; the sizes and the offsets that follow are asserted against the
+// measured header, so a drift is a compile error, not a runtime surprise.
+
+/// `v4l2_capability` — 104 bytes.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct V4l2Capability {
+    driver: [u8; 16],
+    card: [u8; 32],
+    bus_info: [u8; 32],
+    version: u32,
+    capabilities: u32,
+    device_caps: u32,
+    reserved: [u32; 3],
+}
+
+/// `v4l2_pix_format` — 48 bytes.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct V4l2PixFormat {
+    width: u32,
+    height: u32,
+    pixelformat: u32,
+    field: u32,
+    bytesperline: u32,
+    sizeimage: u32,
+    colorspace: u32,
+    priv_: u32,
+    flags: u32,
+    ycbcr_enc: u32,
+    quantization: u32,
+    xfer_func: u32,
+}
+
+/// `v4l2_format` — 208 bytes: a 4-byte type, 4 bytes of padding to the union's
+/// 8-byte alignment, the 48-byte `pix` member, and the union's remaining 152
+/// bytes (`raw_data[200]` less `pix`). Only `pix` is ever read or written.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct V4l2Format {
+    type_: u32,
+    _pad: u32,
+    pix: V4l2PixFormat,
+    _tail: [u64; 19],
+}
+
+/// `v4l2_requestbuffers` — 20 bytes.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct V4l2RequestBuffers {
+    count: u32,
+    type_: u32,
+    memory: u32,
+    capabilities: u32,
+    reserved: [u8; 4],
+}
+
+/// `v4l2_timecode` — 16 bytes.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct V4l2Timecode {
+    type_: u32,
+    flags: u32,
+    frames: u8,
+    seconds: u8,
+    minutes: u8,
+    hours: u8,
+    userbits: [u8; 4],
+}
+
+/// The `m` union of `v4l2_buffer`: one 8-byte slot holding an offset, a
+/// user pointer, a plane pointer or a file descriptor. `MMAP` uses `offset`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+union V4l2BufferM {
+    offset: u32,
+    userptr: libc::c_ulong,
+    planes: *mut c_void,
+    fd: i32,
+}
+
+/// `v4l2_buffer` — 88 bytes on a 64-bit target.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct V4l2Buffer {
+    index: u32,
+    type_: u32,
+    bytesused: u32,
+    flags: u32,
+    field: u32,
+    timestamp: libc::timeval,
+    timecode: V4l2Timecode,
+    sequence: u32,
+    memory: u32,
+    m: V4l2BufferM,
+    length: u32,
+    reserved2: u32,
+    reserved: u32,
+}
+
+// The measured header, enforced. `docs/perf/raw/m3-v4l2-abi-2026-11-23.txt` is
+// the C program's output these numbers come from.
+const _: () = {
+    use std::mem::{offset_of, size_of};
+    assert!(size_of::<V4l2Capability>() == 104);
+    assert!(size_of::<V4l2PixFormat>() == 48);
+    assert!(size_of::<V4l2Format>() == 208);
+    assert!(size_of::<V4l2RequestBuffers>() == 20);
+    assert!(size_of::<V4l2Buffer>() == 88);
+    assert!(offset_of!(V4l2Format, pix) == 8);
+    assert!(offset_of!(V4l2Buffer, timestamp) == 24);
+    assert!(offset_of!(V4l2Buffer, sequence) == 56);
+    assert!(offset_of!(V4l2Buffer, memory) == 60);
+    assert!(offset_of!(V4l2Buffer, m) == 64);
+    assert!(offset_of!(V4l2Buffer, length) == 72);
+    assert!(offset_of!(V4l2Buffer, reserved2) == 76);
+    // And the request numbers the kernel's encoding produces from those sizes.
+    assert!(VIDIOC_QUERYCAP == 0x8068_5600);
+    assert!(VIDIOC_S_FMT == 0xc0d0_5605);
+    assert!(VIDIOC_REQBUFS == 0xc014_5608);
+    assert!(VIDIOC_QUERYBUF == 0xc058_5609);
+    assert!(VIDIOC_QBUF == 0xc058_560f);
+    assert!(VIDIOC_DQBUF == 0xc058_5611);
+    assert!(VIDIOC_STREAMON == 0x4004_5612);
+    assert!(VIDIOC_STREAMOFF == 0x4004_5613);
+};
+
+// -- the enumerations and formats this adapter uses ---------------------------
+
+/// `v4l2_fourcc(a, b, c, d)`.
+const fn fourcc(a: u8, b: u8, c: u8, d: u8) -> u32 {
+    (a as u32) | ((b as u32) << 8) | ((c as u32) << 16) | ((d as u32) << 24)
+}
+
+const PIX_FMT_YUV420: u32 = fourcc(b'Y', b'U', b'1', b'2');
+const PIX_FMT_YUYV: u32 = fourcc(b'Y', b'U', b'Y', b'V');
+
+const BUF_TYPE_VIDEO_CAPTURE: u32 = 1;
+const MEMORY_MMAP: u32 = 1;
+const FIELD_NONE: u32 = 1;
+const CAP_VIDEO_CAPTURE: u32 = 0x0000_0001;
+const CAP_STREAMING: u32 = 0x0400_0000;
+const CAP_DEVICE_CAPS: u32 = 0x8000_0000;
+
+/// How many mmap buffers to ask for. Four is the smallest count that keeps one
+/// buffer free for the driver while one is held by the caller and one is being
+/// filled — fewer and a pull that arrives during a fill sees nothing ready.
+const BUF_COUNT: u32 = 4;
+
+// -- errors -------------------------------------------------------------------
+
+/// Why a camera could not be opened, or stopped producing frames.
+#[derive(Debug)]
+pub enum CameraError {
+    /// The device node could not be opened.
+    Open(io::Error),
+    /// An ioctl failed. `what` names the step so a report is actionable.
+    Ioctl {
+        what: &'static str,
+        source: io::Error,
+    },
+    /// The device is a video node but cannot capture, or cannot stream.
+    NotACamera { capabilities: u32 },
+    /// The device would not accept any pixel format this adapter converts.
+    NoUsableFormat,
+    /// The device's buffer geometry is not what a capture buffer must be.
+    BadGeometry(String),
+}
+
+impl std::fmt::Display for CameraError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Open(e) => write!(f, "opening the camera: {e}"),
+            Self::Ioctl { what, source } => write!(f, "camera ioctl {what} failed: {source}"),
+            Self::NotACamera { capabilities } => {
+                write!(
+                    f,
+                    "not a video-capture device (capabilities {capabilities:#x})"
+                )
+            }
+            Self::NoUsableFormat => write!(f, "device offers no YUV420 or YUYV capture format"),
+            Self::BadGeometry(m) => write!(f, "unusable capture geometry: {m}"),
+        }
+    }
+}
+
+impl std::error::Error for CameraError {}
+
+// -- the device ---------------------------------------------------------------
+
+/// One mapped capture buffer: a pointer and the length it was mapped for.
+struct Mapped {
+    ptr: *mut c_void,
+    len: usize,
+}
+
+/// A Linux camera, open and streaming.
+pub struct V4l2Camera {
+    fd: libc::c_int,
+    fourcc: u32,
+    width: u32,
+    height: u32,
+    /// The luma stride the driver reported; chroma uses half of it.
+    stride: u32,
+    buffers: Vec<Mapped>,
+    open: bool,
+    streaming: bool,
+    /// The sequence number of the last frame handed out, so a re-queue cannot
+    /// show the same frame twice.
+    last_seq: Option<u32>,
+}
+
+impl V4l2Camera {
+    /// Open `path` (`/dev/video0`) and negotiate a capture format close to
+    /// `width × height`.
+    ///
+    /// The driver may hand back a different size — most cameras snap to a
+    /// supported mode — and the size it actually chose is what
+    /// [`Capture::dimensions`] then reports, so a caller lays out tiles from
+    /// the truth rather than the request.
+    pub fn open(path: &str, width: u32, height: u32) -> Result<Self, CameraError> {
+        let cpath = std::ffi::CString::new(path)
+            .map_err(|_| CameraError::BadGeometry(format!("path has a NUL: {path:?}")))?;
+        let fd = unsafe { libc::open(cpath.as_ptr(), libc::O_RDWR | libc::O_NONBLOCK) };
+        if fd < 0 {
+            return Err(CameraError::Open(io::Error::last_os_error()));
+        }
+        // From here on a failure must close the fd, so the work is done in a
+        // helper and the fd closed on the error path.
+        match Self::prepare(fd, width, height) {
+            Ok(cam) => Ok(cam),
+            Err(e) => {
+                unsafe { libc::close(fd) };
+                Err(e)
+            }
+        }
+    }
+
+    /// `/dev/video0`, the first capture device.
+    pub fn first(width: u32, height: u32) -> Result<Self, CameraError> {
+        Self::open("/dev/video0", width, height)
+    }
+
+    fn prepare(fd: libc::c_int, width: u32, height: u32) -> Result<Self, CameraError> {
+        // Capability: the node must be able to capture and to stream.
+        let mut cap: V4l2Capability = unsafe { std::mem::zeroed() };
+        ioctl(fd, VIDIOC_QUERYCAP, &mut cap).map_err(|source| CameraError::Ioctl {
+            what: "VIDIOC_QUERYCAP",
+            source,
+        })?;
+        let caps = if cap.capabilities & CAP_DEVICE_CAPS != 0 {
+            cap.device_caps
+        } else {
+            cap.capabilities
+        };
+        if caps & CAP_VIDEO_CAPTURE == 0 || caps & CAP_STREAMING == 0 {
+            return Err(CameraError::NotACamera { capabilities: caps });
+        }
+
+        // Format: try the native planar format first (no CPU conversion), then
+        // the packed one a great many UVC webcams prefer.
+        let mut chosen = None;
+        for fourcc in [PIX_FMT_YUV420, PIX_FMT_YUYV] {
+            let mut fmt = V4l2Format {
+                type_: BUF_TYPE_VIDEO_CAPTURE,
+                _pad: 0,
+                pix: V4l2PixFormat {
+                    width,
+                    height,
+                    pixelformat: fourcc,
+                    field: FIELD_NONE,
+                    ..Default::default()
+                },
+                _tail: [0; 19],
+            };
+            ioctl(fd, VIDIOC_S_FMT, &mut fmt).map_err(|source| CameraError::Ioctl {
+                what: "VIDIOC_S_FMT",
+                source,
+            })?;
+            // The driver reports what it actually accepted; a substitution is
+            // a refusal of the requested format.
+            if fmt.pix.pixelformat == fourcc {
+                chosen = Some(fmt.pix);
+                break;
+            }
+        }
+        let pix = chosen.ok_or(CameraError::NoUsableFormat)?;
+        if pix.width == 0 || pix.height == 0 {
+            return Err(CameraError::BadGeometry(format!(
+                "driver reported {}x{}",
+                pix.width, pix.height
+            )));
+        }
+        if pix.width % 2 != 0 || pix.height % 2 != 0 {
+            return Err(CameraError::BadGeometry(format!(
+                "I420 needs even dimensions, driver reported {}x{}",
+                pix.width, pix.height
+            )));
+        }
+        let stride = if pix.bytesperline == 0 {
+            pix.width
+        } else {
+            pix.bytesperline
+        };
+
+        // Four mmap buffers.
+        let mut req = V4l2RequestBuffers {
+            count: BUF_COUNT,
+            type_: BUF_TYPE_VIDEO_CAPTURE,
+            memory: MEMORY_MMAP,
+            capabilities: 0,
+            reserved: [0; 4],
+        };
+        ioctl(fd, VIDIOC_REQBUFS, &mut req).map_err(|source| CameraError::Ioctl {
+            what: "VIDIOC_REQBUFS",
+            source,
+        })?;
+        if req.count == 0 {
+            return Err(CameraError::BadGeometry("driver granted 0 buffers".into()));
+        }
+
+        // Map each, then queue each.
+        let mut buffers = Vec::with_capacity(req.count as usize);
+        for index in 0..req.count {
+            let mut buf = new_buffer(index);
+            ioctl(fd, VIDIOC_QUERYBUF, &mut buf).map_err(|source| CameraError::Ioctl {
+                what: "VIDIOC_QUERYBUF",
+                source,
+            })?;
+            let length = buf.length as usize;
+            if length == 0 {
+                return Err(CameraError::BadGeometry(format!(
+                    "buffer {index} has no length"
+                )));
+            }
+            let offset = unsafe { buf.m.offset } as libc::off_t;
+            let ptr = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    length,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_SHARED,
+                    fd,
+                    offset,
+                )
+            };
+            if ptr == libc::MAP_FAILED {
+                let e = io::Error::last_os_error();
+                unmap(&buffers);
+                return Err(CameraError::Ioctl {
+                    what: "mmap",
+                    source: e,
+                });
+            }
+            buffers.push(Mapped { ptr, len: length });
+
+            let mut q = new_buffer(index);
+            if let Err(source) = ioctl(fd, VIDIOC_QBUF, &mut q) {
+                unmap(&buffers);
+                return Err(CameraError::Ioctl {
+                    what: "VIDIOC_QBUF",
+                    source,
+                });
+            }
+        }
+
+        let mut cam = Self {
+            fd,
+            fourcc: pix.pixelformat,
+            width: pix.width,
+            height: pix.height,
+            stride,
+            buffers,
+            open: true,
+            streaming: false,
+            last_seq: None,
+        };
+        cam.start_streaming()?;
+        Ok(cam)
+    }
+
+    fn start_streaming(&mut self) -> Result<(), CameraError> {
+        if self.streaming {
+            return Ok(());
+        }
+        let mut ty = BUF_TYPE_VIDEO_CAPTURE as libc::c_int;
+        ioctl(self.fd, VIDIOC_STREAMON, &mut ty).map_err(|source| CameraError::Ioctl {
+            what: "VIDIOC_STREAMON",
+            source,
+        })?;
+        self.streaming = true;
+        Ok(())
+    }
+
+    fn stop_streaming(&mut self) {
+        if self.streaming {
+            let mut ty = BUF_TYPE_VIDEO_CAPTURE as libc::c_int;
+            let _ = ioctl(self.fd, VIDIOC_STREAMOFF, &mut ty);
+            self.streaming = false;
+        }
+    }
+
+    /// The bytes of buffer `index`, as the mapped region.
+    fn buffer_bytes(&self, index: u32) -> Option<&[u8]> {
+        let b = self.buffers.get(index as usize)?;
+        Some(unsafe { std::slice::from_raw_parts(b.ptr as *const u8, b.len) })
+    }
+
+    /// Turn one dequeued buffer into an I420 frame, or `None` if it is short.
+    fn convert(&self, buf: &V4l2Buffer) -> Option<YuvFrame> {
+        let bytes = self.buffer_bytes(buf.index)?;
+        match self.fourcc {
+            PIX_FMT_YUV420 => planar_yuv420_to_i420(bytes, self.width, self.height, self.stride),
+            PIX_FMT_YUYV => packed_yuyv_to_i420(bytes, self.width, self.height),
+            _ => None,
+        }
+    }
+}
+
+fn new_buffer(index: u32) -> V4l2Buffer {
+    V4l2Buffer {
+        index,
+        type_: BUF_TYPE_VIDEO_CAPTURE,
+        bytesused: 0,
+        flags: 0,
+        field: FIELD_NONE,
+        timestamp: libc::timeval {
+            tv_sec: 0,
+            tv_usec: 0,
+        },
+        timecode: V4l2Timecode {
+            type_: 0,
+            flags: 0,
+            frames: 0,
+            seconds: 0,
+            minutes: 0,
+            hours: 0,
+            userbits: [0; 4],
+        },
+        sequence: 0,
+        memory: MEMORY_MMAP,
+        m: V4l2BufferM { offset: 0 },
+        length: 0,
+        reserved2: 0,
+        reserved: 0,
+    }
+}
+
+fn unmap(buffers: &[Mapped]) {
+    for b in buffers {
+        unsafe { libc::munmap(b.ptr, b.len) };
+    }
+}
+
+/// One ioctl, returning the kernel's error as an [`io::Error`].
+fn ioctl<T>(fd: libc::c_int, request: u64, arg: &mut T) -> io::Result<()> {
+    let r = unsafe { libc::ioctl(fd, request as libc::c_ulong, arg as *mut T) };
+    if r < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+impl Capture for V4l2Camera {
+    fn frame(&mut self, _now: Duration) -> Option<YuvFrame> {
+        // The device clock, not the caller's: the trait's `now` is the app's
+        // render clock and a camera is pulled, not driven by it. `O_NONBLOCK`
+        // means a deque with nothing ready is `EAGAIN`, which is `None`.
+        if !self.open || !self.streaming {
+            return None;
+        }
+        let mut buf = new_buffer(0);
+        match ioctl(self.fd, VIDIOC_DQBUF, &mut buf) {
+            Ok(()) => {}
+            Err(e) if e.raw_os_error() == Some(libc::EAGAIN) => return None,
+            Err(_) => {
+                // A real error (the device went away) closes the source: a
+                // closed device that keeps reporting frames is the bug the
+                // trait warns about.
+                self.stop_streaming();
+                self.open = false;
+                return None;
+            }
+        }
+        if self.last_seq == Some(buf.sequence) {
+            // Already handed out; still re-queue, but do not show it twice.
+            let mut q = new_buffer(buf.index);
+            let _ = ioctl(self.fd, VIDIOC_QBUF, &mut q);
+            return None;
+        }
+        self.last_seq = Some(buf.sequence);
+
+        let frame = self.convert(&buf);
+
+        // Re-queue whatever happened: the driver owns the buffer again.
+        let mut q = new_buffer(buf.index);
+        let _ = ioctl(self.fd, VIDIOC_QBUF, &mut q);
+        frame
+    }
+
+    fn dimensions(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    fn is_open(&self) -> bool {
+        self.open
+    }
+}
+
+impl Switchable for V4l2Camera {
+    /// `false` stops the stream (the camera light goes out); `true` starts it
+    /// again. Closing the device entirely is `Drop`.
+    fn set_enabled(&mut self, enabled: bool) {
+        if !self.open {
+            return;
+        }
+        if enabled {
+            let _ = self.start_streaming();
+        } else {
+            self.stop_streaming();
+            self.last_seq = None;
+        }
+    }
+}
+
+impl Drop for V4l2Camera {
+    fn drop(&mut self) {
+        self.stop_streaming();
+        unmap(&self.buffers);
+        self.buffers.clear();
+        if self.fd >= 0 {
+            unsafe { libc::close(self.fd) };
+            self.fd = -1;
+        }
+        self.open = false;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_request_numbers_match_the_measured_header() {
+        // Belt and braces over the const assertions: the same numbers the C
+        // prober printed from <linux/videodev2.h>.
+        assert_eq!(VIDIOC_QUERYCAP, 0x8068_5600);
+        assert_eq!(VIDIOC_S_FMT, 0xc0d0_5605);
+        assert_eq!(VIDIOC_REQBUFS, 0xc014_5608);
+        assert_eq!(VIDIOC_QUERYBUF, 0xc058_5609);
+        assert_eq!(VIDIOC_QBUF, 0xc058_560f);
+        assert_eq!(VIDIOC_DQBUF, 0xc058_5611);
+        assert_eq!(VIDIOC_STREAMON, 0x4004_5612);
+        assert_eq!(VIDIOC_STREAMOFF, 0x4004_5613);
+    }
+
+    #[test]
+    fn the_struct_sizes_match_the_measured_header() {
+        use std::mem::size_of;
+        assert_eq!(size_of::<V4l2Capability>(), 104);
+        assert_eq!(size_of::<V4l2PixFormat>(), 48);
+        assert_eq!(size_of::<V4l2Format>(), 208);
+        assert_eq!(size_of::<V4l2RequestBuffers>(), 20);
+        assert_eq!(size_of::<V4l2Buffer>(), 88);
+    }
+
+    #[test]
+    fn the_fourcc_codes_match_the_header() {
+        assert_eq!(PIX_FMT_YUV420, 0x3231_5559);
+        assert_eq!(PIX_FMT_YUYV, 0x5659_5559);
+    }
+}

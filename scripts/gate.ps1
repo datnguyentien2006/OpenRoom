@@ -4,9 +4,10 @@
 
 .DESCRIPTION
     Runs fmt --check, clippy --workspace --all-targets -D warnings,
-    the audio-latency and audio-detector steps, the doc-reference check,
-    test --workspace twice (once per auth mode), deny and audit inside WSL,
-    and writes docs/perf/gate-latest.txt containing:
+    the camera steps' compile checks (camera-v4l here, camera-mf against the
+    mingw target when it is installed), the audio-latency and audio-detector
+    steps, the doc-reference check, test --workspace twice (once per auth mode),
+    deny and audit inside WSL, and writes docs/perf/gate-latest.txt containing:
 
       - the git HEAD (sha + subject) and branch, and whether the tree was
         clean or dirty (with the dirty paths)
@@ -68,6 +69,14 @@ $envPrefix = 'export PATH="$HOME/.cargo/bin:/usr/local/bin:/usr/bin:/bin:/usr/sb
 $steps = @(
     @{ name = "fmt";           cmd = "cargo fmt --all -- --check";                      env = "" },
     @{ name = "clippy";        cmd = "cargo clippy --workspace --all-targets -- -D warnings"; env = "" },
+    # The camera adapters are behind non-default features, so the plain clippy
+    # step never compiles them. This is the compile check the M3 plan promises:
+    # `camera-v4l` here on the host, and `camera-mf` against the mingw target
+    # when it is installed (same condition as `scripts/gate.sh camera`).
+    # No `$` in this command: gate.ps1 pastes it into a double-quoted
+    # PowerShell string, which would interpolate a shell variable away. So it is
+    # one `&&` chain, not a script with an `rc` accumulator.
+    @{ name = "camera";        cmd = "cargo clippy -p zoom-client-media --all-targets --features camera-v4l -- -D warnings && if rustup target list --installed 2>/dev/null | grep -qx x86_64-pc-windows-gnu; then cargo clippy --target x86_64-pc-windows-gnu -p zoom-client-media --features camera-mf -- -D warnings; else echo 'camera: x86_64-pc-windows-gnu not installed; the Media Foundation adapter is not checked here'; fi"; env = "" },
     # The virtual-time latency bound, run alone so the receipt carries the
     # measured max/p95 lines rather than only a pass inside the test step.
     @{ name = "audio-latency"; cmd = "bash scripts/audio-latency.sh";                  env = "" },
