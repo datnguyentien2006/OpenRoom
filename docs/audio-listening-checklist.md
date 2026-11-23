@@ -299,8 +299,8 @@ payloads and an offline decode of those same packets. Output lands in
 `zr-ear/rec-<stamp>/` (gitignored; the voice never leaves the machine). The taps
 are lock-free rings; a drainer that falls behind drops blocks and counts them in
 `tap.drops.txt`, so "the taps did not change the callback" is checkable. Disk is
-bounded: a per-stage byte cap (`ZR_RECORD_MAX_MB`, default 200) and a fixed ring;
-a 2-minute run measured **155 MB**.
+bounded: a per-stage byte cap (`ZR_RECORD_MAX_MB`, default 200 MiB) and a fixed
+ring; a 2-minute run measured **155 MiB** (162 MB of files).
 
 ```bash
 ZR_RECORD=1 ZR_ROOM=<room-id> bash scripts/audio-capture-listen.sh 5
