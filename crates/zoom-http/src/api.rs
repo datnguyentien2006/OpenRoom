@@ -50,6 +50,7 @@ pub fn router(app: AppShared) -> Router {
         .route("/api/rooms/{room_id}/switch", post(switch_layer))
         .route("/api/rooms/{room_id}/lock", post(lock_room))
         .route("/api/rooms/{room_id}/mute", post(mute_member))
+        .route("/api/rooms/{room_id}/unmute", post(unmute_member))
         .route("/api/rooms/{room_id}/remove", post(remove_member))
         .route("/api/rooms/{room_id}/allow-back", post(allow_back_member))
         .route("/api/rooms/{room_id}/host", post(transfer_host))
@@ -620,6 +621,42 @@ async fn mute_member(
                 );
             }
             Json(serde_json::json!({ "muted": body.participant_id })).into_response()
+        }
+        Err(e) => room_error(e),
+    }
+}
+
+/// Release a host mute (ADR-0018). The mirror of [`mute_member`]: the same
+/// moderation permission, the same two enforcement layers — the roster
+/// fan-out asks the client to raise its mic, and the SFU audio gate (which
+/// follows `host_muted`) is opened on the media thread whether or not it does.
+async fn unmute_member(
+    State(app): State<AppShared>,
+    Path(room_id): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<TargetBody>,
+) -> Response {
+    let Some(token) = bearer(&headers) else {
+        return json_error(StatusCode::UNAUTHORIZED, "no participant credential");
+    };
+    let target = ParticipantId::new(body.participant_id.clone());
+    match app.rooms.unmute(&room_id, &token, &target) {
+        Ok(_) => {
+            app.media.set_audio_muted(&body.participant_id, false);
+            if let Some((_state, roster)) = app.rooms.roster(&room_id)
+                && let Some(p) = roster.iter().find(|p| p.id == target)
+            {
+                app.hub.broadcast_all(
+                    &room_id,
+                    ServerMsg::MediaState {
+                        participant_id: body.participant_id.clone(),
+                        mic_muted: p.media.mic_muted,
+                        camera_off: p.media.camera_off,
+                        host_muted: p.host_muted,
+                    },
+                );
+            }
+            Json(serde_json::json!({ "unmuted": body.participant_id })).into_response()
         }
         Err(e) => room_error(e),
     }

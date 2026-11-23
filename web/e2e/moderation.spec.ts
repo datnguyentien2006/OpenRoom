@@ -7,6 +7,7 @@
 //
 // What the UI enables for moderation, and where each is proven:
 //   mute member      -> "the host mutes a guestâ€¦" (this file)
+//   release a mute   -> "the host releases a mute in a strict roomâ€¦"
 //   lock meeting     -> "the host locks the meetingâ€¦"
 //   remove member    -> "the host removes a guestâ€¦"
 //   appoint co-host  -> "the host appoints a co-hostâ€¦"
@@ -116,6 +117,58 @@ test("in the default (allow-mode) room the muted guest takes his mic back, on bo
       15_000,
       "alice: hears the release too",
     );
+  } finally {
+    await pair.close();
+  }
+});
+
+test("the host releases a mute in a strict room: the guest's mic control comes back", async ({
+  browser,
+}) => {
+  // Strict mode is where a host mute has no route out for the guest (ADR-0018:
+  // "the host releases it"), so the release is the control's whole point and is
+  // proven through the UI on both windows: the row that muted him offers the
+  // release, and the guest's disabled control becomes his again.
+  const pair = await h.twoPersonRoom(browser, [], { muteMode: "strict" });
+  try {
+    await openPeople(pair.alice);
+    await pair.alice.click(`[data-action="mute"][data-target="${pair.bobId}"]`);
+    await h.poll(
+      () => h.roster(pair.bob),
+      (ros) => ros.find((r) => r.name === pair.bobName)?.host_muted === true,
+      15_000,
+      "bob: host-muted",
+    );
+    expect(await pair.bob.isDisabled("#b-mic")).toBe(true);
+
+    // The same row now offers the release, and its label says which way the
+    // click goes (it read "Mute ..." a moment ago).
+    const release = pair.alice.locator(`[data-action="unmute"][data-target="${pair.bobId}"]`);
+    await expect(release).toHaveAttribute("aria-label", `Unmute ${pair.bobName}`);
+    await release.click();
+
+    await h.poll(
+      () => h.roster(pair.alice),
+      (ros) => {
+        const him = ros.find((r) => r.name === pair.bobName);
+        return him?.mic_muted === false && him?.host_muted === false;
+      },
+      15_000,
+      "alice: the release cleared both flags",
+    );
+    await h.poll(
+      () => h.roster(pair.bob),
+      (ros) => {
+        const me = ros.find((r) => r.name === pair.bobName);
+        return me?.mic_muted === false && me?.host_muted === false;
+      },
+      15_000,
+      "bob: the room handed his mic back",
+    );
+    // The dock is his again: the same control, no longer disabled, reading Mute
+    // (he is sending) rather than "Muted by host".
+    expect(await pair.bob.isDisabled("#b-mic")).toBe(false);
+    await expect(pair.bob.locator("#b-mic")).toHaveAttribute("aria-label", "Mute");
   } finally {
     await pair.close();
   }

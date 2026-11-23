@@ -41,8 +41,12 @@ actually honours.**
   release is real at the media plane, not just on the roster.
 - `MuteMode::Strict` (opt-in): the enforcement rule above, unchanged. The
   domain forces `mic_muted = true` on the participant's own `media_state`
-  update while `host_muted` is set, and `host_muted` survives until
-  leave/rejoin.
+  update while `host_muted` is set, and `host_muted` survives the participant's
+  own unmute — it ends when they leave/rejoin **or when the host releases it**
+  (`POST /api/rooms/{room_id}/unmute`, the mirror of `/mute`: same permission
+  matrix, both flags cleared, the SFU gate opened because it follows
+  `host_muted`). The web roster renders the release as the row's control,
+  labelled `Unmute {name}`, so a strict mute is not a dead end.
 - The mode is **fixed at creation** (like the cap, ADR-0015) and persisted with
   the room, so a server configuration change cannot change the meaning of a
   mute mid-meeting, and a restart resumes the policy the meeting started with.
@@ -95,6 +99,9 @@ decides `""`/`absent` → `Strict` on its own.
 | allow at the media plane: releasing the gate after the self-unmute forwards audio again, same session | `zoom-media::tests::enforcement::releasing_the_gate_after_a_self_unmute_forwards_audio_again` |
 | strict UI: the muted guest's control is disabled and reads "Muted by host" | `web/e2e/moderation.spec.ts` — "the host mutes a guest..." (strict room) |
 | allow UI: the default room's muted guest has a live control, his click releases the mute on both windows | `web/e2e/moderation.spec.ts` — "in the default (allow-mode) room..." |
+| the host release route clears both flags for every window and keeps `mute`'s matrix (a guest is refused) | `zoom-http::tests::smoke::a_strict_room_and_the_host_release_route_let_the_guest_speak_again` |
+| the release's domain rule and its permission matrix | `zoom-domain::room::tests::the_host_can_release_a_mute_and_the_permission_matrix_still_applies` |
+| strict UI: the row becomes the release (`Unmute {name}`) and the guest's control comes back | `web/e2e/moderation.spec.ts` — "the host releases a mute in a strict room..." |
 | `joined` and the roster carry `mute_mode` / `host_muted` | `zoom-app::hub::tests::messages_serialize_json` |
 
 ## Consequences

@@ -330,7 +330,9 @@ energy and no concealment storm); the **sound** is yours to judge.
 **Headphones on.** The shipped default is `NoCanceller` (no echo cancellation — the
 meeting dock shows a red "echo cancellation off — use headphones" line whenever a
 microphone is live), so open speakers would send your Chrome playback straight
-back into the microphone and loop.
+back into the microphone and loop. That line is dismissible: press **I'm on
+headphones** beside it and the warning hides for the meeting (the acknowledgement
+is per-meeting and is not stored anywhere).
 
 On Windows, in one terminal — start `zoomd` and the web shell:
 
@@ -360,6 +362,7 @@ ZR_SERVER=http://127.0.0.1:8080 ZR_ROOM=<the room id> ZR_NAME=Send ZR_PUBLISH=mi
 | 11 | Watch the native client's once-a-minute `audio send ...` log line | `capture_hz=48000 capture_ch=1`, `encoded`/`sent` climbing, `muted=0`, `encode_errors=0`, `capture_overrun` flat |
 | 12 | Type a few `Ctrl`-nothing keys in Chrome / leave the meeting and rejoin | the native client's own audio resumes; `leave/rejoin` does not strand the mic (its roster row returns) |
 | 13 | In Chrome, have the **host mute you** (an **allow** room: the default), then press **Unmute** in the native client's dock | the dock stops saying "Muted by host", and your voice **returns in Chrome**. If the dock says unmuted and Chrome still hears nothing, the report to the server did not land — this is the one bug the wire test cannot see |
+| 14 | In a **strict** room, have the **host mute you**, then have the host **release** the mute from the roster (its row reads *Unmute \<you\>*) | the dock's disabled "Muted by host" clears, the control is yours again, and your voice returns in Chrome (the release is the only way out of a strict mute other than leaving) |
 
 **Where the files land (outside the repo).** `ZR_RECORD_DIR=/tmp/zr-ear-send` is a
 WSL temp path, not the working tree (`zr-ear/` under the repo is the *default* and
