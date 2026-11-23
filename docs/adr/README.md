@@ -30,7 +30,7 @@ crate docs already cite).
 | [0027](0027-decode-budget-is-the-media-thread.md) | The decode budget is the media thread's CPU, not the process's | accepted; implemented 2026-11-20 |
 | [0028](0028-throttling-drops-whole-gops.md) | Throttling drops whole GOPs, not every other frame | accepted; implemented 2026-11-20 |
 | [0029](0029-render-pressure-is-a-second-governor-axis.md) | Render pressure is the governor's second axis | accepted; implemented 2026-11-20 |
-| [0030](0030-m3-codecs-and-send-path-budget.md) | M3 codecs, licences, and the send-path budget | accepted 2026-11-23 (codecs, deps, budget); AEC half pending measurement |
+| [0030](0030-m3-codecs-and-send-path-budget.md) | M3 codecs, licences, and the send-path budget | accepted 2026-11-23 (codecs, deps, budget); echo canceller decided by measurement 2026-11-23 — pure-Rust NLMS, no package |
 
 Evidence: the SFU numbers behind 0009 are in
 [`../perf/s1-sfu-spike.md`](../perf/s1-sfu-spike.md); the per-packet cost and the
