@@ -9,8 +9,8 @@ sync), `crates/zoom-media/tests/enforcement.rs` (the RTP proof),
 `web/src/screens/room.ts` (the control).
 
 **Landed:** the strict release route is `dcee6de` ("the way out of a strict
-mute"). The consent semantics this page now states — a release hands back the
-*control* and never opens the microphone — are the correction on top of it.
+mute"); the consent semantics this page states — a release hands back the
+*control* and never opens the microphone — are `a92bd69`.
 
 ## Context
 
