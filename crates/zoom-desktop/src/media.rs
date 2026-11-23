@@ -354,6 +354,18 @@ fn run_inner(
     };
     let subscriber = Subscriber::connect(&publishers, &signaller).map_err(|e| e.to_string())?;
 
+    // "Record everything" (spec 2.3): off unless ZR_RECORD is set. When it is,
+    // the taps write the four stages plus the received RTP payloads and an
+    // offline reference decode, under ZR_RECORD_DIR (a git-ignored zr-ear/ path).
+    let recorder = zoom_client_media::record::Recorder::from_env();
+    if let Some(r) = &recorder {
+        // The measurement exit path calls `process::exit`, which skips this
+        // thread's tail; register the finalizer so the taps and the offline
+        // reference are still written. A normal exit finalizes here anyway.
+        zoom_client_media::record::install_exit_hook(r.clone());
+        tracing::warn!(dir = %r.dir().display(), "record mode on (ZR_RECORD)");
+    }
+
     // The speaker, or the null sink. Opening it *before* the pipeline is what
     // lets the mixer run at the device's own rate and width instead of
     // resampling the sum downstream.
@@ -362,7 +374,8 @@ fn run_inner(
     let mix_channels = playback.channels();
     let mut pipeline = Pipeline::new(subscriber, mix_rate, mix_channels, budget_cores())
         .map_err(|e| e.to_string())?
-        .with_jitter(jitter_config());
+        .with_jitter(jitter_config())
+        .with_recorder(recorder.clone());
     if let Some(ms) = lead_override_ms() {
         tracing::warn!(
             lead_ms = ms,
@@ -391,7 +404,7 @@ fn run_inner(
 
     loop {
         match commands.try_recv() {
-            Ok(Command::Stop) | Err(mpsc::TryRecvError::Disconnected) => return Ok(()),
+            Ok(Command::Stop) | Err(mpsc::TryRecvError::Disconnected) => break,
             Ok(Command::Priority { slot, priority }) => pipeline.set_priority(slot, priority),
             Ok(Command::Gain { slot, gain }) => pipeline.set_gain(slot, gain),
             Err(mpsc::TryRecvError::Empty) => {}
@@ -402,7 +415,7 @@ fn run_inner(
         // left to receive from and every later call would be refused, so the
         // meeting is over; the screen shows the session-ended notice.
         if !seat.is_alive() {
-            return Ok(());
+            break;
         }
 
         let step = pipeline.step(PUMP_WAIT);
@@ -437,14 +450,22 @@ fn run_inner(
             playback.dropped_frames(),
         );
         for _ in 0..due {
+            // The device tap fires at the submission point: `rec` is a cheap
+            // clone so it does not borrow the pipeline across `mix_block`.
+            let rec = pipeline.recorder();
             match pipeline.mix_block() {
-                Ok(block) => playback.write(block),
+                Ok(block) => {
+                    playback.write(block);
+                    if let Some(r) = &rec {
+                        r.tap_device(block, playback.sample_rate(), playback.channels());
+                    }
+                }
                 Err(e) => tracing::warn!(error = %e, "the mixer rejected a block"),
             }
         }
 
         if !step.alive {
-            return Ok(());
+            break;
         }
 
         if now.duration_since(last_audio_log) >= AUDIO_LOG_EVERY {
@@ -482,10 +503,32 @@ fn run_inner(
                 .unbounded_send(Event::Snapshot(Box::new(stats)))
                 .is_err()
             {
-                return Ok(());
+                break;
             }
         }
     }
+
+    if let Some(r) = &recorder {
+        let s = r.finish();
+        let dropped: u64 = s.stages.iter().map(|st| st.dropped_blocks).sum();
+        let capped: u64 = s.stages.iter().map(|st| st.capped_blocks).sum();
+        tracing::warn!(
+            dir = %s.dir.display(),
+            rtp_packets = s.rtp_packets,
+            rtp_dropped = s.rtp_dropped,
+            reference_samples = s.reference_samples,
+            dropped_blocks = dropped,
+            capped_blocks = capped,
+            "record mode finished: taps and the offline reference are on disk"
+        );
+    }
+    Ok(())
+}
+
+/// Write the record-mode taps and the offline reference before the measurement
+/// path calls `process::exit`. A no-op unless `ZR_RECORD` was on.
+pub fn finish_record_on_exit() {
+    zoom_client_media::record::finish_on_exit();
 }
 
 /// One line per minute of the audio path: every queue between the wire and the

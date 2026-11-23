@@ -633,6 +633,10 @@ fn write_and_exit(path: &std::path::Path, json: &serde_json::Value) -> ! {
     match result {
         Ok(()) => {
             eprintln!("probe: wrote {}", path.display());
+            // `process::exit` runs no destructors and does not return through
+            // the media thread's tail, so the record-mode finalizer has to run
+            // here. It is a no-op unless `ZR_RECORD` was on.
+            crate::media::finish_record_on_exit();
             std::process::exit(0);
         }
         Err(error) => {

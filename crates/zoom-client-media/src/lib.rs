@@ -42,6 +42,9 @@
 //!   testable at any load.
 //! - [`pipeline`] — `session → decoders → mixer` held together, so the meeting
 //!   screen drives one thing and reads one thing.
+//! - [`record`] — "record everything": a per-stage PCM tap plus the received
+//!   RTP payloads, written off the media thread through lock-free rings, so a
+//!   crackle can be attributed to the stage that introduced it. Off by default.
 //!
 //! The remaining codec backends and the v4l2 / Media Foundation / VA-API
 //! adapters arrive behind these traits, each one listed in
@@ -61,6 +64,7 @@ pub mod pacing;
 pub mod pipeline;
 pub mod playback;
 pub mod policy;
+pub mod record;
 pub mod report;
 mod resample;
 pub mod seat;
