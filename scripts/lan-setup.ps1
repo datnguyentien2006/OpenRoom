@@ -7,7 +7,8 @@
   Option A of docs/network/second-device.md, made repeatable:
 
     1. back up %USERPROFILE%\.wslconfig to a timestamped copy and add
-       networkingMode=mirrored under [wsl2] (nothing else);
+       networkingMode=mirrored under [wsl2] plus hostAddressLoopback=true under
+       [experimental] (nothing else);
     2. add two narrow inbound firewall rules on the LAN interface, Private
        profile only, remote scope LocalSubnet: TCP 8443 (HTTPS/WSS) and UDP 7000
        (SFU media). `-AllowPlainHttp` adds a third, TCP 8080, for the
@@ -54,6 +55,25 @@ function Show-Action([string]$text) {
     else { Write-Host $text }
 }
 
+# Insert `key` directly under `[$section]`, creating the section at the end when
+# the file has none. Returns the new lines; the caller decides whether to write.
+function Set-WslKey([string[]]$lines, [string]$section, [string]$key) {
+    $work = [System.Collections.Generic.List[string]]::new()
+    foreach ($l in $lines) { $work.Add($l) }
+
+    $at = -1
+    for ($i = 0; $i -lt $work.Count; $i++) {
+        if ($work[$i] -match "^\s*\[$([regex]::Escape($section))\]\s*$") { $at = $i; break }
+    }
+    if ($at -lt 0) {
+        if ($work.Count -gt 0 -and $work[$work.Count - 1] -ne "") { $work.Add("") }
+        $work.Add("[$section]")
+        $at = $work.Count - 1
+    }
+    $work.Insert($at + 1, $key)
+    return $work
+}
+
 if (-not $WhatIf -and -not (Test-Elevated)) {
     throw "run this from an elevated PowerShell: the firewall rules need it. (-WhatIf works unelevated.)"
 }
@@ -81,47 +101,72 @@ if ($profile.NetworkCategory -ne "Private") {
     exit 1
 }
 
-# --- 1. .wslconfig: mirrored networking only ---------------------------------
+# --- 1. .wslconfig: mirrored networking + host-address loopback ---------------
 
 $wslconfig = Join-Path $env:USERPROFILE ".wslconfig"
 $stamp = Get-Date -Format "yyyyMMdd-HHmmss"
 $backup = "$wslconfig.zoomrs-bak-$stamp"
+$script:backupMade = $false
+
+# The backup means "the .wslconfig before this tool ever touched it". A re-run
+# (e.g. to add hostAddressLoopback after an update) must reuse the backup the
+# first run recorded: taking a fresh copy of the current file would record this
+# tool's own previous output, and revert would then leave a half-configured
+# .wslconfig instead of the operator's original.
+$stateDir = Join-Path $env:LOCALAPPDATA "ZoomRS"
+$stateFile = Join-Path $stateDir "lan-state.json"
+if (Test-Path -LiteralPath $stateFile) {
+    $prev = Get-Content -LiteralPath $stateFile -Raw | ConvertFrom-Json
+    if ($prev.backup -and (Test-Path -LiteralPath $prev.backup)) {
+        $backup = $prev.backup
+        $script:backupMade = $true
+    }
+}
 
 $lines = if (Test-Path -LiteralPath $wslconfig) { @(Get-Content -LiteralPath $wslconfig) } else { @() }
 
 $existingKey = $null
-$script:backupMade = $false
+$loopbackKey = $null
 foreach ($line in $lines) {
     if ($line -match '^\s*networkingMode\s*=\s*(\S+)\s*$') { $existingKey = $Matches[1] }
+    if ($line -match '^\s*hostAddressLoopback\s*=\s*(\S+)\s*$') { $loopbackKey = $Matches[1] }
 }
 if ($existingKey -and $existingKey -ne "mirrored") {
     throw ".wslconfig already sets networkingMode=$existingKey; change it to mirrored yourself (this script will not overwrite a setting you chose)."
 }
+if ($loopbackKey -and $loopbackKey -ne "true") {
+    throw ".wslconfig already sets hostAddressLoopback=$loopbackKey; change it to true yourself (this script will not overwrite a setting you chose)."
+}
 
-if ($existingKey -eq "mirrored") {
-    Write-Host "wslconfig     : networkingMode=mirrored already present; no change"
+$needMirrored = $existingKey -ne "mirrored"
+# Under mirrored networking the SFU advertises the host's own LAN address as its
+# media candidate. Without hostAddressLoopback the Linux side treats that address
+# as local (`ip route get <lan>` -> `local ... dev lo`), so its STUN replies loop
+# back inside WSL and a browser on this same host never completes ICE - the
+# symptom the e2e pre-flight (scripts/e2e.ps1) reports. A phone over the real LAN
+# is unaffected; the key is harmless when unused.
+$needLoopback = $loopbackKey -ne "true"
+
+if (-not $needMirrored -and -not $needLoopback) {
+    Write-Host "wslconfig     : networkingMode=mirrored and hostAddressLoopback=true already present; no change"
 } else {
-    if (Test-Path -LiteralPath $wslconfig) {
+    if (-not $script:backupMade -and (Test-Path -LiteralPath $wslconfig)) {
         $script:backupMade = $true
         Show-Action "back up .wslconfig -> $backup"
         if (-not $WhatIf) { Copy-Item -LiteralPath $wslconfig -Destination $backup }
+    } elseif ($script:backupMade) {
+        Show-Action "keep existing .wslconfig backup $backup"
     }
 
-    # Insert directly under [wsl2]; create the section if the file has none.
-    $insertAt = -1
-    for ($i = 0; $i -lt $lines.Count; $i++) {
-        if ($lines[$i] -match '^\s*\[wsl2\]\s*$') { $insertAt = $i; break }
+    $out = $lines
+    if ($needMirrored) {
+        Show-Action "add networkingMode=mirrored under [wsl2] in $wslconfig"
+        $out = Set-WslKey $out "wsl2" "networkingMode=mirrored"
     }
-    if ($insertAt -lt 0) {
-        $lines = @($lines) + @("", "[wsl2]")
-        $insertAt = $lines.Count - 1
+    if ($needLoopback) {
+        Show-Action "add hostAddressLoopback=true under [experimental] in $wslconfig"
+        $out = Set-WslKey $out "experimental" "hostAddressLoopback=true"
     }
-    $out = New-Object System.Collections.Generic.List[string]
-    for ($i = 0; $i -lt $lines.Count; $i++) {
-        $out.Add($lines[$i])
-        if ($i -eq $insertAt) { $out.Add("networkingMode=mirrored") }
-    }
-    Show-Action "add networkingMode=mirrored under [wsl2] in $wslconfig"
     if (-not $WhatIf) { Set-Content -LiteralPath $wslconfig -Value $out.ToArray() -Encoding ASCII }
 }
 
@@ -237,8 +282,6 @@ if ($NoLocalConfig) {
 
 # --- state for revert ---------------------------------------------------------
 
-$stateDir = Join-Path $env:LOCALAPPDATA "ZoomRS"
-$stateFile = Join-Path $stateDir "lan-state.json"
 $state = [pscustomobject]@{
     backup      = $(if ($script:backupMade) { $backup } else { $null })
     wslConfig   = $wslconfig
@@ -257,7 +300,7 @@ if ($WhatIf) {
 Write-Host ""
 Write-Host "Done. Next, in order:"
 Write-Host "  1. .\scripts\dev-cert.ps1                 # put $($lan.Address) in the dev cert SAN (no trust store)"
-Write-Host "  2. wsl --shutdown                          # apply networkingMode=mirrored"
+Write-Host "  2. wsl --shutdown                          # apply the .wslconfig changes"
 Write-Host "  3. .\scripts\lan-verify.ps1                # from Windows: HTTPS + media port + candidate"
 Write-Host ""
 Write-Host "Revert with .\scripts\lan-revert.ps1 (elevated), then wsl --shutdown."

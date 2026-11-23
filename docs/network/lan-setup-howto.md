@@ -20,6 +20,7 @@ this document has been run against your machine yet.
 | Change | Where | Why |
 |---|---|---|
 | `networkingMode=mirrored` | `%USERPROFILE%\.wslconfig`, under `[wsl2]` | WSL stops hiding behind a NAT address and shares the host's LAN address |
+| `hostAddressLoopback=true` | `%USERPROFILE%\.wslconfig`, under `[experimental]` | with mirrored mode, WSL otherwise treats the host's own LAN address as local, so SFU media replies to a browser **on this same PC** loop back inside WSL and ICE never completes (a phone over the real LAN is unaffected) |
 | `ZoomRS-LAN-Tcp-8443` | Windows Defender Firewall **and** Hyper-V firewall | inbound HTTPS/WSS, Private profile, local subnet only |
 | `ZoomRS-LAN-Tcp-8080` | same | inbound plain HTTP, for the Android-Chrome flag path; **opt-in** via `-AllowPlainHttp` |
 | `ZoomRS-LAN-Udp-7000` | same | inbound SFU media |
@@ -87,8 +88,8 @@ wsl --shutdown
 `lan-revert.ps1` removes exactly the rules whose name starts with `ZoomRS-LAN`
 from both firewall stores and restores the backup it recorded. It leaves
 `zoomd.local.toml` in place (it is git-ignored); delete it if you no longer want
-it. If setup found `networkingMode=mirrored` already present, it made no backup
-and revert leaves your setting alone.
+it. If setup found the `.wslconfig` keys already present, it made no backup and
+revert leaves your settings alone.
 
 ## If the phone cannot connect
 
@@ -101,6 +102,7 @@ Check in this order — each one explains a real failure mode:
 | HTTPS times out, `lan-verify` says FAILED | a firewall rule did not apply | confirm the network is **Private**; `Get-NetFirewallRule -DisplayName 'ZoomRS-LAN*'` and `Get-NetFirewallHyperVRule -DisplayName 'ZoomRS-LAN*'` should list two each (three with `-AllowPlainHttp`) |
 | Browser warns about the certificate | the leaf's SAN lacks the LAN address | run `.\scripts\dev-cert.ps1` again, then `wsl --shutdown`; `lan-verify.ps1` prints what `/api/mode` advertises |
 | Video but no audio, or the call never connects | UDP 7000 blocked | the UDP rule must exist in **both** firewalls; some networks block UDP entirely |
+| The call never connects in this PC's **own** Chrome, while the phone works | `hostAddressLoopback` missing | SFU media replies to this host's LAN address loop back inside WSL; re-run `lan-setup.ps1` and `wsl --shutdown`. Inside WSL, `ip route get <LAN-IP>` must not answer `local ... dev lo` |
 | `wsl --shutdown` then nothing answers | zoomd not started, or started before the switch | start it again (step 5); check `lan-verify.ps1` |
 
 ## The phone side
