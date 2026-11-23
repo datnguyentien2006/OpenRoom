@@ -6,25 +6,34 @@
 //! candidate is adopted only if it reaches **ERLE ≥ 20 dB** with no damage to
 //! near-end speech, **and builds without sudo**.
 //!
-//! **The pure-Rust [`Nlms`] clears that bar, and is the adopted canceller.** It
-//! builds with no system package (the "builds without sudo" half), and across
-//! the delay sweep measures ERLE **29–33 dB** with **27–31 dB** near-end
+//! **The pure-Rust [`Nlms`] clears that bar on the synthetic path and is offered
+//! as an *opt-in, experimental* canceller; the *default* stays [`NoCanceller`]**
+//! (headset-only), which the UI shows with a visible "echo cancellation off"
+//! warning. `Nlms` builds with no system package (the "builds without sudo" half),
+//! and across the delay sweep measures ERLE **29–33 dB** with **27–31 dB** near-end
 //! preservation at background noise 0.002, and **21–24 dB / 21–24 dB** at the
 //! noisier 0.005. Reproduce with
 //! `cargo run -p zoom-client-media --example aec_measure`; the numbers and the
 //! decision are in ADR-0030 (`docs/adr/0030-m3-codecs-and-send-path-budget.md`).
 //!
-//! Two limits are recorded, not glossed. The bar was measured on a **synthetic**
+//! Three limits are recorded, not glossed. The bar was measured on a **synthetic**
 //! path — a six-tap room tail and an exactly-known delay — not a real acoustic
-//! loop; and this host's only audio venue (WSLg, ~1 s output buffering) cannot
-//! represent a real loop, so **device** behaviour stays UNVERIFIED until the
-//! manual-checklist row runs (`docs/desktop-manual-checklist.md` §1).
+//! loop; this host's only audio venue (WSLg, ~1 s output buffering) cannot
+//! represent a real loop, so **`Nlms` is UNVERIFIED on real acoustics** and no UI
+//! text, README or doc claims echo *is* cancelled for it until the
+//! manual-checklist row runs (`docs/desktop-manual-checklist.md` §3); and the
+//! canceller must be aligned to the **play-to-capture delay of the device**, which
+//! [`DelayEstimator`] estimates from the signals rather than assuming (see below).
 //!
 //! - [`EchoCanceller`] — the seam. The send path holds one, whichever it is.
-//! - [`Nlms`] — the adopted canceller: a fast-attack double-talk detector over
-//!   the residual floor, with a hangover, driving an NLMS filter.
-//! - [`NoCanceller`] — headset-only: for a headset, or to turn AEC off. A UI
-//!   shows the "echo cancellation off" warning when this is selected.
+//! - [`Nlms`] — the opt-in, experimental canceller: a fast-attack double-talk
+//!   detector over the residual floor, with a hangover, driving an NLMS filter.
+//! - [`NoCanceller`] — headset-only: the default, for a headset, or to turn AEC
+//!   off. The UI shows the "echo cancellation off" warning when this is selected.
+//! - [`DelayEstimator`] — the play-to-capture delay, found by bounded
+//!   cross-correlation of the far-end reference against the capture and tracked
+//!   while it runs; the delay the canceller needs is a *device* quantity, not
+//!   `mouth_to_ear_ms`.
 //!
 //! # The metrics, stated
 //!
@@ -45,9 +54,14 @@ pub trait EchoCanceller: Send {
     /// A short name for a report or a log line.
     fn name(&self) -> &'static str;
 
-    /// The play-to-capture delay the canceller is aligned to, in frames. The
-    /// send path reads this from the receive path's measured loop delay rather
-    /// than assuming it.
+    /// The play-to-capture delay the canceller is aligned to, in frames.
+    ///
+    /// This is a **device-layer** quantity — the delay from writing a reference
+    /// sample to the device until its echo appears in the capture (device render
+    /// delay + capture delay + the acoustic path). It is estimated from the
+    /// signals by [`DelayEstimator`], **not** taken from the receive path's
+    /// `mouth_to_ear_ms`, which is the network/jitter/device latency of other
+    /// people's speech and a different quantity.
     fn delay_frames(&self) -> usize;
 
     /// Remove the echo of `reference` from `mic`, in place.
@@ -262,6 +276,207 @@ impl EchoCanceller for Nlms {
             }
             mic[i] = e;
         }
+    }
+}
+
+// -- the play-to-capture delay, estimated from the signals -------------------
+
+/// Estimates the **play-to-capture delay** by cross-correlating the far-end
+/// reference against the microphone capture.
+///
+/// # Which delay this is, and which it is not
+///
+/// The number the canceller needs is the delay from **writing a reference sample
+/// to the device** to **reading its echo back from the capture**: the device's
+/// render (output) delay, plus its capture (input) delay, plus the acoustic
+/// (room) path. That is a **device-layer** quantity.
+///
+/// It is *not* `crate::pipeline::AudioStats::mouth_to_ear_ms`. That is the
+/// network + jitter + device latency of *other people's* speech travelling to
+/// this client's speaker — a different quantity from the one the canceller's
+/// filter is valid over. Feeding it to [`Nlms::new`] would align the filter to a
+/// number the hardware is not keeping.
+///
+/// # The estimator
+///
+/// A normalized cross-correlation `Σ ref[t−L]·mic[t] / √(Σ ref² · Σ mic²)` over a
+/// **bounded** lag window `[min_frames, max_frames]`, decimated by `decim` to keep
+/// the wide windows a real device needs affordable, and smoothed by an exponential
+/// moving average (`alpha`) so the peak can **move** when the delay changes while
+/// the call is running instead of freezing on the first lag it locked.
+///
+/// The device layer *also* reports the delay from cpal's stream timestamp (and, on
+/// Linux, ALSA/Pulse's delay query) where it is available; this signal-based
+/// estimator is the cross-check that does not depend on the device reporting
+/// honestly, and is the source used when there is no device (the gate's synthetic
+/// path).
+///
+/// # The window on this host
+///
+/// The directive's synthetic sweep is 50–200 ms, which is what a sane device
+/// needs. **WSLg's Windows leg adds ~1 s of output buffering** outside this
+/// process (the receive path's note in `docs/m3-plan.md`), so an estimator asked
+/// to cover it needs a window out to ~1000 ms — but an AEC measured through that
+/// buffer is measuring the RDP leg, not the product's device path, and stays
+/// **unrepresentative** there. The window is configurable for exactly that reason,
+/// not because a ~1 s device delay is ever a target.
+#[derive(Clone, Debug)]
+pub struct DelayEstimator {
+    min: usize,
+    max: usize,
+    decim: usize,
+    /// `min / decim`, rounded up: the first decimated lag searched.
+    min_lag: usize,
+    /// Number of decimated lags searched.
+    lags: usize,
+    /// The decimated reference history, newest sample at the front.
+    hist: VecDeque<f32>,
+    /// Per-lag normalized correlation (EMA).
+    corr: Vec<f32>,
+    /// Per-lag reference power (EMA), the correlation's normalizer.
+    pow: Vec<f32>,
+    /// Microphone power (EMA).
+    mic_pow: f32,
+    alpha: f32,
+    /// Decimation accumulator and its fill.
+    ref_acc: f32,
+    mic_acc: f32,
+    acc_n: usize,
+    /// The last lag that cleared `min_peak`, in frames.
+    best: Option<usize>,
+    /// The current peak normalized correlation, `0.0..=1.0`.
+    peak: f32,
+    /// Below this peak the estimate is not trusted (the far end is probably
+    /// silent, so there is nothing to correlate against).
+    min_peak: f32,
+}
+
+impl DelayEstimator {
+    /// An estimator over `[min_frames, max_frames]`, decimation 8 (a 6 kHz search
+    /// at 48 kHz — 0.17 ms resolution, well inside an NLMS tail).
+    pub fn new(min_frames: usize, max_frames: usize) -> Self {
+        Self::with_decim(min_frames, max_frames, 8)
+    }
+
+    /// An estimator over `[min_frames, max_frames]` with an explicit decimation.
+    pub fn with_decim(min_frames: usize, max_frames: usize, decim: usize) -> Self {
+        let decim = decim.max(1);
+        let min = min_frames;
+        let max = max_frames.max(min + decim);
+        let min_lag = min.div_ceil(decim);
+        let max_lag = max / decim;
+        let lags = max_lag.saturating_sub(min_lag) + 1;
+        Self {
+            min,
+            max,
+            decim,
+            min_lag,
+            lags,
+            hist: VecDeque::with_capacity(max_lag + 2),
+            corr: vec![0.0; lags],
+            pow: vec![0.0; lags],
+            mic_pow: 0.0,
+            // 1/3000 at the 6 kHz default: about a 0.5 s time constant, so a
+            // delay jump re-locks in half a second or so.
+            alpha: 1.0 / 3_000.0,
+            ref_acc: 0.0,
+            mic_acc: 0.0,
+            acc_n: 0,
+            best: None,
+            peak: 0.0,
+            min_peak: 0.1,
+        }
+    }
+
+    /// Set the EMA coefficient for tracking (default `1/3000`).
+    pub fn with_alpha(mut self, alpha: f32) -> Self {
+        self.alpha = alpha.clamp(1e-6, 1.0);
+        self
+    }
+
+    /// Set the peak below which the estimate is not trusted (default `0.1`).
+    pub fn with_min_peak(mut self, min_peak: f32) -> Self {
+        self.min_peak = min_peak;
+        self
+    }
+
+    /// The lower and upper delay bounds, in frames.
+    pub fn window(&self) -> (usize, usize) {
+        (self.min, self.max)
+    }
+
+    /// Feed one aligned block of reference (what was played) and capture (what the
+    /// microphone returned). The two slices are decimated with the same phase, so
+    /// a caller may push any block size.
+    pub fn push(&mut self, reference: &[f32], capture: &[f32]) {
+        let n = reference.len().min(capture.len());
+        let d = self.decim as f32;
+        for i in 0..n {
+            self.ref_acc += reference[i];
+            self.mic_acc += capture[i];
+            self.acc_n += 1;
+            if self.acc_n == self.decim {
+                let r = self.ref_acc / d;
+                let m = self.mic_acc / d;
+                self.ref_acc = 0.0;
+                self.mic_acc = 0.0;
+                self.acc_n = 0;
+                self.step(r, m);
+            }
+        }
+    }
+
+    /// One decimated sample: correlate the reference history against `m`, then
+    /// re-find the peak.
+    fn step(&mut self, r: f32, m: f32) {
+        self.hist.push_front(r);
+        let keep = self.max / self.decim + 1;
+        while self.hist.len() > keep {
+            self.hist.pop_back();
+        }
+
+        let a = self.alpha;
+        self.mic_pow = (1.0 - a) * self.mic_pow + a * m * m;
+        for j in 0..self.lags {
+            let r = self.hist.get(self.min_lag + j).copied().unwrap_or(0.0);
+            self.corr[j] = (1.0 - a) * self.corr[j] + a * r * m;
+            self.pow[j] = (1.0 - a) * self.pow[j] + a * r * r;
+        }
+
+        // The normalized score is in [-1, 1] by Cauchy-Schwarz, so a quiet lag
+        // cannot manufacture a peak out of nothing.
+        let mic = self.mic_pow.max(1e-12);
+        let mut best_j = 0usize;
+        let mut best_score = f32::MIN;
+        for j in 0..self.lags {
+            let denom = (self.pow[j] * mic).sqrt().max(1e-12);
+            let score = self.corr[j] / denom;
+            if score > best_score {
+                best_score = score;
+                best_j = j;
+            }
+        }
+        self.peak = best_score;
+        if best_score >= self.min_peak {
+            self.best = Some((self.min_lag + best_j) * self.decim);
+        }
+    }
+
+    /// The estimated play-to-capture delay in frames, if a lag has cleared the
+    /// confidence floor. `None` means "no far end to correlate against" (silence
+    /// or near-end only) and the caller should hold its previous value.
+    pub fn delay_frames(&self) -> Option<usize> {
+        self.best
+    }
+
+    /// The current peak normalized correlation (`0.0..=1.0`); a diagnostic.
+    pub fn peak(&self) -> f32 {
+        self.peak
+    }
+
+    /// The estimated delay in milliseconds at `rate` Hz, if there is one.
+    pub fn delay_ms(&self, rate: usize) -> Option<f32> {
+        self.best.map(|d| d as f32 * 1000.0 / rate.max(1) as f32)
     }
 }
 
@@ -657,5 +872,95 @@ mod tests {
             "far-end alone froze too much: {} samples",
             c2.frozen_count()
         );
+    }
+
+    /// Push `ref`/`cap` to an estimator in 20 ms blocks, then read the delay.
+    fn estimate(est: &mut DelayEstimator, reference: &[f32], capture: &[f32]) -> Option<usize> {
+        let mut i = 0;
+        while i < reference.len() {
+            let j = (i + BLOCK).min(reference.len());
+            est.push(&reference[i..j], &capture[i..j]);
+            i = j;
+        }
+        est.delay_frames()
+    }
+
+    #[test]
+    fn the_estimator_finds_a_known_delay() {
+        // The device+room delay the canceller must be aligned to, as a signal.
+        for ms in [50usize, 120, 200] {
+            let delay = RATE * ms / 1000;
+            let n = RATE * 3;
+            let reference = speech_like(n, 11);
+            let mut path = EchoPath::room(delay, 0.5);
+            path.noise = 0.001;
+            let capture = path.render(&reference, 5);
+            let mut est = DelayEstimator::new(0, RATE / 2);
+            let got = estimate(&mut est, &reference, &capture)
+                .unwrap_or_else(|| panic!("{ms} ms: no delay found (peak {})", est.peak()));
+            // Within one decimation step (8 frames) of the true delay.
+            assert!(
+                got.abs_diff(delay) <= 8,
+                "{ms} ms: estimated {got} frames ({} ms)",
+                got as f32 * 1000.0 / RATE as f32
+            );
+        }
+    }
+
+    #[test]
+    fn the_estimator_tracks_a_delay_jump() {
+        // The directive's ±50 ms jump, mid-run: the estimator must re-lock.
+        let n = RATE * 6;
+        let reference = speech_like(n, 13);
+        let (d1, d2) = (RATE * 60 / 1000, RATE * 140 / 1000);
+        let mid = n / 2;
+        let tail = [1.0f32, 0.5, 0.25, 0.12, 0.06, 0.03];
+
+        // An echo of `reference` at delay `d`, gain 0.5, no noise.
+        let echo_at = |d: usize| -> Vec<f32> {
+            let mut out = vec![0.0f32; n];
+            for (t, slot) in out.iter_mut().enumerate() {
+                let mut e = 0.0f32;
+                for (k, &h) in tail.iter().enumerate() {
+                    let idx = t as isize - d as isize - k as isize;
+                    if idx >= 0 {
+                        e += h * reference[idx as usize];
+                    }
+                }
+                *slot = 0.5 * e;
+            }
+            out
+        };
+        let mut capture = echo_at(d1);
+        let late = echo_at(d2);
+        capture[mid..].copy_from_slice(&late[mid..]);
+
+        let mut est = DelayEstimator::new(0, RATE / 2);
+        let got = estimate(&mut est, &reference, &capture)
+            .unwrap_or_else(|| panic!("no delay found (peak {})", est.peak()));
+        assert!(
+            got.abs_diff(d2) <= 24,
+            "did not track the jump: got {got}, want ~{d2}"
+        );
+    }
+
+    #[test]
+    fn the_estimator_reports_nothing_when_the_far_end_is_silent() {
+        // Near-end only: nothing to correlate against, so no confident delay.
+        let n = RATE * 3;
+        let reference = vec![0.0f32; n];
+        let near = speech_like(n, 17);
+        let mut est = DelayEstimator::new(0, RATE / 2);
+        let got = estimate(&mut est, &reference, &near);
+        assert!(
+            got.is_none(),
+            "a silent far end produced a delay: {got:?} (peak {})",
+            est.peak()
+        );
+    }
+
+    #[test]
+    fn the_no_canceller_has_no_delay() {
+        assert_eq!(NoCanceller.delay_frames(), 0);
     }
 }
