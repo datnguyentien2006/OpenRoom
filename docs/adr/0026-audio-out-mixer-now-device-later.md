@@ -149,7 +149,11 @@ What the original decision got right, and is now load-bearing:
 
 Still absent, and unchanged by this amendment: no echo canceller and no reference
 signal for one (M3), and no limiter with a release time — the rail is a clamp, and
-a clamp is audibly awful exactly when it is wrong.
+a clamp is audibly awful exactly when it is wrong. *(Updated 2026-11-23: the
+canceller now exists — the pure-Rust `Nlms` in
+`crates/zoom-client-media/src/aec.rs`, decided by measurement in
+[ADR-0030](0030-m3-codecs-and-send-path-budget.md); wiring it into the send path
+is still to come.)*
 
 [PLAYBACK]: ../../crates/zoom-client-media/src/playback.rs
 
@@ -176,7 +180,11 @@ a clamp is audibly awful exactly when it is wrong.
   no measurement of mixer cost per participant (it belongs with M2's CPU/RSS
   numbers next to the decode cost). *(2026-11-21: the mixer's cost is now
   measured as a 20-stream mix in the M2 closure report; a per-participant
-  breakdown is still open and is M3's, with the encode cost it will sit beside.)*
+  breakdown is still open and is M3's, with the encode cost it will sit beside.)
+  (2026-11-23: the canceller now exists — the pure-Rust `Nlms` in
+  `crates/zoom-client-media/src/aec.rs`, decided by measurement in
+  [ADR-0030](0030-m3-codecs-and-send-path-budget.md); the send path's reference
+  feed to it is still to come.)*
 - Verification for the machine that has a card, so "deferred" cannot quietly
   become "forgotten": the M3 backend is accepted when `cargo test -p
   zoom-client-media` passes with the device compiled in **and** the M2/M5 soak
