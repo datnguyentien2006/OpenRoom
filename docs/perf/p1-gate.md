@@ -487,3 +487,33 @@ PASS: https://172.19.217.76:8443 (room ...) - secure context, capture, wss roste
 
 Both halves green on `6310cc4`. The `3 skipped` in each row is the other half,
 which self-skips on the mode it is not in.
+
+## 8. Re-run under mirrored networking (2026-11-23) - the LAN trial's first gate
+
+The LAN trial runs the same browser gate with `.wslconfig` switched to
+`networkingMode=mirrored` + `hostAddressLoopback=true` (Option A of
+[`../network/second-device.md`](../network/second-device.md)). The first attempt
+failed **11 of 36**; both causes were real, and both were exposed by the slower
+path rather than caused by it:
+
+1. **The publisher raced its seat.** `enterRoom` sent the pub SDP offer straight
+   away, but the server seats a credential only in `ws_handler`'s `attach` — which
+   runs *before* the upgrade. With the WebSocket handshake taking ~300 ms here,
+   the offer arrived first and was refused `403 {"error":"not a member of this
+   room"}`. The client never retried, so the second joiner published nothing and
+   the host had no stream to subscribe to (`room.spec` timed out with
+   `sub.video: []` on the host). The publisher now starts on `onOpen`, which is
+   the seat by construction.
+2. **`pidOf` read an eventually-consistent roster once.** `peer_joined` reaches
+   the other page only after that side's socket attached; `twoPersonRoom` read it
+   immediately and threw `no roster entry named ...` (9 failures). `pidOf` now
+   waits for the entry.
+
+```
+PS> .\scripts\e2e.ps1
+30 passed, 6 skipped (57.1s)   exit 0
+```
+
+The set is the pre-mirrored baseline (`30 passed, 6 skipped`, §6), and
+`room.spec` now proves **both** sides encode two rids and decode the other's
+video. `-Audio`/`-Drill`/`-Tls`/`-Lan` under mirrored mode are still open.

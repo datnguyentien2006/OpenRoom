@@ -202,10 +202,20 @@ export async function roster(page: Page): Promise<RosterEntry[]> {
  * the participant; the name is all a spec knows before it looks. Display names
  * in these fixtures are unique (they are generated per person).
  */
-export async function pidOf(page: Page, name: string): Promise<string> {
-  const found = (await roster(page)).find((r) => r.name === name);
-  if (!found) throw new Error(`no roster entry named ${name}`);
-  return found.participant_id;
+export async function pidOf(page: Page, name: string, ms = 15000): Promise<string> {
+  // The roster is eventually consistent: `peer_joined` reaches this page only
+  // once the other side's socket has attached, which is well after *their*
+  // join form returns. Waiting for the entry is the point; reading once turns a
+  // slow handshake into "no roster entry named ...".
+  const deadline = Date.now() + ms;
+  for (;;) {
+    const found = (await roster(page)).find((r) => r.name === name);
+    if (found) return found.participant_id;
+    if (Date.now() >= deadline) {
+      throw new Error(`no roster entry named ${name} after ${ms} ms`);
+    }
+    await new Promise((r) => setTimeout(r, 100));
+  }
 }
 
 export async function pubStats(page: Page): Promise<PubStat[]> {
