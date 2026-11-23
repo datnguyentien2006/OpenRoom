@@ -143,6 +143,12 @@ keys! {
     RoomLeave => "room.leave",
     RoomPeople => "room.people",
     RoomYou => "room.you",
+    RoomMicMute => "room.micMute",
+    RoomMicUnmute => "room.micUnmute",
+    RoomMicHostMuted => "room.micHostMuted",
+    // The visible warning the directive requires beside a headset-only mode: this
+    // client sends no echo-cancelled audio, so speakers would loop.
+    RoomEchoOff => "room.echoOff",
     GridTitle => "grid.title",
     GridNote => "grid.note",
     GridLiveTitle => "grid.live.title",
@@ -275,6 +281,10 @@ const EN: &[(&str, &str)] = &[
     ("room.leave", "Leave"),
     ("room.people", "Participants"),
     ("room.you", "you"),
+    ("room.micMute", "Mute"),
+    ("room.micUnmute", "Unmute"),
+    ("room.micHostMuted", "Muted by host"),
+    ("room.echoOff", "Echo cancellation off — use headphones"),
     ("grid.title", "25 tiles, synthetic frames"),
     (
         "grid.note",
@@ -412,6 +422,10 @@ const VI: &[(&str, &str)] = &[
     ("room.leave", "Rời"),
     ("room.people", "Người tham gia"),
     ("room.you", "bạn"),
+    ("room.micMute", "Tắt micrô"),
+    ("room.micUnmute", "Bật micrô"),
+    ("room.micHostMuted", "Chủ trì đã tắt micrô"),
+    ("room.echoOff", "Chưa khử tiếng vọng — hãy dùng tai nghe"),
     ("grid.title", "25 ô, khung hình tổng hợp"),
     (
         "grid.note",

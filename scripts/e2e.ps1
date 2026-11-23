@@ -10,6 +10,8 @@
 #                                        #   (proves the Secure cookie IS dropped there)
 #   .\scripts\e2e.ps1 -Drill             # rid-switch + PLI drill only
 #   .\scripts\e2e.ps1 -Audio             # audio gate only (tone in, energy out)
+#   .\scripts\e2e.ps1 -Native            # the NATIVE client publishes; Chrome receives
+#                                        #   (opt-in; spawns zoom-desktop in WSL)
 #   .\scripts\e2e.ps1 -Audit             # UI audit: screenshots + axe + render cost
 #   .\scripts\e2e.ps1 -Parity            # design parity vs docs/ui/prototype
 #   .\scripts\e2e.ps1 -Parity -Baseline  # (re)record the parity pixel baseline
@@ -23,6 +25,7 @@ param(
   [switch]$Lan,
   [switch]$Drill,
   [switch]$Audio,
+  [switch]$Native,
   [switch]$Audit,
   [switch]$Parity,
   [switch]$Baseline,
@@ -265,6 +268,16 @@ if ($Tls) {
 $tests = @("playwright", "test")
 if ($Drill -and $Spec.Count -eq 0) { $Spec = @("ridswitch.spec.ts") }
 if ($Audio -and $Spec.Count -eq 0) { $Spec = @("audio.spec.ts") }
+# The native smoke gate: the Rust client publishes through the SFU and this
+# Chrome reads the receiver's own getStats. Opt-in because it spawns the WSL
+# desktop binary; the spec skips itself without ZR_NATIVE_PUBLISH.
+if ($Native) {
+  $env:ZR_NATIVE_PUBLISH = "1"
+  if ($Spec.Count -eq 0) { $Spec = @("native-publish.spec.ts") }
+  # A local speech WAV, if the operator set one, rides the same path as the
+  # tone. It is never committed; the spec skips the speech half without it.
+  Write-Host "native gate: publishing from $Distro (tone$(if ($env:ZR_SPEECH_WAV) { ' + speech' }))"
+}
 # The TLS and LAN gates are about the *account session cookie*, which exists only
 # in accounts mode (the mode those two flags boot). The rest of the suite is the
 # anonymous product, so running all of it against an accounts deployment is not

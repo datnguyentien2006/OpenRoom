@@ -126,8 +126,9 @@ work was applied on this machine, its automated mirrored/LAN/TLS gates are
    control at 0.0 dB (receipt:
    [`perf/raw/m3-aec-2026-11-23.txt`](perf/raw/m3-aec-2026-11-23.txt); reproduce
    with `cargo run -p zoom-client-media --example aec_measure`). The candidate is
-   offered **opt-in and experimental**; the headset-only `NoCanceller` stays the
-   default and the explicit "off", shown in the UI with a visible warning.
+   **experimental and library-side** — the shipped client wires the headset-only
+   `NoCanceller` and exposes no switch — and the default is shown in the dock with a
+   visible "echo cancellation off — use headphones" warning.
    - **No package is requested.** The pure-Rust candidate won, so the Step 1
      conditional apt output (`libwebrtc-audio-processing-dev`, or the autotools
      chain + `libclang-dev`) is **not** taken — the operator is asked for nothing.
@@ -185,14 +186,17 @@ work was applied on this machine, its automated mirrored/LAN/TLS gates are
    3.7×** claim above. *(The audio item is otherwise closed by decision: the
    default stays; `PULSE_LATENCY_MSEC=60` + `ZR_AUDIO_JITTER=mean` is the optional
    low-latency profile.)*
-5. **M3 — GO (operator, 2026-11-23).** The codecs, the dependencies, the budget
-   and the **echo-canceller measurement** are done; **the send path is not.** Next:
-   build the send path around these pieces — capture → AEC (default `NoCanceller`,
-   `Nlms` opt-in) → Opus encode → RTP → the publisher — plus simulcast q/h,
-   keyframe on PLI (rate-limited), bitrate from config, mic mute / camera off,
-   host-mute compliance, leave/rejoin; then the SFU gate (a real Chrome receives
-   the native client's video and audio, both rids, a rid switch after a PLI) and
-   the encode-cost / governor measurement. The canceller is aligned to the
-   **device** play-to-capture delay (`crate::aec::DelayEstimator`), **not**
-   `mouth_to_ear_ms`. The cancelled-package question is settled (no package).
-   **Do not start Step 4.**
+5. **M3 — GO (operator, 2026-11-23).** Steps 1–3 are done: the codecs, the
+   dependencies, the budget, the **echo-canceller measurement**, and the **audio
+   send path** (capture → AEC (default `NoCanceller`; `Nlms` is library-only, no
+   product switch) → Opus → RTP →
+   the publisher, with mute/DTX, host-mute compliance in both modes, a visible
+   dock control, the `-Native` real-Chrome smoke gate, device robustness and the
+   unsafe inventory). Status detail: [`m3-plan.md`](m3-plan.md) §"Step 3 send-path
+   status"; the operator's ear round is
+   [`audio-listening-checklist.md`](audio-listening-checklist.md) §3f. The canceller
+   is aligned to the **device** play-to-capture delay
+   (`crate::aec::DelayEstimator`), **not** `mouth_to_ear_ms`. The cancelled-package
+   question is settled (no package). **Step 4 is NOT started** (video simulcast
+   q/h, keyframe on PLI, the encode-cost governor measurement) — wait for the
+   operator's "go Step 4".

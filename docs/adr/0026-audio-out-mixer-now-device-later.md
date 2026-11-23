@@ -152,8 +152,9 @@ signal for one (M3), and no limiter with a release time — the rail is a clamp,
 a clamp is audibly awful exactly when it is wrong. *(Updated 2026-11-23: the
 canceller now exists — the pure-Rust `Nlms` in
 `crates/zoom-client-media/src/aec.rs`, decided by measurement in
-[ADR-0030](0030-m3-codecs-and-send-path-budget.md); it is offered *opt-in and
-experimental* and wiring it into the send path is still to come.)*
+[ADR-0030](0030-m3-codecs-and-send-path-budget.md); it is *experimental and
+library-side* (the shipped client wires `NoCanceller` and has no switch) and
+wiring it into the send path is still to come.)*
 
 [PLAYBACK]: ../../crates/zoom-client-media/src/playback.rs
 

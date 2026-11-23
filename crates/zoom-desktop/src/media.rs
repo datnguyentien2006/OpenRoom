@@ -36,13 +36,19 @@ use iced::futures::channel::mpsc::{UnboundedReceiver, UnboundedSender};
 
 use zoom_client_core::http::{Api, OfferKind, TcpTransport};
 use zoom_client_core::secret::Secret;
+use zoom_client_media::aec::NoCanceller;
+use zoom_client_media::audio::{EncodeConfig, OPUS_RATE, OpusPureEncoder};
 use zoom_client_media::frame::YuvFrame;
 use zoom_client_media::jitter::JitterConfig;
+use zoom_client_media::mic::{MicMode, MicPolicy};
 use zoom_client_media::pipeline::{Pipeline, Stats};
-use zoom_client_media::playback::{NullDevice, Playback};
+use zoom_client_media::playback::{AudioCapture, NullDevice, Playback};
 use zoom_client_media::policy::Priority;
+use zoom_client_media::publish::Sender as AudioSender;
 use zoom_client_media::seat::Seat;
+use zoom_client_media::send::SendPath;
 use zoom_client_media::session::{Signaller, Subscriber};
+use zoom_client_media::synthetic_send::{Paced, ToneCapture, WavReplay};
 
 /// The mixer's rate and width on a machine with no device: what every Opus
 /// stream decodes to and what the null sink accepts. With the `audio-device`
@@ -155,6 +161,48 @@ pub struct Start {
     pub token: Secret,
 }
 
+/// What a measurement run publishes, from `ZR_PUBLISH`.
+///
+/// A product call sends the microphone; until the capture adapter exists
+/// (Step 2's leftover), the send path is exercised with a synthetic source whose
+/// level is known, which is exactly what the smoke gate needs a receiver to
+/// check. Unset means the client only subscribes, the product's current shape.
+#[derive(Clone, Debug)]
+pub enum Publish {
+    /// A 440 Hz tone, the audio twin of the counter frame.
+    Tone,
+    /// A local speech WAV, replayed as if it were a microphone. The file is
+    /// never committed.
+    Speech(std::path::PathBuf),
+    /// The machine's own microphone (the WSLg input path). This is the ear
+    /// round's mode: what the operator speaks is what Chrome receives.
+    Mic,
+}
+
+/// Read `ZR_PUBLISH` (`tone`, `speech` or `mic`), or `None` for a subscribe-only
+/// run.
+fn publish_mode() -> Result<Option<Publish>, String> {
+    match std::env::var("ZR_PUBLISH").as_deref() {
+        Ok("tone") => Ok(Some(Publish::Tone)),
+        Ok("mic") => Ok(Some(Publish::Mic)),
+        Ok("speech") => {
+            let path = std::env::var_os("ZR_PUBLISH_WAV")
+                .ok_or("ZR_PUBLISH=speech needs ZR_PUBLISH_WAV=<path to a WAV>")?;
+            Ok(Some(Publish::Speech(path.into())))
+        }
+        Ok("") | Err(_) => Ok(None),
+        Ok(other) => Err(format!(
+            "ZR_PUBLISH={other:?} is not `tone`, `speech` or `mic`"
+        )),
+    }
+}
+
+/// The audio the thread publishes: the capture-to-RTP path and its session.
+struct Publisher {
+    path: SendPath,
+    sender: AudioSender,
+}
+
 /// What the UI asks the media thread to do.
 ///
 /// `Priority` and `Gain` are not constructed yet: the screen controls that would
@@ -172,6 +220,21 @@ pub enum Command {
     /// This participant's level, `0.0` for mute.
     #[allow(dead_code)]
     Gain { slot: usize, gain: f32 },
+    /// The participant pressed the microphone control. Ignored when this client
+    /// publishes nothing (a subscribe-only meeting has no microphone to mute).
+    SetMicMuted(bool),
+}
+
+/// The microphone state the UI shows, read from the send path's one policy.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MicReply {
+    /// Whether the policy would send right now (self and host mute both clear).
+    /// The dock derives both its label and its colour from this one value, so it
+    /// cannot disagree with the capture; the participant's own *choice* has no
+    /// separate reader, so it is not carried here.
+    pub sending: bool,
+    /// False under a strict host mute: the control is not the participant's.
+    pub control_enabled: bool,
 }
 
 /// What came back.
@@ -179,6 +242,10 @@ pub enum Command {
 pub enum Event {
     /// Everything the screen shows about the media, as one value.
     Snapshot(Box<Stats>),
+    /// The microphone policy changed, or a publisher came up. `None` would mean
+    /// no microphone at all, which is not an event the product emits: the screen
+    /// shows no control until the first `Mic`.
+    Mic(MicReply),
     /// The meeting could not be joined to the media at all, or the session is
     /// over. Either way the sentence is for the user.
     Failed(String),
@@ -330,6 +397,10 @@ fn run_inner(
     // this socket attaches the roster and every offer are refused with 403.
     // Held for the life of the meeting; dropping it leaves the room.
     let seat = Seat::open(&base, &room, &token).map_err(|e| e.to_string())?;
+    // The room's microphone rules, read off the seat's socket by its reader.
+    // The send path follows them (host-mute compliance, both mute modes), so a
+    // host mute reaches the capture, not only the server's gate.
+    let mic_signals = seat.mic();
 
     let roster = api
         .roster(&room, &token)
@@ -346,17 +417,11 @@ fn run_inner(
         return Err("nobody else is in the room yet".to_string());
     }
 
-    let signaller = Http {
-        api,
-        room,
-        token,
-        server: route(&base),
-    };
-    let subscriber = Subscriber::connect(&publishers, &signaller).map_err(|e| e.to_string())?;
-
-    // "Record everything" (spec 2.3): off unless ZR_RECORD is set. When it is,
-    // the taps write the four stages plus the received RTP payloads and an
-    // offline reference decode, under ZR_RECORD_DIR (a git-ignored zr-ear/ path).
+    // "Record everything" (spec 2.3): off unless ZR_RECORD is set. When it is, the
+    // taps write the receive stages, the send path's pre-encode signal, the
+    // received RTP payloads and an offline reference decode, under ZR_RECORD_DIR
+    // (a git-ignored zr-ear/ path). Created before the publisher so the send path
+    // can tap into the same recorder.
     let recorder = zoom_client_media::record::Recorder::from_env();
     if let Some(r) = &recorder {
         // The measurement exit path calls `process::exit`, which skips this
@@ -365,6 +430,64 @@ fn run_inner(
         zoom_client_media::record::install_exit_hook(r.clone());
         tracing::warn!(dir = %r.dir().display(), "record mode on (ZR_RECORD)");
     }
+
+    // A measurement run can also publish, through the same SFU and the same
+    // audio path the product will use. The publisher's offer needs its own
+    // signaller — the subscriber's consumes the token — so the token is copied
+    // into a fresh `Secret` before it moves, exactly as `start_media` does.
+    let mut publisher = match publish_mode()? {
+        None => None,
+        Some(mode) => {
+            let capture: Box<dyn AudioCapture> = match &mode {
+                Publish::Tone => Box::new(Paced::new(ToneCapture::a440())),
+                Publish::Speech(path) => {
+                    let wav = WavReplay::looped(path)
+                        .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+                    Box::new(Paced::new(wav))
+                }
+                Publish::Mic => open_microphone()?,
+            };
+            let path = SendPath::new(
+                capture,
+                Box::new(
+                    OpusPureEncoder::new(OPUS_RATE, 1, EncodeConfig::default())
+                        .map_err(|e| e.to_string())?,
+                ),
+                Box::new(NoCanceller),
+                MicPolicy::new(),
+            )?
+            .with_recorder(recorder.clone());
+            let signaller = Http {
+                api: Api::new(TcpTransport::parse(&base).map_err(|e| e.to_string())?),
+                room: room.clone(),
+                token: Secret::new(token.expose().to_string()),
+                server: route(&base),
+            };
+            let sender = AudioSender::connect(&signaller).map_err(|e| e.to_string())?;
+            tracing::info!(
+                mode = ?mode,
+                canceller = path.canceller_name(),
+                "publishing into the room (ZR_PUBLISH)"
+            );
+            Some(Publisher { path, sender })
+        }
+    };
+    // Tell the UI a microphone exists, so the dock can show a control. Without a
+    // publisher there is no event and the dock shows none. Only once the room's
+    // rules are known: a reply from the default policy would show an enabled
+    // "Mute" in a strict, host-muted room for a tick. Before `Joined`, the loop's
+    // own change fold sends the first reply.
+    if let (Some(p), Some(_)) = (&publisher, mic_signals.mode()) {
+        let _ = events.unbounded_send(Event::Mic(mic_reply(p)));
+    }
+
+    let signaller = Http {
+        api,
+        room,
+        token,
+        server: route(&base),
+    };
+    let subscriber = Subscriber::connect(&publishers, &signaller).map_err(|e| e.to_string())?;
 
     // The speaker, or the null sink. Opening it *before* the pipeline is what
     // lets the mixer run at the device's own rate and width instead of
@@ -401,12 +524,29 @@ fn run_inner(
     let mut last_load = Instant::now();
     let mut last_audio_log = Instant::now();
     let mut last_cpu = thread_ticks();
+    // What of the room's mic rules has been folded into the publisher's policy.
+    // Only a *change* is applied, so an allow-mode self-unmute is not undone by
+    // the loop re-reading the server's still-stale `host_muted` every tick.
+    let mut applied_mode: Option<MicMode> = None;
+    let mut applied_host_muted: Option<bool> = None;
 
     loop {
         match commands.try_recv() {
             Ok(Command::Stop) | Err(mpsc::TryRecvError::Disconnected) => break,
             Ok(Command::Priority { slot, priority }) => pipeline.set_priority(slot, priority),
             Ok(Command::Gain { slot, gain }) => pipeline.set_gain(slot, gain),
+            Ok(Command::SetMicMuted(muted)) => {
+                if let Some(p) = &mut publisher {
+                    p.path.mic_mut().set_self_muted(muted);
+                    // Tell the room, so the server's own state (and, under allow,
+                    // its SFU audio gate for a host-muted publisher) follows the
+                    // participant. The policy's `self_muted` is what is reported,
+                    // not the requested flag: a strict room's host mute is not
+                    // lifted by this message, and does not need to be.
+                    seat.outbox().set_mic_muted(p.path.mic().self_muted());
+                    let _ = events.unbounded_send(Event::Mic(mic_reply(p)));
+                }
+            }
             Err(mpsc::TryRecvError::Empty) => {}
         }
 
@@ -419,6 +559,33 @@ fn run_inner(
         }
 
         let step = pipeline.step(PUMP_WAIT);
+
+        // Publish on the same tick as the receive step: the send path drains only
+        // what the wall clock has produced, so one tick here is one 20 ms frame
+        // on the wire — the rate a real microphone would use.
+        let mut publisher_alive = true;
+        if let Some(p) = &mut publisher {
+            // Fold the room's microphone rules in when they change, and tell the
+            // UI, so the dock flips to "muted by host" (or back) without a poll.
+            let mode = mic_signals.mode();
+            let host_muted = mic_signals.host_muted();
+            let mode_changed = mode.is_some() && mode != applied_mode;
+            if (mode_changed || Some(host_muted) != applied_host_muted)
+                && let Some(m) = mode.or(applied_mode)
+            {
+                p.path.mic_mut().on_joined(m);
+                p.path.mic_mut().on_host_mute(host_muted, m);
+                applied_mode = Some(m);
+                applied_host_muted = Some(host_muted);
+                let _ = events.unbounded_send(Event::Mic(mic_reply(p)));
+            }
+            p.path.pump(&mut p.sender);
+            publisher_alive = p.sender.pump(Duration::from_millis(1)).alive;
+        }
+        if !publisher_alive {
+            tracing::warn!("the audio publisher's session ended; nothing more is sent");
+            publisher = None;
+        }
 
         if !step.frames.is_empty()
             && let Ok(mut f) = frames.lock()
@@ -471,6 +638,9 @@ fn run_inner(
         if now.duration_since(last_audio_log) >= AUDIO_LOG_EVERY {
             last_audio_log = now;
             log_audio(&pipeline);
+            if let Some(p) = &publisher {
+                log_send(&p.path, &p.sender);
+            }
         }
 
         // The governor: this thread's own CPU, averaged over the interval, in
@@ -599,6 +769,43 @@ resyncs={} path_underruns={} mouth_to_ear_ms={:.1}",
     }
 }
 
+/// The microphone state the UI shows, read from the send path's one policy.
+fn mic_reply(p: &Publisher) -> MicReply {
+    let mic = p.path.mic();
+    MicReply {
+        sending: mic.sending(),
+        control_enabled: mic.control_enabled(),
+    }
+}
+
+/// One line per minute of the send path: whether the session is up, how many
+/// packets reached the wire and how many were dropped (written before ICE/DTLS,
+/// or refused by str0m), and what the capture-to-RTP path framed, encoded,
+/// muted and sent. Symmetric with [`log_audio`] so a defect names its side.
+fn log_send(path: &SendPath, sender: &AudioSender) {
+    let p = path.stats();
+    let s = sender.stats();
+    let (rate, channels) = path.capture_format();
+    tracing::info!(
+        "audio send capture_hz={} capture_ch={} connected={} rtp_packets={} rtp_bytes={} \
+rtp_dropped={} frames={} muted={} encoded={} sent={} encode_errors={} capture_overrun={} \
+canceller={}",
+        rate,
+        channels,
+        sender.is_connected(),
+        s.audio_packets,
+        s.audio_bytes,
+        s.audio_dropped,
+        p.frames,
+        p.muted,
+        p.encoded,
+        p.sent,
+        p.encode_errors,
+        p.capture_overrun,
+        path.canceller_name(),
+    );
+}
+
 /// The speaker this meeting plays through.
 ///
 /// With the `audio-device` feature the machine's real output device is opened
@@ -625,6 +832,35 @@ fn open_playback() -> Box<dyn Playback> {
         }
     }
     Box::new(NullDevice::new(MIX_RATE, MIX_CHANNELS))
+}
+
+/// The machine's microphone, for `ZR_PUBLISH=mic`.
+///
+/// This is the WSLg input path the ear round uses: the device fills its own ring
+/// in real time (it paces itself, so no [`Paced`] wrapper), and the send path
+/// pulls from it each tick exactly as it pulls from the synthetic tone. Without
+/// the `audio-device` feature there is no cpal, so this is a named error the
+/// operator can act on rather than a silent no-mic run.
+fn open_microphone() -> Result<Box<dyn AudioCapture>, String> {
+    #[cfg(feature = "audio-device")]
+    {
+        let mic = zoom_client_media::device::CpalCapture::open()
+            .map_err(|e| format!("cannot open the microphone: {e}"))?;
+        tracing::info!(
+            rate = mic.sample_rate(),
+            channels = mic.channels(),
+            "microphone opened (ZR_PUBLISH=mic)"
+        );
+        Ok(Box::new(mic))
+    }
+    #[cfg(not(feature = "audio-device"))]
+    {
+        Err(
+            "ZR_PUBLISH=mic needs a client built with --features audio-device \
+             (the default build has no cpal and so no microphone)"
+                .to_string(),
+        )
+    }
 }
 
 /// This thread's own CPU: `utime + stime` from `/proc/thread-self/stat`.

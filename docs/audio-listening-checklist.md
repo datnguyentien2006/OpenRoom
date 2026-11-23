@@ -319,6 +319,79 @@ clusters of events more than 200 ms apart (audible discontinuities, not samples)
 sets `ZR_BUDGET_PROBE`/`ZR_BUDGET_SCREEN=meeting`; without that gate the client
 stays on the welcome screen and the monitor records silence.
 
+### 3f. The send round: your microphone, out of Chrome (M3 Step 3)
+
+This is the other direction, and the one M3 added: **the native client publishes**
+its real WSLg microphone, and **Chrome on Windows plays it**. Everything above
+tests the native client *hearing*; this tests it *speaking*. The wire is checked
+automatically (the `-Native` smoke gate asserts Chrome decoded the stream, with
+energy and no concealment storm); the **sound** is yours to judge.
+
+**Headphones on.** The shipped default is `NoCanceller` (no echo cancellation — the
+meeting dock shows a red "echo cancellation off — use headphones" line whenever a
+microphone is live), so open speakers would send your Chrome playback straight
+back into the microphone and loop.
+
+On Windows, in one terminal — start `zoomd` and the web shell:
+
+```powershell
+cd C:\Zoom-Rust
+.\scripts\e2e.ps1 -Serve
+```
+
+In Chrome, open the URL, register, **Start a meeting** and join (this window is
+only listening; you may mute it). In WSL, build the client *with the device
+feature* and run it as the publisher:
+
+```bash
+bash scripts/wsl-cargo.sh build --release -p zoom-desktop --features audio-device
+BIN=$HOME/zoomrs-target/release/zoom-desktop
+
+ZR_RECORD=1 ZR_RECORD_DIR=/tmp/zr-ear-send \
+ZR_SERVER=http://127.0.0.1:8080 ZR_ROOM=<the room id> ZR_NAME=Send ZR_PUBLISH=mic \
+  $BIN
+```
+
+| # | Do | Expect |
+|---|---|---|
+| 8 | Let the meeting screen come up; grant no prompt (the mic is the WSLg input device) | A log line names the microphone (`ZR_PUBLISH=mic`) and the record dir; Chrome shows the native client in the roster |
+| 9 | **Headphones on.** Speak in **5–10 s bursts with 10 s silences**, for **five minutes** | Your voice arrives in Chrome **promptly and constantly** — no growth in the delay, no buzz or robotic artefact, no clicks at the start of playback |
+| 10 | Listen across the whole run | No crackle, no buzz, level steady. A repeating buzz, or a delay that grows, is a failure — note whether it is worst right after a silence |
+| 11 | Watch the native client's once-a-minute `audio send ...` log line | `capture_hz=48000 capture_ch=1`, `encoded`/`sent` climbing, `muted=0`, `encode_errors=0`, `capture_overrun` flat |
+| 12 | Type a few `Ctrl`-nothing keys in Chrome / leave the meeting and rejoin | the native client's own audio resumes; `leave/rejoin` does not strand the mic (its roster row returns) |
+| 13 | In Chrome, have the **host mute you** (an **allow** room: the default), then press **Unmute** in the native client's dock | the dock stops saying "Muted by host", and your voice **returns in Chrome**. If the dock says unmuted and Chrome still hears nothing, the report to the server did not land — this is the one bug the wire test cannot see |
+
+**Where the files land (outside the repo).** `ZR_RECORD_DIR=/tmp/zr-ear-send` is a
+WSL temp path, not the working tree (`zr-ear/` under the repo is the *default* and
+is gitignored; `/tmp` is outside it entirely). After the run it holds:
+
+- `tap.send.f32` — **what the sender fed the encoder**, 48 kHz mono, one block per
+  20 ms frame (**silence while muted**), so it is exactly what the far end received
+  before Opus. This is the send round's artifact.
+- `tap.drops.txt` — per-stage samples/seconds and the dropped/capped block counts
+  (a tap that could not keep up drops and counts; it never blocks the callback).
+- the receive taps (`tap.decode/jitter/mix/device.f32`, `tap.rtp.bin`) are present
+  but empty unless the Chrome window also published audio.
+
+**A Chrome-side recording, if you can arrange one.** No script captures Chrome's
+playback on this host: the native sink-monitor harness (`audio-capture-listen.sh`)
+records the *WSLg* sink, which is the wrong side here. A Windows recorder on the
+default output — Audacity's **Windows WASAPI → speaker loopback**, or OBS with
+desktop audio — works; save it outside the repo and run
+`python3 scripts/audio-crackle-metric.py <file.wav>` for a diagnostic count. The
+metric is a diagnostic only; **your ear is the judge.**
+
+**Stop, and confirm nothing is left running.**
+
+```bash
+# in the client's terminal: Ctrl-C (the process is foreground)
+pkill -f release/zoom-desktop   # belt and braces
+pgrep -af 'zoom-desktop|zoomd'  # -> no matches
+```
+
+Then `Ctrl-C` the `-Serve` window on Windows (it owns `zoomd`). Nothing under
+`/tmp/zr-ear-send` is tracked, and nothing survives the two stops.
+
 ## 4. What to report back
 
 Copy this and fill it in. The failures and the "felt wrong" lines are worth more

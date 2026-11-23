@@ -9,9 +9,19 @@
 //!
 //! So the receive session holds a socket for the life of the meeting. Nothing on
 //! the wire is needed to subscribe — the SDP answer carries the SFU's candidates
-//! — the socket *is* the membership. [`Seat`] is the smallest thing that can
-//! be: it opens the connection, drains frames so the connection stays healthy,
-//! and answers one question — is this member still seated?
+//! — the socket *is* the membership. [`Seat`] opens the connection, drains frames
+//! so the connection stays healthy, and answers two questions: is this member
+//! still seated, and what are the room's microphone rules ([`MicSignals`])? The
+//! second is what the send path follows for host-mute compliance — the reader
+//! parses `ServerMsg` and publishes the room's `mute_mode` and this client's
+//! `host_muted`, without the media loop ever reading the socket.
+//!
+//! It writes one thing back: [`Outbox::set_mic_muted`] sends
+//! `ClientMsg::MediaState` when the participant changes their own microphone. That
+//! is not presence cosmetics — under **allow** mode the server releases its SFU
+//! audio gate for a host-muted publisher only when the participant's own state
+//! arrives, so an unreported self-unmute would resume the capture while the far
+//! end still heard silence.
 //!
 //! Why a thread rather than a poll on the media loop: the socket has to be read
 //! or the server's pings go unanswered and its write buffer fills, but reading
@@ -22,8 +32,9 @@
 
 use std::io::ErrorKind;
 use std::net::TcpStream;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -35,7 +46,9 @@ use tungstenite::{Error as WsError, Message, WebSocket};
 
 use zoom_client_core::http::encode_segment;
 use zoom_client_core::secret::Secret;
-use zoom_proto::ws::{SUBPROTOCOL, TOKEN_PROTOCOL_PREFIX};
+use zoom_proto::ws::{ClientMsg, SUBPROTOCOL, ServerMsg, TOKEN_PROTOCOL_PREFIX};
+
+use crate::mic::MicMode;
 
 /// How long the reader blocks on the socket before it re-checks its stop flag.
 /// Short enough that a leave joins the thread promptly; long enough that an idle
@@ -75,12 +88,146 @@ impl std::fmt::Display for SeatError {
 
 impl std::error::Error for SeatError {}
 
+/// The room's microphone rules, as the socket reports them, shared with the send
+/// path.
+///
+/// The reader thread writes it; the media loop reads it once a tick and drives
+/// the publisher's [`MicPolicy`](crate::mic::MicPolicy) from it, so host-mute
+/// compliance follows the server's `mute_mode` rather than a guess: strict holds
+/// a host mute until the host releases it, allow lets a self-unmute spend it.
+/// Fields are atomics (the id behind a short mutex) because the reader must
+/// never block on the media loop, and the media loop must never block on the
+/// socket.
+#[derive(Debug, Default)]
+pub struct MicSignals {
+    /// This client's own participant id, learned from `Joined`. `None` until the
+    /// first message, which is also how the loop knows the rules have arrived.
+    me: Mutex<Option<String>>,
+    /// 0 = unknown, 1 = allow, 2 = strict.
+    mode: AtomicU8,
+    host_muted: AtomicBool,
+    /// This client's `camera_off` as the server last stated it. Echoed back on a
+    /// microphone update so one report cannot claim the camera changed.
+    camera_off: AtomicBool,
+}
+
+impl MicSignals {
+    /// Apply one server message. Only the four that carry a mic rule matter here;
+    /// everything else is presence the UI owns, and is ignored.
+    fn on_msg(&self, msg: &ServerMsg) {
+        match msg {
+            ServerMsg::Joined { you, mute_mode, .. } => {
+                *self.me.lock().expect("mic signals") = Some(you.participant_id.clone());
+                self.mode.store(mode_code(mute_mode), Ordering::Release);
+                self.host_muted.store(you.host_muted, Ordering::Release);
+                self.camera_off.store(you.camera_off, Ordering::Release);
+            }
+            ServerMsg::MediaState {
+                participant_id,
+                camera_off,
+                host_muted,
+                ..
+            } => {
+                if self.is_me(participant_id) {
+                    self.host_muted.store(*host_muted, Ordering::Release);
+                    self.camera_off.store(*camera_off, Ordering::Release);
+                }
+            }
+            // A roster snapshot is the room's truth after a role change; find
+            // ourselves in it so a host mute applied while we were reconnecting
+            // is picked up.
+            ServerMsg::Roster { roster } => {
+                let me = self.me.lock().expect("mic signals");
+                if let Some(id) = me.as_deref()
+                    && let Some(entry) = roster.iter().find(|e| e.participant_id == id)
+                {
+                    self.host_muted.store(entry.host_muted, Ordering::Release);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn is_me(&self, id: &str) -> bool {
+        self.me.lock().expect("mic signals").as_deref() == Some(id)
+    }
+
+    /// The room's mute policy, or `None` before `Joined` has been seen. `None`
+    /// means "leave the client's default", never "assume strict".
+    pub fn mode(&self) -> Option<MicMode> {
+        match self.mode.load(Ordering::Acquire) {
+            1 => Some(MicMode::Allow),
+            2 => Some(MicMode::Strict),
+            _ => None,
+        }
+    }
+
+    /// Whether a host has forced this client's mic down. Always false before
+    /// `Joined`, which is the honest state: no rule has been received yet.
+    pub fn host_muted(&self) -> bool {
+        self.host_muted.load(Ordering::Acquire)
+    }
+
+    /// This client's `camera_off` as the room last stated it.
+    pub fn camera_off(&self) -> bool {
+        self.camera_off.load(Ordering::Acquire)
+    }
+}
+
+/// The socket's write half: what this client tells the room about itself.
+///
+/// The reader thread owns the socket, so a write is a message on a channel the
+/// reader drains between reads. That keeps the media thread off the socket — a
+/// blocked write there would stall the audio clock — and costs at most one read
+/// timeout ([`IDLE_READ`]) of latency on a toggle.
+///
+/// The one message is [`ClientMsg::MediaState`], and it is not cosmetic: the
+/// server releases its SFU audio gate for a host-muted publisher **only** when
+/// the participant's own state arrives saying the mic is up (allow mode, where a
+/// self-unmute spends the host's mute). Without this report an allow-mode unmute
+/// resumed the capture while the SFU kept dropping every packet — the client
+/// looked unmuted and was still silent to everyone else.
+#[derive(Clone, Debug)]
+pub struct Outbox {
+    tx: Sender<ClientMsg>,
+    mic: Arc<MicSignals>,
+}
+
+impl Outbox {
+    /// Report the participant's own microphone choice.
+    ///
+    /// The value is [`MicPolicy::self_muted`], the participant's choice, not
+    /// `sending`: the server derives the effective flag (a strict room forces a
+    /// host-muted participant's mic down whatever the client claims).
+    ///
+    /// [`MicPolicy::self_muted`]: crate::mic::MicPolicy::self_muted
+    pub fn set_mic_muted(&self, muted: bool) {
+        let msg = ClientMsg::MediaState {
+            mic_muted: muted,
+            camera_off: self.mic.camera_off(),
+        };
+        // A closed channel means the reader is gone; the seat's `is_alive` and
+        // the meeting teardown own that condition, not this call.
+        let _ = self.tx.send(msg);
+    }
+}
+
+/// The wire word for the room's mute mode, as a code `MicSignals` stores.
+fn mode_code(mute_mode: &str) -> u8 {
+    match MicMode::from_wire(mute_mode) {
+        MicMode::Allow => 1,
+        MicMode::Strict => 2,
+    }
+}
+
 /// A held room socket. Dropping it leaves the room and joins the reader.
 pub struct Seat {
     stop: Arc<AtomicBool>,
     alive: Arc<AtomicBool>,
     reader: Option<JoinHandle<()>>,
     url: String,
+    mic: Arc<MicSignals>,
+    out: Outbox,
 }
 
 impl Seat {
@@ -119,12 +266,15 @@ impl Seat {
 
         let stop = Arc::new(AtomicBool::new(false));
         let alive = Arc::new(AtomicBool::new(true));
+        let mic = Arc::new(MicSignals::default());
+        let (tx, rx) = std::sync::mpsc::channel();
         let reader = std::thread::Builder::new()
             .name("zr-room".into())
             .spawn({
                 let stop = Arc::clone(&stop);
                 let alive = Arc::clone(&alive);
-                move || reader(socket, stop, alive)
+                let mic = Arc::clone(&mic);
+                move || reader(socket, stop, alive, mic, rx)
             })
             .map_err(|e| {
                 SeatError::Connect(format!("cannot start the room socket's reader: {e}"))
@@ -135,6 +285,8 @@ impl Seat {
             alive,
             reader: Some(reader),
             url,
+            mic: mic.clone(),
+            out: Outbox { tx, mic },
         })
     }
 
@@ -152,6 +304,18 @@ impl Seat {
     pub fn url(&self) -> &str {
         &self.url
     }
+
+    /// The room's microphone rules, as the socket reports them. Cloneable and
+    /// lock-free to read, so the media loop can consult it every tick.
+    pub fn mic(&self) -> Arc<MicSignals> {
+        Arc::clone(&self.mic)
+    }
+
+    /// The socket's write half, for reporting this client's own media state.
+    /// Sending is a channel push, so the media loop never blocks on the socket.
+    pub fn outbox(&self) -> Outbox {
+        self.out.clone()
+    }
 }
 
 impl Drop for Seat {
@@ -166,22 +330,46 @@ impl Drop for Seat {
     }
 }
 
-/// Read the socket until the server closes it or the seat is dropped.
+/// Read the socket until the server closes it or the seat is dropped, and write
+/// whatever the media thread has queued for the room.
 ///
-/// Nothing the server sends is acted on: the media session learns what it needs
-/// from the SFU directly, and a presence event is the UI's business, not the
-/// receive path's. The reader exists to keep the connection healthy — every read
-/// queues the pong a ping is due, and every read is a frame the server's write
-/// buffer no longer holds.
+/// Presence is the UI's business, not the receive path's, so most messages are
+/// only counted as reads. The exceptions are the room's microphone rules and the
+/// write half: a host mute or a `mute_mode` change is applied to [`MicSignals`] so
+/// the send path complies, and [`ClientMsg::MediaState`] from the media thread is
+/// put on the wire before the next read, so an allow-mode unmute reaches the
+/// server's SFU gate. A message that does not decode is ignored — the server's own
+/// contract is additive, and a client that closed on an unknown event would be one
+/// field away from a broken meeting.
 fn reader(
     mut socket: WebSocket<MaybeTlsStream<TcpStream>>,
     stop: Arc<AtomicBool>,
     alive: Arc<AtomicBool>,
+    mic: Arc<MicSignals>,
+    out: std::sync::mpsc::Receiver<ClientMsg>,
 ) {
     while !stop.load(Ordering::Relaxed) {
+        // Everything the media thread asked us to say, before the next read: the
+        // read may block for a whole `IDLE_READ`, and a mute toggle should not.
+        while let Ok(msg) = out.try_recv() {
+            let Ok(text) = serde_json::to_string(&msg) else {
+                continue;
+            };
+            if socket.send(Message::Text(text.into())).is_err() {
+                alive.store(false, Ordering::Relaxed);
+                return;
+            }
+        }
         match socket.read() {
             // The server ended this member's session. Answer the close and stop.
             Ok(Message::Close(_)) => break,
+            Ok(Message::Text(text)) => {
+                if let Ok(msg) = serde_json::from_str::<ServerMsg>(text.as_str()) {
+                    mic.on_msg(&msg);
+                }
+                // `read` queues a pong for a ping; `flush` puts it on the wire.
+                let _ = socket.flush();
+            }
             Ok(_) => {
                 // `read` queues a pong for a ping; `flush` puts it on the wire.
                 let _ = socket.flush();
@@ -310,5 +498,163 @@ mod tests {
         // in every log and every `Referer`.
         let url = ws_url("http://127.0.0.1:8080", "hop-1").unwrap();
         assert!(!url.contains("zr.auth"), "{url}");
+    }
+
+    fn entry(id: &str, host_muted: bool) -> zoom_proto::ws::RosterEntry {
+        zoom_proto::ws::RosterEntry {
+            participant_id: id.into(),
+            name: id.into(),
+            role: "guest".into(),
+            mic_muted: host_muted,
+            camera_off: false,
+            host_muted,
+        }
+    }
+
+    #[test]
+    fn the_room_rules_are_unknown_until_joined_arrives() {
+        let mic = MicSignals::default();
+        assert_eq!(mic.mode(), None, "no rule seen yet");
+        assert!(!mic.host_muted(), "no host mute seen yet");
+    }
+
+    #[test]
+    fn joined_carries_the_mode_and_this_clients_host_mute() {
+        let mic = MicSignals::default();
+        mic.on_msg(&ServerMsg::Joined {
+            room_id: "r".into(),
+            you: entry("me", true),
+            roster: vec![],
+            mute_mode: "strict".into(),
+            started_at: 0,
+            server_now: 0,
+            ends_at: None,
+        });
+        assert_eq!(mic.mode(), Some(MicMode::Strict));
+        assert!(mic.host_muted(), "the host mute from `you` was dropped");
+    }
+
+    #[test]
+    fn an_unknown_mode_word_reads_as_allow_not_as_a_rule() {
+        let mic = MicSignals::default();
+        mic.on_msg(&ServerMsg::Joined {
+            room_id: "r".into(),
+            you: entry("me", false),
+            roster: vec![],
+            mute_mode: "nonsense".into(),
+            started_at: 0,
+            server_now: 0,
+            ends_at: None,
+        });
+        // The participant must never be trapped by a word this client cannot
+        // read: an unknown mode is the room's default, allow.
+        assert_eq!(mic.mode(), Some(MicMode::Allow));
+    }
+
+    #[test]
+    fn a_host_mute_is_followed_only_when_it_names_this_client() {
+        let mic = MicSignals::default();
+        mic.on_msg(&ServerMsg::Joined {
+            room_id: "r".into(),
+            you: entry("me", false),
+            roster: vec![],
+            mute_mode: "allow".into(),
+            started_at: 0,
+            server_now: 0,
+            ends_at: None,
+        });
+        // Someone else's mic being forced down is not ours.
+        mic.on_msg(&ServerMsg::MediaState {
+            participant_id: "someone-else".into(),
+            mic_muted: true,
+            camera_off: false,
+            host_muted: true,
+        });
+        assert!(!mic.host_muted(), "another member's mute became ours");
+        // Ours is.
+        mic.on_msg(&ServerMsg::MediaState {
+            participant_id: "me".into(),
+            mic_muted: true,
+            camera_off: false,
+            host_muted: true,
+        });
+        assert!(mic.host_muted());
+        // And a release is followed too.
+        mic.on_msg(&ServerMsg::MediaState {
+            participant_id: "me".into(),
+            mic_muted: false,
+            camera_off: false,
+            host_muted: false,
+        });
+        assert!(!mic.host_muted());
+    }
+
+    #[test]
+    fn a_roster_snapshot_updates_our_own_host_mute() {
+        let mic = MicSignals::default();
+        mic.on_msg(&ServerMsg::Joined {
+            room_id: "r".into(),
+            you: entry("me", false),
+            roster: vec![],
+            mute_mode: "strict".into(),
+            started_at: 0,
+            server_now: 0,
+            ends_at: None,
+        });
+        // A role change later, with our entry now host-muted.
+        mic.on_msg(&ServerMsg::Roster {
+            roster: vec![entry("other", false), entry("me", true)],
+        });
+        assert!(mic.host_muted(), "the roster snapshot did not reach us");
+    }
+
+    #[test]
+    fn the_outbox_reports_the_mic_and_echoes_the_cameras_state() {
+        // What the server's SFU gate keys on: the participant's own state after a
+        // self-unmute. A mic-only report must not claim the camera changed, and it
+        // must carry the room's own camera state, which arrives with `Joined`.
+        let mic = Arc::new(MicSignals::default());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let out = Outbox {
+            tx,
+            mic: Arc::clone(&mic),
+        };
+        let mut me = entry("me", false);
+        me.camera_off = true;
+        mic.on_msg(&ServerMsg::Joined {
+            room_id: "r".into(),
+            you: me,
+            roster: vec![],
+            mute_mode: "allow".into(),
+            started_at: 0,
+            server_now: 0,
+            ends_at: None,
+        });
+        // A later state message is followed too, so a camera the host sees as off
+        // is what the next mic report echoes.
+        mic.on_msg(&ServerMsg::MediaState {
+            participant_id: "me".into(),
+            mic_muted: true,
+            camera_off: false,
+            host_muted: true,
+        });
+        assert!(!mic.camera_off());
+        out.set_mic_muted(false);
+        assert_eq!(
+            rx.try_recv()
+                .expect("the unmute reached the socket's queue"),
+            ClientMsg::MediaState {
+                mic_muted: false,
+                camera_off: false
+            }
+        );
+        out.set_mic_muted(true);
+        assert_eq!(
+            rx.try_recv().expect("the mute reached the socket's queue"),
+            ClientMsg::MediaState {
+                mic_muted: true,
+                camera_off: false
+            }
+        );
     }
 }

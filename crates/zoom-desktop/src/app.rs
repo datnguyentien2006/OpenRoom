@@ -269,6 +269,7 @@ impl App {
             fps: MEETING_FPS,
             name: name.to_string(),
             live,
+            mic: None,
             stats: None,
             render: Default::default(),
         });
@@ -366,6 +367,8 @@ pub enum Message {
     PrejoinBack,
 
     LeaveMeeting,
+    /// The dock's microphone control.
+    ToggleMic,
 }
 
 pub fn update(app: &mut App, message: Message) -> Task<Message> {
@@ -436,6 +439,7 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
         }
 
         Message::LeaveMeeting => app.leave_meeting(),
+        Message::ToggleMic => toggle_mic(app),
     }
     Task::none()
 }
@@ -522,6 +526,28 @@ fn on_net(app: &mut App, event: net::Event) {
 
 /// The media thread's answers.
 ///
+/// The dock's microphone control.
+///
+/// The media thread owns the policy; this sends the intended state and the
+/// thread answers with [`media::Event::Mic`], so the label always shows what the
+/// send path will actually do. A strict host mute disables the control — it is
+/// not the participant's to press — and a meeting with no publisher has no
+/// control to press.
+fn toggle_mic(app: &mut App) {
+    let Some(meeting) = &app.meeting else { return };
+    let Some(live) = &meeting.live else { return };
+    let Some(mic) = meeting.mic else { return };
+    if !mic.control_enabled {
+        return;
+    }
+    // `sending` is false when the capture is down for any reason — a self-mute,
+    // or an allow-mode host mute the participant may still spend — so the
+    // command mutes when the mic is live and unmutes when it is not. Reading
+    // `self_muted` alone would send the wrong action under an allow-mode host
+    // mute, where `self_muted` is false but nothing is being sent.
+    live.handle.send(media::Command::SetMicMuted(mic.sending));
+}
+
 /// The grid keeps drawing through all three outcomes. A snapshot is stored for
 /// the header; a failure becomes a banner carrying the thread's own sentence and
 /// drops the live handle so the `Ended` that follows is not a second notice; an
@@ -541,9 +567,18 @@ fn on_media(app: &mut App, event: media::Event) {
                 meeting.stats = Some(stats);
             }
         }
+        media::Event::Mic(mic) => {
+            if let Some(meeting) = &mut app.meeting {
+                meeting.mic = Some(mic);
+            }
+        }
         media::Event::Failed(message) => {
             if let Some(meeting) = &mut app.meeting {
                 meeting.live = None;
+                // The publisher died with the media thread, so there is no
+                // microphone to control: leaving the reply in place would show a
+                // button that sends a command nothing reads.
+                meeting.mic = None;
             }
             app.notice = Some(Notice {
                 heading: i18n::t(app.lang, K::ErrMedia).to_string(),
@@ -555,6 +590,7 @@ fn on_media(app: &mut App, event: media::Event) {
             if let Some(meeting) = &mut app.meeting
                 && meeting.live.take().is_some()
             {
+                meeting.mic = None;
                 app.notice = Some(Notice {
                     heading: i18n::t(app.lang, K::ErrMedia).to_string(),
                     detail: Some(i18n::t(app.lang, K::ErrMediaEnded).to_string()),

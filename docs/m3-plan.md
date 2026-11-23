@@ -169,10 +169,10 @@ it takes a path or an index). Nothing in either adapter has opened a device.
 The directive's echo-canceller half: *"choose by MEASUREMENT on a synthetic echo
 path (delay 50 to 200 ms, gain, noise): ERLE of at least 20 dB with no audible
 near-end damage, or adopt a headset-only mode with a visible warning."* **A
-pure-Rust canceller clears the bar on the synthetic path and is offered as an
-*opt-in, experimental* canceller; the headset-only canceller stays the default and the
-explicit "off" value, shown in the UI with a visible "echo cancellation off"
-warning.**
+pure-Rust canceller clears the bar on the synthetic path and is an *experimental
+library candidate* (the shipped client wires `NoCanceller` and has no switch); the
+headset-only canceller stays the default and the explicit "off" value, shown in the
+meeting dock with a visible "echo cancellation off — use headphones" warning.**
 
 - **The candidate** is `crate::aec::Nlms` (`crates/zoom-client-media/src/aec.rs`) —
   an NLMS filter with a **fast-attack double-talk detector** over the residual
@@ -191,9 +191,96 @@ warning.**
 - **UNVERIFIED:** the bar is cleared on a *synthetic* path — an exactly-known delay
   and a short tail — not a real acoustic loop, and WSLg's ~1 s output buffer (the
   note above) cannot represent one. **`Nlms` is UNVERIFIED on real acoustics** and
-  ships *opt-in*: nothing claims echo *is* cancelled for it. Device behaviour stays
+  nothing selects it in the shipped client: nothing claims echo *is* cancelled for
+  it. Device behaviour stays
   UNVERIFIED at `docs/desktop-manual-checklist.md` §3 (rows 9–11). The canceller is
   aligned to the **play-to-capture delay measured in the device layer**, not to
   `mouth_to_ear_ms` (that is other people's-speech network latency); the send path
   estimates it by cross-correlation (`crate::aec::DelayEstimator`) — the wiring is
   part of the send path below.
+
+---
+
+## Step 3 send-path status (2026-11-23) — the audio send path, and what it can prove
+
+The directive's send path is *"capture → AEC (default `NoCanceller`) → Opus encode
+(config: bitrate, DTX off by default, FEC on, 20 ms frames) → RTP → the existing
+publisher path"*, plus mute/DTX, host-mute compliance in both modes, a visible UI
+state, a real-Chrome smoke gate, device robustness and the unsafe inventory. All
+land (`5741360` + this pass).
+
+- **The chain.** `crates/zoom-client-media/src/send.rs` (`SendPath`: capture ring →
+  echo canceller → `opus-pure` encode → RTP samples) drives `publish.rs`'s `Sender`
+  (called `AudioSender` in the desktop crate, where the name distinguishes it from
+  the video subscriber) over `str0m`, the same SFU the web client and the receive
+  path use. Capture reuses the M2 traits (`AudioCapture`) and the same WSLg input
+  device the drill uses; `ZR_PUBLISH=mic` opens it (`device::CpalCapture`), `tone`
+  and `speech` are the synthetic sources.
+- **Codec, stated.** `opus-pure` 0.2.3 (BSD-3, **empty `[dependencies]`**, no C, no
+  FFI), its **encoder**; conformance is independent of our code — the RFC 8251
+  vectors decode 12/12 against the official reference (`scripts/opus-conformance.sh`)
+  and a *real Chrome (libopus)* decodes what this encoder produced (the smoke gate
+  below). Config: **48 kHz, 20 ms, FEC on, DTX off, 32 kbit/s from config**
+  (`EncodeConfig`); facts and the maturity caveat are in
+  [ADR-0030](adr/0030-m3-codecs-and-send-path-budget.md) §"Decision — audio encode".
+- **Mute and the silence/DTX policy.** Mute is decided **before** the canceller and
+  the encoder: a muted frame is never encoded or sent (`SendStats::muted`), and the
+  media clock still advances so an unmute resumes at the right instant
+  (`send.rs` tests). DTX is **off**, so silence is still sent as full-rate frames —
+  the receiver never sees a gap it would conceal — which is the policy the directive
+  fixes and `audio.rs` documents.
+- **Host-mute compliance, both modes.** The room socket's reader parses `ServerMsg`
+  in `seat.rs` (`MicSignals`: the room's `mute_mode` and this client's `host_muted`)
+  and the media loop folds only a **change** into the publisher's `MicPolicy`, so
+  **strict** holds a host mute until the host releases it and **allow** lets a
+  self-unmute spend it (`mic.rs`; the loop that folds the change is
+  `crates/zoom-desktop/src/media.rs`). Compliance is **reported**, not just
+  applied: `Seat::outbox().set_mic_muted` sends `ClientMsg::MediaState` on a toggle
+  (a channel the reader drains, so the media thread never blocks on the socket),
+  because under allow mode the server releases its SFU audio gate for a host-muted
+  publisher only on that message — without it the capture resumed while the SFU kept
+  dropping every packet. The UI reads the send path's own `MicReply`: *Mute* while
+  sending, *Unmute* while down, *Muted by host* (disabled, and drawn disabled) under
+  a strict host mute; a subscribe-only meeting, and a meeting whose media thread has
+  stopped, show no control.
+- **The visible warning the directive asks for.** The default is headset-only
+  (`NoCanceller`), so the dock carries a red *"echo cancellation off — use
+  headphones"* line whenever a microphone is live (`screens/meeting.rs`,
+  `i18n.rs` `room.echoOff`). It is the directive's *"or adopt a headset-only mode
+  with a visible warning"* arm, made visible rather than assumed.
+- **The smoke gate (a real Chrome).** `web/e2e/native-publish.spec.ts`, opt-in as
+  `.\scripts\e2e.ps1 -Native` (`ZR_NATIVE_PUBLISH=1`), starts `zoomd`, a real Chrome
+  and the native client publishing the tone (and, with `ZR_SPEECH_WAV`, a local
+  speech WAV). It asserts, **from Chrome's `getStats`**, that inbound audio from the
+  native client has `totalSamplesReceived` and `totalAudioEnergy` growing, no
+  concealment storm, and that `packetsReceived` grew across the same window (the
+  stream is still arriving, not stalled — `getStats` cannot speak to RTP order, so
+  the spec does not) — and, independently, reads the received PCM back through **Web Audio** to confirm
+  the tone's **440 Hz** pitch and level with no long silent gap. That second decode
+  is a *conditional* assertion: a headless venue that hands the analyser silence
+  (no audio device) makes the spec log the probe's reason and pass on the `getStats`
+  evidence, so a green run on such a host is not a claim about the tone's sound. The
+  harness touch (the `-Native` flag) is logged in `scripts/e2e.ps1`.
+- **Device robustness.** `camera_supervisor.rs` runs capture on its own thread with
+  a watchdog (`shutdown_timeout`), releases the device on camera-off (the capture is
+  dropped, the handle closed, reopened on camera-on) and walks
+  `Running → Lost → Retrying → Running` with a bounded backoff, fault-injected in
+  its tests for *error once*, *error forever* and *flapping*.
+- **Unsafe inventory.** `docs/rust-inventory.md` §4 holds every `unsafe` block by
+  file with its invariant (44 occurrences: `camera_mf` 27, `camera_v4l` 9,
+  `record` 4, `device` 4); the v4l2 module `compile_error!`s off the one
+  architecture whose ABI was measured.
+- **UNVERIFIED, stated.** The AEC is UNVERIFIED on real acoustics and unused by the
+  shipped client; the two
+  camera adapters have never opened a device and `camera_mf` has not met MSVC; the
+  send path has run end-to-end only on this host's loopback/mirrored venue, so the
+  operator's **ear round** (`docs/audio-listening-checklist.md` §3f) is the
+  acceptance for "it sounds right", not the tests. The host-mute report is covered
+  from both sides but not **together**: the client's message is unit-tested
+  (`seat.rs`) and the server's allow-mode release by a real one
+  (`zoom-http/tests/smoke.rs::an_allow_mode_room_lets_the_guest_take_their_mic_back`),
+  while no automated test drives the client's socket against a real `zoomd` and a
+  host mute — that is a manual step on the ear round (join, have the host mute you,
+  unmute yourself, be heard again). The ear round's own file output
+  lands outside the repo (`ZR_RECORD_DIR=/tmp/zr-ear-send`) and leaves nothing
+  running.

@@ -2,10 +2,14 @@
 
 **Status:** accepted (2026-11-23) for the codecs, the dependencies and the budget;
 the echo-canceller half was *decided by measurement* and the measurement has run —
-the pure-Rust NLMS canceller clears the bar on the **synthetic** path and is offered
-as an **opt-in, experimental** canceller, while the **default stays headset-only**
-(§"Decision — echo cancellation"). The send path therefore asks the operator for
-**no** system package.
+the pure-Rust NLMS canceller clears the bar on the **synthetic** path and is an
+**experimental library candidate** (the shipped client wires `NoCanceller` and has no
+switch), while the **default stays headset-only, with the visible warning the
+directive asks for** (§"Decision — echo cancellation"). The **send path is implemented** (`5741360` +
+the pass recorded in [`../m3-plan.md`](../m3-plan.md) §"Step 3 send-path status"),
+so the whole chain — capture, mute/host-mute, echo canceller, Opus, RTP, publisher,
+and the real-Chrome smoke gate — is live. The send path therefore asks the operator
+for **no** system package.
 **Decision owner:** the operator's M3 directive ([`../m3-plan.md`](../m3-plan.md),
 Part B), executed by this milestone.
 **Relates to:** [0009](0009-media-codec.md) chooses the room codec (H.264 + Opus)
@@ -77,6 +81,44 @@ adds no `-dev` package.
 - **Config:** 48 kHz, **20 ms** frames, **in-band FEC on**, **DTX off by default**
   (comfort noise is a policy the operator can flip; it is not on now). The encode
   call is `opus_pure::OpusEncoder::encode(&[f32], frame_size, &mut out)`.
+- **Conformance is checked independently of our code.** The RFC 8251 vectors decode
+  12/12 against the official reference decodes
+  ([`perf/raw/opus-conformance-2026-11-23.txt`](../perf/raw/opus-conformance-2026-11-23.txt)),
+  and the **`-Native` smoke gate** has a *real Chrome* (libopus) decode the native
+  client's own encoder output, with `getStats` showing decoded samples and energy
+  growing. Chrome's PCM is read back through Web Audio too (440 Hz, at level, no
+  glitch), but that probe is conditional — a headless venue with no audio device
+  hands the analyser silence, and the spec then logs it and passes on `getStats`.
+  So the encoder is shown to produce a stream libopus *decodes*, and, on a venue with
+  a working audio path, one whose content is the tone again; not merely a stream our
+  own decoder accepts.
+
+## Decision — microphone control: the server's mute mode is the rule
+
+The directive requires **host-mute compliance in both mute modes** and that
+**mute stops sending**. Both are the server's policy, followed locally:
+
+- The room socket's reader (`crate::seat::MicSignals`) parses `ServerMsg` and holds
+  the room's `mute_mode` and this client's `host_muted`; the media loop folds a
+  **change** into the publisher's `MicPolicy`.
+- **Strict** — a host mute forces the capture down and holds it until the host
+  releases it; a self-unmute does not clear it, and the control is disabled.
+- **Allow** — a host mute forces the capture down too, but a self-unmute **spends**
+  it (the participant may talk again).
+- **Mute is decided before the canceller and the encoder** (`send.rs`): a muted
+  frame is never encoded or sent, and the media clock still advances so an unmute
+  resumes at the right RTP instant. **DTX is off**, so an *unmuted* silence is still
+  sent as full-rate frames; the SFU's own gate is the backstop for a host mute.
+- The UI shows the send path's own `MicReply` (*Mute* / *Unmute* / *Muted by host*),
+  so the label can never disagree with what the capture is doing.
+- **The choice is reported to the room.** `Seat::outbox()` pushes
+  `ClientMsg::MediaState { mic_muted, camera_off }` through a channel the socket's
+  reader drains between reads, so the media thread never blocks on the socket. It is
+  required, not cosmetic: under **allow** mode the server releases its SFU audio gate
+  for a host-muted publisher only when the participant's own state arrives. A local
+  unmute that was never reported left the far end hearing silence while the dock said
+  the mic was up. `camera_off` echoes the room's last stated value, so a mic update
+  cannot claim the camera changed.
 
 ## Dependencies
 
@@ -87,7 +129,7 @@ encode side of crates already there:
 |---|---|---|
 | OpenH264 (encode) | linked since M2 | the same crate, now on the encode path too (four static archives, already listed) |
 | `opus-pure` (encode) | listed | none — its encoder is used |
-| `webrtc-audio-processing` (AEC3) | planned | **not taken** — the measurement chose the pure-Rust `Nlms` canceller, offered *opt-in, experimental* (§"Decision — echo cancellation"), which needs no package |
+| `webrtc-audio-processing` (AEC3) | planned | **not taken** — the measurement chose the pure-Rust `Nlms` canceller (experimental, library-side; §"Decision — echo cancellation"), which needs no package |
 | `v4l`/`nokhwa` (camera) | planned | compile-checked only; needs `libclang-dev` |
 
 **No new library, and no new package.** M3 adds the encode side of crates already
@@ -133,11 +175,13 @@ approval**; none is taken here.
 ## Decision — echo cancellation: pure-Rust NLMS, decided by measurement
 
 **The measured candidate is a pure-Rust NLMS filter with a fast-attack double-talk
-detector (`crates/zoom-client-media/src/aec.rs`). It is offered as an *opt-in,
-experimental* canceller, not the default: the shipped default stays headset-only
-(`NoCanceller`), and the UI shows that with a visible "echo cancellation off"
-warning.** No system package is added — the directive's *"builds without sudo"* is
-met by construction — so **`webrtc-audio-processing` (AEC3) is not taken.**
+detector (`crates/zoom-client-media/src/aec.rs`). It is an *experimental* canceller
+available in the library — [`SendPath`] takes any canceller — but **the shipped
+client wires `NoCanceller` and exposes no switch**, so "opt-in" describes the API,
+not something a participant can select: the default stays headset-only and the
+meeting dock carries a visible "echo cancellation off — use headphones" warning.**
+No system package is added — the directive's *"builds without sudo"* is met by
+construction — so **`webrtc-audio-processing` (AEC3) is not taken.**
 
 The directive's test: on a synthetic echo path (delay 50–200 ms, gain, noise, a
 double-talk segment) reach **ERLE ≥ 20 dB** with no damage to near-end speech, *or*
@@ -169,7 +213,8 @@ this host:
   synthetic path the directive specifies, clears the bar across the whole sweep.
 - **Headset only** — the directive's fallback; kept as the shipped *default*
   canceller and the explicit "off" value, because the measured candidate is cleared
-  only on a synthetic path and so ships *opt-in*, not as the default.
+  only on a synthetic path, so the shipped client does not select it (no switch
+  exists to; the canceller seam would take it).
 
 **The apt stop-rule output is empty.** The directive's package question ("only if
 the AEC measurement picks AEC3") resolves to *no package*: the pure-Rust candidate
@@ -181,8 +226,9 @@ taken.
 exactly-known delay and a short tail — not a real acoustic loop, and this host's
 only audio venue (WSLg, ~1 s output buffering) cannot represent one (the note in
 [`../m3-plan.md`](../m3-plan.md) says why). **`Nlms` is therefore UNVERIFIED on real
-acoustics** and ships *opt-in*: no UI text, README or document claims echo *is*
-cancelled for it. The canceller is aligned to the **play-to-capture delay measured in
+acoustics** and is not selected by the shipped client: no UI text, README or document
+claims echo *is* cancelled for it — the dock says the opposite, that echo cancellation
+is **off**. The canceller is aligned to the **play-to-capture delay measured in
 the device layer** — the device's render delay plus its capture delay plus the
 acoustic path — **not** to `mouth_to_ear_ms`, which is the network/jitter/device
 latency of *other people's* speech and a different quantity; the send path estimates

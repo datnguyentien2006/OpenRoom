@@ -103,6 +103,7 @@ fn the_meeting_screen_lays_out_the_grid() {
         fps: 30,
         name: "An".into(),
         live: None,
+        mic: None,
         stats: None,
         render: Default::default(),
     });
@@ -113,6 +114,68 @@ fn the_meeting_screen_lays_out_the_grid() {
     assert!(
         ui.find("An").is_ok(),
         "the participant's name is not on the dock"
+    );
+    // A subscribe-only meeting has no microphone, so the dock offers no mute
+    // control: the button would be one the send path cannot back.
+    assert!(
+        ui.find(i18n::t(Lang::Vi, K::RoomMicMute)).is_err(),
+        "a meeting with no publisher showed a mute control"
+    );
+}
+
+#[test]
+fn the_dock_shows_the_microphone_the_publisher_reports() {
+    let mut app = app::test_model(Screen::Meeting);
+    let meeting = Meeting {
+        grid: Grid::new(30),
+        fps: 30,
+        name: "An".into(),
+        live: None,
+        mic: Some(crate::media::MicReply {
+            sending: true,
+            control_enabled: true,
+        }),
+        stats: None,
+        render: Default::default(),
+    };
+    app.meeting = Some(meeting);
+
+    // Sending: the control offers the mute action.
+    {
+        let mut ui = simulator(app::view(&app));
+        assert!(
+            ui.find(i18n::t(Lang::Vi, K::RoomMicMute)).is_ok(),
+            "a sending microphone showed no mute control"
+        );
+    }
+
+    // Muted: the label flips to unmute, so the dock always names what the
+    // capture will do rather than only what it once was.
+    if let Some(meeting) = &mut app.meeting {
+        meeting.mic = Some(crate::media::MicReply {
+            sending: false,
+            control_enabled: true,
+        });
+    }
+    {
+        let mut ui = simulator(app::view(&app));
+        assert!(
+            ui.find(i18n::t(Lang::Vi, K::RoomMicUnmute)).is_ok(),
+            "a muted microphone showed no unmute control"
+        );
+    }
+
+    // A strict host mute disables the control and says who holds it.
+    if let Some(meeting) = &mut app.meeting {
+        meeting.mic = Some(crate::media::MicReply {
+            sending: false,
+            control_enabled: false,
+        });
+    }
+    let mut ui = simulator(app::view(&app));
+    assert!(
+        ui.find(i18n::t(Lang::Vi, K::RoomMicHostMuted)).is_ok(),
+        "a strict host mute did not name itself on the dock"
     );
 }
 

@@ -68,14 +68,10 @@ pub fn view<'a>(app: &'a App, tokens: Tokens) -> Element<'a, Message> {
         );
     }
 
-    let body = column![
-        header,
-        stage(tokens, meeting),
-        dock(tokens, lang, &meeting.name)
-    ]
-    .spacing(size::S4)
-    .width(Length::Fill)
-    .height(Length::Fill);
+    let body = column![header, stage(tokens, meeting), dock(tokens, lang, meeting)]
+        .spacing(size::S4)
+        .width(Length::Fill)
+        .height(Length::Fill);
 
     frame(tokens, app, body)
 }
@@ -159,22 +155,65 @@ fn tile_cell<'a>(tokens: Tokens, tile: Tile) -> Element<'a, Message> {
         .into()
 }
 
-/// The floating dock. M1 has one control that acts — leaving — and it is the
-/// one a meeting cannot do without; the muted/camera controls arrive with the
-/// devices that would back them (M3). The name on the left is the participant's
-/// own, so a dock with a single control still says who is looking at it.
-fn dock<'a>(tokens: Tokens, lang: Lang, name: &'a str) -> Element<'a, Message> {
+/// The floating dock. Leaving is the one control a meeting cannot do without.
+/// The microphone control appears only when the media thread reported one — a
+/// subscribe-only meeting (a receiver, or the budget grid) has no microphone to
+/// mute, so it shows no control it cannot back. Its label and colour come from
+/// the send path's own [`crate::media::MicReply`], so the button says what the
+/// capture will actually do: red and "Unmute" while muted, plain and "Mute"
+/// while sending, and disabled under a strict host mute the participant cannot
+/// clear. The name on the left is the participant's own.
+fn dock<'a>(tokens: Tokens, lang: Lang, meeting: &'a Meeting) -> Element<'a, Message> {
+    let mic = match meeting.mic {
+        Some(mic) => {
+            let label = if !mic.control_enabled {
+                K::RoomMicHostMuted
+            } else if !mic.sending {
+                // Down for any reason — a self-mute, or an allow-mode host mute
+                // the participant may still spend — so the action is to unmute.
+                K::RoomMicUnmute
+            } else {
+                K::RoomMicMute
+            };
+            let mut press = button(text(i18n::t(lang, label)).size(14))
+                .padding([size::S2, size::S6])
+                .style(move |_, status| style::dock_button(tokens, status, mic.sending));
+            if mic.control_enabled {
+                press = press.on_press(Message::ToggleMic);
+            }
+            Some(press)
+        }
+        None => None,
+    };
+
     let leave = button(text(i18n::t(lang, K::RoomLeave)).size(14))
         .padding([size::S2, size::S6])
         .on_press(Message::LeaveMeeting)
         .style(move |_, status| style::dock_button(tokens, status, false));
 
+    // The directive's "headset-only mode with a visible warning", made visible.
+    // The shipped canceller is `NoCanceller` (M3 Step 3: the measured `Nlms` is a
+    // library candidate with no product switch yet), so any live microphone here
+    // is un-cancelled audio and open speakers would loop. Present exactly when a
+    // microphone is: a subscribe-only meeting has nothing to warn about.
+    let echo_off = meeting.mic.map(|_| {
+        text(i18n::t(lang, K::RoomEchoOff))
+            .size(12)
+            .color(color(tokens.danger))
+    });
+
+    let controls = row![mic, leave]
+        .spacing(size::S2)
+        .align_y(Alignment::Center);
+
     container(
         row![
-            text(name).size(13),
+            text(&meeting.name).size(13),
+            echo_off,
             iced::widget::Space::new().width(Length::Fill),
-            leave
+            controls
         ]
+        .spacing(size::S3)
         .align_y(Alignment::Center)
         .width(Length::Fill),
     )
@@ -207,6 +246,7 @@ mod tests {
             fps: 30,
             name: "An".into(),
             live: None,
+            mic: None,
             stats: None,
             render: Default::default(),
         };

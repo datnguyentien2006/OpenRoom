@@ -34,6 +34,7 @@ use crate::audio::{AudioEncoder, ENCODE_FRAME_SAMPLES, MAX_PACKET_BYTES, OPUS_RA
 use crate::mic::MicPolicy;
 use crate::playback::AudioCapture;
 use crate::publish::Sender;
+use crate::record::Recorder;
 use crate::resample::Resampler;
 
 /// How much captured audio may queue before the pipeline drops the oldest. Two
@@ -106,6 +107,9 @@ pub struct SendPath {
     /// The media clock in samples, advanced by one frame per frame whatever the
     /// mute state, so an unmute resumes at the right instant.
     rtp_samples: u64,
+    /// Optional recording of what the encoder is fed (`tap.send.f32`), for the
+    /// ear round. `None` outside ZR_RECORD; the tap is a cheap clone otherwise.
+    recorder: Option<Recorder>,
     stats: SendStats,
 }
 
@@ -141,8 +145,18 @@ impl SendPath {
             frame: Vec::with_capacity(ENCODE_FRAME_SAMPLES),
             packet: vec![0u8; MAX_PACKET_BYTES],
             rtp_samples: 0,
+            recorder: None,
             stats: SendStats::default(),
         })
+    }
+
+    /// Record the send path's pre-encode signal into `recorder`'s `tap.send.f32`.
+    /// Silent while muted, so the recording is what the far end received. This is
+    /// the ear round's artifact on the sender's own side; without `ZR_RECORD` the
+    /// app passes `None` and nothing changes.
+    pub fn with_recorder(mut self, recorder: Option<Recorder>) -> Self {
+        self.recorder = recorder;
+        self
     }
 
     /// The microphone policy: the UI and the media thread read one answer from
@@ -212,10 +226,21 @@ impl SendPath {
             // filter work on a frame that will not leave the machine.
             if !self.mic.sending() {
                 self.stats.muted += 1;
+                // The recording keeps the send path's timeline continuous: a
+                // muted frame is silence, exactly what the far end received.
+                if let Some(r) = &self.recorder {
+                    r.tap_send(&[0.0f32; ENCODE_FRAME_SAMPLES], OPUS_RATE, 1);
+                }
                 continue;
             }
 
             self.canceller.process(&mut self.frame, &reference);
+
+            // The encoder is fed `self.frame`, so this is the signal the far end
+            // will hear (modulo the codec), and the ear round's artifact.
+            if let Some(r) = &self.recorder {
+                r.tap_send(&self.frame, OPUS_RATE, 1);
+            }
 
             match self.encoder.encode(&self.frame, &mut self.packet) {
                 Ok(0) => {
@@ -376,6 +401,29 @@ mod tests {
         assert_eq!(sink.packets.first().unwrap().1, 0);
         assert_eq!(sink.packets.last().unwrap().1, 980);
         assert!(sink.packets.iter().all(|(len, _)| *len > 0));
+    }
+
+    #[test]
+    fn unmuted_silence_is_still_framed_because_dtx_is_off() {
+        // The directive fixes DTX off: an unmuted but silent microphone still
+        // sends a full-rate Opus packet every 20 ms, so the receiver never sees
+        // a gap it has to conceal. A DTX-on encoder would return zero-length
+        // packets here (or nothing), which the receiver would read as loss.
+        let mut p = pipeline(
+            vec![0.0; OPUS_RATE as usize + ENCODE_FRAME_SAMPLES],
+            1,
+            MicPolicy::new(),
+        );
+        let mut sink = Counter::default();
+        let sent = p.pump(&mut sink);
+        assert_eq!(sent, 50, "silence must not be thinned by DTX");
+        assert_eq!(p.stats().muted, 0, "silence is not mute");
+        assert_eq!(p.stats().encoded, 50);
+        assert_eq!(p.stats().encode_errors, 0);
+        assert!(
+            sink.packets.iter().all(|(len, _)| *len > 0),
+            "a DTX'd-away frame would encode to zero bytes"
+        );
     }
 
     #[test]

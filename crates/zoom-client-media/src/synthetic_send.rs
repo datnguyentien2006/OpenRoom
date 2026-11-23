@@ -18,14 +18,18 @@
 //!   repeatable speech runs. The file is read at runtime and is **never
 //!   committed** (voice stays local, `zr-ear/` is gitignored), so the tests here
 //!   build their own WAV in memory rather than shipping one.
+//! - [`Paced`] — the wall clock, wrapped around any of the above. A generator
+//!   can produce a second of audio instantly; a sound card cannot, and a send
+//!   path that drained an unbounded generator would flood the socket with a
+//!   backlog the SFU then relays long after it was due.
 //!
-//! All three implement the same seams the real devices do — [`Capture`] and
+//! All of them implement the same seams the real devices do — [`Capture`] and
 //! [`AudioCapture`] — so the code above them does not know whether it is talking
 //! to a camera or to a counter.
 
 use std::io;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::capture::{Capture, Switchable};
 use crate::frame::YuvFrame;
@@ -255,6 +259,68 @@ impl AudioCapture for ToneCapture {
         // A sine of amplitude A has RMS A/√2; reporting the peak here would
         // overstate a steady tone by 3 dB against every other block measure.
         self.amplitude * std::f32::consts::FRAC_1_SQRT_2
+    }
+}
+
+// -- audio: real-time pacing ------------------------------------------------
+
+/// A synthetic source that yields only the audio real time has produced.
+///
+/// [`ToneCapture`] and [`WavReplay`] can hand over a whole second the instant
+/// they are asked. A sound card cannot, and a send path that drained such a
+/// source at full speed would push a backlog into the socket that the SFU then
+/// relays long after it was due — audio that arrives at the receiver late and
+/// all at once. This wrapper keeps the generator on the wall clock, so a paced
+/// tone leaves the machine at the rate a live microphone would.
+#[derive(Debug)]
+pub struct Paced<C> {
+    inner: C,
+    /// Unread audio, in interleaved samples (channels included).
+    budget: f64,
+    last: Instant,
+}
+
+impl<C: AudioCapture> Paced<C> {
+    pub fn new(inner: C) -> Self {
+        Self {
+            inner,
+            budget: 0.0,
+            last: Instant::now(),
+        }
+    }
+
+    /// The wrapped source, for a report.
+    pub fn inner(&self) -> &C {
+        &self.inner
+    }
+}
+
+impl<C: AudioCapture> AudioCapture for Paced<C> {
+    fn sample_rate(&self) -> u32 {
+        self.inner.sample_rate()
+    }
+
+    fn channels(&self) -> u16 {
+        self.inner.channels()
+    }
+
+    fn read(&mut self, out: &mut [f32]) -> usize {
+        let now = Instant::now();
+        let elapsed = now.saturating_duration_since(self.last).as_secs_f64();
+        self.last = now;
+        self.budget +=
+            elapsed * f64::from(self.inner.sample_rate()) * f64::from(self.inner.channels());
+        let n = (self.budget as usize).min(out.len());
+        if n == 0 {
+            return 0;
+        }
+        let got = self.inner.read(&mut out[..n]);
+        self.budget -= got as f64;
+        got
+    }
+
+    fn level(&self) -> f32 {
+        self.inner.level()
     }
 }
 
@@ -555,6 +621,23 @@ mod tests {
         piecewise.read(&mut c);
         assert_eq!(b, a[..480]);
         assert_eq!(c, a[480..]);
+    }
+
+    #[test]
+    fn a_paced_source_yields_only_what_the_wall_clock_allows() {
+        let mut paced = Paced::new(ToneCapture::a440());
+        let mut buf = vec![0.0f32; 48_000];
+        // A fresh pacer has banked no time, so it cannot hand over a second of
+        // audio it was never asked to wait for.
+        let first = paced.read(&mut buf);
+        assert!(
+            first < buf.len(),
+            "a fresh paced source produced a whole second: {first}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+        let n = paced.read(&mut buf);
+        assert!(n > 0, "50 ms of audio was due but the pacer yielded none");
+        assert!(n <= buf.len());
     }
 
     /// A minimal 16-bit PCM WAV, mono, from raw samples — what the tests replay

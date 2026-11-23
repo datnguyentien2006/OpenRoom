@@ -6,7 +6,8 @@
     Runs fmt --check, clippy --workspace --all-targets -D warnings,
     the camera steps' compile checks (camera-v4l here, camera-mf against the
     mingw target when it is installed), the audio-latency and audio-detector
-    steps, the doc-reference check, test --workspace twice (once per auth mode),
+    steps, the doc-reference check, a `zoomd` build (the desktop e2e test boots
+    that binary), test --workspace twice (once per auth mode),
     deny and audit inside WSL, and writes docs/perf/gate-latest.txt containing:
 
       - the git HEAD (sha + subject) and branch, and whether the tree was
@@ -86,6 +87,13 @@ $steps = @(
     # Every repository path a doc/README/ADR names must exist. This is the
     # doc-reference check; the same script also checks a report (`claims-check`).
     @{ name = "doc-refs";     cmd = "python3 scripts/claims-check.py";                  env = "" },
+    # `crates/zoom-desktop/src/e2e.rs` boots the real `zoomd` that sits beside the
+    # test binary, and `cargo test --workspace` does not build another package's
+    # binary into this target dir. Without this step a clean clone's first gate
+    # run is red on a missing binary (`no zoomd binary near ...`), and a warm one
+    # boots whatever `zoomd` was last built here. Build it, so the gate tests the
+    # binary it just compiled.
+    @{ name = "build-zoomd";   cmd = "cargo build -p zoomd";                             env = "" },
     @{ name = "test-anon";     cmd = "cargo test --workspace";                          env = "ZR_AUTH_MODE=anonymous" },
     @{ name = "test-accounts"; cmd = "cargo test --workspace";                          env = "ZR_AUTH_MODE=accounts" },
     @{ name = "deny";          cmd = "cargo deny --workspace check";                    env = "" },
