@@ -1,10 +1,13 @@
-//! Audio decoding: one Opus packet in, one PCM buffer out.
+//! Audio coding: one Opus packet in, one PCM buffer out — and back again.
 //!
 //! The transport hands over Opus packets exactly as the publisher sent them,
 //! one per RTP timestamp (WebRTC carries 20 ms frames; 10 and 60 ms are legal).
 //! Turning those into samples is a separate step from receiving them, with its
 //! own failure modes, so — as with video — it has its own module, trait and
-//! tests: a transport bug must not be mistakable for a codec bug.
+//! tests: a transport bug must not be mistakable for a codec bug. The send path
+//! is the same boundary in reverse: [`AudioEncoder`] turns a captured 20 ms
+//! frame into one Opus packet, and the two traits share the [`opus_pure`] codec
+//! and its fixed [`OPUS_RATE`].
 //!
 //! # Why a pure-Rust codec, and not libopus
 //!
@@ -40,7 +43,11 @@
 //! packet as concealment and returns samples, not an error. The caller's job is
 //! to notice the gap (the session reports `contiguous`) and pass `&[]`.
 
-use opus_pure::{Error as PureError, OpusDecoder as Pure};
+use opus_pure::{Application, Error as PureError, OpusDecoder as Pure, OpusEncoder as PureEncoder};
+
+/// The largest packet an Opus encoder can produce. A send-path packet buffer is
+/// allocated at this size once and reused, so the hot path never grows a `Vec`.
+pub use opus_pure::MAX_PACKET_BYTES;
 
 use crate::decode::DecodePath;
 
@@ -116,6 +123,9 @@ pub enum AudioError {
     /// The output buffer does not match the decoder — a caller bug, since both
     /// are built from the same rate and channel count.
     Shape(String),
+    /// The encoder refused a frame — a truncated input or a fault inside the
+    /// codec. The frame is dropped; the stream and the encoder stay usable.
+    Encode(String),
 }
 
 impl std::fmt::Display for AudioError {
@@ -124,6 +134,7 @@ impl std::fmt::Display for AudioError {
             Self::Unavailable(e) => write!(f, "no audio decoder: {e}"),
             Self::Packet(e) => write!(f, "undecodable Opus packet: {e}"),
             Self::Shape(e) => write!(f, "unusable audio buffer: {e}"),
+            Self::Encode(e) => write!(f, "unencodable audio frame: {e}"),
         }
     }
 }
@@ -229,6 +240,139 @@ impl AudioDecoder for OpusPure {
         self.inner = Pure::new(self.sample_rate as i32, self.channels as usize)
             .map_err(|e| AudioError::Unavailable(e.to_string()))?;
         Ok(())
+    }
+}
+
+/// The Opus frame this product *sends*: 20 ms at [`OPUS_RATE`]. One frame is one
+/// packet, so the packetiser never has to accumulate.
+pub const ENCODE_FRAME_SAMPLES: usize = OPUS_RATE as usize / 50;
+
+/// What the encoder is told to do, from config.
+///
+/// The directive fixes the *product* defaults: **20 ms frames, DTX off, in-band
+/// FEC on**, and a bitrate that comes from configuration rather than a constant.
+/// DTX is off because a VAD-gated stream that drops to comfort-noise packets
+/// loses the low-level room tone a listener uses to tell "silent" from "cut
+/// off", and because the SFU's own host-mute gate already stops a muted sender.
+/// FEC is on because one lost 20 ms packet is audible as a click and the
+/// redundant copy costs a few kbit/s; at this bitrate the trade is worth it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EncodeConfig {
+    /// Target rate in bits per second, across all channels. Opus's own ceiling
+    /// per channel is ~510 kbit/s; voice is well served at 24–64 kbit/s.
+    pub bitrate_bps: i32,
+    /// Discontinuous transmission. Off by default (see the type doc).
+    pub dtx: bool,
+    /// In-band FEC: a low-rate copy of the previous frame inside each packet.
+    pub fec: bool,
+}
+
+impl Default for EncodeConfig {
+    /// The product's starting point: 32 kbit/s mono, DTX off, FEC on — what a
+    /// 20 ms speech frame needs to stay intelligible under 1 % loss.
+    fn default() -> Self {
+        Self {
+            bitrate_bps: 32_000,
+            dtx: false,
+            fec: true,
+        }
+    }
+}
+
+/// One stream's audio encoder: 20 ms of PCM in, one Opus packet out.
+///
+/// State belongs to a stream, like [`AudioDecoder`]: the SILK LPC history and
+/// the range coder carry between packets, so one encoder serves one participant
+/// for the life of the call and must be fed frames in order.
+pub trait AudioEncoder {
+    fn sample_rate(&self) -> u32;
+    fn channels(&self) -> u16;
+
+    /// Encode one frame — exactly [`ENCODE_FRAME_SAMPLES`] frames per channel of
+    /// interleaved PCM — into `out`, returning the packet's length in bytes.
+    ///
+    /// `out` must be at least [`MAX_PACKET_BYTES`]; a shorter buffer is
+    /// [`AudioError::Shape`]. A frame DTX'd to silence returns `Ok(0)`: nothing
+    /// to put on the wire.
+    fn encode(&mut self, pcm: &[f32], out: &mut [u8]) -> Result<usize, AudioError>;
+
+    /// The settings this encoder was built with, for a report or a log line.
+    fn config(&self) -> EncodeConfig;
+
+    /// Drop the codec's history, as at a new talkspurt after a self-mute. The
+    /// default is a no-op for an encoder that keeps no history worth dropping.
+    fn reset(&mut self) -> Result<(), AudioError> {
+        Ok(())
+    }
+}
+
+/// The pure-Rust Opus encoder, configured for this product's send path.
+pub struct OpusPureEncoder {
+    inner: PureEncoder,
+    config: EncodeConfig,
+    sample_rate: u32,
+    channels: u16,
+}
+
+impl OpusPureEncoder {
+    /// Build an encoder for `channels` at `sample_rate` (always [`OPUS_RATE`] in
+    /// this product) with `config` applied. The settings are fields on the codec
+    /// type and are re-read every packet, so they can be changed later by
+    /// rebuilding — there is nothing to flush.
+    pub fn new(sample_rate: u32, channels: u16, config: EncodeConfig) -> Result<Self, AudioError> {
+        let mut inner = PureEncoder::new(sample_rate as i32, channels as usize, Application::Audio)
+            .map_err(|e| AudioError::Unavailable(e.to_string()))?;
+        apply(&mut inner, config);
+        Ok(Self {
+            inner,
+            config,
+            sample_rate,
+            channels,
+        })
+    }
+}
+
+/// Push `config` onto the codec's public fields.
+fn apply(enc: &mut PureEncoder, config: EncodeConfig) {
+    enc.bitrate_bps = config.bitrate_bps;
+    enc.use_dtx = config.dtx;
+    enc.use_inband_fec = config.fec;
+}
+
+impl AudioEncoder for OpusPureEncoder {
+    fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
+    fn channels(&self) -> u16 {
+        self.channels
+    }
+
+    fn encode(&mut self, pcm: &[f32], out: &mut [u8]) -> Result<usize, AudioError> {
+        let want = ENCODE_FRAME_SAMPLES * self.channels as usize;
+        if pcm.len() < want {
+            return Err(AudioError::Shape(format!(
+                "frame is {} samples, encoder needs {want} ({} frames × {}ch)",
+                pcm.len(),
+                ENCODE_FRAME_SAMPLES,
+                self.channels
+            )));
+        }
+        if out.len() < MAX_PACKET_BYTES {
+            return Err(AudioError::Shape(format!(
+                "packet buffer is {} bytes, Opus needs up to {MAX_PACKET_BYTES}",
+                out.len()
+            )));
+        }
+        // `want`, not `pcm.len()`: the slice may be longer (a caller reusing one
+        // buffer), and the encoder reads exactly one frame.
+        self.inner
+            .encode(&pcm[..want], ENCODE_FRAME_SAMPLES, out)
+            .map_err(|e| AudioError::Encode(e.to_string()))
+    }
+
+    fn config(&self) -> EncodeConfig {
+        self.config
     }
 }
 
@@ -395,5 +539,81 @@ mod tests {
         // 44100 is not an Opus rate.
         let err = OpusPure::new(44_100, 1).err().expect("refused");
         assert!(matches!(err, AudioError::Unavailable(_)), "{err}");
+    }
+
+    // -- the send path's encoder ---------------------------------------------
+
+    #[test]
+    fn the_encoder_round_trips_a_tone_through_the_decoder() {
+        let mut encoder =
+            OpusPureEncoder::new(OPUS_RATE, 1, EncodeConfig::default()).expect("encoder");
+        assert_eq!(encoder.sample_rate(), OPUS_RATE);
+        assert_eq!(encoder.channels(), 1);
+
+        // 200 ms of 440 Hz, ten 20 ms frames, exactly the shape the send path
+        // feeds it.
+        let pcm = tone(440.0, OPUS_RATE as usize / 5);
+        let mut packet = vec![0u8; MAX_PACKET_BYTES];
+        let mut packets = Vec::new();
+        for frame in pcm.as_chunks::<ENCODE_FRAME_SAMPLES>().0 {
+            let n = encoder.encode(frame, &mut packet).expect("encode");
+            assert!(n > 0, "a tone must not be DTX'd away");
+            packets.push(packet[..n].to_vec());
+        }
+        assert_eq!(packets.len(), 10, "ten 20 ms packets");
+
+        let mut decoder = OpusPure::new(OPUS_RATE, 1).expect("decoder");
+        let mut out = Pcm::new(OPUS_RATE, 1);
+        let mut decoded = Vec::new();
+        for packet in &packets {
+            assert_eq!(decoder.decode(packet, &mut out).expect("decode"), 960);
+            decoded.extend_from_slice(&out.samples);
+        }
+        let got = crossings(&decoded);
+        let expected = 2.0 * 440.0 * 0.2;
+        let err = (got as f32 - expected).abs() / expected;
+        assert!(err < 0.20, "crossing rate is off: {got} vs {expected}");
+        let rms = (decoded.iter().map(|s| s * s).sum::<f32>() / decoded.len() as f32).sqrt();
+        assert!(rms > 0.1, "the round trip lost the signal: rms {rms}");
+    }
+
+    #[test]
+    fn the_encoder_reports_the_config_it_was_built_with() {
+        let config = EncodeConfig {
+            bitrate_bps: 24_000,
+            dtx: false,
+            fec: true,
+        };
+        let encoder = OpusPureEncoder::new(OPUS_RATE, 1, config).expect("encoder");
+        assert_eq!(encoder.config(), config);
+        // The product default is the directive's: DTX off, FEC on.
+        assert!(!EncodeConfig::default().dtx);
+        assert!(EncodeConfig::default().fec);
+    }
+
+    #[test]
+    fn a_frame_shorter_than_the_encode_size_is_refused() {
+        let mut encoder =
+            OpusPureEncoder::new(OPUS_RATE, 1, EncodeConfig::default()).expect("encoder");
+        let mut packet = vec![0u8; MAX_PACKET_BYTES];
+        // 19.9 ms is not a frame; a caller passing one has a clock bug, and the
+        // codec must say so rather than encode whatever bytes it got.
+        let short = tone(440.0, ENCODE_FRAME_SAMPLES - 1);
+        match encoder.encode(&short, &mut packet) {
+            Err(AudioError::Shape(_)) => {}
+            other => panic!("short frame accepted: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_packet_buffer_below_the_codec_ceiling_is_refused() {
+        let mut encoder =
+            OpusPureEncoder::new(OPUS_RATE, 1, EncodeConfig::default()).expect("encoder");
+        let frame = tone(440.0, ENCODE_FRAME_SAMPLES);
+        let mut small = vec![0u8; 16];
+        match encoder.encode(&frame, &mut small) {
+            Err(AudioError::Shape(_)) => {}
+            other => panic!("undersized packet buffer accepted: {other:?}"),
+        }
     }
 }

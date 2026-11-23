@@ -44,7 +44,7 @@ const KEYFRAME_INTERVAL: Duration = Duration::from_millis(300);
 /// spontaneously", so a single report is not a dead call: the socket is kept and
 /// the caller is told. Past this window the session is ended — a reconnect is a
 /// fresh offer, and pretending a dead one is alive only delays it.
-const ICE_GRACE: Duration = Duration::from_secs(5);
+pub(crate) const ICE_GRACE: Duration = Duration::from_secs(5);
 
 /// Where the offer goes and the answer comes back from.
 ///
@@ -498,7 +498,7 @@ impl Subscriber {
 ///
 /// `None` (the trait default) means loopback, which is correct for the tests and
 /// for a single-machine dev stack.
-fn local_ip_for(server: Option<SocketAddr>) -> Result<std::net::IpAddr, SessionError> {
+pub(crate) fn local_ip_for(server: Option<SocketAddr>) -> Result<std::net::IpAddr, SessionError> {
     let Some(server) = server else {
         return Ok(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
     };
@@ -513,7 +513,7 @@ fn local_ip_for(server: Option<SocketAddr>) -> Result<std::net::IpAddr, SessionE
 /// 4 MB of receive buffer is the same figure the S5 subscriber used: at 25
 /// streams the kernel's 200 KB default is a fraction of one frame, and a dropped
 /// datagram costs a retransmission at best and a visible tile at worst.
-fn bind_socket() -> Result<UdpSocket, SessionError> {
+pub(crate) fn bind_socket() -> Result<UdpSocket, SessionError> {
     let s = socket2::Socket::new(
         socket2::Domain::IPV4,
         socket2::Type::DGRAM,
@@ -530,7 +530,7 @@ fn bind_socket() -> Result<UdpSocket, SessionError> {
 }
 
 /// Apply the server's answer to the pending offer.
-fn accept_answer(
+pub(crate) fn accept_answer(
     rtc: &mut Rtc,
     pending: SdpPendingOffer,
     answer: serde_json::Value,
