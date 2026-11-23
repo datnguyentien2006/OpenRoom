@@ -1,0 +1,43 @@
+opus conformance (RFC 8251), adr-0025 - run 2026-11-23T02:50:46Z
+workdir: /tmp/opusvec (read-only download; nothing installed)
+
+== archive ==
+  sha256  have 6b26a22f9ba87b2b836906a9bb7afec5f8e54d49553b1200382520ee6fedfa55
+  sha256  want 6b26a22f9ba87b2b836906a9bb7afec5f8e54d49553b1200382520ee6fedfa55   (Xiph SHA256SUMS.txt)
+  checksum OK
+  vectors in /tmp/opusvec/vectors/opus_newvectors
+== opus_compare ==
+  source: https://raw.githubusercontent.com/xiph/opus/master/src/opus_compare.c
+  387e5486b93899b012065f1c71fe27d96eade36a7c0bd419f03945d124a110c7  opus_compare.c
+  compiled: /tmp/opusvec/opus_compare
+== decode (pure-Rust decoder) ==
+testvector01: 2147 packets | mono: 1415040 samples, 0 rejected | stereo: 2830080 samples, 0 rejected
+testvector02: 1185 packets | mono: 1201440 samples, 0 rejected | stereo: 2402880 samples, 0 rejected
+testvector03: 998 packets | mono: 1015680 samples, 0 rejected | stereo: 2031360 samples, 0 rejected
+testvector04: 1265 packets | mono: 1278240 samples, 0 rejected | stereo: 2556480 samples, 0 rejected
+testvector05: 2037 packets | mono: 1304160 samples, 0 rejected | stereo: 2608320 samples, 0 rejected
+testvector06: 1876 packets | mono: 1200960 samples, 0 rejected | stereo: 2401920 samples, 0 rejected
+testvector07: 4186 packets | mono: 1085040 samples, 0 rejected | stereo: 2170080 samples, 0 rejected
+testvector08: 1247 packets | mono: 1310160 samples, 0 rejected | stereo: 2620320 samples, 0 rejected
+testvector09: 1337 packets | mono: 1323600 samples, 0 rejected | stereo: 2647200 samples, 0 rejected
+testvector10: 1912 packets | mono: 1536480 samples, 0 rejected | stereo: 3072960 samples, 0 rejected
+testvector11: 553 packets | mono: 1440960 samples, 0 rejected | stereo: 2881920 samples, 0 rejected
+testvector12: 1332 packets | mono: 1278720 samples, 0 rejected | stereo: 2557440 samples, 0 rejected
+12 vectors, 0 container/decode failures
+
+== verdict (opus_compare; pass if either reference matches) ==
+vector         mono   Q(mono)  stereo Q(stereo)
+testvector01   PASS   98.4     PASS   99.9    
+testvector02   PASS   96.2     PASS   100.0   
+testvector03   PASS   96.7     PASS   100.0   
+testvector04   PASS   96.5     PASS   100.0   
+testvector05   PASS   96.2     PASS   99.8    
+testvector06   PASS   96.5     PASS   99.8    
+testvector07   PASS   98.1     PASS   99.9    
+testvector08   PASS   96.5     PASS   99.8    
+testvector09   PASS   98.1     PASS   99.8    
+testvector10   PASS   97.7     PASS   99.7    
+testvector11   PASS   98.4     PASS   99.8    
+testvector12   PASS   99.8     PASS   99.8    
+
+opus-conformance: PASS (12 vectors, mono and stereo)

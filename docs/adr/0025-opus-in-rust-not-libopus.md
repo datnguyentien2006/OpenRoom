@@ -83,3 +83,11 @@ decoder, so M2's gate — decode frames per software/hardware path — counts bo
   the part that has no latency cost.
 - A hardware or platform Opus path would be a new `AudioDecoder` impl and a new
   `DecodePath` count, not a change to this decision.
+- **The decoder is proven conformant, not merely self-consistent.** The RFC 8251
+  vectors pass 12/12, mono and stereo, against the official reference decodes
+  (`scripts/opus-conformance.sh`; result in
+  [`../perf/raw/opus-conformance-2026-11-23.txt`](../perf/raw/opus-conformance-2026-11-23.txt)).
+  This matters because the receive path's own defect detector — the record mode's
+  stage taps against an "offline reference" — uses this same decoder for the
+  reference, so it cannot see a decoder bug. The vectors are what close that gap,
+  and the check is cheap to re-run when the crate is upgraded.
