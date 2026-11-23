@@ -62,11 +62,16 @@
 //!   the device (honouring the hardware light), a hung pull cannot freeze the UI,
 //!   the encoder or shutdown, and a lost device is retried on a bounded backoff
 //!   while the UI shows the state. The adapters stay thin; this holds the policy.
+//! - [`aec`] — echo cancellation behind a trait: the headset-only canceller and
+//!   the pure-Rust NLMS candidate. The candidate **clears the directive's bar**
+//!   on the synthetic echo path (ERLE ≥ 20 dB with no near-end damage) across
+//!   50–200 ms; ADR-0030 records the numbers and the decision.
 //!
 //! The remaining codec backends and the VA-API adapter arrive behind these
 //! traits, each one listed in `docs/desktop-rust-inventory.md` with its licence
 //! before it is linked.
 
+pub mod aec;
 pub mod audio;
 pub mod callback;
 pub mod camera;
@@ -81,7 +86,11 @@ pub mod camera_mf;
 // compiling a binding nobody has checked.
 #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "camera-v4l"))]
 pub mod camera_v4l;
-#[cfg(all(target_os = "linux", not(target_arch = "x86_64"), feature = "camera-v4l"))]
+#[cfg(all(
+    target_os = "linux",
+    not(target_arch = "x86_64"),
+    feature = "camera-v4l"
+))]
 compile_error!(
     "the `camera-v4l` feature is measured only on x86_64-linux: its V4L2 struct \
      layouts and the ioctl request numbers derived from them are compile-time \
