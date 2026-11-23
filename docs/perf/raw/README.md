@@ -278,3 +278,20 @@ code is written.
 | File | What it is |
 |---|---|
 | `m3-encode-cost-2026-11-23.txt` | q (320×180) + h (640×360) at 30 fps: **0.020 core** on a moving camera-like source, **0.034 core** on independent full-frame noise (the worst case). Both are ~1/15th of the 0.5-core stop line, so the stop rule does not fire. Build cost: nothing installed. Analysis: [ADR-0030](../../adr/0030-m3-codecs-and-send-path-budget.md). |
+
+## M3 v4l2 ABI (2026-11-23): `m3-v4l2-abi-2026-11-23.txt`
+
+The Linux camera adapter speaks the V4L2 kernel UAPI through `libc` rather than
+through a binding crate, because `nokhwa`/`v4l` reach `v4l2-sys-mit`, whose
+`build.rs` runs `bindgen` and needs `libclang-dev` — a package this host has no
+sudo to install (`docs/desktop-rust-inventory.md`, M3 pre-flight). Hand-written
+FFI's failure mode is a struct layout the kernel disagrees with and nobody
+notices, so the layouts are **measured**, not transcribed: this is the output of
+a C prober compiled against the machine's own `<linux/videodev2.h>`, and
+`crates/zoom-client-media/src/camera_v4l.rs` asserts every size, every offset it
+reads and every ioctl request number it derives, at compile time — a drift is a
+build error.
+
+| File | What it is |
+|---|---|
+| `m3-v4l2-abi-2026-11-23.txt` | WSL2 kernel 6.18.58.1, gcc 13, `videodev2.h` 100866 bytes. `v4l2_capability` 104, `v4l2_pix_format` 48, `v4l2_format` 208, `v4l2_requestbuffers` 20, `v4l2_buffer` 88 (align 8), `timeval` 16; `VIDIOC_QUERYCAP` `0x80685600` … `VIDIOC_STREAMOFF` `0x40045613`, with the `_IOC` encoding decomposed field by field so a computed request can be checked, not just matched as a hex literal. |

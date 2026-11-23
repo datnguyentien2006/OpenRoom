@@ -67,7 +67,7 @@ the decoder's objects in the binary instead of dropping them.
 |---|---|---|---|---|
 | `libva` (VA-API) | MIT | hardware decode on Linux | — (it *is* the hardware path) | M2 |
 | Media Foundation (OS) | Windows component | hardware decode/encode on Windows | — | M2 |
-| `v4l2` (kernel UAPI) | kernel headers, syscalls only | camera capture on Linux | `nokhwa` wraps the same ioctls | M3 |
+| `v4l2` (kernel UAPI) | kernel headers, syscalls only | camera capture on Linux | `nokhwa` wraps the same ioctls | M3 — **decided: no binding crate.** `crates/zoom-client-media/src/camera_v4l.rs` calls `open`/`ioctl`/`mmap` through `libc`; see the M3 pre-flight row below for why |
 | `webrtc-audio-processing` (AEC3) | BSD-3 | echo cancellation | SpeexDSP (BSD-3, weaker); no AEC + push-to-talk; decision is an ADR at M3 | M3 |
 | OS trust store (via `rustls-native-certs`) | OS | system roots for TLS | pin one CA and ignore the system — rejected: breaks every real deployment | M1 |
 
@@ -108,13 +108,16 @@ probed: `cc`/`g++`/`make`/`pkg-config` present; `autoconf`, `automake`, `libtool
 | `openh264` 0.9, `default-features = false, features = ["source"]` | H.264 encode (M3) and decode (M2) | **no system package.** `openh264-sys2` compiles Cisco's C++ from source with `cc`, and its assembly step uses the vendored `nasm_rs` rather than a system `nasm`. Built green here with only `build-essential` (already installed). |
 | `opus-pure` 0.2.3 | Opus encode (M3) and decode (M2) | **no system package, no `build.rs`, no FFI, empty `[dependencies]`.** Already decided and linked ([ADR-0025](adr/0025-opus-in-rust-not-libopus.md)); listed for completeness. |
 | `webrtc-audio-processing` 0.3.3 (`webrtc-audio-processing-sys` 0.3.2) | echo cancellation (AEC3), the M3 decision by measurement | **a system package either way.** Without `bundled` it probes `pkg-config` for `webrtc-audio-processing` and needs `libwebrtc-audio-processing-dev`. With `bundled` it statically compiles the vendored C++ and needs the autotools chain plus `libclang` (bindgen); it failed here with `autotools` absent. Neither path builds on this host today. The directive's "or adopt a headset-only mode" remains open: no alternative has been chosen by measurement yet. |
-| `nokhwa` 0.10 (`input-native`) / `v4l` 0.14 | camera capture adapter, compile-checked only | **a system package.** Both reach `v4l2-sys-mit` 0.3.0, whose `build.rs` runs `bindgen` unconditionally — it ships no pregenerated bindings and has no feature that skips generation — so it needs `libclang.so` (`libclang-dev`). A hand-written ioctl binding over `libc` would need no package; undecided. |
+| `nokhwa` 0.10 (`input-native`) / `v4l` 0.14 | camera capture adapter, compile-checked only | **a system package, and that cost was decisive: not used.** Both reach `v4l2-sys-mit` 0.3.0, whose `build.rs` runs `bindgen` unconditionally — it ships no pregenerated bindings and has no feature that skips generation — so it needs `libclang.so` (`libclang-dev`), and this host has **no sudo** to install it (`docs/system-changes.md` row 8). The other branch the pre-flight named was taken: a hand-written ioctl binding over `libc` (`crates/zoom-client-media/src/camera_v4l.rs`), **no package at all**. The risk of hand-written FFI — a struct layout the kernel disagrees with, silently — is closed by measuring `<linux/videodev2.h>` on the machine and asserting every size, offset and derived ioctl number at compile time (`docs/perf/raw/m3-v4l2-abi-2026-11-23.txt`). |
+| `windows` 0.62.2 (`Win32_Media_MediaFoundation`, `Win32_System_Com`, `Win32_Foundation`) | camera capture adapter on Windows, compile-checked only | **no system package.** The crate is a Rust projection of the SDK headers — no `bindgen` step, no `libclang` — and Media Foundation itself is part of Windows, so nothing is installed or shipped. Windows target only, behind `--features camera-mf`. |
 
 Two candidates the directive names are unchanged by this: Opus stays `opus-pure`
-(no `libopus`, no `-dev`), and H.264 needs nothing installed. The two that would
-drag in a system package are the two the directive already flags as open
-questions — the echo canceller (choose by measurement) and the camera adapter
-(compile-check only, and `WSL2 has no webcam`).
+(no `libopus`, no `-dev`), and H.264 needs nothing installed. Of the two that
+would have dragged in a system package, **the camera adapter no longer does** —
+the Linux side is a hand-written UAPI binding and the Windows side is an OS
+component plus a header projection — so the only open one is the echo canceller,
+whose choice the directive makes by measurement (Step 3) and which the directive
+already allows to end as "headset only, with a visible warning".
 
 ## Unmaintained crates in the tree, and what we decided
 

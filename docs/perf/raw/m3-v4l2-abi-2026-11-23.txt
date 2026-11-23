@@ -1,0 +1,62 @@
+sizeof struct v4l2_capability     = 104
+sizeof struct v4l2_pix_format     = 48
+sizeof struct v4l2_format         = 208
+sizeof struct v4l2_requestbuffers = 20
+sizeof struct v4l2_buffer         = 88
+sizeof struct v4l2_timecode       = 16
+align  struct v4l2_buffer         = 8
+align  struct v4l2_format         = 8
+sizeof timeval          = 16
+sizeof unsigned long    = 8
+off    struct v4l2_format         .type           = 0
+off    struct v4l2_format         .fmt.pix        = 8
+off    struct v4l2_pix_format     .width          = 0
+off    struct v4l2_pix_format     .height         = 4
+off    struct v4l2_pix_format     .pixelformat    = 8
+off    struct v4l2_pix_format     .bytesperline   = 16
+off    struct v4l2_pix_format     .sizeimage      = 20
+off    struct v4l2_buffer         .index          = 0
+off    struct v4l2_buffer         .type           = 4
+off    struct v4l2_buffer         .bytesused      = 8
+off    struct v4l2_buffer         .flags          = 12
+off    struct v4l2_buffer         .field          = 16
+off    struct v4l2_buffer         .timestamp      = 24
+off    struct v4l2_buffer         .sequence       = 56
+off    struct v4l2_buffer         .memory         = 60
+off    struct v4l2_buffer         .m              = 64
+off    struct v4l2_buffer         .length         = 72
+off    struct v4l2_buffer         .reserved2      = 76
+--- ioctl request numbers ---
+VIDIOC_QUERYCAP = 0x80685600
+VIDIOC_G_FMT    = 0xc0d05604
+VIDIOC_S_FMT    = 0xc0d05605
+VIDIOC_REQBUFS  = 0xc0145608
+VIDIOC_QUERYBUF = 0xc0585609
+VIDIOC_QBUF     = 0xc058560f
+VIDIOC_DQBUF    = 0xc0585611
+VIDIOC_STREAMON = 0x40045612
+VIDIOC_STREAMOFF= 0x40045613
+--- _IOC decomposition: dir type nr size ---
+VIDIOC_QUERYCAP  dir=2 type=0x56 nr=0 size=104
+VIDIOC_S_FMT     dir=3 type=0x56 nr=5 size=208
+VIDIOC_REQBUFS   dir=3 type=0x56 nr=8 size=20
+VIDIOC_QUERYBUF  dir=3 type=0x56 nr=9 size=88
+VIDIOC_QBUF      dir=3 type=0x56 nr=15 size=88
+VIDIOC_DQBUF     dir=3 type=0x56 nr=17 size=88
+VIDIOC_STREAMON  dir=1 type=0x56 nr=18 size=4
+VIDIOC_STREAMOFF dir=1 type=0x56 nr=19 size=4
+--- constants ---
+V4L2_CAP_VIDEO_CAPTURE      = 0x1
+V4L2_CAP_STREAMING          = 0x4000000
+V4L2_CAP_DEVICE_CAPS        = 0x80000000
+V4L2_BUF_TYPE_VIDEO_CAPTURE = 1
+V4L2_MEMORY_MMAP            = 1
+V4L2_PIX_FMT_YUV420         = 0x32315559
+V4L2_PIX_FMT_YUYV           = 0x56595559
+V4L2_PIX_FMT_UYVY           = 0x59565955
+V4L2_PIX_FMT_NV12           = 0x3231564e
+V4L2_FIELD_NONE             = 1
+PROT_READ|PROT_WRITE        = 0x3
+MAP_SHARED                  = 0x1
+O_RDWR|O_NONBLOCK           = 0x802
+EAGAIN                      = 11
