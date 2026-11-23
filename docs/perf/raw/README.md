@@ -265,3 +265,16 @@ download is a temp dir, checked against Xiph's `SHA256SUMS.txt`).
 | File | What it is |
 |---|---|
 | `opus-conformance-2026-11-23.txt` | **The decoder conformance. PASS — 12/12 vectors, mono and stereo (24/24 passes).** Archive sha256 matches Xiph's published sum; **0 packets rejected** in every vector; `opus_compare` quality 96.2–100.0. It is the evidence behind [ADR-0025](../../adr/0025-opus-in-rust-not-libopus.md)'s "Opus in Rust": the decoder is proven against the format's own reference, not merely self-consistent. |
+
+## M3 send-path encode cost (2026-11-23): `m3-encode-cost-2026-11-23.txt`
+
+The output of a throwaway crate (`~`, read-only against the repo) that encodes
+both simulcast layers with **OpenH264 built from source** — the encoder
+[ADR-0030](../../adr/0030-m3-codecs-and-send-path-budget.md) selects — at 30 fps,
+CPU time from `/proc/self/schedstat`. It arms the directive's stop rule (encode
+alone must stay under **0.5 core**) with a measured number before any send-path
+code is written.
+
+| File | What it is |
+|---|---|
+| `m3-encode-cost-2026-11-23.txt` | q (320×180) + h (640×360) at 30 fps: **0.020 core** on a moving camera-like source, **0.034 core** on independent full-frame noise (the worst case). Both are ~1/15th of the 0.5-core stop line, so the stop rule does not fire. Build cost: nothing installed. Analysis: [ADR-0030](../../adr/0030-m3-codecs-and-send-path-budget.md). |

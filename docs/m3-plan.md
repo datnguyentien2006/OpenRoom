@@ -65,3 +65,37 @@ that measurement:
   device (or the smallest `PULSE_LATENCY_MSEC` the sink accepts, and state which)
   and record the leg separately, as `docs/audio-listening-checklist.md` already
   does for the ear.
+
+---
+
+## Step 1 status (2026-11-23) — not part of the directive
+
+The directive's Step 1 (codecs, licences, dependencies, budget) is resolved and
+recorded in [ADR-0030](adr/0030-m3-codecs-and-send-path-budget.md). The parts the
+directive fixed as decisions here:
+
+- **Video encode** is OpenH264 2.6.0 **built from source** (the same crate as M2
+  decode). Build cost: **nothing to install**. Patent note: Cisco's grant covers
+  *Cisco's prebuilt binary*, **not** a source build, so a distributed client built
+  this way carries no Cisco cover (recorded, not resolved — as ADR-0009 left it).
+- **Audio encode** is `opus-pure`'s encoder (ADR-0025), not libopus; the directive's
+  "Opus through libopus" is superseded by that decision, and no `-dev` is added.
+  Config: 48 kHz, 20 ms frames, FEC on, DTX off.
+- **The stop rule does not fire.** Two-layer encode at 30 fps measured **0.020
+  core** (camera-like) and **0.034 core** (worst case, full-frame noise) — far
+  under the 0.5-core stop line. Receipt:
+  [`perf/raw/m3-encode-cost-2026-11-23.txt`](perf/raw/m3-encode-cost-2026-11-23.txt).
+- **The apt stop-rule output (only if the AEC measurement picks AEC3).** Two
+  candidates in Step 1 needed a package and were not installed; both are the ones
+  the directive already flags:
+  - AEC `webrtc-audio-processing` (AEC3): `libwebrtc-audio-processing-dev` (for
+    the `pkg-config` path), **or** the autotools chain (`autoconf`, `automake`,
+    `libtool`, `m4`) plus `libclang-dev` for the `bundled` path. Chosen only by the
+    Step 3 measurement; not decided here.
+  - Camera `v4l`/`nokhwa`: `libclang-dev` (its `v4l2-sys-mit` runs `bindgen`
+    unconditionally). Compile-checked only; WSL2 has no webcam.
+  The single sudoers line for the AEC package, if taken, is printed in the round
+  report — nothing here installs it.
+- **Echo cancellation** stays "decided by measurement" (Step 3): synthetic echo
+  path, ERLE ≥ 20 dB, else headset-only with a warning; ADR-0030 gets an amendment
+  with the result.
