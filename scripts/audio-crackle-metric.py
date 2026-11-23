@@ -144,15 +144,19 @@ def load(path, rate, channels, float32, force_raw):
     return load_raw(path, rate, channels, float32)
 
 
-def crackle_events(x, rate, k=DEFAULT_K, env_ms=DEFAULT_ENV_MS,
-                   refractory_ms=DEFAULT_REFRACTORY_MS, floor=DEFAULT_FLOOR):
-    """Count normalized second-difference outliers. Returns (events, seconds)."""
+def crackle_positions(x, rate, k=DEFAULT_K, env_ms=DEFAULT_ENV_MS,
+                      refractory_ms=DEFAULT_REFRACTORY_MS, floor=DEFAULT_FLOOR):
+    """Sample indices of the normalized second-difference outliers.
+
+    The single implementation of the criterion; `crackle_events` counts these
+    and the record-mode verdict clusters them, so a change to the threshold is a
+    change to every consumer at once."""
     n = len(x)
     if n < 3:
-        return 0, 0.0
+        return []
     hop = max(rate * env_ms // 1000, 1)
     refractory = max(rate * refractory_ms // 1000, 1)
-    events = 0
+    pos = []
     prev1 = x[0]
     prev2 = x[0]
     last = -refractory
@@ -172,12 +176,19 @@ def crackle_events(x, rate, k=DEFAULT_K, env_ms=DEFAULT_ENV_MS,
             if d < 0:
                 d = -d
             if d > thr and (t - last) >= refractory:
-                events += 1
+                pos.append(t)
                 last = t
             prev2 = prev1
             prev1 = v
         i = j
-    return events, n / float(rate)
+    return pos
+
+
+def crackle_events(x, rate, k=DEFAULT_K, env_ms=DEFAULT_ENV_MS,
+                   refractory_ms=DEFAULT_REFRACTORY_MS, floor=DEFAULT_FLOOR):
+    """Count normalized second-difference outliers. Returns (events, seconds)."""
+    events = len(crackle_positions(x, rate, k, env_ms, refractory_ms, floor))
+    return events, len(x) / float(rate)
 
 
 def peak_step(x):
