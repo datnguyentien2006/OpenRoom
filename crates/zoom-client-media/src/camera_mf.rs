@@ -20,11 +20,14 @@
 //!
 //! There is no Windows venue in this project (`docs/desktop-rust-inventory.md`,
 //! ADR-0023): no `cfg(windows)` binary has ever *executed* here. This file is
-//! `cargo check --target x86_64-pc-windows-gnu`-ed, and — the stronger check —
-//! compiled against real MSVC and the real SDK headers by the `camera-mf` step
-//! in `.github/workflows/windows.yml`. Opening a real device is a manual step on
-//! the operator's list (`docs/desktop-manual-checklist.md`); the frame-size and
-//! stride assumptions in particular are unproven against hardware.
+//! `cargo check --target x86_64-pc-windows-gnu`-ed from WSL. Compiling it against
+//! real MSVC and the real SDK headers is **prepared** — the `camera-mf` step in
+//! `.github/workflows/windows.yml` enables this feature, which no other step
+//! does — but that workflow is **dispatch-only and has never run**, so this
+//! adapter has **not** met MSVC. Do not claim otherwise until a run exists (how
+//! to read that run is in `docs/desktop-manual-checklist.md` §4). Opening a real
+//! device is a manual step on the operator's list; the frame-size and stride
+//! assumptions in particular are unproven against hardware.
 //!
 //! # A known limit in this first version: `ReadSample` is synchronous
 //!

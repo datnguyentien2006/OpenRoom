@@ -54,9 +54,14 @@
 //! - [`camera`] — the YUV conversions both camera adapters share (planar,
 //!   packed and semi-planar to I420), pure and tested with no device.
 //! - `camera_v4l` / `camera_mf` — the camera adapters, `cfg`-gated and off by
-//!   default (`camera-v4l` on Linux, `camera-mf` on Windows). Both were written
+//!   default (`camera-v4l` on **x86_64** Linux — the only architecture whose
+//!   layouts are measured, `camera-mf` on Windows). Both were written
 //!   **UNVERIFIED**: this venue has no camera, so they are compile-checked and
 //!   the device run is `docs/desktop-manual-checklist.md` §1.
+//! - [`camera_supervisor`] — the camera on its own thread. Camera-off *releases*
+//!   the device (honouring the hardware light), a hung pull cannot freeze the UI,
+//!   the encoder or shutdown, and a lost device is retried on a bounded backoff
+//!   while the UI shows the state. The adapters stay thin; this holds the policy.
 //!
 //! The remaining codec backends and the VA-API adapter arrive behind these
 //! traits, each one listed in `docs/desktop-rust-inventory.md` with its licence
@@ -67,8 +72,25 @@ pub mod callback;
 pub mod camera;
 #[cfg(all(target_os = "windows", feature = "camera-mf"))]
 pub mod camera_mf;
-#[cfg(all(target_os = "linux", feature = "camera-v4l"))]
+// The v4l2 binding is measured against x86_64-linux's `<linux/videodev2.h>`
+// only: its struct sizes, the offsets it reads, and the ioctl request numbers
+// recomputed from those sizes are all asserted at compile time in
+// `camera_v4l.rs`. On another architecture those assertions are unmeasured, and
+// a silently wrong layout would become a wrong ioctl size rather than a build
+// error — so the feature is refused by name everywhere else instead of
+// compiling a binding nobody has checked.
+#[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "camera-v4l"))]
 pub mod camera_v4l;
+#[cfg(all(target_os = "linux", not(target_arch = "x86_64"), feature = "camera-v4l"))]
+compile_error!(
+    "the `camera-v4l` feature is measured only on x86_64-linux: its V4L2 struct \
+     layouts and the ioctl request numbers derived from them are compile-time \
+     asserted against that target's <linux/videodev2.h>. Measure them against \
+     this target's header and widen the cfg in src/lib.rs before enabling it here."
+);
+#[cfg(all(not(target_os = "linux"), feature = "camera-v4l"))]
+compile_error!("the `camera-v4l` feature is Linux-only; enable it only on a Linux target.");
+pub mod camera_supervisor;
 pub mod capture;
 pub mod conceal;
 pub mod decode;

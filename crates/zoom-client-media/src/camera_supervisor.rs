@@ -1,0 +1,785 @@
+//! The camera supervisor: a camera on its own thread, with a state machine and
+//! a bounded shutdown.
+//!
+//! [`Capture`](crate::capture::Capture) is a *pull* seam: whoever calls it
+//! blocks the calling thread for as long as the device takes to answer. On a
+//! healthy device that is one frame interval; on a stalled one it is forever —
+//! the Windows adapter's `ReadSample` is synchronous, so a stalled camera hangs
+//! the call. The meeting's UI thread, its encoder and its shutdown must not be
+//! the ones to find that out, so nothing above this module pulls a device
+//! directly: it asks the supervisor for the latest frame and the current state.
+//!
+//! Three problems this module exists to solve, each with a test that injects the
+//! fault rather than waiting for a real camera to misbehave:
+//!
+//! - **Camera off must release the device, not just stop frames.** Turning the
+//!   camera off *drops* the capture object — the fd/handle closes and, on real
+//!   hardware, the camera light goes out — and turning it on opens a fresh one.
+//!   [`Switchable`](crate::capture::Switchable) only pauses a stream, which
+//!   leaves the device open and the light on, so the supervisor does not use it.
+//! - **A hung pull must not freeze the application.** The pull runs on this
+//!   module's own thread, and [`CameraSupervisor::shutdown`] bounds how long it
+//!   waits for that thread: a stuck source becomes a reported timeout, never a
+//!   frozen UI, encoder or exit.
+//! - **A device that errors is not lost for the meeting.** The state machine runs
+//!   `Running -> Lost -> Retrying -> Running` with a bounded backoff, so a camera
+//!   that drops out can return by itself, and the UI has a state to show while it
+//!   is gone.
+//!
+//! # The limit, stated
+//!
+//! A source whose `frame()` never returns cannot be *closed* by another thread
+//! through this trait: `frame` takes `&mut self`, so while the pull is in flight
+//! no other thread can reach the object at all. The supervisor therefore bounds
+//! *its own* wait and reports [`Shutdown::TimedOut`]; the worker drops the device
+//! the moment the blocking call returns. Real device code stays thin: the fix for
+//! the Windows adapter's synchronous `ReadSample` is its async form (Step 4, when
+//! the camera is wired to a tile), not a larger supervisor.
+
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use crate::capture::Capture;
+use crate::frame::YuvFrame;
+
+/// A factory that opens a camera, called on the supervisor's own thread.
+///
+/// It is a `FnMut` because a real open may need to advance a device cursor or
+/// reuse a scratch buffer, and a `Box<dyn Capture + Send>` because the device
+/// then lives on the worker thread. `Err` is a *String* rather than a typed
+/// error because the two backends' error types differ (`CameraError` on Linux,
+/// a `windows::core::Error` on Windows) and the supervisor only needs to know
+/// that the open failed and to try again later.
+pub type OpenDevice =
+    Box<dyn FnMut() -> Result<Box<dyn Capture + Send>, String> + Send + 'static>;
+
+/// Where the camera is, as the UI shows it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum CameraState {
+    /// Off by the user's choice; no device is held.
+    Off,
+    /// Bringing a device up (or the first pull still pending).
+    Opening,
+    /// Frames are flowing.
+    Running,
+    /// The device errored and has been closed; a retry is due.
+    Lost,
+    /// Backing off before the next open attempt.
+    Retrying,
+    /// The supervisor has been shut down.
+    Stopped,
+}
+
+impl CameraState {
+    fn from_u8(v: u8) -> Self {
+        match v {
+            0 => Self::Off,
+            1 => Self::Opening,
+            2 => Self::Running,
+            3 => Self::Lost,
+            4 => Self::Retrying,
+            _ => Self::Stopped,
+        }
+    }
+
+    /// A short label for a status line, in the product's voice.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "camera off",
+            Self::Opening => "starting camera",
+            Self::Running => "camera on",
+            Self::Lost => "camera lost",
+            Self::Retrying => "camera lost — retrying",
+            Self::Stopped => "camera stopped",
+        }
+    }
+}
+
+/// How often the worker wakes, how far it backs off, and how long shutdown may
+/// wait. The defaults are the product's; tests use millisecond values so a
+/// three-attempt backoff takes milliseconds, not seconds.
+#[derive(Clone, Copy, Debug)]
+pub struct Params {
+    /// The worker's sleep between pulls. Small enough that a 30 fps source is
+    /// polled in time, large enough not to spin.
+    pub poll: Duration,
+    /// The first retry delay after a loss; doubles up to `backoff_max`.
+    pub backoff_base: Duration,
+    /// The largest retry delay. The "bounded" in bounded backoff.
+    pub backoff_max: Duration,
+    /// How long [`CameraSupervisor::shutdown`] waits for the worker by default.
+    pub shutdown_timeout: Duration,
+}
+
+impl Default for Params {
+    fn default() -> Self {
+        Self {
+            poll: Duration::from_millis(5),
+            backoff_base: Duration::from_millis(250),
+            backoff_max: Duration::from_secs(8),
+            shutdown_timeout: Duration::from_secs(2),
+        }
+    }
+}
+
+/// Counters the UI and the tests read. Cheap atomics, no locking.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Counters {
+    /// Devices opened successfully.
+    pub opens: u64,
+    /// Devices dropped (closed). With `opens`, proves the device was released.
+    pub drops: u64,
+    /// Times the device errored and was closed to retry.
+    pub lost: u64,
+    /// Retry attempts entered (each after a loss or a failed open).
+    pub retries: u64,
+    /// Frames published to readers.
+    pub frames: u64,
+}
+
+/// The outcome of a shutdown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shutdown {
+    /// The worker stopped and the device was closed within the timeout.
+    Closed,
+    /// The worker was still inside a call when the timeout expired. It has been
+    /// detached (the caller is not blocked), and `still_open` says whether a
+    /// device was still held at that moment.
+    TimedOut { still_open: bool },
+}
+
+struct Shared {
+    stop: AtomicBool,
+    enabled: AtomicBool,
+    state: AtomicU8,
+    generation: AtomicU64,
+    opens: AtomicU64,
+    drops: AtomicU64,
+    lost: AtomicU64,
+    retries: AtomicU64,
+    frames: AtomicU64,
+    frame: Mutex<Option<Arc<YuvFrame>>>,
+    finished: Mutex<bool>,
+    finished_cv: Condvar,
+    params: Params,
+}
+
+impl Shared {
+    fn new(params: Params) -> Self {
+        Self {
+            stop: AtomicBool::new(false),
+            // A camera supervisor starts enabled: the pre-join screen builds one
+            // and then asks for a preview.
+            enabled: AtomicBool::new(true),
+            state: AtomicU8::new(CameraState::Opening as u8),
+            generation: AtomicU64::new(0),
+            opens: AtomicU64::new(0),
+            drops: AtomicU64::new(0),
+            lost: AtomicU64::new(0),
+            retries: AtomicU64::new(0),
+            frames: AtomicU64::new(0),
+            frame: Mutex::new(None),
+            finished: Mutex::new(false),
+            finished_cv: Condvar::new(),
+            params,
+        }
+    }
+
+    fn state(&self) -> CameraState {
+        CameraState::from_u8(self.state.load(Ordering::Acquire))
+    }
+
+    fn set_state(&self, s: CameraState) {
+        self.state.store(s as u8, Ordering::Release);
+    }
+
+    fn counters(&self) -> Counters {
+        Counters {
+            opens: self.opens.load(Ordering::Relaxed),
+            drops: self.drops.load(Ordering::Relaxed),
+            lost: self.lost.load(Ordering::Relaxed),
+            retries: self.retries.load(Ordering::Relaxed),
+            frames: self.frames.load(Ordering::Relaxed),
+        }
+    }
+
+    fn is_finished(&self) -> bool {
+        *self.finished.lock().expect("finished mutex")
+    }
+
+    /// Sleep for `total`, waking early if a stop is requested so a shutdown is
+    /// not delayed by a long backoff.
+    fn sleep_sliced(&self, total: Duration) {
+        if total.is_zero() {
+            thread::yield_now();
+            return;
+        }
+        let step = Duration::from_millis(1).min(total);
+        let deadline = Instant::now() + total;
+        while !self.stop.load(Ordering::Acquire) {
+            if Instant::now() >= deadline {
+                break;
+            }
+            thread::sleep(step.min(deadline.saturating_duration_since(Instant::now())));
+        }
+    }
+}
+
+/// One camera, owned by one thread, with a state the UI can draw.
+pub struct CameraSupervisor {
+    shared: Arc<Shared>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl CameraSupervisor {
+    /// Start a supervisor with the product's parameters.
+    pub fn start(open: OpenDevice) -> Self {
+        Self::with_params(open, Params::default())
+    }
+
+    /// Start a supervisor with explicit timing, for tests and tuning.
+    pub fn with_params(open: OpenDevice, params: Params) -> Self {
+        let shared = Arc::new(Shared::new(params));
+        let worker_shared = Arc::clone(&shared);
+        let worker = thread::Builder::new()
+            .name("camera".into())
+            .spawn(move || run(worker_shared, open))
+            .expect("spawning the camera thread");
+        Self {
+            shared,
+            worker: Some(worker),
+        }
+    }
+
+    /// The current state, for a status line.
+    pub fn state(&self) -> CameraState {
+        self.shared.state()
+    }
+
+    /// Turn the camera on or off.
+    ///
+    /// Off *releases* the device: the worker drops the capture object, which
+    /// closes the fd/handle and puts the camera light out. On opens a fresh
+    /// device. The change is asynchronous; read [`state`](Self::state) to see it
+    /// land.
+    pub fn set_enabled(&self, on: bool) {
+        self.shared.enabled.store(on, Ordering::Release);
+    }
+
+    /// Whether the camera is currently asked to be on.
+    pub fn is_enabled(&self) -> bool {
+        self.shared.enabled.load(Ordering::Acquire)
+    }
+
+    /// The most recent frame and its generation, or `None` before the first
+    /// arrives. The generation climbs once per published frame, so a reader can
+    /// tell "a new frame" from "the same one again".
+    pub fn latest(&self) -> Option<(Arc<YuvFrame>, u64)> {
+        let frame = self.shared.frame.lock().expect("frame mutex");
+        let generation = self.shared.generation.load(Ordering::Acquire);
+        frame.as_ref().map(|f| (Arc::clone(f), generation))
+    }
+
+    /// The counters, for a diagnostics panel or a test.
+    pub fn counters(&self) -> Counters {
+        self.shared.counters()
+    }
+
+    /// Stop the worker and close the device, waiting up to the configured
+    /// timeout. See [`shutdown_timeout`](Self::shutdown_timeout).
+    pub fn shutdown(&mut self) -> Shutdown {
+        let timeout = self.shared.params.shutdown_timeout;
+        self.shutdown_timeout(timeout)
+    }
+
+    /// [`shutdown`](Self::shutdown) with an explicit timeout.
+    ///
+    /// Sets the stop flag, then waits up to `timeout` for the worker to finish
+    /// (which includes dropping the device). On timeout the worker is detached —
+    /// the caller is never blocked past `timeout` — and the result says whether a
+    /// device was still held.
+    pub fn shutdown_timeout(&mut self, timeout: Duration) -> Shutdown {
+        self.shared.stop.store(true, Ordering::Release);
+        let deadline = Instant::now() + timeout;
+        let mut finished = self.shared.finished.lock().expect("finished mutex");
+        while !*finished {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let (guard, _) = self
+                .shared
+                .finished_cv
+                .wait_timeout(finished, deadline - now)
+                .expect("finished condvar");
+            finished = guard;
+        }
+        let done = *finished;
+        drop(finished);
+
+        if done {
+            if let Some(h) = self.worker.take() {
+                let _ = h.join();
+            }
+            return Shutdown::Closed;
+        }
+
+        let c = self.shared.counters();
+        let still_open = c.opens > c.drops;
+        // Detach: dropping the handle does not join, so a source stuck in a
+        // blocking pull cannot hold the caller.
+        self.worker.take();
+        Shutdown::TimedOut { still_open }
+    }
+}
+
+impl Drop for CameraSupervisor {
+    fn drop(&mut self) {
+        // Never block in a destructor: ask the worker to stop, and only reclaim
+        // it if it has already finished. A worker that is mid-pull will observe
+        // the stop flag and close the device on its own, then the thread ends.
+        self.shared.stop.store(true, Ordering::Release);
+        if let Some(h) = self.worker.take()
+            && self.shared.is_finished()
+        {
+            let _ = h.join();
+        }
+    }
+}
+
+/// The worker: the state machine that owns the device.
+fn run(shared: Arc<Shared>, mut open: OpenDevice) {
+    let start = Instant::now();
+    let mut device: Option<Box<dyn Capture + Send>> = None;
+    let mut backoff = shared.params.backoff_base;
+
+    while !shared.stop.load(Ordering::Acquire) {
+        if !shared.enabled.load(Ordering::Acquire) {
+            // Off means released, not paused: drop the device so its fd/handle
+            // closes and the hardware light goes out.
+            if device.take().is_some() {
+                shared.drops.fetch_add(1, Ordering::Relaxed);
+            }
+            shared.set_state(CameraState::Off);
+            shared.sleep_sliced(shared.params.poll);
+            continue;
+        }
+
+        if device.is_none() {
+            shared.set_state(CameraState::Opening);
+            match open() {
+                Ok(d) => {
+                    device = Some(d);
+                    shared.opens.fetch_add(1, Ordering::Relaxed);
+                    backoff = shared.params.backoff_base;
+                }
+                Err(_) => {
+                    shared.retries.fetch_add(1, Ordering::Relaxed);
+                    shared.set_state(CameraState::Retrying);
+                    shared.sleep_sliced(backoff);
+                    backoff = (backoff * 2).min(shared.params.backoff_max);
+                    continue;
+                }
+            }
+        }
+
+        let d = device.as_mut().expect("device just opened");
+        let now = start.elapsed();
+        let frame = d.frame(now);
+        let alive = d.is_open();
+
+        if let Some(f) = frame {
+            let mut slot = shared.frame.lock().expect("frame mutex");
+            *slot = Some(Arc::new(f));
+            shared.generation.fetch_add(1, Ordering::Release);
+            shared.frames.fetch_add(1, Ordering::Relaxed);
+            if shared.state() != CameraState::Running {
+                shared.set_state(CameraState::Running);
+            }
+        }
+
+        if !alive {
+            // The device closed itself (an error or end of stream). Close and
+            // schedule a bounded retry rather than returning `None` forever —
+            // which is the lie the `Capture` docs warn about.
+            if device.take().is_some() {
+                shared.drops.fetch_add(1, Ordering::Relaxed);
+            }
+            shared.lost.fetch_add(1, Ordering::Relaxed);
+            shared.set_state(CameraState::Lost);
+            shared.retries.fetch_add(1, Ordering::Relaxed);
+            shared.sleep_sliced(backoff);
+            backoff = (backoff * 2).min(shared.params.backoff_max);
+            continue;
+        }
+
+        shared.sleep_sliced(shared.params.poll);
+    }
+
+    // Shutdown: release the device before the thread ends.
+    if device.take().is_some() {
+        shared.drops.fetch_add(1, Ordering::Relaxed);
+    }
+    shared.set_state(CameraState::Stopped);
+    *shared.finished.lock().expect("finished mutex") = true;
+    shared.finished_cv.notify_all();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::synthetic_send::CounterSource;
+    use std::sync::mpsc;
+    use std::sync::atomic::AtomicU64;
+
+    /// A shared fault schedule and receipt, held across every reopen so a
+    /// schedule like "fail once" survives the device being closed and reopened.
+    #[derive(Default)]
+    struct Events {
+        opens: AtomicU64,
+        drops: AtomicU64,
+        pulls: AtomicU64,
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Script {
+        Healthy,
+        /// Fail exactly one pull, overall (the 3rd), then never again.
+        FailOnce,
+        /// Fail every pull.
+        FailAlways,
+        /// Fail on every other pull.
+        Flap,
+    }
+
+    /// A source that plays a script and counts its own open/drop life, so a test
+    /// can prove the *object* was dropped (releasing the fd) — not merely that
+    /// the supervisor stopped asking it for frames.
+    struct ScriptedSource {
+        inner: CounterSource,
+        events: Arc<Events>,
+        script: Script,
+        open: bool,
+    }
+
+    impl ScriptedSource {
+        fn new(events: Arc<Events>, script: Script) -> Self {
+            Self {
+                inner: CounterSource::new(64, 36, 30, 1),
+                events,
+                script,
+                open: true,
+            }
+        }
+
+        fn should_fail(&self) -> bool {
+            let n = self.events.pulls.fetch_add(1, Ordering::Relaxed);
+            match self.script {
+                Script::Healthy => false,
+                Script::FailAlways => true,
+                Script::FailOnce => n == 2,
+                Script::Flap => n % 2 == 1,
+            }
+        }
+    }
+
+    impl Capture for ScriptedSource {
+        fn frame(&mut self, now: Duration) -> Option<YuvFrame> {
+            if self.should_fail() {
+                // Exactly what the real adapters do on an error: mark the device
+                // shut and report no frame.
+                self.open = false;
+                return None;
+            }
+            self.inner.frame(now)
+        }
+
+        fn dimensions(&self) -> (u32, u32) {
+            self.inner.dimensions()
+        }
+
+        fn is_open(&self) -> bool {
+            self.open
+        }
+    }
+
+    impl Drop for ScriptedSource {
+        fn drop(&mut self) {
+            self.events.drops.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn scripted(events: &Arc<Events>, script: Script) -> OpenDevice {
+        let events = Arc::clone(events);
+        Box::new(move || {
+            events.opens.fetch_add(1, Ordering::Relaxed);
+            Ok(Box::new(ScriptedSource::new(Arc::clone(&events), script)) as Box<dyn Capture + Send>)
+        })
+    }
+
+    fn fast() -> Params {
+        Params {
+            poll: Duration::from_millis(1),
+            backoff_base: Duration::from_millis(5),
+            backoff_max: Duration::from_millis(20),
+            shutdown_timeout: Duration::from_millis(200),
+        }
+    }
+
+    /// Spin until `f` is true or `limit` elapses; returns whether it became true.
+    fn wait_until(limit: Duration, mut f: impl FnMut() -> bool) -> bool {
+        let deadline = Instant::now() + limit;
+        while Instant::now() < deadline {
+            if f() {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        f()
+    }
+
+    #[test]
+    fn a_healthy_camera_runs_and_publishes_frames() {
+        let events = Arc::new(Events::default());
+        let mut sup = CameraSupervisor::with_params(scripted(&events, Script::Healthy), fast());
+        assert!(
+            wait_until(Duration::from_millis(500), || sup.state() == CameraState::Running),
+            "never reached Running: {:?}",
+            sup.state()
+        );
+        assert!(
+            wait_until(Duration::from_millis(500), || sup.latest().is_some()),
+            "no frame published"
+        );
+        // Two reads a few ms apart are a new generation (frames keep climbing).
+        let (_, g1) = sup.latest().expect("frame");
+        let grew = wait_until(Duration::from_millis(500), || {
+            sup.latest().map(|(_, g)| g > g1).unwrap_or(false)
+        });
+        assert!(grew, "generation did not advance");
+        assert_eq!(sup.shutdown(), Shutdown::Closed);
+        assert_eq!(sup.state(), CameraState::Stopped);
+    }
+
+    #[test]
+    fn camera_off_releases_the_device_and_on_opens_a_fresh_one() {
+        // Requirement (a): off drops the capture object (closing the fd/handle),
+        // and on reopens — it does not merely pause the stream.
+        let events = Arc::new(Events::default());
+        let mut sup = CameraSupervisor::with_params(scripted(&events, Script::Healthy), fast());
+        assert!(wait_until(Duration::from_millis(500), || sup.state()
+            == CameraState::Running));
+
+        sup.set_enabled(false);
+        assert!(
+            wait_until(Duration::from_millis(500), || {
+                sup.state() == CameraState::Off
+                    && events.drops.load(Ordering::Relaxed) >= 1
+            }),
+            "camera-off did not drop the device: state {:?}, drops {}",
+            sup.state(),
+            events.drops.load(Ordering::Relaxed)
+        );
+        let opens_before = events.opens.load(Ordering::Relaxed);
+
+        sup.set_enabled(true);
+        assert!(
+            wait_until(Duration::from_millis(500), || {
+                sup.state() == CameraState::Running
+                    && events.opens.load(Ordering::Relaxed) > opens_before
+            }),
+            "camera-on did not reopen the device: state {:?}, opens {} (was {opens_before})",
+            sup.state(),
+            events.opens.load(Ordering::Relaxed)
+        );
+        assert_eq!(sup.shutdown(), Shutdown::Closed);
+    }
+
+    #[test]
+    fn shutdown_closes_a_device_that_is_running() {
+        let events = Arc::new(Events::default());
+        let mut sup = CameraSupervisor::with_params(scripted(&events, Script::Healthy), fast());
+        assert!(wait_until(Duration::from_millis(500), || sup.state()
+            == CameraState::Running));
+
+        assert_eq!(sup.shutdown(), Shutdown::Closed);
+        // The worker released the device on the way out.
+        assert!(events.drops.load(Ordering::Relaxed) >= 1);
+    }
+
+    /// A source whose `frame()` blocks until the test releases it — the "hung
+    /// read" the Windows adapter produces on a stalled camera.
+    struct BlockingSource {
+        gate: Arc<(Mutex<bool>, Condvar)>,
+        entered: mpsc::Sender<()>,
+        events: Arc<Events>,
+        open: bool,
+    }
+
+    impl Capture for BlockingSource {
+        fn frame(&mut self, _now: Duration) -> Option<YuvFrame> {
+            let (lock, cv) = &*self.gate;
+            let _ = self.entered.send(());
+            let mut released = lock.lock().expect("gate");
+            while !*released {
+                released = cv.wait(released).expect("gate wait");
+            }
+            // Once released, report the device shut so the worker closes it and
+            // the test can observe the drop.
+            self.open = false;
+            None
+        }
+
+        fn dimensions(&self) -> (u32, u32) {
+            (64, 36)
+        }
+
+        fn is_open(&self) -> bool {
+            self.open
+        }
+    }
+
+    impl Drop for BlockingSource {
+        fn drop(&mut self) {
+            self.events.drops.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn a_hung_pull_does_not_block_shutdown_past_the_timeout() {
+        // Requirement (b): a blocking read must not freeze the caller's shutdown.
+        let events = Arc::new(Events::default());
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let (entered_tx, entered_rx) = mpsc::channel();
+
+        let factory = {
+            let events = Arc::clone(&events);
+            let gate = Arc::clone(&gate);
+            Box::new(move || {
+                Ok(Box::new(BlockingSource {
+                    gate: Arc::clone(&gate),
+                    entered: entered_tx.clone(),
+                    events: Arc::clone(&events),
+                    open: true,
+                }) as Box<dyn Capture + Send>)
+            }) as OpenDevice
+        };
+
+        let mut sup = CameraSupervisor::with_params(factory, fast());
+        // Wait until the worker is inside the blocking pull.
+        entered_rx
+            .recv_timeout(Duration::from_millis(500))
+            .expect("worker never entered the pull");
+
+        let t0 = Instant::now();
+        let outcome = sup.shutdown_timeout(Duration::from_millis(50));
+        let elapsed = t0.elapsed();
+        assert!(
+            matches!(outcome, Shutdown::TimedOut { still_open: true }),
+            "expected TimedOut with the device still held, got {outcome:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(400),
+            "shutdown blocked for {elapsed:?}"
+        );
+        // The device is still open because its pull never returned.
+        assert_eq!(events.drops.load(Ordering::Relaxed), 0);
+
+        // Release the pull: the worker observes the stop flag, closes the device
+        // and the thread ends — no leak, just a bounded, reported wait.
+        *gate.0.lock().expect("gate") = true;
+        gate.1.notify_all();
+        assert!(
+            wait_until(Duration::from_millis(1000), || events
+                .drops
+                .load(Ordering::Relaxed)
+                >= 1),
+            "the device was never closed after the pull returned"
+        );
+    }
+
+    #[test]
+    fn an_error_once_is_recovered_from() {
+        // Requirement (c), fault 1: a single error must not end the camera.
+        let events = Arc::new(Events::default());
+        let mut sup = CameraSupervisor::with_params(scripted(&events, Script::FailOnce), fast());
+        assert!(
+            wait_until(Duration::from_millis(1000), || sup.state() == CameraState::Running
+                && sup.counters().lost >= 1),
+            "never recovered: state {:?}, counters {:?}",
+            sup.state(),
+            sup.counters()
+        );
+        assert_eq!(sup.shutdown(), Shutdown::Closed);
+    }
+
+    #[test]
+    fn an_error_that_never_clears_backs_off_without_spinning() {
+        // Requirement (c), fault 2: a dead device retries on a bounded backoff,
+        // never in a tight loop, and never falsely reports Running.
+        let events = Arc::new(Events::default());
+        let params = Params {
+            backoff_base: Duration::from_millis(10),
+            backoff_max: Duration::from_millis(40),
+            ..fast()
+        };
+        let mut sup = CameraSupervisor::with_params(scripted(&events, Script::FailAlways), params);
+
+        let t0 = Instant::now();
+        let mut ever_running = false;
+        while t0.elapsed() < Duration::from_millis(400) {
+            if sup.state() == CameraState::Running {
+                ever_running = true;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        let c = sup.counters();
+        assert!(!ever_running, "a dead device reported Running");
+        assert!(c.lost >= 1, "no loss recorded: {c:?}");
+
+        // With a base of 10 ms growing to 40 ms, 400 ms affords only a handful
+        // of attempts; a tight loop would be thousands.
+        assert!(
+            c.retries <= 40,
+            "backoff is not bounding retries: {c:?} in 400 ms"
+        );
+        assert_eq!(sup.shutdown(), Shutdown::Closed);
+    }
+
+    #[test]
+    fn a_flapping_device_is_reported_and_recovers() {
+        // Requirement (c), fault 3: a device that drops frames/streams
+        // intermittently is visible as a loss and returns to Running.
+        let events = Arc::new(Events::default());
+        let mut sup = CameraSupervisor::with_params(scripted(&events, Script::Flap), fast());
+        assert!(
+            wait_until(Duration::from_millis(1500), || sup.counters().lost >= 2),
+            "flapping not reported: {:?}",
+            sup.counters()
+        );
+        assert!(
+            wait_until(Duration::from_millis(1500), || sup.state() == CameraState::Running),
+            "never returned to Running: {:?}",
+            sup.state()
+        );
+        assert_eq!(sup.shutdown(), Shutdown::Closed);
+    }
+
+    #[test]
+    fn an_open_that_keeps_failing_retries_and_reports_it() {
+        let factory: OpenDevice = Box::new(move || Err("no camera".to_string()));
+        let mut sup = CameraSupervisor::with_params(factory, fast());
+        assert!(wait_until(Duration::from_millis(500), || {
+            sup.counters().retries >= 2
+        }));
+        assert_eq!(sup.counters().opens, 0);
+        assert!(matches!(
+            sup.state(),
+            CameraState::Retrying | CameraState::Opening
+        ));
+        assert_eq!(sup.shutdown(), Shutdown::Closed);
+    }
+}
