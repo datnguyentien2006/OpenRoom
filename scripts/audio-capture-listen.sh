@@ -55,9 +55,14 @@ fi
 # Outside the repo by default: a Windows path so the operator can play it, or the
 # Linux home if the Windows profile cannot be resolved.
 default_out() {
-  local p
-  p="$(wslpath -u "$(cmd.exe /c echo %USERPROFILE% 2>/dev/null | tr -d '\r')" 2>/dev/null)"
-  if [ -n "$p" ] && [ -d "$p" ]; then echo "$p/zr-ear"; else echo "$HOME/zr-ear"; fi
+  local p u
+  if [ -x /mnt/c/Windows/System32/cmd.exe ]; then
+    p="$(/mnt/c/Windows/System32/cmd.exe /c echo %USERPROFILE% 2>/dev/null | tr -d '\r')"
+  fi
+  # `wslpath -u ""` answers `.`, which would put the voice in the repo; only
+  # convert a real Windows path.
+  if [ -n "$p" ]; then u="$(wslpath -u "$p" 2>/dev/null)"; fi
+  if [ -n "${u:-}" ] && [ -d "$u" ]; then echo "$u/zr-ear"; else echo "$HOME/zr-ear"; fi
 }
 OUT="${OUT:-$(default_out)}"
 mkdir -p "$OUT" "$LOG"
@@ -67,8 +72,24 @@ wav="$OUT/ear-$stamp.wav"
 events="$OUT/ear-$stamp.events.txt"
 pulse="${PULSE_LATENCY_MSEC:-default}"
 
+# Record mode (spec 2.3): off unless ZR_RECORD is set. On, the client taps every
+# audio stage plus the received RTP payloads into a run directory, and the
+# verdict runs on the way out. The taps are bounded (a fixed ring per stage and
+# a per-stage byte cap), so a long meeting cannot fill the disk.
+rec=0
+case "${ZR_RECORD:-}" in 1|on|true|yes) rec=1 ;; esac
+if [ "$rec" = 1 ]; then
+  ZR_RECORD=1
+  ZR_RECORD_DIR="${ZR_RECORD_DIR:-$OUT/rec-$stamp}"
+  export ZR_RECORD ZR_RECORD_DIR
+  mkdir -p "$ZR_RECORD_DIR"
+fi
+
 echo "audio-capture-listen: $MINUTES min, Pulse=$pulse, room=$room"
 echo "  out: $OUT  (play the WAV on Windows with headphones)"
+if [ "$rec" = 1 ]; then
+  echo "  record: $ZR_RECORD_DIR (stage taps, RTP, offline reference, verdict)"
+fi
 echo "  speak in 10 s bursts with 10 s silences, at least six bursts" >&2
 
 # --- build the client with the device backend --------------------------------
@@ -105,7 +126,16 @@ parec_pid=$!
 # recorder was as tight as the client. The client env below is the only place the
 # variable is applied.
 client_env=(ZR_SERVER="$server" ZR_ROOM="$room" ZR_NAME="Listen"
-            ZR_AUDIO_JITTER="${ZR_AUDIO_JITTER:-mean}")
+            ZR_AUDIO_JITTER="${ZR_AUDIO_JITTER:-mean}"
+            ZR_RECORD="${ZR_RECORD:-0}" ZR_RECORD_DIR="${ZR_RECORD_DIR:-}"
+            # The app joins a room from the environment only in measurement
+            # mode. Without the probe gate it sits on the welcome screen, opens
+            # no speaker, and the monitor records silence — the client log then
+            # has no "audio output device opened" line and the record taps stay
+            # empty. `ZR_BUDGET_SECONDS` ends the run at the listening window, so
+            # the app exits through its own path (which finalizes the recorder).
+            ZR_BUDGET_PROBE="$LOG/probe.json" ZR_BUDGET_SCREEN="meeting"
+            ZR_BUDGET_SECONDS="$((MINUTES * 60))")
 if [ -n "${PULSE_LATENCY_MSEC:-}" ]; then
   client_env+=(PULSE_LATENCY_MSEC="$PULSE_LATENCY_MSEC")
 fi
@@ -115,6 +145,13 @@ rc=$?
 kill "$parec_pid" 2>/dev/null
 wait "$parec_pid" 2>/dev/null
 echo "audio-capture-listen: client exited $rc (124 = its own window closed first)" >&2
+
+if [ "$rec" = 1 ]; then
+  echo "" >&2
+  echo "--- record-mode verdict ---" >&2
+  python3 "$ROOT/scripts/audio-record-verdict.py" "$ZR_RECORD_DIR" || true
+  du -sh "$ZR_RECORD_DIR" 2>/dev/null | sed 's/^/  record disk: /' >&2
+fi
 
 # --- WAV, so the operator can play it on Windows -----------------------------
 if command -v ffmpeg >/dev/null 2>&1; then
