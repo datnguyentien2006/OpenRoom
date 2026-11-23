@@ -1,15 +1,15 @@
 # Second device on the LAN — options and trade-offs (Phase 1, item 2)
 
-**Status: PREPARED — Option A chosen.** The operator chose Option A (WSL
-mirrored networking). The scripts and documentation are written and committed
+**Status: APPLIED on this machine — Option A chosen.** The operator chose Option A
+(WSL mirrored networking). The scripts and documentation are written and committed
 (`scripts/lan-setup.ps1`, `scripts/lan-revert.ps1`, `scripts/lan-verify.ps1`,
 `scripts/dev-cert.ps1`, [`lan-setup-howto.md`](lan-setup-howto.md)); the elevated
-steps are the operator's to run. **Nothing has been applied to this machine
-yet**, and no phone test has been run. The trial protocol (gates under mirrored
-mode, then the phone checklist) runs only after the operator sends
-"LAN applied".
+steps have been run (observed 2026-11-23: mirrored `.wslconfig`, the two rules in
+both firewall stores, `zoomd.local.toml`). No phone test has been run yet. The
+trial protocol (gates under mirrored mode, then the phone checklist) runs after
+the operator sends "LAN applied".
 
-## What the machine actually looks like (measured)
+## What the machine looked like when the option was chosen (measured)
 
 | Thing | Value |
 |---|---|
@@ -40,10 +40,20 @@ Add to `%USERPROFILE%\.wslconfig`:
 [wsl2]
 memory=10GB
 networkingMode=mirrored
+
+[experimental]
+hostAddressLoopback=true
 ```
 
 then `wsl --shutdown` (this kills every running WSL process, including the
 build tree's open handles — the next build re-opens them).
+
+`hostAddressLoopback` is for a browser **on this machine**. Mirrored mode
+otherwise makes WSL treat the host's own LAN address as local (`ip route get
+<lan>` -> `local ... dev lo`), so the SFU's media replies to that address loop
+back inside WSL and ICE never completes; the host-browser gate and the "open the
+LAN URL in this PC's Chrome" step both depend on it. A phone over the real LAN
+does not.
 
 - **Fixes both planes:** TCP 8443 and UDP 7000 *and* plain HTTP 8080 (opt-in),
   because WSL then shares
@@ -52,7 +62,7 @@ build tree's open handles — the next build re-opens them).
   time) — `-AllowPlainHttp` adds TCP 8080 for the Android-Chrome quick path.
   The firewall profile blocks inbound by default here.
 - **Implemented as scripts:** `scripts/lan-setup.ps1` (idempotent, `-WhatIf`)
-  writes the `.wslconfig` line, the narrow rules on **both** the Windows and
+  writes the `.wslconfig` keys, the narrow rules on **both** the Windows and
   Hyper-V firewalls, and a git-ignored `zoomd.local.toml`. `scripts/dev-cert.ps1`
   adds the LAN address to the dev leaf's SAN. `scripts/lan-revert.ps1` undoes it.
 - **Risks on this box:** VMware's `VMnet1`/`VMnet8` adapters are present and

@@ -74,6 +74,21 @@ $hostName = if ($Tls -or $Lan) { $wslIp } else { "localhost" }
 $baseUrl = "${scheme}://${hostName}:$Port"
 Write-Host "base url: $baseUrl   (media advertised at ${wslIp}:7000)"
 
+# A host candidate only works if a reply sent *to* it reaches the browser. Under
+# mirrored networking without `hostAddressLoopback`, WSL treats the host's own LAN
+# address as local (`ip route get <lan>` answers `local ... dev lo`), so the SFU's
+# STUN replies loop back inside WSL: the browser's checks go unanswered, ICE sits
+# in Checking, the publisher encodes no frames, and every media spec times out a
+# minute later with a message that points at the wrong layer. Fail here instead.
+$route = (Invoke-Native wsl @("-d", $Distro, "--", "ip", "route", "get", $wslIp) -Quiet).out
+if ($route -match '^\s*local\s') {
+  throw ("the WSL host address $wslIp routes to WSL's own loopback " +
+    "(`ip route get $wslIp` -> '$($route -join ' ')'), so SFU replies to a browser on this " +
+    "machine never leave WSL and no media can connect. Add " +
+    "hostAddressLoopback=true under [experimental] in $env:USERPROFILE\.wslconfig " +
+    "(scripts/lan-setup.ps1 does it), then run 'wsl --shutdown'.")
+}
+
 $cert = $null
 if ($Tls) {
   $dir = Join-Path $env:LOCALAPPDATA "mkcert\zoomrs"

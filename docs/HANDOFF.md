@@ -5,10 +5,10 @@ and pushed unless a line says otherwise. **Do not start M3.**
 
 ## Where the project is
 
-Phase 1 is closed enough to prepare M3, and the LAN/phone work is *prepared but
-not applied*. Four things are in flight, in this order:
+Phase 1 is closed enough to prepare M3, and the LAN/phone work is *applied on
+this machine but not yet trialled*. Four things are in flight, in this order:
 
-1. **LAN preparation (done in the repo, not applied to the machine).**
+1. **LAN preparation (done in the repo; applied on this machine 2026-11-23).**
    Option A of [`network/second-device.md`](network/second-device.md): WSL
    mirrored networking so a phone on the LAN can reach `zoomd`.
    - `scripts/lan-setup.ps1` — elevated, idempotent, `-WhatIf`. Backs up
@@ -25,9 +25,19 @@ not applied*. Four things are in flight, in this order:
      restores the `.wslconfig` backup.
    - `docs/network/lan-setup-howto.md` — the operator-facing runbook (read this
      first), including the phone side (Android Chrome flag, iOS `rootCA.pem`).
-   - **Not run:** the mutating paths need elevation and the network on the
-     **Private** profile; the hotspot is currently **Public**, so
-     `lan-setup.ps1` refuses by design. Nothing has been applied.
+   - **Applied on this machine (observed 2026-11-23):** `lan-setup.ps1` was run
+     (Wi-Fi on Private at `172.20.10.3/28`): `.wslconfig` carries
+     `networkingMode=mirrored`, both firewall stores hold `ZoomRS-LAN-Tcp-8443`
+     and `ZoomRS-LAN-Udp-7000`, and `zoomd.local.toml` advertises
+     `172.20.10.3:7000`. The trial protocol below has **not** been run.
+   - **Gap found running the gates (2026-11-23):** mirrored mode alone is not
+     enough for a browser **on this machine**. Without `hostAddressLoopback=true`
+     (under `[experimental]`) WSL treats the host's own LAN address as local
+     (`ip route get <lan>` -> `local ... dev lo`), so the SFU's media replies
+     never leave WSL: `datagrams_in` stays 0, ICE stalls in `checking`, and every
+     media spec times out a minute later pointing at the wrong layer. The key is
+     added to `lan-setup.ps1` and `e2e.ps1` now fails fast naming it, so
+     **re-run `lan-setup.ps1` (elevated) + `wsl --shutdown`** before the trial.
 
 2. **Audio crackle (Part 2) — done, committed.** The receive path's click round
    shipped in five commits: `9e6b98b` (record every stage plus an offline
