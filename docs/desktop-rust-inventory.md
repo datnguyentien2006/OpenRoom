@@ -94,6 +94,28 @@ reachable only on Linux; the Windows adapter is M3 and UNVERIFIED.
 |---|---|---|---|
 | `libopus` (via `audiopus`) | BSD-3 | Opus decode/encode for the meeting audio | The M0 note was "no mature pure-Rust Opus decoder; re-check before linking" — and the re-check found one. `opus-pure` 0.2.3 is a complete Opus codec (SILK, CELT, hybrid; every frame size and rate) in Rust: no C, no `build.rs`, no FFI, and an **empty** `[dependencies]`, so it adds no system package and no `pkg-config` step. Licence BSD-3-Clause, read from the crate's own `Cargo.toml` — the same class as libopus's, so §"no GPL" is unaffected. It holds itself byte-exact against libopus 1.6.1 where the format allows by its own tests; the price is decode speed (0.84–1.02× libopus by its own measurement), which the M2 gate will check rather than assume. Decided in [ADR-0025](adr/0025-opus-in-rust-not-libopus.md) |
 
+## M3 pre-flight — what each send-path candidate costs at build time
+
+Measured 2026-11-23, on this host, with **nothing installed** (a throwaway crate
+in `~`, read-only against the repo). The M3 directive asks for the non-Rust
+dependency list; this is the part of it that decides whether the operator has to
+install anything, and every row was built, not read. The host's toolchain, as
+probed: `cc`/`g++`/`make`/`pkg-config` present; `autoconf`, `automake`, `libtool`,
+`m4`, `clang`, `nasm`, `cmake`, `meson`, `ninja` absent.
+
+| Candidate crate | For | Build-time cost, measured |
+|---|---|---|
+| `openh264` 0.9, `default-features = false, features = ["source"]` | H.264 encode (M3) and decode (M2) | **no system package.** `openh264-sys2` compiles Cisco's C++ from source with `cc`, and its assembly step uses the vendored `nasm_rs` rather than a system `nasm`. Built green here with only `build-essential` (already installed). |
+| `opus-pure` 0.2.3 | Opus encode (M3) and decode (M2) | **no system package, no `build.rs`, no FFI, empty `[dependencies]`.** Already decided and linked ([ADR-0025](adr/0025-opus-in-rust-not-libopus.md)); listed for completeness. |
+| `webrtc-audio-processing` 0.3.3 (`webrtc-audio-processing-sys` 0.3.2) | echo cancellation (AEC3), the M3 decision by measurement | **a system package either way.** Without `bundled` it probes `pkg-config` for `webrtc-audio-processing` and needs `libwebrtc-audio-processing-dev`. With `bundled` it statically compiles the vendored C++ and needs the autotools chain plus `libclang` (bindgen); it failed here with `autotools` absent. Neither path builds on this host today. The directive's "or adopt a headset-only mode" remains open: no alternative has been chosen by measurement yet. |
+| `nokhwa` 0.10 (`input-native`) / `v4l` 0.14 | camera capture adapter, compile-checked only | **a system package.** Both reach `v4l2-sys-mit` 0.3.0, whose `build.rs` runs `bindgen` unconditionally — it ships no pregenerated bindings and has no feature that skips generation — so it needs `libclang.so` (`libclang-dev`). A hand-written ioctl binding over `libc` would need no package; undecided. |
+
+Two candidates the directive names are unchanged by this: Opus stays `opus-pure`
+(no `libopus`, no `-dev`), and H.264 needs nothing installed. The two that would
+drag in a system package are the two the directive already flags as open
+questions — the echo canceller (choose by measurement) and the camera adapter
+(compile-check only, and `WSL2 has no webcam`).
+
 ## Unmaintained crates in the tree, and what we decided
 
 Two RustSec advisories are ignored in `deny.toml`, both of the "unmaintained,
