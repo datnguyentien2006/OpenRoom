@@ -62,10 +62,11 @@
 //!   the device (honouring the hardware light), a hung pull cannot freeze the UI,
 //!   the encoder or shutdown, and a lost device is retried on a bounded backoff
 //!   while the UI shows the state. The adapters stay thin; this holds the policy.
-//! - [`aec`] — echo cancellation behind a trait: the headset-only canceller and
-//!   the pure-Rust NLMS candidate. The candidate **clears the directive's bar**
-//!   on the synthetic echo path (ERLE ≥ 20 dB with no near-end damage) across
-//!   50–200 ms; ADR-0030 records the numbers and the decision.
+//! - [`aec`] — echo cancellation behind a trait: the headset-only *default* and
+//!   the pure-Rust NLMS candidate, offered **opt-in and experimental**. The
+//!   candidate clears the directive's bar on the *synthetic* echo path (ERLE ≥
+//!   20 dB with no near-end damage) across 50–200 ms but is **UNVERIFIED on real
+//!   acoustics**; ADR-0030 records the numbers and the decision.
 //!
 //! The remaining codec backends and the VA-API adapter arrive behind these
 //! traits, each one listed in `docs/desktop-rust-inventory.md` with its licence

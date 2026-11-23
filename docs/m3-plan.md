@@ -169,8 +169,10 @@ it takes a path or an index). Nothing in either adapter has opened a device.
 The directive's echo-canceller half: *"choose by MEASUREMENT on a synthetic echo
 path (delay 50 to 200 ms, gain, noise): ERLE of at least 20 dB with no audible
 near-end damage, or adopt a headset-only mode with a visible warning."* **A
-pure-Rust canceller clears the bar and is adopted; the headset-only canceller stays
-the default and the explicit "off" value.**
+pure-Rust canceller clears the bar on the synthetic path and is offered as an
+*opt-in, experimental* canceller; the headset-only canceller stays the default and the
+explicit "off" value, shown in the UI with a visible "echo cancellation off"
+warning.**
 
 - **The candidate** is `crate::aec::Nlms` (`crates/zoom-client-media/src/aec.rs`) —
   an NLMS filter with a **fast-attack double-talk detector** over the residual
@@ -188,6 +190,10 @@ the default and the explicit "off" value.**
   chain + `libclang-dev`) is **not** requested; nothing asks the operator for sudo.
 - **UNVERIFIED:** the bar is cleared on a *synthetic* path — an exactly-known delay
   and a short tail — not a real acoustic loop, and WSLg's ~1 s output buffer (the
-  note above) cannot represent one. Device behaviour stays UNVERIFIED at
-  `docs/desktop-manual-checklist.md` §3 (rows 9–11). Wiring the canceller into the
-  send path — feeding it the receive path's measured `mouth_to_ear_ms` — is Step 4.
+  note above) cannot represent one. **`Nlms` is UNVERIFIED on real acoustics** and
+  ships *opt-in*: nothing claims echo *is* cancelled for it. Device behaviour stays
+  UNVERIFIED at `docs/desktop-manual-checklist.md` §3 (rows 9–11). The canceller is
+  aligned to the **play-to-capture delay measured in the device layer**, not to
+  `mouth_to_ear_ms` (that is other people's-speech network latency); the send path
+  estimates it by cross-correlation (`crate::aec::DelayEstimator`) — the wiring is
+  part of the send path below.

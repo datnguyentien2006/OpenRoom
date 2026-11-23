@@ -1,9 +1,11 @@
 # ADR-0030 — M3 codecs, licences, and the send-path budget
 
 **Status:** accepted (2026-11-23) for the codecs, the dependencies and the budget;
-the echo-canceller half was *decided by measurement* and Step 3 has now run — **the
-pure-Rust NLMS canceller is adopted** (§"Decision — echo cancellation"), so the send
-path asks the operator for **no** system package.
+the echo-canceller half was *decided by measurement* and the measurement has run —
+the pure-Rust NLMS canceller clears the bar on the **synthetic** path and is offered
+as an **opt-in, experimental** canceller, while the **default stays headset-only**
+(§"Decision — echo cancellation"). The send path therefore asks the operator for
+**no** system package.
 **Decision owner:** the operator's M3 directive ([`../m3-plan.md`](../m3-plan.md),
 Part B), executed by this milestone.
 **Relates to:** [0009](0009-media-codec.md) chooses the room codec (H.264 + Opus)
@@ -85,7 +87,7 @@ encode side of crates already there:
 |---|---|---|
 | OpenH264 (encode) | linked since M2 | the same crate, now on the encode path too (four static archives, already listed) |
 | `opus-pure` (encode) | listed | none — its encoder is used |
-| `webrtc-audio-processing` (AEC3) | planned | **not taken** — the Step 3 measurement selected the pure-Rust NLMS canceller (§"Decision — echo cancellation"), which needs no package |
+| `webrtc-audio-processing` (AEC3) | planned | **not taken** — the measurement chose the pure-Rust `Nlms` canceller, offered *opt-in, experimental* (§"Decision — echo cancellation"), which needs no package |
 | `v4l`/`nokhwa` (camera) | planned | compile-checked only; needs `libclang-dev` |
 
 **No new library, and no new package.** M3 adds the encode side of crates already
@@ -130,11 +132,12 @@ approval**; none is taken here.
 
 ## Decision — echo cancellation: pure-Rust NLMS, decided by measurement
 
-**The adopted canceller is a pure-Rust NLMS filter with a fast-attack double-talk
-detector (`crates/zoom-client-media/src/aec.rs`); the shipped default stays
-headset-only (`NoCanceller`) for a headset or to turn AEC off.** No system package
-is added — the directive's *"builds without sudo"* is met by construction — so
-**`webrtc-audio-processing` (AEC3) is not taken.**
+**The measured candidate is a pure-Rust NLMS filter with a fast-attack double-talk
+detector (`crates/zoom-client-media/src/aec.rs`). It is offered as an *opt-in,
+experimental* canceller, not the default: the shipped default stays headset-only
+(`NoCanceller`), and the UI shows that with a visible "echo cancellation off"
+warning.** No system package is added — the directive's *"builds without sudo"* is
+met by construction — so **`webrtc-audio-processing` (AEC3) is not taken.**
 
 The directive's test: on a synthetic echo path (delay 50–200 ms, gain, noise, a
 double-talk segment) reach **ERLE ≥ 20 dB** with no damage to near-end speech, *or*
@@ -164,8 +167,9 @@ this host:
 - **SpeexDSP, BSD-3** — weaker, and still a C build with the same obstacle.
 - **A pure-Rust canceller** — this NLMS. It builds with no package and, on the
   synthetic path the directive specifies, clears the bar across the whole sweep.
-- **Headset only** — the directive's fallback; kept as the *default* canceller and
-  the explicit "off" value, but not forced, because the measured candidate passes.
+- **Headset only** — the directive's fallback; kept as the shipped *default*
+  canceller and the explicit "off" value, because the measured candidate is cleared
+  only on a synthetic path and so ships *opt-in*, not as the default.
 
 **The apt stop-rule output is empty.** The directive's package question ("only if
 the AEC measurement picks AEC3") resolves to *no package*: the pure-Rust candidate
@@ -175,12 +179,15 @@ taken.
 
 **What is UNVERIFIED, stated.** The bar was cleared on a **synthetic** path — an
 exactly-known delay and a short tail — not a real acoustic loop, and this host's
-only audio venue (WSLg, ~1 s output buffering) cannot represent one (the receive
-path's note in [`../m3-plan.md`](../m3-plan.md) says why). The canceller also needs
-the *measured* play-to-capture delay: the receive path reports `mouth_to_ear_ms` and
-the send path will feed it to `Nlms::new`, re-identifying it when the jitter target
-moves — that wiring is the send path (Step 4), not this candidate's measurement.
-**Device behaviour stays UNVERIFIED** and carries the
+only audio venue (WSLg, ~1 s output buffering) cannot represent one (the note in
+[`../m3-plan.md`](../m3-plan.md) says why). **`Nlms` is therefore UNVERIFIED on real
+acoustics** and ships *opt-in*: no UI text, README or document claims echo *is*
+cancelled for it. The canceller is aligned to the **play-to-capture delay measured in
+the device layer** — the device's render delay plus its capture delay plus the
+acoustic path — **not** to `mouth_to_ear_ms`, which is the network/jitter/device
+latency of *other people's* speech and a different quantity; the send path estimates
+the device delay by cross-correlating the far-end reference against the capture
+(`crate::aec::DelayEstimator`). **Device behaviour stays UNVERIFIED** and carries the
 [`../desktop-manual-checklist.md`](../desktop-manual-checklist.md) §3 rows (9–11).
 
 ## Revisit triggers
