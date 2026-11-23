@@ -29,17 +29,47 @@ The lists that already exist, so nothing here is duplicated:
 | A Windows machine that can run an unsigned local `.exe` | This host refuses every freshly built build script (`os error 4551`). GitHub's `windows-latest` runner (`.github/workflows/windows.yml`) can build and test, but it has no camera, no sound card and no desktop to look at. |
 | Distance between speaker and microphone | Echo cancellation is judged on a real acoustic path. The synthetic path (50–200 ms delay, gain, noise) is the *gate*; the ear is the acceptance. |
 
-## 1. Real camera (M3 — not runnable yet)
+## 1. Real camera (M3 — tooling exists, needs a machine with a camera)
 
-The v4l2 adapter on Linux and the Media Foundation adapter on Windows are
-compile-checked only. These rows are the first time either runs against a device.
+The v4l2 adapter (`crates/zoom-client-media/src/camera_v4l.rs`, Linux) and the
+Media Foundation adapter (`crates/zoom-client-media/src/camera_mf.rs`, Windows)
+are **compile-checked only**: `WSL2` has no `/dev/video*` and this host has no
+Windows venue at all, so neither has ever opened a device. These rows are that
+first run. The probe is in the tree:
+`crates/zoom-client-media/examples/camera_probe.rs`, reachable from neither
+default build because both adapters sit behind a feature.
+
+```bash
+# Linux, on a machine with /dev/video0 (not WSL2)
+cargo run -p zoom-client-media --features camera-v4l --example camera_probe -- 640 360 60
+# Windows, in a normal shell on the machine with the camera
+cargo run -p zoom-client-media --features camera-mf  --example camera_probe -- 640 360 60
+```
+
+It opens the first camera, asks for the size, pulls the frames, and prints
+`requested … negotiated …` then `pulled N/M frames (K empty), mean luma lo..hi`.
+A picture that never changes prints a warning, which is how a covered lens and a
+stalled device look the same — check the lens before filing it.
 
 | # | Do | Expect | Status |
 |---|---|---|---|
-| 1 | `v4l2-ctl --list-devices`, then `v4l2-ctl -d /dev/video0 --list-formats-ext` | the camera's formats and rates, so the adapter's request can be checked against reality | UNVERIFIED |
-| 2 | Run the capture example against `/dev/video0` | frames arrive at the negotiated format; `dropped` stays at 0 over 60 s | UNVERIFIED |
-| 3 | Unplug the camera mid-capture | a clean error on the tile, no panic, no spinning thread; replug recovers on the next attempt | UNVERIFIED |
-| 4 | A second camera (or the phone as a USB webcam) | device selection lists both and switches without a restart | UNVERIFIED |
+| 1 | `v4l2-ctl --list-devices`, then `v4l2-ctl -d /dev/video0 --list-formats-ext` (Linux) | the camera's formats and rates, so the adapter's `negotiated` line can be checked against reality rather than taken on trust | UNVERIFIED |
+| 2 | Run the probe above | `negotiated` is a size the camera really offers (row 1); `pulled 60/60`; `empty` is 0 or a small startup count, not most of them; the luma range **moves** | UNVERIFIED |
+| 3 | Point the probe at a camera then unplug it (or `Ctrl-C` the device from another shell) | no panic, no hang: the adapter stops the stream and reports no frame, and the camera light goes out. Recovering needs a fresh `open` — the adapter closes a device that errors rather than retrying it, so a re-plug is a new process | UNVERIFIED |
+| 4 | Second camera / phone as USB webcam: `V4l2Camera::open("/dev/video2", w, h)` or `MfCamera::open(1, w, h)` | the named device opens and captures. **No selection UI is exercised**: the adapter takes a path (Linux) or an index (Windows), and the tile's device picker is not built yet — that row belongs to the meeting screen, not to this adapter | UNVERIFIED |
+| 4b | `capture.set_enabled(false)`, then `true` (the camera-off button's seam) | the light goes out and frames stop; on `true` frames resume without a reopen. `Switchable` is implemented on both backends | UNVERIFIED |
+
+Two limits of this first version, so a failure here is diagnosed instead of
+re-filed:
+
+- **The Windows adapter's `ReadSample` blocks** until the next sample arrives
+  (the synchronous form). On a healthy camera that is one frame interval; on a
+  stalled one it is a hung call, so the probe — which pulls from the main thread
+  and prints nothing until it returns — hanging is *evidence*, not a new bug.
+  The async form is the fix when the camera is wired to the tile.
+- **A device that errors is closed, not retried**: both adapters mark themselves
+  shut and report no frame afterwards, so a row 3 failure shows as an empty pull
+  count, never as a panic or a spinning thread.
 
 ## 2. Real microphone (M3 — not runnable yet)
 
@@ -121,7 +151,7 @@ Failures are worth more than passes. Copy and fill:
 ```
 machine (CPU/GPU/RAM, Windows build):     commit:
 rows run: ___-___            date:
-camera: model, format @ rate ___          dropped over 60 s: ___
+camera: model, negotiated WxH @ rate ___   pulled __/60 (empty __), luma __..__
 mic: device, level at speech ___          mute/unmute: ok / ___
 echo: rows 9-11 pass/fail, headset-only mode shown: y/n
 windows: rows 12-20 pass/fail; scaling; IME; installer size ___ MB

@@ -93,9 +93,69 @@ directive fixed as decisions here:
     `libtool`, `m4`) plus `libclang-dev` for the `bundled` path. Chosen only by the
     Step 3 measurement; not decided here.
   - Camera `v4l`/`nokhwa`: `libclang-dev` (its `v4l2-sys-mit` runs `bindgen`
-    unconditionally). Compile-checked only; WSL2 has no webcam.
+    unconditionally). **Not taken** — Step 2 replaced both crates with a
+    hand-written UAPI binding that needs nothing installed; see the Step 2
+    status below.
   The single sudoers line for the AEC package, if taken, is printed in the round
   report — nothing here installs it.
 - **Echo cancellation** stays "decided by measurement" (Step 3): synthetic echo
   path, ERLE ≥ 20 dB, else headset-only with a warning; ADR-0030 gets an amendment
   with the result.
+
+---
+
+## Step 2 status (2026-11-23) — synthetic sources, the two adapters, and what is UNVERIFIED
+
+The directive's Step 2: *"Capture traits with a synthetic source first (animated
+video, tone); the v4l2 adapter and the Windows Media Foundation adapter behind
+cfg, compile-checked only: WSL2 has no webcam and Windows execution has no venue,
+so mark them UNVERIFIED and extend `docs/desktop-manual-checklist.md` for me."*
+All four parts landed.
+
+**Synthetic sources first, and the traits did not move.** `synthetic_send.rs` adds
+`CounterSource`, `ToneCapture` and `WavReplay` behind the M2 seams
+(`capture::Capture`, `playback::AudioCapture`) — no new trait, no M2 signature
+changed. `CounterSource` draws the frame index into the luma plane deliberately:
+a per-frame-identical source cannot prove frame *order* through the SFU, and the
+gate's "which frame is on screen" claim needs to be checkable by a receiver.
+`WavReplay` exists so the gate can push real speech into the encoder without a
+microphone.
+
+**Linux: V4L2 through the kernel UAPI, no crate and no package.**
+`camera_v4l.rs` opens a device, negotiates `V4L2_PIX_FMT_YUV420` (native) or
+`YUYV` (packed, converted here), maps four `MMAP` buffers, and dequeues one frame
+per pull with `O_NONBLOCK`, so "no frame yet" is `None` — what `Capture` asks
+for. It is the pre-flight's second branch: `nokhwa`/`v4l` reach `v4l2-sys-mit`,
+whose `build.rs` runs `bindgen` and needs `libclang-dev`, and this host has no
+sudo to install it. The cost of hand-written FFI is a layout that disagrees with
+the kernel silently, so the layouts are **measured** against the machine's own
+`<linux/videodev2.h>` and asserted at compile time — sizes, the offsets read, and
+every ioctl request number *recomputed* from those sizes. Receipt:
+[`perf/raw/m3-v4l2-abi-2026-11-23.txt`](perf/raw/m3-v4l2-abi-2026-11-23.txt).
+
+**Windows: Media Foundation, nothing shipped.** `camera_mf.rs` initializes a COM
+apartment, enumerates capture devices, activates one, and drives an
+`IMFSourceReader` asking for `YUY2` then `NV12`. The `windows` 0.62 crate is a
+projection of the SDK headers, not a binding generator: no `bindgen`, no
+`libclang`, and MF is part of Windows. It is checked on this host against
+`x86_64-pc-windows-gnu`, and — the stronger check — against real MSVC and the
+real SDK headers by a new `windows.yml` step that enables `camera-mf`, which no
+other step does.
+
+**Both are `cfg`-gated and default-off** (`camera-v4l`, `camera-mf`), so the
+default build's dependency graph is unchanged and neither appears in `ldd`. The
+YUV conversions live once in `camera.rs` (`planar_yuv420_to_i420`,
+`packed_yuyv_to_i420`, `nv12_to_i420`) and are tested with no device and no
+feature, which is the only part of a camera backend this machine can execute.
+
+**Compile-checked by a gate step, not by hope.** A feature-gated adapter that no
+gate enables is dead code with a long half-life, so `scripts/gate.sh camera`
+(and the matching `gate.ps1` step, in `gate-all`'s `all`) clippy-checks both —
+Media Foundation only when the mingw target is installed, and it says so in the
+receipt when it is not.
+
+**UNVERIFIED, and extended for the operator.** `docs/desktop-manual-checklist.md`
+§1 now names the exact command per platform (`examples/camera_probe.rs`, which
+prints the negotiated size, how many pulls returned a frame, and whether the
+luma range moved) and states what the adapter cannot do yet (no device picker —
+it takes a path or an index). Nothing in either adapter has opened a device.
