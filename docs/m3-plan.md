@@ -241,8 +241,8 @@ land (`5741360` + this pass).
   a host must not open someone's microphone (ADR-0018's consent rule). The web
   roster renders it as the row's control, labelled `Allow {name} to speak` — a
   strict mute is not a dead end. The route is `dcee6de` ("the way out of a
-  strict mute"); the consent semantics are the correction on top of it.
-  Compliance is **reported**, not just
+  strict mute"); the consent semantics are `a92bd69`. Compliance is
+  **reported**, not just
   applied: `Seat::outbox().set_mic_muted` sends `ClientMsg::MediaState` on a toggle
   (a channel the reader drains, so the media thread never blocks on the socket),
   because under allow mode the server releases its SFU audio gate for a host-muted
