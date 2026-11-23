@@ -1,0 +1,590 @@
+//! The send path: microphone → mute → echo cancellation → Opus → RTP.
+//!
+//! This is the policy half of Step 3, and it has one job the transport and the
+//! codec do not: deciding *whether* and *in what shape* each 20 ms frame leaves
+//! the machine.
+//!
+//! - **Framing.** A capture device delivers whatever the sound card had, at the
+//!   card's own rate and width; Opus wants 48 kHz mono in 960-sample frames.
+//!   [`SendPath`] resamples (phase-carrying, per [`crate::resample`]), downmixes,
+//!   and emits whole frames only — a partial frame stays buffered.
+//! - **Mute.** [`crate::mic::MicPolicy`] is the single answer to "may the
+//!   microphone send?": a self-mute or a host mute stops the frame before it is
+//!   encoded. The policy is **stop sending**, not "send silence": a muted
+//!   participant's audio never reaches the wire, and the RTP timestamp still
+//!   advances on the media clock so an unmute resumes without a discontinuity.
+//!   DTX is off by default, so while unmuted an actually-quiet room is still
+//!   coded normally — the listener keeps its tone.
+//! - **Echo.** [`crate::aec::EchoCanceller`] removes the far end's echo from the
+//!   captured frame. The reference (what the speaker is playing) is pushed in
+//!   mono at the same 48 kHz clock, one frame per fed frame, so the canceller's
+//!   window is aligned by construction. The default is
+//!   [`crate::aec::NoCanceller`] (headset only).
+//!
+//! The pipeline never touches a socket: a [`PacketSink`] (the product's
+//! [`crate::publish::Sender`]) owns the RTP session, and [`SendPath::pump`] hands
+//! it finished packets. That split is what lets the mute, framing and encode
+//! policy be tested on a virtual clock with no network, and the transport be
+//! tested with no codec.
+
+use std::collections::VecDeque;
+
+use crate::aec::EchoCanceller;
+use crate::audio::{AudioEncoder, ENCODE_FRAME_SAMPLES, MAX_PACKET_BYTES, OPUS_RATE};
+use crate::mic::MicPolicy;
+use crate::playback::AudioCapture;
+use crate::publish::Sender;
+use crate::resample::Resampler;
+
+/// How much captured audio may queue before the pipeline drops the oldest. Two
+/// seconds at 48 kHz: a reader stalled longer than that is not keeping up, and
+/// growing the buffer would only add latency to a live call.
+const CAPTURE_QUEUE_CAP: usize = 2 * OPUS_RATE as usize;
+
+/// How much far-end reference may queue, on the same reasoning as the capture
+/// queue. It is drained one frame per captured frame.
+const REFERENCE_QUEUE_CAP: usize = 2 * OPUS_RATE as usize;
+
+/// How many interleaved samples one `read` pulls from the device. 20 ms of
+/// stereo at 48 kHz is 1920; the buffer is twice that so a bursty card is
+/// drained in one call, and the ring behind it is bounded anyway.
+const READ_CHUNK: usize = 4096;
+
+/// Where finished Opus packets go. The product's is
+/// [`crate::publish::Sender`] over a real UDP socket; a test counts packets and
+/// their media clock without a peer.
+pub trait PacketSink {
+    /// Send one packet, stamped `rtp_ms` on the 48 kHz media clock. Returns
+    /// whether it reached the wire; a `false` is the sink's own drop counter,
+    /// not a pipeline failure.
+    fn write_audio(&mut self, packet: &[u8], rtp_ms: u64) -> bool;
+}
+
+impl PacketSink for Sender {
+    fn write_audio(&mut self, packet: &[u8], rtp_ms: u64) -> bool {
+        Sender::write_audio(self, packet, rtp_ms)
+    }
+}
+
+/// What the send path has done. A report quotes this, so a drop is always a
+/// counted number and never an absence.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SendStats {
+    /// 20 ms frames assembled from the capture.
+    pub frames: u64,
+    /// Frames dropped because the microphone was muted (self or host).
+    pub muted: u64,
+    /// Frames the encoder produced a packet for (DTX-off means this is every
+    /// unmuted frame; DTX-on may be fewer).
+    pub encoded: u64,
+    /// Frames the encoder refused. The stream continues; the frame is lost.
+    pub encode_errors: u64,
+    /// Packets handed to the transport that it put on the wire.
+    pub sent: u64,
+    /// Captured samples discarded at the front of a full queue. Non-zero means
+    /// the caller is not pumping fast enough for the device.
+    pub capture_overrun: u64,
+}
+
+/// The microphone-to-RTP pipeline for one participant.
+pub struct SendPath {
+    capture: Box<dyn AudioCapture>,
+    encoder: Box<dyn AudioEncoder>,
+    canceller: Box<dyn EchoCanceller>,
+    mic: MicPolicy,
+    resampler: Resampler,
+    /// One reusable interleaved read buffer.
+    scratch: Vec<f32>,
+    /// Resampled mono, 48 kHz, waiting to be framed.
+    mono: VecDeque<f32>,
+    /// The far-end reference, mono, 48 kHz, one frame per captured frame.
+    reference: VecDeque<f32>,
+    /// One 20 ms frame, reused.
+    frame: Vec<f32>,
+    /// One Opus packet buffer, at the codec's ceiling.
+    packet: Vec<u8>,
+    /// The media clock in samples, advanced by one frame per frame whatever the
+    /// mute state, so an unmute resumes at the right instant.
+    rtp_samples: u64,
+    stats: SendStats,
+}
+
+impl SendPath {
+    /// Build the pipeline around a capture source.
+    ///
+    /// The canceller is the product's choice, not this module's: the app passes
+    /// [`NoCanceller`] by default and `Nlms` only when the operator opts in.
+    pub fn new(
+        capture: Box<dyn AudioCapture>,
+        encoder: Box<dyn AudioEncoder>,
+        canceller: Box<dyn EchoCanceller>,
+        mic: MicPolicy,
+    ) -> Result<Self, String> {
+        let channels = capture.channels();
+        if channels != 1 && channels != 2 {
+            return Err(format!(
+                "audio capture has {channels} channels; the send path mixes 1 or 2"
+            ));
+        }
+        if capture.sample_rate() == 0 {
+            return Err("audio capture has no sample rate".into());
+        }
+        Ok(Self {
+            capture,
+            encoder,
+            canceller,
+            mic,
+            resampler: Resampler::new(channels as usize),
+            scratch: vec![0.0; READ_CHUNK],
+            mono: VecDeque::with_capacity(CAPTURE_QUEUE_CAP),
+            reference: VecDeque::with_capacity(REFERENCE_QUEUE_CAP),
+            frame: Vec::with_capacity(ENCODE_FRAME_SAMPLES),
+            packet: vec![0u8; MAX_PACKET_BYTES],
+            rtp_samples: 0,
+            stats: SendStats::default(),
+        })
+    }
+
+    /// The microphone policy: the UI and the media thread read one answer from
+    /// here, so a self-unmute in an `allow` room clears a host mute on both.
+    pub fn mic(&self) -> &MicPolicy {
+        &self.mic
+    }
+
+    pub fn mic_mut(&mut self) -> &mut MicPolicy {
+        &mut self.mic
+    }
+
+    pub fn stats(&self) -> SendStats {
+        self.stats
+    }
+
+    /// The capture's rate and width, for a report.
+    pub fn capture_format(&self) -> (u32, u16) {
+        (self.capture.sample_rate(), self.capture.channels())
+    }
+
+    /// The echo canceller in use, by name.
+    pub fn canceller_name(&self) -> &'static str {
+        self.canceller.name()
+    }
+
+    /// Feed one pump's worth of far-end reference (the playback signal), mono at
+    /// 48 kHz. It is consumed one frame per captured frame; supply it at the
+    /// same rate as the capture is pumped, or the canceller's window drifts.
+    ///
+    /// Bounded like the capture: excess at the front is dropped, because a
+    /// reference older than the oldest buffered microphone sample can only
+    /// mislead the filter.
+    pub fn push_reference(&mut self, mono_48k: &[f32]) {
+        for &s in mono_48k {
+            if self.reference.len() >= REFERENCE_QUEUE_CAP {
+                self.reference.pop_front();
+            }
+            self.reference.push_back(s);
+        }
+    }
+
+    /// Read what the device has and send every whole 20 ms frame. Returns how
+    /// many packets the sink put on the wire this call.
+    ///
+    /// Call it on the media thread's clock (every few milliseconds); a call with
+    /// nothing captured is cheap and sends nothing.
+    pub fn pump<S: PacketSink + ?Sized>(&mut self, sink: &mut S) -> usize {
+        self.drain_capture();
+
+        let mut sent = 0;
+        while self.mono.len() >= ENCODE_FRAME_SAMPLES {
+            self.frame.clear();
+            for _ in 0..ENCODE_FRAME_SAMPLES {
+                self.frame
+                    .push(self.mono.pop_front().expect("the queue length was checked"));
+            }
+            self.stats.frames += 1;
+            let rtp_ms = self.rtp_samples / (OPUS_RATE as u64 / 1000);
+            self.rtp_samples += ENCODE_FRAME_SAMPLES as u64;
+
+            // The reference must leave the queue whether or not the frame is
+            // sent, or every mute would shift the canceller's window.
+            let reference = self.take_reference();
+
+            // Mute is decided before the canceller: there is no point spending
+            // filter work on a frame that will not leave the machine.
+            if !self.mic.sending() {
+                self.stats.muted += 1;
+                continue;
+            }
+
+            self.canceller.process(&mut self.frame, &reference);
+
+            match self.encoder.encode(&self.frame, &mut self.packet) {
+                Ok(0) => {
+                    // DTX decided this frame carries nothing.
+                    self.stats.encoded += 1;
+                }
+                Ok(n) => {
+                    self.stats.encoded += 1;
+                    if sink.write_audio(&self.packet[..n], rtp_ms) {
+                        self.stats.sent += 1;
+                        sent += 1;
+                    }
+                }
+                Err(_) => self.stats.encode_errors += 1,
+            }
+        }
+        sent
+    }
+
+    /// Pull the device's samples, resample to 48 kHz mono, and queue them.
+    ///
+    /// Bounded by the queue, not by the device: a generator that never runs dry
+    /// (the synthetic tone, a looped WAV) would otherwise make this loop forever,
+    /// and a sound card producing faster than the consumer could be read forever
+    /// while the queue grew. Once the queue is full the excess is dropped and
+    /// counted, so the loop has a ceiling either way.
+    fn drain_capture(&mut self) {
+        let rate = self.capture.sample_rate();
+        let ratio = rate as f64 / OPUS_RATE as f64;
+        while self.mono.len() < CAPTURE_QUEUE_CAP {
+            let n = self.capture.read(&mut self.scratch);
+            if n == 0 {
+                break;
+            }
+            let full = n == self.scratch.len();
+            // The resampler keeps one source frame between calls so the next
+            // interpolation starts exactly where this one stopped; the pipeline
+            // is therefore one sample behind the device, forever, and never
+            // drifts. That sample is why a capture of exactly one second frames
+            // 49 whole packets, not 50: the 50th needs the next sample to
+            // interpolate towards, and in a live call it arrives immediately.
+            self.resampler
+                .push(&self.scratch[..n], ratio, 1, &mut self.mono);
+            while self.mono.len() > CAPTURE_QUEUE_CAP {
+                self.mono.pop_front();
+                self.stats.capture_overrun += 1;
+            }
+            if !full {
+                // The device had less than a full read: it is drained.
+                break;
+            }
+        }
+    }
+
+    /// Take one frame of reference (960 samples), or an empty slice when the app
+    /// has not supplied any — a test, or the headset-only canceller that ignores
+    /// it either way.
+    fn take_reference(&mut self) -> Vec<f32> {
+        if self.reference.len() < ENCODE_FRAME_SAMPLES {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(ENCODE_FRAME_SAMPLES);
+        for _ in 0..ENCODE_FRAME_SAMPLES {
+            out.push(
+                self.reference
+                    .pop_front()
+                    .expect("the queue length was checked"),
+            );
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::aec::NoCanceller;
+    use crate::audio::{EncodeConfig, OpusPureEncoder};
+    use crate::mic::MicMode;
+    use crate::synthetic_send::ToneCapture;
+
+    /// A capture that yields a fixed buffer once, then nothing, so a test feeds
+    /// an exact number of samples.
+    struct Burst {
+        samples: Vec<f32>,
+        rate: u32,
+        channels: u16,
+    }
+
+    impl AudioCapture for Burst {
+        fn sample_rate(&self) -> u32 {
+            self.rate
+        }
+        fn channels(&self) -> u16 {
+            self.channels
+        }
+        fn read(&mut self, out: &mut [f32]) -> usize {
+            let n = out.len().min(self.samples.len());
+            out[..n].copy_from_slice(&self.samples[..n]);
+            self.samples.drain(..n);
+            n
+        }
+        fn level(&self) -> f32 {
+            0.0
+        }
+    }
+
+    /// A sink that records what it was given. Returning `true` means "on the
+    /// wire"; the encode and mute policy are what the pipeline tests check.
+    #[derive(Default)]
+    struct Counter {
+        packets: Vec<(usize, u64)>,
+        drop: bool,
+    }
+
+    impl PacketSink for Counter {
+        fn write_audio(&mut self, packet: &[u8], rtp_ms: u64) -> bool {
+            self.packets.push((packet.len(), rtp_ms));
+            !self.drop
+        }
+    }
+
+    fn encoder() -> Box<dyn AudioEncoder> {
+        Box::new(OpusPureEncoder::new(OPUS_RATE, 1, EncodeConfig::default()).expect("encoder"))
+    }
+
+    fn pipeline(samples: Vec<f32>, channels: u16, mic: MicPolicy) -> SendPath {
+        SendPath::new(
+            Box::new(Burst {
+                samples,
+                rate: OPUS_RATE,
+                channels,
+            }),
+            encoder(),
+            Box::new(NoCanceller),
+            mic,
+        )
+        .expect("pipeline")
+    }
+
+    #[test]
+    fn one_second_is_framed_into_fifty_20ms_packets() {
+        // One second plus one sample: the resampler needs the next sample to
+        // interpolate the last one, so the extra sample is the live-call
+        // condition, not a fudge.
+        let mut p = pipeline(
+            vec![0.1; OPUS_RATE as usize + ENCODE_FRAME_SAMPLES],
+            1,
+            MicPolicy::new(),
+        );
+        let mut sink = Counter::default();
+        let sent = p.pump(&mut sink);
+        assert_eq!(sent, 50, "one second at 20 ms per packet");
+        assert_eq!(p.stats().frames, 50);
+        assert_eq!(p.stats().muted, 0);
+        assert_eq!(p.stats().encode_errors, 0);
+        // The media clock stamps each packet 20 ms apart.
+        assert_eq!(sink.packets.first().unwrap().1, 0);
+        assert_eq!(sink.packets.last().unwrap().1, 980);
+        assert!(sink.packets.iter().all(|(len, _)| *len > 0));
+    }
+
+    #[test]
+    fn a_partial_frame_stays_buffered() {
+        // One and a half frames (plus the resampler's held sample): one goes
+        // out, the rest waits.
+        let mut p = pipeline(
+            vec![0.1; ENCODE_FRAME_SAMPLES + ENCODE_FRAME_SAMPLES / 2 + 2],
+            1,
+            MicPolicy::new(),
+        );
+        let mut sink = Counter::default();
+        assert_eq!(p.pump(&mut sink), 1);
+        assert!(
+            !p.mono.is_empty() && p.mono.len() < ENCODE_FRAME_SAMPLES,
+            "remainder is {}",
+            p.mono.len()
+        );
+    }
+
+    #[test]
+    fn stereo_is_downmixed_to_mono_before_framing() {
+        let mut interleaved = Vec::with_capacity(1920 * 2);
+        for i in 0..1920 {
+            let s = (i as f32 * 0.01).sin();
+            interleaved.push(s);
+            interleaved.push(s);
+        }
+        let mut p = pipeline(interleaved, 2, MicPolicy::new());
+        p.drain_capture();
+        // 1920 frames in, one held for interpolation, 1919 out.
+        assert!(
+            (1918..=1920).contains(&p.mono.len()),
+            "downmixed to {}",
+            p.mono.len()
+        );
+    }
+
+    #[test]
+    fn a_44k1_capture_is_resampled_to_48k() {
+        // 0.1 s at 44.1 kHz is 4410 frames; at 48 kHz that is 4800.
+        let mut p = SendPath::new(
+            Box::new(Burst {
+                samples: vec![0.1; 4410],
+                rate: 44_100,
+                channels: 1,
+            }),
+            encoder(),
+            Box::new(NoCanceller),
+            MicPolicy::new(),
+        )
+        .expect("pipeline");
+        p.drain_capture();
+        let got = p.mono.len();
+        assert!(
+            (got as i64 - 4800).abs() <= 2,
+            "resampled to {got}, expected 4800"
+        );
+    }
+
+    #[test]
+    fn a_self_muted_frame_is_never_encoded_or_sent() {
+        let mut mic = MicPolicy::new();
+        mic.set_self_muted(true);
+        let mut p = pipeline(vec![0.2; OPUS_RATE as usize + ENCODE_FRAME_SAMPLES], 1, mic);
+        let mut sink = Counter::default();
+        assert_eq!(p.pump(&mut sink), 0);
+        assert!(sink.packets.is_empty());
+        assert_eq!(p.stats().muted, 50);
+        assert_eq!(p.stats().encoded, 0);
+        assert_eq!(p.stats().frames, 50, "the clock still framed them");
+    }
+
+    #[test]
+    fn an_unmute_resumes_at_the_media_clock_not_at_zero() {
+        let mut p = pipeline(Vec::new(), 1, MicPolicy::new());
+        let mut sink = Counter::default();
+        // A second of muted audio first: the clock advances though nothing is
+        // sent, so the first unmuted packet is stamped one second in — not 0,
+        // which would tell the receiver time had gone backwards.
+        p.mic_mut().set_self_muted(true);
+        p.capture = Box::new(Burst {
+            samples: vec![0.1; OPUS_RATE as usize + ENCODE_FRAME_SAMPLES],
+            rate: OPUS_RATE,
+            channels: 1,
+        });
+        p.pump(&mut sink);
+        assert!(sink.packets.is_empty());
+        p.mic_mut().set_self_muted(false);
+        p.capture = Box::new(Burst {
+            samples: vec![0.1; ENCODE_FRAME_SAMPLES + 2],
+            rate: OPUS_RATE,
+            channels: 1,
+        });
+        p.pump(&mut sink);
+        assert!(!sink.packets.is_empty(), "the unmute sent nothing");
+        assert_eq!(sink.packets[0].1, 1000, "resumed a second in, not at zero");
+    }
+
+    #[test]
+    fn a_host_mute_in_an_allow_room_yields_to_a_self_unmute() {
+        let mut mic = MicPolicy::new();
+        mic.on_joined(MicMode::Allow);
+        mic.on_host_mute(true, MicMode::Allow);
+        let mut p = pipeline(vec![0.2; ENCODE_FRAME_SAMPLES + 2], 1, mic);
+        let mut sink = Counter::default();
+        assert_eq!(p.pump(&mut sink), 0, "host-muted");
+        p.mic_mut().set_self_muted(false);
+        p.capture = Box::new(Burst {
+            samples: vec![0.2; ENCODE_FRAME_SAMPLES + 2],
+            rate: OPUS_RATE,
+            channels: 1,
+        });
+        assert_eq!(
+            p.pump(&mut sink),
+            1,
+            "allow room: the self-unmute clears it"
+        );
+    }
+
+    #[test]
+    fn a_host_mute_in_a_strict_room_holds_against_a_self_unmute() {
+        let mut mic = MicPolicy::new();
+        mic.on_joined(MicMode::Strict);
+        mic.on_host_mute(true, MicMode::Strict);
+        let mut p = pipeline(vec![0.2; ENCODE_FRAME_SAMPLES + 2], 1, mic);
+        p.mic_mut().set_self_muted(false);
+        let mut sink = Counter::default();
+        assert_eq!(p.pump(&mut sink), 0, "strict holds");
+        assert_eq!(p.stats().muted, 1);
+    }
+
+    #[test]
+    fn a_sink_that_drops_is_not_counted_as_sent() {
+        let mut p = pipeline(vec![0.1; ENCODE_FRAME_SAMPLES + 2], 1, MicPolicy::new());
+        let mut sink = Counter {
+            drop: true,
+            ..Counter::default()
+        };
+        assert_eq!(p.pump(&mut sink), 0);
+        assert_eq!(p.stats().encoded, 1);
+        assert_eq!(p.stats().sent, 0);
+    }
+
+    #[test]
+    fn the_reference_queue_is_bounded() {
+        let mut p = pipeline(Vec::new(), 1, MicPolicy::new());
+        p.push_reference(&vec![0.05f32; REFERENCE_QUEUE_CAP + 500]);
+        assert_eq!(p.reference.len(), REFERENCE_QUEUE_CAP);
+    }
+
+    #[test]
+    fn the_reference_leaves_one_frame_per_frame_even_when_muted() {
+        let mut mic = MicPolicy::new();
+        mic.set_self_muted(true);
+        let mut p = pipeline(vec![0.1; ENCODE_FRAME_SAMPLES * 2 + 2], 1, mic);
+        p.push_reference(&vec![0.05f32; ENCODE_FRAME_SAMPLES * 2]);
+        let mut sink = Counter::default();
+        p.pump(&mut sink);
+        assert!(p.reference.is_empty(), "the reference stayed aligned");
+    }
+
+    #[test]
+    fn a_capture_with_three_channels_is_refused() {
+        let err = SendPath::new(
+            Box::new(Burst {
+                samples: Vec::new(),
+                rate: OPUS_RATE,
+                channels: 3,
+            }),
+            encoder(),
+            Box::new(NoCanceller),
+            MicPolicy::new(),
+        )
+        .err()
+        .expect("refused");
+        assert!(err.contains("3 channels"), "{err}");
+    }
+
+    #[test]
+    fn the_synthetic_tone_survives_framing_with_its_level() {
+        // The real source, at the product rate: a tone is the one capture whose
+        // level is known, so a framing bug that silenced or scaled it shows up.
+        let mut tone = ToneCapture::a440();
+        let mut p = SendPath::new(
+            Box::new(Burst {
+                samples: {
+                    let mut buf = vec![0.0f32; 4800];
+                    let n = tone.read(&mut buf);
+                    buf.truncate(n);
+                    buf
+                },
+                rate: tone.sample_rate(),
+                channels: tone.channels(),
+            }),
+            encoder(),
+            Box::new(NoCanceller),
+            MicPolicy::new(),
+        )
+        .expect("pipeline");
+        p.drain_capture();
+        assert!(p.mono.len() >= ENCODE_FRAME_SAMPLES);
+        let rms = (p.mono.iter().map(|s| s * s).sum::<f32>() / p.mono.len() as f32).sqrt();
+        assert!(rms > 0.05, "the tone lost its level in framing: rms {rms}");
+    }
+
+    #[test]
+    fn the_default_canceller_is_the_headset_only_one() {
+        let p = pipeline(Vec::new(), 1, MicPolicy::new());
+        assert_eq!(p.canceller_name(), "headset-only");
+    }
+}
