@@ -113,6 +113,12 @@ pub struct App {
     pub copy: Option<(CopyKind, Delay)>,
     /// `Some` only in a budget run; `None` in every normal launch.
     pub probe: Option<Probe>,
+    /// The participant has acknowledged the headphones warning for this meeting.
+    /// In memory only, never written to disk: it is a statement about *this*
+    /// meeting ("I am listening on headphones now"), not a stored preference, so
+    /// a fresh launch — and the next meeting — warns again. It hides the red
+    /// echo-cancellation line the send path shows while a microphone is live.
+    pub headphones_ack: bool,
 }
 
 impl App {
@@ -157,6 +163,7 @@ impl App {
             notice: boot_notice,
             copy: None,
             probe: None,
+            headphones_ack: false,
         };
 
         app.probe = Probe::from_env(process_start, Instant::now());
@@ -317,6 +324,9 @@ impl App {
         self.phase = JoinPhase::Idle;
         self.notice = None;
         self.copy = None;
+        // The acknowledgement is about the meeting just left; the next one warns
+        // again until it is acknowledged again.
+        self.headphones_ack = false;
     }
 
     /// Re-check the deployment after a failed `GET /api/mode`.
@@ -369,6 +379,10 @@ pub enum Message {
     LeaveMeeting,
     /// The dock's microphone control.
     ToggleMic,
+    /// The participant confirmed they are on headphones, hiding the echo warning
+    /// for the rest of this meeting (ADR-0030's headset-only arm, made visible
+    /// rather than assumed).
+    AckHeadphones,
 }
 
 pub fn update(app: &mut App, message: Message) -> Task<Message> {
@@ -440,6 +454,7 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
 
         Message::LeaveMeeting => app.leave_meeting(),
         Message::ToggleMic => toggle_mic(app),
+        Message::AckHeadphones => app.headphones_ack = true,
     }
     Task::none()
 }
@@ -875,6 +890,7 @@ pub(crate) fn test_model(screen: Screen) -> App {
         notice: None,
         copy: None,
         probe: None,
+        headphones_ack: false,
     }
 }
 
@@ -900,6 +916,7 @@ mod tests {
             notice: None,
             copy: None,
             probe: None,
+            headphones_ack: false,
         }
     }
 
@@ -937,6 +954,22 @@ mod tests {
         assert!(
             notice.detail.is_some(),
             "the length sentence carries numbers"
+        );
+    }
+
+    #[test]
+    fn the_headphones_acknowledgement_is_per_meeting() {
+        // ADR-0030's headset-only arm: the warning is visible until the
+        // participant says they are on headphones, and the statement is about
+        // the meeting in progress, not a stored preference.
+        let mut app = app_for_tests();
+        assert!(!app.headphones_ack);
+        let _ = update(&mut app, Message::AckHeadphones);
+        assert!(app.headphones_ack, "the ack must hold for the meeting");
+        let _ = update(&mut app, Message::LeaveMeeting);
+        assert!(
+            !app.headphones_ack,
+            "leaving cleared it, so the next meeting warns again"
         );
     }
 

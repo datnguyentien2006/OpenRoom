@@ -68,10 +68,14 @@ pub fn view<'a>(app: &'a App, tokens: Tokens) -> Element<'a, Message> {
         );
     }
 
-    let body = column![header, stage(tokens, meeting), dock(tokens, lang, meeting)]
-        .spacing(size::S4)
-        .width(Length::Fill)
-        .height(Length::Fill);
+    let body = column![
+        header,
+        stage(tokens, meeting),
+        dock(tokens, lang, meeting, app.headphones_ack)
+    ]
+    .spacing(size::S4)
+    .width(Length::Fill)
+    .height(Length::Fill);
 
     frame(tokens, app, body)
 }
@@ -163,7 +167,12 @@ fn tile_cell<'a>(tokens: Tokens, tile: Tile) -> Element<'a, Message> {
 /// capture will actually do: red and "Unmute" while muted, plain and "Mute"
 /// while sending, and disabled under a strict host mute the participant cannot
 /// clear. The name on the left is the participant's own.
-fn dock<'a>(tokens: Tokens, lang: Lang, meeting: &'a Meeting) -> Element<'a, Message> {
+fn dock<'a>(
+    tokens: Tokens,
+    lang: Lang,
+    meeting: &'a Meeting,
+    headphones_ack: bool,
+) -> Element<'a, Message> {
     let mic = match meeting.mic {
         Some(mic) => {
             let label = if !mic.control_enabled {
@@ -195,11 +204,28 @@ fn dock<'a>(tokens: Tokens, lang: Lang, meeting: &'a Meeting) -> Element<'a, Mes
     // The shipped canceller is `NoCanceller` (M3 Step 3: the measured `Nlms` is a
     // library candidate with no product switch yet), so any live microphone here
     // is un-cancelled audio and open speakers would loop. Present exactly when a
-    // microphone is: a subscribe-only meeting has nothing to warn about.
-    let echo_off = meeting.mic.map(|_| {
-        text(i18n::t(lang, K::RoomEchoOff))
-            .size(12)
-            .color(color(tokens.danger))
+    // microphone is: a subscribe-only meeting has nothing to warn about. The
+    // participant can acknowledge it ("I'm on headphones"), which hides the line
+    // for the rest of this meeting — the warning is a statement about the audio
+    // path, not a script aimed at someone who already listened.
+    let echo_off: Option<Element<'a, Message>> = meeting.mic.and_then(|_| {
+        if headphones_ack {
+            return None;
+        }
+        Some(
+            row![
+                text(i18n::t(lang, K::RoomEchoOff))
+                    .size(12)
+                    .color(color(tokens.danger)),
+                button(text(i18n::t(lang, K::RoomHeadphonesAck)).size(11))
+                    .padding([size::S1, size::S2])
+                    .on_press(Message::AckHeadphones)
+                    .style(move |_, status| style::dock_button(tokens, status, true)),
+            ]
+            .spacing(size::S2)
+            .align_y(Alignment::Center)
+            .into(),
+        )
     });
 
     let controls = row![mic, leave]

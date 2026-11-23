@@ -232,9 +232,13 @@ land (`5741360` + this pass).
 - **Host-mute compliance, both modes.** The room socket's reader parses `ServerMsg`
   in `seat.rs` (`MicSignals`: the room's `mute_mode` and this client's `host_muted`)
   and the media loop folds only a **change** into the publisher's `MicPolicy`, so
-  **strict** holds a host mute until the host releases it and **allow** lets a
+  **strict** holds a host mute until the **host releases it** and **allow** lets a
   self-unmute spend it (`mic.rs`; the loop that folds the change is
-  `crates/zoom-desktop/src/media.rs`). Compliance is **reported**, not just
+  `crates/zoom-desktop/src/media.rs`). The strict release is a real route
+  (`POST /api/rooms/{room_id}/unmute`, the mirror of `/mute`: same permission
+  matrix, both flags cleared, the SFU gate opened because it follows
+  `host_muted`), and the web roster renders it as the row's control, labelled
+  `Unmute {name}` — a strict mute is not a dead end. Compliance is **reported**, not just
   applied: `Seat::outbox().set_mic_muted` sends `ClientMsg::MediaState` on a toggle
   (a channel the reader drains, so the media thread never blocks on the socket),
   because under allow mode the server releases its SFU audio gate for a host-muted
@@ -247,7 +251,11 @@ land (`5741360` + this pass).
   (`NoCanceller`), so the dock carries a red *"echo cancellation off — use
   headphones"* line whenever a microphone is live (`screens/meeting.rs`,
   `i18n.rs` `room.echoOff`). It is the directive's *"or adopt a headset-only mode
-  with a visible warning"* arm, made visible rather than assumed.
+  with a visible warning"* arm, made visible rather than assumed. The participant
+  can acknowledge it (`room.headphonesAck`, *"I'm on headphones"*), which hides the
+  line for the rest of that meeting: the warning is a statement about the audio
+  path, not a script aimed at someone who already listened. The acknowledgement is
+  in memory only and is cleared on leave, so the next meeting warns again.
 - **The smoke gate (a real Chrome).** `web/e2e/native-publish.spec.ts`, opt-in as
   `.\scripts\e2e.ps1 -Native` (`ZR_NATIVE_PUBLISH=1`), starts `zoomd`, a real Chrome
   and the native client publishing the tone (and, with `ZR_SPEECH_WAV`, a local
@@ -275,12 +283,17 @@ land (`5741360` + this pass).
   camera adapters have never opened a device and `camera_mf` has not met MSVC; the
   send path has run end-to-end only on this host's loopback/mirrored venue, so the
   operator's **ear round** (`docs/audio-listening-checklist.md` §3f) is the
-  acceptance for "it sounds right", not the tests. The host-mute report is covered
-  from both sides but not **together**: the client's message is unit-tested
-  (`seat.rs`) and the server's allow-mode release by a real one
-  (`zoom-http/tests/smoke.rs::an_allow_mode_room_lets_the_guest_take_their_mic_back`),
-  while no automated test drives the client's socket against a real `zoomd` and a
-  host mute — that is a manual step on the ear round (join, have the host mute you,
-  unmute yourself, be heard again). The ear round's own file output
+  acceptance for "it sounds right", not the tests. The host-mute rules are covered
+  on both sides but not **together**: the client's message is unit-tested
+  (`seat.rs`), the server's allow-mode self-unmute and the host's strict release by
+  real ones
+  (`zoom-http/tests/smoke.rs::an_allow_mode_room_lets_the_guest_take_their_mic_back`,
+  `zoom-http/tests/smoke.rs::a_strict_room_and_the_host_release_route_let_the_guest_speak_again`),
+  and the web path by `web/e2e/moderation.spec.ts` (mute, self-unmute, and the host
+  release) — but no automated test drives the **client's socket** against a real
+  `zoomd` and a host mute, and the e2e specs need the mirrored/LAN venue the operator
+  reverted, so the ear round's manual step stands: join, have the host mute you,
+  unmute yourself (allow) or be released (strict), and be heard again. The ear round's
+  own file output
   lands outside the repo (`ZR_RECORD_DIR=/tmp/zr-ear-send`) and leaves nothing
   running.

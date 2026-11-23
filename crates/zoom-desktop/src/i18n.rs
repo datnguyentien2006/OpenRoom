@@ -149,6 +149,9 @@ keys! {
     // The visible warning the directive requires beside a headset-only mode: this
     // client sends no echo-cancelled audio, so speakers would loop.
     RoomEchoOff => "room.echoOff",
+    // The acknowledgement that hides the warning for this meeting: someone who
+    // really is on headphones should not have a red line in their dock forever.
+    RoomHeadphonesAck => "room.headphonesAck",
     GridTitle => "grid.title",
     GridNote => "grid.note",
     GridLiveTitle => "grid.live.title",
@@ -285,6 +288,7 @@ const EN: &[(&str, &str)] = &[
     ("room.micUnmute", "Unmute"),
     ("room.micHostMuted", "Muted by host"),
     ("room.echoOff", "Echo cancellation off — use headphones"),
+    ("room.headphonesAck", "I'm on headphones"),
     ("grid.title", "25 tiles, synthetic frames"),
     (
         "grid.note",
@@ -426,6 +430,7 @@ const VI: &[(&str, &str)] = &[
     ("room.micUnmute", "Bật micrô"),
     ("room.micHostMuted", "Chủ trì đã tắt micrô"),
     ("room.echoOff", "Chưa khử tiếng vọng — hãy dùng tai nghe"),
+    ("room.headphonesAck", "Tôi đang dùng tai nghe"),
     ("grid.title", "25 ô, khung hình tổng hợp"),
     (
         "grid.note",

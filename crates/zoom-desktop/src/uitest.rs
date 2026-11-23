@@ -180,6 +180,56 @@ fn the_dock_shows_the_microphone_the_publisher_reports() {
 }
 
 #[test]
+fn acknowledging_headphones_hides_the_echo_warning() {
+    // The directive's visible warning is a statement about the audio path, not a
+    // script: a participant who confirms they are on headphones stops seeing it
+    // for the rest of this meeting (and only this meeting).
+    let mut app = app::test_model(Screen::Meeting);
+    app.meeting = Some(Meeting {
+        grid: Grid::new(30),
+        fps: 30,
+        name: "An".into(),
+        live: None,
+        mic: Some(crate::media::MicReply {
+            sending: true,
+            control_enabled: true,
+        }),
+        stats: None,
+        render: Default::default(),
+    });
+
+    // Un-acked: the warning and its acknowledgement are both on the dock.
+    {
+        let mut ui = simulator(app::view(&app));
+        assert!(
+            ui.find(i18n::t(Lang::Vi, K::RoomEchoOff)).is_ok(),
+            "a live microphone did not carry the echo warning"
+        );
+        assert!(
+            ui.find(i18n::t(Lang::Vi, K::RoomHeadphonesAck)).is_ok(),
+            "the warning offered no way to acknowledge it"
+        );
+    }
+
+    // Acknowledged: both are gone. The mic control stays — only the warning is
+    // dismissed.
+    app.headphones_ack = true;
+    let mut ui = simulator(app::view(&app));
+    assert!(
+        ui.find(i18n::t(Lang::Vi, K::RoomEchoOff)).is_err(),
+        "the warning survived the acknowledgement"
+    );
+    assert!(
+        ui.find(i18n::t(Lang::Vi, K::RoomHeadphonesAck)).is_err(),
+        "the acknowledgement button survived the acknowledgement"
+    );
+    assert!(
+        ui.find(i18n::t(Lang::Vi, K::RoomMicMute)).is_ok(),
+        "acknowledging headphones must not remove the mic control"
+    );
+}
+
+#[test]
 fn a_rendered_screen_is_deterministic_and_theme_sensitive() {
     // Two renders of one view must agree byte for byte, and the dark theme must
     // not — that is what proves the renderer is painting our tokens rather than

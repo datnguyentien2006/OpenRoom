@@ -179,7 +179,10 @@ detector (`crates/zoom-client-media/src/aec.rs`). It is an *experimental* cancel
 available in the library — [`SendPath`] takes any canceller — but **the shipped
 client wires `NoCanceller` and exposes no switch**, so "opt-in" describes the API,
 not something a participant can select: the default stays headset-only and the
-meeting dock carries a visible "echo cancellation off — use headphones" warning.**
+meeting dock carries a visible "echo cancellation off — use headphones" warning.
+That warning is dismissible for the meeting (an *I'm on headphones* acknowledgement
+beside it), so it does not nag a participant who has already complied — the
+acknowledgement is per-meeting and stored nowhere.**
 No system package is added — the directive's *"builds without sudo"* is met by
 construction — so **`webrtc-audio-processing` (AEC3) is not taken.**
 

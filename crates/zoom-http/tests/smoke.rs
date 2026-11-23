@@ -900,6 +900,85 @@ async fn an_allow_mode_room_lets_the_guest_take_their_mic_back() {
 }
 
 #[tokio::test]
+async fn a_strict_room_and_the_host_release_route_let_the_guest_speak_again() {
+    // ADR-0018 names two ways out of a strict host mute: leave, or the host
+    // releases it. The release is a real route (`POST /unmute`) precisely so a
+    // strict room is not a dead end. This is that route's server-side proof:
+    // the guest's own open-mic claim cannot clear a strict mute, the host's
+    // release clears both flags for every window, and the route keeps `mute`'s
+    // permission matrix (a guest may not release anyone).
+    let server = spawn_server().await;
+    let base = &server.base;
+    let host = create_room(&server, "sealed", "hostuser", "", Some("strict")).await;
+    let ws_url = format!("{}/api/rooms/sealed/ws", base.replace("http", "ws"));
+
+    let mut host_ws = connect_ws(&ws_url, &host.token).await.unwrap();
+    assert_eq!(next_json(&mut host_ws).await["mute_mode"], "strict");
+
+    let guest = join_room(base, "sealed", "guestuser", "", None).await;
+    let mut guest_ws = connect_ws(&ws_url, &guest.token).await.unwrap();
+    assert_eq!(next_json(&mut guest_ws).await["you"]["host_muted"], false);
+    let _ = next_json(&mut host_ws).await; // peer_joined
+
+    // The host mutes: down, and marked the host's.
+    let muted = client()
+        .post(format!("{base}/api/rooms/sealed/mute"))
+        .header("authorization", host.auth())
+        .json(&json!({ "participant_id": guest.participant_id }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(muted.status(), 200);
+    let frame = next_of_type(&mut guest_ws, "media_state").await;
+    assert_eq!(frame["mic_muted"], true);
+    assert_eq!(frame["host_muted"], true);
+    let _ = next_of_type(&mut host_ws, "media_state").await;
+
+    // Strict: the guest's own open-mic claim does not clear it.
+    guest_ws
+        .send(Message::text(
+            json!({ "type": "media_state", "mic_muted": false, "camera_off": false }).to_string(),
+        ))
+        .await
+        .unwrap();
+    let frame = next_of_type(&mut guest_ws, "media_state").await;
+    assert_eq!(
+        frame["host_muted"], true,
+        "strict holds the host mute against a self-unmute"
+    );
+    let _ = next_of_type(&mut host_ws, "media_state").await;
+
+    // The host releases it. Both flags clear, and every window hears the room's
+    // truth — the SFU gate (which follows host_muted) opens with the frame.
+    let released = client()
+        .post(format!("{base}/api/rooms/sealed/unmute"))
+        .header("authorization", host.auth())
+        .json(&json!({ "participant_id": guest.participant_id }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(released.status(), 200);
+    let frame = next_of_type(&mut guest_ws, "media_state").await;
+    assert_eq!(frame["mic_muted"], false, "the release raised the mic flag");
+    assert_eq!(frame["host_muted"], false, "and cleared the host's");
+    let frame = next_of_type(&mut host_ws, "media_state").await;
+    assert_eq!(frame["mic_muted"], false);
+    assert_eq!(frame["host_muted"], false);
+
+    // A guest may not release anyone's mic: the route reuses `mute`'s matrix.
+    let refused = client()
+        .post(format!("{base}/api/rooms/sealed/unmute"))
+        .header("authorization", guest.auth())
+        .json(&json!({ "participant_id": host.participant_id }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), 403);
+
+    server.shutdown.send(()).unwrap();
+}
+
+#[tokio::test]
 async fn a_passcode_room_admits_by_password_and_refuses_the_wrong_one() {
     let server = spawn_server().await;
     let base = &server.base;

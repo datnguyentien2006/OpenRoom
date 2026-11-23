@@ -767,6 +767,33 @@ impl Room {
         Ok(())
     }
 
+    /// Release a host mute (ADR-0018: "the host releases it"). The host's mute
+    /// is the only thing a strict room holds against a self-unmute, so this is
+    /// what lets a strict-mode participant speak again without leaving the
+    /// meeting. It clears both flags: the roster reports the mic up and the
+    /// media-plane gate (which follows `host_muted`) opens with it.
+    ///
+    /// Like [`mute`](Self::mute) it is a moderation action, so it uses the same
+    /// permission matrix and the same "no action on an ended room" rule. The one
+    /// state it does not carry is the participant's *own* self-mute choice — the
+    /// roster keeps a single `mic_muted` flag, so after a host mute there is no
+    /// separate bit to restore. The participant's client still tracks its own
+    /// choice and that wins locally; the room's flag is the host's release.
+    pub fn unmute(&mut self, by: &TokenHash, target: &ParticipantId) -> Result<(), RoomError> {
+        if self.state == RoomState::Ended {
+            return Err(RoomError::RoomEnded);
+        }
+        self.may_moderate(by, target, "unmute")?;
+        let p = self
+            .participants
+            .iter_mut()
+            .find(|p| &p.id == target)
+            .expect("may_moderate proved the target exists");
+        p.media.mic_muted = false;
+        p.host_muted = false;
+        Ok(())
+    }
+
     /// Remove another participant from the room. The seat ends and the person
     /// is tombstoned: rejoin is refused until the host allows them back
     /// (ADR-0017). The tombstone keeps the seat's public id (what allow-back
@@ -1569,6 +1596,56 @@ mod tests {
         let p = r.participant(&pid("guest")).unwrap();
         assert!(!p.host_muted);
         assert!(!p.media.mic_muted);
+    }
+
+    #[test]
+    fn the_host_can_release_a_mute_and_the_permission_matrix_still_applies() {
+        // ADR-0018 names "the host releases it" as the way a strict mute ends;
+        // this is that release. It clears the mic flag and the host flag, so the
+        // roster says up and the media-plane gate (which follows `host_muted`)
+        // opens with it.
+        let mut r = create("r1", "host", None, &limits(10), MuteMode::Strict, 100);
+        join(&mut r, "guest", 102).unwrap();
+        join(&mut r, "guest2", 103).unwrap();
+        r.mute(&hash("host"), &pid("guest")).unwrap();
+        assert!(r.participant(&pid("guest")).unwrap().host_muted);
+
+        r.unmute(&hash("host"), &pid("guest")).unwrap();
+        let p = r.participant(&pid("guest")).unwrap();
+        assert!(!p.host_muted, "the host's mute was not released");
+        assert!(
+            !p.media.mic_muted,
+            "the mic flag stayed down after a release"
+        );
+        // Now the guest's own state is theirs again, even in strict mode.
+        r.set_media_state(
+            &hash("guest"),
+            MediaState {
+                mic_muted: true,
+                camera_off: false,
+            },
+        )
+        .unwrap();
+        assert!(r.participant(&pid("guest")).unwrap().media.mic_muted);
+
+        // The matrix is the same one `mute` uses: a guest may not release, and a
+        // co-host may act on a guest but not on the host.
+        r.mute(&hash("host"), &pid("guest2")).unwrap();
+        assert_eq!(
+            r.unmute(&hash("guest"), &pid("guest2")),
+            Err(RoomError::NotPermitted { action: "unmute" })
+        );
+        assert_eq!(
+            r.unmute(&hash("guest"), &pid("host")),
+            Err(RoomError::NotPermitted { action: "unmute" })
+        );
+
+        // An ended room refuses the action, like every other moderation call.
+        r.end(&hash("host")).unwrap();
+        assert_eq!(
+            r.unmute(&hash("host"), &pid("guest2")),
+            Err(RoomError::RoomEnded)
+        );
     }
 
     #[test]

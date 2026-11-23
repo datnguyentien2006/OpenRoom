@@ -134,6 +134,12 @@ pub enum RoomEvent {
         room_id: String,
         participant: ParticipantId,
     },
+    /// The host released a mute (ADR-0018). The participant's mic flag is up and
+    /// the SFU audio gate is open again.
+    Unmuted {
+        room_id: String,
+        participant: ParticipantId,
+    },
     Removed {
         room_id: String,
         participant: ParticipantId,
@@ -950,6 +956,27 @@ impl RoomService {
         room.mute(&hash, target)?;
         self.persist(&rooms)?;
         Ok(RoomEvent::Muted {
+            room_id: room_id.to_string(),
+            participant: target.clone(),
+        })
+    }
+
+    /// Release a host mute (ADR-0018). Mirrors [`mute`](Self::mute): same
+    /// permission matrix, same "room must exist" rule, the opposite effect.
+    pub fn unmute(
+        &self,
+        room_id: &str,
+        by: &ParticipantToken,
+        target: &ParticipantId,
+    ) -> Result<RoomEvent, RoomServiceError> {
+        let hash = by.hash();
+        let mut rooms = self.rooms.lock().unwrap();
+        let Some(room) = rooms.get_mut(room_id) else {
+            return Err(RoomServiceError::NoSuchRoom);
+        };
+        room.unmute(&hash, target)?;
+        self.persist(&rooms)?;
+        Ok(RoomEvent::Unmuted {
             room_id: room_id.to_string(),
             participant: target.clone(),
         })
@@ -2327,6 +2354,15 @@ mod tests {
         assert_eq!(
             s.mute(id, &room.token, &guest).unwrap(),
             RoomEvent::Muted {
+                room_id: id.to_string(),
+                participant: guest.clone()
+            }
+        );
+        // The release is a moderation action too, and its event names the same
+        // participant with the opposite meaning (ADR-0018).
+        assert_eq!(
+            s.unmute(id, &room.token, &guest).unwrap(),
+            RoomEvent::Unmuted {
                 room_id: id.to_string(),
                 participant: guest.clone()
             }
