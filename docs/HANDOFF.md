@@ -115,6 +115,27 @@ work was applied on this machine, its automated mirrored/LAN/TLS gates are
      the device run is `docs/desktop-manual-checklist.md` §1, which now carries
      the exact command (`examples/camera_probe.rs`) and the two known limits.
 
+7. **M3 Step 3 — done, `181ae16` + `a706073`.** The echo canceller, decided by
+   measurement and recorded in ADR-0030 §"Decision — echo cancellation". A
+   pure-Rust NLMS (`crates/zoom-client-media/src/aec.rs`) with a fast-attack
+   double-talk detector over the residual floor and a 100 ms hangover **clears
+   the directive's bar**: across 50–200 ms, **ERLE 29–33 dB / preservation 27–31
+   dB** at noise sd 0.002 and **21–24 / 21–24** at sd 0.005, with the headset-only
+   control at 0.0 dB (receipt:
+   [`perf/raw/m3-aec-2026-11-23.txt`](perf/raw/m3-aec-2026-11-23.txt); reproduce
+   with `cargo run -p zoom-client-media --example aec_measure`). The headset-only
+   `NoCanceller` stays the default and the explicit "off".
+   - **No package is requested.** The pure-Rust candidate won, so the Step 1
+     conditional apt output (`libwebrtc-audio-processing-dev`, or the autotools
+     chain + `libclang-dev`) is **not** taken — the operator is asked for nothing.
+   - **UNVERIFIED:** the bar is on a *synthetic* path, not a real acoustic loop,
+     and WSLg's ~1 s output buffer cannot represent one. Device behaviour is
+     `docs/desktop-manual-checklist.md` §3 (rows 9–11), and it needs the send path
+     to carry the canceller (next step).
+   - A `style(m3)` commit `f8af30c` rustfmt's the camera supervisor: `main`'s
+     `gate fmt` was red under the current rustfmt (import order only, no
+     behaviour).
+
 ## What changed in this pass (LAN)
 
 - `http.advertise` accepts one address **or a list** (`zoomd` / `zoom-media`
@@ -159,10 +180,11 @@ work was applied on this machine, its automated mirrored/LAN/TLS gates are
    3.7×** claim above. *(The audio item is otherwise closed by decision: the
    default stays; `PULSE_LATENCY_MSEC=60` + `ZR_AUDIO_JITTER=mean` is the optional
    low-latency profile.)*
-5. **M3 — GO (operator, 2026-11-23); Steps 1 and 2 are done.** Next is Step 3:
-   echo cancellation **by measurement** on a synthetic echo path (50–200 ms
-   delay, gain, noise; ERLE ≥ 20 dB with no near-end damage), else the
-   headset-only mode with a visible warning — ADR-0030 gets the amendment. That
-   measurement is also what decides whether `libwebrtc-audio-processing-dev` (or
-   the autotools chain + `libclang-dev`) is ever asked of the operator; nothing
-   installs it. Do not start M4.
+5. **M3 — GO (operator, 2026-11-23); Steps 1–3 are done.** Next is **Step 4**:
+   build the send path around these pieces — simulcast q/h, keyframe on PLI
+   (rate-limited), bitrate from config, mic mute / camera off, host-mute
+   compliance, leave/rejoin — with the adopted `Nlms` canceller fed the receive
+   path's measured `mouth_to_ear_ms`; then the SFU gate (a real Chrome receives
+   the native client's video and audio, both rids, a rid switch after a PLI) and
+   the encode-cost / governor measurement. The cancelled-package question is
+   settled (no package). **Do not start M4.**
