@@ -6,7 +6,8 @@ and pushed unless a line says otherwise. **Do not start M3.**
 ## Where the project is
 
 Phase 1 is closed enough to prepare M3, and the LAN/phone work is *applied on
-this machine but not yet trialled*. Four things are in flight, in this order:
+this machine and its host-browser gate passes*; the phone itself has not been
+tried. Four things are in flight, in this order:
 
 1. **LAN preparation (done in the repo; applied on this machine 2026-11-23).**
    Option A of [`network/second-device.md`](network/second-device.md): WSL
@@ -27,17 +28,29 @@ this machine but not yet trialled*. Four things are in flight, in this order:
      first), including the phone side (Android Chrome flag, iOS `rootCA.pem`).
    - **Applied on this machine (observed 2026-11-23):** `lan-setup.ps1` was run
      (Wi-Fi on Private at `172.20.10.3/28`): `.wslconfig` carries
-     `networkingMode=mirrored`, both firewall stores hold `ZoomRS-LAN-Tcp-8443`
-     and `ZoomRS-LAN-Udp-7000`, and `zoomd.local.toml` advertises
-     `172.20.10.3:7000`. The trial protocol below has **not** been run.
-   - **Gap found running the gates (2026-11-23):** mirrored mode alone is not
-     enough for a browser **on this machine**. Without `hostAddressLoopback=true`
+     `networkingMode=mirrored` and `hostAddressLoopback=true`, both firewall
+     stores hold `ZoomRS-LAN-Tcp-8443` and `ZoomRS-LAN-Udp-7000`, and
+     `zoomd.local.toml` advertises `172.20.10.3:7000`.
+   - **Gap 1, fixed — `hostAddressLoopback` (2026-11-23).** Mirrored mode alone is
+     not enough for a browser **on this machine**. Without `hostAddressLoopback=true`
      (under `[experimental]`) WSL treats the host's own LAN address as local
      (`ip route get <lan>` -> `local ... dev lo`), so the SFU's media replies
      never leave WSL: `datagrams_in` stays 0, ICE stalls in `checking`, and every
-     media spec times out a minute later pointing at the wrong layer. The key is
-     added to `lan-setup.ps1` and `e2e.ps1` now fails fast naming it, so
-     **re-run `lan-setup.ps1` (elevated) + `wsl --shutdown`** before the trial.
+     media spec times out a minute later pointing at the wrong layer.
+     `lan-setup.ps1` now writes the key and `e2e.ps1` fails fast naming it
+     (`ddc195a`, `1441550`).
+   - **Gap 2, fixed — the publisher raced the seat (2026-11-23).** Under mirrored
+     mode the WS handshake is slow enough (~300 ms) that `enterRoom`'s
+     `media.publish` sent its offer *before* the socket attached. The server seats
+     a credential only in `ws_handler`'s `attach`, so the second joiner's pub
+     offer was refused `403 "not a member of this room"` and never retried: that
+     person saw only themselves, and the host had nothing to subscribe to. The
+     publisher now starts on `onOpen` (which *is* the seat), and
+     `web/e2e/helpers.ts`'s `pidOf` waits for the eventually-consistent roster
+     instead of reading once.
+   - **Gate result:** `.\scripts\e2e.ps1` under mirrored mode is **30 passed, 6
+     skipped, 0 failed** (57.1 s) — the pre-mirrored baseline, with `room.spec`
+     now proving both sides encode *and* decode the other's video.
 
 2. **Audio crackle (Part 2) — done, committed.** The receive path's click round
    shipped in five commits: `9e6b98b` (record every stage plus an offline
@@ -87,11 +100,13 @@ this machine but not yet trialled*. Four things are in flight, in this order:
 
 ## Next actions
 
-1. Operator: switch the Wi-Fi to Private, run `lan-setup.ps1`, `dev-cert.ps1`,
-   `wsl --shutdown`, `lan-verify.ps1`; send **"LAN applied"**.
-2. Then run the trial protocol: gates under mirrored mode (`e2e plain`,
-   `-Audio -Repeat 3`, `-Drill -Repeat 3`, `-Tls`, `-Lan`, the self-skipped
-   specs, one native-client meeting), then `docs/phone-test-checklist.md`.
+1. **Done — the operator's "LAN applied".** `lan-setup.ps1` (with
+   `hostAddressLoopback`), `dev-cert.ps1`, `wsl --shutdown` and `lan-verify.ps1`
+   have been run; the LAN trial is in progress.
+2. Run the rest of the trial protocol: gates under mirrored mode (`e2e plain`
+   **passes: 30 passed, 6 skipped, 0 failed**, plus `-Audio -Repeat 3`,
+   `-Drill -Repeat 3`, `-Tls`, `-Lan`, the self-skipped specs, one native-client
+   meeting), then `docs/phone-test-checklist.md`.
 3. Operator: the live-mic ear round in `docs/audio-listening-checklist.md` (the
    record-mode section, `ZR_RECORD=1`) — this is what settles the **UNPROVEN
    3.7×** claim above.

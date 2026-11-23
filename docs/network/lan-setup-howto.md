@@ -6,8 +6,9 @@ machine's own LAN address — HTTPS/WSS on **8443** and the SFU's media on
 **UDP 7000**. `-AllowPlainHttp` adds plain HTTP on **8080** for the Android
 quick path, which is opt-in because it carries the passcode in clear text.
 
-Everything here is a script you run. Nothing is applied for you, and nothing in
-this document has been run against your machine yet.
+Everything here is a script you run. The elevated steps **have been applied on
+this machine** (2026-11-23 — see [`second-device.md`](second-device.md)), so the
+commands below are the record of what was run and the way to re-run or undo it.
 
 > **Read this first.** The dev server is **anonymous**: anyone who can reach it
 > can create rooms. The rules below are limited to your **local subnet** and the

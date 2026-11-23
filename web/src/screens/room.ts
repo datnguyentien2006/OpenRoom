@@ -139,7 +139,15 @@ export async function enterRoom(id: string): Promise<void> {
   showView("view-room");
 
   signal.connect(id, held.token, {
-    onOpen: () => setConn("connected"),
+    onOpen: () => {
+      setConn("connected");
+      // The socket opening *is* the seat: the server redeems the join
+      // credential in `ws_handler` before it completes the upgrade, so an offer
+      // sent from here can never outrun the seat. Publishing straight from
+      // `enterRoom` did, and a 403 there was silent — the person saw themselves
+      // and nobody else ever saw them.
+      void media.publish(id).catch((error) => setRoomError((error as Error).message));
+    },
     onClose: () => {
       if (!room) return;
       setConn("closed");
@@ -175,12 +183,6 @@ export async function enterRoom(id: string): Promise<void> {
   paintMicCam();
   paintFlags();
   paintLayout();
-
-  try {
-    await media.publish(id);
-  } catch (error) {
-    setRoomError((error as Error).message);
-  }
 }
 
 async function onServer(msg: signal.ServerMsg): Promise<void> {
