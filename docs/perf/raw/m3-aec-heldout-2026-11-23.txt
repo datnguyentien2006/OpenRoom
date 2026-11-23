@@ -1,0 +1,69 @@
+# M3 echo-canceller HELD-OUT robustness set (2026-11-23)
+# host: WSL2 Ubuntu-24.04 (16 cpus); rustc 1.100.0 (0ef1bc386 2026-11-09)
+# command: cargo run --release -p zoom-client-media --example aec_heldout
+# purpose: the pile the canceller was NOT tuned on, written once. Cases: a delay
+#   jump +/-50 ms; +/-100 ppm clock drift; 128 ms and 200 ms tails (at 32 taps and
+#   at matched taps); a soft-clipping nonlinearity; a gain change; a far-end-silence
+#   gap; near-end only; and double-talk at 0/-6/-12 dB. Each case aligns the
+#   canceller to the TRUE delay at t=0, so the numbers isolate the canceller (the
+#   estimator's tracking is tested separately, in src/aec.rs unit tests).
+# bar: ERLE >= 20 dB AND near-end preservation >= 20 dB.
+# finding: the frozen Nlms clears the bar on the control, near-end-only and the
+#   0 dB double-talk, and FAILS every perturbation. Findings, not hidden.
+
+AEC held-out robustness set — bar ERLE >= 20 dB and preservation >= 20 dB
+Nlms frozen params: taps=32 mu=0.1 dt_ratio=9; aligned to true t=0 delay
+
+case                                          ERLE dB    preserve dB verdict
+----------------------------------------------------------------------------
+control 60 ms, 6-tap, noise 0.002                32.0           22.2   PASS
+delay jump +50 ms (110->160)                     -2.8          -12.6   FAIL
+delay jump -50 ms (160->110)                     -3.1          -12.6   FAIL
+clock drift +100 ppm                             -2.8          -12.3   FAIL
+clock drift -100 ppm                             -2.1          -11.6   FAIL
+tail 128 ms @ 32 taps                            -0.8          -45.1   FAIL
+tail 128 ms @ 6144 taps                          35.2           -8.9   FAIL
+tail 200 ms @ 32 taps                            -0.6          -45.0   FAIL
+tail 200 ms @ 9600 taps                          28.6          -14.2   FAIL
+soft clip k=3 in the echo path                   25.0           16.3   FAIL
+gain change 0.5 -> 1.0 at 1.5 s                   6.9           -9.2   FAIL
+far-end silence 1.0-1.8 s                        28.5           19.4   FAIL
+near-end only (far end silent)                    n/a           22.2   PASS
+double-talk +0 dB near vs control                29.7           20.1   PASS
+double-talk -6 dB near vs control                29.7           14.1   FAIL
+double-talk -12 dB near vs control               29.7            8.1   FAIL
+headset-only control                              0.0           -9.1 control
+
+notes:
+  control 60 ms, 6-tap, noise 0.002          the bar was cleared here; a regression shows first
+  delay jump +50 ms (110->160)               filter fixed at 110 ms; echo moves to 160 ms at 3 s
+  delay jump -50 ms (160->110)               filter fixed at 160 ms; echo moves to 110 ms at 3 s
+  clock drift +100 ppm                       2.0 ms of walk over 20 s; filter fixed at 60 ms
+  clock drift -100 ppm                       -2.0 ms of walk over 20 s; filter fixed at 60 ms
+  tail 128 ms @ 32 taps                      the frozen 32-tap config
+  tail 128 ms @ 6144 taps                    taps widened to the tail (128 ms)
+  tail 200 ms @ 32 taps                      the frozen 32-tap config
+  tail 200 ms @ 9600 taps                    taps widened to the tail (200 ms)
+  soft clip k=3 in the echo path             a linear filter cannot model the harmonics
+  gain change 0.5 -> 1.0 at 1.5 s            +6 dB; NLMS re-adapts the gain
+  far-end silence 1.0-1.8 s                  ERLE scored after the gap; the gap itself must not inject energy
+  near-end only (far end silent)             ERLE is N/A (no echo); preservation is the metric
+  double-talk +0 dB near vs control          preservation over the double-talk window
+  double-talk -6 dB near vs control          preservation over the double-talk window
+  double-talk -12 dB near vs control         preservation over the double-talk window
+  headset-only control                       removes nothing, by construction (~0 dB ERLE)
+
+cases that FAIL the bar (13):
+  - delay jump +50 ms (110->160)
+  - delay jump -50 ms (160->110)
+  - clock drift +100 ppm
+  - clock drift -100 ppm
+  - tail 128 ms @ 32 taps
+  - tail 128 ms @ 6144 taps
+  - tail 200 ms @ 32 taps
+  - tail 200 ms @ 9600 taps
+  - soft clip k=3 in the echo path
+  - gain change 0.5 -> 1.0 at 1.5 s
+  - far-end silence 1.0-1.8 s
+  - double-talk -6 dB near vs control
+  - double-talk -12 dB near vs control
