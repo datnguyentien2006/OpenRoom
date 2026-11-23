@@ -97,18 +97,33 @@ need cmake, a vendored OpenSSL, or `aws-lc`.
 
 ## 4. `unsafe` in our own code
 
-Zero — measured across all nine crates, including the desktop client's.
+**44 occurrences, in four files, all in `zoom-client-media`** — measured:
 
 ```
-$ grep -rn '\bunsafe\b' crates --include='*.rs' | wc -l
-0
+$ grep -rl 'unsafe' crates --include='*.rs' | while read -r f; do
+    echo "$(grep -o 'unsafe' "$f" | wc -l) $f"; done | sort -rn
+27 crates/zoom-client-media/src/camera_mf.rs
+ 9 crates/zoom-client-media/src/camera_v4l.rs
+ 4 crates/zoom-client-media/src/record.rs
+ 4 crates/zoom-client-media/src/device.rs
 ```
 
-There is no `unsafe` block, no `unsafe fn`, no `unsafe impl`, and no
-`#[allow(unsafe_code)]` to hide one. The crates do not declare
-`#![forbid(unsafe_code)]` either — the absence is measured, not enforced by an
-attribute. (The `libc` and `ring` dependencies use `unsafe` internally, as any
-FFI must; that is §3, not this section.)
+Nothing else in the tree contains the keyword, and no crate declares
+`#![forbid(unsafe_code)]`, so the boundary is held by measurement, not by an
+attribute. The occurrences come in a small number of shapes, and each rests on
+one stated invariant:
+
+| File | # | What it is | The invariant it relies on |
+|---|---:|---|---|
+| `camera_v4l.rs` | 9 | the V4L2 UAPI calls: `open`, `close`, `ioctl`, `mmap`, `munmap`, a `zeroed` POD, the `m.offset` union read, and `from_raw_parts` over a mapped buffer | the `fd` is valid and balanced by `close`; every `ioctl` `arg` points at a `#[repr(C)]` struct whose size is **asserted** against `<linux/videodev2.h>`, so the request number encodes that same size; a mapped slice is used only while the buffer is mapped and the mapping is freed exactly once |
+| `camera_mf.rs` | 27 | the Media Foundation / COM surface: `CoInitializeEx`/`CoUninitialize`, `MFStartup`/`MFShutdown`, device enumeration, and a sample's `Lock`ed bytes | the COM apartment and the MF session are balanced by RAII guards; device pointers from `MFEnumDeviceSources` are released with `CoTaskMemFree`; the `from_raw_parts` slice lives only between `Lock` and `Unlock`; attributes are typed before they are set |
+| `device.rs` | 4 | the lock-free SPSC `Ring` the audio callback shares: `UnsafeCell<f32>` slots and its `unsafe impl Sync` | one producer (the mixer thread) and one consumer (the device callback) own opposite ends; the head/tail indices are atomic, so a slot is never written and read at the same time |
+| `record.rs` | 4 | the same ring shape for the recording taps (`UnsafeCell<T>`, `unsafe impl Send`/`Sync`) | the identical SPSC argument, with `T: Send` bounding what may be shared |
+
+The two camera files are the Step-2 additions (`camera_v4l` 9, `camera_mf` 27);
+`device.rs` and `record.rs` predate them (M2). The `libc`, `ring` and `windows`
+dependencies use `unsafe` internally, as any FFI must; that is §3, not this
+section.
 
 ## 5. Node and TypeScript live in two places
 

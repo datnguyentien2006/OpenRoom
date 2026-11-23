@@ -110,9 +110,10 @@ work was applied on this machine, its automated mirrored/LAN/TLS gates are
      (a header projection, no `bindgen`); MF is part of Windows, so nothing is
      installed or shipped.
    - **Neither has opened a device.** They are compile-checked by
-     `scripts/gate.sh camera` (and a `windows.yml` step for real MSVC), and the
-     device run is `docs/desktop-manual-checklist.md` §1, which now carries the
-     exact command (`examples/camera_probe.rs`) and the two known limits.
+     `scripts/gate.sh camera` (and a `windows.yml` step that enables `camera-mf`,
+     prepared but **never run** — so MSVC has not yet met either adapter), and
+     the device run is `docs/desktop-manual-checklist.md` §1, which now carries
+     the exact command (`examples/camera_probe.rs`) and the two known limits.
 
 ## What changed in this pass (LAN)
 

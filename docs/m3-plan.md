@@ -138,9 +138,11 @@ apartment, enumerates capture devices, activates one, and drives an
 `IMFSourceReader` asking for `YUY2` then `NV12`. The `windows` 0.62 crate is a
 projection of the SDK headers, not a binding generator: no `bindgen`, no
 `libclang`, and MF is part of Windows. It is checked on this host against
-`x86_64-pc-windows-gnu`, and — the stronger check — against real MSVC and the
-real SDK headers by a new `windows.yml` step that enables `camera-mf`, which no
-other step does.
+`x86_64-pc-windows-gnu`. A new `windows.yml` step enables `camera-mf` — which no
+other step does — so a dispatch against a real MSVC toolchain and the real SDK
+headers *can* meet this adapter; but that workflow is **dispatch-only and has
+never run**, so **this adapter has not met MSVC**. How to read that run is in
+`docs/desktop-manual-checklist.md` §4.
 
 **Both are `cfg`-gated and default-off** (`camera-v4l`, `camera-mf`), so the
 default build's dependency graph is unchanged and neither appears in `ldd`. The
