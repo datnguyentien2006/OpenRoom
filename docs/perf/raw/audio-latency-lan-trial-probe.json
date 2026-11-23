@@ -1,0 +1,190 @@
+{
+  "commit": "latency-lan-trial",
+  "cpu_pct": {
+    "meeting": 58.01
+  },
+  "cpu_threads": {
+    "other_pct": 0.04,
+    "threads": [
+      {
+        "name": "llvmpipe",
+        "pct": 48.67,
+        "threads": 16
+      },
+      {
+        "name": "main",
+        "pct": 3.88,
+        "threads": 1
+      },
+      {
+        "name": "zoom-desktop",
+        "pct": 2.24,
+        "threads": 33
+      },
+      {
+        "name": "zr-media",
+        "pct": 2.21,
+        "threads": 1
+      },
+      {
+        "name": "threaded-ml",
+        "pct": 0.37,
+        "threads": 1
+      },
+      {
+        "name": "cpal_alsa_out",
+        "pct": 0.27,
+        "threads": 1
+      },
+      {
+        "name": "smithay-clipboa",
+        "pct": 0.16,
+        "threads": 1
+      },
+      {
+        "name": "zr-tick-1",
+        "pct": 0.1,
+        "threads": 1
+      },
+      {
+        "name": "zr-probe",
+        "pct": 0.05,
+        "threads": 1
+      },
+      {
+        "name": "zr-room",
+        "pct": 0.01,
+        "threads": 1
+      },
+      {
+        "name": "zoom-de:disk$0",
+        "pct": 0.0,
+        "threads": 1
+      },
+      {
+        "name": "zr-net",
+        "pct": 0.0,
+        "threads": 1
+      }
+    ],
+    "window_s": 600.0
+  },
+  "frames": {
+    "count": 18019,
+    "over_budget": 0.01,
+    "p95_ms": 1.87,
+    "window_s": 600.0
+  },
+  "machine": "wsl2-audio-device",
+  "media": {
+    "audio": {
+      "device_dropped_frames": 0,
+      "device_errors": 0,
+      "device_queued_frames": 1472,
+      "device_underruns": 49,
+      "pacer": {
+        "blocks": 30007,
+        "capped": 0,
+        "catchups": 387,
+        "resyncs": 0
+      }
+    },
+    "budget_cores": 1.0,
+    "connected": true,
+    "decode": {
+      "audio": {
+        "hardware": {
+          "errors": 0,
+          "frames": 0,
+          "units": 0
+        },
+        "software": {
+          "errors": 0,
+          "frames": 30002,
+          "units": 30002
+        }
+      },
+      "gaps": 0,
+      "hardware_share": 0.0,
+      "keyframe_requests": 0,
+      "video": {
+        "hardware": {
+          "errors": 0,
+          "frames": 0,
+          "units": 0
+        },
+        "software": {
+          "errors": 0,
+          "frames": 12000,
+          "units": 12000
+        }
+      }
+    },
+    "load_cores": 0.019535277038812637,
+    "mix": {
+      "clipped_samples": 1122,
+      "dropped_frames": 0,
+      "frames_mixed": 28806720,
+      "starved_frames": 0
+    },
+    "per_slot": [
+      {
+        "action": "Full",
+        "audio": {
+          "arrival_delay_ms": 119.78551999997222,
+          "concealed_frames": 3891,
+          "duplicates": 0,
+          "forced_skip_frames": 0,
+          "jitter_duplicates": 0,
+          "jitter_frames": 1902,
+          "jitter_mean_ms": 5.717071476683234,
+          "jitter_p50_ms": 7.969353,
+          "jitter_p95_ms": 16.065736,
+          "jitter_p99_ms": 24.008469,
+          "jitter_resyncs": 0,
+          "late_packets": 0,
+          "lost_packets": 0,
+          "mixer_frames": 0,
+          "mouth_to_ear_ms": 190.07718666663888,
+          "packets": 30002,
+          "path_underruns": 26,
+          "peak_arrival_delay_ms": 152.17576399997057,
+          "peak_depth_frames": 7061,
+          "plc_bursts": 0,
+          "plc_frames": 0,
+          "ratio": 0.9998841492779461,
+          "ratio_clamped": 996,
+          "reorder_flushes": 0,
+          "reorder_packets": 0,
+          "resets": 0,
+          "talkspurts": 0,
+          "target_frames": 2332
+        },
+        "frozen_frames": 0,
+        "label": "d6af00f2e6abb7fcb3122b469d62db1a",
+        "offered": 42002,
+        "priority": "Visible",
+        "skipped": 0,
+        "skipped_gops": 0
+      }
+    ],
+    "pressure": 0,
+    "slots": 1
+  },
+  "profile": "release",
+  "render": {
+    "level": 0,
+    "load": 0.56
+  },
+  "rss_kb": {
+    "meeting_max": 235556
+  },
+  "screen": "meeting",
+  "startup_ms": {
+    "iced_init_to_first_frame": 156.62,
+    "process_to_iced_init": 8.21,
+    "total": 164.83
+  },
+  "tiles": 25,
+  "window_s": 600.0
+}

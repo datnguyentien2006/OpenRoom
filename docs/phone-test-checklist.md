@@ -6,16 +6,24 @@ that camera and microphone permissions behave, and that audio and video actually
 cross between a phone and the desktop client. It is a **human, on-hardware**
 check; nothing in the automated gate can scan a code with a camera lens.
 
-**Status: BLOCKED, and it is blocked twice over — read §1 before scheduling a
-phone.** Both blockers are the same ones `docs/network/second-device.md` records
-for any second device, and neither is something this session can fix alone.
+**Status: READY for the on-hardware run — both blockers are cleared on the
+desktop side; the run below has not been executed.** The LAN trial's host-browser
+gate is green under mirrored networking (`docs/network/second-device.md`), which
+addresses **B1**: `zoomd` now advertises this machine's LAN address and a phone
+on the same subnet can route to it. **B2** is addressed by HTTPS on 8443 with the
+dev leaf whose SAN carries the LAN address (`scripts/dev-cert.ps1`) plus the
+mkcert root installed as a profile on the phone
+([`network/lan-setup-howto.md`](network/lan-setup-howto.md) §"The phone
+side"); the Android plain-HTTP flag remains the no-certificate
+alternative. What §3 onward still proves is the phone's own route and prompts,
+which nothing automated can substitute for.
 
 ## 1. What must be true first (both of these)
 
 | # | Requirement | Why | Where it is written |
 |---|---|---|---|
-| B1 | The phone can **route** to the server | WSL2 is in NAT mode: its `172.19.x.x` is on a host-only switch the phone cannot address, and the media plane puts that same address into SDP (`http.advertise`), so ICE would fail even if the page loaded | `docs/network/second-device.md` §"What the machine actually looks like" — options **A** (mirrored networking) or **C** (native Windows `zoomd`) unblock it; both need your approval or the MSVC toolchain |
-| B2 | The page is a **secure context** | `getUserMedia` (camera + microphone) is refused on a plain `http://` page except on `localhost`. A phone opening `http://192.168.100.189:8080` is **not** `localhost`, so Chrome/Safari will block the prompt and the phone joins with no A/V | this file, §4 — either serve the room over the repo's TLS (`scripts/install-ca.ps1`, port 8443) with a certificate whose SAN covers the LAN address, or accept the phone-side flag workaround |
+| B1 | The phone can **route** to the server | **Addressed** (Option A, applied 2026-11-23): WSL mirrored networking makes `zoomd` share this machine's LAN address, and `hostAddressLoopback` makes the same address work from this PC's own browser. The media plane advertises that LAN address (`http.advertise`), so a phone on the same subnet can reach both the page and the ice candidates. §3 is what confirms the route from the phone itself | `docs/network/second-device.md` — Option A chosen and applied |
+| B2 | The page is a **secure context** | `getUserMedia` (camera + microphone) is refused on a plain `http://` page except on `localhost`. A phone opening `http://192.168.100.189:8080` is **not** `localhost`, so Chrome/Safari will block the prompt and the phone joins with no A/V | [`network/lan-setup-howto.md`](network/lan-setup-howto.md) §"The phone side" — serve the room over the repo's TLS on 8443 with the leaf whose SAN carries the LAN address (`scripts/dev-cert.ps1`), and install the mkcert `rootCA.pem` as a profile on the phone; the Android plain-HTTP flag is the no-certificate alternative |
 
 If B1 is unmet the link loads nothing; if only B2 is unmet the link loads, the
 phone joins, and **silently has no camera or microphone** — the failure that
@@ -84,5 +92,6 @@ anything that felt wrong:
 - **No TURN.** This is a LAN test on one network; across networks it needs the
   Phase-2 TURN work, and a phone on cellular will not join.
 - **Nothing here changes the server, the web client or the trust store.** If B2
-  is solved with the dev CA, that is `scripts/install-ca.ps1`, which is a
-  documented, revertible step — not a new trust decision.
+  is solved with the dev CA, that is the mkcert `rootCA.pem` installed as a
+  profile on the phone ([`network/lan-setup-howto.md`](network/lan-setup-howto.md)
+  §"The phone side") — a documented, revertible step, not a new trust decision.
