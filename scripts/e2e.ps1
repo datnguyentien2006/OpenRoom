@@ -82,15 +82,28 @@ Write-Host "base url: $baseUrl   (media advertised at ${wslIp}:7000)"
 # address as local (`ip route get <lan>` answers `local ... dev lo`), so the SFU's
 # STUN replies loop back inside WSL: the browser's checks go unanswered, ICE sits
 # in Checking, the publisher encodes no frames, and every media spec times out a
-# minute later with a message that points at the wrong layer. Fail here instead.
-$route = (Invoke-Native wsl @("-d", $Distro, "--", "ip", "route", "get", $wslIp) -Quiet).out
-if ($route -match '^\s*local\s') {
-  throw ("the WSL host address $wslIp routes to WSL's own loopback " +
-    "(`ip route get $wslIp` -> '$($route -join ' ')'), so SFU replies to a browser on this " +
-    "machine never leave WSL and no media can connect. Add " +
-    "hostAddressLoopback=true under [experimental] in $env:USERPROFILE\.wslconfig " +
-    "(scripts/lan-setup.ps1 does it), then run 'wsl --shutdown'.")
+# minute later with a message that points at the wrong layer.
+#
+# This check is meaningful *only* under mirrored networking, and the answer it
+# tests for is not by itself a fault: in NAT (the shipped default, and the mode
+# after `lan-revert`) the WSL eth0 address is an address of WSL itself, so
+# `ip route get $wslIp` answers `local ... dev lo` too - yet a browser on this
+# host still reaches it over the vEthernet pair and media connects. Firing here in
+# NAT mode would reject a working venue, which is exactly what happened. So read
+# the mode first (`wslinfo --networking-mode`; if the tool is absent the check is
+# skipped, restoring the pre-LAN behaviour) and assert only when mirrored.
+$netMode = ((Invoke-Native wsl @("-d", $Distro, "--", "wslinfo", "--networking-mode") -Quiet).out -join " ").Trim()
+if ($netMode -eq "mirrored") {
+  $route = (Invoke-Native wsl @("-d", $Distro, "--", "ip", "route", "get", $wslIp) -Quiet).out
+  if ($route -match '^\s*local\s') {
+    throw ("WSL is in mirrored networking and the host address $wslIp routes to WSL's own " +
+      "loopback (`ip route get $wslIp` -> '$($route -join ' ')'), so SFU replies to a browser " +
+      "on this machine never leave WSL and no media can connect. Add " +
+      "hostAddressLoopback=true under [experimental] in $env:USERPROFILE\.wslconfig " +
+      "(scripts/lan-setup.ps1 does it), then run 'wsl --shutdown'.")
+  }
 }
+Write-Host "wsl networking mode: $netMode"
 
 $cert = $null
 if ($Tls) {
