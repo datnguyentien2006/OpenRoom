@@ -405,6 +405,23 @@ mod tests {
                 link = %crate::link::invitation("http://host:8080", room, passcode),
                 "share: the invitation link"
             );
+            // the send path: a publisher's offer carries the SDP credentials, and
+            // its per-minute stats line is the other thing it writes. Neither may
+            // carry the token or the SDP to the file.
+            tracing::info!(
+                sdp = %format!("v=0\r\na=ice-ufrag:{ice_ufrag}\r\na=ice-pwd:{ice_pwd}\r\n"),
+                token = token,
+                "audio send: the publisher offered an m-line"
+            );
+            tracing::info!(
+                capture_hz = 48_000,
+                rtp_packets = 50,
+                muted = 0,
+                "audio send capture_hz={} rtp_packets={} muted={}",
+                48_000,
+                50,
+                0
+            );
         });
 
         let raw = std::fs::read_to_string(dir.join("flow.log")).expect("the log file exists");

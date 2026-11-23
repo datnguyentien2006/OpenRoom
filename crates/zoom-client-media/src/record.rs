@@ -25,6 +25,7 @@
 //! | `tap.jitter.f32` | after the jitter buffer | one 20 ms play-out block, 48 kHz mono |
 //! | `tap.mix.f32` | after the mixer | the summed block the mixer produced |
 //! | `tap.device.f32` | at the device write | the block handed to `Playback::write` |
+//! | `tap.send.f32` | the send path, before Opus | what the microphone path fed the encoder, 48 kHz mono (silence while muted) |
 //! | `tap.reference.f32` | offline reference decode | the captured RTP packets decoded by a fresh decoder, no pipeline |
 //! | `tap.rtp.bin` | the wire | the received RTP payloads, in arrival order |
 //! | `tap.drops.txt` | — | per-stage samples/bytes/seconds and the dropped and capped block counts |
@@ -342,7 +343,7 @@ impl Recorder {
         let stop = Arc::new(AtomicBool::new(false));
         let mut handles = Vec::new();
         let mut stages = Vec::new();
-        for name in ["decode", "jitter", "mix", "device"] {
+        for name in ["decode", "jitter", "mix", "device", "send"] {
             let stage = Arc::new(PcmStage::new(name, Arc::clone(&stop), max_bytes));
             let path = dir.join(format!("tap.{name}.f32"));
             handles.push(spawn_pcm_drainer(Arc::clone(&stage), path));
@@ -383,6 +384,15 @@ impl Recorder {
 
     pub fn tap_device(&self, samples: &[f32], rate: u32, channels: u16) {
         self.stage("device").tap(samples, rate, channels);
+    }
+
+    /// The send path's pre-encode signal: what the microphone path fed the Opus
+    /// encoder, 48 kHz mono, one block per 20 ms frame. Silence while muted, so
+    /// the recording shows what the far end actually received. Present so the
+    /// sender can be judged from its own side in the ear round; every stage is
+    /// created whether or not it is tapped.
+    pub fn tap_send(&self, samples: &[f32], rate: u32, channels: u16) {
+        self.stage("send").tap(samples, rate, channels);
     }
 
     pub fn tap_rtp(&self, seq: u64, rtp: u64, payload: &[u8]) {

@@ -20,11 +20,10 @@ use zoom_client_media::audio::{
     AudioDecoder, EncodeConfig, OPUS_RATE, OpusPure, OpusPureEncoder, Pcm,
 };
 use zoom_client_media::mic::MicPolicy;
-use zoom_client_media::playback::AudioCapture;
 use zoom_client_media::publish::Sender;
 use zoom_client_media::send::SendPath;
 use zoom_client_media::session::{Event, Kind, Signaller, Subscriber};
-use zoom_client_media::synthetic_send::ToneCapture;
+use zoom_client_media::synthetic_send::{Paced, ToneCapture};
 use zoom_media::sfu::SdpOffer;
 use zoom_media::{Config, MediaHandle, Role};
 
@@ -92,59 +91,12 @@ fn connect_both(sender: &mut Sender, subscriber: &mut Subscriber) {
 }
 
 /// A capture that yields only the audio real time has produced, the way a sound
-/// card does. [`ToneCapture`] can generate instantly; a live device cannot, and
-/// the mute assertions below are about a *live* sender — a source that can be
-/// drained a second at a time would flood the socket with a backlog the SFU then
-/// relays after the mute, which is a test artefact and not the product's
-/// behaviour.
-struct Live {
-    inner: ToneCapture,
-    /// Unread seconds of audio, in samples.
-    budget: f64,
-    last: Instant,
-}
-
-impl Live {
-    fn new(inner: ToneCapture) -> Self {
-        Self {
-            inner,
-            budget: 0.0,
-            last: Instant::now(),
-        }
-    }
-}
-
-impl AudioCapture for Live {
-    fn sample_rate(&self) -> u32 {
-        self.inner.sample_rate()
-    }
-
-    fn channels(&self) -> u16 {
-        self.inner.channels()
-    }
-
-    fn read(&mut self, out: &mut [f32]) -> usize {
-        let now = Instant::now();
-        let elapsed = now.saturating_duration_since(self.last).as_secs_f64();
-        self.last = now;
-        self.budget += elapsed * self.inner.sample_rate() as f64 * self.inner.channels() as f64;
-        let n = (self.budget as usize).min(out.len());
-        if n == 0 {
-            return 0;
-        }
-        let got = self.inner.read(&mut out[..n]);
-        self.budget -= got as f64;
-        got
-    }
-
-    fn level(&self) -> f32 {
-        self.inner.level()
-    }
-}
-
+/// card does. The product's send path uses the same [`Paced`] wrapper around its
+/// synthetic tone, so this test drives the product's own pacing rather than a
+/// copy of it.
 fn pipeline() -> SendPath {
     SendPath::new(
-        Box::new(Live::new(ToneCapture::a440())),
+        Box::new(Paced::new(ToneCapture::a440())),
         Box::new(OpusPureEncoder::new(OPUS_RATE, 1, EncodeConfig::default()).expect("encoder")),
         Box::new(NoCanceller),
         MicPolicy::new(),

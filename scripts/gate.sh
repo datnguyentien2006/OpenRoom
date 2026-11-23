@@ -33,13 +33,17 @@ case "$1" in
   # it needs Chrome and a real zoomd, so it is not part of this fast shell gate.
   # The deployment mode is a product variable: the suite runs once per mode.
   # `gate.ps1` is the receipt-writing entry point and does both; this is the
-  # by-hand equivalent.
-  test)   ZR_AUTH_MODE=anonymous cargo test --workspace &&
+  # by-hand equivalent. The desktop e2e test boots the `zoomd` beside the test
+  # binary and `cargo test --workspace` does not build it, so each mode builds
+  # it first (same as gate.ps1's `build-zoomd` step).
+  test)   cargo build -p zoomd &&
+          ZR_AUTH_MODE=anonymous cargo test --workspace &&
           ZR_AUTH_MODE=accounts  cargo test --workspace ;;
-  test-anon)     ZR_AUTH_MODE=anonymous cargo test --workspace ;;
-  test-accounts) ZR_AUTH_MODE=accounts  cargo test --workspace ;;
+  test-anon)     cargo build -p zoomd && ZR_AUTH_MODE=anonymous cargo test --workspace ;;
+  test-accounts) cargo build -p zoomd && ZR_AUTH_MODE=accounts  cargo test --workspace ;;
+  build-zoomd)   cargo build -p zoomd ;;
   deny)   cargo deny --workspace check 2>&1 ;;
   audit)  cargo audit 2>&1 ;;
-  *) echo "usage: $0 fmt|fmtfix|clippy|camera|audio-latency|audio-detector|doc-refs|test|test-anon|test-accounts|deny|audit" >&2; exit 2 ;;
+  *) echo "usage: $0 fmt|fmtfix|clippy|camera|audio-latency|audio-detector|doc-refs|build-zoomd|test|test-anon|test-accounts|deny|audit" >&2; exit 2 ;;
 esac
 echo "RC=$?"

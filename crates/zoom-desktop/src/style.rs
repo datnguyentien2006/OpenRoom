@@ -211,20 +211,18 @@ pub fn quiet(t: Tokens, status: button::Status) -> button::Style {
 
 /// A 40 px circular control over the meeting dock, on the translucent bar.
 pub fn dock_button(t: Tokens, status: button::Status, on: bool) -> button::Style {
-    let bg = if on {
-        match status {
-            button::Status::Hovered | button::Status::Pressed => {
-                Color::from_rgba(1.0, 1.0, 1.0, 0.92)
-            }
-            _ => Color::from_rgb8(0xf2, 0xf2, 0xf3),
+    // A disabled dock control is the strict "muted by host" state: the mic is the
+    // host's until they release it, so it must not read as a red button that would
+    // work if pressed. Same rule as the other buttons here — grey the fill, keep
+    // the ink — so the control still reads as a control.
+    let ink_on = Color::from_rgb8(0x12, 0x12, 0x14);
+    let (bg, ink) = match (status, on) {
+        (button::Status::Disabled, _) => (color(t.surface_2), color(t.text_muted)),
+        (button::Status::Hovered | button::Status::Pressed, true) => {
+            (Color::from_rgba(1.0, 1.0, 1.0, 0.92), ink_on)
         }
-    } else {
-        color(t.danger)
-    };
-    let ink = if on {
-        Color::from_rgb8(0x12, 0x12, 0x14)
-    } else {
-        Color::WHITE
+        (_, true) => (Color::from_rgb8(0xf2, 0xf2, 0xf3), ink_on),
+        (_, false) => (color(t.danger), Color::WHITE),
     };
     button::Style {
         background: Some(Background::Color(bg)),

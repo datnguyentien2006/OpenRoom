@@ -21,8 +21,12 @@ Set-Location $root
 # so a bare word is not a hit. A hit is an assignment to a secret-looking name,
 # a real key format, or a private-key header. Logged change: the first version
 # matched the bare words and blocked its own ledger; this keeps the signal and
-# drops the prose noise.
-$contentPattern = '(?i)((password|passwd|secret|api[_-]?key|private[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret)\s*[:=]\s*["'']?[^\s"'']{4,}|BEGIN [A-Z ]*PRIVATE KEY|AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9]{20,})'
+# drops the prose noise. Logged change 2 (2026-11-23): `(?!:)` after the
+# `[:=]`, because the project's own `Secret::new(...)` constructor reads as
+# `secret:` to the bare pattern and blocked a code change that adds no secret.
+# The exclusion is one character wide and only drops the `::` case; every real
+# assignment (`secret: "..."`, `api_key = ...`) still matches.
+$contentPattern = '(?i)((password|passwd|secret|api[_-]?key|private[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret)\s*[:=](?!:)\s*["'']?[^\s"'']{4,}|BEGIN [A-Z ]*PRIVATE KEY|AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9]{20,})'
 $pathPattern = '(?i)(\.wav$|\.raw$|(^|[\\/])zr-ear([\\/]|$))'
 
 $hits = New-Object System.Collections.Generic.List[string]

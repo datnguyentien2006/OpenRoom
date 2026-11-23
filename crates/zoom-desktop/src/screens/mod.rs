@@ -64,6 +64,9 @@ pub struct Meeting {
     /// or a screen reached without a credential — in which case the grid stays
     /// synthetic and nothing is decoded.
     pub live: Option<Live>,
+    /// The microphone state, once the media thread says it publishes one. `None`
+    /// on a subscribe-only meeting, so the dock shows no control it cannot back.
+    pub mic: Option<crate::media::MicReply>,
     /// The last media snapshot, or `None` before the first arrives.
     pub stats: Option<Box<zoom_client_media::pipeline::Stats>>,
     /// The UI-side measurement the render governor runs on: the frame cost and
