@@ -115,26 +115,31 @@ work was applied on this machine, its automated mirrored/LAN/TLS gates are
      the device run is `docs/desktop-manual-checklist.md` §1, which now carries
      the exact command (`examples/camera_probe.rs`) and the two known limits.
 
-7. **M3 Step 3 — done, `181ae16` + `a706073`.** The echo canceller, decided by
-   measurement and recorded in ADR-0030 §"Decision — echo cancellation". A
+7. **M3 echo-canceller measurement — done, `181ae16` + `a706073` (this is the
+   canceller only; the send path that carries it is still open).** The canceller,
+   decided by measurement and recorded in ADR-0030 §"Decision — echo cancellation".
+   A
    pure-Rust NLMS (`crates/zoom-client-media/src/aec.rs`) with a fast-attack
    double-talk detector over the residual floor and a 100 ms hangover **clears
    the directive's bar**: across 50–200 ms, **ERLE 29–33 dB / preservation 27–31
    dB** at noise sd 0.002 and **21–24 / 21–24** at sd 0.005, with the headset-only
    control at 0.0 dB (receipt:
    [`perf/raw/m3-aec-2026-11-23.txt`](perf/raw/m3-aec-2026-11-23.txt); reproduce
-   with `cargo run -p zoom-client-media --example aec_measure`). The headset-only
-   `NoCanceller` stays the default and the explicit "off".
+   with `cargo run -p zoom-client-media --example aec_measure`). The candidate is
+   offered **opt-in and experimental**; the headset-only `NoCanceller` stays the
+   default and the explicit "off", shown in the UI with a visible warning.
    - **No package is requested.** The pure-Rust candidate won, so the Step 1
      conditional apt output (`libwebrtc-audio-processing-dev`, or the autotools
      chain + `libclang-dev`) is **not** taken — the operator is asked for nothing.
-   - **UNVERIFIED:** the bar is on a *synthetic* path, not a real acoustic loop,
-     and WSLg's ~1 s output buffer cannot represent one. Device behaviour is
+   - **UNVERIFIED on real acoustics:** the bar is on a *synthetic* path, not a real
+     acoustic loop, and WSLg's ~1 s output buffer cannot represent one, so no text
+     claims echo *is* cancelled for `Nlms`. Device behaviour is
      `docs/desktop-manual-checklist.md` §3 (rows 9–11), and it needs the send path
-     to carry the canceller (next step).
+     to carry the canceller (still open below).
    - A `style(m3)` commit `f8af30c` rustfmt's the camera supervisor: `main`'s
-     `gate fmt` was red under the current rustfmt (import order only, no
-     behaviour).
+     `gate fmt` was red when this host's WSL `stable` moved 1.99.1 → 1.100.0
+     (rustfmt 1.10.0 → 1.11.0, import order and wrapping only, no behaviour).
+     `rust-toolchain.toml` now pins **1.100.0** so a tool update cannot flip it.
 
 ## What changed in this pass (LAN)
 
@@ -180,11 +185,14 @@ work was applied on this machine, its automated mirrored/LAN/TLS gates are
    3.7×** claim above. *(The audio item is otherwise closed by decision: the
    default stays; `PULSE_LATENCY_MSEC=60` + `ZR_AUDIO_JITTER=mean` is the optional
    low-latency profile.)*
-5. **M3 — GO (operator, 2026-11-23); Steps 1–3 are done.** Next is **Step 4**:
-   build the send path around these pieces — simulcast q/h, keyframe on PLI
-   (rate-limited), bitrate from config, mic mute / camera off, host-mute
-   compliance, leave/rejoin — with the adopted `Nlms` canceller fed the receive
-   path's measured `mouth_to_ear_ms`; then the SFU gate (a real Chrome receives
+5. **M3 — GO (operator, 2026-11-23).** The codecs, the dependencies, the budget
+   and the **echo-canceller measurement** are done; **the send path is not.** Next:
+   build the send path around these pieces — capture → AEC (default `NoCanceller`,
+   `Nlms` opt-in) → Opus encode → RTP → the publisher — plus simulcast q/h,
+   keyframe on PLI (rate-limited), bitrate from config, mic mute / camera off,
+   host-mute compliance, leave/rejoin; then the SFU gate (a real Chrome receives
    the native client's video and audio, both rids, a rid switch after a PLI) and
-   the encode-cost / governor measurement. The cancelled-package question is
-   settled (no package). **Do not start M4.**
+   the encode-cost / governor measurement. The canceller is aligned to the
+   **device** play-to-capture delay (`crate::aec::DelayEstimator`), **not**
+   `mouth_to_ear_ms`. The cancelled-package question is settled (no package).
+   **Do not start Step 4.**
