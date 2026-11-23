@@ -295,3 +295,17 @@ build error.
 | File | What it is |
 |---|---|
 | `m3-v4l2-abi-2026-11-23.txt` | WSL2 kernel 6.18.58.1, gcc 13, `videodev2.h` 100866 bytes. `v4l2_capability` 104, `v4l2_pix_format` 48, `v4l2_format` 208, `v4l2_requestbuffers` 20, `v4l2_buffer` 88 (align 8), `timeval` 16; `VIDIOC_QUERYCAP` `0x80685600` … `VIDIOC_STREAMOFF` `0x40045613`, with the `_IOC` encoding decomposed field by field so a computed request can be checked, not just matched as a hex literal. |
+
+## M3 echo-canceller measurement (2026-11-23): `m3-aec-2026-11-23.txt`
+
+The directive chooses echo cancellation **by measurement** on a synthetic echo path
+(delay 50–200 ms, gain, noise): ERLE ≥ 20 dB with no near-end damage, or a
+headset-only fallback. This is the run that decides it
+(`cargo run -p zoom-client-media --example aec_measure`), scored by
+`crates/zoom-client-media/src/aec.rs`. The candidate is the pure-Rust
+`crate::aec::Nlms`; the headset-only `NoCanceller` is the control (0.0 dB) and the
+shipped default.
+
+| File | What it is |
+|---|---|
+| `m3-aec-2026-11-23.txt` | 4 s, 48 kHz, 20 ms blocks; path = delay + tail `[1,.5,.25,.12,.06,.03]`, gain 0.50, additive noise at sd 0.002 and 0.005; double-talk in the last third. NLMS **ERLE 29–33 dB / preservation 27–31 dB** at sd 0.002 and **21–24 dB / 21–24 dB** at sd 0.005 across 50/100/150/200 ms; both bars (≥ 20 dB) cleared, so the canceller is **adopted** and no package is needed. Analysis: [ADR-0030](../../adr/0030-m3-codecs-and-send-path-budget.md). |
