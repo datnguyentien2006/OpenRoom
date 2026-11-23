@@ -45,11 +45,12 @@ networkingMode=mirrored
 then `wsl --shutdown` (this kills every running WSL process, including the
 build tree's open handles — the next build re-opens them).
 
-- **Fixes both planes:** TCP 8443/8080 *and* UDP 7000, because WSL then shares
+- **Fixes both planes:** TCP 8443 and UDP 7000 *and* plain HTTP 8080 (opt-in),
+  because WSL then shares
   the host's interfaces; `advertise` becomes the host's LAN address.
 - **Still needs** an inbound allow rule for TCP 8443 + UDP 7000 (admin, one
-  time) — plus TCP 8080 for the Android-Chrome quick path. The firewall profile
-  blocks inbound by default here.
+  time) — `-AllowPlainHttp` adds TCP 8080 for the Android-Chrome quick path.
+  The firewall profile blocks inbound by default here.
 - **Implemented as scripts:** `scripts/lan-setup.ps1` (idempotent, `-WhatIf`)
   writes the `.wslconfig` line, the narrow rules on **both** the Windows and
   Hyper-V firewalls, and a git-ignored `zoomd.local.toml`. `scripts/dev-cert.ps1`

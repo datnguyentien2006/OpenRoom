@@ -12,10 +12,10 @@ not applied*. Two things are in flight, in this order:
    Option A of [`network/second-device.md`](network/second-device.md): WSL
    mirrored networking so a phone on the LAN can reach `zoomd`.
    - `scripts/lan-setup.ps1` — elevated, idempotent, `-WhatIf`. Backs up
-     `.wslconfig`, adds `networkingMode=mirrored`, creates three narrow inbound
-     rules (TCP 8443, UDP 7000, TCP 8080) on **both** the Windows and Hyper-V
-     firewalls (Private profile, LocalSubnet), writes a git-ignored
-     `zoomd.local.toml`.
+     `.wslconfig`, adds `networkingMode=mirrored`, creates two narrow inbound
+     rules (TCP 8443, UDP 7000) on **both** the Windows and Hyper-V firewalls
+     (Private profile, LocalSubnet; `-AllowPlainHttp` adds TCP 8080), writes a
+     git-ignored `zoomd.local.toml`.
    - `scripts/dev-cert.ps1` — re-issues the mkcert dev leaf with the LAN address
      in its SAN. No `-install`, no trust store.
    - `scripts/lan-verify.ps1` — non-elevated: `GET /api/mode` over HTTPS on the

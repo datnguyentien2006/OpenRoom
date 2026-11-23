@@ -2,8 +2,9 @@
 
 This is Option A of [`second-device.md`](second-device.md): WSL **mirrored
 networking**, so a phone on the same network can reach `zoomd` at this
-machine's own LAN address — HTTPS/WSS on **8443**, plain HTTP on **8080** (the
-Android quick path), and the SFU's media on **UDP 7000**.
+machine's own LAN address — HTTPS/WSS on **8443** and the SFU's media on
+**UDP 7000**. `-AllowPlainHttp` adds plain HTTP on **8080** for the Android
+quick path, which is opt-in because it carries the passcode in clear text.
 
 Everything here is a script you run. Nothing is applied for you, and nothing in
 this document has been run against your machine yet.
@@ -20,7 +21,7 @@ this document has been run against your machine yet.
 |---|---|---|
 | `networkingMode=mirrored` | `%USERPROFILE%\.wslconfig`, under `[wsl2]` | WSL stops hiding behind a NAT address and shares the host's LAN address |
 | `ZoomRS-LAN-Tcp-8443` | Windows Defender Firewall **and** Hyper-V firewall | inbound HTTPS/WSS, Private profile, local subnet only |
-| `ZoomRS-LAN-Tcp-8080` | same | inbound plain HTTP, for the Android-Chrome flag path |
+| `ZoomRS-LAN-Tcp-8080` | same | inbound plain HTTP, for the Android-Chrome flag path; **opt-in** via `-AllowPlainHttp` |
 | `ZoomRS-LAN-Udp-7000` | same | inbound SFU media |
 | `zoomd.local.toml` | repo root, **git-ignored** | the detected LAN address lives here, never in a committed file |
 
@@ -39,6 +40,10 @@ Run these from the repo root. Steps 1 and 3 need **elevated** PowerShell
 
 # 2. If the plan looks right, apply it.
 .\scripts\lan-setup.ps1
+
+# 2b. Optional, only for the Android-Chrome plain-HTTP path: also open 8080.
+#     It carries the passcode in clear text on the LAN.
+.\scripts\lan-setup.ps1 -AllowPlainHttp
 
 # 3. Put the LAN address into the dev certificate's SAN (no trust store, no
 #    `mkcert -install`; the old leaf is backed up).
@@ -65,7 +70,9 @@ open the invitation link or scan the QR on the share screen.
 
 > If `lan-setup.ps1` refuses with "is on the Public profile", switch that one
 > network to Private first (elevated), then re-run it:
-> `Set-NetConnectionProfile -InterfaceAlias 'Wi-Fi' -NetworkCategory Private`
+> `Set-NetConnectionProfile -InterfaceAlias 'Wi-Fi' -NetworkCategory Private`.
+> Set it back when the phone test is done:
+> `Set-NetConnectionProfile -InterfaceAlias 'Wi-Fi' -NetworkCategory Public`.
 
 ## How to revert
 
@@ -91,7 +98,7 @@ Check in this order — each one explains a real failure mode:
 |---|---|---|
 | Link opens, then "site can't be reached" | guest Wi-Fi / AP isolation | the phone and this PC must be on the **same** subnet; many guest networks block client-to-client traffic |
 | Worked yesterday, not today | DHCP gave this machine a new address | re-run `lan-verify.ps1`; if the address changed, re-run `lan-setup.ps1` and `dev-cert.ps1` (the config and SAN follow the detected address) |
-| HTTPS times out, `lan-verify` says FAILED | a firewall rule did not apply | confirm the network is **Private**; `Get-NetFirewallRule -DisplayName 'ZoomRS-LAN*'` and `Get-NetFirewallHyperVRule -DisplayName 'ZoomRS-LAN*'` should list three each |
+| HTTPS times out, `lan-verify` says FAILED | a firewall rule did not apply | confirm the network is **Private**; `Get-NetFirewallRule -DisplayName 'ZoomRS-LAN*'` and `Get-NetFirewallHyperVRule -DisplayName 'ZoomRS-LAN*'` should list two each (three with `-AllowPlainHttp`) |
 | Browser warns about the certificate | the leaf's SAN lacks the LAN address | run `.\scripts\dev-cert.ps1` again, then `wsl --shutdown`; `lan-verify.ps1` prints what `/api/mode` advertises |
 | Video but no audio, or the call never connects | UDP 7000 blocked | the UDP rule must exist in **both** firewalls; some networks block UDP entirely |
 | `wsl --shutdown` then nothing answers | zoomd not started, or started before the switch | start it again (step 5); check `lan-verify.ps1` |
