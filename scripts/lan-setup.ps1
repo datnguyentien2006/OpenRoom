@@ -56,22 +56,21 @@ function Show-Action([string]$text) {
 }
 
 # Insert `key` directly under `[$section]`, creating the section at the end when
-# the file has none. Returns the new lines; the caller decides whether to write.
-function Set-WslKey([string[]]$lines, [string]$section, [string]$key) {
-    $work = [System.Collections.Generic.List[string]]::new()
-    foreach ($l in $lines) { $work.Add($l) }
-
+# the file has none. It mutates `$lines` in place and emits nothing: returning the
+# collection would let PowerShell enumerate it into the pipeline, so the caller
+# would receive an `Object[]` (or a bare `String` when the call yields one line),
+# which has no `.ToArray()` — the failure this replaces.
+function Add-WslKey([System.Collections.Generic.List[string]]$lines, [string]$section, [string]$key) {
     $at = -1
-    for ($i = 0; $i -lt $work.Count; $i++) {
-        if ($work[$i] -match "^\s*\[$([regex]::Escape($section))\]\s*$") { $at = $i; break }
+    for ($i = 0; $i -lt $lines.Count; $i++) {
+        if ($lines[$i] -match "^\s*\[$([regex]::Escape($section))\]\s*$") { $at = $i; break }
     }
     if ($at -lt 0) {
-        if ($work.Count -gt 0 -and $work[$work.Count - 1] -ne "") { $work.Add("") }
-        $work.Add("[$section]")
-        $at = $work.Count - 1
+        if ($lines.Count -gt 0 -and $lines[$lines.Count - 1] -ne "") { $lines.Add("") }
+        $lines.Add("[$section]")
+        $at = $lines.Count - 1
     }
-    $work.Insert($at + 1, $key)
-    return $work
+    $lines.Insert($at + 1, $key)
 }
 
 if (-not $WhatIf -and -not (Test-Elevated)) {
@@ -158,16 +157,17 @@ if (-not $needMirrored -and -not $needLoopback) {
         Show-Action "keep existing .wslconfig backup $backup"
     }
 
-    $out = $lines
+    $out = [System.Collections.Generic.List[string]]::new()
+    foreach ($l in $lines) { $out.Add($l) }
     if ($needMirrored) {
         Show-Action "add networkingMode=mirrored under [wsl2] in $wslconfig"
-        $out = Set-WslKey $out "wsl2" "networkingMode=mirrored"
+        Add-WslKey $out "wsl2" "networkingMode=mirrored"
     }
     if ($needLoopback) {
         Show-Action "add hostAddressLoopback=true under [experimental] in $wslconfig"
-        $out = Set-WslKey $out "experimental" "hostAddressLoopback=true"
+        Add-WslKey $out "experimental" "hostAddressLoopback=true"
     }
-    if (-not $WhatIf) { Set-Content -LiteralPath $wslconfig -Value $out.ToArray() -Encoding ASCII }
+    if (-not $WhatIf) { Set-Content -LiteralPath $wslconfig -Value ([string[]]$out) -Encoding ASCII }
 }
 
 # --- 2. the two firewalls, the narrow rules -----------------------------------
