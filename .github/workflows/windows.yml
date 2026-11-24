@@ -1,12 +1,16 @@
-# Windows CI for the desktop client - PREPARED: dispatch-only, never triggered
-# by a push. The file itself is already in history (commit 10011de) and on
-# origin/main, so the earlier "not pushed" wording was wrong; what is true is
-# that it has no push/PR trigger, so it cannot run on its own or spend minutes.
+# Windows CI for the desktop client - PREPARED, NOT YET RUN / UNVERIFIED:
+# dispatch-only, never triggered by a push. The file itself is already in
+# history (commit 10011de) and on origin/main, so the earlier "not pushed"
+# wording was wrong; what is true is that it has no push/PR trigger, so it
+# cannot run on its own or spend minutes - and it has never been dispatched, so
+# no MSVC build has run: nothing here is evidence the Windows build compiles or
+# passes; it is a prepared workflow, not a result.
 #
-# The operator's M2 item C.4: a GitHub-hosted `windows-latest` runner that
-# compiles and headless-tests the desktop crates, so the `cfg(windows)` paths run
-# on a real Windows toolchain (MSVC) instead of only being `cargo check`ed for
-# the GNU target from WSL (docs/perf/m2-closure.md §4). It must not run until
+# The operator's M2 item C.4: a GitHub-hosted `windows-latest` runner built to
+# compile and headless-test the desktop crates, so the `cfg(windows)` paths
+# would run on a real Windows toolchain (MSVC) instead of only being
+# `cargo check`ed for the GNU target from WSL (docs/perf/m2-closure.md §4). It
+# must not run until
 # the operator confirms GitHub Actions is enabled for the private repository and
 # accepts the minutes; the audit row is in docs/system-changes.md.
 #
