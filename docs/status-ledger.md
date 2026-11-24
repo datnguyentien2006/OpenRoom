@@ -62,11 +62,13 @@ skipped, `-Audio`/`-Drill` 3 passed each, `-Tls` both halves 3 passed each,
 `clientload` passed but read above the recorded baseline (cause unattributed).
 The operator then **reverted** the setup (`lan-revert.ps1` + `wsl --shutdown`;
 `.wslconfig` back to no `networkingMode`, WSL on NAT). The **manual phone test was
-not run on hardware** (`phone-test-checklist.md`), and the revert left two
-desktop-side items: the standard firewall store still holds `ZoomRS LAN TCP 8443`
-and `ZoomRS LAN UDP 7000` (elevated removal; the Hyper-V store is clear), and the
-dev leaf `%LOCALAPPDATA%\mkcert\zoomrs\dev.pem` still carries `172.20.10.3` in
-its SAN (pre-LAN backup present).
+not run on hardware** (`phone-test-checklist.md`). The revert left two
+desktop-side items: the standard firewall store's `ZoomRS LAN TCP 8443` and
+`ZoomRS LAN UDP 7000` rules (the Hyper-V store was already clear) and the
+dev leaf `%LOCALAPPDATA%\mkcert\zoomrs\dev.pem`, which still carries `172.20.10.3`
+in its SAN (pre-LAN backup present). The operator **deleted both firewall rules on
+2026-11-24**; re-checked read-only here, `Get-NetFirewallRule -Name 'ZoomRS-LAN-*'`
+returns nothing, so only the dev-leaf SAN remains.
 The clean-room result is REVIEW, not PASS: the second phrase-level overlap is
 `crates/zoom-desktop/src/i18n.rs` "Start or join a meeting" (also in the APK and
 already in `web/src/catalog.en.ts`). It is generic UI vocabulary, not copied
@@ -158,16 +160,16 @@ gains two cases, and the desktop client gains a measurement-only mic driver
 ## The Step 0 clean state and the remaining follow-up rows (2026-11-24)
 
 The earlier `STEP 0` asked for one table confirming the LAN revert (read-only, an
-elevated command instead of a change). Re-measured on this tree. **Two rows are
-still not clean** — both P2 and both the operator's, and neither a repo change nor
-a blocker for M3. The third, the sudoers file, the operator **deleted on
-2026-11-24** and is now clean.
+elevated command instead of a change). Re-measured on this tree. **One row is
+still not clean** — the dev leaf's SAN, **P2** and the operator's, neither a repo
+change nor a blocker for M3. The firewall row and the sudoers file were both
+cleared by the operator on 2026-11-24.
 
 | Check | Result | Evidence |
 |---|---|---|
 | `.wslconfig` equals the timestamped backup, no `networkingMode=mirrored` | **clean** | SHA256 `3C097B67A46CAC203D1733167A62D8514A541A007853965BAB072142A931D9AC` is identical for `.wslconfig`, `.wslconfig.zoomrs-bak-20261123-103658` and `.wslconfig.bak-nat`; the file is `[wsl2] memory=10GB` + `[experimental] autoMemoryReclaim=gradual`, no `networkingMode` line |
 | WSL networking mode is NAT | **clean** | `wslinfo --networking-mode` → `nat`; `hostname -I` → `172.19.217.76` |
-| No firewall rule with the LAN-rule prefix | **NOT clean** | `Get-NetFirewallRule -DisplayName *ZoomRS*` still lists `ZoomRS LAN TCP 8443 (HTTPS/WSS)` and `ZoomRS LAN UDP 7000 (SFU media)`, both Enabled. Elevated fix: `Remove-NetFirewallRule -DisplayName 'ZoomRS LAN TCP 8443 (HTTPS/WSS)','ZoomRS LAN UDP 7000 (SFU media)'` — **P2** |
+| No firewall rule with the LAN-rule prefix | **clean** | Closed by the operator on 2026-11-24 (they deleted both `ZoomRS-LAN-Tcp-8443` and `ZoomRS-LAN-Udp-7000`); re-checked read-only here: `Get-NetFirewallRule -Name 'ZoomRS-LAN-*'` returns nothing |
 | Nothing on 8080/8443/7000; no `zoomd`/`pub.js`/`parec`/`zoom-desktop` | **clean** | `Get-NetTCPConnection -LocalPort 8080,8443,7000 -State Listen` → none; `pgrep -af 'zoom[d]\|pub\.js\|parec\|zoom-desktop'` → none |
 | `git status` clean; `origin/main` in sync | **clean tree; 8 ahead** | `git status --porcelain` empty; `HEAD=e0c5ca8`, `origin/main=f61c820`, ahead 8 / behind 0 — these commits are pushed in item 5 |
 | No LAN IP, `lan.toml`, key or certificate tracked | **clean** | `git ls-files` matches for `lan.toml\|*.key\|*.pem\|dev.pem` → none |
@@ -177,7 +179,7 @@ a blocker for M3. The third, the sudoers file, the operator **deleted on
 
 | # | Item | Status | Evidence | Commit / priority |
 |---|---|---|---|---|
-| G1 | The Step 0 clean-state table | done (2 open operator rows, above) | this section | this pass |
+| G1 | The Step 0 clean-state table | done (1 open operator row, above) | this section | this pass |
 | G2 | `unsafe` inventory | done | `docs/rust-inventory.md` §4 — **44 occurrences / 4 files** (camera_mf 27, camera_v4l 9, device 4, record 4), each shape with its stated invariant; re-counted, matches | historic |
 | G3 | `v4l2` `compile_error!` on unmeasured architectures | done | `crates/zoom-client-media/src/lib.rs` 88–102 — the module is `cfg(target_os="linux", target_arch="x86_64")`; any other arch or a non-Linux target with `feature="camera-v4l"` is a `compile_error!` naming the header to measure | 209389f |
 | G4 | `windows.yml` wording (no MSVC claim) | done | `.github/workflows/windows.yml` header: prepared, `workflow_dispatch`-only, **no MSVC build has ever run** | 31c2285 |
@@ -207,15 +209,20 @@ answers to it. Step 3 is closed by the round below.
 | L1b | `tap.drops.txt` written on a clean/SIGINT shutdown, and the 63/33 MB sizes explained | done | `crates/zoom-client-media/src/record.rs` arms a self-pipe SIGINT/SIGTERM handler (one async-signal-safe `write`; a waiter thread runs the ordinary `finish` and exits 130); test `crates/zoom-client-media/tests/record_sigint.rs` raises SIGINT in a child process and requires the file to exist. Sizes: the receive taps are 48 kHz **stereo**, `tap.send` is **mono** and fills only while the microphone is open — `docs/audio-listening-checklist.md` §3f | this pass |
 | L1c | `zoom-desktop` embeds its git SHA; `-Full` and `-Native` verify **both** release binaries | done | `crates/zoom-desktop/build.rs` (`ZR_GIT_SHA`), `--version`/`-V` in `crates/zoom-desktop/src/main.rs`, `scripts/binary-sha.sh` checks `zoomd` **and** `zoom-desktop`, and `scripts/e2e.ps1 -Native` runs it before spawning anything | this pass |
 | L1d | The `-Tls -Repeat 3` count audit | done | `scripts/e2e.ps1` prints a `repeat:` line — (distinct specs) × N against the report's `tests[]` entries, `OK`/`MISMATCH` — plus a `tests:` line with per-repeat counts; `scripts/gate.ps1` keeps both lines in the receipt | this pass |
-| L2 | The send-path hop table, the optimization, the floor, the device-delay API | done | `docs/perf/send-latency.md`; receipts `docs/perf/raw/send-latency-before-2026-11-24T06-43-42-381Z.txt` and `...-after-...06-45-29-570Z.txt`; the default capture period is 10 ms (`crates/zoom-client-media/src/device.rs`); the ear's 600–800 ms minus the measured ≈170 ms is the ≈430–630 ms WSLg RDP floor | this pass |
-| L2b | The SFU audio pacing and Chrome's adaptive jitter buffer — the two reported-but-untuned hops | **not done** | Reported only: residence p50 27.8 ms (receive→handoff 11.6 ms) and Chrome playout ≈90 ms. Tuning either means a `zoom-media` pacing change or an SDP/extension change, each needing its own before/after receipt; **P1**, a dedicated round. The transport floor dominates, so it cannot by itself reach the <200 ms target | this pass |
+| L2 | The send-path hop table, the optimization, the floor, the device-delay API | done | `docs/perf/send-latency.md`; receipts `docs/perf/raw/send-latency-before-2026-11-24T06-43-42-381Z.txt` and `...-after-...06-45-29-570Z.txt`; the shipped capture period is 10 ms (`crates/zoom-client-media/src/device.rs`). The earlier "≈430–630 ms WSLg RDP floor" is **withdrawn**: it was `600…800 − 170`, arithmetic on the ear estimate. The two OS legs sum to 500–700 ms because they are the only parts outside the instrument, and they are **UNMEASURED** | this pass |
+| L2b | The SFU audio pacing and Chrome's adaptive jitter buffer — the two reported-but-untuned hops | done | `e242d9a` (same-poll-pass forwarding + a 3-packet audio reorder window) and `ba5e849` (5 ms send cadence); `b1a5a33` reports the capture delay as p50/p95 and drops the unfounded `PULSE_LATENCY_MSEC` default. Receipts `docs/perf/raw/send-latency-after-l2b-2026-11-24T12-08-22-470Z.txt`, `...-legacy-...12-14-45-175Z.txt`, `...-playout30-...12-19-11-132Z.txt`, `...-after-l2b-final-...12-43-13-417Z.txt`. Residence p50 **27.8 ms → 0.035 ms**, Chrome playout **90.3 → 37.8–50.6 ms**, `rtp_dropped` **5 → 0**, `capture_overrun` 0, sum of hops **≈171 → ≈99 ms** | e242d9a / ba5e849 / b1a5a33 |
 
-**Counts: 6 rows — 5 done, 1 not done (L2b, P1).**
+**Counts: 6 rows — 6 done, 0 not done.** L2b, the two reported-but-untuned hops,
+is closed above.
 
 **The acceptance consequence.** The "below 200 ms" target is not reachable by any
-change to this repository on this host: the measured, in-repo sum is ≈170 ms and
-the ear's own 600–800 ms puts ≈430–630 ms outside WSL, in the Windows↔WSLg RDP
-audio transport. Step 4 is therefore not blocked on a code defect here; the ear
-re-test on the reduced default (`docs/audio-listening-checklist.md` §3g) is the
-acceptance on top of the measured sum.
+change to this repository on this host. Our instrumented share is **≈99 ms**
+(99–108 across the four after-L2b runs); the ear's own 600–800 ms leaves
+**500–700 ms** in the Windows microphone → WSLg RDP input transport and the
+Chrome → Windows speaker output, and neither end of that leg can be timestamped
+from inside WSL, so it is **UNMEASURED** rather than attributed. Step 4 is not
+blocked on a code defect here; the ear re-test on the shipped default
+(`docs/audio-listening-checklist.md` §3g) is the acceptance on top of the measured
+sum, and the next lever inside the repo is 10 ms Opus framing
+(`docs/perf/send-latency.md` §"What moved").
 

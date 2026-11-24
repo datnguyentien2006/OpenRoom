@@ -126,7 +126,8 @@ cd C:\Zoom-Rust
 .\scripts\e2e.ps1 -Serve          # builds the web shell, starts zoomd, prints the URL
 ```
 
-In Chrome, open the URL, register, **Start a meeting**, and join. On the pre-join
+In Chrome, open the URL, **Start a meeting**, and join (no `register` step — the
+server runs in `anonymous` mode). On the pre-join
 screen allow the microphone and camera. You are now the publisher; whatever you
 say is what the native client should play back.
 
@@ -341,7 +342,8 @@ cd C:\Zoom-Rust
 .\scripts\e2e.ps1 -Serve
 ```
 
-In Chrome, open the URL, register, **Start a meeting** and join (this window is
+In Chrome, open the URL, **Start a meeting** and join (no `register` step — the
+server runs in `anonymous` mode; this window is
 only listening; you may mute it). In WSL, build the client *with the device
 feature* and run it as the publisher:
 
@@ -406,10 +408,11 @@ Then `Ctrl-C` the `-Serve` window on Windows (it owns `zoomd`). Nothing under
 
 ### 3g. The 2-minute latency re-test (allow room, real mic → Chrome)
 
-This is §3f shortened to the one thing the 2026-11-24 round changed: the shipped
-capture default. The path is the same (native WSLg mic → Chrome on Windows), so
-put **headphones on**, and judge only **delay** and **cleanliness** — clarity and
-crackle are §3f's rows. The measured hops and the host floor are in
+This is §3f shortened to the one thing the 2026-11-24 rounds changed: the SFU's
+same-poll-pass forwarding, the 5 ms send cadence, and the reported capture-delay
+percentiles. The path is the same (native WSLg mic → Chrome on Windows), so put
+**headphones on**, and judge only **delay** and **cleanliness** — clarity and
+crackle are §3f's rows. The measured hops and the unmeasured host floor are in
 [`perf/send-latency.md`](perf/send-latency.md) if a number is wanted beside the ear.
 
 On Windows, one terminal — start `zoomd` and the web shell:
@@ -419,23 +422,24 @@ cd C:\Zoom-Rust
 .\scripts\e2e.ps1 -Serve
 ```
 
-In Chrome open `http://localhost:8080`, register, **Start a meeting**, join
-(an **allow** room — the default; you are the host). You may mute Chrome's own
-microphone; this window only listens. In WSL, run the client as the publisher
-(the release binary the gate rebuilt is fine — this is not a gate run):
+In Chrome open `http://localhost:8080`, **Start a meeting**, and join (an
+**allow** room — the default; you are the host). There is no `register` step: the
+server runs in `anonymous` mode. You may mute Chrome's own microphone; this window
+only listens. In WSL, run the client as the publisher (the release binary the gate
+rebuilt is fine — this is not a gate run):
 
 ```bash
 BIN=$HOME/zoomrs-target/release/zoom-desktop
-ZR_SERVER=http://127.0.0.1:8080 ZR_ROOM=<the room id> ZR_NAME=Send ZR_PUBLISH=mic \
-  $BIN
+ZR_LOG=info ZR_SERVER=http://127.0.0.1:8080 ZR_ROOM=<the room id> ZR_NAME=Send \
+  ZR_PUBLISH=mic $BIN
 ```
 
 | # | Do | Expect |
 |---|---|---|
 | L1 | **Headphones on.** Count aloud "one, two, three…" at a steady pace for ~30 s, then go silent 10 s and count again; repeat for **2 minutes** in 5–10 s bursts | Your count returns **fractionally** behind, at the same pace; the **first syllable after each silence** is clean and prompt (not clipped, not buzzy for its first second) |
 | L2 | Listen across the whole window | No clicks or crackle at the start of playback, no buzz, no delay that grows from one burst to the next |
-| L3 | Watch for the client's once-a-minute line: `audio send … period_ms=6.7 dev_delay_ms≈23 capture_overrun=0` | `capture_overrun=0`; `period_ms` is single digits, not ~10.7 |
-| L4 | Write down the mouth-to-ear delay you hear, roughly, in milliseconds | This is the acceptance number on top of the measured ≈170 ms; the rest of the ear's 600–800 ms is the WSLg RDP transport, which no change here reaches |
+| L3 | Watch for the client's once-a-minute line: `audio send … period_ms=6.7 dev_delay_p50_ms≈12 dev_delay_p95_ms≈88 capture_overrun=0 rtp_dropped=0` | `capture_overrun=0`, `rtp_dropped=0`, `period_ms` single digits. `dev_delay_p50_ms` is the number to read — the mean beside it and the p95 swing with the RDP source's bursts |
+| L4 | Write down the mouth-to-ear delay you hear, roughly, in milliseconds | This is the acceptance number on top of the measured **≈99 ms** of instrumented hops. The rest of the ear's 600–800 ms is the Windows mic → WSLg RDP input and the Chrome → Windows speaker legs, which are **UNMEASURED** here (no probe inside WSL reaches either), so the ear is the measurement |
 
 **Stop, and confirm nothing is left running.**
 

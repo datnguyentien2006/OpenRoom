@@ -328,7 +328,8 @@ isolate the canceller; the delay estimator's tracking is tested separately in
 (opt-in `ZR_SEND_LATENCY=1`, ~78 s): the real release `zoom-desktop` publishing the
 real WSLg microphone through `zoomd` to a real Chrome, with each hop read on the
 side that owns it — the client's `audio send` line (granted capture period,
-backend capture-to-callback delay, frame age, Opus encode), `zoomd`'s
+backend capture-to-callback delay as mean **and** p50/p95, frame age, Opus
+encode), `zoomd`'s
 `sfu audio residence` line, Chrome's `inbound-rtp` jitter-buffer quotient, and
 `pactl`'s `RDPSource` line. Analysis: [`../send-latency.md`](../send-latency.md).
 
@@ -336,7 +337,14 @@ backend capture-to-callback delay, frame age, Opus encode), `zoomd`'s
 |---|---|
 | `send-latency-before-2026-11-24T06-43-42-381Z.txt` | **The legacy capture buffer** (`ZR_CAPTURE_PERIOD_MS=0`, `BufferSize::Default`): granted period 10.7 ms, backend capture-to-callback delay **27.3 ms**, frame age 19.0 ms; SFU residence p50 27.8 ms, Chrome playout 88.9 ms. Sum of measured hops **≈ 173 ms**. |
 | `send-latency-after-2026-11-24T06-45-29-570Z.txt` | **The shipped default** (10 ms period): granted 6.7 ms, backend delay **23.3 ms** — the only field that moved — frame age 19.0 ms; SFU 27.8 ms, Chrome 90.3 ms. Sum **≈ 171 ms**, `capture_overrun` 0. |
+| `send-latency-after-l2b-2026-11-24T12-08-22-470Z.txt` | **First after-L2b run.** The SFU forwards audio in the same poll pass: residence p50 **0.026 ms** (was 27.8), and with the arrivals no longer batched Chrome's buffer falls to 47.2 ms. Capture queue 9.7 ms (5 ms pump cadence), `rtp_dropped` 0 (was 5), `capture_overrun` 0. Sum **≈ 102 ms**. |
+| `send-latency-legacy-2026-11-24T12-14-45-175Z.txt` | **The legacy capture buffer re-run on the L2b code** (`ZR_CAPTURE_PERIOD_MS=0`): granted 10.7 ms, capture queue 10.2 ms against 9.7 ms at the shipped 10 ms. Once the pump cadence is 5 ms the capture-period knob alone is inside run-to-run noise; SFU 0.033 ms, Chrome 50.6 ms, sum **≈ 108 ms**. |
+| `send-latency-playout30-2026-11-24T12-19-11-132Z.txt` | **Negative result.** The SFU announced a **30 ms** playout-delay cap instead of 60 ms on forwarded audio; Chrome's `jitterBufferDelay/emitted` read **47.0 ms**, the same as 47.2 ms under 60 ms, so our cap does not bind below Chrome's own floor. The cap is back at 60 ms. |
+| `send-latency-after-l2b-final-2026-11-24T12-43-13-417Z.txt` | **The final shipped default**, the first receipt to carry `dev_delay_p50_ms`/`dev_delay_p95_ms`. SFU residence p50 **0.035 ms** (p95 0.089, max 0.292), Chrome **37.8 ms**, `rtp_dropped` 0, `capture_overrun` 0. Sum of measured hops **≈ 99 ms**. |
 
-The ear round's 600–800 ms minus this ≈ 170 ms leaves ≈ 430–630 ms of
-Windows↔WSLg RDP transport; the analysis states that floor and why no code in this
-repository reaches it.
+The ear round's 600–800 ms is the whole acoustic loop; the hops above sum to
+**≈ 99 ms** on the final run (the four after-L2b runs land in 99–108 ms). The
+rest — the Windows microphone → WSLg **RDP** input transport and the Chrome →
+Windows speaker output — is **UNMEASURED**: no probe inside WSL can timestamp
+either end of it, and the earlier "≈ 430–630 ms RDP" figure was arithmetic on the
+operator's ear estimate, which the analysis now states as such.
