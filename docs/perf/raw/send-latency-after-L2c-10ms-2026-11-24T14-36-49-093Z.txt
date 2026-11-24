@@ -1,0 +1,25 @@
+send-path latency: label=after-L2c-10ms room=roommwusr90g1mw window=78s
+client=/home/usertiendat/zoomrs-target/release/zoom-desktop knobs=ZR_OPUS_FRAME_MS='10'
+
+--- hop (ii)+(iii): the client's own once-a-minute audio send line ---
+2026-11-24T14:36:37.251312Z  INFO zoom_desktop::media: audio send capture_hz=48000 capture_ch=2 period_frames=320 period_ms=6.7 frame_samples=480 frame_ms=10.0 dev_delay_ms=27.3 dev_delay_p50_ms=29.3 dev_delay_p95_ms=87.3 connected=true rtp_packets=6217 rtp_bytes=252667 rtp_dropped=0 rtp_dropped_preconnect=6 frames=6223 muted=0 encoded=6223 sent=6217 encode_errors=0 capture_overrun=0 capture_queue_ms_avg=9.9 capture_queue_ms_max=46 frame_age_ms_avg=9.7 frame_age_ms_max=26.7 encode_us_avg=68.0 canceller=headset-only
+
+--- hop (iv): the SFU's own residence (udp receive -> send turn) ---
+[2m2026-11-24T14:36:25.125456Z[0m [32m INFO[0m sfu audio residence (udp receive to send turn) [3maudio_res_n[0m[2m=[0m7034 [3mp50_us[0m[2m=[0m28.359 [3mp95_us[0m[2m=[0m79.202 [3mp99_us[0m[2m=[0m107.136 [3mmax_us[0m[2m=[0m1805.669 [3mhandoff_p50_us[0m[2m=[0m26.223 [3mhandoff_p95_us[0m[2m=[0m76.318 [3mhandoff_max_us[0m[2m=[0m1800.627
+
+--- hop (v): Chrome playout jitter buffer, from inbound-rtp deltas ---
+jitterBufferDelay delta=145948.800 s  emitted=954720  avg=152.9 ms
+
+--- hop (i): the WSLg capture source as PulseAudio reports it ---
+Name: RDPSource
+	Sample Specification: s16le 1ch 44100Hz
+	Latency: 10000 usec, configured 10000 usec
+
+--- the client's open + send lines ---
+2026-11-24T14:35:34.986389Z  INFO zoom_desktop::media: microphone opened (ZR_PUBLISH=mic) rate=48000 channels=2
+2026-11-24T14:36:37.251240Z  INFO zoom_desktop::media: audio path participant=c3ece15bb84cfd170eeffb1672b7c94e packets=3109 arrival_delay_ms=0.0 peak_arrival_ms=12.6 jitter_mean_ms=3.3 jitter_p50_ms=3.8 jitter_p95_ms=8.0 jitter_p99_ms=11.2 jitter_depth_ms=98.0 target_ms=36.7 mixer_ms=0.0 plc_frames=0 plc_bursts=0 concealed_frames=1047 forced_skip_frames=100123 talkspurts=0 ratio=0.999000 ratio_clamped=3007 resyncs=12 path_underruns=17 mouth_to_ear_ms=106.0
+2026-11-24T14:36:37.251312Z  INFO zoom_desktop::media: audio send capture_hz=48000 capture_ch=2 period_frames=320 period_ms=6.7 frame_samples=480 frame_ms=10.0 dev_delay_ms=27.3 dev_delay_p50_ms=29.3 dev_delay_p95_ms=87.3 connected=true rtp_packets=6217 rtp_bytes=252667 rtp_dropped=0 rtp_dropped_preconnect=6 frames=6223 muted=0 encoded=6223 sent=6217 encode_errors=0 capture_overrun=0 capture_queue_ms_avg=9.9 capture_queue_ms_max=46 frame_age_ms_avg=9.7 frame_age_ms_max=26.7 encode_us_avg=68.0 canceller=headset-only
+
+--- the unmeasured floor (not reachable from inside WSL) ---
+Windows microphone -> WSLg RDP transport, and Chrome -> Windows speaker output;
+the operator's ear re-test is the acceptance on top of the sum above.
