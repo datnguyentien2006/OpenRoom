@@ -12,6 +12,7 @@
 //!     ... -- tone 1
 //!     ... -- mix 10
 //!     ... -- mic 5
+//!     ... -- capture 10
 //!
 //! Built only with `--features audio-device` (declared `required-features`): on
 //! a machine without `libasound2-dev` the crate still builds without it, which
@@ -45,6 +46,10 @@ use zoom_client_media::playback::{AudioCapture, Playback};
 const MIX_STREAMS: usize = 20;
 /// How often the producer wakes. Also the ring's target depth's base.
 const TICK_MS: u64 = 100;
+/// The product's media-loop cadence: the send path drains the capture ring once
+/// per 20 ms pass (`PUMP_WAIT` in `crates/zoom-desktop/src/media.rs`), so the
+/// capture probe drains on the same clock rather than inventing one.
+const DRAIN_MS: u64 = 20;
 /// Ring depth kept *above* one tick, so a wake-up that is late by up to this
 /// much does not starve the device. Total target depth is `TICK_MS + HEADROOM_MS`
 /// ms, which is the output latency reported — and stays inside `MAX_QUEUED_MS`.
@@ -61,8 +66,11 @@ fn main() {
         "tone" => tone(args.get(1).and_then(|s| s.parse().ok()).unwrap_or(1.0)),
         "mix" => mix(args.get(1).and_then(|s| s.parse().ok()).unwrap_or(10.0)),
         "mic" => mic(args.get(1).and_then(|s| s.parse().ok()).unwrap_or(5.0)),
+        "capture" => capture(args.get(1).and_then(|s| s.parse().ok()).unwrap_or(10.0)),
         other => {
-            eprintln!("unknown mode {other:?}; use: caps | tone [s] | mix [min] | mic [s]");
+            eprintln!(
+                "unknown mode {other:?}; use: caps | tone [s] | mix [min] | mic [s] | capture [s]"
+            );
             2
         }
     };
@@ -258,6 +266,69 @@ fn mic(seconds: f64) -> i32 {
     println!(
         "mic done: peak block RMS {peak:.3}, last device level {:.3}",
         cap.level()
+    );
+    0
+}
+
+/// The capture timing probe for the send-path latency work: open the machine's
+/// real input through the same cpal/ALSA path the product uses, drain it on the
+/// product's own cadence, and report the two capture-side terms the per-hop
+/// latency table needs — the device period (the floor under the queue) and the
+/// ring depth seen at each drain. `ZR_CAPTURE_PERIOD_MS` pins the ALSA buffer
+/// exactly as the product reads it, so this is the before/after knob measured
+/// directly, with no browser in the loop.
+fn capture(seconds: f64) -> i32 {
+    let mut cap = match CpalCapture::open() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
+        }
+    };
+    let rate = cap.sample_rate().max(1);
+    let ch = cap.channels() as usize;
+    println!(
+        "capture: {rate} Hz, {ch} ch; draining for {seconds:.0}s on a {DRAIN_MS} ms cadence \
+         (ZR_CAPTURE_PERIOD_MS={})",
+        std::env::var("ZR_CAPTURE_PERIOD_MS").unwrap_or_else(|_| "default=10".into())
+    );
+    // Drain fully each pass, as the product's `drain_capture` does: it loops
+    // until the device returns less than a whole read. A probe that read one
+    // fixed block per pass would leave the ring saturated and report the ring
+    // capacity as the queue, which is an artefact of the probe, not the path.
+    let mut buf = vec![0.0f32; rate as usize * ch];
+    let start = Instant::now();
+    let mut drains = 0u64;
+    let mut frames_read = 0u64;
+    let mut q_sum = 0u64;
+    let mut q_max = 0u32;
+    let mut period = cap.block_frames();
+    while start.elapsed().as_secs_f64() < seconds {
+        let q = cap.queued_frames();
+        q_sum += u64::from(q);
+        q_max = q_max.max(q);
+        loop {
+            let n = cap.read(&mut buf);
+            frames_read += (n / ch) as u64;
+            if n < buf.len() {
+                break;
+            }
+        }
+        drains += 1;
+        // The period can settle on the first callbacks; keep the largest seen.
+        period = period.max(cap.block_frames());
+        std::thread::sleep(Duration::from_millis(DRAIN_MS));
+    }
+    let to_ms = |f: f64| f / f64::from(rate) * 1000.0;
+    println!(
+        "capture done: {drains} drains, {frames_read} frames read; device period {period} frames \
+         ({:.1} ms); queue mean {:.1} ms, max {} frames ({:.1} ms); backend capture-to-callback \
+         delay {:.1} ms",
+        to_ms(f64::from(period)),
+        to_ms(q_sum as f64 / drains.max(1) as f64),
+        q_max,
+        to_ms(f64::from(q_max)),
+        cap.capture_delay_us_avg() as f64 / 1000.0,
     );
     0
 }

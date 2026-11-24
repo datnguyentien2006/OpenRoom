@@ -14,6 +14,8 @@
 #                                        #   (opt-in; spawns zoom-desktop in WSL)
 #   .\scripts\e2e.ps1 -Perf              # the opt-in perf probes (audio-latency,
 #                                        #   clientload, native-interop); long
+#   .\scripts\e2e.ps1 -SendLatency       # hop-by-hop send-path latency table,
+#                                        #   native WSLg mic -> SFU -> Chrome
 #   .\scripts\e2e.ps1 -Audit             # UI audit: screenshots + axe + render cost
 #                                        #   (writes a git-ignored dir unless -UpdateDocs)
 #   .\scripts\e2e.ps1 -Parity            # design parity vs docs/ui/prototype
@@ -35,6 +37,7 @@ param(
   [switch]$Audio,
   [switch]$Native,
   [switch]$Perf,
+  [switch]$SendLatency,
   [switch]$Audit,
   [switch]$Parity,
   [switch]$Baseline,
@@ -331,6 +334,21 @@ if ($Native) {
   # A local speech WAV, if the operator set one, rides the same path as the
   # tone. It is never committed; the spec skips the speech half without it.
   Write-Host "native gate: publishing from $Distro (tone$(if ($env:ZR_SPEECH_WAV) { ' + speech' }))"
+}
+# The send-path latency harness: the real WSLg microphone, published from the
+# native client through the SFU, with each hop timed on the side that owns it.
+# Opt-in because it boots the release `zoom-desktop` and runs ~90 s per run;
+# its spec self-skips without ZR_SEND_LATENCY.
+if ($SendLatency) {
+  $env:ZR_SEND_LATENCY = "1"
+  # It boots the release `zoom-desktop` as the publisher, so the same HEAD proof
+  # the -Native gate makes applies: a stale binary must not measure the code.
+  $shaCheck = Invoke-Native wsl @("-d", $Distro, "--", "bash", (ToWsl (Join-Path $root "scripts/binary-sha.sh")))
+  if ($shaCheck.code -ne 0) {
+    throw "the release binaries are not HEAD's; rebuild with .\scripts\gate.ps1 -Full"
+  }
+  if ($Spec.Count -eq 0) { $Spec = @("send-latency.spec.ts") }
+  Write-Host "send-latency: publishing the real WSLg microphone from $Distro"
 }
 # The perf probes are their own tier: they are slow (two of them are 10-minute
 # audits) and their specs self-skip without their opt-in env, so they run here

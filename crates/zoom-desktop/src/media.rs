@@ -850,12 +850,37 @@ fn log_send(path: &SendPath, sender: &AudioSender) {
     let p = path.stats();
     let s = sender.stats();
     let (rate, channels) = path.capture_format();
+    let block_frames = path.capture_block_frames();
+    let period_ms = if rate > 0 {
+        f64::from(block_frames) / f64::from(rate) * 1000.0
+    } else {
+        0.0
+    };
+    let queue_avg = if p.capture_drains > 0 {
+        p.capture_queue_ms_sum as f64 / p.capture_drains as f64
+    } else {
+        0.0
+    };
+    let (frame_avg, encode_avg) = if p.encoded > 0 {
+        (
+            p.frame_age_us_sum as f64 / p.encoded as f64 / 1000.0,
+            p.encode_us_sum as f64 / p.encoded as f64,
+        )
+    } else {
+        (0.0, 0.0)
+    };
+    let frame_max = p.frame_age_us_max as f64 / 1000.0;
+    let dev_delay_ms = path.capture_delay_us_avg() as f64 / 1000.0;
     tracing::info!(
-        "audio send capture_hz={} capture_ch={} connected={} rtp_packets={} rtp_bytes={} \
-rtp_dropped={} frames={} muted={} encoded={} sent={} encode_errors={} capture_overrun={} \
-canceller={}",
+        "audio send capture_hz={} capture_ch={} period_frames={} period_ms={:.1} dev_delay_ms={:.1} \
+connected={} rtp_packets={} rtp_bytes={} rtp_dropped={} frames={} muted={} encoded={} sent={} \
+encode_errors={} capture_overrun={} capture_queue_ms_avg={:.1} capture_queue_ms_max={} \
+frame_age_ms_avg={:.1} frame_age_ms_max={:.1} encode_us_avg={:.1} canceller={}",
         rate,
         channels,
+        block_frames,
+        period_ms,
+        dev_delay_ms,
         sender.is_connected(),
         s.audio_packets,
         s.audio_bytes,
@@ -866,6 +891,11 @@ canceller={}",
         p.sent,
         p.encode_errors,
         p.capture_overrun,
+        queue_avg,
+        p.capture_queue_ms_max,
+        frame_avg,
+        frame_max,
+        encode_avg,
         path.canceller_name(),
     );
 }

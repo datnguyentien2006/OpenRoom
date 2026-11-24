@@ -84,6 +84,27 @@ pub trait AudioCapture {
     /// The most recent block's RMS level in `0.0..=1.0`, for a meter. `0.0`
     /// before any block has arrived.
     fn level(&self) -> f32;
+
+    /// Frames waiting in the device's ring right now, `0` when the source has
+    /// no ring (a synthetic generator, a null device). The send path reads it
+    /// to report the only capture-side queue it can see.
+    fn queued_frames(&self) -> u32 {
+        0
+    }
+
+    /// Frames in the most recent device callback (the period), `0` when the
+    /// source is not a real device. It is the floor under the capture queue:
+    /// even an empty ring has samples up to one period old.
+    fn block_frames(&self) -> u32 {
+        0
+    }
+
+    /// The backend's mean capture-to-callback delay in microseconds, `0` when it
+    /// reports none. The device layer's own answer to "how long was this sample
+    /// in the backend's buffer before the app saw it".
+    fn capture_delay_us_avg(&self) -> u64 {
+        0
+    }
 }
 
 /// A device that is never heard.

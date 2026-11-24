@@ -292,6 +292,20 @@ struct Shared {
     errors: AtomicU64,
     /// The most recent input block's RMS, as `f32` bits.
     level_bits: AtomicU32,
+    /// Frames in the most recent capture callback: the device's period, which
+    /// is the floor under the send path's capture queue. Measurement only.
+    last_block_frames: AtomicU32,
+    /// Capture callbacks since open. A send-path report divides the queue by the
+    /// period to say what the device is holding.
+    callbacks: AtomicU64,
+    /// The summed capture-to-callback delay the backend reports, in
+    /// microseconds, over all callbacks: the gap between the instant a sample
+    /// was captured and the instant the callback ran (`InputCallbackInfo`'s
+    /// timestamp). Divided by `callbacks` it is the mean buffer *below* the ring
+    /// — the ALSA/pulse staging the app cannot see in `queued_frames` — and the
+    /// device-reported delay this host's F2 wiring will read. `0` while the
+    /// backend reports none.
+    capture_delay_us_sum: AtomicU64,
     /// When this device was opened, for the error log's rate limit.
     birth: Instant,
     /// Milliseconds since `birth` at the last logged error, `u64::MAX` for none.
@@ -321,6 +335,9 @@ impl Shared {
             underruns: AtomicU64::new(0),
             errors: AtomicU64::new(0),
             level_bits: AtomicU32::new(0.0f32.to_bits()),
+            last_block_frames: AtomicU32::new(0),
+            callbacks: AtomicU64::new(0),
+            capture_delay_us_sum: AtomicU64::new(0),
             birth: Instant::now(),
             last_error_log_ms: AtomicU64::new(u64::MAX),
             trace,
@@ -459,6 +476,14 @@ fn ring_samples(rate: u32, channels: u16) -> usize {
     period * usize::from(channels) * RING_BLOCKS
 }
 
+/// The capture period the client asks the backend for, in milliseconds, when
+/// `ZR_CAPTURE_PERIOD_MS` is unset. 10 ms is the measured sweet spot: it halves
+/// the backend's capture-to-callback delay against the plugin's own choice while
+/// leaving the ring a full pump to absorb scheduling jitter (see
+/// `docs/perf/send-latency.md`). `ZR_CAPTURE_PERIOD_MS=0` restores the
+/// backend's choice.
+const DEFAULT_CAPTURE_PERIOD_MS: u32 = 10;
+
 /// A live output device, implementing [`Playback`].
 pub struct CpalPlayback {
     /// Kept alive for the life of the value: dropping the stream stops audio.
@@ -589,7 +614,24 @@ impl CpalCapture {
             .default_input_config()
             .map_err(|e| DeviceError(format!("default input config: {e}")))?;
         let format = supported.sample_format();
-        let config: cpal::StreamConfig = supported.config();
+        let mut config: cpal::StreamConfig = supported.config();
+        // The capture period is the one capture-side buffer this code chooses.
+        // With `BufferSize::Default` the ALSA `pulse` plugin picks its own
+        // fragment, and the backend's stated capture-to-callback delay
+        // (`capture_delay_us_avg`) averaged ~27 ms on this host. Pinning the small
+        // default period below is measured to cut that to single digits with no
+        // capture overrun (`docs/perf/raw/send-latency-*.txt`), and it is the
+        // only capture-side latency term the app owns. `ZR_CAPTURE_PERIOD_MS`
+        // overrides it; `0` restores the backend's own choice, which is the
+        // pre-fix behaviour the "before" receipt runs.
+        let period_ms = std::env::var("ZR_CAPTURE_PERIOD_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .unwrap_or(DEFAULT_CAPTURE_PERIOD_MS);
+        if period_ms > 0 {
+            let frames = (u64::from(config.sample_rate) * u64::from(period_ms) / 1000) as u32;
+            config.buffer_size = cpal::BufferSize::Fixed(frames.max(1));
+        }
         // The capture side has no producer paced against it yet; the ring is
         // bounded so a stalled reader drops old audio instead of accumulating
         // it. AEC (M3) will be the reader that keeps up.
@@ -626,6 +668,31 @@ impl CpalCapture {
             supported.sample_format()
         ))
     }
+    /// The device callback's period in frames, as its most recent block sized
+    /// it. `0` until the first callback.
+    pub fn block_frames(&self) -> u32 {
+        self.shared.last_block_frames.load(Ordering::Relaxed)
+    }
+
+    /// Capture callbacks since open.
+    pub fn callbacks(&self) -> u64 {
+        self.shared.callbacks.load(Ordering::Relaxed)
+    }
+
+    /// The mean backend capture-to-callback delay in microseconds, `0` when the
+    /// backend reports none. This is the device-layer delay F2 will read for the
+    /// canceller's alignment; it is the buffer *below* the ring.
+    pub fn capture_delay_us_avg(&self) -> u64 {
+        let n = self.shared.callbacks.load(Ordering::Relaxed).max(1);
+        self.shared.capture_delay_us_sum.load(Ordering::Relaxed) / n
+    }
+
+    /// Frames waiting in the capture ring right now. This is the only queue on
+    /// the capture side the app can see; divided by the device rate it is the
+    /// age of the oldest sample not yet read.
+    pub fn queued_frames(&self) -> u32 {
+        (self.shared.ring.len() / usize::from(self.channels.max(1))) as u32
+    }
 }
 
 impl AudioCapture for CpalCapture {
@@ -643,6 +710,18 @@ impl AudioCapture for CpalCapture {
 
     fn level(&self) -> f32 {
         f32::from_bits(self.shared.level_bits.load(Ordering::Relaxed))
+    }
+
+    fn queued_frames(&self) -> u32 {
+        CpalCapture::queued_frames(self)
+    }
+
+    fn block_frames(&self) -> u32 {
+        CpalCapture::block_frames(self)
+    }
+
+    fn capture_delay_us_avg(&self) -> u64 {
+        CpalCapture::capture_delay_us_avg(self)
     }
 }
 
@@ -784,7 +863,7 @@ where
     device
         .build_input_stream(
             *config,
-            move |data: &[T], _| {
+            move |data: &[T], info: &cpal::InputCallbackInfo| {
                 s.try_realtime();
                 let n = data.len().min(block.len());
                 let mut sum = 0.0f64;
@@ -794,6 +873,18 @@ where
                     sum += f64::from(v) * f64::from(v);
                 }
                 push_capture(&s, &block[..n]);
+                // The period and callback count: a send-path report reads these
+                // to say what the device holds and how it is scheduled.
+                s.callbacks.fetch_add(1, Ordering::Relaxed);
+                s.last_block_frames
+                    .store((n / channels) as u32, Ordering::Relaxed);
+                // The backend's own capture-to-callback gap, when it reports one
+                // (ALSA via `snd_pcm_status`): the buffer below the ring. Some
+                // backends leave it unset, which stores 0 = "not reported".
+                let ts = info.timestamp();
+                let delay_us = ts.callback.duration_since(ts.capture).as_micros() as u64;
+                s.capture_delay_us_sum
+                    .fetch_add(delay_us, Ordering::Relaxed);
                 // RMS of this block, so a meter reads the device's level even
                 // before anything drains the ring.
                 let rms = (sum / n.max(1) as f64).sqrt() as f32;

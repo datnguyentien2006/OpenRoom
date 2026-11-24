@@ -41,6 +41,8 @@ export type AudioStats = {
     concealedSamples: number;
     audioLevel: number | null;
     ssrc: number | null;
+    jitterBufferDelay: number;
+    jitterBufferEmittedCount: number;
   }>;
   elements: Array<{
     id: string;
