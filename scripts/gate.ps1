@@ -281,7 +281,7 @@ foreach ($step in $steps) {
     elseif ($step.win) {
         # Browser output is long; keep the verdict lines and a short tail, which
         # is what a receipt needs to prove the run happened and how it ended.
-        $keep = @($output | Where-Object { $_ -match '(?i)(\bpassed\b|\bfailed\b|exit code|^error|PASS:|FAIL:|skip-classes)' })
+        $keep = @($output | Where-Object { $_ -match '(?i)(\bpassed\b|\bfailed\b|exit code|^error|PASS:|FAIL:|skip-classes|repeat:|tests:)' })
         if ($keep.Count -gt 0) {
             Add "result lines:"
             foreach ($o in $keep) { Add "  $o" }
