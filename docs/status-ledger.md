@@ -71,3 +71,73 @@ The clean-room result is REVIEW, not PASS: the second phrase-level overlap is
 `crates/zoom-desktop/src/i18n.rs` "Start or join a meeting" (also in the APK and
 already in `web/src/catalog.en.ts`). It is generic UI vocabulary, not copied
 prose — recorded as P2.
+
+## M3 send path, AEC and the venue (2026-11-24) — the operator's follow-up list
+
+Reconstructed from the tree, `docs/` and `git log` on 2026-11-24. Same rule as
+above: **done** only when a path in this tree proves it. The three device rows are
+recorded at the priority the operator set (**P1**); each is a prerequisite of
+**Step 4** (video simulcast q/h, keyframe on PLI, the encode-cost governor), which
+is **not started** (`docs/HANDOFF.md` line 205).
+
+| # | Item | Status | Evidence | Commit / priority |
+|---|---|---|---|---|
+| F1 | The e2e venue regression: cause, and the commit that fixed it | done | `ddc195a` added a pre-flight to `scripts/e2e.ps1` that threw whenever `ip route get <wsl eth0>` answered `local … dev lo`, on the theory a host browser could not reach the SFU. Under **NAT** (the shipped default) that address is WSL's own, so the route is `local` there too, yet a browser on this host still reaches it over the vEthernet pair — the check rejected a working venue and every browser spec failed for the wrong layer. `d9b5420` reads `wslinfo --networking-mode` first and asserts only under `mirrored` (skips if the tool is absent, prints the mode either way) | d9b5420 (cause: ddc195a) |
+| F2 | The AEC delay taken from the **device** layer plus an estimator — not a hard-coded `mouth_to_ear_ms` | partial | **Estimator half done:** `crates/zoom-client-media/src/aec.rs` `DelayEstimator` (bounded, decimated cross-correlation of far end against capture, EMA-smoothed so the peak *tracks* a delay change; tests `the_estimator_finds_a_known_delay`, `the_estimator_tracks_a_delay_jump`, and a silent far end). The trait doc (`aec.rs` 57–65) and the estimator doc (287–298) explicitly reject `mouth_to_ear_ms`; `6a96a45` *removed* the ADR's `mouth_to_ear_ms`→`Nlms::new` feed. **Not done:** the estimator is wired into nothing but its own unit tests; no code reads a device-reported delay (the doc's "cpal stream timestamp / ALSA delay query" claim, `aec.rs` 308–312, has no implementation), and the far-end `push_reference` is called only in `send.rs`'s tests — the app (`crates/zoom-desktop/src/media.rs`) holds `NoCanceller` (delay 0) | 6a96a45 — **P1, Step 4** |
+| F3 | The **HELD-OUT** AEC robustness set, per-case ERLE/preservation, and the failures | done | Receipt `docs/perf/raw/m3-aec-heldout-2026-11-23.txt`; generator `crates/zoom-client-media/examples/aec_heldout.rs` (`cargo run --release -p zoom-client-media --example aec_heldout`). Bar **ERLE ≥ 20 dB AND preservation ≥ 20 dB**; the frozen `Nlms` passes only 3 of 16 cases and **FAILS every perturbation** — full per-case table below | 6eacc4d |
+| F4 | `Nlms` worded as *opt-in, experimental*; the default stays `NoCanceller` | done | `docs/adr/0030-m3-codecs-and-send-path-budget.md` §"Decision — echo cancellation" (experimental library candidate; the shipped client wires `NoCanceller`, exposes no switch); `crates/zoom-client-media/src/aec.rs` 9–12; the app's default `Box::new(NoCanceller)` at `crates/zoom-desktop/src/media.rs:456`; test `the_default_canceller_is_the_headset_only_one` (`send.rs`); `Nlms` is constructed only in `examples/` and tests | 97f4d23 |
+| F5 | `rust-toolchain.toml` present, pinning the toolchain, with the rustfmt change that turned `fmt` red | done | `rust-toolchain.toml` — `channel = "1.100.0"`, `components = ["rustfmt", "clippy"]`. Its header records the cause: `gate fmt` went red on `main` when this host's WSL `stable` moved **1.99.1 (rustfmt 1.10.0) → 1.100.0 (rustfmt 1.11.0)**, whose edition-2024 style reordered imports and re-wrapped the camera supervisor; `f8af30c` re-formatted the tree | 209389f |
+| F6 | Which Opus encoder: crate, version, licence, maturity, and the independent check | done (the "SNR" half is **not** in the tree) | `opus-pure` **0.2.3**, licence **BSD-3-Clause**, pure Rust — no C, no `build.rs`, no FFI, **empty `[dependencies]`** (`docs/desktop-rust-inventory.md` lines 95, 109; `docs/adr/0025-opus-in-rust-not-libopus.md`; ADR-0030 §"Decision — audio encode"). Maturity: complete SILK/CELT/hybrid codec at every rate/frame size, pre-1.0, and its own measurement puts **decode at 0.84–1.02× libopus** (slower). Independent check: RFC 8251 vectors decode **12/12** (`docs/perf/raw/opus-conformance-2026-11-23.txt`) **and** a real Chrome (libopus) decodes the native stream in `web/e2e/native-publish.spec.ts` (the `-Native` gate) — `getStats` decoded samples/energy growing, plus Web Audio on the received PCM for the **440 Hz** tone, its level and gaps. Note: **no SNR is measured anywhere** in the repo; the frequency check is the 440 Hz tone | 3549958 (conformance) / d729a08 (decoder) |
+| F7 | (i) Camera-off releases the device | partial — **P1** | Implemented and fault-injection-tested at the **library** level: `crates/zoom-client-media/src/camera_supervisor.rs` `set_enabled` + `CameraState::Off` drop the capture object (fd/handle closed), test `camera_off_releases_the_device_and_on_opens_a_fresh_one`. **Not wired to the app:** nothing outside the module constructs `CameraSupervisor` (`grep -rn CameraSupervisor crates` hits only `camera_supervisor.rs`), so the running meeting does not use it yet | 8b526df — **Step 4** |
+| F8 | (ii) The capture thread's watchdog, with bounded shutdown | partial — **P1** | Library level: `CameraSupervisor::shutdown` / `shutdown_timeout` bound the wait (a stuck pull becomes `Shutdown::TimedOut`, never a frozen caller), test `a_hung_pull_does_not_block_shutdown_past_the_timeout`. The module's own limit is stated (a `frame()` that never returns cannot be force-closed; the async `ReadSample` fix is Step 4). **Not wired to the app** (same as F7) | 8b526df — **Step 4** |
+| F9 | (iii) The `Running → Lost → Retrying → Running` capture supervisor with fault injection | partial — **P1** | Library level: the state machine with bounded backoff, tests `an_error_once_is_recovered_from` (fail once), `an_error_that_never_clears_backs_off_without_spinning` (fail always, bounded retries), `a_flapping_device_is_reported_and_recovers`, `an_open_that_keeps_failing_retries_and_reports_it`. **Not wired to the app** (same as F7) | 8b526df — **Step 4** |
+
+**Counts: 9 rows — 5 done, 4 partial (every partial is P1), 0 not done.**
+
+### F3 — the held-out set, every case
+
+`Nlms` frozen params: `taps=32 mu=0.1 dt_ratio=9`, aligned to the **true** t=0
+delay (so the numbers isolate the canceller; the estimator's own tracking is
+tested separately in `aec.rs`). Bar: ERLE ≥ 20 dB **and** preservation ≥ 20 dB.
+
+| case | ERLE dB | preserve dB | verdict |
+|---|---:|---:|---|
+| control 60 ms, 6-tap, noise 0.002 | 32.0 | 22.2 | **PASS** |
+| delay jump +50 ms (110→160) | −2.8 | −12.6 | FAIL |
+| delay jump −50 ms (160→110) | −3.1 | −12.6 | FAIL |
+| clock drift +100 ppm | −2.8 | −12.3 | FAIL |
+| clock drift −100 ppm | −2.1 | −11.6 | FAIL |
+| tail 128 ms @ 32 taps | −0.8 | −45.1 | FAIL |
+| tail 128 ms @ 6144 taps | 35.2 | −8.9 | FAIL |
+| tail 200 ms @ 32 taps | −0.6 | −45.0 | FAIL |
+| tail 200 ms @ 9600 taps | 28.6 | −14.2 | FAIL |
+| soft clip k=3 in the echo path | 25.0 | 16.3 | FAIL |
+| gain change 0.5 → 1.0 at 1.5 s | 6.9 | −9.2 | FAIL |
+| far-end silence 1.0–1.8 s | 28.5 | 19.4 | FAIL |
+| near-end only (far end silent) | n/a | 22.2 | **PASS** |
+| double-talk +0 dB near vs control | 29.7 | 20.1 | **PASS** |
+| double-talk −6 dB near vs control | 29.7 | 14.1 | FAIL |
+| double-talk −12 dB near vs control | 29.7 | 8.1 | FAIL |
+| headset-only control (`NoCanceller`) | 0.0 | −9.1 | control |
+
+**13 cases FAIL the bar.** Three quarters of the tail cases clear ERLE but break
+preservation; the delay-jump and drift cases (−2 to −3 dB) show the filter is
+fixed to the t=0 delay and does not re-lock; the widening to matched taps recovers
+ERLE but not the near end. That failure surface — not the synthetic-sweep pass — is
+why the canceller ships **opt-in, experimental** with `NoCanceller` as the default
+(F4).
+
+### What the follow-up changed
+
+- **F1** restores the pre-LAN e2e behaviour: the pre-flight is a *mirrored-mode*
+  assertion, not a NAT fault test. (The LAN setup itself was reverted by the
+  operator; `scripts/e2e.ps1` was mid-gate and was not touched by this pass.)
+- **F2** is the one row that turns on a wrong **claim**: `docs/HANDOFF.md` (lines
+  203–204) and ADR-0030 say the canceller "is aligned to the device play-to-capture
+  delay"; in the tree that alignment exists only in `aec.rs`'s `DelayEstimator`
+  and its tests. The device-report half and the send-path wiring are **Step 4**.
+- **F6**: the operator's wording says the independent check reports "SNR and the
+  tone frequency". The receipt measures the **tone frequency (440 Hz)** and level,
+  and `getStats` sample/energy growth — there is no SNR number anywhere in the
+  repo, so that half of the claim is not backed and is recorded as such, not
+  silently accepted.

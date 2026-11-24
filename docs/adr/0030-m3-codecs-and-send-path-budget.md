@@ -7,9 +7,9 @@ the pure-Rust NLMS canceller clears the bar on the **synthetic** path and is an
 switch), while the **default stays headset-only, with the visible warning the
 directive asks for** (§"Decision — echo cancellation"). The **send path is implemented** (`5741360` +
 the pass recorded in [`../m3-plan.md`](../m3-plan.md) §"Step 3 send-path status"),
-so the whole chain — capture, mute/host-mute, echo canceller, Opus, RTP, publisher,
-and the real-Chrome smoke gate — is live. The send path therefore asks the operator
-for **no** system package.
+so the whole chain — capture, mute/host-mute, the echo-canceller stage (default
+`NoCanceller`), Opus, RTP, publisher, and the real-Chrome smoke gate — is live. The
+send path therefore asks the operator for **no** system package.
 **Decision owner:** the operator's M3 directive ([`../m3-plan.md`](../m3-plan.md),
 Part B), executed by this milestone.
 **Relates to:** [0009](0009-media-codec.md) chooses the room codec (H.264 + Opus)
@@ -202,6 +202,15 @@ gain 0.50, additive uniform noise at the given sd; the near end speaks over the
 last third (double-talk). ERLE is scored from 0.5 s over the echo-only part and
 preservation over the double-talk part; both metrics are defined in `crate::aec`'s
 module docs. The headset-only control reads **0.0 dB** on every row, as it must.
+
+**The held-out robustness set says where that stops.** A separate run the canceller
+was *not* tuned on — a ±50 ms delay jump, ±100 ppm clock drift, 128/200 ms tails, a
+soft-clip nonlinearity, a +6 dB gain change, and double-talk at −6/−12 dB — has the
+frozen `Nlms` clear the bar only on the control, near-end-only and the 0 dB
+double-talk, and **fail every perturbation** (receipt:
+[`perf/raw/m3-aec-heldout-2026-11-23.txt`](../perf/raw/m3-aec-heldout-2026-11-23.txt);
+`--example aec_heldout`). That is the concrete reason the canceller ships *opt-in,
+experimental* rather than as the default.
 
 **Why this one, and not the alternatives.** The candidates and their build cost on
 this host:
