@@ -14,7 +14,8 @@
       2. **Builds release** into the shared WSL target dir.
       3. **Creates a run dir that cannot collide** — `~/s6-runs/<yyyyMMdd-HHmmss>/`
          — and writes `meta.json` (peers, sample interval, requested duration,
-         start, expected end, CPU sets, the exact argv).
+         start, expected end, CPU sets, the commit the binary reports for
+         itself, the exact argv).
       4. **Starts the run detached** through a generated `run.sh` that uses
          `nohup setsid`, so closing the terminal, the SSH session or this
          PowerShell does not send it SIGHUP. Output goes to the run dir:
@@ -40,7 +41,10 @@
     Run despite the competing-process check. Recorded in meta.json.
 
 .PARAMETER NoBuild
-    Skip `cargo build --release` (the binary is assumed current). Recorded.
+    Skip `cargo build --release`. The binary on disk is then only *assumed*
+    current, so it is asked for its commit (`--version`) and that answer is
+    checked against HEAD and recorded in meta.json as `binary_sha` /
+    `binary_stale` instead of being left as a silent assumption.
 
 .EXAMPLE
     .\scripts\soak.ps1 -Hours 4 -Peers 20
@@ -165,6 +169,47 @@ if (-not $NoBuild) {
     if ($buildRc -ne 0) { Fail "release build failed (rc=$buildRc)." }
 }
 
+# -- 2b. the binary proves which commit it is --------------------------------
+# `-NoBuild` assumes the binary on disk is current, and an assumption nobody
+# checks is how a receipt comes to describe a binary that is not the tree it
+# quotes. So the binary is asked directly: `--version` must name its commit
+# (that is the contract `zoomd` honours), and the answer is recorded and
+# compared against HEAD. Bounded, because a harness that does not know
+# `--version` would otherwise start a run instead of printing one line.
+$head = (& git rev-parse HEAD).Trim()
+$probeScript = Join-Path $env:TEMP "soak-version.sh"
+Write-UnixScript $probeScript @(
+    '#!/usr/bin/env bash',
+    'timeout -k 5 10 "$1" --version 2>&1 || true'
+)
+$probeWsl = ToWslPath $probeScript
+$probeOut = @(& wsl -d $Distro -- bash $probeWsl $bin 2>&1) -join "`n"
+Remove-Item $probeScript -ErrorAction SilentlyContinue
+
+$versionLines = @($probeOut -split "`n") | Where-Object { "$_".Trim() }
+$versionLine = (@($versionLines) | Select-Object -First 1) -join ""
+$versionLine = "$versionLine".Trim()
+$shaMatch = [regex]::Match($versionLine, '\(git ([0-9a-fA-F]{7,40})\)')
+$binarySha = if ($shaMatch.Success) { $shaMatch.Groups[1].Value } else { "" }
+$binaryStale = if ($binarySha) { $binarySha -ne $head } else { $null }
+
+if (-not $binarySha) {
+    Write-Host "soak: the binary reports no git SHA (`--version` said '$versionLine'):" -ForegroundColor Yellow
+    Write-Host "      it cannot be checked against HEAD, and meta.json records binary_stale = null." -ForegroundColor Yellow
+}
+elseif ($binaryStale) {
+    Write-Host ""
+    Write-Host "soak: STALE BINARY - $bin" -ForegroundColor Red
+    Write-Host "      the binary was built from $binarySha" -ForegroundColor Red
+    Write-Host "      HEAD is                      $head" -ForegroundColor Red
+    Write-Host "      this run measures a binary that is not this tree; meta.json records binary_stale = true." -ForegroundColor Red
+    Write-Host "      rebuild (drop -NoBuild) unless the stale binary is the point of the run." -ForegroundColor Red
+    Write-Host ""
+}
+else {
+    Write-Host "soak: binary identity proven: git $binarySha == HEAD" -ForegroundColor Cyan
+}
+
 # -- 3. run dir and meta -----------------------------------------------------
 $stamp = (Get-Date).ToString("yyyyMMdd-HHmmss")
 $absRun = "$wslHome/s6-runs/$stamp"
@@ -213,7 +258,11 @@ $meta = [ordered]@{
     build            = (-not $NoBuild)
     argv             = $argvText
     run_dir          = $absRun
-    git_head         = (& git rev-parse HEAD).Trim()
+    binary           = $bin
+    binary_version   = $versionLine
+    binary_sha       = $binarySha
+    binary_stale     = $binaryStale
+    git_head         = $head
     git_branch       = (& git rev-parse --abbrev-ref HEAD).Trim()
     distro           = $Distro
 }

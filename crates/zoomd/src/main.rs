@@ -6,6 +6,10 @@
 //! address, session policy, entitlement plans, media policy — comes from the
 //! file named on the command line (default `zoomd.toml`). No limit value in
 //! this binary: a missing config entry is a startup error, not a default.
+//!
+//! `--version`/`-V` is the one argument that is not a config path: it reports
+//! the commit the binary was built from (`ZR_GIT_SHA`, stamped by build.rs) and
+//! exits before any file is read, so it works with no config present.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -21,6 +25,18 @@ use zoom_http::App;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+
+    // The binary says which commit it is, and says it before anything is read
+    // from disk: `zoomd --version` must answer even where there is no config.
+    if matches!(args.get(1).map(String::as_str), Some("--version" | "-V")) {
+        println!(
+            "zoomd {} (git {})",
+            env!("CARGO_PKG_VERSION"),
+            env!("ZR_GIT_SHA")
+        );
+        std::process::exit(0);
+    }
+
     let cfg_path = args.get(1).map(String::as_str).unwrap_or("zoomd.toml");
 
     tracing_subscriber::fmt()
