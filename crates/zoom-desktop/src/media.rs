@@ -29,6 +29,7 @@ use std::net::{SocketAddr, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use iced::futures::Stream;
@@ -47,7 +48,7 @@ use zoom_client_media::playback::{AudioCapture, NullDevice, Playback};
 use zoom_client_media::policy::Priority;
 use zoom_client_media::publish::Sender as AudioSender;
 use zoom_client_media::seat::Seat;
-use zoom_client_media::send::SendPath;
+use zoom_client_media::send::{PacketSink, SendPath};
 use zoom_client_media::session::{Signaller, Subscriber};
 use zoom_client_media::synthetic_send::{Paced, ToneCapture, WavReplay};
 
@@ -114,11 +115,17 @@ fn read_mic_control(path: &std::path::Path) -> Option<bool> {
 
 /// Apply the participant's own microphone choice: flip the policy, tell the room
 /// (so the server's SFU gate follows the participant's own state), and report it
-/// to the UI. Shared by the dock's control and the measurement driver.
-fn set_self_mic(p: &mut Publisher, seat: &Seat, events: &UnboundedSender<Event>, muted: bool) {
-    p.path.mic_mut().set_self_muted(muted);
-    seat.outbox().set_mic_muted(p.path.mic().self_muted());
-    let _ = events.unbounded_send(Event::Mic(mic_reply(p)));
+/// to the UI. Runs on the send thread, which owns the path; `tell` is the room
+/// report the caller configured (the seat's outbox in the product).
+fn set_self_mic<T: FnMut(bool)>(
+    path: &mut SendPath,
+    tell: &mut T,
+    events: &UnboundedSender<Event>,
+    muted: bool,
+) {
+    path.mic_mut().set_self_muted(muted);
+    tell(path.mic().self_muted());
+    let _ = events.unbounded_send(Event::Mic(mic_reply(path)));
 }
 
 /// The jitter-buffer policy, overridable for a measurement run with
@@ -288,10 +295,372 @@ fn canceller_for(opt_in: Option<&str>, device_delay_frames: usize) -> Box<dyn Ec
     }
 }
 
-/// The audio the thread publishes: the capture-to-RTP path and its session.
-struct Publisher {
-    path: SendPath,
-    sender: AudioSender,
+// -- the audio send path, on its own thread -----------------------------------
+//
+// Step 4 safety. Audio capture, encode and RTP send used to share the media
+// loop with the receive pipeline's `step()`, which waits on the socket and
+// decodes every video frame that arrived — tens of milliseconds in a busy room.
+// That made the microphone's frame age a function of how busy the video was.
+// The send path now owns a thread: the loop only hands it the far-end reference
+// (for echo cancellation and the delay estimator) and the participant's mute
+// choice, and nothing the video, the camera or the UI does can delay a capture
+// frame.
+//
+// The thread *opens* the capture device rather than receiving one: `cpal`'s
+// stream is `!Send` on Linux, so the device must be built on the thread that
+// reads it. It is also where the RTP session is offered — construction errors
+// are handed back to the caller once, before the meeting starts, through the
+// rendezvous in `AudioSend::start`, so a failed publisher still fails the
+// meeting the way the inline version did.
+
+/// The participant's own mute choice, the only command the loop sends the
+/// capture path. (The room's rules the path folds in itself, off the seat's
+/// atoms, so a host mute reaches it without a message.)
+enum SendCmd {
+    SelfMuted(bool),
+}
+
+/// The far-end reference the loop hands the send thread: a block the speaker
+/// played, at the mix format. A copy, because the mix block is a borrow into the
+/// pipeline's scratch and the thread may read it long after the loop has moved
+/// on.
+struct Reference {
+    block: Vec<f32>,
+    rate: u32,
+    channels: u16,
+}
+
+/// What the send thread needs at start-up.
+struct SendSetup {
+    base: String,
+    room: String,
+    token: Secret,
+    /// The output device's own reported buffer delay, added to the capture
+    /// delay so an opt-in canceller is aligned to what reaches the ear.
+    output_delay_us: u64,
+    recorder: Option<zoom_client_media::record::Recorder>,
+    events: UnboundedSender<Event>,
+    mic_signals: Arc<zoom_client_media::seat::MicSignals>,
+    outbox: zoom_client_media::seat::Outbox,
+}
+
+/// How many played blocks may wait for the send thread. Eight is 160 ms at the
+/// usual 20 ms block: far beyond the thread's few-millisecond lag, and a hard
+/// ceiling so a stuck device cannot grow the queue. A dropped reference costs a
+/// frame of cancellation, never the meeting.
+const REFERENCE_QUEUE_CAP: usize = 8;
+
+/// The send thread's longest sleep between passes: the least `Sender::pump`
+/// accepts, so the loop is back well inside one 20 ms frame boundary.
+const SEND_TICK: Duration = Duration::from_millis(1);
+
+/// A handle to the send thread.
+struct AudioSend {
+    /// Dropping these is the stop signal: the thread's `recv_timeout` returns
+    /// `Disconnected` and it closes the device on its way out.
+    commands: Option<Sender<SendCmd>>,
+    reference: Option<mpsc::SyncSender<Reference>>,
+    worker: Option<thread::JoinHandle<()>>,
+}
+
+impl AudioSend {
+    /// Start the send thread for `mode`, waiting until it has opened the device
+    /// and finished its offer so a failure is the caller's to report, exactly as
+    /// when the path was built inline.
+    fn start(mode: Publish, setup: SendSetup) -> Result<Self, String> {
+        let (command_tx, command_rx) = mpsc::channel::<SendCmd>();
+        let (reference_tx, reference_rx) = mpsc::sync_channel::<Reference>(REFERENCE_QUEUE_CAP);
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(), String>>(1);
+        let worker = thread::Builder::new()
+            .name("zr-audio-send".into())
+            .spawn(move || send_worker(mode, setup, command_rx, reference_rx, ready_tx))
+            .map_err(|e| format!("cannot start the audio send thread: {e}"))?;
+        match ready_rx.recv() {
+            Ok(Ok(())) => Ok(Self {
+                commands: Some(command_tx),
+                reference: Some(reference_tx),
+                worker: Some(worker),
+            }),
+            Ok(Err(e)) => {
+                let _ = worker.join();
+                Err(e)
+            }
+            Err(_) => {
+                let _ = worker.join();
+                Err("the audio send thread closed before it was ready".to_string())
+            }
+        }
+    }
+
+    fn self_muted(&self, muted: bool) {
+        if let Some(tx) = &self.commands {
+            let _ = tx.send(SendCmd::SelfMuted(muted));
+        }
+    }
+
+    /// Whether the worker is still running. It ends itself when the RTP session
+    /// does, so a `false` is the loop's cue to forget the handle: nothing more
+    /// is being sent, and the dock must not keep offering a microphone.
+    fn is_alive(&self) -> bool {
+        self.worker.as_ref().is_some_and(|w| !w.is_finished())
+    }
+
+    fn reference(&self, block: &[f32], rate: u32, channels: u16) {
+        if let Some(tx) = &self.reference {
+            // Drop the newest block rather than grow: the queue is a lag
+            // allowance, not a buffer to hold audio in.
+            let _ = tx.try_send(Reference {
+                block: block.to_vec(),
+                rate,
+                channels,
+            });
+        }
+    }
+
+    /// Stop the thread and wait for it to close the device.
+    fn stop(&mut self) {
+        self.commands.take();
+        self.reference.take();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+impl Drop for AudioSend {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Only a *change* of the room's mic rules is folded in, so an allow-mode
+/// self-unmute is not undone by the seat's still-stale `host_muted`; this holds
+/// what has been applied so far, across passes.
+struct SendState {
+    applied_mode: Option<MicMode>,
+    applied_host_muted: Option<bool>,
+    last_log: Instant,
+}
+
+impl SendState {
+    fn new() -> Self {
+        Self {
+            applied_mode: None,
+            applied_host_muted: None,
+            last_log: Instant::now(),
+        }
+    }
+}
+
+/// What one pass of the send loop did.
+enum SendStep {
+    /// Carry on.
+    Continue,
+    /// A minute of audio has passed: the caller writes its send-path line.
+    Log,
+    /// The command channel closed — the meeting ended and the handle dropped.
+    Closed,
+    /// The RTP session ended.
+    Session,
+}
+
+/// The transport half of a pass: write a packet, then advance the socket for the
+/// wait and say whether the session is still up.
+///
+/// One trait rather than two closures so the sink and the socket cannot be two
+/// views of the same object: passing `&mut sender` as the sink and again as a
+/// `serve` closure would be two mutable borrows of one RTP session.
+trait SendSession: PacketSink {
+    fn serve(&mut self, wait: Duration) -> bool;
+}
+
+impl SendSession for AudioSender {
+    fn serve(&mut self, wait: Duration) -> bool {
+        // A publisher still has to read its socket: ICE consent, DTLS and RTCP
+        // feedback arrive there, and a sender that never reads it never
+        // completes the handshake. The wait is one millisecond — the least
+        // `pump` accepts — because the capture cadence wants the loop back.
+        self.pump(wait).alive
+    }
+}
+
+/// The send thread's cadence, one pass: take commands and the far-end
+/// reference, fold in the room's microphone rules, emit whatever the capture
+/// clock has produced, and give the session its slice.
+///
+/// Split out of the thread so the isolation test drives this exact loop with a
+/// counter sink and no RTP session: "a hung camera pull cannot stall or drop an
+/// audio frame" is a claim about this loop, so the test runs this loop.
+///
+/// `tell` reports the participant's own mute choice to the room. It is the only
+/// thing here that touches anything outside the capture path and the session,
+/// and neither is allowed to be a blocking video or camera call.
+#[allow(clippy::too_many_arguments)]
+fn send_pass<Se, T>(
+    path: &mut SendPath,
+    session: &mut Se,
+    commands: &Receiver<SendCmd>,
+    references: &Receiver<Reference>,
+    mic_signals: &zoom_client_media::seat::MicSignals,
+    events: &UnboundedSender<Event>,
+    tell: &mut T,
+    state: &mut SendState,
+) -> SendStep
+where
+    Se: SendSession + ?Sized,
+    T: FnMut(bool),
+{
+    // Commands are the wake-up; the timeout keeps the capture cadence even when
+    // there are none.
+    match commands.recv_timeout(SEND_TICK) {
+        Ok(SendCmd::SelfMuted(muted)) => set_self_mic(path, tell, events, muted),
+        Err(mpsc::RecvTimeoutError::Timeout) => {}
+        Err(mpsc::RecvTimeoutError::Disconnected) => return SendStep::Closed,
+    }
+    // Drain whatever else arrived without waiting again.
+    while let Ok(SendCmd::SelfMuted(muted)) = commands.try_recv() {
+        set_self_mic(path, tell, events, muted);
+    }
+    // Fold in every played block waiting, oldest first, so the reference reaches
+    // the canceller in the order the speaker played it.
+    while let Ok(reference) = references.try_recv() {
+        path.push_playback(&reference.block, reference.rate, reference.channels);
+    }
+
+    let mode_now = mic_signals.mode();
+    let host_muted = mic_signals.host_muted();
+    let mode_changed = mode_now.is_some() && mode_now != state.applied_mode;
+    if (mode_changed || Some(host_muted) != state.applied_host_muted)
+        && let Some(m) = mode_now.or(state.applied_mode)
+    {
+        path.mic_mut().on_joined(m);
+        path.mic_mut().on_host_mute(host_muted, m);
+        state.applied_mode = Some(m);
+        state.applied_host_muted = Some(host_muted);
+        let _ = events.unbounded_send(Event::Mic(mic_reply(path)));
+    }
+
+    path.pump(session);
+    if !session.serve(SEND_TICK) {
+        return SendStep::Session;
+    }
+
+    if state.last_log.elapsed() >= AUDIO_LOG_EVERY {
+        state.last_log = Instant::now();
+        return SendStep::Log;
+    }
+    SendStep::Continue
+}
+
+/// The send thread: build the path and its session, then pump capture and send
+/// on a cadence that only the capture clock sets.
+fn send_worker(
+    mode: Publish,
+    setup: SendSetup,
+    commands: Receiver<SendCmd>,
+    references: Receiver<Reference>,
+    ready: mpsc::SyncSender<Result<(), String>>,
+) {
+    let SendSetup {
+        base,
+        room,
+        token,
+        output_delay_us,
+        recorder,
+        events,
+        mic_signals,
+        outbox,
+    } = setup;
+
+    let (mut path, mut sender) =
+        match build_publisher(&mode, &base, &room, &token, output_delay_us, recorder) {
+            Ok(pair) => pair,
+            Err(e) => {
+                let _ = ready.send(Err(e));
+                return;
+            }
+        };
+
+    // The first microphone reply, once the room's rules are known, so the dock
+    // shows a control that matches the policy from its first tick.
+    if mic_signals.mode().is_some() {
+        let _ = events.unbounded_send(Event::Mic(mic_reply(&path)));
+    }
+    if ready.send(Ok(())).is_err() {
+        return;
+    }
+
+    let mut state = SendState::new();
+    let mut tell = |muted: bool| outbox.set_mic_muted(muted);
+
+    loop {
+        let step = send_pass(
+            &mut path,
+            &mut sender,
+            &commands,
+            &references,
+            &mic_signals,
+            &events,
+            &mut tell,
+            &mut state,
+        );
+        match step {
+            SendStep::Continue => {}
+            SendStep::Log => log_send(&path, &sender),
+            SendStep::Closed => break,
+            SendStep::Session => {
+                tracing::warn!("the audio publisher's session ended; nothing more is sent");
+                break;
+            }
+        }
+    }
+}
+
+/// Build the capture path and its RTP session. Runs on the send thread because
+/// the capture device must be created where it is read.
+fn build_publisher(
+    mode: &Publish,
+    base: &str,
+    room: &str,
+    token: &Secret,
+    output_delay_us: u64,
+    recorder: Option<zoom_client_media::record::Recorder>,
+) -> Result<(SendPath, AudioSender), String> {
+    let capture: Box<dyn AudioCapture> = match mode {
+        Publish::Tone => Box::new(Paced::new(ToneCapture::a440())),
+        Publish::Speech(path) => {
+            let wav = WavReplay::looped(path)
+                .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+            Box::new(Paced::new(wav))
+        }
+        Publish::Mic => open_microphone()?,
+    };
+    // The device layer's own delay: the capture buffer below the ring
+    // (`InputCallbackInfo`) plus the output buffer above the speaker
+    // (`OutputCallbackInfo`). Never the receive path's `mouth_to_ear_ms`.
+    let device_delay_frames = frames_for_us(capture.capture_delay_us_avg() + output_delay_us);
+    let path = SendPath::new(
+        capture,
+        Box::new(OpusPureEncoder::new(OPUS_RATE, 1, encode_config()).map_err(|e| e.to_string())?),
+        canceller(device_delay_frames),
+        MicPolicy::new(),
+    )?
+    .with_device_delay(device_delay_frames)
+    .with_recorder(recorder);
+    let signaller = Http {
+        api: Api::new(TcpTransport::parse(base).map_err(|e| e.to_string())?),
+        room: room.to_string(),
+        token: Secret::new(token.expose().to_string()),
+        server: route(base),
+        kind: OfferKind::Pub,
+    };
+    let sender = AudioSender::connect(&signaller).map_err(|e| e.to_string())?;
+    tracing::info!(
+        mode = ?mode,
+        canceller = path.canceller_name(),
+        "publishing into the room (ZR_PUBLISH)"
+    );
+    Ok((path, sender))
 }
 
 /// What the UI asks the media thread to do.
@@ -611,59 +980,26 @@ fn run_inner(
     // audio path the product will use. The publisher's offer needs its own
     // signaller — the subscriber's consumes the token — so the token is copied
     // into a fresh `Secret` before it moves, exactly as `start_media` does.
+    // The audio send path on its own thread (Step 4 safety): the device and the
+    // offer come up on that thread, and `start` waits for both so a failure is
+    // still this meeting's to report. `None` when `ZR_PUBLISH` is unset — no
+    // publisher, no microphone, and the dock shows no control.
     let mut publisher = match publish_mode()? {
         None => None,
-        Some(mode) => {
-            let capture: Box<dyn AudioCapture> = match &mode {
-                Publish::Tone => Box::new(Paced::new(ToneCapture::a440())),
-                Publish::Speech(path) => {
-                    let wav = WavReplay::looped(path)
-                        .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
-                    Box::new(Paced::new(wav))
-                }
-                Publish::Mic => open_microphone()?,
-            };
-            // The device layer's own delay: the capture buffer below the ring
-            // (`InputCallbackInfo`) plus the output buffer above the speaker
-            // (`OutputCallbackInfo`). Never the receive path's
-            // `mouth_to_ear_ms`, which is a different quantity.
-            let device_delay_frames =
-                frames_for_us(capture.capture_delay_us_avg() + output_delay_us);
-            let path = SendPath::new(
-                capture,
-                Box::new(
-                    OpusPureEncoder::new(OPUS_RATE, 1, encode_config())
-                        .map_err(|e| e.to_string())?,
-                ),
-                canceller(device_delay_frames),
-                MicPolicy::new(),
-            )?
-            .with_device_delay(device_delay_frames)
-            .with_recorder(recorder.clone());
-            let signaller = Http {
-                api: Api::new(TcpTransport::parse(&base).map_err(|e| e.to_string())?),
+        Some(mode) => Some(AudioSend::start(
+            mode,
+            SendSetup {
+                base: base.clone(),
                 room: room.clone(),
                 token: Secret::new(token.expose().to_string()),
-                server: route(&base),
-                kind: OfferKind::Pub,
-            };
-            let sender = AudioSender::connect(&signaller).map_err(|e| e.to_string())?;
-            tracing::info!(
-                mode = ?mode,
-                canceller = path.canceller_name(),
-                "publishing into the room (ZR_PUBLISH)"
-            );
-            Some(Publisher { path, sender })
-        }
+                output_delay_us,
+                recorder: recorder.clone(),
+                events: events.clone(),
+                mic_signals: Arc::clone(&mic_signals),
+                outbox: seat.outbox(),
+            },
+        )?),
     };
-    // Tell the UI a microphone exists, so the dock can show a control. Without a
-    // publisher there is no event and the dock shows none. Only once the room's
-    // rules are known: a reply from the default policy would show an enabled
-    // "Mute" in a strict, host-muted room for a tick. Before `Joined`, the loop's
-    // own change fold sends the first reply.
-    if let (Some(p), Some(_)) = (&publisher, mic_signals.mode()) {
-        let _ = events.unbounded_send(Event::Mic(mic_reply(p)));
-    }
 
     let signaller = Http {
         api,
@@ -722,11 +1058,6 @@ fn run_inner(
     let mut last_load = Instant::now();
     let mut last_audio_log = Instant::now();
     let mut last_cpu = thread_ticks();
-    // What of the room's mic rules has been folded into the publisher's policy.
-    // Only a *change* is applied, so an allow-mode self-unmute is not undone by
-    // the loop re-reading the server's still-stale `host_muted` every tick.
-    let mut applied_mode: Option<MicMode> = None;
-    let mut applied_host_muted: Option<bool> = None;
     // The measurement-only mic driver, and the last verb it applied, so a file
     // that keeps saying `unmute` is one action rather than one per poll.
     let mic_control = mic_control_path();
@@ -739,13 +1070,14 @@ fn run_inner(
             Ok(Command::Priority { slot, priority }) => pipeline.set_priority(slot, priority),
             Ok(Command::Gain { slot, gain }) => pipeline.set_gain(slot, gain),
             Ok(Command::SetMicMuted(muted)) => {
-                if let Some(p) = &mut publisher {
-                    // Tell the room, so the server's own state (and, under allow,
-                    // its SFU audio gate for a host-muted publisher) follows the
-                    // participant. The policy's `self_muted` is what is reported,
-                    // not the requested flag: a strict room's host mute is not
-                    // lifted by this message, and does not need to be.
-                    set_self_mic(p, &seat, events, muted);
+                if let Some(p) = &publisher {
+                    // The send thread applies it to the policy, tells the room
+                    // (so the server's own state, and under allow its SFU audio
+                    // gate, follows the participant) and reports the reply. What
+                    // it reports is the policy's `self_muted`, not the requested
+                    // flag: a strict room's host mute is not lifted by this
+                    // message, and does not need to be.
+                    p.self_muted(muted);
                 }
             }
             Ok(Command::SetCamEnabled(on)) => {
@@ -776,6 +1108,16 @@ fn run_inner(
             let _ = events.unbounded_send(Event::Camera(reply));
         }
 
+        // A send thread whose RTP session ended has closed its device and
+        // stopped. Forget it so the dock stops offering a microphone and the
+        // socket wait below returns to the subscribe-only length.
+        if let Some(p) = &publisher
+            && !p.is_alive()
+        {
+            tracing::warn!("the audio send thread ended; nothing more is sent");
+            publisher = None;
+        }
+
         // The seat is the membership. If the server closed the room socket —
         // the meeting ended, or a host removed this member — there is nobody
         // left to receive from and every later call would be refused, so the
@@ -784,35 +1126,11 @@ fn run_inner(
             break;
         }
 
-        // Drain and send the microphone *before* the receive step. `step` decodes
-        // every video frame that arrived, and a busy room decodes for tens of
-        // milliseconds inside one call; pumping audio first stops a long video
-        // decode being added whole to the next frame's capture-to-send age. The
-        // send path drains only what the wall clock has produced, so this tick
-        // still emits exactly the frames the microphone has filled.
-        let mut publisher_alive = true;
-        if let Some(p) = &mut publisher {
-            // Fold the room's microphone rules in when they change, and tell the
-            // UI, so the dock flips to "muted by host" (or back) without a poll.
-            let mode = mic_signals.mode();
-            let host_muted = mic_signals.host_muted();
-            let mode_changed = mode.is_some() && mode != applied_mode;
-            if (mode_changed || Some(host_muted) != applied_host_muted)
-                && let Some(m) = mode.or(applied_mode)
-            {
-                p.path.mic_mut().on_joined(m);
-                p.path.mic_mut().on_host_mute(host_muted, m);
-                applied_mode = Some(m);
-                applied_host_muted = Some(host_muted);
-                let _ = events.unbounded_send(Event::Mic(mic_reply(p)));
-            }
-            p.path.pump(&mut p.sender);
-            publisher_alive = p.sender.pump(Duration::from_millis(1)).alive;
-        }
-        if !publisher_alive {
-            tracing::warn!("the audio publisher's session ended; nothing more is sent");
-            publisher = None;
-        }
+        // The audio send path runs on its own thread now: the loop's job here is
+        // only what the send path cannot see — the far-end reference below and
+        // the participant's mute choice above. Capture, encode and RTP send no
+        // longer wait on `step`'s socket read or its video decodes, which is the
+        // point of the split.
 
         // While publishing, park in the socket for less than a frame period: a
         // 20 ms frame boundary can pass inside a 5 ms wait, and the tail of the
@@ -857,8 +1175,8 @@ fn run_inner(
                 && Some(muted) != mic_control_applied
             {
                 mic_control_applied = Some(muted);
-                if let Some(p) = &mut publisher {
-                    set_self_mic(p, &seat, events, muted);
+                if let Some(p) = &publisher {
+                    p.self_muted(muted);
                 }
             }
         }
@@ -881,9 +1199,11 @@ fn run_inner(
                 Ok(block) => {
                     // The same block goes to the speaker and back to the send
                     // path as the far-end reference, so the echo canceller and
-                    // the delay estimator see exactly what was played.
-                    if let Some(p) = publisher.as_mut() {
-                        p.path.push_playback(block, mix_rate, mix_channels);
+                    // the delay estimator see exactly what was played. A copy
+                    // crosses the thread boundary; a full queue drops the block
+                    // rather than delaying this loop.
+                    if let Some(p) = &publisher {
+                        p.reference(block, mix_rate, mix_channels);
                     }
                     playback.write(block);
                     if let Some(r) = &rec {
@@ -901,9 +1221,6 @@ fn run_inner(
         if now.duration_since(last_audio_log) >= AUDIO_LOG_EVERY {
             last_audio_log = now;
             log_audio(&pipeline);
-            if let Some(p) = &publisher {
-                log_send(&p.path, &p.sender);
-            }
         }
 
         // The governor: this thread's own CPU, averaged over the interval, in
@@ -1059,8 +1376,8 @@ resyncs={} path_underruns={} mouth_to_ear_ms={:.1}",
 }
 
 /// The microphone state the UI shows, read from the send path's one policy.
-fn mic_reply(p: &Publisher) -> MicReply {
-    let mic = p.path.mic();
+fn mic_reply(path: &SendPath) -> MicReply {
+    let mic = path.mic();
     MicReply {
         sending: mic.sending(),
         control_enabled: mic.control_enabled(),
@@ -1320,5 +1637,212 @@ mod tests {
             }
             other => panic!("expected a failure sentence, got {other:?}"),
         }
+    }
+
+    /// A capture whose `frame()` blocks until released: the "hung read" a
+    /// stalled camera device produces, on the camera supervisor's own thread.
+    struct HungSource {
+        gate: Arc<(Mutex<bool>, std::sync::Condvar)>,
+        entered: mpsc::Sender<()>,
+        open: bool,
+    }
+
+    impl zoom_client_media::capture::Capture for HungSource {
+        fn frame(&mut self, _now: Duration) -> Option<YuvFrame> {
+            let (lock, cv) = &*self.gate;
+            let _ = self.entered.send(());
+            let mut released = lock.lock().expect("gate");
+            while !*released {
+                released = cv.wait(released).expect("gate wait");
+            }
+            self.open = false;
+            None
+        }
+
+        fn dimensions(&self) -> (u32, u32) {
+            (crate::camera::WIDTH, crate::camera::HEIGHT)
+        }
+
+        fn is_open(&self) -> bool {
+            self.open
+        }
+    }
+
+    /// The isolation test's transport: counts packets, opens no socket, and
+    /// reports the session dead when the test says stop — the same shape a real
+    /// session has from the send loop's side.
+    struct CountingSession {
+        sent: Arc<AtomicU64>,
+        stop: Arc<AtomicBool>,
+        served: u32,
+    }
+
+    impl PacketSink for CountingSession {
+        fn write_audio(&mut self, _packet: &[u8], _rtp_ms: u64) -> bool {
+            self.sent.fetch_add(1, Ordering::Relaxed);
+            true
+        }
+    }
+
+    impl SendSession for CountingSession {
+        fn serve(&mut self, _wait: Duration) -> bool {
+            self.served += 1;
+            !self.stop.load(Ordering::Acquire)
+        }
+    }
+
+    #[test]
+    fn a_hung_camera_pull_never_stalls_or_drops_the_audio_send() {
+        // Step 4 safety. Audio capture, encode and send run on their own thread
+        // with their own clock, so this holds a camera device in a `frame()`
+        // that never returns — the worst case the camera supervisor exists for —
+        // and checks the real send loop keeps emitting whole frames with no
+        // capture overrun, before, during and after the bounded shutdown of that
+        // stuck device.
+        let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let factory: zoom_client_media::camera_supervisor::OpenDevice = {
+            let gate = Arc::clone(&gate);
+            Box::new(move || {
+                Ok(Box::new(HungSource {
+                    gate: Arc::clone(&gate),
+                    entered: entered_tx.clone(),
+                    open: true,
+                })
+                    as Box<dyn zoom_client_media::capture::Capture>)
+            })
+        };
+        let mut cam = Camera::with_factory(
+            factory,
+            zoom_client_media::camera_supervisor::Params {
+                poll: Duration::from_millis(1),
+                ..Default::default()
+            },
+            true,
+        );
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the camera worker never entered its pull");
+
+        let sent = Arc::new(AtomicU64::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (cmd_tx, cmd_rx) = mpsc::channel::<SendCmd>();
+        let (_ref_tx, ref_rx) = mpsc::sync_channel::<Reference>(REFERENCE_QUEUE_CAP);
+        let (ev_tx, _ev_rx) = iced::futures::channel::mpsc::unbounded::<Event>();
+        let mic = zoom_client_media::seat::MicSignals::default();
+
+        let audio = {
+            let sent = Arc::clone(&sent);
+            let stop = Arc::clone(&stop);
+            thread::spawn(move || {
+                let mut path = SendPath::new(
+                    Box::new(Paced::new(ToneCapture::a440())),
+                    Box::new(
+                        OpusPureEncoder::new(OPUS_RATE, 1, encode_config())
+                            .expect("an Opus encoder"),
+                    ),
+                    Box::new(NoCanceller),
+                    MicPolicy::new(),
+                )
+                .expect("a send path over the synthetic tone");
+                let mut session = CountingSession {
+                    sent,
+                    stop,
+                    served: 0,
+                };
+                let mut state = SendState::new();
+                let mut tell = |_muted: bool| {};
+                let mut ticks: Vec<Instant> = Vec::new();
+                loop {
+                    ticks.push(Instant::now());
+                    match send_pass(
+                        &mut path,
+                        &mut session,
+                        &cmd_rx,
+                        &ref_rx,
+                        &mic,
+                        &ev_tx,
+                        &mut tell,
+                        &mut state,
+                    ) {
+                        SendStep::Closed => panic!("the command channel closed mid-test"),
+                        SendStep::Session => break,
+                        SendStep::Continue | SendStep::Log => {}
+                    }
+                }
+                (path.stats(), ticks, session.served)
+            })
+        };
+
+        // Frames must go out while the camera is stuck: 200 ms is ten frames at
+        // 20 ms, so five is a loose floor that still fails a stall.
+        thread::sleep(Duration::from_millis(200));
+        let during = sent.load(Ordering::Relaxed);
+        assert!(
+            during >= 5,
+            "audio stopped while the camera pull was hung: {during} packets in 200 ms"
+        );
+
+        // The hung device must not hold the shutdown past its bound, on the
+        // thread that owns the audio loop.
+        let t0 = Instant::now();
+        let outcome = cam.shutdown(Duration::from_millis(50));
+        let shutdown = t0.elapsed();
+        assert!(
+            matches!(
+                outcome,
+                zoom_client_media::camera_supervisor::Shutdown::TimedOut { still_open: true }
+            ),
+            "expected a reported timeout, got {outcome:?}"
+        );
+        assert!(
+            shutdown < Duration::from_millis(400),
+            "the stuck camera held its shutdown for {shutdown:?}"
+        );
+
+        // And the audio keeps flowing once the pull has been detached.
+        thread::sleep(Duration::from_millis(300));
+        let after = sent.load(Ordering::Relaxed);
+        assert!(
+            after >= during + 8,
+            "audio slowed after the camera shutdown: {during} then {after} packets"
+        );
+
+        stop.store(true, Ordering::Release);
+        let (stats, ticks, served) = audio.join().expect("the audio thread");
+
+        assert!(
+            stats.sent >= after,
+            "the send path counted {} packets, the sink {after}",
+            stats.sent
+        );
+        assert!(
+            stats.capture_overrun == 0,
+            "the capture queue overflowed while the camera was stuck: {stats:?}"
+        );
+        assert_eq!(
+            stats.encode_errors, 0,
+            "an encode error while the camera was stuck: {stats:?}"
+        );
+        assert!(
+            stats.frames >= 20,
+            "only {} frames in ~500 ms; the send path was not keeping up",
+            stats.frames
+        );
+        assert!(served > 0, "the send loop never served its session");
+        let gap = ticks
+            .windows(2)
+            .map(|w| w[1].saturating_duration_since(w[0]))
+            .max()
+            .expect("at least two passes");
+        assert!(
+            gap < Duration::from_millis(60),
+            "the send loop stalled for {gap:?}"
+        );
+
+        // Let the detached worker leave its pull.
+        *gate.0.lock().expect("gate") = true;
+        gate.1.notify_all();
+        drop(cmd_tx);
     }
 }
