@@ -127,15 +127,28 @@ playout buffer reacts badly to the doubled, tightly-spaced packet rate:
 | (iii) Opus encode avg | 0.10 | 0.17 | 0.07 · 0.11 |
 | (iv) SFU residence p50/p95 | 0.035 / 0.089 | 0.040 / 0.096 | 0.028 / 0.079 · 0.030 / 0.096 |
 | (v) Chrome playout jitter buffer | 37.8 | **25.9** | **152.9 · 247.9** |
+| **sum of the measured hops** | **≈ 99** | **≈ 113** | **≈ 202 · ≈ 324** |
 | `capture_overrun` / `rtp_dropped` | 0 / 0 | 0 / 0 | 0 / 0 · 0 / 0 |
+
+The sum is `(i) + (ii backend capture-to-callback, p50) + (iii frame age) + (iii
+encode) + (iv residence p50) + (v playout`, the same six terms that made the
+after-L2b ≈99; the granted period and the ring backlog are sub-parts of hop (ii)
+and are shown, not added twice. The 20 ms run's prose below says "~120 ms": that
+is the same run with the 9.8 ms ring backlog added (≈123), the arithmetic the
+earlier paragraph used. The 10 ms rows are dominated by Chrome's playout buffer,
+not by the send path.
 
 10 ms takes ~10 ms off hop (iii) and moves `rtp_dropped`/`capture_overrun` by
 nothing — but Chrome's adaptive buffer grew from ~26 ms to 153 ms and then 248 ms
 across two runs. The net is **worse**, reproducibly, so **20 ms stays the default
-and 10 ms stays an opt-in knob** (`ZR_OPUS_FRAME_MS=10`), not a shipped change. The
-20 ms run's own p50 (57.9 ms) is a high sample of the bimodal RDPSource, which is
-why the summed hops this round (~120 ms) is above L2b's 99–108 ms band and must not
-be read as a regression from the loop change.
+and 10 ms stays an opt-in knob** (`ZR_OPUS_FRAME_MS=10`), not a shipped change.
+
+The `dev_delay` (hop ii) is the least stable number in every run: across L2b and
+the three L2c runs its **p50 spans 29–58 ms and its p95 spans 87–111 ms**, because
+the WSLg `RDPSource` delivers in bursts below this process. Column 2's 57.9 ms p50
+is the high end of that band, which is why its summed hops (~113, ≈123 with the
+ring backlog) sits above L2b's 98.8 and must not be read as a regression from the
+loop change. The band is the measurement's noise floor, not a product change.
 
 ## The PulseAudio knob (`PULSE_LATENCY_MSEC`) and the capture period
 
