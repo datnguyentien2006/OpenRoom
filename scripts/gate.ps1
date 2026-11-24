@@ -203,6 +203,15 @@ $branch = (& git rev-parse --abbrev-ref HEAD).Trim()
 $porcelain = @(& git status --porcelain)
 $dirty = $porcelain.Count -gt 0
 
+# A docs-only commit moves HEAD without touching Rust, so a warm `cargo build`
+# keeps the previous commit's stamp and `binary-sha` fails — correctly, but for a
+# non-code change. Setting `ZR_GIT_SHA` (build.rs reruns on an env-value change)
+# forces the restamp, so the binary the browser tier boots is stamped with the
+# HEAD this receipt names. The receipt's `command:` line records the env.
+foreach ($s in $steps) {
+    if ($s.name -eq "build-release") { $s.env = "ZR_GIT_SHA=$head" }
+}
+
 $lines = New-Object System.Collections.Generic.List[string]
 function Add([string]$s = "") { $lines.Add($s) }
 
