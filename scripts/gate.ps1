@@ -29,12 +29,41 @@
     non-zero if any step fails, so it cannot print a receipt for a red gate.
 
     Two tiers. The default is the fast Rust gate and runs **no browser tests**
-    (the receipt says so). `-Full` adds the browser gates after it: e2e plain,
-    `-Audio -Repeat 3`, `-Drill -Repeat 3`, `-Parity` and `-Audit`.
+    (the receipt says so). `-Full` first builds the release `zoomd` and
+    `zoom-desktop` the browser steps boot and proves the binary's embedded git
+    SHA is HEAD's (`scripts/binary-sha.sh`), then adds: e2e plain,
+    `-Audio -Repeat 3`, `-Drill -Repeat 3`, `-Tls -Repeat 3`, `-Native`,
+    `-Parity` and `-Audit`. Every browser step runs its Playwright JSON report
+    through `scripts/skip-classify.py`; a `venue-missing` skip fails the step
+    unless `-AllowSkippedBrowser` records the override. `-InjectVenueSkip <spec>`
+    injects a synthetic venue-missing skip (the classifier's negative control);
+    `-UpdateDocs` writes the audit/parity artefacts into the tracked docs/ui/
+    instead of a git-ignored directory; `-Only <names>` runs a subset.
 
 .PARAMETER Full
     Also run the browser gates. Slow (they build the web shell and start a real
     `zoomd`), and one at a time.
+
+.PARAMETER Only
+    Run only the named steps (a debugging aid; e.g. the classifier's negative
+    control needs just `e2e-plain`).
+
+.PARAMETER AllowSkippedBrowser
+    Passed to every browser step: downgrade a venue-missing skip to a recorded
+    warning. The only switch that lets a browser skip pass.
+
+.PARAMETER InjectVenueSkip
+    Passed to every browser step: inject a synthetic venue-missing skip so the
+    classifier -- and thus the gate -- fails.
+
+.PARAMETER UpdateDocs
+    Passed to every browser step: write the audit/parity artefacts into the
+    tracked docs/ui/ (a deliberate documentation update).
+
+.PARAMETER Perf
+    With -Full, also run the opt-in perf probes (audio-latency, clientload,
+    native-interop) as an extra `e2e-perf` step. Slow (10-minute audits), and the
+    reason the classifier has an `env-gated` skip class.
 
 .PARAMETER Distro
     WSL distribution to run under. Default Ubuntu-24.04 (same as e2e.ps1).
@@ -50,7 +79,24 @@
 param(
     [switch]$Full,
     [string]$Distro = "Ubuntu-24.04",
-    [string]$Out = "docs/perf/gate-latest.txt"
+    [string]$Out = "docs/perf/gate-latest.txt",
+    # Run only these step names (a debugging aid: the skip classifier's negative
+    # control runs just `e2e-plain`). Empty = every step.
+    [string[]]$Only = @(),
+    # Passed to every browser step: downgrade a venue-missing skip to a recorded
+    # warning. The only switch that lets a browser skip pass.
+    [switch]$AllowSkippedBrowser,
+    # Passed to every browser step: inject a synthetic venue-missing skip, so the
+    # classifier -- and therefore the gate -- must fail. The negative control.
+    [string]$InjectVenueSkip = "",
+    # Passed to every browser step: write the audit and parity artefacts into the
+    # tracked docs/ui/ (a deliberate documentation update). Without it they go to
+    # a git-ignored directory, so the receipt's HEAD is the pushed HEAD.
+    [switch]$UpdateDocs,
+    # With -Full, also run the opt-in perf probes (audio-latency, clientload,
+    # native-interop) as an extra step. They are 10-minute audits and are the
+    # reason the classifier has an `env-gated` skip class; not part of -Full.
+    [switch]$Perf
 )
 
 $ErrorActionPreference = "Continue"
@@ -104,12 +150,41 @@ $steps = @(
 # for each gate, so the default receipt can honestly say it ran none of it.
 if ($Full) {
     $steps += @(
+        # Build what the browser tier boots, then prove the binary is HEAD's: a
+        # warm target dir can hold a zoomd from an older commit, and a "green
+        # gate" must describe the committed code.
+        @{ name = "build-release"; cmd = "cargo build --release -p zoomd -p zoom-desktop"; env = "" },
+        @{ name = "binary-sha";    cmd = "bash scripts/binary-sha.sh";                     env = "" },
         @{ name = "e2e-plain";  win = $true; file = "scripts/e2e.ps1"; args = @() },
         @{ name = "e2e-audio";  win = $true; file = "scripts/e2e.ps1"; args = @("-Audio", "-Repeat", "3") },
         @{ name = "e2e-drill";  win = $true; file = "scripts/e2e.ps1"; args = @("-Drill", "-Repeat", "3") },
+        @{ name = "e2e-tls";    win = $true; file = "scripts/e2e.ps1"; args = @("-Tls", "-Repeat", "3") },
+        @{ name = "e2e-native"; win = $true; file = "scripts/e2e.ps1"; args = @("-Native") },
         @{ name = "e2e-parity"; win = $true; file = "scripts/e2e.ps1"; args = @("-Parity") },
         @{ name = "e2e-audit";  win = $true; file = "scripts/e2e.ps1"; args = @("-Audit") }
     )
+}
+
+# The perf probes need the release binary the -Full tier builds, so they ride it.
+# They are the `env-gated` skip class: without this tier those specs skip, and the
+# classifier says why rather than failing them.
+if ($Full -and $Perf) {
+    $steps += @( @{ name = "e2e-perf"; win = $true; file = "scripts/e2e.ps1"; args = @("-Perf") } )
+}
+
+# The classifier's switches ride every browser step, so one `-Full` receipt shows
+# the same skip policy for every tier.
+$browserArgs = @()
+if ($AllowSkippedBrowser) { $browserArgs += "-AllowSkippedBrowser" }
+if ($InjectVenueSkip) { $browserArgs += @("-InjectVenueSkip", $InjectVenueSkip) }
+if ($UpdateDocs) { $browserArgs += "-UpdateDocs" }
+if ($browserArgs.Count -gt 0) {
+    foreach ($s in $steps) { if ($s.win) { $s.args = @($s.args) + $browserArgs } }
+}
+
+if ($Only.Count -gt 0) {
+    $steps = @($steps | Where-Object { $Only -contains $_.name })
+    if ($steps.Count -eq 0) { throw "-Only matched no step; names are: fmt, clippy, camera, audio-latency, audio-detector, doc-refs, build-zoomd, test-anon, test-accounts, deny, audit, and (with -Full) build-release, binary-sha, e2e-*" }
 }
 
 function ToWslPath([string]$p) {
@@ -143,7 +218,8 @@ Add "tree:      $(if ($dirty) { "DIRTY ($($porcelain.Count) path(s))" } else { '
 if ($dirty) {
     foreach ($p in $porcelain) { Add "  $p" }
 }
-Add "tier:      $(if ($Full) { 'full (Rust + browser: plain, audio, drill, parity, audit)' } else { 'default (Rust only; NO browser tests - use -Full)' })"
+Add "tier:      $(if ($Full) { 'full (Rust + browser: plain, audio, drill, tls, native, parity, audit' + $(if ($Perf) { ', perf' }) + ')' } else { 'default (Rust only; NO browser tests - use -Full)' })"
+if ($Only.Count -gt 0) { Add "only:      $($Only -join ', ')" }
 Add ""
 
 $results = @()
@@ -196,7 +272,7 @@ foreach ($step in $steps) {
     elseif ($step.win) {
         # Browser output is long; keep the verdict lines and a short tail, which
         # is what a receipt needs to prove the run happened and how it ended.
-        $keep = @($output | Where-Object { $_ -match '(?i)(\bpassed\b|\bfailed\b|exit code|^error|PASS:|FAIL:)' })
+        $keep = @($output | Where-Object { $_ -match '(?i)(\bpassed\b|\bfailed\b|exit code|^error|PASS:|FAIL:|skip-classes)' })
         if ($keep.Count -gt 0) {
             Add "result lines:"
             foreach ($o in $keep) { Add "  $o" }
