@@ -33,13 +33,20 @@ import sys
 
 # A spec whose skips are known and benign, by class. A spec not listed here can
 # only be benign by its reason text (see `reason_class`).
+#
+# `env-gated` is listed only for the opt-in probes the separate `-Perf` tier
+# names (scripts/e2e.ps1 -Perf: audio-latency, clientload, native-interop). A
+# spec that *should* run in the tier that invoked it is deliberately not here:
+# `native-publish.spec.ts`'s tone and consent tests run under `-Native`, and
+# their skip reasons carry the `ZR_NATIVE_PUBLISH` switch, so `reason_class`
+# keeps them benign in the plain/parity/audit steps without a blanket file rule
+# that would also hide a consent test that skipped for the wrong reason.
 BY_FILE = {
     "tls.spec.ts": "auth-mode",
     "http-cookie.spec.ts": "lan-only",
     "audio-latency.spec.ts": "env-gated",
     "clientload.spec.ts": "env-gated",
     "native-interop.spec.ts": "env-gated",
-    "native-publish.spec.ts": "env-gated",
 }
 
 BENIGN = {"auth-mode", "lan-only", "env-gated"}
