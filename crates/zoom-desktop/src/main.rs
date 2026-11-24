@@ -52,6 +52,20 @@ use std::time::Instant;
 use app::App;
 
 fn main() -> iced::Result {
+    // `--version`/`-V` reports the commit this binary was built from (`ZR_GIT_SHA`,
+    // stamped by build.rs) and exits before the window subsystem or any device is
+    // touched, so it answers on a headless host and `scripts/binary-sha.sh` can
+    // prove a stale release binary stale instead of trusting the file on disk.
+    let args: Vec<String> = std::env::args().collect();
+    if matches!(args.get(1).map(String::as_str), Some("--version" | "-V")) {
+        println!(
+            "zoom-desktop {} (git {})",
+            env!("CARGO_PKG_VERSION"),
+            env!("ZR_GIT_SHA")
+        );
+        std::process::exit(0);
+    }
+
     // The process's one subscriber, first thing: every `tracing::` call below is
     // silent without it, and the audio-path line is what a latency defect leaves
     // behind. Idempotent, so a test that installed one first is not replaced.

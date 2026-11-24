@@ -1,41 +1,48 @@
 #!/usr/bin/env bash
-# Prove the release binary the browser tier boots was built from HEAD.
+# Prove the release binaries the browser and native tiers boot were built from HEAD.
 #
 # The gate's browser steps (`scripts/e2e.ps1`) start
 # `$HOME/zoomrs-target/release/zoomd`, and `-Native` starts the release
 # `zoom-desktop`. A warm target dir happily holds a binary from an older commit,
 # so "the gate passed" could describe code that is not what was committed. This
-# step closes that gap: `zoomd` embeds the commit it was built from
-# (`crates/zoomd/build.rs` -> `cargo:rustc-env=ZR_GIT_SHA`, printed by
-# `--version`), and here that SHA is required to equal `git rev-parse HEAD`.
+# step closes that gap for *both*: each embeds the commit it was built from
+# (`crates/zoomd/build.rs` and `crates/zoom-desktop/build.rs` ->
+# `cargo:rustc-env=ZR_GIT_SHA`, printed by `--version`), and here that SHA is
+# required to equal `git rev-parse HEAD`.
 #
 #   bash scripts/binary-sha.sh
-# Exit 0 = the release zoomd reports HEAD; 1 = it does not (or cannot say).
+# Exit 0 = both release binaries report HEAD; 1 = one does not (or cannot say).
 set -u
 
 export PATH="$HOME/.cargo/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)" || exit 1
-BIN="${CARGO_TARGET_DIR:-$HOME/zoomrs-target}/release/zoomd"
-
-if [ ! -x "$BIN" ]; then
-  echo "binary-sha: FAIL ($BIN missing; the -Full browser tier builds it first)"
-  exit 1
-fi
-
-line="$("$BIN" --version 2>&1 | head -1)"
-sha="$(printf '%s' "$line" | sed -n 's/.*(git \([0-9a-fA-F]\{7,40\}\)).*/\1/p')"
+TARGET="${CARGO_TARGET_DIR:-$HOME/zoomrs-target}/release"
 head="$(cd "$ROOT" && git rev-parse HEAD)"
-
-echo "binary:     $line"
-echo "binary sha: ${sha:-<none>}"
 echo "HEAD sha:   $head"
 
-if [ -z "$sha" ]; then
-  echo "binary-sha: FAIL ($(basename "$BIN") reports no git SHA; rebuild with -Full)"
+rc=0
+for name in zoomd zoom-desktop; do
+  bin="$TARGET/$name"
+  if [ ! -x "$bin" ]; then
+    echo "$name: FAIL ($bin missing; the -Full browser tier builds it first)"
+    rc=1
+    continue
+  fi
+  line="$("$bin" --version 2>&1 | head -1)"
+  sha="$(printf '%s' "$line" | sed -n 's/.*(git \([0-9a-fA-F]\{7,40\}\)).*/\1/p')"
+  echo "binary:     $line"
+  echo "binary sha: ${sha:-<none>}  ($name)"
+  if [ -z "$sha" ]; then
+    echo "$name: FAIL (reports no git SHA; rebuild with -Full)"
+    rc=1
+  elif [ "$sha" != "$head" ]; then
+    echo "$name: FAIL (built from $sha, HEAD is $head; rebuild with -Full)"
+    rc=1
+  fi
+done
+
+if [ "$rc" -ne 0 ]; then
+  echo "binary-sha: FAIL (a release binary is not HEAD's)"
   exit 1
 fi
-if [ "$sha" != "$head" ]; then
-  echo "binary-sha: FAIL (built from $sha, HEAD is $head; rebuild with -Full)"
-  exit 1
-fi
-echo "binary-sha: PASS (the release zoomd was built from HEAD)"
+echo "binary-sha: PASS (the release zoomd and zoom-desktop were built from HEAD)"
