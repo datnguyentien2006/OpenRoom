@@ -209,7 +209,7 @@ impl App {
                 };
                 self.screen = Screen::Prejoin;
             }
-            ProbeScreen::Grid => self.enter_meeting("Probe"),
+            ProbeScreen::Grid => self.enter_meeting("Probe", false),
             ProbeScreen::Meeting => self.enter_live_meeting(),
         }
     }
@@ -224,7 +224,7 @@ impl App {
     /// that does not exist. `ZR_NAME` and `ZR_PASSCODE` are optional.
     fn enter_live_meeting(&mut self) {
         let Ok(room) = std::env::var("ZR_ROOM") else {
-            self.enter_meeting("Probe");
+            self.enter_meeting("Probe", false);
             return;
         };
         let name = std::env::var("ZR_NAME").unwrap_or_else(|_| "Probe".to_string());
@@ -258,11 +258,12 @@ impl App {
 
     /// Enter the meeting: build the grid, open its frame clock, and — when this
     /// client holds a seat — start the media thread that subscribes to everyone
-    /// else.
-    fn enter_meeting(&mut self, name: &str) {
+    /// else. `cam_on` is the camera's initial state: the pre-join toggle on the
+    /// join path, on for a host who just started the meeting.
+    fn enter_meeting(&mut self, name: &str, cam_on: bool) {
         let mut grid = crate::grid::Grid::new(MEETING_FPS);
         grid.open(MEETING_FPS);
-        let live = self.start_media();
+        let live = self.start_media(cam_on);
         // The render governor acts on a live meeting — the product path — and is
         // held off on the synthetic grid, which is the renderer's 25-tile
         // throughput baseline: the M2 frame budget asks whether 25 tiles fit in a
@@ -277,6 +278,7 @@ impl App {
             name: name.to_string(),
             live,
             mic: None,
+            camera: None,
             stats: None,
             render: Default::default(),
         });
@@ -292,7 +294,7 @@ impl App {
     /// because `Secret` is deliberately not `Clone`, and this is the sanctioned
     /// shape of that: the media thread is the one thing that will put it on the
     /// wire.
-    fn start_media(&self) -> Option<Live> {
+    fn start_media(&self, cam_on: bool) -> Option<Live> {
         let JoinPhase::Seated(seat) = &self.phase else {
             return None;
         };
@@ -302,10 +304,14 @@ impl App {
                 room: seat.room_id.clone(),
                 me: seat.participant_id.clone(),
                 token: Secret::new(seat.token.expose()),
+                cam: cam_on,
             },
             0,
         );
         let frames = handle.frames();
+        // Let an abrupt exit (Ctrl-C) stop this thread and wait, bounded, for the
+        // camera to close — the SIGINT arm of F8. A clean leave clears it below.
+        crate::signal::register(&handle);
         Some(Live { handle, frames })
     }
 
@@ -324,6 +330,9 @@ impl App {
         self.phase = JoinPhase::Idle;
         self.notice = None;
         self.copy = None;
+        // The media thread was told to stop above and closes its camera on its
+        // own; forget the handle so a later Ctrl-C does not send a second stop.
+        crate::signal::clear();
         // The acknowledgement is about the meeting just left; the next one warns
         // again until it is acknowledged again.
         self.headphones_ack = false;
@@ -379,10 +388,18 @@ pub enum Message {
     LeaveMeeting,
     /// The dock's microphone control.
     ToggleMic,
+    /// The dock's camera control: turn the meeting's camera on (opening a
+    /// device) or off (releasing it). The media thread's supervisor does the
+    /// opening and closing; this only flips the switch.
+    ToggleCam,
     /// The participant confirmed they are on headphones, hiding the echo warning
     /// for the rest of this meeting (ADR-0030's headset-only arm, made visible
     /// rather than assumed).
     AckHeadphones,
+    /// The window asked to close. Handled here (rather than by iced's default
+    /// immediate exit) so leaving — and the bounded camera shutdown on the way
+    /// out — runs first; see `main.rs` and F8.
+    CloseRequested,
 }
 
 pub fn update(app: &mut App, message: Message) -> Task<Message> {
@@ -434,7 +451,9 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
         Message::CopyExpired => app.copy = None,
         Message::ShareEnter => {
             let name = app.form.name.trim().to_string();
-            app.enter_meeting(&name);
+            // A host who just created the room joins with the camera on, the
+            // product's default; the pre-join toggle is the guest's path.
+            app.enter_meeting(&name, true);
         }
         Message::ShareDone => {
             app.share = None;
@@ -454,7 +473,17 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
 
         Message::LeaveMeeting => app.leave_meeting(),
         Message::ToggleMic => toggle_mic(app),
+        Message::ToggleCam => toggle_cam(app),
         Message::AckHeadphones => app.headphones_ack = true,
+        // Leaving runs the same path the Leave button does; `stop_meeting` then
+        // waits, bounded, for the media thread to close its camera before iced
+        // takes the process down, so a window close does not outrun the device
+        // (F8's window-close arm).
+        Message::CloseRequested => {
+            crate::signal::stop_meeting();
+            app.leave_meeting();
+            return iced::exit();
+        }
     }
     Task::none()
 }
@@ -496,6 +525,10 @@ pub fn subscription(app: &App) -> Subscription<Message> {
     // Esc is the one key the app handles; the subscription only sees keys no
     // widget consumed, so it never steals a keystroke from a text field.
     subs.push(iced::keyboard::listen().map(Message::Key));
+    // The window-close request, subscribed unconditionally: the app decides
+    // whether leaving and the bounded camera shutdown run first (main.rs sets
+    // `exit_on_close_request(false)` so this is where a close lands).
+    subs.push(iced::window::close_requests().map(|_| Message::CloseRequested));
 
     Subscription::batch(subs)
 }
@@ -528,7 +561,8 @@ fn on_net(app: &mut App, event: net::Event) {
             Ok(issued) => {
                 let name = app.form.name.trim().to_string();
                 app.phase = JoinPhase::Seated(seat(&issued, Role::Guest, &name));
-                app.enter_meeting(&name);
+                let cam = app.prejoin.cam;
+                app.enter_meeting(&name, cam);
             }
             Err(error) => {
                 app.phase = JoinPhase::Failed(net::describe(&error));
@@ -563,6 +597,20 @@ fn toggle_mic(app: &mut App) {
     live.handle.send(media::Command::SetMicMuted(mic.sending));
 }
 
+/// The camera control: flip the switch the media supervisor reads. The command
+/// names the *new* state, derived from the supervisor's own last report, so a
+/// double press cannot land twice in the same direction. A meeting with no
+/// supervisor — no camera backend in this build — has no control to press, and
+/// `meeting.camera` is `None` there, exactly as `mic` is on a subscribe-only
+/// meeting.
+fn toggle_cam(app: &mut App) {
+    let Some(meeting) = &app.meeting else { return };
+    let Some(live) = &meeting.live else { return };
+    let Some(camera) = meeting.camera else { return };
+    live.handle
+        .send(media::Command::SetCamEnabled(!camera.is_on()));
+}
+
 /// The grid keeps drawing through all three outcomes. A snapshot is stored for
 /// the header; a failure becomes a banner carrying the thread's own sentence and
 /// drops the live handle so the `Ended` that follows is not a second notice; an
@@ -587,6 +635,11 @@ fn on_media(app: &mut App, event: media::Event) {
                 meeting.mic = Some(mic);
             }
         }
+        media::Event::Camera(reply) => {
+            if let Some(meeting) = &mut app.meeting {
+                meeting.camera = Some(reply);
+            }
+        }
         media::Event::Failed(message) => {
             if let Some(meeting) = &mut app.meeting {
                 meeting.live = None;
@@ -594,6 +647,9 @@ fn on_media(app: &mut App, event: media::Event) {
                 // microphone to control: leaving the reply in place would show a
                 // button that sends a command nothing reads.
                 meeting.mic = None;
+                // The camera's supervisor died with the same thread; its control
+                // goes with it, for the same reason.
+                meeting.camera = None;
             }
             app.notice = Some(Notice {
                 heading: i18n::t(app.lang, K::ErrMedia).to_string(),
@@ -606,6 +662,7 @@ fn on_media(app: &mut App, event: media::Event) {
                 && meeting.live.take().is_some()
             {
                 meeting.mic = None;
+                meeting.camera = None;
                 app.notice = Some(Notice {
                     heading: i18n::t(app.lang, K::ErrMedia).to_string(),
                     detail: Some(i18n::t(app.lang, K::ErrMediaEnded).to_string()),

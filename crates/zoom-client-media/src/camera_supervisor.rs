@@ -47,12 +47,17 @@ use crate::frame::YuvFrame;
 /// A factory that opens a camera, called on the supervisor's own thread.
 ///
 /// It is a `FnMut` because a real open may need to advance a device cursor or
-/// reuse a scratch buffer, and a `Box<dyn Capture + Send>` because the device
-/// then lives on the worker thread. `Err` is a *String* rather than a typed
-/// error because the two backends' error types differ (`CameraError` on Linux,
-/// a `windows::core::Error` on Windows) and the supervisor only needs to know
-/// that the open failed and to try again later.
-pub type OpenDevice = Box<dyn FnMut() -> Result<Box<dyn Capture + Send>, String> + Send + 'static>;
+/// reuse a scratch buffer. The closure itself is `Send` — it is built on the
+/// caller's thread and moved to the worker — but the device it returns is not
+/// required to be: `run` calls the closure *on* the worker thread and keeps the
+/// box in a local, so the device is created on and never leaves the thread that
+/// pulls it. That is what lets the real backends (whose v4l2 mapping and Media
+/// Foundation reader are `!Send` on purpose) be opened here without an
+/// `unsafe impl Send`. `Err` is a *String* rather than a typed error because the
+/// two backends' error types differ (`CameraError` on Linux, a
+/// `windows::core::Error` on Windows) and the supervisor only needs to know that
+/// the open failed and to try again later.
+pub type OpenDevice = Box<dyn FnMut() -> Result<Box<dyn Capture>, String> + Send + 'static>;
 
 /// Where the camera is, as the UI shows it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -239,9 +244,27 @@ impl CameraSupervisor {
         Self::with_params(open, Params::default())
     }
 
-    /// Start a supervisor with explicit timing, for tests and tuning.
+    /// Start a supervisor with explicit timing, for tests and tuning. It starts
+    /// enabled; [`with_params_and_state`](Self::with_params_and_state) is the
+    /// form for a caller that wants the device held from the first pull.
     pub fn with_params(open: OpenDevice, params: Params) -> Self {
+        Self::with_params_and_state(open, params, true)
+    }
+
+    /// Start a supervisor with explicit timing and an explicit initial on/off
+    /// state.
+    ///
+    /// The flag is set *before* the worker is spawned, so an off meeting never
+    /// opens the device even for one pull — the difference between a camera that
+    /// is off and a camera that blinks on and back off on the way in.
+    pub fn with_params_and_state(open: OpenDevice, params: Params, enabled: bool) -> Self {
         let shared = Arc::new(Shared::new(params));
+        shared.enabled.store(enabled, Ordering::Release);
+        if !enabled {
+            // With no device yet and the worker about to start, the honest state
+            // is already Off rather than the `Opening` a fresh `Shared` holds.
+            shared.set_state(CameraState::Off);
+        }
         let worker_shared = Arc::clone(&shared);
         let worker = thread::Builder::new()
             .name("camera".into())
@@ -352,7 +375,7 @@ impl Drop for CameraSupervisor {
 /// The worker: the state machine that owns the device.
 fn run(shared: Arc<Shared>, mut open: OpenDevice) {
     let start = Instant::now();
-    let mut device: Option<Box<dyn Capture + Send>> = None;
+    let mut device: Option<Box<dyn Capture>> = None;
     let mut backoff = shared.params.backoff_base;
 
     while !shared.stop.load(Ordering::Acquire) {
@@ -515,8 +538,7 @@ mod tests {
         let events = Arc::clone(events);
         Box::new(move || {
             events.opens.fetch_add(1, Ordering::Relaxed);
-            Ok(Box::new(ScriptedSource::new(Arc::clone(&events), script))
-                as Box<dyn Capture + Send>)
+            Ok(Box::new(ScriptedSource::new(Arc::clone(&events), script)) as Box<dyn Capture>)
         })
     }
 
@@ -664,7 +686,7 @@ mod tests {
                     entered: entered_tx.clone(),
                     events: Arc::clone(&events),
                     open: true,
-                }) as Box<dyn Capture + Send>)
+                }) as Box<dyn Capture>)
             }) as OpenDevice
         };
 

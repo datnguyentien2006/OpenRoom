@@ -67,6 +67,11 @@ pub struct Meeting {
     /// The microphone state, once the media thread says it publishes one. `None`
     /// on a subscribe-only meeting, so the dock shows no control it cannot back.
     pub mic: Option<crate::media::MicReply>,
+    /// The camera state, once the media thread reports a supervisor. `None` when
+    /// the meeting has no camera (a headless build with no source, or a
+    /// subscribe-only meeting), so the dock shows no control it cannot back —
+    /// the same rule the microphone follows.
+    pub camera: Option<crate::media::CameraReply>,
     /// The last media snapshot, or `None` before the first arrives.
     pub stats: Option<Box<zoom_client_media::pipeline::Stats>>,
     /// The UI-side measurement the render governor runs on: the frame cost and

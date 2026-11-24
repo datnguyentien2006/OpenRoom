@@ -26,7 +26,7 @@
 //! tile's priority and reads the policy's decision back out of the snapshot.
 
 use std::net::{SocketAddr, ToSocketAddrs};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -38,6 +38,7 @@ use zoom_client_core::http::{Api, OfferKind, TcpTransport};
 use zoom_client_core::secret::Secret;
 use zoom_client_media::aec::{EchoCanceller, Nlms, NoCanceller};
 use zoom_client_media::audio::{EncodeConfig, OPUS_RATE, OpusPureEncoder};
+use zoom_client_media::camera_supervisor::{CameraState, Counters};
 use zoom_client_media::frame::YuvFrame;
 use zoom_client_media::jitter::JitterConfig;
 use zoom_client_media::mic::{MicMode, MicPolicy};
@@ -49,6 +50,8 @@ use zoom_client_media::seat::Seat;
 use zoom_client_media::send::SendPath;
 use zoom_client_media::session::{Signaller, Subscriber};
 use zoom_client_media::synthetic_send::{Paced, ToneCapture, WavReplay};
+
+use crate::camera::{Camera, SHUTDOWN_BOUND};
 
 /// The mixer's rate and width on a machine with no device: what every Opus
 /// stream decodes to and what the null sink accepts. With the `audio-device`
@@ -198,6 +201,10 @@ pub struct Start {
     /// This client's own participant id, so it does not subscribe to itself.
     pub me: String,
     pub token: Secret,
+    /// Whether the meeting starts with its camera on. The supervisor is built
+    /// with this before its worker starts, so a meeting that begins camera-off
+    /// never opens the device even for one pull.
+    pub cam: bool,
 }
 
 /// What a measurement run publishes, from `ZR_PUBLISH`.
@@ -307,6 +314,9 @@ pub enum Command {
     /// The participant pressed the microphone control. Ignored when this client
     /// publishes nothing (a subscribe-only meeting has no microphone to mute).
     SetMicMuted(bool),
+    /// The participant pressed the camera control: turn the meeting's camera on
+    /// (opening a device) or off (releasing it).
+    SetCamEnabled(bool),
 }
 
 /// The microphone state the UI shows, read from the send path's one policy.
@@ -321,6 +331,36 @@ pub struct MicReply {
     pub control_enabled: bool,
 }
 
+/// The camera state the UI shows, read from the supervisor's own atomics.
+///
+/// `state` is what the dock draws and what a transition log line names;
+/// `counters` (opens/drops/lost/retries/frames) is the evidence that an off
+/// released the device and an on opened a fresh one, and is carried so a report
+/// can quote it without a second reader of the supervisor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CameraReply {
+    pub state: CameraState,
+    pub counters: Counters,
+}
+
+impl CameraReply {
+    /// Whether the camera is asked to be on. `Off` is the only state that means
+    /// the device is released; every other state (opening, running, a loss, a
+    /// retry) means the participant's switch is on and the dock's control should
+    /// offer to turn it *off*. The dock draws its label from this, so the button
+    /// and the supervisor cannot disagree about which way the switch is.
+    pub fn is_on(&self) -> bool {
+        !matches!(self.state, CameraState::Off)
+    }
+
+    /// Whether the camera is up but not producing — `Lost`/`Retrying` — so the
+    /// header can say a device is being recovered rather than silently showing a
+    /// stale "on".
+    pub fn is_recovering(&self) -> bool {
+        matches!(self.state, CameraState::Lost | CameraState::Retrying)
+    }
+}
+
 /// What came back.
 #[derive(Clone, Debug)]
 pub enum Event {
@@ -330,6 +370,10 @@ pub enum Event {
     /// no microphone at all, which is not an event the product emits: the screen
     /// shows no control until the first `Mic`.
     Mic(MicReply),
+    /// The camera's state changed (a toggle landing, a loss, a recovery). Emitted
+    /// once per transition and once at startup, so a running camera does not
+    /// produce an event per tick.
+    Camera(CameraReply),
     /// The meeting could not be joined to the media at all, or the session is
     /// over. Either way the sentence is for the user.
     Failed(String),
@@ -344,6 +388,10 @@ pub struct Handle {
     commands: Sender<Command>,
     events: Arc<Mutex<Option<UnboundedReceiver<Event>>>>,
     frames: Frames,
+    /// Set by the media thread as its last act, after the camera's bounded
+    /// shutdown. The exit paths wait on it (F8) so a leave can be sure the device
+    /// is closed without ever blocking past the camera's own bound.
+    stopped: Arc<AtomicBool>,
     id: u64,
 }
 
@@ -373,15 +421,24 @@ impl Handle {
         let frames: Frames = Arc::new(Mutex::new(vec![None; slots]));
 
         let thread_frames = Arc::clone(&frames);
+        let stopped = Arc::new(AtomicBool::new(false));
+        let thread_stopped = Arc::clone(&stopped);
         std::thread::Builder::new()
             .name("zr-media".into())
-            .spawn(move || run(start, command_rx, event_tx, thread_frames))
+            .spawn(move || {
+                // The thread's last act, whichever way `run` returns: the signal
+                // the exit paths wait on. It is set *after* `run`, so a `true`
+                // from `wait_stopped` means the camera shutdown already ran.
+                run(start, command_rx, event_tx, thread_frames);
+                thread_stopped.store(true, Ordering::Release);
+            })
             .expect("the media thread could not be started");
 
         Self {
             commands: command_tx,
             events: Arc::new(Mutex::new(Some(event_rx))),
             frames,
+            stopped,
             id: NEXT.fetch_add(1, Ordering::Relaxed),
         }
     }
@@ -396,6 +453,24 @@ impl Handle {
         // A closed channel means the thread has exited, which a leave does on
         // purpose; a command after that is not an error.
         let _ = self.commands.send(command);
+    }
+
+    /// Wait up to `bound` for the media thread to finish. `true` if it did.
+    ///
+    /// The thread sets this only after its camera shutdown has run, so a `true`
+    /// means the device is closed. Both exit paths use it (F8): a leave and a
+    /// Ctrl-C want the device released, and both stay bounded — a thread stuck in
+    /// a `frame()` pull is detached by the camera's own bounded shutdown, and
+    /// this returns `false` at the bound rather than waiting forever.
+    pub fn wait_stopped(&self, bound: Duration) -> bool {
+        let deadline = Instant::now() + bound;
+        while !self.stopped.load(Ordering::Acquire) {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        true
     }
 
     /// Take the event stream once, without iced. Same single-consumer rule as
@@ -478,6 +553,7 @@ fn run_inner(
         room,
         me,
         token,
+        cam,
     } = start;
 
     let transport = TcpTransport::parse(&base).map_err(|e| e.to_string())?;
@@ -614,6 +690,25 @@ fn run_inner(
         pipeline.pin_governor(pressure);
     }
 
+    // The camera: one supervisor on its own thread, built with the meeting's
+    // initial on/off state *before* its worker starts, so a meeting that begins
+    // camera-off never opens the device. `None` when no source is configured —
+    // the headless build's default — and then the dock shows no camera control,
+    // the way a subscribe-only meeting shows no microphone.
+    let camera_source = crate::camera::source_from_env();
+    let mut camera = Camera::start(camera_source, cam);
+    if let Some(c) = &camera {
+        // The first reply, so the dock shows its control immediately rather than
+        // only after the first transition.
+        let _ = events.unbounded_send(Event::Camera(camera_reply(c)));
+        tracing::info!(
+            source = ?camera_source,
+            enabled = c.is_enabled(),
+            state = ?c.state(),
+            "camera supervisor started"
+        );
+    }
+
     // One slot per publisher, in offer order.
     if let Ok(mut f) = frames.lock() {
         f.clear();
@@ -653,7 +748,32 @@ fn run_inner(
                     set_self_mic(p, &seat, events, muted);
                 }
             }
+            Ok(Command::SetCamEnabled(on)) => {
+                if let Some(c) = &camera {
+                    c.set_enabled(on);
+                }
+            }
             Err(mpsc::TryRecvError::Empty) => {}
+        }
+
+        // The camera runs on its own thread; polling it is an atomic load, so a
+        // device stuck in a pull cannot stall this loop or the audio below. A
+        // state change is surfaced to the dock and logged once as a transition —
+        // never a line per tick, or a running camera would log sixty a second.
+        if let Some(c) = &mut camera
+            && let Some(state) = c.take_state_change()
+        {
+            let reply = camera_reply(c);
+            tracing::info!(
+                state = ?state,
+                opens = reply.counters.opens,
+                drops = reply.counters.drops,
+                lost = reply.counters.lost,
+                retries = reply.counters.retries,
+                frames = reply.counters.frames,
+                "camera state changed"
+            );
+            let _ = events.unbounded_send(Event::Camera(reply));
         }
 
         // The seat is the membership. If the server closed the room socket —
@@ -821,6 +941,23 @@ fn run_inner(
         }
     }
 
+    // The camera's bounded shutdown (F8). Reached on every exit from the loop —
+    // a leave, a dead seat, a session that ended — so a meeting never leaves a
+    // device open. A healthy camera closes within a poll or two; a `frame()` pull
+    // that never returns is detached and reported as `TimedOut`, never waited on
+    // past the bound, so leaving cannot freeze on a stalled camera.
+    if let Some(c) = &mut camera {
+        let t0 = Instant::now();
+        let outcome = c.shutdown(SHUTDOWN_BOUND);
+        tracing::info!(
+            outcome = ?outcome,
+            elapsed_ms = t0.elapsed().as_millis() as u64,
+            opens = c.counters().opens,
+            drops = c.counters().drops,
+            "camera supervisor stopped"
+        );
+    }
+
     if let Some(r) = &recorder {
         let s = r.finish();
         let dropped: u64 = s.stages.iter().map(|st| st.dropped_blocks).sum();
@@ -842,6 +979,15 @@ fn run_inner(
 /// path calls `process::exit`. A no-op unless `ZR_RECORD` was on.
 pub fn finish_record_on_exit() {
     zoom_client_media::record::finish_on_exit();
+}
+
+/// Read the camera's state and counters into the one value the UI and the log
+/// use, so neither reads the supervisor twice and disagrees.
+fn camera_reply(camera: &Camera) -> CameraReply {
+    CameraReply {
+        state: camera.state(),
+        counters: camera.counters(),
+    }
 }
 
 /// One line per minute of the audio path: every queue between the wire and the
@@ -1149,6 +1295,9 @@ mod tests {
                 room: "hop-1".to_string(),
                 me: "me".to_string(),
                 token: Secret::new("tok_test"),
+                // No camera for this thread's synthetic run: the supervisor, if
+                // the build has a source, starts off and opens no device.
+                cam: false,
             },
             0,
         );

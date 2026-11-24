@@ -11,6 +11,10 @@
 //! - [`screens`] — welcome, share, pre-join, meeting; pure functions of the model.
 //! - [`net`] — the signalling worker thread and the channel it answers on.
 //! - [`media`] — the meeting's media thread: subscribe, decode, mix, publish.
+//! - [`camera`] — the meeting's camera: one supervisor on its own thread, with
+//!   release-on-off and a bounded shutdown, and the source policy around it.
+//! - [`signal`] — the abrupt-exit paths (Ctrl-C, window close) that must still
+//!   close the camera, bounded.
 //! - [`grid`] — the 25-tile grid and its frame clock.
 //! - [`tile`] — one tile on the GPU: three I420 planes and a shader (ADR-0024).
 //! - [`theme`], [`style`] — the design tokens and the widget styles that spend them.
@@ -28,6 +32,7 @@
 //! that cannot be printed. Nothing here writes to disk.
 
 mod app;
+mod camera;
 #[cfg(test)]
 mod e2e;
 mod grid;
@@ -39,6 +44,7 @@ mod net;
 mod probe;
 mod procstat;
 mod screens;
+mod signal;
 mod stream_once;
 mod style;
 mod theme;
@@ -95,6 +101,11 @@ fn main() -> iced::Result {
     // and not in `wsl.exe`. On a normal launch this `Instant` is simply unused.
     let process_start = Instant::now();
 
+    // Arm the exit guard before the window: a Ctrl-C during the meeting must
+    // close the camera the way a leave does, and the arm has to be in place
+    // before the media thread that it stops can exist.
+    signal::install_exit_guard();
+
     iced::application(move || App::new(process_start), app::update, app::view)
         .title(|state: &App| state.title())
         .theme(|state: &App| state.theme())
@@ -102,5 +113,10 @@ fn main() -> iced::Result {
         .window_size((980.0, 640.0))
         .centered()
         .antialiasing(true)
+        // The app handles the close request itself (`Message::CloseRequested`)
+        // so leaving — and the bounded camera shutdown that goes with it — runs
+        // on the way out rather than being skipped by iced's default immediate
+        // exit. `exit_on_close_request(false)` hands the request to `update`.
+        .exit_on_close_request(false)
         .run()
 }

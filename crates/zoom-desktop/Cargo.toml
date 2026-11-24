@@ -30,6 +30,14 @@ serde_json = { workspace = true }
 # sink. See docs/adr/0026 and docs/audio-listening-checklist.md.
 audio-device = ["zoom-client-media/audio-device"]
 
+# The real camera backend, forwarded to the media crate (M3 F7/F8/F9). Off by
+# default: without it the meeting's camera is the synthetic counter (or none),
+# which is what a headless host and the gate build use. The two backends are
+# per-OS exactly as in the media crate — V4L2 on x86_64 Linux, Media Foundation
+# on Windows — and each is compile-checked with `-p zoom-desktop --features ...`.
+camera-v4l = ["zoom-client-media/camera-v4l"]
+camera-mf = ["zoom-client-media/camera-mf"]
+
 # Headless UI tests (`iced_test`): a `Simulator` renders a screen off-screen so a
 # test can find text, click controls and pin a snapshot, with no window and no
 # compositor. It is a dev-dependency so it never reaches the shipped binary.
