@@ -437,19 +437,23 @@ anything that felt wrong:
 ## 6. When you are done
 
 The delegated apt rule **`/etc/sudoers.d/zoomrs-apt` was deleted by the operator
-on 2026-11-21**; `sudo -n -l` now shows only the normal user rule and no
-`NOPASSWD` entry. It was a standing grant for the VA-API packages and was removed
-when the VA-API work stopped, exactly as this section previously asked:
+on 2026-11-21**, then **re-created during the M3 AEC3/SpeexDSP experiment**; it
+exists again now, with a different grant. Re-measured 2026-11-24:
 
 ```bash
-sudo -n -l | grep NOPASSWD    # -> no matches
+sudo -n -l | grep NOPASSWD
+# -> (root) NOPASSWD: /usr/bin/apt-get install -y libspeexdsp-dev meson ninja-build libabsl-dev
+test -e /etc/sudoers.d/zoomrs-apt && echo exists   # -> exists
 ```
 
-If it ever has to come back, the rule it held was
-`(root) NOPASSWD: /usr/bin/apt-get install -y mesa-va-drivers vainfo mesa-utils vulkan-tools`.
+The old VA-API grant was removed when the VA-API work stopped. The current grant
+is the AEC package set; ADR-0030 records SpeexDSP as considered and **not
+taken**, so the rule is left over and should be removed
+(`sudo rm /etc/sudoers.d/zoomrs-apt`). `docs/system-changes.md` row 8 and
+`docs/status-ledger.md` ("The Step 0 clean state") carry the same correction.
 
-Note what that rule never covered: the audio packages in step 0 were installed
-with your own sudo, so its removal does not affect them.
+Note what neither rule ever covered: the audio packages in step 0 were installed
+with your own sudo, so removing the rule does not affect them.
 
 Nothing else in this checklist needs elevated rights, and `~/.asoundrc` is a
 user-level file (deleting it reverts ALSA to having no default device — the
