@@ -272,7 +272,13 @@ land (`5741360` + this pass).
   is a *conditional* assertion: a headless venue that hands the analyser silence
   (no audio device) makes the spec log the probe's reason and pass on the `getStats`
   evidence, so a green run on such a host is not a claim about the tone's sound. The
-  harness touch (the `-Native` flag) is logged in `scripts/e2e.ps1`.
+  harness touch (the `-Native` flag) is logged in `scripts/e2e.ps1`. The same file
+  also drives the **consent round-trip** (ADR-0018) against the client's own socket:
+  a host mute silences the far end, an allow room brings the native guest's voice
+  back only on his own unmute, and a strict room keeps it down through the host's
+  release until he unmutes. The headless guest presses its own control through the
+  measurement-only `ZR_MIC_CONTROL` file driver (`crates/zoom-desktop/src/media.rs`),
+  which sends the same `ClientMsg::MediaState` the dock's control does.
 - **Device robustness.** `camera_supervisor.rs` runs capture on its own thread with
   a watchdog (`shutdown_timeout`), releases the device on camera-off (the capture is
   dropped, the handle closed, reopened on camera-on) and walks
@@ -287,17 +293,24 @@ land (`5741360` + this pass).
   camera adapters have never opened a device and `camera_mf` has not met MSVC; the
   send path has run end-to-end only on this host's loopback/mirrored venue, so the
   operator's **ear round** (`docs/audio-listening-checklist.md` §3f) is the
-  acceptance for "it sounds right", not the tests. The host-mute rules are covered
+  acceptance for "it sounds right", not the tests. The host-mute rules were, until
+  this pass, covered
   on both sides but not **together**: the client's message is unit-tested
   (`seat.rs`), the server's allow-mode self-unmute and the host's strict release by
   real ones
   (`zoom-http/tests/smoke.rs::an_allow_mode_room_lets_the_guest_take_their_mic_back`,
   `zoom-http/tests/smoke.rs::a_strict_room_and_the_host_release_route_let_the_guest_speak_again`),
   and the web path by `web/e2e/moderation.spec.ts` (mute, self-unmute, and the host
-  release) — but no automated test drives the **client's socket** against a real
-  `zoomd` and a host mute, and the e2e specs need the mirrored/LAN venue the operator
-  reverted, so the ear round's manual step stands: join, have the host mute you,
-  unmute yourself (allow) or be released (strict), and be heard again. The ear round's
-  own file output
+  release). They are now driven **together**: `web/e2e/native-publish.spec.ts` (the
+  `-Native` gate) holds a host mute against the **client's own socket** to a real
+  `zoomd` — the native guest is silenced by the host, an allow room restores his
+  voice only on his own unmute, and a strict room keeps it down through the host's
+  release until he unmutes himself. The headless guest presses that control through
+  the measurement-only `ZR_MIC_CONTROL` driver
+  (`crates/zoom-desktop/src/media.rs`), which emits the same `ClientMsg::MediaState`
+  the dock sends. The ear round's manual step therefore stands for "it *sounds*
+  right" on real acoustics (join, have the host mute you, unmute yourself (allow) or
+  be released (strict), and be heard again), not for the consent rule itself. The ear
+  round's own file output
   lands outside the repo (`ZR_RECORD_DIR=/tmp/zr-ear-send`) and leaves nothing
   running.
