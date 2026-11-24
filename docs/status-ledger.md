@@ -155,3 +155,31 @@ gains two cases, and the desktop client gains a measurement-only mic driver
 |---|---|---|---|---|
 | C1 | The native consent round-trip: allow mode (only the guest's own unmute restores his voice) and strict mode (the host's release leaves him muted until he unmutes himself), driven on the client's socket against a real `zoomd` | done | `web/e2e/native-publish.spec.ts` — `.scripts\e2e.ps1 -Native` in NAT mode: **3 passed / 1 env-gated skip / 0 venue-missing** (allow + strict green); negative controls shown — with `MediaState` disabled the allow case fails on the roster, and with the old "release clears both flags" the strict case fails on the mic flag | this pass |
 
+## The Step 0 clean state and the remaining follow-up rows (2026-11-24)
+
+The earlier `STEP 0` asked for one table confirming the LAN revert (read-only, an
+elevated command instead of a change). Re-measured on this tree. **Three rows are
+not clean**, and all three are the operator's to close — none is a repo change, and
+none blocks M3.
+
+| Check | Result | Evidence |
+|---|---|---|
+| `.wslconfig` equals the timestamped backup, no `networkingMode=mirrored` | **clean** | SHA256 `3C097B67A46CAC203D1733167A62D8514A541A007853965BAB072142A931D9AC` is identical for `.wslconfig`, `.wslconfig.zoomrs-bak-20261123-103658` and `.wslconfig.bak-nat`; the file is `[wsl2] memory=10GB` + `[experimental] autoMemoryReclaim=gradual`, no `networkingMode` line |
+| WSL networking mode is NAT | **clean** | `wslinfo --networking-mode` → `nat`; `hostname -I` → `172.19.217.76` |
+| No firewall rule with the LAN-rule prefix | **NOT clean** | `Get-NetFirewallRule -DisplayName *ZoomRS*` still lists `ZoomRS LAN TCP 8443 (HTTPS/WSS)` and `ZoomRS LAN UDP 7000 (SFU media)`, both Enabled. Elevated fix: `Remove-NetFirewallRule -DisplayName 'ZoomRS LAN TCP 8443 (HTTPS/WSS)','ZoomRS LAN UDP 7000 (SFU media)'` — **P2** |
+| Nothing on 8080/8443/7000; no `zoomd`/`pub.js`/`parec`/`zoom-desktop` | **clean** | `Get-NetTCPConnection -LocalPort 8080,8443,7000 -State Listen` → none; `pgrep -af 'zoom[d]\|pub\.js\|parec\|zoom-desktop'` → none |
+| `git status` clean; `origin/main` in sync | **clean tree; 8 ahead** | `git status --porcelain` empty; `HEAD=e0c5ca8`, `origin/main=f61c820`, ahead 8 / behind 0 — these commits are pushed in item 5 |
+| No LAN IP, `lan.toml`, key or certificate tracked | **clean** | `git ls-files` matches for `lan.toml\|*.key\|*.pem\|dev.pem` → none |
+| Dev leaf in `%LOCALAPPDATA%\mkcert\zoomrs` still carries the LAN SAN? | **still carries it** | `dev.pem` SAN = `localhost, 127.0.0.1, ::1, **172.20.10.3**, 172.19.217.76`; pre-LAN backup `dev.pem.zoomrs-bak-20261123-103638` / `dev-key.pem...103638` present. Restoring it is the operator's call (the standing rule forbids touching the trust store here) — **P2** |
+| `Get-NetConnectionProfile` (Wi-Fi) | reported | `Caubengocnghech_5G`, `Wi-Fi`, `Public`, `Internet` (read-only; the operator sets it back) |
+| No sudoers file of ours | **NOT clean** | `/etc/sudoers.d/zoomrs-apt` **exists**, granting `(root) NOPASSWD: /usr/bin/apt-get install -y libspeexdsp-dev meson ninja-build libabsl-dev` (re-created during the AEC3/SpeexDSP experiment; ADR-0030 §"Decision - echo cancellation" records the package was not taken). `docs/system-changes.md` row 8 and the audio checklist §6 still say "deleted 2026-11-21". Elevated fix: `sudo rm /etc/sudoers.d/zoomrs-apt` — **P1**, operator action |
+
+| # | Item | Status | Evidence | Commit / priority |
+|---|---|---|---|---|
+| G1 | The Step 0 clean-state table | done (3 open operator rows, above) | this section | this pass |
+| G2 | `unsafe` inventory | done | `docs/rust-inventory.md` §4 — **44 occurrences / 4 files** (camera_mf 27, camera_v4l 9, device 4, record 4), each shape with its stated invariant; re-counted, matches | historic |
+| G3 | `v4l2` `compile_error!` on unmeasured architectures | done | `crates/zoom-client-media/src/lib.rs` 88–102 — the module is `cfg(target_os="linux", target_arch="x86_64")`; any other arch or a non-Linux target with `feature="camera-v4l"` is a `compile_error!` naming the header to measure | 209389f |
+| G4 | `windows.yml` wording (no MSVC claim) | done | `.github/workflows/windows.yml` header: prepared, `workflow_dispatch`-only, **no MSVC build has ever run** | 31c2285 |
+| G5 | ADR-0030 sections | done | `docs/adr/0030-m3-codecs-and-send-path-budget.md` §"Decision — echo cancellation" acknowledges the held-out set, names the `NoCanceller` default, and words NSLMS as opt-in | 31c2285 |
+| G6 | UTF-8 normalisation of `web/e2e/moderation.spec.ts` comments | done | the file decodes as strict UTF-8; its only non-ASCII is `U+2014`/`U+2026` (em-dash/ellipsis), no mojibake. Four older e2e files (`helpers.ts`, `audio.spec.ts`, `ridswitch.spec.ts`, `room.spec.ts`) still hold `U+00E2`-style mojibake in comments; **not touched** — the standing rule keeps the web client's gates untouched beyond what is logged — **P2** | this pass |
+
