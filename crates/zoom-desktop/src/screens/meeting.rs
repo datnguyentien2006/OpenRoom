@@ -67,6 +67,23 @@ pub fn view<'a>(app: &'a App, tokens: Tokens) -> Element<'a, Message> {
                 .color(color(tokens.text_muted)),
         );
     }
+    // The camera's own state, on the screen the meeting is measured on and not
+    // only in the log (F9). A recovering device also shows its loss and retry
+    // counters, which is what makes "it recovered" a fact on the screen rather
+    // than a guess from a button that flipped back.
+    if let Some(camera) = meeting.camera {
+        let line = if camera.is_recovering() {
+            format!(
+                "{} · lost {} · retries {}",
+                camera.state.label(),
+                camera.counters.lost,
+                camera.counters.retries
+            )
+        } else {
+            camera.state.label().to_string()
+        };
+        header = header.push(text(line).size(12).color(color(tokens.text_muted)));
+    }
 
     let body = column![
         header,
@@ -195,11 +212,29 @@ fn dock<'a>(
         None => None,
     };
 
+    // The camera control, the video twin of the microphone's: present only when
+    // the media thread reported a supervisor, so a build with no camera backend
+    // (or a subscribe-only meeting) shows no control it cannot back. The label is
+    // the action, from the supervisor's own state — F9's transitions are visible
+    // here as a button that flips back from "Start" once a lost device recovers.
+    // It is drawn neutral in both directions: a camera that is off is a choice,
+    // not the warning a silent microphone is.
+    let cam = meeting.camera.map(|camera| {
+        let label = if camera.is_on() {
+            K::RoomCam
+        } else {
+            K::RoomCamOff
+        };
+        button(text(i18n::t(lang, label)).size(14))
+            .padding([size::S2, size::S6])
+            .on_press(Message::ToggleCam)
+            .style(move |_, status| style::dock_button(tokens, status, true))
+    });
+
     let leave = button(text(i18n::t(lang, K::RoomLeave)).size(14))
         .padding([size::S2, size::S6])
         .on_press(Message::LeaveMeeting)
         .style(move |_, status| style::dock_button(tokens, status, false));
-
     // The directive's "headset-only mode with a visible warning", made visible.
     // The shipped canceller is `NoCanceller` (M3 Step 3: the measured `Nlms` is a
     // library candidate with no product switch yet), so any live microphone here
@@ -228,7 +263,7 @@ fn dock<'a>(
         )
     });
 
-    let controls = row![mic, leave]
+    let controls = row![mic, cam, leave]
         .spacing(size::S2)
         .align_y(Alignment::Center);
 
@@ -273,6 +308,7 @@ mod tests {
             name: "An".into(),
             live: None,
             mic: None,
+            camera: None,
             stats: None,
             render: Default::default(),
         };

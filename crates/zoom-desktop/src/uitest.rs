@@ -104,6 +104,7 @@ fn the_meeting_screen_lays_out_the_grid() {
         name: "An".into(),
         live: None,
         mic: None,
+        camera: None,
         stats: None,
         render: Default::default(),
     });
@@ -135,6 +136,7 @@ fn the_dock_shows_the_microphone_the_publisher_reports() {
             sending: true,
             control_enabled: true,
         }),
+        camera: None,
         stats: None,
         render: Default::default(),
     };
@@ -180,6 +182,85 @@ fn the_dock_shows_the_microphone_the_publisher_reports() {
 }
 
 #[test]
+fn the_dock_shows_the_camera_the_supervisor_reports() {
+    use crate::media::CameraReply;
+    use zoom_client_media::camera_supervisor::{CameraState, Counters};
+
+    let reply = |state| CameraReply {
+        state,
+        counters: Counters::default(),
+    };
+    let meeting = |camera| Meeting {
+        grid: Grid::new(30),
+        fps: 30,
+        name: "An".into(),
+        live: None,
+        mic: None,
+        camera,
+        stats: None,
+        render: Default::default(),
+    };
+
+    let mut app = app::test_model(Screen::Meeting);
+    app.meeting = Some(meeting(Some(reply(CameraState::Running))));
+
+    // Running: the control offers to stop the video, and the header names the
+    // state the supervisor reported (F9).
+    {
+        let mut ui = simulator(app::view(&app));
+        assert!(
+            ui.find(i18n::t(Lang::Vi, K::RoomCam)).is_ok(),
+            "a running camera showed no stop control"
+        );
+        assert!(
+            ui.find(CameraState::Running.label()).is_ok(),
+            "the running camera's state is not on the screen"
+        );
+    }
+
+    // Off: the label flips to start — F7's switch, named on the dock.
+    app.meeting = Some(meeting(Some(reply(CameraState::Off))));
+    {
+        let mut ui = simulator(app::view(&app));
+        assert!(
+            ui.find(i18n::t(Lang::Vi, K::RoomCamOff)).is_ok(),
+            "an off camera showed no start control"
+        );
+    }
+
+    // A recovering device is named as such, with its counters (F9): the screen
+    // says "lost, retrying" rather than showing a stale "on".
+    app.meeting = Some(meeting(Some(CameraReply {
+        state: CameraState::Lost,
+        counters: Counters {
+            lost: 2,
+            retries: 3,
+            ..Counters::default()
+        },
+    })));
+    {
+        let mut ui = simulator(app::view(&app));
+        assert!(
+            ui.find("camera lost · lost 2 · retries 3").is_ok(),
+            "a recovering camera is not named on the screen"
+        );
+    }
+
+    // No supervisor: no control at all, the way a subscribe-only meeting shows
+    // no microphone.
+    app.meeting = Some(meeting(None));
+    let mut ui = simulator(app::view(&app));
+    assert!(
+        ui.find(i18n::t(Lang::Vi, K::RoomCam)).is_err(),
+        "a meeting with no camera showed a control"
+    );
+    assert!(
+        ui.find(i18n::t(Lang::Vi, K::RoomCamOff)).is_err(),
+        "a meeting with no camera showed a control"
+    );
+}
+
+#[test]
 fn acknowledging_headphones_hides_the_echo_warning() {
     // The directive's visible warning is a statement about the audio path, not a
     // script: a participant who confirms they are on headphones stops seeing it
@@ -194,6 +275,7 @@ fn acknowledging_headphones_hides_the_echo_warning() {
             sending: true,
             control_enabled: true,
         }),
+        camera: None,
         stats: None,
         render: Default::default(),
     });

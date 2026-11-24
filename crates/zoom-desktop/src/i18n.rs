@@ -152,6 +152,10 @@ keys! {
     // The acknowledgement that hides the warning for this meeting: someone who
     // really is on headphones should not have a red line in their dock forever.
     RoomHeadphonesAck => "room.headphonesAck",
+    // The dock's camera control, the video twin of the microphone's: the label is
+    // the action the supervisor will take, from its own state.
+    RoomCam => "room.cam",
+    RoomCamOff => "room.camOff",
     GridTitle => "grid.title",
     GridNote => "grid.note",
     GridLiveTitle => "grid.live.title",
@@ -289,6 +293,8 @@ const EN: &[(&str, &str)] = &[
     ("room.micHostMuted", "Muted by host"),
     ("room.echoOff", "Echo cancellation off — use headphones"),
     ("room.headphonesAck", "I'm on headphones"),
+    ("room.cam", "Stop video"),
+    ("room.camOff", "Start video"),
     ("grid.title", "25 tiles, synthetic frames"),
     (
         "grid.note",
@@ -431,6 +437,8 @@ const VI: &[(&str, &str)] = &[
     ("room.micHostMuted", "Chủ trì đã tắt micrô"),
     ("room.echoOff", "Chưa khử tiếng vọng — hãy dùng tai nghe"),
     ("room.headphonesAck", "Tôi đang dùng tai nghe"),
+    ("room.cam", "Tắt video"),
+    ("room.camOff", "Bật video"),
     ("grid.title", "25 ô, khung hình tổng hợp"),
     (
         "grid.note",

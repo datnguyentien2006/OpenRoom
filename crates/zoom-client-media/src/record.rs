@@ -274,6 +274,28 @@ struct Inner {
 /// on, taken by [`finish_on_exit`].
 static EXIT_HOOK: Mutex<Option<Recorder>> = Mutex::new(None);
 
+/// An action to run when the process is ending abruptly, **before** the
+/// recorder's own finalizer. The app registers the meeting's stop so a Ctrl-C
+/// closes the camera instead of leaving the device open for the OS to reclaim
+/// (the SIGINT arm of F8); record mode keeps using [`install_exit_hook`] for its
+/// taps. One slot, replaced on a new registration, so a meeting that restarts
+/// does not accumulate stops.
+static EXIT_ACTION: Mutex<Option<Box<dyn Fn() + Send>>> = Mutex::new(None);
+
+/// Register `action` to run from [`finish_on_exit`], replacing any earlier one.
+/// Passing an action also arms the signal guard, since the point of registering
+/// is to be reached on Ctrl-C.
+pub fn set_exit_action(action: Box<dyn Fn() + Send + 'static>) {
+    *EXIT_ACTION.lock().unwrap_or_else(|e| e.into_inner()) = Some(action);
+    signal_guard::install();
+}
+
+/// Arm the SIGINT/SIGTERM guard without registering an action, for a caller that
+/// only needs the process to leave through [`finish_on_exit`] on a signal.
+pub fn arm_signal_guard() {
+    signal_guard::install();
+}
+
 /// Register `r` to be finished by [`finish_on_exit`]. Replaces any earlier one.
 pub fn install_exit_hook(r: Recorder) {
     *EXIT_HOOK.lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
@@ -288,6 +310,11 @@ pub fn install_exit_hook(r: Recorder) {
 /// Finish the registered recorder, if any. Safe before an abrupt exit and safe
 /// to call when the media thread already finished: `finish` is idempotent.
 pub fn finish_on_exit() {
+    // The registered action first: it stops the media thread and waits, bounded,
+    // for the camera to close, which must happen before the process goes away.
+    if let Some(action) = EXIT_ACTION.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        action();
+    }
     let r = EXIT_HOOK.lock().unwrap_or_else(|e| e.into_inner()).take();
     if let Some(r) = r {
         let s = r.finish();
