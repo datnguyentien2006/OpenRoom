@@ -391,20 +391,24 @@ try {
 }
 
 # --- repeat accounting -------------------------------------------------------
-# `-Repeat N` becomes Playwright's `--repeat-each N`, which puts one `tests[]`
-# entry per execution in the JSON report. The total must therefore be
-# (distinct specs) x N. Printing that sum lets a receipt show three repeats as
-# three repeats instead of a bare "N passed" the reader has to divide by hand,
-# and a flattened `--repeat-each` shows up as MISMATCH rather than hiding in the
-# passed count.
+# `-Repeat N` becomes Playwright's `--repeat-each N`, and the JSON reporter
+# emits one `specs[]` entry *per execution*: the repeats are separate entries
+# with distinct ids and identical titles, and each spec's single `tests[]` entry
+# carries that execution's status. So the report's spec count is already
+# (distinct test functions) x N, and multiplying it by N again double-counts —
+# which is exactly the MISMATCH this line first reported on a correct run. This
+# reads (distinct titles) x N and cross-checks the report's own `repeatEach`, so
+# a dropped `--repeat-each` (report says 1, fewer executions) shows up as
+# MISMATCH and fails the run instead of hiding in the passed count.
 if ($Repeat -gt 0 -and (Test-Path $report)) {
   try {
     $rpt = Get-Content $report -Raw | ConvertFrom-Json
-    $script:tot = 0; $script:pass = 0; $script:skip = 0; $script:fail = 0; $script:specs = 0
+    $script:tot = 0; $script:pass = 0; $script:skip = 0; $script:fail = 0
+    $script:titles = [System.Collections.Generic.HashSet[string]]::new()
     function Walk-Report($suites) {
       foreach ($s in $suites) {
         foreach ($sp in $s.specs) {
-          $script:specs++
+          [void]$script:titles.Add($sp.title)
           foreach ($t in $sp.tests) {
             $script:tot++
             switch ($t.status) {
@@ -418,10 +422,17 @@ if ($Repeat -gt 0 -and (Test-Path $report)) {
       }
     }
     Walk-Report $rpt.suites
-    $expect = $script:specs * $Repeat
-    $verdict = if ($script:tot -eq $expect) { "OK" } else { "MISMATCH" }
-    Write-Host ("repeat:    -Repeat {0} (--repeat-each {0}) -> {1} distinct spec(s) x {0} = {2} runs expected; report holds {3} [{4}]" -f $Repeat, $script:specs, $expect, $script:tot, $verdict)
+    $reportRepeat = 1
+    if ($rpt.config.projects -and $rpt.config.projects[0].repeatEach) {
+      $reportRepeat = [int]$rpt.config.projects[0].repeatEach
+    }
+    $distinct = $script:titles.Count
+    $expect = $distinct * $Repeat
+    $verdict = if ($script:tot -eq $expect -and $reportRepeat -eq $Repeat) { "OK" } else { "MISMATCH" }
+    Write-Host ("repeat:    -Repeat {0} (--repeat-each {0}, report says {1}) -> {2} distinct spec(s) x {0} = {3} runs expected; report holds {4} [{5}]" -f $Repeat, $reportRepeat, $distinct, $expect, $script:tot, $verdict)
     Write-Host ("tests:     total={0} passed={1} failed={2} skipped={3}  ({4} per repeat)" -f $script:tot, $script:pass, $script:fail, $script:skip, ($script:tot / [Math]::Max($Repeat, 1)))
+    # A flattened `--repeat-each` must not pass as a bare count: it fails the run.
+    if ($verdict -ne "OK" -and $code -eq 0) { $code = 1 }
   } catch {
     Write-Host "repeat:    -Repeat $Repeat, but the JSON report could not be parsed: $_"
   }
