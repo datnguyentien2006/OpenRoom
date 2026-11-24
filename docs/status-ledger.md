@@ -158,9 +158,10 @@ gains two cases, and the desktop client gains a measurement-only mic driver
 ## The Step 0 clean state and the remaining follow-up rows (2026-11-24)
 
 The earlier `STEP 0` asked for one table confirming the LAN revert (read-only, an
-elevated command instead of a change). Re-measured on this tree. **Three rows are
-not clean**, and all three are the operator's to close — none is a repo change, and
-none blocks M3.
+elevated command instead of a change). Re-measured on this tree. **Two rows are
+still not clean** — both P2 and both the operator's, and neither a repo change nor
+a blocker for M3. The third, the sudoers file, the operator **deleted on
+2026-11-24** and is now clean.
 
 | Check | Result | Evidence |
 |---|---|---|
@@ -172,14 +173,49 @@ none blocks M3.
 | No LAN IP, `lan.toml`, key or certificate tracked | **clean** | `git ls-files` matches for `lan.toml\|*.key\|*.pem\|dev.pem` → none |
 | Dev leaf in `%LOCALAPPDATA%\mkcert\zoomrs` still carries the LAN SAN? | **still carries it** | `dev.pem` SAN = `localhost, 127.0.0.1, ::1, **172.20.10.3**, 172.19.217.76`; pre-LAN backup `dev.pem.zoomrs-bak-20261123-103638` / `dev-key.pem...103638` present. Restoring it is the operator's call (the standing rule forbids touching the trust store here) — **P2** |
 | `Get-NetConnectionProfile` (Wi-Fi) | reported | `Caubengocnghech_5G`, `Wi-Fi`, `Public`, `Internet` (read-only; the operator sets it back) |
-| No sudoers file of ours | **NOT clean** | `/etc/sudoers.d/zoomrs-apt` **exists**, granting `(root) NOPASSWD: /usr/bin/apt-get install -y libspeexdsp-dev meson ninja-build libabsl-dev` (re-created during the AEC3/SpeexDSP experiment; ADR-0030 §"Decision - echo cancellation" records the package was not taken). `docs/system-changes.md` row 8 and the audio checklist §6 still say "deleted 2026-11-21". Elevated fix: `sudo rm /etc/sudoers.d/zoomrs-apt` — **P1**, operator action |
+| No sudoers file of ours | **clean** | Closed by the operator on 2026-11-24: `ls /etc/sudoers.d/zoomrs-apt` → *No such file or directory* (their `ear test done` receipt). It had been re-created during the AEC3/SpeexDSP experiment, the package ADR-0030 records as **not taken**; `docs/system-changes.md` row 8 now carries the deletion. |
 
 | # | Item | Status | Evidence | Commit / priority |
 |---|---|---|---|---|
-| G1 | The Step 0 clean-state table | done (3 open operator rows, above) | this section | this pass |
+| G1 | The Step 0 clean-state table | done (2 open operator rows, above) | this section | this pass |
 | G2 | `unsafe` inventory | done | `docs/rust-inventory.md` §4 — **44 occurrences / 4 files** (camera_mf 27, camera_v4l 9, device 4, record 4), each shape with its stated invariant; re-counted, matches | historic |
 | G3 | `v4l2` `compile_error!` on unmeasured architectures | done | `crates/zoom-client-media/src/lib.rs` 88–102 — the module is `cfg(target_os="linux", target_arch="x86_64")`; any other arch or a non-Linux target with `feature="camera-v4l"` is a `compile_error!` naming the header to measure | 209389f |
 | G4 | `windows.yml` wording (no MSVC claim) | done | `.github/workflows/windows.yml` header: prepared, `workflow_dispatch`-only, **no MSVC build has ever run** | 31c2285 |
 | G5 | ADR-0030 sections | done | `docs/adr/0030-m3-codecs-and-send-path-budget.md` §"Decision — echo cancellation" acknowledges the held-out set, names the `NoCanceller` default, and words NSLMS as opt-in | 31c2285 |
 | G6 | UTF-8 normalisation of `web/e2e/moderation.spec.ts` comments | done | the file decodes as strict UTF-8; its only non-ASCII is `U+2014`/`U+2026` (em-dash/ellipsis), no mojibake. Four older e2e files (`helpers.ts`, `audio.spec.ts`, `ridswitch.spec.ts`, `room.spec.ts`) still hold `U+00E2`-style mojibake in comments; **not touched** — the standing rule keeps the web client's gates untouched beyond what is logged — **P2** | this pass |
+
+## The ear round and the send path (2026-11-24) — Step 3 closed, the latency finding
+
+The operator's ear round on `a792265` (NAT mode, headphones), then this round's
+answers to it. Step 3 is closed by the round below.
+
+### The ear round, as the operator reported it
+
+| Row | What they did | Result |
+|---|---|---|
+| A | 5 min native mic → Chrome, 5–10 s bursts + 10 s silences | first syllable clean = y; no buzz/crackle/artefacts; the delay did **not** grow over 5 min; **but mouth-to-Chrome-ear ≈ 0.6–0.8 s** — too high for interactive calling |
+| B | allow mode, host **Mute Send** | the dock shows "Muted by host" and stays clickable = y; self-unmute restores voice in Chrome = y |
+| C | strict mode, host **Mute Send** | the control is disabled = y; after the host clicks **Allow Send to speak** the dock re-enables as "Unmute" and Chrome stays silent = y; voice returns only after the guest's own **Unmute** = y |
+| D | the headphone warning | red warning shown, hides on **I'm on headphones** = y; returns next session (`ear-strict`) = y |
+| Step 0 | the operator's closure | `/etc/sudoers.d/zoomrs-apt` deleted (`ls` → *No such file or directory*) |
+
+### This round's items
+
+| # | Item | Status | Evidence | Commit |
+|---|---|---|---|---|
+| L1a | The ear round recorded; `docs/status-ledger.md` and `docs/system-changes.md` close the sudoers P1 row | done | this section; the Step 0 table row "No sudoers file of ours" is now **clean**; `docs/system-changes.md` row 8 | this pass |
+| L1b | `tap.drops.txt` written on a clean/SIGINT shutdown, and the 63/33 MB sizes explained | done | `crates/zoom-client-media/src/record.rs` arms a self-pipe SIGINT/SIGTERM handler (one async-signal-safe `write`; a waiter thread runs the ordinary `finish` and exits 130); test `crates/zoom-client-media/tests/record_sigint.rs` raises SIGINT in a child process and requires the file to exist. Sizes: the receive taps are 48 kHz **stereo**, `tap.send` is **mono** and fills only while the microphone is open — `docs/audio-listening-checklist.md` §3f | this pass |
+| L1c | `zoom-desktop` embeds its git SHA; `-Full` and `-Native` verify **both** release binaries | done | `crates/zoom-desktop/build.rs` (`ZR_GIT_SHA`), `--version`/`-V` in `crates/zoom-desktop/src/main.rs`, `scripts/binary-sha.sh` checks `zoomd` **and** `zoom-desktop`, and `scripts/e2e.ps1 -Native` runs it before spawning anything | this pass |
+| L1d | The `-Tls -Repeat 3` count audit | done | `scripts/e2e.ps1` prints a `repeat:` line — (distinct specs) × N against the report's `tests[]` entries, `OK`/`MISMATCH` — plus a `tests:` line with per-repeat counts; `scripts/gate.ps1` keeps both lines in the receipt | this pass |
+| L2 | The send-path hop table, the optimization, the floor, the device-delay API | done | `docs/perf/send-latency.md`; receipts `docs/perf/raw/send-latency-before-2026-11-24T06-43-42-381Z.txt` and `...-after-...06-45-29-570Z.txt`; the default capture period is 10 ms (`crates/zoom-client-media/src/device.rs`); the ear's 600–800 ms minus the measured ≈170 ms is the ≈430–630 ms WSLg RDP floor | this pass |
+| L2b | The SFU audio pacing and Chrome's adaptive jitter buffer — the two reported-but-untuned hops | **not done** | Reported only: residence p50 27.8 ms (receive→handoff 11.6 ms) and Chrome playout ≈90 ms. Tuning either means a `zoom-media` pacing change or an SDP/extension change, each needing its own before/after receipt; **P1**, a dedicated round. The transport floor dominates, so it cannot by itself reach the <200 ms target | this pass |
+
+**Counts: 6 rows — 5 done, 1 not done (L2b, P1).**
+
+**The acceptance consequence.** The "below 200 ms" target is not reachable by any
+change to this repository on this host: the measured, in-repo sum is ≈170 ms and
+the ear's own 600–800 ms puts ≈430–630 ms outside WSL, in the Windows↔WSLg RDP
+audio transport. Step 4 is therefore not blocked on a code defect here; the ear
+re-test on the reduced default (`docs/audio-listening-checklist.md` §3g) is the
+acceptance on top of the measured sum.
 
