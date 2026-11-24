@@ -39,6 +39,12 @@ pub struct SendStats {
     /// refused the write. A dropped packet is a hole the receiver must conceal,
     /// so it is counted rather than hidden.
     pub audio_dropped: u64,
+    /// Frames written before ICE and DTLS came up — the handshake window at the
+    /// start of a session. Not part of `audio_dropped`: there was no live
+    /// transport for them to be lost on, but naming them separates the expected
+    /// startup frames from a steady-state refusal, which is the signal that the
+    /// send path is outrunning the transport.
+    pub audio_dropped_preconnect: u64,
 }
 
 /// What a send pump produced.
@@ -130,7 +136,14 @@ impl Sender {
     }
 
     /// Send one Opus packet on the audio track. Returns whether it reached the
-    /// wire; a `false` is counted in [`SendStats::audio_dropped`], never hidden.
+    /// wire; a `false` after the session is up is counted in
+    /// [`SendStats::audio_dropped`], never hidden.
+    ///
+    /// A write before ICE and DTLS complete has nowhere to go, so it is counted
+    /// separately as [`SendStats::audio_dropped_preconnect`]: it is the
+    /// handshake window at the start of a session, not a steady-state loss, and
+    /// mixing the two would make a healthy send path's first 100 ms look like a
+    /// transport defect.
     ///
     /// `rtp_ms` is the packet's place on the 48 kHz media clock, in
     /// milliseconds. The caller owns that clock because a muted send path stops
@@ -140,7 +153,7 @@ impl Sender {
         let time: MediaTime = Duration::from_millis(rtp_ms).into();
 
         if !self.connected {
-            self.stats.audio_dropped += 1;
+            self.stats.audio_dropped_preconnect += 1;
             return false;
         }
         let Some(writer) = self.rtc.writer(self.audio) else {

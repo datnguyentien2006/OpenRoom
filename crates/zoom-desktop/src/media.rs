@@ -165,8 +165,11 @@ const SNAPSHOT_EVERY: Duration = Duration::from_millis(500);
 
 /// How long the loop blocks on the socket before checking its commands. Short
 /// enough that a leave is prompt, long enough that an idle meeting is not a
-/// spin.
-const PUMP_WAIT: Duration = Duration::from_millis(20);
+/// spin. It is also the send path's pump cadence, so it bounds the capture ring
+/// backlog: a 20 ms wait let ~18 ms of audio sit unread in the device ring
+/// before every read, and the send probe measured it (`capture_queue_ms_avg`).
+/// 5 ms holds the backlog near one device period without a busy loop.
+const PUMP_WAIT: Duration = Duration::from_millis(5);
 
 /// How often the process's CPU is sampled for the governor.
 const LOAD_INTERVAL: Duration = Duration::from_millis(500);
@@ -873,7 +876,7 @@ fn log_send(path: &SendPath, sender: &AudioSender) {
     let dev_delay_ms = path.capture_delay_us_avg() as f64 / 1000.0;
     tracing::info!(
         "audio send capture_hz={} capture_ch={} period_frames={} period_ms={:.1} dev_delay_ms={:.1} \
-connected={} rtp_packets={} rtp_bytes={} rtp_dropped={} frames={} muted={} encoded={} sent={} \
+connected={} rtp_packets={} rtp_bytes={} rtp_dropped={} rtp_dropped_preconnect={} frames={} muted={} encoded={} sent={} \
 encode_errors={} capture_overrun={} capture_queue_ms_avg={:.1} capture_queue_ms_max={} \
 frame_age_ms_avg={:.1} frame_age_ms_max={:.1} encode_us_avg={:.1} canceller={}",
         rate,
@@ -885,6 +888,7 @@ frame_age_ms_avg={:.1} frame_age_ms_max={:.1} encode_us_avg={:.1} canceller={}",
         s.audio_packets,
         s.audio_bytes,
         s.audio_dropped,
+        s.audio_dropped_preconnect,
         p.frames,
         p.muted,
         p.encoded,

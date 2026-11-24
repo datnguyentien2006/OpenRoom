@@ -47,9 +47,9 @@ const MIX_STREAMS: usize = 20;
 /// How often the producer wakes. Also the ring's target depth's base.
 const TICK_MS: u64 = 100;
 /// The product's media-loop cadence: the send path drains the capture ring once
-/// per 20 ms pass (`PUMP_WAIT` in `crates/zoom-desktop/src/media.rs`), so the
+/// per pass (`PUMP_WAIT` in `crates/zoom-desktop/src/media.rs`, 5 ms), so the
 /// capture probe drains on the same clock rather than inventing one.
-const DRAIN_MS: u64 = 20;
+const DRAIN_MS: u64 = 5;
 /// Ring depth kept *above* one tick, so a wake-up that is late by up to this
 /// much does not starve the device. Total target depth is `TICK_MS + HEADROOM_MS`
 /// ms, which is the output latency reported — and stays inside `MAX_QUEUED_MS`.

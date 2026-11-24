@@ -66,6 +66,19 @@ fn main() -> iced::Result {
         std::process::exit(0);
     }
 
+    // The PulseAudio stream latency, before any thread or device exists. cpal
+    // reaches the WSLg source through the ALSA `pulse` plugin, which sizes its
+    // stream buffer from `PULSE_LATENCY_MSEC`; the capture probe measured the
+    // backend's capture-to-callback delay fall from ~13 ms to ~1 ms at 10 ms
+    // (docs/perf/send-latency.md §"the capture knob"), with the playback probe's
+    // underruns unchanged. An operator value wins, so the knob stays overridable.
+    if std::env::var_os("PULSE_LATENCY_MSEC").is_none() {
+        // SAFETY: the first statement of a single-threaded `main`, before
+        // `logging::init` or iced start any thread, so nothing can read the
+        // environment concurrently with this write.
+        unsafe { std::env::set_var("PULSE_LATENCY_MSEC", "10") };
+    }
+
     // The process's one subscriber, first thing: every `tracing::` call below is
     // silent without it, and the audio-path line is what a latency defect leaves
     // behind. Idempotent, so a test that installed one first is not replaced.
