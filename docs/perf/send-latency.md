@@ -68,13 +68,74 @@ moves run to run, so the target figure is the distribution, not the best one.
   Chrome's own floor and stays at 60.
 - **(iii) frame age, 19.0 ms → 19.4 ms — unchanged, and expected.** A 20 ms Opus
   frame's oldest sample is ~20 ms old when the frame completes; `frame_age` is
-  that framing wait, not a queue. The measured lever is 10 ms Opus frames, which
-  would take ~9 ms off this hop and give Chrome a 2-packet floor, but it changes
-  the wire framing, the packet rate and every interop assumption, so it is named
-  here as the next lever rather than smuggled into this round.
+  that framing wait, not a queue. The lever is 10 ms Opus frames; it was measured
+  in L2c (below): it halves this hop but makes Chrome buffer 150–250 ms, so the
+  20 ms default is kept and 10 ms is an opt-in knob.
 - **`rtp_dropped` 5 → 0.** The legacy count was the same burstiness that held the
   SFU response for a poll interval; with same-pass forwarding the subscriber's
   queue no longer overflows on localhost.
+
+## L2c: the PulseAudio audit, the audio-first loop, and the 10 ms benchmark
+
+After L2b the operator's ear still heard the native path ~300–400 ms slower than
+a same-machine **Chrome-to-Chrome** control (Chrome tab 1 → `zoomd` → Chrome tab
+2, which never touches WSLg's microphone and lands at ~200–300 ms). That isolates
+the extra time to the WSLg/native capture leg, so L2c audited that leg directly.
+
+### The PulseAudio audit (no `sudo`, no system edits)
+
+With the real `zoom-desktop` capturing through cpal, `pactl list source-outputs`
+and a direct `parec` were compared on the same `RDPSource`:
+
+| reader | granted `Buffer Latency` | granted `Source Latency` |
+|---|---:|---:|
+| cpal (ALSA→Pulse shim, the product) | 187 µs | 10000 µs |
+| `parec --latency-msec=5/10/20/40` (direct libpulse) | 0 µs | 10000 µs |
+
+The source grants a **constant 10 ms** `Source Latency` to every reader regardless
+of the requested latency; the ALSA shim cpal uses adds only **~0.19 ms** of buffer
+latency. A direct-`libpulse` capture path would therefore save at most ~0.19 ms,
+and it cannot be built without `libpulse-dev`, which is **not installed** (only the
+runtime `libpulse0` is present) and would need `sudo apt install` — so it is named
+in "what only you can do", not implemented. The RDPSource's 10 ms plus the RDP
+transport above it is the hop (i) floor, unchanged.
+
+### The audio-first loop
+
+`pipeline.step` decodes every video frame in the received burst, which in a busy
+room occupies the media thread for tens of milliseconds inside one call; the audio
+send path pumped *after* that step, so a long decode was added whole to the next
+frame's age. The microphone is now drained and sent **before** the step, and while
+publishing the socket wait is 2 ms instead of 5 ms. `capture_queue_ms_max` and
+`frame_age_ms_max` did **not** collapse to single digits: the remaining tail is the
+RDPSource's own burst (see `dev_delay_p95` = 87–112 ms), which fills the ring faster
+than any poll can drain and is upstream of this code. The loop change removes one
+structural delay source; it does not fix the burst.
+
+### The 20 ms vs 10 ms benchmark (the framing lever)
+
+`ZR_OPUS_FRAME_MS=10` sends 10 ms frames. It halves the framing hop but Chrome's
+playout buffer reacts badly to the doubled, tightly-spaced packet rate:
+
+| hop (ms) | `2f42cc7` (L2b) | after-L2c, 20 ms | after-L2c, 10 ms (run 1 / run 2) |
+|---|---:|---:|---:|
+| (i) WSLg source configured latency | 10.0 | 10.0 | 10.0 / 10.0 |
+| (ii) backend capture-to-callback, p50/p95 | 31.5 / 88.2 | 57.9 / 103.9 | 29.3 / 87.3 · 56.1 / 111.5 |
+| (ii) granted period | 6.7 | 6.7 | 6.7 / 6.7 |
+| (ii) capture ring backlog avg/max | 10.2 / 53 | 9.8 / 46 | 9.9 / 46 · 9.9 / 46 |
+| (iii) frame age avg (max) | 19.4 | 19.4 (64.0) | 9.7 (26.7) · 9.7 (58.3) |
+| (iii) Opus encode avg | 0.10 | 0.17 | 0.07 · 0.11 |
+| (iv) SFU residence p50/p95 | 0.035 / 0.089 | 0.040 / 0.096 | 0.028 / 0.079 · 0.030 / 0.096 |
+| (v) Chrome playout jitter buffer | 37.8 | **25.9** | **152.9 · 247.9** |
+| `capture_overrun` / `rtp_dropped` | 0 / 0 | 0 / 0 | 0 / 0 · 0 / 0 |
+
+10 ms takes ~10 ms off hop (iii) and moves `rtp_dropped`/`capture_overrun` by
+nothing — but Chrome's adaptive buffer grew from ~26 ms to 153 ms and then 248 ms
+across two runs. The net is **worse**, reproducibly, so **20 ms stays the default
+and 10 ms stays an opt-in knob** (`ZR_OPUS_FRAME_MS=10`), not a shipped change. The
+20 ms run's own p50 (57.9 ms) is a high sample of the bimodal RDPSource, which is
+why the summed hops this round (~120 ms) is above L2b's 99–108 ms band and must not
+be read as a regression from the loop change.
 
 ## The PulseAudio knob (`PULSE_LATENCY_MSEC`) and the capture period
 
@@ -124,9 +185,10 @@ plus Chrome → Windows speaker output, and it is **UNMEASURED**:
   latency (10 ms); and the RDP transport is upstream of the server's source
   buffer, so nothing the WSL side reads contains it.
 - the previous "≈ 430–630 ms of WSLg RDP" was `600…800 − 170`, i.e. arithmetic on
-  the operator's ear estimate. That figure is withdrawn. The two OS legs must sum
-  to 600–800 − 99 ≈ **500–700 ms** because they are the only parts outside the
-  instrument, but their split, and each one's own delay, are not measured here.
+  the operator's ear estimate. A later `500–700 ms` figure was the same
+  subtraction against the 99 ms sum. Both are withdrawn: neither OS leg is
+  measured, each is **UNMEASURED**, and only the operator's ear and the
+  Chrome-to-Chrome control speak to their size.
 
 An optional probe would need a **physical acoustic path** — the headphones off,
 the speaker audible to the microphone — because neither leg exposes a timestamp
@@ -160,11 +222,19 @@ does not:
 ## Reproducing it
 
 ```powershell
+# L2b baseline (config A/B): legacy BufferSize::Default vs the shipped 10 ms period
 $env:ZR_SEND_LATENCY_LABEL='legacy'; $env:ZR_CAPTURE_PERIOD_MS='0'
 .\scripts\e2e.ps1 -SendLatency
 Remove-Item Env:\ZR_CAPTURE_PERIOD_MS
-$env:ZR_SEND_LATENCY_LABEL='after-l2b'
+
+# the shipped 20 ms framing (product default)
+$env:ZR_SEND_LATENCY_LABEL='20ms'
 .\scripts\e2e.ps1 -SendLatency
+
+# the opt-in 10 ms framing benchmark (not shipped; Chrome buffers far more)
+$env:ZR_SEND_LATENCY_LABEL='10ms'; $env:ZR_OPUS_FRAME_MS='10'
+.\scripts\e2e.ps1 -SendLatency
+Remove-Item Env:\ZR_OPUS_FRAME_MS
 ```
 
 Each run writes `docs/perf/raw/send-latency-<label>-<stamp>.txt`. The device probe

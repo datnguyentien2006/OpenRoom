@@ -75,7 +75,7 @@ function wsl(cmd: string, timeout = 120_000): { code: number | null; out: string
 /** The measurement knobs, as `KEY='value'` prefixes for the client's command. */
 function clientEnv(): string {
   const parts: string[] = [];
-  for (const key of ["ZR_CAPTURE_PERIOD_MS", "PULSE_LATENCY_MSEC"]) {
+  for (const key of ["ZR_CAPTURE_PERIOD_MS", "PULSE_LATENCY_MSEC", "ZR_OPUS_FRAME_MS"]) {
     const value = process.env[key];
     if (value) parts.push(`${key}='${value}'`);
   }
