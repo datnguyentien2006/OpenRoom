@@ -105,6 +105,12 @@ pub trait AudioCapture {
     fn capture_delay_us_avg(&self) -> u64 {
         0
     }
+
+    /// The same delay at percentile `p` in `0.0..=1.0`, microseconds, `0` when
+    /// the backend reports none.
+    fn capture_delay_us_pct(&self, _p: f64) -> u64 {
+        0
+    }
 }
 
 /// A device that is never heard.

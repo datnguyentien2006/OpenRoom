@@ -142,6 +142,63 @@ impl UnderrunTrace {
     }
 }
 
+/// The last [`DELAY_SLOTS`] per-callback capture-to-callback delays (µs), so a
+/// report can quote a percentile instead of a mean.
+///
+/// The mean alone is misleading on this host: the gap between a sample's capture
+/// and its callback (`InputCallbackInfo`) is bimodal — it tracks the ALSA→pulse
+/// plugin's fragment *and* the latency with which the WSLg RDP source delivers a
+/// burst — so six-second means of identical configurations were observed from
+/// 4 ms to 63 ms. A percentile over a bounded window is stable where the mean is
+/// not. 4096 slots is ~27 s at the 6.7 ms period this host grants, which is more
+/// than the once-a-minute report needs.
+const DELAY_SLOTS: usize = 4096;
+
+struct DelayRing {
+    us: [AtomicU32; DELAY_SLOTS],
+    /// Samples published. Single writer (the callback); stored after the slot.
+    written: AtomicU64,
+}
+
+impl DelayRing {
+    fn new() -> Self {
+        Self {
+            us: std::array::from_fn(|_| AtomicU32::new(0)),
+            written: AtomicU64::new(0),
+        }
+    }
+
+    fn record(&self, us: u64) {
+        let idx = self.written.load(Ordering::Relaxed);
+        let slot = (idx as usize) % DELAY_SLOTS;
+        self.us[slot].store(us.min(u64::from(u32::MAX)) as u32, Ordering::Relaxed);
+        self.written.store(idx + 1, Ordering::Release);
+    }
+
+    /// The samples so far, oldest first. Reads every slot once, so a slot
+    /// overwritten mid-snapshot contributes a fresh sample rather than a torn
+    /// one; the window is only a report input, not a contract.
+    fn snapshot(&self) -> Vec<u32> {
+        let written = self.written.load(Ordering::Acquire);
+        let n = written.min(DELAY_SLOTS as u64) as usize;
+        let start = written.saturating_sub(n as u64);
+        (0..n)
+            .map(|k| self.us[((start + k as u64) as usize) % DELAY_SLOTS].load(Ordering::Relaxed))
+            .collect()
+    }
+}
+
+/// Nearest-rank percentile of a delay snapshot, microseconds. Zero for an empty
+/// snapshot.
+fn delay_pct(snapshot: &mut [u32], p: f64) -> u64 {
+    if snapshot.is_empty() {
+        return 0;
+    }
+    snapshot.sort_unstable();
+    let rank = ((snapshot.len() as f64 - 1.0) * p).round() as usize;
+    u64::from(snapshot[rank.min(snapshot.len() - 1)])
+}
+
 /// How often a backend error may be logged. The first one is always logged; the
 /// rest are counted and summarised at this interval.
 const ERROR_LOG_EVERY: Duration = Duration::from_secs(10);
@@ -306,6 +363,9 @@ struct Shared {
     /// device-reported delay this host's F2 wiring will read. `0` while the
     /// backend reports none.
     capture_delay_us_sum: AtomicU64,
+    /// The same delay as a bounded sample window, so a report quotes a
+    /// percentile beside the mean (see [`DelayRing`]).
+    delay_ring: DelayRing,
     /// When this device was opened, for the error log's rate limit.
     birth: Instant,
     /// Milliseconds since `birth` at the last logged error, `u64::MAX` for none.
@@ -338,6 +398,7 @@ impl Shared {
             last_block_frames: AtomicU32::new(0),
             callbacks: AtomicU64::new(0),
             capture_delay_us_sum: AtomicU64::new(0),
+            delay_ring: DelayRing::new(),
             birth: Instant::now(),
             last_error_log_ms: AtomicU64::new(u64::MAX),
             trace,
@@ -687,6 +748,14 @@ impl CpalCapture {
         self.shared.capture_delay_us_sum.load(Ordering::Relaxed) / n
     }
 
+    /// The p50 and p95 of the backend capture-to-callback delay over the last
+    /// [`DELAY_SLOTS`] callbacks, microseconds. The mean above swings with the
+    /// RDP source's burstiness; these are the stable pair a report should quote.
+    pub fn capture_delay_us_pct(&self, p: f64) -> u64 {
+        let mut s = self.shared.delay_ring.snapshot();
+        delay_pct(&mut s, p)
+    }
+
     /// Frames waiting in the capture ring right now. This is the only queue on
     /// the capture side the app can see; divided by the device rate it is the
     /// age of the oldest sample not yet read.
@@ -722,6 +791,10 @@ impl AudioCapture for CpalCapture {
 
     fn capture_delay_us_avg(&self) -> u64 {
         CpalCapture::capture_delay_us_avg(self)
+    }
+
+    fn capture_delay_us_pct(&self, p: f64) -> u64 {
+        CpalCapture::capture_delay_us_pct(self, p)
     }
 }
 
@@ -885,6 +958,7 @@ where
                 let delay_us = ts.callback.duration_since(ts.capture).as_micros() as u64;
                 s.capture_delay_us_sum
                     .fetch_add(delay_us, Ordering::Relaxed);
+                s.delay_ring.record(delay_us);
                 // RMS of this block, so a meter reads the device's level even
                 // before anything drains the ring.
                 let rms = (sum / n.max(1) as f64).sqrt() as f32;
@@ -922,5 +996,36 @@ mod tests {
         // cursor rather than by reading a slot twice.
         let (n, _, _) = t.read(written - TRACE_SLOTS as u64);
         assert_eq!(n, written - TRACE_SLOTS as u64 + 1);
+    }
+
+    /// The delay window keeps the newest `DELAY_SLOTS` samples in order, and the
+    /// percentile reads a percentile: a bimodal window's p50 and p95 land in
+    /// their two modes rather than in the mean between them.
+    #[test]
+    fn the_delay_window_keeps_the_newest_samples_and_percentiles_them() {
+        let r = DelayRing::new();
+        // Fill more than the window: only the last DELAY_SLOTS survive.
+        for k in 0..(DELAY_SLOTS as u64 + 500) {
+            r.record(k);
+        }
+        let s = r.snapshot();
+        assert_eq!(s.len(), DELAY_SLOTS);
+        assert_eq!(s[0], 500);
+        assert_eq!(*s.last().unwrap(), (DELAY_SLOTS as u64 + 499) as u32);
+
+        // 90 x 2 ms (2000 us) then 10 x 60 ms (60000 us): the mean is pulled up,
+        // the median stays in the low mode, the p95 lands in the high one.
+        let r = DelayRing::new();
+        for _ in 0..90 {
+            r.record(2_000);
+        }
+        for _ in 0..10 {
+            r.record(60_000);
+        }
+        let mut s = r.snapshot();
+        assert_eq!(delay_pct(&mut s, 0.50), 2_000);
+        assert_eq!(delay_pct(&mut s, 0.95), 60_000);
+        assert_eq!(delay_pct(&mut s, 1.0), 60_000);
+        assert_eq!(delay_pct(&mut [], 0.50), 0);
     }
 }

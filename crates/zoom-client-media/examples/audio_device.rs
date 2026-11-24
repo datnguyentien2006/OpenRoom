@@ -323,12 +323,14 @@ fn capture(seconds: f64) -> i32 {
     println!(
         "capture done: {drains} drains, {frames_read} frames read; device period {period} frames \
          ({:.1} ms); queue mean {:.1} ms, max {} frames ({:.1} ms); backend capture-to-callback \
-         delay {:.1} ms",
+         delay mean {:.1} ms, p50 {:.1} ms, p95 {:.1} ms",
         to_ms(f64::from(period)),
         to_ms(q_sum as f64 / drains.max(1) as f64),
         q_max,
         to_ms(f64::from(q_max)),
         cap.capture_delay_us_avg() as f64 / 1000.0,
+        cap.capture_delay_us_pct(0.50) as f64 / 1000.0,
+        cap.capture_delay_us_pct(0.95) as f64 / 1000.0,
     );
     0
 }
