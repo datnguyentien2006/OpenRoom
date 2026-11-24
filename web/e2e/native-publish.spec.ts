@@ -82,6 +82,9 @@ async function waveform(page: import("@playwright/test").Page): Promise<{
   hz?: number;
   rms?: number;
   gapMs?: number;
+  peakDb?: number;
+  perPoll?: number[];
+  perGap?: number[];
   reason?: string;
 }> {
   return page.evaluate(async () => {
@@ -112,12 +115,14 @@ async function waveform(page: import("@playwright/test").Page): Promise<{
     let sumSq = 0;
     let n = 0;
     let gap = 0;
-    let run = 0;
+    const perPoll: number[] = [];
+    const perGap: number[] = [];
     const until = performance.now() + 600;
     while (performance.now() < until) {
       await new Promise((r) => setTimeout(r, 50));
       an.getFloatFrequencyData(freq);
       an.getFloatTimeDomainData(time);
+      let frameSq = 0;
       for (let i = 1; i < freq.length; i++) {
         const db = freq[i] ?? -Infinity;
         if (db > peakDb) {
@@ -125,20 +130,38 @@ async function waveform(page: import("@playwright/test").Page): Promise<{
           peakBin = i;
         }
       }
+      // The longest silence *inside this buffer*, with the tone on both sides
+      // of it. The analyser window is the last 8192 samples and each poll slides
+      // it, so a gap shorter than the window is fully contained in some buffer:
+      // measuring per buffer takes each silence once, where a running count
+      // across polls would re-count the overlap. Leading silence (before the
+      // tone has started) has no signal before it — the graph warming up, and
+      // the sender's ICE settling — so it is not a gap; the getStats checks
+      // above are what cover the stream from its first packet.
+      let frameGap = 0;
+      let seen = false;
+      let run = 0;
       for (let i = 0; i < time.length; i++) {
         const v = time[i] ?? 0;
         sumSq += v * v;
+        frameSq += v * v;
         n++;
-        if (Math.abs(v) < 1e-4) {
+        if (Math.abs(v) >= 1e-4) {
+          if (seen && run > frameGap) frameGap = run;
+          seen = true;
+          run = 0;
+        } else if (seen) {
           run++;
-          if (run > gap) gap = run;
-        } else run = 0;
+        }
       }
+      perPoll.push(Math.sqrt(frameSq / time.length));
+      perGap.push((frameGap / rate) * 1000);
+      if (frameGap > gap) gap = frameGap;
     }
     const hz = (peakBin * rate) / an.fftSize;
     const rms = Math.sqrt(sumSq / Math.max(n, 1));
     await ctx.close();
-    return { ok: true, hz, rms, gapMs: (gap / rate) * 1000, peakDb };
+    return { ok: true, hz, rms, gapMs: (gap / rate) * 1000, peakDb, perPoll, perGap };
   });
 }
 
@@ -255,6 +278,14 @@ test("a real Chrome decodes the native client's published audio through the SFU"
     //    when that happens the probe says so rather than claiming a pass, and
     //    the getStats assertions above still stand.
     const wave = await waveform(alice);
+    if (wave.perPoll) {
+      console.log(
+        `waveform rms/poll: ${wave.perPoll.map((x, i) => `${i}:${x.toFixed(3)}`).join(" ")}`,
+      );
+      console.log(
+        `waveform gap/poll: ${(wave.perGap ?? []).map((x, i) => `${i}:${x.toFixed(0)}ms`).join(" ")}`,
+      );
+    }
     if (wave.ok && (wave.rms ?? 0) > 0.01) {
       console.log(
         `waveform: ${wave.hz!.toFixed(1)} Hz peak, RMS ${wave.rms!.toFixed(3)}, ` +
