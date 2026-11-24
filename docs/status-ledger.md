@@ -141,3 +141,17 @@ why the canceller ships **opt-in, experimental** with `NoCanceller` as the defau
   and `getStats` sample/energy growth — there is no SNR number anywhere in the
   repo, so that half of the claim is not backed and is recorded as such, not
   silently accepted.
+
+## The native consent round-trip (2026-11-24) — the item-2 spec
+
+The last round's gap was a test, not a feature: *no automated test drove the
+**client's socket** against a real `zoomd` and a host mute* (`docs/m3-plan.md`,
+Step 3). It is now closed. `web/e2e/native-publish.spec.ts` (the `-Native` gate)
+gains two cases, and the desktop client gains a measurement-only mic driver
+(`ZR_MIC_CONTROL`, `crates/zoom-desktop/src/media.rs`) that emits the same
+`ClientMsg::MediaState` the dock's control does — the product reads no file.
+
+| # | Item | Status | Evidence | Commit / priority |
+|---|---|---|---|---|
+| C1 | The native consent round-trip: allow mode (only the guest's own unmute restores his voice) and strict mode (the host's release leaves him muted until he unmutes himself), driven on the client's socket against a real `zoomd` | done | `web/e2e/native-publish.spec.ts` — `.scripts\e2e.ps1 -Native` in NAT mode: **3 passed / 1 env-gated skip / 0 venue-missing** (allow + strict green); negative controls shown — with `MediaState` disabled the allow case fails on the roster, and with the old "release clears both flags" the strict case fails on the mic flag | this pass |
+

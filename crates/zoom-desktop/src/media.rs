@@ -82,6 +82,42 @@ fn governor_pin() -> Option<u8> {
     std::env::var("ZR_GOVERNOR_PIN").ok()?.parse().ok()
 }
 
+/// How often the media loop re-reads the mic-control file ([`mic_control_path`]).
+const MIC_CONTROL_POLL: Duration = Duration::from_millis(100);
+
+/// A measurement-only microphone driver, from `ZR_MIC_CONTROL`.
+///
+/// Set it to a path and the media loop reads that file (throttled) and applies
+/// its verb as if the participant had pressed the mic control: `unmute` opens
+/// this client's own microphone and reports it, so under allow mode the server's
+/// SFU gate follows. It exists because the browser gate (`-Native`) must prove
+/// the consent rule end to end — ADR-0018: no host action may open someone's
+/// microphone — and the half that is the participant's *own* unmute has to be
+/// performed by the participant, who is headless there. The product never reads
+/// it: with the variable unset the loop polls nothing.
+fn mic_control_path() -> Option<std::path::PathBuf> {
+    std::env::var_os("ZR_MIC_CONTROL").map(std::path::PathBuf::from)
+}
+
+/// The verb in the mic-control file: `Some(true)` for `mute`, `Some(false)` for
+/// `unmute`, `None` for anything else (an empty or absent file is "no change").
+fn read_mic_control(path: &std::path::Path) -> Option<bool> {
+    match std::fs::read_to_string(path).ok()?.trim() {
+        "mute" => Some(true),
+        "unmute" => Some(false),
+        _ => None,
+    }
+}
+
+/// Apply the participant's own microphone choice: flip the policy, tell the room
+/// (so the server's SFU gate follows the participant's own state), and report it
+/// to the UI. Shared by the dock's control and the measurement driver.
+fn set_self_mic(p: &mut Publisher, seat: &Seat, events: &UnboundedSender<Event>, muted: bool) {
+    p.path.mic_mut().set_self_muted(muted);
+    seat.outbox().set_mic_muted(p.path.mic().self_muted());
+    let _ = events.unbounded_send(Event::Mic(mic_reply(p)));
+}
+
 /// The jitter-buffer policy, overridable for a measurement run with
 /// `ZR_AUDIO_JITTER`.
 ///
@@ -537,6 +573,11 @@ fn run_inner(
     // the loop re-reading the server's still-stale `host_muted` every tick.
     let mut applied_mode: Option<MicMode> = None;
     let mut applied_host_muted: Option<bool> = None;
+    // The measurement-only mic driver, and the last verb it applied, so a file
+    // that keeps saying `unmute` is one action rather than one per poll.
+    let mic_control = mic_control_path();
+    let mut last_mic_poll = Instant::now();
+    let mut mic_control_applied: Option<bool> = None;
 
     loop {
         match commands.try_recv() {
@@ -545,14 +586,12 @@ fn run_inner(
             Ok(Command::Gain { slot, gain }) => pipeline.set_gain(slot, gain),
             Ok(Command::SetMicMuted(muted)) => {
                 if let Some(p) = &mut publisher {
-                    p.path.mic_mut().set_self_muted(muted);
                     // Tell the room, so the server's own state (and, under allow,
                     // its SFU audio gate for a host-muted publisher) follows the
                     // participant. The policy's `self_muted` is what is reported,
                     // not the requested flag: a strict room's host mute is not
                     // lifted by this message, and does not need to be.
-                    seat.outbox().set_mic_muted(p.path.mic().self_muted());
-                    let _ = events.unbounded_send(Event::Mic(mic_reply(p)));
+                    set_self_mic(p, &seat, events, muted);
                 }
             }
             Err(mpsc::TryRecvError::Empty) => {}
@@ -614,6 +653,23 @@ fn run_inner(
         // participant's jitter buffer, so the jitter buffer is the only place
         // audio waits and it waits a bounded time.
         let now = Instant::now();
+
+        // The measurement-only mic driver: apply the file's verb as the
+        // participant's own choice. The product never reads it.
+        if let Some(path) = &mic_control
+            && now.duration_since(last_mic_poll) >= MIC_CONTROL_POLL
+        {
+            last_mic_poll = now;
+            if let Some(muted) = read_mic_control(path)
+                && Some(muted) != mic_control_applied
+            {
+                mic_control_applied = Some(muted);
+                if let Some(p) = &mut publisher {
+                    set_self_mic(p, &seat, events, muted);
+                }
+            }
+        }
+
         let due = pipeline.audio_due(now, playback.queued_frames());
         // The speaker's own health, alongside its backlog: device xruns (a
         // callback that starved), backend errors, and ring frames the producer

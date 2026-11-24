@@ -18,7 +18,12 @@
 //   - the received PCM, read back through Web Audio on the remote stream, keeps
 //     the tone's 440 Hz pitch and level with no long silent gap — Chrome's own
 //     libopus decoded the native client's encoder output, and the samples are the
-//     proof (a second decode path, not the counter `getStats` reports).
+//     proof (a second decode path, not the counter `getStats` reports);
+//   - the CONSENT ROUND-TRIP (ADR-0018), driven against the client's own socket:
+//     a host mute silences the far end; in an allow room only the guest's own
+//     unmute brings his voice back; in a strict room the host's release leaves
+//     him muted until he unmutes himself. The headless guest presses its own mic
+//     control through `ZR_MIC_CONTROL`, the same `MediaState` the dock sends.
 //
 // Opt-in, like the interop drill, so the default browser gate is unchanged:
 //
@@ -27,7 +32,8 @@
 // The tone is `ZR_PUBLISH=tone` (a generated 440 Hz sine). A speech replay is the
 // same path with `ZR_PUBLISH=speech` and `ZR_PUBLISH_WAV=<local WAV>`; that file
 // is never committed, and this spec only runs the speech half when
-// `ZR_SPEECH_WAV` is set.
+// `ZR_SPEECH_WAV` is set. The consent half's window is `ZR_NATIVE_CONSENT_WINDOW`
+// (default 90 s), long enough for the mute / release / unmute round-trip.
 
 import { test, expect } from "@playwright/test";
 import { spawn, spawnSync } from "node:child_process";
@@ -40,6 +46,10 @@ const DISTRO = process.env.ZR_WSL_DISTRO ?? "Ubuntu-24.04";
 const CLIENT =
   process.env.ZR_DESKTOP_BIN ?? "/home/usertiendat/zoomrs-target/release/zoom-desktop";
 const WINDOW_S = Number(process.env.ZR_NATIVE_WINDOW ?? "20");
+// The consent round-trip drives the guest through a host mute, a host release
+// (strict) and the guest's own unmute, so the client has to outlive the tone
+// test's short window. Its own budget run exits after this many seconds.
+const CONSENT_WINDOW_S = Number(process.env.ZR_NATIVE_CONSENT_WINDOW ?? "90");
 const SAMPLES_PER_SEC = 48_000;
 
 function toWsl(p: string): string {
@@ -165,8 +175,75 @@ async function waveform(page: import("@playwright/test").Page): Promise<{
   });
 }
 
-/** Spawn the Rust client as a publisher of `mode`, and return its process. */
-function spawnPublisher(room: string, name: string, mode: string, wav?: string) {
+/** The tone's mean RMS over `ms`, read from the live remote element's own PCM.
+ *
+ *  `getStats.totalAudioEnergy` is cumulative, so it can say "audio arrived once"
+ *  but not "audio is arriving now". The consent round-trip has to watch the tone
+ *  fall to silence under a host mute and rise again on the guest's own unmute,
+ *  and a running total cannot show that. This reads Chrome's decoded output over
+ *  a short window: ~0 while the far end is gated, the tone's level while it is
+ *  not. */
+async function toneRms(page: import("@playwright/test").Page, ms = 700): Promise<number> {
+  return page.evaluate(async (windowMs) => {
+    const el = Array.from(document.querySelectorAll<HTMLAudioElement>("#tiles audio")).find((e) => {
+      const s = e.srcObject as MediaStream | null;
+      return !!s && s.getAudioTracks().some((t) => t.readyState === "live");
+    });
+    if (!el) return 0;
+    const ctx = new AudioContext();
+    await ctx.resume();
+    const src = ctx.createMediaStreamSource(el.srcObject as MediaStream);
+    const an = ctx.createAnalyser();
+    an.fftSize = 4096;
+    an.smoothingTimeConstant = 0;
+    const sink = ctx.createGain();
+    sink.gain.value = 0; // pull the graph; make no sound
+    src.connect(an);
+    an.connect(sink);
+    sink.connect(ctx.destination);
+    const buf = new Float32Array(an.fftSize);
+    let sumSq = 0;
+    let n = 0;
+    const until = performance.now() + windowMs;
+    while (performance.now() < until) {
+      await new Promise((r) => setTimeout(r, 50));
+      an.getFloatTimeDomainData(buf);
+      for (let i = 0; i < buf.length; i++) {
+        const v = buf[i] ?? 0;
+        sumSq += v * v;
+      }
+      n += buf.length;
+    }
+    await ctx.close();
+    return Math.sqrt(sumSq / Math.max(n, 1));
+  }, ms);
+}
+
+/** Press the native guest's own mic control: write the verb to its file in WSL.
+ *
+ *  The product does not read this file; the media loop only polls it when
+ *  `ZR_MIC_CONTROL` is set (the measurement driver). On the wire it is exactly
+ *  the participant's own unmute — the same `ClientMsg::MediaState` the dock's
+ *  control sends. */
+function writeMicCtl(micCtl: string, verb: "mute" | "unmute"): void {
+  spawnSync("wsl", ["-d", DISTRO, "--", "bash", "-lc", `printf %s ${verb} > ${micCtl}`], {
+    stdio: "ignore",
+  });
+}
+
+/** The host's own People panel, open. */
+async function openPeople(page: import("@playwright/test").Page): Promise<void> {
+  await page.click("#b-people");
+  await expect(page.locator("#panel-people")).toBeVisible();
+}
+
+/** Spawn the Rust client as a publisher of `mode`, and return its process.
+ *
+ *  `micCtl` (a path inside WSL) arms the measurement-only driver the consent
+ *  round-trip uses: the media loop reads that file and applies its verb as the
+ *  participant's own mic choice, which is how a headless native guest presses
+ *  its own mic control (see `ZR_MIC_CONTROL` in crates/zoom-desktop). */
+function spawnPublisher(room: string, name: string, mode: string, wav?: string, micCtl?: string, windowS = WINDOW_S) {
   const probe = path.join(os.tmpdir(), `zr-native-publish-${Date.now()}.json`);
   rmSync(probe, { force: true });
   // One command line for the client: the `VAR='value'` prefixes must belong to
@@ -179,11 +256,12 @@ function spawnPublisher(room: string, name: string, mode: string, wav?: string) 
     `ZR_NAME='${name}'`,
     `ZR_PUBLISH='${mode}'`,
     wav ? `ZR_PUBLISH_WAV='${toWsl(wav)}'` : "",
+    micCtl ? `ZR_MIC_CONTROL='${micCtl}'` : "",
     `ZR_BUDGET_COMMIT='native-publish'`,
     `ZR_BUDGET_MACHINE='wsl2-lavapipe'`,
     `ZR_BUDGET_PROBE='${toWsl(probe)}'`,
     `ZR_BUDGET_SCREEN='meeting'`,
-    `ZR_BUDGET_SECONDS='${WINDOW_S}'`,
+    `ZR_BUDGET_SECONDS='${windowS}'`,
     `WGPU_BACKEND='vulkan'`,
   ]
     .filter(Boolean)
@@ -365,6 +443,193 @@ test("a real Chrome decodes the native client's replayed speech through the SFU"
       spawnSync("wsl", ["-d", DISTRO, "--", "pkill", "-f", "release/zoom-desktop"]);
       native.kill();
     }
+    await ctx.close();
+  }
+});
+
+// --- the consent round-trip (ADR-0018 at the far end) ------------------------
+//
+// The two tests above prove the native publisher's audio reaches Chrome. These
+// prove the rule that audio must obey, on the client's own socket against a real
+// `zoomd`: a host may silence someone, never speak for them. The guest here is
+// the native client, headless, so it presses its own mic control by writing a
+// file the measurement driver polls (`ZR_MIC_CONTROL`) — the same
+// `ClientMsg::MediaState` the dock's control sends, not a test-only wire.
+//
+// Each case is built so a specific regression turns it red:
+//
+//   allow   the guest's own unmute must reach the server (`MediaState`); with
+//           that message disabled the client resumes sending but the server's
+//           SFU gate stays closed, so the tone never returns — the final
+//           "the tone returns" assertion fails.
+//   strict  the host's release must NOT open the microphone: `mic_muted` has to
+//           stay down on the roster, and the tone must stay silent, until the
+//           guest unmutes himself. A release that cleared `mic_muted` (opened
+//           the gate) fails the roster assertion.
+
+const CONSENT_LEVEL = 0.05; // a sounding tone's RMS (the waveform probe's floor)
+const SILENCE_LEVEL = 0.01; // gated audio's RMS
+
+/** A native guest's name and control file for a consent room. */
+function consentGuest(mode: "allow" | "strict") {
+  const name = `Native${mode === "allow" ? "Allow" : "Strict"}${Date.now().toString(36)}`;
+  const micCtl = `/tmp/zr-mic-ctl-${Date.now().toString(36)}`;
+  return { name, micCtl };
+}
+
+test("an allow-mode room: only the native guest's own unmute brings his voice back", async ({
+  browser,
+}) => {
+  test.skip(
+    !process.env.ZR_NATIVE_PUBLISH,
+    "opt-in Native gate (set ZR_NATIVE_PUBLISH=1); needs the WSL desktop client and zoomd",
+  );
+  const { name, micCtl } = consentGuest("allow");
+  const ctx = await browser.newContext();
+  const alice = await ctx.newPage();
+  let native: ReturnType<typeof spawn> | undefined;
+
+  try {
+    await h.signIn(alice, `e2eallow${Date.now().toString(36)}`);
+    const room = await h.createRoomViaApi(alice, "allow");
+    await h.joinRoom(alice, room);
+
+    const { child } = spawnPublisher(room, name, "tone", undefined, micCtl, CONSENT_WINDOW_S);
+    native = child;
+    native.on("error", (e) => console.log(`native spawn error: ${e.message}`));
+    const nativeId = await h.pidOf(alice, name);
+    console.log(`allow: native guest ${nativeId} in ${room}`);
+
+    // The tone is audible before anything is muted: the round-trip's baseline.
+    await h.poll(() => toneRms(alice), (r) => r > CONSENT_LEVEL, 45_000, "the native tone to be audible");
+
+    // The host mutes the guest. The room's mic flag goes down and the SFU stops
+    // forwarding the guest's audio: Chrome falls silent, whatever the guest does.
+    await openPeople(alice);
+    await alice.click(`[data-action="mute"][data-target="${nativeId}"]`);
+    await h.poll(
+      () => h.roster(alice),
+      (ros) => ros.find((r) => r.participant_id === nativeId)?.mic_muted === true,
+      15_000,
+      "the guest's mic flag down",
+    );
+    await h.poll(() => toneRms(alice), (r) => r < SILENCE_LEVEL, 15_000, "Chrome to fall silent under the host mute");
+    console.log("allow: host muted the guest; Chrome reads silence");
+
+    // The guest's OWN unmute. Under allow this clears the host's flag and — only
+    // because `MediaState` reaches the server — opens the SFU gate. Both the
+    // roster and the tone are asserted: the flag proves the message landed, the
+    // tone proves the far end heard it.
+    writeMicCtl(micCtl, "unmute");
+    await h.poll(
+      () => h.roster(alice),
+      (ros) => {
+        const him = ros.find((r) => r.participant_id === nativeId);
+        return him?.mic_muted === false && him?.host_muted === false;
+      },
+      20_000,
+      "the server to accept the guest's own unmute and clear the host flag",
+    );
+    await h.poll(
+      () => toneRms(alice),
+      (r) => r > CONSENT_LEVEL,
+      20_000,
+      "the tone to return after the guest unmuted himself",
+    );
+    console.log("allow: the guest unmuted himself; the tone is back");
+  } finally {
+    if (native && native.exitCode === null) {
+      spawnSync("wsl", ["-d", DISTRO, "--", "pkill", "-f", "release/zoom-desktop"]);
+      native.kill();
+    }
+    spawnSync("wsl", ["-d", DISTRO, "--", "bash", "-lc", `rm -f ${micCtl}`]);
+    await ctx.close();
+  }
+});
+
+test("a strict-mode room: the host's release leaves the guest muted until he unmutes himself", async ({
+  browser,
+}) => {
+  test.skip(
+    !process.env.ZR_NATIVE_PUBLISH,
+    "opt-in Native gate (set ZR_NATIVE_PUBLISH=1); needs the WSL desktop client and zoomd",
+  );
+  const { name, micCtl } = consentGuest("strict");
+  const ctx = await browser.newContext();
+  const alice = await ctx.newPage();
+  let native: ReturnType<typeof spawn> | undefined;
+
+  try {
+    await h.signIn(alice, `e2estrict${Date.now().toString(36)}`);
+    const room = await h.createRoomViaApi(alice, "strict");
+    await h.joinRoom(alice, room);
+
+    const { child } = spawnPublisher(room, name, "tone", undefined, micCtl, CONSENT_WINDOW_S);
+    native = child;
+    native.on("error", (e) => console.log(`native spawn error: ${e.message}`));
+    const nativeId = await h.pidOf(alice, name);
+    console.log(`strict: native guest ${nativeId} in ${room}`);
+
+    await h.poll(() => toneRms(alice), (r) => r > CONSENT_LEVEL, 45_000, "the native tone to be audible");
+
+    // Host mute in strict mode: the flag is the host's, and the room is silent.
+    await openPeople(alice);
+    await alice.click(`[data-action="mute"][data-target="${nativeId}"]`);
+    await h.poll(
+      () => h.roster(alice),
+      (ros) => {
+        const him = ros.find((r) => r.participant_id === nativeId);
+        return him?.mic_muted === true && him?.host_muted === true;
+      },
+      15_000,
+      "the guest to be host-muted in strict mode",
+    );
+    await h.poll(() => toneRms(alice), (r) => r < SILENCE_LEVEL, 15_000, "Chrome to fall silent under the host mute");
+
+    // The host RELEASES the mute. This hands the guest back the control; it must
+    // NOT open his microphone. The roster is the proof the consent rule held: the
+    // host flag clears, `mic_muted` stays down. If a release opened the gate it
+    // would clear `mic_muted`, and this poll times out red.
+    const release = alice.locator(`[data-action="release"][data-target="${nativeId}"]`);
+    await expect(release).toHaveAttribute("aria-label", `Allow ${name} to speak`);
+    await release.click();
+    await h.poll(
+      () => h.roster(alice),
+      (ros) => {
+        const him = ros.find((r) => r.participant_id === nativeId);
+        return him?.mic_muted === true && him?.host_muted === false;
+      },
+      15_000,
+      "the release to clear the host flag and leave the guest's mic down",
+    );
+    // And the far end stays silent: the release is not an audible event.
+    expect(await toneRms(alice, 1200), "the release must not make the far end hear him").toBeLessThan(
+      SILENCE_LEVEL,
+    );
+    console.log("strict: host released the guest; he is still muted, and Chrome still reads silence");
+
+    // Only the guest's OWN unmute opens his microphone — the same message as the
+    // allow case, now the one thing that can speak.
+    writeMicCtl(micCtl, "unmute");
+    await h.poll(
+      () => h.roster(alice),
+      (ros) => ros.find((r) => r.participant_id === nativeId)?.mic_muted === false,
+      20_000,
+      "the guest's own unmute to open his microphone",
+    );
+    await h.poll(
+      () => toneRms(alice),
+      (r) => r > CONSENT_LEVEL,
+      20_000,
+      "the tone to return after the released guest unmuted himself",
+    );
+    console.log("strict: the guest unmuted himself; the tone is back");
+  } finally {
+    if (native && native.exitCode === null) {
+      spawnSync("wsl", ["-d", DISTRO, "--", "pkill", "-f", "release/zoom-desktop"]);
+      native.kill();
+    }
+    spawnSync("wsl", ["-d", DISTRO, "--", "bash", "-lc", `rm -f ${micCtl}`]);
     await ctx.close();
   }
 });
