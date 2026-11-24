@@ -150,6 +150,40 @@ is the high end of that band, which is why its summed hops (~113, ≈123 with th
 ring backlog) sits above L2b's 98.8 and must not be read as a regression from the
 loop change. The band is the measurement's noise floor, not a product change.
 
+### After the audio send thread split (Step 4 safety)
+
+The microphone's capture, encode and RTP send were moved off the media loop onto
+their own thread (`zr-audio-send`), so what the video decoders and the camera are
+doing cannot age a capture frame. Two runs on the same build, same knobs as the
+L2c 20 ms column:
+
+| hop (ms) | after-L2c, 20 ms (`ca05150`) | thread split, run 1 | thread split, run 2 |
+|---|---:|---:|---:|
+| (ii) backend capture-to-callback, p50/p95 | 57.9 / 103.9 | 49.0 / 102.0 | 35.8 / 58.8 |
+| (ii) capture ring backlog avg/max | 9.8 / 46 | 8.7 / 33 | 8.6 / 33 |
+| (iii) frame age avg (max) | 19.4 (64.0) | 19.6 (29.0) | 19.6 (32.5) |
+| (iii) Opus encode avg | 0.17 | 0.13 | 0.10 |
+| (iv) SFU residence p50/p95 | 0.040 / 0.096 | 0.034 / 0.081 | 0.030 / 0.080 |
+| (v) Chrome playout jitter buffer | **25.9** | 46.9 | **30.2** |
+| **sum of the measured hops** | **≈ 113** | **≈ 126** | **≈ 96** |
+| `capture_overrun` / `rtp_dropped` / `encode_errors` | 0 / 0 / 0 | 0 / 0 / 0 | 0 / 0 / 0 |
+
+No regression. The hop the split targets — how long a frame waits inside the
+process — is the one that tightened: capture ring max **46 → 33 ms**, frame age max
+**64.0 → 29.0/32.5 ms**, with `capture_overrun` 0 in every run (an overrun is the
+queue overflowing, i.e. the symptom a stalled send path would produce). Chrome's
+playout buffer is the noisy term, not ours: across the ten send-latency runs on
+this host it has read 26, 30, 38, 47, 47, 51, 89, 90, 153 and 248 ms, so run 1's
+46.9 sits mid-band and run 2's 30.2 sits near the L2c low. The dotted terms are
+inside the `dev_delay` band above: run 1's 49.0 p50 alone accounts for ~13 ms of
+its 30 ms gap to run 2.
+
+These are also the first receipts to carry `aec_dev_delay_ms` and
+`aec_est_delay_ms` from the F2 wiring: the device layer reports 0.0 ms of its own
+delay on this WSLg source (it has no `InputCallbackInfo` timestamp to give), while
+the estimator tracks ~183 ms of play-to-capture, which is that unmeasured WSLg
+capture leg plus the speaker buffer, not a number the product invents.
+
 ## The PulseAudio knob (`PULSE_LATENCY_MSEC`) and the capture period
 
 The directive asked for the `PULSE_LATENCY_MSEC` before/after and its
