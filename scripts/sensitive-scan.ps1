@@ -25,23 +25,40 @@ Set-Location $root
 # `[:=]`, because the project's own `Secret::new(...)` constructor reads as
 # `secret:` to the bare pattern and blocked a code change that adds no secret.
 # The exclusion is one character wide and only drops the `::` case; every real
-# assignment (`secret: "..."`, `api_key = ...`) still matches.
-$contentPattern = '(?i)((password|passwd|secret|api[_-]?key|private[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret)\s*[:=](?!:)\s*["'']?[^\s"'']{4,}|BEGIN [A-Z ]*PRIVATE KEY|AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9]{20,})'
+# assignment (`secret: "..."`, `api_key = ...`) still matches. Logged change 3
+# (2026-11-24): `(?<!NO)` before `passwd`. The sudoers keyword `NOPASSWD:` in
+# the Step 0 docs and the audit trail reads as `passwd:` to the bare pattern and
+# blocked the push that closes that row; the keyword carries no secret, and a
+# real `passwd: <value>` assignment is untouched.
+$contentPattern = '(?i)((password|(?<!NO)passwd|secret|api[_-]?key|private[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret)\s*[:=](?!:)\s*["'']?[^\s"'']{4,}|BEGIN [A-Z ]*PRIVATE KEY|AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9]{20,})'
 $pathPattern = '(?i)(\.wav$|\.raw$|(^|[\\/])zr-ear([\\/]|$))'
 
 $hits = New-Object System.Collections.Generic.List[string]
 
-# 1. Added lines in the diff (staged if anything is staged, else the worktree).
+# The added-line scan, run over both the working diff and the to-be-pushed range.
+function Scan-Diff($diff) {
+  $currentFile = ""
+  foreach ($line in ($diff -split "`n")) {
+    if ($line -match '^\+\+\+ b/(.*)$') { $currentFile = $Matches[1]; continue }
+    if ($currentFile -eq "scripts/sensitive-scan.ps1") { continue }
+    if ($line -match '^\+' -and $line -notmatch '^\+\+\+') {
+      if ($line -match $contentPattern) { $hits.Add("DIFF $($line.Trim())") }
+    }
+  }
+}
+
+# 1a. Added lines in the working diff (staged if anything is staged, else the
+# worktree).
 $staged = (git diff --cached --name-only | Out-String).Trim()
 $diffArgs = if ($staged) { @("diff", "--cached", "--unified=0") } else { @("diff", "--unified=0") }
-$diff = git @diffArgs
-$currentFile = ""
-foreach ($line in ($diff -split "`n")) {
-  if ($line -match '^\+\+\+ b/(.*)$') { $currentFile = $Matches[1]; continue }
-  if ($currentFile -eq "scripts/sensitive-scan.ps1") { continue }
-  if ($line -match '^\+' -and $line -notmatch '^\+\+\+') {
-    if ($line -match $contentPattern) { $hits.Add("DIFF $($line.Trim())") }
-  }
+Scan-Diff (git @diffArgs)
+
+# 1b. Added lines in the commits about to be pushed. The working diff above is
+# empty once the work is committed — exactly the state "before every push" runs
+# in — so the range from the upstream is what actually leaves the machine.
+$upstream = (git rev-parse --abbrev-ref --symbolic-full-name '@{upstream}' 2>$null)
+if ($LASTEXITCODE -eq 0 -and $upstream) {
+  Scan-Diff (git diff "$upstream..HEAD" --unified=0)
 }
 
 # 2. Untracked, non-ignored file contents.
@@ -57,6 +74,7 @@ foreach ($f in (git ls-files --others --exclude-standard)) {
 $changed = @()
 $changed += (git diff --cached --name-only)
 $changed += (git diff --name-only)
+if ($upstream) { $changed += (git diff --name-only "$upstream..HEAD") }
 $changed += (git ls-files --others --exclude-standard)
 foreach ($f in ($changed | Sort-Object -Unique)) {
   if ($f -match $pathPattern) { $hits.Add("PATH $f") }
