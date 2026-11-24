@@ -409,7 +409,8 @@ Then `Ctrl-C` the `-Serve` window on Windows (it owns `zoomd`). Nothing under
 ### 3g. The 2-minute latency re-test (allow room, real mic → Chrome)
 
 This is §3f shortened to the one thing the 2026-11-24 rounds changed: the SFU's
-same-poll-pass forwarding, the 5 ms send cadence, and the reported capture-delay
+same-poll-pass forwarding, the shorter send cadence (2 ms while the microphone is
+open, was 5 ms), the audio drained before the video decode, and the reported capture-delay
 percentiles. The path is the same (native WSLg mic → Chrome on Windows), so put
 **headphones on**, and judge only **delay** and **cleanliness** — clarity and
 crackle are §3f's rows. The measured hops and the unmeasured host floor are in
@@ -426,10 +427,11 @@ In Chrome open `http://localhost:8080`, **Start a meeting**, and join (an
 **allow** room — the default; you are the host). There is no `register` step: the
 server runs in `anonymous` mode. You may mute Chrome's own microphone; this window
 only listens. In WSL, run the client as the publisher (the release binary the gate
-rebuilt is fine — this is not a gate run):
+rebuilt with audio-device is fine — this is not a gate run):
 
 ```bash
 BIN=$HOME/zoomrs-target/release/zoom-desktop
+$BIN --version        # must print: ... [audio: audio-device]
 ZR_LOG=info ZR_SERVER=http://127.0.0.1:8080 ZR_ROOM=<the room id> ZR_NAME=Send \
   ZR_PUBLISH=mic $BIN
 ```
@@ -438,7 +440,7 @@ ZR_LOG=info ZR_SERVER=http://127.0.0.1:8080 ZR_ROOM=<the room id> ZR_NAME=Send \
 |---|---|---|
 | L1 | **Headphones on.** Count aloud "one, two, three…" at a steady pace for ~30 s, then go silent 10 s and count again; repeat for **2 minutes** in 5–10 s bursts | Your count returns **fractionally** behind, at the same pace; the **first syllable after each silence** is clean and prompt (not clipped, not buzzy for its first second) |
 | L2 | Listen across the whole window | No clicks or crackle at the start of playback, no buzz, no delay that grows from one burst to the next |
-| L3 | Watch for the client's once-a-minute line: `audio send … period_ms=6.7 dev_delay_p50_ms≈12 dev_delay_p95_ms≈88 capture_overrun=0 rtp_dropped=0` | `capture_overrun=0`, `rtp_dropped=0`, `period_ms` single digits. `dev_delay_p50_ms` is the number to read — the mean beside it and the p95 swing with the RDP source's bursts |
+| L3 | Watch for the client's once-a-minute line: `audio send … period_ms=6.7 dev_delay_p50_ms≈12 dev_delay_p95_ms≈88 capture_overrun=0 rtp_dropped=0` | `capture_overrun=0`, `rtp_dropped=0`, `period_ms` single digits, `frame_ms=20.0`. `dev_delay_p50_ms` is bimodal on this host (tens of ms, swinging with the RDP source's bursts) - read the distribution, not one value |
 | L4 | Write down the mouth-to-ear delay you hear, roughly, in milliseconds | This is the acceptance number on top of the measured **≈99 ms** of instrumented hops. The rest of the ear's 600–800 ms is the Windows mic → WSLg RDP input and the Chrome → Windows speaker legs, which are **UNMEASURED** here (no probe inside WSL reaches either), so the ear is the measurement |
 
 **Stop, and confirm nothing is left running.**

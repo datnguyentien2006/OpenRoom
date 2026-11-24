@@ -341,10 +341,21 @@ encode), `zoomd`'s
 | `send-latency-legacy-2026-11-24T12-14-45-175Z.txt` | **The legacy capture buffer re-run on the L2b code** (`ZR_CAPTURE_PERIOD_MS=0`): granted 10.7 ms, capture queue 10.2 ms against 9.7 ms at the shipped 10 ms. Once the pump cadence is 5 ms the capture-period knob alone is inside run-to-run noise; SFU 0.033 ms, Chrome 50.6 ms, sum **≈ 108 ms**. |
 | `send-latency-playout30-2026-11-24T12-19-11-132Z.txt` | **Negative result.** The SFU announced a **30 ms** playout-delay cap instead of 60 ms on forwarded audio; Chrome's `jitterBufferDelay/emitted` read **47.0 ms**, the same as 47.2 ms under 60 ms, so our cap does not bind below Chrome's own floor. The cap is back at 60 ms. |
 | `send-latency-after-l2b-final-2026-11-24T12-43-13-417Z.txt` | **The final shipped default**, the first receipt to carry `dev_delay_p50_ms`/`dev_delay_p95_ms`. SFU residence p50 **0.035 ms** (p95 0.089, max 0.292), Chrome **37.8 ms**, `rtp_dropped` 0, `capture_overrun` 0. Sum of measured hops **≈ 99 ms**. |
+| `send-latency-after-L2c-20ms-2026-11-24T14-35-06-716Z.txt` | **L2c, shipped 20 ms framing, after the audio-first loop change.** Chrome playout fell to **25.9 ms**; capture queue 9.8/46 ms, frame age 19.4/64 ms, SFU p50 0.040 ms, `rtp_dropped`/`capture_overrun` 0. The high `dev_delay_p50` (57.9 ms) is a sample of the bimodal RDPSource, not a regression. |
+| `send-latency-after-L2c-10ms-2026-11-24T14-36-49-093Z.txt` | **L2c, opt-in 10 ms framing (run 1).** Frame age halves to 9.7 ms (max 26.7), but Chrome's playout buffer grows to **152.9 ms** — a net loss. |
+| `send-latency-after-L2c-10ms-run2-2026-11-24T14-38-42-177Z.txt` | **L2c, opt-in 10 ms framing (run 2, reproducibility).** Chrome playout **247.9 ms**; `rtp_dropped`/`capture_overrun` still 0. The 10 ms regression is reproducible, so 20 ms stays the default. |
 
 The ear round's 600–800 ms is the whole acoustic loop; the hops above sum to
-**≈ 99 ms** on the final run (the four after-L2b runs land in 99–108 ms). The
-rest — the Windows microphone → WSLg **RDP** input transport and the Chrome →
-Windows speaker output — is **UNMEASURED**: no probe inside WSL can timestamp
-either end of it, and the earlier "≈ 430–630 ms RDP" figure was arithmetic on the
-operator's ear estimate, which the analysis now states as such.
+**≈ 99 ms** on the final L2b run (the four after-L2b runs land in 99–108 ms). L2c
+then audited the capture leg directly: `pactl` shows the `RDPSource` grants a
+constant 10 ms `Source Latency` to cpal's ALSA→Pulse shim and to a direct `parec`
+alike, the shim adds only ~0.19 ms, and `libpulse-dev` (which a direct-libpulse
+path would need) is not installed. The 10 ms Opus framing, measured on the real
+path, halves our own frame age but makes Chrome buffer 153–248 ms, so it is **not**
+shipped. The rest — the Windows microphone → WSLg **RDP** input transport and the
+Chrome → Windows speaker output — is **UNMEASURED**: no probe inside WSL can
+timestamp either end, and the earlier "≈ 430–630 ms RDP" / "500–700 ms" figures
+were arithmetic on the operator's ear estimate, which the analysis now states as
+such. The operator's same-machine Chrome-to-Chrome control (~200–300 ms, no WSLg
+microphone) against the native path (~0.5–0.7 s) is the evidence that the extra
+time is in that unmeasured WSLg/RDP capture leg.
