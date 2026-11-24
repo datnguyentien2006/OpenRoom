@@ -626,11 +626,12 @@ fn run_inner(
             break;
         }
 
-        let step = pipeline.step(PUMP_WAIT);
-
-        // Publish on the same tick as the receive step: the send path drains only
-        // what the wall clock has produced, so one tick here is one 20 ms frame
-        // on the wire — the rate a real microphone would use.
+        // Drain and send the microphone *before* the receive step. `step` decodes
+        // every video frame that arrived, and a busy room decodes for tens of
+        // milliseconds inside one call; pumping audio first stops a long video
+        // decode being added whole to the next frame's capture-to-send age. The
+        // send path drains only what the wall clock has produced, so this tick
+        // still emits exactly the frames the microphone has filled.
         let mut publisher_alive = true;
         if let Some(p) = &mut publisher {
             // Fold the room's microphone rules in when they change, and tell the
@@ -654,6 +655,19 @@ fn run_inner(
             tracing::warn!("the audio publisher's session ended; nothing more is sent");
             publisher = None;
         }
+
+        // While publishing, park in the socket for less than a frame period: a
+        // 20 ms frame boundary can pass inside a 5 ms wait, and the tail of the
+        // capture delay (`dev_delay_p95`) is spent waiting for the receive step
+        // to return. A shorter wait costs a few more empty polls per second and
+        // lets the send path drain capture sooner. Subscribe-only keeps the long
+        // wait — there is no microphone to keep up with.
+        let pump_wait = if publisher.is_some() {
+            Duration::from_millis(2)
+        } else {
+            PUMP_WAIT
+        };
+        let step = pipeline.step(pump_wait);
 
         if !step.frames.is_empty()
             && let Ok(mut f) = frames.lock()
