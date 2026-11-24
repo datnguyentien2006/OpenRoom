@@ -28,6 +28,7 @@
 //! tested with no codec.
 
 use std::collections::VecDeque;
+use std::time::Instant;
 
 use crate::aec::EchoCanceller;
 use crate::audio::{AudioEncoder, ENCODE_FRAME_SAMPLES, MAX_PACKET_BYTES, OPUS_RATE};
@@ -85,6 +86,20 @@ pub struct SendStats {
     /// Captured samples discarded at the front of a full queue. Non-zero means
     /// the caller is not pumping fast enough for the device.
     pub capture_overrun: u64,
+    /// Summed capture-backlog age at each pump (milliseconds), and the largest
+    /// single reading. Divided by `capture_drains` this is the mean age of the
+    /// audio already in the device ring when the send path read it.
+    pub capture_queue_ms_sum: u64,
+    pub capture_queue_ms_max: u64,
+    /// Pumps on which the capture was drained (the divisor for the queue mean).
+    pub capture_drains: u64,
+    /// Summed age of a frame's oldest sample at the moment of the write
+    /// (microseconds) and the largest single reading. This is the app-side
+    /// capture-to-wire latency: device queue + framing wait.
+    pub frame_age_us_sum: u64,
+    pub frame_age_us_max: u64,
+    /// Summed Opus encode time (microseconds), over `encoded` frames.
+    pub encode_us_sum: u64,
 }
 
 /// The microphone-to-RTP pipeline for one participant.
@@ -107,6 +122,14 @@ pub struct SendPath {
     /// The media clock in samples, advanced by one frame per frame whatever the
     /// mute state, so an unmute resumes at the right instant.
     rtp_samples: u64,
+    /// Global index of the sample at the front of `mono`, so a frame can be
+    /// matched to the read that captured it.
+    mono_front_index: u64,
+    /// Arrival instants of `mono`, one entry per successful read: the global
+    /// index of the first sample that read produced, and when it was read. It is
+    /// what makes "how old is this frame's oldest sample" a measurement rather
+    /// than an assumption; a read is the unit the device actually delivers.
+    stamps: VecDeque<(u64, Instant)>,
     /// Optional recording of what the encoder is fed (`tap.send.f32`), for the
     /// ear round. `None` outside ZR_RECORD; the tap is a cheap clone otherwise.
     recorder: Option<Recorder>,
@@ -145,6 +168,8 @@ impl SendPath {
             frame: Vec::with_capacity(ENCODE_FRAME_SAMPLES),
             packet: vec![0u8; MAX_PACKET_BYTES],
             rtp_samples: 0,
+            mono_front_index: 0,
+            stamps: VecDeque::new(),
             recorder: None,
             stats: SendStats::default(),
         })
@@ -178,6 +203,18 @@ impl SendPath {
         (self.capture.sample_rate(), self.capture.channels())
     }
 
+    /// The device callback's period in frames, as last reported: the floor
+    /// under the capture queue. `0` for a synthetic capture.
+    pub fn capture_block_frames(&self) -> u32 {
+        self.capture.block_frames()
+    }
+
+    /// The capture backend's mean capture-to-callback delay, microseconds, `0`
+    /// when it reports none. It is the buffer below the ring.
+    pub fn capture_delay_us_avg(&self) -> u64 {
+        self.capture.capture_delay_us_avg()
+    }
+
     /// The echo canceller in use, by name.
     pub fn canceller_name(&self) -> &'static str {
         self.canceller.name()
@@ -205,10 +242,25 @@ impl SendPath {
     /// Call it on the media thread's clock (every few milliseconds); a call with
     /// nothing captured is cheap and sends nothing.
     pub fn pump<S: PacketSink + ?Sized>(&mut self, sink: &mut S) -> usize {
+        // The capture backlog at entry: samples the device already had waiting.
+        // The ring is fed in real time, so backlog/rate is the age of the oldest
+        // sample still unread — the one capture-side queue this code can see.
+        let rate = self.capture.sample_rate().max(1);
+        let backlog = self.capture.queued_frames();
+        self.stats.capture_drains += 1;
+        let queue_ms = u64::from(backlog) * 1000 / u64::from(rate);
+        self.stats.capture_queue_ms_sum += queue_ms;
+        self.stats.capture_queue_ms_max = self.stats.capture_queue_ms_max.max(queue_ms);
+
         self.drain_capture();
 
         let mut sent = 0;
         while self.mono.len() >= ENCODE_FRAME_SAMPLES {
+            // Which read captured the frame's oldest sample, and when. Read
+            // before the pop so the index names the front of this frame.
+            let frame_captured = self.stamp_for(self.mono_front_index);
+            self.mono_front_index += ENCODE_FRAME_SAMPLES as u64;
+
             self.frame.clear();
             for _ in 0..ENCODE_FRAME_SAMPLES {
                 self.frame
@@ -242,7 +294,19 @@ impl SendPath {
                 r.tap_send(&self.frame, OPUS_RATE, 1);
             }
 
-            match self.encoder.encode(&self.frame, &mut self.packet) {
+            // The frame's oldest sample to this write: device queue + framing
+            // wait. It is the app-side capture-to-wire age, measured, not
+            // estimated from the frame size.
+            if let Some(captured) = frame_captured {
+                let us = captured.elapsed().as_micros() as u64;
+                self.stats.frame_age_us_sum += us;
+                self.stats.frame_age_us_max = self.stats.frame_age_us_max.max(us);
+            }
+
+            let encode_start = Instant::now();
+            let encoded = self.encoder.encode(&self.frame, &mut self.packet);
+            self.stats.encode_us_sum += encode_start.elapsed().as_micros() as u64;
+            match encoded {
                 Ok(0) => {
                     // DTX decided this frame carries nothing.
                     self.stats.encoded += 1;
@@ -276,6 +340,7 @@ impl SendPath {
                 break;
             }
             let full = n == self.scratch.len();
+            let before = self.mono.len();
             // The resampler keeps one source frame between calls so the next
             // interpolation starts exactly where this one stopped; the pipeline
             // is therefore one sample behind the device, forever, and never
@@ -284,14 +349,37 @@ impl SendPath {
             // interpolate towards, and in a live call it arrives immediately.
             self.resampler
                 .push(&self.scratch[..n], ratio, 1, &mut self.mono);
+            let produced = self.mono.len().saturating_sub(before);
+            if produced > 0 {
+                // Every sample this read produced was captured at (about) this
+                // instant; a frame tagged here can be aged at its write.
+                self.stamps
+                    .push_back((self.mono_front_index + before as u64, Instant::now()));
+            }
             while self.mono.len() > CAPTURE_QUEUE_CAP {
                 self.mono.pop_front();
+                self.mono_front_index += 1;
                 self.stats.capture_overrun += 1;
             }
             if !full {
                 // The device had less than a full read: it is drained.
                 break;
             }
+        }
+    }
+
+    /// The capture instant of the read that produced global sample `index`,
+    /// discarding boundaries older than it. Reads arrive about once per pump, so
+    /// the queue holds only the last few; keeping the newest boundary at or
+    /// before `index` lets a later frame in the same read reuse it instead of
+    /// losing its timestamp.
+    fn stamp_for(&mut self, index: u64) -> Option<Instant> {
+        while self.stamps.len() >= 2 && self.stamps[1].0 <= index {
+            self.stamps.pop_front();
+        }
+        match self.stamps.front() {
+            Some(&(i, t)) if i <= index => Some(t),
+            _ => None,
         }
     }
 

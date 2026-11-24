@@ -119,6 +119,11 @@ export function installHook(): void {
           concealedSamples: number;
           audioLevel: number | null;
           ssrc: number | null;
+          // Chrome's playout jitter buffer: total seconds spent buffered and the
+          // number of samples emitted, so their quotient is the receive-side
+          // buffer depth (the latency hop no SDP setting of ours removes).
+          jitterBufferDelay: number;
+          jitterBufferEmittedCount: number;
         }>,
         elements: [] as Array<{
           id: string;
@@ -158,6 +163,8 @@ export function installHook(): void {
             concealedSamples: report.concealedSamples ?? 0,
             audioLevel: report.audioLevel ?? null,
             ssrc: report.ssrc ?? null,
+            jitterBufferDelay: report.jitterBufferDelay ?? 0,
+            jitterBufferEmittedCount: report.jitterBufferEmittedCount ?? 0,
           });
       });
       for (const el of document.querySelectorAll<HTMLMediaElement>("#tiles audio, #tiles video")) {

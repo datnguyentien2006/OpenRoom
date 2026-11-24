@@ -321,3 +321,22 @@ isolate the canceller; the delay estimator's tracking is tested separately in
 | File | What it is |
 |---|---|
 | `m3-aec-heldout-2026-11-23.txt` | 16 rows. The frozen `Nlms` (32 taps, mu 0.1, dt_ratio 9) **clears the bar only on the control (32.0 / 22.2 dB), near-end-only (preservation 22.2) and the 0 dB double-talk (29.7 / 20.1)**. It **fails** every perturbation: a ±50 ms delay jump (−2.8/−3.1 dB ERLE, the filter is fixed at the old delay); ±100 ppm drift over 20 s (≈2 ms of walk, −2.8/−2.1 dB — outside the 0.67 ms tap window); a 128/200 ms tail at 32 taps (≈0 dB, and preservation −45 dB) and even at matched taps; a soft-clip nonlinearity (ERLE 25, preservation 16.3); a +6 dB gain change (6.9 dB); and double-talk at −6/−12 dB (preservation 14.1/8.1). These are the reasons `Nlms` is **experimental and library-side** (no product switch) and the default stays headset-only. Analysis: [ADR-0030](../../adr/0030-m3-codecs-and-send-path-budget.md). |
+
+## M3 send-path latency (2026-11-24): `send-latency-*`
+
+`send-latency-<label>-<stamp>.txt` is one run of `scripts\e2e.ps1 -SendLatency`
+(opt-in `ZR_SEND_LATENCY=1`, ~78 s): the real release `zoom-desktop` publishing the
+real WSLg microphone through `zoomd` to a real Chrome, with each hop read on the
+side that owns it — the client's `audio send` line (granted capture period,
+backend capture-to-callback delay, frame age, Opus encode), `zoomd`'s
+`sfu audio residence` line, Chrome's `inbound-rtp` jitter-buffer quotient, and
+`pactl`'s `RDPSource` line. Analysis: [`../send-latency.md`](../send-latency.md).
+
+| File | What it is |
+|---|---|
+| `send-latency-before-2026-11-24T06-43-42-381Z.txt` | **The legacy capture buffer** (`ZR_CAPTURE_PERIOD_MS=0`, `BufferSize::Default`): granted period 10.7 ms, backend capture-to-callback delay **27.3 ms**, frame age 19.0 ms; SFU residence p50 27.8 ms, Chrome playout 88.9 ms. Sum of measured hops **≈ 173 ms**. |
+| `send-latency-after-2026-11-24T06-45-29-570Z.txt` | **The shipped default** (10 ms period): granted 6.7 ms, backend delay **23.3 ms** — the only field that moved — frame age 19.0 ms; SFU 27.8 ms, Chrome 90.3 ms. Sum **≈ 171 ms**, `capture_overrun` 0. |
+
+The ear round's 600–800 ms minus this ≈ 170 ms leaves ≈ 430–630 ms of
+Windows↔WSLg RDP transport; the analysis states that floor and why no code in this
+repository reaches it.
