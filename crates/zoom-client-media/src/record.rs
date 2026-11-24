@@ -277,6 +277,12 @@ static EXIT_HOOK: Mutex<Option<Recorder>> = Mutex::new(None);
 /// Register `r` to be finished by [`finish_on_exit`]. Replaces any earlier one.
 pub fn install_exit_hook(r: Recorder) {
     *EXIT_HOOK.lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
+    // A terminal Ctrl-C (or `timeout`'s SIGTERM) is the ordinary way a
+    // measurement ends, and the default action kills the process before the
+    // media thread's tail can call `finish` — so the taps are on disk but the
+    // `tap.drops.txt` that says how many blocks they lost is not. Arm the
+    // self-pipe that turns those signals into an ordinary `finish`.
+    signal_guard::install();
 }
 
 /// Finish the registered recorder, if any. Safe before an abrupt exit and safe
@@ -292,6 +298,89 @@ pub fn finish_on_exit() {
             s.reference_samples
         );
     }
+}
+
+/// Set once so two recorders in one process install one handler, not two.
+static SIGNAL_GUARD_ARMED: AtomicBool = AtomicBool::new(false);
+
+/// Turn SIGINT/SIGTERM into a normal [`finish_on_exit`] instead of an
+/// unfinalized kill.
+///
+/// The handler itself only writes one byte to a pipe — the one piece of work
+/// that is async-signal-safe. A waiter thread reads that byte and runs the
+/// ordinary `finish`, which locks and joins threads and must never run inside a
+/// signal handler. Non-unix builds have no such hook and keep the old
+/// behaviour; the measurement venues are all unix.
+#[cfg(unix)]
+mod signal_guard {
+    use super::{SIGNAL_GUARD_ARMED, finish_on_exit};
+    use std::sync::atomic::{AtomicI32, Ordering};
+
+    static PIPE_W: AtomicI32 = AtomicI32::new(-1);
+
+    // Declared here rather than pulled from `libc`: `record` is compiled without
+    // the `audio-device`/`camera-v4l` features too, where `libc` is not a
+    // dependency, and these three calls are stable Linux ABI.
+    unsafe extern "C" {
+        fn pipe(fds: *mut i32) -> i32;
+        fn read(fd: i32, buf: *mut core::ffi::c_void, count: usize) -> isize;
+        fn write(fd: i32, buf: *const core::ffi::c_void, count: usize) -> isize;
+        fn signal(signum: i32, handler: extern "C" fn(i32)) -> usize;
+    }
+
+    const SIGINT: i32 = 2;
+    const SIGTERM: i32 = 15;
+
+    extern "C" fn on_signal(_: i32) {
+        let fd = PIPE_W.load(Ordering::Relaxed);
+        if fd >= 0 {
+            let b = 1u8;
+            // SAFETY: `write` to a pipe is async-signal-safe, and the read end
+            // stays open for the life of the process.
+            unsafe { write(fd, &b as *const u8 as *const core::ffi::c_void, 1) };
+        }
+    }
+
+    pub fn install() {
+        if SIGNAL_GUARD_ARMED.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let mut fds = [0i32; 2];
+        // SAFETY: `fds` is the two-element array `pipe` fills.
+        if unsafe { pipe(fds.as_mut_ptr()) } != 0 {
+            return;
+        }
+        PIPE_W.store(fds[1], Ordering::Release);
+        let read_fd = fds[0];
+        let _ = std::thread::Builder::new()
+            .name("zr-rec-signal".into())
+            .spawn(move || {
+                let mut b = [0u8; 1];
+                // Blocks until the handler writes; EINTR is retried, EOF exits.
+                loop {
+                    // SAFETY: `read_fd` is the pipe's read end.
+                    let n = unsafe { read(read_fd, b.as_mut_ptr() as *mut core::ffi::c_void, 1) };
+                    if n > 0 {
+                        break;
+                    }
+                    if n == 0 {
+                        break;
+                    }
+                }
+                finish_on_exit();
+                std::process::exit(130);
+            });
+        // SAFETY: `on_signal` has the `extern "C" fn(i32)` shape `signal` wants.
+        unsafe {
+            signal(SIGINT, on_signal);
+            signal(SIGTERM, on_signal);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+mod signal_guard {
+    pub fn install() {}
 }
 
 /// A handle to the recorder. Cheap to clone (one `Arc`); the pipeline holds a
