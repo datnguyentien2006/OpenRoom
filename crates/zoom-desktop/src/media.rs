@@ -236,6 +236,24 @@ fn publish_mode() -> Result<Option<Publish>, String> {
     }
 }
 
+/// The Opus framing this process sends, from `ZR_OPUS_FRAME_MS`.
+///
+/// 20 ms is the product default: one frame is one packet at the rate a real
+/// microphone uses. `ZR_OPUS_FRAME_MS=10` is the measured opt-in — it halves the
+/// framing wait (`frame_age`) and gives the receiver a finer floor, at double the
+/// packet rate. Any other value (or none) keeps the 20 ms default, so a typo
+/// cannot select a framing Opus does not have.
+fn encode_config() -> EncodeConfig {
+    if std::env::var("ZR_OPUS_FRAME_MS").ok().as_deref() == Some("10") {
+        EncodeConfig {
+            frame_samples: OPUS_RATE as usize / 100,
+            ..EncodeConfig::default()
+        }
+    } else {
+        EncodeConfig::default()
+    }
+}
+
 /// The audio the thread publishes: the capture-to-RTP path and its session.
 struct Publisher {
     path: SendPath,
@@ -495,7 +513,7 @@ fn run_inner(
             let path = SendPath::new(
                 capture,
                 Box::new(
-                    OpusPureEncoder::new(OPUS_RATE, 1, EncodeConfig::default())
+                    OpusPureEncoder::new(OPUS_RATE, 1, encode_config())
                         .map_err(|e| e.to_string())?,
                 ),
                 Box::new(NoCanceller),
@@ -873,11 +891,16 @@ fn log_send(path: &SendPath, sender: &AudioSender) {
         (0.0, 0.0)
     };
     let frame_max = p.frame_age_us_max as f64 / 1000.0;
+    // The Opus framing this run sends (20 ms default, 10 ms opt-in): a report
+    // wants it beside the frame age it explains.
+    let frame_samples = path.frame_samples();
+    let frame_ms = frame_samples as f64 / f64::from(OPUS_RATE) * 1000.0;
     let dev_delay_ms = path.capture_delay_us_avg() as f64 / 1000.0;
     let dev_delay_p50_ms = path.capture_delay_us_pct(0.50) as f64 / 1000.0;
     let dev_delay_p95_ms = path.capture_delay_us_pct(0.95) as f64 / 1000.0;
     tracing::info!(
-        "audio send capture_hz={} capture_ch={} period_frames={} period_ms={:.1} dev_delay_ms={:.1} \
+        "audio send capture_hz={} capture_ch={} period_frames={} period_ms={:.1} \
+frame_samples={} frame_ms={:.1} dev_delay_ms={:.1} \
 dev_delay_p50_ms={:.1} dev_delay_p95_ms={:.1} \
 connected={} rtp_packets={} rtp_bytes={} rtp_dropped={} rtp_dropped_preconnect={} frames={} muted={} encoded={} sent={} \
 encode_errors={} capture_overrun={} capture_queue_ms_avg={:.1} capture_queue_ms_max={} \
@@ -886,6 +909,8 @@ frame_age_ms_avg={:.1} frame_age_ms_max={:.1} encode_us_avg={:.1} canceller={}",
         channels,
         block_frames,
         period_ms,
+        frame_samples,
+        frame_ms,
         dev_delay_ms,
         dev_delay_p50_ms,
         dev_delay_p95_ms,

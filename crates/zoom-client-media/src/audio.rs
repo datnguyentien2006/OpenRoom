@@ -244,7 +244,9 @@ impl AudioDecoder for OpusPure {
 }
 
 /// The Opus frame this product *sends*: 20 ms at [`OPUS_RATE`]. One frame is one
-/// packet, so the packetiser never has to accumulate.
+/// packet, so the packetiser never has to accumulate. [`EncodeConfig::frame_samples`]
+/// may lower it to 10 ms (the `ZR_OPUS_FRAME_MS` opt-in), which halves the
+/// framing wait at the cost of double the packet rate; the default is this.
 pub const ENCODE_FRAME_SAMPLES: usize = OPUS_RATE as usize / 50;
 
 /// What the encoder is told to do, from config.
@@ -265,21 +267,26 @@ pub struct EncodeConfig {
     pub dtx: bool,
     /// In-band FEC: a low-rate copy of the previous frame inside each packet.
     pub fec: bool,
+    /// Samples per channel in one encoded frame: [`ENCODE_FRAME_SAMPLES`] (20 ms)
+    /// by default, or half that (10 ms) for the opt-in lower-latency framing.
+    /// One frame is one packet, so this is also the RTP timestamp step.
+    pub frame_samples: usize,
 }
 
 impl Default for EncodeConfig {
-    /// The product's starting point: 32 kbit/s mono, DTX off, FEC on — what a
-    /// 20 ms speech frame needs to stay intelligible under 1 % loss.
+    /// The product's starting point: 32 kbit/s mono, DTX off, FEC on, 20 ms
+    /// frames — what a speech frame needs to stay intelligible under 1 % loss.
     fn default() -> Self {
         Self {
             bitrate_bps: 32_000,
             dtx: false,
             fec: true,
+            frame_samples: ENCODE_FRAME_SAMPLES,
         }
     }
 }
 
-/// One stream's audio encoder: 20 ms of PCM in, one Opus packet out.
+/// One stream's audio encoder: one Opus frame of PCM in, one Opus packet out.
 ///
 /// State belongs to a stream, like [`AudioDecoder`]: the SILK LPC history and
 /// the range coder carry between packets, so one encoder serves one participant
@@ -289,12 +296,20 @@ pub trait AudioEncoder {
     fn channels(&self) -> u16;
 
     /// Encode one frame — exactly [`ENCODE_FRAME_SAMPLES`] frames per channel of
-    /// interleaved PCM — into `out`, returning the packet's length in bytes.
+    /// interleaved PCM, or [`frame_samples`](Self::frame_samples) when the
+    /// encoder was built for a different framing — into `out`, returning the
+    /// packet's length in bytes.
     ///
     /// `out` must be at least [`MAX_PACKET_BYTES`]; a shorter buffer is
     /// [`AudioError::Shape`]. A frame DTX'd to silence returns `Ok(0)`: nothing
     /// to put on the wire.
     fn encode(&mut self, pcm: &[f32], out: &mut [u8]) -> Result<usize, AudioError>;
+
+    /// Samples per channel this encoder consumes per frame. [`ENCODE_FRAME_SAMPLES`]
+    /// unless it was built for the 10 ms opt-in; the send path frames to this.
+    fn frame_samples(&self) -> usize {
+        ENCODE_FRAME_SAMPLES
+    }
 
     /// The settings this encoder was built with, for a report or a log line.
     fn config(&self) -> EncodeConfig;
@@ -349,12 +364,12 @@ impl AudioEncoder for OpusPureEncoder {
     }
 
     fn encode(&mut self, pcm: &[f32], out: &mut [u8]) -> Result<usize, AudioError> {
-        let want = ENCODE_FRAME_SAMPLES * self.channels as usize;
+        let frame = self.config.frame_samples;
+        let want = frame * self.channels as usize;
         if pcm.len() < want {
             return Err(AudioError::Shape(format!(
-                "frame is {} samples, encoder needs {want} ({} frames × {}ch)",
+                "frame is {} samples, encoder needs {want} ({frame} frames × {}ch)",
                 pcm.len(),
-                ENCODE_FRAME_SAMPLES,
                 self.channels
             )));
         }
@@ -367,8 +382,12 @@ impl AudioEncoder for OpusPureEncoder {
         // `want`, not `pcm.len()`: the slice may be longer (a caller reusing one
         // buffer), and the encoder reads exactly one frame.
         self.inner
-            .encode(&pcm[..want], ENCODE_FRAME_SAMPLES, out)
+            .encode(&pcm[..want], frame, out)
             .map_err(|e| AudioError::Encode(e.to_string()))
+    }
+
+    fn frame_samples(&self) -> usize {
+        self.config.frame_samples
     }
 
     fn config(&self) -> EncodeConfig {
@@ -583,6 +602,7 @@ mod tests {
             bitrate_bps: 24_000,
             dtx: false,
             fec: true,
+            frame_samples: ENCODE_FRAME_SAMPLES,
         };
         let encoder = OpusPureEncoder::new(OPUS_RATE, 1, config).expect("encoder");
         assert_eq!(encoder.config(), config);
