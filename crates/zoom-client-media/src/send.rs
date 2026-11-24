@@ -31,7 +31,7 @@ use std::collections::VecDeque;
 use std::time::Instant;
 
 use crate::aec::EchoCanceller;
-use crate::audio::{AudioEncoder, ENCODE_FRAME_SAMPLES, MAX_PACKET_BYTES, OPUS_RATE};
+use crate::audio::{AudioEncoder, MAX_PACKET_BYTES, OPUS_RATE};
 use crate::mic::MicPolicy;
 use crate::playback::AudioCapture;
 use crate::publish::Sender;
@@ -115,7 +115,12 @@ pub struct SendPath {
     mono: VecDeque<f32>,
     /// The far-end reference, mono, 48 kHz, one frame per captured frame.
     reference: VecDeque<f32>,
-    /// One 20 ms frame, reused.
+    /// Samples per channel in one frame: the encoder's own frame size
+    /// ([`crate::audio::ENCODE_FRAME_SAMPLES`] = 20 ms by default, half for the
+    /// opt-in 10 ms). Framing, the RTP timestamp step and the reference pull all
+    /// use it.
+    frame_samples: usize,
+    /// One frame, reused.
     frame: Vec<f32>,
     /// One Opus packet buffer, at the codec's ceiling.
     packet: Vec<u8>,
@@ -156,6 +161,9 @@ impl SendPath {
         if capture.sample_rate() == 0 {
             return Err("audio capture has no sample rate".into());
         }
+        // One frame is one packet; the encoder's own frame size is the framing
+        // clock, so a 10 ms encoder frames 10 ms and a 20 ms one frames 20 ms.
+        let frame_samples = encoder.frame_samples().max(1);
         Ok(Self {
             capture,
             encoder,
@@ -165,7 +173,8 @@ impl SendPath {
             scratch: vec![0.0; READ_CHUNK],
             mono: VecDeque::with_capacity(CAPTURE_QUEUE_CAP),
             reference: VecDeque::with_capacity(REFERENCE_QUEUE_CAP),
-            frame: Vec::with_capacity(ENCODE_FRAME_SAMPLES),
+            frame_samples,
+            frame: Vec::with_capacity(frame_samples),
             packet: vec![0u8; MAX_PACKET_BYTES],
             rtp_samples: 0,
             mono_front_index: 0,
@@ -201,6 +210,13 @@ impl SendPath {
     /// The capture's rate and width, for a report.
     pub fn capture_format(&self) -> (u32, u16) {
         (self.capture.sample_rate(), self.capture.channels())
+    }
+
+    /// Samples per channel in one sent frame: the encoder's framing, for a
+    /// report line so a run states whether it was the 20 ms default or the 10 ms
+    /// opt-in.
+    pub fn frame_samples(&self) -> usize {
+        self.frame_samples
     }
 
     /// The device callback's period in frames, as last reported: the floor
@@ -261,20 +277,20 @@ impl SendPath {
         self.drain_capture();
 
         let mut sent = 0;
-        while self.mono.len() >= ENCODE_FRAME_SAMPLES {
+        while self.mono.len() >= self.frame_samples {
             // Which read captured the frame's oldest sample, and when. Read
             // before the pop so the index names the front of this frame.
             let frame_captured = self.stamp_for(self.mono_front_index);
-            self.mono_front_index += ENCODE_FRAME_SAMPLES as u64;
+            self.mono_front_index += self.frame_samples as u64;
 
             self.frame.clear();
-            for _ in 0..ENCODE_FRAME_SAMPLES {
+            for _ in 0..self.frame_samples {
                 self.frame
                     .push(self.mono.pop_front().expect("the queue length was checked"));
             }
             self.stats.frames += 1;
             let rtp_ms = self.rtp_samples / (OPUS_RATE as u64 / 1000);
-            self.rtp_samples += ENCODE_FRAME_SAMPLES as u64;
+            self.rtp_samples += self.frame_samples as u64;
 
             // The reference must leave the queue whether or not the frame is
             // sent, or every mute would shift the canceller's window.
@@ -287,7 +303,8 @@ impl SendPath {
                 // The recording keeps the send path's timeline continuous: a
                 // muted frame is silence, exactly what the far end received.
                 if let Some(r) = &self.recorder {
-                    r.tap_send(&[0.0f32; ENCODE_FRAME_SAMPLES], OPUS_RATE, 1);
+                    let silence = vec![0.0f32; self.frame_samples];
+                    r.tap_send(&silence, OPUS_RATE, 1);
                 }
                 continue;
             }
@@ -389,15 +406,15 @@ impl SendPath {
         }
     }
 
-    /// Take one frame of reference (960 samples), or an empty slice when the app
-    /// has not supplied any — a test, or the headset-only canceller that ignores
-    /// it either way.
+    /// Take one frame of reference (the encoder's frame size), or an empty slice
+    /// when the app has not supplied any — a test, or the headset-only canceller
+    /// that ignores it either way.
     fn take_reference(&mut self) -> Vec<f32> {
-        if self.reference.len() < ENCODE_FRAME_SAMPLES {
+        if self.reference.len() < self.frame_samples {
             return Vec::new();
         }
-        let mut out = Vec::with_capacity(ENCODE_FRAME_SAMPLES);
-        for _ in 0..ENCODE_FRAME_SAMPLES {
+        let mut out = Vec::with_capacity(self.frame_samples);
+        for _ in 0..self.frame_samples {
             out.push(
                 self.reference
                     .pop_front()
@@ -412,7 +429,7 @@ impl SendPath {
 mod tests {
     use super::*;
     use crate::aec::NoCanceller;
-    use crate::audio::{EncodeConfig, OpusPureEncoder};
+    use crate::audio::{ENCODE_FRAME_SAMPLES, EncodeConfig, OpusPureEncoder};
     use crate::mic::MicMode;
     use crate::synthetic_send::ToneCapture;
 
@@ -536,6 +553,36 @@ mod tests {
             "remainder is {}",
             p.mono.len()
         );
+    }
+
+    /// The opt-in 10 ms framing: the encoder's own frame size drives the send
+    /// path, so one second is ~100 ten-ms packets (RTP stamps 10 ms apart), not
+    /// the ~50 twenty-ms packets the default frames. This is the wiring the
+    /// `ZR_OPUS_FRAME_MS=10` benchmark measures; the product default is 20 ms.
+    #[test]
+    fn a_ten_ms_encoder_frames_twice_as_many_packets() {
+        let cfg = EncodeConfig {
+            frame_samples: OPUS_RATE as usize / 100, // 480 = 10 ms
+            ..EncodeConfig::default()
+        };
+        let enc = Box::new(OpusPureEncoder::new(OPUS_RATE, 1, cfg).expect("encoder"));
+        let mut p = SendPath::new(
+            Box::new(Burst {
+                samples: vec![0.1; OPUS_RATE as usize], // 1 s at 48 kHz
+                rate: OPUS_RATE,
+                channels: 1,
+            }),
+            enc,
+            Box::new(NoCanceller),
+            MicPolicy::new(),
+        )
+        .expect("pipeline");
+        assert_eq!(p.frame_samples(), OPUS_RATE as usize / 100);
+        let mut sink = Counter::default();
+        let sent = p.pump(&mut sink);
+        assert!((99..=100).contains(&sent), "sent {sent} 10 ms packets");
+        let stamps: Vec<u64> = sink.packets.iter().map(|(_, ms)| *ms).collect();
+        assert_eq!(&stamps[..3], &[0, 10, 20], "RTP stamps step by 10 ms");
     }
 
     #[test]
