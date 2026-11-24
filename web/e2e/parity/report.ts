@@ -7,13 +7,17 @@
 // from the whole file — including the screens that passed.
 
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import { DEVIATIONS, MEASUREMENT, SCREENS, VIEWPORTS } from "./roles";
+import { UI_INPUT, UI_ROOT } from "../ui-out";
 
-export const OUT = resolve(process.cwd(), "../docs/ui/parity");
-const DOCS = resolve(process.cwd(), "../docs/ui");
+export const OUT = join(UI_ROOT, "parity");
+const DOCS = UI_ROOT;
 export const RUN = join(OUT, "run.json");
-export const BASELINE = join(OUT, "baseline.json");
+// The regression baseline is a tracked *input*: parity compares today against
+// the versioned baseline even when the run's own output is redirected to a
+// git-ignored directory.
+export const BASELINE = join(UI_INPUT, "parity", "baseline.json");
 
 export type Cause = [string, number];
 

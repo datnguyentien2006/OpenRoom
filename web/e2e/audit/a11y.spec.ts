@@ -7,8 +7,9 @@ import AxeBuilder from "@axe-core/playwright";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { THEMES, VIEWPORTS, walk } from "./walk";
+import { UI_ROOT } from "../ui-out";
 
-const DOCS = resolve(process.cwd(), "../docs/ui");
+const DOCS = UI_ROOT;
 const axeVersion = (
   JSON.parse(readFileSync(resolve(process.cwd(), "node_modules/axe-core/package.json"), "utf8")) as {
     version: string;

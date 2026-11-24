@@ -9,10 +9,11 @@
 
 import { test } from "@playwright/test";
 import { mkdirSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { dirname, join } from "node:path";
 import * as h from "../helpers";
+import { PERF_DOC } from "../ui-out";
 
-const DOCS = resolve(process.cwd(), "../docs/perf");
+const DOCS = dirname(PERF_DOC);
 
 type Sample = { times: number[]; mutations: number; writes: number; buildMs?: number };
 

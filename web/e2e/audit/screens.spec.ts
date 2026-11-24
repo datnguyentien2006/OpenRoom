@@ -5,11 +5,12 @@
 
 import { test } from "@playwright/test";
 import { mkdirSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import { STATE_DESCRIPTIONS, THEMES, VIEWPORTS, walk } from "./walk";
+import { UI_ROOT } from "../ui-out";
 
-const OUT = resolve(process.cwd(), "../docs/ui/screenshots");
-const DOCS = resolve(process.cwd(), "../docs/ui");
+const OUT = join(UI_ROOT, "screenshots");
+const DOCS = UI_ROOT;
 
 type Row = { state: string; viewport: string; theme: string; file: string };
 

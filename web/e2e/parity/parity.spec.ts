@@ -20,7 +20,7 @@
 
 import { expect, test, type Page } from "@playwright/test";
 import { readFileSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import { PNG } from "pngjs";
 import pixelmatch from "pixelmatch";
 import {
@@ -34,10 +34,10 @@ import {
   type Role,
 } from "./roles";
 import { prepare } from "./states";
-import { appendRun, OUT } from "./report";
+import { appendRun, BASELINE, OUT } from "./report";
+import { UI_INPUT } from "../ui-out";
 
-const PROTO_DIR = resolve(process.cwd(), "../docs/ui/prototype");
-const BASELINE = join(OUT, "baseline.json");
+const PROTO_DIR = join(UI_INPUT, "prototype");
 const WRITE_BASELINE = process.env.ZR_PARITY_BASELINE === "write";
 /** A run may drift by this much and still be the same build; more is a change. */
 const PIXEL_SLACK = 0.02;
