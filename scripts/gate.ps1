@@ -30,15 +30,18 @@
 
     Two tiers. The default is the fast Rust gate and runs **no browser tests**
     (the receipt says so). `-Full` first builds the release `zoomd` and
-    `zoom-desktop` the browser steps boot and proves the binary's embedded git
-    SHA is HEAD's (`scripts/binary-sha.sh`), then adds: e2e plain,
-    `-Audio -Repeat 3`, `-Drill -Repeat 3`, `-Tls -Repeat 3`, `-Native`,
-    `-Parity` and `-Audit`. Every browser step runs its Playwright JSON report
-    through `scripts/skip-classify.py`; a `venue-missing` skip fails the step
-    unless `-AllowSkippedBrowser` records the override. `-InjectVenueSkip <spec>`
-    injects a synthetic venue-missing skip (the classifier's negative control);
-    `-UpdateDocs` writes the audit/parity artefacts into the tracked docs/ui/
-    instead of a git-ignored directory; `-Only <names>` runs a subset.
+    `zoom-desktop` (the latter with `--features audio-device`, so the microphone
+    the native and send-latency specs publish from is compiled in) the browser
+    steps boot and proves each binary's embedded git SHA is HEAD's *and* that
+    `zoom-desktop` carries `audio-device` (`scripts/binary-sha.sh`), then adds
+    e2e plain, `-Audio -Repeat 3`, `-Drill -Repeat 3`, `-Tls -Repeat 3`,
+    `-Native`, `-Parity` and `-Audit`. Every browser step runs its Playwright
+    JSON report through `scripts/skip-classify.py`; a `venue-missing` skip fails
+    the step unless `-AllowSkippedBrowser` records the override.
+    `-InjectVenueSkip <spec>` injects a synthetic venue-missing skip (the
+    classifier's negative control); `-UpdateDocs` writes the audit/parity
+    artefacts into the tracked docs/ui/ instead of a git-ignored directory;
+    `-Only <names>` runs a subset.
 
 .PARAMETER Full
     Also run the browser gates. Slow (they build the web shell and start a real
@@ -153,7 +156,7 @@ if ($Full) {
         # Build what the browser tier boots, then prove the binary is HEAD's: a
         # warm target dir can hold a zoomd from an older commit, and a "green
         # gate" must describe the committed code.
-        @{ name = "build-release"; cmd = "cargo build --release -p zoomd -p zoom-desktop"; env = "" },
+        @{ name = "build-release"; cmd = "cargo build --release -p zoomd -p zoom-desktop --features zoom-desktop/audio-device"; env = "" },
         @{ name = "binary-sha";    cmd = "bash scripts/binary-sha.sh";                     env = "" },
         @{ name = "e2e-plain";  win = $true; file = "scripts/e2e.ps1"; args = @() },
         @{ name = "e2e-audio";  win = $true; file = "scripts/e2e.ps1"; args = @("-Audio", "-Repeat", "3") },
