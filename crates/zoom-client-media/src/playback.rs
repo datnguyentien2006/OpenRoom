@@ -38,6 +38,15 @@ pub trait Playback {
     /// uses it to decide whether to drop or pad.
     fn queued_frames(&self) -> u32;
 
+    /// The backend's mean output-buffer delay in microseconds, `0` when it
+    /// reports none. It is the device layer's own answer to "how long after a
+    /// sample is written does the speaker play it" — the render half of the
+    /// play-to-capture delay an echo canceller has to be aligned to. `0` on a
+    /// sink with no callback ([`NullDevice`]).
+    fn output_delay_us(&self) -> u64 {
+        0
+    }
+
     /// Frames the device had to discard because the producer outran it. Zero on
     /// a sink that stores nothing; a rising number on a real device means the
     /// pacer is not keeping up with the format it was built for.

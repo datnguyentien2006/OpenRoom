@@ -30,7 +30,7 @@
 use std::collections::VecDeque;
 use std::time::Instant;
 
-use crate::aec::EchoCanceller;
+use crate::aec::{DelayEstimator, EchoCanceller};
 use crate::audio::{AudioEncoder, MAX_PACKET_BYTES, OPUS_RATE};
 use crate::mic::MicPolicy;
 use crate::playback::AudioCapture;
@@ -138,6 +138,21 @@ pub struct SendPath {
     /// Optional recording of what the encoder is fed (`tap.send.f32`), for the
     /// ear round. `None` outside ZR_RECORD; the tap is a cheap clone otherwise.
     recorder: Option<Recorder>,
+    /// The live play-to-capture delay estimate, fed the same reference the
+    /// canceller sees. It is a *device-layer* measurement (see
+    /// [`crate::aec::DelayEstimator`]), not the receive path's
+    /// `mouth_to_ear_ms`.
+    estimator: DelayEstimator,
+    /// The delay the device layer reported at open (capture + output buffer),
+    /// in frames; logged beside the estimate so a disagreement is visible.
+    device_delay_frames: usize,
+    /// The last estimate pushed into the canceller, so a settled value is
+    /// applied once rather than every frame.
+    applied_delay: Option<usize>,
+    /// Resampler for the playback reference (device rate → 48 kHz mono), kept
+    /// separate from the capture resampler because its source width is the
+    /// speaker's, not the microphone's.
+    playback_resampler: Resampler,
     stats: SendStats,
 }
 
@@ -180,6 +195,14 @@ impl SendPath {
             mono_front_index: 0,
             stamps: VecDeque::new(),
             recorder: None,
+            // A sane device window: 0–200 ms at 48 kHz, which covers a desktop
+            // headset and the directive's synthetic sweep. WSLg's ~1 s output
+            // buffer is deliberately outside it (an AEC through that buffer is
+            // measuring the RDP leg, not this product's device path).
+            estimator: DelayEstimator::new(0, 2 * OPUS_RATE as usize / 10),
+            device_delay_frames: 0,
+            applied_delay: None,
+            playback_resampler: Resampler::new(1),
             stats: SendStats::default(),
         })
     }
@@ -191,6 +214,30 @@ impl SendPath {
     pub fn with_recorder(mut self, recorder: Option<Recorder>) -> Self {
         self.recorder = recorder;
         self
+    }
+
+    /// Set the device-layer delay reported at open, in frames (capture callback
+    /// plus output buffer). It is the starting alignment for an opt-in canceller
+    /// and the number the live estimate is logged against; the shipped
+    /// [`crate::aec::NoCanceller`] ignores both.
+    pub fn with_device_delay(mut self, frames: usize) -> Self {
+        self.device_delay_frames = frames.min(48_000);
+        self
+    }
+
+    /// The device-layer delay in milliseconds, from the value given to
+    /// [`with_device_delay`]. `0` when the call site had none (a synthetic
+    /// capture, or a backend that reports no timestamps).
+    pub fn device_delay_ms(&self) -> f64 {
+        self.device_delay_frames as f64 / f64::from(OPUS_RATE) * 1000.0
+    }
+
+    /// The live play-to-capture delay estimate in milliseconds, once the
+    /// estimator has a confident lag. `None` means the far end is silent (or the
+    /// participant is on a headset with no echo path), and a report says so
+    /// rather than printing a stale number as fresh.
+    pub fn estimated_delay_ms(&self) -> Option<f64> {
+        self.estimator.delay_ms(OPUS_RATE as usize).map(f64::from)
     }
 
     /// The microphone policy: the UI and the media thread read one answer from
@@ -258,6 +305,31 @@ impl SendPath {
         }
     }
 
+    /// Feed the playback block (the mix that was just written to the speaker) as
+    /// the far-end reference, whatever rate and width the device runs at.
+    ///
+    /// This is the wiring F2 was missing: the app handed the mix straight to
+    /// [`crate::playback::Playback::write`] and the send path never saw it, so
+    /// the canceller (and the delay estimator) ran on an empty reference. The
+    /// block is downmixed to mono and resampled to 48 kHz here, once, on the
+    /// path the speaker already takes.
+    pub fn push_playback(&mut self, interleaved: &[f32], rate: u32, channels: u16) {
+        let channels = channels.max(1) as usize;
+        if rate == OPUS_RATE && channels == 1 {
+            self.push_reference(interleaved);
+            return;
+        }
+        if self.playback_resampler.src_ch() != channels {
+            self.playback_resampler = Resampler::new(channels);
+        }
+        let ratio = f64::from(rate.max(1)) / f64::from(OPUS_RATE);
+        let mut mono = VecDeque::with_capacity(interleaved.len() / channels + 2);
+        self.playback_resampler
+            .push(interleaved, ratio, 1, &mut mono);
+        let samples: Vec<f32> = mono.into_iter().collect();
+        self.push_reference(&samples);
+    }
+
     /// Read what the device has and send every whole 20 ms frame. Returns how
     /// many packets the sink put on the wire this call.
     ///
@@ -295,6 +367,21 @@ impl SendPath {
             // The reference must leave the queue whether or not the frame is
             // sent, or every mute would shift the canceller's window.
             let reference = self.take_reference();
+
+            // Track the device-layer play-to-capture delay on the same aligned
+            // pair the canceller sees. An absent far end (an empty reference)
+            // is a no-op, and a near-end-only block cannot clear the
+            // estimator's `min_peak`, so a silent far end holds the last value
+            // rather than reporting a fictional one.
+            if !reference.is_empty() {
+                self.estimator.push(&reference, &self.frame);
+                if let Some(frames) = self.estimator.delay_frames()
+                    && self.applied_delay != Some(frames)
+                {
+                    self.applied_delay = Some(frames);
+                    self.canceller.set_delay(frames);
+                }
+            }
 
             // Mute is decided before the canceller: there is no point spending
             // filter work on a frame that will not leave the machine.
@@ -775,5 +862,149 @@ mod tests {
     fn the_default_canceller_is_the_headset_only_one() {
         let p = pipeline(Vec::new(), 1, MicPolicy::new());
         assert_eq!(p.canceller_name(), "headset-only");
+    }
+
+    /// A capture that hands out at most `step` samples per `read`, so each pump
+    /// drains exactly one frame and a test can hold reference and capture in
+    /// lockstep.
+    struct Chunk {
+        samples: Vec<f32>,
+        rate: u32,
+        channels: u16,
+        step: usize,
+    }
+
+    impl AudioCapture for Chunk {
+        fn sample_rate(&self) -> u32 {
+            self.rate
+        }
+        fn channels(&self) -> u16 {
+            self.channels
+        }
+        fn read(&mut self, out: &mut [f32]) -> usize {
+            let n = out.len().min(self.step).min(self.samples.len());
+            out[..n].copy_from_slice(&self.samples[..n]);
+            self.samples.drain(..n);
+            n
+        }
+        fn level(&self) -> f32 {
+            0.0
+        }
+    }
+
+    #[test]
+    fn the_device_delay_given_at_open_is_reported_in_ms() {
+        let p = pipeline(Vec::new(), 1, MicPolicy::new()).with_device_delay(960);
+        assert!((p.device_delay_ms() - 20.0).abs() < 0.001);
+        // No estimate has been fed yet, and "none" is not "0 ms".
+        assert_eq!(p.estimated_delay_ms(), None);
+    }
+
+    #[test]
+    fn the_estimator_tracks_the_real_play_to_capture_delay_from_playback_reference() {
+        // The pipeline-level form of F2: the speaker's mixed block is pushed back
+        // as the reference (here as interleaved stereo, the product's shape),
+        // the microphone returns it `delay` frames late, and the live estimate
+        // must find that delay. Nothing is hard-coded.
+        let frame = ENCODE_FRAME_SAMPLES;
+        let delay = frame; // one 20 ms frame
+        let seconds = 4;
+        let reference = crate::aec::speech_like(OPUS_RATE as usize * seconds, 17);
+        // Capture[frame n] holds the reference of frame n-1: a delay of one frame.
+        let mut capture = vec![0.0f32; delay];
+        capture.extend_from_slice(&reference);
+
+        let mut p = SendPath::new(
+            Box::new(Chunk {
+                samples: capture,
+                rate: OPUS_RATE,
+                channels: 1,
+                step: frame,
+            }),
+            encoder(),
+            Box::new(NoCanceller),
+            MicPolicy::new(),
+        )
+        .expect("pipeline");
+        let mut sink = Counter::default();
+        let frames = reference.len() / frame;
+        for i in 0..frames {
+            // The played block, interleaved to two channels (downmix path).
+            let mono = &reference[i * frame..(i + 1) * frame];
+            let mut stereo = Vec::with_capacity(mono.len() * 2);
+            for &s in mono {
+                stereo.push(s);
+                stereo.push(s);
+            }
+            p.push_playback(&stereo, OPUS_RATE, 2);
+            p.pump(&mut sink);
+        }
+        let est = p.estimated_delay_ms().expect("no estimate after 4 s");
+        let expected = delay as f64 / f64::from(OPUS_RATE) * 1000.0;
+        assert!(
+            (est - expected).abs() < 2.0,
+            "estimated {est:.2} ms, expected {expected:.2} ms"
+        );
+    }
+
+    #[test]
+    fn a_silent_far_end_leaves_the_estimate_unset() {
+        // Near-end only (or no far end at all): there is nothing to correlate
+        // against, so the estimator must say "none" rather than invent a lag.
+        let frame = ENCODE_FRAME_SAMPLES;
+        let capture = crate::aec::speech_like(OPUS_RATE as usize * 2, 5);
+        let mut p = SendPath::new(
+            Box::new(Chunk {
+                samples: capture,
+                rate: OPUS_RATE,
+                channels: 1,
+                step: frame,
+            }),
+            encoder(),
+            Box::new(NoCanceller),
+            MicPolicy::new(),
+        )
+        .expect("pipeline");
+        let mut sink = Counter::default();
+        for _ in 0..(2 * 50) {
+            p.push_reference(&vec![0.0f32; frame]);
+            p.pump(&mut sink);
+        }
+        assert_eq!(p.estimated_delay_ms(), None);
+    }
+
+    #[test]
+    fn an_opt_in_canceller_is_re_aligned_from_the_live_estimate() {
+        // The send path hands a settled estimate to whatever canceller is wired.
+        // The default ignores it; an NLMS aligned to `delay` must report the new
+        // value after the estimate settles, which is what "passed to any opt-in
+        // canceller" means in code.
+        let frame = ENCODE_FRAME_SAMPLES;
+        let delay = frame;
+        let reference = crate::aec::speech_like(OPUS_RATE as usize * 3, 3);
+        let mut capture = vec![0.0f32; delay];
+        capture.extend_from_slice(&reference);
+        let mut p = SendPath::new(
+            Box::new(Chunk {
+                samples: capture,
+                rate: OPUS_RATE,
+                channels: 1,
+                step: frame,
+            }),
+            encoder(),
+            Box::new(crate::aec::Nlms::new(0, 32)),
+            MicPolicy::new(),
+        )
+        .expect("pipeline");
+        let mut sink = Counter::default();
+        for i in 0..(reference.len() / frame) {
+            p.push_reference(&reference[i * frame..(i + 1) * frame]);
+            p.pump(&mut sink);
+        }
+        assert_eq!(p.canceller_name(), "nlms");
+        // The estimator settled on ~20 ms; it must have reached the canceller.
+        let est = p.estimated_delay_ms().expect("no estimate");
+        assert!((est - 20.0).abs() < 2.0, "estimate {est:.2} ms");
+        assert_eq!(p.canceller.delay_frames(), delay);
     }
 }

@@ -240,13 +240,18 @@ only audio venue (WSLg, ~1 s output buffering) cannot represent one (the note in
 [`../m3-plan.md`](../m3-plan.md) says why). **`Nlms` is therefore UNVERIFIED on real
 acoustics** and is not selected by the shipped client: no UI text, README or document
 claims echo *is* cancelled for it — the dock says the opposite, that echo cancellation
-is **off**. The canceller is aligned to the **play-to-capture delay measured in
-the device layer** — the device's render delay plus its capture delay plus the
-acoustic path — **not** to `mouth_to_ear_ms`, which is the network/jitter/device
-latency of *other people's* speech and a different quantity; the send path estimates
-the device delay by cross-correlating the far-end reference against the capture
-(`crate::aec::DelayEstimator`). **Device behaviour stays UNVERIFIED** and carries the
-[`../desktop-manual-checklist.md`](../desktop-manual-checklist.md) §3 rows (9–11).
+is **off**. The send path now reads the **device-layer** delay at open — the
+capture callback's `InputCallbackInfo` gap plus the output stream's
+`OutputCallbackInfo` buffer delay — feeds the playback mix back as the far-end
+reference, and tracks the play-to-capture delay live by cross-correlating that
+reference against the capture (`crate::aec::DelayEstimator`), logging
+`aec_dev_delay_ms`/`aec_est_delay_ms` and handing a settled estimate to an opt-in
+canceller (`ZR_AEC=nlms`, off by default). The acoustic-path component and any
+real-room behaviour are **not** measured here; the number is **not**
+`mouth_to_ear_ms`, which is the network/jitter/device latency of *other people's*
+speech and a different quantity. **Device behaviour stays UNVERIFIED** and carries
+the [`../desktop-manual-checklist.md`](../desktop-manual-checklist.md) §3 rows
+(9–11).
 
 ## Revisit triggers
 

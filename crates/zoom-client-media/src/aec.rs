@@ -71,6 +71,13 @@ pub trait EchoCanceller: Send {
     /// The two slices are the same length in the product; a mismatch is
     /// tolerated by processing the shorter of the two.
     fn process(&mut self, mic: &mut [f32], reference: &[f32]);
+
+    /// Re-align the filter to a newly estimated play-to-capture delay, in frames.
+    ///
+    /// The send path calls this when [`DelayEstimator`] settles on a new value,
+    /// so a canceller that wants the live estimate — the opt-in `Nlms` — gets it.
+    /// The shipped [`NoCanceller`] ignores it, which is the default behaviour.
+    fn set_delay(&mut self, _frames: usize) {}
 }
 
 /// The shipped default: headset only. Removes nothing.
@@ -202,6 +209,20 @@ impl Nlms {
     pub fn frozen_count(&self) -> u64 {
         self.frozen
     }
+
+    /// Re-align the filter to a new play-to-capture delay, in frames.
+    ///
+    /// The send path's [`DelayEstimator`] is the live source of this number; the
+    /// experimental `Nlms` is the only canceller that uses it. The history keeps
+    /// what it has and refills at the new index, so a moved delay costs a short
+    /// re-convergence rather than a reset.
+    pub fn realign(&mut self, delay_frames: usize) {
+        let delay = delay_frames.min(48_000);
+        if delay != self.delay {
+            self.delay = delay;
+            self.hist.reserve(self.delay + self.w.len() + 8);
+        }
+    }
 }
 
 impl EchoCanceller for Nlms {
@@ -211,6 +232,10 @@ impl EchoCanceller for Nlms {
 
     fn delay_frames(&self) -> usize {
         self.delay
+    }
+
+    fn set_delay(&mut self, frames: usize) {
+        self.realign(frames);
     }
 
     fn process(&mut self, mic: &mut [f32], reference: &[f32]) {

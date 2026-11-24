@@ -188,8 +188,8 @@ work was applied on this machine, its automated mirrored/LAN/TLS gates are
    low-latency profile.)*
 5. **M3 — GO (operator, 2026-11-23).** Steps 1–3 are done: the codecs, the
    dependencies, the budget, the **echo-canceller measurement**, and the **audio
-   send path** (capture → AEC (default `NoCanceller`; `Nlms` is library-only, no
-   product switch) → Opus → RTP →
+   send path** (capture → AEC (default `NoCanceller`; `Nlms` is an opt-in
+   measurement switch, `ZR_AEC=nlms`, off in the product) → Opus → RTP →
    the publisher, with mute/DTX, host-mute compliance in both modes **and the
    host's strict release route** (`POST /release`, rendered as *Allow {name} to
    speak* in the roster; it hands the mic's control back without opening the
@@ -199,9 +199,14 @@ work was applied on this machine, its automated mirrored/LAN/TLS gates are
    gate, device robustness and the
    unsafe inventory). Status detail: [`m3-plan.md`](m3-plan.md) §"Step 3 send-path
    status"; the operator's ear round is
-   [`audio-listening-checklist.md`](audio-listening-checklist.md) §3f. The canceller
-   is aligned to the **device** play-to-capture delay
-   (`crate::aec::DelayEstimator`), **not** `mouth_to_ear_ms`. The cancelled-package
-   question is settled (no package). **Step 4 is NOT started** (video simulcast
-   q/h, keyframe on PLI, the encode-cost governor measurement) — wait for the
-   operator's "go Step 4".
+   [`audio-listening-checklist.md`](audio-listening-checklist.md) §3f. The send path
+   now reads the **device-layer** delay at open (the capture callback's
+   `InputCallbackInfo` gap plus the output stream's `OutputCallbackInfo` buffer
+   delay), feeds the playback mix back as the far-end reference, and tracks the
+   live play-to-capture delay with `crate::aec::DelayEstimator` — reported per
+   minute as `aec_dev_delay_ms` and `aec_est_delay_ms` — passing a settled
+   estimate to an opt-in canceller. The shipped default is still `NoCanceller`,
+   so no cancellation is applied, and the number is **not** `mouth_to_ear_ms`.
+   The cancelled-package question is settled (no package). **Step 4 is NOT
+   started** (video simulcast q/h, keyframe on PLI, the encode-cost governor
+   measurement) — wait for the operator's "go Step 4".
