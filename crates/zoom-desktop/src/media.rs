@@ -874,8 +874,11 @@ fn log_send(path: &SendPath, sender: &AudioSender) {
     };
     let frame_max = p.frame_age_us_max as f64 / 1000.0;
     let dev_delay_ms = path.capture_delay_us_avg() as f64 / 1000.0;
+    let dev_delay_p50_ms = path.capture_delay_us_pct(0.50) as f64 / 1000.0;
+    let dev_delay_p95_ms = path.capture_delay_us_pct(0.95) as f64 / 1000.0;
     tracing::info!(
         "audio send capture_hz={} capture_ch={} period_frames={} period_ms={:.1} dev_delay_ms={:.1} \
+dev_delay_p50_ms={:.1} dev_delay_p95_ms={:.1} \
 connected={} rtp_packets={} rtp_bytes={} rtp_dropped={} rtp_dropped_preconnect={} frames={} muted={} encoded={} sent={} \
 encode_errors={} capture_overrun={} capture_queue_ms_avg={:.1} capture_queue_ms_max={} \
 frame_age_ms_avg={:.1} frame_age_ms_max={:.1} encode_us_avg={:.1} canceller={}",
@@ -884,6 +887,8 @@ frame_age_ms_avg={:.1} frame_age_ms_max={:.1} encode_us_avg={:.1} canceller={}",
         block_frames,
         period_ms,
         dev_delay_ms,
+        dev_delay_p50_ms,
+        dev_delay_p95_ms,
         sender.is_connected(),
         s.audio_packets,
         s.audio_bytes,

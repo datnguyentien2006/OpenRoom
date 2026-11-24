@@ -215,6 +215,12 @@ impl SendPath {
         self.capture.capture_delay_us_avg()
     }
 
+    /// The capture backend's capture-to-callback delay at percentile `p`, in
+    /// `0.0..=1.0`, microseconds. The stable pair beside the swinging mean.
+    pub fn capture_delay_us_pct(&self, p: f64) -> u64 {
+        self.capture.capture_delay_us_pct(p)
+    }
+
     /// The echo canceller in use, by name.
     pub fn canceller_name(&self) -> &'static str {
         self.canceller.name()
