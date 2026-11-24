@@ -373,8 +373,17 @@ is gitignored; `/tmp` is outside it entirely). After the run it holds:
   before Opus. This is the send round's artifact.
 - `tap.drops.txt` — per-stage samples/seconds and the dropped/capped block counts
   (a tap that could not keep up drops and counts; it never blocks the callback).
+  It is written by the exit hook, so a plain **Ctrl-C** finalizes it: the taps are
+  flushed and this file lands beside them.
 - the receive taps (`tap.decode/jitter/mix/device.f32`, `tap.rtp.bin`) are present
   but empty unless the Chrome window also published audio.
+
+**Why `tap.device.f32`/`tap.mix.f32` are ~2× `tap.send.f32`.** The receive taps
+are the playback mixer's output at 48 kHz **stereo** (its own channels), while
+`tap.send.f32` is the publisher's **mono** frame; the receive taps also fill for
+the whole session (the mixer and the sink run whether or not anyone publishes),
+while the send tap fills only while the microphone is open. A 63 MB / 63 MB / 33 MB
+trio is that channel ratio plus a shorter send leg, not a leaked buffer.
 
 **A Chrome-side recording, if you can arrange one.** No script captures Chrome's
 playback on this host: the native sink-monitor harness (`audio-capture-listen.sh`)
@@ -394,6 +403,49 @@ pgrep -af 'zoom-desktop|zoomd'  # -> no matches
 
 Then `Ctrl-C` the `-Serve` window on Windows (it owns `zoomd`). Nothing under
 `/tmp/zr-ear-send` is tracked, and nothing survives the two stops.
+
+### 3g. The 2-minute latency re-test (allow room, real mic → Chrome)
+
+This is §3f shortened to the one thing the 2026-11-24 round changed: the shipped
+capture default. The path is the same (native WSLg mic → Chrome on Windows), so
+put **headphones on**, and judge only **delay** and **cleanliness** — clarity and
+crackle are §3f's rows. The measured hops and the host floor are in
+[`perf/send-latency.md`](perf/send-latency.md) if a number is wanted beside the ear.
+
+On Windows, one terminal — start `zoomd` and the web shell:
+
+```powershell
+cd C:\Zoom-Rust
+.\scripts\e2e.ps1 -Serve
+```
+
+In Chrome open `http://localhost:8080`, register, **Start a meeting**, join
+(an **allow** room — the default; you are the host). You may mute Chrome's own
+microphone; this window only listens. In WSL, run the client as the publisher
+(the release binary the gate rebuilt is fine — this is not a gate run):
+
+```bash
+BIN=$HOME/zoomrs-target/release/zoom-desktop
+ZR_SERVER=http://127.0.0.1:8080 ZR_ROOM=<the room id> ZR_NAME=Send ZR_PUBLISH=mic \
+  $BIN
+```
+
+| # | Do | Expect |
+|---|---|---|
+| L1 | **Headphones on.** Count aloud "one, two, three…" at a steady pace for ~30 s, then go silent 10 s and count again; repeat for **2 minutes** in 5–10 s bursts | Your count returns **fractionally** behind, at the same pace; the **first syllable after each silence** is clean and prompt (not clipped, not buzzy for its first second) |
+| L2 | Listen across the whole window | No clicks or crackle at the start of playback, no buzz, no delay that grows from one burst to the next |
+| L3 | Watch for the client's once-a-minute line: `audio send … period_ms=6.7 dev_delay_ms≈23 capture_overrun=0` | `capture_overrun=0`; `period_ms` is single digits, not ~10.7 |
+| L4 | Write down the mouth-to-ear delay you hear, roughly, in milliseconds | This is the acceptance number on top of the measured ≈170 ms; the rest of the ear's 600–800 ms is the WSLg RDP transport, which no change here reaches |
+
+**Stop, and confirm nothing is left running.**
+
+```bash
+# in the client's terminal: Ctrl-C (the process is foreground)
+pkill -f release/zoom-desktop   # belt and braces
+pgrep -af 'zoom-desktop|zoomd'  # -> no matches
+```
+
+Then `Ctrl-C` the `-Serve` window on Windows.
 
 ## 4. What to report back
 
@@ -437,20 +489,17 @@ anything that felt wrong:
 ## 6. When you are done
 
 The delegated apt rule **`/etc/sudoers.d/zoomrs-apt` was deleted by the operator
-on 2026-11-21**, then **re-created during the M3 AEC3/SpeexDSP experiment**; it
-exists again now, with a different grant. Re-measured 2026-11-24:
+on 2026-11-24** (it had been deleted on 2026-11-21, re-created during the M3
+AEC3/SpeexDSP experiment, and existed again with a different grant). Confirmed:
 
 ```bash
-sudo -n -l | grep NOPASSWD
-# -> (root) NOPASSWD: /usr/bin/apt-get install -y libspeexdsp-dev meson ninja-build libabsl-dev
-test -e /etc/sudoers.d/zoomrs-apt && echo exists   # -> exists
+test -e /etc/sudoers.d/zoomrs-apt && echo exists   # -> (no output) No such file or directory
 ```
 
-The old VA-API grant was removed when the VA-API work stopped. The current grant
-is the AEC package set; ADR-0030 records SpeexDSP as considered and **not
-taken**, so the rule is left over and should be removed
-(`sudo rm /etc/sudoers.d/zoomrs-apt`). `docs/system-changes.md` row 8 and
-`docs/status-ledger.md` ("The Step 0 clean state") carry the same correction.
+The old VA-API grant was removed when the VA-API work stopped; the AEC grant was
+left over (ADR-0030 records SpeexDSP as considered and **not taken**). It is gone
+now. `docs/system-changes.md` row 8 and `docs/status-ledger.md` ("The Step 0 clean
+state") carry the same closure.
 
 Note what neither rule ever covered: the audio packages in step 0 were installed
 with your own sudo, so removing the rule does not affect them.
