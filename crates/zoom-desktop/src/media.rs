@@ -36,7 +36,7 @@ use iced::futures::channel::mpsc::{UnboundedReceiver, UnboundedSender};
 
 use zoom_client_core::http::{Api, OfferKind, TcpTransport};
 use zoom_client_core::secret::Secret;
-use zoom_client_media::aec::NoCanceller;
+use zoom_client_media::aec::{EchoCanceller, Nlms, NoCanceller};
 use zoom_client_media::audio::{EncodeConfig, OPUS_RATE, OpusPureEncoder};
 use zoom_client_media::frame::YuvFrame;
 use zoom_client_media::jitter::JitterConfig;
@@ -251,6 +251,33 @@ fn encode_config() -> EncodeConfig {
         }
     } else {
         EncodeConfig::default()
+    }
+}
+
+/// Convert a device-layer delay in microseconds to frames at Opus's 48 kHz.
+fn frames_for_us(us: u64) -> usize {
+    (u128::from(us) * u128::from(OPUS_RATE) / 1_000_000) as usize
+}
+
+/// The echo canceller the meeting runs: the headset-only default unless the
+/// operator opts into the experimental `ZR_AEC=nlms`, in which case it is aligned
+/// to the device-reported delay (`device_delay_frames`, capture + output buffer)
+/// as its starting point and re-aligned by the send path's live estimate.
+///
+/// The default is a **value**, not a `cfg`: F4 keeps `NoCanceller` shipped and
+/// the measured `Nlms` opt-in, so this is the one place the choice is made.
+fn canceller(device_delay_frames: usize) -> Box<dyn EchoCanceller> {
+    canceller_for(std::env::var("ZR_AEC").ok().as_deref(), device_delay_frames)
+}
+
+/// The pure half of [`canceller`], so the default is testable without touching
+/// the process environment: `None` (no opt-in) is the shipped `NoCanceller`;
+/// `Some("nlms")` is the experimental canceller aligned to `device_delay_frames`.
+fn canceller_for(opt_in: Option<&str>, device_delay_frames: usize) -> Box<dyn EchoCanceller> {
+    if opt_in == Some("nlms") {
+        Box::new(Nlms::new(device_delay_frames, 32))
+    } else {
+        Box::new(NoCanceller)
     }
 }
 
@@ -494,6 +521,16 @@ fn run_inner(
         tracing::warn!(dir = %r.dir().display(), "record mode on (ZR_RECORD)");
     }
 
+    // The speaker, or the null sink. Opened *before* the publisher so the output
+    // device's own reported buffer delay can be added to the capture delay when
+    // the send path is aligned (F2) — and, as before, *before* the pipeline so
+    // the mixer runs at the device's own rate and width instead of resampling
+    // the sum downstream.
+    let mut playback = open_playback();
+    let mix_rate = playback.sample_rate();
+    let mix_channels = playback.channels();
+    let output_delay_us = playback.output_delay_us();
+
     // A measurement run can also publish, through the same SFU and the same
     // audio path the product will use. The publisher's offer needs its own
     // signaller — the subscriber's consumes the token — so the token is copied
@@ -510,15 +547,22 @@ fn run_inner(
                 }
                 Publish::Mic => open_microphone()?,
             };
+            // The device layer's own delay: the capture buffer below the ring
+            // (`InputCallbackInfo`) plus the output buffer above the speaker
+            // (`OutputCallbackInfo`). Never the receive path's
+            // `mouth_to_ear_ms`, which is a different quantity.
+            let device_delay_frames =
+                frames_for_us(capture.capture_delay_us_avg() + output_delay_us);
             let path = SendPath::new(
                 capture,
                 Box::new(
                     OpusPureEncoder::new(OPUS_RATE, 1, encode_config())
                         .map_err(|e| e.to_string())?,
                 ),
-                Box::new(NoCanceller),
+                canceller(device_delay_frames),
                 MicPolicy::new(),
             )?
+            .with_device_delay(device_delay_frames)
             .with_recorder(recorder.clone());
             let signaller = Http {
                 api: Api::new(TcpTransport::parse(&base).map_err(|e| e.to_string())?),
@@ -554,12 +598,6 @@ fn run_inner(
     };
     let subscriber = Subscriber::connect(&publishers, &signaller).map_err(|e| e.to_string())?;
 
-    // The speaker, or the null sink. Opening it *before* the pipeline is what
-    // lets the mixer run at the device's own rate and width instead of
-    // resampling the sum downstream.
-    let mut playback = open_playback();
-    let mix_rate = playback.sample_rate();
-    let mix_channels = playback.channels();
     let mut pipeline = Pipeline::new(subscriber, mix_rate, mix_channels, budget_cores())
         .map_err(|e| e.to_string())?
         .with_jitter(jitter_config())
@@ -721,6 +759,12 @@ fn run_inner(
             let rec = pipeline.recorder();
             match pipeline.mix_block() {
                 Ok(block) => {
+                    // The same block goes to the speaker and back to the send
+                    // path as the far-end reference, so the echo canceller and
+                    // the delay estimator see exactly what was played.
+                    if let Some(p) = publisher.as_mut() {
+                        p.path.push_playback(block, mix_rate, mix_channels);
+                    }
                     playback.write(block);
                     if let Some(r) = &rec {
                         r.tap_device(block, playback.sample_rate(), playback.channels());
@@ -912,13 +956,21 @@ fn log_send(path: &SendPath, sender: &AudioSender) {
     let dev_delay_ms = path.capture_delay_us_avg() as f64 / 1000.0;
     let dev_delay_p50_ms = path.capture_delay_us_pct(0.50) as f64 / 1000.0;
     let dev_delay_p95_ms = path.capture_delay_us_pct(0.95) as f64 / 1000.0;
+    // F2: the device-layer delay at open and the live estimate, side by side.
+    // A silent far end is "none", not a stale number dressed as fresh.
+    let aec_dev_delay_ms = path.device_delay_ms();
+    let aec_est_delay_ms = match path.estimated_delay_ms() {
+        Some(ms) => format!("{ms:.1}"),
+        None => "none".to_string(),
+    };
     tracing::info!(
         "audio send capture_hz={} capture_ch={} period_frames={} period_ms={:.1} \
 frame_samples={} frame_ms={:.1} dev_delay_ms={:.1} \
 dev_delay_p50_ms={:.1} dev_delay_p95_ms={:.1} \
 connected={} rtp_packets={} rtp_bytes={} rtp_dropped={} rtp_dropped_preconnect={} frames={} muted={} encoded={} sent={} \
 encode_errors={} capture_overrun={} capture_queue_ms_avg={:.1} capture_queue_ms_max={} \
-frame_age_ms_avg={:.1} frame_age_ms_max={:.1} encode_us_avg={:.1} canceller={}",
+frame_age_ms_avg={:.1} frame_age_ms_max={:.1} encode_us_avg={:.1} \
+aec_dev_delay_ms={:.1} aec_est_delay_ms={} canceller={}",
         rate,
         channels,
         block_frames,
@@ -944,6 +996,8 @@ frame_age_ms_avg={:.1} frame_age_ms_max={:.1} encode_us_avg={:.1} canceller={}",
         frame_avg,
         frame_max,
         encode_avg,
+        aec_dev_delay_ms,
+        aec_est_delay_ms,
         path.canceller_name(),
     );
 }
@@ -1062,6 +1116,26 @@ mod tests {
         // is far above any count of grids that could ever run.
         assert!(live_id(0) > 1_000_000);
         assert_ne!(live_id(0), live_id(1));
+    }
+
+    #[test]
+    fn the_apps_default_canceller_is_still_the_headset_only_one() {
+        // F4, at the app layer: without `ZR_AEC=nlms`, the meeting wires
+        // `NoCanceller` even though F2 now feeds it a reference and a live
+        // delay estimate. The opt-in is a value in one function, tested here.
+        assert_eq!(canceller_for(None, 0).name(), "headset-only");
+        assert_eq!(canceller_for(Some("no"), 960).name(), "headset-only");
+        // The opt-in is aligned to the device delay it was given, not to zero.
+        assert_eq!(canceller_for(Some("nlms"), 960).name(), "nlms");
+        assert_eq!(canceller_for(Some("nlms"), 960).delay_frames(), 960);
+    }
+
+    #[test]
+    fn the_device_delay_is_frames_at_48k_not_milliseconds() {
+        assert_eq!(frames_for_us(0), 0);
+        assert_eq!(frames_for_us(1_000_000), 48_000);
+        // 20 ms is 960 frames: the one unit a canceller is aligned in.
+        assert_eq!(frames_for_us(20_000), 960);
     }
 
     #[test]

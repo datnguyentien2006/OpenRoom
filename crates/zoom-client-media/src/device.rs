@@ -366,6 +366,13 @@ struct Shared {
     /// The same delay as a bounded sample window, so a report quotes a
     /// percentile beside the mean (see [`DelayRing`]).
     delay_ring: DelayRing,
+    /// The summed output-buffer delay the backend reports, in microseconds,
+    /// over all output callbacks: the gap between the instant the callback ran
+    /// and the instant its block is played (`OutputCallbackInfo`'s timestamp).
+    /// The render half of the play-to-capture delay.
+    output_delay_us_sum: AtomicU64,
+    /// Output callbacks that contributed a delay, the divisor for the mean.
+    output_callbacks: AtomicU64,
     /// When this device was opened, for the error log's rate limit.
     birth: Instant,
     /// Milliseconds since `birth` at the last logged error, `u64::MAX` for none.
@@ -399,6 +406,8 @@ impl Shared {
             callbacks: AtomicU64::new(0),
             capture_delay_us_sum: AtomicU64::new(0),
             delay_ring: DelayRing::new(),
+            output_delay_us_sum: AtomicU64::new(0),
+            output_callbacks: AtomicU64::new(0),
             birth: Instant::now(),
             last_error_log_ms: AtomicU64::new(u64::MAX),
             trace,
@@ -624,6 +633,17 @@ impl CpalPlayback {
     pub fn capacity_frames(&self) -> u32 {
         ((self.shared.ring.mask + 1) / usize::from(self.channels.max(1))) as u32
     }
+
+    /// The backend's mean output-buffer delay in microseconds, `0` before a
+    /// callback has reported one. `playback - callback` from the output
+    /// timestamp: the render half of the play-to-capture delay.
+    pub fn output_delay_us_avg(&self) -> u64 {
+        let n = self.shared.output_callbacks.load(Ordering::Relaxed);
+        if n == 0 {
+            return 0;
+        }
+        self.shared.output_delay_us_sum.load(Ordering::Relaxed) / n
+    }
 }
 
 impl Playback for CpalPlayback {
@@ -641,6 +661,10 @@ impl Playback for CpalPlayback {
 
     fn queued_frames(&self) -> u32 {
         (self.shared.ring.len() / usize::from(self.channels.max(1))) as u32
+    }
+
+    fn output_delay_us(&self) -> u64 {
+        self.output_delay_us_avg()
     }
 
     fn dropped_frames(&self) -> u64 {
@@ -855,10 +879,18 @@ where
     device
         .build_output_stream(
             *config,
-            move |data: &mut [T], _| {
+            move |data: &mut [T], info: &cpal::OutputCallbackInfo| {
                 // The one-time scheduling request, and nothing else, besides
                 // copying: no allocation, no lock, no logging, no getenv.
                 s.try_realtime();
+                // The render half of the play-to-capture delay, from the
+                // backend's own timestamps: when this callback ran against when
+                // its block reaches the speaker. Cheap atomics only.
+                let ts = info.timestamp();
+                let delay = ts.playback.duration_since(ts.callback);
+                s.output_delay_us_sum
+                    .fetch_add(delay.as_micros() as u64, Ordering::Relaxed);
+                s.output_callbacks.fetch_add(1, Ordering::Relaxed);
                 let mut done = 0usize;
                 while done < data.len() {
                     let take = next_chunk(data.len() - done, channels, scratch.len());
