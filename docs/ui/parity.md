@@ -120,7 +120,7 @@ Every screen at every viewport, with the baseline the regression guard pins. The
 | prejoin | desktop | 0.41% | 0.41% | div.topbar-inner ↔ svg (726 px); svg ↔ span#product-name (462 px); svg ↔ svg (274 px) |
 | meeting | phone | 3.30% | 3.35% | span#topRoomIdText.room-code-tag ↔ span#conn.badge (1882 px); div.dock-container ↔ button#b-leave.ctl (644 px); button.ctl-btn ↔ div.controlbar (480 px) |
 | meeting | tablet | 1.76% | 1.76% | span#topRoomIdText.room-code-tag ↔ span#conn.badge (1119 px); div.room-code-badge ↔ span#conn.badge (795 px); button.ctl-btn ↔ div.controlbar (706 px) |
-| meeting | desktop | 1.24% | 1.24% | span#topRoomIdText.room-code-tag ↔ span#conn.badge (1239 px); div.room-code-badge ↔ span#conn.badge (742 px); div.dock-container ↔ button#b-leave.ctl (712 px) |
+| meeting | desktop | 1.24% | 1.24% | span#topRoomIdText.room-code-tag ↔ span#conn.badge (1119 px); div.room-code-badge ↔ span#conn.badge (795 px); div.dock-container ↔ button#b-leave.ctl (712 px) |
 
 ## Masked regions
 
