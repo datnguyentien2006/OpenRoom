@@ -169,6 +169,21 @@ struct PeerOut {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // `--version`/`-V` is the one argument that is not a run: `scripts/soak.ps1`
+    // asks the binary which commit it was built from (`ZR_GIT_SHA`, stamped by
+    // build.rs) and compares it against HEAD, so a stale binary on disk cannot
+    // be measured as if it were current. Answered first, because the argument
+    // loop below reads key/value pairs and would ignore a bare flag.
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if matches!(args.first().map(String::as_str), Some("--version" | "-V")) {
+        println!(
+            "s6-load {} (git {})",
+            env!("CARGO_PKG_VERSION"),
+            env!("ZR_GIT_SHA")
+        );
+        return Ok(());
+    }
+
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "warn".into()),
@@ -199,7 +214,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         audio_clip: None,
     };
     let mut out_file: Option<String> = None;
-    let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     while i + 1 < args.len() {
         let key = args[i].clone();
