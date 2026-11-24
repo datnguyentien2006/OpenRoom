@@ -24,8 +24,9 @@ pub use str0m::change::{SdpAnswer, SdpOffer};
 use serde::Serialize;
 use str0m::bwe::{Bitrate, BweKind};
 use str0m::format::CodecExtra;
-use str0m::media::{KeyframeRequestKind, MediaData, Mid, Rid};
+use str0m::media::{KeyframeRequestKind, MediaData, MediaTime, Mid, Rid};
 use str0m::net::{Protocol, Receive};
+use str0m::rtp::Extension;
 use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc};
 
 /// The two spatial layers a publisher sends. The policy picks between them per
@@ -122,6 +123,16 @@ pub struct Config {
     /// at 2,500 receiver-streams that is ~3 GB of RSS on its own.
     pub send_buffer_video: usize,
     pub send_buffer_audio: usize,
+    /// How many packets str0m's depacketising buffer holds back waiting for an
+    /// out-of-order gap to fill. str0m defaults to 15; audio has no retransmit
+    /// and every Opus packet is a whole frame, so waiting only adds residence
+    /// to a still-usable frame. 3 keeps a ~60 ms reorder window.
+    pub reordering_audio: usize,
+    /// The sender-side playout-delay, milliseconds, announced on forwarded
+    /// audio so a WebRTC receiver (Chrome) caps its jitter buffer instead of
+    /// sizing it from the arrival jitter alone. `None` leaves the extension
+    /// off. The value is a cap: a receiver may still choose less.
+    pub audio_playout_delay_ms: Option<u64>,
 }
 
 impl Default for Config {
@@ -147,6 +158,77 @@ impl Default for Config {
             parse_error_window: Duration::from_secs(60),
             send_buffer_video: 1000,
             send_buffer_audio: 50,
+            reordering_audio: 3,
+            audio_playout_delay_ms: Some(60),
+        }
+    }
+}
+
+/// How many sweep/forward passes `poll_all` runs before it gives up draining
+/// and lets the media loop tick. Two carry a two-peer call (one to depacketise
+/// the publisher's audio, one to transmit it to the subscriber); the rest
+/// drain a backlog without unbounded work under a flood.
+const SWEEP_PASSES: usize = 4;
+
+/// What one [`Sfu::sweep`] pass produced, before it is committed to the
+/// session's counters. Kept separate so `poll_all` can forward a pass and sweep
+/// again before returning.
+#[derive(Default)]
+struct Sweep {
+    /// Publisher access units to fan out, one entry per access unit.
+    inbox: Vec<(u64, MediaData)>,
+    /// Subscriber keyframe requests to relay upstream.
+    kf_relay: Vec<(u64, Rid)>,
+    dg_out: u64,
+    b_out: u64,
+    drops: u64,
+    capped: u64,
+    parse_errs: u64,
+    parse_disconnects: u64,
+    bwe_events: u64,
+    send_ns: u64,
+    rounds_total: u64,
+    transmits: u64,
+    audio_res: Vec<u64>,
+}
+
+impl Sweep {
+    /// Fold another pass's counters into this one. `inbox` and `kf_relay` have
+    /// already been consumed by [`Sfu::forward_all`], so only counters and the
+    /// residence samples merge.
+    fn absorb(&mut self, other: Sweep) {
+        self.dg_out += other.dg_out;
+        self.b_out += other.b_out;
+        self.drops += other.drops;
+        self.capped += other.capped;
+        self.parse_errs += other.parse_errs;
+        self.parse_disconnects += other.parse_disconnects;
+        self.bwe_events += other.bwe_events;
+        self.send_ns += other.send_ns;
+        self.rounds_total += other.rounds_total;
+        self.transmits += other.transmits;
+        self.audio_res.extend(other.audio_res);
+    }
+
+    /// Add the accumulated counters to the session, capped so a long run cannot
+    /// grow the residence sample set without bound.
+    fn commit(self, sfu: &mut Sfu) {
+        sfu.datagrams_out += self.dg_out;
+        sfu.bytes_out += self.b_out;
+        sfu.send_drops += self.drops;
+        sfu.cap_drops += self.capped;
+        sfu.parse_errors += self.parse_errs;
+        sfu.parse_error_disconnects += self.parse_disconnects;
+        sfu.bwe_events_total += self.bwe_events;
+        sfu.send_ns_total += self.send_ns;
+        sfu.rounds_total += self.rounds_total;
+        sfu.transmits_total += self.transmits;
+        for v in self.audio_res {
+            if sfu.audio_res_ns.len() < AUDIO_RES_CAP {
+                sfu.audio_res_ns.push(v);
+            } else {
+                sfu.audio_res_dropped += 1;
+            }
         }
     }
 }
@@ -718,7 +800,14 @@ impl Sfu {
         let mut cfg = Rtc::builder()
             .set_ice_lite(self.cfg.ice_lite)
             .set_send_buffer_video(self.cfg.send_buffer_video)
-            .set_send_buffer_audio(self.cfg.send_buffer_audio);
+            .set_send_buffer_audio(self.cfg.send_buffer_audio)
+            .set_reordering_size_audio(self.cfg.reordering_audio);
+        if self.cfg.audio_playout_delay_ms.is_some() {
+            // str0m re-maps this to whatever id the offer used, so the answer
+            // only carries the extension when the receiver offered it; the
+            // placeholder id just has to be free in the session map.
+            cfg = cfg.set_extension(5, Extension::PlayoutDelay);
+        }
         if self.cfg.prefer_h264 {
             // Payload-type order in the answer decides what the sender encodes;
             // this is the S1 finding, carried over.
@@ -1087,6 +1176,39 @@ impl Sfu {
         self.retry_keyframes(now);
 
         let mut deadline = now + Duration::from_millis(5);
+        let mut total = Sweep::default();
+        // Each pass forwards what the previous one depacketised and then sweeps
+        // again, so audio written to a subscriber is transmitted before this
+        // call returns instead of waiting for the media loop's next tick. That
+        // wait for the next pass is the receive-to-send residence the probe
+        // measures (`audio_res_*`): a fan-out that lands at the end of a sweep
+        // is otherwise a whole poll interval late. Bounded so a publisher
+        // backlog cannot hold the loop; a pass with nothing to forward ends it.
+        for _ in 0..SWEEP_PASSES {
+            let (mut s, pass_deadline) = self.sweep(now);
+            if pass_deadline < deadline {
+                deadline = pass_deadline;
+            }
+            let drained = s.inbox.is_empty();
+            self.forward_all(&mut s);
+            total.absorb(s);
+            if drained {
+                break;
+            }
+        }
+        total.commit(self);
+
+        self.apply_policy(now);
+        self.expire(now);
+        self.reap();
+        deadline
+    }
+
+    /// One pass over every due session: drive it forward, transmit whatever
+    /// str0m hands over, and collect the publisher access units plus the
+    /// earliest instant a session next needs the loop.
+    fn sweep(&mut self, now: Instant) -> (Sweep, Instant) {
+        let mut deadline = now + Duration::from_millis(5);
         let mut inbox: Vec<(u64, MediaData)> = Vec::new();
         // Keyframe requests received from subscribers, relayed to the right
         // publisher after the client loop (self.pli needs &mut self).
@@ -1315,52 +1437,51 @@ impl Sfu {
             rounds_total += rounds as u64;
         }
 
-        self.datagrams_out += dg_out;
-        self.bytes_out += b_out;
-        self.send_drops += drops;
-        self.cap_drops += capped;
-        self.parse_errors += parse_errs;
-        self.parse_error_disconnects += parse_disconnects;
-        self.bwe_events_total += bwe_events;
-        self.send_ns_total += send_ns;
-        self.rounds_total += rounds_total;
-        self.transmits_total += transmits;
+        (
+            Sweep {
+                inbox,
+                kf_relay,
+                dg_out,
+                b_out,
+                drops,
+                capped,
+                parse_errs,
+                parse_disconnects,
+                bwe_events,
+                send_ns,
+                rounds_total,
+                transmits,
+                audio_res,
+            },
+            deadline,
+        )
+    }
 
-        for v in audio_res {
-            if self.audio_res_ns.len() < AUDIO_RES_CAP {
-                self.audio_res_ns.push(v);
-            } else {
-                self.audio_res_dropped += 1;
-            }
-        }
-
-        // Audio first: a pass that carries both must not let a burst of video
-        // access units push the audio behind them in the subscriber's send
-        // queue. `inbox` holds one entry per access unit, so this is cheap, and
-        // the sort is stable so each publisher's own order is kept.
+    /// Forward every access unit a sweep collected: audio first, then the
+    /// keyframe requests it surfaced. Audio first so a pass that carries both
+    /// does not let a burst of video push audio behind it in the subscriber's
+    /// send queue. `inbox` holds one entry per access unit, so the sort is
+    /// cheap, and it is stable so each publisher's own order is kept.
+    fn forward_all(&mut self, s: &mut Sweep) {
         let pub_audio: HashMap<u64, Mid> = self
             .clients
             .iter()
             .filter(|c| c.role == Role::Pub)
             .filter_map(|c| c.pub_audio.map(|m| (c.id, m)))
             .collect();
-        inbox.sort_by_key(|(from, d)| is_video(*from, d.mid, &pub_audio));
-        for (from, data) in inbox {
+        s.inbox
+            .sort_by_key(|(from, d)| is_video(*from, d.mid, &pub_audio));
+        for (from, data) in s.inbox.drain(..) {
             self.forward(from, &data);
         }
         // Subscriber keyframe requests, answered upstream on the rid each
         // route is currently forwarding (never on a rid nobody asked for).
-        for (pub_id, rid) in kf_relay {
+        for (pub_id, rid) in s.kf_relay.drain(..) {
             if pub_id != 0 {
                 self.pli(pub_id, rid);
                 self.keyframe_relayed += 1;
             }
         }
-
-        self.apply_policy(now);
-        self.expire(now);
-        self.reap();
-        deadline
     }
 
     /// Copy one publisher frame to every subscriber that asked for that
@@ -1438,6 +1559,15 @@ impl Sfu {
                 let Some(w) = c.rtc.writer(mid) else {
                     self.skips.no_writer += 1;
                     continue;
+                };
+                // Forwarded audio carries the playout-delay cap so a WebRTC
+                // receiver sizes its jitter buffer to it instead of to the
+                // arrival jitter alone; video is untouched.
+                let w = match (is_audio, self.cfg.audio_playout_delay_ms) {
+                    (true, Some(ms)) => {
+                        w.playout_delay(MediaTime::ZERO, MediaTime::from_millis(ms))
+                    }
+                    _ => w,
                 };
                 let Some(pt) = w.match_params(data.params) else {
                     self.skips.no_pt += 1;
@@ -2096,11 +2226,6 @@ fn media_loop(
     let mut last_stats = Instant::now();
     let mut last_audio_log = Instant::now();
 
-    // Must be set before the first recv: without a timeout the very first
-    // iteration blocks forever, and the first thing that would have woken it
-    // is the answer to a job not yet picked up.
-    let _ = sock.set_read_timeout(Some(Duration::from_millis(2)));
-
     loop {
         while let Ok(job) = jobs.try_recv() {
             match job {
@@ -2138,32 +2263,42 @@ fn media_loop(
             }
         }
 
-        let now = Instant::now();
+        // Block for the next datagram (or the deadline) on the first read, then
+        // drain only what the socket already holds. A fixed batch window made
+        // every fan-out wait for it, and that wait was the receive-to-send
+        // residence the probe measures; draining without blocking forwards a
+        // burst in one pass and returns to the idle wait immediately.
+        let wait = next_wake
+            .saturating_duration_since(Instant::now())
+            .min(Duration::from_millis(2))
+            .max(Duration::from_micros(100));
+        let _ = sock.set_read_timeout(Some(wait));
+
         let mut got = 0usize;
-        // Bounded batch: a flood must not starve timers or the HTTP queue, and
-        // the *time* bound below keeps the poll cadence from following the
-        // packet rate.
-        let batch_deadline = now + Duration::from_millis(2);
-        while got < 512 {
-            match sock.recv_from(&mut buf) {
-                Ok((n, src)) => {
-                    sfu.handle_datagram(&buf[..n], src);
-                    got += 1;
-                    // A *time* bound, not just a count: under ~20 publishers the
-                    // 512-datagram batch is ~40 ms of arrivals, and an audio
-                    // access unit then waits a batch to be forwarded and another
-                    // to be sent. That is the tens of milliseconds the residence
-                    // probe measured. Breaking every ~2 ms keeps the fan-out
-                    // cadence near the socket timeout instead of the packet rate.
-                    if got.is_multiple_of(64) && Instant::now() >= batch_deadline {
-                        break;
+        if let Ok((n, src)) = sock.recv_from(&mut buf) {
+            sfu.handle_datagram(&buf[..n], src);
+            got += 1;
+            // Bounded drain: a flood must not starve timers or the HTTP queue,
+            // and the *time* bound below keeps the poll cadence from following
+            // the packet rate.
+            let _ = sock.set_nonblocking(true);
+            let batch_deadline = Instant::now() + Duration::from_millis(2);
+            while got < 512 {
+                match sock.recv_from(&mut buf) {
+                    Ok((n, src)) => {
+                        sfu.handle_datagram(&buf[..n], src);
+                        got += 1;
+                        if got.is_multiple_of(32) && Instant::now() >= batch_deadline {
+                            break;
+                        }
                     }
+                    Err(_) => break,
                 }
-                Err(_) => break,
             }
+            let _ = sock.set_nonblocking(false);
         }
 
-        if got > 0 || now >= next_wake {
+        if got > 0 || Instant::now() >= next_wake {
             let t = Instant::now();
             next_wake = sfu.poll_all();
             sfu.note_loop(t.elapsed().as_nanos() as u64, got);
@@ -2190,11 +2325,6 @@ fn media_loop(
             *stats.lock().unwrap() = snap;
             last_stats = Instant::now();
         }
-
-        let wait = next_wake
-            .saturating_duration_since(Instant::now())
-            .min(Duration::from_millis(2));
-        let _ = sock.set_read_timeout(Some(wait.max(Duration::from_micros(100))));
     }
 }
 
@@ -2223,6 +2353,46 @@ mod tests {
         assert_eq!(pct_us(&ns, 0.95), 95.0);
         assert_eq!(pct_us(&ns, 0.99), 99.0);
         assert_eq!(pct_us(&ns, 1.0), 100.0);
+    }
+
+    /// The audio-tuning defaults the send-latency work documents: a 3-packet
+    /// reorder window and a 60 ms playout-delay cap.
+    #[test]
+    fn the_audio_tuning_defaults_are_the_documented_ones() {
+        let cfg = Config::default();
+        assert_eq!(cfg.reordering_audio, 3);
+        assert_eq!(cfg.audio_playout_delay_ms, Some(60));
+    }
+
+    /// A later sweep pass folds its counters into the running total, and the
+    /// commit caps the residence sample set so a long run cannot grow it
+    /// without bound. This is the accounting the same-pass forwarding added.
+    #[test]
+    fn a_pass_is_absorbed_and_the_residence_set_is_capped_on_commit() {
+        let mut total = Sweep {
+            dg_out: 3,
+            transmits: 5,
+            ..Sweep::default()
+        };
+        total.absorb(Sweep {
+            dg_out: 4,
+            transmits: 6,
+            audio_res: vec![10, 20],
+            ..Sweep::default()
+        });
+        assert_eq!((total.dg_out, total.transmits), (7, 11));
+        assert_eq!(total.audio_res, vec![10, 20]);
+
+        let mut sfu = new_sfu();
+        let mut full = Sweep {
+            audio_res: vec![1u64; AUDIO_RES_CAP + 5],
+            ..Sweep::default()
+        };
+        full.dg_out = 9;
+        full.commit(&mut sfu);
+        assert_eq!(sfu.audio_res_ns.len(), AUDIO_RES_CAP);
+        assert_eq!(sfu.audio_res_dropped, 5);
+        assert_eq!(sfu.datagrams_out, 9);
     }
 
     /// Audio that must go out in a pass is forwarded before video from the same
