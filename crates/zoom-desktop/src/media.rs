@@ -346,6 +346,12 @@ struct Http {
     /// Any address on the server, for the local-candidate route. The HTTP port
     /// is enough — only the route matters, not the port.
     server: Option<SocketAddr>,
+    /// Whether this signaller posts the offer as a *publisher* or a
+    /// *subscriber*. The server reads `OfferBody::kind` and will not accept a
+    /// `sendonly` m-line as anything but `"pub"`: a publisher offer sent as
+    /// `"sub"` is answered as a subscriber one and carries no media (or is
+    /// refused outright). The two roles are otherwise the same client.
+    kind: OfferKind,
 }
 
 impl Signaller for Http {
@@ -355,7 +361,7 @@ impl Signaller for Http {
         wanted: &[String],
     ) -> Result<serde_json::Value, String> {
         self.api
-            .offer(&self.room, OfferKind::Sub, &sdp, Some(wanted), &self.token)
+            .offer(&self.room, self.kind, &sdp, Some(wanted), &self.token)
             .map_err(|e| e.to_string())
     }
 
@@ -462,6 +468,7 @@ fn run_inner(
                 room: room.clone(),
                 token: Secret::new(token.expose().to_string()),
                 server: route(&base),
+                kind: OfferKind::Pub,
             };
             let sender = AudioSender::connect(&signaller).map_err(|e| e.to_string())?;
             tracing::info!(
@@ -486,6 +493,7 @@ fn run_inner(
         room,
         token,
         server: route(&base),
+        kind: OfferKind::Sub,
     };
     let subscriber = Subscriber::connect(&publishers, &signaller).map_err(|e| e.to_string())?;
 
