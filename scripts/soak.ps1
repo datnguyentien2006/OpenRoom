@@ -43,8 +43,14 @@
 .PARAMETER NoBuild
     Skip `cargo build --release`. The binary on disk is then only *assumed*
     current, so it is asked for its commit (`--version`) and that answer is
-    checked against HEAD and recorded in meta.json as `binary_sha` /
-    `binary_stale` instead of being left as a silent assumption.
+    checked against HEAD. The run FAILS if the binary cannot name a commit or
+    names one that is not HEAD's, and the answer is recorded in meta.json as
+    `binary_sha` / `binary_stale` — the identity is proven, not assumed.
+
+.PARAMETER AllowStale
+    Proceed anyway when the binary's commit is not HEAD's. The mismatch is still
+    recorded (`binary_stale = true`, `binary_allow_stale = true`), so a receipt
+    cannot quote the run as if it were the current tree.
 
 .EXAMPLE
     .\scripts\soak.ps1 -Hours 4 -Peers 20
@@ -67,7 +73,11 @@ param(
     [int]$SampleSecs = 60,
     [string]$Distro = "Ubuntu-24.04",
     [switch]$Force,
-    [switch]$NoBuild
+    [switch]$NoBuild,
+    # A stale binary is a failed identity check by default. This is the recorded
+    # override for a run whose *point* is the stale binary (meta.json then says
+    # binary_stale = true and binary_allow_stale = true).
+    [switch]$AllowStale
 )
 
 # Native tools (wsl, cargo, git) write progress to stderr; with "Stop" that
@@ -194,16 +204,22 @@ $binarySha = if ($shaMatch.Success) { $shaMatch.Groups[1].Value } else { "" }
 $binaryStale = if ($binarySha) { $binarySha -ne $head } else { $null }
 
 if (-not $binarySha) {
-    Write-Host "soak: the binary reports no git SHA (`--version` said '$versionLine'):" -ForegroundColor Yellow
-    Write-Host "      it cannot be checked against HEAD, and meta.json records binary_stale = null." -ForegroundColor Yellow
+    Fail ("the binary reports no git SHA (`--version` said '$versionLine'). It cannot be " +
+          "checked against HEAD, so the run would describe a binary nobody can identify. " +
+          "Rebuild (drop -NoBuild).")
 }
 elseif ($binaryStale) {
     Write-Host ""
     Write-Host "soak: STALE BINARY - $bin" -ForegroundColor Red
     Write-Host "      the binary was built from $binarySha" -ForegroundColor Red
     Write-Host "      HEAD is                      $head" -ForegroundColor Red
-    Write-Host "      this run measures a binary that is not this tree; meta.json records binary_stale = true." -ForegroundColor Red
-    Write-Host "      rebuild (drop -NoBuild) unless the stale binary is the point of the run." -ForegroundColor Red
+    if (-not $AllowStale) {
+        Write-Host "      this run would measure a binary that is not this tree; meta.json records binary_stale = true." -ForegroundColor Red
+        Write-Host "      rebuild (drop -NoBuild), or pass -AllowStale if the stale binary is the point of the run." -ForegroundColor Red
+        Write-Host ""
+        Fail "the binary is not HEAD; refusing to measure it as if it were (pass -AllowStale to override)."
+    }
+    Write-Host "      -AllowStale given: the run proceeds, and meta.json records binary_stale = true." -ForegroundColor Yellow
     Write-Host ""
 }
 else {
@@ -262,6 +278,7 @@ $meta = [ordered]@{
     binary_version   = $versionLine
     binary_sha       = $binarySha
     binary_stale     = $binaryStale
+    binary_allow_stale = [bool]$AllowStale
     git_head         = $head
     git_branch       = (& git rev-parse --abbrev-ref HEAD).Trim()
     distro           = $Distro
