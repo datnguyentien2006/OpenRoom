@@ -995,7 +995,8 @@ fn roster_snapshot(app: &AppShared, room_id: &str) -> Option<Vec<RosterEntry>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{checked_wanted, offered_media};
+    use super::{checked_wanted, mute_mode_of, offered_media};
+    use zoom_domain::room::MuteMode;
 
     fn ids(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| s.to_string()).collect()
@@ -1053,5 +1054,18 @@ mod tests {
         // than treated as zero media, which would pass the `wanted` check.
         assert_eq!(offered_media(&serde_json::json!({ "type": "offer" })), None);
         assert_eq!(offered_media(&serde_json::json!("v=0\r\n")), None);
+    }
+
+    #[test]
+    fn a_create_without_mute_mode_makes_an_allow_room() {
+        // ADR-0018: the create body carries an optional `mute_mode`, and the
+        // absent field (or an explicit empty string) is the product default,
+        // allow. `mute_mode_of` is the one decision point the create handler
+        // reads, so the default is pinned here rather than re-derived; strict
+        // is the opt-in.
+        assert_eq!(mute_mode_of(None).ok(), Some(MuteMode::Allow));
+        assert_eq!(mute_mode_of(Some("")).ok(), Some(MuteMode::Allow));
+        assert_eq!(mute_mode_of(Some("allow")).ok(), Some(MuteMode::Allow));
+        assert_eq!(mute_mode_of(Some("strict")).ok(), Some(MuteMode::Strict));
     }
 }

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Fail when a document or a report names a repository path that does not exist.
+"""Fail when a document or a report names a repository path or a cited Rust
+item that does not exist.
 
 Two modes, one implementation:
 
@@ -11,12 +12,27 @@ Claims mode checks exactly the files given, for the report about to be posted.
 Both are run by `scripts/gate.ps1` (the doc-reference step) and by hand on the
 final report.
 
-What counts as a named path: a token that starts with a repository top-level
-directory (`crates/`, `scripts/`, `web/`, `docs/`, `spikes/`, `.github/`) or is
-one of the root files named below. Globs, placeholders (`<...>`), URLs and
-tokens with shell syntax are not paths this check can resolve, so they are
-reported as skipped rather than silently passed. Exit 0 = every path exists,
-1 = at least one missing (printed), 2 = usage error.
+Two kinds of claim are resolved, in both modes:
+
+* Repository paths. A token that starts with a repository top-level directory
+  (`crates/`, `scripts/`, `web/`, `docs/`, `spikes/`, `.github/`) or is one of
+  the root files named below. Globs, placeholders (`<...>`), URLs and tokens
+  with shell syntax are not paths this check can resolve, so they are reported
+  as skipped rather than silently passed.
+* Cited Rust items. A backticked token of the form
+  `<crate>::<mod...>::<ident>` whose first segment names a crate directory
+  under `crates/` and whose last segment looks like a function — snake_case,
+  i.e. it has an underscore or is all-lowercase. The check requires a
+  `fn <ident>` to exist somewhere in that crate's `.rs` files (both `src/` and
+  `tests/`). CamelCase last segments are types, not functions, and are left
+  alone; a token with no recognizable crate prefix, or with placeholders,
+  globs, calls, generics or shell syntax, is skipped.
+
+A short allowlist (below) skips a cited name that is genuinely not a function;
+each entry carries its reason.
+
+Exit 0 = every path and cited item exists, 1 = at least one missing (printed),
+2 = usage error.
 """
 import os
 import re
@@ -34,6 +50,27 @@ PATH_RE = re.compile(rf"(?<![\w./:-])((?:{TOP}/|{ROOT_FILES}\b)[A-Za-z0-9._/+:-]
 SKIP_RE = re.compile(r"[*<>${}|`\\]")
 # A URL or an absolute host path is not a repository path.
 URL_HINT = ("://", "www.", "http")
+
+# A cited Rust item lives in backticks: `crate::mod...::ident`. The first
+# segment must name a crate directory under `crates/`; the rest must be plain
+# identifiers (no dashes, calls, generics or shell syntax).
+LINK_RE = re.compile(r"`([^`\n]+)`")
+CRATE_SEG_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
+IDENT_SEG_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+# Characters that mean the span is not a plain item path: placeholders, globs,
+# generics, calls, or prose/shell around the name.
+LINK_SKIP_RE = re.compile(r"[<>*$`|(){}\[\]\\!;&=\"'\s]")
+# A definition of any function, however qualified (`pub async fn`, `fn` in an
+# impl block).
+FN_DEF_RE = re.compile(r"\bfn\s+([A-Za-z_][A-Za-z0-9_]*)")
+
+# Cited names that are genuinely not functions, so no `fn` can back them.
+LINK_ALLOWLIST = {
+    # `crate::...::tests` names a whole test module rather than one test.
+    "tests": "a test module, which has no `fn` of its own",
+}
+
+_FN_CACHE = {}
 
 
 def doc_files():
@@ -98,6 +135,77 @@ def check(files):
     return checked, missing, skipped
 
 
+def crate_fn_names(crate: str):
+    """The set of `fn` names defined anywhere in a crate, cached per run.
+
+    Both `src/` and `tests/` are searched: a cited test may live in either, and
+    a name that exists in neither is the failure this check is for.
+    """
+    names = _FN_CACHE.get(crate)
+    if names is not None:
+        return names
+    names = set()
+    for p in (ROOT / "crates" / crate).rglob("*.rs"):
+        if "target" in p.parts:
+            continue
+        try:
+            text = p.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        names.update(m.group(1) for m in FN_DEF_RE.finditer(text))
+    _FN_CACHE[crate] = names
+    return names
+
+
+def cited_items(text):
+    """Yield `(token, segments)` for each backticked `crate::...::ident` span."""
+    for m in LINK_RE.finditer(text):
+        tok = m.group(1).strip()
+        if "::" not in tok or LINK_SKIP_RE.search(tok):
+            continue
+        parts = tok.split("::")
+        if len(parts) < 3:
+            continue
+        if not CRATE_SEG_RE.match(parts[0]):
+            continue
+        if not all(IDENT_SEG_RE.match(p) for p in parts[1:]):
+            continue
+        if not (ROOT / "crates" / parts[0]).is_dir():
+            # No recognizable crate prefix: not a citation this can resolve.
+            continue
+        yield tok, parts
+
+
+def looks_like_a_function(seg: str) -> bool:
+    """Snake_case: an underscore, or all-lowercase. `CamelCase` is a type."""
+    return "_" in seg or seg.islower()
+
+
+def check_symbols(files):
+    missing = []
+    skipped = []
+    checked = 0
+    for f in files:
+        rel_doc = f.relative_to(ROOT) if f.is_absolute() and ROOT in f.parents else f
+        try:
+            text = f.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            # Already reported by the path pass; do not double-report.
+            continue
+        for tok, parts in cited_items(text):
+            last = parts[-1]
+            if not looks_like_a_function(last):
+                skipped.append((str(rel_doc), tok, "type, not function"))
+                continue
+            if last in LINK_ALLOWLIST:
+                skipped.append((str(rel_doc), tok, "module, not function"))
+                continue
+            checked += 1
+            if last not in crate_fn_names(parts[0]):
+                missing.append((str(rel_doc), tok))
+    return checked, missing, skipped
+
+
 def main(argv):
     if len(argv) > 1 and argv[1] in ("-h", "--help"):
         print(__doc__)
@@ -116,14 +224,22 @@ def main(argv):
         files = doc_files()
 
     checked, missing, skipped = check(files)
+    sym_checked, sym_missing, sym_skipped = check_symbols(files)
     print(f"claims-check: {len(files)} file(s), {checked} path(s) checked, "
           f"{len(skipped)} skipped (glob/placeholder/url)")
-    if missing:
-        print(f"claims-check: {len(missing)} MISSING path(s)")
-        for doc, tok in missing:
-            print(f"  {doc}: {tok}")
+    print(f"claims-check: {sym_checked} cited Rust item(s) checked, "
+          f"{len(sym_skipped)} skipped (type/module)")
+    if missing or sym_missing:
+        if missing:
+            print(f"claims-check: {len(missing)} MISSING path(s)")
+            for doc, tok in missing:
+                print(f"  {doc}: {tok}")
+        if sym_missing:
+            print(f"claims-check: {len(sym_missing)} MISSING cited item(s)")
+            for doc, tok in sym_missing:
+                print(f"  {doc}: {tok}")
         return 1
-    print("claims-check: every named repository path exists")
+    print("claims-check: every named repository path and cited Rust item exists")
     return 0
 
 
