@@ -288,6 +288,13 @@ impl Camera {
         self.supervisor.counters()
     }
 
+    /// A read-only handle to this camera's frames, for the video encoder's own
+    /// thread. It never stops or joins the supervisor; this side keeps that
+    /// responsibility.
+    pub fn reader(&self) -> zoom_client_media::camera_supervisor::FrameReader {
+        self.supervisor.reader()
+    }
+
     /// The state, if and only if it changed since the previous call.
     pub fn take_state_change(&mut self) -> Option<CameraState> {
         let now = self.supervisor.state();

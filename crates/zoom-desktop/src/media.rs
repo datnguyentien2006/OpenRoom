@@ -48,11 +48,12 @@ use zoom_client_media::playback::{AudioCapture, NullDevice, Playback};
 use zoom_client_media::policy::Priority;
 use zoom_client_media::publish::Sender as AudioSender;
 use zoom_client_media::seat::Seat;
-use zoom_client_media::send::{PacketSink, SendPath};
+use zoom_client_media::send::{PacketSink, SendPath, VideoPacket};
 use zoom_client_media::session::{Signaller, Subscriber};
 use zoom_client_media::synthetic_send::{Paced, ToneCapture, WavReplay};
 
 use crate::camera::{Camera, SHUTDOWN_BOUND};
+use crate::video::{VIDEO_FPS, VIDEO_QUEUE_CAP, VideoSend, VideoSetup};
 
 /// The mixer's rate and width on a machine with no device: what every Opus
 /// stream decodes to and what the null sink accepts. With the `audio-device`
@@ -109,6 +110,32 @@ fn read_mic_control(path: &std::path::Path) -> Option<bool> {
     match std::fs::read_to_string(path).ok()?.trim() {
         "mute" => Some(true),
         "unmute" => Some(false),
+        _ => None,
+    }
+}
+
+/// How often the media loop re-reads the camera-control file.
+const CAMERA_CONTROL_POLL: Duration = Duration::from_millis(100);
+
+/// A measurement-only camera driver, from `ZR_CAMERA_CONTROL`.
+///
+/// The same shape and the same reason as [`mic_control_path`]: the `-Native`
+/// gate has to prove that turning the camera off stops the video packets while
+/// the audio keeps flowing, and the participant is headless there. The file holds
+/// `off` or `on`, and the loop applies it exactly as the dock's camera control
+/// does ([`Command::SetCamEnabled`] → [`crate::camera::Camera::set_enabled`]), so
+/// the state machine, the device release and the reported state are the
+/// product's. With the variable unset the loop polls nothing.
+fn camera_control_path() -> Option<std::path::PathBuf> {
+    std::env::var_os("ZR_CAMERA_CONTROL").map(std::path::PathBuf::from)
+}
+
+/// The verb in the camera-control file: `Some(false)` for `off`, `Some(true)`
+/// for `on`, `None` for anything else.
+fn read_camera_control(path: &std::path::Path) -> Option<bool> {
+    match std::fs::read_to_string(path).ok()?.trim() {
+        "off" => Some(false),
+        "on" => Some(true),
         _ => None,
     }
 }
@@ -250,6 +277,32 @@ fn publish_mode() -> Result<Option<Publish>, String> {
     }
 }
 
+/// Whether this run offers and sends video, from `ZR_VIDEO`.
+///
+/// On by default: a meeting that publishes audio and has a camera should show
+/// its camera. `ZR_VIDEO=off` (or `none`/`0`) is the `-Native` negative control:
+/// the publisher offers no video m-line at all, so a receiver sees no track and
+/// the video spec must fail — the proof that what it asserts is the video path
+/// and not the harness staying green.
+fn video_enabled() -> bool {
+    !matches!(
+        std::env::var("ZR_VIDEO").ok().as_deref().map(str::trim),
+        Some("off" | "none" | "0")
+    )
+}
+
+/// Whether keyframe requests are honoured, from `ZR_PLI`.
+///
+/// On by default. `ZR_PLI=off` is the negative control for keyframe recovery:
+/// the mask still fills (a PLI reaches the session) but the encoder never forces
+/// an IDR from it, so a receiver that needs a keyframe stays broken.
+fn pli_enabled() -> bool {
+    !matches!(
+        std::env::var("ZR_PLI").ok().as_deref().map(str::trim),
+        Some("off" | "none" | "0")
+    )
+}
+
 /// The Opus framing this process sends, from `ZR_OPUS_FRAME_MS`.
 ///
 /// 20 ms is the product default: one frame is one packet at the rate a real
@@ -345,6 +398,10 @@ struct SendSetup {
     events: UnboundedSender<Event>,
     mic_signals: Arc<zoom_client_media::seat::MicSignals>,
     outbox: zoom_client_media::seat::Outbox,
+    /// The keyframe mask shared with the video encoder thread. `Some` offers the
+    /// video m-line with two simulcast layers; `None` is an audio-only publisher
+    /// (no camera, or `ZR_VIDEO=off`).
+    video: Option<Arc<std::sync::atomic::AtomicU64>>,
 }
 
 /// How many played blocks may wait for the send thread. Eight is 160 ms at the
@@ -370,13 +427,17 @@ impl AudioSend {
     /// Start the send thread for `mode`, waiting until it has opened the device
     /// and finished its offer so a failure is the caller's to report, exactly as
     /// when the path was built inline.
-    fn start(mode: Publish, setup: SendSetup) -> Result<Self, String> {
+    fn start(
+        mode: Publish,
+        setup: SendSetup,
+        videos: Option<Receiver<VideoPacket>>,
+    ) -> Result<Self, String> {
         let (command_tx, command_rx) = mpsc::channel::<SendCmd>();
         let (reference_tx, reference_rx) = mpsc::sync_channel::<Reference>(REFERENCE_QUEUE_CAP);
         let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(), String>>(1);
         let worker = thread::Builder::new()
             .name("zr-audio-send".into())
-            .spawn(move || send_worker(mode, setup, command_rx, reference_rx, ready_tx))
+            .spawn(move || send_worker(mode, setup, command_rx, reference_rx, videos, ready_tx))
             .map_err(|e| format!("cannot start the audio send thread: {e}"))?;
         match ready_rx.recv() {
             Ok(Ok(())) => Ok(Self {
@@ -504,6 +565,7 @@ fn send_pass<Se, T>(
     session: &mut Se,
     commands: &Receiver<SendCmd>,
     references: &Receiver<Reference>,
+    videos: Option<&Receiver<VideoPacket>>,
     output_delay: &AtomicU64,
     mic_signals: &zoom_client_media::seat::MicSignals,
     events: &UnboundedSender<Event>,
@@ -554,6 +616,15 @@ where
     ));
 
     path.pump(session);
+    // Video is written *after* the microphone's frame for this pass, so the
+    // audio packet is already on the wire before any encoder backlog is
+    // touched. The queue is bounded and drained with `try_recv`: a full video
+    // queue costs video frames, never an audio one.
+    if let Some(videos) = videos {
+        while let Ok(packet) = videos.try_recv() {
+            let _ = session.write_video(&packet);
+        }
+    }
     if !session.serve(SEND_TICK) {
         return SendStep::Session;
     }
@@ -572,6 +643,7 @@ fn send_worker(
     setup: SendSetup,
     commands: Receiver<SendCmd>,
     references: Receiver<Reference>,
+    videos: Option<Receiver<VideoPacket>>,
     ready: mpsc::SyncSender<Result<(), String>>,
 ) {
     let SendSetup {
@@ -583,16 +655,24 @@ fn send_worker(
         events,
         mic_signals,
         outbox,
+        video,
     } = setup;
 
-    let (mut path, mut sender) =
-        match build_publisher(&mode, &base, &room, &token, &output_delay, recorder) {
-            Ok(pair) => pair,
-            Err(e) => {
-                let _ = ready.send(Err(e));
-                return;
-            }
-        };
+    let (mut path, mut sender) = match build_publisher(
+        &mode,
+        &base,
+        &room,
+        &token,
+        &output_delay,
+        recorder,
+        video.as_ref(),
+    ) {
+        Ok(pair) => pair,
+        Err(e) => {
+            let _ = ready.send(Err(e));
+            return;
+        }
+    };
 
     // The first microphone reply, once the room's rules are known, so the dock
     // shows a control that matches the policy from its first tick.
@@ -612,6 +692,7 @@ fn send_worker(
             &mut sender,
             &commands,
             &references,
+            videos.as_ref(),
             &output_delay,
             &mic_signals,
             &events,
@@ -628,6 +709,12 @@ fn send_worker(
             }
         }
     }
+
+    // One last line at shutdown: the periodic line is once a minute, so a short
+    // call would otherwise log no audio-path counters at all. Reached on a clean
+    // stop and on a dead session alike, and `AudioSend`'s own drop joins this
+    // thread, so the line is on disk before the meeting's teardown returns.
+    log_send(&path, &sender);
 }
 
 /// Build the capture path and its RTP session. Runs on the send thread because
@@ -639,6 +726,7 @@ fn build_publisher(
     token: &Secret,
     output_delay: &AtomicU64,
     recorder: Option<zoom_client_media::record::Recorder>,
+    video: Option<&Arc<std::sync::atomic::AtomicU64>>,
 ) -> Result<(SendPath, AudioSender), String> {
     let capture: Box<dyn AudioCapture> = match mode {
         Publish::Tone => Box::new(Paced::new(ToneCapture::a440())),
@@ -671,10 +759,17 @@ fn build_publisher(
         server: route(base),
         kind: OfferKind::Pub,
     };
-    let sender = AudioSender::connect(&signaller).map_err(|e| e.to_string())?;
+    let sender = match video {
+        // The mask is shared with the encoder thread *before* the offer, so the
+        // session can fold an incoming PLI into it from the first packet.
+        Some(pli) => AudioSender::connect_with_video(&signaller, Arc::clone(pli)),
+        None => AudioSender::connect(&signaller),
+    }
+    .map_err(|e| e.to_string())?;
     tracing::info!(
         mode = ?mode,
         canceller = path.canceller_name(),
+        video = sender.has_video(),
         "publishing into the room (ZR_PUBLISH)"
     );
     Ok((path, sender))
@@ -997,15 +1092,75 @@ fn run_inner(
     // `aec_dev_delay_ms=0.0`.
     let output_delay = Arc::new(AtomicU64::new(playback.output_delay_us()));
 
+    // Whether this meeting publishes at all, read once. The camera and the video
+    // thread are only started when there is a session to send into.
+    let publish = publish_mode()?;
+
+    // The camera: one supervisor on its own thread, built with the meeting's
+    // initial on/off state *before* its worker starts, so a meeting that begins
+    // camera-off never opens the device. `None` when no source is configured —
+    // the headless build's default — and then the dock shows no camera control,
+    // the way a subscribe-only meeting shows no microphone.
+    let camera_source = crate::camera::source_from_env();
+    let mut camera = Camera::start(camera_source, cam);
+    if let Some(c) = &camera {
+        // The first reply, so the dock shows its control immediately rather than
+        // only after the first transition.
+        let _ = events.unbounded_send(Event::Camera(camera_reply(c)));
+        tracing::info!(
+            source = ?camera_source,
+            enabled = c.is_enabled(),
+            state = ?c.state(),
+            "camera supervisor started"
+        );
+    }
+
     // A measurement run can also publish, through the same SFU and the same
     // audio path the product will use. The publisher's offer needs its own
     // signaller — the subscriber's consumes the token — so the token is copied
     // into a fresh `Secret` before it moves, exactly as `start_media` does.
+    //
+    // The video send path (Step 4) is a second thread beside the audio one: the
+    // camera's frames are encoded here, the encoded access units cross a bounded
+    // queue, and only the audio thread touches the RTP session. Declared before
+    // the publisher so it is dropped *after* it: the audio thread drops the
+    // queue's receiver first, which lets the encoder thread notice and stop.
+    let mut video_send: Option<VideoSend> = None;
+    let mut video_rx: Option<Receiver<VideoPacket>> = None;
+    let video_offer: Option<Arc<AtomicU64>> = match (&publish, &camera) {
+        (Some(_), Some(c)) if video_enabled() => {
+            // The keyframe mask is shared with the publisher *before* its offer,
+            // so an incoming PLI can be folded in from the first packet.
+            let pli = Arc::new(AtomicU64::new(0));
+            let (tx, rx) = mpsc::sync_channel::<VideoPacket>(VIDEO_QUEUE_CAP);
+            match VideoSend::start(VideoSetup {
+                reader: c.reader(),
+                pli: Arc::clone(&pli),
+                honour_pli: pli_enabled(),
+                tx,
+            }) {
+                Ok(v) => {
+                    tracing::info!(fps = VIDEO_FPS, "video send thread started");
+                    video_send = Some(v);
+                    video_rx = Some(rx);
+                    Some(pli)
+                }
+                // Video is best-effort: an encoder that cannot be built on this
+                // host leaves an audio-only publisher, never a failed meeting.
+                Err(e) => {
+                    tracing::warn!(error = %e, "video disabled for this meeting");
+                    None
+                }
+            }
+        }
+        _ => None,
+    };
+
     // The audio send path on its own thread (Step 4 safety): the device and the
     // offer come up on that thread, and `start` waits for both so a failure is
     // still this meeting's to report. `None` when `ZR_PUBLISH` is unset — no
     // publisher, no microphone, and the dock shows no control.
-    let mut publisher = match publish_mode()? {
+    let mut publisher = match publish {
         None => None,
         Some(mode) => Some(AudioSend::start(
             mode,
@@ -1018,7 +1173,9 @@ fn run_inner(
                 events: events.clone(),
                 mic_signals: Arc::clone(&mic_signals),
                 outbox: seat.outbox(),
+                video: video_offer,
             },
+            video_rx,
         )?),
     };
 
@@ -1047,25 +1204,6 @@ fn run_inner(
         pipeline.pin_governor(pressure);
     }
 
-    // The camera: one supervisor on its own thread, built with the meeting's
-    // initial on/off state *before* its worker starts, so a meeting that begins
-    // camera-off never opens the device. `None` when no source is configured —
-    // the headless build's default — and then the dock shows no camera control,
-    // the way a subscribe-only meeting shows no microphone.
-    let camera_source = crate::camera::source_from_env();
-    let mut camera = Camera::start(camera_source, cam);
-    if let Some(c) = &camera {
-        // The first reply, so the dock shows its control immediately rather than
-        // only after the first transition.
-        let _ = events.unbounded_send(Event::Camera(camera_reply(c)));
-        tracing::info!(
-            source = ?camera_source,
-            enabled = c.is_enabled(),
-            state = ?c.state(),
-            "camera supervisor started"
-        );
-    }
-
     // One slot per publisher, in offer order.
     if let Ok(mut f) = frames.lock() {
         f.clear();
@@ -1084,6 +1222,10 @@ fn run_inner(
     let mic_control = mic_control_path();
     let mut last_mic_poll = Instant::now();
     let mut mic_control_applied: Option<bool> = None;
+    // The measurement-only camera driver, on the same reasoning.
+    let camera_control = camera_control_path();
+    let mut last_camera_poll = Instant::now();
+    let mut camera_control_applied: Option<bool> = None;
 
     loop {
         match commands.try_recv() {
@@ -1113,6 +1255,24 @@ fn run_inner(
         // device stuck in a pull cannot stall this loop or the audio below. A
         // state change is surfaced to the dock and logged once as a transition —
         // never a line per tick, or a running camera would log sixty a second.
+        //
+        // The measurement driver is applied just before the transition is read,
+        // so the `off`/`on` it asks for is reported on this pass like any other
+        // camera change.
+        if let Some(path) = &camera_control
+            && last_camera_poll.elapsed() >= CAMERA_CONTROL_POLL
+        {
+            last_camera_poll = Instant::now();
+            if let Some(on) = read_camera_control(path)
+                && Some(on) != camera_control_applied
+            {
+                camera_control_applied = Some(on);
+                if let Some(c) = &camera {
+                    tracing::warn!(on, "camera toggled by ZR_CAMERA_CONTROL (measurement)");
+                    c.set_enabled(on);
+                }
+            }
+        }
         if let Some(c) = &mut camera
             && let Some(state) = c.take_state_change()
         {
@@ -1137,6 +1297,17 @@ fn run_inner(
         {
             tracing::warn!("the audio send thread ended; nothing more is sent");
             publisher = None;
+        }
+
+        // A video thread that has stopped (its encoder could not be built, or
+        // the session's queue closed) must not keep the meeting thinking video
+        // is flowing. Dropping it joins it; `video_send` is then `None` for the
+        // rest of the meeting.
+        if let Some(v) = &video_send
+            && !v.is_alive()
+        {
+            tracing::warn!("the video send thread ended; no more video is sent");
+            video_send = None;
         }
 
         // The seat is the membership. If the server closed the room socket —
@@ -1288,6 +1459,27 @@ fn run_inner(
     // device open. A healthy camera closes within a poll or two; a `frame()` pull
     // that never returns is detached and reported as `TimedOut`, never waited on
     // past the bound, so leaving cannot freeze on a stalled camera.
+    //
+    // The encoder is stopped first: it reads the camera through a `FrameReader`,
+    // so it must be gone before the device is.
+    if let Some(mut v) = video_send.take() {
+        let s = v.stats();
+        tracing::info!(
+            frames = s.frames,
+            q_encode_ms_avg = s.q_encode_ms_avg,
+            h_encode_ms_avg = s.h_encode_ms_avg,
+            demotions = s.demotions,
+            promotions = s.promotions,
+            governor_skips = s.governor_skips,
+            encode_errors = s.encode_errors,
+            queue_dropped = s.queue_dropped,
+            pli_requests = s.pli_requests,
+            pli_keyframes = s.pli_keyframes,
+            pli_to_keyframe_ms_max = s.pli_to_keyframe_ms_max,
+            "video send finished"
+        );
+        v.stop();
+    }
     if let Some(c) = &mut camera {
         let t0 = Instant::now();
         let outcome = c.shutdown(SHUTDOWN_BOUND);
@@ -1460,7 +1652,8 @@ dev_delay_p50_ms={:.1} dev_delay_p95_ms={:.1} \
 connected={} rtp_packets={} rtp_bytes={} rtp_dropped={} rtp_dropped_preconnect={} frames={} muted={} encoded={} sent={} \
 encode_errors={} capture_overrun={} capture_queue_ms_avg={:.1} capture_queue_ms_max={} \
 frame_age_ms_avg={:.1} frame_age_ms_max={:.1} encode_us_avg={:.1} \
-aec_dev_delay_ms={:.1} aec_est_delay_ms={} canceller={}",
+aec_dev_delay_ms={:.1} aec_est_delay_ms={} canceller={} \
+video_packets={} video_bytes={} video_dropped={} video_dropped_preconnect={} video_keyframe_requests={}",
         rate,
         channels,
         block_frames,
@@ -1489,6 +1682,11 @@ aec_dev_delay_ms={:.1} aec_est_delay_ms={} canceller={}",
         aec_dev_delay_ms,
         aec_est_delay_ms,
         path.canceller_name(),
+        s.video_packets,
+        s.video_bytes,
+        s.video_dropped,
+        s.video_dropped_preconnect,
+        s.video_keyframe_requests,
     );
 }
 
@@ -1779,6 +1977,7 @@ mod tests {
             &mut session,
             &cmd_rx,
             &ref_rx,
+            None,
             &output_delay,
             &mic,
             &ev_tx,
@@ -1799,6 +1998,7 @@ mod tests {
             &mut session,
             &cmd_rx,
             &ref_rx,
+            None,
             &output_delay,
             &mic,
             &ev_tx,
@@ -1882,6 +2082,7 @@ mod tests {
                         &mut session,
                         &cmd_rx,
                         &ref_rx,
+                        None,
                         &output_delay,
                         &mic,
                         &ev_tx,
@@ -1967,5 +2168,136 @@ mod tests {
         *gate.0.lock().expect("gate") = true;
         gate.1.notify_all();
         drop(cmd_tx);
+    }
+
+    /// Records the order of the operations the send loop performs, so the
+    /// isolation claim — "the microphone never waits behind video" — is a
+    /// property the loop is checked against and not a comment.
+    struct OrderSession {
+        ops: Arc<Mutex<Vec<&'static str>>>,
+        stop: Arc<AtomicBool>,
+    }
+
+    impl PacketSink for OrderSession {
+        fn write_audio(&mut self, _packet: &[u8], _rtp_ms: u64) -> bool {
+            self.ops.lock().expect("ops").push("audio");
+            true
+        }
+
+        fn write_video(&mut self, _packet: &VideoPacket) -> bool {
+            self.ops.lock().expect("ops").push("video");
+            true
+        }
+    }
+
+    impl SendSession for OrderSession {
+        fn serve(&mut self, _wait: Duration) -> bool {
+            self.ops.lock().expect("ops").push("serve");
+            !self.stop.load(Ordering::Acquire)
+        }
+    }
+
+    #[test]
+    fn a_video_backlog_is_never_written_ahead_of_the_microphone() {
+        // The video thread encodes on its own thread and hands access units
+        // across a bounded queue; this loop must drain that queue only *after*
+        // the microphone's frame for the pass is on the wire. With a backlog
+        // queued up front, every pass that carries both must still write its
+        // audio first — otherwise a slow encode or a stalled session would sit
+        // in front of a live voice.
+        let (_cmd_tx, cmd_rx) = mpsc::channel::<SendCmd>();
+        let (_ref_tx, ref_rx) = mpsc::sync_channel::<Reference>(REFERENCE_QUEUE_CAP);
+        let (ev_tx, _ev_rx) = iced::futures::channel::mpsc::unbounded::<Event>();
+        let mic = zoom_client_media::seat::MicSignals::default();
+        let output_delay = AtomicU64::new(0);
+        let (vid_tx, vid_rx) = mpsc::channel::<VideoPacket>();
+        // Far more than one pass can drain, so the queue is never empty when the
+        // audio write happens.
+        for i in 0..600u64 {
+            vid_tx
+                .send(VideoPacket {
+                    layer: zoom_client_media::simulcast::Layer::Q,
+                    bytes: vec![0u8; 8],
+                    rtp_ms: i * 33,
+                    keyframe: i == 0,
+                })
+                .expect("queue the backlog");
+        }
+
+        let ops = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut session = OrderSession {
+            ops: Arc::clone(&ops),
+            stop: Arc::clone(&stop),
+        };
+        let mut path = SendPath::new(
+            Box::new(Paced::new(ToneCapture::a440())),
+            Box::new(OpusPureEncoder::new(OPUS_RATE, 1, encode_config()).expect("an Opus encoder")),
+            Box::new(NoCanceller),
+            MicPolicy::new(),
+        )
+        .expect("a send path over the synthetic tone");
+        let mut state = SendState::new();
+        let mut tell = |_muted: bool| {};
+
+        for _ in 0..40 {
+            let _ = send_pass(
+                &mut path,
+                &mut session,
+                &cmd_rx,
+                &ref_rx,
+                Some(&vid_rx),
+                &output_delay,
+                &mic,
+                &ev_tx,
+                &mut tell,
+                &mut state,
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        stop.store(true, Ordering::Release);
+
+        let ops = ops.lock().expect("ops").clone();
+        // `serve` ends a pass; split the recording there.
+        let mut pass_ops: Vec<Vec<&'static str>> = vec![Vec::new()];
+        for op in ops {
+            if op == "serve" {
+                pass_ops.push(Vec::new());
+            } else {
+                pass_ops.last_mut().expect("a pass").push(op);
+            }
+        }
+        let first = |pass: &[&'static str], what: &str| pass.iter().position(|o| *o == what);
+
+        let mut with_audio = 0usize;
+        let mut with_video = 0usize;
+        for (i, pass) in pass_ops.iter().enumerate() {
+            let audio = first(pass, "audio");
+            let video = first(pass, "video");
+            if audio.is_some() {
+                with_audio += 1;
+            }
+            if video.is_some() {
+                with_video += 1;
+            }
+            if let (Some(a), Some(v)) = (audio, video) {
+                assert!(
+                    a < v,
+                    "pass {i} wrote video before the microphone: {pass:?}"
+                );
+            }
+        }
+
+        assert!(
+            with_video > 0,
+            "the video queue was never drained: {with_video} passes carried video"
+        );
+        // ~200 ms of passes at a 20 ms frame: five is a loose floor that still
+        // fails a pass that stops writing audio.
+        assert!(
+            with_audio >= 5,
+            "only {with_audio} passes carried audio while video was queued"
+        );
+        assert_eq!(path.stats().encode_errors, 0, "{:?}", path.stats());
     }
 }

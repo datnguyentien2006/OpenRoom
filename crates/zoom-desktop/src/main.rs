@@ -52,6 +52,7 @@ mod tile;
 mod timer;
 #[cfg(test)]
 mod uitest;
+mod video;
 
 use std::time::Instant;
 
