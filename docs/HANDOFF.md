@@ -215,8 +215,9 @@ work was applied on this machine, its automated mirrored/LAN/TLS gates are
    (shed `h`, then halve the rate; recover with hysteresis). An incoming RTCP
    PLI/FIR is folded into a shared mask the encoder thread reads and rate-limits
    (300 ms/layer), so the transport never touches a codec. The video queue is
-   drained *after* the microphone's frame each pass — audio never waits behind an
-   encode. `-Native` proves it end to end in real Chrome (video decode, the
+   drained *after* the microphone's frame each pass, and at most two access units
+   per pass (`VIDEO_AUS_PER_PASS`) — audio never waits behind an encode or a
+   burst. `-Native` proves it end to end in real Chrome (video decode, the
    `q`<->`h` switch on a keyframe, camera-off isolation), with `ZR_VIDEO=off` /
    `ZR_PLI=off` negative controls. The IDR cadence is pinned to the stream start,
    a two-second intra period and PLI (`scene_change_detect` off, so no unsolicited
