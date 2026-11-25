@@ -115,10 +115,33 @@ shedding staying proven by the governor's own unit tests.
 
 - **Verified:** the Rust gate (542 tests per auth mode, receipt `docs/perf/gate-latest.txt`), the video encode/PLI/governor unit tests, the media wire-path suite, and the perf receipt `docs/perf/raw/send-latency-under-video-2026-11-25T04-37-04-837Z.txt` — each produced by a command run in this pass.
 - **Unverified / Mock:** the video is a **synthetic camera counter** (`ZR_CAMERA=synthetic`), not a real webcam; the CPU/RSS is the **software** H.264 encode of both layers; the microphone → WSLg and Chrome → speaker legs of the latency sum are **UNMEASURED** (not reachable from inside WSL).
-- **Not done / Blocked:** the Windows native port is **not started** (this pass installed and smoke-checked the MSVC toolchain and proved `openh264-sys2` builds for `x86_64-pc-windows-msvc` with a dependency-only probe — `docs/system-changes.md` rows 15–19, receipt `docs/perf/raw/msvc-openh264-probe-2026-11-25.txt`); no hardware encoder is built; the operator's manual check (video in Chrome, the `q`<->`h` switch, camera off/on, clean leave) is the acceptance still pending.
+- **Not done / Blocked:** the Windows native port is **not started** (this pass installed and smoke-checked the MSVC toolchain and proved `openh264-sys2` builds for `x86_64-pc-windows-msvc` with a dependency-only probe — `docs/system-changes.md` rows 15–19, receipt `docs/perf/raw/msvc-openh264-probe-2026-11-25.txt`); no hardware encoder is built.
 
 The operator's manual check (video visible in Chrome, camera toggle, clean leave)
-is the acceptance on top, exactly as the ear round was for audio.
+was the acceptance on top, exactly as the ear round was for audio. It was
+**accepted on `1a0cef8`** (2026-11-26) — see the next section.
+
+## Step 4 manual re-test acceptance on `1a0cef8` (2026-11-26) — Step 4 closed
+
+The operator re-ran the Step 4 manual check on the pushed `1a0cef8`
+(headphones on, NAT mode). The lines below are the operator's own report; they
+are not a stored receipt, and the felt delay is the ear, not an instrument.
+
+| # | Check | Result |
+|---|---|---|
+| A1 | Audio under video (the Step 4 defect-1 symptom) | **crackling/popping gone at 0–80 % volume.** Live send lines: `capture_queue_ms_max=26` (down from 66 ms), `frame_age_ms_max=28.8–36.5` (down from 89.6 ms), `dev_delay_p95_ms=30.6–31.0`, `capture_overrun=0`, `rtp_dropped=0`, `encode_errors=0` |
+| A2 | `q` <-> `h` host switch, both directions | `HTTP 200 {"changed":1}` on every call: `sw("q") 640x360 -> 320x180`, `sw("h") 320x180 -> 640x360`, `sw("q") 640x360 -> 320x180`; `q_encode_ms_avg=0.72`, `h_encode_ms_avg=1.82`, `pli_to_keyframe_ms_max=3.6 ms` |
+| A3 | PLI invariant across camera off | held: `pli_requests=5, pli_keyframes=4, pli_pending=1, pli_ignored=0` (defect 2's fix, `2170002`) |
+
+Step 4 is **accepted** and closed. The two non-blocking observations the operator
+logged are recorded as items below, not folded into this step.
+
+### Post-bring-up audio-polish backlog (from the `1a0cef8` re-test)
+
+| # | Observation | Classification | Owner |
+|---|---|---|---|
+| AP1 | At **90–100 % headphone volume** a continuous low-level **hiss** ("xì xì") is audible — not popping. Likely the unprocessed microphone noise floor: the client has **no noise suppression and no noise gate**. | **audio polish, post-Windows-bring-up.** Not a Step 4 defect (the crackle is gone) and deliberately **not** scoped into the Windows bring-up turn, which is a port, not a DSP change. | after the native Windows port |
+| AP2 | Felt WSLg delay **0.5–0.6 s**, `aec_dev_delay_ms=705–743` (`cap 24.7 + out 680–719`), WSLg output `xruns` climbing `25 -> 40` (`resyncs=0, errors=0`). | the WSLg RDP audio bridge itself, **which the native Windows port bypasses** via WASAPI. Recorded for comparison; the native receipt is the answer. | native Windows port (this pass) |
 
 ## LAN round (2026-11-23) — automated gates accepted, manual phone test not run
 

@@ -212,3 +212,17 @@ reproduced and will be filed as UNVERIFIED again.
 - **A row that passes once is not a pass.** Rows 9–11 and 12–20 are checked on
   the release build, and the run's commit goes in the report; a later change can
   silently break a device path that no automated test covers.
+- **Step 4 was accepted on `1a0cef8` (2026-11-26).** The operator's re-run saw
+  the crackle under video **gone at 0–80 % volume**, the `q` <-> `h` switch move
+  both ways (`HTTP 200 {"changed":1}`), and the PLI invariant hold across
+  camera-off. Rows 9–11 (echo), 12–20 (Windows) and 21–24 (screen share) are
+  still open — the acceptance
+  covers the Step 4 video/audio-in-Chrome path only. Row-by-row evidence:
+  [`status-ledger.md`](status-ledger.md) §"Step 4 manual re-test acceptance".
+- **Known audio limit (backlog, not a defect): a low-level microphone hiss at
+  90–100 % headphone volume.** At high output volume the unprocessed microphone
+  noise floor is audible ("xì xì", continuous, *not* the popping Step 4 fixed):
+  the client ships **no noise suppression and no noise gate**. Tracked as
+  post-Windows-bring-up audio polish in
+  [`status-ledger.md`](status-ledger.md) §"Post-bring-up audio-polish backlog".
+  It is not a row here — nothing on this list asks you to re-find it.

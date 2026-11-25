@@ -356,3 +356,20 @@ in [`status-ledger.md`](status-ledger.md) §"Step 4 — video simulcast…".
 - **Not done here:** the Windows native port (Item 3 only installed and
   smoke-checked the MSVC toolchain), and the hardware-encoder path — the 2.455
   cores is the software encoder's cost on this host.
+
+### Step 4 manual acceptance (2026-11-26) — Step 4 closed
+
+The operator re-ran the manual check on the pushed `1a0cef8` and **accepted
+Step 4**. The crackle under video is **gone at 0–80 % volume** (the defect-1 fix:
+`capture_queue_ms_max=26` down from 66 ms, `frame_age_ms_max=28.8–36.5` down from
+89.6 ms, `capture_overrun`/`rtp_dropped`/`encode_errors` all 0). The `q` <-> `h`
+switch moved both ways with `HTTP 200 {"changed":1}`
+(`640x360 -> 320x180 -> 640x360 -> 320x180`), `q_encode_ms_avg=0.72`, `h_encode_ms_avg=1.82`,
+`pli_to_keyframe_ms_max=3.6 ms`, and the PLI invariant held across camera-off
+(`pli_requests=5, pli_keyframes=4, pli_pending=1, pli_ignored=0`). Two
+non-blocking observations are logged, not scoped into the Windows port: a
+continuous low-level **hiss from the unprocessed microphone at 90–100 % volume**
+(no NS/noise gate — the post-bring-up audio-polish backlog item in
+[`status-ledger.md`](status-ledger.md)) and the WSLg felt delay
+(`aec_dev_delay_ms=705–743`) that the native WASAPI port bypasses. Row-by-row:
+[`status-ledger.md`](status-ledger.md) §"Step 4 manual re-test acceptance".
