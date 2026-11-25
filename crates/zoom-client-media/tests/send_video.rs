@@ -152,7 +152,7 @@ impl Pump {
         }
     }
 
-    /// Encode one camera frame and write every layer the governor allows.
+    /// Encode one camera frame and write both layers, each with its RID.
     fn step(&mut self, sender: &mut Sender, elapsed: Duration) {
         let want = self.pli.swap(0, Ordering::AcqRel);
         let force = if want == 0 {

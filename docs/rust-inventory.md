@@ -57,26 +57,28 @@ link.
 
 ## 3. Dependencies that carry native code
 
-The product lock has 486 packages (the iced tree for the desktop client is most
-of the growth: 226 → 486 at ADR-0023). Five of them involve machine code that is
-not Rust, and each has a reason:
+The product lock has 527 packages (the iced tree for the desktop client is most
+of the growth: 226 → 486 at ADR-0023, then 486 → 527 as M2/M3 added the desktop
+media path). Six of them involve machine code that is not Rust, and each has a
+reason:
 
 | Package | Version | Why it is in the tree | What it compiles / links |
 |---|---|---|---|
 | `openssl` + `openssl-sys` | 0.10.82 / 0.9.118 | `str0m`'s `openssl` feature: the DTLS-SRTP handshake for WebRTC media | **Links the system OpenSSL**, dynamically — `ldd` on the release `zoomd` shows `libssl.so.3` and `libcrypto.so.3`. Not vendored, not built from source. `openssl-sys`'s `build.rs` runs `cc` only to compile a small feature probe. |
-| `ring` | 0.17.14 | rustls' crypto provider (`axum-server`'s `tls-rustls-ring`) — TLS for the HTTP side | `build.rs` compiles ring's own C and per-arch assembly with `cc`. This is the only native code actually built during a build. |
+| `ring` | 0.17.14 | rustls' crypto provider (`axum-server`'s `tls-rustls-ring`) — TLS for the HTTP side | `build.rs` compiles ring's own C and per-arch assembly with `cc`. (OpenH264's C++, below, is the other native code built from source.) |
 | `cc` | 1.x | build-time tool for the two above | Nothing is shipped; it is a compiler driver. |
 | `libc` | 0.2.191 | `tokio`, `socket2` | Bindings only — declares `extern "C"` symbols, compiles no code. |
 | `windows-sys` | 0.6x | Windows-only target gate | Bindings only, and not compiled on Linux. |
+| `openh264-sys2` | 0.9.10 | `openh264` 0.9: the desktop client's software H.264 codec (M2 decode, M3 encode) | **Compiles Cisco's OpenH264 C++ from the vendored source with `cc` and links four static archives**; its assembly step uses the crate's own vendored `nasm-rs`, not a system `nasm`. Licence **BSD-2-Clause** (read from the crate's `Cargo.toml`). Measured in [`desktop-rust-inventory.md`](desktop-rust-inventory.md). |
 
 Two more appear in `Cargo.lock` but are **not** in the Linux build:
 `wasm-bindgen` / `js-sys` / `web-sys` / `wit-bindgen` are target-gated to
 `wasm32` by `getrandom`'s JS backend. `cargo tree -i wasm-bindgen` prints
 "nothing to print", so no wasm reaches the product binary.
 
-### The desktop client adds bindings, not a compiled library
+### The desktop client: four `-sys` bindings, plus OpenH264 compiled from source
 
-`cargo tree --workspace -e normal` finds exactly four `-sys` crates on Linux:
+Its `-sys` crates are bindings only — four of them on Linux:
 
 | Crate | What it is | Compiled by us? |
 |---|---|---|
@@ -85,10 +87,21 @@ Two more appear in `Cargo.lock` but are **not** in the Linux build:
 | `wayland-sys` | the Wayland client protocol | no — bindings only; `dlopen`ed at runtime |
 | `renderdoc-sys` | wgpu's optional renderdoc hook | no — bindings only, and it is not opened unless a capture is requested |
 
-The measurable claim is `ldd` on the release binary: it lists
-`libc.so.6`, `libm.so.6`, `libgcc_s.so.1` and nothing else. Wayland, X11,
-`xkbcommon`, EGL and the Vulkan loader are opened at runtime by `winit` and
-`wgpu`, which is what lets the app build with no `-dev` packages
+That list is **not** the whole native story. Since M2 the client also links
+**`openh264-sys2` 0.9.10**, whose `build.rs` compiles Cisco's OpenH264 C++ from
+the vendored source and links four **static** archives into the client binary —
+so the client *does* compile and link C++ of its own now (decode in M2, encode in
+M3). It is easy to miss because the name ends in `-sys2`, so a `-sys$` grep does
+not match it; `cargo tree --workspace -e normal -i openh264-sys2` is the check
+(measured: `openh264-sys2` → `openh264` → `zoom-client-media` → `zoom-desktop`).
+Its archive sizes and licence (BSD-2-Clause, Cisco) are in
+[`desktop-rust-inventory.md`](desktop-rust-inventory.md).
+
+The measurable claim about linking is `ldd` on the release binary: it lists
+`libc.so.6`, `libm.so.6`, `libgcc_s.so.1` and nothing else — and a **static**
+library adds no shared object, which is exactly why OpenH264 does not appear
+there. Wayland, X11, `xkbcommon`, EGL and the Vulkan loader are opened at runtime
+by `winit` and `wgpu`, which is what lets the app build with no `-dev` packages
 ([`desktop-rust-inventory.md`](desktop-rust-inventory.md)).
 
 The practical consequence for the **server** build: **the build machine needs
@@ -121,9 +134,9 @@ one stated invariant:
 | `record.rs` | 4 | the same ring shape for the recording taps (`UnsafeCell<T>`, `unsafe impl Send`/`Sync`) | the identical SPSC argument, with `T: Send` bounding what may be shared |
 
 The two camera files are the Step-2 additions (`camera_v4l` 9, `camera_mf` 27);
-`device.rs` and `record.rs` predate them (M2). The `libc`, `ring` and `windows`
-dependencies use `unsafe` internally, as any FFI must; that is §3, not this
-section.
+`device.rs` and `record.rs` predate them (M2). The `libc`, `ring`, `windows` and
+`openh264` dependencies use `unsafe` internally, as any FFI must; that is §3, not
+this section.
 
 ## 5. Node and TypeScript live in two places
 
@@ -189,7 +202,7 @@ grep -rn '\bunsafe\b' crates --include='*.rs' | wc -l
 # native dependencies: who pulls them, and do they build C
 cargo tree -e normal -i openssl-sys
 cargo tree -e normal -i ring
-cargo tree --workspace -e normal --prefix none | grep -E '\-sys$'
+cargo tree --workspace -e normal --prefix none | grep -E -- '-sys(2)? v'
 cargo tree --workspace -e normal,build --prefix none -i cc
 cargo metadata --format-version 1 \
   | python3 -c 'import json,sys; m=json.load(sys.stdin); \

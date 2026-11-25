@@ -604,6 +604,81 @@ mod tests {
     }
 
     #[test]
+    fn a_suppressed_keyframe_request_is_not_counted_against_the_periodic_idr() {
+        let mut cam = synthetic_camera();
+        let (tx, rx) = mpsc::sync_channel(VIDEO_QUEUE_CAP);
+        let pli = Arc::new(AtomicU64::new(0));
+        let mut video = VideoSend::start(VideoSetup {
+            reader: cam.reader(),
+            pli: Arc::clone(&pli),
+            honour_pli: true,
+            governed: false,
+            tx,
+        })
+        .expect("video thread");
+
+        // Wait for the stream to open (the opening IDR pair), then take those
+        // packets out of the window.
+        let mut packets = Vec::new();
+        assert!(
+            wait_until(Duration::from_secs(2), || {
+                drain(&rx, &mut packets);
+                packets.iter().any(|p| p.layer == Layer::Q)
+                    && packets.iter().any(|p| p.layer == Layer::H)
+            }),
+            "the stream never opened"
+        );
+        packets.clear();
+
+        // Honour one PLI on `h`: it forces an IDR that is attributed to it, and
+        // the request is consumed (its `pending_pli` slot is taken).
+        pli.fetch_or(Layer::H.bit(), Ordering::AcqRel);
+        let mut forced = false;
+        let until = Instant::now() + Duration::from_secs(1);
+        while Instant::now() < until && !forced {
+            drain(&rx, &mut packets);
+            forced = packets.iter().any(|p| p.layer == Layer::H && p.keyframe);
+            thread::sleep(Duration::from_millis(3));
+        }
+        assert!(forced, "the first PLI did not force an `h` IDR");
+        assert_eq!(video.stats().pli_keyframes, 1);
+
+        // A second request for `h` inside the debounce window is suppressed: it
+        // is recorded as a request but forces nothing. It still arms
+        // `pending_pli`, which is exactly the state in which the old counting
+        // rule blamed the next periodic IDR on a request that was never
+        // honoured.
+        pli.fetch_or(Layer::H.bit(), Ordering::AcqRel);
+        assert!(
+            wait_until(Duration::from_millis(150), || video.stats().pli_requests
+                == 2),
+            "the suppressed request was not recorded"
+        );
+
+        // Let the two-second intra boundary pass (frame 60: a periodic IDR). It
+        // must not be counted against the suppressed request; without the guard
+        // `pli_keyframes` would become 2 with a fabricated ~1.8 s latency.
+        let drain_until = Instant::now() + Duration::from_millis(2400);
+        while Instant::now() < drain_until {
+            drain(&rx, &mut packets);
+            thread::sleep(Duration::from_millis(5));
+        }
+        let stats = video.stats();
+        assert_eq!(
+            stats.pli_keyframes, 1,
+            "a suppressed request was counted as a keyframe answer"
+        );
+        assert!(
+            stats.pli_to_keyframe_ms_max < 1000.0,
+            "a fabricated latency was recorded: {:.1} ms",
+            stats.pli_to_keyframe_ms_max
+        );
+
+        video.stop();
+        let _ = cam.shutdown_timeout(Duration::from_millis(200));
+    }
+
+    #[test]
     fn camera_off_stops_the_packets_and_on_resumes_them() {
         let mut cam = synthetic_camera();
         let (tx, rx) = mpsc::sync_channel(VIDEO_QUEUE_CAP);

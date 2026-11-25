@@ -322,6 +322,20 @@ isolate the canceller; the delay estimator's tracking is tested separately in
 |---|---|
 | `m3-aec-heldout-2026-11-23.txt` | 16 rows. The frozen `Nlms` (32 taps, mu 0.1, dt_ratio 9) **clears the bar only on the control (32.0 / 22.2 dB), near-end-only (preservation 22.2) and the 0 dB double-talk (29.7 / 20.1)**. It **fails** every perturbation: a ±50 ms delay jump (−2.8/−3.1 dB ERLE, the filter is fixed at the old delay); ±100 ppm drift over 20 s (≈2 ms of walk, −2.8/−2.1 dB — outside the 0.67 ms tap window); a 128/200 ms tail at 32 taps (≈0 dB, and preservation −45 dB) and even at matched taps; a soft-clip nonlinearity (ERLE 25, preservation 16.3); a +6 dB gain change (6.9 dB); and double-talk at −6/−12 dB (preservation 14.1/8.1). These are the reasons `Nlms` is **experimental and library-side** (no product switch) and the default stays headset-only. Analysis: [ADR-0030](../../adr/0030-m3-codecs-and-send-path-budget.md). |
 
+## M3 OpenH264 MSVC build probe (2026-11-25): `msvc-openh264-probe-2026-11-25.txt`
+
+The native Windows port needs `openh264-sys2` to build Cisco's C++ under MSVC. This
+is a throwaway, dependency-only crate (no product crate) built for
+`x86_64-pc-windows-msvc` under `vcvars64` — the measured answer to "what has to be
+installed": `cl.exe`/`link.exe` (VS 2022 Build Tools, `system-changes.md` row 16)
+and the Windows SDK (row 17), and nothing else. The crate's assembly step uses the
+vendored `nasm_rs`, not a system `nasm`, and no `pkg-config` or `-dev` package is
+involved.
+
+| File | What it is |
+|---|---|
+| `msvc-openh264-probe-2026-11-25.txt` | **The build, green.** `openh264-sys2` 0.9.10 compiles from source and links; `cargo build --target x86_64-pc-windows-msvc` finished **rc 0** (cargo 1m 20s, 86.5 s wall) with `BUILD_EXIT=0`. Host-prep rows: [`../system-changes.md`](../system-changes.md) 15–19; the Windows-side dependency table is [`../desktop-rust-inventory.md`](../desktop-rust-inventory.md). |
+
 ## M3 send-path latency (2026-11-24): `send-latency-*`
 
 `send-latency-<label>-<stamp>.txt` is one run of `scripts\e2e.ps1 -SendLatency`
