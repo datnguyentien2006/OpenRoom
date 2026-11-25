@@ -113,7 +113,7 @@ shedding staying proven by the governor's own unit tests.
 
 ### Honesty lists, one line each
 
-- **Verified:** the Rust gate (541 tests per auth mode, receipt `docs/perf/gate-latest.txt`), the video encode/PLI/governor unit tests, the media wire-path suite, and the perf receipt `docs/perf/raw/send-latency-under-video-2026-11-25T04-37-04-837Z.txt` — each produced by a command run in this pass.
+- **Verified:** the Rust gate (542 tests per auth mode, receipt `docs/perf/gate-latest.txt`), the video encode/PLI/governor unit tests, the media wire-path suite, and the perf receipt `docs/perf/raw/send-latency-under-video-2026-11-25T04-37-04-837Z.txt` — each produced by a command run in this pass.
 - **Unverified / Mock:** the video is a **synthetic camera counter** (`ZR_CAMERA=synthetic`), not a real webcam; the CPU/RSS is the **software** H.264 encode of both layers; the microphone → WSLg and Chrome → speaker legs of the latency sum are **UNMEASURED** (not reachable from inside WSL).
 - **Not done / Blocked:** the Windows native port is **not started** (this pass installed and smoke-checked the MSVC toolchain and proved `openh264-sys2` builds for `x86_64-pc-windows-msvc` with a dependency-only probe — `docs/system-changes.md` rows 15–19, receipt `docs/perf/raw/msvc-openh264-probe-2026-11-25.txt`); no hardware encoder is built; the operator's manual check (video in Chrome, the `q`<->`h` switch, camera off/on, clean leave) is the acceptance still pending.
 
