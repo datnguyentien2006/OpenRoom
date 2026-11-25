@@ -104,12 +104,33 @@ function procStats(): { ticks: number; rssKb: number } {
   return { ticks, rssKb };
 }
 
-type Jb = { delay: number; emitted: number };
-async function inbound(page: import("@playwright/test").Page): Promise<Jb> {
+type Playout = {
+  delay: number;
+  emitted: number;
+  concealed: number;
+  silentConcealed: number;
+  concealmentEvents: number;
+  packetsLost: number;
+  inserted: number;
+  removed: number;
+};
+async function inbound(page: import("@playwright/test").Page): Promise<Playout> {
   const a = await h.audioStats(page);
+  const sum = (f: (x: (typeof a.inbound)[number]) => number) =>
+    a.inbound.reduce((n, x) => n + f(x), 0);
   return {
-    delay: a.inbound.reduce((n, x) => n + x.jitterBufferDelay, 0),
-    emitted: a.inbound.reduce((n, x) => n + x.jitterBufferEmittedCount, 0),
+    delay: sum((x) => x.jitterBufferDelay),
+    emitted: sum((x) => x.jitterBufferEmittedCount),
+    // The crackle evidence, on the side that hears it: samples the jitter
+    // buffer fabricated to cover a gap, how many of those were silence, the
+    // number of gaps, packets never received, and the playout-rate corrections
+    // (speed-ups / slow-downs) that are audible without any loss at all.
+    concealed: sum((x) => x.concealedSamples),
+    silentConcealed: sum((x) => x.silentConcealedSamples),
+    concealmentEvents: sum((x) => x.concealmentEvents),
+    packetsLost: sum((x) => x.packetsLost),
+    inserted: sum((x) => x.insertedSamplesForDeceleration),
+    removed: sum((x) => x.removedSamplesForAcceleration),
   };
 }
 
@@ -218,8 +239,14 @@ test("the send path's hops: capture queue, frame age, SFU residence and Chrome p
       "--- hop (iv): the SFU's own residence (udp receive -> send turn) ---",
       residence || "(missing: no once-a-minute residence line in the zoomd log)",
       "",
-      "--- hop (v): Chrome playout jitter buffer, from inbound-rtp deltas ---",
+      "--- hop (v): Chrome playout jitter buffer + concealment, from inbound-rtp deltas ---",
       `jitterBufferDelay delta=${(jb1.delay - jb0.delay).toFixed(3)} s  emitted=${emitted}  avg=${jitterMs.toFixed(1)} ms`,
+      `concealedSamples delta=${jb1.concealed - jb0.concealed}  ` +
+        `silentConcealedSamples delta=${jb1.silentConcealed - jb0.silentConcealed}  ` +
+        `concealmentEvents delta=${jb1.concealmentEvents - jb0.concealmentEvents}  ` +
+        `packetsLost delta=${jb1.packetsLost - jb0.packetsLost}`,
+      `insertedSamplesForDeceleration delta=${jb1.inserted - jb0.inserted}  ` +
+        `removedSamplesForAcceleration delta=${jb1.removed - jb0.removed}`,
       "",
       "--- hop (i): the WSLg capture source as PulseAudio reports it ---",
       source || "(pactl reported no RDPSource detail)",

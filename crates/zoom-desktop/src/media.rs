@@ -431,6 +431,22 @@ const REFERENCE_QUEUE_CAP: usize = 8;
 /// accepts, so the loop is back well inside one 20 ms frame boundary.
 const SEND_TICK: Duration = Duration::from_millis(1);
 
+/// Video access units one audio pass may write.
+///
+/// The pass exists to keep the microphone's cadence, and every `write_video` on
+/// this thread costs a full `rtc.poll_output()` flush (`Sender::write_video`
+/// flushes per packet because str0m refuses a second write before a poll). An
+/// IDR arrives as a burst that fills `VIDEO_QUEUE_CAP`, so draining the whole
+/// backlog in one pass makes that pass long enough for the real-time capture
+/// device to refill its ring behind it: `capture_queue_ms_max` climbs and the
+/// oldest sample sits longer before the wire (`frame_age_ms_max`), which is
+/// exactly the bunching the receiver's jitter buffer conceals as crackle. A
+/// pass runs about once a millisecond and the encoder produces at most two
+/// access units per 33 ms frame, so two per pass drains any backlog many times
+/// faster than it can form while keeping every pass short. Whatever is left
+/// waits for the next pass, a millisecond away.
+const VIDEO_AUS_PER_PASS: usize = 2;
+
 /// A handle to the send thread.
 struct AudioSend {
     /// Dropping these is the stop signal: the thread's `recv_timeout` returns
@@ -635,10 +651,13 @@ where
     path.pump(session);
     // Video is written *after* the microphone's frame for this pass, so the
     // audio packet is already on the wire before any encoder backlog is
-    // touched. The queue is bounded and drained with `try_recv`: a full video
-    // queue costs video frames, never an audio one.
+    // touched. Draining is bounded so a video burst cannot lengthen the pass
+    // and starve the capture device (see `VIDEO_AUS_PER_PASS`): the queue is
+    // bounded and read with `try_recv`, so neither a full queue nor a burst
+    // costs an audio frame.
     if let Some(videos) = videos {
-        while let Ok(packet) = videos.try_recv() {
+        for _ in 0..VIDEO_AUS_PER_PASS {
+            let Ok(packet) = videos.try_recv() else { break };
             let _ = session.write_video(&packet);
         }
     }
@@ -2317,5 +2336,87 @@ mod tests {
             "only {with_audio} passes carried audio while video was queued"
         );
         assert_eq!(path.stats().encode_errors, 0, "{:?}", path.stats());
+    }
+
+    #[test]
+    fn a_video_burst_cannot_lengthen_an_audio_pass() {
+        // A video IDR fills the bounded queue in one frame. Each `write_video`
+        // on this thread costs a whole `poll_output` flush, so an unbounded
+        // drain can make the pass long enough to hold the microphone's own
+        // write off the capture device's cadence. The loop must cap how many
+        // access units one pass writes.
+        let (_cmd_tx, cmd_rx) = mpsc::channel::<SendCmd>();
+        let (_ref_tx, ref_rx) = mpsc::sync_channel::<Reference>(REFERENCE_QUEUE_CAP);
+        let (ev_tx, _ev_rx) = iced::futures::channel::mpsc::unbounded::<Event>();
+        let mic = zoom_client_media::seat::MicSignals::default();
+        let output_delay = AtomicU64::new(0);
+        let (vid_tx, vid_rx) = mpsc::channel::<VideoPacket>();
+        for i in 0..600u64 {
+            vid_tx
+                .send(VideoPacket {
+                    layer: zoom_client_media::simulcast::Layer::Q,
+                    bytes: vec![0u8; 8],
+                    rtp_ms: i * 33,
+                    keyframe: i == 0,
+                })
+                .expect("queue the burst");
+        }
+
+        let ops = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut session = OrderSession {
+            ops: Arc::clone(&ops),
+            stop: Arc::clone(&stop),
+        };
+        let mut path = SendPath::new(
+            Box::new(Paced::new(ToneCapture::a440())),
+            Box::new(OpusPureEncoder::new(OPUS_RATE, 1, encode_config()).expect("an Opus encoder")),
+            Box::new(NoCanceller),
+            MicPolicy::new(),
+        )
+        .expect("a send path over the synthetic tone");
+        let mut state = SendState::new();
+        let mut tell = |_muted: bool| {};
+
+        for _ in 0..40 {
+            let _ = send_pass(
+                &mut path,
+                &mut session,
+                &cmd_rx,
+                &ref_rx,
+                Some(&vid_rx),
+                &output_delay,
+                &mic,
+                &ev_tx,
+                &mut tell,
+                &mut state,
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        stop.store(true, Ordering::Release);
+
+        let ops = ops.lock().expect("ops").clone();
+        let mut pass_ops: Vec<Vec<&'static str>> = vec![Vec::new()];
+        for op in ops {
+            if op == "serve" {
+                pass_ops.push(Vec::new());
+            } else {
+                pass_ops.last_mut().expect("a pass").push(op);
+            }
+        }
+
+        let mut max_video = 0usize;
+        for (i, pass) in pass_ops.iter().enumerate() {
+            let video = pass.iter().filter(|o| **o == "video").count();
+            assert!(
+                video <= VIDEO_AUS_PER_PASS,
+                "pass {i} wrote {video} access units, more than the bound {VIDEO_AUS_PER_PASS}"
+            );
+            max_video = max_video.max(video);
+        }
+        assert!(
+            max_video > 0,
+            "the video queue was never drained, so the bound proved nothing"
+        );
     }
 }

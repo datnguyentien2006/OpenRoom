@@ -39,6 +39,11 @@ export type AudioStats = {
     totalAudioEnergy: number;
     totalSamplesReceived: number;
     concealedSamples: number;
+    silentConcealedSamples: number;
+    concealmentEvents: number;
+    packetsLost: number;
+    insertedSamplesForDeceleration: number;
+    removedSamplesForAcceleration: number;
     audioLevel: number | null;
     ssrc: number | null;
     jitterBufferDelay: number;

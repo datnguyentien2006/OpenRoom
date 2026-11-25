@@ -31,8 +31,15 @@ declare global {
           totalAudioEnergy: number;
           totalSamplesReceived: number;
           concealedSamples: number;
+          silentConcealedSamples: number;
+          concealmentEvents: number;
+          packetsLost: number;
+          insertedSamplesForDeceleration: number;
+          removedSamplesForAcceleration: number;
           audioLevel: number | null;
           ssrc: number | null;
+          jitterBufferDelay: number;
+          jitterBufferEmittedCount: number;
         }>;
         elements: Array<{
           id: string;
@@ -116,7 +123,22 @@ export function installHook(): void {
           bytesReceived: number;
           totalAudioEnergy: number;
           totalSamplesReceived: number;
+          // The concealment evidence: a jitter-buffer gap the receiver papered
+          // over is what the operator hears as crackle. `concealedSamples`
+          // counts the samples fabricated, `silentConcealedSamples` the subset
+          // that were silence (no energy), and `concealmentEvents` the number of
+          // gaps, so a click-fest shows as many events, not one long one.
           concealedSamples: number;
+          silentConcealedSamples: number;
+          concealmentEvents: number;
+          // Packets never received on this stream — a loss the jitter buffer
+          // could not hide.
+          packetsLost: number;
+          // Playout-rate corrections toward the buffer target: the receiver
+          // speeding samples up or slowing them down to rebuild depth, each an
+          // audible micro-glitch that loss does not account for.
+          insertedSamplesForDeceleration: number;
+          removedSamplesForAcceleration: number;
           audioLevel: number | null;
           ssrc: number | null;
           // Chrome's playout jitter buffer: total seconds spent buffered and the
@@ -161,6 +183,11 @@ export function installHook(): void {
             totalAudioEnergy: report.totalAudioEnergy ?? 0,
             totalSamplesReceived: report.totalSamplesReceived ?? 0,
             concealedSamples: report.concealedSamples ?? 0,
+            silentConcealedSamples: report.silentConcealedSamples ?? 0,
+            concealmentEvents: report.concealmentEvents ?? 0,
+            packetsLost: report.packetsLost ?? 0,
+            insertedSamplesForDeceleration: report.insertedSamplesForDeceleration ?? 0,
+            removedSamplesForAcceleration: report.removedSamplesForAcceleration ?? 0,
             audioLevel: report.audioLevel ?? null,
             ssrc: report.ssrc ?? null,
             jitterBufferDelay: report.jitterBufferDelay ?? 0,
