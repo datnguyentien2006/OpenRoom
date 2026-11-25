@@ -216,18 +216,27 @@ impl SendPath {
         self
     }
 
-    /// Set the device-layer delay reported at open, in frames (capture callback
-    /// plus output buffer). It is the starting alignment for an opt-in canceller
-    /// and the number the live estimate is logged against; the shipped
-    /// [`crate::aec::NoCanceller`] ignores both.
-    pub fn with_device_delay(mut self, frames: usize) -> Self {
+    /// Set the device-layer delay in frames (capture callback plus output
+    /// buffer). The call site refreshes it every send pass from the live device
+    /// counters: at open neither stream has run a callback, so the value there is
+    /// always `0` — a one-shot read at open is the bug that logged
+    /// `aec_dev_delay_ms=0.0` beside a non-zero `dev_delay_ms`.
+    pub fn set_device_delay(&mut self, frames: usize) {
         self.device_delay_frames = frames.min(48_000);
+    }
+
+    /// Set the initial device-layer delay. Kept for the open path, where the
+    /// value may already be known; [`set_device_delay`](Self::set_device_delay)
+    /// is what keeps it true while the meeting runs.
+    pub fn with_device_delay(mut self, frames: usize) -> Self {
+        self.set_device_delay(frames);
         self
     }
 
-    /// The device-layer delay in milliseconds, from the value given to
-    /// [`with_device_delay`]. `0` when the call site had none (a synthetic
-    /// capture, or a backend that reports no timestamps).
+    /// The device-layer delay in milliseconds, as last refreshed by
+    /// [`set_device_delay`](Self::set_device_delay). `0` only when the device
+    /// reports no timestamps (a synthetic capture); a WSLg/Pulse capture reports
+    /// tens of milliseconds.
     pub fn device_delay_ms(&self) -> f64 {
         self.device_delay_frames as f64 / f64::from(OPUS_RATE) * 1000.0
     }

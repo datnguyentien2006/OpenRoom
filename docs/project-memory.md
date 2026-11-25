@@ -36,12 +36,13 @@
 ## 3. MÔI TRƯỜNG THỰC THI & RÀNG BUỘC WINDOWS (CRITICAL INVARIANTS)
 
 1. **Smart App Control (SAC) trên Windows 11**:
-   - Windows 11 kích hoạt Smart App Control chặn thực thi các file binary `.exe` mới build chưa có chữ ký số uy tín (Event ID 4551).
-   - **Quy tắc bất biến**: KHÔNG BAO GIỜ đề xuất hoặc tìm cách tắt Smart App Control trên máy của người dùng (tắt SAC sẽ không bật lại được nếu không cài lại Windows).
+   - **CẬP NHẬT 2026-11-25**: SAC đã **TẮT** trên máy Windows này (người dùng tự thực hiện). Binary `.exe` native build tại chỗ, chưa ký, **không còn bị SAC chặn** — đây là điều kiện để bring-up `zoom-desktop.exe`.
+   - Lịch sử: SAC từng chặn thực thi binary `.exe` mới build chưa có chữ ký số uy tín (Event ID 4551).
+   - **Quy tắc bất biến (vẫn giữ)**: KHÔNG BAO GIỜ tự đề xuất hoặc tìm cách tắt SAC trên máy người dùng. Lần tắt này do người dùng thực hiện và ra lệnh ghi lại; tắt SAC không bật lại được nếu không cài lại Windows.
 2. **Môi trường Build & Test: WSL2**:
    - WSL2 là môi trường build/test chính cho Rust. `CARGO_TARGET_DIR` đặt trên Linux filesystem để tối ưu tốc độ I/O.
-   - Windows chỉ đóng vai trò chạy trình duyệt client, Playwright, và đóng gói.
-   - Toolchain MSVC (`x86_64-pc-windows-msvc`) được **hoãn đến Phase 5** (khi đóng gói desktop).
+   - Windows đóng vai trò chạy trình duyệt client, Playwright, và đóng gói; **mục tiêu sản phẩm là desktop 100% Rust trên Windows + Linux**.
+   - Toolchain MSVC (`x86_64-pc-windows-msvc`) đang được chuẩn bị trên host Windows (2026-11-25) cho bring-up native; WSL2 vẫn là nơi build/test cho tới khi đó.
 3. **Mạng WSL2 & Local TLS (mkcert)**:
    - WebRTC `getUserMedia` bắt buộc phải chạy trong **Secure Context** (HTTPS hoặc `localhost`).
    - Sử dụng `mkcert` cấp chứng chỉ TLS cục bộ cho máy dev. Khóa bí mật `rootCA-key.pem` tuyệt đối không đưa vào repo git.

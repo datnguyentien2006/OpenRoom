@@ -429,7 +429,7 @@ if ($Repeat -gt 0 -and (Test-Path $report)) {
     $distinct = $script:titles.Count
     $expect = $distinct * $Repeat
     $verdict = if ($script:tot -eq $expect -and $reportRepeat -eq $Repeat) { "OK" } else { "MISMATCH" }
-    Write-Host ("repeat:    -Repeat {0} (--repeat-each {0}, report says {1}) -> {2} distinct spec(s) x {0} = {3} runs expected; report holds {4} [{5}]" -f $Repeat, $reportRepeat, $distinct, $expect, $script:tot, $verdict)
+    Write-Host ("repeat:    -Repeat {0} (--repeat-each {0}, report says {1}) -> {2} distinct test(s) x {0} = {3} runs expected; report holds {4} [{5}]" -f $Repeat, $reportRepeat, $distinct, $expect, $script:tot, $verdict)
     Write-Host ("tests:     total={0} passed={1} failed={2} skipped={3}  ({4} per repeat)" -f $script:tot, $script:pass, $script:fail, $script:skip, ($script:tot / [Math]::Max($Repeat, 1)))
     # A flattened `--repeat-each` must not pass as a bare count: it fails the run.
     if ($verdict -ne "OK" -and $code -eq 0) { $code = 1 }

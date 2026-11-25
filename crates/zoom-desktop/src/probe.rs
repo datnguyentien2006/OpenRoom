@@ -390,6 +390,7 @@ fn media_json(stats: &Stats) -> serde_json::Value {
             // filled it, an underrun is the held jitter delay being too small.
             "device_underruns": stats.device_underruns,
             "device_errors": stats.device_errors,
+            "device_recoveries": stats.device_recoveries,
             "device_dropped_frames": stats.device_dropped_frames,
             "pacer": {
                 "blocks": stats.pacer.blocks,
@@ -873,6 +874,7 @@ mod tests {
             device_queued_frames: 1_920,
             device_underruns: 7,
             device_errors: 2,
+            device_recoveries: 5,
             device_dropped_frames: 0,
             budget_cores: 1.0,
             load_cores: 0.5,
@@ -897,6 +899,7 @@ mod tests {
         assert_eq!(j["audio"]["device_queued_frames"], 1_920);
         assert_eq!(j["audio"]["device_underruns"], 7);
         assert_eq!(j["audio"]["device_errors"], 2);
+        assert_eq!(j["audio"]["device_recoveries"], 5);
         assert_eq!(j["audio"]["device_dropped_frames"], 0);
         assert_eq!(j["audio"]["pacer"]["blocks"], 50);
         assert_eq!(j["decode"]["hardware_share"], 0.0);

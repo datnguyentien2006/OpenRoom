@@ -37,7 +37,10 @@
     e2e plain, `-Audio -Repeat 3`, `-Drill -Repeat 3`, `-Tls -Repeat 3`,
     `-Native`, `-Parity` and `-Audit`. Every browser step runs its Playwright
     JSON report through `scripts/skip-classify.py`; a `venue-missing` skip fails
-    the step unless `-AllowSkippedBrowser` records the override.
+    the step unless `-AllowSkippedBrowser` records the override. The three
+    `-Repeat 3` steps also pin the number of distinct tests they exercise
+    (`expectTests`), so a test that silently drops out fails the step even
+    though `N x 3` still divides evenly.
     `-InjectVenueSkip <spec>` injects a synthetic venue-missing skip (the
     classifier's negative control); `-UpdateDocs` writes the audit/parity
     artefacts into the tracked docs/ui/ instead of a git-ignored directory;
@@ -159,9 +162,9 @@ if ($Full) {
         @{ name = "build-release"; cmd = "cargo build --release -p zoomd -p zoom-desktop --features zoom-desktop/audio-device"; env = "" },
         @{ name = "binary-sha";    cmd = "bash scripts/binary-sha.sh";                     env = "" },
         @{ name = "e2e-plain";  win = $true; file = "scripts/e2e.ps1"; args = @() },
-        @{ name = "e2e-audio";  win = $true; file = "scripts/e2e.ps1"; args = @("-Audio", "-Repeat", "3") },
-        @{ name = "e2e-drill";  win = $true; file = "scripts/e2e.ps1"; args = @("-Drill", "-Repeat", "3") },
-        @{ name = "e2e-tls";    win = $true; file = "scripts/e2e.ps1"; args = @("-Tls", "-Repeat", "3") },
+        @{ name = "e2e-audio";  win = $true; file = "scripts/e2e.ps1"; args = @("-Audio", "-Repeat", "3"); expectTests = 1 },
+        @{ name = "e2e-drill";  win = $true; file = "scripts/e2e.ps1"; args = @("-Drill", "-Repeat", "3"); expectTests = 1 },
+        @{ name = "e2e-tls";    win = $true; file = "scripts/e2e.ps1"; args = @("-Tls", "-Repeat", "3"); expectTests = 2 },
         @{ name = "e2e-native"; win = $true; file = "scripts/e2e.ps1"; args = @("-Native") },
         @{ name = "e2e-parity"; win = $true; file = "scripts/e2e.ps1"; args = @("-Parity") },
         @{ name = "e2e-audit";  win = $true; file = "scripts/e2e.ps1"; args = @("-Audit") }
@@ -253,6 +256,26 @@ foreach ($step in $steps) {
     $rc = $LASTEXITCODE
     $ms = [int]((Get-Date) - $t0).TotalMilliseconds
 
+    # Spec-count guard for the repeat gates: `-Repeat 3` multiplies each
+    # *distinct* test, so a test that silently disappears still divides evenly
+    # (`1 x 3 = 3 [OK]`). Pin the number the step is expected to exercise, and
+    # fail the step if the receipt reports fewer. A new test only raises the
+    # count and passes.
+    $specGuard = ""
+    if ($step.expectTests) {
+        $repeatLine = @($output | Where-Object { $_ -match '^\s*repeat:' } | Select-Object -Last 1)
+        $found = 0
+        if ($repeatLine -and $repeatLine[0] -match '>\s*(\d+)\s+distinct') { $found = [int]$Matches[1] }
+        $want = [int]$step.expectTests
+        $specGuard = "specs:     expected $want distinct test(s), receipt says $found"
+        if ($found -lt $want) {
+            $specGuard += " [DROPPED]"
+            $rc = 1
+        } else {
+            $specGuard += " [OK]"
+        }
+    }
+
     Add "---- $name ----"
     if ($step.win) {
         Add "command:   $cmd   (on Windows, cwd $root)"
@@ -261,6 +284,7 @@ foreach ($step in $steps) {
     }
     Add "rc:        $rc"
     Add "duration:  $($ms) ms"
+    if ($specGuard) { Add $specGuard }
 
     if ($name -like "test-*") {
         # Counts are summed across the binaries; the detail lines are the

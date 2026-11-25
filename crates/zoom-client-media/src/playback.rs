@@ -65,12 +65,21 @@ pub trait Playback {
         0
     }
 
-    /// Errors the backend itself reported — ALSA x-runs and the like, the
+    /// Errors the backend itself reported — ALSA faults and the like, the
     /// device's own account of a fault below this crate. Zero on a sink with no
     /// backend. Not the same as [`underruns`](Self::underruns): a backend can
     /// x-run without the ring having starved, and the ring can starve on a
-    /// backend that never reports one.
+    /// backend that never reports one. Recovered xruns are
+    /// [`recovered_xruns`](Self::recovered_xruns), not errors.
     fn errors(&self) -> u64 {
+        0
+    }
+
+    /// Backend xruns the backend recovered from on its own (cpal's ALSA host
+    /// `prepare()`s and resumes the stream). Kept out of
+    /// [`errors`](Self::errors) so a clean run's report does not count a
+    /// recovered xrun as a fault.
+    fn recovered_xruns(&self) -> u64 {
         0
     }
 }
