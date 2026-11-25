@@ -303,6 +303,23 @@ fn pli_enabled() -> bool {
     )
 }
 
+/// Whether the video send's encode-cost governor may shed the high layer, from
+/// `ZR_VIDEO_GOVERNOR`.
+///
+/// On by default. `ZR_VIDEO_GOVERNOR=off` encodes both layers on every frame
+/// regardless of cost, for a measurement run that wants the full encode cost of
+/// the two layers on every frame rather than of whatever shape the governor
+/// settled on.
+fn governor_enabled() -> bool {
+    !matches!(
+        std::env::var("ZR_VIDEO_GOVERNOR")
+            .ok()
+            .as_deref()
+            .map(str::trim),
+        Some("off" | "none" | "0")
+    )
+}
+
 /// The Opus framing this process sends, from `ZR_OPUS_FRAME_MS`.
 ///
 /// 20 ms is the product default: one frame is one packet at the rate a real
@@ -1137,6 +1154,7 @@ fn run_inner(
                 reader: c.reader(),
                 pli: Arc::clone(&pli),
                 honour_pli: pli_enabled(),
+                governed: governor_enabled(),
                 tx,
             }) {
                 Ok(v) => {

@@ -41,7 +41,7 @@ use std::time::{Duration, Instant};
 use zoom_client_media::camera_supervisor::{CameraState, FrameReader};
 use zoom_client_media::governor::Stage;
 use zoom_client_media::send::VideoPacket;
-use zoom_client_media::simulcast::{KeyframeDebounce, Layer, Simulcast};
+use zoom_client_media::simulcast::{KeyframeDebounce, Layer, Simulcast, VideoConfig};
 
 /// How many encoded access units may wait for the session thread. Four frames
 /// of two layers: beyond that the session thread is not draining, and a stale
@@ -165,6 +165,13 @@ pub struct VideoSetup {
     /// Whether PLI is honoured. False is the `-Native` negative control: the
     /// mask still accumulates, but no forced keyframe is produced from it.
     pub honour_pli: bool,
+    /// Whether the encode-cost governor may shed the high layer (`ZR_VIDEO_GOVERNOR`).
+    /// False encodes both layers on every frame, which is what the wire-path
+    /// tests need — the shedding is host-dependent, so a loaded host sheds `h`
+    /// for the whole call and a test asserting "both rids" would be measuring
+    /// the host. The shedding itself is unit-tested in `governor.rs` and
+    /// `simulcast.rs`.
+    pub governed: bool,
     /// Where encoded access units go: the session thread's bounded queue.
     pub tx: SyncSender<VideoPacket>,
 }
@@ -230,10 +237,15 @@ fn run(setup: VideoSetup, stop: Arc<AtomicBool>, shared: Arc<Shared>) {
         reader,
         pli,
         honour_pli,
+        governed,
         tx,
     } = setup;
 
-    let mut simulcast = match Simulcast::new(VIDEO_FPS) {
+    let mut simulcast = match if governed {
+        Simulcast::new(VIDEO_FPS, VideoConfig::default())
+    } else {
+        Simulcast::ungoverned(VIDEO_FPS, VideoConfig::default())
+    } {
         Ok(s) => s,
         Err(e) => {
             tracing::warn!(error = %e, "video: cannot build the H.264 encoders; sending no video");
@@ -310,14 +322,19 @@ fn run(setup: VideoSetup, stop: Arc<AtomicBool>, shared: Arc<Shared>) {
             && generation != last_generation
         {
             last_generation = generation;
+            // The layers *this* frame was asked to force, so a keyframe can be
+            // attributed to the request that caused it and not to the periodic
+            // IDR that happens to share the frame.
+            let forced_now = force;
             let encoded = simulcast.encode(&frame, force);
 
-            // Only a layer that actually produced an access unit has had its
-            // request honoured; keep the rest pending for the next frame (the
-            // governor may have shed `h` for now).
+            // Only a layer that actually produced a forced access unit has had
+            // its request honoured; keep the rest pending for the next frame
+            // (the governor may have shed `h` for now).
             for send in &encoded {
                 force &= !send.layer.bit();
                 if send.encoded.keyframe
+                    && forced_now & send.layer.bit() != 0
                     && let Some(at) = pending_pli[send.layer.index()].take()
                 {
                     let us = at.elapsed().as_micros() as u64;
@@ -498,6 +515,7 @@ mod tests {
             reader: cam.reader(),
             pli: Arc::clone(&pli),
             honour_pli: true,
+            governed: false,
             tx,
         })
         .expect("video thread");
@@ -539,6 +557,7 @@ mod tests {
             reader: cam.reader(),
             pli: Arc::clone(&pli),
             honour_pli: true,
+            governed: false,
             tx,
         })
         .expect("video thread");
@@ -593,6 +612,7 @@ mod tests {
             reader: cam.reader(),
             pli: Arc::clone(&pli),
             honour_pli: true,
+            governed: false,
             tx,
         })
         .expect("video thread");
@@ -650,13 +670,36 @@ mod tests {
             pli: Arc::clone(&pli),
             // The `-Native` negative control: PLI arrives, nothing is forced.
             honour_pli: false,
+            governed: false,
             tx,
         })
         .expect("video thread");
 
+        // Let the stream *start* first: both layers open on an IDR, and that
+        // opening pair must be out of the window before it is asserted on. What
+        // follows is the two-second intra cadence, and the window below is well
+        // inside it.
         let mut packets = Vec::new();
-        thread::sleep(Duration::from_millis(400));
+        assert!(
+            wait_until(Duration::from_secs(2), || {
+                drain(&rx, &mut packets);
+                packets.iter().any(|p| p.layer == Layer::Q)
+                    && packets.iter().any(|p| p.layer == Layer::H)
+            }),
+            "the stream never opened"
+        );
+        packets.clear();
+        thread::sleep(Duration::from_millis(100));
         drain(&rx, &mut packets);
+        assert!(
+            packets.iter().all(|p| !p.keyframe),
+            "a keyframe appeared with no request: {:?}",
+            packets
+                .iter()
+                .filter(|p| p.keyframe)
+                .map(|p| (p.layer, p.rtp_ms))
+                .collect::<Vec<_>>()
+        );
         packets.clear();
 
         pli.fetch_or(Layer::Q.bit() | Layer::H.bit(), Ordering::AcqRel);
@@ -667,7 +710,12 @@ mod tests {
         }
         assert!(
             packets.iter().all(|p| !p.keyframe),
-            "the negative control forced a keyframe"
+            "the negative control forced a keyframe: {:?}",
+            packets
+                .iter()
+                .filter(|p| p.keyframe)
+                .map(|p| (p.layer, p.rtp_ms))
+                .collect::<Vec<_>>()
         );
         assert_eq!(video.stats().pli_keyframes, 0);
         assert_eq!(video.stats().pli_requests, 0, "the mask was not drained");

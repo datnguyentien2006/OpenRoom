@@ -218,7 +218,10 @@ work was applied on this machine, its automated mirrored/LAN/TLS gates are
    drained *after* the microphone's frame each pass — audio never waits behind an
    encode. `-Native` proves it end to end in real Chrome (video decode, the
    `q`<->`h` switch on a keyframe, camera-off isolation), with `ZR_VIDEO=off` /
-   `ZR_PLI=off` negative controls. Evidence: [`status-ledger.md`](status-ledger.md)
+   `ZR_PLI=off` negative controls. The IDR cadence is pinned to the stream start,
+   a two-second intra period and PLI (`scene_change_detect` off, so no unsolicited
+   IDR can be read as a PLI answer), and `ZR_VIDEO_GOVERNOR=off` runs the send
+   ungoverned for a full-cost measurement. Evidence: [`status-ledger.md`](status-ledger.md)
    §"Step 4 — video simulcast…". The Windows native bring-up is prepped but **not
    started** (Item 3: MSVC toolchain installed and smoke-checked; `system-changes.md`
    rows 15-18). The operator's manual check — video visible in Chrome, camera

@@ -93,8 +93,19 @@ impl OpenH264Encoder {
     ///
     /// The profile is Baseline: every WebRTC receiver decodes it, and the
     /// product's two layers are small enough that Main/High buy nothing.
-    /// `intra_frame_period` is two seconds, a recovery point that does not lean
-    /// on PLI alone; a PLI still forces an earlier IDR.
+    ///
+    /// The IDR cadence is the stream start, every two seconds
+    /// (`intra_frame_period`), and a PLI. On that floor a receiver that never
+    /// asks still recovers, and a PLI is forceable from the next picture on.
+    ///
+    /// `scene_change_detect` is **off**, against OpenH264's default. Its
+    /// detector adds IDRs whenever the picture changes a lot — the synthetic
+    /// counter trips it every ~40 frames — and an unsolicited IDR is wrong here
+    /// three times over: it is a bitrate spike the governor's per-frame cost
+    /// model does not know about; it is a keyframe the PLI accounting cannot
+    /// attribute; and it makes "the keyframe after a PLI" prove nothing. The
+    /// two-second floor plus PLI bound recovery without it, and the rate
+    /// controller re-tunes within a few frames of a real scene cut.
     pub fn new(width: u32, height: u32, fps: u32, bitrate_bps: u32) -> Result<Self, EncodeError> {
         if width == 0 || height == 0 || !width.is_multiple_of(2) || !height.is_multiple_of(2) {
             return Err(EncodeError::Shape(format!(
@@ -109,6 +120,7 @@ impl OpenH264Encoder {
             .profile(Profile::Baseline)
             .complexity(Complexity::Low)
             .intra_frame_period(IntraFramePeriod::from_num_frames(fps.max(1) * 2))
+            .scene_change_detect(false)
             .num_threads(1);
         let inner = H264::with_api_config(OpenH264API::from_source(), config)
             .map_err(|e| EncodeError::Unavailable(e.to_string()))?;
@@ -223,6 +235,27 @@ mod tests {
         let lo = *decoded.y.iter().min().unwrap();
         let hi = *decoded.y.iter().max().unwrap();
         assert!(hi > lo + 20, "the decoded picture is flat: {lo}..{hi}");
+    }
+
+    /// An animated source is exactly what trips a scene-cut detector, so this
+    /// pins the cadence on the content that would otherwise add IDRs.
+    #[test]
+    fn the_idr_cadence_is_the_stream_start_and_two_seconds() {
+        use crate::synthetic_send::CounterSource;
+        let src = CounterSource::new(320, 180, 30, 0x5eed);
+        let mut enc = OpenH264Encoder::new(320, 180, 30, 180_000).expect("encoder");
+        let mut keyframes = Vec::new();
+        for i in 0..120u64 {
+            let frame = src.frame_at(i);
+            if let Some(out) = enc.encode(&frame, false).expect("encode")
+                && out.keyframe
+            {
+                keyframes.push(i);
+            }
+        }
+        // 30 fps and a two-second intra period: the opening IDR, then one at
+        // frame 60 and 120 — and nothing in between, whatever the picture does.
+        assert_eq!(keyframes, vec![0, 60], "IDRs at frames {keyframes:?}");
     }
 
     #[test]

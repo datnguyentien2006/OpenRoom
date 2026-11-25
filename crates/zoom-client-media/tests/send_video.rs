@@ -19,7 +19,7 @@ use std::future::Future;
 use std::net::UdpSocket;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::task::{Context, Poll, Wake, Waker};
+use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
 use zoom_client_media::capture::Capture;
@@ -27,7 +27,7 @@ use zoom_client_media::decode::{OpenH264, VideoDecoder};
 use zoom_client_media::frame::YuvFrame;
 use zoom_client_media::publish::Sender;
 use zoom_client_media::session::{Event, Kind, Signaller, Subscriber};
-use zoom_client_media::simulcast::{KeyframeDebounce, Simulcast};
+use zoom_client_media::simulcast::{KeyframeDebounce, Simulcast, VideoConfig};
 use zoom_client_media::synthetic_send::CounterSource;
 use zoom_media::sfu::{Layer as SfuLayer, SdpOffer};
 use zoom_media::{Config, MediaHandle, Role};
@@ -84,12 +84,7 @@ impl Signaller for Direct {
 /// `MediaHandle::force_layer`, which awaits a oneshot the media thread completes;
 /// a no-op waker plus a short sleep is enough and keeps this test off tokio.
 fn block_on<F: Future>(future: F) -> F::Output {
-    struct Noop;
-    impl Wake for Noop {
-        fn wake(self: Arc<Self>) {}
-    }
-    let waker = Waker::from(Arc::new(Noop));
-    let mut cx = Context::from_waker(&waker);
+    let mut cx = Context::from_waker(Waker::noop());
     let mut future = Box::pin(future);
     loop {
         if let Poll::Ready(out) = future.as_mut().poll(&mut cx) {
@@ -141,7 +136,13 @@ struct Pump {
 impl Pump {
     fn new(pli: Arc<AtomicU64>) -> Self {
         Self {
-            simulcast: Simulcast::new(30).expect("simulcast"),
+            // Ungoverned: this test's subject is the wire (RTP with a rid, the
+            // SFU's layer gate, a PLI-driven keyframe). The encode-cost
+            // governor is host-dependent — a debug build's `q` cost sits in its
+            // dead band, so a shed `h` never comes back and the switch below
+            // would never see an `h` keyframe — and the governor has its own
+            // unit tests in `governor.rs`.
+            simulcast: Simulcast::ungoverned(30, VideoConfig::default()).expect("simulcast"),
             debounce: KeyframeDebounce::new(),
             source: CounterSource::new(640, 360, 30, 0x5eed),
             pli,
@@ -306,11 +307,22 @@ fn a_native_publisher_sends_two_simulcast_layers_and_the_subscriber_decodes_both
         }
     }
     let switch = switched_at.unwrap_or_else(|| {
+        let s = handle.stats();
         panic!(
-            "no 640x360 `h` picture after the switch; saw {:?}",
+            "no 640x360 `h` picture after the switch; saw {:?}; \
+             governor={:?} skipped={} plis={} sfu(kf_req={} switches={} \
+             other_layer={} stalled={} no_rid={})",
             high.iter()
                 .map(|s| (s.rid.clone(), s.width, s.height))
-                .collect::<Vec<_>>()
+                .collect::<Vec<_>>(),
+            pump.simulcast.stage(),
+            pump.simulcast.skipped(),
+            sender.stats().video_keyframe_requests,
+            s.keyframe_requests,
+            s.switches_total,
+            s.skips.other_layer,
+            s.skips.stalled,
+            s.skips.no_rid,
         )
     });
     assert!(
