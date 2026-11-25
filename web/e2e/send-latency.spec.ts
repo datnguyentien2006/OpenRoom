@@ -75,11 +75,33 @@ function wsl(cmd: string, timeout = 120_000): { code: number | null; out: string
 /** The measurement knobs, as `KEY='value'` prefixes for the client's command. */
 function clientEnv(): string {
   const parts: string[] = [];
-  for (const key of ["ZR_CAPTURE_PERIOD_MS", "PULSE_LATENCY_MSEC", "ZR_OPUS_FRAME_MS"]) {
+  // `ZR_CAMERA`/`ZR_VIDEO` join the knobs so a run can put video simulcast under
+  // the same audio measurement: with `ZR_CAMERA=synthetic` the client publishes
+  // both planes, and the receipt then proves audio does not regress under video.
+  for (const key of [
+    "ZR_CAPTURE_PERIOD_MS",
+    "PULSE_LATENCY_MSEC",
+    "ZR_OPUS_FRAME_MS",
+    "ZR_CAMERA",
+    "ZR_VIDEO",
+  ]) {
     const value = process.env[key];
     if (value) parts.push(`${key}='${value}'`);
   }
   return parts.length ? parts.join(" ") + " " : "";
+}
+
+/** The client process's CPU ticks (utime+stime) and RSS, read from /proc. */
+function procStats(): { ticks: number; rssKb: number } {
+  const pid = wsl(`pgrep -f 'release/zoom-desktop' | head -1`).out.trim();
+  if (!pid) return { ticks: Number.NaN, rssKb: Number.NaN };
+  const stat = wsl(`cat /proc/${pid}/stat 2>/dev/null`).out.trim();
+  const status = wsl(`grep VmRSS /proc/${pid}/status 2>/dev/null`).out.trim();
+  // Fields after the `(comm)` token: state is index 0, so utime/stime are 11/12.
+  const rest = stat.slice(stat.lastIndexOf(")") + 1).trim().split(/\s+/);
+  const ticks = Number(rest[11]) + Number(rest[12]);
+  const rssKb = Number(/VmRSS:\s+(\d+)/.exec(status)?.[1] ?? Number.NaN);
+  return { ticks, rssKb };
 }
 
 type Jb = { delay: number; emitted: number };
@@ -167,6 +189,17 @@ test("the send path's hops: capture queue, frame age, SFU residence and Chrome p
     ).out.trim();
     const source = wsl(`pactl list sources 2>/dev/null | grep -A 12 'Name: RDPSource' | grep -E 'Name:|Sample Spec|Latency'`).out.trim();
 
+    // Step 4: the video encoder's own once-a-10-s line (absent unless a camera
+    // source is set) and the client process's CPU/RSS. With
+    // `ZR_CAMERA=synthetic` the two planes are live together, so the audio line
+    // above and these numbers are the audio-under-video-load evidence.
+    const video = wsl(`grep 'video send' ${CLIENT_LOG} | grep 'q_encode_ms_avg' | tail -1`).out.trim();
+    const cpu0 = procStats();
+    await sleep(10_000);
+    const cpu1 = procStats();
+    const deltaTicks = cpu1.ticks - cpu0.ticks;
+    const cores = Number.isFinite(deltaTicks) ? deltaTicks / 100 / 10 : Number.NaN;
+
     const malformed = !send.includes("period_ms=");
     const receipt = [
       `send-path latency: label=${LABEL} room=${room} window=${WINDOW_S}s`,
@@ -174,6 +207,13 @@ test("the send path's hops: capture queue, frame age, SFU residence and Chrome p
       "",
       "--- hop (ii)+(iii): the client's own once-a-minute audio send line ---",
       send || "(missing: the client did not reach its 60 s log line)",
+      "",
+      "--- step 4: the video encoder's line (present only with a camera source) ---",
+      video || "(no video: set ZR_CAMERA=synthetic to measure audio under video load)",
+      "",
+      "--- step 4: the client process while audio+video are live ---",
+      `cores=${Number.isFinite(cores) ? cores.toFixed(3) : "n/a"} (10 s /proc sample)  ` +
+        `VmRSS=${Number.isFinite(cpu1.rssKb) ? (cpu1.rssKb / 1024).toFixed(1) : "n/a"} MiB`,
       "",
       "--- hop (iv): the SFU's own residence (udp receive -> send turn) ---",
       residence || "(missing: no once-a-minute residence line in the zoomd log)",

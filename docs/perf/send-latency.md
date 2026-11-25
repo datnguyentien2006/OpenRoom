@@ -184,6 +184,52 @@ delay on this WSLg source (it has no `InputCallbackInfo` timestamp to give), whi
 the estimator tracks ~183 ms of play-to-capture, which is that unmeasured WSLg
 capture leg plus the speaker buffer, not a number the product invents.
 
+### Under video load (Step 4)
+
+The Step 4 question is not "how fast is video" but "does video make audio worse".
+One run with `ZR_CAMERA=synthetic`, so the client publishes both simulcast layers
+and the microphone at once (`-SendLatency`, label `under-video`):
+
+| quantity | value |
+|---|---:|
+| (ii) backend capture-to-callback, p50/p95 | 27.0 / 38.5 ms |
+| (ii) capture ring backlog avg/max | 8.5 / 33 ms |
+| (iii) frame age avg (max) | 20.9 (43.2) ms |
+| (iii) Opus encode | 0.32 ms |
+| (iv) SFU audio residence p50/p95 | 0.052 / 0.187 ms |
+| (v) Chrome playout jitter buffer | 38.1 ms |
+| **sum of the measured hops** | **≈ 95 ms** |
+| `capture_overrun` / `rtp_dropped` / `encode_errors` | **0 / 0 / 0** |
+
+Audio does not regress under video: the summed hops land inside the no-video
+band (99–108 ms of summed hops across the four after-L2b runs; 95–126 across the
+thread-split runs, whose Chrome term is the noisy one), and the three audio
+counters that a stalled send path would move are all **0**. The video encoder's
+own once-a-10-s line, from the same run:
+
+| quantity | value |
+|---|---:|
+| `q` 320x180 encode, avg (last) | 1.82 (0.82) ms |
+| `h` 640x360 encode, avg (last) | 4.13 (2.08) ms |
+| frame budget at 30 fps | 33.33 ms |
+| governor | `full`, EMA 4.89 ms, 0 demotions, 0 promotions |
+| `encode_errors` / `governor_skips` / `queue_dropped` | 0 / 0 / 28 |
+| client process while audio+video are live | **2.455 cores**, VmRSS **224.9 MiB** (10 s `/proc` sample) |
+| `aec_dev_delay_ms` / `aec_est_delay_ms` | 480.3 / 196.8 ms |
+
+Two numbers to read plainly. `queue_dropped=28` is the bounded video queue doing
+its job — a stale video frame is dropped rather than queued in front of audio, and
+the far side asks for a keyframe. The run's `pli_to_keyframe_ms_max=1610.7` is the
+**startup** PLI (the Chrome receiver joins, the SFU asks for a keyframe, the
+publisher's first picture is still opening): the steady-state bound is the
+`-Native` layer-switch case (`pli_keyframes` grows, request→IDR < 2000 ms) and the
+`video.rs` unit test (< 1000 ms), not this first-picture outlier. `aec_dev_delay_ms`
+is now non-zero (480.3 ms) because the F2 fix recomputes the device delay every
+tick from the live capture + output delay; the earlier 0.0 ms was the
+open-time snapshot.
+
+Raw: `docs/perf/raw/send-latency-under-video-2026-11-25T04-37-04-837Z.txt`.
+
 ## The PulseAudio knob (`PULSE_LATENCY_MSEC`) and the capture period
 
 The directive asked for the `PULSE_LATENCY_MSEC` before/after and its
