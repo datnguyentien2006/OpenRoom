@@ -117,6 +117,7 @@ fn tone(seconds: f64) -> i32 {
     );
     let mut phase = 0.0f64;
     let mut peak_frames = 0usize;
+    let mut peak_delay_ms = 0.0f64;
     let start = Instant::now();
     while start.elapsed().as_secs_f64() < seconds {
         let need = target.saturating_sub(out.queued_frames() as usize);
@@ -126,12 +127,18 @@ fn tone(seconds: f64) -> i32 {
             out.write(&block);
         }
         peak_frames = peak_frames.max(out.queued_frames() as usize);
+        peak_delay_ms = peak_delay_ms.max(out.output_delay_us() as f64 / 1000.0);
         std::thread::sleep(Duration::from_millis(TICK_MS));
     }
     println!(
-        "tone done: device underruns {}, backend errors {}, peak buffer {:.1} ms ({} frames), queued after {} frames",
+        "tone done: device underruns {}, backend errors {}, recovered xruns {}, stalls {}, \
+output delay {:.1} ms (peak {:.1} ms), peak buffer {:.1} ms ({} frames), queued after {} frames",
         out.underruns(),
         out.errors(),
+        out.recovered_xruns(),
+        out.backend_stalls(),
+        out.output_delay_us() as f64 / 1000.0,
+        peak_delay_ms,
         peak_frames as f64 / f64::from(rate) * 1000.0,
         peak_frames,
         out.queued_frames()

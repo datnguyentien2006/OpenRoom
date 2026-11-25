@@ -179,10 +179,14 @@ inside the `dev_delay` band above: run 1's 49.0 p50 alone accounts for ~13 ms of
 its 30 ms gap to run 2.
 
 These are also the first receipts to carry `aec_dev_delay_ms` and
-`aec_est_delay_ms` from the F2 wiring: the device layer reports 0.0 ms of its own
-delay on this WSLg source (it has no `InputCallbackInfo` timestamp to give), while
-the estimator tracks ~183 ms of play-to-capture, which is that unmeasured WSLg
-capture leg plus the speaker buffer, not a number the product invents.
+`aec_est_delay_ms` from the F2 wiring. In **these two runs** the device layer
+reported 0.0 ms of its own delay (`aec_dev_delay_ms=0.0`, `aec_est_delay_ms=183.5`):
+the open-time snapshot had no `InputCallbackInfo` timestamp yet, so the device
+half read zero while the estimator tracked ~183 ms of play-to-capture — that
+unmeasured WSLg capture leg plus the speaker buffer. The later under-video run
+(§"Under video load (Step 4)") recomputes the device half every tick and reads the
+non-zero 480.3 ms; the 0.0 here is the old open-time snapshot, not a
+contradiction.
 
 ### Under video load (Step 4)
 
