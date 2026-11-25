@@ -207,6 +207,19 @@ work was applied on this machine, its automated mirrored/LAN/TLS gates are
    minute as `aec_dev_delay_ms` and `aec_est_delay_ms` — passing a settled
    estimate to an opt-in canceller. The shipped default is still `NoCanceller`,
    so no cancellation is applied, and the number is **not** `mouth_to_ear_ms`.
-   The cancelled-package question is settled (no package). **Step 4 is NOT
-   started** (video simulcast q/h, keyframe on PLI, the encode-cost governor
-   measurement) — wait for the operator's "go Step 4".
+   The cancelled-package question is settled (no package).
+6. **Step 4 — video simulcast, keyframe on PLI, the encode-cost governor
+   (done in this pass, 2026-11-25).** A `zr-video-send` thread encodes the
+   camera's frame into two H.264 simulcast layers (`q` 320x180 + `h` 640x360,
+   ADR-0009) with the RIDs the SFU parses, under the encode-cost governor
+   (shed `h`, then halve the rate; recover with hysteresis). An incoming RTCP
+   PLI/FIR is folded into a shared mask the encoder thread reads and rate-limits
+   (300 ms/layer), so the transport never touches a codec. The video queue is
+   drained *after* the microphone's frame each pass — audio never waits behind an
+   encode. `-Native` proves it end to end in real Chrome (video decode, the
+   `q`<->`h` switch on a keyframe, camera-off isolation), with `ZR_VIDEO=off` /
+   `ZR_PLI=off` negative controls. Evidence: [`status-ledger.md`](status-ledger.md)
+   §"Step 4 — video simulcast…". The Windows native bring-up is prepped but **not
+   started** (Item 3: MSVC toolchain installed and smoke-checked; `system-changes.md`
+   rows 15-18). The operator's manual check — video visible in Chrome, camera
+   toggle, clean leave — is the acceptance on top.

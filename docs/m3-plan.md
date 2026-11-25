@@ -314,3 +314,35 @@ land (`5741360` + this pass).
   round's own file output
   lands outside the repo (`ZR_RECORD_DIR=/tmp/zr-ear-send`) and leaves nothing
   running.
+
+## Step 4 status (2026-11-25) — video simulcast, keyframe on PLI, the encode-cost governor
+
+Step 4 of the directive above ("Simulcast encode q (180p) and h (360p) … keyframe
+on PLI (rate-limited); … Measure the encode cost") is **done in the tree**; the
+operator's manual check is the acceptance on top. The full row-by-row evidence is
+in [`status-ledger.md`](status-ledger.md) §"Step 4 — video simulcast…".
+
+- **Codec.** The same **OpenH264** the decoder uses (`openh264` 0.9, OpenH264
+  2.6.0 source, **BSD-2-Clause**, `openh264-sys2`/`cc`); **no new crate, no new
+  `unsafe`** (`docs/desktop-rust-inventory.md` L53/L108). The patent note in
+  ADR-0030 stands: Cisco's grant applies to Cisco's binaries, not a source build.
+- **Layers and budget.** `q` 320x180 and `h` 640x360, one encoder each, scaled
+  nearest-neighbour; `encode.rs`/`scale.rs`/`simulcast.rs`. Measured on this host
+  with a synthetic camera: `q` **1.82 ms**, `h` **4.13 ms** against a 33.33 ms
+  budget, governor `full`; client **2.455 cores / 224.9 MiB** (`docs/perf/raw/
+  send-latency-under-video-2026-11-25T04-37-04-837Z.txt`). That is the *software*
+  encode; the directive's "on lavapipe and on the hardware renderer" CPU rows are
+  the receive side and were measured in the M2 round — this receipt adds the send
+  cost on top.
+- **The governor** is the shared budget the directive asks for: it sheds `h`,
+  then halves the rate, keeping `q` and audio, and recovers with a longer
+  hysteresis (`governor.rs`).
+- **Proved end to end** in real Chrome (`-Native`): frames decoded at the real
+  geometry and not black; the `q`<->`h` switch on a keyframe the publisher
+  produced after the SFU's PLI; camera off stops video while audio stays live
+  (`capture_overrun`/`rtp_dropped` 0) and on resumes. Negative controls
+  `ZR_VIDEO=off` and `ZR_PLI=off` fail the right assertion. The media-level twin
+  (no browser) is `crates/zoom-client-media/tests/send_video.rs`.
+- **Not done here:** the Windows native port (Item 3 only installed and
+  smoke-checked the MSVC toolchain), and the hardware-encoder path — the 2.455
+  cores is the software encoder's cost on this host.
