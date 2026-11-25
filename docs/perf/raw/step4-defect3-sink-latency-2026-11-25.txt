@@ -1,0 +1,79 @@
+# Step 4, Defect 3 — the WSLg output sink's own latency
+
+Host: WSL2 Ubuntu-24.04, WSLg PulseAudio 17.0 (`module-rdp-sink`),
+`PULSE_SERVER=unix:/mnt/wslg/PulseServer`. Producer: the release `audio_device`
+example, one 14 s tone.
+
+Why this file exists: Defect 3's `aec_dev_delay_ms = 791–804 ms` — read by the
+operator's manual check on `55ba0d0` (operator-reported, not re-run here) — is the
+output sink's real buffering, not a miscalculation, and the comment in
+`crates/zoom-client-media/src/device.rs` quotes the sink's latency. The raw
+measurements this session did run are recorded below.
+
+## The live sink's latency during a tone (run by this session)
+
+One 14 s tone in the background, the live sink-input sampled twice:
+
+    ZR_OUTPUT_PERIOD_MS=20 "$BIN" tone 14 &      # release audio_device example
+    pactl list sink-inputs                       # @3 s
+    pactl list sinks                             # @3 s
+    pactl list sink-inputs                       # @8 s
+
+    === sink-input @3 s ===
+    Sink Input #267
+        Sink: 1
+        Sample Specification: float32le 2ch 48000Hz
+        Buffer Latency: 26915 usec
+        Sink Latency: 578692 usec
+        Resample method: ffmpeg
+            media.name = "ALSA Playback"
+            application.name = "ALSA Plug-in [audio_device]"
+
+    === sink @3 s ===
+        State: RUNNING
+        Name: RDPSink
+        Sample Specification: s16le 2ch 44100Hz
+        Latency: 578692 usec, configured 13333 usec
+
+    === sink-input @8 s ===
+        Buffer Latency: 26915 usec
+        Sink Latency: 582301 usec
+
+    === tone (this binary predates the `stalls` field) ===
+    playback: 48000 Hz, 2 ch; buffer target 160 ms; playing 14s of 440 Hz
+    audio device error #1 (non-fatal): ALSA function 'snd_pcm_avail_delay' failed with error 'I/O error (5)'
+    audio thread priority: policy 0 priority 0 (realtime refused with errno 1); the callback runs at the OS default, which is the normal unprivileged outcome
+    tone done: device underruns 2, backend errors 1, recovered xruns 0, output delay 766.3 ms (peak 766.0 ms), peak buffer 160.0 ms (7680 frames), queued after 2560 frames
+
+Reading: the client's own ring holds 26 915 µs while the RDP **sink** buffers
+578 692 µs and re-negotiated to 582 301 µs five seconds later (configured
+13 333 µs). The ~766 ms `output_delay` the client reports is the sink's
+buffering, not the app's ring — which is why `aec_dev_delay_ms` sits near 800 ms
+even though the capture side reads ~25 ms.
+
+## Operator's Step 4 manual check on `55ba0d0` (operator-reported, not re-run here)
+
+    audio device error #1 (non-fatal): ALSA function 'snd_pcm_avail_delay' failed with error 'I/O error (5)'
+    ... errors=260 recovered=1 in minute 1, playback never stopped.
+
+That `errors=260` count is from the operator's manual-check log and is the symptom
+that motivated classifying the `snd_pcm_avail_delay` EIO as a **stall** rather
+than an error; this session did not reproduce the count (the tone above raised
+one).
+
+## Post-fix: the EIO is a stall, not an error (run by this session)
+
+The same release example rebuilt with the classification in place, one 12 s tone:
+
+    $BIN tone 12
+
+    playback: 48000 Hz, 2 ch; buffer target 160 ms; playing 12s of 440 Hz
+    audio device stall #1 (stall): ALSA function 'snd_pcm_avail_delay' failed with error 'I/O error (5)'
+    audio thread priority: policy 0 priority 0 (realtime refused with errno 1); the callback runs at the OS default, which is the normal unprivileged outcome
+    tone done: device underruns 2, backend errors 0, recovered xruns 0, stalls 27, output delay 683.7 ms (peak 683.3 ms), peak buffer 160.0 ms (7680 frames), queued after 2560 frames
+
+`backend errors 0, ... stalls 27`: the 27 position-query EIOs land in `stalls`
+and the fault counter stays at zero — the classification the Defect 3 fix
+implements (unit tests `the_avail_delay_eio_is_a_stall_and_a_real_fault_is_an_error`
+and `only_the_position_query_eio_is_a_stall`). The `output delay 683.7 ms` is the
+same sink buffering measured above.

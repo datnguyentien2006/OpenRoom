@@ -82,6 +82,15 @@ pub trait Playback {
     fn recovered_xruns(&self) -> u64 {
         0
     }
+
+    /// Backend position queries that failed transiently while the stream kept
+    /// running (the pulse ALSA shim's `snd_pcm_avail_delay` EIO on WSLg). Also
+    /// kept out of [`errors`](Self::errors): the sink is re-negotiating, the
+    /// callbacks resume, and nothing was lost. A run reports it separately so
+    /// the event stays visible instead of being silently swallowed.
+    fn backend_stalls(&self) -> u64 {
+        0
+    }
 }
 
 /// One device's input, the mirror of [`Playback`]: the microphone side.

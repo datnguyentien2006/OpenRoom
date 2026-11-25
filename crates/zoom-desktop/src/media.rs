@@ -737,7 +737,7 @@ fn send_worker(
         );
         match step {
             SendStep::Continue => {}
-            SendStep::Log => log_send(&path, &sender),
+            SendStep::Log => log_send(&path, &sender, &output_delay),
             SendStep::Closed => break,
             SendStep::Session => {
                 tracing::warn!("the audio publisher's session ended; nothing more is sent");
@@ -750,7 +750,7 @@ fn send_worker(
     // call would otherwise log no audio-path counters at all. Reached on a clean
     // stop and on a dead session alike, and `AudioSend`'s own drop joins this
     // thread, so the line is on disk before the meeting's teardown returns.
-    log_send(&path, &sender);
+    log_send(&path, &sender, &output_delay);
 }
 
 /// Build the capture path and its RTP session. Runs on the send thread because
@@ -1422,6 +1422,7 @@ fn run_inner(
             playback.underruns(),
             playback.errors(),
             playback.recovered_xruns(),
+            playback.backend_stalls(),
             playback.dropped_frames(),
         );
         for _ in 0..due {
@@ -1582,7 +1583,7 @@ fn log_audio(pipeline: &Pipeline) {
     let rate = f64::from(pipeline.sample_rate());
     tracing::info!(
         "audio device ring device_ms={:.1} blocks={} catchups={} resyncs={} capped={} \
-dropped_frames={} xruns={} errors={} recovered={} ring_dropped={}",
+dropped_frames={} xruns={} errors={} recovered={} stalls={} ring_dropped={}",
         f64::from(stats.device_queued_frames) / rate * 1000.0,
         stats.pacer.blocks,
         stats.pacer.catchups,
@@ -1592,6 +1593,7 @@ dropped_frames={} xruns={} errors={} recovered={} ring_dropped={}",
         stats.device_underruns,
         stats.device_errors,
         stats.device_recoveries,
+        stats.device_stalls,
         stats.device_dropped_frames,
     );
     for slot in &stats.slots {
@@ -1643,7 +1645,7 @@ fn mic_reply(path: &SendPath) -> MicReply {
 /// packets reached the wire and how many were dropped (written before ICE/DTLS,
 /// or refused by str0m), and what the capture-to-RTP path framed, encoded,
 /// muted and sent. Symmetric with [`log_audio`] so a defect names its side.
-fn log_send(path: &SendPath, sender: &AudioSender) {
+fn log_send(path: &SendPath, sender: &AudioSender, output_delay: &AtomicU64) {
     let p = path.stats();
     let s = sender.stats();
     let (rate, channels) = path.capture_format();
@@ -1678,6 +1680,15 @@ fn log_send(path: &SendPath, sender: &AudioSender) {
     // (capture callback gap + speaker buffer), beside the live estimate.
     // A silent far end is "none", not a stale number dressed as fresh.
     let aec_dev_delay_ms = path.device_delay_ms();
+    // The two halves, so the sum is explainable rather than a mystery number:
+    // on WSLg the speaker half is the RDP sink's own buffer (`pactl` measured
+    // 578 ms of sink latency beside 27 ms of client buffer,
+    // docs/perf/raw/step4-defect3-sink-latency-2026-11-25.txt), which no client
+    // setting can shrink. The estimator searches 0–200 ms (`DelayEstimator`),
+    // deliberately excluding that leg, so an estimate below a large device
+    // delay is a window artefact, not a contradiction.
+    let aec_cap_delay_ms = dev_delay_ms;
+    let aec_out_delay_ms = output_delay.load(Ordering::Relaxed) as f64 / 1000.0;
     let aec_est_delay_ms = match path.estimated_delay_ms() {
         Some(ms) => format!("{ms:.1}"),
         None => "none".to_string(),
@@ -1689,7 +1700,8 @@ dev_delay_p50_ms={:.1} dev_delay_p95_ms={:.1} \
 connected={} rtp_packets={} rtp_bytes={} rtp_dropped={} rtp_dropped_preconnect={} frames={} muted={} encoded={} sent={} \
 encode_errors={} capture_overrun={} capture_queue_ms_avg={:.1} capture_queue_ms_max={} \
 frame_age_ms_avg={:.1} frame_age_ms_max={:.1} encode_us_avg={:.1} \
-aec_dev_delay_ms={:.1} aec_est_delay_ms={} canceller={} \
+aec_dev_delay_ms={:.1} aec_cap_delay_ms={:.1} aec_out_delay_ms={:.1} \
+aec_est_delay_ms={} aec_est_window_ms=200 canceller={} \
 video_packets={} video_bytes={} video_dropped={} video_dropped_preconnect={} video_keyframe_requests={}",
         rate,
         channels,
@@ -1717,6 +1729,8 @@ video_packets={} video_bytes={} video_dropped={} video_dropped_preconnect={} vid
         frame_max,
         encode_avg,
         aec_dev_delay_ms,
+        aec_cap_delay_ms,
+        aec_out_delay_ms,
         aec_est_delay_ms,
         path.canceller_name(),
         s.video_packets,

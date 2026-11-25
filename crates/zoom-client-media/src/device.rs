@@ -31,11 +31,13 @@
 //! **underrun** is one callback that wanted more frames than the ring held (the
 //! device played silence early), a **recovered xrun** is one `Xrun` cpal
 //! reported and then repaired with `prepare()` (the stream kept running), a
-//! **stream error** is any other backend error, and **dropped** frames are the
-//! ones the producer could not fit. The two backend counters are kept apart: a
-//! clean run must not read as a fault storm because cpal recovers by itself.
+//! **stream error** is any other backend error, a **stall** is a transient
+//! position-query failure the stream survived, and **dropped** frames are the
+//! ones the producer could not fit. The backend counters are kept apart: a clean
+//! run must not read as a fault storm because cpal recovers by itself and the
+//! pulse shim's `avail_delay` EIO is a stall, not a fault.
 //!
-//! # The start-up I/O errors on WSLg
+//! # The start-up stalls and I/O errors on WSLg
 //!
 //! `tone` mode used to print about 38 `snd_pcm_avail_delay` I/O errors in the
 //! first second and none afterwards. That is the pulse ALSA plugin's start-up
@@ -43,9 +45,9 @@
 //! before PulseAudio has moved it to RUNNING, so the first few polls return
 //! `EIO` and ALSA's recover path re-arms the stream. It is not a mixer or ring
 //! fault — `mix` mode, whose first write is delayed by generating twenty
-//! streams, shows none — and it is handled here as what it is: counted, logged
-//! once per [`ERROR_LOG_EVERY`], never fatal. `docs/audio-listening-checklist.md`
-//! §2 records the reproduction.
+//! streams, shows none — and it is handled here as what it is: a **stall**,
+//! counted out of the `errors` counter, logged once per [`ERROR_LOG_EVERY`],
+//! never fatal. `docs/audio-listening-checklist.md` §2 records the reproduction.
 //!
 //! # What the callback is allowed to do
 //!
@@ -355,6 +357,17 @@ struct Shared {
     /// stream running; counted separately so a clean run does not read as a
     /// wall of errors.
     recoveries: AtomicU64,
+    /// The pulse ALSA shim's transient `snd_pcm_avail_delay` EIO (`I/O error
+    /// (5)`), which the stream survives. On WSLg the `RDPSink` is a moving
+    /// target — `pactl` measured its latency at 578 692 µs and 582 301 µs five
+    /// seconds apart
+    /// (`docs/perf/raw/step4-defect3-sink-latency-2026-11-25.txt`) — and the
+    /// plugin returns EIO from the position query while the server re-negotiates
+    /// it. The callbacks resume immediately, so these are stalls, not faults:
+    /// counted here, out of [`errors`](Self::errors). The Step 4 manual check
+    /// saw a long run of them in the first minute while playback never stopped
+    /// (same receipt).
+    backend_stalls: AtomicU64,
     /// The most recent input block's RMS, as `f32` bits.
     level_bits: AtomicU32,
     /// Frames in the most recent capture callback: the device's period, which
@@ -410,6 +423,7 @@ impl Shared {
             underruns: AtomicU64::new(0),
             errors: AtomicU64::new(0),
             recoveries: AtomicU64::new(0),
+            backend_stalls: AtomicU64::new(0),
             level_bits: AtomicU32::new(0.0f32.to_bits()),
             last_block_frames: AtomicU32::new(0),
             callbacks: AtomicU64::new(0),
@@ -493,12 +507,27 @@ impl Shared {
             self.recoveries.fetch_add(1, Ordering::Relaxed);
             return;
         }
+        // The pulse shim behind WSLg reports `snd_pcm_avail_delay` as EIO while
+        // the server re-negotiates the sink; the callbacks resume, so it is a
+        // stall and not a fault (see `backend_stalls`). Counting it as an error
+        // is what made a working call's `errors` counter climb.
+        if is_avail_delay_stall(message) {
+            let n = self.backend_stalls.fetch_add(1, Ordering::Relaxed) + 1;
+            self.log_once("audio device stall", n, message, "stall");
+            return;
+        }
         self.note_error(message);
     }
 
     /// Count one backend error, and log it at most once per [`ERROR_LOG_EVERY`].
     fn note_error(&self, message: &str) {
         let count = self.errors.fetch_add(1, Ordering::Relaxed) + 1;
+        self.log_once("audio device error", count, message, "non-fatal");
+    }
+
+    /// Log one backend event, rate-limited to one per [`ERROR_LOG_EVERY`], from
+    /// a caller that already incremented its counter.
+    fn log_once(&self, what: &str, count: u64, message: &str, note: &str) {
         let now = self.birth.elapsed().as_millis() as u64;
         let last = self.last_error_log_ms.load(Ordering::Relaxed);
         let due = match last {
@@ -512,9 +541,22 @@ impl Shared {
                 .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
                 .is_ok()
         {
-            eprintln!("audio device error #{count} (non-fatal): {message}");
+            eprintln!("{what} #{count} ({note}): {message}");
         }
     }
+}
+
+/// Whether a backend message is the pulse ALSA shim's transient
+/// `snd_pcm_avail_delay` EIO rather than a fault.
+///
+/// ALSA's own `avail_delay` contract does not reserve EIO for this, but the
+/// pulse plugin returns it from the position query while the server
+/// re-negotiates the stream, and the Step 4 manual check showed the symptom
+/// outliving it (a long run of these with audio still playing; see
+/// [`Shared::backend_stalls`]). Matching both the function and the errno keeps a
+/// genuine `writei` EIO counting as an error.
+fn is_avail_delay_stall(message: &str) -> bool {
+    message.contains("snd_pcm_avail_delay") && message.contains("I/O error (5)")
 }
 
 /// Report the audio thread's scheduling and drain the underrun trace from
@@ -650,6 +692,13 @@ impl CpalPlayback {
         self.shared.recoveries.load(Ordering::Relaxed)
     }
 
+    /// Transient backend position-query failures the stream survived
+    /// (`snd_pcm_avail_delay` EIO while the WSLg sink re-negotiates). Not
+    /// faults: see [`Shared::backend_stalls`](Shared).
+    pub fn stalls(&self) -> u64 {
+        self.shared.backend_stalls.load(Ordering::Relaxed)
+    }
+
     /// Samples the ring discarded because the producer outran the device.
     pub fn dropped_frames(&self) -> u64 {
         let dropped = self.shared.ring.dropped.load(Ordering::Relaxed);
@@ -708,6 +757,10 @@ impl Playback for CpalPlayback {
 
     fn recovered_xruns(&self) -> u64 {
         self.recoveries()
+    }
+
+    fn backend_stalls(&self) -> u64 {
+        self.stalls()
     }
 }
 
@@ -1038,6 +1091,46 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The WSLg pulse shim's `snd_pcm_avail_delay` EIO must not read as a fault:
+    /// the Step 4 manual check counted a long run of them in the first minute of
+    /// a call whose audio kept playing. The exact message is what cpal's error
+    /// callback printed. A genuine backend fault still counts as one.
+    #[test]
+    fn the_avail_delay_eio_is_a_stall_and_a_real_fault_is_an_error() {
+        let s = Shared::new(1024);
+        s.note_backend(
+            cpal::ErrorKind::BackendError,
+            "ALSA function 'snd_pcm_avail_delay' failed with error 'I/O error (5)'",
+        );
+        assert_eq!(s.errors.load(Ordering::Relaxed), 0);
+        assert_eq!(s.backend_stalls.load(Ordering::Relaxed), 1);
+        assert_eq!(s.recoveries.load(Ordering::Relaxed), 0);
+
+        s.note_backend(cpal::ErrorKind::DeviceNotAvailable, "device disconnected");
+        assert_eq!(s.errors.load(Ordering::Relaxed), 1);
+        assert_eq!(s.backend_stalls.load(Ordering::Relaxed), 1);
+
+        // An xrun still lands in the recovery counter, not either of these.
+        s.note_backend(cpal::ErrorKind::Xrun, "buffer underrun");
+        assert_eq!(s.recoveries.load(Ordering::Relaxed), 1);
+        assert_eq!(s.errors.load(Ordering::Relaxed), 1);
+        assert_eq!(s.backend_stalls.load(Ordering::Relaxed), 1);
+    }
+
+    /// A `writei` EIO is not the position query: it must stay an error.
+    #[test]
+    fn only_the_position_query_eio_is_a_stall() {
+        assert!(!is_avail_delay_stall(
+            "ALSA function 'snd_pcm_writei' failed with error 'I/O error (5)'"
+        ));
+        assert!(!is_avail_delay_stall(
+            "ALSA function 'snd_pcm_avail_delay' failed with error 'Broken pipe (32)'"
+        ));
+        assert!(is_avail_delay_stall(
+            "ALSA function 'snd_pcm_avail_delay' failed with error 'I/O error (5)'"
+        ));
+    }
 
     /// The underrun trace publishes a whole row before the writer's counter
     /// moves: a drainer reading `written` never sees a half-written timestamp.

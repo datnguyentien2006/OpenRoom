@@ -376,3 +376,12 @@ were arithmetic on the operator's ear estimate, which the analysis now states as
 such. The operator's same-machine Chrome-to-Chrome control (~200–300 ms, no WSLg
 microphone) against the native path (~0.5–0.7 s) is the evidence that the extra
 time is in that unmeasured WSLg/RDP capture leg.
+
+## Step 4 defect triage (2026-11-25): `step4-defect3-sink-latency-2026-11-25.txt`
+
+`step4-defect3-sink-latency-2026-11-25.txt` is not a send-latency run but the raw
+`pactl` and `tone` output behind Defect 3's `aec_dev_delay_ms ≈ 800 ms`: the WSLg
+`RDPSink` buffered 578 692 µs then 582 301 µs five seconds later while the
+client's own ring held 26 915 µs, so the reported delay is the sink's, not the
+app's. A rebuilt `tone` run then read `backend errors 0 … stalls 27`, proving the
+`snd_pcm_avail_delay` EIO is classified as a stall rather than a fault.

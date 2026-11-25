@@ -222,6 +222,11 @@ pub struct Stats {
     /// clean run's report does not read as a fault storm (the `errors=258` on a
     /// run whose audio never stopped).
     pub device_recoveries: u64,
+    /// Transient backend position-query failures the stream survived (the
+    /// pulse shim's `snd_pcm_avail_delay` EIO while WSLg re-negotiates the
+    /// sink). Beside the recoveries and out of the error count, for the same
+    /// reason.
+    pub device_stalls: u64,
     pub device_dropped_frames: u64,
     pub budget_cores: f32,
     pub load_cores: f32,
@@ -291,6 +296,7 @@ pub struct Pipeline {
     device_underruns: u64,
     device_errors: u64,
     device_recoveries: u64,
+    device_stalls: u64,
     device_dropped_frames: u64,
     /// Scratch for pulling one block out of one participant's jitter buffer.
     pull_buf: Vec<f32>,
@@ -338,6 +344,7 @@ impl Pipeline {
             device_underruns: 0,
             device_errors: 0,
             device_recoveries: 0,
+            device_stalls: 0,
             device_dropped_frames: 0,
             pull_buf: vec![0.0; block_frames],
             jitter_cfg: JitterConfig::lan(),
@@ -480,11 +487,13 @@ impl Pipeline {
         underruns: u64,
         errors: u64,
         recoveries: u64,
+        stalls: u64,
         dropped_frames: u64,
     ) {
         self.device_underruns = underruns;
         self.device_errors = errors;
         self.device_recoveries = recoveries;
+        self.device_stalls = stalls;
         self.device_dropped_frames = dropped_frames;
     }
 
@@ -596,6 +605,7 @@ impl Pipeline {
             device_underruns: self.device_underruns,
             device_errors: self.device_errors,
             device_recoveries: self.device_recoveries,
+            device_stalls: self.device_stalls,
             device_dropped_frames: self.device_dropped_frames,
             budget_cores: self.policy.budget_cores(),
             load_cores: self.policy.load(),

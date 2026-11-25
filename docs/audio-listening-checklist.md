@@ -94,16 +94,22 @@ What the numbers mean, so a wrong one is recognisable:
 - **cpu** is the whole process, and should be well under one core: this is a sum
   of 20 preallocated queues, not 20 decodes.
 
-**The `tone` start-up I/O errors, explained.** `$BIN tone 2` raises about 38
-`snd_pcm_avail_delay` `I/O error (5)` lines at stream start and none afterwards;
-`$BIN mix` raises none. That is the ALSA `pulse` plugin, not the client: cpal
-starts the stream and the plugin polls the sink before PulseAudio has moved it to
-RUNNING, so the first few polls return `EIO` and ALSA's recover path re-arms the
-stream. It is now handled as what it is — non-fatal, counted, the first line then
-a rate-limited one per 10 s — so the `backend errors` count above *includes* them
-and a real fault is still distinguishable. Reproduce: `$BIN tone 2` and read the
-`device underruns ... backend errors N` line; re-run `$BIN mix 1` and see it
-stay at the mixer's own clean number.
+**The `tone` start-up I/O errors, explained.** `$BIN tone 2` makes the ALSA
+`pulse` plugin raise a burst of `snd_pcm_avail_delay` `I/O error (5)` events at
+stream start — about 38 in the first second in the older build, per
+`crates/zoom-client-media/src/device.rs` — and none afterwards; `$BIN mix` raises
+none. That is the plugin, not the client: cpal starts the stream and the plugin
+polls the sink before PulseAudio has moved it to RUNNING, so the first few polls
+return `EIO` and ALSA's recover path re-arms the stream. They are **stalls, not
+faults**: the client counts them in its own `stalls` counter, *out of*
+`backend errors`, so a clean run's `backend errors N` stays at the device's own
+fault number and a real fault is still distinguishable. Only one line is printed
+(`audio device stall #1 (stall): ...`), then at most one per 10 s, where a
+genuine fault reads `audio device error #N (non-fatal)`.
+Reproduce: `$BIN tone 2` and read the `tone done: device underruns ... backend
+errors N ... stalls M` line — `N` stays low while `M` climbs; re-run `$BIN mix 1`
+and see `backend errors` stay at the mixer's own clean number and no
+`audio device stall` lines appear.
 
 **The device's backlog is bounded now.** The example still reports a ~160 ms ring,
 but the client's audio path caps the device ring at the pacer's 80 ms and the

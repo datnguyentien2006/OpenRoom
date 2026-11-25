@@ -59,7 +59,10 @@
 //! - `audio.device_underruns` is a **device xrun**: one speaker callback that
 //!   asked for frames the ring did not hold, so the device played silence early.
 //!   `audio.device_errors` is the backend's own fault report (ALSA x-runs and
-//!   the like) and `audio.device_dropped_frames` is the ring discarding because
+//!   the like), `audio.device_recoveries` the xruns it recovered from, and
+//!   `audio.device_stalls` the transient position-query failures the stream
+//!   survived (the WSLg pulse shim's `avail_delay` EIO), which are not faults.
+//!   `audio.device_dropped_frames` is the ring discarding because
 //!   the producer outran the device. None of these is a path underrun.
 //!
 //! The per-minute audio line (`media::log_audio`) prints both, so a run that
@@ -391,6 +394,7 @@ fn media_json(stats: &Stats) -> serde_json::Value {
             "device_underruns": stats.device_underruns,
             "device_errors": stats.device_errors,
             "device_recoveries": stats.device_recoveries,
+            "device_stalls": stats.device_stalls,
             "device_dropped_frames": stats.device_dropped_frames,
             "pacer": {
                 "blocks": stats.pacer.blocks,
@@ -875,6 +879,7 @@ mod tests {
             device_underruns: 7,
             device_errors: 2,
             device_recoveries: 5,
+            device_stalls: 9,
             device_dropped_frames: 0,
             budget_cores: 1.0,
             load_cores: 0.5,

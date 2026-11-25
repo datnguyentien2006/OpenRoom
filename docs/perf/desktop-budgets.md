@@ -931,10 +931,12 @@ atomics and an `UnsafeCell` buffer, single producer / single consumer, oldest
 samples dropped and counted) — the old producer mutex ring is gone, and no
 document describes a mutex ring as current. The pacer primes two blocks before
 play, which is the plausible cause of the closed gap; whether it does is for the
-next real `mix` run to say, not this table. The `tone` path's
-38 `snd_pcm_avail_delay` I/O errors are the ALSA `pulse` plugin's start-up
-transient — counted, logged the first time then rate-limited, never fatal — and are
-reproduced in the checklist's §2.
+next real `mix` run to say, not this table. The `tone` path's start-up
+`snd_pcm_avail_delay` EIOs are the ALSA `pulse` plugin's transient — about 38 in
+the first second in the older build (per `crates/zoom-client-media/src/device.rs`)
+— now classified as **stalls** and counted in `stalls`, *out of* `backend errors`,
+logged once then at most one per 10 s as `audio device stall #N (stall)`, never
+fatal — and are reproduced in the checklist's §2.
 
 ## The latency acceptance, split
 
