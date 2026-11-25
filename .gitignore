@@ -48,6 +48,11 @@ __pycache__/
 # It is a run artifact, not a document.
 /docs/ui/parity/run.json
 
+# Project-local OpenCode config for Zoom-Rust sessions: the zr-qa-* QA subagents and the
+# product-independent QA-loop rule. Machine-local, never committed - nothing inside it is
+# part of the product.
+/.opencode/
+
 # The audit and parity harnesses' output when a gate run redirects it here
 # (ZR_UI_OUT): screenshots, captures, parity.md, a11y.md, index.md, the render
 # table. `-UpdateDocs` (or a deliberate `-Parity -Baseline`) writes the tracked
