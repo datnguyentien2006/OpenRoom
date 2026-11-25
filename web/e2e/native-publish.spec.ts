@@ -225,10 +225,19 @@ async function toneRms(page: import("@playwright/test").Page, ms = 700): Promise
  *  `ZR_MIC_CONTROL` is set (the measurement driver). On the wire it is exactly
  *  the participant's own unmute — the same `ClientMsg::MediaState` the dock's
  *  control sends. */
-function writeMicCtl(micCtl: string, verb: "mute" | "unmute"): void {
-  spawnSync("wsl", ["-d", DISTRO, "--", "bash", "-lc", `printf %s ${verb} > ${micCtl}`], {
+/** Press one of the native guest's own controls through its file driver.
+ *
+ *  `mic` is the `ZR_MIC_CONTROL` verb set; `cam` is `ZR_CAMERA_CONTROL`. Both are
+ *  measurement-only: the product polls nothing with the variable unset, and on
+ *  the wire each is the same client command the dock's control sends. */
+function writeCtl(file: string, verb: "mute" | "unmute" | "off" | "on"): void {
+  spawnSync("wsl", ["-d", DISTRO, "--", "bash", "-lc", `printf %s ${verb} > ${file}`], {
     stdio: "ignore",
   });
+}
+
+function writeMicCtl(micCtl: string, verb: "mute" | "unmute"): void {
+  writeCtl(micCtl, verb);
 }
 
 /** The host's own People panel, open. */
@@ -243,7 +252,15 @@ async function openPeople(page: import("@playwright/test").Page): Promise<void> 
  *  round-trip uses: the media loop reads that file and applies its verb as the
  *  participant's own mic choice, which is how a headless native guest presses
  *  its own mic control (see `ZR_MIC_CONTROL` in crates/zoom-desktop). */
-function spawnPublisher(room: string, name: string, mode: string, wav?: string, micCtl?: string, windowS = WINDOW_S) {
+function spawnPublisher(
+  room: string,
+  name: string,
+  mode: string,
+  wav?: string,
+  micCtl?: string,
+  windowS = WINDOW_S,
+  extra?: Record<string, string>,
+) {
   const probe = path.join(os.tmpdir(), `zr-native-publish-${Date.now()}.json`);
   rmSync(probe, { force: true });
   // One command line for the client: the `VAR='value'` prefixes must belong to
@@ -257,6 +274,11 @@ function spawnPublisher(room: string, name: string, mode: string, wav?: string, 
     `ZR_PUBLISH='${mode}'`,
     wav ? `ZR_PUBLISH_WAV='${toWsl(wav)}'` : "",
     micCtl ? `ZR_MIC_CONTROL='${micCtl}'` : "",
+    ...Object.entries(extra ?? {}).map(([k, v]) => `${k}='${v}'`),
+    // The video negative controls are switched at the spec's own environment, so
+    // one PowerShell variable disables the path on the client too.
+    process.env.ZR_VIDEO ? `ZR_VIDEO='${process.env.ZR_VIDEO}'` : "",
+    process.env.ZR_PLI ? `ZR_PLI='${process.env.ZR_PLI}'` : "",
     `ZR_BUDGET_COMMIT='native-publish'`,
     `ZR_BUDGET_MACHINE='wsl2-lavapipe'`,
     `ZR_BUDGET_PROBE='${toWsl(probe)}'`,
@@ -630,6 +652,548 @@ test("a strict-mode room: the host's release leaves the guest muted until he unm
       native.kill();
     }
     spawnSync("wsl", ["-d", DISTRO, "--", "bash", "-lc", `rm -f ${micCtl}`]);
+    await ctx.close();
+  }
+});
+
+// --- the video half (Step 4) -------------------------------------------------
+//
+// The tests above prove the native client's AUDIO reaches Chrome. These prove
+// its VIDEO does, and that the Step 4 mechanisms are real end to end:
+//
+//   - two H.264 simulcast layers, `q` 320x180 and `h` 640x360, offered with the
+//     rids `zoomd`'s layer policy parses: Chrome's own inbound-rtp video stats
+//     report `framesDecoded` growing, the decoded width/height is one of those
+//     two geometries, and the `<video>` element's pixels are a picture (not a
+//     black or flat surface) — counters alone cannot say that;
+//   - the host's layer switch (the product's `POST /api/rooms/{room}/switch`)
+//     moves Chrome between `q` and `h`, and the move happens on a keyframe the
+//     publisher produced because a PLI reached it (the SFU asks; the encoder
+//     forces an IDR within its 300 ms debounce);
+//   - camera off stops the video packets while the audio keeps arriving
+//     (`totalSamplesReceived` keeps growing over the same window), and camera on
+//     resumes the video.
+//
+// Camera source: `ZR_CAMERA=synthetic` (a frame counter with no device), because
+// this WSL venue has no webcam. The supervisor, the encoder, the queue, the
+// session and the SFU are the product's; only the pixels are generated. The
+// camera toggle is `ZR_CAMERA_CONTROL`, the measurement driver that sends the
+// same command the dock's camera button does.
+//
+// Negative controls, neither of which needs a code change:
+//
+//   ZR_VIDEO=off   the publisher offers no video m-line at all. The positive
+//                  assertions below then fail (no track, no frames, no picture),
+//                  which is what makes them a measurement of video rather than of
+//                  a browser that stays green. `ZR_NATIVE_VIDEO_NEGATIVE=1`
+//                  inverts this spec into that expectation so the control itself
+//                  has a passing form.
+//   ZR_PLI=off     the keyframe mask fills but no IDR is forced from it, so no
+//                  IDR is attributable to a request; the switch spec's PLI
+//                  assertion (`pli_keyframes` grew) then fails, even though the
+//                  switch itself still completes on the periodic 2 s GOP.
+
+/** Chrome's own inbound video counters, summed over its video tracks. */
+async function videoSnapshot(page: import("@playwright/test").Page): Promise<{
+  tracks: number;
+  frames: number;
+  keyFrames: number;
+  packets: number;
+  w: number | null;
+  h: number | null;
+}> {
+  const s = await h.subStats(page);
+  const v = s.video ?? [];
+  return {
+    tracks: v.length,
+    frames: v.reduce((n, t) => n + t.frames, 0),
+    keyFrames: v.reduce((n, t) => n + t.keyFrames, 0),
+    packets: v.reduce((n, t) => n + t.packets, 0),
+    w: v[0]?.w ?? null,
+    h: v[0]?.h ?? null,
+  };
+}
+
+/** The rendered picture: mean luma and how many distinct colours it holds.
+ *
+ *  `getStats` counts frames; it cannot say the frames are a picture. This draws
+ *  the *remote* tile's `<video>` into a canvas and reads the pixels back, so a
+ *  decoder emitting all-black (a broken SPS, a frame that never filled) fails,
+ *  and the canvas geometry is the decoder's own `videoWidth`/`videoHeight`. The
+ *  local tile is excluded deliberately: Chrome's own capture preview is not the
+ *  native client's stream. */
+async function videoPicture(page: import("@playwright/test").Page): Promise<{
+  ok: boolean;
+  mean?: number;
+  distinct?: number;
+  w?: number;
+  h?: number;
+  reason?: string;
+}> {
+  return page.evaluate(() => {
+    const el = Array.from(document.querySelectorAll<HTMLVideoElement>("#tiles video")).find((v) => {
+      const id = v.closest("div")?.id ?? "";
+      return id.startsWith("tile-remote") && v.videoWidth > 0 && v.readyState >= 2;
+    });
+    if (!el) return { ok: false, reason: "no remote video element with a decoded frame" };
+    const canvas = document.createElement("canvas");
+    canvas.width = el.videoWidth;
+    canvas.height = el.videoHeight;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return { ok: false, reason: "no 2d context" };
+    ctx.drawImage(el, 0, 0);
+    const d = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+    let sum = 0;
+    let n = 0;
+    const seen = new Set<number>();
+    // Every seventh pixel is plenty for a mean and a colour count.
+    for (let i = 0; i < d.length; i += 4 * 7) {
+      const r = d[i] ?? 0;
+      const g = d[i + 1] ?? 0;
+      const b = d[i + 2] ?? 0;
+      sum += 0.299 * r + 0.587 * g + 0.114 * b;
+      n++;
+      seen.add(((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3));
+    }
+    return {
+      ok: true,
+      mean: sum / Math.max(n, 1),
+      distinct: seen.size,
+      w: canvas.width,
+      h: canvas.height,
+    };
+  });
+}
+
+/** The SFU's video accounting for one publisher label. */
+function sfuVideo(s: h.SfuStats, label: string): { frames: number; audio: number } {
+  const rows = (s.per_pub ?? []).filter((x) => x.label === label);
+  return {
+    frames: rows.reduce((n, x) => n + x.video_frames, 0),
+    audio: rows.reduce((n, x) => n + x.audio_frames, 0),
+  };
+}
+
+/** The publisher's own last `video send` line, parsed.
+ *
+ *  The encoder thread writes one line per ten seconds with its PLI accounting:
+ *  how many keyframe requests it took, how many IDRs it produced from them, and
+ *  the worst request-to-IDR latency it measured. That is the only place the
+ *  *forced* keyframe is attributable — the SFU and Chrome can each see a
+ *  keyframe arrive but not whether it was asked for. */
+async function readVideoLog(): Promise<{
+  lines: number;
+  requests: number;
+  keyframes: number;
+  maxMs: number;
+} | null> {
+  const out =
+    spawnSync("wsl", ["-d", DISTRO, "--", "bash", "-lc", "tail -n 600 /tmp/zr-native-publish.log"], {
+      encoding: "utf8",
+    }).stdout ?? "";
+  // Only the periodic stats lines carry the PLI counters (the start/stop lines
+  // do not), so a shutdown line is never mistaken for a stats line.
+  const lines = out.split("\n").filter((l) => l.includes("video send") && l.includes("pli_requests="));
+  const last = lines[lines.length - 1];
+  if (!last) return null;
+  const num = (key: string) => {
+    const m = new RegExp(`${key}=([0-9.]+)`).exec(last);
+    return m ? Number(m[1]) : Number.NaN;
+  };
+  return {
+    lines: lines.length,
+    requests: num("pli_requests"),
+    keyframes: num("pli_keyframes"),
+    maxMs: num("pli_to_keyframe_ms_max"),
+  };
+}
+
+const Q_GEOMETRY = { w: 320, h: 180 };
+const H_GEOMETRY = { w: 640, h: 360 };
+
+test("a real Chrome decodes the native client's published video through the SFU", async ({
+  browser,
+}) => {
+  test.skip(
+    !process.env.ZR_NATIVE_PUBLISH,
+    "opt-in Native gate (set ZR_NATIVE_PUBLISH=1); needs the WSL desktop client and zoomd",
+  );
+  const negative = !!process.env.ZR_NATIVE_VIDEO_NEGATIVE;
+  const ctx = await browser.newContext();
+  const alice = await ctx.newPage();
+  const name = `NativeVideo${Date.now().toString(36)}`;
+  let native: ReturnType<typeof spawn> | undefined;
+
+  try {
+    await h.signIn(alice, `e2evideo${Date.now().toString(36)}`);
+    const room = await h.createRoom(alice);
+    const { child } = spawnPublisher(room, name, "tone", undefined, undefined, WINDOW_S, {
+      ZR_CAMERA: "synthetic",
+    });
+    native = child;
+    native.on("error", (e) => console.log(`native spawn error: ${e.message}`));
+
+    const nativeId = await h.poll(
+      async () => (await h.roster(alice)).find((r) => r.name === name)?.participant_id,
+      (id) => !!id,
+      30_000,
+      "the native publisher's seat to appear in the roster",
+    );
+
+    if (negative) {
+      // The control's own passing form: with the video path disabled the same
+      // detector must see nothing, in a window the positive test needs to see
+      // frames in.
+      await sleep(12_000);
+      const v = await videoSnapshot(alice);
+      const pic = await videoPicture(alice);
+      console.log(
+        `negative control: ${v.tracks} video tracks, ${v.frames} frames, ` +
+          `picture ${pic.ok ? "present" : "absent"}`,
+      );
+      // The decisive facts are decoded frames and a picture: a negotiated video
+      // m-line with nothing behind it is still "no video". (Chrome also reports
+      // an inbound video stream for its own send transceiver, so the track count
+      // is logged, not asserted.)
+      expect(v.frames, "no decoded frames with ZR_VIDEO=off").toBe(0);
+      expect(pic.ok, "no picture with ZR_VIDEO=off").toBe(false);
+      return;
+    }
+
+    // Chrome decoded something. `frames > 0` alone is the first packet, so the
+    // baseline is taken once video is flowing and its *growth* is asserted.
+    const base = await h.poll(
+      () => videoSnapshot(alice),
+      (v) => v.frames > 0,
+      40_000,
+      "Chrome to decode the native publisher's video",
+    );
+    console.log(
+      `video baseline: ${base.tracks} track(s), ${base.frames} frames, ` +
+        `${base.packets} packets, ${base.w}x${base.h}`,
+    );
+
+    const after = await h.poll(
+      () => videoSnapshot(alice),
+      (v) => v.frames > base.frames + 5,
+      25_000,
+      "five more decoded video frames",
+    );
+    console.log(
+      `video after: ${after.frames} frames (+${after.frames - base.frames}), ` +
+        `${after.packets} packets, ${after.w}x${after.h}, ${after.keyFrames} keyframes`,
+    );
+
+    expect(after.frames, "Chrome decoded native video frames").toBeGreaterThan(base.frames + 5);
+    expect(after.keyFrames, "a keyframe started the stream").toBeGreaterThan(0);
+    // The geometry is a simulcast layer, not whatever the decoder felt like: the
+    // SFU promotes a sole subscriber to `h`, and `q` is the layer it falls back
+    // to. Anything else means the rid/SSRC mapping is wrong.
+    expect(
+      [`${Q_GEOMETRY.w}x${Q_GEOMETRY.h}`, `${H_GEOMETRY.w}x${H_GEOMETRY.h}`],
+      `decoded geometry ${after.w}x${after.h} must be one of the two layers`,
+    ).toContain(`${after.w}x${after.h}`);
+
+    // The pixels are a picture. The synthetic source draws a counter box on a
+    // filled field, so a live encode is neither black nor flat.
+    const pic = await videoPicture(alice);
+    if (!pic.ok) throw new Error(`no decoded picture to check: ${pic.reason}`);
+    console.log(
+      `picture: ${pic.w}x${pic.h}, mean luma ${pic.mean!.toFixed(1)}, ` +
+        `${pic.distinct} distinct colours`,
+    );
+    expect(pic.mean!, "the picture must not be black").toBeGreaterThan(8);
+    expect(pic.mean!, "the picture must not be blown out").toBeLessThan(247);
+    expect(pic.distinct!, "the picture must carry detail, not a flat surface").toBeGreaterThan(4);
+
+    // The SFU's own accounting agrees it forwarded this publisher's video, and
+    // that a keyframe was asked for (the subscriber joined, so the SFU issued a
+    // PLI and the publisher answered it).
+    const sfu = await h.sfuStats(alice);
+    const forwarded = sfuVideo(sfu, nativeId);
+    console.log(
+      `sfu: ${forwarded.frames} video frames from ${nativeId}, ` +
+        `${sfu.keyframe_requests} keyframe request(s), ${sfu.keyframe_relayed ?? 0} relayed`,
+    );
+    expect(forwarded.frames, "the SFU forwarded the publisher's video").toBeGreaterThan(0);
+    expect(sfu.keyframe_requests, "the SFU issued a keyframe request").toBeGreaterThan(0);
+  } finally {
+    if (native && native.exitCode === null) {
+      spawnSync("wsl", ["-d", DISTRO, "--", "pkill", "-f", "release/zoom-desktop"]);
+      native.kill();
+    }
+    await ctx.close();
+  }
+});
+
+test("the host's layer switch moves Chrome between q and h, on a keyframe", async ({ browser }) => {
+  test.skip(
+    !process.env.ZR_NATIVE_PUBLISH,
+    "opt-in Native gate (set ZR_NATIVE_PUBLISH=1); needs the WSL desktop client and zoomd",
+  );
+  test.skip(
+    !!process.env.ZR_NATIVE_VIDEO_NEGATIVE,
+    "opt-in: set ZR_NATIVE_VIDEO_NEGATIVE only for the negative-control run, which owns the decode probe",
+  );
+  const ctx = await browser.newContext();
+  const alice = await ctx.newPage();
+  const aliceName = `e2eswitch${Date.now().toString(36)}`;
+  const name = `NativeSwitch${Date.now().toString(36)}`;
+  let native: ReturnType<typeof spawn> | undefined;
+
+  try {
+    await h.signIn(alice, aliceName);
+    const room = await h.createRoom(alice);
+    const { child } = spawnPublisher(room, name, "tone", undefined, undefined, WINDOW_S, {
+      ZR_CAMERA: "synthetic",
+    });
+    native = child;
+    native.on("error", (e) => console.log(`native spawn error: ${e.message}`));
+
+    const me = await h.poll(
+      () => h.roster(alice),
+      (ros) => !!ros.find((r) => r.name === aliceName)?.participant_id,
+      15_000,
+      "the host's own roster id",
+    );
+    const myId = me.find((r) => r.name === aliceName)!.participant_id;
+    // The switch is addressed to the *subscriber's* label: it changes what
+    // Chrome receives, which is the direction under test. A 409 "already pinned"
+    // is the state the caller asked for, not a failure — the route is where the
+    // test wanted it — so it reads as "no route changed".
+    const force = async (to: "q" | "h") => {
+      const r = await h.apiJson(alice, `/api/rooms/${room}/switch`, {
+        participant_id: myId,
+        to,
+      });
+      console.log(`switch ${to}: ${r.status} ${JSON.stringify(r.json)}`);
+      if (r.status === 200) return (r.json as { changed?: number }).changed ?? 0;
+      const err = (r.json as { error?: string }).error ?? "";
+      if (r.status === 409 && /already pinned/.test(err)) return 0;
+      throw new Error(`switch to ${to} failed: ${r.status} ${err}`);
+    };
+
+    // Start on `q`: the low layer is always-on, so it is the layer a receiver
+    // can be held to deterministically. The SFU's default for a sole subscriber
+    // in this venue is already `q`, in which case the switch reports "already
+    // pinned" and the poll below confirms the state rather than changing it.
+    await force("q");
+    await h.poll(
+      () => videoSnapshot(alice),
+      (v) => v.frames > 0 && v.w === Q_GEOMETRY.w && v.h === Q_GEOMETRY.h,
+      30_000,
+      `Chrome on the q layer (${Q_GEOMETRY.w}x${Q_GEOMETRY.h})`,
+    );
+    const qFrames = (await videoSnapshot(alice)).frames;
+    console.log(`q: ${Q_GEOMETRY.w}x${Q_GEOMETRY.h}, ${qFrames} frames decoded`);
+
+    // Baselines for the PLI attribution. Chrome joining already made the SFU
+    // ask for one keyframe, so the *switch's* request must show up as growth,
+    // not merely a non-zero count. The publisher's line is cumulative and
+    // printed every 10 s, so its baseline is read once a line exists.
+    const sfuBefore = await h.sfuStats(alice);
+    const pliBefore = await h.poll(
+      readVideoLog,
+      (s) => s !== null,
+      20_000,
+      "the publisher's first video stats line (PLI baseline)",
+    );
+    console.log(
+      `pli baseline: sfu requests ${sfuBefore.keyframe_requests}, ` +
+        `publisher requests ${pliBefore!.requests}, keyframes ${pliBefore!.keyframes}`,
+    );
+
+    // Up to `h`. The SFU gates the switch on a keyframe, so this also exercises
+    // PLI -> forced IDR: the publisher has to answer before Chrome can render the
+    // wider picture.
+    const asked = Date.now();
+    const changed = await force("h");
+    expect(changed, "the switch from q to h changed a route").toBeGreaterThan(0);
+    await h.poll(
+      () => videoSnapshot(alice),
+      (v) => v.w === H_GEOMETRY.w && v.h === H_GEOMETRY.h && v.frames > qFrames,
+      20_000,
+      `Chrome promoted to h (${H_GEOMETRY.w}x${H_GEOMETRY.h})`,
+    );
+    const promoteMs = Date.now() - asked;
+    console.log(`h: reached in ${promoteMs} ms`);
+    expect(promoteMs, "the promotion must not wait on a long keyframe gap").toBeLessThan(15_000);
+
+    // And back down. `q` is the mandatory layer, so a demotion must succeed on
+    // the keyframe the `q` stream already produces.
+    await force("q");
+    await h.poll(
+      () => videoSnapshot(alice),
+      (v) => v.w === Q_GEOMETRY.w && v.h === Q_GEOMETRY.h,
+      20_000,
+      `Chrome demoted back to q (${Q_GEOMETRY.w}x${Q_GEOMETRY.h})`,
+    );
+
+    const sfu = await h.sfuStats(alice);
+    expect(sfu.switches_total, "the SFU counted the switches").toBeGreaterThan(0);
+    // The switch marked the route waiting and issued a PLI; the SFU's own count
+    // must have grown past the join's request, so the request is the switch's.
+    expect(
+      sfu.keyframe_requests,
+      "the q->h switch asked the publisher for a keyframe",
+    ).toBeGreaterThan(sfuBefore.keyframe_requests);
+
+    // And the publisher answered it. `pli_keyframes` counts only keyframes that
+    // consumed a pending PLI, so growth here is an end-to-end PLI -> forced IDR
+    // round trip; the periodic 2 s GOP never touches this counter. The latency is
+    // the publisher's own measured request-to-IDR figure.
+    const pliAfter = await h.poll(
+      readVideoLog,
+      (s) => s !== null && s.keyframes > pliBefore!.keyframes,
+      25_000,
+      "the publisher to honour the switch's keyframe request",
+    );
+    console.log(
+      `pli after: publisher requests ${pliAfter!.requests}, keyframes ${pliAfter!.keyframes} ` +
+        `(was ${pliBefore!.keyframes}), worst request->IDR ${pliAfter!.maxMs} ms`,
+    );
+    expect(pliAfter!.keyframes, "the publisher forced an IDR for the switch").toBeGreaterThan(
+      pliBefore!.keyframes,
+    );
+    // Bounded latency: the 300 ms debounce plus one encode is the design bound;
+    // 2 s is a generous ceiling that still fails a stall.
+    expect(pliAfter!.maxMs, "PLI -> IDR latency must be bounded").toBeLessThan(2000);
+    console.log(
+      `sfu: ${sfu.switches_total} switches, ${sfu.keyframe_requests} keyframe request(s), ` +
+        `${sfu.high_streams} high stream(s)`,
+    );
+  } finally {
+    if (native && native.exitCode === null) {
+      spawnSync("wsl", ["-d", DISTRO, "--", "pkill", "-f", "release/zoom-desktop"]);
+      native.kill();
+    }
+    await ctx.close();
+  }
+});
+
+test("camera off stops the video while the audio keeps flowing, and on resumes it", async ({
+  browser,
+}) => {
+  test.skip(
+    !process.env.ZR_NATIVE_PUBLISH,
+    "opt-in Native gate (set ZR_NATIVE_PUBLISH=1); needs the WSL desktop client and zoomd",
+  );
+  test.skip(
+    !!process.env.ZR_NATIVE_VIDEO_NEGATIVE,
+    "opt-in: set ZR_NATIVE_VIDEO_NEGATIVE only for the negative-control run, which owns the decode probe",
+  );
+  const ctx = await browser.newContext();
+  const alice = await ctx.newPage();
+  const name = `NativeCam${Date.now().toString(36)}`;
+  const camCtl = `/tmp/zr-cam-ctl-${Date.now().toString(36)}`;
+  let native: ReturnType<typeof spawn> | undefined;
+
+  try {
+    await h.signIn(alice, `e2ecam${Date.now().toString(36)}`);
+    const room = await h.createRoom(alice);
+    const { child } = spawnPublisher(room, name, "tone", undefined, undefined, WINDOW_S + 20, {
+      ZR_CAMERA: "synthetic",
+      ZR_CAMERA_CONTROL: camCtl,
+    });
+    native = child;
+    native.on("error", (e) => console.log(`native spawn error: ${e.message}`));
+
+    // Wait for both planes to be live, so "audio stays live" has a baseline.
+    const base = await h.poll(
+      async () => ({ v: await videoSnapshot(alice), a: await snapshot(alice) }),
+      (x) => x.v.frames > 0 && x.a.samples > 0,
+      45_000,
+      "both the native video and audio to reach Chrome",
+    );
+    console.log(`before off: ${base.v.frames} video frames, ${base.a.samples} audio samples`);
+
+    // Camera off: the client releases the device, the encoder stops producing,
+    // and the session writes no more video. Audio is on its own thread and its
+    // own m-line, so it must keep arriving.
+    writeCtl(camCtl, "off");
+    // Let the in-flight datagrams and the SFU's queues drain, on a window long
+    // enough that nothing legitimately remains.
+    await sleep(3000);
+    const offA = await snapshot(alice);
+    const offV = await videoSnapshot(alice);
+    await sleep(2500);
+    const offB = await snapshot(alice);
+    const offV2 = await videoSnapshot(alice);
+    console.log(
+      `off: video ${offV.frames} -> ${offV2.frames} frames, ` +
+        `audio ${offA.samples} -> ${offB.samples} samples`,
+    );
+    // The decoded-frame counter must have stopped. `subStats.frames` is the
+    // decoder's own count, so a stream that is still flowing cannot hide.
+    expect(
+      offV2.frames - offV.frames,
+      "video frames kept arriving after camera-off",
+    ).toBeLessThanOrEqual(2);
+    // And audio kept flowing over the same window: the isolation the whole send
+    // path is built for, measured at the far end.
+    expect(offB.samples - offA.samples, "audio stopped when the camera went off").toBeGreaterThan(
+      SAMPLES_PER_SEC / 5,
+    );
+
+    // The publisher's own log must agree the camera went Off, not Lost.
+    const logA = spawnSync(
+      "wsl",
+      ["-d", DISTRO, "--", "bash", "-lc", "tail -n 400 /tmp/zr-native-publish.log"],
+      { encoding: "utf8" },
+    ).stdout;
+    expect(logA, "the camera reported a clean Off state").toMatch(
+      /camera state changed.*state=Off/,
+    );
+
+    // Camera on: a fresh device and a fresh picture.
+    writeCtl(camCtl, "on");
+    await h.poll(
+      () => videoSnapshot(alice),
+      (v) => v.frames > offV2.frames + 5,
+      25_000,
+      "video to resume after camera-on",
+    );
+    console.log("on: video resumed");
+
+    // Stop the client cleanly and read its *final* audio counters — the only
+    // line that carries `rtp_dropped`/`capture_overrun` for a short call (the
+    // periodic line is once a minute). SIGINT is the app's own exit path (F8);
+    // the send thread is joined on the way out, so the line is on disk before
+    // the process ends. The counters are cumulative, so a zero here covers the
+    // whole camera off -> on cycle.
+    spawnSync("wsl", ["-d", DISTRO, "--", "pkill", "-INT", "-f", "release/zoom-desktop"]);
+    const finalAudio = await h.poll(
+      async () => {
+        const out =
+          spawnSync(
+            "wsl",
+            ["-d", DISTRO, "--", "bash", "-lc", "tail -n 200 /tmp/zr-native-publish.log"],
+            { encoding: "utf8" },
+          ).stdout ?? "";
+        const lines = out.split("\n").filter((l) => l.includes("audio send"));
+        return lines[lines.length - 1] ?? "";
+      },
+      (l) => l !== "",
+      20_000,
+      "the publisher's final audio stats line after a clean stop",
+    );
+    const field = (key: string) => {
+      const m = new RegExp(`${key}=([0-9.]+)`).exec(finalAudio);
+      return m ? Number(m[1]) : Number.NaN;
+    };
+    console.log(
+      `publisher audio over the whole call: rtp_dropped=${field("rtp_dropped")}, ` +
+        `capture_overrun=${field("capture_overrun")}, encode_errors=${field("encode_errors")}`,
+    );
+    expect(field("rtp_dropped"), "audio RTP dropped no packets during the call").toBe(0);
+    expect(field("capture_overrun"), "the microphone never overran during the call").toBe(0);
+    expect(field("encode_errors"), "the Opus encoder reported no error").toBe(0);
+  } finally {
+    if (native && native.exitCode === null) {
+      spawnSync("wsl", ["-d", DISTRO, "--", "pkill", "-f", "release/zoom-desktop"]);
+      native.kill();
+    }
+    spawnSync("wsl", ["-d", DISTRO, "--", "bash", "-lc", `rm -f ${camCtl}`]);
     await ctx.close();
   }
 });
