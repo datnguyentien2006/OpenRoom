@@ -218,6 +218,10 @@ pub struct Stats {
     /// small. Both are reportable, separately.
     pub device_underruns: u64,
     pub device_errors: u64,
+    /// Backend xruns the backend recovered from. Kept beside the errors so a
+    /// clean run's report does not read as a fault storm (the `errors=258` on a
+    /// run whose audio never stopped).
+    pub device_recoveries: u64,
     pub device_dropped_frames: u64,
     pub budget_cores: f32,
     pub load_cores: f32,
@@ -286,6 +290,7 @@ pub struct Pipeline {
     /// buffer's underruns so the audio line can say *which* stage starved.
     device_underruns: u64,
     device_errors: u64,
+    device_recoveries: u64,
     device_dropped_frames: u64,
     /// Scratch for pulling one block out of one participant's jitter buffer.
     pull_buf: Vec<f32>,
@@ -332,6 +337,7 @@ impl Pipeline {
             device_queued_frames: 0,
             device_underruns: 0,
             device_errors: 0,
+            device_recoveries: 0,
             device_dropped_frames: 0,
             pull_buf: vec![0.0; block_frames],
             jitter_cfg: JitterConfig::lan(),
@@ -469,9 +475,16 @@ impl Pipeline {
     /// and ring frames the producer could not fit. The pipeline cannot ask the
     /// device; the caller that owns it says, exactly as for
     /// [`audio_due`](Self::audio_due)'s backlog.
-    pub fn observe_device(&mut self, underruns: u64, errors: u64, dropped_frames: u64) {
+    pub fn observe_device(
+        &mut self,
+        underruns: u64,
+        errors: u64,
+        recoveries: u64,
+        dropped_frames: u64,
+    ) {
         self.device_underruns = underruns;
         self.device_errors = errors;
+        self.device_recoveries = recoveries;
         self.device_dropped_frames = dropped_frames;
     }
 
@@ -582,6 +595,7 @@ impl Pipeline {
             device_queued_frames: self.device_queued_frames,
             device_underruns: self.device_underruns,
             device_errors: self.device_errors,
+            device_recoveries: self.device_recoveries,
             device_dropped_frames: self.device_dropped_frames,
             budget_cores: self.policy.budget_cores(),
             load_cores: self.policy.load(),

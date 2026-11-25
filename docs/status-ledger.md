@@ -53,6 +53,24 @@ manual checklist), **P2**; the `windows.yml` "not pushed" clause is a P2 history
 fact, not an open defect: the workflow is dispatch-only, so it cannot run on its
 own.
 
+## The `e1ae89e` prerequisites check (2026-11-25) - Step 4 unlocked
+
+The operator ran the gate-built `zoom-desktop` (`--version` = `e1ae89e`,
+`[audio: audio-device]`), headphones on, NAT mode. The log lines below are the
+operator's live output, quoted here; they are not a stored receipt.
+
+| # | Check | Result | Evidence |
+|---|---|---|---|
+| P1 | 2-minute real WSLg mic -> Chrome ear check | first syllable clean = **y**; crackle/buzz = **n**; felt delay **~0.4-0.5 s** (down from 0.6-0.8 s, then 0.5-0.7 s) | operator ear check (this repo has no instrument for the absolute figure); live line `dev_delay_ms=23.2-23.9`, `dev_delay_p50_ms=25.0-25.7`, `dev_delay_p95_ms=37.1-37.8`, `capture_queue_ms_avg=8.5-8.7`, `frame_age_ms_avg=20.8`, `rtp_dropped=0`, `capture_overrun=0` |
+| P2 | Camera F7/F8/F9 | camera off -> on and Leave exited cleanly = **y**; `ZR_CAMERA=fault:once` logged `Opening -> Running (opens=1) -> Lost (opens=1, drops=1, lost=1, retries=1) -> Running (opens=2, frames=2)` in ~253 ms; Ctrl-C exited cleanly | `crates/zoom-desktop/src/camera.rs`; `docs/desktop-manual-checklist.md` section 1 |
+| P3 | Host policy | **Smart App Control is OFF** on this Windows host (operator action), so native unsigned `.exe` execution is no longer blocked; the MSVC + Rust host prep is Item 3 of this pass | `docs/system-changes.md` row 14; `docs/project-memory.md` section 3 |
+| P4 | Product target | **100 % Rust desktop for native Windows + Linux**; WSL2 stays the build/test venue until the native bring-up | `docs/project-memory.md` section 3; `.github/workflows/windows.yml` stays dispatch-only and claims no MSVC build until a real build runs |
+
+Step 4 is **GO**. Item 1 closes the F2 `aec_dev_delay_ms` wiring defect,
+records that the `-Tls` count never dropped (the `e1ae89e` receipt says 2
+distinct tests x 3 = 6, with 3 auth-mode skips), and adds a gate-level
+spec-count guard; the Windows toolchain host prep is Item 3.
+
 ## LAN round (2026-11-23) — automated gates accepted, manual phone test not run
 
 The LAN trial's host-side protocol passed under mirrored networking and is

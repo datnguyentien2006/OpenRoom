@@ -29,9 +29,11 @@
 //!
 //! The counters the measurement needs live on the shared value: an
 //! **underrun** is one callback that wanted more frames than the ring held (the
-//! device played silence early), a **stream error** is what cpal reports when
-//! the backend itself x-runs, and **dropped** frames are the ones the producer
-//! could not fit.
+//! device played silence early), a **recovered xrun** is one `Xrun` cpal
+//! reported and then repaired with `prepare()` (the stream kept running), a
+//! **stream error** is any other backend error, and **dropped** frames are the
+//! ones the producer could not fit. The two backend counters are kept apart: a
+//! clean run must not read as a fault storm because cpal recovers by itself.
 //!
 //! # The start-up I/O errors on WSLg
 //!
@@ -345,8 +347,14 @@ struct Shared {
     ring: Ring,
     /// Device callbacks that starved (wanted frames the ring did not hold).
     underruns: AtomicU64,
-    /// Errors the backend reported (ALSA x-runs and the like).
+    /// Errors the backend reported and did not recover from (the kinds above
+    /// [`ErrorKind::Xrun`](cpal::ErrorKind::Xrun)).
     errors: AtomicU64,
+    /// Xrun recoveries the backend performed. cpal reports an `Xrun` through
+    /// the same error callback as a fault, then calls `prepare()` and keeps the
+    /// stream running; counted separately so a clean run does not read as a
+    /// wall of errors.
+    recoveries: AtomicU64,
     /// The most recent input block's RMS, as `f32` bits.
     level_bits: AtomicU32,
     /// Frames in the most recent capture callback: the device's period, which
@@ -401,6 +409,7 @@ impl Shared {
             ring: Ring::with_capacity(ring_samples),
             underruns: AtomicU64::new(0),
             errors: AtomicU64::new(0),
+            recoveries: AtomicU64::new(0),
             level_bits: AtomicU32::new(0.0f32.to_bits()),
             last_block_frames: AtomicU32::new(0),
             callbacks: AtomicU64::new(0),
@@ -472,6 +481,19 @@ impl Shared {
                 -refused
             ),
         }
+    }
+
+    /// Classify one backend error. An `Xrun` is a *recovery*: cpal's ALSA host
+    /// calls this callback, then `prepare()`s and keeps the stream running, so
+    /// counting it with the faults made a clean two-minute run read
+    /// `errors=258` (the user's log) while the audio never stopped. Everything
+    /// else is a real backend error.
+    fn note_backend(&self, kind: cpal::ErrorKind, message: &str) {
+        if kind == cpal::ErrorKind::Xrun {
+            self.recoveries.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        self.note_error(message);
     }
 
     /// Count one backend error, and log it at most once per [`ERROR_LOG_EVERY`].
@@ -623,6 +645,11 @@ impl CpalPlayback {
         self.shared.errors.load(Ordering::Relaxed)
     }
 
+    /// Backend xruns the backend recovered from (`prepare()` and continue).
+    pub fn recoveries(&self) -> u64 {
+        self.shared.recoveries.load(Ordering::Relaxed)
+    }
+
     /// Samples the ring discarded because the producer outran the device.
     pub fn dropped_frames(&self) -> u64 {
         let dropped = self.shared.ring.dropped.load(Ordering::Relaxed);
@@ -677,6 +704,10 @@ impl Playback for CpalPlayback {
 
     fn errors(&self) -> u64 {
         self.errors()
+    }
+
+    fn recovered_xruns(&self) -> u64 {
+        self.recoveries()
     }
 }
 
@@ -924,7 +955,7 @@ where
                 }
             },
             move |e| {
-                errs.note_error(&e.to_string());
+                errs.note_backend(e.kind(), &e.to_string());
             },
             None,
         )
@@ -997,7 +1028,7 @@ where
                 s.level_bits.store(rms.to_bits(), Ordering::Relaxed);
             },
             move |e| {
-                errs.note_error(&e.to_string());
+                errs.note_backend(e.kind(), &e.to_string());
             },
             None,
         )
@@ -1059,5 +1090,27 @@ mod tests {
         assert_eq!(delay_pct(&mut s, 0.95), 60_000);
         assert_eq!(delay_pct(&mut s, 1.0), 60_000);
         assert_eq!(delay_pct(&mut [], 0.50), 0);
+    }
+
+    /// cpal's ALSA host reports an `Xrun` through the error callback and then
+    /// recovers the stream; the user's clean two-minute run read `errors=258`
+    /// because those recoveries were counted as faults. Keep them apart.
+    #[test]
+    fn a_recovered_xrun_is_not_a_backend_error() {
+        let s = Shared::new(64);
+        s.note_backend(
+            cpal::ErrorKind::Xrun,
+            "a buffer underrun or overrun occurred",
+        );
+        s.note_backend(
+            cpal::ErrorKind::Xrun,
+            "a buffer underrun or overrun occurred",
+        );
+        assert_eq!(s.recoveries.load(Ordering::Relaxed), 2);
+        assert_eq!(s.errors.load(Ordering::Relaxed), 0);
+
+        s.note_backend(cpal::ErrorKind::DeviceNotAvailable, "device disconnected");
+        assert_eq!(s.recoveries.load(Ordering::Relaxed), 2);
+        assert_eq!(s.errors.load(Ordering::Relaxed), 1);
     }
 }

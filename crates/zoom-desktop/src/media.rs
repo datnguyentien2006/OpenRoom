@@ -335,9 +335,12 @@ struct SendSetup {
     base: String,
     room: String,
     token: Secret,
-    /// The output device's own reported buffer delay, added to the capture
-    /// delay so an opt-in canceller is aligned to what reaches the ear.
-    output_delay_us: u64,
+    /// The output device's own reported buffer delay, shared with the media
+    /// loop: the loop stores the speaker's current value, the send thread adds
+    /// it to the capture delay and reports the sum. Shared because the send
+    /// thread cannot read the speaker, and the value is only known *after* the
+    /// output callbacks have run — not at open.
+    output_delay: Arc<AtomicU64>,
     recorder: Option<zoom_client_media::record::Recorder>,
     events: UnboundedSender<Event>,
     mic_signals: Arc<zoom_client_media::seat::MicSignals>,
@@ -501,6 +504,7 @@ fn send_pass<Se, T>(
     session: &mut Se,
     commands: &Receiver<SendCmd>,
     references: &Receiver<Reference>,
+    output_delay: &AtomicU64,
     mic_signals: &zoom_client_media::seat::MicSignals,
     events: &UnboundedSender<Event>,
     tell: &mut T,
@@ -540,6 +544,15 @@ where
         let _ = events.unbounded_send(Event::Mic(mic_reply(path)));
     }
 
+    // The device layer's own delay, read *live*: the capture callback's gap
+    // (reported by the backend on every block) plus the speaker's buffer, which
+    // the media loop publishes as it pumps. At open neither stream has run a
+    // callback, so a one-shot read there logged `aec_dev_delay_ms=0.0` beside a
+    // non-zero `dev_delay_ms`; this is the refresh that keeps them equal.
+    path.set_device_delay(frames_for_us(
+        path.capture_delay_us_avg() + output_delay.load(Ordering::Relaxed),
+    ));
+
     path.pump(session);
     if !session.serve(SEND_TICK) {
         return SendStep::Session;
@@ -565,7 +578,7 @@ fn send_worker(
         base,
         room,
         token,
-        output_delay_us,
+        output_delay,
         recorder,
         events,
         mic_signals,
@@ -573,7 +586,7 @@ fn send_worker(
     } = setup;
 
     let (mut path, mut sender) =
-        match build_publisher(&mode, &base, &room, &token, output_delay_us, recorder) {
+        match build_publisher(&mode, &base, &room, &token, &output_delay, recorder) {
             Ok(pair) => pair,
             Err(e) => {
                 let _ = ready.send(Err(e));
@@ -599,6 +612,7 @@ fn send_worker(
             &mut sender,
             &commands,
             &references,
+            &output_delay,
             &mic_signals,
             &events,
             &mut tell,
@@ -623,7 +637,7 @@ fn build_publisher(
     base: &str,
     room: &str,
     token: &Secret,
-    output_delay_us: u64,
+    output_delay: &AtomicU64,
     recorder: Option<zoom_client_media::record::Recorder>,
 ) -> Result<(SendPath, AudioSender), String> {
     let capture: Box<dyn AudioCapture> = match mode {
@@ -635,10 +649,13 @@ fn build_publisher(
         }
         Publish::Mic => open_microphone()?,
     };
-    // The device layer's own delay: the capture buffer below the ring
-    // (`InputCallbackInfo`) plus the output buffer above the speaker
-    // (`OutputCallbackInfo`). Never the receive path's `mouth_to_ear_ms`.
-    let device_delay_frames = frames_for_us(capture.capture_delay_us_avg() + output_delay_us);
+    // The device layer's own delay as it stands now: the capture buffer below
+    // the ring (`InputCallbackInfo`) plus the output buffer above the speaker
+    // (`OutputCallbackInfo`). At open the callbacks have not run, so this is
+    // usually 0; `send_pass` refreshes it every pass. Never the receive path's
+    // `mouth_to_ear_ms`.
+    let device_delay_frames =
+        frames_for_us(capture.capture_delay_us_avg() + output_delay.load(Ordering::Relaxed));
     let path = SendPath::new(
         capture,
         Box::new(OpusPureEncoder::new(OPUS_RATE, 1, encode_config()).map_err(|e| e.to_string())?),
@@ -974,7 +991,11 @@ fn run_inner(
     let mut playback = open_playback();
     let mix_rate = playback.sample_rate();
     let mix_channels = playback.channels();
-    let output_delay_us = playback.output_delay_us();
+    // The speaker's own buffer delay is a live number the send thread needs and
+    // cannot read; the loop publishes it here, and `send_pass` adds the capture
+    // delay to it each pass. Reading it once at open is the bug that logged
+    // `aec_dev_delay_ms=0.0`.
+    let output_delay = Arc::new(AtomicU64::new(playback.output_delay_us()));
 
     // A measurement run can also publish, through the same SFU and the same
     // audio path the product will use. The publisher's offer needs its own
@@ -992,7 +1013,7 @@ fn run_inner(
                 base: base.clone(),
                 room: room.clone(),
                 token: Secret::new(token.expose().to_string()),
-                output_delay_us,
+                output_delay: Arc::clone(&output_delay),
                 recorder: recorder.clone(),
                 events: events.clone(),
                 mic_signals: Arc::clone(&mic_signals),
@@ -1182,13 +1203,17 @@ fn run_inner(
         }
 
         let due = pipeline.audio_due(now, playback.queued_frames());
+        // The speaker's own buffer delay, from its callbacks, for the send
+        // thread's `aec_dev_delay_ms` (capture delay + this). Cheap atomic store.
+        output_delay.store(playback.output_delay_us(), Ordering::Relaxed);
         // The speaker's own health, alongside its backlog: device xruns (a
-        // callback that starved), backend errors, and ring frames the producer
-        // could not fit. Cheap atomic reads, so they are current for the
-        // per-minute line rather than only at the snapshot.
+        // callback that starved), backend recoveries, and ring frames the
+        // producer could not fit. Cheap atomic reads, so they are current for
+        // the per-minute line rather than only at the snapshot.
         pipeline.observe_device(
             playback.underruns(),
             playback.errors(),
+            playback.recovered_xruns(),
             playback.dropped_frames(),
         );
         for _ in 0..due {
@@ -1328,7 +1353,7 @@ fn log_audio(pipeline: &Pipeline) {
     let rate = f64::from(pipeline.sample_rate());
     tracing::info!(
         "audio device ring device_ms={:.1} blocks={} catchups={} resyncs={} capped={} \
-dropped_frames={} xruns={} errors={} ring_dropped={}",
+dropped_frames={} xruns={} errors={} recovered={} ring_dropped={}",
         f64::from(stats.device_queued_frames) / rate * 1000.0,
         stats.pacer.blocks,
         stats.pacer.catchups,
@@ -1337,6 +1362,7 @@ dropped_frames={} xruns={} errors={} ring_dropped={}",
         stats.mix.dropped_frames,
         stats.device_underruns,
         stats.device_errors,
+        stats.device_recoveries,
         stats.device_dropped_frames,
     );
     for slot in &stats.slots {
@@ -1419,7 +1445,8 @@ fn log_send(path: &SendPath, sender: &AudioSender) {
     let dev_delay_ms = path.capture_delay_us_avg() as f64 / 1000.0;
     let dev_delay_p50_ms = path.capture_delay_us_pct(0.50) as f64 / 1000.0;
     let dev_delay_p95_ms = path.capture_delay_us_pct(0.95) as f64 / 1000.0;
-    // F2: the device-layer delay at open and the live estimate, side by side.
+    // F2: the device-layer delay as refreshed by `send_pass` on every tick
+    // (capture callback gap + speaker buffer), beside the live estimate.
     // A silent far end is "none", not a stale number dressed as fresh.
     let aec_dev_delay_ms = path.device_delay_ms();
     let aec_est_delay_ms = match path.estimated_delay_ms() {
@@ -1691,6 +1718,100 @@ mod tests {
         }
     }
 
+    /// A capture that reports a device-layer delay the way a real backend does,
+    /// with a quiet block on every read.
+    struct DelayedCapture {
+        delay_us: u64,
+    }
+
+    impl zoom_client_media::playback::AudioCapture for DelayedCapture {
+        fn sample_rate(&self) -> u32 {
+            OPUS_RATE
+        }
+
+        fn channels(&self) -> u16 {
+            1
+        }
+
+        fn read(&mut self, out: &mut [f32]) -> usize {
+            let n = out.len().min(960);
+            out[..n].fill(0.0);
+            n
+        }
+
+        fn level(&self) -> f32 {
+            0.0
+        }
+
+        fn capture_delay_us_avg(&self) -> u64 {
+            self.delay_us
+        }
+    }
+
+    #[test]
+    fn non_zero_capture_and_playback_delays_reach_the_aec_line() {
+        // The defect this guards: at open neither stream has run a callback, so
+        // `aec_dev_delay_ms` was a one-shot read of two zeros while the live
+        // `dev_delay_ms` (capture) and `device_ms` (speaker) were in the tens.
+        // `send_pass` must refresh the sum from both live numbers every pass.
+        let (_cmd_tx, cmd_rx) = mpsc::channel::<SendCmd>();
+        let (_ref_tx, ref_rx) = mpsc::sync_channel::<Reference>(REFERENCE_QUEUE_CAP);
+        let (ev_tx, _ev_rx) = iced::futures::channel::mpsc::unbounded::<Event>();
+        let mic = zoom_client_media::seat::MicSignals::default();
+        let output_delay = AtomicU64::new(18_000);
+        let mut path = SendPath::new(
+            Box::new(DelayedCapture { delay_us: 25_000 }),
+            Box::new(OpusPureEncoder::new(OPUS_RATE, 1, encode_config()).expect("an Opus encoder")),
+            Box::new(NoCanceller),
+            MicPolicy::new(),
+        )
+        .expect("a send path over a delayed capture");
+        let mut session = CountingSession {
+            sent: Arc::new(AtomicU64::new(0)),
+            stop: Arc::new(AtomicBool::new(false)),
+            served: 0,
+        };
+        let mut state = SendState::new();
+        let mut tell = |_muted: bool| {};
+
+        let _ = send_pass(
+            &mut path,
+            &mut session,
+            &cmd_rx,
+            &ref_rx,
+            &output_delay,
+            &mic,
+            &ev_tx,
+            &mut tell,
+            &mut state,
+        );
+        let both = path.device_delay_ms();
+        assert!(
+            (both - 43.0).abs() < 0.5,
+            "capture 25 ms + output 18 ms should read 43 ms, got {both}"
+        );
+
+        // The output half dropping to zero leaves the capture half, not zero:
+        // each term is read live rather than snapshotted together at open.
+        output_delay.store(0, Ordering::Relaxed);
+        let _ = send_pass(
+            &mut path,
+            &mut session,
+            &cmd_rx,
+            &ref_rx,
+            &output_delay,
+            &mic,
+            &ev_tx,
+            &mut tell,
+            &mut state,
+        );
+        let capture_only = path.device_delay_ms();
+        assert!(
+            (capture_only - 25.0).abs() < 0.5,
+            "capture 25 ms + output 0 should read 25 ms, got {capture_only}"
+        );
+    }
+
     #[test]
     fn a_hung_camera_pull_never_stalls_or_drops_the_audio_send() {
         // Step 4 safety. Audio capture, encode and send run on their own thread
@@ -1752,6 +1873,7 @@ mod tests {
                 };
                 let mut state = SendState::new();
                 let mut tell = |_muted: bool| {};
+                let output_delay = AtomicU64::new(0);
                 let mut ticks: Vec<Instant> = Vec::new();
                 loop {
                     ticks.push(Instant::now());
@@ -1760,6 +1882,7 @@ mod tests {
                         &mut session,
                         &cmd_rx,
                         &ref_rx,
+                        &output_delay,
                         &mic,
                         &ev_tx,
                         &mut tell,
