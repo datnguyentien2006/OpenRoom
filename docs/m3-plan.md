@@ -336,7 +336,17 @@ in [`status-ledger.md`](status-ledger.md) §"Step 4 — video simulcast…".
   cost on top.
 - **The governor** is the shared budget the directive asks for: it sheds `h`,
   then halves the rate, keeping `q` and audio, and recovers with a longer
-  hysteresis (`governor.rs`).
+  hysteresis (`governor.rs`). `ZR_VIDEO_GOVERNOR=off` runs the send ungoverned
+  (both layers every frame), which a measurement run uses to read the full encode
+  cost; the water marks are fractions of the frame budget measured on the
+  *current* shape, so on a host where `q`-alone costs between the two marks the
+  shed `h` does not come back — recorded as a known limit in
+  [`status-ledger.md`](status-ledger.md) §"Stated plainly".
+- **Keyframes.** The IDR cadence is the contract the SFU's layer switch and the
+  PLI accounting read: the stream start, every two seconds, and a PLI. OpenH264's
+  scene-cut detector is **off** (`encode.rs`) because its unsolicited IDRs were
+  counted as PLI answers and fabricated the PLI→keyframe latency; the counter now
+  records only a keyframe the request itself forced.
 - **Proved end to end** in real Chrome (`-Native`): frames decoded at the real
   geometry and not black; the `q`<->`h` switch on a keyframe the publisher
   produced after the SFU's PLI; camera off stops video while audio stays live

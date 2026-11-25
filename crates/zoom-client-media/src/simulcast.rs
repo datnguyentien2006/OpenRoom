@@ -42,12 +42,33 @@ pub const Q_HEIGHT: u32 = 180;
 pub const H_WIDTH: u32 = 640;
 pub const H_HEIGHT: u32 = 360;
 
-/// The `q` layer's target bitrate, bits per second. The SFU's `h`-to-`q` switch
-/// keeps working at this rate; it is deliberately modest because `q` is the
-/// always-on layer.
-pub const Q_BITRATE_BPS: u32 = 180_000;
-/// The `h` layer's target bitrate.
-pub const H_BITRATE_BPS: u32 = 600_000;
+/// The video send's bitrate limits: each layer's encoder rate-control target.
+///
+/// The video counterpart of [`audio::EncodeConfig`](crate::audio::EncodeConfig)'s
+/// `bitrate_bps` — the limit is a value the send is *built with*, not a constant
+/// in the encoder call (the directive's "bitrate limits from config"). A layer's
+/// target is the native analogue of the browser's per-layer `maxBitrate`
+/// (`web/src/media.ts`); the SFU's own per-subscriber budget is separate and
+/// enforced at the server.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VideoConfig {
+    /// The `q` (180p) layer's target bitrate, bits per second. Deliberately
+    /// modest: `q` is the always-on layer, and the SFU's `h`-to-`q` switch
+    /// keeps working at this rate.
+    pub q_bitrate_bps: u32,
+    /// The `h` (360p) layer's target bitrate.
+    pub h_bitrate_bps: u32,
+}
+
+impl Default for VideoConfig {
+    /// The product's starting point: 180 kbit/s for `q`, 600 kbit/s for `h`.
+    fn default() -> Self {
+        Self {
+            q_bitrate_bps: 180_000,
+            h_bitrate_bps: 600_000,
+        }
+    }
+}
 
 /// The least time between two forced keyframes on one layer. A PLI storm (a
 /// receiver that keeps asking because its own request crossed a frame in flight)
@@ -127,9 +148,13 @@ pub struct LayerSend {
 }
 
 /// The two-layer send policy: scale, encode, and honour the governor.
+///
+/// The governor is optional. A live send runs it ([`Simulcast::new`]); a caller
+/// that owns the cost policy itself may run without one
+/// ([`Simulcast::ungoverned`]).
 pub struct Simulcast {
     encoders: [Box<dyn VideoEncoder>; 2],
-    governor: EncodeGovernor,
+    governor: Option<EncodeGovernor>,
     /// The measured encode time of each layer's last frame, microseconds.
     last_us: [u64; 2],
     /// Encode refusals per layer. A refused frame is dropped and counted, never a
@@ -140,20 +165,42 @@ pub struct Simulcast {
 }
 
 impl Simulcast {
-    /// Build the two encoders for a send running at `fps`.
+    /// Build the two encoders for a send running at `fps`, with the send's
+    /// [bitrate limits](VideoConfig).
     ///
-    /// The high layer's encoder is built only if it can be; a host where it
-    /// cannot is a `q`-only send, which is the governor's own deepest step and a
-    /// perfectly usable call, not a startup failure.
-    pub fn new(fps: u32) -> Result<Self, EncodeError> {
+    /// An encoder that cannot be built is an error, not a silent downgrade: the
+    /// caller decides whether a call without that layer is better than none (the
+    /// desktop client stops video and keeps the audio).
+    pub fn new(fps: u32, config: VideoConfig) -> Result<Self, EncodeError> {
+        Self::build(fps, config, Some(EncodeGovernor::new(fps)))
+    }
+
+    /// The two encoders with the shedding governor **disabled**: every frame is
+    /// encoded at [`Allowance::FULL`].
+    ///
+    /// The shedding is a *host-dependent* policy, and the product's live send
+    /// wants it. This exists for a caller that measures the cost itself — in
+    /// particular a test whose subject is the RTP/SFU path and not the
+    /// shedding, since a host slow enough to land in the governor's dead band
+    /// keeps `h` shed for the whole call and the test would then be measuring
+    /// the host, not the wire.
+    pub fn ungoverned(fps: u32, config: VideoConfig) -> Result<Self, EncodeError> {
+        Self::build(fps, config, None)
+    }
+
+    fn build(
+        fps: u32,
+        config: VideoConfig,
+        governor: Option<EncodeGovernor>,
+    ) -> Result<Self, EncodeError> {
         let fps = fps.max(1);
         let (qw, qh) = Layer::Q.dimensions();
         let (hw, hh) = Layer::H.dimensions();
-        let q = OpenH264Encoder::new(qw, qh, fps, Q_BITRATE_BPS)?;
-        let h = OpenH264Encoder::new(hw, hh, fps, H_BITRATE_BPS)?;
+        let q = OpenH264Encoder::new(qw, qh, fps, config.q_bitrate_bps)?;
+        let h = OpenH264Encoder::new(hw, hh, fps, config.h_bitrate_bps)?;
         Ok(Self {
             encoders: [Box::new(q), Box::new(h)],
-            governor: EncodeGovernor::new(fps),
+            governor,
             last_us: [0; 2],
             errors: [0; 2],
             skipped: 0,
@@ -167,7 +214,12 @@ impl Simulcast {
     /// in `q`-then-`h` order; an empty result means the governor skipped the
     /// frame entirely (the half-rate stage), not that the send died.
     pub fn encode(&mut self, frame: &YuvFrame, force: u64) -> Vec<LayerSend> {
-        let allowance = self.governor.begin_frame();
+        let allowance = match self.governor.as_mut() {
+            Some(g) => g.begin_frame(),
+            // No governor: encode both layers on every frame, the shape the
+            // healthy stage produces.
+            None => Allowance::FULL,
+        };
         let mut out = Vec::with_capacity(2);
         let mut total_us = 0u64;
 
@@ -187,7 +239,9 @@ impl Simulcast {
         }
 
         // The cost of the frame just encoded decides the shape of the next one.
-        self.governor.observe(total_us);
+        if let Some(g) = self.governor.as_mut() {
+            g.observe(total_us);
+        }
         out
     }
 
@@ -211,19 +265,25 @@ impl Simulcast {
         }
     }
 
-    /// The governor's stage, for a stats line.
+    /// The governor's stage, for a stats line. An ungoverned send is always
+    /// [`Stage::Full`]: it does encode every frame at both layers.
     pub fn stage(&self) -> Stage {
-        self.governor.stage()
+        self.governor
+            .as_ref()
+            .map_or(Stage::Full, EncodeGovernor::stage)
     }
 
-    /// The governor's smoothed encode time, milliseconds.
+    /// The governor's smoothed encode time, milliseconds. Zero when ungoverned.
     pub fn governor_ema_ms(&self) -> f64 {
-        self.governor.ema_ms()
+        self.governor.as_ref().map_or(0.0, EncodeGovernor::ema_ms)
     }
 
-    /// The frame budget the governor measures against, milliseconds.
+    /// The frame budget the governor measures against, milliseconds. Zero when
+    /// ungoverned.
     pub fn budget_ms(&self) -> f64 {
-        self.governor.budget_ms()
+        self.governor
+            .as_ref()
+            .map_or(0.0, EncodeGovernor::budget_ms)
     }
 
     /// The last frame's encode time for one layer, milliseconds.
@@ -245,13 +305,9 @@ impl Simulcast {
     /// The layer shape for the next frame, without encoding anything. For a
     /// stats line that wants to name what the governor currently allows.
     pub fn next_allowance(&self) -> Allowance {
-        match self.governor.stage() {
-            Stage::Full => Allowance::FULL,
-            Stage::HighShed => Allowance {
-                high: false,
-                low: true,
-            },
-            Stage::LowFrameRate => Allowance {
+        match self.governor.as_ref().map(EncodeGovernor::stage) {
+            None | Some(Stage::Full) => Allowance::FULL,
+            Some(Stage::HighShed | Stage::LowFrameRate) => Allowance {
                 high: false,
                 low: true,
             },
@@ -350,7 +406,7 @@ mod tests {
 
     #[test]
     fn one_frame_produces_both_layers_at_their_own_resolution() {
-        let mut s = Simulcast::new(30).expect("simulcast");
+        let mut s = Simulcast::new(30, VideoConfig::default()).expect("simulcast");
         let out = s.encode(&picture(H_WIDTH, H_HEIGHT, 0), 0);
         assert_eq!(out.len(), 2, "both layers, got {:?}", out.len());
         assert_eq!(out[0].layer, Layer::Q);
@@ -364,7 +420,7 @@ mod tests {
 
     #[test]
     fn a_forced_keyframe_reaches_the_named_layer_only() {
-        let mut s = Simulcast::new(30).expect("simulcast");
+        let mut s = Simulcast::new(30, VideoConfig::default()).expect("simulcast");
         let _ = s.encode(&moving(H_WIDTH, H_HEIGHT, 0), 0);
         let _ = s.encode(&moving(H_WIDTH, H_HEIGHT, 1), 0);
         // Both layers are now past their first IDR; a plain frame is a delta.
@@ -388,19 +444,19 @@ mod tests {
     fn a_source_that_is_not_a_layer_size_is_scaled_to_both() {
         // A 640x360 camera is exactly `h`; `q` halves. Both must still decode to
         // their declared size, which the encode geometry check enforces.
-        let mut s = Simulcast::new(30).expect("simulcast");
+        let mut s = Simulcast::new(30, VideoConfig::default()).expect("simulcast");
         // 640x360 -> q 320x180 and h 640x360.
         let out = s.encode(&picture(640, 360, 0), 0);
         assert_eq!(out.len(), 2);
         // A source of another (even) size scales to both.
-        let mut s = Simulcast::new(30).expect("simulcast");
+        let mut s = Simulcast::new(30, VideoConfig::default()).expect("simulcast");
         let out = s.encode(&picture(800, 448, 0), 0);
         assert_eq!(out.len(), 2);
     }
 
     #[test]
     fn an_overloaded_send_sheds_the_high_layer_and_still_returns_the_low() {
-        let mut s = Simulcast::new(30).expect("simulcast");
+        let mut s = Simulcast::new(30, VideoConfig::default()).expect("simulcast");
         // A large source makes each encode cost real time; loop enough frames
         // that a slow host sheds. (The governor's own timing is a unit test;
         // this pins that `Simulcast` honours it and keeps `q`.)
