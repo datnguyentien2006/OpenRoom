@@ -977,6 +977,25 @@ test("the host's layer switch moves Chrome between q and h, on a keyframe", asyn
     // can be held to deterministically. The SFU's default for a sole subscriber
     // in this venue is already `q`, in which case the switch reports "already
     // pinned" and the poll below confirms the state rather than changing it.
+
+    // Negative control: the same call without the tab's bearer credential is
+    // refused. The Step 4 manual check's console snippet omitted it (and sent
+    // the old `user_id` field), so every switch it made was a 401 with nothing
+    // printed and the picture never moved. Without this assertion the gate
+    // cannot see that failure mode.
+    const unauth = await alice.evaluate(async (r) => {
+      const res = await fetch(`/api/rooms/${r}/switch`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ participant_id: "anyone", to: "q" }),
+      });
+      return { status: res.status, body: await res.text() };
+    }, room);
+    expect(
+      unauth.status,
+      `an unauthenticated switch must be refused: ${unauth.status} ${unauth.body}`,
+    ).toBe(401);
+
     await force("q");
     await h.poll(
       () => videoSnapshot(alice),

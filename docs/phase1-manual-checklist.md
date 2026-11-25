@@ -86,14 +86,38 @@ Record what you see:
 With both windows in the room, in window A's DevTools console:
 
 ```js
+// The switch is addressed to *your own* participant id (the subscriber whose
+// picture you are watching) and needs the tab's bearer credential - the same
+// token the socket uses. Without the header the endpoint answers 401 and the
+// picture never moves, which is exactly how the Step 4 manual check failed.
 const room = document.getElementById('room-id').textContent;
-const me = window.__zr.roster().find(p => p.role === 'host').user_id;
-await fetch(`/api/rooms/${room}/switch`, {
-  method: 'POST',
-  headers: { 'content-type': 'application/json' },
-  body: JSON.stringify({ user_id: me, to: 'q' }),
-}).then(r => r.text());
-window.__zr.tiles();
+const held = JSON.parse(sessionStorage.getItem('zr.participant') ?? '{}');
+const me = window.__zr.roster().find((p) => p.role === 'host')?.participant_id;
+// The decoded picture, not the tile's CSS box: the wrapper keeps its layout
+// size while `videoWidth`/`videoHeight` follow the layer.
+const size = () =>
+  window.__zr
+    .tiles()
+    .filter((t) => t.id.startsWith('tile-remote'))
+    .map((t) => `${t.w}x${t.h}`)
+    .join(',');
+const sw = async (to) => {
+  const before = size();
+  const r = await fetch(`/api/rooms/${room}/switch`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: `Bearer ${held.token}` },
+    body: JSON.stringify({ participant_id: me, to }),
+  });
+  const body = await r.text();
+  // The switch waits for a keyframe; 2 s covers the 300 ms debounce plus the
+  // encode (`q` avg 1.82 ms / `h` avg 4.13 ms,
+  // docs/perf/raw/send-latency-under-video-2026-11-25T04-37-04-837Z.txt).
+  await new Promise((done) => setTimeout(done, 2000));
+  console.log(`sw("${to}") ${r.status} ${body} | ${before} -> ${size()}`);
+};
+await sw('q');
+await sw('h');
+await sw('q');
 ```
 
 Expect the **remote** tile (not your own preview) to drop to roughly a quarter

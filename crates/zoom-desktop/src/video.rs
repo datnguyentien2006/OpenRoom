@@ -77,6 +77,14 @@ struct Shared {
     pli_requests: AtomicU64,
     pli_suppressed: AtomicU64,
     pli_keyframes: AtomicU64,
+    /// Admitted requests dropped without an IDR: the thread ended with them
+    /// still outstanding. (When PLI honouring is off the mask is drained
+    /// without being counted, so nothing lands here.)
+    pli_ignored: AtomicU64,
+    /// Admitted requests currently outstanding, the bits in the thread's
+    /// `force` mask. Exposed so the accounting closes exactly:
+    /// `requests == keyframes + suppressed + ignored + pending`.
+    pli_pending: AtomicU64,
     pli_to_keyframe_us_last: AtomicU64,
     pli_to_keyframe_us_max: AtomicU64,
     camera_off_frames: AtomicU64,
@@ -101,6 +109,8 @@ pub struct VideoStats {
     pub pli_requests: u64,
     pub pli_suppressed: u64,
     pub pli_keyframes: u64,
+    pub pli_ignored: u64,
+    pub pli_pending: u64,
     pub pli_to_keyframe_ms_last: f64,
     pub pli_to_keyframe_ms_max: f64,
     pub camera_off_frames: u64,
@@ -129,6 +139,8 @@ impl Shared {
             pli_requests: self.pli_requests.load(Ordering::Relaxed),
             pli_suppressed: self.pli_suppressed.load(Ordering::Relaxed),
             pli_keyframes: self.pli_keyframes.load(Ordering::Relaxed),
+            pli_ignored: self.pli_ignored.load(Ordering::Relaxed),
+            pli_pending: self.pli_pending.load(Ordering::Relaxed),
             pli_to_keyframe_ms_last: self.pli_to_keyframe_us_last.load(Ordering::Relaxed) as f64
                 / 1000.0,
             pli_to_keyframe_ms_max: self.pli_to_keyframe_us_max.load(Ordering::Relaxed) as f64
@@ -269,7 +281,12 @@ fn run(setup: VideoSetup, stop: Arc<AtomicBool>, shared: Arc<Shared>) {
 
     while !stop.load(Ordering::Acquire) {
         // The keyframe request seam. `swap(0)` takes and clears it, so one
-        // request produces at most one keyframe and never a storm.
+        // request produces at most one keyframe and never a storm. Every bit
+        // that arrives is accounted exactly once — honoured by an IDR,
+        // suppressed by the debounce, or coalesced into a request already in
+        // flight (leaving it outstanding, `pli_pending`) — so
+        // `requests == keyframes + suppressed + ignored + pending` is a strict
+        // invariant and no request disappears.
         if honour_pli {
             let want = pli.swap(0, Ordering::AcqRel);
             if want != 0 {
@@ -277,15 +294,31 @@ fn run(setup: VideoSetup, stop: Arc<AtomicBool>, shared: Arc<Shared>) {
                 shared
                     .pli_requests
                     .fetch_add(u64::from(want.count_ones()), Ordering::Relaxed);
+                // A bit already outstanding is not a second request: fold it
+                // into the suppressed count so the one IDR that follows is not
+                // counted against two arrivals.
+                let coalesced = want & force;
+                let fresh = want & !force;
+                let admitted = if fresh == 0 {
+                    0
+                } else {
+                    debounce.admit(fresh, now)
+                };
+                let suppressed_now = (coalesced | (fresh & !admitted)).count_ones();
+                if suppressed_now != 0 {
+                    shared
+                        .pli_suppressed
+                        .fetch_add(u64::from(suppressed_now), Ordering::Relaxed);
+                }
                 for layer in Layer::ALL {
-                    if want & layer.bit() != 0 {
+                    if admitted & layer.bit() != 0 {
+                        force |= layer.bit();
                         pending_pli[layer.index()] = Some(now);
                     }
                 }
-                force |= debounce.admit(want, now);
                 shared
-                    .pli_suppressed
-                    .store(debounce.suppressed, Ordering::Relaxed);
+                    .pli_pending
+                    .store(u64::from(force.count_ones()), Ordering::Relaxed);
             }
         } else {
             // The negative control still drains the mask, so it cannot queue up
@@ -295,8 +328,16 @@ fn run(setup: VideoSetup, stop: Arc<AtomicBool>, shared: Arc<Shared>) {
 
         // Off, Lost and Retrying produce no new picture. Mark the last
         // generation as consumed so a frame published before the gap is not
-        // re-encoded when the camera returns, and drop a stale force request
-        // (a keyframe asked for before the camera stopped is meaningless).
+        // re-encoded when the camera returns.
+        //
+        // A keyframe request that arrives while the camera is off is *not*
+        // stale: the receiver that asked is still waiting for an IDR on that
+        // layer, and the SFU holds the route until one arrives, so dropping the
+        // request strands it until the 2 s intra period happens to cover the
+        // layer. The pending request is therefore kept across the gap and
+        // honoured by the first frame after the camera resumes; the
+        // request-to-IDR latency it reports then includes the off gap, which is
+        // the honest number.
         let state = reader.state();
 
         // The stats line is written before the state branch so a camera that is
@@ -311,8 +352,6 @@ fn run(setup: VideoSetup, stop: Arc<AtomicBool>, shared: Arc<Shared>) {
             if let Some((_, generation)) = reader.latest() {
                 last_generation = generation.max(last_generation);
             }
-            force = 0;
-            pending_pli = [None, None];
             shared.camera_off_frames.fetch_add(1, Ordering::Relaxed);
             next = sleep_to(next, interval);
             continue;
@@ -328,15 +367,16 @@ fn run(setup: VideoSetup, stop: Arc<AtomicBool>, shared: Arc<Shared>) {
             let forced_now = force;
             let encoded = simulcast.encode(&frame, force);
 
-            // Only a layer that actually produced a forced access unit has had
-            // its request honoured; keep the rest pending for the next frame
-            // (the governor may have shed `h` for now).
+            // A request is consumed only when its layer actually produced a
+            // keyframe. A layer the governor shed, or one whose picture came
+            // back a delta, keeps its bit outstanding and is retried on the
+            // next frame instead of vanishing.
             for send in &encoded {
-                force &= !send.layer.bit();
                 if send.encoded.keyframe
                     && forced_now & send.layer.bit() != 0
                     && let Some(at) = pending_pli[send.layer.index()].take()
                 {
+                    force &= !send.layer.bit();
                     let us = at.elapsed().as_micros() as u64;
                     shared.pli_keyframes.fetch_add(1, Ordering::Relaxed);
                     shared.pli_to_keyframe_us_last.store(us, Ordering::Relaxed);
@@ -345,6 +385,9 @@ fn run(setup: VideoSetup, stop: Arc<AtomicBool>, shared: Arc<Shared>) {
                         .fetch_max(us, Ordering::Relaxed);
                 }
             }
+            shared
+                .pli_pending
+                .store(u64::from(force.count_ones()), Ordering::Relaxed);
 
             let rtp_ms = start.elapsed().as_millis() as u64;
             for send in encoded {
@@ -408,6 +451,16 @@ fn run(setup: VideoSetup, stop: Arc<AtomicBool>, shared: Arc<Shared>) {
         next = sleep_to(next, interval);
     }
 
+    // Whatever was still outstanding never became an IDR; count it as ignored
+    // so the accounting closes on the thread's last read of the counters.
+    let outstanding = force.count_ones();
+    if outstanding != 0 {
+        shared
+            .pli_ignored
+            .fetch_add(u64::from(outstanding), Ordering::Relaxed);
+        shared.pli_pending.store(0, Ordering::Relaxed);
+    }
+
     tracing::info!(
         frames = shared.frames.load(Ordering::Relaxed),
         "video send stopped"
@@ -433,7 +486,8 @@ fn log_send(s: &VideoStats, state: CameraState) {
         "video send q_encode_ms_avg={:.2} q_encode_ms_last={:.2} h_encode_ms_avg={:.2} \
 h_encode_ms_last={:.2} budget_ms={:.2} governor={} ema_ms={:.2} demotions={} promotions={} \
 frames={} skipped={} encode_errors={} queue_dropped={} pli_requests={} pli_suppressed={} \
-pli_keyframes={} pli_to_keyframe_ms_last={:.1} pli_to_keyframe_ms_max={:.1} camera={:?}",
+pli_keyframes={} pli_ignored={} pli_pending={} pli_to_keyframe_ms_last={:.1} \
+pli_to_keyframe_ms_max={:.1} camera={:?}",
         s.q_encode_ms_avg,
         s.q_encode_ms_last,
         s.h_encode_ms_avg,
@@ -450,6 +504,8 @@ pli_keyframes={} pli_to_keyframe_ms_last={:.1} pli_to_keyframe_ms_max={:.1} came
         s.pli_requests,
         s.pli_suppressed,
         s.pli_keyframes,
+        s.pli_ignored,
+        s.pli_pending,
         s.pli_to_keyframe_ms_last,
         s.pli_to_keyframe_ms_max,
         state,
@@ -729,6 +785,91 @@ mod tests {
                 !resumed.is_empty()
             }),
             "video did not resume after camera-on"
+        );
+
+        video.stop();
+        let _ = cam.shutdown_timeout(Duration::from_millis(200));
+    }
+
+    #[test]
+    fn a_keyframe_request_across_camera_off_is_honoured_on_resume() {
+        // The manual check's drop: a PLI arrived between `camera=Off` and the
+        // resume (`pli_requests` 1 -> 2, `pli_suppressed=0`) yet `pli_keyframes`
+        // stayed put, because the off branch cleared the force mask. The
+        // receiver that asked is still waiting for an IDR, so the request has
+        // to survive the gap and be answered by the first picture after the
+        // camera resumes — and the four counters must close exactly.
+        let mut cam = synthetic_camera();
+        let (tx, rx) = mpsc::sync_channel(VIDEO_QUEUE_CAP);
+        let pli = Arc::new(AtomicU64::new(0));
+        let mut video = VideoSend::start(VideoSetup {
+            reader: cam.reader(),
+            pli: Arc::clone(&pli),
+            honour_pli: true,
+            governed: false,
+            tx,
+        })
+        .expect("video thread");
+
+        // Get the opening IDRs out of the window.
+        let mut packets = Vec::new();
+        assert!(
+            wait_until(Duration::from_secs(2), || {
+                drain(&rx, &mut packets);
+                packets.iter().any(|p| p.layer == Layer::Q)
+                    && packets.iter().any(|p| p.layer == Layer::H)
+            }),
+            "the stream never opened"
+        );
+        packets.clear();
+
+        // Camera off, and confirm it is off before the request arrives.
+        cam.set_enabled(false);
+        assert!(wait_until(Duration::from_millis(500), || cam.state()
+            == CameraState::Off));
+
+        // A keyframe request on `h` while nothing can be encoded.
+        pli.fetch_or(Layer::H.bit(), Ordering::AcqRel);
+        assert!(
+            wait_until(Duration::from_millis(300), || video.stats().pli_requests
+                == 1),
+            "the off-window PLI was not recorded"
+        );
+        // Nothing was encoded, so it can be neither answered nor suppressed.
+        let off = video.stats();
+        assert_eq!(off.pli_keyframes, 0);
+        assert_eq!(off.pli_suppressed, 0);
+        assert_eq!(
+            off.pli_pending, 1,
+            "the request was not held pending: {off:?}"
+        );
+
+        // Camera on: the first `h` picture must be the IDR that was asked for.
+        cam.set_enabled(true);
+        let mut resumed = Vec::new();
+        let mut forced = false;
+        let until = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < until && !forced {
+            drain(&rx, &mut resumed);
+            forced = resumed.iter().any(|p| p.layer == Layer::H && p.keyframe);
+            thread::sleep(Duration::from_millis(3));
+        }
+        assert!(
+            forced,
+            "the request held across camera-off never produced an `h` IDR"
+        );
+
+        let stats = video.stats();
+        assert_eq!(stats.pli_keyframes, 1);
+        assert_eq!(
+            stats.pli_pending, 0,
+            "the request was not consumed: {stats:?}"
+        );
+        // The accounting closes exactly, with nothing silently dropped.
+        assert_eq!(
+            stats.pli_requests,
+            stats.pli_keyframes + stats.pli_suppressed + stats.pli_ignored + stats.pli_pending,
+            "{stats:?}"
         );
 
         video.stop();
