@@ -62,6 +62,20 @@
 //!   the device (honouring the hardware light), a hung pull cannot freeze the UI,
 //!   the encoder or shutdown, and a lost device is retried on a bounded backoff
 //!   while the UI shows the state. The adapters stay thin; this holds the policy.
+//! - [`encode`] — a YUV picture to one H.264 access unit, behind a
+//!   [`encode::VideoEncoder`] trait. The send-path twin of [`decode`]; the same
+//!   OpenH264 the decoder uses, so a loopback encodes and decodes with one
+//!   implementation. One encoder per stream, because H.264 state is per stream.
+//! - [`scale`] — one I420 picture to another size, nearest-neighbour and
+//!   deterministic. The camera's one size meets the two fixed simulcast sizes
+//!   here, and the encoder never sees a filter decision it did not make.
+//! - [`simulcast`] — the video send *policy*: one camera frame, two H.264 layers
+//!   (`q` 180p, `h` 360p, ADR-0009), each its own encoder, scaled and encoded
+//!   under [`governor`]. The `q` layer is the one that must stay alive.
+//! - [`governor`] — the encode-cost governor: measured encode time against the
+//!   frame budget, stepping the send down (shed `h`, then halve the rate) and
+//!   back up with asymmetric hysteresis. Pure and clock-driven by the caller, so
+//!   "overload → step down → recover, no oscillation" is a unit test.
 //! - [`aec`] — echo cancellation behind a trait: the headset-only *default* and
 //!   the pure-Rust NLMS candidate, offered **opt-in and experimental**. The
 //!   candidate clears the directive's bar on the *synthetic* echo path (ERLE ≥
@@ -106,7 +120,9 @@ pub mod conceal;
 pub mod decode;
 #[cfg(feature = "audio-device")]
 pub mod device;
+pub mod encode;
 pub mod frame;
+pub mod governor;
 pub mod jitter;
 pub mod mic;
 pub mod mixer;
@@ -118,9 +134,11 @@ pub mod publish;
 pub mod record;
 pub mod report;
 mod resample;
+pub mod scale;
 pub mod seat;
 pub mod send;
 pub mod session;
+pub mod simulcast;
 pub mod synthetic;
 pub mod synthetic_send;
 

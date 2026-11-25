@@ -52,6 +52,19 @@ const REFERENCE_QUEUE_CAP: usize = 2 * OPUS_RATE as usize;
 /// drained in one call, and the ring behind it is bounded anyway.
 const READ_CHUNK: usize = 4096;
 
+/// One encoded video access unit on its way to the wire: the layer it belongs
+/// to, the Annex-B bytes, its place on the 90 kHz video clock, and whether it is
+/// a keyframe (for the PLI accounting the encoder thread keeps).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VideoPacket {
+    pub layer: crate::simulcast::Layer,
+    pub bytes: Vec<u8>,
+    /// Place on the video media clock, in milliseconds. str0m rebases it to the
+    /// negotiated 90 kHz clock when it packetises.
+    pub rtp_ms: u64,
+    pub keyframe: bool,
+}
+
 /// Where finished Opus packets go. The product's is
 /// [`crate::publish::Sender`] over a real UDP socket; a test counts packets and
 /// their media clock without a peer.
@@ -60,11 +73,22 @@ pub trait PacketSink {
     /// whether it reached the wire; a `false` is the sink's own drop counter,
     /// not a pipeline failure.
     fn write_audio(&mut self, packet: &[u8], rtp_ms: u64) -> bool;
+
+    /// Send one encoded video access unit on a simulcast layer. The default
+    /// refuses, so an audio-only sink (every test double, and a meeting with no
+    /// camera) is complete without implementing it.
+    fn write_video(&mut self, _packet: &VideoPacket) -> bool {
+        false
+    }
 }
 
 impl PacketSink for Sender {
     fn write_audio(&mut self, packet: &[u8], rtp_ms: u64) -> bool {
         Sender::write_audio(self, packet, rtp_ms)
+    }
+
+    fn write_video(&mut self, packet: &VideoPacket) -> bool {
+        Sender::write_video(self, packet.layer, &packet.bytes, packet.rtp_ms)
     }
 }
 
