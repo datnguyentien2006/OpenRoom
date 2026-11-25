@@ -234,6 +234,28 @@ open-time snapshot.
 
 Raw: `docs/perf/raw/send-latency-under-video-2026-11-25T04-37-04-837Z.txt`.
 
+**The defect-1 before/after pair (`ZR_CAMERA=synthetic`).** The Step 4 manual
+check saw the unbounded video drain double `capture_queue_ms_max` (33 → 66 ms)
+with audible crackle; the drain is now capped at two access units per pass, and
+the deterministic proof of that bound is the unit test
+`a_video_burst_cannot_lengthen_an_audio_pass`. The three machine runs taken as
+the receipt pair do **not** reproduce the 66 ms — the capture-queue maximum reads
+26 / 33 / 33 ms — and the receiver-side concealment the fix targets is inside
+this host's run-to-run noise:
+
+| run | binary | `capture_queue_ms_max` | Chrome `concealmentEvents` | `concealedSamples` |
+|---|---|---:|---:|---:|
+| before | `55ba0d0` (unbounded drain) | 26 ms | 1 | 120 |
+| after 1 | `58cdc09` (bounded) | 33 ms | 0 | 0 |
+| after 2 | `58cdc09` (bounded) | 33 ms | 1 | 120 |
+
+One concealment event per 78 s is not the crackle scale and appears on either
+binary, so the pair proves **no regression under video**, not the fix;
+`capture_overrun`/`rtp_dropped`/`encode_errors` are 0 in all three. Raw:
+`docs/perf/raw/send-latency-before-video-55ba0d0-2026-11-25T14-40-09-923Z.txt`,
+`docs/perf/raw/send-latency-after-video-58cdc09-2026-11-25T15-03-38-805Z.txt`,
+`docs/perf/raw/send-latency-after-video-58cdc09-run2-2026-11-25T15-05-53-850Z.txt`.
+
 ## The PulseAudio knob (`PULSE_LATENCY_MSEC`) and the capture period
 
 The directive asked for the `PULSE_LATENCY_MSEC` before/after and its

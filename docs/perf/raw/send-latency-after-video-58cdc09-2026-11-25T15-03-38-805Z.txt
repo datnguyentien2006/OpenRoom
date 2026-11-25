@@ -1,0 +1,33 @@
+send-path latency: label=after-video-58cdc09 room=roommww95cde93 window=78s
+client=/home/usertiendat/zoomrs-target/release/zoom-desktop knobs=ZR_CAMERA='synthetic'
+
+--- hop (ii)+(iii): the client's own once-a-minute audio send line ---
+2026-11-25T15:03:12.752757Z  INFO zoom_desktop::media: audio send capture_hz=48000 capture_ch=2 period_frames=320 period_ms=6.7 frame_samples=960 frame_ms=20.0 dev_delay_ms=24.7 dev_delay_p50_ms=23.7 dev_delay_p95_ms=30.8 connected=true rtp_packets=2999 rtp_bytes=236493 rtp_dropped=0 rtp_dropped_preconnect=2 frames=3001 muted=0 encoded=3001 sent=2999 encode_errors=0 capture_overrun=0 capture_queue_ms_avg=8.4 capture_queue_ms_max=33 frame_age_ms_avg=20.5 frame_age_ms_max=36.7 encode_us_avg=151.2 aec_dev_delay_ms=325.7 aec_cap_delay_ms=24.7 aec_out_delay_ms=301.0 aec_est_delay_ms=172.5 aec_est_window_ms=200 canceller=headset-only video_packets=3356 video_bytes=3383715 video_dropped=0 video_dropped_preconnect=4 video_keyframe_requests=1
+
+--- step 4: the video encoder's line (present only with a camera source) ---
+2026-11-25T15:03:22.353541Z  INFO zoom_desktop::video: video send q_encode_ms_avg=0.77 q_encode_ms_last=0.57 h_encode_ms_avg=2.00 h_encode_ms_last=1.53 budget_ms=33.33 governor=full ema_ms=2.42 demotions=0 promotions=0 frames=1962 skipped=0 encode_errors=0 queue_dropped=16 pli_requests=1 pli_suppressed=0 pli_keyframes=1 pli_ignored=0 pli_pending=0 pli_to_keyframe_ms_last=2.9 pli_to_keyframe_ms_max=2.9 camera=Running
+
+--- step 4: the client process while audio+video are live ---
+cores=1.359 (10 s /proc sample)  VmRSS=220.5 MiB
+
+--- hop (iv): the SFU's own residence (udp receive -> send turn) ---
+[2m2026-11-25T15:02:55.646744Z[0m [32m INFO[0m sfu audio residence (udp receive to send turn) [3maudio_res_n[0m[2m=[0m4288 [3mp50_us[0m[2m=[0m36.143 [3mp95_us[0m[2m=[0m101.694 [3mp99_us[0m[2m=[0m140.49 [3mmax_us[0m[2m=[0m1167.6 [3mhandoff_p50_us[0m[2m=[0m34.041 [3mhandoff_p95_us[0m[2m=[0m98.746 [3mhandoff_max_us[0m[2m=[0m1164.006
+
+--- hop (v): Chrome playout jitter buffer + concealment, from inbound-rtp deltas ---
+jitterBufferDelay delta=28848.000 s  emitted=959040  avg=30.1 ms
+concealedSamples delta=0  silentConcealedSamples delta=0  concealmentEvents delta=0  packetsLost delta=0
+insertedSamplesForDeceleration delta=528  removedSamplesForAcceleration delta=0
+
+--- hop (i): the WSLg capture source as PulseAudio reports it ---
+Name: RDPSource
+	Sample Specification: s16le 1ch 44100Hz
+	Latency: 10000 usec, configured 10000 usec
+
+--- the client's open + send lines ---
+2026-11-25T15:02:12.731632Z  INFO zoom_desktop::media: microphone opened (ZR_PUBLISH=mic) rate=48000 channels=2
+2026-11-25T15:03:12.752757Z  INFO zoom_desktop::media: audio send capture_hz=48000 capture_ch=2 period_frames=320 period_ms=6.7 frame_samples=960 frame_ms=20.0 dev_delay_ms=24.7 dev_delay_p50_ms=23.7 dev_delay_p95_ms=30.8 connected=true rtp_packets=2999 rtp_bytes=236493 rtp_dropped=0 rtp_dropped_preconnect=2 frames=3001 muted=0 encoded=3001 sent=2999 encode_errors=0 capture_overrun=0 capture_queue_ms_avg=8.4 capture_queue_ms_max=33 frame_age_ms_avg=20.5 frame_age_ms_max=36.7 encode_us_avg=151.2 aec_dev_delay_ms=325.7 aec_cap_delay_ms=24.7 aec_out_delay_ms=301.0 aec_est_delay_ms=172.5 aec_est_window_ms=200 canceller=headset-only video_packets=3356 video_bytes=3383715 video_dropped=0 video_dropped_preconnect=4 video_keyframe_requests=1
+2026-11-25T15:03:12.754892Z  INFO zoom_desktop::media: audio path participant=90f92af0a2df3129bf7abb757747f08c packets=3000 arrival_delay_ms=0.7 peak_arrival_ms=9.5 jitter_mean_ms=0.4 jitter_p50_ms=0.5 jitter_p95_ms=1.4 jitter_p99_ms=2.8 jitter_depth_ms=44.1 target_ms=22.2 mixer_ms=0.0 plc_frames=0 plc_bursts=0 concealed_frames=0 forced_skip_frames=0 talkspurts=0 ratio=0.999997 ratio_clamped=0 resyncs=0 path_underruns=0 mouth_to_ear_ms=79.4
+
+--- the unmeasured floor (not reachable from inside WSL) ---
+Windows microphone -> WSLg RDP transport, and Chrome -> Windows speaker output;
+the operator's ear re-test is the acceptance on top of the sum above.

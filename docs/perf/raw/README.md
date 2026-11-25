@@ -361,6 +361,20 @@ encode), `zoomd`'s
 | `send-latency-after-thread-isolation-2026-11-24T16-43-45-162Z.txt` | **After the audio send thread split (Step 4 safety), run 1.** `capture_overrun` 0, `encode_errors` 0, `rtp_dropped` 0; capture queue 8.7/33 ms, frame age **19.6/29.0 ms** (max was 64 ms on L2c), encode 127 µs; SFU residence p50 0.034 ms, Chrome playout **46.9 ms**. The first run to carry `aec_dev_delay_ms=0.0` / `aec_est_delay_ms=183.5` from the F2 wiring. |
 | `send-latency-after-thread-isolation-run2-2026-11-24T16-45-45-174Z.txt` | **Run 2 (reproducibility).** Same code: capture queue 8.6/33 ms, frame age 19.6/32.5 ms, `rtp_dropped`/`capture_overrun` 0, SFU p50 0.030 ms, Chrome playout **30.2 ms**. Against L2c's 25.9 ms the two runs bracket it; Chrome's buffer has read 26–248 ms across ten runs on this host, so neither is a regression. |
 | `send-latency-under-video-2026-11-25T04-37-04-837Z.txt` | **Step 4e: audio under live video simulcast (`ZR_CAMERA=synthetic`).** Audio does not regress — capture queue 8.5/33 ms, frame age 20.9/43.2 ms, encode 0.32 ms, SFU p50 0.052 ms, Chrome playout 38.1 ms (sum ≈ 95 ms), and `capture_overrun`/`rtp_dropped`/`encode_errors` all **0**. Video: `q` encode 1.82 ms, `h` 4.13 ms, 33.33 ms budget, governor `full` (EMA 4.89 ms), 28 frames dropped from the bounded queue; client **2.455 cores**, **224.9 MiB** RSS; `aec_dev_delay_ms` now non-zero (480.3 ms) from the F2 fix. The 1610.7 ms `pli_to_keyframe_ms_max` is the startup first-picture PLI, not the steady-state switch (that bound is the `-Native` case). |
+| `send-latency-before-video-55ba0d0-2026-11-25T14-40-09-923Z.txt` | **Defect 1 "before" — the clean `55ba0d0` release, unbounded video drain (`ZR_CAMERA=synthetic`).** Capture queue 8.3/**26** ms, frame age 20.5/**32.4** ms, encode 255 μs; Chrome playout 31.4 ms with **1** concealment event (120 samples, none silent) and `insertedSamplesForDeceleration` 490; `q`/`h` encode 0.80/2.07 ms, `queue_dropped` 16; 1.399 cores, 221.1 MiB. Pre-dates the `pli_ignored`/`pli_pending` counters. |
+| `send-latency-after-video-58cdc09-2026-11-25T15-03-38-805Z.txt` | **Defect 1 "after", run 1 — `58cdc09`, drain bounded to two access units per pass.** Capture queue 8.4/**33** ms, frame age 20.5/**36.7** ms, encode 151 μs; Chrome playout 30.1 ms with **0** concealment events (0 samples) and `insertedSamplesForDeceleration` 528; `q`/`h` 0.77/2.00 ms, `queue_dropped` 16; 1.359 cores, 220.5 MiB. First send line to decompose `aec_dev_delay_ms` into `aec_cap_delay_ms` 24.7 + `aec_out_delay_ms` 301.0. |
+| `send-latency-after-video-58cdc09-run2-2026-11-25T15-05-53-850Z.txt` | **Defect 1 "after", run 2 (reproducibility).** Capture queue 8.4/**33** ms, frame age 20.5/**33.0** ms, encode 115 μs; Chrome playout 16.1 ms with **1** concealment event (120 samples) and `insertedSamplesForDeceleration` 120; `q`/`h` 0.83/2.10 ms, `queue_dropped` 16; 1.499 cores, 220.3 MiB. |
+
+**What the defect-1 pair does and does not show.** The manual check on `55ba0d0`
+saw `capture_queue_ms_max` double to **66 ms** with audible crackle; neither
+machine run here reproduces 66 ms — the three read 26 / 33 / 33 ms — and the
+receiver's Chrome side concealed **1 event in 78 s** on the before run, **0** on
+after-run 1 and **1** on after-run 2. A single concealment event per 78 s (≈ 2.5 ms
+of audio) is inside this host's run-to-run noise and appears on either binary, so
+the pair does **not** discriminate the fix; what it shows is that the bounded
+drain regresses nothing (`capture_overrun`/`rtp_dropped`/`encode_errors` 0, hops
+inside the no-video band). The deterministic evidence for the bound is the unit
+test `a_video_burst_cannot_lengthen_an_audio_pass`, not these runs.
 
 The ear round's 600–800 ms is the whole acoustic loop; the hops above sum to
 **≈ 99 ms** on the final L2b run (the four after-L2b runs land in 99–108 ms). L2c
