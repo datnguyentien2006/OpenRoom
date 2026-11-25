@@ -105,11 +105,18 @@ One known limit of the governor, found while making the wire-path tests
 deterministic: the promote edge is a fraction of the frame budget measured on the
 **reduced** send (`LOW_WATER` 0.35), so a host where `q`-alone encodes in 35–75 %
 of the budget sits in the dead band once `h` is shed and does not restore it (a
-debug build's `q` lands at ~12 ms of the 33.33 ms budget). That is conservative,
-not broken — the measured venue's full send is 18 % of budget, well inside the
-promote band — and it is why the media and desktop wire-path tests build the send
-with `Simulcast::ungoverned` / `governed: false`, the shedding staying proven by
-the governor's own unit tests.
+debug build's `q` cost sits inside that dead band of the 33.33 ms budget). That
+is conservative, not broken — the measured venue's full send is 18 % of budget,
+well inside the promote band — and it is why the media and desktop wire-path
+tests build the send with `Simulcast::ungoverned` / `governed: false`, the
+shedding staying proven by the governor's own unit tests.
+
+### Honesty lists, one line each
+
+- **Verified:** the Rust gate (541 tests per auth mode, receipt `docs/perf/gate-latest.txt`), the video encode/PLI/governor unit tests, the media wire-path suite, and the perf receipt `docs/perf/raw/send-latency-under-video-2026-11-25T04-37-04-837Z.txt` — each produced by a command run in this pass.
+- **Unverified / Mock:** the video is a **synthetic camera counter** (`ZR_CAMERA=synthetic`), not a real webcam; the CPU/RSS is the **software** H.264 encode of both layers; the microphone → WSLg and Chrome → speaker legs of the latency sum are **UNMEASURED** (not reachable from inside WSL).
+- **Not done / Blocked:** the Windows native port is **not started** (this pass installed and smoke-checked the MSVC toolchain and proved `openh264-sys2` builds for `x86_64-pc-windows-msvc` with a dependency-only probe — `docs/system-changes.md` rows 15–19, receipt `docs/perf/raw/msvc-openh264-probe-2026-11-25.txt`); no hardware encoder is built; the operator's manual check (video in Chrome, the `q`<->`h` switch, camera off/on, clean leave) is the acceptance still pending.
+
 The operator's manual check (video visible in Chrome, camera toggle, clean leave)
 is the acceptance on top, exactly as the ear round was for audio.
 

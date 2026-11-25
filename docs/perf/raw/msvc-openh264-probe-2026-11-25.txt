@@ -1,0 +1,44 @@
+﻿MSVC OpenH264 build probe -- 2026-11-25
+Host: Windows 11; VS 2022 Build Tools (vcvars64); Windows SDK 10.0.26100.0; toolchain 1.100.0-x86_64-pc-windows-msvc.
+Crate: throwaway, dependency-only (openh264 0.9, default-features=false, features=["source"]); no product crate is built.
+Command: cargo +1.100.0-x86_64-pc-windows-msvc build --target x86_64-pc-windows-msvc
+
+-- output (verbatim) --
+VCVARS_OK
+    Updating crates.io index
+     Locking 20 packages to highest compatible versions
+   Compiling windows-link v0.2.1
+   Compiling getrandom v0.4.3
+   Compiling cfg-if v1.0.5
+   Compiling shlex v2.0.1
+   Compiling find-msvc-tools v0.1.15
+   Compiling log v0.4.35
+   Compiling bytemuck v1.25.2
+   Compiling windows-sys v0.61.2
+   Compiling nasm-rs v0.3.2
+   Compiling safe_arch v1.2.0
+   Compiling wide v1.7.1
+   Compiling winapi-util v0.1.11
+   Compiling jobserver v0.1.35
+   Compiling same-file v1.0.6
+   Compiling cc v1.11.3
+   Compiling walkdir v2.5.1
+   Compiling openh264-sys2 v0.9.10
+   Compiling openh264 v0.9.10
+   Compiling oh-msvc-probe v0.1.0 (C:\Users\USER\AppData\Local\Temp\opencode\oh-msvc-probe)
+warning: unused dependency `openh264`
+ --> Cargo.toml:9:1
+  |
+9 | openh264 = { version = "0.9", default-features = false, features = ["source"] }
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  |
+  = note: `cargo::unused_dependencies` is set to `warn` by default
+help: consider removing the dependency on `openh264`
+warning: `oh-msvc-probe` (manifest) generated 1 warning
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 1m 20s
+BUILD_EXIT=0
+
+
+-- end output --
+probe wall time: 86.5 s
+BUILD_RC=0

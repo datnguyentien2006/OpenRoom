@@ -245,7 +245,7 @@ mod tests {
         let src = CounterSource::new(320, 180, 30, 0x5eed);
         let mut enc = OpenH264Encoder::new(320, 180, 30, 180_000).expect("encoder");
         let mut keyframes = Vec::new();
-        for i in 0..120u64 {
+        for i in 0..=120u64 {
             let frame = src.frame_at(i);
             if let Some(out) = enc.encode(&frame, false).expect("encode")
                 && out.keyframe
@@ -255,7 +255,7 @@ mod tests {
         }
         // 30 fps and a two-second intra period: the opening IDR, then one at
         // frame 60 and 120 — and nothing in between, whatever the picture does.
-        assert_eq!(keyframes, vec![0, 60], "IDRs at frames {keyframes:?}");
+        assert_eq!(keyframes, vec![0, 60, 120], "IDRs at frames {keyframes:?}");
     }
 
     #[test]
