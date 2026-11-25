@@ -71,6 +71,39 @@ records that the `-Tls` count never dropped (the `e1ae89e` receipt says 2
 distinct tests x 3 = 6, with 3 auth-mode skips), and adds a gate-level
 spec-count guard; the Windows toolchain host prep is Item 3.
 
+## Step 4 — video simulcast, keyframe on PLI, the encode-cost governor (2026-11-25)
+
+Reconstructed from the tree and this pass's commits on 2026-11-25. Step 4 is
+**done** in the media crate and in `zoom-desktop`; the operator's manual check is
+the acceptance on top of it. Encoder: the same **OpenH264** the decoder already
+uses (`openh264` 0.9, OpenH264 2.6.0 source, **BSD-2-Clause**, built by
+`openh264-sys2` with `cc`; already recorded in `docs/desktop-rust-inventory.md`
+lines 53/108). **No new crate and no new `unsafe`** — `encode.rs`/`scale.rs`/
+`governor.rs`/`simulcast.rs`/`video.rs` are safe Rust; the `unsafe` inventory
+stays 44 / 4 files.
+
+| # | Item | Status | Evidence | Commit |
+|---|---|---|---|---|
+| S4a | Pure-Rust video send pipeline wired to `CameraSupervisor`: encode and publish two H.264 simulcast layers (`q` 320x180 + `h` 640x360) with RIDs the SFU parses; synthetic/camera sources; camera off/on (F7) without breaking audio or leaking encoders; audio strictly isolated on `zr-audio-send` | done | `crates/zoom-client-media/src/{encode,scale,simulcast}.rs` + `lib.rs`; `crates/zoom-desktop/src/video.rs` (`zr-video-send`) + `media.rs`; the video queue is drained *after* the microphone's frame each pass — property test `a_video_backlog_is_never_written_ahead_of_the_microphone` (`media.rs`); `video.rs` tests `both_layers_are_encoded_and_sent_from_the_camera`, `camera_off_stops_the_packets_and_on_resumes_them` | 8c31b4a / 2980672 |
+| S4b | Keyframe on PLI: incoming RTCP PLI/FIR forces an immediate IDR on the named rid, rate-limited so a storm cannot saturate CPU/bandwidth; bounded latency proven by tests | done | `publish.rs` `RtcEvent::KeyframeRequest` folds the request into a shared two-bit mask; `video.rs` takes it with `swap(0)` and passes it through `KeyframeDebounce` (300 ms per layer); `simulcast.rs` tests `a_forced_keyframe_reaches_the_named_layer_only`, `a_keyframe_request_is_admitted_once_per_interval`; `video.rs` `a_keyframe_request_forces_an_idr_within_a_bounded_latency` (< 1 s) | 8c31b4a / 2980672 |
+| S4c | Encode-cost governor: measure per-frame encode cost vs the frame budget; step down gracefully under overload (shed `h`, then halve the rate, keeping `q` and audio) and recover with hysteresis; deterministic tests prove overload → step-down → recovery with no oscillation | done | `crates/zoom-client-media/src/governor.rs` — `EncodeGovernor`, water marks 0.75/0.35, `DEMOTE_AFTER` 8 / `PROMOTE_AFTER` 45; tests `sustained_overrun_sheds_the_high_layer_and_keeps_the_low_at_full_rate`, `continued_overrun_halves_the_frame_rate_but_never_silences_the_low_layer`, `headroom_restores_the_layers_with_a_longer_hysteresis_than_the_step_down`, `a_load_between_the_water_marks_does_not_oscillate`, `a_single_slow_frame_does_not_move_the_decision` | 8c31b4a |
+| S4d | End-to-end `-Native` with real Chrome (NAT): Chrome decodes the native video (real geometry, non-black); `h`<->`q` switch + PLI keyframe recovery end-to-end; camera-off stops video while audio stays live (`rtp_dropped`/`capture_overrun` 0) and on resumes; **at least one negative control** proving the spec fails when video RTP or PLI handling is disabled | done | `web/e2e/native-publish.spec.ts` three new cases (`a real Chrome decodes the native client's published video...`, `the host's layer switch moves Chrome between q and h, on a keyframe`, `camera off stops the video while the audio keeps flowing, and on resumes it`); negative controls `ZR_VIDEO=off` + `ZR_NATIVE_VIDEO_NEGATIVE=1` (no frames, no picture) and `ZR_PLI=off` (mask fills, no IDR). Media-level half with no browser: `crates/zoom-client-media/tests/send_video.rs` against the real SFU | eed435d / 9aa0316 |
+| S4e | Perf receipts under `docs/perf/raw/`: H.264 encode ms/frame for `q`/`h`, total CPU/RSS, PLI-to-keyframe latency, and `-SendLatency` while simulcast is active proving no audio regression; encoder crate/version/licence/`unsafe` recorded | done | `docs/perf/raw/send-latency-under-video-2026-11-25T04-37-04-837Z.txt` — `q` 1.82 ms / `h` 4.13 ms vs a 33.33 ms budget, governor `full`, **2.455 cores / 224.9 MiB**, `capture_overrun`/`rtp_dropped`/`encode_errors` **0**, summed audio hops ≈ 95 ms; analysis in `docs/perf/send-latency.md` §"Under video load (Step 4)" and the raw-series index; encoder recorded in `docs/desktop-rust-inventory.md` L53/L108 | 1743a83 |
+| I3 | Windows host prep for the native port (not started): `1.100.0-x86_64-pc-windows-msvc` toolchain, VS 2022 Build Tools (VCTools), Windows SDK 10.0.26100.0 installed; a real trivial-`.exe` smoke check | done | rows 15-18 in `docs/system-changes.md`; `vcvars_rc=0`, `cl.exe` 19.44.35230, `link.exe` 14.44.35230.0, `rustc 1.100.0`, `build_rc=0`, `run_rc=0` (this pass). **No product crate was built for Windows** | this pass |
+
+**Counts: 6 rows — 6 done, 0 partial, 0 not done.** Open P0/P1: none.
+
+**Stated plainly.** The Rust-side evidence is green (no new `unsafe`, the encoder
+is reused, every test above passed in this pass's `cargo test`). Three numbers
+carry caveats a report must not hide: the `-SendLatency` receipt's
+`pli_to_keyframe_ms_max=1610.7` is the **startup first-picture PLI**, not the
+steady-state switch (that bound is the `-Native` case); `queue_dropped=28` is the
+bounded video queue shedding a stale frame, by design; and the client's **2.455
+cores** is the *software* H.264 encode of both layers at 30 fps on a synthetic
+camera — the native port and a hardware encoder are where that would come down.
+The operator's manual check (video visible in Chrome, camera toggle, clean leave)
+is the acceptance on top, exactly as the ear round was for audio.
+
 ## LAN round (2026-11-23) — automated gates accepted, manual phone test not run
 
 The LAN trial's host-side protocol passed under mirrored networking and is
