@@ -353,7 +353,17 @@ fn a_native_publisher_sends_two_simulcast_layers_and_the_subscriber_decodes_both
     assert_eq!(pump.simulcast.errors(), 0, "the encoder refused frames");
 
     // And the SFU's own accounting agrees a keyframe was relayed upstream.
-    let sfu = handle.stats();
+    // `handle.stats()` is a snapshot the media thread refreshes on a 500 ms
+    // cadence (`sfu.rs`), so the read can still be the snapshot taken before
+    // `force_layer`'s PLI — the switch is on the wire before the counter is
+    // published. Wait for the next refresh rather than asserting on a value the
+    // PLI predates; a genuine zero still fails after the deadline.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut sfu = handle.stats();
+    while sfu.keyframe_requests == 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+        sfu = handle.stats();
+    }
     assert!(
         sfu.keyframe_requests > 0,
         "the SFU issued no keyframe request across the switch"
