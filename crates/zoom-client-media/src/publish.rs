@@ -2,33 +2,42 @@
 //!
 //! The receive half ([`crate::session::Subscriber`]) subscribes to everyone
 //! else; this is the other half of one participant's presence: one `sendonly`
-//! audio m-line offered through a [`Signaller`], the answer applied, and a plain
-//! blocking pump over a real UDP socket. It sends audio only — the video
-//! publisher (simulcast `q`/`h`, keyframes, NACK) is Step 4 and a different
-//! module, because a video sender has policy (layers, bitrate, keyframe
-//! handling) that an audio sender does not.
+//! audio m-line (and, from Step 4, one `sendonly` video m-line carrying two
+//! simulcast layers) offered through a [`Signaller`], the answer applied, and a
+//! plain blocking pump over a real UDP socket.
 //!
-//! Three things are deliberate, and they mirror the receive session:
+//! The module moves packets; it does not encode. The policy for *which* video
+//! packets leave — two layers, scaled, under a cost governor — is
+//! [`crate::simulcast`], and the picture that reaches it is
+//! [`crate::encode`]'s. The two are split so that an encoder bug cannot look
+//! like a transport bug and the reverse.
+//!
+//! Four things are deliberate, and they mirror the receive session:
 //!
 //! - **Blocking, not async.** The media thread blocks in [`Sender::pump`] with a
 //!   timeout; the UI thread never waits on it (ADR-0023).
-//! - **The payload is opaque here.** This module moves Opus packets; it does not
-//!   know a codec from a keyframe. Encoding is [`crate::audio`], the microphone
-//!   is [`crate::playback::AudioCapture`], and the policy between them is
-//!   [`crate::send`], so a transport bug cannot hide behind the codec.
+//! - **The payload is opaque here.** This module moves Opus and H.264 packets;
+//!   it does not know a codec from a keyframe.
 //! - **Written before connected is counted, not pretended.** str0m drops media
 //!   written before ICE and DTLS are up; [`SendStats::audio_dropped`] says how
 //!   much, rather than the sender reporting packets the wire never saw.
+//! - **A keyframe request is a bit, not a call.** Incoming RTCP PLI/FIR arrives
+//!   on this session's own thread; it is folded into a shared two-bit mask that
+//!   the video encoder thread reads and clears. The transport never reaches into
+//!   a codec, and a PLI storm cannot block the pump.
 
 use std::net::{SocketAddr, UdpSocket};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use str0m::format::Codec;
-use str0m::media::{Direction, MediaKind, MediaTime, Mid};
+use str0m::media::{Direction, MediaKind, MediaTime, Mid, Rid, Simulcast, SimulcastLayer};
 use str0m::net::{Protocol, Receive};
 use str0m::{Candidate, Event as RtcEvent, Input, Output, Rtc};
 
 use crate::session::{SessionError, Signaller, accept_answer, bind_socket, local_ip_for};
+use crate::simulcast::Layer;
 
 /// Counters for the send session. `bytes` counts what was handed to the wire.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -45,6 +54,17 @@ pub struct SendStats {
     /// startup frames from a steady-state refusal, which is the signal that the
     /// send path is outrunning the transport.
     pub audio_dropped_preconnect: u64,
+    /// Video access units handed to the wire, both layers together.
+    pub video_packets: u64,
+    pub video_bytes: u64,
+    /// Video access units not sent, counted like `audio_dropped` and split out
+    /// from the pre-connect window for the same reason.
+    pub video_dropped: u64,
+    pub video_dropped_preconnect: u64,
+    /// Incoming RTCP keyframe requests (PLI/FIR), by layer or for the whole
+    /// m-line. Evidence that a PLI reached this client, whatever the encoder did
+    /// with it.
+    pub video_keyframe_requests: u64,
 }
 
 /// What a send pump produced.
@@ -65,12 +85,14 @@ pub struct Pump {
     pub alive: bool,
 }
 
-/// A publisher session: one UDP socket, one str0m instance, one audio track.
+/// A publisher session: one UDP socket, one str0m instance, one audio track and,
+/// when the meeting sends video, one simulcast video track.
 pub struct Sender {
     rtc: Rtc,
     socket: UdpSocket,
     local: SocketAddr,
     audio: Mid,
+    video: Option<VideoTrack>,
     connected: bool,
     /// When ICE last said `Disconnected`, if it has not recovered since.
     disconnected_at: Option<Instant>,
@@ -81,6 +103,23 @@ pub struct Sender {
     stats: SendStats,
 }
 
+/// The video m-line and the shared keyframe mask.
+///
+/// `pli` is the seam between this session's thread and the video encoder thread:
+/// a keyframe request sets a layer's bit here, and the encoder takes it with a
+/// `swap(0)`. The transport never calls into a codec, and the encoder never
+/// touches the socket.
+struct VideoTrack {
+    mid: Mid,
+    pli: Arc<AtomicU64>,
+}
+
+impl VideoTrack {
+    fn new(mid: Mid, pli: Arc<AtomicU64>) -> Self {
+        Self { mid, pli }
+    }
+}
+
 impl Sender {
     /// Offer one `sendonly` audio m-line and complete the answer exchange.
     ///
@@ -88,6 +127,28 @@ impl Sender {
     /// (`OfferBody::kind = "pub"`); the server ignores the wanted list for a
     /// publisher, so none is passed.
     pub fn connect<S: Signaller + ?Sized>(signaller: &S) -> Result<Self, SessionError> {
+        Self::offer(signaller, None)
+    }
+
+    /// Offer the audio m-line *and* a simulcast video m-line (`q`/`h`), and
+    /// complete the answer exchange.
+    ///
+    /// `pli` is the shared two-bit keyframe mask: this session sets a layer's bit
+    /// on every incoming RTCP PLI/FIR, and the caller's encoder thread reads and
+    /// clears it. Sharing it at construction (rather than reading it back out of
+    /// the session) is what lets the encoder thread own the mask while this
+    /// session — on the audio send thread — owns the socket.
+    pub fn connect_with_video<S: Signaller + ?Sized>(
+        signaller: &S,
+        pli: Arc<AtomicU64>,
+    ) -> Result<Self, SessionError> {
+        Self::offer(signaller, Some(pli))
+    }
+
+    fn offer<S: Signaller + ?Sized>(
+        signaller: &S,
+        pli: Option<Arc<AtomicU64>>,
+    ) -> Result<Self, SessionError> {
         let socket = bind_socket()?;
         let bound = socket.local_addr().map_err(SessionError::Socket)?;
         let advertise = SocketAddr::new(local_ip_for(signaller.server())?, bound.port());
@@ -101,6 +162,22 @@ impl Sender {
         // One audio m-line: the same `m=audio ... sendonly` the web client
         // offers, so the SFU needs no special case for the native sender.
         let audio = change.add_media(MediaKind::Audio, Direction::SendOnly, None, None, None);
+        // One video m-line with two send layers. The RIDs are the letters the
+        // SFU's layer policy parses (`q` low, `h` high, ADR-0009); str0m turns
+        // them into the `a=simulcast:send q;h` line and a rid RTP extension.
+        let video = pli.map(|pli| {
+            let mut simulcast = Simulcast::new();
+            simulcast.add_send_layer(SimulcastLayer::new(Layer::Q.rid()));
+            simulcast.add_send_layer(SimulcastLayer::new(Layer::H.rid()));
+            let mid = change.add_media(
+                MediaKind::Video,
+                Direction::SendOnly,
+                None,
+                None,
+                Some(simulcast),
+            );
+            VideoTrack::new(mid, pli)
+        });
         let (offer, pending) = change.apply().ok_or(SessionError::NoChanges)?;
         let answer = signaller
             .offer(
@@ -115,6 +192,7 @@ impl Sender {
             socket,
             local: advertise,
             audio,
+            video,
             connected: false,
             disconnected_at: None,
             pending: Vec::new(),
@@ -188,6 +266,62 @@ impl Sender {
                 false
             }
         }
+    }
+
+    /// Send one encoded H.264 access unit on a simulcast layer. `rtp_ms` is the
+    /// access unit's place on the 90 kHz video clock, in milliseconds. Returns
+    /// whether it reached the wire; a `false` after the session is up is counted
+    /// in [`SendStats::video_dropped`].
+    ///
+    /// A session offered without video (`connect`) has no video m-line, so this
+    /// refuses and counts, rather than silently succeeding.
+    pub fn write_video(&mut self, layer: Layer, packet: &[u8], rtp_ms: u64) -> bool {
+        let Some(video) = &self.video else {
+            self.stats.video_dropped += 1;
+            return false;
+        };
+        let mid = video.mid;
+        let time: MediaTime = Duration::from_millis(rtp_ms).into();
+
+        if !self.connected {
+            self.stats.video_dropped_preconnect += 1;
+            return false;
+        }
+        let Some(writer) = self.rtc.writer(mid) else {
+            self.stats.video_dropped += 1;
+            return false;
+        };
+        let Some(pt) = writer
+            .payload_params()
+            .find(|p| p.spec().codec == Codec::H264)
+            .map(|p| p.pt())
+        else {
+            self.stats.video_dropped += 1;
+            return false;
+        };
+        let rid = Rid::from(layer.rid());
+        match writer
+            .rid(rid)
+            .write(pt, Instant::now(), time, packet.to_vec())
+        {
+            Ok(()) => {
+                self.stats.video_packets += 1;
+                self.stats.video_bytes += packet.len() as u64;
+                if self.flush().is_err() {
+                    self.connected = false;
+                }
+                true
+            }
+            Err(_) => {
+                self.stats.video_dropped += 1;
+                false
+            }
+        }
+    }
+
+    /// Whether this session offered the video m-line.
+    pub fn has_video(&self) -> bool {
+        self.video.is_some()
     }
 
     /// Poll str0m until it has nothing left to hand over, transmitting every
@@ -309,6 +443,29 @@ impl Sender {
                 self.connected = true;
                 self.disconnected_at = None;
                 self.pending.push(Event::Connected);
+                true
+            }
+            // A keyframe was asked for on our video. Fold it into the mask the
+            // encoder thread reads; the rate limit lives there (it knows when a
+            // keyframe was actually produced), not in the transport.
+            RtcEvent::KeyframeRequest(request) => {
+                if let Some(video) = &self.video
+                    && video.mid == request.mid
+                {
+                    let bits = match request.rid {
+                        Some(rid) => {
+                            let s: &str = &rid;
+                            Layer::of_rid(s).map_or(0, Layer::bit)
+                        }
+                        // No RID: the whole m-line. A receiver that cannot name
+                        // the layer gets both, which it would retry into anyway.
+                        None => Layer::Q.bit() | Layer::H.bit(),
+                    };
+                    if bits != 0 {
+                        video.pli.fetch_or(bits, Ordering::AcqRel);
+                        self.stats.video_keyframe_requests += 1;
+                    }
+                }
                 true
             }
             _ => true,

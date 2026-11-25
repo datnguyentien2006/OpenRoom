@@ -372,6 +372,49 @@ impl Drop for CameraSupervisor {
     }
 }
 
+/// A read-only handle to one supervisor's frames and state, for a *consumer* on
+/// another thread.
+///
+/// The video encoder is the reason this exists: it needs "the latest picture and
+/// its generation" many times a second without owning, stopping or joining the
+/// camera. Cloning [`CameraSupervisor`] would give it the worker handle and make
+/// two owners of one device; a [`FrameReader`] shares only the state the worker
+/// publishes, so the camera has exactly one owner and the reader is cheap.
+#[derive(Clone)]
+pub struct FrameReader {
+    shared: Arc<Shared>,
+}
+
+impl CameraSupervisor {
+    /// A handle to this camera's frames and state for another thread. It never
+    /// stops or joins the worker; the supervisor's owner does that.
+    pub fn reader(&self) -> FrameReader {
+        FrameReader {
+            shared: Arc::clone(&self.shared),
+        }
+    }
+}
+
+impl FrameReader {
+    /// The most recent frame and its generation, exactly as
+    /// [`CameraSupervisor::latest`]. `None` before the first frame.
+    pub fn latest(&self) -> Option<(Arc<YuvFrame>, u64)> {
+        let frame = self.shared.frame.lock().expect("frame mutex");
+        let generation = self.shared.generation.load(Ordering::Acquire);
+        frame.as_ref().map(|f| (Arc::clone(f), generation))
+    }
+
+    /// Where the camera is now. Off/Lost/Retrying mean "send nothing".
+    pub fn state(&self) -> CameraState {
+        self.shared.state()
+    }
+
+    /// Whether the camera is currently asked to be on.
+    pub fn is_enabled(&self) -> bool {
+        self.shared.enabled.load(Ordering::Acquire)
+    }
+}
+
 /// The worker: the state machine that owns the device.
 fn run(shared: Arc<Shared>, mut open: OpenDevice) {
     let start = Instant::now();
