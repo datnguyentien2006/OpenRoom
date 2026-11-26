@@ -156,6 +156,11 @@ keys! {
     // the action the supervisor will take, from its own state.
     RoomCam => "room.cam",
     RoomCamOff => "room.camOff",
+    // The supervisor's own reason when it cannot open the camera or has lost it
+    // (another application holding the device, a backend error), shown while the
+    // camera is recovering so a blocked toggle is not a silent one. `{reason}` is
+    // the supervisor's plain sentence, filled by `i18n::fill`.
+    RoomCamError => "room.camError",
     GridTitle => "grid.title",
     GridNote => "grid.note",
     GridLiveTitle => "grid.live.title",
@@ -295,6 +300,7 @@ const EN: &[(&str, &str)] = &[
     ("room.headphonesAck", "I'm on headphones"),
     ("room.cam", "Stop video"),
     ("room.camOff", "Start video"),
+    ("room.camError", "Camera unavailable: {reason}"),
     ("grid.title", "25 tiles, synthetic frames"),
     (
         "grid.note",
@@ -439,6 +445,7 @@ const VI: &[(&str, &str)] = &[
     ("room.headphonesAck", "Tôi đang dùng tai nghe"),
     ("room.cam", "Tắt video"),
     ("room.camOff", "Bật video"),
+    ("room.camError", "Camera không khả dụng: {reason}"),
     ("grid.title", "25 ô, khung hình tổng hợp"),
     (
         "grid.note",

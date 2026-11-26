@@ -189,6 +189,7 @@ fn the_dock_shows_the_camera_the_supervisor_reports() {
     let reply = |state| CameraReply {
         state,
         counters: Counters::default(),
+        last_error: None,
     };
     let meeting = |camera| Meeting {
         grid: Grid::new(30),
@@ -237,6 +238,7 @@ fn the_dock_shows_the_camera_the_supervisor_reports() {
             retries: 3,
             ..Counters::default()
         },
+        last_error: None,
     })));
     {
         let mut ui = simulator(app::view(&app));
@@ -258,6 +260,66 @@ fn the_dock_shows_the_camera_the_supervisor_reports() {
         ui.find(i18n::t(Lang::Vi, K::RoomCamOff)).is_err(),
         "a meeting with no camera showed a control"
     );
+}
+
+#[test]
+fn the_dock_shows_the_camera_error_and_clears_it_when_the_camera_runs() {
+    use crate::media::CameraReply;
+    use zoom_client_media::camera_supervisor::{CameraState, Counters};
+
+    const REASON: &str = "another application is using the camera";
+
+    let meeting = |camera| Meeting {
+        grid: Grid::new(30),
+        fps: 30,
+        name: "An".into(),
+        live: None,
+        mic: None,
+        camera,
+        stats: None,
+        render: Default::default(),
+    };
+    // `iced_test` matches a text node by exact equality, so the assertion is the
+    // catalogue's own sentence with the supervisor's reason substituted — the
+    // exact string the meeting view must draw.
+    let expected = || {
+        i18n::fill(
+            i18n::t(Lang::Vi, K::RoomCamError),
+            &[("reason", REASON.to_string())],
+        )
+    };
+
+    let mut app = app::test_model(Screen::Meeting);
+    // A camera the supervisor cannot open: Lost, carrying the device's own reason
+    // (a device held by another application). The reason must reach the screen,
+    // not only the log, or a blocked toggle looks like a dead one.
+    app.meeting = Some(meeting(Some(CameraReply {
+        state: CameraState::Lost,
+        counters: Counters::default(),
+        last_error: Some(REASON.to_string()),
+    })));
+    {
+        let mut ui = simulator(app::view(&app));
+        assert!(
+            ui.find(expected()).is_ok(),
+            "a camera that could not open did not show the supervisor's reason"
+        );
+    }
+
+    // Running again, and healthy: the reason clears on its own, so a recovered
+    // camera does not keep a stale error on the dock.
+    app.meeting = Some(meeting(Some(CameraReply {
+        state: CameraState::Running,
+        counters: Counters::default(),
+        last_error: None,
+    })));
+    {
+        let mut ui = simulator(app::view(&app));
+        assert!(
+            ui.find(expected()).is_err(),
+            "a running camera still showed the stale reason"
+        );
+    }
 }
 
 #[test]

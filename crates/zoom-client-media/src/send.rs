@@ -110,11 +110,25 @@ pub struct SendStats {
     /// Captured samples discarded at the front of a full queue. Non-zero means
     /// the caller is not pumping fast enough for the device.
     pub capture_overrun: u64,
+    /// Samples the **device ring** discarded because the reader fell behind,
+    /// since open (`AudioCapture::dropped_samples`). It is the queue *below*
+    /// [`capture_overrun`](Self::capture_overrun): when the ring fills, the
+    /// device drops the oldest audio and the caller's own counters stay at zero.
+    /// A line that quotes only `capture_overrun` can therefore read clean while
+    /// the microphone loses audio every period.
+    pub device_dropped: u64,
     /// Summed capture-backlog age at each pump (milliseconds), and the largest
     /// single reading. Divided by `capture_drains` this is the mean age of the
     /// audio already in the device ring when the send path read it.
     pub capture_queue_ms_sum: u64,
+    /// Largest capture backlog since open. It includes the pre-connect
+    /// startup, when the device is already running and the send loop may not be
+    /// yet, so one saturation there can mask the whole meeting's steady state.
     pub capture_queue_ms_max: u64,
+    /// Largest capture backlog seen while the RTP session was connected
+    /// ([`SendPath::set_connected`]). This is the number a runtime spike shows
+    /// up in; the since-open peak above is what a startup burst can set.
+    pub capture_queue_ms_max_connected: u64,
     /// Pumps on which the capture was drained (the divisor for the queue mean).
     pub capture_drains: u64,
     /// Summed age of a frame's oldest sample at the moment of the write
@@ -177,6 +191,11 @@ pub struct SendPath {
     /// separate from the capture resampler because its source width is the
     /// speaker's, not the microphone's.
     playback_resampler: Resampler,
+    /// Whether the RTP session is connected, as last set by the caller. It
+    /// selects which capture-backlog peak is live: the since-open one that a
+    /// startup burst can saturate, or the connected-only one a runtime spike
+    /// shows up in.
+    connected: bool,
     stats: SendStats,
 }
 
@@ -227,8 +246,16 @@ impl SendPath {
             device_delay_frames: 0,
             applied_delay: None,
             playback_resampler: Resampler::new(1),
+            connected: false,
             stats: SendStats::default(),
         })
+    }
+
+    /// Say whether the RTP session is connected. The send thread sets it from
+    /// the transport every pass; only the capture-backlog peak uses it, so a
+    /// sampler that never calls it keeps the since-open behaviour.
+    pub fn set_connected(&mut self, connected: bool) {
+        self.connected = connected;
     }
 
     /// Record the send path's pre-encode signal into `recorder`'s `tap.send.f32`.
@@ -387,6 +414,14 @@ impl SendPath {
         let queue_ms = u64::from(backlog) * 1000 / u64::from(rate);
         self.stats.capture_queue_ms_sum += queue_ms;
         self.stats.capture_queue_ms_max = self.stats.capture_queue_ms_max.max(queue_ms);
+        if self.connected {
+            self.stats.capture_queue_ms_max_connected =
+                self.stats.capture_queue_ms_max_connected.max(queue_ms);
+        }
+        // The device ring's own drop counter, read here because this is the one
+        // place the capture is inspected: a ring that fills discards audio the
+        // app never sees, and the app-side `capture_overrun` stays zero.
+        self.stats.device_dropped = self.capture.dropped_samples();
 
         self.drain_capture();
 
@@ -932,6 +967,80 @@ mod tests {
         fn level(&self) -> f32 {
             0.0
         }
+    }
+
+    /// A capture that reports a fixed device backlog and ring-drop count, so the
+    /// connected-only peak can be driven without a sound card.
+    struct Backlog {
+        queued: u32,
+        dropped: u64,
+    }
+
+    impl AudioCapture for Backlog {
+        fn sample_rate(&self) -> u32 {
+            OPUS_RATE
+        }
+        fn channels(&self) -> u16 {
+            1
+        }
+        fn read(&mut self, _out: &mut [f32]) -> usize {
+            0
+        }
+        fn level(&self) -> f32 {
+            0.0
+        }
+        fn queued_frames(&self) -> u32 {
+            self.queued
+        }
+        fn dropped_samples(&self) -> u64 {
+            self.dropped
+        }
+    }
+
+    /// The device ring saturating *before* the session connects is a startup
+    /// artefact — the audio it holds cannot be sent yet — so it must not set the
+    /// connected-only peak a report reads for the runtime. The since-open peak
+    /// still shows it, and the ring's own drop count is carried separately from
+    /// the app queue's `capture_overrun`, which is the blind spot the new counter
+    /// closes.
+    #[test]
+    fn a_pre_connect_capture_burst_does_not_set_the_connected_peak() {
+        let mut p = SendPath::new(
+            Box::new(Backlog {
+                queued: 8192,
+                dropped: 3,
+            }),
+            encoder(),
+            Box::new(NoCanceller),
+            MicPolicy::new(),
+        )
+        .expect("pipeline");
+        let mut sink = Counter::default();
+
+        // Pre-connect: the whole 8192-frame ring is backlog. 8192/48000 = 170 ms.
+        p.set_connected(false);
+        p.pump(&mut sink);
+        let before = p.stats();
+        assert_eq!(
+            before.capture_queue_ms_max, 170,
+            "the since-open peak missed a full ring"
+        );
+        assert_eq!(
+            before.capture_queue_ms_max_connected, 0,
+            "a pre-connect burst leaked into the connected peak"
+        );
+        assert_eq!(before.device_dropped, 3);
+        assert_eq!(
+            before.capture_overrun, 0,
+            "the app queue reported an overrun it did not have"
+        );
+
+        // Connected: the same backlog now counts as a runtime spike.
+        p.set_connected(true);
+        p.pump(&mut sink);
+        let after = p.stats();
+        assert_eq!(after.capture_queue_ms_max_connected, 170);
+        assert_eq!(after.capture_queue_ms_max, 170);
     }
 
     #[test]

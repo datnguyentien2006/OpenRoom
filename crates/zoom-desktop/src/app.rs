@@ -606,7 +606,11 @@ fn toggle_mic(app: &mut App) {
 fn toggle_cam(app: &mut App) {
     let Some(meeting) = &app.meeting else { return };
     let Some(live) = &meeting.live else { return };
-    let Some(camera) = meeting.camera else { return };
+    // `CameraReply` carries the failure sentence (`Option<String>`), so it is no
+    // longer `Copy`: borrow it rather than moving it out of `&App`.
+    let Some(camera) = meeting.camera.as_ref() else {
+        return;
+    };
     live.handle
         .send(media::Command::SetCamEnabled(!camera.is_on()));
 }

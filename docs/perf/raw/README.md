@@ -425,3 +425,25 @@ but `SEC_E_OK` / `SEC_I_*` sets a **permanent** `Failed`), and its `handle_timeo
 is a no-op, so a wedged handshake never retransmits or recovers. The receipt also
 fixes a real leak (the SFU media thread never observed channel disconnection) and
 records the **372-vs-400** byte video mode as diagnosed-in-rate but not explained.
+
+## Windows native audio round (2026-11-26): `windows-native-audio-{2026-11-26,verify-2026-11-26,verify-final-2026-11-26,1a-after-20261126T172617}.txt`, `send-latency-native-*`
+
+The diagnosis of a live meeting's continuous "xè xè" buzz and felt delay while the
+native `zoom-desktop.exe` owned the real WASAPI microphone, and the change it
+calls for. Not a benchmark. Headline: a local probe
+(`crates/zoom-client-media/examples/capture_diag.rs`) on the product's own
+`CpalCapture` drains the device ring on cadence with **0 dropped samples** and a
+backlog never past **10 ms**, so the register/queue/downmix/Opus path is not the
+fault; and the native in-meeting 1B run proves the meeting's
+`capture_queue_ms_max=170` is **pre-connect startup** — the connected-only peak is
+**20–30 ms** — so the send loop, not the device, lost a whole ring period.
+
+| File | What it is |
+|---|---|
+| `windows-native-audio-2026-11-26.txt` | **The diagnosis, the change, and the 1B before/after.** The probe's literal 8 s output (stamp `20261126T162211`), what it rules out, the MMCSS "Pro Audio" registration the send thread gains (plus the startup-vs-runtime backlog split), and §5's native 1B A/B table. States plainly what is **not** proven: the harness reads clean in **both** trees, so the buzz is not shown fixed live and the delay is not shown to be a native regression. |
+| `windows-native-audio-verify-2026-11-26.txt` | **This pass's clippy and test output, literal**, on `be37b58` + the pass's changes: `cargo clippy --all-targets -- -D warnings` for `zoom-client-media` and `zoom-desktop`, and `cargo test` for `zoom-media`, `zoom-client-media` and `zoom-desktop`, plus the F2 20-run A/B appendix. Each command's rc and counts are in the file. |
+| `windows-native-audio-verify-final-2026-11-26.txt` | **The final clippy and test output, literal**, on the post-QA-fix tree: `cargo fmt --all -- --check` rc 0, clippy `-D warnings` rc 0 for both crates, and `cargo test` 12/12, **227/227**, **115/115**. |
+| `windows-native-audio-1a-after-20261126T172617.txt` | **Phase 1A AFTER**, the same probe re-run on the post-fix build (stamp `20261126T172617`): full literal stdout, ring **0** drops, queue peak **10 ms**, **0** boundary tears at 480/960, encoder `195.5 μs/frame` this run (the earlier run measured 74.9). |
+| `send-latency-native-before-2026-11-26T17-07-11-305Z.txt` | **The 1B BEFORE**, 130 s, pre-fix tree (changes stashed): the native client's `audio send` lines (no `capture_queue_ms_max_connected`/`dev_dropped` yet) and Chrome's playout deltas. |
+| `send-latency-native-after-long-2026-11-26T16-58-16-819Z.txt` | **The 1B AFTER**, 130 s, with the MMCSS send loop: `capture_queue_ms_max=170` since open vs `capture_queue_ms_max_connected=20/30`, `dev_dropped=179456` flat across both minute lines, and Chrome's playout deltas. The 78 s first run is `send-latency-native-after-2026-11-26T16-53-54-423Z.txt`. |
+| `send-latency-native-after2-2026-11-26T17-29-42-607Z.txt` | **The 1B AFTER re-run** on the post-fix build, 130 s: `capture_queue_ms_max=170` since open vs `capture_queue_ms_max_connected=30`, `dev_dropped=185216` flat across both minute lines, `encode_us_avg` 815.1/741.7 μs (the earlier "halving" did not reproduce), Chrome `concealmentEvents=0`, `packetsLost=0`. |

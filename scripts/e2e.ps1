@@ -341,14 +341,48 @@ if ($Native) {
 # its spec self-skips without ZR_SEND_LATENCY.
 if ($SendLatency) {
   $env:ZR_SEND_LATENCY = "1"
-  # It boots the release `zoom-desktop` as the publisher, so the same HEAD proof
-  # the -Native gate makes applies: a stale binary must not measure the code.
-  $shaCheck = Invoke-Native wsl @("-d", $Distro, "--", "bash", (ToWsl (Join-Path $root "scripts/binary-sha.sh")))
-  if ($shaCheck.code -ne 0) {
-    throw "the release binaries are not HEAD's; rebuild with .\scripts\gate.ps1 -Full"
+  if ($env:ZR_CLIENT_OS -eq "native") {
+    # The publisher is the Windows MSVC exe, not the WSL `zoom-desktop` that
+    # binary-sha.sh checks, so prove *this* exe's HEAD and microphone feature: a
+    # stale Windows build must not measure the code and claim it passed. The WSL
+    # zoomd (the SFU) is still HEAD-checked below.
+    $exe = if ($env:ZR_DESKTOP_EXE) { $env:ZR_DESKTOP_EXE } else {
+      Join-Path $root "target\x86_64-pc-windows-msvc\release\zoom-desktop.exe"
+    }
+    if (-not (Test-Path $exe)) {
+      throw ("no native client at $exe; build it with:`n" +
+        "  cargo build --release -p zoom-desktop --features audio-device,camera-mf --target x86_64-pc-windows-msvc")
+    }
+    $headSha = ((Invoke-Native git @("-C", $root, "rev-parse", "HEAD") -Quiet).out -join "").Trim()
+    if (-not $headSha) { throw "could not read HEAD with 'git -C $root rev-parse HEAD'" }
+    $ver = Invoke-Native $exe @("--version") -Quiet
+    $verLine = ($ver.out -join " ").Trim()
+    if ($ver.code -ne 0) { throw "the native client $exe did not report a version (exit $($ver.code)): $verLine" }
+    $m = [regex]::Match($verLine, '\(git ([0-9a-fA-F]{7,40})\)')
+    if (-not $m.Success) { throw "the native client reports no git SHA: $verLine" }
+    if ($m.Groups[1].Value -ne $headSha) {
+      throw "the native client was built from $($m.Groups[1].Value), HEAD is $headSha; rebuild it"
+    }
+    if ($verLine -notmatch '\[audio: audio-device\]') {
+      throw "the native client was built without --features audio-device: the real microphone is absent"
+    }
+    Write-Host "native client: $verLine"
+    $shaCheck = Invoke-Native wsl @("-d", $Distro, "--", "bash", (ToWsl (Join-Path $root "scripts/binary-sha.sh")), "zoomd")
+    if ($shaCheck.code -ne 0) { throw "the release zoomd is not HEAD's; rebuild with .\scripts\gate.ps1 -Full" }
+  } else {
+    # It boots the release WSL `zoom-desktop` as the publisher, so the same HEAD
+    # proof the -Native gate makes applies: a stale binary must not measure the code.
+    $shaCheck = Invoke-Native wsl @("-d", $Distro, "--", "bash", (ToWsl (Join-Path $root "scripts/binary-sha.sh")))
+    if ($shaCheck.code -ne 0) {
+      throw "the release binaries are not HEAD's; rebuild with .\scripts\gate.ps1 -Full"
+    }
   }
   if ($Spec.Count -eq 0) { $Spec = @("send-latency.spec.ts") }
-  Write-Host "send-latency: publishing the real WSLg microphone from $Distro"
+  if ($env:ZR_CLIENT_OS -eq "native") {
+    Write-Host "send-latency: publishing from the native Windows client ($exe)"
+  } else {
+    Write-Host "send-latency: publishing the real WSLg microphone from $Distro"
+  }
 }
 # The perf probes are their own tier: they are slow (two of them are 10-minute
 # audits) and their specs self-skip without their opt-in env, so they run here

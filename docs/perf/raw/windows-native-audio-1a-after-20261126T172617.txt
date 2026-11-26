@@ -1,0 +1,37 @@
+# Windows-native audio, Phase 1A AFTER: capture -> PCM -> Opus probe (post-fix build)
+
+Literal stdout of `capture_diag 8` from the release build at HEAD `be37b58` plus
+this pass's fixes (the discard-count re-derivation and the short-run clamp), on the
+same real WASAPI microphone as the diagnosis run. Stage metrics did not regress;
+the encoder's per-frame wall time moved with host load (see the main receipt).
+
+```
+$ target/x86_64-pc-windows-msvc/release/examples/capture_diag.exe 8
+capture_diag 20261126T172617
+device: 48000 Hz, 2 ch, ring capacity 8192 frames (170.7 ms)
+backend capture-to-callback delay: mean 0.0 ms, p50 0.0 ms, p95 0.0 ms (measured=false)
+drain: 8.00s wall, 383520 frames (767040), 47934.7 frames/s = 99.864% of 48000 (drift -0.136%), ring dropped 0 samples (0.0 ms)
+queue: mean 2.5 ms, p50 0 ms, p95 10 ms, max 10 ms; drains at >=160 ms (saturated ring): 0/3140
+callbacks: 799 (99.9/s), interval mean 10.004 ms, frames/callback 0..960 (mean 480.0)
+callback interval: min 7.213 p50 10.153 p95 11.126 p99 12.698 max 13.376 ms
+frames/callback histogram: modal 480, 50 of 799 callbacks differ
+  L: rms 0.0114 (-38.9 dBFS) peak 0.2061 clip 0 dc -0.00016
+  R: rms 0.0232 (-32.7 dBFS) peak 0.3010 clip 0 dc -0.00021
+  corr(L,R) at lag 0: +0.125; best +0.135 at -4 samples (-0.083 ms)
+  downmix (L+R)/2: rms 0.0135 vs L 0.0114 / R 0.0232 (-4.7 dB against the louder channel)
+per-second RMS: [0.019658417663183412, 0.016082298917427622, 0.012082126821281442, 0.01691178111796031, 0.00734688236185946, 0.01652642869916564, 0.021118200252653513] (max/min 2.87x)
+step: interior |diff| p50 0.00457 p99.9 0.19045 max 0.29803; boundary max 0.16101, 0 of 798 above interior p99.9
+zero runs: longest exact-0.0 run 33 samples (a silent callback shows up here)
+stage2 mono: |diff| p50 0.00040 p99.9 0.00739 max 0.01166
+  boundary every 480: max step 0.00631, 0 of 798 above mono p99.9
+  boundary every 960: max step 0.00631, 0 of 399 above mono p99.9
+opus: 399 frames, max packet 87 B, encode 195.5 us/frame (0.195 ms per 20 ms frame), round-trip SNR 18.2 dB at lag 312 samples (decoded 383040 vs input 383040 samples)
+opus sine self-check @ 32000 bps: 1 kHz @ 0.3, SNR 22.7 dB at lag 936, rms in 0.2121 out 0.2128
+opus sine self-check @ 64000 bps: 1 kHz @ 0.3, SNR 51.1 dB at lag 936, rms in 0.2121 out 0.2121
+opus sine self-check @ 96000 bps: 1 kHz @ 0.3, SNR 52.5 dB at lag 936, rms in 0.2121 out 0.2121
+opus speech @ 32000 bps: SNR 18.2 dB at lag 312, rms in 0.0135 out 0.0133
+opus speech @ 64000 bps: SNR 24.7 dB at lag 312, rms in 0.0135 out 0.0134
+opus speech @ 96000 bps: SNR 27.3 dB at lag 312, rms in 0.0135 out 0.0134
+taps: C:\Users\USER\AppData\Local\Temp\zoom-rust-audio-diag\20261126T172617
+```
+

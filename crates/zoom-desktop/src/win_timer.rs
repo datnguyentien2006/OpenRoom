@@ -1,5 +1,5 @@
-//! The Windows timer resolution the media loops need, and everywhere else a
-//! no-op.
+//! The Windows scheduling the media loops need — timer resolution and MMCSS —
+//! and everywhere else a no-op.
 //!
 //! Windows schedules `Sleep` and waitable timers against the system tick, 15.625 ms
 //! by default; this repo's own probe measured 10–17 ms gaps from it. The audio
@@ -14,6 +14,15 @@
 //! 15.6 ms tick this raises. The change removes a real scheduling irregularity;
 //! it does not make that bound hold. See `docs/status-ledger.md`.
 //!
+//! That remaining stall is a *scheduling* problem, not a timer one: the loop is
+//! an ordinary-priority thread competing with the tile render and the H.264
+//! encode on the same cores. [`enter_pro_audio`] registers it with MMCSS's
+//! "Pro Audio" class — the class the capture callback already runs in — so the
+//! OS schedules it as audio work instead of as a normal thread. Measured, that
+//! does not by itself make the F2 gap bound hold: 20 runs on each tree were
+//! 20/20 before and 18/20 after (`docs/perf/raw/windows-native-audio-verify-2026-11-26.txt`),
+//! so the bound stays flaky on Windows and no claim here rests on it.
+//!
 //! `timeBeginPeriod(1)` raises the resolution. Since Windows 10 2004 it is
 //! **per process**, not system-wide, so one call from any thread lifts every
 //! thread in this process — which is why [`ensure`] installs it once, lazily,
@@ -23,7 +32,8 @@
 //! balances; the process-lifetime instance is simply never dropped.
 //!
 //! This is a `#[cfg(windows)]` concern. On every other platform [`ensure`] does
-//! nothing, so callers pay nothing for the Windows-only fix.
+//! nothing and [`enter_pro_audio`] returns `None`, so callers pay nothing for
+//! the Windows-only work.
 
 #[cfg(windows)]
 mod imp {
@@ -77,15 +87,90 @@ mod imp {
         static ONCE: OnceLock<TimerGuard> = OnceLock::new();
         ONCE.get_or_init(TimerGuard::acquire);
     }
+
+    // MMCSS — the Multimedia Class Scheduler — is Windows' mechanism for lifting
+    // an audio thread above ordinary ones, and `avrt.dll` is its user-mode API.
+    // The capture callback already registers under "Pro Audio"
+    // (`zoom-client-media`'s device callback); the audio send loop did not, so on
+    // a machine also rendering the 25-tile grid and encoding H.264 it was
+    // descheduled for whole capture periods. The device ring then saturated at
+    // its 170 ms capacity and the RTP left in bursts — which a NetEQ receiver
+    // answers with a deeper buffer (the felt delay) and concealment (the "xè xè"
+    // buzz). Registering the loop where the capture callback already is removes
+    // that asymmetry.
+    #[link(name = "avrt")]
+    unsafe extern "system" {
+        fn AvSetMmThreadCharacteristicsW(
+            task: *const u16,
+            index: *mut u32,
+        ) -> *mut core::ffi::c_void;
+        fn AvRevertMmThreadCharacteristics(handle: *mut core::ffi::c_void) -> i32;
+    }
+
+    /// A live MMCSS registration; reverts on drop, on the registering thread.
+    pub struct ProAudio {
+        handle: *mut core::ffi::c_void,
+    }
+
+    /// Register the **calling** thread with MMCSS's "Pro Audio" class. `None`
+    /// when the class cannot be granted, in which case the caller runs at its
+    /// normal priority — exactly the behaviour before this existed.
+    pub fn enter_pro_audio() -> Option<ProAudio> {
+        // "Pro Audio", UTF-16 and NUL-terminated, a `const` so the API is handed
+        // a pointer to static memory and nothing is allocated on this path.
+        const TASK: [u16; 10] = [
+            b'P' as u16,
+            b'r' as u16,
+            b'o' as u16,
+            b' ' as u16,
+            b'A' as u16,
+            b'u' as u16,
+            b'd' as u16,
+            b'i' as u16,
+            b'o' as u16,
+            0,
+        ];
+        let mut index: u32 = 0;
+        // SAFETY: `TASK` is a static, NUL-terminated UTF-16 string that outlives
+        // the call, and `index` is a valid out-pointer for the task index.
+        let handle = unsafe { AvSetMmThreadCharacteristicsW(TASK.as_ptr(), &mut index) };
+        if handle.is_null() {
+            None
+        } else {
+            Some(ProAudio { handle })
+        }
+    }
+
+    impl Drop for ProAudio {
+        fn drop(&mut self) {
+            // SAFETY: `handle` is a live handle from `enter_pro_audio`, reverted
+            // exactly once, on the same thread that registered it (the guard is
+            // created and dropped inside `send_worker`).
+            unsafe { AvRevertMmThreadCharacteristics(self.handle) };
+        }
+    }
 }
 
 #[cfg(not(windows))]
 mod imp {
     /// A no-op on platforms whose scheduler already has millisecond resolution.
     pub fn ensure() {}
+
+    /// The MMCSS guard off Windows: there is no MMCSS, so it holds nothing and
+    /// [`enter_pro_audio`] never returns one. Present so the send thread's call
+    /// reads the same on every platform.
+    #[allow(dead_code)]
+    pub struct ProAudio {
+        _private: (),
+    }
+
+    /// A no-op where there is no MMCSS; the caller stays at its normal priority.
+    pub fn enter_pro_audio() -> Option<ProAudio> {
+        None
+    }
 }
 
-pub use imp::ensure;
+pub use imp::{ensure, enter_pro_audio};
 
 #[cfg(test)]
 mod tests {
@@ -108,5 +193,38 @@ mod tests {
         // A second cycle is what would fail if the refcount were unbalanced.
         let guard = super::imp::TimerGuard::acquire();
         drop(guard);
+    }
+
+    /// The MMCSS registration pairs and re-registers. Off Windows the call is a
+    /// no-op returning `None`; on Windows a returned guard must revert cleanly so
+    /// a second registration is possible.
+    #[test]
+    fn pro_audio_registration_is_balanced() {
+        let first = super::enter_pro_audio();
+        drop(first);
+        let second = super::enter_pro_audio();
+        drop(second);
+    }
+
+    /// MMCSS "Pro Audio" is a request, not a guarantee: a locked-down, service
+    /// or headless session can refuse it, and `zoom-client-media`'s capture
+    /// callback treats a refusal as a recorded event rather than a fault. The
+    /// send loop must behave the same way, so `None` here is a normal outcome —
+    /// this test reports which one the session gives and fails only on a panic
+    /// or an unbalanced handle.
+    #[cfg(windows)]
+    #[test]
+    fn a_pro_audio_grant_or_a_refusal_is_survivable() {
+        match super::enter_pro_audio() {
+            Some(guard) => {
+                eprintln!("MMCSS 'Pro Audio' granted to this thread");
+                drop(guard);
+            }
+            None => eprintln!("MMCSS 'Pro Audio' refused; the loop keeps normal priority"),
+        }
+        // A refusal must leave the process usable: a second request answers the
+        // same way instead of crashing or leaking a handle.
+        let again = super::enter_pro_audio();
+        drop(again);
     }
 }

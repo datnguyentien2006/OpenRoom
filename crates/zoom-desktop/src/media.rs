@@ -569,6 +569,9 @@ enum SendStep {
 /// `serve` closure would be two mutable borrows of one RTP session.
 trait SendSession: PacketSink {
     fn serve(&mut self, wait: Duration) -> bool;
+    /// Whether ICE/DTLS is up. The send path uses it to keep the pre-connect
+    /// startup burst out of the runtime capture-backlog peak.
+    fn connected(&self) -> bool;
 }
 
 impl SendSession for AudioSender {
@@ -578,6 +581,10 @@ impl SendSession for AudioSender {
         // completes the handshake. The wait is one millisecond — the least
         // `pump` accepts — because the capture cadence wants the loop back.
         self.pump(wait).alive
+    }
+
+    fn connected(&self) -> bool {
+        self.is_connected()
     }
 }
 
@@ -654,6 +661,10 @@ where
     path.set_device_delay(frames_for_us(
         path.capture_delay_us_avg() + output_delay.load(Ordering::Relaxed),
     ));
+    // Which capture-backlog peak is live: the connected-only one, so a
+    // pre-connect startup burst that saturates the ring cannot mask a runtime
+    // spike in the once-a-minute line.
+    path.set_connected(session.connected());
 
     path.pump(session);
     // Video is written *after* the microphone's frame for this pass, so the
@@ -689,6 +700,17 @@ fn send_worker(
     videos: Option<Receiver<VideoPacket>>,
     ready: mpsc::SyncSender<Result<(), String>>,
 ) {
+    // Register this thread in MMCSS's "Pro Audio" class for the loop's life — the
+    // same class the capture callback runs in. Without it the loop is an
+    // ordinary-priority thread competing with the tile render and the H.264
+    // encode on the same cores, loses whole capture periods, overruns the 170 ms
+    // device ring and puts the audio out in bursts. See `crate::win_timer`.
+    let pro_audio = crate::win_timer::enter_pro_audio();
+    // One line per meeting, so a report reads whether *this* thread got the class
+    // (true on a normal Windows session; false off Windows or if MMCSS refused)
+    // rather than inferring it from the capture callback's own grant.
+    tracing::info!(mmcss_pro_audio = pro_audio.is_some(), "send loop priority");
+    let _pro_audio = pro_audio;
     let SendSetup {
         base,
         room,
@@ -861,10 +883,16 @@ pub struct MicReply {
 /// `counters` (opens/drops/lost/retries/frames) is the evidence that an off
 /// released the device and an on opened a fresh one, and is carried so a report
 /// can quote it without a second reader of the supervisor.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CameraReply {
     pub state: CameraState,
     pub counters: Counters,
+    /// The reason from the most recent camera failure — an open that failed or a
+    /// device that was lost — or `None` while healthy. Carried so the meeting can
+    /// show *why* a camera is down (a device held by another application, a
+    /// backend HRESULT) rather than only that it is. The supervisor clears it
+    /// once a frame flows again, so a recovered camera drops the message.
+    pub last_error: Option<String>,
 }
 
 impl CameraReply {
@@ -1571,6 +1599,7 @@ fn camera_reply(camera: &Camera) -> CameraReply {
     CameraReply {
         state: camera.state(),
         counters: camera.counters(),
+        last_error: camera.last_error(),
     }
 }
 
@@ -1715,7 +1744,8 @@ fn log_send(path: &SendPath, sender: &AudioSender, output_delay: &AtomicU64) {
 frame_samples={} frame_ms={:.1} dev_delay_ms={:.1} \
 dev_delay_p50_ms={:.1} dev_delay_p95_ms={:.1} dev_delay_measured={} \
 connected={} rtp_packets={} rtp_bytes={} rtp_dropped={} rtp_dropped_preconnect={} frames={} muted={} encoded={} sent={} \
-encode_errors={} capture_overrun={} capture_queue_ms_avg={:.1} capture_queue_ms_max={} \
+encode_errors={} capture_overrun={} dev_dropped={} capture_queue_ms_avg={:.1} capture_queue_ms_max={} \
+capture_queue_ms_max_connected={} \
 frame_age_ms_avg={:.1} frame_age_ms_max={:.1} encode_us_avg={:.1} \
 aec_dev_delay_ms={:.1} aec_cap_delay_ms={:.1} aec_out_delay_ms={:.1} \
 aec_est_delay_ms={} aec_est_window_ms=200 canceller={} \
@@ -1741,8 +1771,10 @@ video_packets={} video_bytes={} video_dropped={} video_dropped_preconnect={} vid
         p.sent,
         p.encode_errors,
         p.capture_overrun,
+        p.device_dropped,
         queue_avg,
         p.capture_queue_ms_max,
+        p.capture_queue_ms_max_connected,
         frame_avg,
         frame_max,
         encode_avg,
@@ -1992,6 +2024,10 @@ mod tests {
         fn serve(&mut self, _wait: Duration) -> bool {
             self.served += 1;
             !self.stop.load(Ordering::Acquire)
+        }
+
+        fn connected(&self) -> bool {
+            true
         }
     }
 
@@ -2273,6 +2309,10 @@ mod tests {
         fn serve(&mut self, _wait: Duration) -> bool {
             self.ops.lock().expect("ops").push("serve");
             !self.stop.load(Ordering::Acquire)
+        }
+
+        fn connected(&self) -> bool {
+            true
         }
     }
 

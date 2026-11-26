@@ -233,6 +233,55 @@ leave a subscriber with nothing to decode; it is **not proven** for these runs
 (no DTLS trace was captured), and this pass touches neither `send_video` nor the
 SFU.
 
+## Windows-native audio round (2026-11-26) — the send loop joins MMCSS; camera error surfaced
+
+The operator's re-test on `be37b58` still heard a continuous "xè xè" buzz and a
+~0.4–0.5 s delay through Chrome's playout while `zoom-desktop.exe` owned the real
+WASAPI mic. Diagnosis and the change are in
+`docs/perf/raw/windows-native-audio-2026-11-26.txt`. In short: a local probe
+(`crates/zoom-client-media/examples/capture_diag.rs`) on the product's own capture
+path drains it on cadence and the device ring drops **0** samples with the backlog
+never past **10 ms**, so the register/queue/downmix/Opus setup is not the fault;
+and the native in-meeting 1B run now shows the meeting line's
+`capture_queue_ms_max=170` is the **pre-connect startup** — the connected-only
+peak is **20–30 ms** — so the send loop, not the device, is where a whole ring
+period went missing. It was an
+ordinary-priority thread, unlike the capture callback (N1), competing with the
+tile render and the H.264 encode on the same cores.
+
+| # | Item | Status | Evidence |
+|---|---|---|---|
+| A1 | Audio send loop starved on Windows MSVC (ring saturates, RTP bursts) | **fixed (unproven live)** | `crates/zoom-desktop/src/win_timer.rs` `enter_pro_audio()` registers the thread with MMCSS "Pro Audio"; `media.rs`'s `send_worker` holds the guard for the loop's life and logs `mmcss_pro_audio=`. Tests `win_timer::tests::a_pro_audio_grant_or_a_refusal_is_survivable`, `pro_audio_registration_is_balanced`. The native 1B runs (`send-latency-native-before`, `-after-long`, `-after2`) all read clean (`packetsLost=0`; concealment events 1, 1, then 0), so the live buzz is not proven removed — receipt §5–§6 |
+| A2 | The 170 ms peak could be pre-connect startup, and device-ring drops were invisible | **instrumented, read** | `SendStats::{device_dropped, capture_queue_ms_max_connected}`, `SendPath::set_connected`, `AudioCapture::dropped_samples`; the send line prints `dev_dropped=` and `capture_queue_ms_max_connected=`. Tests `device::tests::a_producer_that_outruns_the_reader_drops_the_oldest_and_counts_them`, `device::tests::the_discard_count_shrinks_when_the_consumer_frees_a_slot`, `send::tests::a_pre_connect_capture_burst_does_not_set_the_connected_peak`. Both native AFTER runs read `capture_queue_ms_max=170` (since open) against `capture_queue_ms_max_connected=20–30`, and `dev_dropped` (`179456` / `185216`) identical on both minute lines — all startup, none at runtime |
+| A3 | Busy camera reached only the log | **fixed** | `CameraReply.last_error` carries `CameraSupervisor::last_error()`; `crates/zoom-desktop/src/screens/meeting.rs` draws `room.camError` (VI+EN) while the camera is `Lost`/`Retrying` and clears it on `Running`/`Off`. Test `uitest::the_dock_shows_the_camera_error_and_clears_it_when_the_camera_runs` |
+
+Verification this pass (native Windows MSVC, `1.100.0-x86_64-pc-windows-msvc`):
+`cargo clippy --all-targets -- -D warnings` rc 0 for `zoom-client-media`
+(`audio-device,camera-mf`, incl. the new `capture_diag` example) and
+`zoom-desktop` (`audio-device,camera-mf`); `cargo test` — `zoom-media --lib`
+**12/12**, `zoom-client-media --lib` **227/227**, `zoom-desktop --bin
+zoom-desktop` **115/115**. The in-meeting 1B capture now runs on the native client (receipt §5):
+the three native runs read clean (`packetsLost=0`; one concealment event, one, then zero), so A1
+is the change the evidence points at, **not** one proven to remove the live buzz,
+and the delay is not shown to be a native regression — the earlier WSLg ear report
+of 600–800 ms is about `a792265` (`web/e2e/send-latency.spec.ts` header names it),
+and the ledger's own `1a0cef8` row (AP2) recorded that round's felt WSLg delay as
+0.5–0.6 s; both are at least the 0.4–0.5 s heard here. The connected-only counter
+and the `mmcss_pro_audio=` line are what the operator's re-test reads. The
+`ZR_CLIENT_OS=native` branch now proves its own publisher too: `scripts/e2e.ps1`
+requires the Windows `zoom-desktop.exe`'s `--version` SHA to equal HEAD and its
+line to carry `[audio: audio-device]`, and HEAD-checks the WSL `zoomd` (the SFU)
+with `binary-sha.sh zoomd`, so a stale Windows build cannot produce a passing
+native receipt.
+
+Literal output for the clippy and test lines above is in
+`docs/perf/raw/windows-native-audio-verify-final-2026-11-26.txt` (the earlier
+`windows-native-audio-verify-2026-11-26.txt` is the pre-fix run, including the F2
+20-run appendix); the 1B runs are
+`docs/perf/raw/send-latency-native-before-2026-11-26T17-07-11-305Z.txt` and
+`docs/perf/raw/send-latency-native-after2-2026-11-26T17-29-42-607Z.txt` (the
+first-pass AFTER is `send-latency-native-after-long-2026-11-26T16-58-16-819Z.txt`).
+
 ## LAN round (2026-11-23) — automated gates accepted, manual phone test not run
 
 The LAN trial's host-side protocol passed under mirrored networking and is
