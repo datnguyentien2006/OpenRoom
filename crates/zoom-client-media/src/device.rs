@@ -55,8 +55,9 @@
 //! sized at open against [`MAX_CALLBACK_FRAMES`] and a longer buffer is
 //! processed in chunks), no lock, no logging, no `getenv`, no `Instant::now` on
 //! the hot path except the trace timestamp which is measurement-only and
-//! lock-free. The one syscall it makes is the single realtime-priority request
-//! at its first invocation, whose refusal is reported from a separate thread.
+//! lock-free. The one syscall it makes is the single realtime request at its
+//! first invocation — `pthread_setschedparam` on unix, MMCSS "Pro Audio" on
+//! Windows — whose result is reported from a separate thread.
 //!
 //! A shortfall is concealed rather than zero-filled (see [`BoundaryConceal`]),
 //! and conversion to an integer device format is dithered with TPDF at one LSB,
@@ -98,6 +99,48 @@ const RT_PRIORITY: i32 = 10;
 /// [`Shared::rt_state`] when the platform has no `pthread_setschedparam` at all.
 /// Distinct from any negated errno (>= -4095) so the two cannot be confused.
 const RT_NOT_ATTEMPTED: i32 = i32::MIN;
+
+/// The MMCSS task the audio callbacks register under, as the UTF-16, NUL-terminated
+/// string `"Pro Audio"` that `AvSetMmThreadCharacteristicsW` wants. A `const`
+/// array rather than a runtime `encode_utf16` so the callback hands the API a
+/// pointer to static memory and allocates nothing (see [`Shared::try_realtime`]).
+#[cfg(windows)]
+const MMCSS_TASK_W: [u16; 10] = [
+    b'P' as u16,
+    b'r' as u16,
+    b'o' as u16,
+    b' ' as u16,
+    b'A' as u16,
+    b'u' as u16,
+    b'd' as u16,
+    b'i' as u16,
+    b'o' as u16,
+    0,
+];
+
+// MMCSS — the Multimedia Class Scheduler — is Windows' mechanism for lifting an
+// audio thread above ordinary ones, and `avrt.dll` is its user-mode API.
+//
+// Declared here rather than taken from the `windows` crate, which this crate
+// only carries behind `camera-mf`: a Windows `audio-device` build must not need
+// the camera feature. `AvSetMmThreadCharacteristicsW` returns a non-zero handle
+// on success and `0` on failure (the reason then sits in the thread's last-error
+// slot); `AvRevertMmThreadCharacteristics` releases a handle.
+#[cfg(windows)]
+#[link(name = "avrt")]
+unsafe extern "system" {
+    fn AvSetMmThreadCharacteristicsW(taskname: *const u16, taskindex: *mut u32) -> isize;
+    fn AvRevertMmThreadCharacteristics(handle: isize) -> i32;
+}
+
+// The code behind a failed Win32 call, so a report can print the OS error
+// instead of a bare failure. `AvSetMmThreadCharacteristicsW` leaves it in the
+// thread's last-error slot; declared the same raw way as the `avrt` calls above.
+#[cfg(windows)]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetLastError() -> u32;
+}
 
 /// The last [`TRACE_SLOTS`] ring underruns, for the measurement instrument.
 ///
@@ -205,6 +248,36 @@ fn delay_pct(snapshot: &mut [u32], p: f64) -> u64 {
     snapshot.sort_unstable();
     let rank = ((snapshot.len() as f64 - 1.0) * p).round() as usize;
     u64::from(snapshot[rank.min(snapshot.len() - 1)])
+}
+
+/// One device period in microseconds: the physical latency floor under a
+/// capture callback, `block_frames / sample_rate`. `0` before the first callback
+/// has fixed the period, or with an unknown rate.
+///
+/// This is the honest number on Windows, where cpal's WASAPI shared-mode host
+/// does not populate `InputCallbackInfo`'s capture instant: rather than quote a
+/// bare `0` for a stream that clearly has latency, the accessors quote one
+/// period. It is a **floor**, not a measurement — the real sample age is at
+/// least this long, never less.
+fn capture_period_us(block_frames: u32, rate: u32) -> u64 {
+    if rate == 0 || block_frames == 0 {
+        return 0;
+    }
+    u64::from(block_frames) * 1_000_000 / u64::from(rate)
+}
+
+/// The capture-to-callback delay a report should quote: the backend's own
+/// measurement when it reported one, otherwise the period-based floor.
+///
+/// Split out from the device so the choice is a pure decision a test can pin
+/// without a sound card: the accessors below feed it `capture_delay_backend`,
+/// the summed backend mean, and [`capture_period_us`].
+fn capture_delay_us_effective(backend_reported: bool, backend_us: u64, period_us: u64) -> u64 {
+    if backend_reported {
+        backend_us
+    } else {
+        period_us
+    }
 }
 
 /// How often a backend error may be logged. The first one is always logged; the
@@ -388,6 +461,12 @@ struct Shared {
     /// device-reported delay this host's F2 wiring will read. `0` while the
     /// backend reports none.
     capture_delay_us_sum: AtomicU64,
+    /// Whether the backend ever reported a non-zero capture-to-callback delay.
+    /// This is the flag that separates a real backend measurement from the
+    /// period-based floor the accessors quote otherwise: cpal's WASAPI
+    /// shared-mode host leaves `InputCallbackInfo`'s capture instant unset, so
+    /// every delta is `0` there and this stays `false`.
+    capture_delay_backend: AtomicBool,
     /// The same delay as a bounded sample window, so a report quotes a
     /// percentile beside the mean (see [`DelayRing`]).
     delay_ring: DelayRing,
@@ -407,15 +486,34 @@ struct Shared {
     trace: bool,
     /// Where the callback records those timestamps; a drainer thread prints them.
     trace_buf: UnderrunTrace,
-    /// The one-time realtime attempt: `0` not tried, `1` granted, `-errno`
-    /// refused, [`RT_NOT_ATTEMPTED`] when the platform has no such call.
+    /// The one-time realtime attempt: `0` not tried, `1` granted on either
+    /// platform, `-errno` (unix) or `-OS error` (Windows) refused, and
+    /// [`RT_NOT_ATTEMPTED`] when the platform has no such call.
     rt_state: AtomicI32,
-    /// The policy read back after the attempt (SCHED_FIFO, SCHED_OTHER, ...).
+    /// The scheduling policy read back after the unix attempt (SCHED_FIFO,
+    /// SCHED_OTHER, ...). A `pthread` concept, so the field only exists where the
+    /// call does.
+    #[cfg(unix)]
     rt_policy: AtomicI32,
-    /// The priority read back after the attempt.
+    /// On unix the priority read back after the attempt; on Windows the MMCSS
+    /// task index `AvSetMmThreadCharacteristicsW` returned. Only the platforms
+    /// that make the request have it.
+    #[cfg(any(unix, windows))]
     rt_prio: AtomicI32,
     /// The attempt happens once, on the audio thread, at its first callback.
     rt_tried: AtomicBool,
+    /// The MMCSS registration handle `AvSetMmThreadCharacteristicsW` returned,
+    /// `0` until granted. Held so the registration can be released on drop (see
+    /// the Windows `Drop` impl).
+    #[cfg(windows)]
+    mmcss_handle: std::sync::atomic::AtomicIsize,
+    /// The thread that registered with MMCSS. The registration is per-thread, so
+    /// the handle may only be reverted from this thread; a `OnceLock` stores the
+    /// id from the audio callback without allocating, and the one-shot `rt_tried`
+    /// guard means its internal once-state never has a second caller to contend
+    /// with.
+    #[cfg(windows)]
+    mmcss_thread: std::sync::OnceLock<std::thread::ThreadId>,
 }
 
 impl Shared {
@@ -432,6 +530,7 @@ impl Shared {
             last_block_frames: AtomicU32::new(0),
             callbacks: AtomicU64::new(0),
             capture_delay_us_sum: AtomicU64::new(0),
+            capture_delay_backend: AtomicBool::new(false),
             delay_ring: DelayRing::new(),
             output_delay_us_sum: AtomicU64::new(0),
             output_callbacks: AtomicU64::new(0),
@@ -440,19 +539,28 @@ impl Shared {
             trace,
             trace_buf: UnderrunTrace::new(),
             rt_state: AtomicI32::new(0),
+            #[cfg(unix)]
             rt_policy: AtomicI32::new(-1),
+            #[cfg(any(unix, windows))]
             rt_prio: AtomicI32::new(0),
             rt_tried: AtomicBool::new(false),
+            #[cfg(windows)]
+            mmcss_handle: std::sync::atomic::AtomicIsize::new(0),
+            #[cfg(windows)]
+            mmcss_thread: std::sync::OnceLock::new(),
         })
     }
 
-    /// Ask the kernel for a realtime priority, once, from the audio thread.
+    /// Ask the OS for a realtime priority, once, from the audio thread.
     ///
-    /// Without CAP_SYS_NICE or an rtkit daemon this returns EPERM, which is the
-    /// normal outcome for an unprivileged process; the result is recorded for
-    /// [`CpalPlayback::open`] to report. Not realtime-safe in the strict sense,
-    /// which is why it runs exactly once and asynchronously to the audio it
-    /// plays: the syscall either returns immediately or not at all.
+    /// On unix that is `pthread_setschedparam`; without CAP_SYS_NICE or an rtkit
+    /// daemon it returns EPERM, which is the normal outcome for an unprivileged
+    /// process. On Windows it is MMCSS: `AvSetMmThreadCharacteristicsW` asks the
+    /// scheduler to run this thread under the "Pro Audio" class, which is how a
+    /// WASAPI callback stays ahead of ordinary threads. Either result is recorded
+    /// for [`spawn_instrument_threads`] to report. Not realtime-safe in the strict
+    /// sense, which is why it runs exactly once and asynchronously to the audio it
+    /// plays: the call either returns immediately or not at all.
     fn try_realtime(&self) {
         if self.rt_tried.swap(true, Ordering::Relaxed) {
             return;
@@ -478,7 +586,31 @@ impl Shared {
                 Ordering::Relaxed,
             );
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        unsafe {
+            // One call on the audio thread's first callback: it returns the
+            // handle MMCSS uses to recognise the thread, or 0 on failure. The
+            // task name is static memory and the out index is a stack slot, so
+            // nothing is allocated and no lock is taken (see the module header).
+            let mut task_index: u32 = 0;
+            let handle = AvSetMmThreadCharacteristicsW(MMCSS_TASK_W.as_ptr(), &mut task_index);
+            if handle == 0 {
+                // Capture the reason before any other call could reset it, and
+                // keep it non-zero so the sign is the only "refused" marker.
+                let err = GetLastError();
+                let code = err.max(1).min(i32::MAX as u32) as i32;
+                self.rt_prio.store(0, Ordering::Relaxed);
+                self.rt_state.store(-code, Ordering::Relaxed);
+            } else {
+                self.mmcss_handle.store(handle, Ordering::Relaxed);
+                // Registration is per-thread; remember which thread so the drop
+                // path only reverts where that is valid.
+                let _ = self.mmcss_thread.set(std::thread::current().id());
+                self.rt_prio.store(task_index as i32, Ordering::Relaxed);
+                self.rt_state.store(1, Ordering::Relaxed);
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
         self.rt_state.store(RT_NOT_ATTEMPTED, Ordering::Relaxed);
     }
 
@@ -486,19 +618,66 @@ impl Shared {
     fn realtime_summary(&self) -> String {
         match self.rt_state.load(Ordering::Relaxed) {
             0 => "audio thread priority: not measured (no callback ran)".to_owned(),
-            1 => format!(
-                "audio thread priority: SCHED_FIFO {} granted by the kernel",
-                self.rt_prio.load(Ordering::Relaxed)
-            ),
+            1 => self.realtime_granted_line(),
             RT_NOT_ATTEMPTED => "audio thread priority: not attempted on this platform".to_owned(),
-            refused => format!(
-                "audio thread priority: policy {} priority {} (realtime refused with errno {}); \
-                 the callback runs at the OS default, which is the normal unprivileged outcome",
-                self.rt_policy.load(Ordering::Relaxed),
-                self.rt_prio.load(Ordering::Relaxed),
-                -refused
-            ),
+            refused => self.realtime_refused_line(refused),
         }
+    }
+
+    /// The line for a granted realtime request, worded for the platform's API.
+    #[cfg(unix)]
+    fn realtime_granted_line(&self) -> String {
+        format!(
+            "audio thread priority: SCHED_FIFO {} granted by the kernel",
+            self.rt_prio.load(Ordering::Relaxed)
+        )
+    }
+
+    /// The line for a granted realtime request, worded for the platform's API.
+    #[cfg(windows)]
+    fn realtime_granted_line(&self) -> String {
+        format!(
+            "audio thread priority: MMCSS \"Pro Audio\" granted (task index {})",
+            self.rt_prio.load(Ordering::Relaxed)
+        )
+    }
+
+    /// The line for a granted realtime request on a platform with no realtime
+    /// API at all.
+    #[cfg(not(any(unix, windows)))]
+    fn realtime_granted_line(&self) -> String {
+        "audio thread priority: request granted".to_owned()
+    }
+
+    /// The line for a refused realtime request, worded for the platform's API.
+    /// `refused` is the negated `errno` (unix) or OS error (Windows).
+    #[cfg(unix)]
+    fn realtime_refused_line(&self, refused: i32) -> String {
+        format!(
+            "audio thread priority: policy {} priority {} (realtime refused with errno {}); \
+             the callback runs at the OS default, which is the normal unprivileged outcome",
+            self.rt_policy.load(Ordering::Relaxed),
+            self.rt_prio.load(Ordering::Relaxed),
+            -refused
+        )
+    }
+
+    /// The line for a refused realtime request, worded for the platform's API.
+    /// `refused` is the negated OS error.
+    #[cfg(windows)]
+    fn realtime_refused_line(&self, refused: i32) -> String {
+        format!(
+            "audio thread priority: MMCSS \"Pro Audio\" refused with OS error {}; \
+             the callback runs at the WASAPI thread default priority",
+            -refused
+        )
+    }
+
+    /// The line for a refused realtime request on a platform with no realtime
+    /// API at all.
+    #[cfg(not(any(unix, windows)))]
+    fn realtime_refused_line(&self, refused: i32) -> String {
+        format!("audio thread priority: request refused ({})", -refused)
     }
 
     /// Classify one backend error. An `Xrun` is a *recovery*: cpal's ALSA host
@@ -546,6 +725,35 @@ impl Shared {
                 .is_ok()
         {
             eprintln!("{what} #{count} ({note}): {message}");
+        }
+    }
+}
+
+/// Release the MMCSS registration, but only on the thread that made it.
+///
+/// MMCSS registration is per-thread and `AvRevertMmThreadCharacteristics` is
+/// only valid from the registering thread. In the normal teardown the callback
+/// thread is cpal's own WASAPI thread and it ends with the stream, while the
+/// `Shared` value is dropped from the app thread that closed the device — so the
+/// thread check below usually leaves the registration alone, which is correct:
+/// the thread's exit releases it. The revert exists for the case where the
+/// registering thread is the one dropping the value, where skipping it would
+/// leak the registration until the process ends.
+#[cfg(windows)]
+impl Drop for Shared {
+    fn drop(&mut self) {
+        let handle = self.mmcss_handle.load(Ordering::Relaxed);
+        if handle == 0 {
+            return;
+        }
+        if self.mmcss_thread.get() != Some(&std::thread::current().id()) {
+            return;
+        }
+        // SAFETY: `handle` came from a successful
+        // `AvSetMmThreadCharacteristicsW` on this same thread and is reverted
+        // exactly once, here.
+        unsafe {
+            AvRevertMmThreadCharacteristics(handle);
         }
     }
 }
@@ -852,20 +1060,63 @@ impl CpalCapture {
         self.shared.callbacks.load(Ordering::Relaxed)
     }
 
-    /// The mean backend capture-to-callback delay in microseconds, `0` when the
-    /// backend reports none. This is the device-layer delay F2 will read for the
-    /// canceller's alignment; it is the buffer *below* the ring.
+    /// Whether the backend has reported at least one non-zero
+    /// capture-to-callback delay.
+    ///
+    /// `false` means the delay accessors below are a **period-based floor**, not
+    /// a backend measurement: cpal's WASAPI shared-mode host leaves
+    /// `InputCallbackInfo`'s capture instant unset, so the device never reports a
+    /// gap and the code quotes one period instead. A report can use this to say
+    /// which of the two it is quoting.
+    pub fn capture_delay_is_backend(&self) -> bool {
+        self.shared.capture_delay_backend.load(Ordering::Relaxed)
+    }
+
+    /// One device period in microseconds: the physical latency floor under a
+    /// capture callback (`block_frames / sample_rate`). This is what the delay
+    /// accessors quote when the backend reports no capture instant. `0` only
+    /// before the first callback fixes the period.
+    fn period_floor_us(&self) -> u64 {
+        capture_period_us(
+            self.shared.last_block_frames.load(Ordering::Relaxed),
+            self.rate,
+        )
+    }
+
+    /// The capture-to-callback delay in microseconds: the mean of the delays the
+    /// **backend** reported, or — when it reported none — the **period-based
+    /// estimate** one device period long (`block_frames / sample_rate`).
+    ///
+    /// This is the device-layer delay F2 reads for the canceller's alignment; it
+    /// is the buffer *below* the ring. On Windows the WASAPI shared-mode host
+    /// reports no capture instant, so the value here is the period floor — a
+    /// floor, not a measurement; [`Self::capture_delay_is_backend`] tells the two
+    /// apart.
     pub fn capture_delay_us_avg(&self) -> u64 {
         let n = self.shared.callbacks.load(Ordering::Relaxed).max(1);
-        self.shared.capture_delay_us_sum.load(Ordering::Relaxed) / n
+        let backend_us = self.shared.capture_delay_us_sum.load(Ordering::Relaxed) / n;
+        capture_delay_us_effective(
+            self.capture_delay_is_backend(),
+            backend_us,
+            self.period_floor_us(),
+        )
     }
 
     /// The p50 and p95 of the backend capture-to-callback delay over the last
     /// [`DELAY_SLOTS`] callbacks, microseconds. The mean above swings with the
     /// RDP source's burstiness; these are the stable pair a report should quote.
+    ///
+    /// When the backend reports none (Windows' WASAPI shared-mode host) this is
+    /// the period-based floor too, so a report is non-zero there rather than a
+    /// bare `0`; it is a floor, not a measurement (see
+    /// [`Self::capture_delay_is_backend`]).
     pub fn capture_delay_us_pct(&self, p: f64) -> u64 {
-        let mut s = self.shared.delay_ring.snapshot();
-        delay_pct(&mut s, p)
+        if self.capture_delay_is_backend() {
+            let mut s = self.shared.delay_ring.snapshot();
+            delay_pct(&mut s, p)
+        } else {
+            self.period_floor_us()
+        }
     }
 
     /// Frames waiting in the capture ring right now. This is the only queue on
@@ -907,6 +1158,10 @@ impl AudioCapture for CpalCapture {
 
     fn capture_delay_us_pct(&self, p: f64) -> u64 {
         CpalCapture::capture_delay_us_pct(self, p)
+    }
+
+    fn capture_delay_is_backend(&self) -> bool {
+        CpalCapture::capture_delay_is_backend(self)
     }
 }
 
@@ -1072,10 +1327,16 @@ where
                 s.last_block_frames
                     .store((n / channels) as u32, Ordering::Relaxed);
                 // The backend's own capture-to-callback gap, when it reports one
-                // (ALSA via `snd_pcm_status`): the buffer below the ring. Some
-                // backends leave it unset, which stores 0 = "not reported".
+                // (ALSA via `snd_pcm_status`): the buffer below the ring. cpal's
+                // WASAPI shared-mode host does not populate the capture instant,
+                // so there it stays 0 = "not reported"; the first non-zero value
+                // flags that the backend is the source, and until then the
+                // accessors quote the period floor (see `capture_period_us`).
                 let ts = info.timestamp();
                 let delay_us = ts.callback.duration_since(ts.capture).as_micros() as u64;
+                if delay_us > 0 {
+                    s.capture_delay_backend.store(true, Ordering::Relaxed);
+                }
                 s.capture_delay_us_sum
                     .fetch_add(delay_us, Ordering::Relaxed);
                 s.delay_ring.record(delay_us);
@@ -1209,5 +1470,29 @@ mod tests {
         s.note_backend(cpal::ErrorKind::DeviceNotAvailable, "device disconnected");
         assert_eq!(s.recoveries.load(Ordering::Relaxed), 2);
         assert_eq!(s.errors.load(Ordering::Relaxed), 1);
+    }
+
+    /// The Windows defect: cpal's WASAPI shared-mode host leaves
+    /// `InputCallbackInfo`'s capture instant unset, so every backend delta is 0
+    /// and the report printed `dev_delay_ms=0.0` for a device that plainly has
+    /// latency. The accessors must quote the period floor instead — a truthful
+    /// non-zero — and a backend-reported delta, when there is one, must win over
+    /// it. The two halves are pure, so no sound card is needed.
+    #[test]
+    fn the_capture_delay_falls_back_to_one_period_when_the_backend_reports_none() {
+        // A 320-frame period at 48 kHz is 6666 us: one period, non-zero.
+        let floor = capture_period_us(320, 48_000);
+        assert_eq!(floor, 6_666);
+
+        // A stream that always reports 0 (no capture instant): the floor, not 0.
+        assert!(floor > 0);
+        assert_eq!(capture_delay_us_effective(false, 0, floor), floor);
+
+        // A backend-reported delta wins over the floor.
+        assert_eq!(capture_delay_us_effective(true, 27_400, floor), 27_400);
+
+        // Before a callback fixes the period there is nothing honest to quote.
+        assert_eq!(capture_period_us(0, 48_000), 0);
+        assert_eq!(capture_period_us(320, 0), 0);
     }
 }

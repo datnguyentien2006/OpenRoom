@@ -317,6 +317,15 @@ impl SendPath {
         self.capture.capture_delay_us_pct(p)
     }
 
+    /// Whether the delay above is the backend's own measurement (`true`) or a
+    /// period-based floor because the backend reports none (`false`). WASAPI's
+    /// shared-mode host reports none, so on Windows the number is one device
+    /// period — a floor, not a measurement — and a report line that says so is
+    /// not overclaiming.
+    pub fn capture_delay_is_backend(&self) -> bool {
+        self.capture.capture_delay_is_backend()
+    }
+
     /// The echo canceller in use, by name.
     pub fn canceller_name(&self) -> &'static str {
         self.canceller.name()

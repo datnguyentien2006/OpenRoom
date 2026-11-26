@@ -288,6 +288,14 @@ impl Camera {
         self.supervisor.counters()
     }
 
+    /// The reason from the most recent camera failure — an open that failed or a
+    /// device that was lost — or `None` while healthy. The media loop logs it
+    /// beside a state change, so a camera that stays down carries its reason
+    /// rather than only a state.
+    pub fn last_error(&self) -> Option<String> {
+        self.supervisor.last_error()
+    }
+
     /// A read-only handle to this camera's frames, for the video encoder's own
     /// thread. It never stops or joins the supervisor; this side keeps that
     /// responsibility.
@@ -511,6 +519,12 @@ mod tests {
         assert!(!ever_running, "a dead device reported Running");
         assert!(c.lost >= 1, "no loss recorded: {c:?}");
         assert!(c.retries <= 40, "backoff not bounding retries: {c:?}");
+        // The reason a camera stays down must reach the app, not just a state:
+        // the media loop logs `last_error()` beside a state change.
+        assert!(
+            cam.last_error().is_some(),
+            "a dead device surfaced no reason: {c:?}"
+        );
         assert_eq!(cam.shutdown(SHUTDOWN_BOUND), Shutdown::Closed);
     }
 

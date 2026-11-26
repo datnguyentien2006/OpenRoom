@@ -184,12 +184,54 @@ file here.
 | # | Item | Status | Evidence |
 |---|---|---|---|
 | F1 | `send_video::stopping_video_stops_the_packets_and_resuming_opens_a_fresh_keyframe` — the 500 ms quiet window after camera-off. **~5 %, Linux/WSL, gate-affecting** | measured | The first `gate.ps1 -Full` on `eb1ec28` failed only `test-accounts` (`rc=101`, 311 passed + 1 failed): the quiet-window assertion in `crates/zoom-client-media/tests/send_video.rs` (line 470) panicked with `camera-off still forwarded 22 video packets in a quiet window`. Reproduced once in ten isolated WSL runs (`cargo test -p zoom-client-media --test send_video stopping_video_stops_the_packets_and_resuming_opens_a_fresh_keyframe -- --exact`), then 0/30 on the same idle host — 2 failures in 41 observed runs. The re-run of `gate.ps1 -Full` passed with both auth modes at **547/547**. The publisher is excluded as the source: the test never calls `write_video` while the camera is off and `Sender::pump` only flushes RTC (`publish.rs`), so the burst is a late SFU/subscriber delivery into the window, not a camera-off leak |
-| F2 | `media::tests::a_hung_camera_pull_never_stalls_or_drops_the_audio_send` — the `gap < 60 ms` bound. **23/30, Windows-only, not a gate step** | measured | On native Windows MSVC, **23 of 30** isolated runs (`cargo test -p zoom-desktop --features audio-device --target x86_64-pc-windows-msvc --bin zoom-desktop -- --exact media::tests::a_hung_camera_pull_never_stalls_or_drops_the_audio_send`) panicked **only** at the last assertion, `media.rs:2213` (`gap < Duration::from_millis(60)`), at 61.3–99.2 ms. Every other assertion in that test passed — `during >= 5`, `Shutdown::TimedOut`, `shutdown < 400 ms`, `after >= during + 8`, `sent >= after`, `capture_overrun == 0`, `encode_errors == 0`, `frames >= 20`, `served > 0` — so no audio was dropped and the sink kept receiving; the only failed check is the 60 ms gap bound itself. A standalone probe issuing one blocking `recv_timeout(Duration::from_millis(1))` per pass — the send loop's `SEND_TICK` wake-up (`media.rs:614`) — measured `max` 10–17 ms over five 600 ms runs with **0** gaps ≥ 60 ms, pointing at Windows' ~10 ms timer granularity rather than a real audio stall — though that reading is the probe's, not the failing runs'. The Linux gate runs the same 110 desktop tests green |
+| F2 | `media::tests::a_hung_camera_pull_never_stalls_or_drops_the_audio_send` — the `gap < 60 ms` bound. **23/30, Windows-only, not a gate step** | measured | On native Windows MSVC, **23 of 30** isolated runs (`cargo test -p zoom-desktop --features audio-device --target x86_64-pc-windows-msvc --bin zoom-desktop -- --exact media::tests::a_hung_camera_pull_never_stalls_or_drops_the_audio_send`) panicked **only** at the last assertion, `media.rs:2213` then — `:2241` after this pass's additions — (`gap < Duration::from_millis(60)`), at 61.3–99.2 ms. Every other assertion in that test passed — `during >= 5`, `Shutdown::TimedOut`, `shutdown < 400 ms`, `after >= during + 8`, `sent >= after`, `capture_overrun == 0`, `encode_errors == 0`, `frames >= 20`, `served > 0` — so no audio was dropped and the sink kept receiving; the only failed check is the 60 ms gap bound itself. A standalone probe issuing one blocking `recv_timeout(Duration::from_millis(1))` per pass — the send loop's `SEND_TICK` wake-up (`media.rs:614` then, `:621` now) — measured `max` 10–17 ms over five 600 ms runs with **0** gaps ≥ 60 ms, suggesting Windows' ~10 ms timer granularity rather than a real audio stall — though that reading was the probe's, not the failing runs', and it was **refuted** once the resolution was raised (next section). The Linux gate runs the same 110 desktop tests green |
 
 Not established, and left open on purpose: (F1) that the 22 late packets are a
 single 640×360 keyframe access unit, and whether W4's per-datagram tolerance
-widens the delivery window; (F2) anything beyond the timer-granularity reading.
-No assertion was changed.
+widens the delivery window; (F2) the cause — the timer-granularity reading just
+given was itself refuted when the timer resolution was raised in the next
+section (F2 did not move). No assertion was changed.
+
+## Windows-native defect pass (2026-11-26) — four defects fixed; the timer change does not fix F2
+
+The native Windows/MSVC bring-up surfaced four defects: a crackling microphone,
+a camera that reported only a faceless "could not open" while another process
+held it, a `dev_delay_ms` of zero from the audio backend, and a `localhost` join
+that failed against a server bound to IPv4 only. All four are fixed in this
+tree, with the change named per row and the backing test named where one exists.
+This pass also raised the process timer resolution to 1 ms; that narrowed the
+audio send loop's period but, measured, did **not** make the `F2` max-gap bound
+hold (last paragraph).
+
+| # | Item | Status | Evidence |
+|---|---|---|---|
+| N1 | Microphone crackle: the capture/mixer thread ran at default priority | **fixed** | `crates/zoom-client-media/src/device.rs` asks the OS for realtime once, on the audio callbacks' first invocation — MMCSS `"Pro Audio"` via `avrt.dll` on Windows (`AvSetMmThreadCharacteristicsW`, the handle reverted on the thread that took it) — and reports granted/refused on the `audio-rt-report` startup line (`realtime_summary`, `realtime_granted_line`, `realtime_refused_line`). The FFI and its `unsafe` justification are in `docs/rust-inventory.md`. No unit test: it is a live OS scheduling call |
+| N2 | Camera "busy" surfaced only as an unlabelled open failure | **fixed** | `crates/zoom-client-media/src/camera_mf.rs` wraps every open step with its call name and raw `HRESULT` (`step`), and `describe_open_error` names `E_ACCESSDENIED` (`0x80070005`) and `MF_E_VIDEO_RECORDING_DEVICE_IN_USE` (`0xC00D3704`) as "another application is using the camera". The supervisor keeps the sentence in `last_error()` and the desktop logs it on the `camera state changed` line. No unit test: `describe_open_error` is Windows-only |
+| N3 | Camera reopen storm after a success-then-immediate-close | **fixed** | `crates/zoom-client-media/src/camera_supervisor.rs` resets the backoff only after a *delivered frame from a still-open device*; a `Some(frame)` + `is_open() == false` pull no longer resets it. Tests `an_open_that_succeeds_but_never_yields_a_frame_backs_off` and `a_frame_from_a_device_that_then_reports_closed_does_not_reset_the_backoff` |
+| N4 | `dev_delay_ms = 0` from a backend with no capture timestamp | **fixed** | `crates/zoom-client-media/src/device.rs` falls back to one device period when the backend reports none (`capture_delay_us_effective`, `capture_period_us`), and `capture_delay_is_backend` lets the send log say whether the figure is measured or a floor. Test `the_capture_delay_falls_back_to_one_period_when_the_backend_reports_none` |
+| N5 | `localhost` join refused when the server bound IPv4 only | **fixed** | `crates/zoom-client-core/src/http.rs` tries every resolved address in order (`connect_any`) instead of only the first; `crates/zoom-desktop/src/media.rs`'s `route` prefers the IPv4 address when a name resolves to both (an IPv6-only host still gets IPv6). Tests `a_dead_first_address_falls_through_to_the_live_one`, `every_dead_address_is_reported_not_just_the_first`, `localhost_reaches_a_server_bound_to_ipv4_only` |
+| N6 | Process timer resolution left at Windows' 15.6 ms tick | **changed** | new `crates/zoom-desktop/src/win_timer.rs` (`timeBeginPeriod(1)` behind a process-lifetime `OnceLock`, no-op off Windows) is installed in `crates/zoom-desktop/src/main.rs` at startup and at the top of `send_pass` (`media.rs:617`). It makes the send loop's 1 ms wake and the camera's 5 ms poll real. **It does not fix F2** — see the last paragraph |
+
+Verification on the frozen tree:
+
+- **WSL** (`Ubuntu-24.04`): `cargo fmt --all --check` rc 0; `cargo clippy --workspace --all-targets -- -D warnings` rc 0; `cargo clippy -p zoom-client-media --all-targets --features camera-v4l -- -D warnings` rc 0; `cargo test -p zoom-client-media --lib camera_supervisor` **13/13**; `cargo test -p zoom-desktop --bin zoom-desktop` **111/111**; `cargo test -p zoom-client-core --lib` **33/33**.
+- **Native Windows MSVC** (`rustup run 1.100.0-x86_64-pc-windows-msvc`): `cargo clippy` with `-D warnings` for `zoom-client-media` (`camera-mf`, and `audio-device,camera-mf`) and `zoom-desktop` (`audio-device`) — all rc 0. This is what caught two `///`-documented `unsafe extern` blocks in `device.rs` that the WSL gate never compiles (`#[cfg(windows)]`); both were converted to plain `//` comments.
+
+**F2 re-measured after N6, and it did not move.** Isolated MSVC runs of
+`a_hung_camera_pull_never_stalls_or_drops_the_audio_send` failed **13 of 20**,
+panicking only at the max-gap assertion (`media.rs:2241`) with parsed gaps of
+**60.1–181.0 ms** — the same failure as before the change, and far past the
+15.6 ms tick N6 raises. So the "~10 ms timer granularity" reading in the flakes
+section above is **refuted**; the cause of that test's Windows-only max-gap
+failure is still unidentified, and both assertions are unchanged. The same batch
+showed the `send_video` loopback pair failing heavily on MSVC — `stopping_video...`
+**8/10** (`send_video.rs:415` / `:498`) and
+`a_native_publisher_sends_two_simulcast_layers...` **4/10** (`send_video.rs:267`).
+That is consistent with the loopback-SFU DTLS wedge recorded above (W1–W5: a
+handshake that never reaches DTLS-`Connected` carries no media), which would
+leave a subscriber with nothing to decode; it is **not proven** for these runs
+(no DTLS trace was captured), and this pass touches neither `send_video` nor the
+SFU.
 
 ## LAN round (2026-11-23) — automated gates accepted, manual phone test not run
 
