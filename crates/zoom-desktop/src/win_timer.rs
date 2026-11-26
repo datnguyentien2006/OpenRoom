@@ -195,9 +195,11 @@ mod tests {
         drop(guard);
     }
 
-    /// The MMCSS registration pairs and re-registers. Off Windows the call is a
-    /// no-op returning `None`; on Windows a returned guard must revert cleanly so
-    /// a second registration is possible.
+    /// The MMCSS registration pairs and re-registers: on Windows a returned
+    /// guard must revert cleanly so a second registration is possible. Windows
+    /// only — off Windows `ProAudio` is a no-op with no `Drop`, so there is no
+    /// registration to balance (and `drop()` on it is a clippy no-op lint).
+    #[cfg(windows)]
     #[test]
     fn pro_audio_registration_is_balanced() {
         let first = super::enter_pro_audio();
