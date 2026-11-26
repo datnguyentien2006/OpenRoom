@@ -251,7 +251,7 @@ tile render and the H.264 encode on the same cores.
 
 | # | Item | Status | Evidence |
 |---|---|---|---|
-| A1 | Audio send loop starved on Windows MSVC (ring saturates, RTP bursts) | **fixed (unproven live)** | `crates/zoom-desktop/src/win_timer.rs` `enter_pro_audio()` registers the thread with MMCSS "Pro Audio"; `media.rs`'s `send_worker` holds the guard for the loop's life and logs `mmcss_pro_audio=`. Tests `win_timer::tests::a_pro_audio_grant_or_a_refusal_is_survivable`, `pro_audio_registration_is_balanced`. The native 1B runs (`send-latency-native-before`, `-after-long`, `-after2`) all read clean (`packetsLost=0`; concealment events 1, 1, then 0), so the live buzz is not proven removed — receipt §5–§6 |
+| A1 | Audio send loop starved on Windows MSVC (ring saturates, RTP bursts) | **fixed; accepted live on `1b762cc`** | `crates/zoom-desktop/src/win_timer.rs` `enter_pro_audio()` registers the thread with MMCSS "Pro Audio"; `media.rs`'s `send_worker` holds the guard for the loop's life and logs `mmcss_pro_audio=`. Tests `win_timer::tests::a_pro_audio_grant_or_a_refusal_is_survivable`, `pro_audio_registration_is_balanced`. The native 1B runs (`send-latency-native-before`, `-after-long`, `-after2`) all read clean (`packetsLost=0`; concealment events 1, 1, then 0), so those receipts alone did not prove the live buzz removed — the operator's `1b762cc` run hears it gone at 0–80 % volume (acceptance section below); receipt §5–§6 |
 | A2 | The 170 ms peak could be pre-connect startup, and device-ring drops were invisible | **instrumented, read** | `SendStats::{device_dropped, capture_queue_ms_max_connected}`, `SendPath::set_connected`, `AudioCapture::dropped_samples`; the send line prints `dev_dropped=` and `capture_queue_ms_max_connected=`. Tests `device::tests::a_producer_that_outruns_the_reader_drops_the_oldest_and_counts_them`, `device::tests::the_discard_count_shrinks_when_the_consumer_frees_a_slot`, `send::tests::a_pre_connect_capture_burst_does_not_set_the_connected_peak`. Both native AFTER runs read `capture_queue_ms_max=170` (since open) against `capture_queue_ms_max_connected=20–30`, and `dev_dropped` (`179456` / `185216`) identical on both minute lines — all startup, none at runtime |
 | A3 | Busy camera reached only the log | **fixed** | `CameraReply.last_error` carries `CameraSupervisor::last_error()`; `crates/zoom-desktop/src/screens/meeting.rs` draws `room.camError` (VI+EN) while the camera is `Lost`/`Retrying` and clears it on `Running`/`Off`. Test `uitest::the_dock_shows_the_camera_error_and_clears_it_when_the_camera_runs` |
 
@@ -281,6 +281,32 @@ Literal output for the clippy and test lines above is in
 `docs/perf/raw/send-latency-native-before-2026-11-26T17-07-11-305Z.txt` and
 `docs/perf/raw/send-latency-native-after2-2026-11-26T17-29-42-607Z.txt` (the
 first-pass AFTER is `send-latency-native-after-long-2026-11-26T16-58-16-819Z.txt`).
+
+## Windows-native audio acceptance on `1b762cc` (2026-11-27) — the buzz is gone, the hiss is Track 1
+
+The operator re-ran the native Windows path on the pushed `1b762cc` (Windows 11
+host, RTX 4050 Vulkan, `http://localhost:8080`, Chrome's camera and microphone
+blocked so the native client owns them, `ZR_PUBLISH=mic`, `ZR_CAMERA=real`,
+headphones on). This accepts item **A1** above and agrees with the device-path
+probe (`docs/perf/raw/windows-native-audio-1a-after-20261126T172617.txt`). The
+lines below are the operator's own report; the felt delay is the ear, not an
+instrument, and there is no new stored receipt for this run.
+
+| # | Check | Result |
+|---|---|---|
+| N1 | The `be37b58` "xè xè" buzz (the reason for the MMCSS change) | **gone at 0–80 % volume** over an 8-minute continuous meeting (`frames=24009`, `blocks=24001`). `send loop priority mmcss_pro_audio=true`, `MMCSS "Pro Audio" granted (task index 6452)` |
+| N2 | The 8-minute send/playback line | `capture_queue_ms_max_connected=20`, `frame_age_ms_max=29.8`, `aec_dev_delay_ms=40.9–41.0` (`cap 10.0 + out 30.9–31.0`, `dev_delay_measured=false`), `capture_overrun=0`, `rtp_dropped=0`, `dev_dropped=183296` **static** across the run; playback `xruns` `436 -> 437` (+1 in 8 min), `errors=0, stalls=0, resyncs=0` |
+| N3 | Felt delay | **0.5–0.6 s** (Windows client → WSL2 `zoomd` → Chrome playout) — unchanged, so **not a native regression**; the in-process desktop leg is `aec_dev_delay_ms≈41 ms` |
+| N4 | Real MF webcam + simulcast over the same run | smooth over 8 min (`frames=4935`, `lost=0`, `retries=0`); the governor absorbed a `35 ms` encode spike (`high-shed` → `full`); `sw("q") -> 320x180`, `sw("h") -> 640x360`, `sw("q") -> 320x180`, every call `HTTP 200 {"changed":1}` |
+| N5 | The 4-tap `capture_diag` ear check — the tool's four raw f32 stage taps (`stage1-left.f32`, `stage1-right.f32`, `stage2-mono.f32`, `stage3-decoded.f32`), each wrapped to WAV for playback | the buzz/static appears **only in the first ~1 s** of each capture (the mic-open/AGC startup transient) and every later second is **clean in all four stages** — ruling out the `(L+R)/2` downmix and the `opus-pure` 32 kbit/s encode |
+| N6 | The in-UI busy-camera banner (A3) | **not re-triggered** in this run (Chrome's camera was blocked); the visual check stays the operator's external-app test. The state transitions are covered by the unit test |
+
+**What this run leaves open, stated plainly.** The low-level hiss at 90–100 %
+headphone volume **remains** (item AP1) — the client still ships no noise
+suppression and no noise gate. The ~1 s mic-open startup transient (N5) remains
+too. Both are **Track 1** of [`feature-roadmap.md`](feature-roadmap.md), not
+defects of this round. The A3 banner visual check, the F1/F2 flakes and the W5
+DTLS wedge are unchanged.
 
 ## LAN round (2026-11-23) — automated gates accepted, manual phone test not run
 
