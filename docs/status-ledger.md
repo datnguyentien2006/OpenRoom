@@ -164,6 +164,33 @@ Not diagnosed: the **372-vs-400** byte video failure mode (a relayed keyframe
 access unit 28 bytes short of the publisher's — exactly the SPS 19 + PPS 9 the
 publisher prepends) is recorded in the receipt, not explained.
 
+## Two pre-existing test flakes found in `eb1ec28` verification (2026-11-26) — recorded, no code change
+
+Verifying the pushed `eb1ec28` (a native Windows MSVC release build and the full
+`gate.ps1 -Full`) surfaced two intermittent failures. The commit does not alter
+either assertion (`git diff eb1ec28^ eb1ec28 --
+crates/zoom-client-media/tests/send_video.rs crates/zoom-desktop/src/media.rs`
+is empty). Whether it changes either failure's likelihood is **not
+established** — the commit does change production code in F1's delivery path
+(W4's per-datagram tolerance; see below). They are recorded here so a later red
+gate is not read as a regression. Both assertions are deliberately left as they
+are — widening either bound would hide the latency behaviour under question —
+and the `send_video` late-delivery question is scheduled for its own
+investigation. These are in-pass measurements with no stored receipt: the two
+test commands are given so those rates can be reproduced, but the standalone
+probe, the repeat loops and the two `gate.ps1 -Full` runs leave no command or
+file here.
+
+| # | Item | Status | Evidence |
+|---|---|---|---|
+| F1 | `send_video::stopping_video_stops_the_packets_and_resuming_opens_a_fresh_keyframe` — the 500 ms quiet window after camera-off. **~5 %, Linux/WSL, gate-affecting** | measured | The first `gate.ps1 -Full` on `eb1ec28` failed only `test-accounts` (`rc=101`, 311 passed + 1 failed): the quiet-window assertion in `crates/zoom-client-media/tests/send_video.rs` (line 470) panicked with `camera-off still forwarded 22 video packets in a quiet window`. Reproduced once in ten isolated WSL runs (`cargo test -p zoom-client-media --test send_video stopping_video_stops_the_packets_and_resuming_opens_a_fresh_keyframe -- --exact`), then 0/30 on the same idle host — 2 failures in 41 observed runs. The re-run of `gate.ps1 -Full` passed with both auth modes at **547/547**. The publisher is excluded as the source: the test never calls `write_video` while the camera is off and `Sender::pump` only flushes RTC (`publish.rs`), so the burst is a late SFU/subscriber delivery into the window, not a camera-off leak |
+| F2 | `media::tests::a_hung_camera_pull_never_stalls_or_drops_the_audio_send` — the `gap < 60 ms` bound. **23/30, Windows-only, not a gate step** | measured | On native Windows MSVC, **23 of 30** isolated runs (`cargo test -p zoom-desktop --features audio-device --target x86_64-pc-windows-msvc --bin zoom-desktop -- --exact media::tests::a_hung_camera_pull_never_stalls_or_drops_the_audio_send`) panicked **only** at the last assertion, `media.rs:2213` (`gap < Duration::from_millis(60)`), at 61.3–99.2 ms. Every other assertion in that test passed — `during >= 5`, `Shutdown::TimedOut`, `shutdown < 400 ms`, `after >= during + 8`, `sent >= after`, `capture_overrun == 0`, `encode_errors == 0`, `frames >= 20`, `served > 0` — so no audio was dropped and the sink kept receiving; the only failed check is the 60 ms gap bound itself. A standalone probe issuing one blocking `recv_timeout(Duration::from_millis(1))` per pass — the send loop's `SEND_TICK` wake-up (`media.rs:614`) — measured `max` 10–17 ms over five 600 ms runs with **0** gaps ≥ 60 ms, pointing at Windows' ~10 ms timer granularity rather than a real audio stall — though that reading is the probe's, not the failing runs'. The Linux gate runs the same 110 desktop tests green |
+
+Not established, and left open on purpose: (F1) that the 22 late packets are a
+single 640×360 keyframe access unit, and whether W4's per-datagram tolerance
+widens the delivery window; (F2) anything beyond the timer-granularity reading.
+No assertion was changed.
+
 ## LAN round (2026-11-23) — automated gates accepted, manual phone test not run
 
 The LAN trial's host-side protocol passed under mirrored networking and is
