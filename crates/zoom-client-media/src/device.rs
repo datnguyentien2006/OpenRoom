@@ -89,6 +89,10 @@ const MAX_CALLBACK_FRAMES: usize = 24_000;
 /// The realtime priority asked of the audio thread when the kernel allows it.
 /// Under SCHED_OTHER the request is refused with EPERM; that is reported, never
 /// forced, because forcing it needs root and this project does not use sudo.
+///
+/// Unix-only: the request itself is `pthread_setschedparam`, and Windows has no
+/// equivalent asked here.
+#[cfg(unix)]
 const RT_PRIORITY: i32 = 10;
 
 /// [`Shared::rt_state`] when the platform has no `pthread_setschedparam` at all.

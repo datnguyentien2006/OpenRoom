@@ -6,8 +6,19 @@ license.workspace = true
 publish = false
 
 [dependencies]
-str0m = { workspace = true, features = ["openssl"] }
+# The WebRTC stack. The crypto provider is chosen per platform, exactly as the
+# client does (`crates/zoom-client-media/Cargo.toml`): `openssl` on unix, the
+# provider Windows already ships (`wincrypto`, CNG) on Windows. The SFU and the
+# client are the two ends of one DTLS/SRTP handshake, and the platform provider
+# is what lets the native `zoomd.exe` — and so the client's loopback-SFU tests
+# and `zoom-desktop`'s e2e — build on Windows with no OpenSSL headers or DLL.
 tokio = { workspace = true }
 serde = { workspace = true }
 tracing = { workspace = true }
 socket2 = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+str0m = { workspace = true, features = ["openssl"] }
+
+[target.'cfg(windows)'.dependencies]
+str0m = { workspace = true, features = ["wincrypto"] }

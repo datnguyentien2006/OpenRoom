@@ -480,9 +480,11 @@ impl Client {
 /// One malformed packet is still one packet. This counts it against the
 /// session's budget and disconnects only when the session keeps exceeding it;
 /// returns whether the session was disconnected. Shared by the receive path
-/// (a corrupt datagram) and the poll path (a payload str0m cannot depacketize),
-/// because both are `RtcError::Packet` and neither says anything about ICE,
-/// DTLS or the SRTP association itself.
+/// (a corrupt datagram) and the poll path (a payload str0m cannot depacketize).
+/// The receive path charges both `RtcError::Packet` and `RtcError::Dtls` here;
+/// the poll path only `Packet`. A datagram-scoped `Dtls` record error is still
+/// not session-fatal on its own: tolerating it bounds a peer that keeps sending
+/// junk, though it does not revive a handshake the provider has already failed.
 fn note_parse_error(c: &mut Client, cfg: &Config, now: Instant) -> bool {
     if now.saturating_duration_since(c.parse_window_started) >= cfg.parse_error_window {
         c.parse_window_started = now;
@@ -501,6 +503,23 @@ fn note_parse_error(c: &mut Client, cfg: &Config, now: Instant) -> bool {
         return true;
     }
     false
+}
+
+/// Whether a `handle_input` error raised while feeding one received datagram is
+/// that datagram's problem rather than the session's, so it can be charged to the
+/// peer's parse-error budget instead of ending the call outright.
+///
+/// `Dtls` is a record it cannot decrypt and `Packet` a payload it cannot
+/// depacketize; both are properties of the single datagram. `Net` is absent on
+/// purpose: an unparseable datagram never reaches `handle_input` here - the
+/// `DatagramRecv` conversion (`data.try_into()`) drops it first. Tolerating the
+/// error bounds a peer that keeps sending junk; it does not revive a wedged
+/// handshake. Under `wincrypto` a failed DTLS handshake stays `Failed`
+/// (`docs/perf/raw/windows-loopback-dtls-2026-11-26.txt`), so the session still
+/// lingers to its caller's timeout.
+fn is_bad_datagram(e: &str0m::error::RtcError) -> bool {
+    use str0m::error::RtcError;
+    matches!(e, RtcError::Packet(..) | RtcError::Dtls(..))
 }
 
 #[derive(Serialize, Clone, Default)]
@@ -1143,10 +1162,13 @@ impl Sfu {
             },
         );
         if let Err(e) = self.clients[i].rtc.handle_input(input) {
-            // Same split as the poll path: a datagram str0m cannot parse is
-            // one bad packet, counted against the session's budget; anything
-            // else (and an exhausted budget) tears the session down.
-            if matches!(e, str0m::error::RtcError::Packet(..)) {
+            // A payload str0m cannot depacketize, or a DTLS record it cannot
+            // decrypt, is one bad packet charged against the session's budget
+            // rather than ending the call; the budget is what bounds a peer
+            // that keeps sending them. Anything else (ICE, SCTP) is a genuine
+            // session failure. An unparseable datagram never reaches here: the
+            // `try_into` above drops it.
+            if is_bad_datagram(&e) {
                 self.parse_errors += 1;
                 if note_parse_error(&mut self.clients[i], &self.cfg, Instant::now()) {
                     self.parse_error_disconnects += 1;
@@ -2072,6 +2094,16 @@ pub struct MediaHandle {
     stats: Arc<Mutex<Stats>>,
 }
 
+#[cfg(test)]
+impl MediaHandle {
+    /// A clone of the stats handle. The media thread holds the only other
+    /// strong reference to it, so a test can watch the count fall as the thread
+    /// exits and prove the thread ended.
+    fn stats_arc(&self) -> Arc<Mutex<Stats>> {
+        Arc::clone(&self.stats)
+    }
+}
+
 impl MediaHandle {
     pub async fn accept(
         &self,
@@ -2225,9 +2257,17 @@ fn media_loop(
     let mut next_wake = Instant::now();
     let mut last_stats = Instant::now();
     let mut last_audio_log = Instant::now();
-
     loop {
-        while let Ok(job) = jobs.try_recv() {
+        // Drain the job queue, then leave once every `MediaHandle` clone is
+        // gone: the owner shut the media plane down, so this thread ends and
+        // releases its socket instead of running on as an orphan that keeps
+        // sending to peers that have gone away.
+        loop {
+            let job = match jobs.try_recv() {
+                Ok(job) => job,
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => return,
+            };
             match job {
                 MediaJob::Accept {
                     offer,
@@ -2341,6 +2381,72 @@ mod tests {
         let sock = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind loopback");
         let addr = sock.local_addr().expect("local");
         Sfu::new(Arc::new(sock), vec![addr], Config::default())
+    }
+
+    /// `is_bad_datagram` accepts exactly the two variants `handle_input` raises
+    /// for one received datagram (`Dtls`, `Packet`) and rejects session-level
+    /// errors. `Net` is excluded because the `DatagramRecv` conversion drops an
+    /// unparseable datagram before `handle_input` ever sees it.
+    #[test]
+    fn a_bad_datagram_is_scoped_to_the_datagram() {
+        use str0m::error::{DtlsError, IceError, NetError, PacketError, RtcError, SctpError};
+
+        let dtls = RtcError::Dtls(DtlsError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "corrupt record",
+        )));
+        let packet = RtcError::Packet(
+            Mid::from("v"),
+            str0m::media::Pt::from(96u8),
+            PacketError::ErrShortPacket,
+        );
+        assert!(
+            is_bad_datagram(&dtls),
+            "a corrupt DTLS record is one packet"
+        );
+        assert!(
+            is_bad_datagram(&packet),
+            "an undecodable payload is one packet"
+        );
+
+        assert!(!is_bad_datagram(&RtcError::RemoteSdp("x".into())));
+        assert!(!is_bad_datagram(&RtcError::Ice(IceError::BadCandidate(
+            "x".into()
+        ))));
+        assert!(!is_bad_datagram(&RtcError::Sctp(
+            SctpError::WriteBeforeEstablished
+        )));
+        assert!(!is_bad_datagram(&RtcError::Net(NetError::Io(
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "unparseable")
+        ))));
+    }
+
+    /// Dropping the last `MediaHandle` ends the media thread and releases its
+    /// socket. The thread's only reference to shared state besides the `Sfu` is
+    /// its clone of the stats `Arc`, so watching that count fall to one (the
+    /// probe) proves the thread returned instead of draining forever.
+    #[test]
+    fn dropping_the_last_handle_ends_the_media_thread() {
+        str0m::crypto::from_feature_flags().install_process_default();
+        let advertise: SocketAddr = "127.0.0.1:0".parse().expect("addr");
+        let handle = spawn(advertise, 0, Config::default()).expect("spawn media thread");
+        let stats = handle.stats_arc();
+        assert!(
+            Arc::strong_count(&stats) > 1,
+            "the live thread must hold a stats clone"
+        );
+
+        drop(handle);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Arc::strong_count(&stats) > 1 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            Arc::strong_count(&stats),
+            1,
+            "the media thread did not end after the last handle dropped"
+        );
     }
 
     #[test]

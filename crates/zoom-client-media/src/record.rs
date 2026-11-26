@@ -328,6 +328,12 @@ pub fn finish_on_exit() {
 }
 
 /// Set once so two recorders in one process install one handler, not two.
+///
+/// Unix and Windows only: each installs a process-wide interruption guard (the
+/// unix self-pipe, the Windows console control handler), and only those two
+/// builds use the flag. A bare `cfg(not(any(unix, windows)))` build has no
+/// handler and would otherwise carry it as dead code.
+#[cfg(any(unix, windows))]
 static SIGNAL_GUARD_ARMED: AtomicBool = AtomicBool::new(false);
 
 /// Turn SIGINT/SIGTERM into a normal [`finish_on_exit`] instead of an
@@ -336,8 +342,10 @@ static SIGNAL_GUARD_ARMED: AtomicBool = AtomicBool::new(false);
 /// The handler itself only writes one byte to a pipe — the one piece of work
 /// that is async-signal-safe. A waiter thread reads that byte and runs the
 /// ordinary `finish`, which locks and joins threads and must never run inside a
-/// signal handler. Non-unix builds have no such hook and keep the old
-/// behaviour; the measurement venues are all unix.
+/// signal handler. Windows reaches the same `finish_on_exit` through its own
+/// console control handler ([`signal_guard`] under `cfg(windows)`); a build that
+/// is neither unix nor Windows has no interruption hook and keeps the old
+/// behaviour.
 #[cfg(unix)]
 mod signal_guard {
     use super::{SIGNAL_GUARD_ARMED, finish_on_exit};
@@ -405,7 +413,38 @@ mod signal_guard {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+mod signal_guard {
+    use super::{SIGNAL_GUARD_ARMED, finish_on_exit};
+    use std::sync::atomic::Ordering;
+    use windows_sys::Win32::Foundation::TRUE;
+    use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
+
+    /// Runs on a thread the console subsystem creates when the process receives
+    /// Ctrl-C, Ctrl-Break, a console close, a logoff or a shutdown.
+    ///
+    /// A console control handler is a normal thread context — the system makes
+    /// the thread — not a POSIX async-signal context, so it may run the ordinary
+    /// [`finish_on_exit`] directly; there is no self-pipe here because there is
+    /// no signal-handler restriction to work around. `finish_on_exit` is
+    /// idempotent, so a second Ctrl-C while the first is still closing the camera
+    /// cannot finalize twice; the exit below ends the process either way.
+    unsafe extern "system" fn on_ctrl(_ctrl_type: u32) -> i32 {
+        finish_on_exit();
+        std::process::exit(130);
+    }
+
+    pub fn install() {
+        if SIGNAL_GUARD_ARMED.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        // SAFETY: `on_ctrl` has the `PHANDLER_ROUTINE` shape the call expects,
+        // and the guard above registers it at most once per process.
+        unsafe { SetConsoleCtrlHandler(Some(on_ctrl), TRUE) };
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
 mod signal_guard {
     pub fn install() {}
 }

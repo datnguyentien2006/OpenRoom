@@ -1,0 +1,179 @@
+# Windows loopback SFU integration flake - 2026-11-26
+
+Not a benchmark. This is the diagnosis of the intermittent failure of the desktop
+client's loopback SFU suite (`crates/zoom-client-media/tests/receive.rs`) on native
+Windows under MSVC, taken while the Windows native port was being brought up
+(`docs/perf/raw/windows-native-2026-11-26.txt`). It states what was measured, what the
+failure is, what was fixed, and what is **not** fixed. Every number and quote below is
+from a command or a source file read in this pass.
+
+Host: native Windows, repository `C:\Zoom-Rust`, branch `main`, HEAD `b9083dd` (the
+working tree is that commit plus the uncommitted Windows-port changes and, for the
+measurements, the one fix in section 6). One run is six tests in one process,
+single-threaded:
+
+```
+cargo test -q -p zoom-client-media --target x86_64-pc-windows-msvc --test receive -- --test-threads=1
+```
+
+## 1. The rate
+
+Two batches of 20 runs each, taken back to back on an otherwise idle host with the
+same command; the only difference is the DTLS/SRTP provider at both ends (set in
+`crates/zoom-media/Cargo.toml` and `crates/zoom-client-media/Cargo.toml`):
+
+| Batch | Provider (both ends) | Failing runs | Failing tests |
+|---|---|---|---|
+| `w1-*` | `str0m-wincrypto` (`wincrypto`, CNG/SChannel) | **14 / 20** | 21 (9 runs x1, 3 x2, 2 x3) |
+| `r1-*` | `str0m-rust-crypto` (dimpl, `rust-crypto`) | **5 / 20** | 5 (5 runs x1) |
+
+Both batches ran consecutively with nothing else on the machine, so the 14-vs-5
+difference is not host load; it is still not a randomised trial, so read it as a
+strong signal, not a precise estimate. Two things are clear from it. The flake is
+real and it is not one test - a failing run fails one, two **or three** of the six,
+and which test varies run to run. And the Windows provider is **worse without being
+the whole story**: `str0m-rust-crypto`, which validates the DTLS record header and
+retransmits a handshake flight (section 4), cuts 14/20 to 5/20 and still fails a
+quarter of the runs. So more than one thing contributes; only the `wincrypto` one is
+explained below.
+
+## 2. The failure modes actually seen
+
+Named by the assertion that fired (line numbers are the committed test file):
+
+- `the publisher never connected` (`receive.rs:314`) and `a publisher never
+  connected` (`receive.rs:424`) - the publisher's ICE and/or DTLS never completed
+  inside the 10 s budget.
+- `the publisher never saw the keyframe request` (`receive.rs:393`) - the PLI did not
+  round-trip through the SFU.
+- `no video reached the client` (`receive.rs:357`).
+- `the access unit is the publisher's, byte for byte` - **left 372, right 400**
+  (`receive.rs:364`).
+- `each publisher's video must arrive on the slot it was asked for` - **`372x1, 400x1`
+  on the 400-byte slot** (`receive.rs:477`).
+- `the mixer produced silence from decoded audio` (`receive.rs:738`).
+
+## 3. The decisive capture
+
+One failing run was captured with instrumentation (`ev-3`). The relevant lines, the
+test `the_answer_maps_mids_to_the_order_the_client_asked_in`, two publishers `first`
+and `second`:
+
+```
+ZR-DIAG pub first ev IceConnectionStateChange(Checking)
+ZR-DIAG pub second ev IceConnectionStateChange(Checking)
+ZR-DIAG pub first ev IceConnectionStateChange(Completed)
+ZR-DIAG pub second ev IceConnectionStateChange(Completed)
+ZR-DIAG pub second CONNECTED
+```
+
+`first` reached ICE **Completed** and then never printed `CONNECTED`. `str0m`'s
+`Event::Connected` is returned on the DTLS-connected arm
+(`str0m-0.15.0/src/lib.rs:1468-1523`: the `DtlsOutput::Connected` arm sets
+`just_connected`, and only if it is set is `Output::Event(Event::Connected)`
+returned; `KeyingMaterial` is a separate arm with no gate). So the stall is in DTLS,
+after ICE has already succeeded - not in ICE, not in the socket, not in the port.
+
+## 4. The mechanism, from the provider source
+
+`str0m-wincrypto-0.3.2` (the Windows DTLS provider the tree selects,
+`crates/zoom-media/Cargo.toml` and `crates/zoom-client-media/Cargo.toml`):
+
+- The whole handshake-status decision is a four-arm match
+  (`src/sys/dtls.rs:423-444`). Only `SEC_E_OK`, `SEC_I_MESSAGE_FRAGMENT` and
+  `status.is_ok()` (any positive `SEC_I_*`, e.g. `SEC_I_CONTINUE_NEEDED`) are
+  tolerated. **Every other status, including a benign `SEC_E_INCOMPLETE_MESSAGE`, takes
+  the catch-all `e =>` arm, which sets `EstablishmentState::Failed` and returns the
+  error** (`src/sys/dtls.rs:439-443`).
+- Once set, `Failed` is not cleared: the only assignment back to `Handshaking`
+  (`src/sys/dtls.rs:603`, the `SEC_I_RENEGOTIATE` arm) is reachable only from
+  `Established` via `process_packet` (`:209-211`), and `handle_receive`
+  short-circuits to `Err("Handshake failed")` once `Failed`
+  (`src/sys/dtls.rs:206-221`). So a failed provider is never revived.
+- There is **no retransmission**: `handle_timeout` is a no-op
+  (`src/dtls.rs:205-210`), with a comment saying SChannel retransmits internally, which
+  is not true for this sans-IO integration - only a received datagram or the fragment
+  recursion re-enters the handshake.
+- `poll_output` has **no error path** (`src/dtls.rs:167-203`): when nothing is queued
+  it returns `DtlsOutput::Timeout`. A `Failed` instance therefore returns `Timeout`
+  forever, and str0m never returns `Event::Connected`. That is exactly the captured
+  pattern: DTLS fails silently, `Connected` is never emitted.
+
+`str0m-0.15.0` surfaces the failure only as an error, never as a state a caller can
+repair: `do_poll_output` returns `Err(RtcError::Dtls)` when it cannot feed SCTP data to
+DTLS (`src/lib.rs:1529-1535`), and its DTLS fingerprint arm `disconnect()`s and returns
+`Err(RtcError::RemoteSdp)` (`src/lib.rs:1503-1508`). Both ends had to decide what a
+per-datagram error means: at HEAD the SFU budgeted a `Packet` error
+(`crates/zoom-media/src/sfu.rs`) while the client ended the session on any
+(`crates/zoom-client-media/src/session.rs`, `publish.rs`). This pass makes both treat
+`Packet` and `Dtls` alike (`is_bad_datagram` in `sfu.rs`, `is_per_packet_error`
+in `lib.rs`); `Net` is absent because an unparseable datagram is dropped by the
+`DatagramRecv` conversion before `handle_input`, so it is never seen there.
+Tolerating the *error* still cannot restore the provider's `Failed`
+state, so it does not rescue the wedged session - the connection simply lingers until
+its caller's timeout. Nothing in this repository can revive it.
+
+## 5. What was ruled out
+
+- **Port sharing / a duplicate bind.** Across 15 single-threaded diagnostic runs (`cr`,
+  taken while probing an unrelated `WSAECONNRESET` path) there were 75 SFU binds, every
+  bind address distinct: no two SFUs ever bound the same port, and SFU and client ports
+  are sequential ephemerals (`0.0.0.0:56247` with the client on `127.0.0.1:56248`, and
+  so on).
+- **ICE itself.** In the captured failure the publisher reached ICE `Completed`.
+- **Certificate / fingerprint mismatch.** The code that appears to regenerate a
+  certificate per call (`str0m-wincrypto-0.3.2/src/sys/provider.rs`) is **dead**: it is
+  not declared by `src/sys/mod.rs:6-19`, and it references an event shape
+  (`DtlsEvent::Connected { peer_fingerprint }`) that the live `src/sys/dtls.rs` does
+  not have. The live provider caches the certificate by DER and presents exactly the
+  advertised one (`src/dtls.rs:16-39`), so the fingerprint cannot differ. The
+  `RemoteSdp("remote fingerprint no match")` arm was never hit.
+- **The crypto provider as the whole explanation.** `str0m-rust-crypto` (dimpl, which
+  *does* retransmit via `handle_timeout`) cut the rate from 14/20 to 5/20 (section 1),
+  so the `wincrypto` defects are real and matter - but 5/20 still fails, so switching
+  the Windows provider is a mitigation, not the fix.
+
+## 6. What was fixed
+
+`crates/zoom-media/src/sfu.rs`, `media_loop`: it drained its job queue with
+`while let Ok(job) = jobs.try_recv()`, which never observes channel disconnection. Each
+finished test therefore left its media thread and its `SO_REUSEADDR` socket running,
+sending to peers that had gone away. It now returns on
+`TryRecvError::Disconnected`, so the thread ends and releases the socket when the last
+`MediaHandle` clone drops. `MediaHandle` (`#[derive(Clone)]`, `spawn_multi` in
+`crates/zoom-media/src/sfu.rs`) is the sole owner of the job channel's `Sender`; the
+only non-test holder is `zoom-http`'s service struct
+(`crates/zoom-http/src/lib.rs:73`), so a live meeting is not cut short.
+
+This is a real leak (thread + socket) and was measurable - a diagnostic build printed
+the SFU's periodic line from finished tests indefinitely - but the numbers in section 1
+show it is **not** the flake's dominant cause: the flake persists with the leak fixed.
+
+## 7. What is not fixed, and why
+
+The DTLS wedge in section 4 is a `str0m-wincrypto` limitation (a fatal catch-all on a
+non-handshake status, plus no retransmission), and the `str0m` integration of it
+records no recoverable state. No call available to this repository can repair a
+`Failed` provider, so the loopback suite **remains non-deterministic on Windows** at
+the rate in section 1. It is not a gate step: `scripts/gate.ps1` runs in WSL, and the
+Windows runs here are manual.
+
+A mitigation was attempted and **reverted**: `SIO_UDP_CONNRESET = FALSE` on both UDP
+sockets, to stop an ICMP "port unreachable" from aborting a receive pass. It was
+implemented, measured, and dropped. Both diagnostic batches still failed - the
+off-batch at 11/20 and the on-batch at 5/20 - but the two ran sequentially rather than
+interleaved, and the logs do not record which build produced which, so the difference
+cannot be attributed to the option and no effect could be shown. The revert left no
+trace of the change in the tree or in `git log`, so its cost cannot be re-measured here;
+with no demonstrated gain, it stayed out.
+
+## 8. What is not true
+
+- This is **not** a claim that the suite passes on Windows; section 1 is the rate and
+  it is bad.
+- No meeting has been joined on Windows. This is the loopback path only.
+- The **372-vs-400** mode is recorded, not diagnosed. The relay delivered a keyframe
+  access unit 28 bytes short of the publisher's - exactly the two parameter-set NALs
+  (SPS 19 + PPS 9) that `h264_frame` prepends - and this evidence cannot say whether
+  the loss is in the publisher's packetiser, the SFU's H.264 depayloader or the
+  client's reassembly. It is on the list, not explained.

@@ -399,3 +399,29 @@ time is in that unmeasured WSLg/RDP capture leg.
 client's own ring held 26 915 µs, so the reported delay is the sink's, not the
 app's. A rebuilt `tone` run then read `backend errors 0 … stalls 27`, proving the
 `snd_pcm_avail_delay` EIO is classified as a stall rather than a fault.
+
+## Windows native bring-up (2026-11-26): `windows-native-2026-11-26.txt`
+
+The first `cfg(windows)` product binary of this repository built and run on real
+Windows under MSVC, instead of `cargo check`ed for the GNU target from WSL. Not a
+benchmark: the raw commands and their literal output behind the status changes in
+[`../desktop-manual-checklist.md`](../desktop-manual-checklist.md) §4.
+
+| File | What it is |
+|---|---|
+| `windows-native-2026-11-26.txt` | **The bring-up, on `b9083dd`** (working tree with this pass's uncommitted Windows-port changes). `zoom-desktop.exe` (16.0 MB, both Windows features) builds under `vcvars64` and runs `--version`; the `audio_device` example opens the machine's real WASAPI devices at their own `48000 Hz, 2 ch, F32`, plays a tone with **0 underruns / 0 stalls / ~30.5–30.6 ms output delay** across two runs, and reads the microphone; and `camera_probe` opens a real camera through the **asynchronous** MF reader — negotiated **YUY2** at every size, `12–13/60` frames at VGA rising to a device-limited ~8 fps, picture a near-flat gray. The device path is proven; a joined meeting and a moving scene are not, and no NV12 device ran. |
+
+## Windows loopback SFU flake (2026-11-26): `windows-loopback-dtls-2026-11-26.txt`
+
+The diagnosis of the intermittent failure of `zoom-client-media`'s loopback SFU
+suite (`tests/receive.rs`, six tests, single-threaded) on native Windows under MSVC,
+found while the native port was being brought up. Not a benchmark. Headline: a
+20-run A/B on one idle host gives **14/20 failing runs on `str0m-wincrypto`
+against 5/20 on `str0m-rust-crypto`**, so the Windows provider is worse without
+being the whole story — `rust-crypto` still fails a quarter of the runs. One captured
+failure reaches ICE **Completed** and never DTLS-`Connected`, and the provider source
+explains it: `str0m-wincrypto`'s handshake match has a fatal catch-all (any status
+but `SEC_E_OK` / `SEC_I_*` sets a **permanent** `Failed`), and its `handle_timeout`
+is a no-op, so a wedged handshake never retransmits or recovers. The receipt also
+fixes a real leak (the SFU media thread never observed channel disconnection) and
+records the **372-vs-400** byte video mode as diagnosed-in-rate but not explained.

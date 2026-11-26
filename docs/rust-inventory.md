@@ -110,31 +110,39 @@ need cmake, a vendored OpenSSL, or `aws-lc`.
 
 ## 4. `unsafe` in our own code
 
-**44 occurrences, in four files, all in `zoom-client-media`** — measured:
+**58 occurrences, in seven files** — measured with the project's usual grep
+(`grep -o unsafe` counts the word, so a couple of prose uses in doc comments are
+included; those are noted below):
 
 ```
 $ grep -rl 'unsafe' crates --include='*.rs' | while read -r f; do
     echo "$(grep -o 'unsafe' "$f" | wc -l) $f"; done | sort -rn
-27 crates/zoom-client-media/src/camera_mf.rs
+30 crates/zoom-client-media/src/camera_mf.rs
+11 crates/zoom-client-media/src/record.rs
  9 crates/zoom-client-media/src/camera_v4l.rs
- 4 crates/zoom-client-media/src/record.rs
  4 crates/zoom-client-media/src/device.rs
+ 2 crates/zoom-client-media/tests/record_sigint.rs
+ 1 crates/zoom-desktop/src/camera.rs
+ 1 crates/zoom-client-media/src/camera_supervisor.rs
 ```
 
 Nothing else in the tree contains the keyword, and no crate declares
 `#![forbid(unsafe_code)]`, so the boundary is held by measurement, not by an
-attribute. The occurrences come in a small number of shapes, and each rests on
-one stated invariant:
+attribute. The two one-hit files are prose (`unsafe impl Send` in a doc
+comment), not code. The real occurrences come in a small number of shapes, and
+each rests on one stated invariant:
 
 | File | # | What it is | The invariant it relies on |
 |---|---:|---|---|
 | `camera_v4l.rs` | 9 | the V4L2 UAPI calls: `open`, `close`, `ioctl`, `mmap`, `munmap`, a `zeroed` POD, the `m.offset` union read, and `from_raw_parts` over a mapped buffer | the `fd` is valid and balanced by `close`; every `ioctl` `arg` points at a `#[repr(C)]` struct whose size is **asserted** against `<linux/videodev2.h>`, so the request number encodes that same size; a mapped slice is used only while the buffer is mapped and the mapping is freed exactly once |
-| `camera_mf.rs` | 27 | the Media Foundation / COM surface: `CoInitializeEx`/`CoUninitialize`, `MFStartup`/`MFShutdown`, device enumeration, and a sample's `Lock`ed bytes | the COM apartment and the MF session are balanced by RAII guards; device pointers from `MFEnumDeviceSources` are released with `CoTaskMemFree`; the `from_raw_parts` slice lives only between `Lock` and `Unlock`; attributes are typed before they are set |
+| `camera_mf.rs` | 30 | the Media Foundation / COM surface: `CoInitializeEx`/`CoUninitialize`, `MFStartup`/`MFShutdown`, device enumeration, the asynchronous `ReadSample` request, and a sample's `Lock`ed bytes | the COM apartment and the MF session are balanced by RAII guards; device pointers from `MFEnumDeviceSources` are released with `CoTaskMemFree`; the `from_raw_parts` slice lives only between `Lock` and `Unlock`; attributes are typed before they are set |
 | `device.rs` | 4 | the lock-free SPSC `Ring` the audio callback shares: `UnsafeCell<f32>` slots and its `unsafe impl Sync` | one producer (the mixer thread) and one consumer (the device callback) own opposite ends; the head/tail indices are atomic, so a slot is never written and read at the same time |
-| `record.rs` | 4 | the same ring shape for the recording taps (`UnsafeCell<T>`, `unsafe impl Send`/`Sync`) | the identical SPSC argument, with `T: Send` bounding what may be shared |
+| `record.rs` | 11 | the same ring shape for the recording taps, plus the process-interruption guards: the unix self-pipe FFI (`pipe`/`read`/`write`/`signal`) and the Windows `SetConsoleCtrlHandler` | the identical SPSC argument, with `T: Send` bounding what may be shared; the self-pipe handler only writes one async-signal-safe byte and the console handler is an ordinary thread context |
+| `record_sigint.rs` | 2 | the unix SIGINT test's `extern "C"` `raise` declaration and call | it names only `raise`, and the test's own process is the sole signal target |
 
-The two camera files are the Step-2 additions (`camera_v4l` 9, `camera_mf` 27);
-`device.rs` and `record.rs` predate them (M2). The `libc`, `ring`, `windows` and
+The two camera files are the Step-2 additions (`camera_v4l`, `camera_mf`);
+`device.rs` and `record.rs` predate them (M2), with `record.rs`'s count grown by
+the crossing guards. The `libc`, `ring`, `windows` and
 `openh264` dependencies use `unsafe` internally, as any FFI must; that is §3, not
 this section.
 

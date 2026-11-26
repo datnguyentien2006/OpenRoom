@@ -291,7 +291,7 @@ the composed Unicode event does not. Pasting `Nguyễn Văn Ạ` renders correct
 |---|---|---|
 | Rendering and storage of composed Vietnamese | **VERIFIED** | paste of `Nguyễn Văn Ạ`; `DisplayName` stores NFC, counts grapheme clusters, refuses bidi/Cf |
 | Windows IME typing under WSLg | **FAILS** | first accented letter lost; points at WSLg input forwarding, **unconfirmed** |
-| Windows IME on native Windows | **UNVERIFIED** | no venue; TSF → winit → iced `Ime::Preedit`/`Commit`, row 16 of the manual checklist |
+| Windows IME on native Windows | **UNVERIFIED** | not run — the 2026-11-26 bring-up opened no window; TSF → winit → iced `Ime::Preedit`/`Commit`, row 16 of the manual checklist |
 | Telex / VNI | **UNVERIFIED** | needs a real IME; no claim that Vietnamese typing works |
 
 The venue that separates the two causes is `scripts/wslg-ime-venue.sh`: a plain

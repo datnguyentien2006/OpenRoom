@@ -1,0 +1,209 @@
+# Windows native bring-up — 2026-11-26
+
+Not a benchmark. This is the first time any `cfg(windows)` product binary of this
+repository was *built and executed* on real Windows under the MSVC toolchain,
+rather than `cargo check`ed for `x86_64-pc-windows-gnu` from WSL. It is the
+evidence behind the status changes in `docs/desktop-manual-checklist.md` §4 and
+the "the desktop app's run is not" line there. Everything below is one
+command and its literal output on this host; nothing is inferred.
+
+Host: native Windows, repository `C:\Zoom-Rust`, branch `main`.
+HEAD at the time of every run below:
+`b9083dd8d36c7eb3ce320850b3da54bf89397c12`. Every build here is from the
+**working tree** at that commit with this pass's Windows-port changes applied —
+those changes were uncommitted while these runs were taken, and the binary's
+`--version` prints only the commit, not a dirty flag.
+
+Toolchain:
+```
+cargo 1.100.0 (3acc79c0c 2026-11-05)
+rustc 1.100.0 (0ef1bc386 2026-11-09)
+target  x86_64-pc-windows-msvc   (installed)
+SDK     C:\Program Files (x86)\Windows Kits\10\Include\10.0.26100.0
+```
+Every command runs under
+`C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat`
+so `cl.exe`/`link.exe` are on `PATH` (they are not, in a bare PowerShell).
+
+
+## 1. The desktop binary builds and starts
+
+```
+> cargo build --release -p zoom-desktop --features audio-device,camera-mf --target x86_64-pc-windows-msvc
+    Compiling zoom-client-media v0.1.0 (C:\Zoom-Rust\crates\zoom-client-media)
+    Compiling zoom-desktop v0.1.0 (C:\Zoom-Rust\crates\zoom-desktop)
+    Finished `release` profile [optimized] target(s) in 8m 18s
+DESKTOP_BUILD_EXIT=0
+
+> target\x86_64-pc-windows-msvc\release\zoom-desktop.exe --version
+zoom-desktop 0.1.0 (git b9083dd8d36c7eb3ce320850b3da54bf89397c12) [audio: audio-device]
+```
+`zoom-desktop.exe` is **16.0 MB** (measured with `Get-Item ... .Length`). The
+`[audio: audio-device]` tag is the crate's own compile-time feature report, so
+the binary that ran has the real WASAPI path in it. The window itself was not
+opened and no meeting was joined: §4 rows 12–13 and 15–20 of the manual
+checklist stay the operator's run (row 14's WASAPI device path is exercised by
+the audio example below). What is proven here is narrower — **the MSVC build
+finishes and the process starts and answers `--version`.**
+
+
+## 2. The real WASAPI devices open, play and capture
+
+The probe is `crates/zoom-client-media/examples/audio_device.rs`, built with the
+release profile for the same target:
+
+```
+> cargo build --release -p zoom-client-media --features audio-device,camera-mf \
+      --example audio_device --target x86_64-pc-windows-msvc
+EXAMPLE_BUILD_EXIT=0
+
+> audio_device.exe caps
+output: Speakers (2- Realtek(R) Audio): 48000 Hz, 2 ch, F32
+input:  Microphone Array (2- Intel® Smart Sound Technology for Digital Microphones): 48000 Hz, 2 ch, F32
+```
+
+The machine's own devices, at their own native format — 48 kHz, 2 ch, `f32` —
+which is what the mixer runs at.
+
+```
+> audio_device.exe tone 1
+playback: 48000 Hz, 2 ch; buffer target 160 ms; playing 1s of 440 Hz
+audio thread priority: not attempted on this platform
+tone done: device underruns 0, backend errors 0, recovered xruns 0, stalls 0, output delay 30.6 ms (peak 30.5 ms), peak buffer 160.0 ms (7680 frames), queued after 2880 frames
+```
+`0` device underruns, `0` backend errors, `0` stalls, a **30.6 ms** output delay.
+The `audio thread priority: not attempted on this platform` line is deliberate:
+the unix realtime-priority request is `pthread_setschedparam`, which the Windows
+build does not ask, and `RT_NOT_ATTEMPTED` is what it reports (see
+`crates/zoom-client-media/src/device.rs`).
+
+A second run of the same binary, immediately after the first, is the honest
+range — the delay is a device/OS timing figure, not a constant:
+
+```
+> audio_device.exe tone 1
+playback: 48000 Hz, 2 ch; buffer target 160 ms; playing 1s of 440 Hz
+audio thread priority: not attempted on this platform
+tone done: device underruns 0, backend errors 0, recovered xruns 0, stalls 0, output delay 30.5 ms (peak 30.4 ms), peak buffer 160.0 ms (7680 frames), queued after 2880 frames
+```
+Both runs: **0 underruns, 0 stalls, ~30.5–30.6 ms**.
+
+```
+> audio_device.exe mic 3
+capture: 48000 Hz, 2 ch; reading 3s
+  level 0.040 [################]
+  level 0.004 [#]
+  level 0.009 [###]
+mic done: peak block RMS 0.045, last device level 0.016
+
+> audio_device.exe capture 3
+capture: 48000 Hz, 2 ch; draining for 3s on a 5 ms cadence (ZR_CAPTURE_PERIOD_MS=default=10)
+capture done: 502 drains, 143520 frames read; device period 480 frames (10.0 ms); queue mean 6.0 ms, max 480 frames (10.0 ms); backend capture-to-callback delay mean 0.0 ms, p50 0.0 ms, p95 0.0 ms
+```
+
+The same second run:
+
+```
+> audio_device.exe mic 3
+capture: 48000 Hz, 2 ch; reading 3s
+  level 0.029 [###########]
+  level 0.023 [#########]
+  level 0.005 [##]
+mic done: peak block RMS 0.077, last device level 0.005
+
+> audio_device.exe capture 3
+capture: 48000 Hz, 2 ch; draining for 3s on a 5 ms cadence (ZR_CAPTURE_PERIOD_MS=default=10)
+capture done: 517 drains, 143520 frames read; device period 480 frames (10.0 ms); queue mean 5.8 ms, max 480 frames (10.0 ms); backend capture-to-callback delay mean 0.0 ms, p50 0.0 ms, p95 0.0 ms
+```
+The frame count (143 520 = 3 s × 48 kHz) and the 10 ms device period agree
+across both runs; the queue mean and the mic level move with the room, which is
+why they are not constants.
+
+The microphone is really read: the level bar moves with the room. This is the
+row-14 "VERIFIED for the device path" claim in the manual checklist; the
+*in-meeting* path (row 13) is not exercised here.
+
+
+## 3. The camera adapter compiles and opens a real device (async MF)
+
+The adapter was rewritten this pass to use Media Foundation's asynchronous
+`ReadSample` (`MF_SOURCE_READER_ASYNC_CALLBACK`): a pull never blocks. That this
+actually reaches hardware is what this section records.
+
+```
+> cargo check -p zoom-client-media --features camera-mf --target x86_64-pc-windows-msvc
+MF_CHECK2_EXIT=0
+
+> cargo clippy -p zoom-client-media --features camera-mf --all-targets \
+      --target x86_64-pc-windows-msvc -- -D warnings
+MF_CLIPPY_EXIT=0
+
+> cargo build --release -p zoom-client-media --features camera-mf \
+      --example camera_probe --target x86_64-pc-windows-msvc
+CLEAN_BUILD_EXIT=0
+```
+
+`camera_probe` opens camera index 0, asks for a size, and pulls one frame per
+33 ms, printing the negotiated size and how many pulls returned a frame:
+
+```
+> camera_probe.exe 640 480 60
+requested 640x480, negotiated 640x480
+pulled 12/60 frames (48 empty), mean luma 162..167
+
+> camera_probe.exe 640 480 60        (second run, same binary)
+requested 640x480, negotiated 640x480
+pulled 13/60 frames (47 empty), mean luma 157..167
+```
+
+More sizes (the intervening 150/90/60-frame runs, same binary):
+
+```
+> camera_probe.exe 640 480 150
+requested 640x480, negotiated 640x480
+pulled 43/150 frames (107 empty), mean luma 186..186
+warning: the picture never changed — a cover over the lens, or a stalled device
+
+> camera_probe.exe 320 240 90
+requested 320x240, negotiated 320x240
+pulled 23/90 frames (67 empty), mean luma 186..186
+warning: the picture never changed — a cover over the lens, or a stalled device
+
+> camera_probe.exe 1280 720 60
+requested 1280x720, negotiated 1280x720
+pulled 10/60 frames (50 empty), mean luma 189..190
+warning: the picture never changed — a cover over the lens, or a stalled device
+```
+
+The negotiated pixel format was read with a **temporary** `eprintln!` in the
+adapter (removed again before the final build; the clean run above has no
+such line):
+
+```
+cam-mf-diag: format Yuy2      (640x480 and 1280x720, both)
+```
+
+What this proves, and what it does not:
+
+- The asynchronous reader really delivers: samples arrive through the callback,
+  the packed-**YUY2** converter runs on them, and `Capture::frame` returns
+  `YuvFrame`s. The device negotiated **YUY2** at every size, so the **NV12 /
+  stride path is still unproven** (no device chose NV12 here).
+- The pull success rate is a device property, not a bug: ~1 frame in 4 at VGA
+  (43/150 over 5 s ≈ 8.6 fps) and ~1 in 6 at 720p (10/60 over 2 s = 5 fps).
+  A faster camera would fill the slot every pull; this one is slow (and its
+  picture is a near-flat gray that barely moves — a covered lens or a virtual
+  device). The probe prints its own warning for exactly that case.
+- The picture is not verified as *correct*: a flat gray converted correctly is
+  still a flat gray. Frame-size/stride correctness under a moving, textured
+  scene remains the operator's manual step (manual checklist rows 2–4).
+
+
+## What is still not true
+
+- No meeting was joined on Windows; the grid, the renderer and the in-meeting
+  audio path (§4 rows 12–13 and 15–20; row 14's WASAPI device path *did* run) are
+  untested here.
+- No camera frame was checked against a known scene.
+- `.github/workflows/windows.yml` is still dispatch-only and has never run; this
+  bring-up was local, not CI.

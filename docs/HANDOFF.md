@@ -109,10 +109,14 @@ work was applied on this machine, its automated mirrored/LAN/TLS gates are
    - Windows: `camera_mf.rs` drives Media Foundation through the `windows` crate
      (a header projection, no `bindgen`); MF is part of Windows, so nothing is
      installed or shipped.
-   - **Neither has opened a device.** They are compile-checked by
-     `scripts/gate.sh camera` (and a `windows.yml` step that enables `camera-mf`,
-     prepared but **never run** — so MSVC has not yet met either adapter), and
-     the device run is `docs/desktop-manual-checklist.md` §1, which now carries
+   - **The v4l2 adapter has not opened a device; `camera_mf` has.** v4l2 is
+     compile-checked by `scripts/gate.sh camera`. `camera_mf` **met MSVC on
+     2026-11-26** and opened this host's camera through its asynchronous reader
+     (receipt [`perf/raw/windows-native-2026-11-26.txt`](perf/raw/windows-native-2026-11-26.txt));
+     a moving scene and the NV12 path were not exercised. The `windows.yml` step
+     that enables `camera-mf` is still prepared but **never dispatched**, so a
+     clean CI runner has not run it. The device run is
+     `docs/desktop-manual-checklist.md` §1, which now carries
      the exact command (`examples/camera_probe.rs`) and the two known limits.
 
 7. **M3 echo-canceller measurement — done, `181ae16` + `a706073` (this is the
@@ -223,7 +227,9 @@ work was applied on this machine, its automated mirrored/LAN/TLS gates are
    a two-second intra period and PLI (`scene_change_detect` off, so no unsolicited
    IDR can be read as a PLI answer), and `ZR_VIDEO_GOVERNOR=off` runs the send
    ungoverned for a full-cost measurement. Evidence: [`status-ledger.md`](status-ledger.md)
-   §"Step 4 — video simulcast…". The Windows native bring-up is prepped but **not
-   started** (Item 3: MSVC toolchain installed and smoke-checked; `system-changes.md`
-   rows 15-18). The operator's manual check — video visible in Chrome, camera
+   §"Step 4 — video simulcast…". The Windows native bring-up was carried out on 2026-11-26: the MSVC toolchain
+   built and ran `zoom-desktop.exe`, the WASAPI `audio_device` example and the
+   Media Foundation `camera_probe` on this host
+   ([receipt](perf/raw/windows-native-2026-11-26.txt); `system-changes.md` rows
+   15–18 installed it). The operator's manual check — video visible in Chrome, camera
    toggle, clean leave — is the acceptance on top.

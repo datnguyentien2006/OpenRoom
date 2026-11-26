@@ -135,13 +135,17 @@ every ioctl request number *recomputed* from those sizes. Receipt:
 
 **Windows: Media Foundation, nothing shipped.** `camera_mf.rs` initializes a COM
 apartment, enumerates capture devices, activates one, and drives an
-`IMFSourceReader` asking for `YUY2` then `NV12`. The `windows` 0.62 crate is a
-projection of the SDK headers, not a binding generator: no `bindgen`, no
-`libclang`, and MF is part of Windows. It is checked on this host against
-`x86_64-pc-windows-gnu`. A new `windows.yml` step enables `camera-mf` — which no
-other step does — so a dispatch against a real MSVC toolchain and the real SDK
-headers *can* meet this adapter; but that workflow is **dispatch-only and has
-never run**, so **this adapter has not met MSVC**. How to read that run is in
+`IMFSourceReader` asking for `YUY2` then `NV12`. The reader is **asynchronous**
+(`MF_SOURCE_READER_ASYNC_CALLBACK`), so a pull never blocks on a stalled device.
+The `windows` 0.62 crate is a projection of the SDK headers, not a binding
+generator: no `bindgen`, no `libclang`, and MF is part of Windows. On 2026-11-26
+it **met MSVC** — compiled against the real SDK headers and, through
+`examples/camera_probe.rs`, opened **this host's camera**: `YUY2` negotiated at
+every size, samples delivered and converted. The device is slow and its picture
+near-flat, so a moving scene and the **NV12** path are still unproven; the
+receipt is
+[`perf/raw/windows-native-2026-11-26.txt`](perf/raw/windows-native-2026-11-26.txt).
+`windows.yml` remains dispatch-only and has never run; how to read it is in
 `docs/desktop-manual-checklist.md` §4.
 
 **Both are `cfg`-gated and default-off** (`camera-v4l`, `camera-mf`), so the
@@ -285,12 +289,14 @@ land (`5741360` + this pass).
   `Running → Lost → Retrying → Running` with a bounded backoff, fault-injected in
   its tests for *error once*, *error forever* and *flapping*.
 - **Unsafe inventory.** `docs/rust-inventory.md` §4 holds every `unsafe` block by
-  file with its invariant (44 occurrences: `camera_mf` 27, `camera_v4l` 9,
-  `record` 4, `device` 4); the v4l2 module `compile_error!`s off the one
-  architecture whose ABI was measured.
+  file with its invariant (58 occurrences across seven files: `camera_mf` 30,
+  `record` 11, `camera_v4l` 9, `device` 4, `record_sigint` 2, plus one prose use
+  each in `zoom-desktop/camera.rs` and `camera_supervisor.rs`); the v4l2 module
+  `compile_error!`s off the one architecture whose ABI was measured.
 - **UNVERIFIED, stated.** The AEC is UNVERIFIED on real acoustics and unused by the
-  shipped client; the two
-  camera adapters have never opened a device and `camera_mf` has not met MSVC; the
+  shipped client; the v4l2 adapter has never opened a device, and `camera_mf` has
+  met MSVC and opened this host's slow camera but not proven a moving scene or
+  the NV12 path; the
   send path has run end-to-end only on this host's loopback/mirrored venue, so the
   operator's **ear round** (`docs/audio-listening-checklist.md` §3f) is the
   acceptance for "it sounds right", not the tests. The host-mute rules were, until
@@ -353,9 +359,11 @@ in [`status-ledger.md`](status-ledger.md) §"Step 4 — video simulcast…".
   (`capture_overrun`/`rtp_dropped` 0) and on resumes. Negative controls
   `ZR_VIDEO=off` and `ZR_PLI=off` fail the right assertion. The media-level twin
   (no browser) is `crates/zoom-client-media/tests/send_video.rs`.
-- **Not done here:** the Windows native port (Item 3 only installed and
-  smoke-checked the MSVC toolchain), and the hardware-encoder path — the 2.455
-  cores is the software encoder's cost on this host.
+- **Not done here:** the hardware-encoder path — the 2.455 cores is the software
+  encoder's cost on this host. (The Windows native port, noted as not done when
+  this was written, was carried out on 2026-11-26: the desktop binary and the
+  media probes built and ran under MSVC —
+  [`perf/raw/windows-native-2026-11-26.txt`](perf/raw/windows-native-2026-11-26.txt).)
 
 ### Step 4 manual acceptance (2026-11-26) — Step 4 closed
 
