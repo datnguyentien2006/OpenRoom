@@ -148,6 +148,18 @@ pub trait AudioCapture {
     fn capture_delay_is_backend(&self) -> bool {
         false
     }
+
+    /// Samples the device's own ring discarded because the reader fell behind,
+    /// since open. `0` for a source with no bounded device ring.
+    ///
+    /// This is *not* the same number as the send path's `capture_overrun`, which
+    /// counts the app-side mono queue. The device ring is the queue below it,
+    /// and when it fills it drops the oldest samples silently: the audio simply
+    /// has a hole. A reader that only watches the app queue can see
+    /// `capture_overrun=0` while the device throws audio away every period.
+    fn dropped_samples(&self) -> u64 {
+        0
+    }
 }
 
 /// A device that is never heard.

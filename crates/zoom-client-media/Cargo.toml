@@ -117,6 +117,15 @@ camera-mf = ["dep:windows", "dep:windows-core"]
 name = "audio_device"
 required-features = ["audio-device"]
 
+[[example]]
+# The capture-stage diagnostic (2026-11-26): the same `CpalCapture` the product
+# opens, drained on the product's cadence, with every stage written as a raw f32
+# tap outside the repo and its objective metrics printed. It answers "is the
+# distortion in the device, the downmix, or the codec" with numbers rather than
+# an ear, which is what the Windows WASAPI "xè xè" round needed.
+name = "capture_diag"
+required-features = ["audio-device"]
+
 [dev-dependencies]
 # Tests run the client against the *real* SFU over loopback UDP, not a mock: the
 # thing worth testing is whether our offer, our ICE agent and our RTP demux agree

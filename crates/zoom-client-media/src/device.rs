@@ -318,6 +318,14 @@ struct Ring {
 // two never touch the same slot concurrently.
 unsafe impl Sync for Ring {}
 
+/// Samples that must be discarded so `data_len` new ones fit in a `cap`-slot
+/// ring of which `unread` are still occupied. The consumer can free slots
+/// between the producer's passes, which lowers this, so the producer re-derives
+/// it each iteration instead of trusting the first count.
+fn discard_needed(data_len: usize, cap: usize, unread: usize) -> usize {
+    data_len.saturating_sub(cap.saturating_sub(unread.min(cap)))
+}
+
 impl Ring {
     fn with_capacity(cap: usize) -> Self {
         let cap = cap.next_power_of_two().max(2);
@@ -336,6 +344,12 @@ impl Ring {
         head.wrapping_sub(tail).min(self.mask + 1)
     }
 
+    /// Samples the producer discarded because the ring was full, since open.
+    /// Monotonic; a report prints it, a test reads the delta.
+    fn dropped(&self) -> u64 {
+        self.dropped.load(Ordering::Relaxed)
+    }
+
     /// Append `data`, discarding the oldest samples if it does not fit.
     ///
     /// Discarding the oldest rather than refusing the newest is deliberate: the
@@ -343,22 +357,38 @@ impl Ring {
     /// closest to live. A full ring therefore shortens the delay instead of
     /// extending the silence.
     fn push(&self, data: &[f32]) {
+        self.push_impl(data, || {});
+    }
+
+    /// [`push`](Self::push), with a hook run at the top of every discard pass,
+    /// just before the CAS. Production passes a no-op; a test uses it to advance
+    /// the consumer between a pass's count and its CAS, which is the interleaving
+    /// the re-derivation below exists for.
+    fn push_impl(&self, data: &[f32], mut before_cas: impl FnMut()) {
         let cap = self.mask + 1;
         let head = self.head.load(Ordering::Relaxed);
         let mut tail = self.tail.load(Ordering::Acquire);
         let mut used = head.wrapping_sub(tail).min(cap);
-        let drop = data.len().saturating_sub(cap - used);
+        let drop = discard_needed(data.len(), cap, used);
         if drop > 0 {
             // The consumer may advance `tail` concurrently; a CAS loop keeps the
-            // discard exact without a lock.
+            // discard exact without a lock. Re-derive the count every pass: a slot
+            // the consumer freed is no longer ours to discard, so a stale count
+            // would both over-report `dropped` and push `tail` too far, leaving the
+            // ring under-filled.
             let mut remaining = drop;
             while remaining > 0 {
                 let current = tail;
-                let visible = head.wrapping_sub(current).min(cap);
-                let step = remaining.min(visible);
+                let unread = head.wrapping_sub(current).min(cap);
+                remaining = discard_needed(data.len(), cap, unread);
+                if remaining == 0 {
+                    break;
+                }
+                let step = remaining.min(unread);
                 if step == 0 {
                     break;
                 }
+                before_cas();
                 match self.tail.compare_exchange_weak(
                     current,
                     current.wrapping_add(step),
@@ -368,7 +398,6 @@ impl Ring {
                     Ok(_) => {
                         self.dropped.fetch_add(step as u64, Ordering::Relaxed);
                         tail = current.wrapping_add(step);
-                        remaining -= step;
                     }
                     Err(now) => tail = now,
                 }
@@ -1125,6 +1154,23 @@ impl CpalCapture {
     pub fn queued_frames(&self) -> u32 {
         (self.shared.ring.len() / usize::from(self.channels.max(1))) as u32
     }
+
+    /// Interleaved samples the device ring discarded because the reader fell
+    /// behind, since open. It is the queue *below* `queued_frames`: when the
+    /// ring fills, the producer drops the oldest samples and the audio has a
+    /// hole, but no app-side counter moves. A report that quotes
+    /// `capture_overrun=0` alone can therefore miss a device that is throwing
+    /// audio away every period.
+    pub fn dropped_samples(&self) -> u64 {
+        self.shared.ring.dropped()
+    }
+
+    /// The ring's capacity in frames: the most the device can hold before it
+    /// starts discarding. `queued_frames` can never exceed it, so a reported
+    /// queue at this value is a saturated ring, not a long queue.
+    pub fn ring_frames(&self) -> u32 {
+        ((self.shared.ring.mask + 1) / usize::from(self.channels.max(1))) as u32
+    }
 }
 
 impl AudioCapture for CpalCapture {
@@ -1162,6 +1208,10 @@ impl AudioCapture for CpalCapture {
 
     fn capture_delay_is_backend(&self) -> bool {
         CpalCapture::capture_delay_is_backend(self)
+    }
+
+    fn dropped_samples(&self) -> u64 {
+        CpalCapture::dropped_samples(self)
     }
 }
 
@@ -1381,6 +1431,81 @@ mod tests {
         assert_eq!(s.recoveries.load(Ordering::Relaxed), 1);
         assert_eq!(s.errors.load(Ordering::Relaxed), 1);
         assert_eq!(s.backend_stalls.load(Ordering::Relaxed), 1);
+    }
+
+    /// A producer that outruns the reader makes `push` discard the **oldest**
+    /// samples, and the discarded count is what a report must quote: the app-side
+    /// `capture_overrun` counts a *different* queue and stays at zero while the
+    /// device ring throws audio away. This is the number `dropped_samples()`
+    /// surfaces, proven without a sound card.
+    #[test]
+    fn a_producer_that_outruns_the_reader_drops_the_oldest_and_counts_them() {
+        let cap = 8192;
+        let ring = Ring::with_capacity(cap);
+        assert_eq!(ring.dropped(), 0);
+
+        // Exactly full: nothing discarded yet.
+        ring.push(&vec![0.25f32; cap]);
+        assert_eq!(ring.len(), cap);
+        assert_eq!(ring.dropped(), 0, "a full but unwrapped ring drops nothing");
+
+        // One more sample with no pop: the oldest is discarded to make room, and
+        // the ring stays at capacity rather than growing.
+        ring.push(&[0.5f32]);
+        assert_eq!(ring.dropped(), 1, "the overflow was not counted");
+        assert_eq!(ring.len(), cap, "the ring grew past its capacity");
+
+        // The newest sample survived; the oldest is the one that went.
+        let mut out = vec![0.0f32; cap];
+        assert_eq!(ring.pop_into(&mut out), cap);
+        assert_eq!(out[0], 0.25, "the second-oldest sample moved to the front");
+        assert_eq!(
+            out[cap - 1],
+            0.5,
+            "the newest sample is kept, the oldest gone"
+        );
+    }
+
+    /// A slot the consumer frees while the producer is choosing what to discard
+    /// is no longer discarded. Re-deriving the count each pass is what keeps
+    /// `dropped` exact and the ring full when producer and consumer overlap; a
+    /// stale count over-reports the discard and under-fills the ring.
+    #[test]
+    fn the_discard_count_shrinks_when_the_consumer_frees_a_slot() {
+        // The decision function. Six new samples into an eight-slot ring already
+        // holding six: discard four so the newest six plus the newest two fit.
+        assert_eq!(discard_needed(6, 8, 6), 4);
+        // The consumer freed one slot first, so only three are discarded.
+        assert_eq!(discard_needed(6, 8, 5), 3);
+        // Room already available: nothing to discard.
+        assert_eq!(discard_needed(6, 8, 2), 0);
+        // A burst larger than the ring keeps the newest `cap`, discarding the
+        // rest of the burst as well as everything unread.
+        assert_eq!(discard_needed(20, 8, 4), 16);
+
+        // The loop that uses it, with the consumer advancing between the first
+        // pass's count and its CAS — the interleaving the strong test above
+        // cannot reach. Six new samples into an eight-slot ring holding six:
+        // four would be discarded, but a pop frees one slot before the CAS, so
+        // exactly three are. Reverting the per-pass re-derivation over-counts
+        // `dropped` and under-fills the ring, so the two assertions below fail
+        // then; the exact stale figure depends on how the revert is written.
+        let ring = Ring::with_capacity(8);
+        ring.push(&[1.0f32; 6]);
+        let mut freed = false;
+        ring.push_impl(&[2.0f32; 6], || {
+            if !freed {
+                freed = true;
+                let mut one = [0.0f32; 1];
+                assert_eq!(ring.pop_into(&mut one), 1, "the hook freed one slot");
+            }
+        });
+        assert_eq!(
+            ring.dropped(),
+            3,
+            "the freed slot was still counted as dropped"
+        );
+        assert_eq!(ring.len(), 8, "the ring was under-filled");
     }
 
     /// A `writei` EIO is not the position query: it must stay an error.

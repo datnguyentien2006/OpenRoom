@@ -71,7 +71,7 @@ pub fn view<'a>(app: &'a App, tokens: Tokens) -> Element<'a, Message> {
     // only in the log (F9). A recovering device also shows its loss and retry
     // counters, which is what makes "it recovered" a fact on the screen rather
     // than a guess from a button that flipped back.
-    if let Some(camera) = meeting.camera {
+    if let Some(camera) = meeting.camera.as_ref() {
         let line = if camera.is_recovering() {
             format!(
                 "{} · lost {} · retries {}",
@@ -83,6 +83,23 @@ pub fn view<'a>(app: &'a App, tokens: Tokens) -> Element<'a, Message> {
             camera.state.label().to_string()
         };
         header = header.push(text(line).size(12).color(color(tokens.text_muted)));
+        // The reason the device is down, not only that it is: a camera held by
+        // another application otherwise looks like a dead toggle. The line is
+        // gated on `is_recovering()` (Lost/Retrying), so it appears on a failed
+        // open and disappears as soon as the camera is Running or Off; the
+        // supervisor itself clears `last_error` only when a frame flows.
+        if camera.is_recovering()
+            && let Some(reason) = camera.last_error.as_deref()
+        {
+            header = header.push(
+                text(i18n::fill(
+                    i18n::t(lang, K::RoomCamError),
+                    &[("reason", reason.to_string())],
+                ))
+                .size(12)
+                .color(color(tokens.danger)),
+            );
+        }
     }
 
     let body = column![
@@ -219,7 +236,7 @@ fn dock<'a>(
     // here as a button that flips back from "Start" once a lost device recovers.
     // It is drawn neutral in both directions: a camera that is off is a choice,
     // not the warning a silent microphone is.
-    let cam = meeting.camera.map(|camera| {
+    let cam = meeting.camera.as_ref().map(|camera| {
         let label = if camera.is_on() {
             K::RoomCam
         } else {

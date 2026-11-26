@@ -1,0 +1,251 @@
+# Windows-native audio: the "xè xè" distortion and the felt delay — 2026-11-26
+
+Not a benchmark. This is the diagnosis behind the native Windows/MSVC audio
+round on `be37b58`: the operator heard a continuous "xè xè" buzz and a ~0.4–0.5 s
+mouth-to-ear delay through Chrome's playout while `zoom-desktop.exe` owned the
+real WASAPI microphone (Chrome's mic and camera were blocked). It records what
+was measured, what was changed, and what is **not** yet proven.
+
+Provenance is stated per figure. Output pasted under a `$ command` block is
+literal stdout from a command run on this host, kept with its timestamp.
+Figures the operator reported from a live meeting — the buzz, the delivered
+delay, and the `audio send` line the meeting printed — have **no stored receipt**
+in this repository and are labelled *operator-reported*; they are reproduced from
+the report, not re-derived here. Nothing is inferred.
+
+Host: native Windows 11, repository `C:\Zoom-Rust`, branch `main`, HEAD
+`be37b58` plus this pass's uncommitted changes. MSVC toolchain
+`1.100.0-x86_64-pc-windows-msvc` via `vcvars64` BuildTools.
+
+## 1. Phase 1A — the capture → PCM → Opus probe, on the product's own capture
+
+The probe is `crates/zoom-client-media/examples/capture_diag.rs` (new, opt-in,
+`--features audio-device`). It opens the same `CpalCapture` the product opens,
+drains it on the send path's cadence, and prints objective metrics at each
+stage. Raw f32 taps are written outside the repo
+(`%TEMP%\zoom-rust-audio-diag\<stamp>\`) so the operator can listen to raw vs
+post-encode; no WAV belongs in the repository. Stages 2 and 3 run at the
+**device** rate (the probe does not resample); this host's device is 48 kHz, so
+the resample the product performs is an identity here.
+
+```
+cargo run --release -p zoom-client-media --features audio-device \
+  --target x86_64-pc-windows-msvc --example capture_diag -- 8
+```
+
+Literal output, 8 s, real mic, stamp `20261126T162211`:
+
+```
+capture_diag 20261126T162211
+device: 48000 Hz, 2 ch, ring capacity 8192 frames (170.7 ms)
+backend capture-to-callback delay: mean 0.0 ms, p50 0.0 ms, p95 0.0 ms (measured=false)
+drain: 8.00s wall, 383520 frames (767040), 47939.2 frames/s = 99.873% of 48000 (drift -0.127%), ring dropped 0 samples (0.0 ms)
+queue: mean 2.6 ms, p50 0 ms, p95 10 ms, max 10 ms; drains at >=160 ms (saturated ring): 0/3082
+callbacks: 799 (99.9/s), interval mean 10.006 ms, frames/callback 0..960 (mean 480.0)
+callback interval: min 4.649 p50 10.224 p95 11.345 p99 12.833 max 20.594 ms
+frames/callback histogram: modal 480, 48 of 799 callbacks differ
+  L: rms 0.0279 (-31.1 dBFS) peak 0.4944 clip 0 dc -0.00000
+  R: rms 0.0412 (-27.7 dBFS) peak 0.7741 clip 0 dc -0.00017
+  corr(L,R) at lag 0: +0.106; best +0.106 at +0 samples (+0.000 ms)
+  downmix (L+R)/2: rms 0.0261 vs L 0.0279 / R 0.0412 (-4.0 dB against the louder channel)
+per-second RMS: [0.025371335358877575, 0.052525556163921176, 0.039750331410760224, 0.02483318257442542, 0.02920441834799735, 0.03417841217819688, 0.031230446748390716] (max/min 2.12x)
+step: interior |diff| p50 0.01168 p99.9 0.34119 max 0.88016; boundary max 0.49728, 1 of 798 above interior p99.9
+zero runs: longest exact-0.0 run 33 samples (a silent callback shows up here)
+stage2 mono: |diff| p50 0.00146 p99.9 0.11703 max 0.79733
+  boundary every 480: max step 0.10605, 0 of 798 above mono p99.9
+  boundary every 960: max step 0.10605, 0 of 399 above mono p99.9
+opus: 399 frames, max packet 170 B, encode 74.9 us/frame (0.075 ms per 20 ms frame), round-trip SNR 13.2 dB at lag 312 samples (decoded 383040 vs input 383040 samples)
+opus sine self-check @ 32000 bps: 1 kHz @ 0.3, SNR 22.7 dB at lag 936, rms in 0.2121 out 0.2128
+opus sine self-check @ 64000 bps: 1 kHz @ 0.3, SNR 51.1 dB at lag 936, rms in 0.2121 out 0.2121
+opus sine self-check @ 96000 bps: 1 kHz @ 0.3, SNR 52.5 dB at lag 936, rms in 0.2121 out 0.2121
+opus speech @ 32000 bps: SNR 13.2 dB at lag 312, rms in 0.0261 out 0.0261
+opus speech @ 64000 bps: SNR 20.3 dB at lag 312, rms in 0.0261 out 0.0261
+opus speech @ 96000 bps: SNR 23.9 dB at lag 312, rms in 0.0261 out 0.0261
+taps: C:\Users\USER\AppData\Local\Temp\zoom-rust-audio-diag\20261126T162211
+```
+
+A re-run on the post-fix build (stamp `20261126T172617`, after the QA fixes) is
+`docs/perf/raw/windows-native-audio-1a-after-20261126T172617.txt`: the ring still
+drops **0** samples, the queue still peaks at **10 ms**, and stages 1–3 show the
+same clean boundaries (`boundary max 0.16101, 0 of 798 above interior p99.9`).
+The encoder's per-frame wall time moved from **74.9** to **195.5 μs** between the
+two runs, so it is quoted as a range below rather than as a fixed cost.
+
+## 2. What the probe rules out, and what it points at
+
+- **The capture, the downmix and the Opus setup are clean when drained on
+  cadence.** The ring dropped **0** samples over 8 s and the capture backlog
+  peaked at **10 ms**, never near the 170.7 ms saturated ring (0/3082 drains).
+  L/R correlation is positive (+0.106), so `(L+R)/2` does not anti-phase or comb;
+  the downmix loses 4.0 dB against the louder channel, what a real, largely
+  uncorrelated stereo pair loses. Callback boundaries show 1 of 798 tears above
+  the interior p99.9 (stage 2 has 0 of 798).
+- **Opus is not misconfigured and not slow here.** Across probe runs the encoder
+  measured `74.9` and `195.5 µs/frame` on MSVC (it moves with host load). The
+  in-meeting `audio send` line the operator reported printed
+  `577–591 μs` (*operator-reported*; no stored receipt), well above the probe
+  even at its slower run, so the in-meeting figure is contention on the send
+  thread, not a codec fault or a missing SIMD path. The bitrate cliff is
+  expected and unchanged: a 1 kHz tone at 32 kbps round-trips at 22.7 dB, at 64 kbps 51.1 dB
+  (SILK→CELT), and speech follows the same shape. This matches the clean WSLg
+  baseline `1a0cef8` (same `opus-pure` 0.2, same 32 kbps, complexity 9), so the
+  bitrate is **not** the Windows delta.
+- **The 170 ms in the meeting is a drain delay, not a capture defect.** The
+  operator-reported meeting line showed `capture_queue_ms_max=170`
+  (*operator-reported*; no stored receipt), which is the ring's exact 170.7 ms
+  capacity. The device ring only fills when its reader falls behind; this probe
+  reads every ~2.6 ms and never fills it. The product drains the same ring in
+  `send_pass`, so that figure means the send loop did not run for a whole ring
+  period (or, once, the open-before-connect window before the loop starts) — not
+  the device, the downmix or the codec.
+
+## 3. The change this round
+
+- **The audio send thread joins MMCSS "Pro Audio".** The capture callback already
+  did (N1); the send loop did not, so it ran as an ordinary-priority thread
+  against the 25-tile render and the H.264 encode on the same cores and lost
+  whole capture periods. `crates/zoom-desktop/src/win_timer.rs` gains
+  `enter_pro_audio()` (`AvSetMmThreadCharacteristicsW`, handle reverted on the
+  registering thread; `None`/no-op off Windows) and
+  `crates/zoom-desktop/src/media.rs`'s `send_worker` holds the guard for the
+  loop's life and logs `mmcss_pro_audio=true|false` once per meeting, so a report
+  reads whether *this* thread got the class rather than inferring it from the
+  capture callback's own grant. Windows-only; the capture path is untouched. MMCSS
+  is a request: a refusal returns `None` and leaves the loop at normal priority,
+  the same outcome the capture callback already handles.
+- **The capture-backlog peak is split into startup vs runtime.** The send line now
+  prints `capture_queue_ms_max_connected` (backlog seen only after
+  `AudioSender::is_connected()`) beside the since-open `capture_queue_ms_max`, and
+  `dev_dropped` (the device ring's own discard count, `AudioCapture::dropped_samples`)
+  beside the app-queue `capture_overrun`. A pre-connect startup burst can no longer
+  mask a runtime spike, and a ring that throws audio away is visible even though
+  the app queue stayed at zero.
+
+Deterministic tests: `device::tests::a_producer_that_outruns_the_reader_drops_the_oldest_and_counts_them`
+(the ring discards oldest and counts it), `the_discard_count_shrinks_when_the_consumer_frees_a_slot`
+(the discard count is re-derived each pass, so a slot the consumer frees while the
+producer is discarding is not over-counted),
+`send::tests::a_pre_connect_capture_burst_does_not_set_the_connected_peak`
+(a pre-connect backlog sets the since-open peak but not the connected one, and
+`dev_dropped` carries while `capture_overrun` stays 0),
+`win_timer::tests::a_pro_audio_grant_or_a_refusal_is_survivable` (a grant or a
+refusal is well-formed and a guard reverts) /
+`pro_audio_registration_is_balanced` (a second registration succeeds after the
+first).
+
+## 4. Verification this pass
+
+Literal command output is in `docs/perf/raw/windows-native-audio-verify-final-2026-11-26.txt`
+(MSVC, HEAD `be37b58` + this pass's changes, after the QA fixes): `cargo clippy --all-targets -- -D
+warnings` for `zoom-client-media` (`audio-device,camera-mf`, including the
+`capture_diag` example) and `zoom-desktop` (`audio-device,camera-mf`); `cargo
+test` — `zoom-media --lib` 12/12, `zoom-client-media --lib` **227/227**,
+`zoom-desktop --bin zoom-desktop` **115/115**. The earlier
+`windows-native-audio-verify-2026-11-26.txt` is the pre-fix run (226/226,
+114/115 with the documented F2 flake); that receipt's
+appendix records a 20-run A/B of F2 before and after this change — 20/20 before,
+18/20 after — and states plainly that it does **not** show a benefit, so no
+claim here rests on it.
+
+## 5. The in-meeting 1B measurement (native client → zoomd → Chrome)
+
+Phase 1B was built this pass. `web/e2e/send-latency.spec.ts` gained a
+`ZR_CLIENT_OS=native` branch that publishes from the Windows `zoom-desktop.exe`
+instead of the WSLg client; the hop table and everything else are unchanged, so
+only the client leg differs. Three 130 s runs were taken on this host, one
+`audio send` line per 60 s, the same measurement in each:
+
+- BEFORE — pre-fix tree (`be37b58` with this pass's tracked changes stashed):
+  `docs/perf/raw/send-latency-native-before-2026-11-26T17-07-11-305Z.txt`.
+- AFTER — this pass's tree:
+  `docs/perf/raw/send-latency-native-after-long-2026-11-26T16-58-16-819Z.txt`
+  (a first 78 s run: `send-latency-native-after-2026-11-26T16-53-54-423Z.txt`).
+- AFTER, re-run on the post-fix build (this pass's QA fixes):
+  `docs/perf/raw/send-latency-native-after2-2026-11-26T17-29-42-607Z.txt`.
+
+The `ZR_CLIENT_OS=native` branch also proves the binary it publishes from is
+HEAD's before it spawns anything: `scripts/e2e.ps1` now reads the Windows exe's
+`--version` and fails unless its embedded SHA equals `git rev-parse HEAD` and its
+line carries `[audio: audio-device]`, and it HEAD-checks the WSL `zoomd` that runs
+the SFU (`binary-sha.sh zoomd`). Without that, a stale Windows build could publish
+through a fresh SFU and its receipt would still pass the old check, which only
+looked at WSL binaries.
+
+| Metric (sender unless noted) | BEFORE (pre-fix) | AFTER (first pass) |
+|---|---|---|
+| `capture_queue_ms_max` (since open) | 170 | 170 |
+| `capture_queue_ms_max_connected` | counter did not exist | 20 / 30 |
+| `dev_dropped` (device-ring drops since open) | counter did not exist | 179456, identical on both minute lines |
+| `encode_us_avg` | 794.4 / 845.8 | 387.1 / 422.5 |
+| `rtp_dropped` / `capture_overrun` / `encode_errors` | 0 / 0 / 0 | 0 / 0 / 0 |
+| Chrome `jitterBufferDelay` avg | 40.5 ms | 35.3 ms |
+| Chrome `concealmentEvents` / `concealedSamples` (20 s delta) | 1 / 960 | 1 / 1097 |
+| Chrome `packetsLost` (20 s delta) | 0 | 0 |
+| SFU residence p50 / p95 | 75.3 / 323.1 µs | 82.1 / 311.0 µs |
+| client `mouth_to_ear_ms` (self-estimate, not acoustic) | 167.6 / 166.5 | 179.4 / 177.8 |
+
+**Re-run on the post-fix build.** `docs/perf/raw/send-latency-native-after2-2026-11-26T17-29-42-607Z.txt`
+(label `native-after2`) repeats the measurement after the QA fixes: `capture_queue_ms_max=170`
+since open against `capture_queue_ms_max_connected` **30 / 30**, `dev_dropped` **185216** identical on
+both minute lines, `encode_us_avg` **815.1 / 741.7 µs**, Chrome `concealmentEvents` **0** and
+`packetsLost` **0**, SFU residence p50/p95 **94.1 / 356.1 µs**, and client
+`mouth_to_ear_ms` **173.5 / 128.6**.
+
+What this measures, and what it does not:
+
+- **The 170 ms is startup, now shown by a counter, not argued.** Both trees report
+  `capture_queue_ms_max=170` (the ring's exact 170.7 ms capacity), but the AFTER runs' new connected-only peak is **20–30 ms** — one to three 10 ms capture
+  periods. The since-open peak is set in the window between `microphone opened`
+  and the RTP session connecting; the runtime backlog never approaches the ring.
+  This is the question `capture_queue_ms_max_connected` was added to settle, and
+  it settles it against the "the loop stalls at runtime" reading.
+- **`dev_dropped` is a startup burst, not a runtime leak.** Both AFTER runs read a
+  large `dev_dropped` (`179456` and `185216`, ~3.7 s of device-ring audio) and it
+  is **identical on both minute lines**, so every discarded sample predates the first line and none
+  accrues at runtime. The probe's own 0-drop 8 s run (§1) shows the ring only fills
+  when its reader is not draining — before the send loop runs.
+- **`encode_us_avg` is not a reliable signal.** It read 794–846 µs BEFORE, 387–422 µs
+  on the first AFTER run and **815–742 µs on the re-run**, so the earlier "roughly
+  halves" reading did not reproduce and no claim rests on it. The probe measures
+  the codec itself at 75–196 µs/frame, far below all three, so the product's
+  `encode_us_avg` is wall-clock *around* the call and moves with host load, not
+  codec work; it is not evidence about MMCSS either way.
+- **The harness does not reproduce the live "xè xè".** Neither AFTER run shows
+  a continuous buzz: the first reads `concealmentEvents` **1**, the re-run **0**,
+  and `packetsLost` **0** in both. The automated run is a lightly loaded host (Playwright's Chrome, no
+  listener), whereas the operator's buzz was heard on a machine also rendering the
+  live web client. So this receipt **bounds** the send path (clean in every run)
+  but does **not** clear the live defect; the operator's ear re-test is the
+  acceptance.
+- **The 0.4–0.5 s felt delay is not in these hops.** `mouth_to_ear_ms` here is the
+  client's own estimate of its sent audio returning (129–179 ms); Chrome's playout
+  buffer is 35–40 ms and the SFU adds under 1 ms. The acoustic mouth-to-ear the
+  operator hears includes the Windows→WSL2 UDP hop and Chrome→the Windows speaker,
+  neither reachable from this process.
+
+## 6. What this round did **not** measure
+
+- **The live buzz is not shown fixed.** 1B now runs on the native client, but on a
+  lightly loaded host it reads clean in *every* run, so the MMCSS change is the
+  change the evidence points at, not one proven to remove the buzz under the
+  operator's load. The re-test is the acceptance.
+- **The ~0.4–0.5 s delay is not shown to be a Windows regression.** The ear report
+  that the WSLg round gave 600–800 ms is about the earlier `a792265`
+  (`web/e2e/send-latency.spec.ts` header, which names that commit); the ledger's
+  own `1a0cef8` row (AP2) recorded that round's felt WSLg delay as 0.5–0.6 s
+  (`docs/status-ledger.md`). Both are at least as large as the 0.4–0.5 s heard
+  here, so the delay is not obviously a native regression. Bounding it needs the
+  operator's ear: the acoustic legs are not instrumented.
+- **Per-packet RTP intervals are not logged.** The harness reads the once-a-minute
+  aggregate (`rtp_packets` 2998–2999 → 5998–5999, a +3000 delta each run, exactly 50/s = 20 ms spacing,
+  with `rtp_dropped=0`) and Chrome's `packetsLost=0`; it does not timestamp each
+  RTP packet, so a burst inside one minute would not show directly.
+
+## 7. What is not true
+
+- This is **not** a claim that the "xè xè" is fixed in a live meeting; it is a
+  diagnosis plus the change the diagnosis calls for, tested where it can be.
+- The raw-mic hiss at 90–100 % volume (stops on Mute) is a separate Audio-DSP
+  item, queued for the next Audio-DSP pass, and is **not** addressed here.
+- Noise suppression, a real AEC and the H.264 encode-cost work are **not** in
+  this round.

@@ -9,7 +9,12 @@ The instrument is `web/e2e/send-latency.spec.ts`, run by
 `scripts\e2e.ps1 -SendLatency` (~78 s, opt-in `ZR_SEND_LATENCY=1`). It publishes
 from the real release `zoom-desktop` through the real WSLg default source — the
 same leg the ear round heard — and reads each hop **on the side that owns it**,
-never from a guess:
+never from a guess. `ZR_CLIENT_OS=native` swaps the WSLg client for the Windows
+`zoom-desktop.exe` (the WASAPI leg the native ear round heard): hop (i) is then the
+capture probe's receipt rather than `pactl`, and the process sample reports `n/a`
+because Windows has no `/proc`.
+`docs/perf/raw/windows-native-audio-2026-11-26.txt` §5 uses that branch for the
+2026-11-26 before/after. Each hop and the side that owns it:
 
 | hop | who owns it | where the number comes from |
 |---|---|---|

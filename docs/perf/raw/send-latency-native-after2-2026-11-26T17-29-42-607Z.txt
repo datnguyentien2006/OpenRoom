@@ -1,0 +1,32 @@
+send-path latency: label=native-after2 room=roommwxtrozp1fj window=130s
+client=C:/Zoom-Rust/target/x86_64-pc-windows-msvc/release/zoom-desktop.exe knobs=shipped defaults
+
+--- hop (ii)+(iii): the client's own once-a-minute audio send line ---
+2026-11-26T17:29:26.871457Z  INFO zoom_desktop::media: audio send capture_hz=48000 capture_ch=2 period_frames=480 period_ms=10.0 frame_samples=960 frame_ms=20.0 dev_delay_ms=10.0 dev_delay_p50_ms=10.0 dev_delay_p95_ms=10.0 dev_delay_measured=false connected=true rtp_packets=5999 rtp_bytes=431781 rtp_dropped=0 rtp_dropped_preconnect=9 frames=6008 muted=0 encoded=6008 sent=5999 encode_errors=0 capture_overrun=0 dev_dropped=185216 capture_queue_ms_avg=4.0 capture_queue_ms_max=170 capture_queue_ms_max_connected=30 frame_age_ms_avg=22.9 frame_age_ms_max=55.2 encode_us_avg=741.7 aec_dev_delay_ms=41.1 aec_cap_delay_ms=10.0 aec_out_delay_ms=31.1 aec_est_delay_ms=107.0 aec_est_window_ms=200 canceller=headset-only video_packets=2388 video_bytes=3764997 video_dropped=0 video_dropped_preconnect=6 video_keyframe_requests=1
+
+--- step 4: the video encoder's line (present only with a camera source) ---
+2026-11-26T17:29:24.660197Z  INFO zoom_desktop::video: video send q_encode_ms_avg=1.51 q_encode_ms_last=2.34 h_encode_ms_avg=12.74 h_encode_ms_last=16.20 budget_ms=33.33 governor=full ema_ms=18.74 demotions=0 promotions=0 frames=1195 skipped=0 encode_errors=0 queue_dropped=26 pli_requests=1 pli_suppressed=0 pli_keyframes=1 pli_ignored=0 pli_pending=0 pli_to_keyframe_ms_last=77.0 pli_to_keyframe_ms_max=77.0 camera=Running
+
+--- step 4: the client process while audio+video are live ---
+cores=n/a VmRSS=n/a (native client: no /proc on Windows; Task Manager or Get-Process reads the same process)
+
+--- hop (iv): the SFU's own residence (udp receive -> send turn) ---
+[2m2026-11-26T17:29:02.571851Z[0m [32m INFO[0m sfu audio residence (udp receive to send turn) [3maudio_res_n[0m[2m=[0m9464 [3mp50_us[0m[2m=[0m94.123 [3mp95_us[0m[2m=[0m356.085 [3mp99_us[0m[2m=[0m617.493 [3mmax_us[0m[2m=[0m2122.596 [3mhandoff_p50_us[0m[2m=[0m88.95 [3mhandoff_p95_us[0m[2m=[0m342.851 [3mhandoff_max_us[0m[2m=[0m2108.809
+
+--- hop (v): Chrome playout jitter buffer + concealment, from inbound-rtp deltas ---
+jitterBufferDelay delta=37420.800 s  emitted=962880  avg=38.9 ms
+concealedSamples delta=0  silentConcealedSamples delta=0  concealmentEvents delta=0  packetsLost delta=0
+insertedSamplesForDeceleration delta=1832  removedSamplesForAcceleration delta=1584
+
+--- hop (i): WASAPI capture on this host (native client, not PulseAudio) ---
+measured by the capture probe: docs/perf/raw/windows-native-audio-2026-11-26.txt
+
+--- the client's open + send lines ---
+2026-11-26T17:27:24.757015Z  INFO zoom_desktop::media: microphone opened (ZR_PUBLISH=mic) rate=48000 channels=2
+2026-11-26T17:28:26.871069Z  INFO zoom_desktop::media: audio send capture_hz=48000 capture_ch=2 period_frames=480 period_ms=10.0 frame_samples=960 frame_ms=20.0 dev_delay_ms=10.0 dev_delay_p50_ms=10.0 dev_delay_p95_ms=10.0 dev_delay_measured=false connected=true rtp_packets=2999 rtp_bytes=210457 rtp_dropped=0 rtp_dropped_preconnect=9 frames=3008 muted=0 encoded=3008 sent=2999 encode_errors=0 capture_overrun=0 dev_dropped=185216 capture_queue_ms_avg=3.9 capture_queue_ms_max=170 capture_queue_ms_max_connected=30 frame_age_ms_avg=22.7 frame_age_ms_max=50.8 encode_us_avg=815.1 aec_dev_delay_ms=41.1 aec_cap_delay_ms=10.0 aec_out_delay_ms=31.1 aec_est_delay_ms=30.0 aec_est_window_ms=200 canceller=headset-only video_packets=1197 video_bytes=1875541 video_dropped=0 video_dropped_preconnect=6 video_keyframe_requests=1
+2026-11-26T17:28:28.939486Z  INFO zoom_desktop::media: audio path participant=7c19d28c9864b3c557a336af90a30ccf packets=2934 arrival_delay_ms=5.6 peak_arrival_ms=44.9 jitter_mean_ms=2.6 jitter_p50_ms=1.3 jitter_p95_ms=9.5 jitter_p99_ms=20.0 jitter_depth_ms=137.9 target_ms=32.8 mixer_ms=0.0 plc_frames=63360 plc_bursts=63 concealed_frames=21429 forced_skip_frames=466693 talkspurts=0 ratio=0.999117 ratio_clamped=1844 resyncs=53 path_underruns=53 mouth_to_ear_ms=173.5
+2026-11-26T17:29:26.871457Z  INFO zoom_desktop::media: audio send capture_hz=48000 capture_ch=2 period_frames=480 period_ms=10.0 frame_samples=960 frame_ms=20.0 dev_delay_ms=10.0 dev_delay_p50_ms=10.0 dev_delay_p95_ms=10.0 dev_delay_measured=false connected=true rtp_packets=5999 rtp_bytes=431781 rtp_dropped=0 rtp_dropped_preconnect=9 frames=6008 muted=0 encoded=6008 sent=5999 encode_errors=0 capture_overrun=0 dev_dropped=185216 capture_queue_ms_avg=4.0 capture_queue_ms_max=170 capture_queue_ms_max_connected=30 frame_age_ms_avg=22.9 frame_age_ms_max=55.2 encode_us_avg=741.7 aec_dev_delay_ms=41.1 aec_cap_delay_ms=10.0 aec_out_delay_ms=31.1 aec_est_delay_ms=107.0 aec_est_window_ms=200 canceller=headset-only video_packets=2388 video_bytes=3764997 video_dropped=0 video_dropped_preconnect=6 video_keyframe_requests=1
+2026-11-26T17:29:28.939822Z  INFO zoom_desktop::media: audio path participant=7c19d28c9864b3c557a336af90a30ccf packets=5865 arrival_delay_ms=0.4 peak_arrival_ms=46.2 jitter_mean_ms=1.4 jitter_p50_ms=1.5 jitter_p95_ms=14.9 jitter_p99_ms=21.6 jitter_depth_ms=98.1 target_ms=27.1 mixer_ms=0.0 plc_frames=127680 plc_bursts=129 concealed_frames=37264 forced_skip_frames=902547 talkspurts=0 ratio=0.999169 ratio_clamped=3567 resyncs=103 path_underruns=104 mouth_to_ear_ms=128.6
+
+--- the unmeasured floor (not reachable from this process) ---
+Chrome -> Windows speaker output; the operator's ear re-test is the acceptance on top of the sum above.

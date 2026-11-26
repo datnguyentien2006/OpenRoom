@@ -110,7 +110,7 @@ need cmake, a vendored OpenSSL, or `aws-lc`.
 
 ## 4. `unsafe` in our own code
 
-**68 occurrences, in eight files** — measured with the project's usual grep
+**73 occurrences, in nine files** — measured with the project's usual grep
 (`grep -o unsafe` counts the word, so a couple of prose uses in doc comments are
 included; those are noted below):
 
@@ -121,8 +121,9 @@ $ grep -rl 'unsafe' crates --include='*.rs' | while read -r f; do
 11 crates/zoom-client-media/src/record.rs
  9 crates/zoom-client-media/src/camera_v4l.rs
  8 crates/zoom-client-media/src/device.rs
- 3 crates/zoom-desktop/src/win_timer.rs
+ 6 crates/zoom-desktop/src/win_timer.rs
  2 crates/zoom-client-media/tests/record_sigint.rs
+ 2 crates/zoom-client-media/examples/capture_diag.rs
  1 crates/zoom-desktop/src/camera.rs
  1 crates/zoom-client-media/src/camera_supervisor.rs
 ```
@@ -140,12 +141,17 @@ each rests on one stated invariant:
 | `device.rs` | 8 | the lock-free SPSC `Ring` the audio callback shares (`UnsafeCell<f32>` slots, `unsafe impl Sync`), plus the Windows MMCSS realtime request: the hand-declared `avrt`/`kernel32` FFI (`AvSetMmThreadCharacteristicsW`, `AvRevertMmThreadCharacteristics`, `GetLastError`) and its two `unsafe` call blocks | one producer (the mixer thread) and one consumer (the device callback) own opposite ends; the head/tail indices are atomic, so a slot is never written and read at the same time; the MMCSS handle is stored only after a non-zero return and reverted on the thread that registered it |
 | `record.rs` | 11 | the same ring shape for the recording taps, plus the process-interruption guards: the unix self-pipe FFI (`pipe`/`read`/`write`/`signal`) and the Windows `SetConsoleCtrlHandler` | the identical SPSC argument, with `T: Send` bounding what may be shared; the self-pipe handler only writes one async-signal-safe byte and the console handler is an ordinary thread context |
 | `record_sigint.rs` | 2 | the unix SIGINT test's `extern "C"` `raise` declaration and call | it names only `raise`, and the test's own process is the sole signal target |
-| `win_timer.rs` | 3 | the `winmm` timer-resolution FFI (`timeBeginPeriod`/`timeEndPeriod`) and its two `unsafe` call sites | the pair is refcounted per process, so every `acquire` is matched by a `drop`; the calls take no pointer this caller owns, and the whole module is a no-op off Windows |
+| `capture_diag.rs` | 2 | the diagnostic example's Windows-only `winmm` `timeBeginPeriod` declaration and call, so the probe drains the ring on the same 1 ms timer the product uses | the call takes a millisecond period and no pointer, is idempotent at period 1, and the whole function is an empty no-op off Windows |
+| `win_timer.rs` | 6 | the `winmm` timer-resolution FFI (`timeBeginPeriod`/`timeEndPeriod`) and the `avrt` MMCSS FFI (`AvSetMmThreadCharacteristicsW`/`AvRevertMmThreadCharacteristics`), with their `unsafe` call sites | the timer pair is refcounted per process, so every `acquire` is matched by a `drop`; the MMCSS guard is reverted on the thread that registered it; the calls take no pointer the caller does not own (the `"Pro Audio"` task name is a static NUL-terminated UTF-16 array) |
 
 The two camera files are the Step-2 additions (`camera_v4l`, `camera_mf`);
 `device.rs` and `record.rs` predate them (M2), with `record.rs`'s count grown by
-the crossing guards and `device.rs`'s by the Windows MMCSS request. `win_timer.rs`
-is the Windows-port addition, compiled only on Windows. The `libc`, `ring`,
+the crossing guards and `device.rs`'s and `win_timer.rs`'s by the Windows MMCSS
+request. `win_timer.rs` is the Windows-port addition: its FFI is Windows-only,
+but the module itself compiles on every platform and supplies a no-op / `None`
+implementation elsewhere (`main.rs` declares `mod win_timer;` unconditionally).
+`capture_diag.rs` is the diagnostic example added with the Windows audio round.
+The `libc`, `ring`,
 `windows` and
 `openh264` dependencies use `unsafe` internally, as any FFI must; that is §3, not
 this section.

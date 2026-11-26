@@ -1,0 +1,434 @@
+# Windows-native audio round: final verification (post-QA-fix tree)
+
+Literal command output on HEAD `be37b58` plus this pass's changes, after the QA
+fixes: the capture ring's per-pass discard-count re-derivation (with a test that
+drives the consumer interleaving itself), the probe's short-run clamp and its
+seconds argument validation, and the send-latency native branch's own HEAD and
+`audio-device` check on the Windows client. Native Windows MSVC
+`1.100.0-x86_64-pc-windows-msvc`.
+
+Counts: `zoom-media --lib` 12/12, `zoom-client-media --lib` 227/227 (the
+discard-count regression test now exercises the loop, not only the decision
+function), `zoom-desktop --bin zoom-desktop` 115/115. `zoom-client-media` and
+`zoom-desktop` both build with `audio-device,camera-mf`.
+=== fmt --all -- --check ===
+$ cargo fmt --all -- --check
+FMT_RC=0
+=== clippy zoom-client-media ===
+$ cargo clippy -p zoom-client-media --features audio-device,camera-mf --all-targets --target x86_64-pc-windows-msvc -- -D warnings
+CL=C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\14.44.35207\bin\HostX64\x64\cl.exe
+warning: unused dependency `libc`
+  --> crates\zoom-client-media\Cargo.toml:48:1
+   |
+48 | libc = { version = "0.2", optional = true }
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: `cargo::unused_dependencies` is set to `warn` by default
+help: consider removing the dependency on `libc`
+warning: `zoom-client-media` (manifest) generated 1 warning
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.48s
+CARGO_RC=0
+CARGO_SECONDS=1
+=== clippy zoom-desktop ===
+$ cargo clippy -p zoom-desktop --features audio-device,camera-mf --all-targets --target x86_64-pc-windows-msvc -- -D warnings
+CL=C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\14.44.35207\bin\HostX64\x64\cl.exe
+    Checking zoom-client-media v0.1.0 (C:\Zoom-Rust\crates\zoom-client-media)
+    Checking zoom-desktop v0.1.0 (C:\Zoom-Rust\crates\zoom-desktop)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 3.15s
+CARGO_RC=0
+CARGO_SECONDS=4
+
+=== zoom-media --lib ===
+$ cargo test -p zoom-media --lib --target x86_64-pc-windows-msvc
+CL=C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\14.44.35207\bin\HostX64\x64\cl.exe
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.41s
+     Running unittests src\lib.rs (target\x86_64-pc-windows-msvc\debug\build\zoom-media/f675b91eb8b6216a\out\zoom_media-f675b91eb8b6216a.exe)
+
+running 12 tests
+test sfu::tests::a_bad_datagram_is_scoped_to_the_datagram ... ok
+test sfu::tests::audio_is_forwarded_before_video_in_a_shared_pass ... ok
+test sfu::tests::audio_residence_percentiles_are_nearest_rank ... ok
+test sfu::tests::offer_mids_splits_by_kind_in_offer_order ... ok
+test sfu::tests::the_audio_tuning_defaults_are_the_documented_ones ... ok
+test sfu::tests::dropping_the_last_handle_ends_the_media_thread ... ok
+test sfu::tests::malformed_sdp_is_refused ... ok
+test sfu::tests::a_pass_is_absorbed_and_the_residence_set_is_capped_on_commit ... ok
+test sfu::tests::adversarial_sdp_never_panics ... ok
+test sfu::tests::an_offer_with_the_wrong_number_of_media_sections_is_refused ... ok
+test sfu::tests::a_publisher_that_joins_after_the_offer_binds_when_it_arrives ... ok
+test sfu::tests::routes_follow_the_offer_order_not_the_registration_order ... ok
+
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.09s
+
+CARGO_RC=0
+CARGO_SECONDS=1
+=== zoom-client-media --lib ===
+$ cargo test -p zoom-client-media --lib --features audio-device,camera-mf --target x86_64-pc-windows-msvc
+CL=C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\14.44.35207\bin\HostX64\x64\cl.exe
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.35s
+     Running unittests src\lib.rs (target\x86_64-pc-windows-msvc\debug\build\zoom-client-media/1f60176a847b9aa4\out\zoom_client_media-1f60176a847b9aa4.exe)
+
+running 227 tests
+test aec::tests::the_no_canceller_has_no_delay ... ok
+test audio::tests::a_frame_shorter_than_the_encode_size_is_refused ... ok
+test audio::tests::a_packet_buffer_below_the_codec_ceiling_is_refused ... ok
+test audio::tests::an_impossible_decoder_is_refused_at_construction ... ok
+test audio::tests::a_bad_packet_is_an_error_rather_than_a_panic ... ok
+test audio::tests::a_lost_packet_is_concealed_rather_than_refused ... ok
+test audio::tests::a_buffer_of_the_wrong_shape_is_refused ... ok
+test audio::tests::one_lost_packet_conceals_one_packet_not_the_buffer_ceiling ... ok
+test audio::tests::the_encoder_reports_the_config_it_was_built_with ... ok
+test aec::tests::the_no_canceller_removes_nothing ... ok
+test camera::tests::a_planar_frame_copies_with_a_padded_stride ... ok
+test callback::tests::a_float_format_is_not_dithered ... ok
+test callback::tests::dither_stays_within_one_lsb ... ok
+test audio::tests::stereo_round_trips_at_the_buffer_width_the_mixer_wants ... ok
+test camera::tests::a_yuyv_pair_becomes_two_luma_and_one_chroma ... ok
+test callback::tests::a_buffer_is_cut_into_whole_frames_within_the_capacity ... ok
+test camera::tests::a_short_planar_buffer_is_no_frame_not_a_panic ... ok
+test callback::tests::dither_is_zero_mean_and_varies ... ok
+test camera::tests::an_odd_yuyv_size_is_refused ... ok
+test camera::tests::nv12_deinterleaves_the_uv_plane ... ok
+test audio::tests::a_tone_survives_encode_and_decode ... ok
+test camera_supervisor::tests::a_failure_once_then_success_resets_the_backoff ... ok
+test camera_supervisor::tests::a_manual_on_does_not_clear_the_reason_before_a_frame_flows ... ok
+test camera_supervisor::tests::a_flapping_device_is_reported_and_recovers ... ok
+test camera_supervisor::tests::an_error_once_is_recovered_from ... ok
+test camera_supervisor::tests::an_open_that_keeps_failing_retries_and_reports_it ... ok
+test camera_supervisor::tests::camera_off_releases_the_device_and_on_opens_a_fresh_one ... ok
+test camera_supervisor::tests::shutdown_closes_a_device_that_is_running ... ok
+test conceal::tests::a_five_millisecond_hole_has_no_step_larger_than_the_signal ... ok
+test camera_supervisor::tests::a_healthy_camera_runs_and_publishes_frames ... ok
+test conceal::tests::a_shortfall_decays_instead_of_stepping_to_silence ... ok
+test conceal::tests::chunked_processing_matches_a_single_pass ... ok
+test conceal::tests::an_unbroken_stream_is_untouched ... ok
+test conceal::tests::real_audio_fades_back_in_after_a_shortfall ... ok
+test camera_supervisor::tests::last_error_is_surfaced_while_failing_and_cleared_when_running ... ok
+test decode::tests::a_bad_access_unit_is_an_error_rather_than_a_panic ... ok
+test device::tests::a_producer_that_outruns_the_reader_drops_the_oldest_and_counts_them ... ok
+test device::tests::a_recovered_xrun_is_not_a_backend_error ... ok
+test device::tests::only_the_position_query_eio_is_a_stall ... ok
+test device::tests::the_avail_delay_eio_is_a_stall_and_a_real_fault_is_an_error ... ok
+test device::tests::the_capture_delay_falls_back_to_one_period_when_the_backend_reports_none ... ok
+test decode::tests::a_picture_survives_encode_and_decode ... ok
+test device::tests::the_discard_count_shrinks_when_the_consumer_frees_a_slot ... ok
+test device::tests::the_delay_window_keeps_the_newest_samples_and_percentiles_them ... ok
+test device::tests::the_underrun_trace_publishes_rows_in_order ... ok
+test encode::tests::an_encoded_picture_round_trips_through_the_decoder ... ok
+test encode::tests::a_picture_encodes_to_annex_b_and_is_a_keyframe ... ok
+test camera_supervisor::tests::a_hung_pull_does_not_block_shutdown_past_the_timeout ... ok
+test encode::tests::the_wrong_geometry_is_refused_by_name ... ok
+test frame::tests::black_is_a_valid_i420_frame ... ok
+test frame::tests::conversion_is_full_size_rgba ... ok
+test frame::tests::conversion_maps_chroma_to_colour ... ok
+test frame::tests::odd_dimensions_are_refused_rather_than_silently_dropped ... ok
+test frame::tests::the_reused_buffer_says_exactly_what_the_fresh_one_says ... ok
+test governor::tests::a_healthy_send_keeps_both_layers_and_a_full_rate ... ok
+test governor::tests::a_load_between_the_water_marks_does_not_oscillate ... ok
+test governor::tests::a_single_slow_frame_does_not_move_the_decision ... ok
+test governor::tests::continued_overrun_halves_the_frame_rate_but_never_silences_the_low_layer ... ok
+test governor::tests::headroom_restores_the_layers_with_a_longer_hysteresis_than_the_step_down ... ok
+test governor::tests::sustained_overrun_sheds_the_high_layer_and_keeps_the_low_at_full_rate ... ok
+test governor::tests::the_budget_is_one_frame_interval_at_the_configured_rate ... ok
+test jitter::tests::a_duplicate_or_older_packet_is_dropped_and_counted ... ok
+test audio::tests::the_encoder_round_trips_a_tone_through_the_decoder ... ok
+test encode::tests::a_forced_keyframe_is_an_idr_after_delta_frames ... ok
+test jitter::tests::a_long_loss_is_not_concealed_past_sixty_milliseconds ... ok
+test jitter::tests::a_quiet_stream_plays_what_it_was_given ... ok
+test jitter::tests::a_join_never_steps_the_play_out_beyond_the_click_threshold ... ok
+test jitter::tests::a_sender_report_pair_yields_the_skew_between_the_streams ... ok
+test jitter::tests::a_sequence_gap_becomes_concealment_not_a_stall ... ok
+test jitter::tests::a_timestamp_jump_starts_a_new_talkspurt_instead_of_concealing_the_silence ... ok
+test jitter::tests::a_startup_backfill_primes_to_the_floor_without_a_forced_skip ... ok
+test jitter::tests::a_true_underrun_is_counted_once_not_per_frame ... ok
+test jitter::tests::the_arrival_trend_separates_queueing_from_the_sender_clock ... ok
+test jitter::tests::a_flood_after_playback_started_resyncs_to_the_target_rather_than_growing ... ok
+test jitter::tests::the_arrival_jitter_distribution_is_monotonic_and_tracks_the_injected_tail ... ok
+test aec::tests::a_misaligned_canceller_does_not_make_the_near_end_worse ... ok
+test jitter::tests::the_target_depth_rises_with_observed_jitter ... ok
+test jitter::tests::the_p95_floor_holds_the_tail_the_mean_target_would_miss ... ok
+test mic::tests::a_host_mute_silences_the_capture_in_both_modes ... ok
+test mic::tests::a_host_release_never_opens_a_microphone_the_participant_did_not_open ... ok
+test mic::tests::a_self_mute_beats_a_strict_unmute_until_the_participant_speaks ... ok
+test mic::tests::a_strict_room_holds_the_host_mute_until_the_host_releases_it ... ok
+test mic::tests::an_allow_room_lets_a_self_unmute_clear_the_host_mute ... ok
+test mic::tests::an_open_mic_sends_and_a_self_mute_stops_it ... ok
+test mic::tests::an_unknown_mode_word_is_allow_not_a_rule ... ok
+test mixer::tests::a_buffer_that_is_not_whole_frames_is_refused ... ok
+test mixer::tests::a_muted_participant_is_silent_but_still_drains ... ok
+test mixer::tests::a_newcomer_starts_where_they_arrive_without_disturbing_the_streams_already_playing ... ok
+test mixer::tests::a_participant_going_quiet_does_not_hold_up_the_others ... ok
+test mixer::tests::a_rate_mismatch_resamples_by_pitch_rather_than_by_count ... ok
+test mixer::tests::a_stream_that_outruns_the_device_is_trimmed_and_counted ... ok
+test mixer::tests::a_stream_with_nothing_queued_is_silence_rather_than_a_stall ... ok
+test mixer::tests::gain_scales_one_participant_and_leaves_the_rest_alone ... ok
+test mixer::tests::overlapping_loud_streams_are_bent_by_the_limiter_and_counted ... ok
+test mixer::tests::removing_a_participant_silences_it_on_the_next_buffer ... ok
+test mixer::tests::resampling_carries_phase_across_packets_so_the_stage_boundary_is_not_a_click ... ok
+test mixer::tests::stereo_becomes_mono_by_averaging_and_mono_becomes_stereo_by_duplication ... ok
+test mixer::tests::the_limiter_is_transparent_at_the_knee_and_bounded_above_it ... ok
+test mixer::tests::two_streams_are_heard_at_once_rather_than_one_chosen ... ok
+test mixer::tests::what_a_mixer_cannot_express_is_refused_by_name ... ok
+test pacing::tests::a_device_backlog_stops_production_at_the_cap ... ok
+test aec::tests::nlms_clears_the_bar_at_a_noisier_path_too ... ok
+test pacing::tests::a_late_wake_up_absorbs_two_blocks_not_more ... ok
+test camera_supervisor::tests::an_error_that_never_clears_backs_off_without_spinning ... ok
+test pacing::tests::a_long_stall_resyncs_instead_of_bursting_the_backlog ... ok
+test pacing::tests::a_measurement_lead_moves_the_cap_in_whole_blocks ... ok
+test pacing::tests::prefill_never_exceeds_the_room_the_device_has ... ok
+test pacing::tests::a_thousand_passes_a_second_produce_one_second_of_audio ... ok
+test pipeline::tests::a_pipeline_with_no_slots_is_still_a_valid_value ... ok
+test aec::tests::nlms_clears_the_bar_on_a_synthetic_path ... ok
+test pipeline::tests::audio_is_never_skipped_even_under_full_pressure ... ok
+test camera_supervisor::tests::a_frame_from_a_device_that_then_reports_closed_does_not_reset_the_backoff ... ok
+test playback::tests::the_null_device_accepts_any_buffer_and_holds_nothing ... ok
+test playback::tests::the_null_device_is_usable_where_the_trait_is_all_that_is_known ... ok
+test playback::tests::the_null_device_reports_the_format_it_was_built_with ... ok
+test camera_supervisor::tests::an_open_that_succeeds_but_never_yields_a_frame_backs_off ... ok
+test policy::tests::a_half_rate_tile_redraws_on_every_other_tick ... ok
+test policy::tests::a_load_inside_the_band_never_moves_and_forgets_its_history ... ok
+test policy::tests::a_pinned_policy_holds_its_level_against_the_load ... ok
+test policy::tests::a_pinned_render_policy_holds_its_level ... ok
+test policy::tests::a_recovered_load_steps_back_down_with_the_same_hold ... ok
+test policy::tests::a_render_load_at_the_budget_does_not_flap ... ok
+test aec::tests::the_detector_freezes_on_near_end_and_not_on_far_end_alone ... ok
+test policy::tests::a_stream_that_has_just_dropped_resumes_only_on_a_keyframe ... ok
+test policy::tests::a_sustained_overload_steps_the_policy_up_one_level_at_a_time ... ok
+test policy::tests::a_sustained_render_overload_steps_one_level_at_a_time ... ok
+test policy::tests::an_idle_policy_decodes_everything ... ok
+test policy::tests::an_idle_render_policy_draws_everything_natively ... ok
+test policy::tests::an_unmeasurable_signal_is_no_pressure_not_a_nan ... ok
+test policy::tests::degradation_is_monotone_and_never_drops_a_more_important_tile_first ... ok
+test policy::tests::full_decodes_everything_and_skip_decodes_nothing ... ok
+test policy::tests::render_degradation_is_monotone_across_classes ... ok
+test policy::tests::the_governor_does_not_flap_on_a_load_that_sits_on_the_budget ... ok
+test policy::tests::the_worse_of_the_two_render_signals_sets_the_level ... ok
+test policy::tests::throttle_decodes_whole_gops_alternately ... ok
+test record::tests::a_full_tap_counts_a_drop_instead_of_blocking ... ok
+test publish::tests::an_answer_that_is_not_an_answer_is_named_as_such ... ok
+test record::tests::recording_lands_the_stage_files_and_the_meta ... ok
+test record::tests::the_ring_is_fifo_and_reports_full ... ok
+test record::tests::finish_is_idempotent_so_the_exit_hook_can_run_after_the_media_thread ... ok
+test report::tests::a_refused_unit_is_an_error_and_not_a_frame ... ok
+test report::tests::a_software_picture_is_counted_on_the_software_path ... ok
+test report::tests::a_unit_with_no_picture_is_neither_a_frame_nor_an_error ... ok
+test report::tests::an_empty_report_claims_nothing_and_divides_by_nothing ... ok
+test report::tests::gaps_and_keyframe_requests_are_counted_as_they_happen_not_inferred ... ok
+test report::tests::audio_and_video_are_kept_apart_and_together ... ok
+test report::tests::the_one_line_form_carries_both_codecs_and_the_share ... ok
+test report::tests::the_published_shape_names_every_number_and_the_share ... ok
+test scale::tests::a_downscale_keeps_the_geometry_and_the_gradient ... ok
+test scale::tests::a_half_scale_takes_every_other_sample ... ok
+test scale::tests::an_identity_scale_is_byte_identical ... ok
+test scale::tests::odd_targets_are_refused_rather_than_silently_dropped ... ok
+test seat::tests::a_base_that_is_not_a_url_is_named_as_one ... ok
+test seat::tests::a_host_mute_is_followed_only_when_it_names_this_client ... ok
+test report::tests::the_split_counts_a_hardware_frame_where_a_hardware_path_would_report_one ... ok
+test seat::tests::a_refusal_keeps_the_servers_words_and_its_status ... ok
+test seat::tests::a_roster_snapshot_updates_our_own_host_mute ... ok
+test seat::tests::an_unknown_mode_word_reads_as_allow_not_as_a_rule ... ok
+test seat::tests::joined_carries_the_mode_and_this_clients_host_mute ... ok
+test seat::tests::the_credential_never_appears_in_the_url ... ok
+test seat::tests::the_outbox_reports_the_mic_and_echoes_the_cameras_state ... ok
+test seat::tests::the_room_rules_are_unknown_until_joined_arrives ... ok
+test seat::tests::the_socket_url_follows_the_base_including_its_prefix ... ok
+test send::tests::a_44k1_capture_is_resampled_to_48k ... ok
+test record::tests::the_offline_reference_decodes_the_captured_packets ... ok
+test send::tests::a_host_mute_in_a_strict_room_holds_against_a_self_unmute ... ok
+test send::tests::a_capture_with_three_channels_is_refused ... ok
+test send::tests::a_pre_connect_capture_burst_does_not_set_the_connected_peak ... ok
+test send::tests::a_self_muted_frame_is_never_encoded_or_sent ... ok
+test send::tests::a_partial_frame_stays_buffered ... ok
+test send::tests::a_host_mute_in_an_allow_room_yields_to_a_self_unmute ... ok
+test send::tests::a_sink_that_drops_is_not_counted_as_sent ... ok
+test encode::tests::the_idr_cadence_is_the_stream_start_and_two_seconds ... ok
+test send::tests::an_unmute_resumes_at_the_media_clock_not_at_zero ... ok
+test send::tests::a_ten_ms_encoder_frames_twice_as_many_packets ... ok
+test send::tests::stereo_is_downmixed_to_mono_before_framing ... ok
+test send::tests::the_default_canceller_is_the_headset_only_one ... ok
+test send::tests::the_device_delay_given_at_open_is_reported_in_ms ... ok
+test aec::tests::nlms_clears_the_bar_across_the_delay_range ... ok
+test send::tests::one_second_is_framed_into_fifty_20ms_packets ... ok
+test send::tests::the_reference_leaves_one_frame_per_frame_even_when_muted ... ok
+test send::tests::the_reference_queue_is_bounded ... ok
+test send::tests::the_synthetic_tone_survives_framing_with_its_level ... ok
+test pacing::tests::a_device_whose_period_is_not_a_block_does_not_thrash_the_pacer ... ok
+test session::tests::an_answer_that_is_not_an_answer_is_named_as_such ... ok
+test session::tests::no_publishers_is_refused_before_a_socket_is_opened ... ok
+test simulcast::tests::a_keyframe_request_for_both_layers_is_admitted_per_layer ... ok
+test simulcast::tests::a_keyframe_request_is_admitted_once_per_interval ... ok
+test send::tests::unmuted_silence_is_still_framed_because_dtx_is_off ... ok
+test simulcast::tests::a_forced_keyframe_reaches_the_named_layer_only ... ok
+test simulcast::tests::a_source_that_is_not_a_layer_size_is_scaled_to_both ... ok
+test synthetic::tests::a_closed_source_produces_nothing ... ok
+test synthetic::tests::consecutive_frames_differ ... ok
+test simulcast::tests::one_frame_produces_both_layers_at_their_own_resolution ... ok
+test synthetic::tests::frames_are_the_requested_size_and_format ... ok
+test synthetic::tests::pulling_faster_than_the_rate_yields_nothing ... ok
+test synthetic::tests::the_same_index_is_the_same_bytes ... ok
+test synthetic::tests::seeds_tint_tiles_differently ... ok
+test synthetic::tests::writing_into_an_owned_frame_rewrites_every_plane ... ok
+test synthetic_send::tests::a_closed_counter_source_produces_nothing ... ok
+test synthetic::tests::thirty_frames_in_a_second_are_thirty_distinct_pictures ... ok
+test synthetic_send::tests::a_larger_index_draws_more_digits ... ok
+test synthetic_send::tests::a_looped_wav_never_runs_out ... ok
+test synthetic_send::tests::a_non_wav_is_refused_by_name ... ok
+test synthetic_send::tests::a_tone_fills_the_buffer_and_reports_its_rms ... ok
+test synthetic_send::tests::a_tone_is_continuous_across_reads ... ok
+test synthetic_send::tests::a_wav_round_trips_through_the_parser_and_the_seam ... ok
+test synthetic_send::tests::counter_source_yields_one_frame_per_interval_and_no_duplicates ... ok
+test synthetic_send::tests::the_counter_is_legible_against_the_picture ... ok
+test synthetic_send::tests::the_counter_marks_frames_differently ... ok
+test synthetic_send::tests::the_synthetic_sources_share_the_device_seams ... ok
+test tests::a_per_packet_error_is_scoped_to_the_datagram ... ok
+test synthetic_send::tests::a_paced_source_yields_only_what_the_wall_clock_allows ... ok
+test send::tests::a_silent_far_end_leaves_the_estimate_unset ... ok
+test pipeline::tests::speech_bursts_over_silences_never_accumulate_latency ... ok
+test send::tests::an_opt_in_canceller_is_re_aligned_from_the_live_estimate ... ok
+test aec::tests::the_estimator_reports_nothing_when_the_far_end_is_silent ... ok
+test send::tests::the_estimator_tracks_the_real_play_to_capture_delay_from_playback_reference ... ok
+test simulcast::tests::an_overloaded_send_sheds_the_high_layer_and_still_returns_the_low ... ok
+test aec::tests::the_estimator_tracks_a_delay_jump ... ok
+test jitter::tests::the_ratio_tracks_the_producers_clock ... ok
+test jitter::tests::a_bursty_device_pull_does_not_pin_the_ratio ... ok
+test aec::tests::the_estimator_finds_a_known_delay ... ok
+test pipeline::tests::a_fuzzed_wire_never_panics_and_never_grows_a_queue ... ok
+test pipeline::tests::three_hours_of_bursty_speech_stay_inside_the_latency_bound ... ok
+test jitter::tests::the_held_depth_does_not_depend_on_the_arrival_phase has been running for over 60 seconds
+test jitter::tests::three_hours_with_drift_and_loss_stay_inside_the_bounds has been running for over 60 seconds
+test jitter::tests::the_held_depth_does_not_depend_on_the_arrival_phase ... ok
+test jitter::tests::three_hours_with_drift_and_loss_stay_inside_the_bounds ... ok
+
+test result: ok. 227 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 246.06s
+
+CARGO_RC=0
+CARGO_SECONDS=247
+=== zoom-desktop --bin zoom-desktop ===
+$ cargo test -p zoom-desktop --bin zoom-desktop --features audio-device,camera-mf --target x86_64-pc-windows-msvc
+CL=C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\14.44.35207\bin\HostX64\x64\cl.exe
+   Compiling zoom-client-media v0.1.0 (C:\Zoom-Rust\crates\zoom-client-media)
+   Compiling zoom-desktop v0.1.0 (C:\Zoom-Rust\crates\zoom-desktop)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 13.26s
+     Running unittests src\main.rs (target\x86_64-pc-windows-msvc\debug\build\zoom-desktop/9722c562727ff18d\out\zoom_desktop-9722c562727ff18d.exe)
+
+running 115 tests
+test app::tests::a_missing_name_is_refused_before_anything_else ... ok
+test app::tests::a_network_failure_is_retryable_and_a_refusal_is_not ... ok
+test app::tests::a_missing_room_is_refused_once_the_name_is_there ... ok
+test app::tests::an_invitation_argument_names_a_room ... ok
+test app::tests::the_headphones_acknowledgement_is_per_meeting ... ok
+test app::tests::the_room_length_notice_carries_the_numbers_it_names ... ok
+test app::tests::the_join_card_validates_its_own_field ... ok
+test app::tests::a_seated_host_and_guest_differ_only_in_role ... ok
+test app::tests::the_room_id_is_normalised_before_it_travels ... ok
+test camera::tests::no_source_off_build_means_no_camera_supervisor ... ok
+test app::tests::the_random_id_satisfies_the_strict_policy_it_demonstrates ... ok
+test camera::tests::the_env_selects_the_source_and_a_typo_falls_back_to_the_default ... ok
+test camera::tests::a_transition_is_reported_once_not_every_tick ... ok
+test camera::tests::camera_off_releases_the_device_and_on_opens_a_fresh_one ... ok
+test i18n::tests::an_english_only_key_still_resolves_in_vietnamese ... ok
+test i18n::tests::every_key_is_translated_in_both_languages ... ok
+test camera::tests::a_transient_error_is_recovered_from ... ok
+test i18n::tests::placeholders_are_filled_not_left_in_the_sentence ... ok
+test i18n::tests::no_catalog_has_a_duplicate_or_an_unknown_key ... ok
+test camera::tests::a_flapping_device_is_reported_and_recovers ... ok
+test i18n::tests::toggling_language_round_trips ... ok
+test i18n::tests::the_two_catalogs_carry_the_same_keys ... ok
+test link::tests::a_fragment_without_a_join_key_is_not_a_link ... ok
+test link::tests::a_trailing_slash_on_the_base_does_not_double ... ok
+test link::tests::encoding_matches_urlsearchparams_on_the_characters_that_differ ... ok
+test link::tests::ids_with_specials_survive_the_round_trip ... ok
+test link::tests::a_truncated_escape_is_refused ... ok
+test link::tests::the_link_is_the_web_clients_shape ... ok
+test logging::tests::credentials_and_tokens_are_masked_and_ordinary_fields_survive ... ok
+test logging::tests::a_logged_event_never_reaches_the_destination_with_a_secret ... ok
+test media::tests::a_handle_that_cannot_start_still_reports_a_sentence ... ok
+test camera::tests::a_hung_pull_shuts_down_within_the_bound_and_says_so ... ok
+test grid::tests::a_deep_render_squeeze_shows_fewer_tiles_at_lower_resolution ... ok
+test media::tests::live_and_synthetic_tile_ids_cannot_collide ... ok
+test grid::tests::a_quiet_render_load_releases_the_squeeze ... ok
+test media::tests::the_apps_default_canceller_is_still_the_headset_only_one ... ok
+test media::tests::the_device_delay_is_frames_at_48k_not_milliseconds ... ok
+test media::tests::the_route_comes_from_the_base_url_not_a_guess ... ok
+test net::tests::a_refusal_keeps_its_class_through_the_worker_boundary ... ok
+test grid::tests::a_baseline_grid_never_degrades_because_the_budget_must_stay_honest ... ok
+test net::tests::an_https_base_is_refused_before_the_window_opens ... ok
+test logging::tests::the_whole_flow_leaves_no_credential_in_the_log_file ... ok
+test grid::tests::a_tick_still_has_one_picture_per_tile ... ok
+test grid::tests::a_new_grid_has_one_picture_per_tile ... ok
+test grid::tests::a_tick_does_not_write_into_a_frame_the_renderer_holds ... ok
+test net::tests::a_transport_failure_becomes_a_retryable_client_failure ... ok
+test probe::tests::a_meeting_run_measures_frames_and_waits_for_media ... ok
+test media::tests::non_zero_capture_and_playback_delays_reach_the_aec_line ... ok
+test probe::tests::an_exited_thread_lands_in_other_instead_of_vanishing ... ok
+test probe::tests::a_thread_born_inside_the_window_counts_from_zero ... ok
+test probe::tests::a_frame_screen_reports_the_render_governor_and_an_idle_one_does_not ... ok
+test probe::tests::an_instance_suffix_is_folded_but_a_bare_name_is_not ... ok
+test probe::tests::only_the_screens_with_a_window_report_its_cpu ... ok
+test probe::tests::rss_comes_from_vmrss ... ok
+test grid::tests::tiles_get_different_pictures_and_stable_identity ... ok
+test probe::tests::the_nearest_rank_percentile_is_the_one_the_report_names ... ok
+test probe::tests::the_over_budget_share_is_a_percentage_of_frames ... ok
+test probe::tests::the_media_snapshot_names_the_report_and_the_governor ... ok
+test probe::tests::the_thread_rows_add_up_to_the_process_cpu ... ok
+test probe::tests::the_welcome_window_is_the_idle_one ... ok
+test probe::tests::the_audio_path_names_every_queue_and_its_counters ... ok
+test procstat::tests::an_unreadable_path_is_no_measurement_not_zero ... ok
+test procstat::tests::schedstat_is_read_from_its_first_field ... ok
+test procstat::tests::stat_ticks_are_counted_after_the_command_name ... ok
+test grid::tests::a_sustained_render_overload_drops_tiles_only_after_the_hold ... ok
+test screens::meeting::tests::the_grid_is_square_at_m1s_tile_count ... ok
+test style::tests::a_focused_field_strengthens_its_border ... ok
+test style::tests::a_hovered_bordered_button_moves_off_the_surface ... ok
+test style::tests::the_dock_leave_control_keeps_white_ink_on_red ... ok
+test style::tests::the_filled_button_hover_uses_its_own_token_in_both_modes ... ok
+test style::tests::the_page_paints_the_token_background ... ok
+test style::tests::the_qr_is_ink_on_the_surface_in_both_modes ... ok
+test grid::tests::the_generation_cost_is_recorded_and_bounded ... ok
+test theme::tests::muted_text_keeps_its_contrast_floor ... ok
+test theme::tests::the_dark_muted_text_also_clears_the_floor ... ok
+test theme::tests::the_palette_is_derived_from_the_table ... ok
+test theme::tests::the_two_modes_differ_where_the_design_says_they_do ... ok
+test tile::tests::a_matching_aspect_changes_nothing ... ok
+test tile::tests::a_square_cell_crops_the_sides_of_a_wide_picture ... ok
+test tile::tests::a_tile_is_a_clone_of_the_frame_not_a_copy ... ok
+test grid::tests::a_render_squeeze_redraws_a_non_speaker_tile_at_half_rate ... ok
+test tile::tests::a_wide_cell_crops_the_top_and_bottom_of_a_wide_picture ... ok
+test tile::tests::a_zero_sized_cell_does_not_produce_a_nan ... ok
+test tile::tests::black_and_white_land_where_the_standard_puts_them ... ok
+test tile::tests::the_shader_and_the_cpu_agree_on_the_coefficients ... ok
+test tile::tests::the_shader_matches_the_cpu_reference ... ok
+test timer::tests::the_delay_is_keyed_on_its_identity ... ok
+test screens::meeting::tests::a_meeting_builds_from_a_grid_at_the_tile_size ... ok
+test timer::tests::the_stream_contains_the_instant_it_fired_and_then_ends ... ok
+test media::tests::a_video_burst_cannot_lengthen_an_audio_pass ... ok
+test media::tests::a_video_backlog_is_never_written_ahead_of_the_microphone ... ok
+test camera::tests::a_persistent_failure_backs_off_without_spinning ... ok
+test media::tests::a_hung_camera_pull_never_stalls_or_drops_the_audio_send ... ok
+test video::tests::both_layers_are_encoded_and_sent_from_the_camera ... ok
+test video::tests::a_keyframe_request_across_camera_off_is_honoured_on_resume ... ok
+test video::tests::a_keyframe_request_forces_an_idr_within_a_bounded_latency ... ok
+test win_timer::tests::a_guard_reverts_what_it_acquired ... ok
+test win_timer::tests::a_pro_audio_grant_or_a_refusal_is_survivable ... ok
+test win_timer::tests::ensure_is_idempotent ... ok
+test win_timer::tests::pro_audio_registration_is_balanced ... ok
+test video::tests::camera_off_stops_the_packets_and_on_resumes_them ... ok
+test e2e::a_host_creates_a_room_and_a_guest_joins_it ... ok
+test video::tests::the_pli_negative_control_records_requests_but_forces_nothing ... ok
+test video::tests::a_suppressed_keyframe_request_is_not_counted_against_the_periodic_idr ... ok
+test tile::tests::the_shader_puts_the_top_of_the_picture_at_the_top ... ok
+test tile::tests::the_shader_draws_the_picture_the_cpu_reference_would ... ok
+test uitest::the_meeting_screen_lays_out_the_grid ... ok
+test uitest::the_prejoin_screen_shows_the_room_and_both_toggles ... ok
+test uitest::the_welcome_screen_lays_out_both_cards ... ok
+test uitest::the_share_screen_shows_the_room_code ... ok
+test uitest::acknowledging_headphones_hides_the_echo_warning ... ok
+test uitest::the_dock_shows_the_camera_error_and_clears_it_when_the_camera_runs ... ok
+test uitest::the_dock_shows_the_microphone_the_publisher_reports ... ok
+test uitest::the_dock_shows_the_camera_the_supervisor_reports ... ok
+test uitest::a_rendered_screen_is_deterministic_and_theme_sensitive ... ok
+
+test result: ok. 115 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 10.39s
+
+CARGO_RC=0
+CARGO_SECONDS=27
