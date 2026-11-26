@@ -243,10 +243,23 @@ reproduced and will be filed as UNVERIFIED again.
   still open — the acceptance
   covers the Step 4 video/audio-in-Chrome path only. Row-by-row evidence:
   [`status-ledger.md`](status-ledger.md) §"Step 4 manual re-test acceptance".
-- **Known audio limit (backlog, not a defect): a low-level microphone hiss at
+- **The native Windows audio round was accepted on `1b762cc` (2026-11-27).** The
+  operator ran an 8-minute native meeting (`ZR_PUBLISH=mic`, `ZR_CAMERA=real`,
+  Chrome's camera and microphone blocked so the native client owns them): the
+  `be37b58` "xè xè" buzz is **gone at 0–80 % volume**, the real MF webcam plus the
+  `q` <-> `h` simulcast switch ran clean (`lost=0`, `retries=0`), and a 4-tap
+  `capture_diag` ear check — the tool's four raw f32 stage taps, each wrapped to
+  WAV for playback — shows the residual static only in the **first ~1 s** of each
+  capture (the mic-open/AGC transient), clean afterwards in all four stages.
+  Row-by-row evidence: [`status-ledger.md`](status-ledger.md) §"Windows-native
+  audio acceptance on `1b762cc`". The A3 busy-camera banner was **not**
+  re-triggered (row 4c stays the operator's external-app test); rows 9–11 (echo),
+  15–20 (Windows UI/IME/installer) and 21–24 (screen share) stay open.
+- **Known audio limit (Track 1, not a defect): a low-level microphone hiss at
   90–100 % headphone volume.** At high output volume the unprocessed microphone
-  noise floor is audible ("xì xì", continuous, *not* the popping Step 4 fixed):
-  the client ships **no noise suppression and no noise gate**. Tracked as
-  post-Windows-bring-up audio polish in
+  noise floor is audible ("xì xì", continuous, *not* the popping Step 4 fixed and
+  *not* the buzz the MMCSS change removed): the client ships **no noise
+  suppression and no noise gate**. Tracked as audio DSP in
+  [`feature-roadmap.md`](feature-roadmap.md) Track 1 and
   [`status-ledger.md`](status-ledger.md) §"Post-bring-up audio-polish backlog".
   It is not a row here — nothing on this list asks you to re-find it.
