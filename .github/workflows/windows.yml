@@ -3,8 +3,11 @@
 # history (commit 10011de) and on origin/main, so the earlier "not pushed"
 # wording was wrong; what is true is that it has no push/PR trigger, so it
 # cannot run on its own or spend minutes - and it has never been dispatched, so
-# no MSVC build has run: nothing here is evidence the Windows build compiles or
-# passes; it is a prepared workflow, not a result.
+# this workflow has never produced a build: nothing here is evidence the Windows
+# build compiles or passes; it is a prepared workflow, not a result. (A *local*
+# MSVC build and run did happen on 2026-11-26 - docs/perf/raw/windows-native-2026-11-26.txt
+# - so the value of dispatching this is a clean runner and its headless tests,
+# not first contact with MSVC.)
 #
 # The operator's M2 item C.4: a GitHub-hosted `windows-latest` runner built to
 # compile and headless-test the desktop crates, so the `cfg(windows)` paths
@@ -18,7 +21,8 @@
 # secrets, every third-party action pinned to a commit SHA (only
 # actions/checkout), `concurrency` with cancel-in-progress, and timeouts.
 #
-# Minutes, ESTIMATED - no Windows venue has run this, so it is an estimate, not
+# Minutes, ESTIMATED - this workflow has never been dispatched, so it is an
+# estimate, not
 # a measurement: a cold `windows-latest` build of the iced/wgpu tree is the long
 # pole, and `cargo check` then `cargo test` share the job's `target/` cache, so
 # the job is roughly 20-30 runner-minutes cold and ~8 warm. The step and job

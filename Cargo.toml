@@ -109,6 +109,12 @@ unicode-segmentation = "1"
 sha2 = "0.10"
 # Constant-time comparison for participant token digests (zoom-domain).
 subtle = "2"
+# The Windows console control handler `zoom-client-media::record` installs so a
+# Ctrl-C / console close runs the same bounded shutdown the unix self-pipe guard
+# does (`SetConsoleCtrlHandler`). Windows-only and a Windows-target dependency;
+# bindings only, no C. `str0m`'s `wincrypto` already pulls a copy in, so this
+# adds no new crate to the Windows lock.
+windows-sys = "0.61"
 
 [profile.release]
 lto = "thin"

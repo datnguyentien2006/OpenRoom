@@ -312,7 +312,9 @@ impl Subscriber {
                         contents,
                     },
                 );
-                if self.rtc.handle_input(input).is_err() {
+                if let Err(e) = self.rtc.handle_input(input)
+                    && !crate::is_per_packet_error(&e)
+                {
                     return self.ended(events);
                 }
             }

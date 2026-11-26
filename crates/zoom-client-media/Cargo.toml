@@ -70,6 +70,22 @@ windows = { version = "0.62", optional = true, features = [
     "Win32_Media_MediaFoundation",
     "Win32_System_Com",
 ] }
+# The `#[implement]` callback in `src/camera_mf.rs` expands to absolute
+# `::windows_core::...` paths, so the crate that declares the callback must name
+# `windows-core` as a *direct* dependency: the umbrella `windows` crate
+# re-exports it as `windows::core`, but a leading-`::` path only resolves against
+# the crate's own extern prelude. Same version as `windows`, so it is one crate
+# instance, not a second copy.
+windows-core = { version = "0.62", optional = true }
+# The console control handler `src/record.rs` installs, so a Ctrl-C or console
+# close reaches `finish_on_exit` the way the unix self-pipe guard does. Bindings
+# only, no C and no system package; Windows target only, and already in the lock
+# through `str0m`'s `wincrypto`. Not gated on a feature: a console-close must run
+# the bounded shutdown in any Windows build, camera or not.
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_System_Console",
+] }
 
 [features]
 # The cpal device backend. Off by default because on Linux it needs
@@ -91,7 +107,7 @@ camera-v4l = ["dep:libc"]
 # Rust projection of the SDK headers rather than a binding generator, so it
 # needs no `libclang` and no system package — the same "nothing to install"
 # property `camera-v4l` has. Media Foundation is part of Windows.
-camera-mf = ["dep:windows"]
+camera-mf = ["dep:windows", "dep:windows-core"]
 
 [[example]]
 # The M2 item 2 device drill. It is the only thing in the crate that needs the

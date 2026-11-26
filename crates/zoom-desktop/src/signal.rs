@@ -10,9 +10,10 @@
 //! ending — a terminal Ctrl-C, whose default action would otherwise kill the
 //! process with the device still open and the media thread's tail unrun.
 //!
-//! The signal itself is handled in `zoom-client-media::record`'s self-pipe guard
-//! (the write to a pipe is the one piece of work that is async-signal-safe); this
-//! module registers the action that guard runs — stop the media thread and wait,
+//! The interruption itself is handled in `zoom-client-media::record`'s guard
+//! (on unix a self-pipe, whose write is the one piece of work that is
+//! async-signal-safe; on Windows a console control handler); this module
+//! registers the action that guard runs — stop the media thread and wait,
 //! bounded, for the camera to close — and exposes the same action to the
 //! window-close path, which reaches it through
 //! [`app::Message::CloseRequested`](crate::app::Message::CloseRequested).
@@ -60,11 +61,12 @@ pub fn stop_meeting() {
 
 /// Arm the process-wide exit guard and register this module's stop action.
 ///
-/// Called once at startup. The guard is `zoom-client-media`'s self-pipe
-/// SIGINT/SIGTERM handler; on a signal it runs the registered action and exits
-/// 130, so a Ctrl-C in a meeting closes the camera the same way a leave does. On
-/// non-unix builds the guard has no signal to catch and the window close is the
-/// only abrupt path.
+/// Called once at startup. The guard is `zoom-client-media`'s process
+/// interruption hook — a self-pipe SIGINT/SIGTERM handler on unix, a
+/// `SetConsoleCtrlHandler` on Windows — which on an interrupt runs the
+/// registered action and exits 130, so a Ctrl-C in a meeting closes the camera
+/// the same way a leave does. The window close is a third path to the same
+/// action, independent of the platform.
 pub fn install_exit_guard() {
     zoom_client_media::record::set_exit_action(Box::new(stop_meeting));
     zoom_client_media::record::arm_signal_guard();

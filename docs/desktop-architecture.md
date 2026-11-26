@@ -87,10 +87,16 @@ thread-scoped input, `pressure` is 0, all 20 tiles are `Full`, decode runs at
 28 fps/slot with **zero** errors, and the pipeline costs 0.26 of its 1.0-core
 budget. See
 [Where the CPU goes](perf/desktop-budgets.md#where-the-cpu-goes-the-process-split-by-thread).
-**Not started:** the Windows halves — a WASAPI audio backend (the device is
-cpal's ALSA host, so the Windows build has no audio output yet) and the Media
-Foundation adapters — plus a hardware decode path, which this host cannot
-supply: it has no `/dev/dri` render node for VA-API, so `hardware_share` is 0.0
+**Carried out 2026-11-26:** the Windows halves now build and ran on this host's
+native MSVC venue. The WASAPI audio backend opened the machine's real devices
+(`48000 Hz, 2 ch, F32`), played a tone with 0 underruns and read the microphone,
+and the Media Foundation camera adapter opened this host's camera through its
+asynchronous reader ([receipt](perf/raw/windows-native-2026-11-26.txt)). What is
+still **not done**: no meeting was joined (the in-meeting path stays
+`desktop-manual-checklist.md` rows 12–13 and 15–20 — row 14's device path did
+run), and a hardware decode path, which
+this host cannot supply: it has no `/dev/dri` render node for VA-API, so
+`hardware_share` is 0.0
 for lack of a device. Hardware *rendering* is
 no longer on this list: Mesa's D3D12 driver reaches the WSLg UHD through a window
 under `GALLIUM_DRIVER=d3d12` (the default Vulkan path is lavapipe, which is why

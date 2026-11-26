@@ -78,9 +78,11 @@ Reconstructed from the tree and this pass's commits on 2026-11-25. Step 4 is
 the acceptance on top of it. Encoder: the same **OpenH264** the decoder already
 uses (`openh264` 0.9, OpenH264 2.6.0 source, **BSD-2-Clause**, built by
 `openh264-sys2` with `cc`; already recorded in `docs/desktop-rust-inventory.md`
-lines 53/108). **No new crate and no new `unsafe`** — `encode.rs`/`scale.rs`/
-`governor.rs`/`simulcast.rs`/`video.rs` are safe Rust; the `unsafe` inventory
-stays 44 / 4 files.
+lines 53/108). **No new crate and no new `unsafe`** in that pass —
+`encode.rs`/`scale.rs`/`governor.rs`/`simulcast.rs`/`video.rs` are safe Rust. The
+inventory **now stands at 58 / 7 files** (`docs/rust-inventory.md` §4): the
+2026-11-26 cross-platform work (the unix self-pipe / Windows console interruption
+guards and the asynchronous MF reader) added `unsafe` blocks.
 
 | # | Item | Status | Evidence | Commit |
 |---|---|---|---|---|
@@ -89,7 +91,7 @@ stays 44 / 4 files.
 | S4c | Encode-cost governor: measure per-frame encode cost vs the frame budget; step down gracefully under overload (shed `h`, then halve the rate, keeping `q` and audio) and recover with hysteresis; deterministic tests prove overload → step-down → recovery with no oscillation | done | `crates/zoom-client-media/src/governor.rs` — `EncodeGovernor`, water marks 0.75/0.35, `DEMOTE_AFTER` 8 / `PROMOTE_AFTER` 45; tests `sustained_overrun_sheds_the_high_layer_and_keeps_the_low_at_full_rate`, `continued_overrun_halves_the_frame_rate_but_never_silences_the_low_layer`, `headroom_restores_the_layers_with_a_longer_hysteresis_than_the_step_down`, `a_load_between_the_water_marks_does_not_oscillate`, `a_single_slow_frame_does_not_move_the_decision` | 8c31b4a |
 | S4d | End-to-end `-Native` with real Chrome (NAT): Chrome decodes the native video (real geometry, non-black); `h`<->`q` switch + PLI keyframe recovery end-to-end; camera-off stops video while audio stays live (`rtp_dropped`/`capture_overrun` 0) and on resumes; **at least one negative control** proving the spec fails when video RTP or PLI handling is disabled | done | `web/e2e/native-publish.spec.ts` three new cases (`a real Chrome decodes the native client's published video...`, `the host's layer switch moves Chrome between q and h, on a keyframe`, `camera off stops the video while the audio keeps flowing, and on resumes it`); negative controls `ZR_VIDEO=off` + `ZR_NATIVE_VIDEO_NEGATIVE=1` (no frames, no picture) and `ZR_PLI=off` (mask fills, no IDR). Media-level half with no browser: `crates/zoom-client-media/tests/send_video.rs` against the real SFU | eed435d / 9aa0316 |
 | S4e | Perf receipts under `docs/perf/raw/`: H.264 encode ms/frame for `q`/`h`, total CPU/RSS, PLI-to-keyframe latency, and `-SendLatency` while simulcast is active proving no audio regression; encoder crate/version/licence/`unsafe` recorded | done | `docs/perf/raw/send-latency-under-video-2026-11-25T04-37-04-837Z.txt` — `q` 1.82 ms / `h` 4.13 ms vs a 33.33 ms budget, governor `full`, **2.455 cores / 224.9 MiB**, `capture_overrun`/`rtp_dropped`/`encode_errors` **0**, summed audio hops ≈ 95 ms; analysis in `docs/perf/send-latency.md` §"Under video load (Step 4)" and the raw-series index; encoder recorded in `docs/desktop-rust-inventory.md` L53/L108 | 1743a83 |
-| I3 | Windows host prep for the native port (not started): `1.100.0-x86_64-pc-windows-msvc` toolchain, VS 2022 Build Tools (VCTools), Windows SDK 10.0.26100.0 installed; a real trivial-`.exe` smoke check | done | rows 15-18 in `docs/system-changes.md`; `vcvars_rc=0`, `cl.exe` 19.44.35230, `link.exe` 14.44.35230.0, `rustc 1.100.0`, `build_rc=0`, `run_rc=0` (this pass). **No product crate was built for Windows** | this pass |
+| I3 | Windows host prep for the native port (**carried out 2026-11-26**): `1.100.0-x86_64-pc-windows-msvc` toolchain, VS 2022 Build Tools (VCTools), Windows SDK 10.0.26100.0 installed; a real trivial-`.exe` smoke check, then the product built and ran | done | rows 15-18 in `docs/system-changes.md`; `vcvars_rc=0`, `cl.exe` 19.44.35230, `link.exe` 14.44.35230.0, `rustc 1.100.0`, `build_rc=0`, `run_rc=0` (the prep pass). The product followed: `zoom-desktop.exe` (16.0 MB, `audio-device,camera-mf`) built, answered `--version`, and the `audio_device`/`camera_probe` examples opened this host's real WASAPI devices and camera — receipt `docs/perf/raw/windows-native-2026-11-26.txt` | this pass |
 
 **Counts: 6 rows — 6 done, 0 partial, 0 not done.** Open P0/P1: none.
 
@@ -115,7 +117,7 @@ shedding staying proven by the governor's own unit tests.
 
 - **Verified:** the Rust gate (542 tests per auth mode, receipt `docs/perf/gate-latest.txt`), the video encode/PLI/governor unit tests, the media wire-path suite, and the perf receipt `docs/perf/raw/send-latency-under-video-2026-11-25T04-37-04-837Z.txt` — each produced by a command run in this pass.
 - **Unverified / Mock:** the video is a **synthetic camera counter** (`ZR_CAMERA=synthetic`), not a real webcam; the CPU/RSS is the **software** H.264 encode of both layers; the microphone → WSLg and Chrome → speaker legs of the latency sum are **UNMEASURED** (not reachable from inside WSL).
-- **Not done / Blocked:** the Windows native port is **not started** (this pass installed and smoke-checked the MSVC toolchain and proved `openh264-sys2` builds for `x86_64-pc-windows-msvc` with a dependency-only probe — `docs/system-changes.md` rows 15–19, receipt `docs/perf/raw/msvc-openh264-probe-2026-11-25.txt`); no hardware encoder is built.
+- **Not done / Blocked:** no hardware encoder is built. **The Windows native port was carried out on 2026-11-26** — the MSVC toolchain that the previous pass installed and smoke-checked (`docs/system-changes.md` rows 15–19, receipt `docs/perf/raw/msvc-openh264-probe-2026-11-25.txt`) built and ran `zoom-desktop.exe`, the WASAPI `audio_device` example and the Media Foundation `camera_probe` on this host; receipt `docs/perf/raw/windows-native-2026-11-26.txt`. A joined meeting (rows 12–13 and 15–20; row 14 is verified for the device path only) and the hardware encoder remain unrun.
 
 The operator's manual check (video visible in Chrome, camera toggle, clean leave)
 was the acceptance on top, exactly as the ear round was for audio. It was
@@ -142,6 +144,25 @@ logged are recorded as items below, not folded into this step.
 |---|---|---|---|
 | AP1 | At **90–100 % headphone volume** a continuous low-level **hiss** ("xì xì") is audible — not popping. Likely the unprocessed microphone noise floor: the client has **no noise suppression and no noise gate**. | **audio polish, post-Windows-bring-up.** Not a Step 4 defect (the crackle is gone) and deliberately **not** scoped into the Windows bring-up turn, which is a port, not a DSP change. | after the native Windows port |
 | AP2 | Felt WSLg delay **0.5–0.6 s**, `aec_dev_delay_ms=705–743` (`cap 24.7 + out 680–719`), WSLg output `xruns` climbing `25 -> 40` (`resyncs=0, errors=0`). | the WSLg RDP audio bridge itself, **which the native Windows port bypasses** via WASAPI. Recorded for comparison; the native receipt is the answer. | native Windows port (this pass) |
+
+## Windows loopback SFU flake (2026-11-26) — diagnosed, one leak fixed, one wedge left
+
+While the native port was being brought up, `zoom-client-media`'s loopback SFU
+suite (`crates/zoom-client-media/tests/receive.rs`, six tests, single-threaded)
+was found to fail intermittently on native Windows under MSVC. Diagnosis receipt:
+`docs/perf/raw/windows-loopback-dtls-2026-11-26.txt`.
+
+| # | Item | Status | Evidence |
+|---|---|---|---|
+| W1 | The rate, by DTLS/SRTP provider (20 runs each, back to back on one idle host) | measured | `str0m-wincrypto` **14/20** failing runs (21 failing tests) vs `str0m-rust-crypto` **5/20** (5 tests) — so the Windows provider is worse without being the whole cause |
+| W2 | The failure mechanism | diagnosed | a captured run reaches ICE **Completed** and never DTLS-`Connected`; `str0m-wincrypto`'s handshake match has a fatal catch-all (any status but `SEC_E_OK`/`SEC_I_*` sets a **permanent** `Failed`) and its `handle_timeout` is a no-op, so the wedged handshake never retransmits or recovers |
+| W3 | The SFU media thread never exited on `MediaHandle` drop | **fixed** | the `media_loop` drain now returns on `TryRecvError::Disconnected`; the leak was a thread + `SO_REUSEADDR` socket per finished test, proven by an SFU from a finished test logging indefinitely |
+| W4 | Per-datagram error tolerance, both ends | **changed** | the SFU and the client now treat `Packet` and `Dtls` alike (`is_bad_datagram` in `crates/zoom-media/src/sfu.rs`, `is_per_packet_error` in `crates/zoom-client-media/src/lib.rs`) instead of the SFU budgeting `Packet` only and the client ending on any error (`Net` is dropped by the `DatagramRecv` conversion before `handle_input`, so it is not in either set) |
+| W5 | The DTLS wedge itself | **not fixed** | it is a `str0m-wincrypto` limitation; nothing callable from this repository can revive a `Failed` provider, so the suite **remains non-deterministic on Windows** at the W1 rate. Not a gate step: `scripts/gate.ps1` runs in WSL and the Windows runs here are manual |
+
+Not diagnosed: the **372-vs-400** byte video failure mode (a relayed keyframe
+access unit 28 bytes short of the publisher's — exactly the SPS 19 + PPS 9 the
+publisher prepends) is recorded in the receipt, not explained.
 
 ## LAN round (2026-11-23) — automated gates accepted, manual phone test not run
 
@@ -170,7 +191,7 @@ Reconstructed from the tree, `docs/` and `git log` on 2026-11-24. Same rule as
 above: **done** only when a path in this tree proves it. The three device rows are
 recorded at the priority the operator set (**P1**); each is a prerequisite of
 **Step 4** (video simulcast q/h, keyframe on PLI, the encode-cost governor), which
-is **not started** (`docs/HANDOFF.md` line 205).
+is now **closed** (`docs/m3-plan.md` §"Step 4 manual acceptance").
 
 | # | Item | Status | Evidence | Commit / priority |
 |---|---|---|---|---|
@@ -181,7 +202,7 @@ is **not started** (`docs/HANDOFF.md` line 205).
 | F5 | `rust-toolchain.toml` present, pinning the toolchain, with the rustfmt change that turned `fmt` red | done | `rust-toolchain.toml` — `channel = "1.100.0"`, `components = ["rustfmt", "clippy"]`. Its header records the cause: `gate fmt` went red on `main` when this host's WSL `stable` moved **1.99.1 (rustfmt 1.10.0) → 1.100.0 (rustfmt 1.11.0)**, whose edition-2024 style reordered imports and re-wrapped the camera supervisor; `f8af30c` re-formatted the tree | 209389f |
 | F6 | Which Opus encoder: crate, version, licence, maturity, and the independent check | done (the "SNR" half is **not** in the tree) | `opus-pure` **0.2.3**, licence **BSD-3-Clause**, pure Rust — no C, no `build.rs`, no FFI, **empty `[dependencies]`** (`docs/desktop-rust-inventory.md` lines 95, 109; `docs/adr/0025-opus-in-rust-not-libopus.md`; ADR-0030 §"Decision — audio encode"). Maturity: complete SILK/CELT/hybrid codec at every rate/frame size, pre-1.0, and its own measurement puts **decode at 0.84–1.02× libopus** (slower). Independent check: RFC 8251 vectors decode **12/12** (`docs/perf/raw/opus-conformance-2026-11-23.txt`) **and** a real Chrome (libopus) decodes the native stream in `web/e2e/native-publish.spec.ts` (the `-Native` gate) — `getStats` decoded samples/energy growing, plus Web Audio on the received PCM for the **440 Hz** tone, its level and gaps. Note: **no SNR is measured anywhere** in the repo; the frequency check is the 440 Hz tone | 3549958 (conformance) / d729a08 (decoder) |
 | F7 | (i) Camera-off releases the device | done | **App-wired at `cf5058a`.** `crates/zoom-desktop/src/camera.rs` owns one `CameraSupervisor` on the media thread; the dock's camera control flips an atomic (`Camera::set_enabled`) and a read is an atomic load (`Camera::state`), so no device is ever pulled on the UI thread. Off transitions the supervisor to `CameraState::Off` and drops the capture object (fd/handle closed); on opens a fresh one. The supervisor is built with the meeting's initial state *before* its worker starts, so a camera-off meeting never opens the device at all. Source policy: the machine's own backend (`camera-v4l`/`camera-mf`), a synthetic frame counter for a headless host, or `ZR_CAMERA=fault:once\|always\|flap`. Test `camera_off_releases_the_device_and_on_opens_a_fresh_one` (`camera.rs`), plus `the_env_selects_the_source_and_a_typo_falls_back_to_the_default` and `no_source_off_build_means_no_camera_supervisor` | cf5058a |
-| F8 | (ii) The capture thread's watchdog, with bounded shutdown | done | **App-wired at `cf5058a`.** `CameraSupervisor::shutdown_timeout` runs on meeting leave, on window close (the app now handles the close request itself) and on Ctrl-C through the media crate's self-pipe signal guard (`crates/zoom-desktop/src/signal.rs` `install_exit_guard`), so a hung `frame()` pull is *detached* and reported `Shutdown::TimedOut` rather than freezing the UI or holding process exit past the bound. Test `a_hung_pull_shuts_down_within_the_bound_and_says_so` (`camera.rs`). **Stated plainly:** a `frame()` that never returns can still not be *force-closed* at the OS layer — the bounded shutdown detaches the worker and reports the timeout; the Windows async `ReadSample` force-cancel is the remaining **Step 4** refinement | cf5058a |
+| F8 | (ii) The capture thread's watchdog, with bounded shutdown | done | **App-wired at `cf5058a`.** `CameraSupervisor::shutdown_timeout` runs on meeting leave, on window close (the app now handles the close request itself) and on Ctrl-C through the media crate's self-pipe signal guard (`crates/zoom-desktop/src/signal.rs` `install_exit_guard`), so a hung `frame()` pull is *detached* and reported `Shutdown::TimedOut` rather than freezing the UI or holding process exit past the bound. Test `a_hung_pull_shuts_down_within_the_bound_and_says_so` (`camera.rs`). **Stated plainly:** a `frame()` that never returns can still not be *force-closed* at the OS layer — the bounded shutdown detaches the worker and reports the timeout; the Windows async `ReadSample` force-cancel is implemented in this pass (the reader is asynchronous, so a pull never blocks and dropping it cancels the request) — built and run under MSVC against this host's camera (`docs/perf/raw/windows-native-2026-11-26.txt`, `camera_probe`); a meeting and a moving scene remain unrun | cf5058a |
 | F9 | (iii) The `Running → Lost → Retrying → Running` capture supervisor with fault injection | done | **App-wired at `cf5058a`.** State transitions (`Opening`/`Running`/`Lost`/`Retrying`/`Off`) are surfaced **once per change** — a dock control and a status line driven from the supervisor's own state, and one log line carrying its counters (never a line per tick, `a_transition_is_reported_once_not_every_tick`). Faults are injectable on the shipped binary via `ZR_CAMERA=fault:once\|always\|flap`; tests inside `zoom-desktop` cover transient recovery (`a_transient_error_is_recovered_from`), persistent failure with bounded backoff and no spin (`a_persistent_failure_backs_off_without_spinning`), and a flapping device (`a_flapping_device_is_reported_and_recovers`); `uitest::the_dock_shows_the_camera_the_supervisor_reports` renders all three dock states | cf5058a |
 
 **Counts: 9 rows — 9 done, 0 partial, 0 not done.**
@@ -272,9 +293,9 @@ cleared by the operator on 2026-11-24.
 | # | Item | Status | Evidence | Commit / priority |
 |---|---|---|---|---|
 | G1 | The Step 0 clean-state table | done (1 open operator row, above) | this section | this pass |
-| G2 | `unsafe` inventory | done | `docs/rust-inventory.md` §4 — **44 occurrences / 4 files** (camera_mf 27, camera_v4l 9, device 4, record 4), each shape with its stated invariant; re-counted, matches | historic |
+| G2 | `unsafe` inventory | done | `docs/rust-inventory.md` §4 — **58 occurrences / 7 files** (camera_mf 30, record 11, camera_v4l 9, device 4, record_sigint 2, plus one prose use each in `zoom-desktop/camera.rs` and `camera_supervisor.rs`), each shape with its stated invariant; re-counted, matches | historic |
 | G3 | `v4l2` `compile_error!` on unmeasured architectures | done | `crates/zoom-client-media/src/lib.rs` 88–102 — the module is `cfg(target_os="linux", target_arch="x86_64")`; any other arch or a non-Linux target with `feature="camera-v4l"` is a `compile_error!` naming the header to measure | 209389f |
-| G4 | `windows.yml` wording (no MSVC claim) | done | `.github/workflows/windows.yml` header: prepared, `workflow_dispatch`-only, **no MSVC build has ever run** | 31c2285 |
+| G4 | `windows.yml` wording (no MSVC claim) | done | `.github/workflows/windows.yml` header: prepared, `workflow_dispatch`-only, **never dispatched, so this workflow has never produced a build** (a *local* MSVC build and run happened 2026-11-26 — `docs/perf/raw/windows-native-2026-11-26.txt`, so the header now says the workflow's value is a clean runner, not first contact) | 31c2285 |
 | G5 | ADR-0030 sections | done | `docs/adr/0030-m3-codecs-and-send-path-budget.md` §"Decision — echo cancellation" acknowledges the held-out set, names the `NoCanceller` default, and words NSLMS as opt-in | 31c2285 |
 | G6 | UTF-8 normalisation of `web/e2e/moderation.spec.ts` comments | done | the file decodes as strict UTF-8; its only non-ASCII is `U+2014`/`U+2026` (em-dash/ellipsis), no mojibake. Four older e2e files (`helpers.ts`, `audio.spec.ts`, `ridswitch.spec.ts`, `room.spec.ts`) still hold `U+00E2`-style mojibake in comments; **not touched** — the standing rule keeps the web client's gates untouched beyond what is logged — **P2** | this pass |
 

@@ -1,8 +1,9 @@
 # ADR-0023 — A native desktop client: iced, layered, no web runtime
 
-**Status:** accepted (2026-11-20), **amended 2026-11-21** — the Windows
-cross-check now compiles for `x86_64-pc-windows-gnu`, so the "cannot be built"
-limitation below is narrowed to "cannot be *run*" (see the amendment).
+**Status:** accepted (2026-11-20), **amended 2026-11-21 and 2026-11-26** — the
+Windows cross-check compiles for `x86_64-pc-windows-gnu`, and on 2026-11-26 a
+native MSVC venue *built and ran* the desktop binary and the media probes, so
+the "cannot be run" limitation below is itself narrowed (see the amendments).
 **Decision owner:** operator (binding instruction, 2026-11-20)
 **Supersedes:** nothing. **Amends:** [0013](0013-ui-shell-typescript-native-dom.md) —
 the web shell stays, for QR and phone guests; this ADR adds a second client.
@@ -130,9 +131,37 @@ str0m's provider per platform — `openssl` on unix, unchanged, and the
 Windows-native **`wincrypto`** (CNG) on Windows — so a Windows build needs no
 OpenSSL headers or DLL.
 
-What the amendment does **not** claim: a Windows build has still never *run*.
-`cargo check` buys compile-correctness of the `cfg(windows)` paths, nothing
-about a window opening or audio playing, and the Application Control block above
-still stands for executing a Windows binary in this venue. The per-platform
-provider is confirmed for real at M5's MSVC product build (ADR-0001), which is
-also where the Windows decode backend (Media Foundation) is chosen.
+What the 2026-11-21 amendment did **not** claim: as of that date a Windows
+build had still never *run* — that changed on 2026-11-26 (see the next
+amendment). `cargo check` buys compile-correctness of the `cfg(windows)` paths,
+nothing about a window opening or audio playing, and the Application Control
+block above still stands for executing a Windows binary in this venue. The
+per-platform provider is `wincrypto` on Windows.
+
+## Amendment — the Windows build runs under native MSVC (2026-11-26)
+
+The limitation the 2026-11-21 amendment left standing — "a Windows build has
+still never *run*" — no longer holds. A native MSVC venue (the Build Tools and
+SDK of `docs/system-changes.md` rows 15–18, driven through `vcvars64`) built and
+**executed** Windows binaries of this repository for the first time:
+
+- `zoom-desktop.exe` (16.0 MB, `--features audio-device,camera-mf`) built for
+  `x86_64-pc-windows-msvc` and answered `--version` with the
+  `[audio: audio-device]` tag, so the binary that ran carried the real WASAPI
+  path (`perf/raw/windows-native-2026-11-26.txt`);
+- the `audio_device` example opened this host's own WASAPI output and input
+  (`48000 Hz, 2 ch, F32`), played a tone with **0 underruns / 0 stalls** and read
+  the microphone;
+- the Media Foundation `camera_probe` opened **this host's camera** through the
+  now-**asynchronous** `ReadSample` reader — `YUY2` negotiated at every size,
+  samples delivered and converted.
+
+What this does **not** claim: no meeting was joined (the grid, renderer and
+in-meeting audio path stay `desktop-manual-checklist.md` rows 12–13 and 15–20 —
+row 14, the WASAPI device path, did run); no camera
+frame was checked against a known scene, and the host's device is slow (~8 fps)
+and chosen `YUY2`, so the **NV12** path never ran; and the Application Control
+block still applies to a *bare* PowerShell build script, which is why every
+command goes through `vcvars64`. `windows.yml` is still dispatch-only and has
+never run. The per-platform provider is `wincrypto` on Windows (the amendment
+above), and this is the first real confirmation of a Windows build end to end.

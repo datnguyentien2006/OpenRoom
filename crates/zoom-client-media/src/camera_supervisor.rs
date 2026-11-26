@@ -2,12 +2,13 @@
 //! a bounded shutdown.
 //!
 //! [`Capture`](crate::capture::Capture) is a *pull* seam: whoever calls it
-//! blocks the calling thread for as long as the device takes to answer. On a
-//! healthy device that is one frame interval; on a stalled one it is forever —
-//! the Windows adapter's `ReadSample` is synchronous, so a stalled camera hangs
-//! the call. The meeting's UI thread, its encoder and its shutdown must not be
-//! the ones to find that out, so nothing above this module pulls a device
-//! directly: it asks the supervisor for the latest frame and the current state.
+//! takes as long as the device takes to answer. The real backends are quick —
+//! v4l2 polls non-blocking and the Media Foundation adapter requests samples
+//! asynchronously, so a stalled camera leaves the slot empty instead of hanging
+//! the call — but the trait cannot *promise* that, and a bad source can still
+//! block. The meeting's UI thread, its encoder and its shutdown must not be the
+//! ones to find that out, so nothing above this module pulls a device directly:
+//! it asks the supervisor for the latest frame and the current state.
 //!
 //! Three problems this module exists to solve, each with a test that injects the
 //! fault rather than waiting for a real camera to misbehave:
@@ -32,9 +33,10 @@
 //! through this trait: `frame` takes `&mut self`, so while the pull is in flight
 //! no other thread can reach the object at all. The supervisor therefore bounds
 //! *its own* wait and reports [`Shutdown::TimedOut`]; the worker drops the device
-//! the moment the blocking call returns. Real device code stays thin: the fix for
-//! the Windows adapter's synchronous `ReadSample` is its async form (Step 4, when
-//! the camera is wired to a tile), not a larger supervisor.
+//! the moment the blocking call returns. Real device code stays thin: the Media
+//! Foundation adapter's asynchronous `ReadSample` never blocks a pull, so this
+//! bound is a safety net for a bad source rather than the path a real camera
+//! takes.
 
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};

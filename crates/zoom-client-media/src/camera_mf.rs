@@ -16,44 +16,58 @@
 //! the frame size can be requested and the pixel format converted by MF rather
 //! than by a device-specific path.
 //!
-//! # UNVERIFIED
+//! # `ReadSample` is asynchronous, so a pull never blocks
 //!
-//! There is no Windows venue in this project (`docs/desktop-rust-inventory.md`,
-//! ADR-0023): no `cfg(windows)` binary has ever *executed* here. This file is
-//! `cargo check --target x86_64-pc-windows-gnu`-ed from WSL. Compiling it against
-//! real MSVC and the real SDK headers is **prepared** — the `camera-mf` step in
-//! `.github/workflows/windows.yml` enables this feature, which no other step
-//! does — but that workflow is **dispatch-only and has never run**, so this
-//! adapter has **not** met MSVC. Do not claim otherwise until a run exists (how
-//! to read that run is in `docs/desktop-manual-checklist.md` §4). Opening a real
-//! device is a manual step on the operator's list; the frame-size and stride
-//! assumptions in particular are unproven against hardware.
+//! The reader is created with `MF_SOURCE_READER_ASYNC_CALLBACK`, so
+//! `ReadSample` returns at once and the framed data arrives through
+//! `IMFSourceReaderCallback::OnReadSample` on a thread MF owns. The callback
+//! converts the sample to a [`YuvFrame`] — the conversion runs where the sample
+//! is valid — and leaves it in a slot that [`Capture::frame`] drains without
+//! taking a lock while the device is stalled. One `ReadSample` request is kept
+//! outstanding; the pull re-arms it after taking a frame.
 //!
-//! # A known limit in this first version: `ReadSample` is synchronous
+//! The point is the failure mode: on a stalled camera the synchronous form
+//! blocked every pull for as long as the device hung. Here a stalled device
+//! simply never fills the slot, so [`Capture::frame`] returns `None` and the
+//! supervisor's bounded shutdown is a formality — it can drop the reader, and
+//! MF cancels the outstanding request. No thread is left in a blocking call
+//! that only ends when the device does. The one thing the callback cannot do is
+//! reach back into the reader: it holds only the slot, never the reader, so
+//! there is no reference cycle and no MF interface on a second thread.
 //!
-//! With no `IMFSourceReaderCallback` the reader blocks until the next sample
-//! arrives — a frame interval on a healthy device, indefinitely on a stalled
-//! one. That is longer than [`Capture`] prefers, so this adapter must not be
-//! pulled straight from the render thread; the async form of `ReadSample` is
-//! the fix when the camera is wired to the tile, and it is not attempted here
-//! because none of it can be executed on this host.
+//! # Partly verified on this host's device
+//!
+//! There is no Windows venue in CI (`docs/desktop-rust-inventory.md`, ADR-0023).
+//! The native bring-up (2026-11-26) built and ran this on real MSVC and the real
+//! SDK headers, and `camera_probe` opened **this host's camera** through the
+//! asynchronous reader: `YUY2` was negotiated at every size and samples were
+//! delivered and converted (receipt:
+//! `docs/perf/raw/windows-native-2026-11-26.txt`). What is still unproven is the
+//! rest of what a camera has to do: the device is slow (~8 fps) and its picture
+//! is a near-flat gray, so a moving, textured scene, the **NV12** path (this
+//! device chose `YUY2`, so the stride assumption never ran) and unplug/replug
+//! have not been exercised. `.github/workflows/windows.yml` remains dispatch-only
+//! and has never run.
 
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use windows::Win32::Media::MediaFoundation::{
-    IMFActivate, IMFAttributes, IMFMediaSource, IMFSample, IMFSourceReader,
-    MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID,
-    MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING,
-    MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_SOURCE_READERF_ENDOFSTREAM, MF_VERSION,
-    MFCreateAttributes, MFCreateMediaType, MFCreateSourceReaderFromMediaSource,
-    MFEnumDeviceSources, MFMediaType_Video, MFShutdown, MFStartup, MFVideoFormat_NV12,
-    MFVideoFormat_YUY2,
+    IMFActivate, IMFAttributes, IMFMediaEvent, IMFMediaSource, IMFSample, IMFSourceReader,
+    IMFSourceReaderCallback, IMFSourceReaderCallback_Impl, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE,
+    MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID, MF_E_NOTACCEPTING, MF_MT_FRAME_SIZE,
+    MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_SOURCE_READER_ASYNC_CALLBACK,
+    MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, MF_SOURCE_READER_FIRST_VIDEO_STREAM,
+    MF_SOURCE_READERF_ENDOFSTREAM, MF_VERSION, MFCreateAttributes, MFCreateMediaType,
+    MFCreateSourceReaderFromMediaSource, MFEnumDeviceSources, MFMediaType_Video, MFShutdown,
+    MFStartup, MFVideoFormat_NV12, MFVideoFormat_YUY2,
 };
 use windows::Win32::System::Com::{
     COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
 };
-use windows::core::{HRESULT, Result as WinResult};
+use windows::core::{HRESULT, Ref, Result as WinResult, implement};
 
 use crate::camera::{nv12_to_i420, packed_yuyv_to_i420};
 use crate::capture::{Capture, Switchable};
@@ -147,16 +161,162 @@ enum MfFormat {
     Nv12,
 }
 
-/// A Windows camera, open and producing frames.
-pub struct MfCamera {
-    reader: IMFSourceReader,
+/// The negotiated geometry, copied into the callback once at open and read when
+/// a sample is converted.
+#[derive(Clone, Copy, Debug)]
+struct Geometry {
     width: u32,
     height: u32,
     format: MfFormat,
+}
+
+/// What the callback fills and the pull drains.
+///
+/// Shared across two threads — MF's callback thread and the camera's own — so it
+/// holds plain Rust, never a COM interface: `YuvFrame` is `Send`, and the
+/// `IMFSourceReader`/`IMFSample` types are `!Send` and stay where they are. The
+/// sample is converted to a frame on the callback thread, before the callback
+/// returns and the sample becomes invalid.
+struct Shared {
+    /// The newest converted frame, taken by the next pull.
+    frame: Mutex<Option<YuvFrame>>,
+    /// The size and format the reader settled on, published before the first
+    /// `ReadSample` and read by every callback after it.
+    geometry: Mutex<Option<Geometry>>,
+    /// True while one `ReadSample` request is outstanding. MF answers exactly
+    /// one callback per request, and a second request while one is pending is
+    /// rejected, so the pull and the open share this flag.
+    pending: AtomicBool,
+    /// True from the moment a flush is asked for until MF's `OnFlush` answers
+    /// it. A flush is asynchronous — it cancels the outstanding request and
+    /// refuses a new `ReadSample` with `MF_E_NOTACCEPTING` until `OnFlush`
+    /// lands — so the pull must not arm one while this is set, or a late
+    /// `OnFlush` would clear `pending` out from under the new request.
+    flush_pending: AtomicBool,
+    /// Set by the callback when the device reports an error or end of stream.
+    /// The next pull closes rather than reporting a frame forever.
+    failed: AtomicBool,
+}
+
+impl Shared {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            frame: Mutex::new(None),
+            geometry: Mutex::new(None),
+            pending: AtomicBool::new(false),
+            flush_pending: AtomicBool::new(false),
+            failed: AtomicBool::new(false),
+        })
+    }
+
+    /// Convert a delivered sample and leave it as the newest frame.
+    ///
+    /// Runs on MF's callback thread while the sample is still valid. A short or
+    /// locked buffer is a dropped frame, not a failure; the next request will
+    /// bring another.
+    fn publish(&self, sample: &IMFSample) {
+        let geometry = *self.geometry.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(geometry) = geometry else { return };
+
+        let Ok(buffer) = (unsafe { sample.ConvertToContiguousBuffer() }) else {
+            return;
+        };
+        let mut ptr: *mut u8 = std::ptr::null_mut();
+        let mut max_len: u32 = 0;
+        let mut cur_len: u32 = 0;
+        if unsafe { buffer.Lock(&mut ptr, Some(&mut max_len), Some(&mut cur_len)) }.is_err() {
+            return;
+        }
+        let frame = if ptr.is_null() {
+            None
+        } else {
+            // SAFETY: `Lock` filled `ptr` with the buffer's own bytes and
+            // `cur_len` with how many are valid; the converters copy out of the
+            // slice before the unlock below, so it never outlives the lock.
+            let bytes = unsafe { std::slice::from_raw_parts(ptr, cur_len as usize) };
+            match geometry.format {
+                MfFormat::Yuy2 => packed_yuyv_to_i420(bytes, geometry.width, geometry.height),
+                // MF's NV12 buffer is tightly packed for the negotiated size, so
+                // the luma stride is the width. Unproven on hardware.
+                MfFormat::Nv12 => {
+                    nv12_to_i420(bytes, geometry.width, geometry.height, geometry.width)
+                }
+            }
+        };
+        unsafe {
+            let _ = buffer.Unlock();
+        }
+        if let Some(frame) = frame {
+            *self.frame.lock().unwrap_or_else(|e| e.into_inner()) = Some(frame);
+        }
+    }
+}
+
+/// The `IMFSourceReaderCallback` that delivers samples.
+///
+/// MF holds one of these for as long as the reader lives and calls it on a
+/// thread it owns. It holds only [`Shared`] — never the reader — so there is no
+/// reference cycle, and because nothing here is a COM interface it can live
+/// behind an `Arc` without an `unsafe impl Send`.
+#[implement(IMFSourceReaderCallback)]
+struct SampleSink {
+    shared: Arc<Shared>,
+}
+
+impl IMFSourceReaderCallback_Impl for SampleSink_Impl {
+    fn OnReadSample(
+        &self,
+        hrstatus: HRESULT,
+        _stream: u32,
+        flags: u32,
+        _timestamp: i64,
+        sample: Ref<IMFSample>,
+    ) -> WinResult<()> {
+        // A completion that lands while a flush is in flight answers a request
+        // the flush has cancelled (or one racing it): it must not touch the
+        // handshake — `OnFlush` owns clearing `pending` — and a cancelled
+        // request's status is not a device failure.
+        if self.shared.flush_pending.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        // The request is answered, so the next pull may arm another one.
+        self.shared.pending.store(false, Ordering::Release);
+        if hrstatus.is_err() || flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
+            self.shared.failed.store(true, Ordering::Release);
+            return Ok(());
+        }
+        // The asynchronous callback also fires for a stream tick, whose sample
+        // is null: nothing new this time, and not a failure.
+        if let Some(sample) = sample.cloned() {
+            self.shared.publish(&sample);
+        }
+        Ok(())
+    }
+
+    fn OnFlush(&self, _stream: u32) -> WinResult<()> {
+        // A flush answers the outstanding request by discarding it. Drop the
+        // frame first, then clear the request flag, then the flush marker last:
+        // a pull that reads `flush_pending == false` is guaranteed to also see
+        // `pending == false` and an empty slot, so it can arm the next request
+        // without the flush clearing state out from under it.
+        *self.shared.frame.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.shared.pending.store(false, Ordering::Release);
+        self.shared.flush_pending.store(false, Ordering::Release);
+        Ok(())
+    }
+
+    fn OnEvent(&self, _stream: u32, _event: Ref<IMFMediaEvent>) -> WinResult<()> {
+        Ok(())
+    }
+}
+
+/// A Windows camera, open and producing frames.
+pub struct MfCamera {
+    reader: IMFSourceReader,
+    shared: Arc<Shared>,
+    width: u32,
+    height: u32,
     open: bool,
-    /// The timestamp of the last frame handed out, so a repeated read is not a
-    /// repeated frame.
-    last_ts: Option<i64>,
     /// Declared after `reader`: drop order is declaration order, so the reader
     /// releases its MF objects before the session shuts the platform down.
     _mf: MfSession,
@@ -197,8 +357,20 @@ impl MfCamera {
         // Activate the device into a media source, then wrap it in a reader.
         let source: IMFMediaSource = unsafe { activate.ActivateObject()? };
 
-        let reader_attrs = unsafe { new_attributes(1)? };
-        unsafe { reader_attrs.SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1)? };
+        // The reader is asynchronous: `ReadSample` returns at once and samples
+        // arrive through `SampleSink`. The callback is handed over here, before
+        // the reader exists, which is the only time MF accepts it.
+        let shared = Shared::new();
+        let sink: IMFSourceReaderCallback = SampleSink {
+            shared: Arc::clone(&shared),
+        }
+        .into();
+
+        let reader_attrs = unsafe { new_attributes(2)? };
+        unsafe {
+            reader_attrs.SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1)?;
+            reader_attrs.SetUnknown(&MF_SOURCE_READER_ASYNC_CALLBACK, &sink)?;
+        }
 
         let reader = unsafe { MFCreateSourceReaderFromMediaSource(&source, &reader_attrs)? };
 
@@ -229,22 +401,68 @@ impl MfCamera {
         let media_type = unsafe { reader.GetCurrentMediaType(video_stream())? };
         let packed = unsafe { media_type.GetUINT64(&MF_MT_FRAME_SIZE)? };
         let (out_w, out_h) = ((packed >> 32) as u32, packed as u32);
+        let (out_w, out_h) = (out_w.max(2), out_h.max(2));
 
-        Ok(Self {
-            reader,
-            width: out_w.max(2),
-            height: out_h.max(2),
+        // Publish the geometry before arming the first read, so the first
+        // callback that lands always finds it.
+        *shared.geometry.lock().unwrap_or_else(|e| e.into_inner()) = Some(Geometry {
+            width: out_w,
+            height: out_h,
             format,
+        });
+
+        let camera = Self {
+            reader,
+            shared,
+            width: out_w,
+            height: out_h,
             open: true,
-            last_ts: None,
             _mf: mf,
             _com: com,
-        })
+        };
+        // Arm the first request. A failure here is a device that will never
+        // produce a frame, so the open fails rather than yielding an idle
+        // camera that reports `open`.
+        camera.arm()?;
+        Ok(camera)
     }
 
     /// The first camera.
     pub fn first(width: u32, height: u32) -> WinResult<Self> {
         Self::open(0, width, height)
+    }
+
+    /// Ask for the next sample unless one is already outstanding or a flush is
+    /// in flight. Never blocks.
+    ///
+    /// One request is kept in flight so a frame is waiting when the pull asks;
+    /// the caller re-arms after taking it. MF accepts only one outstanding
+    /// request, so the `pending` flag is the queue. While a flush is in flight
+    /// MF answers the outstanding request with `OnFlush` and refuses a new one
+    /// with `MF_E_NOTACCEPTING`, so a pull that lands in that window defers to
+    /// the next tick instead of mistaking the refusal for a dead device.
+    fn arm(&self) -> WinResult<()> {
+        if self.shared.flush_pending.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        if self.shared.pending.swap(true, Ordering::AcqRel) {
+            return Ok(());
+        }
+        // Asynchronous mode: the four out-parameters must be null and the sample
+        // arrives through the callback.
+        let read = unsafe {
+            self.reader
+                .ReadSample(video_stream(), 0, None, None, None, None)
+        };
+        if let Err(e) = &read {
+            self.shared.pending.store(false, Ordering::Release);
+            // A flush that started after the check above is not a device error:
+            // its `OnFlush` clears the flush marker and the next pull arms.
+            if e.code() == MF_E_NOTACCEPTING {
+                return Ok(());
+            }
+        }
+        read
     }
 }
 
@@ -260,58 +478,24 @@ impl Capture for MfCamera {
         if !self.open {
             return None;
         }
-        let mut actual: u32 = 0;
-        let mut flags: u32 = 0;
-        let mut ts: i64 = 0;
-        let mut sample: Option<IMFSample> = None;
-        let read = unsafe {
-            self.reader.ReadSample(
-                video_stream(),
-                0,
-                Some(&mut actual),
-                Some(&mut flags),
-                Some(&mut ts),
-                Some(&mut sample),
-            )
-        };
-        if read.is_err() {
-            // A device that errors is finished, not merely slow. Leaving `open`
+        if self.shared.failed.load(Ordering::Acquire) {
+            // A device that errored is finished, not merely slow. Leaving `open`
             // true would make every later pull return `None` — indistinguishable
             // from "nothing yet", which is exactly the lie the trait warns about.
             self.open = false;
             return None;
         }
-        if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
+        let frame = self
+            .shared
+            .frame
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        // Keep exactly one request in flight. If the reader refuses one while
+        // none should be outstanding, the device is gone; report the frame we
+        // have (if any) and close on the next pull.
+        if self.arm().is_err() {
             self.open = false;
-            return None;
-        }
-        // A stream tick carries no sample: it is "nothing yet", not a frame.
-        let sample = sample?;
-        if self.last_ts == Some(ts) {
-            return None;
-        }
-        self.last_ts = Some(ts);
-
-        let buffer = unsafe { sample.ConvertToContiguousBuffer().ok()? };
-        let mut ptr: *mut u8 = std::ptr::null_mut();
-        let mut max_len: u32 = 0;
-        let mut cur_len: u32 = 0;
-        unsafe {
-            buffer
-                .Lock(&mut ptr, Some(&mut max_len), Some(&mut cur_len))
-                .ok()?
-        };
-        // SAFETY: `Lock` filled `ptr` with the buffer's own bytes and `cur_len`
-        // with how many are valid; the slice does not outlive the unlock below.
-        let bytes = unsafe { std::slice::from_raw_parts(ptr, cur_len as usize) };
-        let frame = match self.format {
-            MfFormat::Yuy2 => packed_yuyv_to_i420(bytes, self.width, self.height),
-            // MF's NV12 buffer is tightly packed for the negotiated size, so
-            // the luma stride is the width. Unproven on hardware.
-            MfFormat::Nv12 => nv12_to_i420(bytes, self.width, self.height, self.width),
-        };
-        unsafe {
-            let _ = buffer.Unlock();
         }
         frame
     }
@@ -325,6 +509,18 @@ impl Capture for MfCamera {
     }
 }
 
+impl Drop for MfCamera {
+    fn drop(&mut self) {
+        // Cancel an outstanding `ReadSample` so the reader can be released at
+        // once instead of waiting on a stalled device. The callback object is
+        // released with the reader; the `Arc<Shared>` it holds outlives this
+        // object safely because the callback touches nothing else.
+        unsafe {
+            let _ = self.reader.Flush(video_stream());
+        }
+    }
+}
+
 impl Switchable for MfCamera {
     /// MF's equivalent of a camera light: deselect the stream so the reader
     /// stops producing frames, and select it again to resume.
@@ -335,8 +531,29 @@ impl Switchable for MfCamera {
         unsafe {
             let _ = self.reader.SetStreamSelection(video_stream(), enabled);
         }
-        if !enabled {
-            self.last_ts = None;
+        if enabled {
+            // The flush from a preceding switch-off may still be completing; if
+            // so `arm` defers and the first pull after `OnFlush` lands re-arms.
+            // A real refusal here is a device error, not a race, so close.
+            if self.arm().is_err() {
+                self.open = false;
+            }
+        } else {
+            // Deselecting stops new samples; flush cancels the request already
+            // in flight and drops any frame captured while on, so a paused
+            // camera hands the pull nothing. Mark the flush pending *before*
+            // asking for it, so a pull in the window cannot arm a request that
+            // the flush's `OnFlush` would then clear `pending` under.
+            self.shared.flush_pending.store(true, Ordering::Release);
+            let flushed = unsafe { self.reader.Flush(video_stream()) };
+            if flushed.is_err() {
+                // A flush that never started delivers no `OnFlush`, so the
+                // marker has to be cleared here; and a reader that refuses a
+                // flush is one the next pull should report as closed.
+                self.shared.flush_pending.store(false, Ordering::Release);
+                self.shared.failed.store(true, Ordering::Release);
+            }
+            *self.shared.frame.lock().unwrap_or_else(|e| e.into_inner()) = None;
         }
     }
 }

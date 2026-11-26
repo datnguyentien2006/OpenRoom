@@ -947,7 +947,7 @@ made the last round read as a failure of the app. Separated:
 |---|---|---|---|
 | **(a) app-side latency**, measured | `mouth_to_ear_ms` p95 from the client's own `audio path` line, with its stage breakdown (arrival delay → jitter depth → resampler → mixer → device ring) | **p95 ≤ 250 ms** | measured every run; the pipeline sits at 192–211 ms p95 |
 | **(a′) sink latency**, reported **separately** | the WSLg sink's own latency from `pactl`, sampled during the run | reported, **not summed** into (a) — it is the host's leg | 231–385 ms p50 339 with the 1.96 s default; 30–45 ms under `paplay --latency-msec=40` |
-| **(b) ear test**, native Windows audio device | a human counts aloud and hears the return | **≤ 0.5 s**, no buzz | **UNVERIFIED** — no venue on this host; the host-side residual is ~0.6–1.0 s by ear and **moves with the Pulse sink request** (1.96 s default → 40 ms drops the ear to 0.6–0.8 s), so it is not one fixed "RDP leg"; no app change moves it |
+| **(b) ear test**, native Windows audio device | a human counts aloud and hears the return | **≤ 0.5 s**, no buzz | **UNVERIFIED** — the native Windows device path now runs (`perf/raw/windows-native-2026-11-26.txt`) but no meeting/loopback ear test has been taken here; the host-side residual is ~0.6–1.0 s by ear and **moves with the Pulse sink request** (1.96 s default → 40 ms drops the ear to 0.6–0.8 s), so it is not one fixed "RDP leg"; no app change moves it |
 
 The point of the split: **(a) is ours and is a number the drill measures**; (a′)
 is the host's and is reported beside it rather than added into it; **(b) cannot

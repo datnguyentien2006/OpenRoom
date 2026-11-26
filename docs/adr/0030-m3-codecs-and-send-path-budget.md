@@ -56,14 +56,19 @@ no bundled ffmpeg.
   is either (a) link Cisco's prebuilt binary, which the grant does cover, or
   (b) take an H.264 licence. **Recorded, not resolved** — the same posture ADR-0009
   took, now with the exact reason.
-- **The Windows build** would compile the same OpenH264 source with MSVC through
-  the same crate (or, in a later round, use Media Foundation's hardware encoder).
-  Neither has a venue on this host — no `cfg(windows)` binary has ever *executed*
-  here ([ADR-0023](0023-native-desktop-client.md)) — so both are **UNVERIFIED** and
-  carry a row in [`../desktop-manual-checklist.md`](../desktop-manual-checklist.md).
+- **The Windows build** compiles the same OpenH264 source with MSVC through the
+  same crate (or, in a later round, use Media Foundation's hardware encoder). No
+  `cfg(windows)` binary had ever *executed* here when this was written
+  ([ADR-0023](0023-native-desktop-client.md)); the 2026-11-26 native bring-up gave
+  the MSVC toolchain a venue and `zoom-desktop` — which links OpenH264 — built and
+  ran ([receipt](../perf/raw/windows-native-2026-11-26.txt)). The MSVC *compile* is
+  therefore verified; an actual encode in a meeting is not, and Media Foundation's
+  hardware encoder is not built. Both carry a row in
+  [`../desktop-manual-checklist.md`](../desktop-manual-checklist.md).
 - **Alternative considered: platform hardware encoders** (VA-API on Linux, Media
   Foundation on Windows). They are the cheap path on the devices that have them,
-  but this host has neither (no `/dev/dri` render node; no Windows venue), so the
+  but this host has neither (no `/dev/dri` render node; the Windows path builds
+  software OpenH264 and no MF hardware encoder is wired), so the
   *advertised, gated* path is software OpenH264. A hardware encoder would be a new
   `EncodePath::Hardware` counter beside the software one — the shape M2 already
   uses for decode — not a change to this decision.

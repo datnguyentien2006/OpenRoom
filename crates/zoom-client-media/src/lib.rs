@@ -152,3 +152,55 @@ pub fn frame_interval(fps: Fps) -> std::time::Duration {
     debug_assert!(fps > 0, "a frame rate of zero is not a rate");
     std::time::Duration::from_nanos(1_000_000_000 / u64::from(fps.max(1)))
 }
+
+/// Whether a `str0m` error raised while feeding one received datagram describes
+/// that datagram alone rather than a dead session.
+///
+/// `Dtls` is a record it cannot decrypt and `Packet` a payload it cannot
+/// depacketize; both are properties of the single datagram. `Net` is absent on
+/// purpose: an unparseable datagram never reaches `handle_input` here - the
+/// `buf[..n].try_into()` conversion drops it first. Tolerating these bounds a
+/// peer that keeps sending junk, but it does not revive a wedged DTLS handshake:
+/// under `wincrypto` a `Failed` handshake stays failed
+/// (`docs/perf/raw/windows-loopback-dtls-2026-11-26.txt`), so the session still
+/// lingers to its own ICE grace or timeout. Unlike the SFU (`zoom_media::sfu`),
+/// the client applies no per-peer budget to these. Anything else a session can
+/// raise, and the errors from an `Input::Timeout` or from `poll_output`, are
+/// genuine session failures.
+pub(crate) fn is_per_packet_error(e: &str0m::error::RtcError) -> bool {
+    use str0m::error::RtcError;
+    matches!(e, RtcError::Packet(..) | RtcError::Dtls(..))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `is_per_packet_error` accepts the two datagram-scoped variants and rejects
+    /// session-level errors. `Net` is excluded because the `try_into` conversion
+    /// drops an unparseable datagram before `handle_input` ever sees it.
+    #[test]
+    fn a_per_packet_error_is_scoped_to_the_datagram() {
+        use str0m::error::{DtlsError, IceError, NetError, PacketError, RtcError, SctpError};
+
+        assert!(is_per_packet_error(&RtcError::Dtls(DtlsError::Io(
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "corrupt record")
+        ))));
+        assert!(is_per_packet_error(&RtcError::Packet(
+            str0m::media::Mid::from("v"),
+            str0m::media::Pt::from(96u8),
+            PacketError::ErrShortPacket,
+        )));
+
+        assert!(!is_per_packet_error(&RtcError::RemoteSdp("x".into())));
+        assert!(!is_per_packet_error(&RtcError::Ice(
+            IceError::BadCandidate("x".into())
+        )));
+        assert!(!is_per_packet_error(&RtcError::Sctp(
+            SctpError::WriteBeforeEstablished
+        )));
+        assert!(!is_per_packet_error(&RtcError::Net(NetError::Io(
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "unparseable")
+        ))));
+    }
+}
