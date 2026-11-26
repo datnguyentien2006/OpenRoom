@@ -609,6 +609,13 @@ where
     Se: SendSession + ?Sized,
     T: FnMut(bool),
 {
+    // Every wait in this loop is one `SEND_TICK` (1 ms). Windows' default timer
+    // tick is 15.6 ms, so without this a 1 ms timeout slips a full tick; `ensure`
+    // raises the process resolution once. Idempotent and a no-op off Windows.
+    // This narrows the loop's period; it is not by itself enough to hold the
+    // `a_hung_camera_pull` max-gap bound (see `crate::win_timer`).
+    crate::win_timer::ensure();
+
     // Commands are the wake-up; the timeout keeps the capture cadence even when
     // there are none.
     match commands.recv_timeout(SEND_TICK) {
@@ -1314,6 +1321,10 @@ fn run_inner(
             && let Some(state) = c.take_state_change()
         {
             let reply = camera_reply(c);
+            // The reason is `Some` while the device is failing (`Lost`,
+            // `Retrying`) and `None` once frames flow, so the transition line
+            // names the HRESULT or the loss instead of only the state.
+            let reason = c.last_error();
             tracing::info!(
                 state = ?state,
                 opens = reply.counters.opens,
@@ -1321,6 +1332,7 @@ fn run_inner(
                 lost = reply.counters.lost,
                 retries = reply.counters.retries,
                 frames = reply.counters.frames,
+                reason = reason.as_deref().unwrap_or(""),
                 "camera state changed"
             );
             let _ = events.unbounded_send(Event::Camera(reply));
@@ -1676,6 +1688,11 @@ fn log_send(path: &SendPath, sender: &AudioSender, output_delay: &AtomicU64) {
     let dev_delay_ms = path.capture_delay_us_avg() as f64 / 1000.0;
     let dev_delay_p50_ms = path.capture_delay_us_pct(0.50) as f64 / 1000.0;
     let dev_delay_p95_ms = path.capture_delay_us_pct(0.95) as f64 / 1000.0;
+    // Whether `dev_delay_ms` above is the backend's own measurement (`true`) or
+    // a period-based floor the source derived because the backend reports no
+    // capture instant (`false`). WASAPI populates none, so on Windows the number
+    // is a device period and the line must not read as measured.
+    let dev_delay_measured = path.capture_delay_is_backend();
     // F2: the device-layer delay as refreshed by `send_pass` on every tick
     // (capture callback gap + speaker buffer), beside the live estimate.
     // A silent far end is "none", not a stale number dressed as fresh.
@@ -1696,7 +1713,7 @@ fn log_send(path: &SendPath, sender: &AudioSender, output_delay: &AtomicU64) {
     tracing::info!(
         "audio send capture_hz={} capture_ch={} period_frames={} period_ms={:.1} \
 frame_samples={} frame_ms={:.1} dev_delay_ms={:.1} \
-dev_delay_p50_ms={:.1} dev_delay_p95_ms={:.1} \
+dev_delay_p50_ms={:.1} dev_delay_p95_ms={:.1} dev_delay_measured={} \
 connected={} rtp_packets={} rtp_bytes={} rtp_dropped={} rtp_dropped_preconnect={} frames={} muted={} encoded={} sent={} \
 encode_errors={} capture_overrun={} capture_queue_ms_avg={:.1} capture_queue_ms_max={} \
 frame_age_ms_avg={:.1} frame_age_ms_max={:.1} encode_us_avg={:.1} \
@@ -1712,6 +1729,7 @@ video_packets={} video_bytes={} video_dropped={} video_dropped_preconnect={} vid
         dev_delay_ms,
         dev_delay_p50_ms,
         dev_delay_p95_ms,
+        dev_delay_measured,
         sender.is_connected(),
         s.audio_packets,
         s.audio_bytes,
@@ -1813,6 +1831,11 @@ fn thread_ticks() -> Option<u64> {
 
 /// The server's address, from the base URL. Only the route is used, so the HTTP
 /// port is a fine stand-in for the SFU's UDP one.
+///
+/// IPv4 is preferred over IPv6 when a name resolves to both, for the same
+/// reason the HTTP transport now tries every address: this product's dev server
+/// binds the IPv4 loopback, and `localhost` on Windows offers `[::1]` first. An
+/// IPv6-only host still gets its IPv6 address.
 fn route(base: &str) -> Option<SocketAddr> {
     let rest = base.strip_prefix("http://")?;
     let authority = rest.split('/').next()?;
@@ -1821,7 +1844,12 @@ fn route(base: &str) -> Option<SocketAddr> {
     } else {
         format!("{authority}:80")
     };
-    hostport.to_socket_addrs().ok()?.next()
+    let addrs: Vec<SocketAddr> = hostport.to_socket_addrs().ok()?.collect();
+    addrs
+        .iter()
+        .copied()
+        .find(SocketAddr::is_ipv4)
+        .or_else(|| addrs.first().copied())
 }
 
 /// The texture id a live tile uses, so it cannot collide with the synthetic

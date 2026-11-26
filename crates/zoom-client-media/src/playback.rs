@@ -138,6 +138,16 @@ pub trait AudioCapture {
     fn capture_delay_us_pct(&self, _p: f64) -> u64 {
         0
     }
+
+    /// Whether [`capture_delay_us_avg`](Self::capture_delay_us_avg) is the
+    /// backend's own measurement (`true`) or a period-based floor the source
+    /// derived because the backend reports no capture instant (`false`).
+    ///
+    /// Defaults to `false` for a source that reports no delay at all, so a
+    /// report cannot mistake a device period for a backend reading.
+    fn capture_delay_is_backend(&self) -> bool {
+        false
+    }
 }
 
 /// A device that is never heard.

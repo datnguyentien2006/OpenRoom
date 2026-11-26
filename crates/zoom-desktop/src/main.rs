@@ -25,6 +25,8 @@
 //! - [`logging`] — the process's one `tracing` subscriber: stderr and a bounded,
 //!   rotated file, with every line redacted of SDP credentials and tokens.
 //! - [`timer`], [`stream_once`] — the two small pieces the subscriptions need.
+//! - [`win_timer`] — the Windows 1 ms timer resolution the media loops need
+//!   (a no-op elsewhere).
 //! - [`uitest`] (tests only) — each screen rendered headlessly by `iced_test`.
 //!
 //! The app holds no credential of its own: a join attempt lives in
@@ -53,6 +55,7 @@ mod timer;
 #[cfg(test)]
 mod uitest;
 mod video;
+mod win_timer;
 
 use std::time::Instant;
 
@@ -97,6 +100,11 @@ fn main() -> iced::Result {
     // silent without it, and the audio-path line is what a latency defect leaves
     // behind. Idempotent, so a test that installed one first is not replaced.
     logging::init();
+
+    // Raise Windows' 15.6 ms timer tick to 1 ms before any media loop starts, so
+    // the audio send loop's 1 ms wake and the camera's 5 ms poll are honoured.
+    // Process-wide and idempotent; a no-op off Windows.
+    win_timer::ensure();
 
     // The probe's startup number is the process's own, so the clock starts here
     // and not in `wsl.exe`. On a normal launch this `Instant` is simply unused.

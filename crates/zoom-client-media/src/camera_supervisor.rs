@@ -157,6 +157,10 @@ pub enum Shutdown {
     TimedOut { still_open: bool },
 }
 
+/// The reason recorded when a device closes itself: a lost camera has no typed
+/// error to hand back, only the fact that it stopped producing frames.
+const LOST_REASON: &str = "the camera stopped producing frames";
+
 struct Shared {
     stop: AtomicBool,
     enabled: AtomicBool,
@@ -167,6 +171,13 @@ struct Shared {
     lost: AtomicU64,
     retries: AtomicU64,
     frames: AtomicU64,
+    /// Set by a manual on: the worker starts the backoff over so the next
+    /// attempt is not held behind the delays a run of failures grew. The worker
+    /// owns the backoff value, so the request is passed to it this way.
+    reset_backoff: AtomicBool,
+    /// The sentence from the most recent failure — a failed open or a device
+    /// that was lost — for the desktop's log. Cleared once a frame flows again.
+    last_error: Mutex<Option<String>>,
     frame: Mutex<Option<Arc<YuvFrame>>>,
     finished: Mutex<bool>,
     finished_cv: Condvar,
@@ -187,6 +198,8 @@ impl Shared {
             lost: AtomicU64::new(0),
             retries: AtomicU64::new(0),
             frames: AtomicU64::new(0),
+            reset_backoff: AtomicBool::new(false),
+            last_error: Mutex::new(None),
             frame: Mutex::new(None),
             finished: Mutex::new(false),
             finished_cv: Condvar::new(),
@@ -214,6 +227,19 @@ impl Shared {
 
     fn is_finished(&self) -> bool {
         *self.finished.lock().expect("finished mutex")
+    }
+
+    /// The reason from the last failure, or `None` while the camera is healthy.
+    fn last_error(&self) -> Option<String> {
+        self.last_error.lock().expect("last_error mutex").clone()
+    }
+
+    fn set_last_error(&self, message: String) {
+        *self.last_error.lock().expect("last_error mutex") = Some(message);
+    }
+
+    fn clear_last_error(&self) {
+        *self.last_error.lock().expect("last_error mutex") = None;
     }
 
     /// Sleep for `total`, waking early if a stop is requested so a shutdown is
@@ -291,6 +317,15 @@ impl CameraSupervisor {
     /// land.
     pub fn set_enabled(&self, on: bool) {
         self.shared.enabled.store(on, Ordering::Release);
+        if on {
+            // A manual on is fresh intent: ask the worker to retry at once
+            // rather than after a grown backoff. The last error is deliberately
+            // *not* cleared here — this runs on the caller's thread with no
+            // matching state store, so clearing it could publish `state=Lost`
+            // beside an empty reason. The worker clears it, in order, once a
+            // frame actually flows (the `clear_last_error` before `Running`).
+            self.shared.reset_backoff.store(true, Ordering::Release);
+        }
     }
 
     /// Whether the camera is currently asked to be on.
@@ -310,6 +345,14 @@ impl CameraSupervisor {
     /// The counters, for a diagnostics panel or a test.
     pub fn counters(&self) -> Counters {
         self.shared.counters()
+    }
+
+    /// The sentence from the most recent failure — an open that failed or a
+    /// device that was lost — or `None` while the camera is healthy. The desktop
+    /// logs it alongside a state change, so a camera that will not come up
+    /// carries a reason instead of only a state.
+    pub fn last_error(&self) -> Option<String> {
+        self.shared.last_error()
     }
 
     /// Stop the worker and close the device, waiting up to the configured
@@ -424,6 +467,11 @@ fn run(shared: Arc<Shared>, mut open: OpenDevice) {
     let mut backoff = shared.params.backoff_base;
 
     while !shared.stop.load(Ordering::Acquire) {
+        // A manual on is consumed here: start the backoff over so a fresh
+        // attempt is not held behind the delays a run of failures grew.
+        if shared.reset_backoff.swap(false, Ordering::AcqRel) {
+            backoff = shared.params.backoff_base;
+        }
         if !shared.enabled.load(Ordering::Acquire) {
             // Off means released, not paused: drop the device so its fd/handle
             // closes and the hardware light goes out.
@@ -441,9 +489,14 @@ fn run(shared: Arc<Shared>, mut open: OpenDevice) {
                 Ok(d) => {
                     device = Some(d);
                     shared.opens.fetch_add(1, Ordering::Relaxed);
-                    backoff = shared.params.backoff_base;
+                    // Deliberately no backoff reset here. An open that succeeds
+                    // but whose device fails the very next pull — a camera
+                    // another process holds — must still back off, or the
+                    // worker reopens at `backoff_base` forever. The reset
+                    // belongs where a frame actually flows, below.
                 }
-                Err(_) => {
+                Err(msg) => {
+                    shared.set_last_error(msg);
                     shared.retries.fetch_add(1, Ordering::Relaxed);
                     shared.set_state(CameraState::Retrying);
                     shared.sleep_sliced(backoff);
@@ -458,29 +511,49 @@ fn run(shared: Arc<Shared>, mut open: OpenDevice) {
         let frame = d.frame(now);
         let alive = d.is_open();
 
-        if let Some(f) = frame {
+        let published = if let Some(f) = frame {
             let mut slot = shared.frame.lock().expect("frame mutex");
             *slot = Some(Arc::new(f));
             shared.generation.fetch_add(1, Ordering::Release);
             shared.frames.fetch_add(1, Ordering::Relaxed);
-            if shared.state() != CameraState::Running {
-                shared.set_state(CameraState::Running);
-            }
-        }
+            true
+        } else {
+            false
+        };
 
         if !alive {
             // The device closed itself (an error or end of stream). Close and
             // schedule a bounded retry rather than returning `None` forever —
-            // which is the lie the `Capture` docs warn about.
+            // which is the lie the `Capture` docs warn about. The reason is set
+            // before the state, so a poll cannot read `Lost` beside an empty
+            // reason.
             if device.take().is_some() {
                 shared.drops.fetch_add(1, Ordering::Relaxed);
             }
             shared.lost.fetch_add(1, Ordering::Relaxed);
+            shared.set_last_error(LOST_REASON.to_string());
             shared.set_state(CameraState::Lost);
             shared.retries.fetch_add(1, Ordering::Relaxed);
             shared.sleep_sliced(backoff);
             backoff = (backoff * 2).min(shared.params.backoff_max);
             continue;
+        }
+
+        // A frame from a device that is *still open* is the only proof of
+        // health, so it is the only thing that resets the backoff and clears the
+        // last failure. This sits below the `!alive` check on purpose: a device
+        // that yields a last frame and then reports itself closed on the same
+        // pull (an MF reader whose re-arm failed) is not healthy, and treating it
+        // as such would reset the backoff to `backoff_base` on every reopen — the
+        // reopen storm this whole path exists to stop. The reason is cleared
+        // before the state flips to `Running`, so a poll cannot read `Running`
+        // beside a stale reason.
+        if published {
+            shared.clear_last_error();
+            if shared.state() != CameraState::Running {
+                shared.set_state(CameraState::Running);
+            }
+            backoff = shared.params.backoff_base;
         }
 
         shared.sleep_sliced(shared.params.poll);
@@ -520,6 +593,11 @@ mod tests {
         FailAlways,
         /// Fail on every other pull.
         Flap,
+        /// Deliver one frame per open, then report the device closed on that same
+        /// pull — the shape of an MF reader whose re-arm fails after it hands
+        /// back a buffered frame (`camera_mf` sets `open = false` and still
+        /// returns the frame).
+        FrameThenClose,
     }
 
     /// A source that plays a script and counts its own open/drop life, so a test
@@ -549,12 +627,22 @@ mod tests {
                 Script::FailAlways => true,
                 Script::FailOnce => n == 2,
                 Script::Flap => n % 2 == 1,
+                // Reached only through `frame`'s early branch for this script,
+                // which never calls `should_fail`; the arm keeps the match total.
+                Script::FrameThenClose => false,
             }
         }
     }
 
     impl Capture for ScriptedSource {
         fn frame(&mut self, now: Duration) -> Option<YuvFrame> {
+            if self.script == Script::FrameThenClose {
+                // Deliver the one frame, then mark the device shut on the same
+                // pull. `is_open()` is read after `frame()`, so the supervisor
+                // sees `Some(frame)` and `alive == false` together.
+                self.open = false;
+                return self.inner.frame(now);
+            }
             if self.should_fail() {
                 // Exactly what the real adapters do on an error: mark the device
                 // shut and report no frame.
@@ -850,5 +938,181 @@ mod tests {
             CameraState::Retrying | CameraState::Opening
         ));
         assert_eq!(sup.shutdown(), Shutdown::Closed);
+    }
+
+    #[test]
+    fn an_open_that_succeeds_but_never_yields_a_frame_backs_off() {
+        // The W-B shape: the camera opens, but the first pull fails at once (a
+        // device another process holds). A successful open must *not* reset the
+        // backoff, or the worker reopens at `backoff_base` forever — a reopen
+        // storm that grows with the pull rate. `FailAlways` is exactly this
+        // shape: every open returns a device, every pull fails.
+        let events = Arc::new(Events::default());
+        let params = Params {
+            backoff_base: Duration::from_millis(20),
+            backoff_max: Duration::from_millis(200),
+            ..fast()
+        };
+        let mut sup = CameraSupervisor::with_params(scripted(&events, Script::FailAlways), params);
+
+        let t0 = Instant::now();
+        let mut ever_running = false;
+        while t0.elapsed() < Duration::from_millis(700) {
+            if sup.state() == CameraState::Running {
+                ever_running = true;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        let c = sup.counters();
+        assert!(
+            !ever_running,
+            "a device that never yields a frame reported Running"
+        );
+        assert!(c.lost >= 1, "no loss recorded: {c:?}");
+        // Growing 20 -> 40 -> 80 -> 160 -> 200 ms affords only a handful of
+        // attempts in 700 ms. A per-open reset would allow ~35 (700/20), which
+        // is the count this fix removes; a tight loop would be thousands.
+        assert!(
+            c.retries <= 15,
+            "a successful open is still resetting the backoff: {c:?} in 700 ms"
+        );
+        assert_eq!(sup.shutdown(), Shutdown::Closed);
+    }
+
+    #[test]
+    fn a_frame_from_a_device_that_then_reports_closed_does_not_reset_the_backoff() {
+        // The other half of the W-B guard: an MF reader can deliver a buffered
+        // frame and report its re-arm failed *on the same pull* (`camera_mf`
+        // sets `open = false` yet still returns the frame). That frame is not
+        // proof of health, so the backoff must keep growing — otherwise the
+        // reopen storm returns with one frame per open instead of none.
+        let events = Arc::new(Events::default());
+        let params = Params {
+            backoff_base: Duration::from_millis(20),
+            backoff_max: Duration::from_millis(200),
+            ..fast()
+        };
+        let mut sup =
+            CameraSupervisor::with_params(scripted(&events, Script::FrameThenClose), params);
+
+        let t0 = Instant::now();
+        let mut ever_running = false;
+        while t0.elapsed() < Duration::from_millis(700) {
+            if sup.state() == CameraState::Running {
+                ever_running = true;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        let c = sup.counters();
+        assert!(c.frames >= 1, "the source never delivered its frame: {c:?}");
+        assert!(
+            !ever_running,
+            "a device that closed on the same pull as its frame reported Running"
+        );
+        assert!(c.lost >= 1, "no loss recorded: {c:?}");
+        // Growing 20 -> 40 -> 80 -> 160 -> 200 ms affords only a handful of
+        // reopens in 700 ms. Resetting on the frame would allow ~35 (700/20),
+        // which is the count this guards against.
+        assert!(
+            c.retries <= 15,
+            "a frame from a closing device reset the backoff: {c:?} in 700 ms"
+        );
+        assert_eq!(sup.shutdown(), Shutdown::Closed);
+    }
+
+    #[test]
+    fn a_failure_once_then_success_resets_the_backoff() {
+        // The other half of W-B: a frame is what proves the camera healthy, so
+        // the first one after a single error starts the backoff over, and the
+        // device returns at once rather than after a grown delay.
+        let events = Arc::new(Events::default());
+        let mut sup = CameraSupervisor::with_params(scripted(&events, Script::FailOnce), fast());
+        assert!(
+            wait_until(Duration::from_millis(1000), || sup.counters().lost >= 1),
+            "the injected error never landed: {:?}",
+            sup.counters()
+        );
+        assert!(
+            wait_until(Duration::from_millis(1000), || sup.state()
+                == CameraState::Running),
+            "never returned to Running after a single error: {:?}",
+            sup.state()
+        );
+        assert_eq!(
+            sup.last_error(),
+            None,
+            "a running camera still reports an error"
+        );
+        assert_eq!(sup.shutdown(), Shutdown::Closed);
+    }
+
+    #[test]
+    fn last_error_is_surfaced_while_failing_and_cleared_when_running() {
+        // A device that never yields a frame leaves its reason behind, so the
+        // desktop can log why the camera is not up.
+        let events = Arc::new(Events::default());
+        let mut sup = CameraSupervisor::with_params(scripted(&events, Script::FailAlways), fast());
+        assert!(
+            wait_until(Duration::from_millis(500), || sup.last_error().is_some()),
+            "no reason surfaced for a device that never yields a frame"
+        );
+        assert_eq!(sup.last_error().as_deref(), Some(LOST_REASON));
+        assert_eq!(sup.shutdown(), Shutdown::Closed);
+
+        // An open that fails surfaces its own message, not a generic one.
+        let factory: OpenDevice = Box::new(|| Err("no camera".to_string()));
+        let mut sup = CameraSupervisor::with_params(factory, fast());
+        assert!(
+            wait_until(Duration::from_millis(500), || sup.last_error().as_deref()
+                == Some("no camera")),
+            "the open failure was not surfaced: {:?}",
+            sup.last_error()
+        );
+        assert_eq!(sup.shutdown(), Shutdown::Closed);
+
+        // A device that comes back clears it once a frame flows again.
+        let events = Arc::new(Events::default());
+        let mut sup = CameraSupervisor::with_params(scripted(&events, Script::FailOnce), fast());
+        assert!(wait_until(Duration::from_millis(1000), || {
+            sup.counters().lost >= 1
+        }));
+        assert!(
+            wait_until(Duration::from_millis(1000), || sup.state()
+                == CameraState::Running),
+            "never recovered: {:?}",
+            sup.state()
+        );
+        assert_eq!(
+            sup.last_error(),
+            None,
+            "a recovered camera still reports an error"
+        );
+        assert_eq!(sup.shutdown(), Shutdown::Closed);
+    }
+
+    #[test]
+    fn a_manual_on_does_not_clear_the_reason_before_a_frame_flows() {
+        // A manual on must not clear the reason from the caller's thread: with
+        // no matching state store that could publish `state=Lost` beside an
+        // empty reason (the reason is cleared in order by the worker, once a
+        // frame flows). Freeze the worker with `shutdown` first so the only
+        // clear that could happen is the one under test.
+        let events = Arc::new(Events::default());
+        let mut sup = CameraSupervisor::with_params(scripted(&events, Script::FailAlways), fast());
+        assert!(
+            wait_until(Duration::from_millis(500), || sup.last_error().is_some()),
+            "no reason surfaced for a device that never yields a frame"
+        );
+        assert_eq!(sup.shutdown(), Shutdown::Closed);
+
+        // The worker is gone; a manual on now cannot be masked by a fresh
+        // failure being recorded, so this reads exactly what `set_enabled` did
+        // to the reason.
+        sup.set_enabled(false);
+        sup.set_enabled(true);
+        assert!(
+            sup.last_error().is_some(),
+            "a manual on cleared the reason before a frame flowed"
+        );
     }
 }

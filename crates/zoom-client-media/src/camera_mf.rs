@@ -35,6 +35,18 @@
 //! reach back into the reader: it holds only the slot, never the reader, so
 //! there is no reference cycle and no MF interface on a second thread.
 //!
+//! # A second process on the camera
+//!
+//! The reader does not open the camera itself: Media Foundation reaches the
+//! device through the Windows Frame Server, the broker the whole system's
+//! capture APIs share. Whether two applications may be on one camera at the same
+//! time is the driver's decision, surfaced through that broker — MF neither
+//! requires sharing nor promises it, and a driver may hand the camera to the
+//! first opener alone. On this host it did not share: with a device already held
+//! by another process the open failed. So a busy camera is a real, named failure
+//! here — [`describe_open_error`] says another application is using the camera —
+//! not a silent retry that pretends the device is merely slow.
+//!
 //! # Partly verified on this host's device
 //!
 //! There is no Windows venue in CI (`docs/desktop-rust-inventory.md`, ADR-0023).
@@ -87,6 +99,53 @@ fn not_found() -> windows::core::Error {
 /// `MF_E_INVALIDMEDIATYPE` — the device would not give a format we convert.
 fn no_usable_format() -> windows::core::Error {
     windows::core::Error::from_hresult(HRESULT(0xc00d_36bcu32 as i32))
+}
+
+/// `E_ACCESSDENIED` — the Frame Server refused the open, which is what a camera
+/// already held by another process reports.
+fn access_denied() -> HRESULT {
+    HRESULT(0x8007_0005u32 as i32)
+}
+
+/// `MF_E_VIDEO_RECORDING_DEVICE_IN_USE` — Media Foundation's own "camera busy".
+fn device_in_use() -> HRESULT {
+    HRESULT(0xc00d_3704u32 as i32)
+}
+
+/// Name a failed open step in words fit for the supervisor's log.
+///
+/// The `step` wrapper has already put the failing call into `e`'s message; here
+/// the two codes a *user* can act on get a plain sentence — the camera is
+/// held by another application — and everything else keeps the step and the raw
+/// `HRESULT` in hex, because "open failed" with no code is not actionable. The
+/// code also appears again from [`windows::core::Error`]'s `Display`, which the
+/// desktop's `map_err` formats, so the string the supervisor keeps carries the
+/// hex twice; a repeated code is a small price for one that can never be lost on
+/// the way to the log.
+pub fn describe_open_error(e: &windows::core::Error) -> String {
+    let code = e.code();
+    let hex = code.0 as u32;
+    if code == access_denied() || code == device_in_use() {
+        format!(
+            "{} — another application is using the camera (HRESULT {hex:#010X})",
+            e.message()
+        )
+    } else {
+        format!("{} (HRESULT {hex:#010X})", e.message())
+    }
+}
+
+/// Run one fallible MF/COM step, adding the call's name and the raw `HRESULT` to
+/// the error it returns.
+///
+/// Every step in [`MfCamera::open`] goes through this rather than a bare `?`, so
+/// a failure leaves behind "which call" and "which code" instead of collapsing
+/// into a faceless "the camera did not open" — the whole point of the W-B fix.
+fn step<T>(what: &str, r: WinResult<T>) -> WinResult<T> {
+    r.map_err(|e| {
+        let labeled = windows::core::Error::new(e.code(), format!("{what}: {}", e.message()));
+        windows::core::Error::new(e.code(), describe_open_error(&labeled))
+    })
 }
 
 /// A thread's COM apartment, held for as long as the camera needs it.
@@ -330,22 +389,24 @@ impl MfCamera {
     /// The size actually agreed is what [`Capture::dimensions`] reports, since
     /// MF may pick a supported mode near the request rather than the request.
     pub fn open(index: usize, width: u32, height: u32) -> WinResult<Self> {
-        let com = ComApartment::init()?;
+        let com = step("ComApartment::init", ComApartment::init())?;
         // MFStartup before anything else MF, and the guard shuts it down on
         // every return path — including the errors below.
-        let mf = MfSession::start()?;
+        let mf = step("MfSession::start", MfSession::start())?;
 
         // Enumerate video capture devices.
-        let enum_attrs = unsafe { new_attributes(1)? };
-        unsafe {
+        let enum_attrs = step("MFCreateAttributes", unsafe { new_attributes(1) })?;
+        step("SetGUID", unsafe {
             enum_attrs.SetGUID(
                 &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE,
                 &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID,
-            )?;
-        }
+            )
+        })?;
         let mut count: u32 = 0;
         let mut devices: *mut Option<IMFActivate> = std::ptr::null_mut();
-        unsafe { MFEnumDeviceSources(&enum_attrs, &mut devices, &mut count)? };
+        step("MFEnumDeviceSources", unsafe {
+            MFEnumDeviceSources(&enum_attrs, &mut devices, &mut count)
+        })?;
         if count == 0 || devices.is_null() {
             unsafe { CoTaskMemFree(Some(devices as *const c_void)) };
             return Err(not_found());
@@ -355,7 +416,7 @@ impl MfCamera {
         let activate = activate.ok_or_else(not_found)?;
 
         // Activate the device into a media source, then wrap it in a reader.
-        let source: IMFMediaSource = unsafe { activate.ActivateObject()? };
+        let source: IMFMediaSource = step("ActivateObject", unsafe { activate.ActivateObject() })?;
 
         // The reader is asynchronous: `ReadSample` returns at once and samples
         // arrive through `SampleSink`. The callback is handed over here, before
@@ -366,40 +427,61 @@ impl MfCamera {
         }
         .into();
 
-        let reader_attrs = unsafe { new_attributes(2)? };
-        unsafe {
-            reader_attrs.SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1)?;
-            reader_attrs.SetUnknown(&MF_SOURCE_READER_ASYNC_CALLBACK, &sink)?;
-        }
+        let reader_attrs = step("MFCreateAttributes", unsafe { new_attributes(2) })?;
+        step("SetUINT32", unsafe {
+            reader_attrs.SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1)
+        })?;
+        step("SetUnknown", unsafe {
+            reader_attrs.SetUnknown(&MF_SOURCE_READER_ASYNC_CALLBACK, &sink)
+        })?;
 
-        let reader = unsafe { MFCreateSourceReaderFromMediaSource(&source, &reader_attrs)? };
+        let reader = step("MFCreateSourceReaderFromMediaSource", unsafe {
+            MFCreateSourceReaderFromMediaSource(&source, &reader_attrs)
+        })?;
 
-        // Try YUY2, then NV12 — the two formats the shared converters know.
+        // Try YUY2, then NV12 — the two formats the shared converters know. A
+        // refusal means the device will not give that format, so the next is
+        // tried; the last refusal is kept so the failure names the call and the
+        // code that produced it rather than a bare "no format".
         let mut chosen = None;
+        let mut refusal = None;
         for (subtype, format) in [
             (MFVideoFormat_YUY2, MfFormat::Yuy2),
             (MFVideoFormat_NV12, MfFormat::Nv12),
         ] {
-            let media_type = unsafe { MFCreateMediaType()? };
+            let media_type = step("MFCreateMediaType", unsafe { MFCreateMediaType() })?;
             let size = ((u64::from(width)) << 32) | u64::from(height);
-            unsafe {
-                media_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
-                media_type.SetGUID(&MF_MT_SUBTYPE, &subtype)?;
-                media_type.SetUINT64(&MF_MT_FRAME_SIZE, size)?;
-            }
-            if unsafe { reader.SetCurrentMediaType(video_stream(), None, &media_type) }.is_ok() {
-                chosen = Some(format);
-                break;
+            step("SetGUID", unsafe {
+                media_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
+            })?;
+            step("SetGUID", unsafe {
+                media_type.SetGUID(&MF_MT_SUBTYPE, &subtype)
+            })?;
+            step("SetUINT64", unsafe {
+                media_type.SetUINT64(&MF_MT_FRAME_SIZE, size)
+            })?;
+            match step("SetCurrentMediaType", unsafe {
+                reader.SetCurrentMediaType(video_stream(), None, &media_type)
+            }) {
+                Ok(()) => {
+                    chosen = Some(format);
+                    break;
+                }
+                Err(e) => refusal = Some(e),
             }
         }
         let format = match chosen {
             Some(f) => f,
-            None => return Err(no_usable_format()),
+            None => return Err(refusal.unwrap_or_else(no_usable_format)),
         };
 
         // The size the reader settled on, which may differ from the request.
-        let media_type = unsafe { reader.GetCurrentMediaType(video_stream())? };
-        let packed = unsafe { media_type.GetUINT64(&MF_MT_FRAME_SIZE)? };
+        let media_type = step("GetCurrentMediaType", unsafe {
+            reader.GetCurrentMediaType(video_stream())
+        })?;
+        let packed = step("MF_MT_FRAME_SIZE", unsafe {
+            media_type.GetUINT64(&MF_MT_FRAME_SIZE)
+        })?;
         let (out_w, out_h) = ((packed >> 32) as u32, packed as u32);
         let (out_w, out_h) = (out_w.max(2), out_h.max(2));
 
@@ -423,7 +505,7 @@ impl MfCamera {
         // Arm the first request. A failure here is a device that will never
         // produce a frame, so the open fails rather than yielding an idle
         // camera that reports `open`.
-        camera.arm()?;
+        step("arm", camera.arm())?;
         Ok(camera)
     }
 

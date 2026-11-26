@@ -22,7 +22,7 @@
 
 use std::fmt;
 use std::io::{Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
 use serde::Serialize;
@@ -191,16 +191,25 @@ impl Transport for TcpTransport {
             None => None,
         };
 
-        let addr = (self.host.as_str(), self.port)
+        // Every address the name resolves to, in the resolver's order, not just
+        // the first. On Windows `localhost` resolves to IPv6 `[::1]` ahead of
+        // IPv4 `127.0.0.1`, and `zoomd` listens on the IPv4 loopback only, so
+        // taking the first address made `http://localhost:8080` fail with
+        // `[::1]:8080 os error 10061` while `http://127.0.0.1:8080` worked. A
+        // happy-eyeballs-style fallback across all addresses is what a client
+        // that says `localhost` owes the user.
+        let addrs: Vec<SocketAddr> = (self.host.as_str(), self.port)
             .to_socket_addrs()
             .map_err(|e| TransportError::Connect(format!("{}:{}: {e}", self.host, self.port)))?
-            .next()
-            .ok_or_else(|| {
-                TransportError::Connect(format!("{}:{}: no address", self.host, self.port))
-            })?;
+            .collect();
+        if addrs.is_empty() {
+            return Err(TransportError::Connect(format!(
+                "{}:{}: no address",
+                self.host, self.port
+            )));
+        }
 
-        let mut stream = TcpStream::connect_timeout(&addr, self.timeout)
-            .map_err(|e| TransportError::Connect(format!("{addr}: {e}")))?;
+        let mut stream = connect_any(&addrs, self.timeout)?;
         stream
             .set_read_timeout(Some(self.timeout))
             .and_then(|()| stream.set_write_timeout(Some(self.timeout)))
@@ -237,6 +246,24 @@ impl Transport for TcpTransport {
             .map_err(|e| TransportError::Io(e.to_string()))?;
         parse_response(&raw)
     }
+}
+
+/// Open the first of `addrs` that accepts a connection, in order.
+///
+/// A host name resolves to a list — `localhost` is both `[::1]` and
+/// `127.0.0.1` on Windows — and a server may listen on only one of them. Trying
+/// each in turn (rather than the first alone) is what makes `localhost` work
+/// whichever family the server bound. The error names every address it tried so
+/// a real refusal is not mistaken for a resolver failure.
+fn connect_any(addrs: &[SocketAddr], timeout: Duration) -> Result<TcpStream, TransportError> {
+    let mut tried = Vec::with_capacity(addrs.len());
+    for addr in addrs {
+        match TcpStream::connect_timeout(addr, timeout) {
+            Ok(stream) => return Ok(stream),
+            Err(e) => tried.push(format!("{addr}: {e}")),
+        }
+    }
+    Err(TransportError::Connect(tried.join("; ")))
 }
 
 /// Split an HTTP/1.x response into status and body.
@@ -717,5 +744,75 @@ mod tests {
             parse_response(b"not http at all"),
             Err(TransportError::Malformed(_))
         ));
+    }
+
+    /// Defect W-D: only the first resolved address used to be tried, so a host
+    /// whose first address refuses (Windows `localhost` → `[::1]`, server on
+    /// `127.0.0.1` only) failed even though a later address answered.
+    #[test]
+    fn a_dead_first_address_falls_through_to_the_live_one() {
+        use std::net::TcpListener;
+        let live = TcpListener::bind("127.0.0.1:0").expect("bind live");
+        let live_addr = live.local_addr().expect("live addr");
+        // Bind then release the port: it is no longer listening, so the first
+        // connect must refuse and the client must move on to the second.
+        let dead = TcpListener::bind("127.0.0.1:0").expect("bind dead");
+        let dead_addr = dead.local_addr().expect("dead addr");
+        drop(dead);
+
+        let stream = connect_any(&[dead_addr, live_addr], Duration::from_secs(2))
+            .expect("the second address is live");
+        assert_eq!(stream.peer_addr().expect("peer"), live_addr);
+    }
+
+    #[test]
+    fn every_dead_address_is_reported_not_just_the_first() {
+        use std::net::TcpListener;
+        let mut dead = Vec::new();
+        for _ in 0..2 {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+            dead.push(listener.local_addr().expect("addr"));
+            drop(listener);
+        }
+        let error = connect_any(&dead, Duration::from_millis(200)).unwrap_err();
+        assert!(matches!(error, TransportError::Connect(_)));
+        let text = error.to_string();
+        for addr in &dead {
+            assert!(
+                text.contains(&addr.to_string()),
+                "{addr} missing from {text}"
+            );
+        }
+    }
+
+    /// The end-to-end half of W-D: a request to `localhost` reaches a server
+    /// bound to the IPv4 loopback only, whichever family the resolver offers
+    /// first.
+    #[test]
+    fn localhost_reaches_a_server_bound_to_ipv4_only() {
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let server = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                );
+            }
+        });
+
+        let transport = TcpTransport::parse(&format!("http://localhost:{port}")).expect("parse");
+        let response = transport
+            .request(&Request {
+                method: "GET",
+                path: "/api/mode".into(),
+                body: None,
+                bearer: None,
+            })
+            .expect("localhost answers");
+        assert_eq!(response.status, 200);
+        let _ = server.join();
     }
 }
