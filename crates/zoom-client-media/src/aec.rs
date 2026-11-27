@@ -1,5 +1,5 @@
-//! Echo cancellation, behind a trait: the headset-only canceller and the
-//! measured pure-Rust candidate.
+//! Echo cancellation, behind a trait: the `NoCanceller` control, the measured
+//! pure-Rust candidate, and the AEC3 default (in [`crate::aec3`]).
 //!
 //! The operator's directive decides echo cancellation **by measurement**: on a
 //! synthetic echo path (delay 50–200 ms, gain, noise, a double-talk segment), a
@@ -7,9 +7,11 @@
 //! near-end speech, **and builds without sudo**.
 //!
 //! **The pure-Rust [`Nlms`] clears that bar on the synthetic path and is offered
-//! as an *opt-in, experimental* canceller; the *default* stays [`NoCanceller`]**
-//! (headset-only), which the UI shows with a visible "echo cancellation off"
-//! warning. `Nlms` builds with no system package (the "builds without sudo" half),
+//! as an *opt-in, experimental* canceller.** The shipped default is the AEC3 in
+//! [`crate::aec3`] (Track 1B acceptance, 2026-11-27); [`NoCanceller`] is the
+//! explicit `ZR_AEC=off`/`headset-only` opt-out, which the UI shows with a visible
+//! "echo cancellation off" warning. `Nlms` builds with no system package (the
+//! "builds without sudo" half),
 //! and across the delay sweep measures ERLE **29–33 dB** with **27–31 dB** near-end
 //! preservation at background noise 0.002, and **21–24 dB / 21–24 dB** at the
 //! noisier 0.005. Reproduce with
@@ -28,8 +30,9 @@
 //! - [`EchoCanceller`] — the seam. The send path holds one, whichever it is.
 //! - [`Nlms`] — the opt-in, experimental canceller: a fast-attack double-talk
 //!   detector over the residual floor, with a hangover, driving an NLMS filter.
-//! - [`NoCanceller`] — headset-only: the default, for a headset, or to turn AEC
-//!   off. The UI shows the "echo cancellation off" warning when this is selected.
+//! - [`NoCanceller`] — headset-only: the explicit `ZR_AEC=off`/`headset-only`
+//!   opt-out, for a headset or to turn AEC off. The UI shows the "echo
+//!   cancellation off" warning when this is selected.
 //! - [`DelayEstimator`] — the play-to-capture delay, found by bounded
 //!   cross-correlation of the far-end reference against the capture and tracked
 //!   while it runs; the delay the canceller needs is a *device* quantity, not
@@ -91,7 +94,8 @@ pub trait EchoCanceller: Send {
     }
 }
 
-/// The shipped default: headset only. Removes nothing.
+/// The explicit `ZR_AEC=off`/`headset-only` opt-out: headset only, removes
+/// nothing.
 ///
 /// It is a *canceller* rather than an `Option<Box<dyn EchoCanceller>>` so the
 /// send path has one shape on every machine and the "no echo control" decision

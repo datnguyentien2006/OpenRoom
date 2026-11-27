@@ -343,7 +343,8 @@ fn acknowledging_headphones_hides_the_echo_warning() {
         }),
         camera: None,
         stats: None,
-        aec: Default::default(),
+        // The explicit `ZR_AEC=off`/`headset-only` opt-out: the warning stands.
+        aec: crate::media::AecChoice::HeadsetOnly,
         render: Default::default(),
     });
 

@@ -105,12 +105,14 @@ re-filed:
 
 ## 3. Echo cancellation, by ear (M3 decision)
 
-The choice is made by *measurement* on a synthetic echo path (ERLE ≥ 20 dB with
-no audible near-end damage) or a headset-only mode with a visible warning. The
-measurement selected the **pure-Rust `Nlms` canceller** ([ADR-0030](adr/0030-m3-codecs-and-send-path-budget.md)):
-across 50–200 ms it reads **ERLE 21–33 dB** with **21–31 dB** near-end preservation.
-This is the check the measurement cannot make — and it runs only once the send path
-carries the canceller (Step 4), so until then the app is headset-only in practice:
+The choice was made by *measurement*: the synthetic path picked the pure-Rust
+`Nlms` (ERLE 21–33 dB, preservation 21–31 dB), and the Track 1B real-reciprocal
+loop then selected the pure-Rust **AEC3** (`sonora` 0.3.0) as the shipped default
+(§3b, [ADR-0030](adr/0030-m3-codecs-and-send-path-budget.md)). `ZR_AEC=off` /
+`headset-only` falls back to the headset-only mode **with its warning visible**.
+Rows 9–11 below describe a two-device live meeting; the one-machine harness
+(§3b) already verified 21.3 dB echo reduction on the send path, so these rows
+are the optional live-network follow-up:
 
 | # | Do | Expect | Status |
 |---|---|---|---|
@@ -156,8 +158,8 @@ Rows 9–11 need real speakers and a real microphone, and the three-terminal +
 Chrome DevTools route proved too error-prone to repeat by hand. The media crate
 now carries a one-command harness that runs the **product's own send path**
 (`SendPath`: resample, startup fade, canceller, RNNoise, framing) on the
-default WASAPI devices — once with `NoCanceller`, once with the opt-in
-`Aec3Canceller` — and writes each round's post-suppressor signal as a playable
+default WASAPI devices — once with `NoCanceller`, once with `Aec3Canceller` —
+and writes each round's post-suppressor signal as a playable
 16-bit WAV, which is the exact frame the encoder would have sent:
 
 ```powershell
@@ -166,10 +168,25 @@ cargo run -p zoom-client-media --features audio-device --example aec_ear_check -
 ```
 
 Each round is 47 % "stay silent" (the echo window) and 53 % "speak over the
-speaker" (double-talk). Unplug headphones and set the speakers to 60–80 %. The
+speaker" (double-talk). Unplug headphones and set the speakers to 60–100 %. The
 tool prints each window's RMS in dBFS plus the per-frame AEC/NS cost, and the
-two WAVs are the A/B you listen to. The hardware run has **not** been made yet:
-rows 9–11 stay **UNVERIFIED** until a listening round fills them.
+two WAVs are the A/B you listen to.
+
+**ACCEPTED on `7dc7e7d` (2026-11-27).** Windows 11 MSVC release, headphones
+unplugged, speakers 90–100 %, source clip boosted x10.00 so Round A carried loud
+echo:
+
+| Round | Echo window 0–7 s | Double-talk 7–15 s | `aec_us_avg` |
+|---|---|---|---|
+| A (`AEC OFF` + RNNoise) | `-27.2 dBFS` (audible echo) | `-27.1 dBFS` (natural) | `0.0 us` |
+| B (`AEC3` + RNNoise) | `-48.4 dBFS` (barely audible) | `-29.5 dBFS` (natural) | `172.1 us` |
+
+**Measured echo reduction A − B = 21.3 dB**, `capture_overrun=0`,
+`ring_dropped=0`; combined AEC+NS `289.6 us` / 20 ms frame (1.45 % of one core).
+AEC3 is now the shipped default; `ZR_AEC=off`/`headset-only` keeps the old path
+and shows the warning. Rows 9–11 remain the **optional** two-device live WebRTC
+speakerphone follow-up — this run is the product's own send path on one machine,
+not a network call.
 
 ## 4. Windows execution (the native compile and the media device path are proven; the desktop app's run is not)
 

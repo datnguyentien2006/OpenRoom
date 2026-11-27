@@ -308,7 +308,7 @@ shipped default.
 
 | File | What it is |
 |---|---|
-| `m3-aec-2026-11-23.txt` | 4 s, 48 kHz, 20 ms blocks; path = delay + tail `[1,.5,.25,.12,.06,.03]`, gain 0.50, additive noise at sd 0.002 and 0.005; double-talk in the last third. NLMS **ERLE 29–33 dB / preservation 27–31 dB** at sd 0.002 and **21–24 dB / 21–24 dB** at sd 0.005 across 50/100/150/200 ms; both bars (≥ 20 dB) cleared on the **synthetic** path, so the canceller is **experimental and library-side** (no product switch) — the shipped default stays `NoCanceller`, headset-only — and no package is needed. Analysis: [ADR-0030](../../adr/0030-m3-codecs-and-send-path-budget.md). |
+| `m3-aec-2026-11-23.txt` | 4 s, 48 kHz, 20 ms blocks; path = delay + tail `[1,.5,.25,.12,.06,.03]`, gain 0.50, additive noise at sd 0.002 and 0.005; double-talk in the last third. NLMS **ERLE 29–33 dB / preservation 27–31 dB** at sd 0.002 and **21–24 dB / 21–24 dB** at sd 0.005 across 50/100/150/200 ms; both bars (≥ 20 dB) cleared on the **synthetic** path, so the canceller is **experimental and library-side** (no product switch) — at this point the shipped default was `NoCanceller`, headset-only (AEC3 is the default since the Track 1B acceptance, 2026-11-27) — and no package is needed. Analysis: [ADR-0030](../../adr/0030-m3-codecs-and-send-path-budget.md). |
 
 ## M3 echo-canceller HELD-OUT robustness set (2026-11-23): `m3-aec-heldout-2026-11-23.txt`
 
@@ -320,7 +320,7 @@ isolate the canceller; the delay estimator's tracking is tested separately in
 
 | File | What it is |
 |---|---|
-| `m3-aec-heldout-2026-11-23.txt` | 16 rows. The frozen `Nlms` (32 taps, mu 0.1, dt_ratio 9) **clears the bar only on the control (32.0 / 22.2 dB), near-end-only (preservation 22.2) and the 0 dB double-talk (29.7 / 20.1)**. It **fails** every perturbation: a ±50 ms delay jump (−2.8/−3.1 dB ERLE, the filter is fixed at the old delay); ±100 ppm drift over 20 s (≈2 ms of walk, −2.8/−2.1 dB — outside the 0.67 ms tap window); a 128/200 ms tail at 32 taps (≈0 dB, and preservation −45 dB) and even at matched taps; a soft-clip nonlinearity (ERLE 25, preservation 16.3); a +6 dB gain change (6.9 dB); and double-talk at −6/−12 dB (preservation 14.1/8.1). These are the reasons `Nlms` is **experimental and library-side** (no product switch) and the default stays headset-only. Analysis: [ADR-0030](../../adr/0030-m3-codecs-and-send-path-budget.md). |
+| `m3-aec-heldout-2026-11-23.txt` | 16 rows. The frozen `Nlms` (32 taps, mu 0.1, dt_ratio 9) **clears the bar only on the control (32.0 / 22.2 dB), near-end-only (preservation 22.2) and the 0 dB double-talk (29.7 / 20.1)**. It **fails** every perturbation: a ±50 ms delay jump (−2.8/−3.1 dB ERLE, the filter is fixed at the old delay); ±100 ppm drift over 20 s (≈2 ms of walk, −2.8/−2.1 dB — outside the 0.67 ms tap window); a 128/200 ms tail at 32 taps (≈0 dB, and preservation −45 dB) and even at matched taps; a soft-clip nonlinearity (ERLE 25, preservation 16.3); a +6 dB gain change (6.9 dB); and double-talk at −6/−12 dB (preservation 14.1/8.1). These are the reasons `Nlms` is **experimental and library-side** (no product switch); at this point the default stayed headset-only (AEC3 is the default since the Track 1B acceptance, 2026-11-27). Analysis: [ADR-0030](../../adr/0030-m3-codecs-and-send-path-budget.md). |
 
 ## Track 1B AEC candidates on the held-out set (2026-11-27): `track1b-aec-candidates-2026-11-27.txt`
 
@@ -333,14 +333,15 @@ with NS, AGC2 and the post filter off).
 
 | File | What it is |
 |---|---|
-| `track1b-aec-candidates-2026-11-27.txt` | 14 rows each (the tap-widening pair collapses — AEC3 has a fixed filter length). Both candidates run high-pass + AEC3 and **cancel echo**: `sonora` clears the ERLE half on 11 of the 13 rows that carry an echo (21.6–67.1 dB); `aec3` clears it on 6 (control 33.2, both tails, delay −50 ms, gain change, far-end silence) and misses several by a hair (19.2–19.5 dB), where the frozen `Nlms` fails every perturbation. Both **fail the preservation half on every row** (sonora −1.3 to −0.0 dB; aec3 down to −22.2 dB; bar +20 dB) — but that is the set, not the canceller: the AEC3 residual-echo suppressor removes the *synthetic* near end when the far end is active (spot probes: attenuation 0.7/0.3 dB with the far end silent, 17.8/17.9 dB with it present), while `Nlms` — which has no suppressor — preserves it (22.2 dB on the control); aec3's drift and 200 ms-tail rows instead keep residual echo. **So the held-out set cannot gate an AEC3-class candidate**; the pending gate is a real-speech Windows loop. `sonora` is the stronger candidate (higher ERLE on 12 of the 13 scored rows — `aec3` wins only the control, 33.2 vs 21.6 dB — and at least as much preservation on every row). Nothing is adopted; the default stays `NoCanceller`. Analysis: [ADR-0030](../../adr/0030-m3-codecs-and-send-path-budget.md). |
+| `track1b-aec-candidates-2026-11-27.txt` | 14 rows each (the tap-widening pair collapses — AEC3 has a fixed filter length). Both candidates run high-pass + AEC3 and **cancel echo**: `sonora` clears the ERLE half on 11 of the 13 rows that carry an echo (21.6–67.1 dB); `aec3` clears it on 6 (control 33.2, both tails, delay −50 ms, gain change, far-end silence) and misses several by a hair (19.2–19.5 dB), where the frozen `Nlms` fails every perturbation. Both **fail the preservation half on every row** (sonora −1.3 to −0.0 dB; aec3 down to −22.2 dB; bar +20 dB) — but that is the set, not the canceller: the AEC3 residual-echo suppressor removes the *synthetic* near end when the far end is active (spot probes: attenuation 0.7/0.3 dB with the far end silent, 17.8/17.9 dB with it present), while `Nlms` — which has no suppressor — preserves it (22.2 dB on the control); aec3's drift and 200 ms-tail rows instead keep residual echo. **So the held-out set cannot gate an AEC3-class candidate**; the pending gate is a real-speech Windows loop. `sonora` is the stronger candidate (higher ERLE on 12 of the 13 scored rows — `aec3` wins only the control, 33.2 vs 21.6 dB — and at least as much preservation on every row). Nothing is adopted at this point; the default stays `NoCanceller` until the real-speech ear check below. Analysis: [ADR-0030](../../adr/0030-m3-codecs-and-send-path-budget.md). |
 
 ## Track 1B AEC3 opt-in wiring audit (2026-11-27): `track1b-sonora-audit-2026-11-27.txt`
 
 The `ZR_AEC=aec3` opt-in, measured on the gate venue (WSL, where `gate.ps1` runs).
 The canceller is `zoom_client_media::aec3::Aec3Canceller` over `sonora` 0.3.0
 (AEC3 only; NS and AGC2 off), chosen once in `crates/zoom-desktop/src/media.rs`;
-the shipped default stays `NoCanceller`. The run covers the per-frame cost, the
+at this point the shipped default was still `NoCanceller` (AEC3 was promoted after
+the ear check below). The run covers the per-frame cost, the
 zero-allocation claim, the dependency closure and `unsafe` count, and the targeted
 crate checks.
 
@@ -358,13 +359,24 @@ speech clip out of the speaker, pushes each rendered block as the canceller's
 far-end reference exactly as `zoom-desktop` does, processes the microphone in
 the Track 1A+1B order (startup fade, canceller, RNNoise), and writes each
 round's post-suppressor signal as a playable 48 kHz mono 16-bit WAV. Round A is
-`NoCanceller` (the shipped default), Round B `Aec3Canceller` (the
-`ZR_AEC=aec3` opt-in); each round is 47 % silent (echo window) / 53 %
-double-talk.
+`NoCanceller` (the `ZR_AEC=off`/`headset-only` control), Round B
+`Aec3Canceller` (the shipped default since the acceptance below); each round is
+47 % silent (echo window) / 53 % double-talk.
 
 | File | What it is |
 |---|---|
-| `track1b-ear-check-harness-2026-11-27.txt` | Build and gate evidence for the tool, **not** an acoustic result. WSL `cargo test --workspace` **595 passed / 0 failed**, clippy and fmt rc 0, `claims-check` rc 0; MSVC clippy rc 0 and the example's own **7 / 7** tests; `sensitive-scan` clean. The MSVC release pre-build is `aec_ear_check.exe`, **2,429,440 bytes**, SHA-256 `6022925F...562222B8` (full hash in the receipt). The hardware round has **not** been run, so rows 9–11 of [`../../desktop-manual-checklist.md`](../../desktop-manual-checklist.md) stay **UNVERIFIED** and the default stays `NoCanceller`. |
+| `track1b-ear-check-harness-2026-11-27.txt` | Build and gate evidence for the tool, **not** an acoustic result. WSL `cargo test --workspace` **595 passed / 0 failed**, clippy and fmt rc 0, `claims-check` rc 0; MSVC clippy rc 0 and the example's own **7 / 7** tests; `sensitive-scan` clean. The MSVC release pre-build is `aec_ear_check.exe`, **2,429,440 bytes**, SHA-256 `6022925F...562222B8` (full hash in the receipt). The hardware round had **not** been run when this receipt was written, so rows 9–11 of [`../../desktop-manual-checklist.md`](../../desktop-manual-checklist.md) stayed **UNVERIFIED**; the operator then ran it (acceptance receipt above), which promoted AEC3 to the default. |
+
+## Track 1B AEC3 acoustic acceptance on Windows MSVC (2026-11-27): `track1b-aec3-ear-check-2026-11-27.txt`
+
+The operator ran the standalone `aec_ear_check.exe` (built at `7dc7e7d`) on
+Windows 11 with headphones unplugged and speakers at 90-100 %, over a loud
+speech clip boosted x10.00 so Round A carried real acoustic echo. Round A
+(`NoCanceller` + RNNoise) vs Round B (AEC3 + RNNoise), 15 s rounds:
+
+| File | What it is |
+|---|---|
+| `track1b-aec3-ear-check-2026-11-27.txt` | **ACCEPTED.** Echo window 0-7 s: Round A `-27.2 dBFS` (audible echo) vs Round B `-48.4 dBFS`, **measured echo reduction `21.3 dB`**; double-talk 7-15 s natural in both (`-27.1` / `-29.5 dBFS`). MSVC release cost `aec_us_avg=172.1 us` (~0.86 % of one core), `ns_us_avg=117.5 us`, combined `289.6 us` / 20 ms frame (1.45 %); `capture_overrun=0`, `ring_dropped=0`. **Consequence:** AEC3 (`sonora` 0.3.0) is now the shipped default (`ZR_AEC` unset); `off`/`headset-only` opt out. **Not claimed:** a 2-device live WebRTC speakerphone call (one machine, the product's own send path only). |
 
 ## M3 OpenH264 MSVC build probe (2026-11-25): `msvc-openh264-probe-2026-11-25.txt`
 

@@ -19,8 +19,10 @@
 //! - **Echo.** [`crate::aec::EchoCanceller`] removes the far end's echo from the
 //!   captured frame. The reference (what the speaker is playing) is pushed in
 //!   mono at the same 48 kHz clock, one frame per fed frame, so the canceller's
-//!   window is aligned by construction. The default is
-//!   [`crate::aec::NoCanceller`] (headset only).
+//!   window is aligned by construction. The desktop app installs the pure-Rust
+//!   AEC3 by default (Track 1B); the seam takes any canceller, and
+//!   [`crate::aec::NoCanceller`] is the headset-only control behind
+//!   `ZR_AEC=off`/`headset-only`.
 //! - **Noise.** [`crate::ns::Suppressor`] attenuates the stationary noise left in
 //!   the frame, **after** the canceller and **before** the encoder and the
 //!   recorder tap, so a listener hears the suppressed signal. The library
@@ -245,8 +247,9 @@ pub struct SendPath {
 impl SendPath {
     /// Build the pipeline around a capture source.
     ///
-    /// The canceller is the product's choice, not this module's: the app passes
-    /// [`NoCanceller`] by default and `Nlms` only when the operator opts in.
+    /// The canceller is the product's choice, not this module's: the app
+    /// installs the pure-Rust AEC3 by default, `Nlms` under `ZR_AEC=nlms`, and
+    /// [`NoCanceller`] under `ZR_AEC=off`/`headset-only`.
     pub fn new(
         capture: Box<dyn AudioCapture>,
         encoder: Box<dyn AudioEncoder>,
@@ -1091,7 +1094,10 @@ mod tests {
     }
 
     #[test]
-    fn the_default_canceller_is_the_headset_only_one() {
+    fn the_test_pipeline_uses_the_headset_only_control() {
+        // The library seam takes any canceller; the `pipeline()` test helper
+        // builds it with `NoCanceller`. The product default (pure-Rust AEC3) is
+        // chosen in `zoom-desktop`, not here.
         let p = pipeline(Vec::new(), 1, MicPolicy::new());
         assert_eq!(p.canceller_name(), "headset-only");
     }

@@ -174,9 +174,11 @@ The directive's echo-canceller half: *"choose by MEASUREMENT on a synthetic echo
 path (delay 50 to 200 ms, gain, noise): ERLE of at least 20 dB with no audible
 near-end damage, or adopt a headset-only mode with a visible warning."* **A
 pure-Rust canceller clears the bar on the synthetic path and is an *experimental
-library candidate* (the shipped client wires `NoCanceller` and has no switch); the
-headset-only canceller stays the default and the explicit "off" value, shown in the
-meeting dock with a visible "echo cancellation off — use headphones" warning.**
+library candidate* (at the time the shipped client wired `NoCanceller` and had no
+switch); the headset-only canceller was the default and the explicit "off" value,
+shown in the meeting dock with a visible "echo cancellation off — use headphones"
+warning. Superseded by the Track 1B acceptance: AEC3 is the default since
+2026-11-27.**
 
 - **The candidate** is `crate::aec::Nlms` (`crates/zoom-client-media/src/aec.rs`) —
   an NLMS filter with a **fast-attack double-talk detector** over the residual
@@ -207,7 +209,8 @@ meeting dock with a visible "echo cancellation off — use headphones" warning.*
 
 ## Step 3 send-path status (2026-11-23) — the audio send path, and what it can prove
 
-The directive's send path is *"capture → AEC (default `NoCanceller`) → Opus encode
+The directive's send path is *"capture → AEC (default `NoCanceller` at the time;
+AEC3 is the default since the Track 1B acceptance, 2026-11-27) → Opus encode
 (config: bitrate, DTX off by default, FEC on, 20 ms frames) → RTP → the existing
 publisher path"*, plus mute/DTX, host-mute compliance in both modes, a visible UI
 state, a real-Chrome smoke gate, device robustness and the unsafe inventory. All
@@ -255,8 +258,9 @@ land (`5741360` + this pass).
   sending, *Unmute* while down, *Muted by host* (disabled, and drawn disabled) under
   a strict host mute; a subscribe-only meeting, and a meeting whose media thread has
   stopped, show no control.
-- **The visible warning the directive asks for.** The default is headset-only
-  (`NoCanceller`), so the dock carries a red *"echo cancellation off — use
+- **The visible warning the directive asks for.** AEC3 is the default since the
+  Track 1B acceptance (2026-11-27); under the explicit `ZR_AEC=off`/`headset-only`
+  opt-out (`NoCanceller`) the dock carries a red *"echo cancellation off — use
   headphones"* line whenever a microphone is live (`screens/meeting.rs`,
   `i18n.rs` `room.echoOff`). It is the directive's *"or adopt a headset-only mode
   with a visible warning"* arm, made visible rather than assumed. The participant

@@ -146,8 +146,9 @@ keys! {
     RoomMicMute => "room.micMute",
     RoomMicUnmute => "room.micUnmute",
     RoomMicHostMuted => "room.micHostMuted",
-    // The visible warning the directive requires beside a headset-only mode: this
-    // client sends no echo-cancelled audio, so speakers would loop.
+    // The visible warning the directive requires when echo cancellation is off:
+    // under `ZR_AEC=off`/`headset-only` the client sends un-cancelled audio, so
+    // speakers would loop.
     RoomEchoOff => "room.echoOff",
     // The acknowledgement that hides the warning for this meeting: someone who
     // really is on headphones should not have a red line in their dock forever.

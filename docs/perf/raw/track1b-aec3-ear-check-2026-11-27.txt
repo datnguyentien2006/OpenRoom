@@ -1,0 +1,47 @@
+Track 1B - AEC3 speakerphone acoustic ear check on Windows MSVC (ACCEPTED)
+=========================================================================
+
+Date:   2026-11-27
+Venue:  Windows 11 host, MSVC release `aec_ear_check.exe` built at `7dc7e7d`,
+        headphones unplugged, laptop speakers 90-100 %, MMCSS "Pro Audio".
+Source: `zr-ear/repro-speech.wav` (-41.6 dBFS RMS / -17.3 dBFS peak), boosted
+        x10.00 with a soft tanh limiter to a temp `far-loud.wav` so Round A
+        produced loud, audible acoustic echo. 48 kHz mono, 15.0 s rounds
+        (7.0 s silent echo window + 8.0 s live double-talk counting 1..10
+        aloud over the speaker, 2 s pause).
+
+| Reading | Round A (AEC off + RNNoise) | Round B (AEC3 + RNNoise) |
+|---|---|---|
+| Echo window 0.0-7.0 s RMS | -27.2 dBFS (clearly audible echo) | -48.4 dBFS (deeply suppressed) |
+| Double-talk 7.0-15.0 s RMS | -27.1 dBFS (voice natural) | -29.5 dBFS (natural; no clip/chop/hollow) |
+| `aec_us_avg` (MSVC release) | 0.0 us | 172.1 us (~0.86 % of one core) |
+| `ns_us_avg` | 115.3 us | 117.5 us |
+| combined DSP per 20 ms frame | 115.3 us (0.58 %) | 289.6 us (1.45 %) |
+| `aec_dev_delay_ms` | 41.1 | 41.8 |
+| `aec_est_delay_ms` | 184.7 ms | 224.0 ms |
+| `capture_overrun` / `ring_dropped` | 0 / 0 | 0 / 0 |
+| `playback underruns` / `dropped` | 15 / 0 | 12 / 0 |
+| WAV | 719040 samples / 15.0 s | 719040 samples / 15.0 s |
+
+**Measured echo reduction A - B = 21.3 dB** in the 0-7 s echo window. By ear:
+Round B's speaker echo is barely audible while the live voice is completely
+natural; Round A's echo is loud and obvious.
+
+WHAT THIS IS
+------------
+The standalone `aec_ear_check.exe` harness exercising the exact product WASAPI
++ `Fade-in -> AEC3 -> RNNoise` send path on one machine. It is **not** yet a
+2-device live WebRTC LAN speakerphone call; that remains an optional follow-up.
+
+CONSEQUENCE
+-----------
+AEC3 (`sonora` 0.3.0) is promoted to the shipped default: `ZR_AEC` unset now
+selects `Aec3Canceller`; `ZR_AEC=off` / `headset-only` still selects
+`NoCanceller` with the dock warning visible; `ZR_AEC=nlms` is unchanged.
+
+NOT CLAIMED
+-----------
+- A two-device live WebRTC speakerphone call: the network/SFU leg was not part
+  of this run, only the product's own send path on one machine.
+- Any Linux/WSL acoustic result (this run is Windows MSVC on the real devices).
+- Echo cancellation for the `NoCanceller` opt-out.

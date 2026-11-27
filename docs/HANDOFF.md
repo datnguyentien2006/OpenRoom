@@ -130,9 +130,10 @@ work was applied on this machine, its automated mirrored/LAN/TLS gates are
    control at 0.0 dB (receipt:
    [`perf/raw/m3-aec-2026-11-23.txt`](perf/raw/m3-aec-2026-11-23.txt); reproduce
    with `cargo run -p zoom-client-media --example aec_measure`). The candidate is
-   **experimental and library-side** — the shipped client wires the headset-only
-   `NoCanceller` and exposes no switch — and the default is shown in the dock with a
-   visible "echo cancellation off — use headphones" warning.
+   **experimental and library-side at the time** — the shipped client then wired the
+   headset-only `NoCanceller`. Since the Track 1B acceptance (2026-11-27) the
+   default is the pure-Rust AEC3 (`ZR_AEC` unset; `off`/`headset-only` opts back
+   to `NoCanceller` with its dock warning).
    - **No package is requested.** The pure-Rust candidate won, so the Step 1
      conditional apt output (`libwebrtc-audio-processing-dev`, or the autotools
      chain + `libclang-dev`) is **not** taken — the operator is asked for nothing.
@@ -192,8 +193,9 @@ work was applied on this machine, its automated mirrored/LAN/TLS gates are
    low-latency profile.)*
 5. **M3 — GO (operator, 2026-11-23).** Steps 1–3 are done: the codecs, the
    dependencies, the budget, the **echo-canceller measurement**, and the **audio
-   send path** (capture → AEC (default `NoCanceller`; `Nlms` is an opt-in
-   measurement switch, `ZR_AEC=nlms`, off in the product) → Opus → RTP →
+   send path** (capture → AEC (default AEC3 since the Track 1B acceptance;
+   `ZR_AEC=off`/`headset-only` opts back to `NoCanceller`, `ZR_AEC=nlms` is the
+   adaptive control) → Opus → RTP →
    the publisher, with mute/DTX, host-mute compliance in both modes **and the
    host's strict release route** (`POST /release`, rendered as *Allow {name} to
    speak* in the roster; it hands the mic's control back without opening the
@@ -209,8 +211,9 @@ work was applied on this machine, its automated mirrored/LAN/TLS gates are
    delay), feeds the playback mix back as the far-end reference, and tracks the
    live play-to-capture delay with `crate::aec::DelayEstimator` — reported per
    minute as `aec_dev_delay_ms` and `aec_est_delay_ms` — passing a settled
-   estimate to an opt-in canceller. The shipped default is still `NoCanceller`,
-   so no cancellation is applied, and the number is **not** `mouth_to_ear_ms`.
+   estimate to the canceller. The shipped default is AEC3 (since the Track 1B
+   acceptance, 2026-11-27); `ZR_AEC=off`/`headset-only` opts back to `NoCanceller`,
+   and the number is **not** `mouth_to_ear_ms`.
    The cancelled-package question is settled (no package).
 6. **Step 4 — video simulcast, keyframe on PLI, the encode-cost governor
    (done in this pass, 2026-11-25).** A `zr-video-send` thread encodes the

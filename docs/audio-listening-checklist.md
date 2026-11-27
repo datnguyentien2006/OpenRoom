@@ -334,12 +334,13 @@ tests the native client *hearing*; this tests it *speaking*. The wire is checked
 automatically (the `-Native` smoke gate asserts Chrome decoded the stream, with
 energy and no concealment storm); the **sound** is yours to judge.
 
-**Headphones on.** The shipped default is `NoCanceller` (no echo cancellation — the
-meeting dock shows a red "echo cancellation off — use headphones" line whenever a
-microphone is live), so open speakers would send your Chrome playback straight
-back into the microphone and loop. That line is dismissible: press **I'm on
-headphones** beside it and the warning hides for the meeting (the acknowledgement
-is per-meeting and is not stored anywhere).
+**Headphones on.** The shipped default is AEC3 (echo cancellation on since the
+Track 1B acceptance, 2026-11-27), so open speakers are the intended speakerphone
+mode; `ZR_AEC=off`/`headset-only` opts back to the un-cancelled `NoCanceller`, and
+the dock then shows a red "echo cancellation off — use headphones" line whenever a
+microphone is live (open speakers would loop). That line is dismissible: press
+**I'm on headphones** beside it and the warning hides for the meeting (the
+acknowledgement is per-meeting and is not stored anywhere).
 
 On Windows, in one terminal — start `zoomd` and the web shell:
 
