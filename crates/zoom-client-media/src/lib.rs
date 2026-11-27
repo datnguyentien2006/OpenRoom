@@ -45,6 +45,9 @@
 //! - [`record`] — "record everything": a per-stage PCM tap plus the received
 //!   RTP payloads, written off the media thread through lock-free rings, so a
 //!   crackle can be attributed to the stage that introduced it. Off by default.
+//! - [`ear`] — the hardware-free half of a speakerphone ear check: the 16-bit
+//!   PCM WAV a check produces, its round timeline and the level of each window.
+//!   The device half is `examples/aec_ear_check.rs`.
 //!
 //! - [`synthetic_send`] — the send path's sources with no device: a picture with
 //!   its frame index drawn into the luma plane (so a receiver can say *which*
@@ -126,6 +129,7 @@ pub mod conceal;
 pub mod decode;
 #[cfg(feature = "audio-device")]
 pub mod device;
+pub mod ear;
 pub mod encode;
 pub mod fade;
 pub mod frame;

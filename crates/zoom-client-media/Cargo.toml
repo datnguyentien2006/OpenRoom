@@ -134,6 +134,16 @@ required-features = ["audio-device"]
 name = "capture_diag"
 required-features = ["audio-device"]
 
+[[example]]
+# The Track 1B ear check (2026-11-27): the product's own send path on the real
+# WASAPI devices, driven through two guided rounds (AEC off, then AEC3) with the
+# far-end reference pushed exactly as `zoom-desktop` pushes it, and each round's
+# post-suppressor signal written as a playable 16-bit WAV outside the repo. The
+# 3-terminal + Chrome DevTools speakerphone workflow it replaces was too
+# error-prone to repeat by hand.
+name = "aec_ear_check"
+required-features = ["audio-device"]
+
 [dev-dependencies]
 # Tests run the client against the *real* SFU over loopback UDP, not a mock: the
 # thing worth testing is whether our offer, our ICE agent and our RTP demux agree

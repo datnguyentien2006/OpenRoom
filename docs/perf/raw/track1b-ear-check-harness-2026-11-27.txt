@@ -1,0 +1,101 @@
+Track 1B - standalone speakerphone A/B ear-check harness (aec_ear_check)
+========================================================================
+
+Date:   2026-11-27
+Venue:  WSL Ubuntu-24.04 (x86_64-unknown-linux-gnu, rustc 1.100.0) for the
+        fmt/clippy/test/claims runs; the Windows host on the MSVC toolchain
+        (x86_64-pc-windows-msvc) for clippy, the example's own tests and the
+        release pre-build. CARGO_TARGET_DIR=$HOME/zoomrs-target in WSL.
+HEAD:   e4cd28aeb65fd0bb51ed9ba62287509c8f40958f (the parent the runs were made
+        on; the change was UNCOMMITTED in the working tree at QA time, to be
+        committed locally on `main` by this task and NOT pushed)
+
+WHAT THE CHANGE IS
+------------------
+A zero-server, zero-Chrome diagnostic example, analogous to Track 1A's
+`capture_diag`, that runs the product's own send path on the real default WASAPI
+speaker and microphone and writes two playable WAVs for an instant ear A/B:
+
+  crates/zoom-client-media/examples/aec_ear_check.rs  NEW  the device half
+  crates/zoom-client-media/src/ear.rs                 NEW  WAV writer, round
+                                                           timeline, window RMS
+                                                           (no device needed)
+  crates/zoom-client-media/src/lib.rs                 `pub mod ear` + one doc line
+  crates/zoom-client-media/Cargo.toml                 [[example]] aec_ear_check,
+                                                      required-features = audio-device
+  docs/desktop-manual-checklist.md                    new 3b: the one-command route
+  docs/status-ledger.md                               new Track 1B bullet
+  docs/perf/raw/README.md                             index row for this receipt
+
+Round A is `NoCanceller` (the shipped headset-only default) + RNNoise; Round B
+is `Aec3Canceller` (the `ZR_AEC=aec3` opt-in) + RNNoise. The device half opens
+the default output and microphone through the same `audio-device` backend the
+product uses, builds the same `SendPath` (resample, startup fade, canceller,
+RNNoise, framing) with the same device delay, pushes each rendered block as the
+far-end reference through `SendPath::push_playback` before the speaker write,
+and refreshes `set_device_delay(capture_delay_us_avg + output_delay_us)` every
+pass exactly as `zoom-desktop`'s media loop does. Each round is 47 % silent
+(the echo window) / 53 % double-talk, and each round's post-suppressor signal
+is written as 48 kHz mono 16-bit PCM: the exact frame the encoder is fed.
+
+The product default is UNCHANGED: `ZR_AEC` still selects `NoCanceller` unless
+the operator sets `ZR_AEC=aec3`, and no `zoom-desktop` product code was touched.
+
+QA LOOP
+-------
+zr-qa-code (opencode/hy4-flash-free#high, read-only), round 1: FAIL, 1 defect -
+`ear::wav_bytes_16bit` clamped the data size to `u32::MAX` but then wrote
+`36 + data_len` as a `u32`, which overflows for a caller above about 2.1 GB and
+contradicts the function's own "the header cannot lie about its length"
+comment. Fixed by capping to `(u32::MAX - 36) & !1` (even, leaves the 44-byte
+header room). Both reviewers were then re-run on the fixed tree; the final
+verdict is PASS, 0 defects.
+
+VERIFICATION RUNS (this pass)
+-----------------------------
+WSL (the gate venue):
+  cargo fmt --all -- --check                                       rc 0
+  cargo clippy --workspace --all-targets -- -D warnings            rc 0
+  cargo test --workspace                         595 passed, 0 failed, rc 0
+    (29 suites; the 249-test zoom-client-media lib suite includes the 5 new
+     ear::tests, and the 118-test zoom-desktop suite is unchanged)
+  python3 scripts/claims-check.py                                  rc 0
+    (74 files, 725 paths, 56 cited Rust items; every one exists)
+Windows MSVC:
+  cargo clippy -p zoom-client-media --features audio-device --all-targets \
+      --target x86_64-pc-windows-msvc -- -D warnings               rc 0
+    (cargo also prints a pre-existing `unused dependency libc` manifest warning
+     for this exact feature/target combination; it is present on the parent
+     tree too and does not affect the exit code)
+  cargo test -p zoom-client-media --features audio-device \
+      --example aec_ear_check --target x86_64-pc-windows-msvc
+                                             7 passed, 0 failed, rc 0
+  powershell -File scripts/sensitive-scan.ps1                      rc 0 (clean)
+
+WINDOWS MSVC RELEASE PRE-BUILD
+------------------------------
+$ cargo build --release -p zoom-client-media --features audio-device \
+      --example aec_ear_check --target x86_64-pc-windows-msvc
+  rc 0
+  target/x86_64-pc-windows-msvc/release/examples/aec_ear_check.exe
+  size    2,429,440 bytes
+  SHA-256 6022925F4F76282B36EB489FCAD4C90F0F26E8E825FF65A899A48F17562222B8
+
+Smoke, no device opened:
+  aec_ear_check.exe --help          rc 0, prints the usage
+  aec_ear_check.exe --seconds 2     rc 1, "--seconds must be between 3 and 120"
+
+The speech clip the default points at exists: `zr-ear/repro-speech.wav`
+(3,840,044 bytes; gitignored, so it is not in the repository).
+
+Ports/processes: no `zoomd` or `zoom-desktop` process and no listener on
+8080/8443/7000 on Windows or WSL at the time of this run.
+
+NOT CLAIMED
+-----------
+- Any real-acoustics result. The hardware round has NOT been run: rows 9-11 in
+  `docs/desktop-manual-checklist.md` stay UNVERIFIED, and the `ZR_AEC=aec3`
+  opt-in stays opt-in until the operator's listening round fills them.
+- A Windows-native `aec_us_avg` / `ns_us_avg` figure: the tool prints those
+  during the operator's run; they were not measured here.
+- Echo cancellation for the shipped default (`NoCanceller`).

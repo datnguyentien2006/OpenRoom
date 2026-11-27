@@ -348,6 +348,24 @@ crate checks.
 |---|---|
 | `track1b-sonora-audit-2026-11-27.txt` | `aec_us_avg=119.0` µs per 20 ms frame (0.60 % of one send-thread core) in a release WSL build; the AEC3 wrapper allocates **0** times over 4 s of steady-state processing. `sonora` 0.3.0 is BSD-3-Clause, pure Rust, no `build.rs`/`cc`/`bindgen`/package, a **22-crate** normal closure; `unsafe` lines / `unsafe fn` across it: sonora 18/4, sonora-aec3 25/11, sonora-agc2 0/0, sonora-common-audio 0/0, sonora-ns 0/0, sonora-simd 136/42, sonora-fft 42/12, 0 added in `aec3.rs`. Targeted checks: fmt rc 0; `zoom-client-media` lib **244 / 0**, `aec3_no_alloc` **1 / 0**, clippy rc 0; `zoom-desktop` (`audio-device`) **118 / 0**, clippy rc 0. **Not claimed:** a Windows-native cost (host `dlltool` limitation) and any real-acoustics behaviour — the gate is the operator's real-speech Windows ear check. Analysis: [ADR-0030](../../adr/0030-m3-codecs-and-send-path-budget.md). |
 
+## Track 1B standalone speakerphone A/B harness (2026-11-27): `track1b-ear-check-harness-2026-11-27.txt`
+
+The 3-terminal + Chrome DevTools speakerphone workflow was too error-prone to
+repeat, so the media crate now carries a one-command diagnostic,
+`examples/aec_ear_check.rs` (behind `audio-device`), that runs the product's own
+`SendPath` on the real default WASAPI speaker and microphone. It plays the
+speech clip out of the speaker, pushes each rendered block as the canceller's
+far-end reference exactly as `zoom-desktop` does, processes the microphone in
+the Track 1A+1B order (startup fade, canceller, RNNoise), and writes each
+round's post-suppressor signal as a playable 48 kHz mono 16-bit WAV. Round A is
+`NoCanceller` (the shipped default), Round B `Aec3Canceller` (the
+`ZR_AEC=aec3` opt-in); each round is 47 % silent (echo window) / 53 %
+double-talk.
+
+| File | What it is |
+|---|---|
+| `track1b-ear-check-harness-2026-11-27.txt` | Build and gate evidence for the tool, **not** an acoustic result. WSL `cargo test --workspace` **595 passed / 0 failed**, clippy and fmt rc 0, `claims-check` rc 0; MSVC clippy rc 0 and the example's own **7 / 7** tests; `sensitive-scan` clean. The MSVC release pre-build is `aec_ear_check.exe`, **2,429,440 bytes**, SHA-256 `6022925F...562222B8` (full hash in the receipt). The hardware round has **not** been run, so rows 9–11 of [`../../desktop-manual-checklist.md`](../../desktop-manual-checklist.md) stay **UNVERIFIED** and the default stays `NoCanceller`. |
+
 ## M3 OpenH264 MSVC build probe (2026-11-25): `msvc-openh264-probe-2026-11-25.txt`
 
 The native Windows port needs `openh264-sys2` to build Cisco's C++ under MSVC. This

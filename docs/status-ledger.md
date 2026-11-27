@@ -516,6 +516,18 @@ harness `docs/perf/raw/track1b-harness/`, a detached research crate that
   runs), the dependency `unsafe` audit, and the send-path `aec_us_avg` cost are in
   [receipt](perf/raw/track1b-sonora-audit-2026-11-27.txt); no `aec_us_avg`
   value is quoted here — see the receipt.
+- **The ear check is now one command (2026-11-27).** The gate above needs speakers
+  and a microphone, and the three-terminal + Chrome DevTools route proved too
+  error-prone to repeat. `examples/aec_ear_check.rs` (device half, behind
+  `audio-device`) runs the product's own `SendPath` on the default WASAPI devices —
+  `NoCanceller` in round A, `Aec3Canceller` in round B — over a 47 %-silent /
+  53 %-double-talk round and writes each round's post-suppressor signal as a
+  16-bit WAV; `src/ear.rs` (hardware-free) owns the writer, the round timeline and
+  the window RMS, so the gate tests them on any machine. **The hardware run has
+  not been made**: rows 9–11 in
+  [`desktop-manual-checklist.md`](desktop-manual-checklist.md) §3 stay UNVERIFIED,
+  and the opt-in stays opt-in until a listening round fills them. Receipt:
+  [`perf/raw/track1b-ear-check-harness-2026-11-27.txt`](perf/raw/track1b-ear-check-harness-2026-11-27.txt).
 
 ## LAN round (2026-11-23) - automated gates accepted, manual phone test not run
 
