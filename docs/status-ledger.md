@@ -399,6 +399,21 @@ under `vcvars64`):
   manifest warning on MSVC, as it did in the accepted `1b762cc` receipt.)
 - `cargo test -p zoom-client-media --lib --features audio-device`:
   **242 passed, 0 failed**.
+- `cargo test -p zoom-client-media --test send` (**WSL** `Ubuntu-24.04`,
+  `CARGO_TARGET_DIR=$HOME/zoomrs-target`; the gate's `test-anon`/`test-accounts`
+  run the same way): **2 passed, 0 failed**. This file is where the first
+  `gate.ps1 -Full` after this work went red, and the cause was this work: its
+  tone test collected 200 ms of decoded audio from the first packet, and the new
+  startup fade holds the first 250 ms silent, so the whole assertion window was
+  silence (`0 crossings over 0.2s, expected 176`).
+  It was deterministic, not a flake — 5 of 5 isolated runs failed at `8549d31`,
+  3 of 3 passed at `97dcb6d`, and 3 of 3 passed with the test reading past the
+  fade. The test now collects `FADE_TOTAL_SAMPLES + 200 ms` and measures
+  crossings and RMS on the samples after the fade, the same "read past the
+  500 ms startup fade" rule the unit tests follow, and asserts it got there.
+  **The earlier 242 count is the `--lib` target and never ran this file**; the
+  integration tests run only under `gate.ps1`'s `test-anon`/`test-accounts`,
+  which is why the local pass did not catch it.
 - `cargo test -p zoom-desktop --bin zoom-desktop --features
   audio-device,camera-mf -- --test-threads=1 --skip
   a_hung_camera_pull_never_stalls_or_drops_the_audio_send`: **117 passed, 0

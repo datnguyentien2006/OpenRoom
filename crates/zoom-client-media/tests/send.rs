@@ -135,7 +135,10 @@ fn a_native_sender_publishes_a_tone_the_native_subscriber_decodes() {
     let mut decoded: Vec<f32> = Vec::new();
     let mut seqs: Vec<u64> = Vec::new();
     let mut noncontiguous = 0usize;
-    let want = OPUS_RATE as usize / 5; // 200 ms
+    // The startup fade holds the first 250 ms silent and ramps over the next
+    // 250 ms, so the tone can only be measured past FADE_TOTAL_SAMPLES.
+    let fade = zoom_client_media::fade::FADE_TOTAL_SAMPLES;
+    let want = fade + OPUS_RATE as usize / 5; // 500 ms fade + 200 ms of tone
     let until = Instant::now() + Duration::from_secs(8);
     while Instant::now() < until && decoded.len() < want {
         pipeline.pump(&mut sender);
@@ -170,8 +173,14 @@ fn a_native_sender_publishes_a_tone_the_native_subscriber_decodes() {
     // The pitch survived the codec and the relay. Sample equality would not
     // (Opus is lossy and delays by its lookahead); crossings fail a decoder that
     // returned silence or the wrong mode.
-    let seconds = decoded.len() as f32 / OPUS_RATE as f32;
-    let got = decoded
+    assert!(
+        decoded.len() > fade,
+        "no tone past the 500 ms startup fade: {} decoded samples",
+        decoded.len()
+    );
+    let tone = &decoded[fade.min(decoded.len())..];
+    let seconds = tone.len() as f32 / OPUS_RATE as f32;
+    let got = tone
         .windows(2)
         .filter(|w| (w[0] < 0.0) != (w[1] < 0.0))
         .count() as f32;
@@ -180,7 +189,7 @@ fn a_native_sender_publishes_a_tone_the_native_subscriber_decodes() {
         (got - expected).abs() / expected < 0.25,
         "the tone did not survive the relay: {got} crossings over {seconds}s, expected {expected}"
     );
-    let rms = (decoded.iter().map(|s| s * s).sum::<f32>() / decoded.len() as f32).sqrt();
+    let rms = (tone.iter().map(|s| s * s).sum::<f32>() / tone.len() as f32).sqrt();
     assert!(rms > 0.05, "decoded audio is near-silent: rms {rms}");
 
     // And the sender's own accounting agrees: packets went out, and none were
