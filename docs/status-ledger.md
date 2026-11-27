@@ -666,7 +666,9 @@ unchanged. Re-run green with this fix in the working tree over `2f3353c` (whose
 committed full gate is red only at `e2e-native`):
 `.\scripts\e2e.ps1 -Native -Spec @("native-publish.spec.ts","--grep","unmute")`
 → **2 passed** (allow + strict); receipt
-[`perf/raw/native-consent-probe-2026-11-28.txt`](perf/raw/native-consent-probe-2026-11-28.txt).
+[`perf/raw/native-consent-probe-2026-11-28.txt`](perf/raw/native-consent-probe-2026-11-28.txt). The fix is
+committed as `af4ef0d`, and the full `gate.ps1 -Full` on that commit is **PASS
+(20/20)** with `e2e-native` green (receipt `docs/perf/gate-latest.txt`).
 
 ## The Step 0 clean state and the remaining follow-up rows (2026-11-24)
 
