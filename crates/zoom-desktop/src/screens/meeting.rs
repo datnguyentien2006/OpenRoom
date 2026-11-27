@@ -268,9 +268,9 @@ fn dock<'a>(
         .on_press(Message::LeaveMeeting)
         .style(move |_, status| style::dock_button(tokens, status, false));
     // The directive's "headset-only mode with a visible warning", made visible.
-    // The shipped canceller is still `NoCanceller`; the banner is about the audio
-    // path the media thread actually selected, so it holds while the canceller
-    // does not cancel and disappears once `ZR_AEC=aec3` (or `nlms`) is active.
+    // The shipped canceller is now AEC3, so the banner is off by default; it is
+    // about the audio path the media thread actually selected, so it stands only
+    // under the explicit `ZR_AEC=off`/`headset-only` opt-out (`NoCanceller`).
     // Present exactly when a microphone is: a subscribe-only meeting has nothing
     // to warn about. The participant can acknowledge it ("I'm on headphones"),
     // which hides the line for the rest of this meeting — the warning is a
@@ -358,13 +358,16 @@ mod tests {
     #[test]
     fn the_echo_warning_stands_only_without_a_canceller() {
         use crate::media::AecChoice;
-        // A live, un-acknowledged microphone on the shipped canceller: warn.
+        // A live, un-acknowledged microphone on the explicit
+        // `ZR_AEC=off`/`headset-only` opt-out: warn.
         assert!(echo_warning_visible(true, false, AecChoice::HeadsetOnly));
         // The acknowledgement silences it for this meeting.
         assert!(!echo_warning_visible(true, true, AecChoice::HeadsetOnly));
         // A canceller that actually cancels makes the warning false.
         assert!(!echo_warning_visible(true, false, AecChoice::Aec3));
         assert!(!echo_warning_visible(true, false, AecChoice::Nlms));
+        // The shipped default (AEC3) hides it too.
+        assert!(!echo_warning_visible(true, false, AecChoice::default()));
         // No microphone: nothing to warn about.
         assert!(!echo_warning_visible(false, false, AecChoice::HeadsetOnly));
     }

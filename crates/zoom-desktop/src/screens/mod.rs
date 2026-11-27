@@ -76,8 +76,8 @@ pub struct Meeting {
     pub stats: Option<Box<zoom_client_media::pipeline::Stats>>,
     /// The canceller the media thread selected for this meeting, parsed once from
     /// `ZR_AEC` at join. The dock reads it so the echo warning reflects the real
-    /// audio path — a selected `aec3`/`nlms` canceller hides the warning — rather
-    /// than the shipped default.
+    /// audio path: the shipped AEC3 default and `nlms` hide it; only the
+    /// explicit `off`/`headset-only` opt-out shows it.
     pub aec: crate::media::AecChoice,
     /// The UI-side measurement the render governor runs on: the frame cost and
     /// the non-media CPU. Sampled on the frame clock, so it lives with the

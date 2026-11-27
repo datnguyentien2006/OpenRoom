@@ -1,15 +1,16 @@
 # ADR-0030 — M3 codecs, licences, and the send-path budget
 
 **Status:** accepted (2026-11-23) for the codecs, the dependencies and the budget;
-the echo-canceller half was *decided by measurement* and the measurement has run —
-the pure-Rust NLMS canceller clears the bar on the **synthetic** path and is an
-**experimental library candidate** (the shipped client wires `NoCanceller` and has no
-switch), while the **default stays headset-only, with the visible warning the
-directive asks for** (§"Decision — echo cancellation"). The **send path is implemented** (`5741360` +
-the pass recorded in [`../m3-plan.md`](../m3-plan.md) §"Step 3 send-path status"),
-so the whole chain — capture, mute/host-mute, the echo-canceller stage (default
-`NoCanceller`), Opus, RTP, publisher, and the real-Chrome smoke gate — is live. The
-send path therefore asks the operator for **no** system package.
+the echo-canceller half was *decided by measurement* and then updated by the
+**Track 1B acceptance (2026-11-27)**: the pure-Rust **AEC3** (`sonora` 0.3.0) is
+now the **shipped default** (`ZR_AEC` unset), with `ZR_AEC=off`/`headset-only`
+opting back to `NoCanceller` and its visible warning (§"Decision — echo
+cancellation", and the acceptance update at the end of that section). The **send
+path is implemented** (`5741360` + the pass recorded in
+[`../m3-plan.md`](../m3-plan.md) §"Step 3 send-path status"), so the whole chain —
+capture, mute/host-mute, the echo-canceller stage (**default AEC3**), Opus, RTP,
+publisher, and the real-Chrome smoke gate — is live. The send path therefore asks
+the operator for **no** system package.
 **Decision owner:** the operator's M3 directive ([`../m3-plan.md`](../m3-plan.md),
 Part B), executed by this milestone.
 **Relates to:** [0009](0009-media-codec.md) chooses the room codec (H.264 + Opus)
@@ -183,7 +184,8 @@ approval**; none is taken here.
 detector (`crates/zoom-client-media/src/aec.rs`). It is an *experimental* canceller
 available in the library — [`SendPath`] takes any canceller — but **the shipped
 client wires `NoCanceller` and exposes no switch**, so "opt-in" describes the API,
-not something a participant can select: the default stays headset-only and the
+not something a participant can select: the default stays headset-only (as of
+2026-11-23; superseded by the acceptance update below) and the
 meeting dock carries a visible "echo cancellation off — use headphones" warning.
 That warning is dismissible for the meeting (an *I'm on headphones* acknowledgement
 beside it), so it does not nag a participant who has already complied — the
@@ -214,8 +216,9 @@ soft-clip nonlinearity, a +6 dB gain change, and double-talk at −6/−12 dB �
 frozen `Nlms` clear the bar only on the control, near-end-only and the 0 dB
 double-talk, and **fail every perturbation** (receipt:
 [`perf/raw/m3-aec-heldout-2026-11-23.txt`](../perf/raw/m3-aec-heldout-2026-11-23.txt);
-`--example aec_heldout`). That is the concrete reason the canceller ships *opt-in,
-experimental* rather than as the default.
+`--example aec_heldout`). That is the concrete reason the canceller shipped
+*opt-in, experimental* rather than as the default (as of 2026-11-23; the acceptance
+update below promoted AEC3 to the default).
 
 **Why this one, and not the alternatives.** The candidates and their build cost on
 this host:
@@ -228,10 +231,11 @@ this host:
 - **SpeexDSP, BSD-3** — weaker, and still a C build with the same obstacle.
 - **A pure-Rust canceller** — this NLMS. It builds with no package and, on the
   synthetic path the directive specifies, clears the bar across the whole sweep.
-- **Headset only** — the directive's fallback; kept as the shipped *default*
-  canceller and the explicit "off" value, because the measured candidate is cleared
-  only on a synthetic path, so the shipped client does not select it (no switch
-  exists to; the canceller seam would take it).
+- **Headset only** — the directive's fallback; at the 2026-11-23 decision point it
+  was kept as the shipped *default* canceller and the explicit "off" value, because
+  the measured candidate was cleared only on a synthetic path, so the shipped
+  client did not select it (no switch existed then; the canceller seam would take
+  it). Superseded by the Track 1B acceptance below.
 
 **Correction (Track 1, 2026-11-27): that comparison was scoped to the C++ crate.**
 The paragraph above weighs only `webrtc-audio-processing`, and the inventory entry
@@ -243,10 +247,11 @@ package, no `build.rs` and no `sudo` — `aec3` 0.4.0 (MIT OR BSD-3-Clause,
 named here (checked 2026-11-27; neither is in this tree's lock today). So the
 sentence **"AEC3 cannot build here"** is the one that does not hold: what the
 measurement rejected was the *C++ binding*, not the algorithm. Nothing is adopted
-by this correction — the shipped default is still `NoCanceller` — and the
-open question it leaves is measurement, not build cost: whether either port
-clears the held-out set (13/16 failures today) and a real Windows loop is
-**UNVERIFIED** and must be run before any default changes.
+by this correction — the shipped default at that point was still `NoCanceller`
+(superseded by the acceptance update below) — and the open question it left was
+measurement, not build cost: whether either port clears the held-out set (13/16
+failures at the time) and a real Windows loop, which stays **UNVERIFIED** until
+run.
 
 **Measurement (Track 1B, 2026-11-27).** The first measurement is in
 [`../perf/raw/track1b-aec-candidates-2026-11-27.txt`](../perf/raw/track1b-aec-candidates-2026-11-27.txt)
@@ -263,8 +268,8 @@ silent and 17.8/17.9 dB when it is present, i.e. the AEC3 residual-echo
 suppressor treats the set's synthetic near end as residual echo, while `Nlms` —
 which has no suppressor — preserves the same near end (22.2 dB on the control).
 **So the held-out set alone cannot gate an AEC3-class candidate**: its pass/fail is
-a property of the synthetic near end. Nothing is adopted; `NoCanceller` stays the
-default. See trigger 5.
+a property of the synthetic near end. Nothing is adopted at this point;
+`NoCanceller` stayed the default until the acceptance update below. See trigger 5.
 
 **The apt stop-rule output is empty.** The directive's package question ("only if
 the AEC measurement picks AEC3") resolves to *no package*: the pure-Rust candidate
@@ -272,20 +277,21 @@ won, so nothing here installs `libwebrtc-audio-processing-dev` (or the autotools
 chain + `libclang-dev`), and the Step 1 status' conditional note is closed as not
 taken.
 
-**What is UNVERIFIED, stated.** The bar was cleared on a **synthetic** path — an
-exactly-known delay and a short tail — not a real acoustic loop, and this host's
-only audio venue (WSLg, ~1 s output buffering) cannot represent one (the note in
-[`../m3-plan.md`](../m3-plan.md) says why). **`Nlms` is therefore UNVERIFIED on real
-acoustics** and is not selected by the shipped *default*: in the default path no UI
-text, README or document claims echo *is* cancelled for it — the dock says the
-opposite, that echo cancellation is **off**. (The opt-in wiring below changes only
-the path a selected canceller takes.) The send path now reads the **device-layer** delay at open — the
+**What is UNVERIFIED, stated (2026-11-23).** The bar was cleared on a **synthetic**
+path — an exactly-known delay and a short tail — not a real acoustic loop, and this
+host's only audio venue (WSLg, ~1 s output buffering) cannot represent one (the note
+in [`../m3-plan.md`](../m3-plan.md) says why). **`Nlms` is therefore UNVERIFIED on
+real acoustics** and is not the shipped *default*: under the `ZR_AEC=off`/
+`headset-only` opt-out no UI text, README or document claims echo *is* cancelled for
+it — the dock says the opposite, that echo cancellation is **off**. (The wiring
+below changes only the path a selected canceller takes.) The send path now reads the **device-layer** delay at open — the
 capture callback's `InputCallbackInfo` gap plus the output stream's
 `OutputCallbackInfo` buffer delay — feeds the playback mix back as the far-end
 reference, and tracks the play-to-capture delay live by cross-correlating that
 reference against the capture (`crate::aec::DelayEstimator`), logging
-`aec_dev_delay_ms`/`aec_est_delay_ms` and handing a settled estimate to an opt-in
-canceller (`ZR_AEC=nlms`, off by default). The acoustic-path component and any
+`aec_dev_delay_ms`/`aec_est_delay_ms` and handing a settled estimate to a
+canceller (`ZR_AEC=nlms` at this point; AEC3 became the default at the acceptance
+update below). The acoustic-path component and any
 real-room behaviour are **not** measured here; the number is **not**
 `mouth_to_ear_ms`, which is the network/jitter/device latency of *other people's*
 speech and a different quantity. **Device behaviour stays UNVERIFIED** and carries
@@ -293,19 +299,48 @@ the [`../desktop-manual-checklist.md`](../desktop-manual-checklist.md) §3 rows
 (9–11).
 
 **Wiring (Track 1B, 2026-11-27) — the switch the sentence above said did not
-exist.** It is still not the default, but the client now exposes it:
-`ZR_AEC=nlms` selects the experimental `Nlms`, and `ZR_AEC=aec3` selects the
-pure-Rust `sonora` 0.3.0 AEC3 (`crates/zoom-client-media/src/aec3.rs`, built
-behind the `EchoCanceller` seam and chosen once in
-`crates/zoom-desktop/src/media.rs`); an unset or unknown value keeps
-`NoCanceller`/headset-only, which remains the shipped default. The dock's
-"echo cancellation off — use headphones" warning is hidden while either opt-in is
-active, because the path is no longer the un-cancelled `NoCanceller`. AEC3's
-gate-venue cost, dependency
-`unsafe` audit and send-path timing are in
+exist.** The client exposes it: `ZR_AEC=nlms` selects the experimental `Nlms`,
+and `ZR_AEC=aec3` selects the pure-Rust `sonora` 0.3.0 AEC3
+(`crates/zoom-client-media/src/aec3.rs`, built behind the `EchoCanceller` seam and
+chosen once in `crates/zoom-desktop/src/media.rs`). **This paragraph was written
+while AEC3 was opt-in; it is the shipped default as of the acceptance update
+below.** The dock's "echo cancellation off — use headphones" warning is hidden
+while AEC3 or `nlms` is active, because the path is no longer the un-cancelled
+`NoCanceller`; it shows only under the explicit `ZR_AEC=off`/`headset-only`
+opt-out. AEC3's gate-venue cost, dependency `unsafe` audit and send-path timing
+are in
 [`../perf/raw/track1b-sonora-audit-2026-11-27.txt`](../perf/raw/track1b-sonora-audit-2026-11-27.txt).
-The promotion gate is unchanged: the operator's real-speech Windows speakerphone
-vs headset ear check.
+
+## Decision update — AEC3 promoted to the shipped default (Track 1B acceptance, 2026-11-27)
+
+The promotion gate this ADR left open — a real-speech Windows speakerphone vs
+headset ear check — was run on 2026-11-27 with the one-command
+`examples/aec_ear_check.rs` harness (the product's own `SendPath` on the default
+WASAPI speaker and microphone; MSVC release `aec_ear_check.exe` at `7dc7e7d`,
+headphones unplugged, speakers 90–100 %, a x10.00 boosted speech clip so Round A
+carried loud echo). Measured, 15 s rounds:
+
+| Reading | Round A (`NoCanceller`) | Round B (`Aec3Canceller`) |
+|---|---|---|
+| Echo window 0–7 s RMS | `-27.2 dBFS` (audible) | `-48.4 dBFS` (barely audible) |
+| Double-talk 7–15 s RMS | `-27.1 dBFS` | `-29.5 dBFS` (natural) |
+| `aec_us_avg` (MSVC release) | `0.0 us` | `172.1 us` (~0.86 % of one core) |
+| `ns_us_avg` | `115.3 us` | `117.5 us` |
+| `capture_overrun` / `ring_dropped` | `0 / 0` | `0 / 0` |
+
+**Measured echo reduction A − B = 21.3 dB** with the near end natural and no
+clipping. Receipt:
+[`../perf/raw/track1b-aec3-ear-check-2026-11-27.txt`](../perf/raw/track1b-aec3-ear-check-2026-11-27.txt).
+
+**Decision:** `ZR_AEC` unset now selects `Aec3Canceller` (`sonora` 0.3.0, AEC3
+only; NS and AGC2 off). `ZR_AEC=off` / `headset-only` selects the un-cancelled
+`NoCanceller` and shows the dock warning; `ZR_AEC=nlms` is unchanged.
+
+**Honest scope:** the harness exercises the product's own WASAPI +
+`Fade-in -> AEC3 -> RNNoise` send path on one machine. It is **not** a two-device
+live WebRTC LAN speakerphone call; that remains an optional follow-up. This
+acceptance closes revisit trigger 5's "real Windows loop with a real near-end
+talker" for the *send path*, not the network leg.
 
 ## Revisit triggers
 

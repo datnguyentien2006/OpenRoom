@@ -36,6 +36,7 @@ in the UI and deliberately inert; **planned** — nothing in the tree yet.
 | Automatic quality downgrade on a weak machine | Desktop | `crates/zoom-client-media/src/governor.rs` |
 | Headset-only warning while AEC is off | Desktop | [ADR-0030](adr/0030-m3-codecs-and-send-path-budget.md); `crates/zoom-desktop/src/app.rs` |
 | Noise suppression on the desktop send path (RNNoise, `ZR_NS`) | Desktop | `crates/zoom-client-media/src/ns.rs`; receipt [`perf/raw/windows-native-audio-ns-2026-11-27.txt`](perf/raw/windows-native-audio-ns-2026-11-27.txt) |
+| Echo cancellation **on by default** (pure-Rust AEC3, `ZR_AEC=aec3`) | Desktop | [ADR-0030](adr/0030-m3-codecs-and-send-path-budget.md); `crates/zoom-client-media/src/aec3.rs`; receipt [`perf/raw/track1b-aec3-ear-check-2026-11-27.txt`](perf/raw/track1b-aec3-ear-check-2026-11-27.txt) |
 
 The operator's list also has **end meeting**. At `1b762cc` that is a
 server capability only, not a wired control: the host-only `RoomService::end`
@@ -83,13 +84,15 @@ The device receipt is not an ear test; the operator's listener check
 ([checklist row 9a](desktop-manual-checklist.md)): the mic-open transient and the
 between-phrase hiss are gone with RNNoise on, and the hiss returns with it off.
 
-**1B is an opt-in, not the default.** Real AEC, to move off the `headset-only`
-default: `ZR_AEC=aec3` is wired to the pure-Rust `sonora` 0.3.0 AEC3 behind the
-`EchoCanceller` seam (`crates/zoom-client-media/src/aec3.rs`, selected in
-`crates/zoom-desktop/src/media.rs`), and the dock's headset-only warning is hidden
-while `aec3` or `nlms` is selected; `NoCanceller` remains the shipped default, and
-promotion to default waits on the operator's real-speech Windows speakerphone ear
-check. `Nlms` in `crates/zoom-client-media/src/aec.rs` still fails 13 of 16
+**1B is COMPLETE (2026-11-27).** Real AEC, off the old `headset-only` default: the
+pure-Rust `sonora` 0.3.0 AEC3 (`crates/zoom-client-media/src/aec3.rs`, selected in
+`crates/zoom-desktop/src/media.rs`) is now the **shipped default** (`ZR_AEC`
+unset); `ZR_AEC=off`/`headset-only` opts back to `NoCanceller` with the dock
+warning, and `ZR_AEC=nlms` is unchanged. The operator's real-speech Windows
+speakerphone ear check **passed** on `7dc7e7d`: **21.3 dB** measured echo
+reduction (Round A `-27.2` vs Round B `-48.4 dBFS`), voice natural, at
+`172.1 us` per 20 ms frame (~0.86 % of one core) — receipt
+[`perf/raw/track1b-aec3-ear-check-2026-11-27.txt`](perf/raw/track1b-aec3-ear-check-2026-11-27.txt). `Nlms` in `crates/zoom-client-media/src/aec.rs` still fails 13 of 16
 held-out perturbation cases (`docs/perf/raw/m3-aec-heldout-2026-11-23.txt`). The
 research corrected
 [ADR-0030](adr/0030-m3-codecs-and-send-path-budget.md): its "AEC3 is a system
@@ -118,11 +121,12 @@ fallback. Offline harnesses stay
 
 **Still open:** auto-reconnect after a network drop or system sleep.
 
-### Track 2 — Core meeting collaboration
+### Track 2 — High-Sharpness Screen Sharing & Core Meeting Features (NEXT)
 
-Public & private chat, Raise hand, Screen sharing, Reactions, a Waiting room, and
-Request to unmute (the host asks a participant to unmute). These fill §2's inert
-menu with real controls.
+**This is the next milestone.** Public & private chat, Raise hand, Screen sharing,
+Reactions, a Waiting room, and Request to unmute (the host asks a participant to
+unmute). These fill §2's inert menu with real controls. Screen sharing is
+sequenced first and held to a crisp-text + smooth-motion bar.
 
 ### Track 3 — Advanced meeting features
 
@@ -144,20 +148,19 @@ notifications.
   operator's accepted runs recorded in [status-ledger.md](status-ledger.md). The
   Track 1A noise-suppression row is anchored to a receipt measured on the real
   microphone **and** the operator's accepted
-  [row 9a](desktop-manual-checklist.md) ear check — not to prose. Track 1B's
-  opt-in wiring (`ZR_AEC=aec3` to `sonora` 0.3.0) and the `build.rs` stale-stamp
-  fix are anchored to the audit receipt
+  [row 9a](desktop-manual-checklist.md) ear check — not to prose. Track 1B's AEC3
+  default (`sonora` 0.3.0) is anchored to the acceptance receipt
+  ([`perf/raw/track1b-aec3-ear-check-2026-11-27.txt`](perf/raw/track1b-aec3-ear-check-2026-11-27.txt)),
+  and the `build.rs` stale-stamp fix to the audit receipt
   ([`perf/raw/track1b-sonora-audit-2026-11-27.txt`](perf/raw/track1b-sonora-audit-2026-11-27.txt)).
 - **Unverified / mock:** §2's controls are deliberately inert shells, not features.
   Track 1A's *listener* acceptance has now been run (`8549d31`): the receipt is a
   silent-room measurement of the noise floor, and the by-ear check is
   [`desktop-manual-checklist.md`](desktop-manual-checklist.md) row 9a, now
-  **ACCEPTED**. Track 1B's AEC3 is **unverified on real acoustics**: the wired
-  `ZR_AEC=aec3` opt-in has had no ear check yet, and the held-out set it was
-  measured on is synthetic.
-- **Not done / blocked:** promoting AEC to the default is blocked on the operator's
-  real-speech Windows speakerphone ear check — Track 1B's opt-in (`ZR_AEC=aec3`)
-  ships but stays non-default, because the two pure-Rust candidates were measured
-  on the held-out set but neither can be gated by it (the AEC3 suppressor removes
-  its synthetic near end). Auto-reconnect (§3, Track 1) still has no code in the
-  tree.
+  **ACCEPTED**. Track 1B's AEC3 is now **verified on one machine's real acoustics**
+  (the harness at `7dc7e7d`: 21.3 dB echo reduction); a 2-device live WebRTC
+  speakerphone call is the only remaining optional follow-up.
+- **Not done / blocked:** AEC is **no longer blocked** — AEC3 was promoted to the
+  default after the operator's ear check (`7dc7e7d`). The optional remaining item
+  is a 2-device live WebRTC speakerphone call. Auto-reconnect (§3, Track 1) still
+  has no code in the tree.

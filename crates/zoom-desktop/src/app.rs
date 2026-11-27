@@ -394,8 +394,8 @@ pub enum Message {
     /// opening and closing; this only flips the switch.
     ToggleCam,
     /// The participant confirmed they are on headphones, hiding the echo warning
-    /// for the rest of this meeting (ADR-0030's headset-only arm, made visible
-    /// rather than assumed).
+    /// for the rest of this meeting (ADR-0030's echo-off arm, made visible rather
+    /// than assumed; it stands only under the `ZR_AEC=off` opt-out).
     AckHeadphones,
     /// The window asked to close. Handled here (rather than by iced's default
     /// immediate exit) so leaving — and the bounded camera shutdown on the way
@@ -1021,7 +1021,7 @@ mod tests {
 
     #[test]
     fn the_headphones_acknowledgement_is_per_meeting() {
-        // ADR-0030's headset-only arm: the warning is visible until the
+        // ADR-0030's echo-off arm: the warning is visible until the
         // participant says they are on headphones, and the statement is about
         // the meeting in progress, not a stored preference.
         let mut app = app_for_tests();

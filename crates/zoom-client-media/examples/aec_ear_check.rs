@@ -8,8 +8,8 @@
 //! canceller, RNNoise, framing) over what the microphone heard. Two guided
 //! rounds differ in exactly one thing:
 //!
-//! - **Round A** — [`NoCanceller`] (the shipped headset-only default) + RNNoise.
-//! - **Round B** — [`Aec3Canceller`] (the opt-in `ZR_AEC=aec3`) + RNNoise.
+//! - **Round A** — [`NoCanceller`] (the `ZR_AEC=off`/`headset-only` control) + RNNoise.
+//! - **Round B** — [`Aec3Canceller`] (the shipped default since 2026-11-27) + RNNoise.
 //!
 //! Each round is 47 % "stay silent, let the speaker echo into the microphone"
 //! and 53 % "speak over the speaker", and each round's post-suppressor signal is
@@ -77,9 +77,9 @@ const TARGET_BLOCKS: usize = 3;
 /// Which canceller a round runs.
 #[derive(Clone, Copy)]
 enum Canceller {
-    /// The shipped default: no echo cancellation.
+    /// The `ZR_AEC=off`/`headset-only` control: no echo cancellation.
     Off,
-    /// The opt-in pure-Rust AEC3.
+    /// The pure-Rust AEC3, the shipped default since 2026-11-27.
     Aec3,
 }
 

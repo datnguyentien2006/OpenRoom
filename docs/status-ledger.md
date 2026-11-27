@@ -312,7 +312,8 @@ DTLS wedge are unchanged.
 
 Closes the two audio items the `1b762cc` acceptance left open (AP1, the 90-100 %
 hiss, and the ~1 s mic-open transient). This is **not** an AEC change: the
-headset-only default is untouched (Track 1B is only an opt-in, below).
+headset-only default was untouched at this point (Track 1B was then only an
+opt-in; AEC3 became the default at the acceptance later in this ledger).
 
 **What is in the tree.**
 
@@ -459,9 +460,10 @@ package — `aec3` 0.4.0 (MIT OR BSD-3-Clause) and `sonora-aec3` 0.3.0
 what was rejected (the binding, not the algorithm), and revisit trigger 5 is a
 *measurement* (all 16 held-out cases at ERLE ≥ 20 dB **and** preservation
 ≥ 20 dB, then a real Windows loop) rather than a build-cost question. Nothing was
-adopted by that research alone, and `NoCanceller` remains the shipped default;
-the wiring bullet at the end of this section turns `sonora` into the opt-in
-`ZR_AEC=aec3`.
+adopted by that research alone, and at that point `NoCanceller` remained the
+shipped default; the wiring bullet at the end of this section turns `sonora`
+into the opt-in `ZR_AEC=aec3` (later promoted to the default by the acceptance
+below).
 
 **Track 1B measurement (2026-11-27).** The held-out set was then run against both
 pure-Rust candidates for real ([receipt](perf/raw/track1b-aec-candidates-2026-11-27.txt);
@@ -507,11 +509,11 @@ harness `docs/perf/raw/track1b-harness/`, a detached research crate that
   `ZR_AEC=aec3`, constructed behind the `EchoCanceller` seam as
   `zoom_client_media::aec3::Aec3Canceller` (`crates/zoom-client-media/src/aec3.rs`)
   and selected once in `crates/zoom-desktop/src/media.rs`; `ZR_AEC=nlms` still
-  works and an unknown value keeps headset-only. The shipped default stays
-  `NoCanceller`/headset-only, and the dock's "echo cancellation off - use
+  works and an unknown value keeps headset-only. At this point the shipped default
+  stayed `NoCanceller`/headset-only, and the dock's "echo cancellation off - use
   headphones" warning is now hidden when `aec3` **or** `nlms` is selected, because
-  the path is no longer the un-cancelled `NoCanceller`. **The gate is unchanged:**
-  the opt-in is promoted to the default only after the operator's real-speech
+  the path is no longer the un-cancelled `NoCanceller`. **The gate was unchanged:**
+  the opt-in is promoted to the default after the operator's real-speech
   Windows speakerphone A/B ear check. The gate-venue cost (WSL, where `gate.ps1`
   runs), the dependency `unsafe` audit, and the send-path `aec_us_avg` cost are in
   [receipt](perf/raw/track1b-sonora-audit-2026-11-27.txt); no `aec_us_avg`
@@ -526,8 +528,23 @@ harness `docs/perf/raw/track1b-harness/`, a detached research crate that
   the window RMS, so the gate tests them on any machine. **The hardware run has
   not been made**: rows 9–11 in
   [`desktop-manual-checklist.md`](desktop-manual-checklist.md) §3 stay UNVERIFIED,
-  and the opt-in stays opt-in until a listening round fills them. Receipt:
+  and the opt-in stayed opt-in until a listening round filled them. Receipt:
   [`perf/raw/track1b-ear-check-harness-2026-11-27.txt`](perf/raw/track1b-ear-check-harness-2026-11-27.txt).
+- **AEC3 accepted and promoted to the shipped default (2026-11-27).** The
+  operator ran the one-command harness on the Windows 11 host (MSVC release
+  `aec_ear_check.exe` at `7dc7e7d`), headphones unplugged and speakers at
+  90-100 %, with the speech clip boosted x10.00 so Round A carried loud acoustic
+  echo. Round A (`NoCanceller`) echo window 0-7 s read `-27.2 dBFS`; Round B
+  (AEC3) `-48.4 dBFS` — **measured echo reduction 21.3 dB** — and double-talk
+  stayed natural (`-27.1` / `-29.5 dBFS`). MSVC release cost `aec_us_avg=172.1 us`
+  (~0.86 % of one core), `ns_us_avg=117.5 us`, combined 1.45 % of a 20 ms frame;
+  `capture_overrun=0`, `ring_dropped=0`. Receipt:
+  [`perf/raw/track1b-aec3-ear-check-2026-11-27.txt`](perf/raw/track1b-aec3-ear-check-2026-11-27.txt).
+  **Promotion:** `ZR_AEC` unset now selects `Aec3Canceller`; `off` /
+  `headset-only` still select `NoCanceller` (dock warning visible); `nlms` is
+  unchanged. **Honest scope:** the standalone harness runs the product's own
+  WASAPI + fade -> AEC3 -> RNNoise send path on one machine; a 2-device live
+  WebRTC speakerphone call is an optional follow-up and is **not** claimed here.
 
 ## LAN round (2026-11-23) - automated gates accepted, manual phone test not run
 
@@ -561,9 +578,9 @@ is now **closed** (`docs/m3-plan.md` §"Step 4 manual acceptance").
 | # | Item | Status | Evidence | Commit / priority |
 |---|---|---|---|---|
 | F1 | The e2e venue regression: cause, and the commit that fixed it | done | `ddc195a` added a pre-flight to `scripts/e2e.ps1` that threw whenever `ip route get <wsl eth0>` answered `local … dev lo`, on the theory a host browser could not reach the SFU. Under **NAT** (the shipped default) that address is WSL's own, so the route is `local` there too, yet a browser on this host still reaches it over the vEthernet pair — the check rejected a working venue and every browser spec failed for the wrong layer. `d9b5420` reads `wslinfo --networking-mode` first and asserts only under `mirrored` (skips if the tool is absent, prints the mode either way) | d9b5420 (cause: ddc195a) |
-| F2 | The AEC delay taken from the **device** layer plus an estimator — not a hard-coded `mouth_to_ear_ms` | done | **App-wired at `5fe2d2d`.** *Device half:* `crates/zoom-client-media/src/device.rs` sums the capture callback's own delay (`InputCallbackInfo::timestamp`, `capture_delay_us_avg`) **and** the output callback's render delay (`OutputCallbackInfo`: playback − callback, `output_delay_us_avg`), exposed as `Playback::output_delay_us`; `crates/zoom-desktop/src/media.rs` adds both, converts once at open (`frames_for_us`), and passes the frame count through `SendPath::with_device_delay`. *Estimator half:* every mixed block the speaker plays is handed to the send thread on a bounded 8-block queue and pushed with `push_playback`, so `DelayEstimator` tracks the real play-to-capture delay live; the per-minute send line carries `aec_dev_delay_ms` and `aec_est_delay_ms` (tests `the_device_delay_given_at_open_is_reported_in_ms`, `the_estimator_tracks_the_real_play_to_capture_delay_from_playback_reference`, `a_silent_far_end_leaves_the_estimate_unset`). **Default unchanged (F4):** `NoCanceller` unless `ZR_AEC=nlms`, which is re-aligned from the live estimate (`an_opt_in_canceller_is_re_aligned_from_the_live_estimate`, `the_apps_default_canceller_is_still_the_headset_only_one`). *Live evidence:* `docs/perf/raw/send-latency-after-thread-isolation-2026-11-24T16-43-45-162Z.txt` logs `aec_dev_delay_ms=0.0 aec_est_delay_ms=183.5` (run 2: 183.2). **Stated plainly:** in those two runs the device half was the open-time snapshot (0.0 there because no callback timestamp existed yet) and the estimator carried the real number. The F2 fix recomputes the device half every tick, so it is non-zero: `docs/perf/raw/send-latency-under-video-2026-11-25T04-37-04-837Z.txt` logs `aec_dev_delay_ms=480.3` (the ~24 ms capture leg plus the WSLg sink's own buffer), and `mouth_to_ear_ms` is never fed to the canceller | 5fe2d2d |
+| F2 | The AEC delay taken from the **device** layer plus an estimator — not a hard-coded `mouth_to_ear_ms` | done | **App-wired at `5fe2d2d`.** *Device half:* `crates/zoom-client-media/src/device.rs` sums the capture callback's own delay (`InputCallbackInfo::timestamp`, `capture_delay_us_avg`) **and** the output callback's render delay (`OutputCallbackInfo`: playback − callback, `output_delay_us_avg`), exposed as `Playback::output_delay_us`; `crates/zoom-desktop/src/media.rs` adds both, converts once at open (`frames_for_us`), and passes the frame count through `SendPath::with_device_delay`. *Estimator half:* every mixed block the speaker plays is handed to the send thread on a bounded 8-block queue and pushed with `push_playback`, so `DelayEstimator` tracks the real play-to-capture delay live; the per-minute send line carries `aec_dev_delay_ms` and `aec_est_delay_ms` (tests `the_device_delay_given_at_open_is_reported_in_ms`, `the_estimator_tracks_the_real_play_to_capture_delay_from_playback_reference`, `a_silent_far_end_leaves_the_estimate_unset`). **Default at `5fe2d2d` (F4, superseded):** `NoCanceller` unless `ZR_AEC=nlms`, which is re-aligned from the live estimate (`an_opt_in_canceller_is_re_aligned_from_the_live_estimate`, `the_apps_default_canceller_is_aec3_and_off_is_the_opt_out`). *Live evidence:* `docs/perf/raw/send-latency-after-thread-isolation-2026-11-24T16-43-45-162Z.txt` logs `aec_dev_delay_ms=0.0 aec_est_delay_ms=183.5` (run 2: 183.2). **Stated plainly:** in those two runs the device half was the open-time snapshot (0.0 there because no callback timestamp existed yet) and the estimator carried the real number. The F2 fix recomputes the device half every tick, so it is non-zero: `docs/perf/raw/send-latency-under-video-2026-11-25T04-37-04-837Z.txt` logs `aec_dev_delay_ms=480.3` (the ~24 ms capture leg plus the WSLg sink's own buffer), and `mouth_to_ear_ms` is never fed to the canceller | 5fe2d2d |
 | F3 | The **HELD-OUT** AEC robustness set, per-case ERLE/preservation, and the failures | done | Receipt `docs/perf/raw/m3-aec-heldout-2026-11-23.txt`; generator `crates/zoom-client-media/examples/aec_heldout.rs` (`cargo run --release -p zoom-client-media --example aec_heldout`). Bar **ERLE ≥ 20 dB AND preservation ≥ 20 dB**; the frozen `Nlms` passes only 3 of 16 cases and **FAILS every perturbation** — full per-case table below | 6eacc4d |
-| F4 | `Nlms` worded as *opt-in, experimental*; the default stays `NoCanceller` | done | `docs/adr/0030-m3-codecs-and-send-path-budget.md` §"Decision — echo cancellation" (experimental library candidate; the shipped client wires `NoCanceller`, exposes no switch); `crates/zoom-client-media/src/aec.rs` 9–12; the app's default `Box::new(NoCanceller)` at `crates/zoom-desktop/src/media.rs:456`; test `the_default_canceller_is_the_headset_only_one` (`send.rs`); `Nlms` is constructed only in `examples/` and tests | 97f4d23 |
+| F4 | `Nlms` worded as *opt-in, experimental*; the default was `NoCanceller` (superseded: AEC3 since the Track 1B acceptance, 2026-11-27) | done | `docs/adr/0030-m3-codecs-and-send-path-budget.md` §"Decision — echo cancellation" (experimental library candidate; the shipped client wires `NoCanceller`, exposes no switch); `crates/zoom-client-media/src/aec.rs` 9–12; the app's default `Box::new(NoCanceller)` at `crates/zoom-desktop/src/media.rs:456`; test `the_test_pipeline_uses_the_headset_only_control` (`send.rs`); `Nlms` is constructed only in `examples/` and tests | 97f4d23 |
 | F5 | `rust-toolchain.toml` present, pinning the toolchain, with the rustfmt change that turned `fmt` red | done | `rust-toolchain.toml` — `channel = "1.100.0"`, `components = ["rustfmt", "clippy"]`. Its header records the cause: `gate fmt` went red on `main` when this host's WSL `stable` moved **1.99.1 (rustfmt 1.10.0) → 1.100.0 (rustfmt 1.11.0)**, whose edition-2024 style reordered imports and re-wrapped the camera supervisor; `f8af30c` re-formatted the tree | 209389f |
 | F6 | Which Opus encoder: crate, version, licence, maturity, and the independent check | done (the "SNR" half is **not** in the tree) | `opus-pure` **0.2.3**, licence **BSD-3-Clause**, pure Rust — no C, no `build.rs`, no FFI, **empty `[dependencies]`** (`docs/desktop-rust-inventory.md` lines 95, 109; `docs/adr/0025-opus-in-rust-not-libopus.md`; ADR-0030 §"Decision — audio encode"). Maturity: complete SILK/CELT/hybrid codec at every rate/frame size, pre-1.0, and its own measurement puts **decode at 0.84–1.02× libopus** (slower). Independent check: RFC 8251 vectors decode **12/12** (`docs/perf/raw/opus-conformance-2026-11-23.txt`) **and** a real Chrome (libopus) decodes the native stream in `web/e2e/native-publish.spec.ts` (the `-Native` gate) — `getStats` decoded samples/energy growing, plus Web Audio on the received PCM for the **440 Hz** tone, its level and gaps. Note: **no SNR is measured anywhere** in the repo; the frequency check is the 440 Hz tone | 3549958 (conformance) / d729a08 (decoder) |
 | F7 | (i) Camera-off releases the device | done | **App-wired at `cf5058a`.** `crates/zoom-desktop/src/camera.rs` owns one `CameraSupervisor` on the media thread; the dock's camera control flips an atomic (`Camera::set_enabled`) and a read is an atomic load (`Camera::state`), so no device is ever pulled on the UI thread. Off transitions the supervisor to `CameraState::Off` and drops the capture object (fd/handle closed); on opens a fresh one. The supervisor is built with the meeting's initial state *before* its worker starts, so a camera-off meeting never opens the device at all. Source policy: the machine's own backend (`camera-v4l`/`camera-mf`), a synthetic frame counter for a headless host, or `ZR_CAMERA=fault:once\|always\|flap`. Test `camera_off_releases_the_device_and_on_opens_a_fresh_one` (`camera.rs`), plus `the_env_selects_the_source_and_a_typo_falls_back_to_the_default` and `no_source_off_build_means_no_camera_supervisor` | cf5058a |
@@ -602,8 +619,9 @@ tested separately in `aec.rs`). Bar: ERLE ≥ 20 dB **and** preservation ≥ 20 
 preservation; the delay-jump and drift cases (−2 to −3 dB) show the filter is
 fixed to the t=0 delay and does not re-lock; the widening to matched taps recovers
 ERLE but not the near end. That failure surface — not the synthetic-sweep pass — is
-why the canceller ships **opt-in, experimental** with `NoCanceller` as the default
-(F4).
+why the canceller originally shipped **opt-in, experimental** with `NoCanceller`
+as the default (F4; superseded — AEC3 is the default since the Track 1B
+acceptance below).
 
 ### What the follow-up changed
 

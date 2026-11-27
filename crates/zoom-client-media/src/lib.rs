@@ -79,16 +79,17 @@
 //!   frame budget, stepping the send down (shed `h`, then halve the rate) and
 //!   back up with asymmetric hysteresis. Pure and clock-driven by the caller, so
 //!   "overload → step down → recover, no oscillation" is a unit test.
-//! - [`aec`] — echo cancellation behind a trait: the headset-only *default* and
-//!   the pure-Rust NLMS candidate, offered **opt-in and experimental**. The
-//!   candidate clears the directive's bar on the *synthetic* echo path (ERLE ≥
-//!   20 dB with no near-end damage) across 50–200 ms but is **UNVERIFIED on real
-//!   acoustics**; ADR-0030 records the numbers and the decision.
-//! - [`aec3`] — the opt-in AEC3 canceller: the pure-Rust `sonora` 0.3.0 WebRTC
-//!   audio processing module (AEC3 only, BSD-3-Clause, no C, no `build.rs`),
-//!   selected with `ZR_AEC=aec3` only. The default stays [`aec::NoCanceller`], so
-//!   nothing changes unless AEC3 is selected; it still needs the operator's
-//!   real-speech ear check.
+//! - [`aec`] — echo cancellation behind a trait: the `NoCanceller` control (the
+//!   explicit `ZR_AEC=off`/`headset-only` opt-out) and the pure-Rust NLMS
+//!   candidate, offered **opt-in and experimental**. The candidate clears the
+//!   directive's bar on the *synthetic* echo path (ERLE ≥ 20 dB with no near-end
+//!   damage) across 50–200 ms but is **UNVERIFIED on real acoustics**; ADR-0030
+//!   records the numbers and the decision.
+//! - [`aec3`] — the AEC3 canceller: the pure-Rust `sonora` 0.3.0 WebRTC audio
+//!   processing module (AEC3 only, BSD-3-Clause, no C, no `build.rs`). It is the
+//!   **shipped default** since the Track 1B acceptance (2026-11-27): `ZR_AEC`
+//!   unset selects it, and `ZR_AEC=off`/`headset-only` opts back to
+//!   [`aec::NoCanceller`].
 //!
 //! The remaining codec backends and the VA-API adapter arrive behind these
 //! traits, each one listed in `docs/desktop-rust-inventory.md` with its licence

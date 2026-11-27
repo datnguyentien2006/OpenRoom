@@ -90,13 +90,13 @@ why it was chosen over a hand-written gate
 
 The Track 1B audio path adds a second such dependency: `sonora` 0.3.0
 (`license = "BSD-3-Clause"`, from the crate's own `Cargo.toml`), the pure-Rust
-AEC3 port behind the desktop client's opt-in `ZR_AEC=aec3`
+AEC3 port behind the desktop client's `ZR_AEC=aec3`
 (`crates/zoom-client-media/src/aec3.rs`, selected at the app layer in
 `crates/zoom-desktop/src/media.rs`). Like `nnnoiseless` it is pure Rust — **no
 `build.rs`, no `cc`, no `bindgen`, no system package** — and the command
-`cargo tree -e normal -p sonora@0.3.0` measures a 22-crate normal closure. It
-runs only when `ZR_AEC=aec3` is opted in; the shipped default stays headset-only
-(`NoCanceller`). The audited `unsafe` picture is below, counted as source lines
+`cargo tree -e normal -p sonora@0.3.0` measures a 22-crate normal closure. It is
+the shipped default since the Track 1B acceptance (2026-11-27); `ZR_AEC=off`/
+`headset-only` opts back to the headset-only `NoCanceller`. The audited `unsafe` picture is below, counted as source lines
 containing the `unsafe` keyword, of which `unsafe fn`, across the closure's
 `src`: `sonora` 18 / 4; `sonora-aec3` 25 / 11; `sonora-agc2` 0 / 0;
 `sonora-common-audio` 0 / 0; `sonora-ns` 0 / 0; `sonora-simd` 136 / 42;
@@ -214,7 +214,7 @@ toolchain builds the browser bundle; it never builds the server.
 
 What the project may say, and now does say in
 [`../README.md`](../README.md) and
-[`../architecture.md`](../architecture.md):
+[`architecture.md`](architecture.md):
 
 > **Our backend code is Rust** — six crates, ~13 400 lines, no `unsafe` and no
 > non-Rust source. Its dependencies include two crates that bring native code:

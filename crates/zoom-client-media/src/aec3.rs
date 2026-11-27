@@ -1,13 +1,13 @@
-//! The opt-in AEC3 canceller: `sonora`'s pure-Rust WebRTC audio processing
-//! module, selected with `ZR_AEC=aec3` only.
+//! The AEC3 canceller: `sonora`'s pure-Rust WebRTC audio processing module.
 //!
 //! [`Aec3Canceller`] wraps [`sonora::AudioProcessing`] with **only** the echo
 //! canceller (AEC3) enabled. Noise suppression and AGC2 are left off — this
 //! crate's own [`crate::ns::RnnoiseSuppressor`] stays the product's suppressor —
-//! and the AEC default enforces its own high-pass filter. The default canceller
-//! remains [`crate::aec::NoCanceller`], so nothing changes unless the operator
-//! selects AEC3; it still needs the operator's real-speech ear check
-//! (`docs/desktop-manual-checklist.md`).
+//! and the AEC default enforces its own high-pass filter. This is the **shipped
+//! default** since the Track 1B acceptance (2026-11-27): `ZR_AEC` unset selects
+//! it, and `ZR_AEC=off`/`headset-only` opts back to [`crate::aec::NoCanceller`].
+//! The acceptance was the operator's real-speech Windows ear check
+//! (`docs/desktop-manual-checklist.md` §3b).
 //!
 //! # The sample convention
 //!
