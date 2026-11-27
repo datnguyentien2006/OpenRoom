@@ -83,10 +83,15 @@ The device receipt is not an ear test; the operator's listener check
 ([checklist row 9a](desktop-manual-checklist.md)): the mic-open transient and the
 between-phrase hiss are gone with RNNoise on, and the hiss returns with it off.
 
-**1B (NEXT) is research, not shipped.** Real AEC, to move off the `headset-only`
-default: `Nlms` in `crates/zoom-client-media/src/aec.rs` still fails 13 of 16
-held-out perturbation cases (`docs/perf/raw/m3-aec-heldout-2026-11-23.txt`), so
-nothing is adopted and `NoCanceller` stays the default. The research corrected
+**1B is an opt-in, not the default.** Real AEC, to move off the `headset-only`
+default: `ZR_AEC=aec3` is wired to the pure-Rust `sonora` 0.3.0 AEC3 behind the
+`EchoCanceller` seam (`crates/zoom-client-media/src/aec3.rs`, selected in
+`crates/zoom-desktop/src/media.rs`), and the dock's headset-only warning is hidden
+while `aec3` or `nlms` is selected; `NoCanceller` remains the shipped default, and
+promotion to default waits on the operator's real-speech Windows speakerphone ear
+check. `Nlms` in `crates/zoom-client-media/src/aec.rs` still fails 13 of 16
+held-out perturbation cases (`docs/perf/raw/m3-aec-heldout-2026-11-23.txt`). The
+research corrected
 [ADR-0030](adr/0030-m3-codecs-and-send-path-budget.md): its "AEC3 is a system
 package either way" conclusion covered only the C++ `webrtc-audio-processing`
 crate, while pure-Rust AEC3 ports — `aec3` 0.4.0 and `sonora-aec3` 0.3.0 — exist
@@ -139,14 +144,20 @@ notifications.
   operator's accepted runs recorded in [status-ledger.md](status-ledger.md). The
   Track 1A noise-suppression row is anchored to a receipt measured on the real
   microphone **and** the operator's accepted
-  [row 9a](desktop-manual-checklist.md) ear check — not to prose.
+  [row 9a](desktop-manual-checklist.md) ear check — not to prose. Track 1B's
+  opt-in wiring (`ZR_AEC=aec3` to `sonora` 0.3.0) and the `build.rs` stale-stamp
+  fix are anchored to the audit receipt
+  ([`perf/raw/track1b-sonora-audit-2026-11-27.txt`](perf/raw/track1b-sonora-audit-2026-11-27.txt)).
 - **Unverified / mock:** §2's controls are deliberately inert shells, not features.
   Track 1A's *listener* acceptance has now been run (`8549d31`): the receipt is a
   silent-room measurement of the noise floor, and the by-ear check is
   [`desktop-manual-checklist.md`](desktop-manual-checklist.md) row 9a, now
-  **ACCEPTED**.
-- **Not done / blocked:** AEC is still `headset-only` — Track 1B is research: two
-  pure-Rust candidates were measured on the held-out set, but neither can be
-  gated by it (the AEC3 suppressor removes its synthetic near end), so the
-  pending gate is a real-speech Windows loop. Auto-reconnect (§3, Track 1) still
-  has no code in the tree.
+  **ACCEPTED**. Track 1B's AEC3 is **unverified on real acoustics**: the wired
+  `ZR_AEC=aec3` opt-in has had no ear check yet, and the held-out set it was
+  measured on is synthetic.
+- **Not done / blocked:** promoting AEC to the default is blocked on the operator's
+  real-speech Windows speakerphone ear check — Track 1B's opt-in (`ZR_AEC=aec3`)
+  ships but stays non-default, because the two pure-Rust candidates were measured
+  on the held-out set but neither can be gated by it (the AEC3 suppressor removes
+  its synthetic near end). Auto-reconnect (§3, Track 1) still has no code in the
+  tree.

@@ -106,6 +106,7 @@ fn the_meeting_screen_lays_out_the_grid() {
         mic: None,
         camera: None,
         stats: None,
+        aec: Default::default(),
         render: Default::default(),
     });
     let mut ui = simulator(app::view(&app));
@@ -138,6 +139,7 @@ fn the_dock_shows_the_microphone_the_publisher_reports() {
         }),
         camera: None,
         stats: None,
+        aec: Default::default(),
         render: Default::default(),
     };
     app.meeting = Some(meeting);
@@ -199,6 +201,7 @@ fn the_dock_shows_the_camera_the_supervisor_reports() {
         mic: None,
         camera,
         stats: None,
+        aec: Default::default(),
         render: Default::default(),
     };
 
@@ -277,6 +280,7 @@ fn the_dock_shows_the_camera_error_and_clears_it_when_the_camera_runs() {
         mic: None,
         camera,
         stats: None,
+        aec: Default::default(),
         render: Default::default(),
     };
     // `iced_test` matches a text node by exact equality, so the assertion is the
@@ -339,6 +343,7 @@ fn acknowledging_headphones_hides_the_echo_warning() {
         }),
         camera: None,
         stats: None,
+        aec: Default::default(),
         render: Default::default(),
     });
 

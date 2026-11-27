@@ -74,6 +74,11 @@ pub struct Meeting {
     pub camera: Option<crate::media::CameraReply>,
     /// The last media snapshot, or `None` before the first arrives.
     pub stats: Option<Box<zoom_client_media::pipeline::Stats>>,
+    /// The canceller the media thread selected for this meeting, parsed once from
+    /// `ZR_AEC` at join. The dock reads it so the echo warning reflects the real
+    /// audio path — a selected `aec3`/`nlms` canceller hides the warning — rather
+    /// than the shipped default.
+    pub aec: crate::media::AecChoice,
     /// The UI-side measurement the render governor runs on: the frame cost and
     /// the non-media CPU. Sampled on the frame clock, so it lives with the
     /// meeting rather than only with the grid's frames.

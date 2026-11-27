@@ -93,6 +93,12 @@ opus-pure = "0.2"
 # plus nine `unsafe extern "C"` behind `capi`/`cargo_c` that this workspace never
 # enables (so they are not compiled). This repo adds no `unsafe` through it.
 nnnoiseless = { version = "0.5", default-features = false }
+# Echo cancellation (M3), the opt-in `ZR_AEC=aec3` path. `sonora` is a pure-Rust
+# port of WebRTC's audio processing module (AEC3, NS, AGC2): BSD-3-Clause, no C,
+# no `build.rs`, no system package. The default canceller stays `NoCanceller`
+# (headset only), so this travels only when the operator selects AEC3. See
+# ADR-0030.
+sonora = { version = "=0.3.0" }
 argon2 = "0.5"
 getrandom = "0.3"
 toml = "0.9"

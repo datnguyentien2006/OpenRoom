@@ -37,6 +37,10 @@ opus-pure = { workspace = true }
 # build, no `build.rs`, no system package). See the workspace comment for its
 # one compiled `unsafe` and the C-API `unsafe` we do not enable.
 nnnoiseless = { workspace = true }
+# Echo cancellation, the opt-in AEC3 path (`src/aec3.rs`). `sonora` is the
+# pure-Rust WebRTC audio processing port: BSD-3, no C, no `build.rs`, no system
+# package. It powers `ZR_AEC=aec3` only; the default stays `NoCanceller`.
+sonora = { workspace = true }
 # The room's signalling socket (M2). Blocking, like everything else in the
 # client: `src/seat.rs`. It is what makes a joined credential a seated member —
 # the roster and every offer are refused with 403 until the socket is up.

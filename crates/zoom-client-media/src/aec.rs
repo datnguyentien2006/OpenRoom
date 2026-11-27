@@ -78,6 +78,17 @@ pub trait EchoCanceller: Send {
     /// so a canceller that wants the live estimate — the opt-in `Nlms` — gets it.
     /// The shipped [`NoCanceller`] ignores it, which is the default behaviour.
     fn set_delay(&mut self, _frames: usize) {}
+
+    /// The canceller's **own** internal play-to-capture delay estimate, in
+    /// milliseconds, when it tracks one.
+    ///
+    /// AEC3 estimates the delay itself, so [`crate::aec3::Aec3Canceller`] reports
+    /// its value here and the send path prefers it over [`DelayEstimator`]. A
+    /// canceller without an internal estimate — [`NoCanceller`], [`Nlms`] — keeps
+    /// the default `None`, and the send path falls back to the signal estimator.
+    fn estimated_delay_ms(&self) -> Option<f64> {
+        None
+    }
 }
 
 /// The shipped default: headset only. Removes nothing.

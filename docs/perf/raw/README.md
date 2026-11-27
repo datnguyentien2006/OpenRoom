@@ -335,6 +335,19 @@ with NS, AGC2 and the post filter off).
 |---|---|
 | `track1b-aec-candidates-2026-11-27.txt` | 14 rows each (the tap-widening pair collapses — AEC3 has a fixed filter length). Both candidates run high-pass + AEC3 and **cancel echo**: `sonora` clears the ERLE half on 11 of the 13 rows that carry an echo (21.6–67.1 dB); `aec3` clears it on 6 (control 33.2, both tails, delay −50 ms, gain change, far-end silence) and misses several by a hair (19.2–19.5 dB), where the frozen `Nlms` fails every perturbation. Both **fail the preservation half on every row** (sonora −1.3 to −0.0 dB; aec3 down to −22.2 dB; bar +20 dB) — but that is the set, not the canceller: the AEC3 residual-echo suppressor removes the *synthetic* near end when the far end is active (spot probes: attenuation 0.7/0.3 dB with the far end silent, 17.8/17.9 dB with it present), while `Nlms` — which has no suppressor — preserves it (22.2 dB on the control); aec3's drift and 200 ms-tail rows instead keep residual echo. **So the held-out set cannot gate an AEC3-class candidate**; the pending gate is a real-speech Windows loop. `sonora` is the stronger candidate (higher ERLE on 12 of the 13 scored rows — `aec3` wins only the control, 33.2 vs 21.6 dB — and at least as much preservation on every row). Nothing is adopted; the default stays `NoCanceller`. Analysis: [ADR-0030](../../adr/0030-m3-codecs-and-send-path-budget.md). |
 
+## Track 1B AEC3 opt-in wiring audit (2026-11-27): `track1b-sonora-audit-2026-11-27.txt`
+
+The `ZR_AEC=aec3` opt-in, measured on the gate venue (WSL, where `gate.ps1` runs).
+The canceller is `zoom_client_media::aec3::Aec3Canceller` over `sonora` 0.3.0
+(AEC3 only; NS and AGC2 off), chosen once in `crates/zoom-desktop/src/media.rs`;
+the shipped default stays `NoCanceller`. The run covers the per-frame cost, the
+zero-allocation claim, the dependency closure and `unsafe` count, and the targeted
+crate checks.
+
+| File | What it is |
+|---|---|
+| `track1b-sonora-audit-2026-11-27.txt` | `aec_us_avg=119.0` µs per 20 ms frame (0.60 % of one send-thread core) in a release WSL build; the AEC3 wrapper allocates **0** times over 4 s of steady-state processing. `sonora` 0.3.0 is BSD-3-Clause, pure Rust, no `build.rs`/`cc`/`bindgen`/package, a **22-crate** normal closure; `unsafe` lines / `unsafe fn` across it: sonora 18/4, sonora-aec3 25/11, sonora-agc2 0/0, sonora-common-audio 0/0, sonora-ns 0/0, sonora-simd 136/42, sonora-fft 42/12, 0 added in `aec3.rs`. Targeted checks: fmt rc 0; `zoom-client-media` lib **244 / 0**, `aec3_no_alloc` **1 / 0**, clippy rc 0; `zoom-desktop` (`audio-device`) **118 / 0**, clippy rc 0. **Not claimed:** a Windows-native cost (host `dlltool` limitation) and any real-acoustics behaviour — the gate is the operator's real-speech Windows ear check. Analysis: [ADR-0030](../../adr/0030-m3-codecs-and-send-path-budget.md). |
+
 ## M3 OpenH264 MSVC build probe (2026-11-25): `msvc-openh264-probe-2026-11-25.txt`
 
 The native Windows port needs `openh264-sys2` to build Cisco's C++ under MSVC. This
