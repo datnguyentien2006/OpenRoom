@@ -248,6 +248,24 @@ open question it leaves is measurement, not build cost: whether either port
 clears the held-out set (13/16 failures today) and a real Windows loop is
 **UNVERIFIED** and must be run before any default changes.
 
+**Measurement (Track 1B, 2026-11-27).** The first measurement is in
+[`../perf/raw/track1b-aec-candidates-2026-11-27.txt`](../perf/raw/track1b-aec-candidates-2026-11-27.txt)
+(harness `docs/perf/raw/track1b-harness/`, a detached research crate):
+the held-out set ported to `sonora` 0.3.0 (APM: high-pass + AEC3) and `aec3`
+0.4.0 (linear pipeline: high-pass + AEC3), 14 rows
+each. Both **cancel echo**: sonora clears the ERLE half on 11 of the 13 rows that
+carry an echo, aec3 on 6 (and several of its misses are 19.2–19.5 dB), where the
+frozen `Nlms` fails every perturbation — and both **fail
+preservation on every row** (sonora −1.3 to −0.0 dB; aec3 down to −22.2 dB). The spot
+probes show that this is the input, not the canceller: with the near end fixed and
+the far end toggled, the near end is attenuated only 0.7/0.3 dB when the far end is
+silent and 17.8/17.9 dB when it is present, i.e. the AEC3 residual-echo
+suppressor treats the set's synthetic near end as residual echo, while `Nlms` —
+which has no suppressor — preserves the same near end (22.2 dB on the control).
+**So the held-out set alone cannot gate an AEC3-class candidate**: its pass/fail is
+a property of the synthetic near end. Nothing is adopted; `NoCanceller` stays the
+default. See trigger 5.
+
 **The apt stop-rule output is empty.** The directive's package question ("only if
 the AEC measurement picks AEC3") resolves to *no package*: the pure-Rust candidate
 won, so nothing here installs `libwebrtc-audio-processing-dev` (or the autotools
@@ -284,10 +302,14 @@ the [`../desktop-manual-checklist.md`](../desktop-manual-checklist.md) §3 rows
 4. **A hardware encoder becomes reachable** on a target (VA-API device, Media
    Foundation) → add `EncodePath::Hardware`, do not change this decision.
 5. **An AEC3 implementation that builds here** measures materially better than
-   `Nlms` on the same synthetic path *and* on a real device → swap it in behind the
-   `EchoCanceller` seam; the send path does not change. The pure-Rust `aec3` /
-   `sonora-aec3` ports already satisfy "builds here" (see the correction above), so
-   the trigger is now a measurement: parameterise `--example aec_heldout` (it
-   hardcodes `Nlms` today) to run a candidate on all 16 cases (ERLE ≥ 20 dB **and**
-   preservation ≥ 20 dB) and then on a real Windows loop before the headset-only
-   default moves.
+   `Nlms` on a real device → swap it in behind the `EchoCanceller` seam; the send
+   path does not change. The pure-Rust `aec3` / `sonora-aec3` ports already satisfy
+   "builds here" (see the correction above). The held-out set alone is **not** a
+   sufficient gate: on it both ports fail the preservation half (sonora −1.3 to
+   −0.0 dB, aec3 down to −22.2 dB, against a +20 dB bar) because the AEC3
+   residual-echo suppressor removes the synthetic near end (receipt
+   [`../perf/raw/track1b-aec-candidates-2026-11-27.txt`](../perf/raw/track1b-aec-candidates-2026-11-27.txt)),
+   a signal the frozen `Nlms` preserves precisely because it has no suppressor. The
+   trigger for these candidates is therefore a **real Windows loop with a real
+   near-end talker** (the headset-only vs speakerphone ear check), and the held-out
+   set stays a regression set for the linear canceller.

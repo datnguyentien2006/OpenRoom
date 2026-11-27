@@ -1,0 +1,12 @@
+[package]
+name = "track1b-harness"
+version = "0.1.0"
+edition = "2021"
+
+# Detached from the Zoom-Rust workspace so `cargo run --manifest-path` on this
+# scratch crate never tries to join it. Research only; not a product dependency.
+[workspace]
+
+[dependencies]
+sonora = "=0.3.0"
+aec3 = "=0.4.0"

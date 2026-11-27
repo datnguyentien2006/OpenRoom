@@ -322,6 +322,19 @@ isolate the canceller; the delay estimator's tracking is tested separately in
 |---|---|
 | `m3-aec-heldout-2026-11-23.txt` | 16 rows. The frozen `Nlms` (32 taps, mu 0.1, dt_ratio 9) **clears the bar only on the control (32.0 / 22.2 dB), near-end-only (preservation 22.2) and the 0 dB double-talk (29.7 / 20.1)**. It **fails** every perturbation: a ±50 ms delay jump (−2.8/−3.1 dB ERLE, the filter is fixed at the old delay); ±100 ppm drift over 20 s (≈2 ms of walk, −2.8/−2.1 dB — outside the 0.67 ms tap window); a 128/200 ms tail at 32 taps (≈0 dB, and preservation −45 dB) and even at matched taps; a soft-clip nonlinearity (ERLE 25, preservation 16.3); a +6 dB gain change (6.9 dB); and double-talk at −6/−12 dB (preservation 14.1/8.1). These are the reasons `Nlms` is **experimental and library-side** (no product switch) and the default stays headset-only. Analysis: [ADR-0030](../../adr/0030-m3-codecs-and-send-path-budget.md). |
 
+## Track 1B AEC candidates on the held-out set (2026-11-27): `track1b-aec-candidates-2026-11-27.txt`
+
+The held-out set above, ported to the two pure-Rust AEC3 candidates the research
+found. The harness is a detached research crate (`docs/perf/raw/track1b-harness/`
+— its own `[workspace]`, not a product dependency; `gate.ps1` does not build it).
+`sonora` 0.3.0 runs the APM with high-pass + AEC3 as the only enabled submodules;
+`aec3` 0.4.0 runs its linear pipeline with the high-pass node + AEC3 node (both
+with NS, AGC2 and the post filter off).
+
+| File | What it is |
+|---|---|
+| `track1b-aec-candidates-2026-11-27.txt` | 14 rows each (the tap-widening pair collapses — AEC3 has a fixed filter length). Both candidates run high-pass + AEC3 and **cancel echo**: `sonora` clears the ERLE half on 11 of the 13 rows that carry an echo (21.6–67.1 dB); `aec3` clears it on 6 (control 33.2, both tails, delay −50 ms, gain change, far-end silence) and misses several by a hair (19.2–19.5 dB), where the frozen `Nlms` fails every perturbation. Both **fail the preservation half on every row** (sonora −1.3 to −0.0 dB; aec3 down to −22.2 dB; bar +20 dB) — but that is the set, not the canceller: the AEC3 residual-echo suppressor removes the *synthetic* near end when the far end is active (spot probes: attenuation 0.7/0.3 dB with the far end silent, 17.8/17.9 dB with it present), while `Nlms` — which has no suppressor — preserves it (22.2 dB on the control); aec3's drift and 200 ms-tail rows instead keep residual echo. **So the held-out set cannot gate an AEC3-class candidate**; the pending gate is a real-speech Windows loop. `sonora` is the stronger candidate (higher ERLE on 12 of the 13 scored rows — `aec3` wins only the control, 33.2 vs 21.6 dB — and at least as much preservation on every row). Nothing is adopted; the default stays `NoCanceller`. Analysis: [ADR-0030](../../adr/0030-m3-codecs-and-send-path-budget.md). |
+
 ## M3 OpenH264 MSVC build probe (2026-11-25): `msvc-openh264-probe-2026-11-25.txt`
 
 The native Windows port needs `openh264-sys2` to build Cisco's C++ under MSVC. This
