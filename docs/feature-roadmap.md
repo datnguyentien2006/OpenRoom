@@ -83,18 +83,33 @@ The device receipt is not an ear test; the operator's listener check
 ([checklist row 9a](desktop-manual-checklist.md)): the mic-open transient and the
 between-phrase hiss are gone with RNNoise on, and the hiss returns with it off.
 
-**1B (NEXT) is research, not shipped.** Real AEC, to move off the `headset-only` default:
-`Nlms` in `crates/zoom-client-media/src/aec.rs` still fails 13 of 16 held-out
-perturbation cases (`docs/perf/raw/m3-aec-heldout-2026-11-23.txt`), so nothing is
-adopted and `NoCanceller` stays the default. The research corrected
+**1B (NEXT) is research, not shipped.** Real AEC, to move off the `headset-only`
+default: `Nlms` in `crates/zoom-client-media/src/aec.rs` still fails 13 of 16
+held-out perturbation cases (`docs/perf/raw/m3-aec-heldout-2026-11-23.txt`), so
+nothing is adopted and `NoCanceller` stays the default. The research corrected
 [ADR-0030](adr/0030-m3-codecs-and-send-path-budget.md): its "AEC3 is a system
 package either way" conclusion covered only the C++ `webrtc-audio-processing`
 crate, while pure-Rust AEC3 ports — `aec3` 0.4.0 and `sonora-aec3` 0.3.0 — exist
-and build with no package. The trigger is now a measurement (all 16 held-out
-cases at ERLE ≥ 20 dB and preservation ≥ 20 dB, then a real Windows loop), not a
-build cost. Offline harnesses stay
+and build with no package.
+
+The candidates were then measured on that set
+([receipt](perf/raw/track1b-aec-candidates-2026-11-27.txt); harness
+`docs/perf/raw/track1b-harness/`): `sonora` 0.3.0 and `aec3` 0.4.0 both cancel
+echo (sonora clears the ERLE half on 11 of the 13 rows that carry an echo, aec3 on
+6, against NLMS failing every perturbation) and both fail the preservation half on
+every row (sonora −1.3 to −0.0 dB, aec3 as low as −22.2 dB against the +20 dB bar).
+That is the set, not the canceller:
+the AEC3 residual-echo suppressor removes the *synthetic* near end while the far
+end is active, and NLMS — which has no suppressor — preserves it; aec3's drift and
+200 ms-tail rows additionally keep residual echo. **So the
+held-out set cannot gate an AEC3-class candidate**, and the trigger is now a
+**real-speech Windows loop** — the headset-only vs speakerphone ear check — with
+preservation measured against a real near-end talker. On the measurements to date
+`sonora` 0.3.0 is the candidate to take into it; `aec3` 0.4.0 is the leaner
+fallback. Offline harnesses stay
 `crates/zoom-client-media/examples/aec_heldout.rs`,
-`examples/aec_measure.rs` and `examples/capture_diag.rs`.
+`examples/aec_measure.rs` and `examples/capture_diag.rs`, plus the research-only
+`docs/perf/raw/track1b-harness/`.
 
 **Still open:** auto-reconnect after a network drop or system sleep.
 
@@ -130,6 +145,8 @@ notifications.
   silent-room measurement of the noise floor, and the by-ear check is
   [`desktop-manual-checklist.md`](desktop-manual-checklist.md) row 9a, now
   **ACCEPTED**.
-- **Not done / blocked:** AEC is still `headset-only` — Track 1B is research, and
-  no candidate has cleared the held-out set or a real Windows loop. Auto-reconnect
-  (§3, Track 1) still has no code in the tree.
+- **Not done / blocked:** AEC is still `headset-only` — Track 1B is research: two
+  pure-Rust candidates were measured on the held-out set, but neither can be
+  gated by it (the AEC3 suppressor removes its synthetic near end), so the
+  pending gate is a real-speech Windows loop. Auto-reconnect (§3, Track 1) still
+  has no code in the tree.

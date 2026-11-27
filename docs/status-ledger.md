@@ -383,7 +383,7 @@ is the unit test below.
   `frame_age_ms_max=27.8`, `aec_dev_delay_ms=41.2`, `rtp_packets=1206
   rtp_bytes=93980` (~77.9 B/pkt), `capture_overrun=0`, `rtp_dropped=0`.
 
-Minor follow-up (queued for Track 1B; no code change this turn):
+Minor follow-up (still open — Track 1B was research only, no code change):
 `crates/zoom-desktop/build.rs` stamps `ZR_GIT_SHA` only when `build.rs` or
 `ZR_GIT_SHA` changes, so a warm `target/` keeps a previous commit's stamp and the
 e2e `binary-sha` step can read a stale SHA — a `rerun-if-changed` on `.git/HEAD`
@@ -457,6 +457,47 @@ what was rejected (the binding, not the algorithm), and revisit trigger 5 is a
 ≥ 20 dB, then a real Windows loop) rather than a build-cost question. Nothing was
 adopted: `NoCanceller` is still the shipped default and the headset-only warning
 still stands.
+
+**Track 1B measurement (2026-11-27).** The held-out set was then run against both
+pure-Rust candidates for real ([receipt](perf/raw/track1b-aec-candidates-2026-11-27.txt);
+harness `docs/perf/raw/track1b-harness/`, a detached research crate that
+`gate.ps1` does not build): `sonora` 0.3.0 (APM: high-pass + AEC3) and `aec3`
+0.4.0 (linear pipeline: high-pass + AEC3), 14 rows each. Findings, plainly:
+
+- **Both cancel echo.** sonora's ERLE clears 20 dB on **11 of the 13** rows that
+  carry an echo (21.6–67.1 dB); aec3 clears it on **6** (control 33.2, both tails,
+  delay −50 ms, gain change, far-end silence) and misses several by a hair
+  (19.2–19.5 dB), against the frozen NLMS failing every perturbation.
+- **Both fail preservation on all 14 rows** (sonora −1.3 to −0.0 dB; aec3 down to
+  −22.2 dB; the bar is +20 dB). `preservation = 10·log10(Pnear / P(out−near))`, so
+  0 dB is a removed near end. `out_rms` separates the two causes: sonora's output
+  sits 4.4–30.8 dB below the near end on every row (the near end is being removed);
+  aec3 removes it too on most rows but its drift rows sit at ±0.5 dB and its
+  200 ms-tail row is 22.1 dB *above* the near end, i.e. residual echo. The spot
+  probes toggle the far end with the near end fixed: the near end is attenuated
+  only 0.7/0.3 dB with the far end silent (sonora/aec3, shaped signal) and 17.8/
+  17.9 dB with it present, and a tonal near end is barely touched either way
+  (1.1/2.4 dB at 140 Hz). That is the AEC3 residual-echo
+  suppressor gating on far-end activity; NLMS preserves the same near end
+  (22.2 dB on the control) because it has no suppressor.
+- **Therefore the held-out set cannot gate an AEC3-class candidate**: "all cases at
+  ERLE ≥ 20 **and** preservation ≥ 20" is unreachable for it on this synthetic
+  near end. What the run does establish: both crates build here with no system
+  package (no C, no `build.rs`); the licences are permissive (`aec3` MIT OR
+  BSD-3-Clause, `sonora` BSD-3-Clause); `sonora` 0.3.0 declares rust-version 1.91
+  (edition 2024), satisfied by the pinned 1.100.0, and `aec3` 0.4.0 declares none;
+  their normal dependency closures are 22 and 10 crates.
+- **On these numbers sonora is the stronger candidate** — higher ERLE on 12 of the
+  13 scored rows and at least as much preservation on every row, though aec3's
+  control ERLE is higher (33.2 vs 21.6 dB) — so it is the one to take into a real
+  loop. **Nothing adopted:**
+  `NoCanceller` is still the shipped default and the headset-only warning stands.
+- **The gate is corrected, not weakened:** the trigger for these candidates is a
+  **real-speech Windows loop** (headset-only vs speakerphone), with preservation
+  measured against a real near-end talker; the held-out set stays a regression set
+  for the linear canceller. **UNVERIFIED:** CPU, latency, memory and real-acoustics
+  behaviour — none measured; the run is native Windows on the GNU host target (the
+  product builds MSVC), and involved no device.
 
 ## LAN round (2026-11-23) - automated gates accepted, manual phone test not run
 

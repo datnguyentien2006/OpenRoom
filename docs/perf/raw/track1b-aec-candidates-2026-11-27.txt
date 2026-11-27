@@ -1,0 +1,273 @@
+# Track 1B - pure-Rust AEC3 candidates on the M3 held-out set (2026-11-27)
+#
+# Question: can a pure-Rust AEC3 let the client move off the headset-only default?
+# Short answer: neither candidate clears the M3 bar on this set, and the set as
+#   written cannot discriminate an AEC3-class canceller. The bar was built around
+#   the frozen NLMS, which has no residual-echo suppressor; AEC3 does, and it
+#   removes the set's synthetic near end as residual echo whenever the far end is
+#   active (Finding 3). So this run cannot adopt a candidate - and must not reject
+#   one either. What it does establish: both crates build here with no system
+#   package, both cancel echo, and sonora is the stronger candidate (higher ERLE on
+#   12 of the 13 scored rows, and at least as much preservation on every row). The
+#   remaining gate is a real-speech Windows loop, not this set.
+#
+# Host: native Windows (x86_64-pc-windows-gnu), 16 logical cpus, rustc 1.100.0
+#   (0ef1bc386 2026-11-09) - the repo's pinned toolchain. No device was involved.
+#   The harness is a detached research crate under docs/perf/raw/: scripts/gate.ps1
+#   does not build it and it adds nothing to the product dependency tree. The
+#   shipped product binaries are MSVC; this harness ran the GNU host target only.
+# Crates: sonora 0.3.0 (which pulls sonora-aec3 0.3.0) and aec3 0.4.0, both
+#   pinned with `=` in the harness Cargo.toml.
+# Submodules: both bins run high-pass + AEC3 and nothing else. sonora configures
+#   only `echo_canceller`, whose default `enforce_high_pass_filtering = true`
+#   turns on the APM high-pass (AEC3 requires one upstream); the aec3 bins enable
+#   their pipeline high-pass node explicitly (it is on by default) and disable
+#   NS, AGC2 and the post filter. The APM high-pass runs at the band-split rate
+#   (16 kHz), aec3's at the processing rate (48 kHz); that residual difference is
+#   stated, not hidden.
+#
+# Reproduce (first run fetches the two crates from crates.io):
+#   cd docs/perf/raw/track1b-harness
+#   cargo run --release --bin track1b-harness   # sonora, high-pass + AEC3
+#   cargo run --release --bin aec3_rs           # aec3, high-pass + AEC3
+#   cargo run --release --bin spot              # near-end probes
+#
+# The cases are a port of crates/zoom-client-media/examples/aec_heldout.rs: the
+#   same six-tap room, the same speech_like reference and near end, the same
+#   windows, and the same bar (ERLE >= 20 dB AND preservation >= 20 dB). Three
+#   differences are forced by AEC3 and are stated, not hidden:
+#     * AEC3 has a fixed filter length, so the "32 taps vs matched taps" pair
+#       collapses to one row per tail. There is no tap count to widen.
+#     * NoCanceller is not run; its row is in m3-aec-heldout-2026-11-23.txt.
+#     * The reference feeds 960-sample (20 ms) blocks; the APM and the AEC3 nodes
+#       take 480-sample (10 ms) frames, so the port drives 480. Signals, windows,
+#       seeds and the bar are unchanged, but the block size is not - the NLMS
+#       figures were produced at 20 ms, the candidate figures at 10 ms.
+#   One pre-existing quirk is reproduced, not introduced: the 128/200 ms decay
+#   tails are not normalized, so mic_rms is ~2.9 (roughly 10x full scale) on
+#   those two rows. The M3 receipt has the same quirk; the input is kept identical
+#   so the candidate columns stay comparable.
+#
+# Candidate metadata (read from the fetched crates on 2026-11-27):
+#   aec3 0.4.0    licence MIT OR BSD-3-Clause   edition 2024   no rust-version
+#                 normal dependency closure (`cargo tree -e normal -p aec3@0.4.0`,
+#                 root excluded): 10 crates - crossbeam-channel, crossbeam-utils, log,
+#                 num-complex, num-integer, num-traits, primal-check, rustfft,
+#                 strength_reduce, transpose.
+#                 `unsafe` in src: 36 blocks / 33 `unsafe fn`.
+#   sonora 0.3.0  licence BSD-3-Clause          edition 2024   rust-version 1.91
+#                 normal dependency closure (root excluded): 22 crates -
+#                 sonora-aec3, sonora-ns, sonora-agc2, sonora-fft, sonora-simd,
+#                 sonora-common-audio, bytemuck, derive_more, tracing (+ their
+#                 proc-macro and support crates).
+#                 `unsafe` occurrences in src: 18 (13 blocks) in sonora; 136 in
+#                 sonora-simd; 25 in sonora-aec3; 1 in sonora-common-audio, which
+#                 carries deny(unsafe_code)
+#   Neither crate needs C, a build.rs, or a system package. Both are permissive
+#   (MIT/BSD-3) and are compatible with this workspace's MIT OR Apache-2.0.
+#
+# The held-out tables (sonora, then aec3)
+
+# environment
+host: Microsoft Windows 11 Home Single Language, 16 logical cpus, x86_64-pc-windows-gnu
+rustc: rustc 1.100.0 (0ef1bc386 2026-11-09)
+cargo: cargo 1.100.0 (3acc79c0c 2026-11-05)
+sonora: sonora v0.3.0 (which pulls sonora-aec3 0.3.0)
+aec3:   aec3 v0.4.0
+
+## sonora 0.3.0 - APM, high-pass + AEC3
+
+AEC held-out robustness set - sonora 0.3.0 / sonora-aec3 (APM, high-pass + AEC3)
+bar ERLE >= 20 dB and preservation >= 20 dB; 48 kHz mono, 10 ms frames
+
+case                                          ERLE dB    preserve dB verdict
+----------------------------------------------------------------------------
+control 60 ms, 6-tap, noise 0.002                21.6           -0.1   FAIL
+delay jump +50 ms (110->160)                     26.7           -0.0   FAIL
+delay jump -50 ms (160->110)                     34.8           -0.0   FAIL
+clock drift +100 ppm                             16.0           -0.6   FAIL
+clock drift -100 ppm                             17.7           -1.3   FAIL
+tail 128 ms                                      67.0           -0.0   FAIL
+tail 200 ms                                      67.1           -0.0   FAIL
+soft clip k=3 in the echo path                   25.1           -0.1   FAIL
+gain change 0.5 -> 1.0 at 1.5 s                  31.5           -0.0   FAIL
+far-end silence 1.0-1.8 s                        40.4           -0.0   FAIL
+near-end only (far end silent)                    n/a           -0.0   FAIL
+double-talk +0 dB near vs control                33.4           -0.0   FAIL
+double-talk -6 dB near vs control                33.4           -0.0   FAIL
+double-talk -12 dB near vs control               33.4           -0.1   FAIL
+
+case                                          out_rms   near_rms    mic_rms
+control 60 ms, 6-tap, noise 0.002             0.00237    0.01861    0.05495
+delay jump +50 ms (110->160)                  0.00156    0.01799    0.05710
+delay jump -50 ms (160->110)                  0.00102    0.01799    0.05796
+clock drift +100 ppm                          0.00719    0.01854    0.05688
+clock drift -100 ppm                          0.01115    0.01854    0.05662
+tail 128 ms                                   0.00153    0.01830    2.89519
+tail 200 ms                                   0.00149    0.01830    2.90393
+soft clip k=3 in the echo path                0.00287    0.01857    0.05443
+gain change 0.5 -> 1.0 at 1.5 s               0.00131    0.01841    0.10796
+far-end silence 1.0-1.8 s                     0.00054    0.01874    0.05634
+near-end only (far end silent)                0.00055    0.01791    0.01794
+double-talk +0 dB near vs control             0.00094    0.01848    0.05598
+double-talk -6 dB near vs control             0.00088    0.00926    0.05362
+double-talk -12 dB near vs control            0.00086    0.00464    0.05300
+
+rows: 14   failed: 14
+
+note: control 60 ms, 6-tap, noise 0.002          the bar was cleared here for Nlms; a regression shows first
+note: delay jump +50 ms (110->160)               filter fixed at 110 ms; echo moves to 160 ms at 3 s
+note: delay jump -50 ms (160->110)               filter fixed at 160 ms; echo moves to 110 ms at 3 s
+note: clock drift +100 ppm                       2.0 ms of walk over 20 s; filter fixed at 60 ms
+note: clock drift -100 ppm                       -2.0 ms of walk over 20 s; filter fixed at 60 ms
+note: tail 128 ms                                AEC3 fixed filter length
+note: tail 200 ms                                AEC3 fixed filter length
+note: soft clip k=3 in the echo path             NLMS cannot model the harmonics; AEC3 has a residual suppressor
+note: gain change 0.5 -> 1.0 at 1.5 s            +6 dB; the canceller must re-adapt
+note: far-end silence 1.0-1.8 s                  ERLE scored after the gap; the gap itself must not inject energy
+note: near-end only (far end silent)             ERLE is N/A (no echo); preservation is the metric
+note: double-talk +0 dB near vs control          preservation over the double-talk window
+note: double-talk -6 dB near vs control          preservation over the double-talk window
+note: double-talk -12 dB near vs control         preservation over the double-talk window
+
+## aec3 0.4.0 - linear pipeline, high-pass + AEC3
+
+AEC held-out robustness set - aec3 0.4.0 (linear pipeline, high-pass + AEC3)
+bar ERLE >= 20 dB and preservation >= 20 dB; 48 kHz mono, 10 ms frames
+
+case                                          ERLE dB    preserve dB verdict
+----------------------------------------------------------------------------
+control 60 ms, 6-tap, noise 0.002                33.2           -0.4   FAIL
+delay jump +50 ms (110->160)                     19.3           -0.2   FAIL
+delay jump -50 ms (160->110)                     27.9           -0.0   FAIL
+clock drift +100 ppm                             15.1           -3.3   FAIL
+clock drift -100 ppm                              7.0           -2.8   FAIL
+tail 128 ms                                      57.3           -0.2   FAIL
+tail 200 ms                                      25.5          -22.2   FAIL
+soft clip k=3 in the echo path                   19.2           -2.1   FAIL
+gain change 0.5 -> 1.0 at 1.5 s                  20.4           -0.5   FAIL
+far-end silence 1.0-1.8 s                        40.1           -0.5   FAIL
+near-end only (far end silent)                    n/a           -0.0   FAIL
+double-talk +0 dB near vs control                19.5           -1.3   FAIL
+double-talk -6 dB near vs control                19.5           -1.1   FAIL
+double-talk -12 dB near vs control               19.5           -1.9   FAIL
+
+case                                          out_rms   near_rms    mic_rms
+control 60 ms, 6-tap, noise 0.002             0.00590    0.01861    0.05495
+delay jump +50 ms (110->160)                  0.00350    0.01799    0.05710
+delay jump -50 ms (160->110)                  0.00160    0.01799    0.05796
+clock drift +100 ppm                          0.01975    0.01854    0.05688
+clock drift -100 ppm                          0.01759    0.01854    0.05662
+tail 128 ms                                   0.00307    0.01830    2.89519
+tail 200 ms                                   0.23387    0.01830    2.90393
+soft clip k=3 in the echo path                0.01445    0.01857    0.05443
+gain change 0.5 -> 1.0 at 1.5 s               0.00643    0.01841    0.10796
+far-end silence 1.0-1.8 s                     0.00634    0.01874    0.05634
+near-end only (far end silent)                0.00057    0.01791    0.01794
+double-talk +0 dB near vs control             0.01087    0.01848    0.05598
+double-talk -6 dB near vs control             0.00496    0.00926    0.05362
+double-talk -12 dB near vs control            0.00332    0.00464    0.05300
+
+rows: 14   failed: 14
+
+note: control 60 ms, 6-tap, noise 0.002          the bar was cleared here for Nlms; a regression shows first
+note: delay jump +50 ms (110->160)               filter fixed at 110 ms; echo moves to 160 ms at 3 s
+note: delay jump -50 ms (160->110)               filter fixed at 160 ms; echo moves to 110 ms at 3 s
+note: clock drift +100 ppm                       2.0 ms of walk over 20 s; filter fixed at 60 ms
+note: clock drift -100 ppm                       -2.0 ms of walk over 20 s; filter fixed at 60 ms
+note: tail 128 ms                                AEC3 fixed filter length
+note: tail 200 ms                                AEC3 fixed filter length
+note: soft clip k=3 in the echo path             NLMS cannot model the harmonics; AEC3 has a residual suppressor
+note: gain change 0.5 -> 1.0 at 1.5 s            +6 dB; the canceller must re-adapt
+note: far-end silence 1.0-1.8 s                  ERLE scored after the gap; the gap itself must not inject energy
+note: near-end only (far end silent)             ERLE is N/A (no echo); preservation is the metric
+note: double-talk +0 dB near vs control          preservation over the double-talk window
+note: double-talk -6 dB near vs control          preservation over the double-talk window
+note: double-talk -12 dB near vs control         preservation over the double-talk window
+
+## spot probes - near end fixed, far end toggled
+
+== sonora: near-end attenuation over 0.5-3.0 s (20*log10 RMS(mic)/RMS(out)), far end present vs silent ==
+[sonora] shaped near, render present        mic_rms=0.01792 out_rms=0.00230 atten_db= 17.8
+[sonora] shaped near, render silent         mic_rms=0.01792 out_rms=0.01648 atten_db=  0.7
+[sonora] harmonic 140 Hz near, render present mic_rms=0.02118 out_rms=0.01873 atten_db=  1.1
+[sonora] harmonic 140 Hz near, render silent mic_rms=0.02118 out_rms=0.02066 atten_db=  0.2
+[sonora] harmonic 190 Hz near, render present mic_rms=0.02116 out_rms=0.01891 atten_db=  1.0
+[sonora] harmonic 190 Hz near, render silent mic_rms=0.02116 out_rms=0.02033 atten_db=  0.3
+
+== aec3: near-end attenuation over 0.5-3.0 s (20*log10 RMS(mic)/RMS(out)), far end present vs silent ==
+[aec3  ] shaped near, render present        mic_rms=0.01792 out_rms=0.00228 atten_db= 17.9
+[aec3  ] shaped near, render silent         mic_rms=0.01792 out_rms=0.01727 atten_db=  0.3
+[aec3  ] harmonic 140 Hz near, render present mic_rms=0.02118 out_rms=0.01599 atten_db=  2.4
+[aec3  ] harmonic 140 Hz near, render silent mic_rms=0.02118 out_rms=0.01892 atten_db=  1.0
+[aec3  ] harmonic 190 Hz near, render present mic_rms=0.02116 out_rms=0.01789 atten_db=  1.5
+[aec3  ] harmonic 190 Hz near, render silent mic_rms=0.02116 out_rms=0.01910 atten_db=  0.9
+
+# Finding
+#
+# 1. Both candidates cancel echo. sonora's ERLE clears 20 dB on 11 of the 13 rows
+#    that carry an echo (the 14th is near-end only, ERLE n/a): 21.6-67.1 dB, and it
+#    falls short only on the two clock-drift rows (16.0/17.7). aec3 clears it on 6
+#    of 13 - control, delay -50 ms, both tails, gain change and far-end silence -
+#    and several of the rows it misses sit just under the bar (delay +50 ms 19.3,
+#    soft clip 19.2, the three double-talk rows 19.5). The frozen NLMS fails every
+#    perturbation on the combined bar: -3.1 to -0.6 dB ERLE on the delay-jump,
+#    drift and 32-tap-tail rows, and preservation failures where its ERLE does
+#    clear 20 dB (matched tails 28.6-35.2, soft clip 25.0, far-end silence 28.5,
+#    double-talk -6/-12 dB 29.7). So AEC3 is a real canceller, and the two ports
+#    are not equal: on ERLE, sonora is higher on 12 of the 13 scored rows, and aec3
+#    wins only the control (33.2 vs 21.6); sonora's preservation is at least as
+#    high on every row. The control row:
+#        NLMS (frozen)   32.0 / 22.2   PASS
+#        sonora 0.3.0    21.6 / -0.1   FAIL
+#        aec3 0.4.0      33.2 / -0.4   FAIL        (ERLE / preserve, dB)
+#
+# 2. Neither preserves the near end ON THIS SET: sonora -1.3 to -0.0 dB on all 14
+#    rows, aec3 -22.2 to -0.0 dB; none is near the +20 dB bar. 0 dB is not
+#    "perfect". preservation = 10*log10(Pnear / P(out-near)), so a silent output
+#    scores 0 dB and a perfect copy scores +inf. The out_rms column separates the
+#    causes. sonora's output sits 4.4-30.8 dB below the near end on every row, so
+#    the near end is being removed. aec3 removes it too on most rows (2.2-29.9 dB
+#    below) but on the two drift rows the output is as loud as the near end
+#    (-0.5/0.5 dB) and on tail 200 ms it is 22.1 dB ABOVE it: residual echo, not
+#    near-end removal.
+#
+# 3. The near-end removal is far-end-dependent, not a static filter. The spot
+#    probes hold the near end fixed and toggle the far end. The column there is
+#    attenuation, 20*log10(RMS(mic)/RMS(out)) - not this table's preservation, so
+#    do not read it against the 20 dB bar:
+#        shaped near       sonora 17.8 dB with the far end, 0.7 dB without
+#                          aec3   17.9 dB with the far end, 0.3 dB without
+#        140 Hz harmonic   sonora  1.1 dB with the far end, 0.2 dB without
+#                          aec3    2.4 dB with the far end, 1.0 dB without
+#        190 Hz harmonic   sonora  1.0 dB with the far end, 0.3 dB without
+#                          aec3    1.5 dB with the far end, 0.9 dB without
+#    The set's near end is `speech_like` - shaped noise - and that is the signal
+#    both engines attenuate ~18 dB while the far end is active and leave alone
+#    (0.3-0.7 dB) when it is silent. A tonal near end is not removed by either
+#    (1.0-2.4 dB). The suppressor gates on far-end activity and on the signal
+#    looking like residual echo, not on a static filter.
+#
+# 4. So an AEC3-class canceller that suppresses residual echo cannot pass the
+#    preservation half on this input, whatever its quality. The bar's near end is
+#    shaped noise, and both suppressors treat it as residual echo while the far end
+#    is active - measured, not inferred, by the probes above. The same near end is
+#    preserved by NLMS (22.2 dB on the control) precisely because NLMS has no
+#    suppressor. A pass/fail here measures the test signal, not the canceller's
+#    behaviour on a real talker.
+#
+# 5. Decision: do not adopt. NoCanceller stays the shipped default and AEC stays
+#    headset-only. The revisit trigger is corrected, not weakened: the held-out
+#    set remains a regression set for the linear canceller, but a real AEC3-class
+#    candidate must be judged on a real-speech Windows loop (the same headset-only
+#    vs speakerphone ear check Track 1A used), with preservation measured against
+#    a real near-end talker. On these numbers sonora 0.3.0 is the candidate to
+#    take into that loop; aec3 0.4.0 is the leaner fallback.
+#
+# What this run does NOT show
+#   - It does not show either candidate is bad for a real call. The synthetic near
+#     end is the confound; a real talker may well trip the double-talk detector.
+#   - It does not measure CPU, latency or memory - only ERLE and preservation.
+#   - It does not exercise NS, AGC2, the post filter, or multi-channel audio.
+#   - It is an offline file run on the GNU host target (the product builds MSVC),
+#     with no device and no real acoustics.
