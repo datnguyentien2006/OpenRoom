@@ -284,7 +284,10 @@ land (`5741360` + this pass).
   also drives the **consent round-trip** (ADR-0018) against the client's own socket:
   a host mute silences the far end, an allow room brings the native guest's voice
   back only on his own unmute, and a strict room keeps it down through the host's
-  release until he unmutes. The headless guest presses its own control through the
+  release until he unmutes. Those cases read the gate from `getStats` **packet
+  arrival**, not the PCM probe (a headless venue's analyser is silent; see
+  [`status-ledger.md`](status-ledger.md) §"The native consent round-trip"). The
+  headless guest presses its own control through the
   measurement-only `ZR_MIC_CONTROL` file driver (`crates/zoom-desktop/src/media.rs`),
   which sends the same `ClientMsg::MediaState` the dock's control does.
 - **Device robustness.** `camera_supervisor.rs` runs capture on its own thread with
