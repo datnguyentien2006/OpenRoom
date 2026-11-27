@@ -123,13 +123,32 @@ carries the canceller (Step 4), so until then the app is headset-only in practic
 The suppressor is measured, not assumed: on the real microphone it drops the room
 noise 18 dB in the first 500 ms and 43 dB in the loudest 100 ms window
 ([receipt](perf/raw/windows-native-audio-ns-2026-11-27.txt)), and the unit test
-holds synthetic speech within 0.4 dB while the noise-only gaps fall 23–29 dB. What
-no instrument here can answer is whether the listener stops hearing the hiss.
-`ZR_NS` is the A/B switch, so the same meeting can be compared without a rebuild.
+holds synthetic speech within 0.4 dB while the noise-only gaps fall 23–29 dB. The
+instrument cannot answer whether the listener stops hearing the hiss; the operator
+did, on `8549d31` (Round A/B below). `ZR_NS` is the A/B switch, so the same
+meeting can be compared without a rebuild.
 
 | # | Do | Expect | Status |
 |---|---|---|---|
-| 9a | Join from the desktop client with `ZR_NS=rnnoise`, then rejoin with `ZR_NS=off`; listen at 90–100 % headphone volume in the silent stretches between phrases | with `rnnoise` the hiss is gone or plainly lower; with `off` it returns; your own speech is not hollowed out, lisping, or cut at the start of phrases, and the first half-second after the mic opens is silent rather than a click | UNVERIFIED |
+| 9a | Join from the desktop client with `ZR_NS=rnnoise`, then rejoin with `ZR_NS=off`; listen at 90–100 % headphone volume in the silent stretches between phrases | with `rnnoise` the hiss is gone or plainly lower; with `off` it returns; your own speech is not hollowed out, lisping, or cut at the start of phrases, and the first half-second after the mic opens is silent rather than a click | **ACCEPTED** (2026-11-27, `8549d31`) |
+
+**Round A vs Round B** (Windows 11, RTX 4050 Vulkan, headphones 90–100 %,
+`ZR_PUBLISH=mic`, `ZR_CAMERA=real`):
+
+- **Round A** (`ZR_NS=rnnoise`, default): the mic-open startup transient/buzz/pop
+  and the between-phrase hiss are gone; speech natural, not hollowed, not clipped
+  at phrase starts. `audio send` after 1 min: `ns=rnnoise ns_us_avg=332.7
+  fadein_done=true fadein_remaining_ms=0`, `capture_queue_ms_max_connected=10`,
+  `frame_age_ms_max=29.8`, `aec_dev_delay_ms=41.6` (cap 10.0 + out 31.6),
+  `rtp_packets=3000 rtp_bytes=177948` (~59.3 B/pkt), `capture_overrun=0`,
+  `rtp_dropped=0`, `dev_dropped=181376`.
+- **Round B** (`ZR_NS=off`, control, same room and mic): the hiss returns clearly.
+  `audio send` after 1 min: `ns=off ns_us_avg=0.0 fadein_done=true
+  fadein_remaining_ms=0`, `capture_queue_ms_max_connected=10`,
+  `frame_age_ms_max=27.8`, `aec_dev_delay_ms=41.2`, `rtp_packets=1206
+  rtp_bytes=93980` (~77.9 B/pkt), `capture_overrun=0`, `rtp_dropped=0`.
+
+Full record in [`status-ledger.md`](status-ledger.md) §"Track 1A".
 
 ## 4. Windows execution (the native compile and the media device path are proven; the desktop app's run is not)
 

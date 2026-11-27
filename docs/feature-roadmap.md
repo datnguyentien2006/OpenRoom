@@ -78,10 +78,12 @@ now in every desktop send path:
   the measured transient is ~1 s, so 500 ms removes its loud half without muting
   the caller for a whole second.
 
-Neither is an ear test: the operator's listener check (`ZR_NS=rnnoise` against
-`ZR_NS=off` on one meeting) is still the acceptance.
+The device receipt is not an ear test; the operator's listener check
+(`ZR_NS=rnnoise` against `ZR_NS=off` on one meeting) **passed on `8549d31`**
+([checklist row 9a](desktop-manual-checklist.md)): the mic-open transient and the
+between-phrase hiss are gone with RNNoise on, and the hiss returns with it off.
 
-**1B is research, not shipped.** Real AEC, to move off the `headset-only` default:
+**1B (NEXT) is research, not shipped.** Real AEC, to move off the `headset-only` default:
 `Nlms` in `crates/zoom-client-media/src/aec.rs` still fails 13 of 16 held-out
 perturbation cases (`docs/perf/raw/m3-aec-heldout-2026-11-23.txt`), so nothing is
 adopted and `NoCanceller` stays the default. The research corrected
@@ -116,16 +118,18 @@ notifications.
 ## 4. Honesty
 
 - **Verified:** every path in §1 exists in this tree at `1b762cc` plus the Track 1A
-  changes in the working tree (`python3 scripts/claims-check.py` resolves them);
-  the shipped rows are anchored to an ADR, a source file or a receipt, and the
-  hardware/ear claims (`1b762cc` native audio, the real MF webcam) are the
-  operator's accepted run recorded in [status-ledger.md](status-ledger.md). The
+  commit `8549d31` (`python3 scripts/claims-check.py` resolves them); the shipped
+  rows are anchored to an ADR, a source file or a receipt, and the hardware/ear
+  claims (`1b762cc` native audio, the real MF webcam, and Track 1A) are the
+  operator's accepted runs recorded in [status-ledger.md](status-ledger.md). The
   Track 1A noise-suppression row is anchored to a receipt measured on the real
-  microphone — not to an ear claim.
+  microphone **and** the operator's accepted
+  [row 9a](desktop-manual-checklist.md) ear check — not to prose.
 - **Unverified / mock:** §2's controls are deliberately inert shells, not features.
-  Track 1A's *listener* acceptance has not been run: the receipt is a silent-room
-  measurement of the noise floor, and the by-ear check is
-  [`desktop-manual-checklist.md`](desktop-manual-checklist.md) row 9a.
+  Track 1A's *listener* acceptance has now been run (`8549d31`): the receipt is a
+  silent-room measurement of the noise floor, and the by-ear check is
+  [`desktop-manual-checklist.md`](desktop-manual-checklist.md) row 9a, now
+  **ACCEPTED**.
 - **Not done / blocked:** AEC is still `headset-only` — Track 1B is research, and
   no candidate has cleared the held-out set or a real Windows loop. Auto-reconnect
   (§3, Track 1) still has no code in the tree.
