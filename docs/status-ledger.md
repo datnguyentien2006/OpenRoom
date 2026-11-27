@@ -388,10 +388,10 @@ Minor follow-up — **fixed (2026-11-27).** `crates/zoom-desktop/build.rs` and
 symbolic ref (`git rev-parse --git-path <ref>`) and `packed-refs`, so a warm
 `target/` picks up a new commit instead of keeping a previous commit's `ZR_GIT_SHA`
 stamp; the `ZR_GIT_SHA`/`build.rs` watches are unchanged, and a git-less build
-still stamps `unknown`. Verified that the build emits all three watches and that
-`--version` stamps the current HEAD; the re-stamp on a **new** commit rests on
-those watches and cargo's change tracking, not on an observed two-commit rebuild —
-see the [receipt](perf/raw/track1b-sonora-audit-2026-11-27.txt).
+still stamps `unknown`. Verified that the build emits all three watches, that
+`--version` stamped the parent commit, and that after this work landed a warm
+target re-ran the script and re-stamped the new commit — see the
+[receipt](perf/raw/track1b-sonora-audit-2026-11-27.txt).
 
 **Verification this pass** (native Windows MSVC, `1.100.0-x86_64-pc-windows-msvc`,
 under `vcvars64`):
