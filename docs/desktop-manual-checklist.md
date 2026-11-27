@@ -118,6 +118,19 @@ carries the canceller (Step 4), so until then the app is headset-only in practic
 | 10 | Same, with the speaker volume high and the mic close to it | the canceller holds, or the app falls back to the documented headset-only mode **with its warning visible** | UNVERIFIED |
 | 11 | Type while the far end talks | no keyboard clatter reaches them | UNVERIFIED |
 
+## 3a. Noise suppression and the startup fade, by ear (Track 1A)
+
+The suppressor is measured, not assumed: on the real microphone it drops the room
+noise 18 dB in the first 500 ms and 43 dB in the loudest 100 ms window
+([receipt](perf/raw/windows-native-audio-ns-2026-11-27.txt)), and the unit test
+holds synthetic speech within 0.4 dB while the noise-only gaps fall 23–29 dB. What
+no instrument here can answer is whether the listener stops hearing the hiss.
+`ZR_NS` is the A/B switch, so the same meeting can be compared without a rebuild.
+
+| # | Do | Expect | Status |
+|---|---|---|---|
+| 9a | Join from the desktop client with `ZR_NS=rnnoise`, then rejoin with `ZR_NS=off`; listen at 90–100 % headphone volume in the silent stretches between phrases | with `rnnoise` the hiss is gone or plainly lower; with `off` it returns; your own speech is not hollowed out, lisping, or cut at the start of phrases, and the first half-second after the mic opens is silent rather than a click | UNVERIFIED |
+
 ## 4. Windows execution (the native compile and the media device path are proven; the desktop app's run is not)
 
 `cargo check --target x86_64-pc-windows-gnu` compiles every client crate
@@ -255,11 +268,14 @@ reproduced and will be filed as UNVERIFIED again.
   audio acceptance on `1b762cc`". The A3 busy-camera banner was **not**
   re-triggered (row 4c stays the operator's external-app test); rows 9–11 (echo),
   15–20 (Windows UI/IME/installer) and 21–24 (screen share) stay open.
-- **Known audio limit (Track 1, not a defect): a low-level microphone hiss at
-  90–100 % headphone volume.** At high output volume the unprocessed microphone
-  noise floor is audible ("xì xì", continuous, *not* the popping Step 4 fixed and
-  *not* the buzz the MMCSS change removed): the client ships **no noise
-  suppression and no noise gate**. Tracked as audio DSP in
+- **Microphone hiss at 90–100 % headphone volume (Track 1A, addressed).** At high
+  output volume the unprocessed microphone noise floor was audible ("xì xì",
+  continuous, *not* the popping Step 4 fixed and *not* the buzz the MMCSS change
+  removed). Track 1A now ships **noise suppression on by default** (the pure-Rust
+  RNNoise port behind `ZR_NS`; `off`/`none` is the A/B control) plus the 500 ms
+  startup fade; there is still **no noise gate**. The by-ear acceptance is §3a /
+  row 9a above; the device-side measurement is
+  [`perf/raw/windows-native-audio-ns-2026-11-27.txt`](perf/raw/windows-native-audio-ns-2026-11-27.txt),
+  and the roadmap row and ledger section are
   [`feature-roadmap.md`](feature-roadmap.md) Track 1 and
-  [`status-ledger.md`](status-ledger.md) §"Post-bring-up audio-polish backlog".
-  It is not a row here — nothing on this list asks you to re-find it.
+  [`status-ledger.md`](status-ledger.md) §"Track 1A".

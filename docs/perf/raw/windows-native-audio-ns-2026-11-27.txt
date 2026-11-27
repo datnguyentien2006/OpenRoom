@@ -1,0 +1,91 @@
+# Windows-native audio, Track 1A: the startup fade + RNNoise on the real microphone
+
+Literal stdout of `capture_diag 12` from the **release** build on Windows MSVC at
+HEAD `97dcb6d` plus this pass's uncommitted Track 1A changes (`nnnoiseless` 0.5.2
+behind `ZR_NS`, the 500 ms capture fade, and the probe's new stage 2b). Same real
+WASAPI microphone as the earlier receipts, at `48000 Hz, 2 ch`.
+
+**What this run is.** The room was **silent**: nobody spoke, so the run measures
+the microphone's own noise floor — the hiss the listener hears at 90–100 %
+headphone volume — and **not** voice preservation. Preservation is the unit test
+`ns::tests::rnnoise_suppresses_the_noise_between_speech_and_keeps_the_speech`
+(synthetic speech + room noise: speech within 0.4 dB, noise-only gaps down
+23–29 dB). This receipt is the device-side evidence that the suppressor and the
+fade run on the product's own capture; it is not an ear test.
+
+**What it shows.**
+
+- `stage2b` ran on the 48 kHz device: fade(500 ms) then RNNoise over 600 ×
+  960-sample frames, **702.7 µs/frame** on this host (3.5 % of one core at
+  20 ms/frame).
+- The **first 500 ms** — the mic-open transient, where the fade acts — falls
+  from rms 0.00147 to 0.00019 (**−18.0 dB**).
+- The **loudest 100 ms window** (the tail of the startup transient, pre
+  −44.9 dBFS) falls to −88.2 dBFS (**−43.3 dB**).
+- The **quietest 100 ms window** is digital silence before and after
+  (−120.0 dBFS), so its delta is 0.0 dB and carries no information.
+- The room floor is quiet today: L `rms 0.0019` (**−54.6 dBFS**), R
+  `-55.4 dBFS`, no clipping. The earlier receipt
+  (`windows-native-audio-1a-after-20261126T172617.txt`) recorded `-38.9 dBFS` on
+  the same microphone — the room/machine noise varies run to run, so compare
+  *within* a run, not across.
+- The startup transient itself is visible in `per-second RMS`: seconds 0–1 read
+  0.0038 / 0.0037, then 0.0005–0.0009 for the rest — the ~1 s of device/AGC
+  settling the fade is aimed at.
+
+**Host load caveat.** The Opus encoder read **929.1 µs/frame** here against
+**195.5 µs/frame** in the earlier receipt on the same code path. The host was
+under load during this run (a concurrent toolchain session and the WSL VM), so
+neither the encode nor the NS figure is a clean cost measurement; they are
+reported because they are what the run printed.
+
+```
+$ target/x86_64-pc-windows-msvc/release/examples/capture_diag.exe 12
+capture_diag 20261127T024743
+device: 48000 Hz, 2 ch, ring capacity 8192 frames (170.7 ms)
+backend capture-to-callback delay: mean 0.0 ms, p50 0.0 ms, p95 0.0 ms (measured=false)
+drain: 12.00s wall, 575520 frames (1151040), 47951.6 frames/s = 99.899% of 48000 (drift -0.101%), ring dropped 0 samples (0.0 ms)
+queue: mean 2.9 ms, p50 0 ms, p95 10 ms, max 20 ms; drains at >=160 ms (saturated ring): 0/4092
+callbacks: 1199 (99.9/s), interval mean 10.009 ms, frames/callback 0..960 (mean 480.0)
+callback interval: min 5.228 p50 10.145 p95 12.321 p99 13.678 max 20.068 ms
+frames/callback histogram: modal 480, 146 of 1196 callbacks differ
+  L: rms 0.0019 (-54.6 dBFS) peak 0.0183 clip 0 dc -0.00003
+  R: rms 0.0017 (-55.4 dBFS) peak 0.0210 clip 0 dc +0.00002
+  corr(L,R) at lag 0: +0.626; best +0.712 at +1 samples (+0.021 ms)
+  downmix (L+R)/2: rms 0.0016 vs L 0.0019 / R 0.0017 (-1.3 dB against the louder channel)
+per-second RMS: [0.0038119277914753463, 0.0036633105726707237, 0.0006933168469824495, 0.0006450399104411023, 0.0009278830674077055, 0.0006992239517262097, 0.0005492489905534761, 0.0007559444950402638, 0.000695368951042344, 0.000531671063951261, 0.0017562224183791816] (max/min 7.17x)
+step: interior |diff| p50 0.00044 p99.9 0.01014 max 0.01722; boundary max 0.01004, 0 of 1195 above interior p99.9
+zero runs: longest exact-0.0 run 33 samples (a silent callback shows up here)
+stage2 mono: |diff| p50 0.00010 p99.9 0.00287 max 0.00493
+  boundary every 480: max step 0.00280, 0 of 1198 above mono p99.9
+  boundary every 960: max step 0.00280, 0 of 599 above mono p99.9
+stage2b: fade(500 ms)+RNNoise over 600 x 960-sample frames, ns avg 702.7 us/frame
+stage2b metrics: pre=mono and post=stage2b-ns are sample-aligned (same length, same time)
+stage2b first 500 ms: pre rms 0.00147 peak 0.00921 -> post rms 0.00019 peak 0.00150 (-18.0 dB)
+stage2b quietest 100 ms window #1: pre -120.0 dBFS -> post -120.0 dBFS (delta +0.0 dB)
+stage2b loudest 100 ms window #11: pre -44.9 dBFS -> post -88.2 dBFS (delta -43.3 dB)
+opus: 599 frames, max packet 70 B, encode 929.1 us/frame (0.929 ms per 20 ms frame), round-trip SNR 7.3 dB at lag 310 samples (decoded 575040 vs input 575040 samples)
+opus sine self-check @ 32000 bps: 1 kHz @ 0.3, SNR 24.4 dB at lag 936, rms in 0.2121 out 0.2129
+opus sine self-check @ 64000 bps: 1 kHz @ 0.3, SNR 51.1 dB at lag 936, rms in 0.2121 out 0.2121
+opus sine self-check @ 96000 bps: 1 kHz @ 0.3, SNR 52.5 dB at lag 936, rms in 0.2121 out 0.2121
+opus speech @ 32000 bps: SNR 7.3 dB at lag 310, rms in 0.0001 out 0.0001
+opus speech @ 64000 bps: SNR 20.3 dB at lag 312, rms in 0.0001 out 0.0001
+opus speech @ 96000 bps: SNR 24.0 dB at lag 312, rms in 0.0001 out 0.0001
+taps: C:\Users\USER\AppData\Local\Temp\zoom-rust-audio-diag\20261127T024743
+```
+
+`meta.txt` from the same run (it gains the stage 2b line):
+
+```
+stamp=20261127T024743
+rate=48000 ch=2 ring_frames=8192 block_frames=480
+wall_s=12.002 frames=575520 dropped_samples=0 zero_run=33
+queue_mean_ms=2.9 queue_p50_ms=0 queue_p95_ms=10 queue_max_ms=20
+callbacks=1199
+stage2b_ns=1 ns_us_avg_us=702.7 fadein_ms=500
+```
+
+The five stage taps (`stage1-left.f32`, `stage1-right.f32`, `stage2-mono.f32`,
+`stage2b-ns.f32`, `stage3-decoded.f32`) are in that temporary directory and are
+not committed; `stage2b-ns.f32` is the fade + RNNoise signal, i.e. what the
+encoder is fed.

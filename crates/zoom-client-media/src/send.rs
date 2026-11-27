@@ -1,4 +1,5 @@
-//! The send path: microphone → mute → echo cancellation → Opus → RTP.
+//! The send path: microphone → fade-in → mute → echo cancellation → noise
+//! suppression → Opus → RTP.
 //!
 //! This is the policy half of Step 3, and it has one job the transport and the
 //! codec do not: deciding *whether* and *in what shape* each 20 ms frame leaves
@@ -20,6 +21,15 @@
 //!   mono at the same 48 kHz clock, one frame per fed frame, so the canceller's
 //!   window is aligned by construction. The default is
 //!   [`crate::aec::NoCanceller`] (headset only).
+//! - **Noise.** [`crate::ns::Suppressor`] attenuates the stationary noise left in
+//!   the frame, **after** the canceller and **before** the encoder and the
+//!   recorder tap, so a listener hears the suppressed signal. The library
+//!   default is [`crate::ns::NoSuppressor`]; the desktop app installs
+//!   [`crate::ns::RnnoiseSuppressor`] unless the operator sets `ZR_NS=off`, so a
+//!   meeting runs suppressed by default.
+//! - **Fade.** A [`crate::fade::StartupFade`] holds the first 250 ms silent and
+//!   ramps the next 250 ms in, so the device's opening transient never reaches
+//!   the wire; a short resume ramp after a mute removes the unmute edge.
 //!
 //! The pipeline never touches a socket: a [`PacketSink`] (the product's
 //! [`crate::publish::Sender`]) owns the RTP session, and [`SendPath::pump`] hands
@@ -32,7 +42,9 @@ use std::time::Instant;
 
 use crate::aec::{DelayEstimator, EchoCanceller};
 use crate::audio::{AudioEncoder, MAX_PACKET_BYTES, OPUS_RATE};
+use crate::fade::{RESUME_RAMP_SAMPLES, StartupFade, resume_gain};
 use crate::mic::MicPolicy;
+use crate::ns::{NoSuppressor, Suppressor};
 use crate::playback::AudioCapture;
 use crate::publish::Sender;
 use crate::record::Recorder;
@@ -138,6 +150,13 @@ pub struct SendStats {
     pub frame_age_us_max: u64,
     /// Summed Opus encode time (microseconds), over `encoded` frames.
     pub encode_us_sum: u64,
+    /// Summed noise-suppression time (microseconds), over `ns_frames`. Near zero
+    /// with the shipped [`NoSuppressor`], which does no work.
+    pub ns_us_sum: u64,
+    /// Frames the suppressor processed: framed, **unmuted** frames. A muted
+    /// frame takes the early `continue` in `pump` before the suppressor runs, so
+    /// it is not counted; a suppressor is always in the path for an unmuted one.
+    pub ns_frames: u64,
 }
 
 /// The microphone-to-RTP pipeline for one participant.
@@ -145,6 +164,16 @@ pub struct SendPath {
     capture: Box<dyn AudioCapture>,
     encoder: Box<dyn AudioEncoder>,
     canceller: Box<dyn EchoCanceller>,
+    /// The noise suppressor: the send path's last DSP stage before the encoder.
+    /// [`NoSuppressor`] unless the app opts in (see [`crate::ns`]).
+    suppressor: Box<dyn Suppressor>,
+    /// The startup fade, applied to the capture as it is drained.
+    fade: StartupFade,
+    /// Samples left in the resume ramp after a mute; `0` in steady state.
+    resume_ramp: usize,
+    /// Whether the previous frame was sent, so the first frame after a mute is
+    /// ramped up and a steady stream is left alone.
+    was_sending: bool,
     mic: MicPolicy,
     resampler: Resampler,
     /// One reusable interleaved read buffer.
@@ -226,6 +255,10 @@ impl SendPath {
             capture,
             encoder,
             canceller,
+            suppressor: Box::new(NoSuppressor),
+            fade: StartupFade::new(),
+            resume_ramp: 0,
+            was_sending: false,
             mic,
             resampler: Resampler::new(channels as usize),
             scratch: vec![0.0; READ_CHUNK],
@@ -358,6 +391,39 @@ impl SendPath {
         self.canceller.name()
     }
 
+    /// Install a noise suppressor, replacing the default [`NoSuppressor`]. The
+    /// desktop app passes [`crate::ns::RnnoiseSuppressor`] unless the operator
+    /// sets `ZR_NS=off`.
+    pub fn with_suppressor(mut self, suppressor: Box<dyn Suppressor>) -> Self {
+        self.suppressor = suppressor;
+        self
+    }
+
+    /// The noise suppressor in use, by name.
+    pub fn suppressor_name(&self) -> &'static str {
+        self.suppressor.name()
+    }
+
+    /// The mean noise-suppression time per framed frame, in microseconds, or
+    /// `0.0` before any frame has been processed.
+    pub fn ns_us_avg(&self) -> f64 {
+        if self.stats.ns_frames == 0 {
+            0.0
+        } else {
+            self.stats.ns_us_sum as f64 / self.stats.ns_frames as f64
+        }
+    }
+
+    /// Whether the startup fade has completed.
+    pub fn fadein_done(&self) -> bool {
+        self.fade.is_done()
+    }
+
+    /// The startup fade remaining, in milliseconds (`0` once done).
+    pub fn fadein_remaining_ms(&self) -> u64 {
+        self.fade.remaining_ms()
+    }
+
     /// Feed one pump's worth of far-end reference (the playback signal), mono at
     /// 48 kHz. It is consumed one frame per captured frame; supply it at the
     /// same rate as the capture is pumped, or the canceller's window drifts.
@@ -464,6 +530,10 @@ impl SendPath {
             // filter work on a frame that will not leave the machine.
             if !self.mic.sending() {
                 self.stats.muted += 1;
+                // A mute ends the current send burst, so the next unmuted frame
+                // is ramped up (see below).
+                self.was_sending = false;
+                self.resume_ramp = 0;
                 // The recording keeps the send path's timeline continuous: a
                 // muted frame is silence, exactly what the far end received.
                 if let Some(r) = &self.recorder {
@@ -473,10 +543,30 @@ impl SendPath {
                 continue;
             }
 
+            // A resume after a mute ramps back up over a few samples, so the
+            // first unmuted frame does not start mid-waveform (a click). Armed
+            // once, on the first frame of the burst.
+            if !self.was_sending {
+                self.resume_ramp = RESUME_RAMP_SAMPLES;
+                self.was_sending = true;
+            }
+            let ramp = self.frame.len().min(self.resume_ramp);
+            let remaining = self.resume_ramp;
+            for (i, s) in self.frame.iter_mut().take(ramp).enumerate() {
+                *s *= resume_gain(remaining, i);
+            }
+            self.resume_ramp -= ramp;
+
             self.canceller.process(&mut self.frame, &reference);
 
-            // The encoder is fed `self.frame`, so this is the signal the far end
-            // will hear (modulo the codec), and the ear round's artifact.
+            // Echo cancellation, then noise suppression, then the recorder tap:
+            // the tap and the encoder both carry the post-AEC, post-NS signal,
+            // which is what the far end hears.
+            let ns_start = Instant::now();
+            self.suppressor.process(&mut self.frame);
+            self.stats.ns_us_sum += ns_start.elapsed().as_micros() as u64;
+            self.stats.ns_frames += 1;
+
             if let Some(r) = &self.recorder {
                 r.tap_send(&self.frame, OPUS_RATE, 1);
             }
@@ -542,6 +632,18 @@ impl SendPath {
                 // instant; a frame tagged here can be aged at its write.
                 self.stamps
                     .push_back((self.mono_front_index + before as u64, Instant::now()));
+                // The startup fade: attenuate the samples this read just
+                // appended, before the queue can trim them. Skipped once the fade
+                // is done, so the steady state does no per-sample work.
+                if !self.fade.is_done() {
+                    let len = self.mono.len();
+                    for i in before..len {
+                        let g = self.fade.gain();
+                        if let Some(s) = self.mono.get_mut(i) {
+                            *s *= g;
+                        }
+                    }
+                }
             }
             while self.mono.len() > CAPTURE_QUEUE_CAP {
                 self.mono.pop_front();
@@ -595,7 +697,10 @@ mod tests {
     use crate::aec::NoCanceller;
     use crate::audio::{ENCODE_FRAME_SAMPLES, EncodeConfig, OpusPureEncoder};
     use crate::mic::MicMode;
+    use crate::ns::Suppressor;
     use crate::synthetic_send::ToneCapture;
+
+    use std::sync::{Arc, Mutex};
 
     /// A capture that yields a fixed buffer once, then nothing, so a test feeds
     /// an exact number of samples.
@@ -912,11 +1017,14 @@ mod tests {
     fn the_synthetic_tone_survives_framing_with_its_level() {
         // The real source, at the product rate: a tone is the one capture whose
         // level is known, so a framing bug that silenced or scaled it shows up.
+        // Read past the 500 ms startup fade (whose opening is silent by design)
+        // and measure the tail the product would actually send.
         let mut tone = ToneCapture::a440();
+        let post_fade = 4_800;
         let mut p = SendPath::new(
             Box::new(Burst {
                 samples: {
-                    let mut buf = vec![0.0f32; 4800];
+                    let mut buf = vec![0.0f32; crate::fade::FADE_TOTAL_SAMPLES + post_fade];
                     let n = tone.read(&mut buf);
                     buf.truncate(n);
                     buf
@@ -931,7 +1039,9 @@ mod tests {
         .expect("pipeline");
         p.drain_capture();
         assert!(p.mono.len() >= ENCODE_FRAME_SAMPLES);
-        let rms = (p.mono.iter().map(|s| s * s).sum::<f32>() / p.mono.len() as f32).sqrt();
+        let start = p.mono.len().saturating_sub(post_fade);
+        let tail: Vec<f32> = p.mono.iter().skip(start).copied().collect();
+        let rms = (tail.iter().map(|s| s * s).sum::<f32>() / tail.len() as f32).sqrt();
         assert!(rms > 0.05, "the tone lost its level in framing: rms {rms}");
     }
 
@@ -1157,5 +1267,187 @@ mod tests {
         let est = p.estimated_delay_ms().expect("no estimate");
         assert!((est - 20.0).abs() < 2.0, "estimate {est:.2} ms");
         assert_eq!(p.canceller.delay_frames(), delay);
+    }
+
+    /// A canceller that records every sample it is handed, then adds a constant
+    /// to each — so a spy suppressor downstream can prove it saw the canceller's
+    /// output, not the capture.
+    struct SpyCanceller {
+        seen: Arc<Mutex<Vec<f32>>>,
+    }
+
+    impl EchoCanceller for SpyCanceller {
+        fn name(&self) -> &'static str {
+            "spy"
+        }
+        fn delay_frames(&self) -> usize {
+            0
+        }
+        fn process(&mut self, mic: &mut [f32], _reference: &[f32]) {
+            self.seen
+                .lock()
+                .expect("the spy is not poisoned")
+                .extend_from_slice(mic);
+            for s in mic.iter_mut() {
+                *s += 0.25;
+            }
+        }
+    }
+
+    /// A suppressor that records the first sample of every frame and changes
+    /// nothing, so a test can read what the stage before it produced.
+    #[derive(Default)]
+    struct SpySuppressor {
+        seen: Arc<Mutex<Vec<f32>>>,
+    }
+
+    impl Suppressor for SpySuppressor {
+        fn name(&self) -> &'static str {
+            "spy"
+        }
+        fn process(&mut self, frame: &mut [f32]) {
+            // A bounded spin, so `Instant::elapsed` reads a nonzero number of
+            // microseconds per frame: a no-op suppressor would leave the summed
+            // time at zero and make a stats test unable to tell "timed" from
+            // "never accumulated".
+            let mut acc = frame[0];
+            for _ in 0..20_000 {
+                acc = std::hint::black_box(acc * 1.000_000_1 + 1.0e-9);
+            }
+            std::hint::black_box(acc);
+            self.seen
+                .lock()
+                .expect("the spy is not poisoned")
+                .push(frame[0]);
+        }
+    }
+
+    /// Noise suppression runs after the canceller and before the encoder: the
+    /// canceller sees the capture and the suppressor sees the canceller's
+    /// output, so the order is the one a listener depends on.
+    #[test]
+    fn noise_suppression_runs_after_echo_cancellation() {
+        let canceller_seen = Arc::new(Mutex::new(Vec::new()));
+        let ns_seen = Arc::new(Mutex::new(Vec::new()));
+        let mut p = SendPath::new(
+            Box::new(Burst {
+                samples: vec![0.1; 30_000],
+                rate: OPUS_RATE,
+                channels: 1,
+            }),
+            encoder(),
+            Box::new(SpyCanceller {
+                seen: canceller_seen.clone(),
+            }),
+            MicPolicy::new(),
+        )
+        .expect("pipeline")
+        .with_suppressor(Box::new(SpySuppressor {
+            seen: ns_seen.clone(),
+        }));
+        let mut sink = Counter::default();
+        p.pump(&mut sink);
+
+        // The last frame is past the 500 ms fade, so it is the constant 0.1.
+        let pre = *canceller_seen
+            .lock()
+            .expect("not poisoned")
+            .last()
+            .expect("the canceller ran");
+        assert!(
+            (pre - 0.1).abs() < 1e-6,
+            "the canceller saw {pre} before NS, want 0.1"
+        );
+
+        let post = *ns_seen
+            .lock()
+            .expect("not poisoned")
+            .last()
+            .expect("the suppressor ran");
+        assert!(
+            (post - 0.35).abs() < 1e-6,
+            "the suppressor saw {post} after the AEC added 0.25, want 0.35"
+        );
+
+        let calls = ns_seen.lock().expect("not poisoned").len() as u64;
+        assert_eq!(calls, p.stats().frames, "one suppressor call per frame");
+    }
+
+    /// Past the startup fade a constant capture passes through the no-op
+    /// canceller and suppressor bit for bit: the steady state is untouched.
+    #[test]
+    fn the_steady_state_passes_through_untouched() {
+        let mut p = pipeline(vec![0.5; 30_000], 1, MicPolicy::new());
+        let mut sink = Counter::default();
+        p.pump(&mut sink);
+        assert_eq!(p.frame.len(), ENCODE_FRAME_SAMPLES);
+        assert!(
+            p.frame.iter().all(|&s| s == 0.5),
+            "the last frame drifted from the capture: {:?}",
+            &p.frame[..4]
+        );
+        assert!(
+            p.fadein_done(),
+            "30000 samples is past the 24000-sample fade"
+        );
+    }
+
+    /// The NS counters count suppressor calls and their summed time.
+    #[test]
+    fn the_ns_stats_count_suppressor_frames() {
+        // A whole second, so there are many frames and `ns_us_avg` is a real
+        // division rather than the trivially-equal `sum / 1`. The spy does
+        // measurable work, so a sum of zero would mean the time was never
+        // accumulated, not that the work was free.
+        let mut p = pipeline(
+            vec![0.1; OPUS_RATE as usize + ENCODE_FRAME_SAMPLES],
+            1,
+            MicPolicy::new(),
+        )
+        .with_suppressor(Box::new(SpySuppressor::default()));
+        assert_eq!(p.suppressor_name(), "spy");
+
+        let idle = p.stats();
+        assert_eq!((idle.ns_frames, idle.ns_us_sum), (0, 0));
+
+        let mut sink = Counter::default();
+        let frames = p.pump(&mut sink);
+        assert!(
+            frames > 1,
+            "the test needs more than one frame, got {frames}"
+        );
+
+        let s = p.stats();
+        assert_eq!(s.ns_frames, frames as u64, "one suppressor call per frame");
+        assert!(s.ns_us_sum > 0, "the suppressor's work was not timed");
+        assert!(
+            s.ns_us_sum >= idle.ns_us_sum,
+            "the summed time went backwards"
+        );
+        assert_eq!(
+            p.ns_us_avg(),
+            s.ns_us_sum as f64 / s.ns_frames as f64,
+            "the reported mean is the sum over the frames"
+        );
+    }
+
+    /// The shipped default does no suppression work, so it reports no time.
+    #[test]
+    fn the_default_suppressor_is_off_and_free() {
+        let p = pipeline(Vec::new(), 1, MicPolicy::new());
+        assert_eq!(p.suppressor_name(), "off");
+        assert_eq!(p.ns_us_avg(), 0.0);
+    }
+
+    /// The fade covers the first half second and then reports itself done.
+    #[test]
+    fn the_startup_fade_covers_the_first_half_second() {
+        let mut p = pipeline(vec![0.5; 30_000], 1, MicPolicy::new());
+        assert_eq!(p.fadein_remaining_ms(), 500);
+        assert!(!p.fadein_done());
+        let mut sink = Counter::default();
+        p.pump(&mut sink);
+        assert!(p.fadein_done());
+        assert_eq!(p.fadein_remaining_ms(), 0);
     }
 }

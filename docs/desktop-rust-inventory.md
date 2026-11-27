@@ -61,6 +61,19 @@ the receive pipeline (`zoom-desktop::media` → `zoom-client-media::pipeline`), 
 app calls `OpenH264::new` on the first video access unit, so the linker now keeps
 the decoder's objects in the binary instead of dropping them.
 
+## Pure-Rust audio dependencies (no native code)
+
+One meeting-audio dependency added in Track 1A is Rust-only, so it adds nothing
+to the native tables above. It is recorded here so its licence and source
+decision are visible rather than implied.
+
+| Crate | Licence | Why | Rust source and build cost |
+|---|---|---|---|
+| `nnnoiseless` 0.5.2, `default-features = false` | BSD-3-Clause | noise suppression on the microphone's send path (`ZR_NS`), used by `crates/zoom-client-media/src/ns.rs` | **no `build.rs`, no `cc`, no `bindgen`, no system package.** Its non-dev dependency tree is Rust (`easyfft` → `rustfft`/`realfft`, `parking_lot`/`generic_singleton`, `once_cell`). Denoises 48 kHz in 480-sample frames — the 10 ms capture period this client already uses. `default-features = false` drops the crate's `bin` CLI and its `dasp` resampling helpers. The crate itself carries **one compiled `unsafe`** (RNN byte handling, its `src/rnn.rs`); its nine `unsafe extern "C"` sit behind `capi`/`cargo_c` and are **not** compiled here. This repository adds **0 `unsafe`** in `ns.rs`/`fade.rs`. |
+
+The other Rust-only audio dependency, `opus-pure` 0.2.3, is documented under
+*Decided against linking* and in the M3 pre-flight table below.
+
 ## Planned, with the decision milestone
 
 | Library | Licence | Why | Rust alternative considered | When |
