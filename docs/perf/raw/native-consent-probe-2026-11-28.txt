@@ -1,0 +1,76 @@
+Native consent gate: the venue's Web Audio probe is silent, so the gate is read
+from getStats packet arrival (2026-11-28)
+================================================================================
+
+Date:   2026-11-28
+Venue:  the gate host. `.\scripts\e2e.ps1 -Native` (opt-in `ZR_NATIVE_PUBLISH=1`),
+        WSL Ubuntu-24.04 in NAT mode, a real headless Chrome, and the native
+        client = the WSL release `zoom-desktop` (audio-device) at HEAD `2f3353c`
+        **plus the probe fix in the working tree** (uncommitted at run time).
+Source: `web/e2e/native-publish.spec.ts` -- the consent cases "an allow-mode room:
+        only the native guest's own unmute brings his voice back" and "a
+        strict-mode room: the host's release leaves the guest muted until he
+        unmutes himself".
+
+WHY
+---
+The full gate at `2f3353c` was 19/20: the only red step, `e2e-native`, timed out
+in its two consent tests at the baseline poll ("the native tone to be audible",
+`last sample: 0`). The cause was the probe, not the audio. `toneRms` read the
+decoded remote PCM through **Web Audio**, and this venue's analyser returns
+digital silence even while `getStats` counts the tone arriving. The proof is the
+sibling tone test (Run 1 below): it passes on its `getStats` checks while its own
+`waveform` probe logs `RMS 0.0000` on every poll, and the spec explicitly defers
+to `getStats` for that reason. The client log read `muted=0`, `sent=2301`; the
+`zoomd` log read `audio gate muted=false` -- the publisher and the gate were fine.
+
+RUN 1 -- the tone test (the same venue, the same Web Audio analyser)
+-------------------------------------------------------------------
+```
+.\scripts\e2e.ps1 -Native -Spec @("native-publish.spec.ts","--grep",
+  "published audio through the SFU")            ->  1 passed (27.7 s)
+```
+
+    baseline: 15 packets, 10560 samples, energy 5.11e-7
+    after:    36 packets (+21), 30720 samples (+20160), energy 9.04e-7, concealed 0
+    waveform rms/poll: 0:0.000 1:0.000 2:0.000 3:0.000 4:0.000 5:0.000 6:0.000
+                       7:0.000 8:0.000 9:0.000 10:0.000
+    waveform probe saw no signal (RMS 0.0000); the getStats checks above are the
+      venue's evidence for this run
+    native probe: 991 audio frames decoded on the publisher's own side
+
+The `getStats` counters (packets, samples, energy) all grow; the Web Audio
+analyser reads `0.0000` throughout. The analyser is unusable here; `getStats` is
+not.
+
+RUN 2 -- the two consent cases (the fix)
+----------------------------------------
+```
+.\scripts\e2e.ps1 -Native -Spec @("native-publish.spec.ts","--grep","unmute")
+                                               ->  2 passed (19.0 s)
+```
+    allow:  host muted the guest; Chrome reads silence
+            the guest unmuted himself; the tone is back
+    strict: host released the guest; he is still muted, and Chrome still reads silence
+            the guest unmuted himself; the tone is back
+    skip-classes: auth-mode=0 lan-only=0 env-gated=0 venue-missing=0
+
+The two consent cases now read the gate from `getStats` `packetsReceived` growth
+over a 1.2 s window -- `> 10` packets = arriving, `<= 3` = the gate holds. Both
+the baseline/return ("arriving") and the host-mute/release ("gated") assertions
+pass, and the roster assertions (`mic_muted` / `host_muted`) are unchanged.
+
+WHAT THIS IS
+------------
+The consent round-trip's own probe, swapped from the venue's dead Web Audio
+analyser to `getStats` packet arrival. The gate rule is unchanged: a host mute
+silences the far end; only the guest's own unmute restores him; a strict release
+leaves his mic down. This is **not** an acoustic measurement.
+
+NOT CLAIMED
+-----------
+- Any acoustic / tone-content result. The consent cases assert `packetsReceived`,
+  not the PCM; the tone test's `waveform` is the conditional content probe, and it
+  reads `0.0000` in this venue.
+- That the committed full gate at `2f3353c` is green: it is red **only** at
+  `e2e-native`, and the re-runs above carry the probe fix in the working tree.

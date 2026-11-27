@@ -651,7 +651,22 @@ gains two cases, and the desktop client gains a measurement-only mic driver
 
 | # | Item | Status | Evidence | Commit / priority |
 |---|---|---|---|---|
-| C1 | The native consent round-trip: allow mode (only the guest's own unmute restores his voice) and strict mode (the host's release leaves him muted until he unmutes himself), driven on the client's socket against a real `zoomd` | done | `web/e2e/native-publish.spec.ts` — `.scripts\e2e.ps1 -Native` in NAT mode: **3 passed / 1 env-gated skip / 0 venue-missing** (allow + strict green); negative controls shown — with `MediaState` disabled the allow case fails on the roster, and with the old "release clears both flags" the strict case fails on the mic flag | this pass |
+| C1 | The native consent round-trip: allow mode (only the guest's own unmute restores his voice) and strict mode (the host's release leaves him muted until he unmutes himself), driven on the client's socket against a real `zoomd` | done | `web/e2e/native-publish.spec.ts` — `.\scripts\e2e.ps1 -Native` in NAT mode: **3 passed / 1 env-gated skip / 0 venue-missing** (allow + strict green); negative controls shown — with `MediaState` disabled the allow case fails on the roster, and with the old "release clears both flags" the strict case fails on the mic flag | this pass |
+
+**Probe fix (2026-11-28).** The two cases above now read the SFU gate from
+**`getStats` packet arrival** (`packetsReceived` growth over a 1.2 s window), not
+from the RMS of the decoded PCM through Web Audio. The switch is required by the
+gate venue, not a weakened assertion: that venue's analyser returns **digital
+silence (`RMS 0.0000`)** even while `getStats` counts the tone arriving — the very
+probe the sibling tone test documents and defers to `getStats` for. Packet arrival
+is also the *direct* test of the rule: a gated publisher's access units are
+dropped at the SFU, so the count stalls under a host mute and restarts on the
+guest's own unmute. The roster assertions (`mic_muted` / `host_muted`) are
+unchanged. Re-run green with this fix in the working tree over `2f3353c` (whose
+committed full gate is red only at `e2e-native`):
+`.\scripts\e2e.ps1 -Native -Spec @("native-publish.spec.ts","--grep","unmute")`
+→ **2 passed** (allow + strict); receipt
+[`perf/raw/native-consent-probe-2026-11-28.txt`](perf/raw/native-consent-probe-2026-11-28.txt).
 
 ## The Step 0 clean state and the remaining follow-up rows (2026-11-24)
 

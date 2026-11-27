@@ -504,3 +504,20 @@ fault; and the native in-meeting 1B run proves the meeting's
 | `send-latency-native-after-long-2026-11-26T16-58-16-819Z.txt` | **The 1B AFTER**, 130 s, with the MMCSS send loop: `capture_queue_ms_max=170` since open vs `capture_queue_ms_max_connected=20/30`, `dev_dropped=179456` flat across both minute lines, and Chrome's playout deltas. The 78 s first run is `send-latency-native-after-2026-11-26T16-53-54-423Z.txt`. |
 | `send-latency-native-after2-2026-11-26T17-29-42-607Z.txt` | **The 1B AFTER re-run** on the post-fix build, 130 s: `capture_queue_ms_max=170` since open vs `capture_queue_ms_max_connected=30`, `dev_dropped=185216` flat across both minute lines, `encode_us_avg` 815.1/741.7 μs (the earlier "halving" did not reproduce), Chrome `concealmentEvents=0`, `packetsLost=0`. |
 | `windows-native-audio-ns-2026-11-27.txt` | **Track 1A on the device**: `capture_diag 12` on the release build at `97dcb6d` + the NS/fade changes, real WASAPI mic, silent room. New `stage2b` (fade 500 ms + RNNoise): first 500 ms **-18.0 dB**, loudest 100 ms window **-43.3 dB** (pre -44.9 dBFS), RNNoise **702.7 μs/frame**, ring drops **0**. Silent-room measurement: it shows the noise floor, not voice, and is not an ear test. |
+
+## Native consent gate on the packet probe (2026-11-28): `native-consent-probe-2026-11-28.txt`
+
+The consent round-trip's own measurement probe. The full gate at `2f3353c` was
+19/20, red only at `e2e-native`, where the two consent tests timed out at their
+baseline "the tone is audible" -- not because the audio was gone (the client sent
+`muted=0`, 2301 packets; `zoomd` logged `audio gate muted=false`) but because
+`toneRms` read the decoded remote PCM through Web Audio, and this venue's analyser
+returns digital silence (the sibling tone test logs `RMS 0.0000` on every poll and
+defers to `getStats` for that reason). The cases now read the gate from `getStats`
+`packetsReceived` growth (1.2 s window; `>10` = arriving, `<=3` = gated); the
+roster assertions (`mic_muted` / `host_muted`) are unchanged.
+
+| File | What it is |
+|---|---|
+| `native-consent-probe-2026-11-28.txt` | Two literal `-Native` runs on `2f3353c` + the fix: the tone test (its `getStats` energy/packets grow while its `waveform` probe reads `RMS 0.0000`), and the consent re-run (**2 passed**, allow + strict). States plainly what is **not** claimed: no acoustic result (packets, not PCM), and the committed `2f3353c` gate is red only at `e2e-native`. |
+
