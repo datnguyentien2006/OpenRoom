@@ -150,6 +150,27 @@ meeting can be compared without a rebuild.
 
 Full record in [`status-ledger.md`](status-ledger.md) §"Track 1A".
 
+## 3b. The standalone harness (Track 1B)
+
+Rows 9–11 need real speakers and a real microphone, and the three-terminal +
+Chrome DevTools route proved too error-prone to repeat by hand. The media crate
+now carries a one-command harness that runs the **product's own send path**
+(`SendPath`: resample, startup fade, canceller, RNNoise, framing) on the
+default WASAPI devices — once with `NoCanceller`, once with the opt-in
+`Aec3Canceller` — and writes each round's post-suppressor signal as a playable
+16-bit WAV, which is the exact frame the encoder would have sent:
+
+```powershell
+cargo run -p zoom-client-media --features audio-device --example aec_ear_check -- `
+    --wav zr-ear\repro-speech.wav --out %TEMP%\zr-aec-ear-check
+```
+
+Each round is 47 % "stay silent" (the echo window) and 53 % "speak over the
+speaker" (double-talk). Unplug headphones and set the speakers to 60–80 %. The
+tool prints each window's RMS in dBFS plus the per-frame AEC/NS cost, and the
+two WAVs are the A/B you listen to. The hardware run has **not** been made yet:
+rows 9–11 stay **UNVERIFIED** until a listening round fills them.
+
 ## 4. Windows execution (the native compile and the media device path are proven; the desktop app's run is not)
 
 `cargo check --target x86_64-pc-windows-gnu` compiles every client crate
