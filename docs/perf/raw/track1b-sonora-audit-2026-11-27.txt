@@ -6,7 +6,8 @@ Venue:  WSL Ubuntu-24.04, x86_64-unknown-linux-gnu, rustc 1.100.0 (the pinned
         rust-toolchain.toml). CARGO_TARGET_DIR=$HOME/zoomrs-target. The quality
         gate (scripts/gate.ps1) runs in this same WSL venue; the checks below are
         the targeted subset run for this change, not a full `gate.ps1` run.
-HEAD:   f1653dc9ea9bc5bb19fd2412a98d1262f0607693
+HEAD:   f1653dc9ea9bc5bb19fd2412a98d1262f0607693 (the parent the runs were made
+        on; this work is committed as 77ebbb329d6bf0aedba86ce313b1397958c56173)
 
 WHAT THE CHANGE IS
 ------------------
@@ -85,13 +86,18 @@ $ cargo build -p zoom-desktop --features audio-device -vv
 [zoom-desktop 0.1.0] cargo:rerun-if-changed=../../.git/refs/heads/main
 [zoom-desktop 0.1.0] cargo:rerun-if-changed=../../.git/packed-refs
 
-$ zoom-desktop --version
+$ zoom-desktop --version            # at f1653dc9..., before the commit
 zoom-desktop 0.1.0 (git f1653dc9ea9bc5bb19fd2412a98d1262f0607693) [audio: audio-device]
 
-The stamp equals `git rev-parse HEAD`. A two-commit warm-target rebuild was not
-run in this pass (nothing was committed), so the "a new commit re-stamps a warm
-target" behaviour rests on these emitted watches and cargo's documented change
-tracking, not on an observed second-commit rebuild.
+After this work landed as 77ebbb3, the already-populated target was rebuilt with
+the same command `-vv`; cargo re-ran the build script ("Compiling zoom-desktop"),
+the `.git/HEAD` watch fired, and the binary re-stamped the new commit:
+
+$ zoom-desktop --version            # warm rebuild at 77ebbb3...
+zoom-desktop 0.1.0 (git 77ebbb329d6bf0aedba86ce313b1397958c56173) [audio: audio-device]
+
+So the stale-stamp fix is observed on a warm target, not only inferred from the
+emitted watches.
 
 NOT CLAIMED
 -----------
