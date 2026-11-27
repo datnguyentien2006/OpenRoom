@@ -1,0 +1,101 @@
+Track 1B - sonora 0.3.0 AEC3 opt-in: cost, dependency audit, gate runs
+========================================================================
+
+Date:   2026-11-27
+Venue:  WSL Ubuntu-24.04, x86_64-unknown-linux-gnu, rustc 1.100.0 (the pinned
+        rust-toolchain.toml). CARGO_TARGET_DIR=$HOME/zoomrs-target. The quality
+        gate (scripts/gate.ps1) runs in this same WSL venue; the checks below are
+        the targeted subset run for this change, not a full `gate.ps1` run.
+HEAD:   f1653dc9ea9bc5bb19fd2412a98d1262f0607693
+
+WHAT THE CHANGE IS
+------------------
+A pure-Rust AEC3 echo canceller behind the existing `EchoCanceller` seam, as an
+opt-in only. `ZR_AEC=aec3` selects `zoom_client_media::aec3::Aec3Canceller`
+(sonora 0.3.0: WebRTC audio processing with AEC3 as the only enabled submodule;
+NS/AGC2 off). The shipped default stays `NoCanceller`/headset-only. `ZR_AEC=nlms`
+still works; an unknown value keeps headset-only. The dock's "echo cancellation
+off - use headphones" warning is hidden when aec3 or nlms is selected.
+
+  crates/zoom-client-media/src/aec3.rs      Aec3Canceller (new)
+  crates/zoom-client-media/src/send.rs      canceller runs on every framed frame
+                                            (muted included); reused reference
+                                            buffer; aec_us_sum/aec_frames +
+                                            aec_us_avg()
+  crates/zoom-desktop/src/media.rs          AecChoice/aec_choice(); aec3 + nlms
+                                            opt-ins; log line gains aec_us_avg
+  crates/zoom-desktop/build.rs, zoomd/build.rs  rerun-if-changed watches on
+                                            .git/HEAD, the resolved ref,
+                                            packed-refs
+
+COST (release, WSL)
+-------------------
+$ cargo run --release -p zoom-client-media --example aec3_cost
+aec3_cost frames=500 block=960 aec_us_avg=119.0 total_ms=59.5
+
+119.0 us per 20 ms frame = 0.60% of one core on the send thread, measured on the
+gate venue. A Windows-native figure is NOT claimed: this host's
+x86_64-pc-windows-gnu build fails in the toolchain's dlltool import-library step
+for the already-present `windows-sys` 0.61.2 / `getrandom` 0.4.3 crates (sonora
+adds neither), so WSL is both the gate venue and the cost venue here.
+
+ALLOCATION
+----------
+$ cargo test -p zoom-client-media --test aec3_no_alloc
+test result: ok. 1 passed; 0 failed
+200 counted frames (4 s) allocate 0 times; the 50-frame warm-up is uncounted
+(sonora's own `tests/no_allocation.rs` rule), so AEC3's lazy initialisation is
+allowed to allocate.
+
+DEPENDENCY AUDIT
+----------------
+sonora 0.3.0, BSD-3-Clause (from the crate's Cargo.toml), pure Rust: no
+build.rs, no cc, no bindgen, no system package. Its default feature set is
+empty - `cpal`, `hound`, `ringbuf`, `clap`, `anyhow`, `ctrlc` are behind the
+`examples` feature and are NOT in the product tree. Normal closure: 22 crates
+(`cargo tree -e normal -p sonora@0.3.0`).
+
+`unsafe` keyword hits / of which `unsafe fn`, across each crate's src:
+  sonora                18 / 4
+  sonora-aec3           25 / 11
+  sonora-agc2            0 / 0
+  sonora-common-audio    0 / 0
+  sonora-ns              0 / 0
+  sonora-simd          136 / 42    (SIMD intrinsics - the bulk)
+  sonora-fft            42 / 12
+This repository adds 0 `unsafe` in `aec3.rs`.
+
+VERIFICATION RUNS (this pass, WSL)
+----------------------------------
+cargo fmt --all -- --check                                            rc 0
+cargo check -p zoom-client-media                                      rc 0
+cargo test  -p zoom-client-media --lib                    244 passed, 0 failed
+cargo test  -p zoom-client-media --test aec3_no_alloc       1 passed, 0 failed
+cargo clippy -p zoom-client-media --all-targets -- -D warnings       rc 0
+cargo check -p zoom-desktop --all-targets --features audio-device    rc 0
+cargo test  -p zoom-desktop --bin zoom-desktop --features audio-device
+            -- --test-threads=1                           118 passed, 0 failed
+cargo clippy -p zoom-desktop --all-targets --features audio-device
+            -- -D warnings                                           rc 0
+
+BUILD.RS WATCHES
+----------------
+$ cargo build -p zoom-desktop --features audio-device -vv
+[zoom-desktop 0.1.0] cargo:rerun-if-changed=../../.git/HEAD
+[zoom-desktop 0.1.0] cargo:rerun-if-changed=../../.git/refs/heads/main
+[zoom-desktop 0.1.0] cargo:rerun-if-changed=../../.git/packed-refs
+
+$ zoom-desktop --version
+zoom-desktop 0.1.0 (git f1653dc9ea9bc5bb19fd2412a98d1262f0607693) [audio: audio-device]
+
+The stamp equals `git rev-parse HEAD`. A two-commit warm-target rebuild was not
+run in this pass (nothing was committed), so the "a new commit re-stamps a warm
+target" behaviour rests on these emitted watches and cargo's documented change
+tracking, not on an observed second-commit rebuild.
+
+NOT CLAIMED
+-----------
+- AEC3 on real acoustics: UNVERIFIED. The gate is the operator's real-speech
+  Windows speakerphone vs headset A/B ear check; the default stays `NoCanceller`
+  until it passes.
+- A Windows-native cost figure (host dlltool blocker, above).

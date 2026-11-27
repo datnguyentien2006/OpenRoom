@@ -81,12 +81,18 @@
 //!   candidate clears the directive's bar on the *synthetic* echo path (ERLE ≥
 //!   20 dB with no near-end damage) across 50–200 ms but is **UNVERIFIED on real
 //!   acoustics**; ADR-0030 records the numbers and the decision.
+//! - [`aec3`] — the opt-in AEC3 canceller: the pure-Rust `sonora` 0.3.0 WebRTC
+//!   audio processing module (AEC3 only, BSD-3-Clause, no C, no `build.rs`),
+//!   selected with `ZR_AEC=aec3` only. The default stays [`aec::NoCanceller`], so
+//!   nothing changes unless AEC3 is selected; it still needs the operator's
+//!   real-speech ear check.
 //!
 //! The remaining codec backends and the VA-API adapter arrive behind these
 //! traits, each one listed in `docs/desktop-rust-inventory.md` with its licence
 //! before it is linked.
 
 pub mod aec;
+pub mod aec3;
 pub mod audio;
 pub mod callback;
 pub mod camera;

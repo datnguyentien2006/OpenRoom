@@ -312,7 +312,7 @@ DTLS wedge are unchanged.
 
 Closes the two audio items the `1b762cc` acceptance left open (AP1, the 90-100 %
 hiss, and the ~1 s mic-open transient). This is **not** an AEC change: the
-headset-only default is untouched (Track 1B is research only, below).
+headset-only default is untouched (Track 1B is only an opt-in, below).
 
 **What is in the tree.**
 
@@ -383,11 +383,15 @@ is the unit test below.
   `frame_age_ms_max=27.8`, `aec_dev_delay_ms=41.2`, `rtp_packets=1206
   rtp_bytes=93980` (~77.9 B/pkt), `capture_overrun=0`, `rtp_dropped=0`.
 
-Minor follow-up (still open — Track 1B was research only, no code change):
-`crates/zoom-desktop/build.rs` stamps `ZR_GIT_SHA` only when `build.rs` or
-`ZR_GIT_SHA` changes, so a warm `target/` keeps a previous commit's stamp and the
-e2e `binary-sha` step can read a stale SHA — a `rerun-if-changed` on `.git/HEAD`
-would fix it. Not a defect in the shipped path.
+Minor follow-up — **fixed (2026-11-27).** `crates/zoom-desktop/build.rs` and
+`crates/zoomd/build.rs` now emit `rerun-if-changed` for `.git/HEAD`, the resolved
+symbolic ref (`git rev-parse --git-path <ref>`) and `packed-refs`, so a warm
+`target/` picks up a new commit instead of keeping a previous commit's `ZR_GIT_SHA`
+stamp; the `ZR_GIT_SHA`/`build.rs` watches are unchanged, and a git-less build
+still stamps `unknown`. Verified that the build emits all three watches and that
+`--version` stamps the current HEAD; the re-stamp on a **new** commit rests on
+those watches and cargo's change tracking, not on an observed two-commit rebuild —
+see the [receipt](perf/raw/track1b-sonora-audit-2026-11-27.txt).
 
 **Verification this pass** (native Windows MSVC, `1.100.0-x86_64-pc-windows-msvc`,
 under `vcvars64`):
@@ -447,7 +451,7 @@ straight white-noise test was **removed** after it measured only -3.7 dB: RNNois
 attenuates broadband noise weakly and speech-shaped noise strongly, so asserting
 a flat 10 dB on white noise would have tested the wrong thing (and did fail).
 
-**Track 1B - real AEC: research, no code.** [ADR-0030](adr/0030-m3-codecs-and-send-path-budget.md) carried a claim that
+**Track 1B - real AEC: research, then an opt-in.** [ADR-0030](adr/0030-m3-codecs-and-send-path-budget.md) carried a claim that
 is now corrected: it weighed only the C++ `webrtc-audio-processing` crate and
 concluded "AEC3 cannot build here". Pure-Rust AEC3 ports exist and build with no
 package — `aec3` 0.4.0 (MIT OR BSD-3-Clause) and `sonora-aec3` 0.3.0
@@ -455,8 +459,9 @@ package — `aec3` 0.4.0 (MIT OR BSD-3-Clause) and `sonora-aec3` 0.3.0
 what was rejected (the binding, not the algorithm), and revisit trigger 5 is a
 *measurement* (all 16 held-out cases at ERLE ≥ 20 dB **and** preservation
 ≥ 20 dB, then a real Windows loop) rather than a build-cost question. Nothing was
-adopted: `NoCanceller` is still the shipped default and the headset-only warning
-still stands.
+adopted by that research alone, and `NoCanceller` remains the shipped default;
+the wiring bullet at the end of this section turns `sonora` into the opt-in
+`ZR_AEC=aec3`.
 
 **Track 1B measurement (2026-11-27).** The held-out set was then run against both
 pure-Rust candidates for real ([receipt](perf/raw/track1b-aec-candidates-2026-11-27.txt);
@@ -490,14 +495,27 @@ harness `docs/perf/raw/track1b-harness/`, a detached research crate that
 - **On these numbers sonora is the stronger candidate** — higher ERLE on 12 of the
   13 scored rows and at least as much preservation on every row, though aec3's
   control ERLE is higher (33.2 vs 21.6 dB) — so it is the one to take into a real
-  loop. **Nothing adopted:**
-  `NoCanceller` is still the shipped default and the headset-only warning stands.
+  loop. **Nothing adopted by the measurement:**
+  `NoCanceller` remained the shipped default (the opt-in wiring follows below).
 - **The gate is corrected, not weakened:** the trigger for these candidates is a
   **real-speech Windows loop** (headset-only vs speakerphone), with preservation
   measured against a real near-end talker; the held-out set stays a regression set
   for the linear canceller. **UNVERIFIED:** CPU, latency, memory and real-acoustics
   behaviour — none measured; the run is native Windows on the GNU host target (the
   product builds MSVC), and involved no device.
+- **Wired as an opt-in (2026-11-27).** `sonora` 0.3.0 is now the opt-in
+  `ZR_AEC=aec3`, constructed behind the `EchoCanceller` seam as
+  `zoom_client_media::aec3::Aec3Canceller` (`crates/zoom-client-media/src/aec3.rs`)
+  and selected once in `crates/zoom-desktop/src/media.rs`; `ZR_AEC=nlms` still
+  works and an unknown value keeps headset-only. The shipped default stays
+  `NoCanceller`/headset-only, and the dock's "echo cancellation off - use
+  headphones" warning is now hidden when `aec3` **or** `nlms` is selected, because
+  the path is no longer the un-cancelled `NoCanceller`. **The gate is unchanged:**
+  the opt-in is promoted to the default only after the operator's real-speech
+  Windows speakerphone A/B ear check. The gate-venue cost (WSL, where `gate.ps1`
+  runs), the dependency `unsafe` audit, and the send-path `aec_us_avg` cost are in
+  [receipt](perf/raw/track1b-sonora-audit-2026-11-27.txt); no `aec_us_avg`
+  value is quoted here — see the receipt.
 
 ## LAN round (2026-11-23) - automated gates accepted, manual phone test not run
 

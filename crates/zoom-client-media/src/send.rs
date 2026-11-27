@@ -157,6 +157,14 @@ pub struct SendStats {
     /// frame takes the early `continue` in `pump` before the suppressor runs, so
     /// it is not counted; a suppressor is always in the path for an unmuted one.
     pub ns_frames: u64,
+    /// Summed echo-cancellation time (microseconds) over `aec_frames`. The
+    /// canceller runs on **every** framed frame, muted ones included, so this
+    /// divisor is [`frames`](Self::frames), not the unmuted `encoded` count.
+    pub aec_us_sum: u64,
+    /// Frames the canceller processed: every framed frame, muted included. AEC3
+    /// is stateful across the render+capture pair, so a muted frame must not be
+    /// skipped (see [`SendPath::pump`]).
+    pub aec_frames: u64,
 }
 
 /// The microphone-to-RTP pipeline for one participant.
@@ -182,6 +190,12 @@ pub struct SendPath {
     mono: VecDeque<f32>,
     /// The far-end reference, mono, 48 kHz, one frame per captured frame.
     reference: VecDeque<f32>,
+    /// One frame of reference, reused every frame: [`fill_reference_frame`]
+    /// clears it and pushes one frame, so the canceller is fed without a
+    /// per-frame allocation. Capacity is `frame_samples`, set in [`SendPath::new`].
+    ///
+    /// [`fill_reference_frame`]: SendPath::fill_reference_frame
+    reference_frame: Vec<f32>,
     /// Samples per channel in one frame: the encoder's own frame size
     /// ([`crate::audio::ENCODE_FRAME_SAMPLES`] = 20 ms by default, half for the
     /// opt-in 10 ms). Framing, the RTP timestamp step and the reference pull all
@@ -264,6 +278,7 @@ impl SendPath {
             scratch: vec![0.0; READ_CHUNK],
             mono: VecDeque::with_capacity(CAPTURE_QUEUE_CAP),
             reference: VecDeque::with_capacity(REFERENCE_QUEUE_CAP),
+            reference_frame: Vec::with_capacity(frame_samples),
             frame_samples,
             frame: Vec::with_capacity(frame_samples),
             packet: vec![0u8; MAX_PACKET_BYTES],
@@ -325,12 +340,15 @@ impl SendPath {
         self.device_delay_frames as f64 / f64::from(OPUS_RATE) * 1000.0
     }
 
-    /// The live play-to-capture delay estimate in milliseconds, once the
-    /// estimator has a confident lag. `None` means the far end is silent (or the
-    /// participant is on a headset with no echo path), and a report says so
-    /// rather than printing a stale number as fresh.
+    /// The live play-to-capture delay estimate in milliseconds, once there is
+    /// one. A canceller with its **own** internal estimate (AEC3) is preferred;
+    /// otherwise the signal [`DelayEstimator`] provides it. `None` means the far
+    /// end is silent (or the participant is on a headset with no echo path), and
+    /// a report says so rather than printing a stale number as fresh.
     pub fn estimated_delay_ms(&self) -> Option<f64> {
-        self.estimator.delay_ms(OPUS_RATE as usize).map(f64::from)
+        self.canceller
+            .estimated_delay_ms()
+            .or_else(|| self.estimator.delay_ms(OPUS_RATE as usize).map(f64::from))
     }
 
     /// The microphone policy: the UI and the media thread read one answer from
@@ -411,6 +429,17 @@ impl SendPath {
             0.0
         } else {
             self.stats.ns_us_sum as f64 / self.stats.ns_frames as f64
+        }
+    }
+
+    /// The mean echo-cancellation time per processed framed frame, in
+    /// microseconds, or `0.0` before any frame has been processed. A frame is
+    /// counted whether it was muted or not: the canceller runs on both.
+    pub fn aec_us_avg(&self) -> f64 {
+        if self.stats.aec_frames == 0 {
+            0.0
+        } else {
+            self.stats.aec_us_sum as f64 / self.stats.aec_frames as f64
         }
     }
 
@@ -508,16 +537,17 @@ impl SendPath {
             self.rtp_samples += self.frame_samples as u64;
 
             // The reference must leave the queue whether or not the frame is
-            // sent, or every mute would shift the canceller's window.
-            let reference = self.take_reference();
+            // sent, or every mute would shift the canceller's window. It is
+            // filled into the reusable buffer, so this costs no allocation.
+            self.fill_reference_frame();
 
             // Track the device-layer play-to-capture delay on the same aligned
             // pair the canceller sees. An absent far end (an empty reference)
             // is a no-op, and a near-end-only block cannot clear the
             // estimator's `min_peak`, so a silent far end holds the last value
             // rather than reporting a fictional one.
-            if !reference.is_empty() {
-                self.estimator.push(&reference, &self.frame);
+            if !self.reference_frame.is_empty() {
+                self.estimator.push(&self.reference_frame, &self.frame);
                 if let Some(frames) = self.estimator.delay_frames()
                     && self.applied_delay != Some(frames)
                 {
@@ -526,8 +556,21 @@ impl SendPath {
                 }
             }
 
-            // Mute is decided before the canceller: there is no point spending
-            // filter work on a frame that will not leave the machine.
+            // The canceller runs on EVERY framed frame, muted included, before
+            // the mute `continue`. AEC3 is a stateful paired render+capture
+            // filter: skipping a muted frame would desync its reference (the
+            // speaker kept playing) and make the first unmuted frame burst. The
+            // mute gate below still stops the suppressor, the encoder and the
+            // wire. For the sent signal the order stays capture → fade (applied
+            // as the capture drains) → canceller → NS → encode; only the short
+            // resume ramp, a transmit edge rather than part of the acoustic
+            // path, follows the canceller.
+            let aec_start = Instant::now();
+            self.canceller
+                .process(&mut self.frame, &self.reference_frame);
+            self.stats.aec_us_sum += aec_start.elapsed().as_micros() as u64;
+            self.stats.aec_frames += 1;
+
             if !self.mic.sending() {
                 self.stats.muted += 1;
                 // A mute ends the current send burst, so the next unmuted frame
@@ -557,11 +600,9 @@ impl SendPath {
             }
             self.resume_ramp -= ramp;
 
-            self.canceller.process(&mut self.frame, &reference);
-
-            // Echo cancellation, then noise suppression, then the recorder tap:
-            // the tap and the encoder both carry the post-AEC, post-NS signal,
-            // which is what the far end hears.
+            // Noise suppression after the canceller, then the recorder tap: the
+            // tap and the encoder both carry the post-AEC, post-NS signal, which
+            // is what the far end hears.
             let ns_start = Instant::now();
             self.suppressor.process(&mut self.frame);
             self.stats.ns_us_sum += ns_start.elapsed().as_micros() as u64;
@@ -672,22 +713,24 @@ impl SendPath {
         }
     }
 
-    /// Take one frame of reference (the encoder's frame size), or an empty slice
-    /// when the app has not supplied any — a test, or the headset-only canceller
-    /// that ignores it either way.
-    fn take_reference(&mut self) -> Vec<f32> {
+    /// Fill `reference_frame` with one frame of reference (the encoder's frame
+    /// size), or leave it empty when the app has not supplied a whole frame — a
+    /// test, or the headset-only canceller that ignores it either way.
+    ///
+    /// `reference_frame` is a field with capacity `frame_samples`, so this only
+    /// clears and pushes; it never allocates on the media thread.
+    fn fill_reference_frame(&mut self) {
+        self.reference_frame.clear();
         if self.reference.len() < self.frame_samples {
-            return Vec::new();
+            return;
         }
-        let mut out = Vec::with_capacity(self.frame_samples);
         for _ in 0..self.frame_samples {
-            out.push(
+            self.reference_frame.push(
                 self.reference
                     .pop_front()
                     .expect("the queue length was checked"),
             );
         }
-        out
     }
 }
 
@@ -695,11 +738,13 @@ impl SendPath {
 mod tests {
     use super::*;
     use crate::aec::NoCanceller;
+    use crate::aec3::Aec3Canceller;
     use crate::audio::{ENCODE_FRAME_SAMPLES, EncodeConfig, OpusPureEncoder};
     use crate::mic::MicMode;
-    use crate::ns::Suppressor;
+    use crate::ns::{RnnoiseSuppressor, Suppressor};
     use crate::synthetic_send::ToneCapture;
 
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
     /// A capture that yields a fixed buffer once, then nothing, so a test feeds
@@ -1449,5 +1494,303 @@ mod tests {
         p.pump(&mut sink);
         assert!(p.fadein_done());
         assert_eq!(p.fadein_remaining_ms(), 0);
+    }
+
+    /// A canceller that counts its calls, keeps the last reference it saw, and
+    /// optionally does measurable bounded work, so the mute/order/stats tests do
+    /// not depend on AEC3's own behaviour.
+    #[derive(Clone, Default)]
+    struct ProbeState {
+        calls: Arc<AtomicUsize>,
+        last_ref: Arc<Mutex<Vec<f32>>>,
+    }
+
+    struct ProbeCanceller {
+        state: ProbeState,
+        spin: bool,
+    }
+
+    impl EchoCanceller for ProbeCanceller {
+        fn name(&self) -> &'static str {
+            "probe"
+        }
+        fn delay_frames(&self) -> usize {
+            0
+        }
+        fn process(&mut self, mic: &mut [f32], reference: &[f32]) {
+            self.state.calls.fetch_add(1, Ordering::Relaxed);
+            *self.state.last_ref.lock().expect("not poisoned") = reference.to_vec();
+            if self.spin {
+                // A bounded spin, so `Instant::elapsed` reads a nonzero number of
+                // microseconds per frame — the same shape as `SpySuppressor`.
+                let mut acc = mic.first().copied().unwrap_or(0.0);
+                for _ in 0..20_000 {
+                    acc = std::hint::black_box(acc * 1.000_000_1 + 1.0e-9);
+                }
+                std::hint::black_box(acc);
+            }
+        }
+    }
+
+    /// The canceller runs on every framed frame, including muted ones: AEC3 is
+    /// stateful across the render+capture pair, so a mute must not skip it.
+    #[test]
+    fn the_canceller_runs_every_frame_even_when_muted() {
+        let frame = ENCODE_FRAME_SAMPLES;
+        let mut mic = MicPolicy::new();
+        mic.set_self_muted(true);
+        let state = ProbeState::default();
+        let mut p = SendPath::new(
+            Box::new(Burst {
+                samples: vec![0.1; frame * 2 + 2],
+                rate: OPUS_RATE,
+                channels: 1,
+            }),
+            encoder(),
+            Box::new(ProbeCanceller {
+                state: state.clone(),
+                spin: false,
+            }),
+            mic,
+        )
+        .expect("pipeline");
+        let mut sink = Counter::default();
+        p.pump(&mut sink);
+
+        assert_eq!(p.stats().frames, 2, "two framed frames");
+        assert_eq!(p.stats().muted, 2, "both were muted");
+        assert_eq!(
+            state.calls.load(Ordering::Relaxed),
+            2,
+            "the canceller must run on both muted frames"
+        );
+        assert_eq!(p.stats().aec_frames, 2, "both were counted");
+    }
+
+    /// Even while muted, the canceller is fed the far-end reference, so its
+    /// window stays aligned with what the speaker kept playing.
+    #[test]
+    fn the_canceller_sees_the_reference_while_muted() {
+        let frame = ENCODE_FRAME_SAMPLES;
+        let mut mic = MicPolicy::new();
+        mic.set_self_muted(true);
+        let state = ProbeState::default();
+        let mut p = SendPath::new(
+            Box::new(Burst {
+                samples: vec![0.1; frame * 2 + 2],
+                rate: OPUS_RATE,
+                channels: 1,
+            }),
+            encoder(),
+            Box::new(ProbeCanceller {
+                state: state.clone(),
+                spin: false,
+            }),
+            mic,
+        )
+        .expect("pipeline");
+        let mut sink = Counter::default();
+
+        // Two distinct reference frames: the second must be the last one the
+        // canceller saw, proving the reference flows on a muted frame too.
+        p.push_reference(&vec![0.05f32; frame]);
+        p.push_reference(&vec![0.07f32; frame]);
+        p.pump(&mut sink);
+
+        let last = state.last_ref.lock().expect("not poisoned").clone();
+        assert_eq!(last.len(), frame, "the canceller saw no reference");
+        assert!(
+            last.iter().all(|&s| (s - 0.07).abs() < 1e-6),
+            "the canceller did not see the pushed reference: {:?}",
+            &last[..last.len().min(4)]
+        );
+    }
+
+    /// The canceller is fed one reused reference buffer, not a fresh `Vec` per
+    /// frame. The old `take_reference` allocated a `Vec` on every frame; the
+    /// replacement clears and refills `reference_frame`, whose capacity is fixed
+    /// at construction. A probe canceller records the address of the reference
+    /// slice it receives, so a regression that allocates per frame moves that
+    /// address — a media-thread allocation no other gate would catch, because
+    /// the zero-alloc test calls `Aec3Canceller` directly and never enters
+    /// `SendPath::pump`.
+    #[test]
+    fn the_reference_frame_buffer_is_reused_across_frames() {
+        struct PtrProbe(Arc<Mutex<Vec<usize>>>);
+        impl EchoCanceller for PtrProbe {
+            fn name(&self) -> &'static str {
+                "ptr-probe"
+            }
+            fn delay_frames(&self) -> usize {
+                0
+            }
+            fn process(&mut self, _mic: &mut [f32], reference: &[f32]) {
+                assert!(!reference.is_empty(), "the probe saw no reference");
+                self.0
+                    .lock()
+                    .expect("not poisoned")
+                    .push(reference.as_ptr() as usize);
+            }
+        }
+
+        let frame = ENCODE_FRAME_SAMPLES;
+        let frames = 4;
+        let ptrs = Arc::new(Mutex::new(Vec::new()));
+        let mut p = SendPath::new(
+            // A capture long enough that one pump frames all `frames` frames, so
+            // the probe sees several references on the media-thread path.
+            Box::new(Burst {
+                samples: vec![0.1; frame * frames],
+                rate: OPUS_RATE,
+                channels: 1,
+            }),
+            encoder(),
+            Box::new(PtrProbe(Arc::clone(&ptrs))),
+            MicPolicy::new(),
+        )
+        .expect("pipeline");
+
+        assert!(
+            p.reference_frame.capacity() >= frame,
+            "the reference buffer was not pre-sized to a frame"
+        );
+        for _ in 0..=frames {
+            p.push_reference(&vec![0.05f32; frame]);
+        }
+
+        let mut sink = Counter::default();
+        p.pump(&mut sink);
+
+        let ptrs = ptrs.lock().expect("not poisoned").clone();
+        assert!(
+            ptrs.len() >= 2,
+            "the probe saw only {} frames, not enough to test reuse",
+            ptrs.len()
+        );
+        assert!(
+            ptrs.iter().all(|&q| q == ptrs[0]),
+            "the reference buffer moved between frames: {ptrs:?}"
+        );
+        assert_eq!(
+            p.reference_frame.as_ptr() as usize,
+            ptrs[0],
+            "the canceller was not fed the struct's own reference buffer"
+        );
+    }
+
+    /// The AEC stats count every processed frame and time the canceller's work.
+    #[test]
+    fn aec_stats_count_processed_frames() {
+        let state = ProbeState::default();
+        let mut p = SendPath::new(
+            Box::new(Burst {
+                samples: vec![0.1; OPUS_RATE as usize + ENCODE_FRAME_SAMPLES],
+                rate: OPUS_RATE,
+                channels: 1,
+            }),
+            encoder(),
+            Box::new(ProbeCanceller {
+                state: state.clone(),
+                spin: true,
+            }),
+            MicPolicy::new(),
+        )
+        .expect("pipeline");
+
+        let idle = p.stats();
+        assert_eq!((idle.aec_frames, idle.aec_us_sum), (0, 0));
+        assert_eq!(p.aec_us_avg(), 0.0);
+
+        let mut sink = Counter::default();
+        p.pump(&mut sink);
+
+        let s = p.stats();
+        assert!(s.frames > 1, "need more than one frame, got {}", s.frames);
+        assert_eq!(s.aec_frames, s.frames, "the canceller ran on every frame");
+        assert_eq!(state.calls.load(Ordering::Relaxed), s.frames as usize);
+        assert!(s.aec_us_sum > 0, "the canceller's work was not timed");
+        assert_eq!(
+            p.aec_us_avg(),
+            s.aec_us_sum as f64 / s.aec_frames as f64,
+            "the reported mean is the sum over the frames"
+        );
+    }
+
+    /// A non-finite capture is sanitized by the AEC3 canceller before sonora
+    /// sees it, so nothing non-finite reaches the encoder.
+    #[test]
+    fn a_non_finite_capture_is_sanitized() {
+        let frame = ENCODE_FRAME_SAMPLES;
+        let mut samples = vec![0.0f32; frame + 2];
+        for (i, s) in samples.iter_mut().enumerate() {
+            *s = match i % 4 {
+                0 => f32::NAN,
+                1 => f32::INFINITY,
+                2 => f32::NEG_INFINITY,
+                _ => 0.2,
+            };
+        }
+        let mut p = SendPath::new(
+            Box::new(Burst {
+                samples,
+                rate: OPUS_RATE,
+                channels: 1,
+            }),
+            encoder(),
+            Box::new(Aec3Canceller::new(2_880)),
+            MicPolicy::new(),
+        )
+        .expect("pipeline");
+        // A matching reference so the canceller processes the whole frame.
+        p.push_reference(&vec![0.1f32; frame]);
+        let mut sink = Counter::default();
+        p.pump(&mut sink);
+
+        assert!(
+            p.frame.iter().all(|s| s.is_finite()),
+            "a non-finite sample reached the encoder: {:?}",
+            p.frame.iter().find(|s| !s.is_finite())
+        );
+    }
+
+    /// The two DSP stages run in order on the real AEC3 + RNNoise path: the
+    /// canceller is `aec3`, the suppressor is `rnnoise`, and the signal survives
+    /// both to the frame the encoder receives. Thresholds are loose on purpose.
+    #[test]
+    fn aec3_and_rnnoise_run_in_order() {
+        let frame = ENCODE_FRAME_SAMPLES;
+        let total = OPUS_RATE as usize * 2;
+        let reference = crate::aec::speech_like(total, 21);
+        let capture = crate::aec::speech_like(total, 22);
+
+        let mut p = SendPath::new(
+            Box::new(Chunk {
+                samples: capture,
+                rate: OPUS_RATE,
+                channels: 1,
+                step: frame,
+            }),
+            encoder(),
+            Box::new(Aec3Canceller::new(2_880)),
+            MicPolicy::new(),
+        )
+        .expect("pipeline")
+        .with_suppressor(Box::new(RnnoiseSuppressor::new()));
+
+        assert_eq!(p.canceller_name(), "aec3");
+        assert_eq!(p.suppressor_name(), "rnnoise");
+
+        let mut sink = Counter::default();
+        let frames = total / frame;
+        for i in 0..frames {
+            p.push_reference(&reference[i * frame..(i + 1) * frame]);
+            p.pump(&mut sink);
+        }
+
+        assert!(p.stats().frames > 0, "no frame was processed");
+        assert!(
+            p.frame.iter().any(|&s| s.is_finite() && s.abs() > 1e-6),
+            "the last frame is silent: the signal did not survive the chain"
+        );
     }
 }

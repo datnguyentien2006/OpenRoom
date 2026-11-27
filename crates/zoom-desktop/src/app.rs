@@ -280,6 +280,7 @@ impl App {
             mic: None,
             camera: None,
             stats: None,
+            aec: crate::media::aec_choice(std::env::var("ZR_AEC").ok().as_deref()),
             render: Default::default(),
         });
         self.screen = Screen::Meeting;

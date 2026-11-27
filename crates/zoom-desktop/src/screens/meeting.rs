@@ -193,6 +193,21 @@ fn tile_cell<'a>(tokens: Tokens, tile: Tile) -> Element<'a, Message> {
         .into()
 }
 
+/// Whether the "echo cancellation off - use headphones" banner is shown.
+/// A canceller that actually cancels (`nlms`, `aec3`) makes the warning false.
+///
+/// Pure and independent of the view so the gate is testable without rendering:
+/// the banner is about the audio path the media thread selected, so it stands
+/// only when a microphone is live, the participant has not acknowledged, and no
+/// canceller is running.
+pub fn echo_warning_visible(
+    mic_present: bool,
+    headphones_ack: bool,
+    aec: crate::media::AecChoice,
+) -> bool {
+    mic_present && !headphones_ack && !aec.cancels_echo()
+}
+
 /// The floating dock. Leaving is the one control a meeting cannot do without.
 /// The microphone control appears only when the media thread reported one — a
 /// subscribe-only meeting (a receiver, or the budget grid) has no microphone to
@@ -253,32 +268,33 @@ fn dock<'a>(
         .on_press(Message::LeaveMeeting)
         .style(move |_, status| style::dock_button(tokens, status, false));
     // The directive's "headset-only mode with a visible warning", made visible.
-    // The shipped canceller is `NoCanceller` (M3 Step 3: the measured `Nlms` is a
-    // library candidate with no product switch yet), so any live microphone here
-    // is un-cancelled audio and open speakers would loop. Present exactly when a
-    // microphone is: a subscribe-only meeting has nothing to warn about. The
-    // participant can acknowledge it ("I'm on headphones"), which hides the line
-    // for the rest of this meeting — the warning is a statement about the audio
-    // path, not a script aimed at someone who already listened.
-    let echo_off: Option<Element<'a, Message>> = meeting.mic.and_then(|_| {
-        if headphones_ack {
-            return None;
-        }
-        Some(
-            row![
-                text(i18n::t(lang, K::RoomEchoOff))
-                    .size(12)
-                    .color(color(tokens.danger)),
-                button(text(i18n::t(lang, K::RoomHeadphonesAck)).size(11))
-                    .padding([size::S1, size::S2])
-                    .on_press(Message::AckHeadphones)
-                    .style(move |_, status| style::dock_button(tokens, status, true)),
-            ]
-            .spacing(size::S2)
-            .align_y(Alignment::Center)
-            .into(),
-        )
-    });
+    // The shipped canceller is still `NoCanceller`; the banner is about the audio
+    // path the media thread actually selected, so it holds while the canceller
+    // does not cancel and disappears once `ZR_AEC=aec3` (or `nlms`) is active.
+    // Present exactly when a microphone is: a subscribe-only meeting has nothing
+    // to warn about. The participant can acknowledge it ("I'm on headphones"),
+    // which hides the line for the rest of this meeting — the warning is a
+    // statement about the audio path, not a script aimed at someone who already
+    // listened.
+    let echo_off: Option<Element<'a, Message>> =
+        if echo_warning_visible(meeting.mic.is_some(), headphones_ack, meeting.aec) {
+            Some(
+                row![
+                    text(i18n::t(lang, K::RoomEchoOff))
+                        .size(12)
+                        .color(color(tokens.danger)),
+                    button(text(i18n::t(lang, K::RoomHeadphonesAck)).size(11))
+                        .padding([size::S1, size::S2])
+                        .on_press(Message::AckHeadphones)
+                        .style(move |_, status| style::dock_button(tokens, status, true)),
+                ]
+                .spacing(size::S2)
+                .align_y(Alignment::Center)
+                .into(),
+            )
+        } else {
+            None
+        };
 
     let controls = row![mic, cam, leave]
         .spacing(size::S2)
@@ -327,6 +343,7 @@ mod tests {
             mic: None,
             camera: None,
             stats: None,
+            aec: Default::default(),
             render: Default::default(),
         };
         assert_eq!(meeting.tiles().len(), TILES);
@@ -336,5 +353,19 @@ mod tests {
         assert!(line.contains("ms"), "{line}");
         // The size the source was built at is the size the decoder will produce.
         assert_eq!((TILE_W, TILE_H), (640, 360));
+    }
+
+    #[test]
+    fn the_echo_warning_stands_only_without_a_canceller() {
+        use crate::media::AecChoice;
+        // A live, un-acknowledged microphone on the shipped canceller: warn.
+        assert!(echo_warning_visible(true, false, AecChoice::HeadsetOnly));
+        // The acknowledgement silences it for this meeting.
+        assert!(!echo_warning_visible(true, true, AecChoice::HeadsetOnly));
+        // A canceller that actually cancels makes the warning false.
+        assert!(!echo_warning_visible(true, false, AecChoice::Aec3));
+        assert!(!echo_warning_visible(true, false, AecChoice::Nlms));
+        // No microphone: nothing to warn about.
+        assert!(!echo_warning_visible(false, false, AecChoice::HeadsetOnly));
     }
 }

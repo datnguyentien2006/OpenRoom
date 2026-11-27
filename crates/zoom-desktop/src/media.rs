@@ -38,6 +38,7 @@ use iced::futures::channel::mpsc::{UnboundedReceiver, UnboundedSender};
 use zoom_client_core::http::{Api, OfferKind, TcpTransport};
 use zoom_client_core::secret::Secret;
 use zoom_client_media::aec::{EchoCanceller, Nlms, NoCanceller};
+use zoom_client_media::aec3::Aec3Canceller;
 use zoom_client_media::audio::{EncodeConfig, OPUS_RATE, OpusPureEncoder};
 use zoom_client_media::camera_supervisor::{CameraState, Counters};
 use zoom_client_media::frame::YuvFrame;
@@ -344,25 +345,60 @@ fn frames_for_us(us: u64) -> usize {
     (u128::from(us) * u128::from(OPUS_RATE) / 1_000_000) as usize
 }
 
+/// The three echo-canceller choices, parsed once so the UI and the media
+/// thread cannot disagree about which one is active.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum AecChoice {
+    #[default]
+    HeadsetOnly,
+    Nlms,
+    Aec3,
+}
+
+/// Parse `ZR_AEC`. Unknown values keep the shipped `HeadsetOnly` (a typo must
+/// not change the audio path); `nlms` and `aec3` are the two opt-ins.
+///
+/// Case-sensitive by design: the variable is a switch an operator types, and
+/// `AEC3`/`Nlms` are not the documented values, so they keep the default rather
+/// than silently enabling a canceller.
+pub fn aec_choice(opt_in: Option<&str>) -> AecChoice {
+    match opt_in {
+        Some("nlms") => AecChoice::Nlms,
+        Some("aec3") => AecChoice::Aec3,
+        _ => AecChoice::HeadsetOnly,
+    }
+}
+
+impl AecChoice {
+    /// Whether the selected canceller actually cancels echo. `HeadsetOnly` is
+    /// the shipped `NoCanceller`; the two opt-ins are the ones that do.
+    pub fn cancels_echo(self) -> bool {
+        !matches!(self, Self::HeadsetOnly)
+    }
+}
+
 /// The echo canceller the meeting runs: the headset-only default unless the
-/// operator opts into the experimental `ZR_AEC=nlms`, in which case it is aligned
-/// to the device-reported delay (`device_delay_frames`, capture + output buffer)
-/// as its starting point and re-aligned by the send path's live estimate.
+/// operator opts in. `ZR_AEC=nlms` selects the experimental adaptive canceller
+/// aligned to the device-reported delay (`device_delay_frames`, capture + output
+/// buffer) as its starting point and re-aligned by the send path's live
+/// estimate; `ZR_AEC=aec3` selects the Track 1B pure-Rust AEC3 and its own
+/// internal delay estimator.
 ///
 /// The default is a **value**, not a `cfg`: F4 keeps `NoCanceller` shipped and
-/// the measured `Nlms` opt-in, so this is the one place the choice is made.
+/// the two cancellers opt-in, so this is the one place the choice is made.
 fn canceller(device_delay_frames: usize) -> Box<dyn EchoCanceller> {
     canceller_for(std::env::var("ZR_AEC").ok().as_deref(), device_delay_frames)
 }
 
 /// The pure half of [`canceller`], so the default is testable without touching
 /// the process environment: `None` (no opt-in) is the shipped `NoCanceller`;
-/// `Some("nlms")` is the experimental canceller aligned to `device_delay_frames`.
+/// `Some("nlms")` and `Some("aec3")` are the two opt-ins, aligned to the device
+/// delay they were handed.
 fn canceller_for(opt_in: Option<&str>, device_delay_frames: usize) -> Box<dyn EchoCanceller> {
-    if opt_in == Some("nlms") {
-        Box::new(Nlms::new(device_delay_frames, 32))
-    } else {
-        Box::new(NoCanceller)
+    match aec_choice(opt_in) {
+        AecChoice::Nlms => Box::new(Nlms::new(device_delay_frames, 32)),
+        AecChoice::Aec3 => Box::new(Aec3Canceller::new(device_delay_frames)),
+        AecChoice::HeadsetOnly => Box::new(NoCanceller),
     }
 }
 
@@ -1779,7 +1815,7 @@ encode_errors={} capture_overrun={} dev_dropped={} capture_queue_ms_avg={:.1} ca
 capture_queue_ms_max_connected={} \
 frame_age_ms_avg={:.1} frame_age_ms_max={:.1} encode_us_avg={:.1} \
 aec_dev_delay_ms={:.1} aec_cap_delay_ms={:.1} aec_out_delay_ms={:.1} \
-aec_est_delay_ms={} aec_est_window_ms=200 canceller={} \
+aec_est_delay_ms={} aec_us_avg={:.1} aec_est_window_ms=200 canceller={} \
 video_packets={} video_bytes={} video_dropped={} video_dropped_preconnect={} video_keyframe_requests={} \
 ns={} ns_us_avg={:.1} fadein_done={} fadein_remaining_ms={}",
         rate,
@@ -1814,6 +1850,7 @@ ns={} ns_us_avg={:.1} fadein_done={} fadein_remaining_ms={}",
         aec_cap_delay_ms,
         aec_out_delay_ms,
         aec_est_delay_ms,
+        path.aec_us_avg(),
         path.canceller_name(),
         s.video_packets,
         s.video_bytes,
@@ -1955,14 +1992,36 @@ mod tests {
 
     #[test]
     fn the_apps_default_canceller_is_still_the_headset_only_one() {
-        // F4, at the app layer: without `ZR_AEC=nlms`, the meeting wires
+        // F4, at the app layer: without `ZR_AEC`, the meeting wires
         // `NoCanceller` even though F2 now feeds it a reference and a live
-        // delay estimate. The opt-in is a value in one function, tested here.
+        // delay estimate. The opt-ins are values in one function, tested here.
         assert_eq!(canceller_for(None, 0).name(), "headset-only");
         assert_eq!(canceller_for(Some("no"), 960).name(), "headset-only");
-        // The opt-in is aligned to the device delay it was given, not to zero.
+        // Each opt-in is aligned to the device delay it was given, not to zero.
         assert_eq!(canceller_for(Some("nlms"), 960).name(), "nlms");
         assert_eq!(canceller_for(Some("nlms"), 960).delay_frames(), 960);
+        assert_eq!(canceller_for(Some("aec3"), 960).name(), "aec3");
+        assert_eq!(canceller_for(Some("aec3"), 960).delay_frames(), 960);
+    }
+
+    #[test]
+    fn aec_choice_parses_only_the_two_documented_opt_ins() {
+        // Case-sensitive and exact: an unknown or mis-cased value keeps the
+        // shipped headset-only canceller rather than silently switching paths.
+        assert_eq!(aec_choice(Some("aec3")), AecChoice::Aec3);
+        assert_eq!(aec_choice(Some("nlms")), AecChoice::Nlms);
+        assert_eq!(aec_choice(Some("AEC3")), AecChoice::HeadsetOnly);
+        assert_eq!(aec_choice(Some("bogus")), AecChoice::HeadsetOnly);
+        assert_eq!(aec_choice(None), AecChoice::HeadsetOnly);
+    }
+
+    #[test]
+    fn only_the_opt_in_cancellers_cancel_echo() {
+        // The UI gate: headset-only does not cancel, so its warning stands; the
+        // two opt-ins do, so the warning is hidden.
+        assert!(!aec_choice(None).cancels_echo());
+        assert!(aec_choice(Some("aec3")).cancels_echo());
+        assert!(aec_choice(Some("nlms")).cancels_echo());
     }
 
     #[test]

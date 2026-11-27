@@ -88,6 +88,21 @@ non-dev dependencies are Rust (`easyfft`, which pulls `rustfft`/`realfft`; the
 why it was chosen over a hand-written gate
 ([`feature-roadmap.md`](feature-roadmap.md) §Track 1). No C, no C++.
 
+The Track 1B audio path adds a second such dependency: `sonora` 0.3.0
+(`license = "BSD-3-Clause"`, from the crate's own `Cargo.toml`), the pure-Rust
+AEC3 port behind the desktop client's opt-in `ZR_AEC=aec3`
+(`crates/zoom-client-media/src/aec3.rs`, selected at the app layer in
+`crates/zoom-desktop/src/media.rs`). Like `nnnoiseless` it is pure Rust — **no
+`build.rs`, no `cc`, no `bindgen`, no system package** — and the command
+`cargo tree -e normal -p sonora@0.3.0` measures a 22-crate normal closure. It
+runs only when `ZR_AEC=aec3` is opted in; the shipped default stays headset-only
+(`NoCanceller`). The audited `unsafe` picture is below, counted as source lines
+containing the `unsafe` keyword, of which `unsafe fn`, across the closure's
+`src`: `sonora` 18 / 4; `sonora-aec3` 25 / 11; `sonora-agc2` 0 / 0;
+`sonora-common-audio` 0 / 0; `sonora-ns` 0 / 0; `sonora-simd` 136 / 42;
+`sonora-fft` 42 / 12. The bulk is `sonora-simd`'s SIMD intrinsics; this
+repository adds 0 `unsafe` in `aec3.rs`.
+
 ### The desktop client: four `-sys` bindings, plus OpenH264 compiled from source
 
 Its `-sys` crates are bindings only — four of them on Linux:

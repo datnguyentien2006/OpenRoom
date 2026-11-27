@@ -276,9 +276,10 @@ taken.
 exactly-known delay and a short tail — not a real acoustic loop, and this host's
 only audio venue (WSLg, ~1 s output buffering) cannot represent one (the note in
 [`../m3-plan.md`](../m3-plan.md) says why). **`Nlms` is therefore UNVERIFIED on real
-acoustics** and is not selected by the shipped client: no UI text, README or document
-claims echo *is* cancelled for it — the dock says the opposite, that echo cancellation
-is **off**. The send path now reads the **device-layer** delay at open — the
+acoustics** and is not selected by the shipped *default*: in the default path no UI
+text, README or document claims echo *is* cancelled for it — the dock says the
+opposite, that echo cancellation is **off**. (The opt-in wiring below changes only
+the path a selected canceller takes.) The send path now reads the **device-layer** delay at open — the
 capture callback's `InputCallbackInfo` gap plus the output stream's
 `OutputCallbackInfo` buffer delay — feeds the playback mix back as the far-end
 reference, and tracks the play-to-capture delay live by cross-correlating that
@@ -290,6 +291,21 @@ real-room behaviour are **not** measured here; the number is **not**
 speech and a different quantity. **Device behaviour stays UNVERIFIED** and carries
 the [`../desktop-manual-checklist.md`](../desktop-manual-checklist.md) §3 rows
 (9–11).
+
+**Wiring (Track 1B, 2026-11-27) — the switch the sentence above said did not
+exist.** It is still not the default, but the client now exposes it:
+`ZR_AEC=nlms` selects the experimental `Nlms`, and `ZR_AEC=aec3` selects the
+pure-Rust `sonora` 0.3.0 AEC3 (`crates/zoom-client-media/src/aec3.rs`, built
+behind the `EchoCanceller` seam and chosen once in
+`crates/zoom-desktop/src/media.rs`); an unset or unknown value keeps
+`NoCanceller`/headset-only, which remains the shipped default. The dock's
+"echo cancellation off — use headphones" warning is hidden while either opt-in is
+active, because the path is no longer the un-cancelled `NoCanceller`. AEC3's
+gate-venue cost, dependency
+`unsafe` audit and send-path timing are in
+[`../perf/raw/track1b-sonora-audit-2026-11-27.txt`](../perf/raw/track1b-sonora-audit-2026-11-27.txt).
+The promotion gate is unchanged: the operator's real-speech Windows speakerphone
+vs headset ear check.
 
 ## Revisit triggers
 
