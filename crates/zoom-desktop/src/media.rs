@@ -43,6 +43,7 @@ use zoom_client_media::camera_supervisor::{CameraState, Counters};
 use zoom_client_media::frame::YuvFrame;
 use zoom_client_media::jitter::JitterConfig;
 use zoom_client_media::mic::{MicMode, MicPolicy};
+use zoom_client_media::ns::{NoSuppressor, RnnoiseSuppressor, Suppressor};
 use zoom_client_media::pipeline::{Pipeline, Stats};
 use zoom_client_media::playback::{AudioCapture, NullDevice, Playback};
 use zoom_client_media::policy::Priority;
@@ -362,6 +363,34 @@ fn canceller_for(opt_in: Option<&str>, device_delay_frames: usize) -> Box<dyn Ec
         Box::new(Nlms::new(device_delay_frames, 32))
     } else {
         Box::new(NoCanceller)
+    }
+}
+
+/// The noise suppressor the send path runs: RNNoise by default, pass-through
+/// only when the operator opts out with `ZR_NS=off` (or `none`).
+///
+/// The default is **on**, unlike the canceller above, because the defect this
+/// track targets is the microphone's 90–100 % headphone-volume hiss: a sender
+/// does not hear it on their own loopback but every listener does, so "leave it
+/// off unless asked" would ship the hiss to the room. `off` exists as an A/B
+/// control — run the same room with and without the suppressor and compare the
+/// listener's recording, without rebuilding.
+fn suppressor() -> Box<dyn Suppressor> {
+    suppressor_for(std::env::var("ZR_NS").ok().as_deref())
+}
+
+/// The pure half of [`suppressor`], so the choice is testable without touching
+/// the process environment: `None` (no opt-out) is RNNoise; `"off"`/`"none"` is
+/// the pass-through; any other value warns and keeps RNNoise, because a typo in
+/// `ZR_NS` must not turn suppression off behind the operator's back.
+fn suppressor_for(sel: Option<&str>) -> Box<dyn Suppressor> {
+    match sel {
+        Some("off") | Some("none") => Box::new(NoSuppressor),
+        Some(other) if other != "rnnoise" => {
+            tracing::warn!(ns = other, "unknown ZR_NS; using rnnoise");
+            Box::new(RnnoiseSuppressor::new())
+        }
+        Some(_) | None => Box::new(RnnoiseSuppressor::new()),
     }
 }
 
@@ -816,7 +845,8 @@ fn build_publisher(
         MicPolicy::new(),
     )?
     .with_device_delay(device_delay_frames)
-    .with_recorder(recorder);
+    .with_recorder(recorder)
+    .with_suppressor(suppressor());
     let signaller = Http {
         api: Api::new(TcpTransport::parse(base).map_err(|e| e.to_string())?),
         room: room.to_string(),
@@ -834,6 +864,7 @@ fn build_publisher(
     tracing::info!(
         mode = ?mode,
         canceller = path.canceller_name(),
+        ns = path.suppressor_name(),
         video = sender.has_video(),
         "publishing into the room (ZR_PUBLISH)"
     );
@@ -1749,7 +1780,8 @@ capture_queue_ms_max_connected={} \
 frame_age_ms_avg={:.1} frame_age_ms_max={:.1} encode_us_avg={:.1} \
 aec_dev_delay_ms={:.1} aec_cap_delay_ms={:.1} aec_out_delay_ms={:.1} \
 aec_est_delay_ms={} aec_est_window_ms=200 canceller={} \
-video_packets={} video_bytes={} video_dropped={} video_dropped_preconnect={} video_keyframe_requests={}",
+video_packets={} video_bytes={} video_dropped={} video_dropped_preconnect={} video_keyframe_requests={} \
+ns={} ns_us_avg={:.1} fadein_done={} fadein_remaining_ms={}",
         rate,
         channels,
         block_frames,
@@ -1788,6 +1820,10 @@ video_packets={} video_bytes={} video_dropped={} video_dropped_preconnect={} vid
         s.video_dropped,
         s.video_dropped_preconnect,
         s.video_keyframe_requests,
+        path.suppressor_name(),
+        path.ns_us_avg(),
+        path.fadein_done(),
+        path.fadein_remaining_ms(),
     );
 }
 
@@ -1927,6 +1963,29 @@ mod tests {
         // The opt-in is aligned to the device delay it was given, not to zero.
         assert_eq!(canceller_for(Some("nlms"), 960).name(), "nlms");
         assert_eq!(canceller_for(Some("nlms"), 960).delay_frames(), 960);
+    }
+
+    #[test]
+    fn the_suppressor_defaults_to_rnnoise() {
+        // Track 1A, at the app layer: with no `ZR_NS` opt-out the meeting runs
+        // RNNoise, because the hiss is audible to the listener, not the sender.
+        assert_eq!(suppressor_for(None).name(), "rnnoise");
+        assert_eq!(suppressor_for(Some("rnnoise")).name(), "rnnoise");
+    }
+
+    #[test]
+    fn the_suppressor_is_off_only_when_asked() {
+        // The A/B control: `off` and its `none` alias select the pass-through,
+        // so suppression is never off unless the operator typed one of them.
+        assert_eq!(suppressor_for(Some("off")).name(), "off");
+        assert_eq!(suppressor_for(Some("none")).name(), "off");
+    }
+
+    #[test]
+    fn an_unknown_zr_ns_falls_back_to_rnnoise() {
+        // A typo must not turn suppression off: an unrecognised value is treated
+        // as the default (and warned about), which the built name proves.
+        assert_eq!(suppressor_for(Some("bogus")).name(), "rnnoise");
     }
 
     #[test]

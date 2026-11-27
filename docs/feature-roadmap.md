@@ -35,6 +35,7 @@ in the UI and deliberately inert; **planned** — nothing in the tree yet.
 | Kicked-user block + host re-admit | Web + server | [ADR-0017](adr/0017-removed-member-rejoin.md) |
 | Automatic quality downgrade on a weak machine | Desktop | `crates/zoom-client-media/src/governor.rs` |
 | Headset-only warning while AEC is off | Desktop | [ADR-0030](adr/0030-m3-codecs-and-send-path-budget.md); `crates/zoom-desktop/src/app.rs` |
+| Noise suppression on the desktop send path (RNNoise, `ZR_NS`) | Desktop | `crates/zoom-client-media/src/ns.rs`; receipt [`perf/raw/windows-native-audio-ns-2026-11-27.txt`](perf/raw/windows-native-audio-ns-2026-11-27.txt) |
 
 The operator's list also has **end meeting**. At `1b762cc` that is a
 server capability only, not a wired control: the host-only `RoomService::end`
@@ -56,34 +57,44 @@ the roster panel — see §1.)
 
 ## 3. Planned roadmap — four tracks
 
-### Track 1 (NEXT) — Audio DSP
+### Track 1 — Audio DSP
 
-The next turn's work. Target the two things the `1b762cc` acceptance still leaves
-(§"Windows-native audio acceptance" in [status-ledger.md](status-ledger.md)) and
-move AEC off the headset-only default:
+**1A is shipped (2026-11-27).** The two things the `1b762cc` acceptance left open
+(§"Windows-native audio acceptance" in [status-ledger.md](status-ledger.md)) are
+now in every desktop send path:
 
-- **Noise suppression / noise gate** for the 90–100 % headphone-volume hiss. No
-  NS crate is in the tree today (`Cargo.toml` audio deps are `openh264`,
-  `opus-pure`, `cpal`); the leading candidate is the pure-Rust RNNoise port
-  `nnnoiseless` (BSD-3, 48 kHz / 480-sample frames — matching the 10 ms capture
-  period — no C or `build.rs`), with a hand-written spectral-subtraction / VAD
-  gate as the dependency-free fallback.
-- **~300 ms mic-open fade-in** for the ~1 s WASAPI startup transient (the 4-tap
-  `capture_diag` check localises it to the first second of capture). The ramp
-  belongs on the capture side of `SendPath::drain_capture`
-  (`crates/zoom-client-media/src/send.rs`), armed at mic-open.
-- **Real Acoustic Echo Cancellation**, moving off the `headset-only` default. The
-  canceller is `crates/zoom-client-media/src/aec.rs` (`Nlms`, `NoCanceller`,
-  `DelayEstimator`); the `ZR_AEC` switch and the once-a-minute counters are in
-  `crates/zoom-desktop/src/media.rs`. `Nlms` is opt-in because the held-out set
-  fails 13/16 perturbation cases (`docs/perf/raw/m3-aec-heldout-2026-11-23.txt`),
-  so a real default needs more than flipping the switch.
-- **Auto-reconnect** after a network drop or system sleep.
+- **Noise suppression** for the 90–100 % headphone-volume hiss, via the pure-Rust
+  RNNoise port `nnnoiseless` 0.5.2 (BSD-3, 48 kHz / 480-sample frames, no C, no
+  `build.rs`, no system package) behind `crates/zoom-client-media/src/ns.rs`.
+  It runs **after** AEC and **before** the recorder tap and encoder; `ZR_NS`
+  selects it (`rnnoise` by default, `off`/`none` as the A/B control). On the real
+  microphone it dropped the noise floor 18 dB in the first 500 ms and 43 dB in
+  the loudest 100 ms window at **702.7 µs per 20 ms frame**
+  ([receipt](perf/raw/windows-native-audio-ns-2026-11-27.txt)).
+- **Startup fade** for the ~1 s WASAPI transient, in
+  `crates/zoom-client-media/src/fade.rs`, applied on the capture side of
+  `SendPath::drain_capture`, plus a 10 ms ramp after a mute. It holds **500 ms**
+  (250 ms silent + 250 ms ramp) rather than the ~300 ms this list first named:
+  the measured transient is ~1 s, so 500 ms removes its loud half without muting
+  the caller for a whole second.
 
-Insertion point and wiring for all four are in the `zr-work-research` brief for
-this turn; offline testability is via `crates/zoom-client-media/examples/aec_heldout.rs`,
-`crates/zoom-client-media/examples/aec_measure.rs` and
-`crates/zoom-client-media/examples/capture_diag.rs`.
+Neither is an ear test: the operator's listener check (`ZR_NS=rnnoise` against
+`ZR_NS=off` on one meeting) is still the acceptance.
+
+**1B is research, not shipped.** Real AEC, to move off the `headset-only` default:
+`Nlms` in `crates/zoom-client-media/src/aec.rs` still fails 13 of 16 held-out
+perturbation cases (`docs/perf/raw/m3-aec-heldout-2026-11-23.txt`), so nothing is
+adopted and `NoCanceller` stays the default. The research corrected
+[ADR-0030](adr/0030-m3-codecs-and-send-path-budget.md): its "AEC3 is a system
+package either way" conclusion covered only the C++ `webrtc-audio-processing`
+crate, while pure-Rust AEC3 ports — `aec3` 0.4.0 and `sonora-aec3` 0.3.0 — exist
+and build with no package. The trigger is now a measurement (all 16 held-out
+cases at ERLE ≥ 20 dB and preservation ≥ 20 dB, then a real Windows loop), not a
+build cost. Offline harnesses stay
+`crates/zoom-client-media/examples/aec_heldout.rs`,
+`examples/aec_measure.rs` and `examples/capture_diag.rs`.
+
+**Still open:** auto-reconnect after a network drop or system sleep.
 
 ### Track 2 — Core meeting collaboration
 
@@ -104,12 +115,17 @@ notifications.
 
 ## 4. Honesty
 
-- **Verified:** every path in §1 exists in this tree at `1b762cc`
-  (`python3 scripts/claims-check.py` resolves them); the shipped rows are anchored
-  to an ADR or a source file, and the two hardware/ear claims (`1b762cc` native
-  audio, the real MF webcam) are the operator's accepted run recorded in
-  [status-ledger.md](status-ledger.md).
-- **Unverified / mock:** §2's controls are deliberately inert shells, not features;
-  §3 is the operator's plan, with no code in the tree.
-- **Not done / blocked:** all of Track 1 is future work — the hiss and the ~1 s
-  transient ship today.
+- **Verified:** every path in §1 exists in this tree at `1b762cc` plus the Track 1A
+  changes in the working tree (`python3 scripts/claims-check.py` resolves them);
+  the shipped rows are anchored to an ADR, a source file or a receipt, and the
+  hardware/ear claims (`1b762cc` native audio, the real MF webcam) are the
+  operator's accepted run recorded in [status-ledger.md](status-ledger.md). The
+  Track 1A noise-suppression row is anchored to a receipt measured on the real
+  microphone — not to an ear claim.
+- **Unverified / mock:** §2's controls are deliberately inert shells, not features.
+  Track 1A's *listener* acceptance has not been run: the receipt is a silent-room
+  measurement of the noise floor, and the by-ear check is
+  [`desktop-manual-checklist.md`](desktop-manual-checklist.md) row 9a.
+- **Not done / blocked:** AEC is still `headset-only` — Track 1B is research, and
+  no candidate has cleared the held-out set or a real Windows loop. Auto-reconnect
+  (§3, Track 1) still has no code in the tree.

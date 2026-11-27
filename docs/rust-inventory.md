@@ -76,6 +76,18 @@ Two more appear in `Cargo.lock` but are **not** in the Linux build:
 `wasm32` by `getrandom`'s JS backend. `cargo tree -i wasm-bindgen` prints
 "nothing to print", so no wasm reaches the product binary.
 
+The Track 1A audio path adds a dependency that does **not** join this table:
+`nnnoiseless` 0.5.2 (`license = "BSD-3-Clause"`, from the crate's own metadata),
+the pure-Rust RNNoise port behind the desktop client's `ZR_NS` suppressor
+(`crates/zoom-client-media/src/ns.rs`). It has no `build.rs`, runs no
+`cc`/`bindgen`, and needs no system package. With `default-features = false` —
+which drops the crate's `bin` CLI and its `dasp` resampling helpers — its only
+non-dev dependencies are Rust (`easyfft`, which pulls `rustfft`/`realfft`; the
+`parking_lot`/`generic_singleton` tree; `once_cell`). It denoises 48 kHz audio in
+480-sample frames, the 10 ms capture period this client already uses, which is
+why it was chosen over a hand-written gate
+([`feature-roadmap.md`](feature-roadmap.md) §Track 1). No C, no C++.
+
 ### The desktop client: four `-sys` bindings, plus OpenH264 compiled from source
 
 Its `-sys` crates are bindings only — four of them on Linux:
@@ -155,6 +167,18 @@ The `libc`, `ring`,
 `windows` and
 `openh264` dependencies use `unsafe` internally, as any FFI must; that is §3, not
 this section.
+
+The Track 1A audio files are the same case. `crates/zoom-client-media/src/ns.rs`
+(the suppressor) and `fade.rs` (the mic-open ramp) are pure Rust over the
+pure-Rust `nnnoiseless` crate and add **no `unsafe` of this repository's own**;
+`send.rs`, which carries the suppressor, gains none either. The dependency is not
+literally unsafe-free, and the distinction is the honest one: with
+`default-features = false` it compiles **exactly one** `unsafe` block — the RNN
+byte handling at `nnnoiseless`'s `src/rnn.rs` (`std::slice::from_raw_parts`) — and
+its nine `unsafe extern "C"` in `src/capi.rs` sit behind the `capi`/`cargo_c`
+features the client does not enable, so they are never compiled. Like the four
+dependencies above, that one block is dependency-internal and belongs to §3, not
+to this section's count.
 
 ## 5. Node and TypeScript live in two places
 

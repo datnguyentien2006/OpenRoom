@@ -18,6 +18,12 @@
 //!   `resample::append_frame`'s stereo→mono map, written beside the raw
 //!   pair so a cancellation is visible as a level drop; its 480- and 960-sample
 //!   frame boundaries are checked for the same tears.
+//! - **Stage 2b — the startup fade + RNNoise.** The product's send path holds the
+//!   first 500 ms silent-then-ramped and then runs the RNNoise suppressor before
+//!   the encoder; reproduced here on the mono downmix so stage 3 encodes the
+//!   signal the far end actually receives and the SNR/sine comparisons use the
+//!   real post-fade, post-NS reference. Runs only on a 48 kHz device (RNNoise is
+//!   a 48 kHz model) and writes `stage2b-ns.f32` beside the plain `stage2-mono`.
 //! - **Stage 3 — Opus encode → decode.** The same 20 ms framing and the same
 //!   `OpusPureEncoder` the send path uses, decoded back with
 //!   `OpusPure`; the per-frame encode cost and the round-trip SNR
@@ -50,6 +56,8 @@ use zoom_client_media::audio::{
     OpusPureEncoder, Pcm,
 };
 use zoom_client_media::device::CpalCapture;
+use zoom_client_media::fade::StartupFade;
+use zoom_client_media::ns::{RnnoiseSuppressor, Suppressor};
 use zoom_client_media::playback::AudioCapture;
 
 /// The product's send cadence while the microphone is open: one pass every
@@ -353,12 +361,100 @@ boundary max {:.5}, {tears} of {} above interior p99.9",
         );
     }
 
+    // -- stage 2b: the startup fade (500 ms) + RNNoise -----------------------
+    // The product's send path fades the capture in for 500 ms at startup and
+    // then runs the suppressor before the encoder. Reproduced here on `mono`,
+    // sample-aligned with it, so stage 3 encodes the signal the far end actually
+    // receives and the SNR/sine comparisons use the real post-fade, post-NS
+    // reference. RNNoise is a 48 kHz model, so this runs only on a 48 kHz device.
+    let mut stage2b = false;
+    let mut ns_us_avg = 0.0f64;
+    let mut ns_in: Vec<f32> = Vec::new();
+    if rate == OPUS_RATE {
+        stage2b = true;
+        ns_in = mono.clone();
+        StartupFade::new().apply(&mut ns_in);
+        let mut ns = RnnoiseSuppressor::new();
+        let mut ns_us_sum = 0u128;
+        let mut ns_chunks = 0usize;
+        let mut start = 0usize;
+        while start < ns_in.len() {
+            let end = (start + 960).min(ns_in.len());
+            let t = Instant::now();
+            ns.process(&mut ns_in[start..end]);
+            ns_us_sum += t.elapsed().as_micros();
+            ns_chunks += 1;
+            start = end;
+        }
+        ns_us_avg = if ns_chunks > 0 {
+            ns_us_sum as f64 / ns_chunks as f64
+        } else {
+            0.0
+        };
+        write_f32(&dir.join("stage2b-ns.f32"), &ns_in)?;
+        println!(
+            "stage2b: fade(500 ms)+RNNoise over {ns_chunks} x 960-sample frames, \
+ns avg {ns_us_avg:.1} us/frame"
+        );
+        println!(
+            "stage2b metrics: pre=mono and post=stage2b-ns are sample-aligned (same length, same time)"
+        );
+
+        // pre = `mono`, post = `ns_in`; the two are the same length and the same
+        // time, so a window at index i is the same audio in both.
+        let win = rate as usize / 10; // 100 ms
+        // (i) the first 500 ms: the fade plus the model's warm-up.
+        let half = rate as usize / 2;
+        if half <= mono.len() {
+            let pre = channel_stats(&mono[..half]);
+            let post = channel_stats(&ns_in[..half]);
+            let att = 20.0 * (post.rms / pre.rms.max(1e-9)).log10();
+            println!(
+                "stage2b first 500 ms: pre rms {:.5} peak {:.5} -> post rms {:.5} peak {:.5} \
+({att:+.1} dB)",
+                pre.rms, pre.peak, post.rms, post.peak
+            );
+        }
+        // (ii)+(iii) the 100 ms windows ranked by their pre-RMS: the quietest
+        // shows how far the noise floor drops, the loudest how much voice
+        // survives.
+        let windows = mono.len() / win;
+        if windows > 0 {
+            let mut ranked: Vec<(usize, f64)> = (0..windows)
+                .map(|k| {
+                    let a = k * win;
+                    (k, rms(&mono[a..a + win]))
+                })
+                .collect();
+            ranked.sort_by(|x, y| x.1.partial_cmp(&y.1).unwrap());
+            let picks = [("quietest", ranked[0]), ("loudest", ranked[windows - 1])];
+            for (label, (k, pre_rms)) in picks {
+                let a = k * win;
+                let post_rms = rms(&ns_in[a..a + win]);
+                println!(
+                    "stage2b {label} 100 ms window #{k}: pre {:.1} dBFS -> post {:.1} dBFS \
+(delta {:+.1} dB)",
+                    dbfs(pre_rms),
+                    dbfs(post_rms),
+                    dbfs(post_rms) - dbfs(pre_rms),
+                );
+            }
+        }
+    } else {
+        println!("stage2b: skipped (device rate {rate} != 48000)");
+    }
+
+    // Stage 3 encodes the product's post-fade+NS signal when stage 2b ran
+    // (`stage2b-ns.f32`); otherwise it is the plain mono downmix. The speech SNR
+    // and the sine self-check both use this as the reference.
+    let stage3_src: &[f32] = if stage2b { &ns_in } else { &mono };
+
     // -- stage 3: the product's Opus encode -> decode -----------------------
     // Exactly the send path's framing and encoder: 20 ms frames, mono, DTX off,
     // FEC on, 32 kbit/s, `Application::Audio`.
     let config = EncodeConfig::default();
     let frame = config.frame_samples;
-    let whole = mono.len() / frame;
+    let whole = stage3_src.len() / frame;
     let mut encoder = OpusPureEncoder::new(OPUS_RATE, 1, config).map_err(|e| e.to_string())?;
     let mut decoder = OpusPure::new(OPUS_RATE, 1).map_err(|e| e.to_string())?;
     let mut packet = vec![0u8; MAX_PACKET_BYTES];
@@ -366,7 +462,7 @@ boundary max {:.5}, {tears} of {} above interior p99.9",
     let mut encode_us = 0u128;
     let mut max_packet = 0usize;
     for f in 0..whole {
-        let src = &mono[f * frame..(f + 1) * frame];
+        let src = &stage3_src[f * frame..(f + 1) * frame];
         let t = Instant::now();
         let n = encoder
             .encode(src, &mut packet)
@@ -385,7 +481,7 @@ boundary max {:.5}, {tears} of {} above interior p99.9",
         // output lags the input by a constant; a raw sample-by-sample SNR is
         // meaningless until that lag is removed. Search it and report the best.
         let (snr, lag) = aligned_snr_db(
-            &mono[..whole * frame],
+            &stage3_src[..whole * frame],
             &decoded[..decoded.len().min(whole * frame + 960)],
             (rate / 50) as usize, // up to 20 ms
         );
@@ -423,7 +519,7 @@ rms in {rms_in:.4} out {rms_out:.4}"
         }
         // The same sweep on the real speech, so the budget can be judged on the
         // signal the meeting actually carries.
-        let speech: Vec<f32> = mono[..whole * frame].to_vec();
+        let speech: Vec<f32> = stage3_src[..whole * frame].to_vec();
         for bps in [32_000, 64_000, 96_000] {
             let cfg = EncodeConfig {
                 bitrate_bps: bps,
@@ -460,6 +556,13 @@ rms in {rms_in:.4} out {rms_out:.4}"
     )
     .ok();
     writeln!(meta, "callbacks={callbacks_total}").ok();
+    writeln!(
+        meta,
+        "stage2b_ns={} ns_us_avg_us={:.1} fadein_ms=500",
+        u8::from(stage2b),
+        ns_us_avg
+    )
+    .ok();
 
     println!("taps: {}", dir.display());
     Ok(())
@@ -645,6 +748,11 @@ fn rms(xs: &[f32]) -> f64 {
         return 0.0;
     }
     (xs.iter().map(|&x| f64::from(x) * f64::from(x)).sum::<f64>() / xs.len() as f64).sqrt()
+}
+
+/// dBFS of a linear RMS: `20·log10`, floored at −120 for a silent window.
+fn dbfs(r: f64) -> f64 {
+    if r > 1e-6 { 20.0 * r.log10() } else { -120.0 }
 }
 
 fn write_f32(path: &std::path::Path, xs: &[f32]) -> Result<(), String> {

@@ -308,7 +308,114 @@ too. Both are **Track 1** of [`feature-roadmap.md`](feature-roadmap.md), not
 defects of this round. The A3 banner visual check, the F1/F2 flakes and the W5
 DTLS wedge are unchanged.
 
-## LAN round (2026-11-23) — automated gates accepted, manual phone test not run
+## Track 1A — noise suppression and the startup fade (2026-11-27)
+
+Closes the two audio items the `1b762cc` acceptance left open (AP1, the 90-100 %
+hiss, and the ~1 s mic-open transient). This is **not** an AEC change: the
+headset-only default is untouched (Track 1B is research only, below).
+
+**What is in the tree.**
+
+- `crates/zoom-client-media/src/ns.rs` — a `Suppressor` trait, `NoSuppressor`
+  (the library default, named `"off"`), and `RnnoiseSuppressor` over
+  `nnnoiseless` 0.5.2 (pure Rust, BSD-3, `default-features = false`). It chunks
+  any frame length into the model's 480-sample blocks, scales to the model's i16
+  range, keeps fixed scratch buffers (no per-call allocation), passes the first
+  block through because the model's first output frame is an artifact, and
+  `clamp`s every output sample.
+- `crates/zoom-client-media/src/fade.rs` — `StartupFade`: 250 ms of silence then
+  a 250 ms ramp (**500 ms** total), plus the 10 ms resume ramp used after a mute.
+  The roadmap said "~300 ms"; the measured transient is ~1 s (`per-second RMS`
+  in the receipt below), so the fade covers the louder half of it and stops there
+  rather than muting a caller for a full second.
+- `crates/zoom-client-media/src/send.rs` — the order is now
+  **capture → startup fade → mute → AEC → noise suppression → recorder tap →
+  Opus**. The fade runs in `drain_capture` on the samples each read appends (and
+  is skipped once done, so steady state does no per-sample work); the resume ramp
+  arms on the first frame after a mute; `SendStats` gains `ns_us_sum`/`ns_frames`
+  and the path gains `with_suppressor`, `suppressor_name`, `ns_us_avg`,
+  `fadein_done`, `fadein_remaining_ms`.
+- `crates/zoom-desktop/src/media.rs` — `ZR_NS` selects the suppressor: unset or
+  `rnnoise` runs RNNoise, `off`/`none` runs the pass-through, anything else warns
+  and keeps RNNoise. **The default is on** (unlike `ZR_AEC`), because the hiss is
+  heard by the listener, not the sender. The startup log carries `ns=`, and the
+  once-a-minute `audio send` line appends `ns= ns_us_avg= fadein_done=
+  fadein_remaining_ms=` after the existing fields.
+- `crates/zoom-client-media/examples/capture_diag.rs` — new **stage 2b**: the
+  same fade plus RNNoise over the captured mono signal, sample-aligned with it,
+  written as `stage2b-ns.f32`; stage 3 and the speech comparisons now use that
+  signal as the reference. `meta.txt` gains
+  `stage2b_ns= ns_us_avg_us= fadein_ms=500`.
+
+**What was measured (real WASAPI mic, 48 kHz 2 ch, release build at `97dcb6d` +
+this pass).** Receipt:
+[`perf/raw/windows-native-audio-ns-2026-11-27.txt`](perf/raw/windows-native-audio-ns-2026-11-27.txt).
+
+| Reading | Value |
+|---|---|
+| RNNoise cost on the media thread | **702.7 µs per 20 ms frame** (3.5 % of one core) |
+| First 500 ms (the fade's window) | rms 0.00147 → 0.00019, **-18.0 dB** |
+| Loudest 100 ms window (transient tail, pre -44.9 dBFS) | → -88.2 dBFS, **-43.3 dB** |
+| Quietest 100 ms window | digital silence before and after, 0.0 dB (no information) |
+| Microphone noise floor today | L -54.6 dBFS, R -55.4 dBFS, 0 clipped |
+| Ring drops over 12 s | **0** |
+
+The run is a **silent-room** measurement: nobody spoke, so it shows what happens
+to the noise the hiss is made of and says nothing about voice. Voice preservation
+is the unit test below. No ear test has been run yet: the acceptance is the
+operator's listener test with `ZR_NS=rnnoise` against `ZR_NS=off` on the same
+meeting.
+
+**Verification this pass** (native Windows MSVC, `1.100.0-x86_64-pc-windows-msvc`,
+under `vcvars64`):
+
+- `cargo fmt --all -- --check` rc 0.
+- `cargo clippy -p zoom-client-media --all-targets --features
+  audio-device,camera-mf -- -D warnings` rc **0**; the same for `zoom-desktop`
+  rc **0**. (`cargo` still prints its pre-existing `unused dependency libc`
+  manifest warning on MSVC, as it did in the accepted `1b762cc` receipt.)
+- `cargo test -p zoom-client-media --lib --features audio-device`:
+  **242 passed, 0 failed**.
+- `cargo test -p zoom-desktop --bin zoom-desktop --features
+  audio-device,camera-mf -- --test-threads=1 --skip
+  a_hung_camera_pull_never_stalls_or_drops_the_audio_send`: **117 passed, 0
+  failed, 1 filtered**. The channel is named because the same suite is flaky
+  **in parallel** on this host: with the default thread count one run failed
+  `video::tests::
+  a_suppressed_keyframe_request_is_not_counted_against_the_periodic_idr`
+  (116 passed / 1 failed), which passes both alone and single-threaded. It is not
+  on the NS or fade path, so it is a host-side flake of the opposite kind to F2:
+  F2 fails when run **alone** yet passes inside the full suite, while this one
+  passes alone and failed only in the **parallel** suite. Both are unrelated to
+  this change.
+
+The skipped test is the documented **F2** flake, unchanged by this work: run
+alone on this host it fails only its last assertion (`gap < 60 ms`) at
+**93.2-138.9 ms**, and it fails the same way with Track 1A **stashed** — at HEAD
+`97dcb6d` it stalled for **138.9689 ms** — so the cause is the host, not this
+change. F2's record above (23/30 isolated runs; cause unidentified) stands.
+
+The unit tests that carry the quality claims:
+`ns::tests::rnnoise_suppresses_the_noise_between_speech_and_keeps_the_speech`
+(4 s of synthetic speech + noise: speech moves ≤ 3 dB, noise-only gaps fall
+-15 dB or more; the run reads about -25 dB) and
+`ns::tests::the_first_block_passes_through_and_later_blocks_are_denoised`. A
+straight white-noise test was **removed** after it measured only -3.7 dB: RNNoise
+attenuates broadband noise weakly and speech-shaped noise strongly, so asserting
+a flat 10 dB on white noise would have tested the wrong thing (and did fail).
+
+**Track 1B - real AEC: research, no code.** [ADR-0030](adr/0030-m3-codecs-and-send-path-budget.md) carried a claim that
+is now corrected: it weighed only the C++ `webrtc-audio-processing` crate and
+concluded "AEC3 cannot build here". Pure-Rust AEC3 ports exist and build with no
+package — `aec3` 0.4.0 (MIT OR BSD-3-Clause) and `sonora-aec3` 0.3.0
+(BSD-3-Clause), both confirmed on crates.io on 2026-11-27 — so the ADR now says
+what was rejected (the binding, not the algorithm), and revisit trigger 5 is a
+*measurement* (all 16 held-out cases at ERLE ≥ 20 dB **and** preservation
+≥ 20 dB, then a real Windows loop) rather than a build-cost question. Nothing was
+adopted: `NoCanceller` is still the shipped default and the headset-only warning
+still stands.
+
+## LAN round (2026-11-23) - automated gates accepted, manual phone test not run
 
 The LAN trial's host-side protocol passed under mirrored networking and is
 **accepted at `0589362`** (`perf/p1-gate.md` §8): `e2e plain` 30 passed / 6

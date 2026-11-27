@@ -33,6 +33,10 @@ openh264 = { workspace = true }
 # link (libopus). BSD-3, the same class as libopus's own licence. See
 # `src/audio.rs` for why this and not `audiopus`.
 opus-pure = { workspace = true }
+# Noise suppression behind `src/ns.rs`: the pure-Rust RNNoise port (BSD-3, no C
+# build, no `build.rs`, no system package). See the workspace comment for its
+# one compiled `unsafe` and the C-API `unsafe` we do not enable.
+nnnoiseless = { workspace = true }
 # The room's signalling socket (M2). Blocking, like everything else in the
 # client: `src/seat.rs`. It is what makes a joined credential a seated member —
 # the roster and every offer are refused with 403 until the socket is up.

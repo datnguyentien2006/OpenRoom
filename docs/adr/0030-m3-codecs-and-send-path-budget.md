@@ -233,6 +233,21 @@ this host:
   only on a synthetic path, so the shipped client does not select it (no switch
   exists to; the canceller seam would take it).
 
+**Correction (Track 1, 2026-11-27): that comparison was scoped to the C++ crate.**
+The paragraph above weighs only `webrtc-audio-processing`, and the inventory entry
+behind it says "a system package **either way**". Both statements are true of that
+crate and false of AEC3 as an algorithm: pure-Rust ports exist and build with no
+package, no `build.rs` and no `sudo` — `aec3` 0.4.0 (MIT OR BSD-3-Clause,
+`github.com/RubyBit/aec3-rs`) and `sonora-aec3` 0.3.0 (BSD-3-Clause,
+`github.com/dignifiedquire/sonora`), both present on crates.io at the versions
+named here (checked 2026-11-27; neither is in this tree's lock today). So the
+sentence **"AEC3 cannot build here"** is the one that does not hold: what the
+measurement rejected was the *C++ binding*, not the algorithm. Nothing is adopted
+by this correction — the shipped default is still `NoCanceller` — and the
+open question it leaves is measurement, not build cost: whether either port
+clears the held-out set (13/16 failures today) and a real Windows loop is
+**UNVERIFIED** and must be run before any default changes.
+
 **The apt stop-rule output is empty.** The directive's package question ("only if
 the AEC measurement picks AEC3") resolves to *no package*: the pure-Rust candidate
 won, so nothing here installs `libwebrtc-audio-processing-dev` (or the autotools
@@ -268,6 +283,11 @@ the [`../desktop-manual-checklist.md`](../desktop-manual-checklist.md) §3 rows
    ordering (VP8) applies, or the shipping decision links Cisco's covered binary.
 4. **A hardware encoder becomes reachable** on a target (VA-API device, Media
    Foundation) → add `EncodePath::Hardware`, do not change this decision.
-5. **AEC3's package becomes installable** *and* measures materially better than
+5. **An AEC3 implementation that builds here** measures materially better than
    `Nlms` on the same synthetic path *and* on a real device → swap it in behind the
-   `EchoCanceller` seam; the send path does not change.
+   `EchoCanceller` seam; the send path does not change. The pure-Rust `aec3` /
+   `sonora-aec3` ports already satisfy "builds here" (see the correction above), so
+   the trigger is now a measurement: parameterise `--example aec_heldout` (it
+   hardcodes `Nlms` today) to run a candidate on all 16 cases (ERLE ≥ 20 dB **and**
+   preservation ≥ 20 dB) and then on a real Windows loop before the headset-only
+   default moves.

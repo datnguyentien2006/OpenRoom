@@ -121,11 +121,13 @@ pub mod decode;
 #[cfg(feature = "audio-device")]
 pub mod device;
 pub mod encode;
+pub mod fade;
 pub mod frame;
 pub mod governor;
 pub mod jitter;
 pub mod mic;
 pub mod mixer;
+pub mod ns;
 pub mod pacing;
 pub mod pipeline;
 pub mod playback;
