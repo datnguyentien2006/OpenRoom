@@ -362,9 +362,32 @@ this pass).** Receipt:
 
 The run is a **silent-room** measurement: nobody spoke, so it shows what happens
 to the noise the hiss is made of and says nothing about voice. Voice preservation
-is the unit test below. No ear test has been run yet: the acceptance is the
-operator's listener test with `ZR_NS=rnnoise` against `ZR_NS=off` on the same
-meeting.
+is the unit test below.
+
+**Operator acceptance (by ear) on `8549d31` — checklist row 9a ACCEPTED
+(2026-11-27).** Windows 11, RTX 4050 Vulkan, headphones at 90–100 %,
+`ZR_PUBLISH=mic`, `ZR_CAMERA=real`:
+
+- **Round A** (`ZR_NS=rnnoise`, default): the mic-open startup
+  transient/buzz/pop and the between-phrase hiss are gone; speech natural — not
+  hollowed, not clipped at phrase starts. `audio send` after 1 min: `ns=rnnoise
+  ns_us_avg=332.7 fadein_done=true fadein_remaining_ms=0`,
+  `capture_queue_ms_max_connected=10`, `frame_age_ms_max=29.8`,
+  `aec_dev_delay_ms=41.6` (cap 10.0 + out 31.6), `rtp_packets=3000
+  rtp_bytes=177948` (~59.3 B/pkt), `capture_overrun=0`, `rtp_dropped=0`,
+  `dev_dropped=181376`.
+- **Round B** (`ZR_NS=off`, control, same room and mic): the hiss returns
+  clearly ("Tiếng xè ở vòng B rất rõ"), directly proving the RNNoise effect.
+  `audio send` after 1 min: `ns=off ns_us_avg=0.0 fadein_done=true
+  fadein_remaining_ms=0`, `capture_queue_ms_max_connected=10`,
+  `frame_age_ms_max=27.8`, `aec_dev_delay_ms=41.2`, `rtp_packets=1206
+  rtp_bytes=93980` (~77.9 B/pkt), `capture_overrun=0`, `rtp_dropped=0`.
+
+Minor follow-up (queued for Track 1B; no code change this turn):
+`crates/zoom-desktop/build.rs` stamps `ZR_GIT_SHA` only when `build.rs` or
+`ZR_GIT_SHA` changes, so a warm `target/` keeps a previous commit's stamp and the
+e2e `binary-sha` step can read a stale SHA — a `rerun-if-changed` on `.git/HEAD`
+would fix it. Not a defect in the shipped path.
 
 **Verification this pass** (native Windows MSVC, `1.100.0-x86_64-pc-windows-msvc`,
 under `vcvars64`):
@@ -388,6 +411,11 @@ under `vcvars64`):
   F2 fails when run **alone** yet passes inside the full suite, while this one
   passes alone and failed only in the **parallel** suite. Both are unrelated to
   this change.
+- **Catch-up receipt from `97dcb6d`** — that commit gated the MMCSS balance test to
+  Windows but recorded no Windows run of it. Filled in here on `8549d31`:
+  `cargo test -p zoom-desktop --features audio-device --target
+  x86_64-pc-windows-msvc pro_audio_registration_is_balanced` → **1 passed, 0
+  failed, 117 filtered out**, rc 0.
 
 The skipped test is the documented **F2** flake, unchanged by this work: run
 alone on this host it fails only its last assertion (`gap < 60 ms`) at
