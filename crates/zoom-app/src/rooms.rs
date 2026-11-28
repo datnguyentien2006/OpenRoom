@@ -40,7 +40,7 @@ use zoom_domain::entitle::Limits;
 use zoom_domain::participant::{ParticipantId, ParticipantToken, TokenHash};
 use zoom_domain::room::{
     EndReason, HostSeat, MediaState, MuteMode, PasscodeVerified, Removal, Role, Room, RoomError,
-    RoomId, RoomSnapshot, RoomState,
+    RoomId, RoomSnapshot, RoomState, SharePolicy,
 };
 use zoom_domain::user::{DisplayName, PasswordHash, UserId};
 
@@ -112,6 +112,10 @@ pub enum RoomEvent {
         room_id: String,
         participant: ParticipantId,
         room_empty: bool,
+        /// Whether the leaver held the Stage. Read under the same lock as the
+        /// leave, so the fan-out cannot race a concurrent start that moved the
+        /// slot between a caller's own read and the mutation.
+        was_presenter: bool,
     },
     Ended {
         room_id: String,
@@ -144,6 +148,9 @@ pub enum RoomEvent {
     Removed {
         room_id: String,
         participant: ParticipantId,
+        /// Whether the removed participant held the Stage. Read under the same
+        /// lock as the removal for the same reason as [`RoomEvent::Left`].
+        was_presenter: bool,
     },
     /// The host cleared a removal (ADR-0017); the person may join again.
     AllowedBack {
@@ -158,6 +165,28 @@ pub enum RoomEvent {
         room_id: String,
         participant: ParticipantId,
         co_host: bool,
+    },
+    /// A participant started sharing their screen.
+    ShareStarted {
+        room_id: String,
+        participant: ParticipantId,
+        /// Whether this request moved the Stage. `false` for an idempotent
+        /// retry by the presenter already holding the slot, decided under the
+        /// service's lock so the fan-out cannot emit a duplicate
+        /// `presenter_changed`.
+        changed: bool,
+    },
+    /// The presenter's share was stopped, by themselves or a moderator. A
+    /// departure or removal is reported as its own `Left`/`Removed` event; the
+    /// HTTP layer fans the cleared Stage out as `PresenterChanged { None }`.
+    ShareStopped {
+        room_id: String,
+        participant: ParticipantId,
+    },
+    /// A host or co-host narrowed or reopened who may share.
+    SharePolicyChanged {
+        room_id: String,
+        policy: SharePolicy,
     },
 }
 
@@ -317,6 +346,14 @@ struct WireRoom {
     /// store from before the idle rule, which reads as "not empty".
     #[serde(default)]
     empty_since_ms: Option<i64>,
+    /// "all" | "host_only". Default keeps pre-2a stores loadable — a
+    /// store without the field predates screen share and reads as `all`.
+    #[serde(default)]
+    share_policy: String,
+    /// The participant presenting their screen, if any. Default keeps
+    /// pre-2a stores loadable.
+    #[serde(default)]
+    presenter: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -399,6 +436,8 @@ impl WireRoom {
                 EndReason::Idle => "idle".to_string(),
             }),
             empty_since_ms: s.empty_since.map(to_ms),
+            share_policy: s.share_policy.as_str().to_string(),
+            presenter: s.presenter.as_ref().map(|p| p.as_str().to_string()),
         }
     }
 
@@ -510,6 +549,20 @@ impl WireRoom {
                 self.id
             ));
         }
+        let share_policy = match self.share_policy.as_str() {
+            "" | "all" => SharePolicy::All,
+            "host_only" => SharePolicy::HostOnly,
+            other => return Err(format!("room {}: unknown share_policy {other:?}", self.id)),
+        };
+        // A presenter that is no longer seated is not a reason to refuse the
+        // whole store: a crash between the seat removal and the next write
+        // would otherwise keep the room from loading. Heal to "nobody sharing".
+        let mut presenter = self.presenter.map(ParticipantId::new);
+        if let Some(p) = &presenter
+            && !participants.iter().any(|x| &x.id == p)
+        {
+            presenter = None;
+        }
 
         Ok(RoomSnapshot {
             id: RoomId::new(self.id),
@@ -527,6 +580,8 @@ impl WireRoom {
             created_by: self.created_by.map(UserId::new),
             ended_by,
             empty_since: self.empty_since_ms.map(from_ms),
+            share_policy,
+            presenter,
         })
     }
 }
@@ -869,6 +924,9 @@ impl RoomService {
             .participant_by_token(&hash)
             .map(|p| p.id.clone())
             .ok_or(RoomError::NotJoined)?;
+        // Read the Stage *under this lock*, before the leave clears it, so the
+        // caller's fan-out decision is the same state the mutation changed.
+        let was_presenter = room.presenter() == Some(&participant);
         room.leave(&hash, now)?;
         let room_empty = room.participants().is_empty();
         self.persist(&rooms)?;
@@ -876,6 +934,7 @@ impl RoomService {
             room_id: room_id.to_string(),
             participant,
             room_empty,
+            was_presenter,
         })
     }
 
@@ -995,11 +1054,15 @@ impl RoomService {
         let Some(room) = rooms.get_mut(room_id) else {
             return Err(RoomServiceError::NoSuchRoom);
         };
+        // The Stage read and the removal happen under one lock; a pre-read by
+        // the caller would race a concurrent start.
+        let was_presenter = room.presenter() == Some(target);
         room.remove(&hash, target)?;
         self.persist(&rooms)?;
         Ok(RoomEvent::Removed {
             room_id: room_id.to_string(),
             participant: target.clone(),
+            was_presenter,
         })
     }
 
@@ -1060,6 +1123,71 @@ impl RoomService {
             room_id: room_id.to_string(),
             participant: target.clone(),
             co_host,
+        })
+    }
+
+    // -- screen share -------------------------------------------------
+
+    pub fn start_share(
+        &self,
+        room_id: &str,
+        by: &ParticipantToken,
+    ) -> Result<RoomEvent, RoomServiceError> {
+        let hash = by.hash();
+        let mut rooms = self.rooms.lock().unwrap();
+        let Some(room) = rooms.get_mut(room_id) else {
+            return Err(RoomServiceError::NoSuchRoom);
+        };
+        // Whether the slot was free *inside* the lock decides the fan-out: a
+        // retried start (the presenter already holding it) is not news.
+        let changed = room.presenter().is_none();
+        let participant = room.start_share(&hash)?;
+        self.persist(&rooms)?;
+        Ok(RoomEvent::ShareStarted {
+            room_id: room_id.to_string(),
+            participant,
+            changed,
+        })
+    }
+
+    /// End a share. The presenter may stop their own; a host any; a co-host a
+    /// guest's only. The permission is the domain's.
+    pub fn stop_share(
+        &self,
+        room_id: &str,
+        by: &ParticipantToken,
+        target: &ParticipantId,
+    ) -> Result<RoomEvent, RoomServiceError> {
+        let hash = by.hash();
+        let mut rooms = self.rooms.lock().unwrap();
+        let Some(room) = rooms.get_mut(room_id) else {
+            return Err(RoomServiceError::NoSuchRoom);
+        };
+        room.stop_share(&hash, target)?;
+        self.persist(&rooms)?;
+        Ok(RoomEvent::ShareStopped {
+            room_id: room_id.to_string(),
+            participant: target.clone(),
+        })
+    }
+
+    /// Narrow or reopen who may share. Host or co-host only.
+    pub fn set_share_policy(
+        &self,
+        room_id: &str,
+        by: &ParticipantToken,
+        policy: SharePolicy,
+    ) -> Result<RoomEvent, RoomServiceError> {
+        let hash = by.hash();
+        let mut rooms = self.rooms.lock().unwrap();
+        let Some(room) = rooms.get_mut(room_id) else {
+            return Err(RoomServiceError::NoSuchRoom);
+        };
+        room.set_share_policy(&hash, policy)?;
+        self.persist(&rooms)?;
+        Ok(RoomEvent::SharePolicyChanged {
+            room_id: room_id.to_string(),
+            policy,
         })
     }
 
@@ -1155,6 +1283,14 @@ impl RoomService {
     /// The room's host-mute policy (ADR-0018). `None` = room unknown.
     pub fn mute_mode(&self, room_id: &str) -> Option<MuteMode> {
         self.rooms.lock().unwrap().get(room_id).map(Room::mute_mode)
+    }
+
+    /// The room's screen-share policy and current presenter. `None` =
+    /// room unknown.
+    pub fn share_state(&self, room_id: &str) -> Option<(SharePolicy, Option<ParticipantId>)> {
+        let rooms = self.rooms.lock().unwrap();
+        let room = rooms.get(room_id)?;
+        Some((room.share_policy(), room.presenter().cloned()))
     }
 
     /// When the room was opened. The shell's meeting clock counts from this,
@@ -2390,9 +2526,163 @@ mod tests {
             s.remove(id, &guest_token, &room.participant_id).unwrap(),
             RoomEvent::Removed {
                 room_id: id.to_string(),
-                participant: room.participant_id.clone()
+                participant: room.participant_id.clone(),
+                was_presenter: false,
             }
         );
         assert_eq!(s.roster(id).unwrap().1.len(), 1);
+    }
+
+    // -- screen share -------------------------------------------------
+
+    #[test]
+    fn starting_stopping_and_restricting_a_share_produce_events() {
+        let (s, room, guest, guest_token) = room_with_party();
+        let id = room.room_id.as_str().to_string();
+
+        assert_eq!(
+            s.start_share(&id, &guest_token).unwrap(),
+            RoomEvent::ShareStarted {
+                room_id: id.clone(),
+                participant: guest.clone(),
+                changed: true,
+            }
+        );
+        assert_eq!(
+            s.share_state(&id),
+            Some((SharePolicy::All, Some(guest.clone())))
+        );
+
+        assert_eq!(
+            s.set_share_policy(&id, &room.token, SharePolicy::HostOnly)
+                .unwrap(),
+            RoomEvent::SharePolicyChanged {
+                room_id: id.clone(),
+                policy: SharePolicy::HostOnly,
+            }
+        );
+
+        assert_eq!(
+            s.stop_share(&id, &guest_token, &guest).unwrap(),
+            RoomEvent::ShareStopped {
+                room_id: id.clone(),
+                participant: guest.clone(),
+            }
+        );
+        assert_eq!(s.share_state(&id), Some((SharePolicy::HostOnly, None)));
+    }
+
+    #[test]
+    fn a_stage_change_is_reported_only_when_it_happens() {
+        let (s, room, _guest, guest_token) = room_with_party();
+        let id = room.room_id.as_str().to_string();
+
+        // The first claim moves the Stage; the retry does not.
+        assert!(matches!(
+            s.start_share(&id, &guest_token).unwrap(),
+            RoomEvent::ShareStarted { changed: true, .. }
+        ));
+        assert!(matches!(
+            s.start_share(&id, &guest_token).unwrap(),
+            RoomEvent::ShareStarted { changed: false, .. }
+        ));
+
+        // The presenter leaving says so in the leave event itself — the flag a
+        // caller's fan-out reads, rather than a second lock that could race.
+        match s.leave(&id, &guest_token, t(2)).unwrap() {
+            RoomEvent::Left { was_presenter, .. } => assert!(was_presenter),
+            other => panic!("wrong event: {other:?}"),
+        }
+
+        // A seat leaving without the Stage is not a stage change.
+        let (_guest2, guest2_token) = join(&s, &id, "guest2", None, 3);
+        match s.leave(&id, &guest2_token, t(4)).unwrap() {
+            RoomEvent::Left { was_presenter, .. } => assert!(!was_presenter),
+            other => panic!("wrong event: {other:?}"),
+        }
+
+        // The same flag rides the removal event.
+        let (guest3, guest3_token) = join(&s, &id, "guest3", None, 5);
+        s.start_share(&id, &guest3_token).unwrap();
+        match s.remove(&id, &room.token, &guest3).unwrap() {
+            RoomEvent::Removed { was_presenter, .. } => assert!(was_presenter),
+            other => panic!("wrong event: {other:?}"),
+        }
+        let (guest4, _guest4_token) = join(&s, &id, "guest4", None, 6);
+        match s.remove(&id, &room.token, &guest4).unwrap() {
+            RoomEvent::Removed { was_presenter, .. } => assert!(!was_presenter),
+            other => panic!("wrong event: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_second_presenter_is_refused_with_the_holders_name() {
+        let (s, room, _guest, guest_token) = room_with_party();
+        let id = room.room_id.as_str();
+        // The host shares; the guest may not preempt them.
+        s.start_share(id, &room.token).unwrap();
+        let err = s.start_share(id, &guest_token).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                RoomServiceError::Domain(RoomError::PresenterBusy { ref name }) if name == "host"
+            ),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn a_guest_cannot_change_policy_or_stop_another_presenter() {
+        let (s, room, _guest, guest_token) = room_with_party();
+        let id = room.room_id.as_str();
+        assert!(matches!(
+            s.set_share_policy(id, &guest_token, SharePolicy::HostOnly),
+            Err(RoomServiceError::Domain(RoomError::NotPermitted {
+                action: "change share policy"
+            }))
+        ));
+        // The host is presenting; the guest may not stop the host.
+        s.start_share(id, &room.token).unwrap();
+        assert!(matches!(
+            s.stop_share(id, &guest_token, &room.participant_id),
+            Err(RoomServiceError::Domain(RoomError::NotPermitted {
+                action: "stop screen share"
+            }))
+        ));
+    }
+
+    #[test]
+    fn share_policy_and_presenter_survive_a_restart() {
+        let (store, path) = temp_store("share");
+        let svc1 = RoomService::with_store(Arc::new(store)).unwrap();
+        let room = create(
+            &svc1,
+            Some("host"),
+            None,
+            &limits(10, 10),
+            MuteMode::Strict,
+            0,
+        );
+        let id = room.room_id.as_str().to_string();
+        let (_guest, guest_token) = join(&svc1, &id, "guest", None, 1);
+        // Host shares, then narrows the room.
+        svc1.start_share(&id, &room.token).unwrap();
+        svc1.set_share_policy(&id, &room.token, SharePolicy::HostOnly)
+            .unwrap();
+        drop(svc1);
+
+        let svc2 = RoomService::with_store(Arc::new(JsonRoomStore::new(&path))).unwrap();
+        assert_eq!(
+            svc2.share_state(&id),
+            Some((SharePolicy::HostOnly, Some(room.participant_id.clone())))
+        );
+        // The guest is still blocked by the reloaded policy.
+        assert!(matches!(
+            svc2.start_share(&id, &guest_token),
+            Err(RoomServiceError::Domain(RoomError::NotPermitted {
+                action: "share screen"
+            }))
+        ));
+        let _ = std::fs::remove_file(path);
     }
 }

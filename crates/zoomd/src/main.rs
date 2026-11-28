@@ -380,6 +380,7 @@ async fn serve(cfg: FileConfig) -> Result<(), String> {
         entitle: Arc::new(entitle),
         rooms: Arc::new(rooms),
         hub: Hub::new(),
+        stage_order: std::sync::Mutex::new(()),
         media,
         web_dir,
         media_advertise: cfg.http.advertise.clone(),

@@ -27,7 +27,7 @@ use std::time::Duration;
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use zoom_proto::api::{CreateRoom, Issued, JoinRoom, Mode, Roster};
+use zoom_proto::api::{CreateRoom, Issued, JoinRoom, Mode, Roster, VideoKind};
 
 use crate::join::JoinFailure;
 use crate::secret::Secret;
@@ -450,12 +450,19 @@ impl<T: Transport> Api<T> {
     /// its m-lines; the SFU answers in that order, which is how a mid becomes a
     /// person. A publisher passes `None`. The server refuses a list it cannot
     /// serve exactly, so a stale roster fails loudly instead of crossing streams.
+    ///
+    /// `video_kinds` is one tag per `m=video` section of `sdp`, in the offer's
+    /// own order: `camera` for the shipped one-line offer, `screen` for the
+    /// extra section a screen share will add. The shipped clients send
+    /// camera-only; an empty slice is written as an absent field, the shape that
+    /// predates screen share. The SFU does not consume the tag yet.
     pub fn offer(
         &self,
         room_id: &str,
         kind: OfferKind,
         sdp: &serde_json::Value,
         wanted: Option<&[String]>,
+        video_kinds: &[VideoKind],
         token: &Secret,
     ) -> Result<serde_json::Value, ApiError> {
         // The one place a `Secret` is read out for the wire. Everything this
@@ -465,6 +472,7 @@ impl<T: Transport> Api<T> {
             kind: kind.as_str().to_string(),
             sdp: sdp.clone(),
             wanted: wanted.map(<[String]>::to_vec),
+            video_kinds: video_kinds.to_vec(),
         })
         .map_err(|e| ApiError::Decode(format!("cannot encode the offer: {e}")))?;
 
@@ -601,6 +609,12 @@ mod tests {
             "sdp": "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\n",
         });
         let wanted = vec!["p-one".to_string(), "p-two".to_string()];
+        let kinds = [
+            VideoKind::Camera,
+            VideoKind::Screen,
+            VideoKind::Camera,
+            VideoKind::Screen,
+        ];
 
         let returned = api
             .offer(
@@ -608,6 +622,7 @@ mod tests {
                 OfferKind::Sub,
                 &sdp,
                 Some(&wanted),
+                &kinds,
                 &Secret::new("tok_live_9f3a"),
             )
             .unwrap();
@@ -624,6 +639,12 @@ mod tests {
         // Positional, not a set: the order is what maps an answer's m-lines
         // back onto people.
         assert_eq!(sent["wanted"], serde_json::json!(["p-one", "p-two"]));
+        // The camera/screen tag rides the same order as the m-lines, so the SFU
+        // can bind a route without counting mids.
+        assert_eq!(
+            sent["video_kinds"],
+            serde_json::json!(["camera", "screen", "camera", "screen"])
+        );
     }
 
     #[test]
@@ -636,6 +657,7 @@ mod tests {
             OfferKind::Pub,
             &sdp,
             None,
+            &[VideoKind::Camera],
             &Secret::new("tok_live_9f3a"),
         )
         .unwrap();
@@ -646,6 +668,7 @@ mod tests {
         // Omitted rather than null: an absent field is what older servers and
         // the browser client already send.
         assert!(sent.get("wanted").is_none(), "{sent}");
+        assert_eq!(sent["video_kinds"], serde_json::json!(["camera"]));
     }
 
     #[test]

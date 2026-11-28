@@ -25,7 +25,7 @@ use str0m::media::{Direction, MediaKind, MediaTime, Mid, Rid, Simulcast, Simulca
 use str0m::net::{Protocol, Receive};
 use str0m::{Candidate, Event as RtcEvent, Input, Output, Rtc};
 
-use zoom_client_media::session::{Event, Kind, SessionError, Signaller, Subscriber};
+use zoom_client_media::session::{Event, Kind, SessionError, Signaller, Subscriber, VideoKind};
 use zoom_client_media::synthetic::SyntheticSource;
 use zoom_client_media::{
     audio, audio::AudioDecoder, audio::OpusPure, audio::Pcm, decode::DecodePath, decode::OpenH264,
@@ -293,6 +293,7 @@ impl Signaller for Direct {
         &self,
         sdp: serde_json::Value,
         wanted: &[String],
+        _video_kinds: &[VideoKind],
     ) -> Result<serde_json::Value, String> {
         let offer: SdpOffer = serde_json::from_value(sdp).map_err(|e| e.to_string())?;
         let answer =
@@ -645,6 +646,7 @@ impl Signaller for Unused {
         &self,
         _sdp: serde_json::Value,
         _wanted: &[String],
+        _video_kinds: &[VideoKind],
     ) -> Result<serde_json::Value, String> {
         panic!("the signaller must not be reached");
     }

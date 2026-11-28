@@ -740,3 +740,33 @@ blocked on a code defect here; the ear re-test is the acceptance on top of the
 measured sum. The one in-repo framing lever (10 ms Opus) was measured in L2c and
 **rejected for the default** — it makes Chrome buffer 150–250 ms (see L2c below).
 
+## Screen share — the server-side control plane (2026-11-28)
+
+Track 2's screen share is split in two: a **control plane** (who may share, who
+is sharing, and how every client learns it) and the **media plane** (capture,
+encode, the Stage UI, SFU routing). Only the control plane is done here. There is
+**no capture, no screen track and no Stage** in either client yet.
+
+| # | Item | Status | Evidence |
+|---|---|---|---|
+| SH1 | Screens are a single-presenter slot with a room policy | done | `zoom-domain/src/room.rs`: `share_policy`, `presenter`, `may_share`, `start_share`, `stop_share`, `set_share_policy`, `clear_presenter_if_gone`, and `RoomError::PresenterBusy { name }`; `Room::restore` heals a presenter who is no longer seated. Tests `zoom-domain::room::tests::{the_default_policy_lets_everyone_share_and_the_slot_is_single (L2063), a_host_only_policy_blocks_guests_but_not_the_host_or_a_cohost (L2097), changing_the_policy_is_host_or_cohost_only (L2123), narrowing_the_policy_does_not_evict_the_presenter (L2138), stopping_someone_elses_share_follows_the_moderation_matrix (L2164), leaving_removing_or_ending_the_room_clears_the_presenter (L2199), share_state_round_trips_through_the_snapshot_and_heals_a_stale_presenter (L2220), a_presenter_keeps_the_slot_when_retrying_after_the_policy_narrows (L2150)}` |
+| SH2 | The room service surfaces it as events | done | `zoom-app/src/rooms.rs`: `start_share` (L1131), `stop_share` (L1155), `set_share_policy` (L1175), `share_state` (L1290); `RoomEvent::{ShareStarted, ShareStopped, SharePolicyChanged}` (L170–187). `ShareStarted::changed` and `Left`/`Removed`'s `was_presenter` are decided inside the service's lock, so the HTTP/WS fan-out cannot race a concurrent start into a missed or duplicate `PresenterChanged`. Tests `zoom-app::rooms::tests::{starting_stopping_and_restricting_a_share_produce_events (L2539), a_stage_change_is_reported_only_when_it_happens (L2576), a_second_presenter_is_refused_with_the_holders_name (L2619), a_guest_cannot_change_policy_or_stop_another_presenter (L2635), share_policy_and_presenter_survive_a_restart (L2655)}` |
+| SH3 | HTTP endpoints and WebSocket fan-out | done | `zoom-http/src/api.rs`: `POST /api/rooms/{id}/share`, `/stop-share`, `/share-policy`, and `share_policy`/`presenter_id` on `GET .../state`; `PresenterBusy` maps to 409. `zoom-http/src/ws.rs`: both fields on `joined`, and a cleared presenter fanned out when a presenter leaves or is removed. Wire types `ServerMsg::{PresenterChanged, SharePolicyChanged}` and `RoomStateDto::{share_policy, presenter_id}` in `zoom-proto`. A transition and its `PresenterChanged` fan-out are serialised under one `App::stage_order` gate, so the four stage-changing paths (start, stop, remove, socket leave) cannot mutate and then broadcast in the opposite order and deliver an older frame last. Test `zoom-http::smoke::screen_share_is_enforced_over_http_and_fans_out` (smoke.rs) drives start → conflict (409, names the holder) → a retried start (idempotent, no duplicate frame) → policy change → stop → refusal (403) → a stale `stop-share` target (404, whether or not another participant is presenting) over real HTTP and a real WebSocket. Also `a_departing_presenter_clears_the_stage_for_the_room` and `removing_the_presenter_clears_the_stage_but_removing_a_guest_does_not` (a non-presenter's removal must not clear the stage) |
+| SH4 | The SDP offer carries a camera/screen tag | done (wire only) | `OfferBody::video_kinds` in `zoom-proto/src/api.rs`; the `Signaller::offer` seam extended through `zoom-client-media/src/session.rs`, `zoom-client-core/src/http.rs` and `zoom-desktop/src/media.rs`. **The SFU does not read the tag yet** — the shipped clients send camera-only, and routing a `Screen` m-line is the media-plane change below |
+| SH5 | The wire contract is pinned by name | done | `zoom-proto/tests/wire_shape.rs`: `RoomStateDto`'s `share_policy`/`presenter_id` serialise by name, and an old `RoomStateDto` body (no fields) parses to the defaults (`share_policy: all`, no presenter); `joined`'s new fields are asserted and an old `joined` frame (no fields) parses to the defaults; `OfferBody::video_kinds` serialises as `["camera","screen"]` and is omitted when empty |
+
+**Verified this pass.** `cargo fmt --all -- --check` → rc 0; `cargo clippy
+--workspace --all-targets -- -D warnings` → rc 0; `cargo test --workspace` green
+in **both** deployment modes (`ZR_AUTH_MODE=anonymous` and `accounts`): **613
+passed / 0 failed** each, including the new domain, app, proto and HTTP tests.
+
+- **Unverified / Mock:** the `video_kinds` seam (SH4) is wire-only. No screen
+  m-line is produced, encoded, forwarded or rendered, so no media-plane result
+  was measured; the field is carried through the offer and ignored by the SFU.
+
+**Not done — the media plane.** No screen capture (`getDisplayMedia` in `web/`,
+a WGC/DXGI backend in `zoom-desktop`), no second encoded track, no SFU route from
+a `Screen`-tagged m-line, and no Stage UI. The "crisp text + smooth motion" bar in
+[`feature-roadmap.md`](feature-roadmap.md) is therefore **not yet measurable** —
+nothing is captured or forwarded.
+

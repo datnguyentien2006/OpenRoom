@@ -68,6 +68,16 @@ pub enum ServerMsg {
         /// Unix seconds when the plan ends the meeting, or `None` when it has
         /// no duration limit.
         ends_at: Option<u64>,
+        /// "all" | "host_only" — who may screen-share here. Optional on
+        /// the way in so a frame from a server that predates the field parses;
+        /// a missing value reads as the product default, `all` (via
+        /// `default_share_policy`, not `String::default()`).
+        #[serde(default = "default_share_policy")]
+        share_policy: String,
+        /// The participant currently sharing their screen, if any. A
+        /// client that joins mid-share needs it to build the Stage at once.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        presenter_id: Option<String>,
     },
     PeerJoined {
         entry: RosterEntry,
@@ -87,6 +97,19 @@ pub enum ServerMsg {
     /// Host or co-host locked/unlocked the room.
     RoomLocked {
         locked: bool,
+    },
+    /// The active screen presenter changed: `Some(id)` when someone
+    /// started, `None` when the share ended (the presenter stopped, left or was
+    /// removed). Every client re-evaluates its Stage and its screen-track
+    /// subscription on this single event. A room that ends sends `RoomEnded`
+    /// instead, not this.
+    PresenterChanged {
+        #[serde(default)]
+        presenter_id: Option<String>,
+    },
+    /// The room's screen-share policy changed: "all" | "host_only".
+    SharePolicyChanged {
+        policy: String,
     },
     /// The room's roster after a role change (host transfer, co-host
     /// appointment). A snapshot, not a delta: whatever the last one says is
@@ -111,4 +134,12 @@ pub enum ServerMsg {
         message: String,
     },
     Pong,
+}
+
+/// The product default for `Joined::share_policy` when the field is absent (a
+/// frame from a server that predates screen share). `String::default()` would
+/// be the empty string, which is not a policy; the default is the one the
+/// creation path uses.
+fn default_share_policy() -> String {
+    "all".to_string()
 }

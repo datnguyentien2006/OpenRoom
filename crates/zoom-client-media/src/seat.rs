@@ -529,6 +529,8 @@ mod tests {
             started_at: 0,
             server_now: 0,
             ends_at: None,
+            share_policy: "all".into(),
+            presenter_id: None,
         });
         assert_eq!(mic.mode(), Some(MicMode::Strict));
         assert!(mic.host_muted(), "the host mute from `you` was dropped");
@@ -545,6 +547,8 @@ mod tests {
             started_at: 0,
             server_now: 0,
             ends_at: None,
+            share_policy: "all".into(),
+            presenter_id: None,
         });
         // The participant must never be trapped by a word this client cannot
         // read: an unknown mode is the room's default, allow.
@@ -562,6 +566,8 @@ mod tests {
             started_at: 0,
             server_now: 0,
             ends_at: None,
+            share_policy: "all".into(),
+            presenter_id: None,
         });
         // Someone else's mic being forced down is not ours.
         mic.on_msg(&ServerMsg::MediaState {
@@ -600,6 +606,8 @@ mod tests {
             started_at: 0,
             server_now: 0,
             ends_at: None,
+            share_policy: "all".into(),
+            presenter_id: None,
         });
         // A role change later, with our entry now host-muted.
         mic.on_msg(&ServerMsg::Roster {
@@ -629,6 +637,8 @@ mod tests {
             started_at: 0,
             server_now: 0,
             ends_at: None,
+            share_policy: "all".into(),
+            presenter_id: None,
         });
         // A later state message is followed too, so a camera the host sees as off
         // is what the next mic report echoes.

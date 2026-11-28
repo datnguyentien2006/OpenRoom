@@ -90,10 +90,15 @@ browser gate):
   positionally, so the server refuses any list it cannot serve exactly rather
   than trimming it — one dropped entry would silently shift every later
   participant onto the wrong tile. Without `wanted` (the browser client) the
-  server uses every other member in roster order, as before.
+  server uses every other member in roster order, as before. An offer may also
+  carry `video_kinds`: the kind of each `m=video` section (camera or screen), in
+  the offer's own order. The shipped clients send camera-only, so the field is
+  the wire slot a screen m-line will occupy; the media plane does not read it
+  yet.
 - **WebSocket** for presence: `joined`, `peer_joined`, `peer_left`,
-  `media_state`, `room_ended`, `error`, `pong`. The passcode rides the query
-  string because a browser socket cannot carry headers, and a failed join never
+  `media_state`, `room_ended`, `error`, `pong`, plus `presenter_changed` and
+  `share_policy_changed` for the Stage. The passcode rides the query string
+  because a browser socket cannot carry headers, and a failed join never
   upgrades.
 
 Unknown fields are skipped and unknown message types produce a decode error the
@@ -326,3 +331,17 @@ The HTTP surface (`/lock`, `/mute`, `/release`, `/remove`, `/host`, `/co-host`,
 `not permitted: <action>`; the integration test drives each allowed and each
 forbidden case through real HTTP and a real WebSocket, including the removed
 member's socket closing.
+
+**Screen share is one slot and one policy.** At most one participant presents
+at a time: a second start is refused with the holder's name
+(`RoomError::PresenterBusy { name }`), and the slot is a domain rule, so
+`leave`, `remove` and `end` all clear it and no Stage outlives its presenter.
+Who may open it is a room policy — `all` by default, `host_only` when the host
+or a co-host narrows it (they keep the right themselves, mirroring
+lock/unlock), and a moderator may stop another's share through the same
+moderation matrix. The HTTP surface (`/share`, `/stop-share`, `/share-policy`)
+delegates; a change fans out as `presenter_changed` / `share_policy_changed` and
+rides `joined` for a client that arrives mid-share. The presenter transition and
+its fan-out are serialised under a single gate, so a concurrent start, stop,
+removal or socket leave reaches every client in the order it was applied rather
+than letting an older `presenter_changed` land last.

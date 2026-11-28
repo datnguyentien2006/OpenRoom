@@ -22,7 +22,7 @@ use zoom_client_media::audio::{
 use zoom_client_media::mic::MicPolicy;
 use zoom_client_media::publish::Sender;
 use zoom_client_media::send::SendPath;
-use zoom_client_media::session::{Event, Kind, Signaller, Subscriber};
+use zoom_client_media::session::{Event, Kind, Signaller, Subscriber, VideoKind};
 use zoom_client_media::synthetic_send::{Paced, ToneCapture};
 use zoom_media::sfu::SdpOffer;
 use zoom_media::{Config, MediaHandle, Role};
@@ -62,6 +62,7 @@ impl Signaller for Direct {
         &self,
         sdp: serde_json::Value,
         wanted: &[String],
+        _video_kinds: &[VideoKind],
     ) -> Result<serde_json::Value, String> {
         let offer: SdpOffer = serde_json::from_value(sdp).map_err(|e| e.to_string())?;
         let wanted = if self.role == Role::Sub {

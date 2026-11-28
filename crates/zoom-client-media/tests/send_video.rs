@@ -26,7 +26,7 @@ use zoom_client_media::capture::Capture;
 use zoom_client_media::decode::{OpenH264, VideoDecoder};
 use zoom_client_media::frame::YuvFrame;
 use zoom_client_media::publish::Sender;
-use zoom_client_media::session::{Event, Kind, Signaller, Subscriber};
+use zoom_client_media::session::{Event, Kind, Signaller, Subscriber, VideoKind};
 use zoom_client_media::simulcast::{KeyframeDebounce, Simulcast, VideoConfig};
 use zoom_client_media::synthetic_send::CounterSource;
 use zoom_media::sfu::{Layer as SfuLayer, SdpOffer};
@@ -66,6 +66,7 @@ impl Signaller for Direct {
         &self,
         sdp: serde_json::Value,
         wanted: &[String],
+        _video_kinds: &[VideoKind],
     ) -> Result<serde_json::Value, String> {
         let offer: SdpOffer = serde_json::from_value(sdp).map_err(|e| e.to_string())?;
         let wanted = if self.role == Role::Sub {
