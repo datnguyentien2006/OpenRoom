@@ -182,13 +182,11 @@ pub enum Fit {
 }
 
 impl Fit {
-    /// The next fit in the Stage's cycle: fill, fit, then 1:1.
-    pub fn cycle(self) -> Self {
-        match self {
-            Self::Cover => Self::Contain,
-            Self::Contain => Self::Native1to1,
-            Self::Native1to1 => Self::Cover,
-        }
+    /// One source pixel per device pixel, centred: the Stage's 1:1 mode is the
+    /// only fit that pans, because it is the only one that can be larger than
+    /// its cell in source pixels.
+    pub fn pans(self) -> bool {
+        self == Self::Native1to1
     }
 }
 
@@ -761,11 +759,11 @@ mod tests {
     }
 
     #[test]
-    fn the_fit_cycle_wraps_fill_fit_actual_size() {
+    fn only_the_native_fit_pans() {
         assert_eq!(Fit::default(), Fit::Cover);
-        assert_eq!(Fit::Cover.cycle(), Fit::Contain);
-        assert_eq!(Fit::Contain.cycle(), Fit::Native1to1);
-        assert_eq!(Fit::Native1to1.cycle(), Fit::Cover);
+        assert!(!Fit::Cover.pans());
+        assert!(!Fit::Contain.pans());
+        assert!(Fit::Native1to1.pans());
     }
 
     #[test]

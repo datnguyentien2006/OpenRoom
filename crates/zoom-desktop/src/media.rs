@@ -1015,20 +1015,24 @@ pub struct CameraReply {
 }
 
 impl CameraReply {
-    /// Whether the camera is asked to be on. `Off` is the only state that means
-    /// the device is released; every other state (opening, running, a loss, a
-    /// retry) means the participant's switch is on and the dock's control should
-    /// offer to turn it *off*. The dock draws its label from this, so the button
-    /// and the supervisor cannot disagree about which way the switch is.
+    /// Whether the camera is asked to be on. `Off` and `Paused` are the states
+    /// where no device is held, so the dock's control offers to turn it on;
+    /// every other state (opening, running, a loss, a retry) means the
+    /// participant's switch is on and the control should offer to turn it off.
+    /// A paused camera is released like an off one, so pressing the control is
+    /// also the way to spend a fresh attempt budget.
     pub fn is_on(&self) -> bool {
-        !matches!(self.state, CameraState::Off)
+        !matches!(self.state, CameraState::Off | CameraState::Paused)
     }
 
-    /// Whether the camera is up but not producing — `Lost`/`Retrying` — so the
-    /// header can say a device is being recovered rather than silently showing a
-    /// stale "on".
+    /// Whether the camera is up but not producing — `Lost`/`Retrying`/`Paused` —
+    /// so the header can say a device is being recovered or has given up rather
+    /// than silently showing a stale "on".
     pub fn is_recovering(&self) -> bool {
-        matches!(self.state, CameraState::Lost | CameraState::Retrying)
+        matches!(
+            self.state,
+            CameraState::Lost | CameraState::Retrying | CameraState::Paused
+        )
     }
 }
 
@@ -1708,6 +1712,14 @@ fn run_inner(
                 if stage_slot != last_stage_slot {
                     last_stage_slot = stage_slot;
                     apply_priorities(&mut pipeline, publishers.len(), stage_slot);
+                    // A screen route the SFU is holding behind its first-keyframe
+                    // gate sends no frames and no sequence hole, so the decode
+                    // path never notices and never asks. Ask once when the Stage
+                    // resolves — which is also the late-join case, where the
+                    // presenter is already set when this client connects.
+                    if let Some(slot) = stage_slot {
+                        pipeline.request_keyframe(slot);
+                    }
                 }
                 last_share = state.clone();
                 share_seen = true;

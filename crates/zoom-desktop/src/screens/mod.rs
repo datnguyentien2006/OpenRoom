@@ -216,11 +216,19 @@ pub struct Live {
     pub layout: crate::media::Layout,
     /// The room's presenter and share policy, from the seat's socket.
     pub share: crate::media::ShareState,
-    /// How the Stage fits the presenter's screen into its cell.
+    /// How the Stage fits the presenter's screen into its cell. A shared screen
+    /// opens in [`Fit::Contain`], not the grid's `Cover`: the whole picture is
+    /// what a viewer is there to read, and a cropped one cuts the top line of
+    /// the window in half.
     pub fit: crate::tile::Fit,
     /// The 1:1 pan offset, in source pixels; positive reveals the right/bottom.
     pub pan: [f32; 2],
 }
+
+/// A share opens whole, not cropped: the Stage's first fit is `Contain`, the
+/// opposite of the grid tile's `Cover`. Naming it makes the intent testable and
+/// keeps the default from drifting back to a crop.
+pub const STAGE_FIT: crate::tile::Fit = crate::tile::Fit::Contain;
 
 impl Live {
     /// A live session with no layout, presenter or fit yet: the media thread's
@@ -232,7 +240,7 @@ impl Live {
             frames,
             layout: crate::media::Layout::default(),
             share: crate::media::ShareState::default(),
-            fit: crate::tile::Fit::default(),
+            fit: STAGE_FIT,
             pan: [0.0, 0.0],
         }
     }

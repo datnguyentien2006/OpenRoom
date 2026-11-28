@@ -2,8 +2,9 @@
 //! policy around which device to open.
 //!
 //! This is the device half of the meeting's lifecycle, and it is deliberately
-//! thin. The state machine (`Running -> Lost -> Retrying -> Running`), the
-//! release-on-off, and the bounded shutdown all live in
+//! thin. The state machine (`Running -> Lost -> Retrying -> Running`, or
+//! `Paused` once the retry budget is spent), the release-on-off, and the
+//! bounded shutdown all live in
 //! `zoom_client_media::camera_supervisor`; this module only chooses *which*
 //! device the supervisor opens and holds the meeting's one handle to it:
 //!
@@ -335,6 +336,7 @@ mod tests {
             poll: Duration::from_millis(1),
             backoff_base: Duration::from_millis(5),
             backoff_max: Duration::from_millis(20),
+            max_attempts: 5,
             shutdown_timeout: Duration::from_millis(200),
         }
     }

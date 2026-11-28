@@ -72,6 +72,63 @@ const REORDER_HOLD_MS: u64 = 40;
 /// an unbounded jitter buffer, one stage earlier.
 const MAX_REORDER_PENDING: usize = 32;
 
+/// How many video access units one slot may hand the decoder in a single
+/// [`Pipeline::step`]. A software decoder on a 1080p screen cannot take a whole
+/// backlog in one step, and a backlog that is decoded every step never shrinks —
+/// the live "screen share is laggy" symptom. One unit per slot per step keeps the
+/// picture advancing and drops the rest of the batch; a drop asks for a keyframe
+/// so the decoder resumes on a chain it still has.
+const MAX_VIDEO_UNITS_PER_STEP: u32 = 1;
+
+/// The shortest gap between two keyframe requests this pipeline makes for one
+/// slot. The session throttles its own loss-driven requests at the same 300 ms;
+/// the pipeline must not ask a publisher faster than the session would, or a
+/// decoder that stays behind turns every trimmed step into a PLI.
+const RESYNC_INTERVAL: Duration = Duration::from_millis(300);
+
+/// One slot's per-step video budget. Reset at the top of every `step`, so the
+/// cap bounds work per step rather than per stream lifetime.
+#[derive(Clone, Copy, Debug, Default)]
+struct StepBudget {
+    seen: u32,
+}
+
+impl StepBudget {
+    fn reset(&mut self) {
+        self.seen = 0;
+    }
+
+    /// Count a unit and say whether it fits. `false` means drop it and resync on
+    /// a keyframe.
+    fn admit(&mut self) -> bool {
+        self.seen += 1;
+        self.seen <= MAX_VIDEO_UNITS_PER_STEP
+    }
+}
+
+/// The slots with a pending resync whose throttle window has expired, each
+/// re-armed for another [`RESYNC_INTERVAL`]. Split out of [`Pipeline::step`] so
+/// the rate cap is a value that can be tested without a live session: a slot is
+/// asked at most once per interval however many steps land inside it, and a
+/// slot with nothing pending is never asked.
+fn due_resyncs(wanted: &[bool], due: &mut [Option<Instant>], now: Instant) -> Vec<usize> {
+    let mut out = Vec::new();
+    for slot in 0..wanted.len() {
+        if !wanted[slot] {
+            continue;
+        }
+        let ready = match due[slot] {
+            None => true,
+            Some(t) => now >= t,
+        };
+        if ready {
+            due[slot] = Some(now + RESYNC_INTERVAL);
+            out.push(slot);
+        }
+    }
+    out
+}
+
 /// A packet waiting for an earlier one. Encoded, with its own arrival instant so
 /// the jitter and drift estimates still measure the wire rather than the hold.
 struct Pending {
@@ -307,6 +364,15 @@ pub struct Pipeline {
     /// "Record everything" (spec 2.3): the per-stage taps, or `None` when
     /// `ZR_RECORD` is unset. Off costs one `Option` check per tap site.
     recorder: Option<Recorder>,
+    /// Per-slot video budget for the current [`step`](Self::step).
+    video_seen: Vec<StepBudget>,
+    /// Slots whose chain a trimmed backlog broke and that still need a fresh
+    /// keyframe. A persistent flag rather than a per-step list: the request is
+    /// throttled, so a step that lands inside the throttle window must not
+    /// forget the need — the decoder would stay broken with nothing asking.
+    resync_wanted: Vec<bool>,
+    /// When each slot may next be asked for a keyframe (see [`RESYNC_INTERVAL`]).
+    resync_due: Vec<Option<Instant>>,
     connected: bool,
 }
 
@@ -349,6 +415,9 @@ impl Pipeline {
             pull_buf: vec![0.0; block_frames],
             jitter_cfg: JitterConfig::lan(),
             recorder: None,
+            video_seen: vec![StepBudget::default(); n],
+            resync_wanted: vec![false; n],
+            resync_due: vec![None; n],
             connected: false,
         })
     }
@@ -407,6 +476,18 @@ impl Pipeline {
         }
     }
 
+    /// Ask the publisher of `slot` for a keyframe now.
+    ///
+    /// The Stage needs this: a screen route the SFU is holding behind its
+    /// first-keyframe gate produces no frames and no sequence hole, so the
+    /// decode path never notices the stream is missing and never asks. One
+    /// request when the Stage resolves — including on a late join, where the
+    /// presenter is already set when this client connects — is what gets the
+    /// screen moving.
+    pub fn request_keyframe(&mut self, slot: usize) {
+        let _ = self.subscriber.request_keyframe(slot);
+    }
+
     /// Move this participant's level, or mute it with `0.0`.
     pub fn set_gain(&mut self, slot: usize, gain: f32) {
         if let Some(s) = self.subscriber.slots().get(slot) {
@@ -431,12 +512,25 @@ impl Pipeline {
     pub fn step(&mut self, wait: Duration) -> Step {
         let pump = self.subscriber.pump(wait);
         let mut frames = Vec::new();
+        // A fresh step: every slot may hand the decoder up to the budget again.
+        for b in &mut self.video_seen {
+            b.reset();
+        }
         for event in pump.events {
             match event {
                 Event::Connected => self.connected = true,
                 Event::Disconnected => self.connected = false,
                 Event::Media(m) => self.on_media(m, &mut frames),
             }
+        }
+        // A slot whose chain broke — a trimmed backlog, or a unit that decoded
+        // to no picture — is asked for one IDR so the decoder resumes on a
+        // frame it still has, but no faster than the session's own loss
+        // throttle: a decoder that stays behind must not turn each step into a
+        // PLI. The flag stays set until a keyframe is actually decoded, so a
+        // throttled step does not forget the need.
+        for slot in due_resyncs(&self.resync_wanted, &mut self.resync_due, Instant::now()) {
+            let _ = self.subscriber.request_keyframe(slot);
         }
         // Keyframe requests the session made on its own (a gap on the wire) are
         // real and belong in the report; the session owns the counter, so sync.
@@ -631,6 +725,20 @@ impl Pipeline {
             // video is dropped is exactly the tile that can end the step frozen,
             // so this counts offer-before-decision, not decode-after.
             self.counters[slot].offered_tick += 1;
+            // Backlog first: the budget for this step is the first unit in the
+            // batch, which is contiguous with the last picture decoded. Anything
+            // behind it is latency, not picture, and decoding it would leave the
+            // next step further behind still. Drop it and ask for a keyframe.
+            if !self.video_seen[slot].admit() {
+                self.counters[slot].skipped += 1;
+                // The unit is dropped here, before the policy sees it, so the
+                // chain the policy is tracking no longer reaches the decoder:
+                // mark it broken so the policy refuses the next non-keyframe
+                // rather than handing it a reference the drop took away.
+                self.states[slot].break_chain();
+                self.resync_wanted[slot] = true;
+                return;
+            }
             // The decision carries per-stream GOP/chain state: `Throttle` drops
             // whole GOPs and `Skip` drops everything, either of which leaves the
             // decoder to resume on a keyframe rather than on a unit whose
@@ -679,10 +787,19 @@ impl Pipeline {
         let path = decoder.path();
         if let Some(frame) = self.report.record_video(path, decoder.decode(&m.data)) {
             frames.push((slot, Arc::new(frame)));
+            if m.keyframe {
+                // A fresh IDR re-anchors the chain: nothing left to resync, and
+                // the next trim may ask at once rather than waiting out a
+                // throttle window that belonged to the old break.
+                self.resync_wanted[slot] = false;
+                self.resync_due[slot] = None;
+            }
         } else if !m.data.is_empty() {
-            // A refused unit means this decoder lost its reference. Ask for a
-            // fresh keyframe; the session throttles the request per route.
-            let _ = self.subscriber.request_keyframe(slot);
+            // A unit that decoded to no picture means this decoder lost its
+            // reference. Ask for a keyframe, but through the same resync
+            // throttle a trimmed backlog uses (`step` makes the request): a
+            // decoder that stays behind must not turn every step into a PLI.
+            self.resync_wanted[slot] = true;
         }
     }
 
@@ -933,6 +1050,69 @@ mod tests {
         let r = DecodeReport::default();
         assert_eq!(r.frames(), 0);
         assert_eq!(r.hardware_share(), 0.0);
+    }
+
+    #[test]
+    fn a_backlogged_slot_decodes_one_unit_a_step_and_drops_the_rest() {
+        // The live "share is laggy" shape: many access units arrive in one step
+        // because the decoder fell behind. Only the first is contiguous with the
+        // last picture, so it is the one that fits this step; the rest are
+        // dropped (and, in `step`, become one keyframe request).
+        let mut budget = StepBudget::default();
+        budget.reset();
+        assert!(budget.admit(), "the first unit of a step is always decoded");
+        assert!(!budget.admit(), "a second unit is backlog, not picture");
+        assert!(!budget.admit());
+        budget.reset();
+        assert!(budget.admit(), "a fresh step admits the next unit again");
+    }
+
+    #[test]
+    fn a_resync_is_asked_once_per_interval_until_a_keyframe_clears_it() {
+        // `step` turns a broken chain into keyframe requests. The throttle is
+        // what keeps a decoder that stays behind from becoming a PLI storm, so
+        // it is asserted directly: at most one request per slot per interval,
+        // and none once the slot is cleared.
+        let now = Instant::now();
+        let mut due = vec![None, None];
+        // Nothing pending: nothing asked.
+        assert!(due_resyncs(&[false, false], &mut due, now).is_empty());
+        // Pending: asked at once, then throttled for the whole interval.
+        assert_eq!(due_resyncs(&[true, false], &mut due, now), vec![0]);
+        assert!(
+            due_resyncs(&[true, false], &mut due, now).is_empty(),
+            "a second step inside the interval asked again"
+        );
+        assert_eq!(
+            due_resyncs(&[true, false], &mut due, now + RESYNC_INTERVAL),
+            vec![0],
+            "the slot was never asked again after the interval"
+        );
+        // Cleared (a keyframe decoded): never asked again.
+        assert!(
+            due_resyncs(&[false, false], &mut due, now + 2 * RESYNC_INTERVAL).is_empty(),
+            "a cleared slot was asked for a keyframe"
+        );
+    }
+
+    #[test]
+    fn a_trimmed_backlog_breaks_the_chain_so_only_a_keyframe_resumes_it() {
+        // The unit dropped for budget was never handed to the policy, so the
+        // policy must not keep decoding P-frames against a reference it no
+        // longer has. `break_chain` is where the pipeline says so.
+        let mut state = DecodeState::default();
+        // A keyframe starts the chain, then a P-frame is kept.
+        assert!(DecodeAction::Full.decode(true, &mut state));
+        assert!(DecodeAction::Full.decode(false, &mut state));
+        state.break_chain();
+        assert!(
+            !DecodeAction::Full.decode(false, &mut state),
+            "a P-frame was handed to the decoder after the chain broke"
+        );
+        assert!(
+            DecodeAction::Full.decode(true, &mut state),
+            "a keyframe did not resume the broken chain"
+        );
     }
 
     #[test]

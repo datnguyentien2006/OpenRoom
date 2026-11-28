@@ -136,6 +136,20 @@ pub struct DecodeState {
     chain: bool,
 }
 
+impl DecodeState {
+    /// Mark the decoder's chain broken without handing it a unit.
+    ///
+    /// The pipeline uses this when it drops a unit *before* the policy sees it
+    /// (a trimmed backlog): the unit the policy would have handed the decoder
+    /// was dropped, so the chain it was tracking no longer reaches the decoder.
+    /// Clearing it is exactly the rule `decode` applies when *it* drops a unit —
+    /// the stream can only resume on a keyframe, never on a non-keyframe whose
+    /// reference went with the trimmed unit.
+    pub fn break_chain(&mut self) {
+        self.chain = false;
+    }
+}
+
 impl DecodeAction {
     /// Whether to decode one access unit, advancing the stream's `state`.
     ///

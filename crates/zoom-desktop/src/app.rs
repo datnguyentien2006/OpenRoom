@@ -119,6 +119,16 @@ pub struct App {
     /// a fresh launch — and the next meeting — warns again. It hides the red
     /// echo-cancellation line the send path shows while a microphone is live.
     pub headphones_ack: bool,
+    /// Whether the meeting shows its measurement lines. Off by default: the
+    /// decode report and the camera's counters are for a diagnosis, and six
+    /// lines of them cost the Stage a third of the window on every launch.
+    pub show_stats: bool,
+    /// Whether the window is currently fullscreen. The Stage's control is the
+    /// only thing that sets it and [`restore_windowed`] the only thing that
+    /// clears it, so every path that drops a live session gives the window
+    /// back rather than leaving the next Stage reading `false` over a
+    /// still-fullscreen window.
+    pub window_fullscreen: bool,
 }
 
 impl App {
@@ -164,6 +174,8 @@ impl App {
             copy: None,
             probe: None,
             headphones_ack: false,
+            show_stats: false,
+            window_fullscreen: false,
         };
 
         app.probe = Probe::from_env(process_start, Instant::now());
@@ -319,7 +331,7 @@ impl App {
     /// Leave the meeting and stop the frame clock. Dropping the ticker is what
     /// stops the thread; there is no "stop" message to forget. The media thread
     /// is told first, so a leave does not wait for its next pump.
-    fn leave_meeting(&mut self) {
+    fn leave_meeting(&mut self) -> Task<Message> {
         if let Some(meeting) = &mut self.meeting {
             meeting.grid.close();
             if let Some(live) = &meeting.live {
@@ -337,6 +349,8 @@ impl App {
         // The acknowledgement is about the meeting just left; the next one warns
         // again until it is acknowledged again.
         self.headphones_ack = false;
+        // A Stage that took the window fullscreen must give it back.
+        restore_windowed(self)
     }
 
     /// Re-check the deployment after a failed `GET /api/mode`.
@@ -345,6 +359,20 @@ impl App {
             self.mode = ModeState::Loading;
             handle.send(net::Command::Mode);
         }
+    }
+}
+
+/// The task that gives the window back from fullscreen, clearing the app's
+/// record of the mode. Every path that drops a [`Live`](crate::screens::Live) —
+/// a leave, a media failure, a session end — must run it: otherwise the next
+/// meeting's Stage reads a windowed state while the OS window is still
+/// fullscreen, and its button lies. A no-op when the window is already windowed.
+fn restore_windowed(app: &mut App) -> Task<Message> {
+    if std::mem::take(&mut app.window_fullscreen) {
+        iced::window::latest()
+            .and_then(|id| iced::window::set_mode::<Message>(id, iced::window::Mode::Windowed))
+    } else {
+        Task::none()
     }
 }
 
@@ -397,8 +425,10 @@ pub enum Message {
     /// for the rest of this meeting (ADR-0030's echo-off arm, made visible rather
     /// than assumed; it stands only under the `ZR_AEC=off` opt-out).
     AckHeadphones,
-    /// The Stage's own controls: the fit cycle and the 1:1 pan.
+    /// The Stage's own controls: the fit, the 1:1 pan, and fullscreen.
     Stage(meeting::StageMsg),
+    /// The meeting header's opt-in for the measurement lines.
+    ToggleStats,
     /// The window asked to close. Handled here (rather than by iced's default
     /// immediate exit) so leaving — and the bounded camera shutdown on the way
     /// out — runs first; see `main.rs` and F8.
@@ -408,7 +438,7 @@ pub enum Message {
 pub fn update(app: &mut App, message: Message) -> Task<Message> {
     match message {
         Message::Net(event) => on_net(app, event),
-        Message::Media(event) => on_media(app, event),
+        Message::Media(event) => return on_media(app, event),
         Message::Tick => {
             if let Some(probe) = &app.probe {
                 probe.ticked();
@@ -474,18 +504,19 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
             app.phase = JoinPhase::Idle;
         }
 
-        Message::LeaveMeeting => app.leave_meeting(),
+        Message::LeaveMeeting => return app.leave_meeting(),
         Message::ToggleMic => toggle_mic(app),
         Message::ToggleCam => toggle_cam(app),
         Message::AckHeadphones => app.headphones_ack = true,
-        Message::Stage(message) => meeting::on_stage(app, message),
+        Message::Stage(message) => return meeting::on_stage(app, message),
+        Message::ToggleStats => app.show_stats = !app.show_stats,
         // Leaving runs the same path the Leave button does; `stop_meeting` then
         // waits, bounded, for the media thread to close its camera before iced
         // takes the process down, so a window close does not outrun the device
         // (F8's window-close arm).
         Message::CloseRequested => {
             crate::signal::stop_meeting();
-            app.leave_meeting();
+            let _ = app.leave_meeting();
             return iced::exit();
         }
     }
@@ -625,7 +656,11 @@ fn toggle_cam(app: &mut App) {
 /// ended session falls back to synthetic tiles with a banner saying so. Nothing
 /// here tears the meeting down — the user decides when to leave — because a
 /// screen whose media could not start is still a screen.
-fn on_media(app: &mut App, event: media::Event) {
+fn on_media(app: &mut App, event: media::Event) -> Task<Message> {
+    // A media failure or a session end drops the `Live` that may have taken the
+    // window fullscreen; the restore task is built here and returned to the
+    // caller, the same one `leave_meeting` builds.
+    let mut restore = Task::none();
     match event {
         media::Event::Snapshot(stats) => {
             // The probe reads every snapshot, so a measurement run's window
@@ -678,6 +713,8 @@ fn on_media(app: &mut App, event: media::Event) {
                 detail: Some(message),
                 retryable: false,
             });
+            // The dropped session may have held the window fullscreen.
+            restore = restore_windowed(app);
         }
         media::Event::Ended => {
             if let Some(meeting) = &mut app.meeting
@@ -691,8 +728,11 @@ fn on_media(app: &mut App, event: media::Event) {
                     retryable: false,
                 });
             }
+            // The dropped session may have held the window fullscreen.
+            restore = restore_windowed(app);
         }
     }
+    restore
 }
 
 /// The keys the app handles itself.
@@ -732,7 +772,7 @@ fn on_key(app: &mut App, event: keyboard::Event) -> Task<Message> {
             app.notice = None;
             app.phase = JoinPhase::Idle;
         }
-        Screen::Meeting => app.leave_meeting(),
+        Screen::Meeting => return app.leave_meeting(),
     }
     Task::none()
 }
@@ -970,6 +1010,8 @@ pub(crate) fn test_model(screen: Screen) -> App {
         copy: None,
         probe: None,
         headphones_ack: false,
+        show_stats: false,
+        window_fullscreen: false,
     }
 }
 
@@ -996,6 +1038,8 @@ mod tests {
             copy: None,
             probe: None,
             headphones_ack: false,
+            show_stats: false,
+            window_fullscreen: false,
         }
     }
 
@@ -1049,6 +1093,142 @@ mod tests {
         assert!(
             !app.headphones_ack,
             "leaving cleared it, so the next meeting warns again"
+        );
+    }
+
+    /// A meeting with no live thread: enough to drive the paths that drop a
+    /// `Live` for the window-mode assertions below.
+    fn meeting_for_tests() -> Meeting {
+        Meeting {
+            grid: crate::grid::Grid::new(30),
+            fps: 30,
+            name: "An".into(),
+            live: None,
+            mic: None,
+            camera: None,
+            stats: None,
+            aec: Default::default(),
+            render: Default::default(),
+        }
+    }
+
+    /// A live session backed by the media thread's start path, pointed at an
+    /// unreachable base: the thread reports `Failed` and exits, but `Live` is
+    /// `Some`, which is the Stage button's precondition. Same pattern as
+    /// `media`'s own handle test.
+    fn live_for_tests() -> Live {
+        let handle = media::Handle::start(
+            media::Start {
+                base: "https://meet.example".to_string(),
+                room: "hop-1".to_string(),
+                me: "me".to_string(),
+                token: Secret::new("tok_test"),
+                cam: false,
+            },
+            0,
+        );
+        let frames = handle.frames();
+        Live::new(handle, frames)
+    }
+
+    #[test]
+    fn leaving_a_fullscreen_stage_gives_the_window_back() {
+        // The dropped session held the window fullscreen; the restore must clear
+        // the app's record of it, or the next Stage reads `false` over a
+        // still-fullscreen window. Reverting the `restore_windowed` call in
+        // `leave_meeting` makes this fail.
+        let mut app = app_for_tests();
+        app.screen = Screen::Meeting;
+        app.meeting = Some(meeting_for_tests());
+        app.window_fullscreen = true;
+        let _ = update(&mut app, Message::LeaveMeeting);
+        assert!(!app.window_fullscreen, "the window was left fullscreen");
+    }
+
+    #[test]
+    fn a_media_failure_gives_a_fullscreen_window_back() {
+        let mut app = app_for_tests();
+        app.screen = Screen::Meeting;
+        app.meeting = Some(meeting_for_tests());
+        app.window_fullscreen = true;
+        let _ = update(
+            &mut app,
+            Message::Media(media::Event::Failed("boom".into())),
+        );
+        assert!(
+            !app.window_fullscreen,
+            "a media failure left the window fullscreen"
+        );
+    }
+
+    #[test]
+    fn a_media_end_gives_a_fullscreen_window_back() {
+        let mut app = app_for_tests();
+        app.screen = Screen::Meeting;
+        app.meeting = Some(meeting_for_tests());
+        app.window_fullscreen = true;
+        let _ = update(&mut app, Message::Media(media::Event::Ended));
+        assert!(
+            !app.window_fullscreen,
+            "a session end left the window fullscreen"
+        );
+    }
+
+    #[test]
+    fn a_windowed_session_drops_without_a_window_task() {
+        // The mirror of the three above: with no fullscreen to give back, the
+        // restore is a no-op and the flag simply stays false.
+        let mut app = app_for_tests();
+        app.screen = Screen::Meeting;
+        app.meeting = Some(meeting_for_tests());
+        assert!(!app.window_fullscreen);
+        let _ = update(&mut app, Message::LeaveMeeting);
+        assert!(!app.window_fullscreen);
+    }
+
+    #[test]
+    fn the_fullscreen_action_records_the_window_mode() {
+        // The Stage button's `SetFullscreen` must land on the app's flag, or
+        // `restore_windowed` is always a no-op and a fullscreen Stage is
+        // stranded on leave/failure/end — the bug this hotfix exists to fix.
+        let mut app = app_for_tests();
+        app.screen = Screen::Meeting;
+        let mut meeting = meeting_for_tests();
+        meeting.live = Some(live_for_tests());
+        app.meeting = Some(meeting);
+
+        let _ = update(
+            &mut app,
+            Message::Stage(meeting::StageMsg::SetFullscreen(true)),
+        );
+        assert!(
+            app.window_fullscreen,
+            "fullscreen was not recorded on the app"
+        );
+
+        let _ = update(
+            &mut app,
+            Message::Stage(meeting::StageMsg::SetFullscreen(false)),
+        );
+        assert!(
+            !app.window_fullscreen,
+            "leaving fullscreen was not recorded"
+        );
+    }
+
+    #[test]
+    fn the_fullscreen_action_is_a_no_op_without_a_live_session() {
+        // The synthetic budget grid has no Stage for fullscreen to act on.
+        let mut app = app_for_tests();
+        app.screen = Screen::Meeting;
+        app.meeting = Some(meeting_for_tests());
+        let _ = update(
+            &mut app,
+            Message::Stage(meeting::StageMsg::SetFullscreen(true)),
+        );
+        assert!(
+            !app.window_fullscreen,
+            "the synthetic grid was put fullscreen"
         );
     }
 

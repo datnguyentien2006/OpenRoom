@@ -138,7 +138,8 @@ The web client captures a display (`getDisplayMedia`, `contentHint: "detail"`),
 sends it as a second encoded track tagged `Screen`, and draws the Stage; the
 browser gate `web/e2e/screen.spec.ts` shares through a real `zoomd` and asserts
 the far side decodes it. The desktop client receives a shared screen and draws
-the Stage (cover/contain/1:1 with a pan) but has **no display-capture backend yet**
+the Stage (contain / 1:1 with a pan / fullscreen; `Cover` stays the grid tile's
+fit) but has **no display-capture backend yet**
 (WGC/DXGI), so it watches a share, not starts one. **Remaining:** desktop capture,
 and the by-eye sharpness check on a real desktop (the codec bar is measured on
 synthetic text, SH9). See

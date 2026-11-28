@@ -66,7 +66,7 @@ stalled device look the same — check the lens before filing it.
 | 3 | Point the probe at a camera then unplug it (or `Ctrl-C` the device from another shell) | no panic, no hang: the adapter stops the stream and reports no frame, and the camera light goes out. Recovering needs a fresh `open` — the adapter closes a device that errors rather than retrying it, so a re-plug is a new process | UNVERIFIED |
 | 4 | Second camera / phone as USB webcam: `V4l2Camera::open("/dev/video2", w, h)` or `MfCamera::open(1, w, h)` | the named device opens and captures. **No selection UI is exercised**: the adapter takes a path (Linux) or an index (Windows), and the tile's device picker is not built yet — that row belongs to the meeting screen, not to this adapter | UNVERIFIED |
 | 4b | Turn the camera **off**, then **on** (the camera button's seam) | off **releases** the device — the light goes out and the camera shows as free to another app (`v4l2-ctl --list-devices` on Linux, Settings on Windows); on opens a fresh device and frames resume. This is [`CameraSupervisor`](../crates/zoom-client-media/src/camera_supervisor.rs), which *drops* the device rather than [`Switchable`](../crates/zoom-client-media/src/capture.rs)'s pause-only toggle | UNVERIFIED |
-| 4c | Cover/stall the camera or unplug it mid-preview, then replug | the tile shows **camera lost — retrying**, then returns to **camera on** by itself within a bounded backoff; the app never freezes while the device is gone | UNVERIFIED |
+| 4c | Cover/stall the camera or unplug it mid-preview, then replug | the tile shows **camera lost — retrying** and, if the device stays gone past the attempt budget (`Params::max_attempts`, default 5), parks at **camera unavailable — retry** with no further opens; a device that returns within the budget comes back to **camera on** by itself, otherwise pressing the camera control starts a fresh budget; the app never freezes while the device is gone | UNVERIFIED |
 
 Three notes on this first version, so a failure here is diagnosed instead of
 re-filed:
@@ -85,8 +85,11 @@ re-filed:
   a row 3 failure shows as an empty pull count, never a panic or a spinning
   thread. Above it, [`CameraSupervisor`](../crates/zoom-client-media/src/camera_supervisor.rs)
   drops that device and reopens one on a **bounded backoff**
-  (`Running → Lost → Retrying → Running`), so the camera can return on its own;
-  the status line reads `camera lost — retrying` while it is gone (row 4c).
+  (`Running → Lost → Retrying → Running`, or `→ Paused` after `max_attempts`
+  consecutive failures), so a device that returns within the budget comes back
+  on its own and a persistently unavailable one parks until a manual on; the
+  status line reads `camera lost — retrying` while it is gone and `camera
+  unavailable — retry` once parked (row 4c).
 - **A source that blocks is bounded, not force-closed.** The supervisor pulls on
   its own thread and bounds its own shutdown, so a source whose `frame()` hangs
   becomes a reported timeout (`Shutdown::TimedOut`) instead of a frozen window,
