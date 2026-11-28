@@ -168,6 +168,25 @@ test.describe.serial("screen share", () => {
       hasText: `Stop ${pair.bobName}'s screen share`,
     });
     await expect(stop).toBeVisible();
+
+    // The people panel is an overlay on a live Stage, so the policy control,
+    // the moderator's stop, the dock's share control and the Stage's
+    // fit/1:1/fullscreen tools are all on screen at once. The audit walk opens
+    // this panel only after the share has ended, so axe has never seen that
+    // combination; it runs here, on the densest share-copy state the room has.
+    for (const id of ["#b-screen", "#b-fit", "#b-native", "#b-fullscreen"]) {
+      await expect(pair.alice.locator(id)).toBeVisible();
+    }
+    await expect(
+      pair.alice.locator("#panel-share button", { hasText: "Everyone can share" }),
+    ).toBeVisible();
+    const stagePanelAxe = await new AxeBuilder({ page: pair.alice }).withTags(AXE_TAGS).analyze();
+    const stagePanelIds = stagePanelAxe.violations.map((v) => v.id);
+    expect(
+      stagePanelIds,
+      `axe violations on the live Stage with the people panel: ${stagePanelIds.join(", ")}`,
+    ).toEqual([]);
+
     await stop.click();
 
     // The stopped tab releases capture on the fan-out (it does not POST a stop
