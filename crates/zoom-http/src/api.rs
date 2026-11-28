@@ -26,9 +26,11 @@ use axum::{Json, Router};
 use std::net::SocketAddr;
 use zoom_app::auth::AuthError;
 use zoom_app::hub::{RosterEntry, ServerMsg};
-use zoom_app::rooms::{NewRoom, RoomServiceError};
+use zoom_app::rooms::{NewRoom, RoomEvent, RoomServiceError};
 use zoom_domain::participant::{ParticipantId, ParticipantToken};
-use zoom_domain::room::{EndReason, MediaState, MuteMode, Role, RoomId, RoomState};
+use zoom_domain::room::{
+    EndReason, MediaState, MuteMode, Role, RoomId, RoomState, SharePolicy as DomainSharePolicy,
+};
 use zoom_domain::user::{DisplayName, UserId};
 
 use zoom_media::sfu::Role as MediaRole;
@@ -55,6 +57,9 @@ pub fn router(app: AppShared) -> Router {
         .route("/api/rooms/{room_id}/allow-back", post(allow_back_member))
         .route("/api/rooms/{room_id}/host", post(transfer_host))
         .route("/api/rooms/{room_id}/co-host", post(set_co_host))
+        .route("/api/rooms/{room_id}/share", post(start_share))
+        .route("/api/rooms/{room_id}/stop-share", post(stop_share))
+        .route("/api/rooms/{room_id}/share-policy", post(set_share_policy))
         .route("/api/media/stats", get(media_stats))
         .route("/api/mode", get(mode))
         .route("/healthz", get(|| async { "ok" }));
@@ -200,6 +205,18 @@ fn room_error_status(e: &RoomServiceError) -> StatusCode {
         RoomServiceError::Domain(zoom_domain::room::RoomError::RoomEnded) => StatusCode::GONE,
         RoomServiceError::Domain(zoom_domain::room::RoomError::RoomFull { .. }) => {
             StatusCode::CONFLICT
+        }
+        // A second presenter while one is live is a conflict with the room's
+        // current state, not a permission refusal: the client may retry once the
+        // stage is free.
+        RoomServiceError::Domain(zoom_domain::room::RoomError::PresenterBusy { .. }) => {
+            StatusCode::CONFLICT
+        }
+        // A moderator naming someone who is not the presenter (or is no longer
+        // seated) has a stale target, not a permission problem; the client
+        // should drop the roster entry rather than retry with more rights.
+        RoomServiceError::Domain(zoom_domain::room::RoomError::NoSuchParticipant) => {
+            StatusCode::NOT_FOUND
         }
         RoomServiceError::Domain(_) => StatusCode::FORBIDDEN,
     }
@@ -511,6 +528,9 @@ async fn room_state(
     let Some(mute_mode) = app.rooms.mute_mode(&room_id) else {
         return json_error(StatusCode::NOT_FOUND, "no such room");
     };
+    let Some((share_policy, presenter)) = app.rooms.share_state(&room_id) else {
+        return json_error(StatusCode::NOT_FOUND, "no such room");
+    };
     Json(RoomStateDto {
         state: match state {
             RoomState::Active => "active",
@@ -530,8 +550,27 @@ async fn room_state(
             .to_string()
         }),
         mute_mode: mute_mode.as_str().to_string(),
+        share_policy: wire_share_policy(share_policy),
+        presenter_id: presenter.map(|p| p.as_str().to_string()),
     })
     .into_response()
+}
+
+/// Domain share policy → wire enum. `zoom-domain` cannot depend on `zoom-proto`
+/// (it is the wire contract's crate), so the leaf mapping lives here where both
+/// are in scope.
+fn wire_share_policy(policy: DomainSharePolicy) -> SharePolicy {
+    match policy {
+        DomainSharePolicy::All => SharePolicy::All,
+        DomainSharePolicy::HostOnly => SharePolicy::HostOnly,
+    }
+}
+
+fn domain_share_policy(policy: SharePolicy) -> DomainSharePolicy {
+    match policy {
+        SharePolicy::All => DomainSharePolicy::All,
+        SharePolicy::HostOnly => DomainSharePolicy::HostOnly,
+    }
 }
 
 /// The seated members and their roles, for a reconnecting client (and the
@@ -682,8 +721,9 @@ async fn remove_member(
         return json_error(StatusCode::UNAUTHORIZED, "no participant credential");
     };
     let target = ParticipantId::new(body.participant_id.clone());
+    let _order = app.stage_order.lock().unwrap();
     match app.rooms.remove(&room_id, &token, &target) {
-        Ok(_) => {
+        Ok(event) => {
             // The room learns they are gone, the removed socket is told why,
             // and dropping its sender closes the channel the WS loop selects
             // on (which ends the socket without re-running `leave`).
@@ -693,6 +733,20 @@ async fn remove_member(
                     participant_id: body.participant_id.clone(),
                 },
             );
+            // The Stage flag rides the removal event, read under the service's
+            // own lock: a concurrent start cannot make this decision lie.
+            if matches!(
+                event,
+                RoomEvent::Removed {
+                    was_presenter: true,
+                    ..
+                }
+            ) {
+                // `remove` cleared the slot; tell the Stage the same way a
+                // self-stop would.
+                app.hub
+                    .broadcast_all(&room_id, ServerMsg::PresenterChanged { presenter_id: None });
+            }
             app.hub.send_to(
                 &room_id,
                 &body.participant_id,
@@ -785,6 +839,99 @@ async fn set_co_host(
                 },
             );
             Json(serde_json::json!({ "roster": roster })).into_response()
+        }
+        Err(e) => room_error(e),
+    }
+}
+
+// -- screen share ----------------------------------------------------
+
+/// Start a screen share. Self-only: a client can only claim the slot for itself,
+/// and the permission (policy, one presenter) is the domain's. The capture is
+/// the client's; the server records who is sharing and fans the
+/// `PresenterChanged` every other client builds its Stage from.
+async fn start_share(
+    State(app): State<AppShared>,
+    Path(room_id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(token) = bearer(&headers) else {
+        return json_error(StatusCode::UNAUTHORIZED, "no participant credential");
+    };
+    // Hold the stage gate across the mutation and its fan-out: the two take
+    // different locks, so without one gate another transition could broadcast
+    // an older frame after this one.
+    let _order = app.stage_order.lock().unwrap();
+    match app.rooms.start_share(&room_id, &token) {
+        Ok(RoomEvent::ShareStarted {
+            participant,
+            changed,
+            ..
+        }) => {
+            let presenter_id = participant.as_str().to_string();
+            // Only a real transition is news, and the service decides that
+            // under its own lock: a presenter retrying their own start keeps
+            // the slot without a second, identical stage-change frame.
+            if changed {
+                app.hub.broadcast_all(
+                    &room_id,
+                    ServerMsg::PresenterChanged {
+                        presenter_id: Some(presenter_id.clone()),
+                    },
+                );
+            }
+            Json(serde_json::json!({ "presenter_id": presenter_id })).into_response()
+        }
+        Ok(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "unexpected room event"),
+        Err(e) => room_error(e),
+    }
+}
+
+/// Stop a share. The presenter names themselves; a moderator names the
+/// presenter. Self is always allowed; host any; co-host guests only.
+async fn stop_share(
+    State(app): State<AppShared>,
+    Path(room_id): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<StopShareBody>,
+) -> Response {
+    let Some(token) = bearer(&headers) else {
+        return json_error(StatusCode::UNAUTHORIZED, "no participant credential");
+    };
+    let target = ParticipantId::new(body.participant_id.clone());
+    let _order = app.stage_order.lock().unwrap();
+    match app.rooms.stop_share(&room_id, &token, &target) {
+        Ok(_) => {
+            app.hub
+                .broadcast_all(&room_id, ServerMsg::PresenterChanged { presenter_id: None });
+            Json(serde_json::json!({ "stopped": body.participant_id })).into_response()
+        }
+        Err(e) => room_error(e),
+    }
+}
+
+/// Narrow or reopen who may share. Host or co-host only; the domain decides.
+async fn set_share_policy(
+    State(app): State<AppShared>,
+    Path(room_id): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<SharePolicyBody>,
+) -> Response {
+    let Some(token) = bearer(&headers) else {
+        return json_error(StatusCode::UNAUTHORIZED, "no participant credential");
+    };
+    match app
+        .rooms
+        .set_share_policy(&room_id, &token, domain_share_policy(body.policy))
+    {
+        Ok(_) => {
+            app.hub.broadcast_all(
+                &room_id,
+                ServerMsg::SharePolicyChanged {
+                    policy: body.policy.as_str().to_string(),
+                },
+            );
+            Json(serde_json::json!({ "share_policy": body.policy })).into_response()
         }
         Err(e) => room_error(e),
     }

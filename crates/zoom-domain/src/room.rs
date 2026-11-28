@@ -265,6 +265,42 @@ impl MuteMode {
     }
 }
 
+/// Who may start a screen share in a room.
+///
+/// `All` is the product default and ships that way: every participant may
+/// share, one at a time. A host or co-host may narrow the room to `HostOnly`
+/// and reopen it again; unlike [`MuteMode`] this is *not* fixed at creation,
+/// because narrowing sharing is a live moderation action rather than a
+/// property of the meeting's identity. Narrowing does not evict a share that
+/// is already in progress — the host stops that explicitly, so the presenter
+/// is never silently cut off by a policy change.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum SharePolicy {
+    #[default]
+    All,
+    HostOnly,
+}
+
+impl SharePolicy {
+    /// The wire label (persisted and sent to clients).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::HostOnly => "host_only",
+        }
+    }
+
+    /// Parse a persisted or wire label. `None` for anything else, so a store
+    /// hand-edited to a typo is refused at the boundary rather than guessed.
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "all" => Some(Self::All),
+            "host_only" => Some(Self::HostOnly),
+            _ => None,
+        }
+    }
+}
+
 /// Set by zoom-app when the passcode has been verified against the room's
 /// argon2 hash. The domain itself never sees plaintext passcodes.
 #[derive(Clone, Debug)]
@@ -314,6 +350,14 @@ pub enum RoomError {
     /// This user was removed from the room by the host and may not return
     /// unless the host allows it back (ADR-0017).
     Removed,
+    /// Someone is already presenting their screen and the room holds one
+    /// presenter at a time ( Sequence §6.10). The server refuses cleanly
+    /// rather than preempting; `name` is the current presenter's display name so
+    /// the message can say who. Carried as a string so the domain stays
+    /// transport-free.
+    PresenterBusy {
+        name: String,
+    },
 }
 
 impl std::fmt::Display for RoomError {
@@ -329,6 +373,7 @@ impl std::fmt::Display for RoomError {
             Self::NoSuchParticipant => f.write_str("no such participant"),
             Self::IdentityInUse => f.write_str("participant id is already seated"),
             Self::Removed => f.write_str("removed from this room by the host"),
+            Self::PresenterBusy { name } => write!(f, "{name} is already sharing screen"),
         }
     }
 }
@@ -380,6 +425,12 @@ pub struct Room {
     /// When the last seat left, or `None` while someone is seated. This is what
     /// the service's idle rule reads before it releases an abandoned ID.
     empty_since: Option<SystemTime>,
+    /// Who may start a screen share. Live moderation state, unlike the
+    /// creation-time `mute_mode`.
+    share_policy: SharePolicy,
+    /// The participant presenting their screen, if any. At most one:
+    /// the SFU forwards one dedicated screen stream and the Stage shows one.
+    presenter: Option<ParticipantId>,
 }
 
 /// Everything needed to rebuild a room after a restart. A plain domain value:
@@ -410,6 +461,10 @@ pub struct RoomSnapshot {
     /// predates the field). Persisted: an abandoned room must stay abandoned
     /// across a restart, not get a fresh idle window.
     pub empty_since: Option<SystemTime>,
+    /// Who may start a screen share here.
+    pub share_policy: SharePolicy,
+    /// The participant presenting their screen, if any.
+    pub presenter: Option<ParticipantId>,
 }
 
 /// The host's seat at creation: the public id, the credential digest and the
@@ -467,6 +522,8 @@ impl Room {
             created_by: None,
             ended_by: None,
             empty_since: None,
+            share_policy: SharePolicy::All,
+            presenter: None,
         }
     }
 
@@ -574,6 +631,150 @@ impl Room {
         self.participant_by_token(token).map(|p| p.role)
     }
 
+    // -- screen share -------------------------------------------------
+
+    /// Who may start a share here.
+    pub fn share_policy(&self) -> SharePolicy {
+        self.share_policy
+    }
+
+    /// The participant presenting their screen, if any.
+    pub fn presenter(&self) -> Option<&ParticipantId> {
+        self.presenter.as_ref()
+    }
+
+    /// Whether this credential may start a share under the room's policy and
+    /// current presenter. `false` for a spectator of a full stage, a guest in a
+    /// host-only room, and any credential that is not seated.
+    pub fn may_share(&self, by: &TokenHash) -> bool {
+        let Some(actor) = self.role_of(by) else {
+            return false;
+        };
+        if self.presenter.is_some() {
+            return false;
+        }
+        actor.may_moderate() || self.share_policy == SharePolicy::All
+    }
+
+    /// Claim the single presenter slot.
+    ///
+    /// The permission rule is the room's policy ([`SharePolicy`]), not the
+    /// moderation matrix: a guest may share in an `All` room. A second share is
+    /// refused with the presenter's name rather than preempting them — the
+    /// server never starts or ends a share on someone else's behalf without an
+    /// explicit stop, so two clients racing for the slot end with one winner and
+    /// one honest refusal.
+    pub fn start_share(&mut self, by: &TokenHash) -> Result<ParticipantId, RoomError> {
+        if self.state == RoomState::Ended {
+            return Err(RoomError::RoomEnded);
+        }
+        let actor = self.role_of(by).ok_or(RoomError::NotJoined)?;
+        let me = self
+            .participant_by_token(by)
+            .map(|p| p.id.clone())
+            .ok_or(RoomError::NotJoined)?;
+        // Retrying one's own start is idempotent, and checked *before* the
+        // policy: a host may narrow the room to `host_only` while a guest is
+        // presenting (narrowing does not evict), and that guest's lost-response
+        // retry must land on their own slot rather than be refused by the rule
+        // they already passed.
+        if self.presenter.as_ref() == Some(&me) {
+            return Ok(me);
+        }
+        if actor == Role::Guest && self.share_policy == SharePolicy::HostOnly {
+            return Err(RoomError::NotPermitted {
+                action: "share screen",
+            });
+        }
+        match &self.presenter {
+            Some(current) => {
+                let name = self
+                    .participant(current)
+                    .map(|p| p.name.as_str().to_string())
+                    .unwrap_or_else(|| "someone else".to_string());
+                Err(RoomError::PresenterBusy { name })
+            }
+            None => {
+                self.presenter = Some(me.clone());
+                Ok(me)
+            }
+        }
+    }
+
+    /// End a share. The presenter may always stop their own; a host may stop
+    /// anyone; a co-host may stop a guest but never the host or another
+    /// co-host; a guest may stop no one but themselves.
+    ///
+    /// `target` must be the current presenter. A stop that names anyone else —
+    /// including when nobody is presenting — is refused as "no such
+    /// participant" (404), a stale target rather than a permission problem:
+    /// the client should drop the roster entry, not retry with more rights. A
+    /// caller with no permission while a *different* participant is presenting
+    /// is refused as not-permitted.
+    pub fn stop_share(&mut self, by: &TokenHash, target: &ParticipantId) -> Result<(), RoomError> {
+        if self.state == RoomState::Ended {
+            return Err(RoomError::RoomEnded);
+        }
+        let Some(current) = self.presenter.clone() else {
+            return Err(RoomError::NoSuchParticipant);
+        };
+        if &current != target {
+            return Err(RoomError::NoSuchParticipant);
+        }
+        let actor = self.role_of(by).ok_or(RoomError::NotJoined)?;
+        let me = self.participant_by_token(by).map(|p| p.id.clone());
+        let target_role = self
+            .participant(target)
+            .map(|p| p.role)
+            .ok_or(RoomError::NoSuchParticipant)?;
+        let self_stop = me.as_ref() == Some(target);
+        let allowed = self_stop
+            || match actor {
+                Role::Host => true,
+                Role::CoHost => target_role == Role::Guest,
+                Role::Guest => false,
+            };
+        if !allowed {
+            return Err(RoomError::NotPermitted {
+                action: "stop screen share",
+            });
+        }
+        self.presenter = None;
+        Ok(())
+    }
+
+    /// Narrow or reopen who may share. Host or co-host only.
+    pub fn set_share_policy(
+        &mut self,
+        by: &TokenHash,
+        policy: SharePolicy,
+    ) -> Result<(), RoomError> {
+        if self.state == RoomState::Ended {
+            return Err(RoomError::RoomEnded);
+        }
+        match self.role_of(by) {
+            Some(Role::Host | Role::CoHost) => {}
+            Some(Role::Guest) | None => {
+                return Err(RoomError::NotPermitted {
+                    action: "change share policy",
+                });
+            }
+        }
+        self.share_policy = policy;
+        Ok(())
+    }
+
+    /// Drop the presenter slot when its holder is no longer seated. The
+    /// lifecycle paths (leave, remove, end) call this so a share never outlives
+    /// the person who started it.
+    fn clear_presenter_if_gone(&mut self) {
+        if let Some(id) = &self.presenter
+            && !self.participants.iter().any(|p| &p.id == id)
+        {
+            self.presenter = None;
+        }
+    }
+
     /// Admission. `ok_passcode` says zoom-app verified the presented passcode
     /// (or the room is open). There are no limits here on purpose: the cap is
     /// the meeting's own, fixed at creation (ADR-0015), so a joiner's plan
@@ -660,6 +861,7 @@ impl Room {
         if self.participants.len() == before {
             return Err(RoomError::NotJoined);
         }
+        self.clear_presenter_if_gone();
         if self.participants.is_empty() {
             self.empty_since = Some(now);
         }
@@ -818,6 +1020,7 @@ impl Room {
                 token: gone.token,
             });
         }
+        self.clear_presenter_if_gone();
         Ok(())
     }
 
@@ -930,6 +1133,7 @@ impl Room {
         }
         self.state = RoomState::Ended;
         self.ended_by = Some(EndReason::Host);
+        self.presenter = None;
         Ok(())
     }
 
@@ -943,6 +1147,7 @@ impl Room {
             Some(d) if now >= d => {
                 self.state = RoomState::Ended;
                 self.ended_by = Some(EndReason::Expired);
+                self.presenter = None;
                 true
             }
             _ => false,
@@ -965,6 +1170,7 @@ impl Room {
         if now.duration_since(empty_since).unwrap_or(Duration::ZERO) >= idle {
             self.state = RoomState::Ended;
             self.ended_by = Some(EndReason::Idle);
+            self.presenter = None;
             return true;
         }
         false
@@ -989,6 +1195,8 @@ impl Room {
             created_by: self.created_by.clone(),
             ended_by: self.ended_by,
             empty_since: self.empty_since,
+            share_policy: self.share_policy,
+            presenter: self.presenter.clone(),
         }
     }
 
@@ -996,7 +1204,7 @@ impl Room {
     /// load (a snapshot naming a host that is not seated is refused there),
     /// so this constructor trusts its input rather than re-deriving policy.
     pub fn restore(s: RoomSnapshot) -> Self {
-        Self {
+        let mut room = Self {
             id: s.id,
             host: s.host,
             host_token: s.host_token,
@@ -1012,7 +1220,15 @@ impl Room {
             created_by: s.created_by,
             ended_by: s.ended_by,
             empty_since: s.empty_since,
-        }
+            share_policy: s.share_policy,
+            presenter: s.presenter,
+        };
+        // The single-presenter invariant is a *domain* rule, not a store detail:
+        // a snapshot that names a presenter who is no longer seated (a hand-edited
+        // store, or a crash between the seat removal and the next write) restores
+        // as "nobody sharing" rather than carrying a phantom Stage.
+        room.clear_presenter_if_gone();
+        room
     }
 }
 
@@ -1839,6 +2055,183 @@ mod tests {
             r.mute(&hash("stranger"), &pid("guest")),
             Err(RoomError::NotJoined)
         );
+    }
+
+    // -- screen share -------------------------------------------------
+
+    #[test]
+    fn the_default_policy_lets_everyone_share_and_the_slot_is_single() {
+        let mut r = seated();
+        assert_eq!(r.share_policy(), SharePolicy::All);
+        assert!(r.presenter().is_none());
+
+        let guest = hash("guest");
+        assert_eq!(r.start_share(&guest).unwrap(), pid("guest"));
+        assert_eq!(r.presenter(), Some(&pid("guest")));
+        // Retrying one's own start is idempotent, so a reload or a lost response
+        // does not turn the presenter into their own conflict.
+        assert_eq!(r.start_share(&guest).unwrap(), pid("guest"));
+
+        // A second person is refused with the presenter's *name*, not preempted.
+        let guest2 = hash("guest2");
+        assert_eq!(
+            r.start_share(&guest2),
+            Err(RoomError::PresenterBusy {
+                name: "guest".into()
+            })
+        );
+        assert_eq!(r.presenter(), Some(&pid("guest")));
+
+        // The presenter may always stop their own.
+        r.stop_share(&guest, &pid("guest")).unwrap();
+        assert!(r.presenter().is_none());
+        // Stopping a share that is not there is refused as a stale target, not
+        // reported as done.
+        assert_eq!(
+            r.stop_share(&guest2, &pid("guest")),
+            Err(RoomError::NoSuchParticipant)
+        );
+    }
+
+    #[test]
+    fn a_host_only_policy_blocks_guests_but_not_the_host_or_a_cohost() {
+        let mut r = seated();
+        r.set_co_host(&hash("host"), &pid("guest"), true).unwrap();
+        r.set_share_policy(&hash("host"), SharePolicy::HostOnly)
+            .unwrap();
+        assert_eq!(r.share_policy(), SharePolicy::HostOnly);
+
+        assert!(!r.may_share(&hash("guest2")));
+        assert_eq!(
+            r.start_share(&hash("guest2")),
+            Err(RoomError::NotPermitted {
+                action: "share screen"
+            })
+        );
+        // The host and a co-host are moderators and may still share.
+        assert!(r.may_share(&hash("guest")));
+        r.start_share(&hash("guest")).unwrap();
+        assert_eq!(r.presenter(), Some(&pid("guest")));
+
+        // Reopening the policy lets a guest share again once the slot is free.
+        r.stop_share(&hash("guest"), &pid("guest")).unwrap();
+        r.set_share_policy(&hash("host"), SharePolicy::All).unwrap();
+        assert!(r.may_share(&hash("guest2")));
+    }
+
+    #[test]
+    fn changing_the_policy_is_host_or_cohost_only() {
+        let mut r = seated();
+        assert_eq!(
+            r.set_share_policy(&hash("guest"), SharePolicy::HostOnly),
+            Err(RoomError::NotPermitted {
+                action: "change share policy"
+            })
+        );
+        r.set_co_host(&hash("host"), &pid("guest"), true).unwrap();
+        r.set_share_policy(&hash("guest"), SharePolicy::HostOnly)
+            .unwrap();
+        assert_eq!(r.share_policy(), SharePolicy::HostOnly);
+    }
+
+    #[test]
+    fn narrowing_the_policy_does_not_evict_the_presenter() {
+        let mut r = seated();
+        let guest = hash("guest");
+        r.start_share(&guest).unwrap();
+        // A guest is presenting; narrowing must not silently cut them off. The
+        // host stops that explicitly, if they mean to.
+        r.set_share_policy(&hash("host"), SharePolicy::HostOnly)
+            .unwrap();
+        assert_eq!(r.presenter(), Some(&pid("guest")));
+    }
+
+    #[test]
+    fn a_presenter_keeps_the_slot_when_retrying_after_the_policy_narrows() {
+        let mut r = seated();
+        let guest = hash("guest");
+        r.start_share(&guest).unwrap();
+        r.set_share_policy(&hash("host"), SharePolicy::HostOnly)
+            .unwrap();
+        // The retry is checked before the policy: the guest already holds the
+        // slot that narrowing did not take away, so a lost-response retry must
+        // not be refused by the rule it already passed.
+        assert_eq!(r.start_share(&guest).unwrap(), pid("guest"));
+        assert_eq!(r.presenter(), Some(&pid("guest")));
+    }
+
+    #[test]
+    fn stopping_someone_elses_share_follows_the_moderation_matrix() {
+        let mut r = seated();
+        r.set_co_host(&hash("host"), &pid("guest"), true).unwrap();
+        let cohost = hash("guest");
+        let guest2 = hash("guest2");
+
+        // Co-host may stop a guest.
+        r.start_share(&guest2).unwrap();
+        r.stop_share(&cohost, &pid("guest2")).unwrap();
+        assert!(r.presenter().is_none());
+
+        // Co-host may not stop the host.
+        r.start_share(&hash("host")).unwrap();
+        assert_eq!(
+            r.stop_share(&cohost, &pid("host")),
+            Err(RoomError::NotPermitted {
+                action: "stop screen share"
+            })
+        );
+
+        // A guest may not stop anyone but themselves.
+        r.stop_share(&hash("host"), &pid("host")).unwrap();
+        r.start_share(&cohost).unwrap();
+        assert_eq!(
+            r.stop_share(&guest2, &pid("guest")),
+            Err(RoomError::NotPermitted {
+                action: "stop screen share"
+            })
+        );
+        // Host may stop anyone.
+        r.stop_share(&hash("host"), &pid("guest")).unwrap();
+        assert!(r.presenter().is_none());
+    }
+
+    #[test]
+    fn leaving_removing_or_ending_the_room_clears_the_presenter() {
+        // Leave.
+        let mut r = seated();
+        r.start_share(&hash("guest")).unwrap();
+        r.leave(&hash("guest"), t(110)).unwrap();
+        assert!(r.presenter().is_none());
+
+        // Remove.
+        let mut r = seated();
+        r.start_share(&hash("guest")).unwrap();
+        r.remove(&hash("host"), &pid("guest")).unwrap();
+        assert!(r.presenter().is_none());
+
+        // End.
+        let mut r = seated();
+        r.start_share(&hash("guest")).unwrap();
+        r.end(&hash("host")).unwrap();
+        assert!(r.presenter().is_none());
+    }
+
+    #[test]
+    fn share_state_round_trips_through_the_snapshot_and_heals_a_stale_presenter() {
+        let mut r = seated();
+        r.set_share_policy(&hash("host"), SharePolicy::HostOnly)
+            .unwrap();
+        r.start_share(&hash("host")).unwrap();
+        let restored = Room::restore(r.snapshot());
+        assert_eq!(restored.share_policy(), SharePolicy::HostOnly);
+        assert_eq!(restored.presenter(), Some(&pid("host")));
+
+        // A snapshot whose presenter is no longer seated loads as "nobody
+        // sharing" rather than carrying a phantom Stage.
+        let mut snap = r.snapshot();
+        snap.participants.retain(|p| p.id != pid("host"));
+        let healed = Room::restore(snap);
+        assert!(healed.presenter().is_none());
     }
 
     #[test]

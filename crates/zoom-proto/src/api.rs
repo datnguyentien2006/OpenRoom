@@ -36,6 +36,41 @@ pub struct RoomIdRules {
     pub require_all_classes: bool,
 }
 
+// -- screen share ----------------------------------------------------
+
+/// Who may start a screen share in a room. The shipped default is
+/// `All`: every participant may share, and the host/co-host may narrow it to
+/// `HostOnly` at any time (mirroring lock/unlock). It rides the same room
+/// state the roster does, so a client renders the right control without a
+/// round-trip; the server enforces it regardless.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SharePolicy {
+    #[default]
+    All,
+    HostOnly,
+}
+
+impl SharePolicy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::HostOnly => "host_only",
+        }
+    }
+}
+
+/// Which content a video m-line carries: the camera or the screen. It travels
+/// beside the SDP offer in [`OfferBody::video_kinds`], in the same order as the
+/// offer's `m=video` sections: the explicit tag intended to replace inferring a
+/// slot from a mid's arithmetic once the media plane consumes it.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum VideoKind {
+    Camera,
+    Screen,
+}
+
 // -- accounts ----------------------------------------------------------------
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -110,6 +145,13 @@ pub struct RoomStateDto {
     pub ended_by: Option<String>,
     /// "strict" | "allow" (ADR-0018).
     pub mute_mode: String,
+    /// Who may screen-share here. Optional on the way in so an older
+    /// client (and a state body that predates the field) still parses.
+    #[serde(default)]
+    pub share_policy: SharePolicy,
+    /// The participant currently sharing their screen, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub presenter_id: Option<String>,
 }
 
 // -- roster ------------------------------------------------------------------
@@ -163,6 +205,16 @@ pub struct OfferBody {
     /// dropped entry would shift every later m-line onto the wrong person.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wanted: Option<Vec<String>>,
+    /// The kind of each `m=video` section of `sdp`, in the offer's own order.
+    /// The shipped clients send one `Camera` per participant (a subscriber one
+    /// per wanted participant), so an absent or empty list means the same as a
+    /// camera-only list: the shape that predates screen share. A screen share
+    /// will add a second, `Screen`-tagged m-line; carrying the tag on the wire
+    /// now lets the media plane bind it to a Stage rather than guess a mid.
+    /// The SFU does not read this yet — it is plumbed through the offer body
+    /// for the media-plane change that consumes it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub video_kinds: Vec<VideoKind>,
 }
 
 /// Force a subscriber onto a layer (`q` or `h` — the SFU's rid names).
@@ -172,4 +224,22 @@ pub struct SwitchBody {
     pub participant_id: String,
     /// `q` (low) or `h` (high).
     pub to: String,
+}
+
+// -- screen share requests -------------------------------------------
+
+/// `POST /api/rooms/{id}/share-policy` — a host or co-host narrows or reopens
+/// who may share (`all` | `host_only`).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct SharePolicyBody {
+    pub policy: SharePolicy,
+}
+
+/// `POST /api/rooms/{id}/stop-share` — end a screen share. The target is
+/// `participant_id`; a presenter names themselves, a moderator names someone
+/// else. The permission (self always; host any; co-host guests only) is the
+/// domain's, not this body's.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct StopShareBody {
+    pub participant_id: String,
 }

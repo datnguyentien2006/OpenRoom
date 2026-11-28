@@ -18,7 +18,7 @@ use axum::response::{IntoResponse, Response};
 use futures_util::{SinkExt, StreamExt};
 use tokio::sync::mpsc;
 use zoom_app::hub::{ClientMsg, ServerMsg};
-use zoom_app::rooms::RoomServiceError;
+use zoom_app::rooms::{RoomEvent, RoomServiceError};
 use zoom_domain::participant::{ParticipantId, ParticipantToken};
 use zoom_domain::room::MediaState;
 
@@ -126,6 +126,13 @@ async fn member_loop(
         app.hub.unregister(&room_id, me_id.as_str());
         return;
     };
+    // The screen-share state: a client joining mid-share must build the
+    // Stage at once, and a guest needs the policy to know whether its share
+    // control is enabled.
+    let Some((share_policy, presenter)) = app.rooms.share_state(&room_id) else {
+        app.hub.unregister(&room_id, me_id.as_str());
+        return;
+    };
     // The meeting clock's facts: when the room opened, when the server thinks
     // it is, and whether the plan set an end. All three come from the server so
     // a client cannot make a meeting look younger or longer than it is. A miss
@@ -150,6 +157,8 @@ async fn member_loop(
         started_at: epoch_secs(started_at),
         server_now: epoch_secs(now),
         ends_at: deadline.map(epoch_secs),
+        share_policy: share_policy.as_str().to_string(),
+        presenter_id: presenter.map(|p| p.as_str().to_string()),
     };
 
     let (mut sink, mut stream) = socket.split();
@@ -234,12 +243,11 @@ async fn member_loop(
     // Disconnection = leave. Order matters: membership first (the roster is
     // the source of truth), then the hub, then the media session. A socket
     // that was removed mid-session already lost its seat, so this `leave` is
-    // a no-op and must not be reported as a departure.
-    if app
-        .rooms
-        .leave(&room_id, &token, crate::clock::now())
-        .is_ok()
-    {
+    // a no-op and must not be reported as a departure. The stage gate keeps a
+    // concurrent start/stop from broadcasting in the opposite order to this
+    // one.
+    let _order = app.stage_order.lock().unwrap();
+    if let Ok(event) = app.rooms.leave(&room_id, &token, crate::clock::now()) {
         app.hub.broadcast(
             &room_id,
             Some(me_id.as_str()),
@@ -247,6 +255,22 @@ async fn member_loop(
                 participant_id: me_id.as_str().to_string(),
             },
         );
+        // `leave` cleared the presenter slot; every remaining client tears
+        // down the Stage on this one event. The flag is read under the same
+        // lock as the leave, so it cannot race a concurrent start.
+        if matches!(
+            event,
+            RoomEvent::Left {
+                was_presenter: true,
+                ..
+            }
+        ) {
+            app.hub.broadcast(
+                &room_id,
+                None,
+                ServerMsg::PresenterChanged { presenter_id: None },
+            );
+        }
     }
     app.hub.unregister(&room_id, me_id.as_str());
     app.media.drop_label(me_id.as_str());

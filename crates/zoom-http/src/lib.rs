@@ -70,6 +70,13 @@ pub struct App {
     pub entitle: Arc<EntitlementService>,
     pub rooms: Arc<RoomService>,
     pub hub: Hub,
+    /// Serialises a stage transition with its fan-out. Handlers that may move
+    /// the screen-share Stage hold this across the room-service mutation and
+    /// the `PresenterChanged` broadcast: the mutation and the fan-out take
+    /// different locks, so without one gate two transitions could each mutate
+    /// and then broadcast in the opposite order, delivering an older frame
+    /// second and leaving every client's Stage out of step with the server.
+    pub stage_order: std::sync::Mutex<()>,
     pub media: MediaHandle,
     pub web_dir: PathBuf,
     /// The media host candidates `http.advertise` lists, most-preferred first.

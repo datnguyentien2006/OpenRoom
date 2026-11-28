@@ -53,6 +53,7 @@ use zoom_client_media::seat::Seat;
 use zoom_client_media::send::{PacketSink, SendPath, VideoPacket};
 use zoom_client_media::session::{Signaller, Subscriber};
 use zoom_client_media::synthetic_send::{Paced, ToneCapture, WavReplay};
+use zoom_proto::api::VideoKind;
 
 use crate::camera::{Camera, SHUTDOWN_BOUND};
 use crate::video::{VIDEO_FPS, VIDEO_QUEUE_CAP, VideoSend, VideoSetup};
@@ -1149,9 +1150,17 @@ impl Signaller for Http {
         &self,
         sdp: serde_json::Value,
         wanted: &[String],
+        video_kinds: &[VideoKind],
     ) -> Result<serde_json::Value, String> {
         self.api
-            .offer(&self.room, self.kind, &sdp, Some(wanted), &self.token)
+            .offer(
+                &self.room,
+                self.kind,
+                &sdp,
+                Some(wanted),
+                video_kinds,
+                &self.token,
+            )
             .map_err(|e| e.to_string())
     }
 

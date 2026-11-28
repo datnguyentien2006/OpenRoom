@@ -171,6 +171,8 @@ mod tests {
             started_at: 1_700_000_000,
             server_now: 1_700_000_060,
             ends_at: None,
+            share_policy: "host_only".into(),
+            presenter_id: None,
         };
         let json = serde_json::to_string(&msg).unwrap();
         assert!(json.contains("\"type\":\"joined\""));
@@ -179,6 +181,7 @@ mod tests {
         assert!(json.contains("\"ends_at\":null"));
         assert!(json.contains("\"camera_off\":true"));
         assert!(json.contains("\"mute_mode\":\"strict\""));
+        assert!(json.contains("\"share_policy\":\"host_only\""));
         // The client-side decode path is exercised in the UI; here the wire
         // shape is pinned so a breaking change is a visible diff.
     }

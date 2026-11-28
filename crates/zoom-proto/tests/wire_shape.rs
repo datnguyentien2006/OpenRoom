@@ -68,6 +68,8 @@ fn room_state_names_its_fields() {
         ends_at: Some(1_800_000_000),
         ended_by: None,
         mute_mode: "strict".into(),
+        share_policy: SharePolicy::HostOnly,
+        presenter_id: Some("p1".into()),
     };
     assert_eq!(
         serde_json::to_value(&s).unwrap(),
@@ -76,9 +78,23 @@ fn room_state_names_its_fields() {
             "locked": false,
             "ends_at": 1800000000u64,
             "ended_by": null,
-            "mute_mode": "strict"
+            "mute_mode": "strict",
+            "share_policy": "host_only",
+            "presenter_id": "p1"
         })
     );
+    // The field is optional on the way in: a state body that predates screen
+    // share (no `share_policy`, no `presenter_id`) still parses, to the default.
+    let old: RoomStateDto = serde_json::from_value(json!({
+        "state": "active",
+        "locked": false,
+        "ends_at": null,
+        "ended_by": null,
+        "mute_mode": "allow"
+    }))
+    .unwrap();
+    assert_eq!(old.share_policy, SharePolicy::All);
+    assert_eq!(old.presenter_id, None);
 }
 
 #[test]
@@ -130,6 +146,8 @@ fn socket_messages_are_tagged_by_type() {
         started_at: 10,
         server_now: 11,
         ends_at: None,
+        share_policy: "all".into(),
+        presenter_id: None,
     })
     .unwrap();
     assert_eq!(v["type"], "joined");
@@ -137,6 +155,71 @@ fn socket_messages_are_tagged_by_type() {
     assert_eq!(v["you"]["participant_id"], "p1");
     assert_eq!(v["mute_mode"], "allow");
     assert_eq!(v["ends_at"], serde_json::Value::Null);
+    assert_eq!(v["share_policy"], "all");
+    // `presenter_id` is None, so `skip_serializing_if` omits it entirely.
+    assert!(v.get("presenter_id").is_none());
+}
+
+#[test]
+fn a_joined_frame_from_before_screen_share_parses_to_the_defaults() {
+    // A frame from a server that predates screen share carries neither field.
+    // It must parse, and read as the product default (`all`, no presenter),
+    // rather than fail the socket.
+    let m: ServerMsg = serde_json::from_value(json!({
+        "type": "joined",
+        "room_id": "r",
+        "you": {
+            "participant_id": "p1",
+            "name": "An",
+            "role": "guest",
+            "mic_muted": false,
+            "camera_off": false,
+            "host_muted": false
+        },
+        "roster": [],
+        "mute_mode": "allow",
+        "started_at": 10,
+        "server_now": 11,
+        "ends_at": null
+    }))
+    .unwrap();
+    match m {
+        ServerMsg::Joined {
+            share_policy,
+            presenter_id,
+            ..
+        } => {
+            assert_eq!(share_policy, "all");
+            assert_eq!(presenter_id, None);
+        }
+        other => panic!("expected joined, got {other:?}"),
+    }
+}
+
+#[test]
+fn an_offer_names_each_video_m_line() {
+    let offer = OfferBody {
+        kind: "pub".into(),
+        sdp: json!({ "type": "offer", "sdp": "" }),
+        wanted: None,
+        video_kinds: vec![VideoKind::Camera, VideoKind::Screen],
+    };
+    let v = serde_json::to_value(&offer).unwrap();
+    assert_eq!(v["video_kinds"], json!(["camera", "screen"]));
+
+    // Empty is omitted — the camera-only shape that predates screen share.
+    let empty = OfferBody {
+        kind: "pub".into(),
+        sdp: json!({}),
+        wanted: None,
+        video_kinds: Vec::new(),
+    };
+    assert!(
+        serde_json::to_value(&empty)
+            .unwrap()
+            .get("video_kinds")
+            .is_none()
+    );
 }
 
 #[test]

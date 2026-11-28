@@ -33,6 +33,11 @@ use str0m::change::{SdpAnswer, SdpPendingOffer};
 use str0m::media::{Direction, KeyframeRequestKind, MediaKind, MediaTime, Mid};
 use str0m::net::{Protocol, Receive};
 use str0m::{Candidate, Event as RtcEvent, Input, Output, Rtc};
+// Re-exported because it is part of the [`Signaller`] trait's signature: an
+// implementation in another crate (the app, an integration test) must name the
+// same type the trait does, and reaching it through this module is what keeps
+// the seam one type rather than two `zoom_proto` paths that could drift.
+pub use zoom_proto::api::VideoKind;
 
 /// How often one track may ask for a keyframe because of loss. The SFU throttles
 /// the same request per route at 250 ms; asking faster only adds upstream work.
@@ -56,8 +61,17 @@ pub trait Signaller {
     /// Post this SDP offer for `wanted`, in that order, and return the server's
     /// answer unchanged. An `Err` is shown to the user, so it should be a
     /// sentence rather than a status code alone.
-    fn offer(&self, sdp: serde_json::Value, wanted: &[String])
-    -> Result<serde_json::Value, String>;
+    ///
+    /// `video_kinds` tags each `m=video` section of `sdp` in the offer's own
+    /// order: one `Camera` per section for the shipped camera-only offer. An
+    /// empty slice is sent as an absent field, the shape that predates screen
+    /// share; the SFU does not read the tag yet.
+    fn offer(
+        &self,
+        sdp: serde_json::Value,
+        wanted: &[String],
+        video_kinds: &[VideoKind],
+    ) -> Result<serde_json::Value, String>;
 
     /// Any address on the server, port irrelevant: only the route matters.
     ///
@@ -238,10 +252,15 @@ impl Subscriber {
             audio.push(change.add_media(MediaKind::Audio, Direction::RecvOnly, None, None, None));
         }
         let (offer, pending) = change.apply().ok_or(SessionError::NoChanges)?;
+        // One camera video m-line per wanted participant, in that order. A
+        // screen share will add a second, `Screen`-tagged m-line per participant
+        // — a separate change to the offer shape the SFU does not route yet.
+        let video_kinds = vec![VideoKind::Camera; publishers.len()];
         let answer = signaller
             .offer(
                 serde_json::to_value(&offer).map_err(|e| SessionError::Encode(e.to_string()))?,
                 publishers,
+                &video_kinds,
             )
             .map_err(SessionError::Signalling)?;
         accept_answer(&mut rtc, pending, answer)?;
@@ -557,6 +576,7 @@ mod tests {
             &self,
             _sdp: serde_json::Value,
             _wanted: &[String],
+            _video_kinds: &[VideoKind],
         ) -> Result<serde_json::Value, String> {
             Ok(self.0.clone())
         }

@@ -38,6 +38,7 @@ use str0m::{Candidate, Event as RtcEvent, Input, Output, Rtc};
 
 use crate::session::{SessionError, Signaller, accept_answer, bind_socket, local_ip_for};
 use crate::simulcast::Layer;
+use zoom_proto::api::VideoKind;
 
 /// Counters for the send session. `bytes` counts what was handed to the wire.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -179,10 +180,13 @@ impl Sender {
             VideoTrack::new(mid, pli)
         });
         let (offer, pending) = change.apply().ok_or(SessionError::NoChanges)?;
+        // One camera video m-line. A screen share will add a second,
+        // `Screen`-tagged m-line to this offer; the SFU does not route it yet.
         let answer = signaller
             .offer(
                 serde_json::to_value(&offer).map_err(|e| SessionError::Encode(e.to_string()))?,
                 &[],
+                &[VideoKind::Camera],
             )
             .map_err(SessionError::Signalling)?;
         accept_answer(&mut rtc, pending, answer)?;
@@ -486,6 +490,7 @@ mod tests {
             &self,
             _sdp: serde_json::Value,
             _wanted: &[String],
+            _video_kinds: &[VideoKind],
         ) -> Result<serde_json::Value, String> {
             Ok(self.0.clone())
         }

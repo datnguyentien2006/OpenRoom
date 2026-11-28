@@ -124,6 +124,7 @@ async fn spawn_with(mode: AuthMode, rate: RateLimitConfig, rate_clock: Clock) ->
         entitle: entitle.into(),
         rooms: RoomService::new().into(),
         hub: Hub::new(),
+        stage_order: std::sync::Mutex::new(()),
         media,
         web_dir,
         media_advertise: vec!["127.0.0.1:0".into()],
@@ -808,6 +809,272 @@ async fn moderation_is_enforced_over_http_and_fans_out() {
     assert_eq!(state["state"], "active");
     assert_eq!(state["locked"], true);
     assert_eq!(state["mute_mode"], "strict");
+
+    server.shutdown.send(()).unwrap();
+}
+
+#[tokio::test]
+async fn screen_share_is_enforced_over_http_and_fans_out() {
+    let server = spawn_server().await;
+    let base = &server.base;
+    let host = create_room(&server, "sharing", "hostuser", "", None).await;
+    let ws_url = format!("{}/api/rooms/sharing/ws", base.replace("http", "ws"));
+
+    let mut host_ws = connect_ws(&ws_url, &host.token).await.unwrap();
+    let joined = next_json(&mut host_ws).await;
+    assert_eq!(joined["you"]["role"], "host");
+    // The default policy ships as `all`, and nothing is presenting yet.
+    assert_eq!(joined["share_policy"], "all");
+    assert!(joined.get("presenter_id").is_none() || joined["presenter_id"].is_null());
+
+    let guest = join_room(base, "sharing", "guestuser", "", None).await;
+    let mut guest_ws = connect_ws(&ws_url, &guest.token).await.unwrap();
+    assert_eq!(next_json(&mut guest_ws).await["you"]["role"], "guest");
+    assert_eq!(
+        next_of_type(&mut host_ws, "peer_joined").await["type"],
+        "peer_joined"
+    );
+
+    // A guest may start in the default room; the host hears the presenter
+    // change, and the authenticated state endpoint names them.
+    let started = client()
+        .post(format!("{base}/api/rooms/sharing/share"))
+        .header("authorization", guest.auth())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(started.status(), 200);
+    let frame = next_of_type(&mut host_ws, "presenter_changed").await;
+    assert_eq!(frame["presenter_id"], guest.participant_id);
+
+    let state: serde_json::Value = client()
+        .get(format!("{base}/api/rooms/sharing/state"))
+        .header("authorization", host.auth())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(state["share_policy"], "all");
+    assert_eq!(state["presenter_id"], guest.participant_id);
+
+    // A second presenter is refused as a conflict, naming the holder.
+    let busy = client()
+        .post(format!("{base}/api/rooms/sharing/share"))
+        .header("authorization", host.auth())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(busy.status(), 409, "a live stage is a conflict");
+    let body: serde_json::Value = busy.json().await.unwrap();
+    assert!(
+        body["error"].as_str().unwrap().contains("guestuser"),
+        "the refusal should name the presenter: {body}"
+    );
+
+    // A retried start from the presenter is idempotent: 200, the same id, and
+    // **no** second `presenter_changed` — the next one the host sees is the stop
+    // below (a duplicate Some would be drained first and fail that assertion).
+    let retried = client()
+        .post(format!("{base}/api/rooms/sharing/share"))
+        .header("authorization", guest.auth())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(retried.status(), 200);
+    let retried_body: serde_json::Value = retried.json().await.unwrap();
+    assert_eq!(retried_body["presenter_id"], guest.participant_id);
+
+    // The host narrows the room; every client hears the new policy.
+    let narrowed = client()
+        .post(format!("{base}/api/rooms/sharing/share-policy"))
+        .header("authorization", host.auth())
+        .json(&json!({ "policy": "host_only" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(narrowed.status(), 200);
+    let frame = next_of_type(&mut guest_ws, "share_policy_changed").await;
+    assert_eq!(frame["policy"], "host_only");
+
+    // The guest may stop their own share; the stage clears everywhere.
+    let stopped = client()
+        .post(format!("{base}/api/rooms/sharing/stop-share"))
+        .header("authorization", guest.auth())
+        .json(&json!({ "participant_id": guest.participant_id }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stopped.status(), 200);
+    let frame = next_of_type(&mut host_ws, "presenter_changed").await;
+    assert!(
+        frame.get("presenter_id").is_none() || frame["presenter_id"].is_null(),
+        "the stage must clear: {frame}"
+    );
+
+    // With the room narrowed, the guest's share control is refused.
+    let blocked = client()
+        .post(format!("{base}/api/rooms/sharing/share"))
+        .header("authorization", guest.auth())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(blocked.status(), 403);
+    assert!(
+        blocked.json::<serde_json::Value>().await.unwrap()["error"]
+            .as_str()
+            .unwrap()
+            .contains("not permitted: share screen")
+    );
+
+    // A stop that names someone other than the presenter is a stale target
+    // (404), not a permission refusal: start a share, then name a bogus id.
+    let host_started = client()
+        .post(format!("{base}/api/rooms/sharing/share"))
+        .header("authorization", host.auth())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        host_started.status(),
+        200,
+        "the host may share under host_only"
+    );
+    let _ = next_of_type(&mut host_ws, "presenter_changed").await;
+
+    let stale = client()
+        .post(format!("{base}/api/rooms/sharing/stop-share"))
+        .header("authorization", host.auth())
+        .json(&json!({ "participant_id": "p-nobody" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        stale.status(),
+        404,
+        "a non-presenter target is a stale roster entry"
+    );
+
+    // A stop with no share at all is the same 404: there is no presenter to
+    // name, so it is a stale target rather than a permission refusal.
+    let stopped_host = client()
+        .post(format!("{base}/api/rooms/sharing/stop-share"))
+        .header("authorization", host.auth())
+        .json(&json!({ "participant_id": host.participant_id }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stopped_host.status(), 200);
+    let _ = next_of_type(&mut host_ws, "presenter_changed").await;
+
+    let nothing = client()
+        .post(format!("{base}/api/rooms/sharing/stop-share"))
+        .header("authorization", host.auth())
+        .json(&json!({ "participant_id": host.participant_id }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(nothing.status(), 404, "nobody is presenting");
+
+    server.shutdown.send(()).unwrap();
+}
+
+#[tokio::test]
+async fn a_departing_presenter_clears_the_stage_for_the_room() {
+    let server = spawn_server().await;
+    let base = &server.base;
+    let host = create_room(&server, "leaving", "hostuser", "", None).await;
+    let ws_url = format!("{}/api/rooms/leaving/ws", base.replace("http", "ws"));
+
+    let mut host_ws = connect_ws(&ws_url, &host.token).await.unwrap();
+    next_json(&mut host_ws).await; // joined
+
+    let guest = join_room(base, "leaving", "guestuser", "", None).await;
+    let mut guest_ws = connect_ws(&ws_url, &guest.token).await.unwrap();
+    next_json(&mut guest_ws).await; // joined
+    next_of_type(&mut host_ws, "peer_joined").await;
+
+    // The guest presents, then drops their socket. The server's leave path must
+    // clear the stage for everyone still in the room.
+    client()
+        .post(format!("{base}/api/rooms/leaving/share"))
+        .header("authorization", guest.auth())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        next_of_type(&mut host_ws, "presenter_changed").await["presenter_id"],
+        guest.participant_id
+    );
+
+    drop(guest_ws);
+    let frame = next_of_type(&mut host_ws, "presenter_changed").await;
+    assert!(
+        frame.get("presenter_id").is_none() || frame["presenter_id"].is_null(),
+        "a departing presenter must clear the stage: {frame}"
+    );
+
+    server.shutdown.send(()).unwrap();
+}
+
+#[tokio::test]
+async fn removing_the_presenter_clears_the_stage_but_removing_a_guest_does_not() {
+    let server = spawn_server().await;
+    let base = &server.base;
+    let host = create_room(&server, "staging", "hostuser", "", None).await;
+    let ws_url = format!("{}/api/rooms/staging/ws", base.replace("http", "ws"));
+
+    let mut host_ws = connect_ws(&ws_url, &host.token).await.unwrap();
+    next_json(&mut host_ws).await; // joined
+
+    let guest1 = join_room(base, "staging", "guestone", "", None).await;
+    let mut guest1_ws = connect_ws(&ws_url, &guest1.token).await.unwrap();
+    next_json(&mut guest1_ws).await; // joined
+    next_of_type(&mut host_ws, "peer_joined").await;
+
+    let guest2 = join_room(base, "staging", "guesttwo", "", None).await;
+    let mut guest2_ws = connect_ws(&ws_url, &guest2.token).await.unwrap();
+    next_json(&mut guest2_ws).await; // joined
+    next_of_type(&mut host_ws, "peer_joined").await;
+
+    // Control: removing a non-presenter must not send `presenter_changed`.
+    let removed = client()
+        .post(format!("{base}/api/rooms/staging/remove"))
+        .header("authorization", host.auth())
+        .json(&json!({ "participant_id": guest2.participant_id }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(removed.status(), 200);
+    client()
+        .post(format!("{base}/api/rooms/staging/share"))
+        .header("authorization", guest1.auth())
+        .send()
+        .await
+        .unwrap();
+    // The first stage event the host sees must be this `Some`, never a spurious
+    // `None` from guest2's removal.
+    assert_eq!(
+        next_of_type(&mut host_ws, "presenter_changed").await["presenter_id"],
+        guest1.participant_id,
+        "removing a non-presenter must not clear the stage"
+    );
+
+    // Removing the presenter clears it.
+    let removed = client()
+        .post(format!("{base}/api/rooms/staging/remove"))
+        .header("authorization", host.auth())
+        .json(&json!({ "participant_id": guest1.participant_id }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(removed.status(), 200);
+    let frame = next_of_type(&mut host_ws, "presenter_changed").await;
+    assert!(
+        frame.get("presenter_id").is_none() || frame["presenter_id"].is_null(),
+        "removing the presenter must clear the stage: {frame}"
+    );
 
     server.shutdown.send(()).unwrap();
 }
