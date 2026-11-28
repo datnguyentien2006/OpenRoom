@@ -425,6 +425,137 @@
   min-height: 0;
 }
 
+/* -- screen share / stage ---------------------------------------------------
+ * While someone presents, the Stage owns the room: the screen takes ~80% of the
+ * height with `object-fit: contain` (a share is read, never cropped), and the
+ * cameras shrink into a compact strip beneath it. `data-layout="stage"` is
+ * applied by the room view only while `presenter_id` is set.
+ */
+.stage-head {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-3);
+  padding: 0 var(--sp-1);
+  color: #f4f4f5;
+}
+
+.stage-head[hidden] {
+  display: none;
+}
+
+.stage-head-text {
+  font-weight: 650;
+  font-size: 0.92rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.stage-tools {
+  margin-left: auto;
+  display: flex;
+  gap: var(--sp-2);
+}
+
+.stage-tools .btn {
+  min-height: 32px;
+  height: 32px;
+  padding: 0 var(--sp-3);
+  border-color: var(--border-dark);
+  background: transparent;
+  color: #e4e4e7;
+  font-size: 0.82rem;
+}
+
+.stage-tools .btn:hover:not(:disabled) {
+  background: #27272a;
+}
+
+.stage-tools .btn[aria-pressed="true"] {
+  background: #27272a;
+}
+
+/* 4fr screen / 1fr strip is the ~80/20 split; the cameras share the strip. */
+#tiles[data-layout="stage"] {
+  grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+  grid-template-rows: minmax(0, 4fr) minmax(0, 1fr);
+  align-items: stretch;
+}
+
+#tiles[data-layout="stage"] > .tile.screen {
+  grid-column: 1 / -1;
+  grid-row: 1;
+  aspect-ratio: auto;
+  max-height: none;
+  min-height: 0;
+}
+
+#tiles[data-layout="stage"] > .tile:not(.screen) {
+  grid-row: 2;
+  aspect-ratio: 16 / 9;
+  max-height: 100%;
+  box-shadow: none;
+}
+
+/* A screen is content, not a face: it is letterboxed, never cropped. */
+#tiles > .tile.screen video {
+  object-fit: contain;
+  background: #000000;
+}
+
+/* 1:1 shows the share at native pixels in a scroll container instead of
+   scaling it; the absolute fill rules have to step aside for that. */
+#tiles > .tile.screen.native {
+  overflow: auto;
+  display: block;
+}
+
+#tiles > .tile.screen.native video {
+  position: static;
+  width: auto;
+  height: auto;
+  max-width: none;
+  max-height: none;
+  object-fit: none;
+}
+
+/* Fullscreened, the screen tile *is* the viewport: the tile chrome and the
+   640 px cap would only letterbox it against black. */
+#tiles > .tile.screen:fullscreen {
+  max-height: none;
+  height: 100vh;
+  border: 0;
+  border-radius: 0;
+  background: #000000;
+}
+
+/* The people panel's share block: policy toggle and the moderator's stop. */
+.panel-share {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+  padding: var(--sp-3) var(--sp-4);
+  border-bottom: 1px solid var(--border);
+}
+
+.panel-share[hidden] {
+  display: none;
+}
+
+.panel-share .share-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  font-size: 0.85rem;
+}
+
+.panel-share .btn {
+  min-height: 34px;
+  padding: 0 var(--sp-3);
+  font-size: 0.82rem;
+}
+
 .stage-empty {
   display: grid;
   place-content: center;
@@ -489,6 +620,12 @@
   border-radius: 999px;
   box-shadow: 0 10px 30px rgba(0, 0, 0, 0.6);
   max-width: 100%;
+  /* One row, never a second: the dock is the prototype's single measurable
+     row (see the comment above), and `.toolbar`'s `flex-wrap: wrap` would
+     otherwise fold it into two on a phone once the share control joined. On a
+     narrow screen the row scrolls instead (`overflow-x`), so every control
+     stays a 44 px target rather than shrinking. */
+  flex-wrap: nowrap;
   overflow-x: auto;
 }
 
@@ -532,6 +669,13 @@
 /* Muted is the one state the dock tints, and it tints it red. */
 .controlbar .ctl.off {
   color: #ff8a80;
+}
+
+/* A live share is not an "off" state: it is the one thing the room is looking
+   at, so it takes the accent rather than the mute red. */
+.controlbar .ctl.sharing {
+  color: #7dd3fc;
+  border-color: #7dd3fc;
 }
 
 /* Leaving is filled, not tinted: it is the one irreversible click in the room. */

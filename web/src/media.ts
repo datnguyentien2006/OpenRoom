@@ -5,25 +5,41 @@
 // One session at a time: the publisher and subscriber RTCPeerConnections and
 // the local stream are module state, torn down together.
 
-import { offer } from "./api";
+import { offer, type VideoKind } from "./api";
 
 export type Remote = { participant_id: string; name: string };
+
+/** Which stream a remote video track is: the camera tile or the screen tile. */
+export type RemoteVideoKind = "camera" | "screen";
 
 export type MediaEvents = {
   /** A local stream exists and can be shown in a tile. */
   onLocal: (stream: MediaStream) => void;
-  /** A remote video track arrived. `index` is its position in the offer. */
-  onRemoteVideo: (trackId: string, stream: MediaStream, index: number) => void;
+  /**
+   * A remote video track arrived. `index` is its participant's position in the
+   * subscriber's `remotes` list, and `kind` says whether it is that
+   * participant's camera or their screen share - both come from the offer's
+   * explicit `video_kinds`, with a mid-position fallback only when the
+   * transceiver key misses (an engine handing back a different wrapper object).
+   */
+  onRemoteVideo: (trackId: string, stream: MediaStream, index: number, kind: RemoteVideoKind) => void;
   /** A remote audio track arrived (needs an element of its own). */
   onRemoteAudio: (track: MediaStreamTrack) => void;
   /** The subscriber is about to be rebuilt: drop the old remote tiles. */
   onResubscribe: () => void;
   /** `play()` on the audio element was rejected. */
   onAudioBlocked: (error: string) => void;
+  /**
+   * The browser ended the display capture on its own (the user pressed the
+   * native "Stop sharing", or the captured surface went away). The screen is
+   * already gone locally; the room must tell the server.
+   */
+  onScreenEnded: () => void;
 };
 
 let events: MediaEvents | null = null;
 let localStream: MediaStream | null = null;
+let screenStream: MediaStream | null = null;
 let pubpc: RTCPeerConnection | null = null;
 let subpc: RTCPeerConnection | null = null;
 let captureError: string | null = null;
@@ -36,6 +52,7 @@ export function setMediaEvents(next: MediaEvents): void {
 }
 
 export const getLocalStream = (): MediaStream | null => localStream;
+export const getScreenStream = (): MediaStream | null => screenStream;
 export const getCaptureError = (): string | null => captureError;
 export const subscriberConnection = (): RTCPeerConnection | null => subpc;
 export const publisherConnection = (): RTCPeerConnection | null => pubpc;
@@ -87,26 +104,131 @@ export function releaseStream(): void {
   localStream = null;
 }
 
+/** Stop the display tracks after an in-app Stop or a server-forced stop. */
+export function releaseScreen(): void {
+  if (!screenStream) return;
+  for (const track of screenStream.getTracks()) track.stop();
+  screenStream = null;
+}
+
+/**
+ * Ask the browser for a display surface. This is the only place
+ * `getDisplayMedia` is called, so the capture constraints live in one spot.
+ *
+ * Failure is recorded, not thrown: a cancelled picker (`NotAllowedError`) is a
+ * normal outcome the room turns into "stop the share you just started", and a
+ * "no screen to pick" failure is reported like any other capture failure.
+ */
+export async function acquireScreen(): Promise<MediaStream | null> {
+  try {
+    const stream = await navigator.mediaDevices.getDisplayMedia({
+      video: {
+        width: { ideal: 1920, max: 1920 },
+        height: { ideal: 1080, max: 1080 },
+        frameRate: { ideal: 24, max: 30 },
+      },
+      audio: false,
+    });
+    screenStream = stream;
+    const track = stream.getVideoTracks()[0];
+    if (track) {
+      // Screen content is text and edges, not motion: tell the encoder not to
+      // trade resolution for frame rate.
+      track.contentHint = "detail";
+      track.addEventListener("ended", () => events?.onScreenEnded());
+    }
+    return stream;
+  } catch (error) {
+    captureError = `${(error as Error).name}: ${(error as Error).message}`;
+    screenStream = null;
+    return null;
+  }
+}
+
 /** Create the simulcast publisher. Returns false when there is nothing to send. */
 export async function publish(room: string): Promise<boolean> {
-  roomId = room;
   if (!localStream) return false;
+  await buildPublisher(room, null);
+  return true;
+}
+
+/**
+ * Rebuild the publisher around the camera *and* the display track.
+ *
+ * The wire contract for a screen share is a publisher offer with two `m=video`
+ * sections, their `video_kinds` in offer order: `camera` then `screen`, with the
+ * audio m-line after them (the shape `zoom-media/tests/screen.rs` accepts). The
+ * SFU treats each offer as a fresh transport — the browser reuses one
+ * RTCPeerConnection's ICE/DTLS for a renegotiation, which the stateless-SFU
+ * model cannot re-handshake — so "clean renegotiation" here means a new
+ * connection that carries all three m-lines at once, exactly as the subscriber
+ * rebuild (`syncSubscriber`) has always done.
+ */
+export async function publishScreen(room: string): Promise<boolean> {
+  const track = screenStream?.getVideoTracks()[0];
+  if (!track || !localStream) return false;
+  await buildPublisher(room, track);
+  return true;
+}
+
+/** Drop the screen m-line by rebuilding the publisher camera-only. */
+export async function stopScreenPublish(room: string): Promise<void> {
+  if (!pubpc || !localStream) return;
+  await buildPublisher(room, null);
+}
+
+async function buildPublisher(room: string, screen: MediaStreamTrack | null): Promise<void> {
+  roomId = room;
+  pubpc?.close();
+  pubpc = null;
+  if (!localStream) return;
+
   const pc = new RTCPeerConnection({ iceServers: [] });
   pubpc = pc;
   const encodings: RTCRtpEncodingParameters[] = [
     { rid: "q", maxBitrate: 250_000, scaleResolutionDownBy: 4, active: true },
     { rid: "h", maxBitrate: 700_000, scaleResolutionDownBy: 1, active: true },
   ];
-  const video = pc.addTransceiver("video", { direction: "sendrecv", sendEncodings: encodings });
-  const audio = pc.addTransceiver("audio", { direction: "sendrecv" });
-  preferH264(video);
   const vtrack = localStream.getVideoTracks()[0];
   const atrack = localStream.getAudioTracks()[0];
   if (!vtrack || !atrack) throw new Error("capture produced no tracks");
+
+  // m-line order is the contract with the SFU: camera, then screen, then audio.
+  const video = pc.addTransceiver("video", { direction: "sendrecv", sendEncodings: encodings });
+  preferH264(video);
   await video.sender.replaceTrack(vtrack);
+
+  let screenTx: RTCRtpTransceiver | null = null;
+  if (screen) {
+    screenTx = pc.addTransceiver("video", { direction: "sendrecv" });
+    preferH264(screenTx);
+    await screenTx.sender.replaceTrack(screen);
+  }
+
+  const audio = pc.addTransceiver("audio", { direction: "sendrecv" });
   await audio.sender.replaceTrack(atrack);
-  await exchange(pc, "pub");
-  return true;
+
+  // Only a screen share needs the tags; the camera-only shape omits the field.
+  await exchange(pc, "pub", screen ? { videoKinds: ["camera", "screen"] } : {});
+  if (screenTx) await tuneScreenSender(screenTx.sender);
+}
+
+/**
+ * A screen share wants resolution, not frame rate: `maintain-resolution` stops
+ * the encoder dropping to a blurry low layer when bandwidth dips, and the
+ * bitrate ceiling is inside the 2.5–4 Mbit/s band the media plan budgets for a
+ * 1080p share.
+ */
+async function tuneScreenSender(sender: RTCRtpSender): Promise<void> {
+  try {
+    const params = sender.getParameters();
+    params.degradationPreference = "maintain-resolution";
+    const [first, ...rest] = params.encodings ?? [];
+    params.encodings = [{ ...(first ?? {}), maxBitrate: 3_000_000 }, ...rest];
+    await sender.setParameters(params);
+  } catch (error) {
+    console.warn("screen sender tuning unavailable", error);
+  }
 }
 
 /**
@@ -115,10 +237,16 @@ export async function publish(room: string): Promise<boolean> {
  * A roster message that only updates a display name or a mute flag must not
  * rebuild: a rebuild is a new ICE session and a new SFU client, which costs a
  * media gap and leaves a lingering session behind.
+ *
+ * `withScreen` selects the offer's shape and MUST agree with the server's:
+ * camera-only (one `Camera` m-line per wanted participant) or the screen shape
+ * (a `Camera` then a `Screen` m-line per participant, `video_kinds` in that
+ * order). The SFU refuses any other shape rather than bind a stream to the
+ * wrong m-line.
  */
-export async function syncSubscriber(room: string, remotes: Remote[]): Promise<void> {
+export async function syncSubscriber(room: string, remotes: Remote[], withScreen: boolean): Promise<void> {
   roomId = room;
-  const key = remotes.map((r) => r.participant_id).join(",");
+  const key = `${withScreen ? "s" : "c"}:${remotes.map((r) => r.participant_id).join(",")}`;
   if (key === subKey && subpc) return;
   subKey = key;
   remoteOrder = remotes;
@@ -133,30 +261,68 @@ export async function syncSubscriber(room: string, remotes: Remote[]): Promise<v
 
   const pc = new RTCPeerConnection({ iceServers: [] });
   subpc = pc;
+  // The transceiver object is the mapping key: `ontrack` hands back the very
+  // transceiver `addTransceiver` returned, so a table from it to
+  // {participant index, camera|screen} replaces the old `floor(mid/2)`
+  // arithmetic — which silently drifted the moment a second video m-line
+  // existed. Build the video m-lines first, in [camera, screen] pairs, then the
+  // audio m-lines, exactly the order `video_kinds` describes.
+  const slots = new Map<RTCRtpTransceiver, { index: number; kind: RemoteVideoKind }>();
+  const videoKinds: VideoKind[] = [];
+  for (let i = 0; i < remotes.length; i++) {
+    const camera = pc.addTransceiver("video", { direction: "recvonly" });
+    slots.set(camera, { index: i, kind: "camera" });
+    videoKinds.push("camera");
+    if (withScreen) {
+      const screen = pc.addTransceiver("video", { direction: "recvonly" });
+      slots.set(screen, { index: i, kind: "screen" });
+      videoKinds.push("screen");
+    }
+  }
+  for (let i = 0; i < remotes.length; i++) {
+    pc.addTransceiver("audio", { direction: "recvonly" });
+  }
   pc.ontrack = (event) => {
     if (event.track.kind === "audio") {
       events?.onRemoteAudio(event.track);
       return;
     }
+    const candidate = slots.get(event.transceiver);
+    // The transceiver is the key, but fall back to the mid's position so an
+    // engine that hands back a different wrapper object still lands the stream
+    // on the right participant instead of dropping the tile: the video m-lines
+    // were added first, in the order `video_kinds` describes.
+    const slot =
+      candidate ??
+      (() => {
+        const mid = event.transceiver.mid;
+        const n = mid === null ? NaN : Number(mid);
+        if (!Number.isInteger(n) || n < 0) return undefined;
+        const index = withScreen ? Math.floor(n / 2) : n;
+        if (index >= remotes.length) return undefined;
+        return { index, kind: withScreen && n % 2 === 1 ? ("screen" as const) : ("camera" as const) };
+      })();
+    if (!slot) return;
     // The answer carries no msid, so `event.streams` is empty: build a stream
-    // from the track itself. The mid indexes the offer's remote pairs.
-    const mid = event.transceiver.mid !== null ? Number(event.transceiver.mid) : 0;
-    const index = Math.floor(mid / 2);
+    // from the track itself.
     const stream = event.streams[0] ?? new MediaStream([event.track]);
-    events?.onRemoteVideo(event.track.id, stream, index);
+    events?.onRemoteVideo(event.track.id, stream, slot.index, slot.kind);
   };
-  for (let i = 0; i < remotes.length; i++) {
-    pc.addTransceiver("video", { direction: "recvonly" });
-    pc.addTransceiver("audio", { direction: "recvonly" });
-  }
-  await exchange(pc, "sub");
+  await exchange(pc, "sub", {
+    wanted: remotes.map((r) => r.participant_id),
+    videoKinds,
+  });
 }
 
-async function exchange(pc: RTCPeerConnection, kind: "pub" | "sub"): Promise<void> {
+async function exchange(
+  pc: RTCPeerConnection,
+  kind: "pub" | "sub",
+  opts: { wanted?: string[]; videoKinds?: VideoKind[] } = {},
+): Promise<void> {
   const local = await pc.createOffer();
   await pc.setLocalDescription(local);
   await gatherIce(pc);
-  const answer = await offer(roomId ?? "", kind, pc.localDescription?.sdp ?? "");
+  const answer = await offer(roomId ?? "", kind, pc.localDescription?.sdp ?? "", opts);
   await pc.setRemoteDescription(answer);
 }
 
@@ -187,7 +353,7 @@ function preferH264(transceiver: RTCRtpTransceiver): void {
   }
 }
 
-/** Close everything and release the camera/microphone. */
+/** Close everything and release the camera/microphone and any display capture. */
 export function teardown(): void {
   pubpc?.close();
   pubpc = null;
@@ -197,6 +363,7 @@ export function teardown(): void {
   roomId = null;
   remoteOrder = [];
   releaseStream();
+  releaseScreen();
   captureError = null;
 }
 

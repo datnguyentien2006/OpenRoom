@@ -194,11 +194,14 @@ These are scope decisions, not omissions by accident:
 - **Chat, reactions, polls, whiteboard, host controls, dial pad: not wired yet.**
   The layout models where they go; the buttons are disabled and labelled. Nothing
   is faked.
-- **Screen sharing is server-side only.** The SFU routes a `Screen`-tagged
-  m-line as its own stream, gates it to the presenter, and a dedicated screen
-  encoder exists, but neither client captures a display yet (no
-  `getDisplayMedia` in `web/`, no WGC/DXGI backend in `zoom-desktop`) and there
-  is no Stage UI, so no real screen share runs end to end.
+- **Screen sharing: built in the web client, receive-only in the desktop.** The
+  SFU routes a `Screen`-tagged m-line as its own stream and gates it to the
+  presenter; the web client captures a display with `getDisplayMedia`, sends the
+  screen as a second encoded track, and draws the Stage. The desktop client
+  subscribes to a publisher's camera-then-screen pair and draws the same Stage
+  (cover, contain, or 1:1 with a pan), but has no display-capture backend yet (no
+  WGC/DXGI), so a desktop user watches a share rather than starting one. That
+  capture path is the remaining gap; the rest of the share plane is built.
 - **No Zoom compatibility.** Different protocol, different identifiers,
   different storage. A client of this project cannot talk to Zoom, by design.
 - **Two locales, not 88.** Finding 7 is a statement about shipping strategy; this
@@ -360,5 +363,21 @@ forwarding alongside the fan-out, so a client that keeps sending screen RTP
 after losing the stage has it dropped at the media plane rather than merely asked
 to stop. The screen is a single stream with no simulcast layers, so the camera's
 layer policy never clamps it, and it is forwarded after audio in the same pass
-like every other stream. No client captures a display yet, so this gate is proven
-against a synthetic publisher, not a real screen.
+like every other stream.
+
+**The two client halves.** The web client captures a display with
+`getDisplayMedia` (constrained to `contentHint: "detail"`), sends it as a second
+`m=video` m-line tagged `Screen` after its camera, asks the sender to
+`maintain-resolution` at up to 3 Mbps, and draws the presenter's screen on the
+Stage with the camera tiles in a strip. The desktop client subscribes to a
+publisher's camera-then-screen pair (`Subscriber::connect_with_screen`) and draws
+the same Stage, with a fit choice — cover, contain, or 1:1 with a pan — and it
+re-ranks decode priorities so a Stage demotes cameras first. That desktop path is
+built and unit-tested; it has no display-capture backend, so it watches a share
+rather than starting one. The `screen.spec.ts` browser gate runs a real capture
+track through the real SFU against a real `zoomd` (the desktop picker is stubbed
+to a canvas, but every encode, route and decode hop is real), so the authorized
+screen route and decode path is now proven end to end on a real track through a
+real SFU. The drop side of the RTP gate — an unauthorized publisher's screen RTP
+never leaving the SFU — remains proven by the synthetic-publisher tests in
+`crates/zoom-media/tests/screen.rs`.

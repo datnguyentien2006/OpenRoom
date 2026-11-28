@@ -13,6 +13,7 @@ import { t } from "../i18n";
 import { announce } from "../a11y";
 import { showView } from "../nav";
 import { clearCredential, credentialFor, getMe } from "../session";
+import { setSharePolicy, startShare, stopShare } from "../api";
 import * as media from "../media";
 import * as signal from "../signal";
 import { addTile, attachRemoteAudio, clearRemoteTiles, setTileFlags, setTileLabel } from "../components/tile";
@@ -27,7 +28,10 @@ import { drawQr } from "../qr";
 let roster: signal.RosterEntry[] = [];
 let room: string | null = null;
 let remotes: media.Remote[] = [];
-let tileIndex = new Map<string, number>();
+/// Tile key -> which participant stream it shows. The kind is carried here
+/// because a participant now has two video tiles (camera and screen) and the
+/// label/flags for each differ.
+let tileIndex = new Map<string, { index: number; kind: media.RemoteVideoKind }>();
 let layout: "gallery" | "speaker" = "gallery";
 let micOn = true;
 let camOn = true;
@@ -37,11 +41,30 @@ let locked = false;
 let muteMode: signal.MuteMode = "allow";
 /// This participant's mic is down because a host forced it.
 let hostMuted = false;
+/// The participant presenting their screen, if any: the server's single slot.
+/// A joiner learns it from `joined`; everyone else from `presenter_changed`.
+let presenterId: string | null = null;
+/// Who may start a share here (`all` | `host_only`), from the join frame.
+let sharePolicy: signal.SharePolicy = "all";
+/// This participant is presenting and the display track is live.
+let sharing = false;
+/// Re-entrancy guard: stopping the display track fires `ended`, which would
+/// otherwise POST a second stop for a share that is already gone.
+let stoppingShare = false;
+/// The screen tile's zoom mode: letterboxed ("fit") or native pixels ("native").
+let screenZoom: "fit" | "native" = "fit";
 let removeTarget: signal.RosterEntry | null = null;
 let bannerTimer: number | null = null;
 let clockTimer: number | null = null;
 
 export const getRoster = (): signal.RosterEntry[] => roster;
+
+/** The screen-share state the E2E hook reports (read-only). */
+export const getShareState = (): {
+  presenterId: string | null;
+  sharePolicy: signal.SharePolicy;
+  sharing: boolean;
+} => ({ presenterId, sharePolicy, sharing });
 
 export function initRoom(): void {
   byId("b-mic").addEventListener("click", () => toggleMic());
@@ -66,6 +89,7 @@ export function initRoom(): void {
     layout = layout === "gallery" ? "speaker" : "gallery";
     paintLayout();
   });
+  byId("b-screen").addEventListener("click", () => void toggleSharing());
   byId("b-copy").addEventListener("click", () => void copyLink());
   byId("b-share").addEventListener("click", () => openInvite());
   byId("b-copy-invite").addEventListener("click", () => void copyLink());
@@ -75,20 +99,25 @@ export function initRoom(): void {
     openDialog(byId<HTMLDialogElement>("dlg-more"));
   });
   byId("b-more-close").addEventListener("click", () => closeDialog(byId<HTMLDialogElement>("dlg-more")));
+  byId("b-fit").addEventListener("click", () => setScreenZoom("fit"));
+  byId("b-native").addEventListener("click", () => setScreenZoom("native"));
+  byId("b-fullscreen").addEventListener("click", () => void toggleScreenFullscreen());
+  document.addEventListener("fullscreenchange", () => paintStageTools());
 
   media.setMediaEvents({
     onLocal: () => undefined,
-    onRemoteVideo: (trackId, stream, index) => {
-      const key = `remote-${trackId}`;
-      addTile(byId("tiles"), {
-        key,
-        label: remotes[index]?.name ?? "remote",
-        stream,
-        muted: false,
-      });
-      tileIndex.set(key, index);
+    onRemoteVideo: (trackId, stream, index, kind) => {
+      const key = kind === "screen" ? `remote-screen-${trackId}` : `remote-${trackId}`;
+      const member = remotes[index];
+      const label =
+        kind === "screen"
+          ? t("room.screenOf", { name: member?.name ?? "remote" })
+          : (member?.name ?? "remote");
+      const wrap = addTile(byId("tiles"), { key, label, stream, muted: false });
+      wrap.classList.toggle("screen", kind === "screen");
+      tileIndex.set(key, { index, kind });
       paintFlags();
-      paintLayout();
+      paintStage();
     },
     onRemoteAudio: (track) => {
       attachRemoteAudio(byId("tiles"), track, (error) => setError("room-error", t("room.playbackBlocked", { error })));
@@ -98,14 +127,20 @@ export function initRoom(): void {
       tileIndex = new Map();
     },
     onAudioBlocked: (error) => setError("room-error", t("room.playbackBlocked", { error })),
+    onScreenEnded: () => void endLocalShare(true),
   });
 
   // Dynamic control labels follow the language.
   document.addEventListener("zr:lang", () => {
     paintMicCam();
-    paintLayout();
+    paintShareControls();
+    // `paintStage` also repaints the layout and the stage tools.
+    paintStage();
+    paintFlags();
+    renderSharePanel();
   });
   paintMicCam();
+  paintShareControls();
   paintLayout();
 }
 
@@ -133,9 +168,17 @@ export async function enterRoom(id: string): Promise<void> {
   locked = false;
   muteMode = "allow";
   hostMuted = false;
+  presenterId = null;
+  sharePolicy = "all";
+  sharing = false;
+  stoppingShare = false;
+  screenZoom = "fit";
   removeTarget = null;
   byId("tiles").replaceChildren();
   byId("stage-empty").hidden = true;
+  byId("stage-head").hidden = true;
+  byId("panel-share").hidden = true;
+  byId("panel-share").replaceChildren();
   showView("view-room");
 
   signal.connect(id, held.token, {
@@ -191,6 +234,8 @@ async function onServer(msg: signal.ServerMsg): Promise<void> {
       roster = msg.roster;
       muteMode = msg.mute_mode;
       hostMuted = msg.you.host_muted;
+      presenterId = msg.presenter_id ?? null;
+      sharePolicy = msg.share_policy ?? "all";
       startClock(msg.started_at, msg.server_now, msg.ends_at);
       // A seat that comes back host-muted (a crash restart, a second tab)
       // must not announce an open mic on the way in: under allow mode that
@@ -205,6 +250,9 @@ async function onServer(msg: signal.ServerMsg): Promise<void> {
       sendLocalState();
       paintMicCam();
       paintFlags();
+      paintShareControls();
+      paintStage();
+      renderSharePanel();
       break;
     case "peer_joined":
       if (!roster.some((p) => p.participant_id === msg.entry.participant_id)) roster.push(msg.entry);
@@ -216,8 +264,14 @@ async function onServer(msg: signal.ServerMsg): Promise<void> {
       break;
     case "peer_left":
       roster = roster.filter((p) => p.participant_id !== msg.participant_id);
+      // A presenter who leaves drops the slot server-side; the stage must not
+      // wait for a frame that may race the roster update.
+      if (presenterId === msg.participant_id) presenterId = null;
       renderRoster();
       await syncSubscriber();
+      paintStage();
+      paintShareControls();
+      renderSharePanel();
       break;
     case "media_state": {
       const entry = roster.find((p) => p.participant_id === msg.participant_id);
@@ -266,6 +320,40 @@ async function onServer(msg: signal.ServerMsg): Promise<void> {
       paintLock();
       announce(t(msg.locked ? "room.lockedAnnounce" : "room.unlockedAnnounce"));
       break;
+    case "presenter_changed": {
+      const me = getMe()?.participant_id;
+      const wasSharing = sharing;
+      presenterId = msg.presenter_id;
+      // The room ended a share this seat was still holding (a host stop, a
+      // removal). The slot is already gone server-side, so release the display
+      // without POSTing a second stop; `stoppingShare` keeps the track's own
+      // `ended` echo from doing it either.
+      if (wasSharing && msg.presenter_id !== me) {
+        sharing = false;
+        stoppingShare = true;
+        try {
+          media.releaseScreen();
+          document.getElementById("tile-local-screen")?.remove();
+        } finally {
+          stoppingShare = false;
+        }
+        if (room) void media.stopScreenPublish(room).catch(() => undefined);
+        flashMessage(t("room.shareStoppedByHost"), "warn");
+      }
+      // A remote presenter changes the subscriber's shape: camera+screen pairs
+      // per participant, or back to camera-only when the stage empties.
+      await syncSubscriber();
+      paintShareControls();
+      paintStage();
+      renderSharePanel();
+      break;
+    }
+    case "share_policy_changed":
+      sharePolicy = msg.policy;
+      paintShareControls();
+      renderSharePanel();
+      announce(t(sharePolicy === "all" ? "room.sharePolicyAll" : "room.sharePolicyHostOnly"));
+      break;
     case "error":
       setRoomError(`${msg.code}: ${msg.message}`);
       break;
@@ -276,10 +364,16 @@ async function onServer(msg: signal.ServerMsg): Promise<void> {
 
 async function syncSubscriber(): Promise<void> {
   if (!room) return;
+  const me = getMe()?.participant_id;
   remotes = roster
-    .filter((p) => p.participant_id !== getMe()?.participant_id)
+    .filter((p) => p.participant_id !== me)
     .map((p) => ({ participant_id: p.participant_id, name: p.name }));
-  await media.syncSubscriber(room, remotes);
+  // Another participant's share is the only thing that changes this offer's
+  // shape: the SFU's screen shape is a Camera-then-Screen pair for *every*
+  // wanted participant, so it is requested for the whole list or not at all.
+  // This seat's own share is a local tile and leaves the shape alone.
+  const remoteScreen = presenterId !== null && presenterId !== me;
+  await media.syncSubscriber(room, remotes, remoteScreen);
   paintFlags();
 }
 
@@ -407,22 +501,35 @@ function stopClock(): void {
 function paintFlags(): void {
   const local = document.getElementById("tile-local");
   if (local) setTileFlags(local, { micMuted: !micOn, camOff: !camOn });
-  for (const [key, index] of tileIndex) {
+  // The local screen preview is this seat's own capture, not a remote slot, so
+  // it is not in `tileIndex` and its label needs repainting here too.
+  const localScreen = document.getElementById("tile-local-screen");
+  if (localScreen) setTileLabel(localScreen, t("room.screen"));
+  for (const [key, slot] of tileIndex) {
     const wrap = document.getElementById(`tile-${key}`);
     // The tile's position indexes the subscriber's remote list; the flags live
     // on the roster entry for that same member.
-    const member = roster.find((p) => p.participant_id === remotes[index]?.participant_id);
+    const member = roster.find((p) => p.participant_id === remotes[slot.index]?.participant_id);
     if (!wrap || !member) continue;
-    setTileLabel(wrap, member.name || member.participant_id);
+    const name = member.name || member.participant_id;
+    if (slot.kind === "screen") {
+      // A screen has no mic and no camera: only its label is meaningful.
+      setTileLabel(wrap, t("room.screenOf", { name }));
+      continue;
+    }
+    setTileLabel(wrap, name);
     setTileFlags(wrap, { micMuted: member.mic_muted, camOff: member.camera_off });
   }
 }
 
 function paintLayout(): void {
   const tiles = byId("tiles");
-  tiles.dataset["layout"] = layout;
+  // A live share outranks the gallery/speaker choice: the stage belongs to the
+  // screen, and the cameras move to the strip beneath it.
+  tiles.dataset["layout"] = presenterId !== null ? "stage" : layout;
   const btn = byId<HTMLButtonElement>("b-layout");
   btn.setAttribute("aria-pressed", String(layout === "speaker"));
+  btn.disabled = presenterId !== null;
   const slot = btn.querySelector<HTMLElement>("[data-icon]");
   if (slot) setIcon(slot, layout === "speaker" ? "speaker" : "gallery");
   const label = t(layout === "speaker" ? "room.layoutSpeaker" : "room.layoutGallery");
@@ -431,10 +538,277 @@ function paintLayout(): void {
 
   const all = [...tiles.querySelectorAll<HTMLElement>(".tile")];
   for (const tile of all) tile.classList.remove("primary");
-  if (layout === "speaker") {
+  if (layout === "speaker" && presenterId === null) {
     const primary =
-      all.find((tile) => tile.id.startsWith("tile-remote")) ?? all.find((tile) => tile.id === "tile-local");
+      all.find((tile) => tile.id.startsWith("tile-remote") && !tile.classList.contains("screen")) ??
+      all.find((tile) => tile.id === "tile-local");
     primary?.classList.add("primary");
+  }
+}
+
+/* -- screen share ---------------------------------------------------------- */
+
+/**
+ * The stage: whose screen is on it, and the tools for reading one.
+ *
+ * `presenterId` is the server's single slot, so this is also where the
+ * gallery/speaker choice steps aside — `paintLayout` reads the same field and
+ * paints `data-layout="stage"` while it is set.
+ */
+function paintStage(): void {
+  const head = byId("stage-head");
+  const me = getMe()?.participant_id;
+  head.hidden = presenterId === null;
+  if (presenterId !== null) {
+    const mine = presenterId === me;
+    const name = roster.find((p) => p.participant_id === presenterId)?.name ?? t("room.screen");
+    setText("stage-head-text", mine ? t("room.sharingYou") : t("room.sharingName", { name }));
+  }
+  paintStageTools();
+  paintLayout();
+}
+
+/** Whether the server would let this seat claim the stage right now. */
+function mayShare(): boolean {
+  const me = roster.find((p) => p.participant_id === getMe()?.participant_id);
+  if (!me) return false;
+  // One presenter at a time, and the stage is not preempted: a second claim is
+  // refused with 409, so the control must not invite one.
+  if (presenterId !== null && presenterId !== me.participant_id) return false;
+  return me.role !== "guest" || sharePolicy === "all";
+}
+
+function paintShareControls(): void {
+  const btn = byId<HTMLButtonElement>("b-screen");
+  btn.setAttribute("aria-pressed", String(sharing));
+  // A live share is not a "muted" state: it gets its own accent tint rather
+  // than the red the mic uses for off.
+  btn.classList.toggle("sharing", sharing);
+  btn.disabled = !sharing && (!mayShare() || media.getLocalStream() === null);
+  const label = t(sharing ? "room.shareScreenStop" : "room.shareScreenStart");
+  btn.setAttribute("aria-label", label);
+  btn.title = label;
+  const slot = btn.querySelector<HTMLElement>("[data-icon]");
+  if (slot) setIcon(slot, sharing ? "screenOff" : "monitor");
+}
+
+/**
+ * Start or stop this seat's share.
+ *
+ * Order matters: the server owns the single presenter slot, so it is claimed
+ * *before* the display picker opens — a room that already has a presenter never
+ * gets a picker that must then be cancelled. A cancelled or failed capture
+ * releases the slot again rather than leaving it held by a share with nothing
+ * to send.
+ */
+async function toggleSharing(): Promise<void> {
+  if (!room) return;
+  if (sharing) {
+    await endLocalShare(false);
+    return;
+  }
+  const target = room;
+  // Whether `publishScreen` is mid-flight: a failure there leaves the publisher
+  // half-rebuilt, which the catch must repair, unlike an earlier failure.
+  let screenPublishing = false;
+  byId<HTMLButtonElement>("b-screen").disabled = true;
+  try {
+    const claim = await startShare(target);
+    if (!claim.ok) {
+      if (claim.status === 409) flashMessage(t("room.shareBusySomeone"), "warn");
+      else if (claim.status === 403) flashMessage(t("room.shareNotPermitted"), "warn");
+      else flashMessage(t("room.shareFailed", { status: claim.status }), "danger");
+      return;
+    }
+    const me = getMe()?.participant_id ?? "";
+    const stream = await media.acquireScreen();
+    if (!stream) {
+      await stopShare(target, claim.presenterId || me).catch(() => undefined);
+      flashMessage(t("room.screenCaptureCancelled"), "info");
+      return;
+    }
+    screenPublishing = true;
+    const published = await media.publishScreen(target);
+    screenPublishing = false;
+    if (!published) {
+      // The capture started but the screen track never went out: end the share
+      // through the same path as a stop, so the display is released and the
+      // room is told exactly once.
+      await endLocalShare(false);
+      flashMessage(t("room.screenFailed"), "danger");
+      return;
+    }
+    sharing = true;
+    presenterId = claim.presenterId || me || null;
+    showLocalScreen(stream);
+    announce(t("room.sharingYou"));
+  } catch (error) {
+    setRoomError((error as Error).message);
+    if (screenPublishing) {
+      // `publishScreen` closes the camera-only publisher before offering the
+      // screen, so a failure between the two leaves nothing publishing.
+      // `endLocalShare` releases the display, rebuilds the camera publisher and
+      // tells the room, which is exactly the recovery this needs.
+      await endLocalShare(false);
+    } else {
+      const me = getMe()?.participant_id ?? "";
+      await stopShare(target, presenterId ?? me).catch(() => undefined);
+    }
+  } finally {
+    paintShareControls();
+    paintStage();
+    renderSharePanel();
+  }
+}
+
+/** This seat's own screen, rendered locally: it never comes back from the SFU. */
+function showLocalScreen(stream: MediaStream): void {
+  const wrap = addTile(byId("tiles"), { key: "local-screen", label: t("room.screen"), stream, muted: true });
+  wrap.classList.add("screen");
+}
+
+/**
+ * End this seat's share. `fromBrowser` is the display track's own `ended` (the
+ * native "Stop sharing" bar, or the captured surface disappearing), which means
+ * the picture is already gone and only the room needs telling.
+ *
+ * This never rejects: a network-level `stopShare` failure is reported here, so
+ * the four call sites (button, `ended` echo, capture failure, publish failure)
+ * do not each need a `catch`.
+ */
+async function endLocalShare(fromBrowser: boolean): Promise<void> {
+  if (!room || stoppingShare) return;
+  stoppingShare = true;
+  const target = room;
+  const me = getMe()?.participant_id ?? "";
+  const presenter = presenterId ?? me;
+  try {
+    // Stopping the track fires `ended`, which would otherwise call this again;
+    // the guard above turns that echo into a no-op instead of a second POST.
+    media.releaseScreen();
+    document.getElementById("tile-local-screen")?.remove();
+    sharing = false;
+    if (presenterId === me) presenterId = null;
+    // Rebuild the publisher camera-only: the SFU must stop holding a screen
+    // m-line that no longer has a track behind it.
+    void media.stopScreenPublish(target).catch(() => undefined);
+    try {
+      const stopped = await stopShare(target, presenter || me);
+      if (!stopped.ok && stopped.status !== 404 && stopped.status !== 409) {
+        setRoomError(t("room.stopShareFailed", { status: stopped.status }));
+      }
+    } catch (error) {
+      // The share is already gone locally; this is only the room's copy. Report
+      // it rather than rejecting into whichever caller (or `void`) is above.
+      setRoomError(t("room.stopShareFailedNetwork", { error: (error as Error).message }));
+    }
+  } finally {
+    stoppingShare = false;
+    paintShareControls();
+    paintStage();
+    renderSharePanel();
+  }
+  if (fromBrowser) flashMessage(t("room.shareEnded"), "info");
+}
+
+/**
+ * The people panel's share block: the room's policy for hosts and co-hosts,
+ * plus the moderator's stop for someone else's live share. Guests see nothing
+ * here — the policy is not theirs to read as a control.
+ */
+function renderSharePanel(): void {
+  const box = byId("panel-share");
+  box.replaceChildren();
+  if (!mayModerateRoom()) {
+    box.hidden = true;
+    return;
+  }
+  box.hidden = false;
+  const row = h("div", { class: "share-row" });
+  row.append(h("span", { text: t("room.sharePolicy") }));
+  row.append(
+    button({
+      labelKey: sharePolicy === "all" ? "room.sharePolicyAll" : "room.sharePolicyHostOnly",
+      showText: true,
+      variant: "secondary",
+      pressed: sharePolicy === "host_only",
+      onClick: () => void toggleSharePolicy(),
+    }),
+  );
+  box.append(row);
+
+  const me = getMe()?.participant_id;
+  const presenter = presenterId ? roster.find((p) => p.participant_id === presenterId) : undefined;
+  if (presenter && presenter.participant_id !== me) {
+    const name = presenter.name || presenter.participant_id;
+    const stop = h("button", {
+      type: "button",
+      class: "btn btn-secondary",
+      text: t("room.stopPresenter", { name }),
+    });
+    stop.addEventListener("click", () => void moderateStopShare(presenter.participant_id));
+    box.append(stop);
+  }
+}
+
+async function toggleSharePolicy(): Promise<void> {
+  if (!room) return;
+  const next = sharePolicy === "all" ? "host_only" : "all";
+  const r = await setSharePolicy(room, next);
+  if (!r.ok) {
+    flashMessage(t("room.actionRefused", { status: r.status }), "danger");
+    return;
+  }
+  // The fan-out is the truth; painting from the request keeps the toggle from
+  // lagging behind the click that made it.
+  sharePolicy = next;
+  paintShareControls();
+  renderSharePanel();
+}
+
+async function moderateStopShare(participantId: string): Promise<void> {
+  if (!room) return;
+  try {
+    const r = await stopShare(room, participantId);
+    if (!r.ok) flashMessage(t("room.stopShareFailed", { status: r.status }), "danger");
+  } catch (error) {
+    flashMessage(t("room.stopShareFailedNetwork", { error: (error as Error).message }), "danger");
+  }
+}
+
+/** Fit / 1:1 / fullscreen: only meaningful while a screen tile exists. */
+function paintStageTools(): void {
+  const screen = byId("tiles").querySelector<HTMLElement>(".tile.screen");
+  const fit = byId<HTMLButtonElement>("b-fit");
+  const native = byId<HTMLButtonElement>("b-native");
+  fit.setAttribute("aria-pressed", String(screenZoom === "fit"));
+  native.setAttribute("aria-pressed", String(screenZoom === "native"));
+  fit.disabled = !screen;
+  native.disabled = !screen;
+  screen?.classList.toggle("native", screenZoom === "native");
+
+  const full = byId<HTMLButtonElement>("b-fullscreen");
+  const fullscreen = document.fullscreenElement !== null;
+  full.setAttribute("aria-pressed", String(fullscreen));
+  full.textContent = t(fullscreen ? "room.exitFullscreen" : "room.fullscreen");
+  full.disabled = !screen && !fullscreen;
+}
+
+function setScreenZoom(zoom: "fit" | "native"): void {
+  screenZoom = zoom;
+  paintStageTools();
+}
+
+async function toggleScreenFullscreen(): Promise<void> {
+  try {
+    if (document.fullscreenElement) {
+      await document.exitFullscreen();
+      return;
+    }
+    const screen = byId("tiles").querySelector<HTMLElement>(".tile.screen");
+    await (screen ?? byId("tiles")).requestFullscreen();
+  } catch (error) {
+    setRoomError(t("room.fullscreenFailed", { error: (error as Error).message }));
   }
 }
 
@@ -652,7 +1026,6 @@ function buildMoreMenu(): void {
     { key: "room.raiseHand", icon: "hand" },
     { key: "room.reactions", icon: "reaction" },
     { key: "room.chat", icon: "chat" },
-    { key: "room.shareScreen", icon: "monitor" },
     { key: "room.polls", icon: "poll" },
     { key: "room.whiteboard", icon: "whiteboard" },
     { key: "room.hostTools", icon: "shield" },
@@ -696,6 +1069,11 @@ function leaveRoom(notice?: string): void {
   remotes = [];
   tileIndex = new Map();
   locked = false;
+  presenterId = null;
+  sharePolicy = "all";
+  sharing = false;
+  stoppingShare = false;
+  screenZoom = "fit";
   removeTarget = null;
   if (bannerTimer !== null) window.clearTimeout(bannerTimer);
   bannerTimer = null;
@@ -704,6 +1082,9 @@ function leaveRoom(notice?: string): void {
   setError("room-error", null);
   byId("lock-badge").hidden = true;
   byId("stage-empty").hidden = true;
+  byId("stage-head").hidden = true;
+  byId("panel-share").hidden = true;
+  byId("panel-share").replaceChildren();
   setText("p-count", "");
   setText("conn", "");
   // `reset`: the meeting is over, so "back" from settings must not reopen an

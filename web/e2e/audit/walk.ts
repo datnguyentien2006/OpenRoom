@@ -29,6 +29,7 @@ export const STATE_DESCRIPTIONS: Array<[string, string]> = [
   ["prejoin-capture-failed", "Pre-join when capture cannot start"],
   ["meeting-solo", "In a meeting alone: the empty-state prompt"],
   ["meeting-two", "Two participants, gallery layout"],
+  ["meeting-stage", "A participant shares a screen: the Stage, cameras in a strip"],
   ["meeting-speaker", "Two participants, speaker layout"],
   ["meeting-people", "Participants panel open over the stage"],
   ["meeting-invite", "In-meeting invite: the link and its QR code"],
@@ -77,7 +78,7 @@ async function settle(page: Page): Promise<void> {
 
 export async function walk(browser: Browser, vp: Viewport, theme: Theme, visit: Visitor): Promise<void> {
   const main = await newContext(browser, vp, theme);
-  const guest = await newContext(browser, vp, theme);
+  const guest = await newContext(browser, vp, theme, h.fakeDisplayInit);
   const degraded = await newContext(browser, vp, theme, () => {
     // Exactly what a busy/exclusive camera produces (same stub as room.spec.ts).
     navigator.mediaDevices.getUserMedia = () =>
@@ -144,6 +145,20 @@ export async function walk(browser: Browser, vp: Viewport, theme: Theme, visit: 
     );
     await settle(a);
     await visit("meeting-two", a);
+
+    // ---- meeting, a shared screen (the Stage) -------------------------------
+    // The guest shares, so this is the Stage as a participant sees someone
+    // else's screen — the state the share feature adds, and the one the a11y
+    // and screenshot walks must include. `getDisplayMedia` is stubbed on the
+    // guest's context (see `fakeDisplayInit`); the track itself is real.
+    await b.click("#b-screen");
+    await expect(a.locator("#tiles")).toHaveAttribute("data-layout", "stage");
+    await expect(a.locator("#stage-head")).toBeVisible();
+    await settle(a);
+    await visit("meeting-stage", a);
+    await b.click("#b-screen");
+    await expect(a.locator("#tiles")).toHaveAttribute("data-layout", "gallery");
+    await settle(a);
 
     await a.click("#b-layout");
     await settle(a);

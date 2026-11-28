@@ -130,10 +130,16 @@ pub enum Kind {
     Audio,
 }
 
-/// One participant's slot: its label and what actually arrived for it.
+/// One participant's slot: its label, whether its video is the camera or the
+/// screen, and what actually arrived for it.
 pub struct Slot {
     /// The participant ID the m-line was offered for.
     pub label: String,
+    /// Whether this slot's video m-line carries the participant's camera or
+    /// their screen. A screen is a second, independent H.264 stream, so it gets
+    /// a slot — and therefore a decoder in the pipeline — of its own rather
+    /// than sharing the camera's.
+    pub content: VideoKind,
     pub stats: SlotStats,
     video: Mid,
 }
@@ -200,7 +206,8 @@ pub struct Subscriber {
     socket: UdpSocket,
     local: SocketAddr,
     slots: Vec<Slot>,
-    video: HashMap<Mid, usize>,
+    camera: HashMap<Mid, usize>,
+    screen: HashMap<Mid, usize>,
     audio: HashMap<Mid, usize>,
     /// Per-slot time after which another loss-driven keyframe request is worth
     /// sending. Indexed like `slots`.
@@ -211,13 +218,41 @@ pub struct Subscriber {
 }
 
 impl Subscriber {
-    /// Offer `publishers` (in that order) and complete the answer exchange.
+    /// Offer `publishers` (in that order) as camera-only and complete the answer
+    /// exchange.
     ///
     /// The order is the contract: the server answers one video m-line per entry
-    /// in the same order, and [`Media::slot`] indexes this list.
+    /// in the same order, and [`Media::slot`] indexes this list. This is the
+    /// shape that predates screen share;
+    /// [`connect_with_screen`](Self::connect_with_screen) adds the screen
+    /// m-lines.
     pub fn connect<S: Signaller + ?Sized>(
         publishers: &[String],
         signaller: &S,
+    ) -> Result<Self, SessionError> {
+        Self::connect_inner(publishers, signaller, false)
+    }
+
+    /// Offer `publishers` as a `[Camera, Screen]` pair each, then one audio
+    /// m-line each, and complete the answer exchange.
+    ///
+    /// The SFU's screen shape requires exactly this order: the k-th
+    /// participant's camera is the 2k-th video m-line and its screen the
+    /// 2k+1-th, and every audio m-line follows the video ones (any other shape
+    /// is refused rather than allowed to bind a stream to the wrong tile). Each
+    /// screen gets a slot of its own, so a screen never overwrites a camera tile
+    /// and the camera's simulcast (`q`/`h`) is untouched.
+    pub fn connect_with_screen<S: Signaller + ?Sized>(
+        publishers: &[String],
+        signaller: &S,
+    ) -> Result<Self, SessionError> {
+        Self::connect_inner(publishers, signaller, true)
+    }
+
+    fn connect_inner<S: Signaller + ?Sized>(
+        publishers: &[String],
+        signaller: &S,
+        want_screen: bool,
     ) -> Result<Self, SessionError> {
         if publishers.is_empty() {
             return Err(SessionError::NoPublishers);
@@ -238,24 +273,35 @@ impl Subscriber {
         rtc.add_local_candidate(candidate);
 
         let mut change = rtc.sdp_api();
-        let mut video = Vec::with_capacity(publishers.len());
-        let mut audio = Vec::with_capacity(publishers.len());
-        // Video first, then audio, for every participant. The order is the
-        // contract: the SFU binds each route from the k-th video (and k-th
-        // audio) m-line of this offer, and the slot map below indexes the same
-        // order — so both ends derive the same mapping without either reading
-        // the answer's SDP back.
+        let n = publishers.len();
+        let mut video = Vec::with_capacity(if want_screen { 2 * n } else { n });
+        let mut audio = Vec::with_capacity(n);
+        // Video first, then audio, for every participant. With a screen each
+        // participant contributes a `[Camera, Screen]` pair in that order; the
+        // camera-only shape is one video m-line per participant. Either way the
+        // SFU binds each route from the k-th participant's m-lines of this
+        // offer, and the slot map below indexes the same order — so both ends
+        // derive the same mapping without either reading the answer's SDP back.
         for _ in publishers {
             video.push(change.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None));
+            if want_screen {
+                video.push(change.add_media(
+                    MediaKind::Video,
+                    Direction::RecvOnly,
+                    None,
+                    None,
+                    None,
+                ));
+            }
         }
         for _ in publishers {
             audio.push(change.add_media(MediaKind::Audio, Direction::RecvOnly, None, None, None));
         }
         let (offer, pending) = change.apply().ok_or(SessionError::NoChanges)?;
-        // One camera video m-line per wanted participant, in that order. A
-        // screen share will add a second, `Screen`-tagged m-line per participant
-        // — a separate change to the offer shape the SFU does not route yet.
-        let video_kinds = vec![VideoKind::Camera; publishers.len()];
+        // One tag per `m=video` section, in the offer's own order: a `Camera`
+        // each, or `[Camera, Screen]` per participant. The SFU reads this list
+        // to bind the screen routes.
+        let video_kinds = offer_video_kinds(n, want_screen);
         let answer = signaller
             .offer(
                 serde_json::to_value(&offer).map_err(|e| SessionError::Encode(e.to_string()))?,
@@ -265,17 +311,36 @@ impl Subscriber {
             .map_err(SessionError::Signalling)?;
         accept_answer(&mut rtc, pending, answer)?;
 
-        let mut slots = Vec::with_capacity(publishers.len());
-        let mut video_map = HashMap::with_capacity(publishers.len());
-        let mut audio_map = HashMap::with_capacity(publishers.len());
+        // Slots: the first `n` are the participants' cameras (each carrying the
+        // participant's audio too), the next `n` their screens, when the shape
+        // carries them. A screen on its own slot means it can never be written
+        // into a camera tile, and the camera slot's simulcast is untouched.
+        let mut slots = Vec::with_capacity(if want_screen { 2 * n } else { n });
+        let mut camera_map = HashMap::with_capacity(n);
+        let mut screen_map = HashMap::with_capacity(n);
+        let mut audio_map = HashMap::with_capacity(n);
         for (i, label) in publishers.iter().enumerate() {
-            video_map.insert(video[i], i);
+            let camera_mid = video[camera_mline(i, want_screen)];
+            camera_map.insert(camera_mid, camera_slot(i));
             audio_map.insert(audio[i], i);
             slots.push(Slot {
                 label: label.clone(),
+                content: VideoKind::Camera,
                 stats: SlotStats::default(),
-                video: video[i],
+                video: camera_mid,
             });
+        }
+        if want_screen {
+            for (i, label) in publishers.iter().enumerate() {
+                let screen_mid = video[screen_mline(i)];
+                screen_map.insert(screen_mid, screen_slot(i, n));
+                slots.push(Slot {
+                    label: label.clone(),
+                    content: VideoKind::Screen,
+                    stats: SlotStats::default(),
+                    video: screen_mid,
+                });
+            }
         }
 
         Ok(Self {
@@ -283,9 +348,10 @@ impl Subscriber {
             socket,
             local: advertise,
             slots,
-            video: video_map,
+            camera: camera_map,
+            screen: screen_map,
             audio: audio_map,
-            keyframe_due: vec![Instant::now(); publishers.len()],
+            keyframe_due: vec![Instant::now(); if want_screen { 2 * n } else { n }],
             connected: false,
             disconnected_at: None,
         })
@@ -459,14 +525,22 @@ impl Subscriber {
 
     /// One access unit: find its slot, count it, and hand it over.
     fn media(&mut self, data: str0m::media::MediaData, out: &mut Vec<Event>) {
-        let (slot, kind) = match self.video.get(&data.mid) {
+        let (slot, kind) = match self.camera.get(&data.mid) {
             Some(&slot) => (slot, Kind::Video),
-            None => match self.audio.get(&data.mid) {
-                Some(&slot) => (slot, Kind::Audio),
-                // A mid the answer added that we did not offer. str0m does not
-                // produce these for our own offer, so this is a bug, not a
-                // network condition; dropping it silently beats guessing a slot.
-                None => return,
+            // A screen is video too: it decodes through the same `Kind::Video`
+            // path, on its own slot's decoder, so it can never be written into a
+            // camera tile. (Its slot index is a screen slot; see
+            // [`screen_slot`].)
+            None => match self.screen.get(&data.mid) {
+                Some(&slot) => (slot, Kind::Video),
+                None => match self.audio.get(&data.mid) {
+                    Some(&slot) => (slot, Kind::Audio),
+                    // A mid the answer added that we did not offer. str0m does
+                    // not produce these for our own offer, so this is a bug, not
+                    // a network condition; dropping it silently beats guessing a
+                    // slot.
+                    None => return,
+                },
             },
         };
 
@@ -507,6 +581,46 @@ impl Subscriber {
             data: data.data,
         }));
     }
+}
+
+/// The offer's video m-line index for participant `i`'s camera: the `2i`-th
+/// section in the screen shape, the `i`-th in the camera-only shape.
+fn camera_mline(i: usize, want_screen: bool) -> usize {
+    if want_screen { 2 * i } else { i }
+}
+
+/// The offer's video m-line index for participant `i`'s screen. Screen shape
+/// only: the screen follows its camera as the `2i + 1`-th section.
+fn screen_mline(i: usize) -> usize {
+    2 * i + 1
+}
+
+/// The slot index for participant `i`'s camera: the first `publishers` slots, in
+/// offer order.
+fn camera_slot(i: usize) -> usize {
+    i
+}
+
+/// The slot index for participant `i`'s screen: after every camera slot, so a
+/// screen can never collide with (and overwrite) a camera tile.
+fn screen_slot(i: usize, publishers: usize) -> usize {
+    publishers + i
+}
+
+/// The `video_kinds` tags for an offer of `publishers` participants, in the
+/// offer's own m-line order: one `Camera` each, or `[Camera, Screen]` per
+/// participant when `want_screen`. The SFU binds its routes from this list, so a
+/// wrong order would bind a screen to a camera's tile.
+fn offer_video_kinds(publishers: usize, want_screen: bool) -> Vec<VideoKind> {
+    let per = if want_screen { 2 } else { 1 };
+    let mut kinds = Vec::with_capacity(publishers * per);
+    for _ in 0..publishers {
+        kinds.push(VideoKind::Camera);
+        if want_screen {
+            kinds.push(VideoKind::Screen);
+        }
+    }
+    kinds
 }
 
 /// The address this machine would send from to reach `server`.
@@ -596,5 +710,49 @@ mod tests {
             .err()
             .expect("refused");
         assert!(matches!(err, SessionError::Answer(_)), "{err}");
+    }
+
+    #[test]
+    fn a_camera_offer_tags_one_camera_per_participant() {
+        // The shape that predates screen share is unchanged: one `Camera` per
+        // wanted participant, so an existing camera-only deployment is not
+        // offered a screen it never asked for.
+        assert!(offer_video_kinds(0, false).is_empty());
+        assert_eq!(
+            offer_video_kinds(2, false),
+            vec![VideoKind::Camera, VideoKind::Camera]
+        );
+    }
+
+    #[test]
+    fn a_screen_offer_tags_a_camera_screen_pair_per_participant() {
+        // The SFU's screen shape: `[Camera, Screen]` per participant, in that
+        // order. A misordered list would bind a screen to a camera's tile.
+        assert_eq!(
+            offer_video_kinds(2, true),
+            vec![
+                VideoKind::Camera,
+                VideoKind::Screen,
+                VideoKind::Camera,
+                VideoKind::Screen,
+            ]
+        );
+    }
+
+    #[test]
+    fn a_screen_never_shares_a_camera_slot() {
+        // Two publishers: cameras at slots 0 and 1, screens at 2 and 3. The
+        // first participant's screen is a slot of its own, so it cannot
+        // overwrite the second participant's camera.
+        assert_eq!(camera_slot(0), 0);
+        assert_eq!(camera_slot(1), 1);
+        assert_eq!(screen_slot(0, 2), 2);
+        assert_eq!(screen_slot(1, 2), 3);
+        assert_ne!(screen_slot(0, 2), camera_slot(1));
+        // And the offer's m-line order matches the slot layout: with a screen
+        // the camera sits at 2i and its screen at 2i+1; without, at i.
+        assert_eq!(camera_mline(1, true), 2);
+        assert_eq!(camera_mline(1, false), 1);
+        assert_eq!(screen_mline(1), 3);
     }
 }

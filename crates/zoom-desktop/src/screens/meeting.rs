@@ -10,7 +10,10 @@
 //! reports the decode report and the governor's decision when a session is live,
 //! and the generation cost when it is not, so a stalled or expensive grid is
 //! visible on the screen the budget is measured on rather than only in the probe
-//! JSON.
+//! JSON. When the room shares a screen the same screen grows a **Stage**: the
+//! presenter's picture in the room's chosen fit (fill, fit, or 1:1 with a pan),
+//! with the camera tiles in a strip beneath it — the cameras keep their place, so
+//! a share never hides the people.
 
 use iced::widget::{button, column, container, row, shader, text};
 use iced::{Alignment, Element, Length};
@@ -21,12 +24,84 @@ use crate::screens::Meeting;
 use crate::screens::frame;
 use crate::style;
 use crate::theme::{Tokens, color, size};
-use crate::tile::Tile;
+use crate::tile::{Fit, Tile};
 
 /// Columns in the grid. 25 tiles is 5×5, so the shape is square and every tile
 /// is the same size — a ragged last row would make one tile's cost different
 /// from its neighbours' and blur the measurement.
 const COLUMNS: usize = 5;
+
+/// The camera strip's height under a shared screen, in logical pixels. Fixed so
+/// the Stage takes every pixel the strip does not, whatever the room's size.
+const THUMB_H: f32 = 88.0;
+
+/// How many cameras the strip shows. A room larger than this keeps the Stage and
+/// its first cameras rather than shrinking every thumbnail to nothing; the
+/// participant count is in the header.
+const MAX_THUMBS: usize = 12;
+
+/// One press of a pan control, in source pixels.
+const PAN_STEP: f32 = 120.0;
+
+/// What the Stage is showing. Pure, so the view's three arms are testable
+/// without a session, a decoder or a GPU.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StageScreen {
+    /// Nobody shares a screen this client subscribes to: the camera grid is the
+    /// whole screen, exactly as M2 drew it.
+    Grid,
+    /// A share is on and its first keyframe has not been decoded yet. An empty
+    /// black cell would read as a decode fault, so the Stage says what it is
+    /// waiting for.
+    Waiting,
+    /// The presenter's screen.
+    Presenting,
+}
+
+/// The Stage's state from the two facts the model holds: whether there is a
+/// presenter slot at all, and whether a picture has arrived for it.
+pub fn stage_screen(presenting: bool, has_picture: bool) -> StageScreen {
+    match (presenting, has_picture) {
+        (false, _) => StageScreen::Grid,
+        (true, false) => StageScreen::Waiting,
+        (true, true) => StageScreen::Presenting,
+    }
+}
+
+/// The Stage's own actions, carried by `Message::Stage`. The state they change
+/// lives on `Meeting::live`, so the view never mutates the model itself.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum StageMsg {
+    /// Step the fit: fill, fit, then 1:1.
+    CycleFit,
+    /// Nudge the 1:1 view by `(dx, dy)` source pixels.
+    Pan(f32, f32),
+    /// Put the 1:1 view back on the picture's centre.
+    ResetPan,
+}
+
+/// Apply a Stage action. A meeting with no live session — the synthetic budget
+/// grid — has nothing to fit, so every action is a no-op there.
+pub fn on_stage(app: &mut App, msg: StageMsg) {
+    let Some(live) = app
+        .meeting
+        .as_mut()
+        .and_then(|meeting| meeting.live.as_mut())
+    else {
+        return;
+    };
+    match msg {
+        StageMsg::CycleFit => live.fit = live.fit.cycle(),
+        StageMsg::Pan(dx, dy) => live.pan_by(dx, dy),
+        StageMsg::ResetPan => live.pan = [0.0, 0.0],
+    }
+}
+
+/// Whether the pan controls are drawn. Only the 1:1 fit pans, so the arrows
+/// would be dead buttons in the two ratio modes.
+pub fn pan_controls(fit: Fit) -> bool {
+    fit == Fit::Native1to1
+}
 
 pub fn view<'a>(app: &'a App, tokens: Tokens) -> Element<'a, Message> {
     let lang = app.lang;
@@ -104,7 +179,7 @@ pub fn view<'a>(app: &'a App, tokens: Tokens) -> Element<'a, Message> {
 
     let body = column![
         header,
-        stage(tokens, meeting),
+        stage(tokens, lang, meeting),
         dock(tokens, lang, meeting, app.headphones_ack)
     ]
     .spacing(size::S4)
@@ -147,8 +222,129 @@ fn stats(meeting: &Meeting) -> String {
     }
 }
 
-/// The stage: `COLUMNS` tiles per row, as many rows as the tile count needs.
-fn stage<'a>(tokens: Tokens, meeting: &'a Meeting) -> Element<'a, Message> {
+/// The body: the Stage when the room shares a screen this client can see, the
+/// camera grid otherwise. A share takes the room's main area — the presenter's
+/// picture is what a meeting is looking at — and the cameras move to a strip
+/// beneath it rather than disappearing.
+fn stage<'a>(tokens: Tokens, lang: Lang, meeting: &'a Meeting) -> Element<'a, Message> {
+    let picture = meeting.stage_tile();
+    let presenting = meeting.is_presenting();
+    match stage_screen(presenting, picture.is_some()) {
+        StageScreen::Grid => grid_stage(tokens, meeting),
+        StageScreen::Waiting => share_stage(tokens, lang, meeting, None),
+        StageScreen::Presenting => share_stage(tokens, lang, meeting, picture),
+    }
+}
+
+/// The shared screen and the camera strip under it.
+fn share_stage<'a>(
+    tokens: Tokens,
+    lang: Lang,
+    meeting: &'a Meeting,
+    picture: Option<Tile>,
+) -> Element<'a, Message> {
+    let screen: Element<'a, Message> = match picture {
+        Some(tile) => tile_cell(tokens, tile),
+        None => container(
+            column![
+                text(i18n::t(lang, K::StageTitle)).size(16),
+                text(i18n::t(lang, K::StageWaiting))
+                    .size(12)
+                    .color(color(tokens.text_muted)),
+            ]
+            .spacing(size::S2)
+            .align_x(Alignment::Center),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .center_x(Length::Fill)
+        .center_y(Length::Fill)
+        .style(move |_| style::stage(tokens))
+        .into(),
+    };
+
+    // The cameras keep their place, so a share never hides the people: the same
+    // decoded pictures at thumbnail size, and the render governor's decision
+    // applies to them exactly as it did in the grid.
+    let mut strip = row![].spacing(size::S2).height(Length::Fixed(THUMB_H));
+    for tile in meeting.camera_tiles().into_iter().take(MAX_THUMBS) {
+        strip = strip.push(
+            container(shader(tile).width(Length::Fill).height(Length::Fill))
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .style(move |_| style::tile(tokens)),
+        );
+    }
+
+    column![stage_bar(tokens, lang, meeting), screen, strip]
+        .spacing(size::S2)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
+}
+
+/// The Stage's own bar: what is showing, the fit control, and — in 1:1 — the
+/// pan controls. The room's share policy appears here when it is the reason this
+/// client has no share control of its own.
+fn stage_bar<'a>(tokens: Tokens, lang: Lang, meeting: &'a Meeting) -> Element<'a, Message> {
+    let mut bar = row![
+        text(i18n::t(lang, K::StageTitle))
+            .size(12)
+            .color(color(tokens.text_muted)),
+    ]
+    .spacing(size::S2)
+    .align_y(Alignment::Center);
+
+    if let Some(live) = meeting.live.as_ref() {
+        // The label names the mode the press will switch *to*, the same rule the
+        // dock's camera control follows.
+        let label = match live.fit.cycle() {
+            Fit::Cover => K::StageFitCover,
+            Fit::Contain => K::StageFitContain,
+            Fit::Native1to1 => K::StageFitNative,
+        };
+        bar = bar.push(
+            button(text(i18n::t(lang, label)).size(12))
+                .padding([size::S1, size::S3])
+                .on_press(Message::Stage(StageMsg::CycleFit))
+                .style(move |_, status| style::dock_button(tokens, status, true)),
+        );
+        if pan_controls(live.fit) {
+            for (label, msg) in [
+                (K::StagePanLeft, StageMsg::Pan(-PAN_STEP, 0.0)),
+                (K::StagePanRight, StageMsg::Pan(PAN_STEP, 0.0)),
+                (K::StagePanUp, StageMsg::Pan(0.0, -PAN_STEP)),
+                (K::StagePanDown, StageMsg::Pan(0.0, PAN_STEP)),
+            ] {
+                bar = bar.push(
+                    button(text(i18n::t(lang, label)).size(12))
+                        .padding([size::S1, size::S2])
+                        .on_press(Message::Stage(msg))
+                        .style(move |_, status| style::dock_button(tokens, status, true)),
+                );
+            }
+            bar = bar.push(
+                button(text(i18n::t(lang, K::StageResetPan)).size(12))
+                    .padding([size::S1, size::S3])
+                    .on_press(Message::Stage(StageMsg::ResetPan))
+                    .style(move |_, status| style::dock_button(tokens, status, true)),
+            );
+        }
+        if live.share.policy == "host_only" {
+            bar = bar.push(
+                text(i18n::t(lang, K::StagePolicyHostOnly))
+                    .size(11)
+                    .color(color(tokens.text_muted)),
+            );
+        }
+    }
+
+    bar.into()
+}
+
+/// The camera grid: `COLUMNS` tiles per row, as many rows as the tile count
+/// needs. This is the whole screen when nobody is sharing.
+fn grid_stage<'a>(tokens: Tokens, meeting: &'a Meeting) -> Element<'a, Message> {
     let tiles = meeting.tiles();
     let mut rows = column![]
         .spacing(size::S2)
@@ -353,6 +549,31 @@ mod tests {
         assert!(line.contains("ms"), "{line}");
         // The size the source was built at is the size the decoder will produce.
         assert_eq!((TILE_W, TILE_H), (640, 360));
+    }
+
+    #[test]
+    fn the_stage_is_the_grid_until_someone_shares() {
+        assert_eq!(stage_screen(false, false), StageScreen::Grid);
+        assert_eq!(stage_screen(false, true), StageScreen::Grid);
+        assert_eq!(stage_screen(true, false), StageScreen::Waiting);
+        assert_eq!(stage_screen(true, true), StageScreen::Presenting);
+    }
+
+    #[test]
+    fn a_share_without_a_picture_says_it_is_waiting() {
+        // Not an empty black cell: a viewer would read that as a decode fault,
+        // so the view draws the waiting sentence until the first keyframe lands.
+        assert_eq!(stage_screen(true, false), StageScreen::Waiting);
+        assert_ne!(stage_screen(true, false), StageScreen::Presenting);
+    }
+
+    #[test]
+    fn the_pan_controls_stand_only_in_the_one_to_one_fit() {
+        // The two ratio fits scale the whole picture, so an arrow press would be
+        // a button that does nothing.
+        assert!(!pan_controls(Fit::Cover));
+        assert!(!pan_controls(Fit::Contain));
+        assert!(pan_controls(Fit::Native1to1));
     }
 
     #[test]

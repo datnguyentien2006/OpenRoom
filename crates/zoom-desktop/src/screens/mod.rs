@@ -102,52 +102,160 @@ impl Meeting {
             self.grid.observe_render(frame_ms, non_media_cores, dt);
         }
     }
-    /// The tiles to draw: decoded participant pictures once the media thread has
+    /// The camera grid: decoded participant cameras once the media thread has
     /// produced any, and the synthetic grid before that (or when there is no
-    /// session). A live participant with no picture yet is drawn black rather
-    /// than missing, so the grid does not renumber itself mid-call. The render
-    /// governor's "show fewer tiles" applies to both paths: a tile it dropped is
-    /// left out, so the stage draws fewer cells rather than empty ones.
+    /// session). Only the camera slots (`0..n`) are drawn here; the presenter's
+    /// screen drives the Stage ([`stage_tile`](Self::stage_tile)) instead of a
+    /// black grid cell. A camera with no picture yet is skipped rather than
+    /// black-filled, so a room of seven shows seven tiles, not seven plus two
+    /// blanks. The render governor still drops a tile it decides not to draw.
     pub fn tiles(&self) -> Vec<crate::tile::Tile> {
         let Some(live) = &self.live else {
             return self.grid.tiles();
         };
-        let Ok(frames) = live.frames.lock() else {
-            return self.grid.tiles();
-        };
-        if !frames.iter().any(|cell| cell.is_some()) {
+        // A session with no picture at all is still the synthetic grid: those
+        // frames are the renderer's baseline before the first decode arrives.
+        let nothing_yet = live
+            .frames
+            .lock()
+            .map(|frames| !frames.iter().any(|cell| cell.is_some()))
+            .unwrap_or(true);
+        if nothing_yet {
             return self.grid.tiles();
         }
-        frames
-            .iter()
-            .enumerate()
-            .filter(|(slot, _)| self.grid.render_action(*slot).draw)
-            .map(|(slot, cell)| match cell {
-                Some((generation, frame)) => {
-                    crate::tile::Tile::new(crate::media::live_id(slot), *generation, frame.clone())
-                }
-                None => crate::tile::Tile::new(
-                    crate::media::live_id(slot),
-                    0,
-                    std::sync::Arc::new(zoom_client_media::frame::YuvFrame::black(
-                        crate::grid::TILE_W,
-                        crate::grid::TILE_H,
-                    )),
-                ),
-            })
-            .collect()
+        self.camera_tiles()
+    }
+
+    /// The live camera tiles alone: the strip under a shared screen. There is no
+    /// synthetic fallback here — under a Stage the strip shows the people
+    /// actually sending, and a room with none shows no strip rather than 25
+    /// placeholders.
+    pub fn camera_tiles(&self) -> Vec<crate::tile::Tile> {
+        let Some(live) = &self.live else {
+            return Vec::new();
+        };
+        let Ok(frames) = live.frames.lock() else {
+            return Vec::new();
+        };
+        camera_tiles_for(&frames, &live.layout, &self.grid)
     }
 
     /// The tile count the stage currently draws.
     pub fn tile_count(&self) -> usize {
         self.tiles().len()
     }
+
+    /// Whether the room is sharing a screen this client subscribes to. The
+    /// Stage takes the screen when it is; the camera grid is the whole screen
+    /// when it is not.
+    pub fn is_presenting(&self) -> bool {
+        self.stage_slot().is_some()
+    }
+
+    /// The screen slot the room is presenting, if the presenter is one of the
+    /// publishers this client subscribes to (a client cannot subscribe to its own
+    /// screen). The screen half of the offer follows the camera half.
+    pub fn stage_slot(&self) -> Option<usize> {
+        let live = self.live.as_ref()?;
+        let presenter = live.share.presenter.as_deref()?;
+        live.layout.screen_slot_for(presenter)
+    }
+
+    /// The Stage: the presenter's screen, fitted with the room's chosen mode and
+    /// the 1:1 pan. `None` when nobody is presenting, the presenter is this
+    /// client, or the first screen frame has not arrived.
+    pub fn stage_tile(&self) -> Option<crate::tile::Tile> {
+        let live = self.live.as_ref()?;
+        let slot = self.stage_slot()?;
+        let frames = live.frames.lock().ok()?;
+        let (generation, frame) = frames.get(slot)?.as_ref()?;
+        Some(
+            crate::tile::Tile::new(crate::media::live_id(slot), *generation, frame.clone())
+                .with_fit(live.fit, live.pan),
+        )
+    }
+}
+
+/// The camera tiles from a live session's decoded frames, keeping only the
+/// slots the grid's render governor draws.
+///
+/// A subscriber numbers one slot per m-line — a camera and a screen per
+/// publisher — so a live room can have more camera slots than the grid's
+/// [`TILES`](crate::grid::TILES)-cell render table. Every camera slot still
+/// takes a render decision (a slot past the table clamps to the least important
+/// cell); the presenter's screen alone is exempt, and it is drawn by
+/// [`stage_tile`](Meeting::stage_tile), never here.
+fn camera_tiles_for(
+    frames: &[Option<(u64, std::sync::Arc<zoom_client_media::frame::YuvFrame>)>],
+    layout: &crate::media::Layout,
+    grid: &crate::grid::Grid,
+) -> Vec<crate::tile::Tile> {
+    // Before the layout arrives every slot is treated as a camera: that is the
+    // pre-screen shape, and the layout lands long before the first picture.
+    let cameras = if layout.publishers.is_empty() {
+        frames.len()
+    } else {
+        layout.publishers.len().min(frames.len())
+    };
+    (0..cameras)
+        .filter(|slot| grid.render_action(*slot).draw)
+        .filter_map(|slot| {
+            frames[slot].as_ref().map(|(generation, frame)| {
+                crate::tile::Tile::new(crate::media::live_id(slot), *generation, frame.clone())
+            })
+        })
+        .collect()
 }
 
 /// The live media thread and the buffer of newest decoded pictures per slot.
 pub struct Live {
     pub handle: crate::media::Handle,
     pub frames: crate::media::Frames,
+    /// The publishers, in the subscriber's offer order: cameras `0..n`, screens
+    /// `n..2n`. Empty until the media thread's `Layout` event arrives.
+    pub layout: crate::media::Layout,
+    /// The room's presenter and share policy, from the seat's socket.
+    pub share: crate::media::ShareState,
+    /// How the Stage fits the presenter's screen into its cell.
+    pub fit: crate::tile::Fit,
+    /// The 1:1 pan offset, in source pixels; positive reveals the right/bottom.
+    pub pan: [f32; 2],
+}
+
+impl Live {
+    /// A live session with no layout, presenter or fit yet: the media thread's
+    /// events fill them in, and the camera grid is what the screen shows until
+    /// they do.
+    pub fn new(handle: crate::media::Handle, frames: crate::media::Frames) -> Self {
+        Self {
+            handle,
+            frames,
+            layout: crate::media::Layout::default(),
+            share: crate::media::ShareState::default(),
+            fit: crate::tile::Fit::default(),
+            pan: [0.0, 0.0],
+        }
+    }
+
+    /// Nudge the Stage's 1:1 pan by `(dx, dy)` source pixels. The clamp keeps the
+    /// offset finite; the shader letterboxes anything past the picture, so it is
+    /// a sanity bound rather than the visible edge.
+    pub fn pan_by(&mut self, dx: f32, dy: f32) {
+        self.pan = pan_by(self.pan, dx, dy);
+    }
+}
+
+/// The 1:1 pan after a nudge, in source pixels, clamped so the offset stays
+/// finite however many presses land. Pure so the bound is testable without a
+/// session or a GPU.
+pub fn pan_by(pan: [f32; 2], dx: f32, dy: f32) -> [f32; 2] {
+    /// Well past the widest screen a share can carry at 1:1, so it never clips a
+    /// pan a person could want, and it keeps the arithmetic finite.
+    const PAN_BOUND: f32 = 4096.0;
+    [
+        (pan[0] + dx).clamp(-PAN_BOUND, PAN_BOUND),
+        (pan[1] + dy).clamp(-PAN_BOUND, PAN_BOUND),
+    ]
 }
 
 /// The page: the whole window, painted with the palette's background so the
@@ -259,4 +367,51 @@ pub fn notice<'a>(
         .width(Length::Fill)
         .style(move |_| style::inset(tokens))
         .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_camera_slot_past_the_grid_table_is_still_governed() {
+        use crate::grid::{Grid, TILE_H, TILE_W, TILES};
+        let mut grid = Grid::new(30);
+        grid.set_focus(Some(0));
+        // Level 4 drops the non-focused cells. A camera slot numbered past the
+        // grid's 25-cell table must take that same decision, not draw for free.
+        grid.configure_render(16.7, 1.0, Some(4));
+        let frame = std::sync::Arc::new(zoom_client_media::frame::YuvFrame::black(TILE_W, TILE_H));
+        let frames: Vec<Option<(u64, std::sync::Arc<_>)>> = (0..TILES + 4)
+            .map(|i| Some((i as u64 + 1, std::sync::Arc::clone(&frame))))
+            .collect();
+        let layout = crate::media::Layout {
+            publishers: (0..TILES + 4).map(|i| format!("p{i}")).collect(),
+        };
+        let tiles = camera_tiles_for(&frames, &layout, &grid);
+        assert_eq!(
+            tiles.len(),
+            1,
+            "a camera slot past the grid table was drawn"
+        );
+        assert_eq!(tiles[0].id(), crate::media::live_id(0));
+    }
+
+    #[test]
+    fn a_pan_nudge_accumulates_in_source_pixels() {
+        let p = pan_by([10.0, -4.0], 120.0, -8.0);
+        assert_eq!(p, [130.0, -12.0]);
+    }
+
+    #[test]
+    fn a_pan_nudge_is_clamped_so_the_offset_stays_finite() {
+        // The bound is a sanity limit, not the visible edge: it keeps a stream of
+        // presses from running the shader's arithmetic off the end of f32.
+        let mut pan = [0.0, 0.0];
+        for _ in 0..1000 {
+            pan = pan_by(pan, 1_000.0, -1_000.0);
+        }
+        assert!(pan.iter().all(|v| v.is_finite()), "{pan:?}");
+        assert_eq!(pan, [4096.0, -4096.0]);
+    }
 }

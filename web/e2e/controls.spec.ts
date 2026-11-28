@@ -6,8 +6,10 @@
 //
 // One meeting, controls in meeting order: clock, mic, camera, layout, people panel,
 // copy link, settings, the dock's own naming and focus, the overflow's unwired
-// rows, leave. Each verdict is a DOM state the server's
-// fan-out confirms (roster flags, pressed states), not "no error".
+// rows, leave. Screen share is an enabled control too, but it needs a captured
+// display and a subscriber to prove it, so it lives in screen.spec.ts. Each
+// verdict is a DOM state the server's fan-out confirms (roster flags, pressed
+// states), not "no error".
 
 import { test, expect } from "@playwright/test";
 import * as h from "./helpers";
@@ -137,7 +139,7 @@ test.describe.serial("enabled room controls", () => {
     // without a title has no hover affordance, and one without a focus ring
     // cannot be found by a keyboard. All three are asserted here, because the
     // design removed the visible labels that used to carry the name.
-    for (const id of ["b-mic", "b-cam", "b-share", "b-people", "b-more", "b-leave"]) {
+    for (const id of ["b-mic", "b-cam", "b-screen", "b-share", "b-people", "b-more", "b-leave"]) {
       const el = alice.locator(`#${id}`);
       await expect(el).toBeVisible();
       const label = ((await el.getAttribute("aria-label")) ?? "").trim();
@@ -171,7 +173,7 @@ test.describe.serial("enabled room controls", () => {
 
     const rows = alice.locator("#more-list .more-item");
     const count = await rows.count();
-    expect(count, "the eight controls the room does not implement").toBe(8);
+    expect(count, "the seven controls the room does not implement").toBe(7);
     for (let i = 0; i < count; i += 1) {
       const row = rows.nth(i);
       // Inert in the DOM, not merely greyed: a disabled button cannot take focus
@@ -182,8 +184,8 @@ test.describe.serial("enabled room controls", () => {
       expect(((await row.getAttribute("title")) ?? "").trim()).not.toBe("");
     }
 
-    // The three this report names, by their visible words.
-    for (const label of ["Chat", "Screen share", "Reactions"]) {
+    // The two this report names, by their visible words.
+    for (const label of ["Chat", "Reactions"]) {
       const row = alice.locator("#more-list .more-item", { hasText: label });
       await expect(row, `${label} is in the overflow`).toHaveCount(1);
       expect(await row.isDisabled(), `${label} is disabled`).toBe(true);

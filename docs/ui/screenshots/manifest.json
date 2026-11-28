@@ -42,6 +42,12 @@
     "file": "meeting-two.phone.light.png"
   },
   {
+    "state": "meeting-stage",
+    "viewport": "phone",
+    "theme": "light",
+    "file": "meeting-stage.phone.light.png"
+  },
+  {
     "state": "meeting-speaker",
     "viewport": "phone",
     "theme": "light",
@@ -130,6 +136,12 @@
     "viewport": "phone",
     "theme": "dark",
     "file": "meeting-two.phone.dark.png"
+  },
+  {
+    "state": "meeting-stage",
+    "viewport": "phone",
+    "theme": "dark",
+    "file": "meeting-stage.phone.dark.png"
   },
   {
     "state": "meeting-speaker",
@@ -222,6 +234,12 @@
     "file": "meeting-two.tablet.light.png"
   },
   {
+    "state": "meeting-stage",
+    "viewport": "tablet",
+    "theme": "light",
+    "file": "meeting-stage.tablet.light.png"
+  },
+  {
     "state": "meeting-speaker",
     "viewport": "tablet",
     "theme": "light",
@@ -310,6 +328,12 @@
     "viewport": "tablet",
     "theme": "dark",
     "file": "meeting-two.tablet.dark.png"
+  },
+  {
+    "state": "meeting-stage",
+    "viewport": "tablet",
+    "theme": "dark",
+    "file": "meeting-stage.tablet.dark.png"
   },
   {
     "state": "meeting-speaker",
@@ -402,6 +426,12 @@
     "file": "meeting-two.desktop.light.png"
   },
   {
+    "state": "meeting-stage",
+    "viewport": "desktop",
+    "theme": "light",
+    "file": "meeting-stage.desktop.light.png"
+  },
+  {
     "state": "meeting-speaker",
     "viewport": "desktop",
     "theme": "light",
@@ -490,6 +520,12 @@
     "viewport": "desktop",
     "theme": "dark",
     "file": "meeting-two.desktop.dark.png"
+  },
+  {
+    "state": "meeting-stage",
+    "viewport": "desktop",
+    "theme": "dark",
+    "file": "meeting-stage.desktop.dark.png"
   },
   {
     "state": "meeting-speaker",

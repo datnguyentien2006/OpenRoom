@@ -174,6 +174,55 @@ impl MicSignals {
     }
 }
 
+/// The room's screen-share state, as the socket reports it, shared with the
+/// media loop and — through it — the UI.
+///
+/// The reader thread writes it; the media thread reads a snapshot once per
+/// snapshot interval and hands the UI any change. Fields are behind a short
+/// mutex for the same reason [`MicSignals`] keeps its own: the reader must never
+/// block on the media loop, and the media loop must never block on the socket.
+#[derive(Debug, Default)]
+pub struct ShareSignals {
+    /// Who is sharing, or `None` when nobody is. A client that joins mid-share
+    /// gets it from `Joined` so the Stage is built at once.
+    presenter: Mutex<Option<String>>,
+    /// "all" | "host_only" — the room's screen-share policy. Empty before
+    /// `Joined`.
+    policy: Mutex<String>,
+}
+
+impl ShareSignals {
+    /// Apply one server message. Only the three that carry share state matter
+    /// here; everything else is presence the UI owns.
+    fn on_msg(&self, msg: &ServerMsg) {
+        match msg {
+            ServerMsg::Joined {
+                share_policy,
+                presenter_id,
+                ..
+            } => {
+                *self.policy.lock().expect("share signals") = share_policy.clone();
+                *self.presenter.lock().expect("share signals") = presenter_id.clone();
+            }
+            ServerMsg::PresenterChanged { presenter_id } => {
+                *self.presenter.lock().expect("share signals") = presenter_id.clone();
+            }
+            ServerMsg::SharePolicyChanged { policy } => {
+                *self.policy.lock().expect("share signals") = policy.clone();
+            }
+            _ => {}
+        }
+    }
+
+    /// The presenter (who is sharing, or `None`) and the room's share policy as
+    /// the last frame stated it. The policy is empty until `Joined`.
+    pub fn snapshot(&self) -> (Option<String>, String) {
+        let presenter = self.presenter.lock().expect("share signals").clone();
+        let policy = self.policy.lock().expect("share signals").clone();
+        (presenter, policy)
+    }
+}
+
 /// The socket's write half: what this client tells the room about itself.
 ///
 /// The reader thread owns the socket, so a write is a message on a channel the
@@ -227,6 +276,7 @@ pub struct Seat {
     reader: Option<JoinHandle<()>>,
     url: String,
     mic: Arc<MicSignals>,
+    share: Arc<ShareSignals>,
     out: Outbox,
 }
 
@@ -267,6 +317,7 @@ impl Seat {
         let stop = Arc::new(AtomicBool::new(false));
         let alive = Arc::new(AtomicBool::new(true));
         let mic = Arc::new(MicSignals::default());
+        let share = Arc::new(ShareSignals::default());
         let (tx, rx) = std::sync::mpsc::channel();
         let reader = std::thread::Builder::new()
             .name("zr-room".into())
@@ -274,7 +325,8 @@ impl Seat {
                 let stop = Arc::clone(&stop);
                 let alive = Arc::clone(&alive);
                 let mic = Arc::clone(&mic);
-                move || reader(socket, stop, alive, mic, rx)
+                let share = Arc::clone(&share);
+                move || reader(socket, stop, alive, mic, share, rx)
             })
             .map_err(|e| {
                 SeatError::Connect(format!("cannot start the room socket's reader: {e}"))
@@ -286,6 +338,7 @@ impl Seat {
             reader: Some(reader),
             url,
             mic: mic.clone(),
+            share: Arc::clone(&share),
             out: Outbox { tx, mic },
         })
     }
@@ -309,6 +362,12 @@ impl Seat {
     /// lock-free to read, so the media loop can consult it every tick.
     pub fn mic(&self) -> Arc<MicSignals> {
         Arc::clone(&self.mic)
+    }
+
+    /// The room's screen-share state, as the socket reports it. Cloneable and
+    /// lock-free to read, so the media loop can poll it once a snapshot.
+    pub fn share(&self) -> Arc<ShareSignals> {
+        Arc::clone(&self.share)
     }
 
     /// The socket's write half, for reporting this client's own media state.
@@ -346,6 +405,7 @@ fn reader(
     stop: Arc<AtomicBool>,
     alive: Arc<AtomicBool>,
     mic: Arc<MicSignals>,
+    share: Arc<ShareSignals>,
     out: std::sync::mpsc::Receiver<ClientMsg>,
 ) {
     while !stop.load(Ordering::Relaxed) {
@@ -366,6 +426,7 @@ fn reader(
             Ok(Message::Text(text)) => {
                 if let Ok(msg) = serde_json::from_str::<ServerMsg>(text.as_str()) {
                     mic.on_msg(&msg);
+                    share.on_msg(&msg);
                 }
                 // `read` queues a pong for a ping; `flush` puts it on the wire.
                 let _ = socket.flush();
@@ -534,6 +595,33 @@ mod tests {
         });
         assert_eq!(mic.mode(), Some(MicMode::Strict));
         assert!(mic.host_muted(), "the host mute from `you` was dropped");
+    }
+
+    #[test]
+    fn the_share_state_follows_joined_presenter_and_policy() {
+        let share = ShareSignals::default();
+        assert_eq!(share.snapshot(), (None, String::new()));
+        // A client that joins mid-share learns the presenter from `Joined`.
+        share.on_msg(&ServerMsg::Joined {
+            room_id: "r".into(),
+            you: entry("me", false),
+            roster: vec![],
+            mute_mode: "allow".into(),
+            started_at: 0,
+            server_now: 0,
+            ends_at: None,
+            share_policy: "host_only".into(),
+            presenter_id: Some("bob".into()),
+        });
+        assert_eq!(share.snapshot(), (Some("bob".into()), "host_only".into()));
+        // A policy change is its own frame.
+        share.on_msg(&ServerMsg::SharePolicyChanged {
+            policy: "all".into(),
+        });
+        assert_eq!(share.snapshot(), (Some("bob".into()), "all".into()));
+        // The share ending clears the presenter but not the policy.
+        share.on_msg(&ServerMsg::PresenterChanged { presenter_id: None });
+        assert_eq!(share.snapshot(), (None, "all".into()));
     }
 
     #[test]

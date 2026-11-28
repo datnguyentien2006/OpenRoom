@@ -1,0 +1,305 @@
+// Screen share, end to end through the real UI and the real media plane.
+//
+// What is real here: the dock control, the server's single presenter slot
+// (`POST /share`, `/stop-share`, `/share-policy`), the `presenter_changed` /
+// `share_policy_changed` fan-out, the publisher offer's two `m=video` sections
+// and its `video_kinds: [camera, screen]` tags, the SFU's screen routing, and
+// the subscriber's Camera-then-Screen m-line mapping. What is *not* real: the
+// browser's desktop picker. `getDisplayMedia` is served a canvas stream so the
+// spec does not depend on a headless Chrome having a capturable desktop; the
+// track it returns is a real `MediaStreamTrack` and goes through the real
+// encoder and RTCPeerConnection, so every hop under test is exercised.
+//
+// Verdicts are the pages' own: the decoder's tile (`__zr.tiles()` width), the
+// room's painted share state (`__zr.share()`), and the tiles the DOM shows.
+// "The click did not throw" is never the assertion.
+
+import { test, expect, Browser } from "@playwright/test";
+import AxeBuilder from "@axe-core/playwright";
+import * as h from "./helpers";
+
+// The same WCAG tag set the audit uses.
+const AXE_TAGS = ["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"];
+
+// Labels are asserted as text ("Stop <name>'s screen share"), so pin the
+// language instead of depending on the machine's navigator.language.
+test.use({ locale: "en-US" });
+
+/** The same two-person room the other gates use, with the picker stubbed out. */
+async function twoPersonRoomWithScreen(browser: Browser): Promise<h.Pair> {
+  const ctxA = await browser.newContext();
+  const ctxB = await browser.newContext();
+  const alice = await ctxA.newPage();
+  const bob = await ctxB.newPage();
+  await h.installFakeDisplay(alice);
+  await h.installFakeDisplay(bob);
+
+  const aliceName = h.accountId("e2esa");
+  const bobName = h.accountId("e2esb");
+  await h.signIn(alice, aliceName);
+  const room = await h.createRoom(alice);
+  await h.signIn(bob, bobName);
+  await h.joinRoom(bob, room);
+
+  return {
+    room,
+    alice,
+    bob,
+    aliceName,
+    bobName,
+    aliceId: await h.pidOf(alice, aliceName),
+    bobId: await h.pidOf(alice, bobName),
+    close: async () => {
+      await ctxA.close();
+      await ctxB.close();
+    },
+  };
+}
+
+/** Decoded width of the first tile whose id starts with `prefix`, 0 if none. */
+async function tileWidth(page: import("@playwright/test").Page, prefix: string): Promise<number> {
+  const all = await h.tiles(page);
+  return all.find((t) => t.id.startsWith(prefix))?.w ?? 0;
+}
+
+// One room for the whole file, in meeting order: host shares and stops, guest
+// shares and is stopped by the host, host narrows the policy. Serial because
+// each step builds on the room the previous one left.
+test.describe.serial("screen share", () => {
+  let pair: h.Pair;
+
+  test.beforeAll(async ({ browser }) => {
+    pair = await twoPersonRoomWithScreen(browser);
+  });
+
+  test.afterAll(async () => {
+    await pair?.close();
+  });
+
+  test("the host shares a screen and the guest decodes it", async () => {
+    await pair.alice.click("#b-screen");
+
+    // The claim was accepted and the publisher rebuilt: the dock flips to
+    // "Stop sharing" and the stage takes the screen.
+    await expect(pair.alice.locator("#b-screen")).toHaveAttribute("aria-pressed", "true");
+    await expect(pair.alice.locator("#tiles")).toHaveAttribute("data-layout", "stage");
+    await expect(pair.alice.locator("#stage-head")).toBeVisible();
+    await expect(pair.alice.locator("#stage-head-text")).toContainText("You are sharing screen");
+    expect((await h.shareState(pair.alice)).presenterId).toBe(pair.aliceId);
+
+    // The local preview is a live decoded-size video, not an empty tile.
+    await expect
+      .poll(() => tileWidth(pair.alice, "tile-local-screen"), { timeout: 30_000 })
+      .toBeGreaterThan(0);
+
+    // The server named the presenter to the other tab, and its Stage followed.
+    await expect
+      .poll(async () => (await h.shareState(pair.bob)).presenterId, { timeout: 20_000 })
+      .toBe(pair.aliceId);
+    await expect(pair.bob.locator("#tiles")).toHaveAttribute("data-layout", "stage");
+    await expect(pair.bob.locator("#stage-head-text")).toContainText(
+      `${pair.aliceName} is sharing screen`,
+    );
+
+    // The end-to-end proof: the guest decodes the *screen* m-line. The tile id
+    // comes from the subscriber's explicit Camera-then-Screen mapping, so a
+    // wrong m-line would render under the camera key instead.
+    await expect
+      .poll(() => tileWidth(pair.bob, "tile-remote-screen-"), { timeout: 40_000 })
+      .toBeGreaterThan(0);
+    const stats = await h.subStats(pair.bob);
+    expect(stats.video.reduce((n, v) => n + v.frames, 0)).toBeGreaterThan(0);
+
+    // The audit is advisory; this is not. While the Stage is live it adds no
+    // WCAG A/AA violation to either side — the presenter's (its local preview,
+    // the "You are sharing" bar, the accent-tinted dock control) or the
+    // viewer's (the fitted remote screen). A regression here is a red gate.
+    for (const [who, page] of [["presenter", pair.alice], ["viewer", pair.bob]] as const) {
+      const axe = await new AxeBuilder({ page }).withTags(AXE_TAGS).analyze();
+      const ids = axe.violations.map((v) => v.id);
+      expect(ids, `axe violations on the live Stage (${who}): ${ids.join(", ")}`).toEqual([]);
+    }
+
+    // A language switch while the Stage is live repaints it: the Stage bar and
+    // the presenter's own preview label follow the catalog. The local preview
+    // is this seat's own capture, not a remote slot, so its label is the one a
+    // naive repaint misses.
+    const setLang = (page: import("@playwright/test").Page, lang: string) =>
+      page.evaluate((value) => {
+        const sel = document.getElementById("sel-lang") as HTMLSelectElement;
+        sel.value = value;
+        sel.dispatchEvent(new Event("change"));
+      }, lang);
+    await setLang(pair.alice, "vi");
+    await expect(pair.alice.locator("#tile-local-screen .tile-name")).toHaveText("Màn hình");
+    await expect(pair.alice.locator("#stage-head-text")).toContainText(
+      "Bạn đang chia sẻ màn hình",
+    );
+    await setLang(pair.alice, "en");
+    await expect(pair.alice.locator("#tile-local-screen .tile-name")).toHaveText("Screen");
+
+    // Stop: both sides drop the screen and return to the gallery.
+    await pair.alice.click("#b-screen");
+    await expect(pair.alice.locator("#b-screen")).toHaveAttribute("aria-pressed", "false");
+    await expect(pair.alice.locator("#tile-local-screen")).toHaveCount(0);
+    await expect(pair.alice.locator("#tiles")).toHaveAttribute("data-layout", "gallery");
+    await expect
+      .poll(async () => (await h.shareState(pair.alice)).presenterId, { timeout: 20_000 })
+      .toBeNull();
+    await expect
+      .poll(async () => (await h.shareState(pair.bob)).presenterId, { timeout: 20_000 })
+      .toBeNull();
+    await expect(pair.bob.locator("#tiles .tile.screen")).toHaveCount(0);
+  });
+
+  test("the host stops a guest's share from the people panel", async () => {
+    await pair.bob.click("#b-screen");
+    await expect(pair.bob.locator("#b-screen")).toHaveAttribute("aria-pressed", "true");
+    await expect
+      .poll(async () => (await h.shareState(pair.alice)).presenterId, { timeout: 20_000 })
+      .toBe(pair.bobId);
+    await expect
+      .poll(() => tileWidth(pair.alice, "tile-remote-screen-"), { timeout: 40_000 })
+      .toBeGreaterThan(0);
+
+    // A moderator's stop lives on the presenter, in the people panel.
+    await pair.alice.click("#b-people");
+    const stop = pair.alice.locator("#panel-share button", {
+      hasText: `Stop ${pair.bobName}'s screen share`,
+    });
+    await expect(stop).toBeVisible();
+    await stop.click();
+
+    // The stopped tab releases capture on the fan-out (it does not POST a stop
+    // of its own), and the host's stage empties.
+    await expect
+      .poll(async () => (await h.shareState(pair.bob)).presenterId, { timeout: 20_000 })
+      .toBeNull();
+    await expect(pair.bob.locator("#tile-local-screen")).toHaveCount(0);
+    await expect(pair.bob.locator("#b-screen")).toHaveAttribute("aria-pressed", "false");
+    await expect(pair.alice.locator("#tiles .tile.screen")).toHaveCount(0);
+
+    // The room is still usable: the dock control is enabled again.
+    await expect(pair.bob.locator("#b-screen")).toBeEnabled();
+  });
+
+  test("a host-only policy disables the guest's share control", async () => {
+    // The panel is still open from the previous step.
+    const policy = pair.alice.locator("#panel-share button", { hasText: "Everyone can share" });
+    await expect(policy).toBeVisible();
+    await policy.click();
+
+    await expect
+      .poll(async () => (await h.shareState(pair.alice)).sharePolicy, { timeout: 20_000 })
+      .toBe("host_only");
+    await expect
+      .poll(async () => (await h.shareState(pair.bob)).sharePolicy, { timeout: 20_000 })
+      .toBe("host_only");
+    await expect(pair.bob.locator("#b-screen")).toBeDisabled();
+    // Guests do not get the policy control at all.
+    await expect(pair.bob.locator("#panel-share")).toHaveAttribute("hidden", "");
+
+    // Reopening the room returns the control to the guest.
+    await pair.alice.locator("#panel-share button", { hasText: "Host only" }).click();
+    await expect
+      .poll(async () => (await h.shareState(pair.bob)).sharePolicy, { timeout: 20_000 })
+      .toBe("all");
+    await expect(pair.bob.locator("#b-screen")).toBeEnabled();
+  });
+});
+
+// The stop request can fail at the network layer, where `fetch` rejects instead
+// of returning a status. The share is already gone locally at that point, so
+// the failure must be reported in place (and the room told exactly once); a
+// rejection escaping through `void` would be an unhandled page error. Each case
+// gets its own room because an aborted stop leaves the server still holding the
+// presenter slot, which the next case must not inherit.
+const STOP_FAILED_COPY = "Could not tell the room the share stopped";
+
+test.describe.serial("screen share stop failure", () => {
+  let pair: h.Pair;
+  let pageErrors: string[];
+
+  test.beforeAll(async ({ browser }) => {
+    pair = await twoPersonRoomWithScreen(browser);
+    pageErrors = [];
+    pair.alice.on("pageerror", (error) => pageErrors.push(error.message));
+    pair.bob.on("pageerror", (error) => pageErrors.push(error.message));
+  });
+
+  test.afterAll(async () => {
+    await pair?.close();
+  });
+
+  /** Abort every stop-share POST from `page`, counting the attempts. */
+  async function failStops(page: import("@playwright/test").Page): Promise<() => number> {
+    let posts = 0;
+    await page.route("**/api/rooms/*/stop-share", (route) => {
+      posts += 1;
+      return route.abort();
+    });
+    return () => posts;
+  }
+
+  test("a rejected stop is reported in place, posts once and fires no page error", async () => {
+    await pair.alice.click("#b-screen");
+    await expect(pair.alice.locator("#b-screen")).toHaveAttribute("aria-pressed", "true");
+    const posts = await failStops(pair.alice);
+
+    await pair.alice.click("#b-screen");
+
+    // The message is the room's copy failing, not the share: the Stage has
+    // already come down and the control is idle again.
+    await expect(pair.alice.locator("#room-error")).toBeVisible();
+    await expect(pair.alice.locator("#room-error")).toContainText(STOP_FAILED_COPY);
+    await expect(pair.alice.locator("#tile-local-screen")).toHaveCount(0);
+    await expect(pair.alice.locator("#tiles")).toHaveAttribute("data-layout", "gallery");
+    await expect(pair.alice.locator("#b-screen")).toHaveAttribute("aria-pressed", "false");
+    // `stop()` does not fire `ended`, so this is the ONLY stop POST: a second
+    // one would mean the echo guard or the catch double-reported.
+    expect(posts()).toBe(1);
+    expect(pageErrors).toEqual([]);
+  });
+});
+
+test.describe.serial("moderated screen share stop failure", () => {
+  let pair: h.Pair;
+  let pageErrors: string[];
+
+  test.beforeAll(async ({ browser }) => {
+    pair = await twoPersonRoomWithScreen(browser);
+    pageErrors = [];
+    pair.alice.on("pageerror", (error) => pageErrors.push(error.message));
+    pair.bob.on("pageerror", (error) => pageErrors.push(error.message));
+  });
+
+  test.afterAll(async () => {
+    await pair?.close();
+  });
+
+  test("a host's rejected stop of a guest's share is reported once", async () => {
+    await pair.bob.click("#b-screen");
+    await expect
+      .poll(async () => (await h.shareState(pair.alice)).presenterId, { timeout: 20_000 })
+      .toBe(pair.bobId);
+
+    let posts = 0;
+    await pair.alice.route("**/api/rooms/*/stop-share", (route) => {
+      posts += 1;
+      return route.abort();
+    });
+
+    await pair.alice.click("#b-people");
+    const stop = pair.alice.locator("#panel-share button", {
+      hasText: `Stop ${pair.bobName}'s screen share`,
+    });
+    await expect(stop).toBeVisible();
+    await stop.click();
+
+    // The moderator's failure is a flash (it is not this seat's own share), and
+    // it must be the network copy rather than the HTTP-status copy.
+    await expect(pair.alice.locator("#room-banner")).toContainText(STOP_FAILED_COPY);
+    expect(posts).toBe(1);
+    expect(pageErrors).toEqual([]);
+  });
+});
