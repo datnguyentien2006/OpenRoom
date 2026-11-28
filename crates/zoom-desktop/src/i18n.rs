@@ -174,9 +174,9 @@ keys! {
     // Before the first keyframe of a share: the presenter exists, the picture
     // does not, and an empty black cell would look like a decode fault.
     StageWaiting => "stage.waiting",
-    // The fit control names the mode the press will switch *to*, like the dock's
-    // camera control names the action rather than its current state.
-    StageFitCover => "stage.fitCover",
+    // The fit controls name the shape they select. There is no "fill (crop)"
+    // button: a shared screen opens whole and stays whole, so cropping is only
+    // ever the grid tiles' fit, not a choice the Stage offers.
     StageFitContain => "stage.fitContain",
     StageFitNative => "stage.fitNative",
     StagePanLeft => "stage.panLeft",
@@ -187,6 +187,17 @@ keys! {
     // The room's share policy, shown when only the host may share: it explains
     // why this client offers no share button of its own.
     StagePolicyHostOnly => "stage.policyHostOnly",
+    // Who is sharing, as the bar's own sentence. `{name}` is filled by
+    // `i18n::fill`; the desktop client has no display-name roster, so the
+    // presenter's participant id is the name it can honestly show.
+    StageSharing => "stage.sharing",
+    // The window control, naming the state a press switches *to* (like the
+    // dock's camera control), and the fit buttons beside it.
+    StageFullscreen => "stage.fullscreen",
+    StageWindowed => "stage.windowed",
+    // The header's opt-in for the measurement lines. Off by default: the raw
+    // counters were eating the Stage's height on every launch.
+    StatsToggle => "stage.stats",
 
     CommonBack => "common.back",
     CommonClose => "common.close",
@@ -338,9 +349,8 @@ const EN: &[(&str, &str)] = &[
         "stage.waiting",
         "The shared screen is on its way — its first keyframe has not arrived yet.",
     ),
-    ("stage.fitCover", "Fill (crop)"),
     ("stage.fitContain", "Fit"),
-    ("stage.fitNative", "1:1 pixels"),
+    ("stage.fitNative", "1:1"),
     ("stage.panLeft", "Pan left"),
     ("stage.panRight", "Pan right"),
     ("stage.panUp", "Pan up"),
@@ -350,6 +360,10 @@ const EN: &[(&str, &str)] = &[
         "stage.policyHostOnly",
         "Only the host can share a screen in this room",
     ),
+    ("stage.sharing", "{name} is sharing a screen"),
+    ("stage.fullscreen", "Fullscreen"),
+    ("stage.windowed", "Exit fullscreen"),
+    ("stage.stats", "Stats"),
     ("common.back", "Back"),
     ("common.close", "Close"),
     ("common.on", "On"),
@@ -500,9 +514,8 @@ const VI: &[(&str, &str)] = &[
         "stage.waiting",
         "Màn hình được chia sẻ đang tới — khung hình khoá đầu tiên chưa đến.",
     ),
-    ("stage.fitCover", "Lấp đầy (cắt)"),
     ("stage.fitContain", "Vừa khung"),
-    ("stage.fitNative", "1:1 điểm ảnh"),
+    ("stage.fitNative", "1:1"),
     ("stage.panLeft", "Dịch sang trái"),
     ("stage.panRight", "Dịch sang phải"),
     ("stage.panUp", "Dịch lên"),
@@ -512,6 +525,10 @@ const VI: &[(&str, &str)] = &[
         "stage.policyHostOnly",
         "Phòng này chỉ chủ trì được chia sẻ màn hình",
     ),
+    ("stage.sharing", "{name} đang chia sẻ màn hình"),
+    ("stage.fullscreen", "Toàn màn hình"),
+    ("stage.windowed", "Thoát toàn màn hình"),
+    ("stage.stats", "Thông số"),
     ("common.back", "Quay lại"),
     ("common.close", "Đóng"),
     ("common.on", "Bật"),

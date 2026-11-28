@@ -15,8 +15,8 @@
 //! with the camera tiles in a strip beneath it — the cameras keep their place, so
 //! a share never hides the people.
 
-use iced::widget::{button, column, container, row, shader, text};
-use iced::{Alignment, Element, Length};
+use iced::widget::{button, column, container, row, scrollable, shader, text};
+use iced::{Alignment, Element, Length, Task};
 
 use crate::app::{App, Message};
 use crate::i18n::{self, K, Lang};
@@ -33,7 +33,13 @@ const COLUMNS: usize = 5;
 
 /// The camera strip's height under a shared screen, in logical pixels. Fixed so
 /// the Stage takes every pixel the strip does not, whatever the room's size.
-const THUMB_H: f32 = 88.0;
+const THUMB_H: f32 = 112.0;
+
+/// One thumbnail's width: 16:9 at [`THUMB_H`], the shape a camera is captured
+/// in. The strip scrolls horizontally when the room holds more people than fit,
+/// rather than shrinking every tile to nothing or stretching one to the full
+/// window — a single camera used to be a 1200 px band.
+const THUMB_W: f32 = 199.0;
 
 /// How many cameras the strip shows. A room larger than this keeps the Stage and
 /// its first cameras rather than shrinking every thumbnail to nothing; the
@@ -68,39 +74,79 @@ pub fn stage_screen(presenting: bool, has_picture: bool) -> StageScreen {
     }
 }
 
-/// The Stage's own actions, carried by `Message::Stage`. The state they change
-/// lives on `Meeting::live`, so the view never mutates the model itself.
+/// The Stage's own actions, carried by `Message::Stage`. The fit and pan state
+/// they change lives on `Meeting::live`, and `SetFullscreen` records the window
+/// mode on `App::window_fullscreen`; the view never mutates the model itself.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum StageMsg {
-    /// Step the fit: fill, fit, then 1:1.
-    CycleFit,
+    /// Choose a fit directly. The bar carries one button per mode, so the
+    /// control names the shape it selects rather than the one it would cycle to.
+    SetFit(Fit),
     /// Nudge the 1:1 view by `(dx, dy)` source pixels.
     Pan(f32, f32),
     /// Put the 1:1 view back on the picture's centre.
     ResetPan,
+    /// Ask the window for fullscreen (`true`) or windowed (`false`).
+    SetFullscreen(bool),
 }
 
 /// Apply a Stage action. A meeting with no live session — the synthetic budget
 /// grid — has nothing to fit, so every action is a no-op there.
-pub fn on_stage(app: &mut App, msg: StageMsg) {
+pub fn on_stage(app: &mut App, msg: StageMsg) -> Task<Message> {
+    // Fullscreen is a window property, so it is the one action that returns a
+    // task; the model records the state so the button can name the way back.
+    if let StageMsg::SetFullscreen(on) = msg {
+        // The synthetic grid has no live session, so there is nothing to put
+        // fullscreen and every Stage action is a no-op there.
+        if app.meeting.as_ref().and_then(|m| m.live.as_ref()).is_none() {
+            return Task::none();
+        }
+        // Fullscreen is a window property, so it is the one action that returns
+        // a task. The flag lives on the app rather than the session, so a path
+        // that drops the session can still give the window back
+        // (`app::restore_windowed`).
+        app.window_fullscreen = on;
+        let mode = if on {
+            iced::window::Mode::Fullscreen
+        } else {
+            iced::window::Mode::Windowed
+        };
+        return iced::window::latest()
+            .and_then(move |id| iced::window::set_mode::<Message>(id, mode));
+    }
+
     let Some(live) = app
         .meeting
         .as_mut()
         .and_then(|meeting| meeting.live.as_mut())
     else {
-        return;
+        return Task::none();
     };
     match msg {
-        StageMsg::CycleFit => live.fit = live.fit.cycle(),
+        StageMsg::SetFit(fit) => live.fit = fit,
         StageMsg::Pan(dx, dy) => live.pan_by(dx, dy),
         StageMsg::ResetPan => live.pan = [0.0, 0.0],
+        // Handled above.
+        StageMsg::SetFullscreen(_) => {}
     }
+    Task::none()
 }
 
 /// Whether the pan controls are drawn. Only the 1:1 fit pans, so the arrows
 /// would be dead buttons in the two ratio modes.
 pub fn pan_controls(fit: Fit) -> bool {
-    fit == Fit::Native1to1
+    fit.pans()
+}
+
+/// The fullscreen control's label: the action, so it names the mode it will
+/// switch *to* — "Fullscreen" while windowed, "Windowed" while fullscreen.
+/// Pure so the label can be asserted without a window.
+fn fullscreen_label(fullscreen: bool) -> K {
+    if fullscreen {
+        K::StageWindowed
+    } else {
+        K::StageFullscreen
+    }
 }
 
 pub fn view<'a>(app: &'a App, tokens: Tokens) -> Element<'a, Message> {
@@ -113,39 +159,36 @@ pub fn view<'a>(app: &'a App, tokens: Tokens) -> Element<'a, Message> {
     };
 
     let live = meeting.live.is_some();
-    let mut header = column![
-        text(i18n::t(lang, K::RoomStage))
-            .size(12)
-            .color(color(tokens.text_muted)),
+    let show_stats = app.show_stats;
+
+    // One line: what this screen is, and the opt-in for the numbers. The page's
+    // own description, the running numbers and the decode report live behind
+    // `Stats`, because six lines of counters took a third of the window from the
+    // Stage on every launch.
+    let mut top = row![
         text(i18n::t(
             lang,
             if live { K::GridLiveTitle } else { K::GridTitle }
         ))
-        .size(22),
-        text(i18n::t(
-            lang,
-            if live { K::GridLiveNote } else { K::GridNote }
-        ))
-        .size(12)
-        .color(color(tokens.text_muted)),
-        text(stats(meeting))
-            .size(12)
-            .color(color(tokens.text_muted)),
+        .size(18)
     ]
-    .spacing(size::S2);
-    // The decode report is the milestone's own number, shown where the load is
-    // produced rather than only in a log.
-    if let Some(snapshot) = &meeting.stats {
-        header = header.push(
-            text(format!("{}", snapshot.report))
-                .size(11)
-                .color(color(tokens.text_muted)),
-        );
-    }
-    // The camera's own state, on the screen the meeting is measured on and not
-    // only in the log (F9). A recovering device also shows its loss and retry
-    // counters, which is what makes "it recovered" a fact on the screen rather
-    // than a guess from a button that flipped back.
+    .spacing(size::S3)
+    .align_y(Alignment::Center)
+    .width(Length::Fill);
+    top = top.push(iced::widget::Space::new().width(Length::Fill));
+    top = top.push(
+        button(text(i18n::t(lang, K::StatsToggle)).size(11))
+            .padding([size::S1, size::S3])
+            .on_press(Message::ToggleStats)
+            .style(move |_, status| style::segment(tokens, status, show_stats)),
+    );
+
+    let mut head = column![top].spacing(size::S2).width(Length::Fill);
+
+    // The camera's own state, and its loss/retry counters while it is
+    // recovering: what makes "it recovered" a fact on the screen rather than a
+    // guess from a button that flipped back. One line, always on: a stale "on"
+    // or a silently dead toggle is the one thing this screen must never show.
     if let Some(camera) = meeting.camera.as_ref() {
         let line = if camera.is_recovering() {
             format!(
@@ -157,29 +200,58 @@ pub fn view<'a>(app: &'a App, tokens: Tokens) -> Element<'a, Message> {
         } else {
             camera.state.label().to_string()
         };
-        header = header.push(text(line).size(12).color(color(tokens.text_muted)));
+        head = head.push(text(line).size(11).color(color(tokens.text_muted)));
         // The reason the device is down, not only that it is: a camera held by
-        // another application otherwise looks like a dead toggle. The line is
-        // gated on `is_recovering()` (Lost/Retrying), so it appears on a failed
-        // open and disappears as soon as the camera is Running or Off; the
-        // supervisor itself clears `last_error` only when a frame flows.
+        // another application otherwise looks like a dead toggle. Gated on
+        // `is_recovering()` so it clears the moment the camera runs again; the
+        // supervisor clears `last_error` only when a frame flows.
         if camera.is_recovering()
             && let Some(reason) = camera.last_error.as_deref()
         {
-            header = header.push(
+            head = head.push(
                 text(i18n::fill(
                     i18n::t(lang, K::RoomCamError),
                     &[("reason", reason.to_string())],
                 ))
-                .size(12)
+                .size(11)
                 .color(color(tokens.danger)),
             );
         }
     }
 
+    // The measurement lines, behind `Stats`. The decode report in particular is
+    // the milestone's own number, shown where the load is produced rather than
+    // only in a log — but only when asked for.
+    if show_stats {
+        head = head.push(
+            column![
+                text(i18n::t(lang, K::RoomStage))
+                    .size(11)
+                    .color(color(tokens.text_muted)),
+                text(i18n::t(
+                    lang,
+                    if live { K::GridLiveNote } else { K::GridNote }
+                ))
+                .size(11)
+                .color(color(tokens.text_muted)),
+                text(stats(meeting))
+                    .size(11)
+                    .color(color(tokens.text_muted)),
+            ]
+            .spacing(size::S1),
+        );
+        if let Some(snapshot) = &meeting.stats {
+            head = head.push(
+                text(format!("{}", snapshot.report))
+                    .size(11)
+                    .color(color(tokens.text_muted)),
+            );
+        }
+    }
+
     let body = column![
-        header,
-        stage(tokens, lang, meeting),
+        head,
+        stage(tokens, lang, meeting, app.window_fullscreen),
         dock(tokens, lang, meeting, app.headphones_ack)
     ]
     .spacing(size::S4)
@@ -226,13 +298,18 @@ fn stats(meeting: &Meeting) -> String {
 /// camera grid otherwise. A share takes the room's main area — the presenter's
 /// picture is what a meeting is looking at — and the cameras move to a strip
 /// beneath it rather than disappearing.
-fn stage<'a>(tokens: Tokens, lang: Lang, meeting: &'a Meeting) -> Element<'a, Message> {
+fn stage<'a>(
+    tokens: Tokens,
+    lang: Lang,
+    meeting: &'a Meeting,
+    fullscreen: bool,
+) -> Element<'a, Message> {
     let picture = meeting.stage_tile();
     let presenting = meeting.is_presenting();
     match stage_screen(presenting, picture.is_some()) {
         StageScreen::Grid => grid_stage(tokens, meeting),
-        StageScreen::Waiting => share_stage(tokens, lang, meeting, None),
-        StageScreen::Presenting => share_stage(tokens, lang, meeting, picture),
+        StageScreen::Waiting => share_stage(tokens, lang, meeting, None, fullscreen),
+        StageScreen::Presenting => share_stage(tokens, lang, meeting, picture, fullscreen),
     }
 }
 
@@ -242,6 +319,7 @@ fn share_stage<'a>(
     lang: Lang,
     meeting: &'a Meeting,
     picture: Option<Tile>,
+    fullscreen: bool,
 ) -> Element<'a, Message> {
     let screen: Element<'a, Message> = match picture {
         Some(tile) => tile_cell(tokens, tile),
@@ -264,50 +342,93 @@ fn share_stage<'a>(
     };
 
     // The cameras keep their place, so a share never hides the people: the same
-    // decoded pictures at thumbnail size, and the render governor's decision
-    // applies to them exactly as it did in the grid.
-    let mut strip = row![].spacing(size::S2).height(Length::Fixed(THUMB_H));
+    // decoded pictures at a fixed 16:9 thumbnail, and the render governor's
+    // decision applies to them exactly as it did in the grid. The row scrolls
+    // sideways when the room outgrows the window; a single camera used to fill
+    // the whole width as a 1200 px band.
+    let mut strip = row![]
+        .spacing(size::S2)
+        .align_y(Alignment::Center)
+        .height(Length::Fixed(THUMB_H));
     for tile in meeting.camera_tiles().into_iter().take(MAX_THUMBS) {
         strip = strip.push(
             container(shader(tile).width(Length::Fill).height(Length::Fill))
-                .width(Length::Fill)
-                .height(Length::Fill)
+                .width(Length::Fixed(THUMB_W))
+                .height(Length::Fixed(THUMB_H))
                 .style(move |_| style::tile(tokens)),
         );
     }
 
-    column![stage_bar(tokens, lang, meeting), screen, strip]
-        .spacing(size::S2)
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .into()
-}
-
-/// The Stage's own bar: what is showing, the fit control, and — in 1:1 — the
-/// pan controls. The room's share policy appears here when it is the reason this
-/// client has no share control of its own.
-fn stage_bar<'a>(tokens: Tokens, lang: Lang, meeting: &'a Meeting) -> Element<'a, Message> {
-    let mut bar = row![
-        text(i18n::t(lang, K::StageTitle))
-            .size(12)
-            .color(color(tokens.text_muted)),
+    column![
+        stage_bar(tokens, lang, meeting, fullscreen),
+        screen,
+        scrollable(strip)
+            .direction(scrollable::Direction::Horizontal(
+                scrollable::Scrollbar::new()
+            ))
+            .width(Length::Fill)
+            .height(Length::Fixed(THUMB_H))
     ]
     .spacing(size::S2)
-    .align_y(Alignment::Center);
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .into()
+}
+
+/// The Stage's own bar: who is sharing, one button per fit (the pressed one is
+/// the mode in force), a fullscreen toggle, and — in 1:1 — the pan controls. The
+/// room's share policy appears here when it is the reason this
+/// client has no share control of its own.
+fn stage_bar<'a>(
+    tokens: Tokens,
+    lang: Lang,
+    meeting: &'a Meeting,
+    fullscreen: bool,
+) -> Element<'a, Message> {
+    let mut bar = row![]
+        .spacing(size::S2)
+        .align_y(Alignment::Center)
+        .width(Length::Fill);
+
+    // Who is sharing, in the bar's own words. The desktop client has no
+    // display-name roster, so the presenter's participant id is the name it can
+    // honestly show; without an id it falls back to the generic title.
+    let who = meeting
+        .live
+        .as_ref()
+        .and_then(|live| live.share.presenter.clone());
+    let title = match who {
+        Some(name) => text(i18n::fill(
+            i18n::t(lang, K::StageSharing),
+            &[("name", name)],
+        ))
+        .size(12),
+        None => text(i18n::t(lang, K::StageTitle)).size(12),
+    };
+    bar = bar.push(container(title.color(color(tokens.text_muted))).width(Length::Fill));
 
     if let Some(live) = meeting.live.as_ref() {
-        // The label names the mode the press will switch *to*, the same rule the
-        // dock's camera control follows.
-        let label = match live.fit.cycle() {
-            Fit::Cover => K::StageFitCover,
-            Fit::Contain => K::StageFitContain,
-            Fit::Native1to1 => K::StageFitNative,
-        };
+        // One button per shape: the whole picture, one source pixel per device
+        // pixel, and the window's own fullscreen. The pressed style marks the
+        // mode in force, so the bar never lies about what the Stage is doing —
+        // the old single control named the mode it would switch *to*, which read
+        // as "Fit" while the picture was still cropped.
+        for (fit, key) in [
+            (Fit::Contain, K::StageFitContain),
+            (Fit::Native1to1, K::StageFitNative),
+        ] {
+            bar = bar.push(
+                button(text(i18n::t(lang, key)).size(12))
+                    .padding([size::S1, size::S3])
+                    .on_press(Message::Stage(StageMsg::SetFit(fit)))
+                    .style(move |_, status| style::segment(tokens, status, live.fit == fit)),
+            );
+        }
         bar = bar.push(
-            button(text(i18n::t(lang, label)).size(12))
+            button(text(i18n::t(lang, fullscreen_label(fullscreen))).size(12))
                 .padding([size::S1, size::S3])
-                .on_press(Message::Stage(StageMsg::CycleFit))
-                .style(move |_, status| style::dock_button(tokens, status, true)),
+                .on_press(Message::Stage(StageMsg::SetFullscreen(!fullscreen)))
+                .style(move |_, status| style::segment(tokens, status, fullscreen)),
         );
         if pan_controls(live.fit) {
             for (label, msg) in [
@@ -444,7 +565,9 @@ fn dock<'a>(
     // the media thread reported a supervisor, so a build with no camera backend
     // (or a subscribe-only meeting) shows no control it cannot back. The label is
     // the action, from the supervisor's own state — F9's transitions are visible
-    // here as a button that flips back from "Start" once a lost device recovers.
+    // here: the button offers to turn the camera on while it is `Off` or
+    // `Paused`, and flips back by itself once a lost device recovers within its
+    // attempt budget.
     // It is drawn neutral in both directions: a camera that is off is a choice,
     // not the warning a silent microphone is.
     let cam = meeting.camera.as_ref().map(|camera| {
@@ -574,6 +697,24 @@ mod tests {
         assert!(!pan_controls(Fit::Cover));
         assert!(!pan_controls(Fit::Contain));
         assert!(pan_controls(Fit::Native1to1));
+    }
+
+    #[test]
+    fn a_share_opens_whole_not_cropped() {
+        // The Stage's first fit is `Contain`; `Cover` stays the grid tile's fit.
+        // A share that opened cropped was the live defect this pins shut.
+        assert_eq!(crate::screens::STAGE_FIT, Fit::Contain);
+        assert_ne!(crate::screens::STAGE_FIT, Fit::Cover);
+    }
+
+    #[test]
+    fn the_fullscreen_button_names_the_mode_it_switches_to() {
+        // While windowed it offers fullscreen; while fullscreen it offers the
+        // way back. (The old defect was a single fit control whose pressed
+        // state showed the mode it would switch *to*, not the one in force;
+        // there was no fullscreen control at all.)
+        assert_eq!(fullscreen_label(false), K::StageFullscreen);
+        assert_eq!(fullscreen_label(true), K::StageWindowed);
     }
 
     #[test]

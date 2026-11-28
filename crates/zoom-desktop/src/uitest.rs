@@ -251,6 +251,31 @@ fn the_dock_shows_the_camera_the_supervisor_reports() {
         );
     }
 
+    // Parked after the attempt budget (the live `lost 90 · retries 90` shape):
+    // named as unavailable, and the dock offers to turn it on again rather than
+    // showing a stop control for a device that is not held.
+    app.meeting = Some(meeting(Some(CameraReply {
+        state: CameraState::Paused,
+        counters: Counters {
+            lost: 5,
+            retries: 5,
+            ..Counters::default()
+        },
+        last_error: None,
+    })));
+    {
+        let mut ui = simulator(app::view(&app));
+        assert!(
+            ui.find("camera unavailable — retry · lost 5 · retries 5")
+                .is_ok(),
+            "a parked camera is not named on the screen"
+        );
+        assert!(
+            ui.find(i18n::t(Lang::Vi, K::RoomCamOff)).is_ok(),
+            "a parked camera did not offer to turn back on"
+        );
+    }
+
     // No supervisor: no control at all, the way a subscribe-only meeting shows
     // no microphone.
     app.meeting = Some(meeting(None));
@@ -263,6 +288,43 @@ fn the_dock_shows_the_camera_the_supervisor_reports() {
         ui.find(i18n::t(Lang::Vi, K::RoomCamOff)).is_err(),
         "a meeting with no camera showed a control"
     );
+}
+
+/// The measurement block is an opt-in: its "room.stage" heading exists only
+/// behind the `Stats` toggle, so six lines of counters cannot take a third of
+/// the window from the Stage on every launch.
+#[test]
+fn the_measurement_lines_stay_behind_the_stats_toggle() {
+    let meeting = Meeting {
+        grid: Grid::new(30),
+        fps: 30,
+        name: "An".into(),
+        live: None,
+        mic: None,
+        camera: None,
+        stats: None,
+        aec: Default::default(),
+        render: Default::default(),
+    };
+    let mut app = app::test_model(Screen::Meeting);
+    app.meeting = Some(meeting);
+
+    {
+        let mut ui = simulator(app::view(&app));
+        assert!(
+            ui.find(i18n::t(Lang::Vi, K::RoomStage)).is_err(),
+            "the measurement lines were drawn without the stats toggle"
+        );
+    }
+
+    app.show_stats = true;
+    {
+        let mut ui = simulator(app::view(&app));
+        assert!(
+            ui.find(i18n::t(Lang::Vi, K::RoomStage)).is_ok(),
+            "the stats toggle did not reveal the measurement lines"
+        );
+    }
 }
 
 #[test]

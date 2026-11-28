@@ -293,7 +293,8 @@ land (`5741360` + this pass).
 - **Device robustness.** `camera_supervisor.rs` runs capture on its own thread with
   a watchdog (`shutdown_timeout`), releases the device on camera-off (the capture is
   dropped, the handle closed, reopened on camera-on) and walks
-  `Running → Lost → Retrying → Running` with a bounded backoff, fault-injected in
+  `Running → Lost → Retrying → Running` (or `→ Paused` after `max_attempts`)
+  with a bounded backoff, fault-injected in
   its tests for *error once*, *error forever* and *flapping*.
 - **Unsafe inventory.** `docs/rust-inventory.md` §4 holds every `unsafe` block by
   file with its invariant (58 occurrences across seven files: `camera_mf` 30,

@@ -25,7 +25,9 @@
 //! - **A device that errors is not lost for the meeting.** The state machine runs
 //!   `Running -> Lost -> Retrying -> Running` with a bounded backoff, so a camera
 //!   that drops out can return by itself, and the UI has a state to show while it
-//!   is gone.
+//!   is gone. A device that stays gone past `Params::max_attempts` parks in
+//!   `Paused` with no further opens until a manual on resets the budget, so a
+//!   camera another process holds cannot become an endless reopen storm.
 //!
 //! # The limit, stated
 //!
@@ -75,6 +77,11 @@ pub enum CameraState {
     Lost,
     /// Backing off before the next open attempt.
     Retrying,
+    /// Consecutive failures hit the budget: the device stays closed until a
+    /// manual on. Without this a camera another process holds reopened forever
+    /// and `lost`/`retries` climbed without bound (a live run showed
+    /// `lost 90 · retries 90`).
+    Paused,
     /// The supervisor has been shut down.
     Stopped,
 }
@@ -87,6 +94,7 @@ impl CameraState {
             2 => Self::Running,
             3 => Self::Lost,
             4 => Self::Retrying,
+            5 => Self::Paused,
             _ => Self::Stopped,
         }
     }
@@ -99,6 +107,7 @@ impl CameraState {
             Self::Running => "camera on",
             Self::Lost => "camera lost",
             Self::Retrying => "camera lost — retrying",
+            Self::Paused => "camera unavailable — retry",
             Self::Stopped => "camera stopped",
         }
     }
@@ -116,6 +125,10 @@ pub struct Params {
     pub backoff_base: Duration,
     /// The largest retry delay. The "bounded" in bounded backoff.
     pub backoff_max: Duration,
+    /// Consecutive failed attempts (an open that failed, or a device that was
+    /// lost) before the worker parks in [`CameraState::Paused`]. A frame that
+    /// flows, or a manual on, starts the budget over.
+    pub max_attempts: u32,
     /// How long [`CameraSupervisor::shutdown`] waits for the worker by default.
     pub shutdown_timeout: Duration,
 }
@@ -126,6 +139,7 @@ impl Default for Params {
             poll: Duration::from_millis(5),
             backoff_base: Duration::from_millis(250),
             backoff_max: Duration::from_secs(8),
+            max_attempts: 5,
             shutdown_timeout: Duration::from_secs(2),
         }
     }
@@ -449,7 +463,7 @@ impl FrameReader {
         frame.as_ref().map(|f| (Arc::clone(f), generation))
     }
 
-    /// Where the camera is now. Off/Lost/Retrying mean "send nothing".
+    /// Where the camera is now. Off/Paused/Lost/Retrying mean "send nothing".
     pub fn state(&self) -> CameraState {
         self.shared.state()
     }
@@ -465,12 +479,19 @@ fn run(shared: Arc<Shared>, mut open: OpenDevice) {
     let start = Instant::now();
     let mut device: Option<Box<dyn Capture>> = None;
     let mut backoff = shared.params.backoff_base;
+    // Consecutive failed attempts since the last frame. A camera another process
+    // holds fails every open; unbounded, that reopens forever and the counters
+    // climb without limit (`lost 90 · retries 90` on a live run). At
+    // `max_attempts` the worker parks in `Paused` until a manual on.
+    let mut attempts: u32 = 0;
 
     while !shared.stop.load(Ordering::Acquire) {
         // A manual on is consumed here: start the backoff over so a fresh
-        // attempt is not held behind the delays a run of failures grew.
+        // attempt is not held behind the delays a run of failures grew, and
+        // give the camera a fresh attempt budget.
         if shared.reset_backoff.swap(false, Ordering::AcqRel) {
             backoff = shared.params.backoff_base;
+            attempts = 0;
         }
         if !shared.enabled.load(Ordering::Acquire) {
             // Off means released, not paused: drop the device so its fd/handle
@@ -479,6 +500,18 @@ fn run(shared: Arc<Shared>, mut open: OpenDevice) {
                 shared.drops.fetch_add(1, Ordering::Relaxed);
             }
             shared.set_state(CameraState::Off);
+            shared.sleep_sliced(shared.params.poll);
+            continue;
+        }
+
+        if attempts >= shared.params.max_attempts {
+            // Parked. The device is already closed, and nothing is retried and
+            // no counter climbs until a manual on resets the budget above. This
+            // is the terminal state the live run needed: bounded, visible, and
+            // leaveable with one press.
+            if shared.state() != CameraState::Paused {
+                shared.set_state(CameraState::Paused);
+            }
             shared.sleep_sliced(shared.params.poll);
             continue;
         }
@@ -492,12 +525,14 @@ fn run(shared: Arc<Shared>, mut open: OpenDevice) {
                     // Deliberately no backoff reset here. An open that succeeds
                     // but whose device fails the very next pull — a camera
                     // another process holds — must still back off, or the
-                    // worker reopens at `backoff_base` forever. The reset
+                    // worker reopens at `backoff_base` until the attempt budget
+                    // parks it. The reset
                     // belongs where a frame actually flows, below.
                 }
                 Err(msg) => {
                     shared.set_last_error(msg);
                     shared.retries.fetch_add(1, Ordering::Relaxed);
+                    attempts += 1;
                     shared.set_state(CameraState::Retrying);
                     shared.sleep_sliced(backoff);
                     backoff = (backoff * 2).min(shared.params.backoff_max);
@@ -534,6 +569,7 @@ fn run(shared: Arc<Shared>, mut open: OpenDevice) {
             shared.set_last_error(LOST_REASON.to_string());
             shared.set_state(CameraState::Lost);
             shared.retries.fetch_add(1, Ordering::Relaxed);
+            attempts += 1;
             shared.sleep_sliced(backoff);
             backoff = (backoff * 2).min(shared.params.backoff_max);
             continue;
@@ -554,6 +590,7 @@ fn run(shared: Arc<Shared>, mut open: OpenDevice) {
                 shared.set_state(CameraState::Running);
             }
             backoff = shared.params.backoff_base;
+            attempts = 0;
         }
 
         shared.sleep_sliced(shared.params.poll);
@@ -680,6 +717,7 @@ mod tests {
             poll: Duration::from_millis(1),
             backoff_base: Duration::from_millis(5),
             backoff_max: Duration::from_millis(20),
+            max_attempts: 5,
             shutdown_timeout: Duration::from_millis(200),
         }
     }
@@ -935,8 +973,54 @@ mod tests {
         assert_eq!(sup.counters().opens, 0);
         assert!(matches!(
             sup.state(),
-            CameraState::Retrying | CameraState::Opening
+            CameraState::Retrying | CameraState::Opening | CameraState::Paused
         ));
+        assert_eq!(sup.shutdown(), Shutdown::Closed);
+    }
+
+    #[test]
+    fn a_camera_that_never_opens_pauses_and_a_retry_restarts_it() {
+        // The live shape: a camera another process holds fails every open. It
+        // must stop after a bounded number of attempts rather than reopen for
+        // ever (`lost 90 · retries 90`), report that it has stopped, and leave
+        // the pause on a manual on.
+        let factory: OpenDevice = Box::new(move || Err("no camera".to_string()));
+        let params = Params {
+            max_attempts: 3,
+            ..fast()
+        };
+        let mut sup = CameraSupervisor::with_params(factory, params);
+        assert!(
+            wait_until(Duration::from_millis(1000), || sup.state()
+                == CameraState::Paused),
+            "never paused: state {:?}, counters {:?}",
+            sup.state(),
+            sup.counters()
+        );
+        let parked = sup.counters();
+        assert_eq!(parked.opens, 0);
+        assert!(
+            parked.retries >= 3,
+            "fewer attempts than the budget: {parked:?}"
+        );
+
+        // Parked is quiet: no more attempts and no more counters.
+        thread::sleep(Duration::from_millis(60));
+        let later = sup.counters();
+        assert_eq!(
+            later.retries, parked.retries,
+            "a paused camera kept retrying: {later:?}"
+        );
+        assert_eq!(later.lost, parked.lost, "a paused camera kept losing");
+
+        // A manual on is fresh intent: the budget starts over and it tries again.
+        sup.set_enabled(true);
+        assert!(
+            wait_until(Duration::from_millis(500), || sup.counters().retries
+                > later.retries),
+            "a retry did not restart the camera: {:?}",
+            sup.counters()
+        );
         assert_eq!(sup.shutdown(), Shutdown::Closed);
     }
 
@@ -944,8 +1028,9 @@ mod tests {
     fn an_open_that_succeeds_but_never_yields_a_frame_backs_off() {
         // The W-B shape: the camera opens, but the first pull fails at once (a
         // device another process holds). A successful open must *not* reset the
-        // backoff, or the worker reopens at `backoff_base` forever — a reopen
-        // storm that grows with the pull rate. `FailAlways` is exactly this
+        // backoff, or the worker would reopen at `backoff_base` until the
+        // attempt budget parks it — a reopen storm that grows with the pull
+        // rate. `FailAlways` is exactly this
         // shape: every open returns a device, every pull fails.
         let events = Arc::new(Events::default());
         let params = Params {
@@ -1027,21 +1112,25 @@ mod tests {
         // device returns at once rather than after a grown delay.
         let events = Arc::new(Events::default());
         let mut sup = CameraSupervisor::with_params(scripted(&events, Script::FailOnce), fast());
+        // The lost counter is bumped *before* the state flips to `Lost` (the
+        // reason must be set first, so a poll never reads `Lost` beside an empty
+        // reason). Waiting on the counter alone can therefore return in that
+        // window, while the camera is still `Running`; wait for the state to
+        // leave `Running` so the recovery this test proves is a real one.
         assert!(
-            wait_until(Duration::from_millis(1000), || sup.counters().lost >= 1),
-            "the injected error never landed: {:?}",
-            sup.counters()
+            wait_until(Duration::from_millis(1000), || sup.counters().lost >= 1
+                && sup.state() != CameraState::Running),
+            "the injected error never landed: {:?}, state {:?}",
+            sup.counters(),
+            sup.state()
         );
         assert!(
             wait_until(Duration::from_millis(1000), || sup.state()
-                == CameraState::Running),
-            "never returned to Running after a single error: {:?}",
-            sup.state()
-        );
-        assert_eq!(
-            sup.last_error(),
-            None,
-            "a running camera still reports an error"
+                == CameraState::Running
+                && sup.last_error().is_none()),
+            "never returned to Running with the reason cleared: state {:?}, reason {:?}",
+            sup.state(),
+            sup.last_error()
         );
         assert_eq!(sup.shutdown(), Shutdown::Closed);
     }

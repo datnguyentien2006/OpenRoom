@@ -233,6 +233,34 @@ pub fn dock_button(t: Tokens, status: button::Status, on: bool) -> button::Style
     }
 }
 
+/// A segmented control: the Stage's fit buttons, its fullscreen toggle, and the
+/// stats toggle. The mode in force is filled; the other options are a quiet
+/// neutral. Unlike [`dock_button`], an unselected segment is **not** the
+/// microphone's muted red — red is reserved for a control that is *doing*
+/// something (a muted mic, Leave), never for the option that is merely not in
+/// force.
+pub fn segment(t: Tokens, status: button::Status, active: bool) -> button::Style {
+    let ink_on = Color::from_rgb8(0x12, 0x12, 0x14);
+    let (bg, ink) = match (status, active) {
+        (button::Status::Disabled, _) => (color(t.surface_2), color(t.text_muted)),
+        (button::Status::Hovered | button::Status::Pressed, true) => {
+            (Color::from_rgba(1.0, 1.0, 1.0, 0.92), ink_on)
+        }
+        (_, true) => (Color::from_rgb8(0xf2, 0xf2, 0xf3), ink_on),
+        (button::Status::Hovered | button::Status::Pressed, false) => {
+            (color(t.surface_2), color(t.text))
+        }
+        (_, false) => (color(t.surface_2), color(t.text_muted)),
+    };
+    button::Style {
+        background: Some(Background::Color(bg)),
+        text_color: ink,
+        border: Border::default().rounded(999.0),
+        shadow: Shadow::default(),
+        snap: true,
+    }
+}
+
 // -- inputs ------------------------------------------------------------------
 
 /// A text field: `--surface-subtle` fill, hairline, focus darkens the border.

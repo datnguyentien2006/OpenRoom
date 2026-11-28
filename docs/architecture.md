@@ -199,7 +199,8 @@ These are scope decisions, not omissions by accident:
   presenter; the web client captures a display with `getDisplayMedia`, sends the
   screen as a second encoded track, and draws the Stage. The desktop client
   subscribes to a publisher's camera-then-screen pair and draws the same Stage
-  (cover, contain, or 1:1 with a pan), but has no display-capture backend yet (no
+  (contain / 1:1 with a pan / fullscreen; `Cover` stays the grid tile's fit), but
+  has no display-capture backend yet (no
   WGC/DXGI), so a desktop user watches a share rather than starting one. That
   capture path is the remaining gap; the rest of the share plane is built.
 - **No Zoom compatibility.** Different protocol, different identifiers,
@@ -371,7 +372,8 @@ like every other stream.
 `maintain-resolution` at up to 3 Mbps, and draws the presenter's screen on the
 Stage with the camera tiles in a strip. The desktop client subscribes to a
 publisher's camera-then-screen pair (`Subscriber::connect_with_screen`) and draws
-the same Stage, with a fit choice — cover, contain, or 1:1 with a pan — and it
+the same Stage, with a fit choice — contain, or 1:1 with a pan — plus a
+fullscreen toggle, and it
 re-ranks decode priorities so a Stage demotes cameras first. That desktop path is
 built and unit-tested; it has no display-capture backend, so it watches a share
 rather than starting one. The `screen.spec.ts` browser gate runs a real capture

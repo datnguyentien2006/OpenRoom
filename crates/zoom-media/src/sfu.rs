@@ -1255,7 +1255,12 @@ impl Sfu {
                         None => true,
                         Some(t) => now.saturating_duration_since(t) >= Duration::from_millis(300),
                     };
-                    if due {
+                    // Only spend the retry when there is a publisher session to
+                    // ask: a route bound before its publisher's id is known sits
+                    // at the `0` sentinel, and marking the clock then would eat
+                    // the first (often only decisive) request until the next
+                    // 300 ms tick.
+                    if due && r.pub_id != 0 {
                         r.kf_requested_at = Some(now);
                         jobs.push((r.pub_id, VideoKind::Camera, Some(r.layer.rid())));
                     }
@@ -1268,7 +1273,10 @@ impl Sfu {
                         None => true,
                         Some(t) => now.saturating_duration_since(t) >= Duration::from_millis(300),
                     };
-                    if due {
+                    // Same rule as the camera arm: never mark the clock for a
+                    // `pub_id` of 0, or the first screen PLI is swallowed and
+                    // the late joiner waits a whole extra tick for a picture.
+                    if due && r.pub_id != 0 {
                         r.screen_kf_requested_at = Some(now);
                         jobs.push((r.pub_id, VideoKind::Screen, None));
                     }
@@ -1614,13 +1622,22 @@ impl Sfu {
                                                 < Duration::from_millis(250)
                                         );
                                         if !recent {
-                                            *last = Some(now);
                                             let (kind, rid) = if is_camera {
                                                 (VideoKind::Camera, Some(r.layer.rid()))
                                             } else {
                                                 (VideoKind::Screen, None)
                                             };
-                                            kf_relay.push((r.pub_id, kind, rid));
+                                            // Only spend the throttle (and queue
+                                            // the relay) for a bound route: an
+                                            // unbound route is the `0` sentinel,
+                                            // and `forward_all` drops its relay,
+                                            // so marking the clock here would
+                                            // swallow a real PLI for 250 ms
+                                            // without ever asking anyone.
+                                            if r.pub_id != 0 {
+                                                *last = Some(now);
+                                                kf_relay.push((r.pub_id, kind, rid));
+                                            }
                                         }
                                     }
                                 }
@@ -3037,5 +3054,42 @@ mod tests {
         sfu.refresh_pub_ids();
         let sub = sfu.clients.iter().find(|c| c.label == "s").expect("sub");
         assert_eq!(sub.routes[0].pub_id, late);
+    }
+
+    /// The retry cadence must not be spent while a route is still the `0`
+    /// sentinel: the relay would be dropped in `forward_all`, so marking the
+    /// clock then would swallow the first decisive PLI for 300 ms.
+    #[test]
+    fn a_keyframe_retry_is_not_spent_while_the_route_is_unbound() {
+        let mut sfu = new_sfu();
+        sfu.accept_offer(
+            offer(1, 1, Direction::RecvOnly),
+            Role::Sub,
+            "s".to_string(),
+            vec!["late".to_string()],
+        )
+        .expect("subscriber accepted");
+
+        // The route starts waiting (`Route::new`) and unbound.
+        sfu.retry_keyframes(Instant::now());
+        {
+            let sub = sfu.clients.iter().find(|c| c.label == "s").expect("sub");
+            assert_eq!(sub.routes[0].pub_id, 0, "expected the 0 sentinel");
+            assert_eq!(
+                sub.routes[0].kf_requested_at, None,
+                "the retry clock was spent with no publisher to ask"
+            );
+        }
+
+        // Once the publisher joins and the route binds, the retry fires at once.
+        let late = accept_pub(&mut sfu, "late");
+        sfu.refresh_pub_ids();
+        sfu.retry_keyframes(Instant::now());
+        let sub = sfu.clients.iter().find(|c| c.label == "s").expect("sub");
+        assert_eq!(sub.routes[0].pub_id, late);
+        assert!(
+            sub.routes[0].kf_requested_at.is_some(),
+            "a bound, waiting route was never asked for a keyframe"
+        );
     }
 }
