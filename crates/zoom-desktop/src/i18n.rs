@@ -167,6 +167,27 @@ keys! {
     GridLiveTitle => "grid.live.title",
     GridLiveNote => "grid.live.note",
 
+    // The Stage: the presenter's shared screen, shown whole beside the cameras.
+    // A receiver never draws a share button — the room's policy says who may
+    // share — so these are the screens a viewer needs, not a broadcaster's.
+    StageTitle => "stage.title",
+    // Before the first keyframe of a share: the presenter exists, the picture
+    // does not, and an empty black cell would look like a decode fault.
+    StageWaiting => "stage.waiting",
+    // The fit control names the mode the press will switch *to*, like the dock's
+    // camera control names the action rather than its current state.
+    StageFitCover => "stage.fitCover",
+    StageFitContain => "stage.fitContain",
+    StageFitNative => "stage.fitNative",
+    StagePanLeft => "stage.panLeft",
+    StagePanRight => "stage.panRight",
+    StagePanUp => "stage.panUp",
+    StagePanDown => "stage.panDown",
+    StageResetPan => "stage.resetPan",
+    // The room's share policy, shown when only the host may share: it explains
+    // why this client offers no share button of its own.
+    StagePolicyHostOnly => "stage.policyHostOnly",
+
     CommonBack => "common.back",
     CommonClose => "common.close",
     CommonOn => "common.on",
@@ -312,6 +333,23 @@ const EN: &[(&str, &str)] = &[
         "grid.live.note",
         "Each tile is a picture decoded from the room, uploaded as I420 planes and colour-converted on the GPU.",
     ),
+    ("stage.title", "Screen share"),
+    (
+        "stage.waiting",
+        "The shared screen is on its way — its first keyframe has not arrived yet.",
+    ),
+    ("stage.fitCover", "Fill (crop)"),
+    ("stage.fitContain", "Fit"),
+    ("stage.fitNative", "1:1 pixels"),
+    ("stage.panLeft", "Pan left"),
+    ("stage.panRight", "Pan right"),
+    ("stage.panUp", "Pan up"),
+    ("stage.panDown", "Pan down"),
+    ("stage.resetPan", "Centre"),
+    (
+        "stage.policyHostOnly",
+        "Only the host can share a screen in this room",
+    ),
     ("common.back", "Back"),
     ("common.close", "Close"),
     ("common.on", "On"),
@@ -456,6 +494,23 @@ const VI: &[(&str, &str)] = &[
     (
         "grid.live.note",
         "Mỗi ô là một khung hình giải mã từ phòng, tải lên dưới dạng ba mặt phẳng I420 và đổi màu trên GPU.",
+    ),
+    ("stage.title", "Chia sẻ màn hình"),
+    (
+        "stage.waiting",
+        "Màn hình được chia sẻ đang tới — khung hình khoá đầu tiên chưa đến.",
+    ),
+    ("stage.fitCover", "Lấp đầy (cắt)"),
+    ("stage.fitContain", "Vừa khung"),
+    ("stage.fitNative", "1:1 điểm ảnh"),
+    ("stage.panLeft", "Dịch sang trái"),
+    ("stage.panRight", "Dịch sang phải"),
+    ("stage.panUp", "Dịch lên"),
+    ("stage.panDown", "Dịch xuống"),
+    ("stage.resetPan", "Về giữa"),
+    (
+        "stage.policyHostOnly",
+        "Phòng này chỉ chủ trì được chia sẻ màn hình",
     ),
     ("common.back", "Quay lại"),
     ("common.close", "Đóng"),

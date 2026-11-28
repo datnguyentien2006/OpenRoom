@@ -82,15 +82,15 @@ The blocks the design fixes, ±4 px. `—` marks an edge the design does not fix
 | meeting / phone | topbar | 390×56 | 390×56 | H 0 |
 | meeting / phone | grid | 350×410 | 350×650 | — |
 | meeting / phone | tile | 350×263 | 350×315 | — |
-| meeting / phone | dock | 432×62 | 338×62 | H 0 |
+| meeting / phone | dock | 432×62 | 358×62 | H 0 |
 | meeting / tablet | topbar | 820×56 | 820×56 | W 0, H 0 |
 | meeting / tablet | grid | 780×732.5 | 780×986 | W 0 |
 | meeting / tablet | tile | 780×585.5 | 380×640 | W -400 |
-| meeting / tablet | dock | 432×62 | 380×62 | H 0 |
+| meeting / tablet | dock | 432×62 | 432×62 | H 0 |
 | meeting / desktop | topbar | 1440×56 | 1440×56 | W 0, H 0 |
 | meeting / desktop | grid | 1300×740 | 1300×706 | W 0 |
 | meeting / desktop | tile | 640×640 | 640×640 | W 0 |
-| meeting / desktop | dock | 432×62 | 380×62 | H 0 |
+| meeting / desktop | dock | 432×62 | 432×62 | H 0 |
 
 ## Fidelity thresholds
 
@@ -101,7 +101,7 @@ Separate from the regression guard, and the number that answers "does this look 
 | welcome | 4% | 4% | 3% | 0.27% / 0.49% / 0.44% | the bar, the 1040 px two-column grid, the 504 px columns and the card chrome are identical; the number is the vertical offset the hero's extra name field introduces |
 | share | 4% | 4% | 3% | 0.50% / 0.47% / 0.69% | the dashboard is the same 1040 px grid, the same 504 px columns and the same 240 px QR mat; the phone number carries the mockup's 394 px overflow |
 | prejoin | 4% | 4% | 3% | 0.76% / 0.46% / 0.41% | grid columns, gutter, page pad, card chrome and the 16:9 well all match; the phone number carries the mockup's 52 px overflow |
-| meeting | 8% | 8% | 4% | 3.30% / 1.76% / 1.24% | black stage, white-ringed speaker tile, 44 px circles and the dock's own metrics match the mockup — every role row above is equal. The number is the bar's and the grid's drawing, not their style: at 390 px the mockup's bar holds a logo, a chipped code, the P2P/E2EE pill and three labelled buttons where the product's holds the code, a connection dot and two icon buttons, and the mockup's dock runs 432 px into a 390 px viewport so its two tiles sit in a 263 px row against the product's 315 px; at 820 px the mockup stacks two 585 px tiles inside a 732 px stage and overflows its own grid; at 1440 px the same bar arrangement costs less because the bar is a smaller share of a larger screen. The dock's narrower width (358 px against 432 px, two fewer controls) is a declared deviation and is counted here, not waived |
+| meeting | 8% | 8% | 4% | 2.71% / 1.54% / 1.08% | black stage, white-ringed speaker tile, 44 px circles and the dock's own metrics match the mockup — every role row above is equal. The number is the bar's and the grid's drawing, not their style: at 390 px the mockup's bar holds a logo, a chipped code, the P2P/E2EE pill and three labelled buttons where the product's holds the code, a connection dot and two icon buttons, and the mockup's dock runs 432 px into a 390 px viewport so its two tiles sit in a 263 px row against the product's 315 px; at 820 px the mockup stacks two 585 px tiles inside a 732 px stage and overflows its own grid; at 1440 px the same bar arrangement costs less because the bar is a smaller share of a larger screen. The dock's width now measures the mockup's 432 px (the share control brought it to parity), so no dock deviation is recorded and the fidelity is the bar's and the grid's drawing alone |
 
 ## Measured drift
 
@@ -118,9 +118,9 @@ Every screen at every viewport, with the baseline the regression guard pins. The
 | prejoin | phone | 0.76% | 0.77% | spread thin — no 16 px cell dominates |
 | prejoin | tablet | 0.46% | 0.46% | spread thin — no 16 px cell dominates |
 | prejoin | desktop | 0.41% | 0.41% | div.topbar-inner ↔ svg (726 px); svg ↔ span#product-name (462 px); svg ↔ svg (274 px) |
-| meeting | phone | 3.30% | 3.35% | span#topRoomIdText.room-code-tag ↔ span#conn.badge (1882 px); div.dock-container ↔ button#b-leave.ctl (644 px); button.ctl-btn ↔ div.controlbar (480 px) |
-| meeting | tablet | 1.76% | 1.76% | span#topRoomIdText.room-code-tag ↔ span#conn.badge (1119 px); div.room-code-badge ↔ span#conn.badge (795 px); button.ctl-btn ↔ div.controlbar (706 px) |
-| meeting | desktop | 1.24% | 1.24% | span#topRoomIdText.room-code-tag ↔ span#conn.badge (1119 px); div.room-code-badge ↔ span#conn.badge (795 px); div.dock-container ↔ button#b-leave.ctl (712 px) |
+| meeting | phone | 2.71% | 3.35% | span#topRoomIdText.room-code-tag ↔ span#conn.badge (1882 px); button.ctl-btn ↔ button#b-leave.ctl (322 px); polyline ↔ span (163 px) |
+| meeting | tablet | 1.54% | 1.76% | span#topRoomIdText.room-code-tag ↔ span#conn.badge (1119 px); div.room-code-badge ↔ span#conn.badge (795 px); rect ↔ span.title (256 px) |
+| meeting | desktop | 1.08% | 1.24% | span#topRoomIdText.room-code-tag ↔ span#conn.badge (1119 px); div.room-code-badge ↔ span#conn.badge (795 px); rect ↔ span.title (256 px) |
 
 ## Masked regions
 
@@ -154,7 +154,6 @@ Masking a claim changes little, because text is transparent in both captures: hi
 | screen | viewport | role | property | prototype | shell | why |
 |---|---|---|---|---|---|---|
 | meeting | all | clock | `font-family` | `"SF Mono", "Cascadia Code", "Roboto Mono", Consolas, monospace` | `"SF Mono", "Cascadia Code", ui-monospace, SFMono-Regular, "Roboto Mono", Consolas, monospace` | the shell's `--font-mono` adds the two generic system keywords before the design's list, so it still resolves to the same face; the rest of the list and the rendered metrics are identical |
-| meeting | all | block.dock | `box.width` | `432px` | `358px` | two controls fewer by design: the QR lives on the share screen and chat/reactions are in the overflow, so the row of 44 px circles is shorter |
 | share | desktop | block.card | `box.width` | `759.9px` | `504px` | the mockup's invite URL does not wrap, so the card blows out of its 504 px track to 759.9 px; 1040/2 - 16 px is the design's column and the shell keeps it |
 | meeting | tablet | block.tile | `box.width` | `780px` | `380px` | the mockup stacks two 585 px tiles inside a 732 px stage and overflows its own grid; the shell keeps two columns so both tiles fit |
 

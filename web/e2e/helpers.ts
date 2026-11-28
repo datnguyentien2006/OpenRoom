@@ -70,6 +70,7 @@ export type AudioStats = {
 export type Zr = {
   tiles: () => Tile[];
   roster: () => RosterEntry[];
+  share: () => { presenterId: string | null; sharePolicy: "all" | "host_only"; sharing: boolean };
   capture: () => { error: string | null; video: boolean; audio: boolean };
   audioStats: () => Promise<AudioStats | null>;
   pubStats: () => Promise<PubStat[] | null>;
@@ -200,6 +201,13 @@ export async function tiles(page: Page): Promise<Tile[]> {
 
 export async function roster(page: Page): Promise<RosterEntry[]> {
   return page.evaluate(() => window.__zr.roster());
+}
+
+/** The room's screen-share state as the room view paints it. */
+export async function shareState(
+  page: Page,
+): Promise<{ presenterId: string | null; sharePolicy: "all" | "host_only"; sharing: boolean }> {
+  return page.evaluate(() => window.__zr.share());
 }
 
 /**
@@ -433,6 +441,44 @@ export async function twoPersonRoom(
       await ctxB.close();
     },
   };
+}
+
+/**
+ * Replace the desktop picker with a canvas that repaints, so a captured surface
+ * is a real video track without needing a headless desktop. Written as an init
+ * script: a page or context installs it with `addInitScript` before the first
+ * navigation. Only the picker is stood in for — the returned track goes through
+ * the real encoder and RTCPeerConnection, so every hop downstream is exercised.
+ */
+export function fakeDisplayInit(): void {
+  navigator.mediaDevices.getDisplayMedia = async (): Promise<MediaStream> => {
+    const canvas = document.createElement("canvas");
+    canvas.width = 960;
+    canvas.height = 540;
+    const ctx = canvas.getContext("2d");
+    let tick = 0;
+    // A moving, high-contrast surface: a black screen would encode too few
+    // frames to distinguish "forwarded" from "stalled".
+    const timer = window.setInterval(() => {
+      if (!ctx) return;
+      tick += 1;
+      ctx.fillStyle = `hsl(${(tick * 6) % 360} 65% 40%)`;
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      ctx.fillStyle = "#ffffff";
+      ctx.font = "40px sans-serif";
+      ctx.fillText(`shared screen ${tick}`, 32, 72);
+    }, 60);
+    const stream = canvas.captureStream(15);
+    for (const track of stream.getVideoTracks()) {
+      track.addEventListener("ended", () => window.clearInterval(timer));
+    }
+    return stream;
+  };
+}
+
+/** Install {@link fakeDisplayInit} on one page before it navigates. */
+export async function installFakeDisplay(page: Page): Promise<void> {
+  await page.addInitScript(fakeDisplayInit);
 }
 
 export const totalDecoded = (s: SubStats | null): number =>

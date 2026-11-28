@@ -47,7 +47,7 @@ use zoom_client_media::mic::{MicMode, MicPolicy};
 use zoom_client_media::ns::{NoSuppressor, RnnoiseSuppressor, Suppressor};
 use zoom_client_media::pipeline::{Pipeline, Stats};
 use zoom_client_media::playback::{AudioCapture, NullDevice, Playback};
-use zoom_client_media::policy::Priority;
+use zoom_client_media::policy::{Priority, stage_priorities};
 use zoom_client_media::publish::Sender as AudioSender;
 use zoom_client_media::seat::Seat;
 use zoom_client_media::send::{PacketSink, SendPath, VideoPacket};
@@ -203,6 +203,11 @@ fn lead_override_ms() -> Option<u64> {
 /// alive.
 const SNAPSHOT_EVERY: Duration = Duration::from_millis(500);
 
+/// How often the seat's screen-share state is read for the UI. The same
+/// half-second cadence as the stats snapshot: a Stage that changes hands this
+/// late is still immediate to a person watching.
+const SHARE_POLL: Duration = Duration::from_millis(500);
+
 /// How long the loop blocks on the socket before checking its commands. Short
 /// enough that a leave is prompt, long enough that an idle meeting is not a
 /// spin. It is also the send path's pump cadence, so it bounds the capture ring
@@ -229,6 +234,40 @@ const LIVE_ID_BASE: u64 = 1 << 40;
 /// changed, exactly as the synthetic grid's frame index does, so one tile is not
 /// re-uploaded when only its neighbour moved.
 pub type Frames = Arc<Mutex<Vec<Option<(u64, Arc<YuvFrame>)>>>>;
+
+/// How the subscriber laid the meeting out: the publishers, in offer order.
+///
+/// Camera slots are `0..publishers.len()` and the screen slots follow, one per
+/// publisher in the same order, so a participant's screen is
+/// `publishers.len() + index`. The UI maps a presenter id to its screen slot
+/// with [`Layout::screen_slot_for`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Layout {
+    /// The publishers this client subscribes to, in the subscriber's offer
+    /// order. Empty until the first [`Event::Layout`].
+    pub publishers: Vec<String>,
+}
+
+impl Layout {
+    /// The screen slot for publisher `id`, if this client subscribes to them:
+    /// the screen half follows the camera half in the same order.
+    pub fn screen_slot_for(&self, id: &str) -> Option<usize> {
+        self.publishers
+            .iter()
+            .position(|p| p == id)
+            .map(|i| self.publishers.len() + i)
+    }
+}
+
+/// The room's screen-share state, mirroring the seat's socket: who is
+/// presenting (if anyone) and the room's share policy.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ShareState {
+    /// The presenting participant's id, or `None` when the room is not sharing.
+    pub presenter: Option<String>,
+    /// "all" | "host_only", as the server stated it. Empty until `Joined`.
+    pub policy: String,
+}
 
 /// Everything the thread needs to start: the deployment, the room, who we are.
 pub struct Start {
@@ -1006,6 +1045,12 @@ pub enum Event {
     /// once per transition and once at startup, so a running camera does not
     /// produce an event per tick.
     Camera(CameraReply),
+    /// The subscriber's slot layout: cameras `0..n`, screens `n..2n`. Sent once
+    /// when the session comes up.
+    Layout(Layout),
+    /// The room's presenter or share policy changed. Sent once at startup and on
+    /// every change.
+    Share(ShareState),
     /// The meeting could not be joined to the media at all, or the session is
     /// over. Either way the sentence is for the user.
     Failed(String),
@@ -1169,6 +1214,18 @@ impl Signaller for Http {
     }
 }
 
+/// Apply the Stage ranking to the pipeline's slots: cameras `Visible`, screens
+/// `Hidden` except the presenter's, which is `Focused`. Called once at start and
+/// whenever the presenter changes, so a decode squeeze demotes the cameras and
+/// untouched screens before the Stage.
+fn apply_priorities(pipeline: &mut Pipeline, cameras: usize, stage: Option<usize>) {
+    let slots = pipeline.slots().len();
+    let prios = stage_priorities(cameras, slots.saturating_sub(cameras), stage);
+    for (slot, priority) in prios.into_iter().enumerate() {
+        pipeline.set_priority(slot, priority);
+    }
+}
+
 fn run(start: Start, commands: Receiver<Command>, events: UnboundedSender<Event>, frames: Frames) {
     match run_inner(start, &commands, &events, &frames) {
         Ok(()) => {}
@@ -1207,12 +1264,15 @@ fn run_inner(
     // The send path follows them (host-mute compliance, both mute modes), so a
     // host mute reaches the capture, not only the server's gate.
     let mic_signals = seat.mic();
+    // The room's screen-share state, for the Stage and its present/absent banner.
+    let share_signals = seat.share();
 
     let roster = api
         .roster(&room, &token)
         .map_err(|e| format!("cannot read the room's roster: {e}"))?;
     // Everyone but us, in roster order. The order is the contract: the SFU
-    // answers one video m-line per name, in this order, and `slot` indexes it.
+    // answers a `[Camera, Screen]` pair of video m-lines per name, in this
+    // order, and `slot` indexes the camera (and audio) half of it.
     let publishers: Vec<String> = roster
         .members
         .iter()
@@ -1346,7 +1406,12 @@ fn run_inner(
         server: route(&base),
         kind: OfferKind::Sub,
     };
-    let subscriber = Subscriber::connect(&publishers, &signaller).map_err(|e| e.to_string())?;
+    let subscriber =
+        Subscriber::connect_with_screen(&publishers, &signaller).map_err(|e| e.to_string())?;
+    // The offer carries a `[Camera, Screen]` pair per publisher, so the slots
+    // are twice the publishers: cameras first, then one screen each. The frame
+    // buffer must match, or a screen's picture would land in a camera tile.
+    let slot_count = subscriber.slots().len();
 
     let mut pipeline = Pipeline::new(subscriber, mix_rate, mix_channels, budget_cores())
         .map_err(|e| e.to_string())?
@@ -1364,10 +1429,22 @@ fn run_inner(
         pipeline.pin_governor(pressure);
     }
 
-    // One slot per publisher, in offer order.
+    // The screen-share ranking: cameras are `Visible` and every screen is
+    // `Hidden` until the seat names a presenter, which promotes that screen to
+    // the Stage (`Focused`). Set before the first frame so a screen never decodes
+    // at full cost on speculation.
+    apply_priorities(&mut pipeline, publishers.len(), None);
+
+    // Tell the UI the slot layout once, so it can separate the camera grid from
+    // the Stage and map a presenter id to its screen slot.
+    let _ = events.unbounded_send(Event::Layout(Layout {
+        publishers: publishers.clone(),
+    }));
+
+    // One slot per m-line, in offer order: the cameras, then the screens.
     if let Ok(mut f) = frames.lock() {
         f.clear();
-        f.resize(publishers.len(), None);
+        f.resize(slot_count, None);
     } else {
         return Err("the frame buffer was poisoned".to_string());
     }
@@ -1386,6 +1463,14 @@ fn run_inner(
     let camera_control = camera_control_path();
     let mut last_camera_poll = Instant::now();
     let mut camera_control_applied: Option<bool> = None;
+
+    // The share state the UI was last told, the Stage slot the priorities were
+    // last set for, and the poll clock. A presenter change re-ranks the slots and
+    // re-announces the Stage without a message per tick.
+    let mut last_share = ShareState::default();
+    let mut share_seen = false;
+    let mut last_stage_slot: Option<usize> = None;
+    let mut last_share_poll = Instant::now();
 
     loop {
         match commands.try_recv() {
@@ -1605,6 +1690,29 @@ fn run_inner(
             }
             last_cpu = thread_ticks();
             last_load = now;
+        }
+
+        // The room's share state, read off the seat's reader once a poll: the
+        // presenter (if any) and the policy. A change re-ranks the slots — the
+        // presenter's screen becomes the Stage — and tells the UI.
+        if now.duration_since(last_share_poll) >= SHARE_POLL {
+            last_share_poll = now;
+            let (presenter, policy) = share_signals.snapshot();
+            let state = ShareState { presenter, policy };
+            if !share_seen || state != last_share {
+                let stage_slot = state
+                    .presenter
+                    .as_deref()
+                    .and_then(|id| publishers.iter().position(|p| p.as_str() == id))
+                    .map(|i| publishers.len() + i);
+                if stage_slot != last_stage_slot {
+                    last_stage_slot = stage_slot;
+                    apply_priorities(&mut pipeline, publishers.len(), stage_slot);
+                }
+                last_share = state.clone();
+                share_seen = true;
+                let _ = events.unbounded_send(Event::Share(state));
+            }
         }
 
         if now.duration_since(last_snapshot) >= SNAPSHOT_EVERY {

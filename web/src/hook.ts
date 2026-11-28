@@ -5,7 +5,7 @@
 // The shape is a contract with web/e2e/helpers.ts and is kept byte-compatible.
 
 import * as media from "./media";
-import { getRoster } from "./screens/room";
+import { getRoster, getShareState } from "./screens/room";
 import { addTile, removeTile, setTileFlags, setTileLabel } from "./components/tile";
 
 export type RosterEntryView = {
@@ -22,6 +22,8 @@ declare global {
     __zr: {
       tiles: () => Array<{ id: string; ready: number; w: number; h: number }>;
       roster: () => RosterEntryView[];
+      /** The screen-share state the room view is painting (server-driven). */
+      share: () => { presenterId: string | null; sharePolicy: "all" | "host_only"; sharing: boolean };
       capture: () => { error: string | null; video: boolean; audio: boolean };
       audioStats: () => Promise<{
         outbound: Array<{ packetsSent: number; bytesSent: number; audioLevel: number | null }>;
@@ -105,6 +107,8 @@ export function installHook(): void {
       })),
 
     roster: () => getRoster(),
+
+    share: () => getShareState(),
 
     capture: () => ({
       error: media.getCaptureError(),

@@ -452,10 +452,11 @@ impl<T: Transport> Api<T> {
     /// serve exactly, so a stale roster fails loudly instead of crossing streams.
     ///
     /// `video_kinds` is one tag per `m=video` section of `sdp`, in the offer's
-    /// own order: `camera` for the shipped one-line offer, `screen` for the
-    /// extra section a screen share will add. The shipped clients send
-    /// camera-only; an empty slice is written as an absent field, the shape that
-    /// predates screen share. The SFU does not consume the tag yet.
+    /// own order: a `camera` per participant, or a `[Camera, Screen]` pair each
+    /// when the subscriber asks for screen shares. The SFU binds its routes from
+    /// this list, so a tag in the wrong position would bind a screen to a camera
+    /// tile. An empty slice is written as an absent field, the shape that
+    /// predates screen share (camera-only).
     pub fn offer(
         &self,
         room_id: &str,

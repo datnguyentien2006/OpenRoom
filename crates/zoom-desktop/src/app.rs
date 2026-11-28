@@ -313,7 +313,7 @@ impl App {
         // Let an abrupt exit (Ctrl-C) stop this thread and wait, bounded, for the
         // camera to close — the SIGINT arm of F8. A clean leave clears it below.
         crate::signal::register(&handle);
-        Some(Live { handle, frames })
+        Some(Live::new(handle, frames))
     }
 
     /// Leave the meeting and stop the frame clock. Dropping the ticker is what
@@ -397,6 +397,8 @@ pub enum Message {
     /// for the rest of this meeting (ADR-0030's echo-off arm, made visible rather
     /// than assumed; it stands only under the `ZR_AEC=off` opt-out).
     AckHeadphones,
+    /// The Stage's own controls: the fit cycle and the 1:1 pan.
+    Stage(meeting::StageMsg),
     /// The window asked to close. Handled here (rather than by iced's default
     /// immediate exit) so leaving — and the bounded camera shutdown on the way
     /// out — runs first; see `main.rs` and F8.
@@ -476,6 +478,7 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
         Message::ToggleMic => toggle_mic(app),
         Message::ToggleCam => toggle_cam(app),
         Message::AckHeadphones => app.headphones_ack = true,
+        Message::Stage(message) => meeting::on_stage(app, message),
         // Leaving runs the same path the Leave button does; `stop_meeting` then
         // waits, bounded, for the media thread to close its camera before iced
         // takes the process down, so a window close does not outrun the device
@@ -643,6 +646,20 @@ fn on_media(app: &mut App, event: media::Event) {
         media::Event::Camera(reply) => {
             if let Some(meeting) = &mut app.meeting {
                 meeting.camera = Some(reply);
+            }
+        }
+        media::Event::Layout(layout) => {
+            if let Some(meeting) = &mut app.meeting
+                && let Some(live) = &mut meeting.live
+            {
+                live.layout = layout;
+            }
+        }
+        media::Event::Share(share) => {
+            if let Some(meeting) = &mut app.meeting
+                && let Some(live) = &mut meeting.live
+            {
+                live.share = share;
             }
         }
         media::Event::Failed(message) => {

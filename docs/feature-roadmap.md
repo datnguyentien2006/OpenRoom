@@ -128,16 +128,21 @@ Reactions, a Waiting room, and Request to unmute (the host asks a participant to
 unmute). These fill §2's inert menu with real controls. Screen sharing is
 sequenced first and held to a crisp-text + smooth-motion bar.
 
-**Screen-sharing progress (2026-11-28).** The **server side is built**: the
-control plane (single presenter + policy, HTTP and WebSocket fan-out) and the
-media plane's server half (a dedicated OpenH264 screen profile, SFU routing of a
-`Screen`-tagged m-line, an RTP gate that admits only the presenter's screen, and a
-measured crisp-text receipt —
-[`perf/raw/track2a1-screen-codec-2026-11-28.txt`](perf/raw/track2a1-screen-codec-2026-11-28.txt)).
-**Not built:** display capture in either client (`getDisplayMedia` / WGC-DXGI), the
-client's second encoded track, and the Stage UI. Until capture lands, no screen is
-produced end to end; see
-[`status-ledger.md`](status-ledger.md#screen-share--the-control-plane-and-the-server-media-plane-2026-11-28).
+**Screen-sharing progress (2026-11-28).** **Built end to end in the web client.**
+The server side is the control plane (single presenter + policy, HTTP and
+WebSocket fan-out) and the media plane (a dedicated OpenH264 screen profile, SFU
+routing of a `Screen`-tagged m-line, and an RTP gate that admits only the
+presenter's screen), with a measured crisp-text receipt —
+[`perf/raw/track2a1-screen-codec-2026-11-28.txt`](perf/raw/track2a1-screen-codec-2026-11-28.txt).
+The web client captures a display (`getDisplayMedia`, `contentHint: "detail"`),
+sends it as a second encoded track tagged `Screen`, and draws the Stage; the
+browser gate `web/e2e/screen.spec.ts` shares through a real `zoomd` and asserts
+the far side decodes it. The desktop client receives a shared screen and draws
+the Stage (cover/contain/1:1 with a pan) but has **no display-capture backend yet**
+(WGC/DXGI), so it watches a share, not starts one. **Remaining:** desktop capture,
+and the by-eye sharpness check on a real desktop (the codec bar is measured on
+synthetic text, SH9). See
+[`status-ledger.md`](status-ledger.md#screen-share--the-media-plane-and-the-two-client-halves-2026-11-28).
 
 ### Track 3 — Advanced meeting features
 

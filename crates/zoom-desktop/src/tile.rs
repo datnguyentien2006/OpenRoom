@@ -83,8 +83,10 @@ mod reference {
 const SHADER_WGSL: &str = r#"
 struct Uniforms {
     uv_scale: vec2<f32>,
+    uv_offset: vec2<f32>,
     linearize: f32,
-    _pad: f32,
+    letterbox: f32,
+    _pad: vec2<f32>,
 };
 
 @group(0) @binding(0) var y_plane: texture_2d<f32>;
@@ -125,11 +127,14 @@ fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
 
 @fragment
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
-    let uv = clamp(
-        (in.uv - vec2<f32>(0.5)) * uniforms.uv_scale + vec2<f32>(0.5),
-        vec2<f32>(0.0),
-        vec2<f32>(1.0),
-    );
+    // The fit's transform about the cell's centre, plus the 1:1 pan offset.
+    let uv_raw = (in.uv - vec2<f32>(0.5)) * uniforms.uv_scale
+        + vec2<f32>(0.5)
+        + uniforms.uv_offset;
+    // A letterboxed fit samples outside the picture on the bars; those fragments
+    // are painted black rather than smeared from the edge.
+    let outside = uv_raw.x < 0.0 || uv_raw.x > 1.0 || uv_raw.y < 0.0 || uv_raw.y > 1.0;
+    let uv = clamp(uv_raw, vec2<f32>(0.0), vec2<f32>(1.0));
 
     let y = textureSample(y_plane, plane_sampler, uv).r;
     let u = textureSample(u_plane, plane_sampler, uv).r;
@@ -148,14 +153,44 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         vec3<f32>(0.0),
         vec3<f32>(1.0),
     );
+    let barred = outside && uniforms.letterbox > 0.5;
+    let shaded = select(rgb, vec3<f32>(0.0), barred);
 
     // An sRGB target applies its transfer function when the shader writes, so
     // the shader owes it light-linear values; a plain target takes the bytes as
     // they are. `linearize` is decided once, from the target format.
-    let out = mix(rgb, srgb_to_linear(rgb), uniforms.linearize);
+    let out = mix(shaded, srgb_to_linear(shaded), uniforms.linearize);
     return vec4<f32>(out, 1.0);
 }
 "#;
+
+/// How a picture is fitted into the cell it was given.
+///
+/// M1 only ever cropped (the image widget's `ContentFit::Cover`); the Stage adds
+/// the two shapes a shared screen needs — the whole picture, and one source
+/// pixel per device pixel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Fit {
+    /// Fill the cell and crop the overflow. Every grid tile is this.
+    #[default]
+    Cover,
+    /// Show the whole picture, letterboxed with black bars on the short axis.
+    Contain,
+    /// One source pixel per device pixel, centred, with black around; the tile's
+    /// `pan` shifts the view in source pixels.
+    Native1to1,
+}
+
+impl Fit {
+    /// The next fit in the Stage's cycle: fill, fit, then 1:1.
+    pub fn cycle(self) -> Self {
+        match self {
+            Self::Cover => Self::Contain,
+            Self::Contain => Self::Native1to1,
+            Self::Native1to1 => Self::Cover,
+        }
+    }
+}
 
 /// One tile's picture, as the widget tree holds it.
 ///
@@ -168,6 +203,12 @@ pub struct Tile {
     id: u64,
     generation: u64,
     frame: Arc<YuvFrame>,
+    /// How the picture is fitted into its cell. A grid tile is [`Fit::Cover`];
+    /// the Stage sets the room's chosen mode.
+    fit: Fit,
+    /// The 1:1 pan offset, in source pixels; positive reveals the right/bottom.
+    /// Ignored by any fit but [`Fit::Native1to1`].
+    pan: [f32; 2],
 }
 
 impl Tile {
@@ -176,7 +217,17 @@ impl Tile {
             id,
             generation,
             frame,
+            fit: Fit::Cover,
+            pan: [0.0, 0.0],
         }
+    }
+
+    /// Set how the picture is fitted, and — for [`Fit::Native1to1`] — the pan
+    /// offset in source pixels.
+    pub fn with_fit(mut self, fit: Fit, pan: [f32; 2]) -> Self {
+        self.fit = fit;
+        self.pan = pan;
+        self
     }
 
     /// The slot this tile owns in the pipeline. Stable for the life of a grid,
@@ -191,8 +242,9 @@ impl Tile {
         self.generation
     }
 
-    /// The frame this tile is showing, for tests and for a caller that wants the
-    /// pixels back.
+    /// The frame this tile is showing. A test accessor: the renderer reads the
+    /// field directly, so this exists for the tests that assert on pixels.
+    #[cfg(test)]
     pub fn frame(&self) -> &YuvFrame {
         &self.frame
     }
@@ -206,14 +258,14 @@ impl<Message> Program<Message> for Tile {
         &self,
         _state: &Self::State,
         _cursor: mouse::Cursor,
-        bounds: Rectangle,
+        _bounds: Rectangle,
     ) -> Self::Primitive {
-        let frame = self.frame();
         TilePrimitive {
             id: self.id(),
             generation: self.generation(),
-            uv_scale: cover_scale(frame.width, frame.height, bounds),
             frame: self.frame.clone(),
+            fit: self.fit,
+            pan: self.pan,
         }
     }
 }
@@ -224,8 +276,9 @@ impl<Message> Program<Message> for Tile {
 pub struct TilePrimitive {
     id: u64,
     generation: u64,
-    uv_scale: [f32; 2],
     frame: Arc<YuvFrame>,
+    fit: Fit,
+    pan: [f32; 2],
 }
 
 impl shader::Primitive for TilePrimitive {
@@ -236,10 +289,29 @@ impl shader::Primitive for TilePrimitive {
         pipeline: &mut Self::Pipeline,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        _bounds: &Rectangle,
-        _viewport: &Viewport,
+        bounds: &Rectangle,
+        viewport: &Viewport,
     ) {
-        pipeline.upload(device, queue, self);
+        // `bounds` is the cell in logical pixels; the viewport's scale factor is
+        // what turns it into device pixels, which only the 1:1 fit needs. The
+        // ratio-based fits cancel it out.
+        let transform = fit_transform(
+            self.fit,
+            self.pan,
+            self.frame.width,
+            self.frame.height,
+            bounds.width,
+            bounds.height,
+            viewport.scale_factor(),
+        );
+        pipeline.upload(
+            device,
+            queue,
+            self.id,
+            self.generation,
+            &self.frame,
+            transform,
+        );
     }
 
     fn draw(&self, pipeline: &Self::Pipeline, render_pass: &mut wgpu::RenderPass<'_>) -> bool {
@@ -272,6 +344,78 @@ fn cover_scale(source_width: u32, source_height: u32, bounds: Rectangle) -> [f32
         [1.0, source / cell]
     } else {
         [cell / source, 1.0]
+    }
+}
+
+/// The texture-coordinate transform a fit applies, as the fragment shader reads
+/// it: a scale and offset about the cell's centre, and whether fragments outside
+/// the picture should be painted black (letterboxing) rather than clamping to the
+/// edge (cropping).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct FitTransform {
+    uv_scale: [f32; 2],
+    uv_offset: [f32; 2],
+    letterbox: bool,
+}
+
+/// The transform for one fit. `cell_width`/`cell_height` are logical pixels and
+/// `scale_factor` the viewport's; only [`Fit::Native1to1`] reads the factor, to
+/// compare the cell with the picture's own pixels.
+fn fit_transform(
+    fit: Fit,
+    pan: [f32; 2],
+    source_width: u32,
+    source_height: u32,
+    cell_width: f32,
+    cell_height: f32,
+    scale_factor: f32,
+) -> FitTransform {
+    let source_w = source_width.max(1) as f32;
+    let source_h = source_height.max(1) as f32;
+    match fit {
+        Fit::Cover => FitTransform {
+            uv_scale: cover_scale(
+                source_width,
+                source_height,
+                Rectangle {
+                    x: 0.0,
+                    y: 0.0,
+                    width: cell_width.max(1.0),
+                    height: cell_height.max(1.0),
+                },
+            ),
+            uv_offset: [0.0, 0.0],
+            letterbox: false,
+        },
+        // Contain fits the whole picture: the short axis fills the cell and the
+        // scale grows past 1.0 on the other, so `uv` leaves [0,1] and the bars
+        // are black. The same relation the cover crop uses, inverted.
+        Fit::Contain => {
+            let source = source_w / source_h;
+            let cell = cell_width.max(1.0) / cell_height.max(1.0);
+            let uv_scale = if cell > source {
+                [cell / source, 1.0]
+            } else {
+                [1.0, source / cell]
+            };
+            FitTransform {
+                uv_scale,
+                uv_offset: [0.0, 0.0],
+                letterbox: true,
+            }
+        }
+        // One source pixel per device pixel. A cell larger than the picture gets
+        // bars (scale > 1); a cell smaller crops (scale < 1). The pan is in
+        // source pixels, so dividing by the picture's size gives the uv shift.
+        Fit::Native1to1 => {
+            let device_w = cell_width.max(1.0) * scale_factor.max(1.0);
+            let device_h = cell_height.max(1.0) * scale_factor.max(1.0);
+            FitTransform {
+                uv_scale: [device_w / source_w, device_h / source_h],
+                uv_offset: [pan[0] / source_w, pan[1] / source_h],
+                letterbox: true,
+            }
+        }
     }
 }
 
@@ -405,28 +549,33 @@ impl TilePipeline {
     /// whenever the picture's size changes. The upload is skipped when the
     /// generation has not moved: a repaint of an unchanged frame must not cost
     /// 8.6 MB of bus traffic.
-    fn upload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, tile: &TilePrimitive) {
-        let size = (tile.frame.width, tile.frame.height);
-        let stale = self
-            .slots
-            .get(&tile.id)
-            .is_none_or(|slot| slot.size != size);
+    fn upload(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        id: u64,
+        generation: u64,
+        frame: &YuvFrame,
+        transform: FitTransform,
+    ) {
+        let size = (frame.width, frame.height);
+        let stale = self.slots.get(&id).is_none_or(|slot| slot.size != size);
 
         if stale {
             let slot = Slot::new(device, &self.layout, &self.sampler, size);
-            self.slots.insert(tile.id, slot);
+            self.slots.insert(id, slot);
         }
 
-        let Some(slot) = self.slots.get_mut(&tile.id) else {
+        let Some(slot) = self.slots.get_mut(&id) else {
             return;
         };
 
         slot.used_at = self.clock;
-        if slot.generation != Some(tile.generation) {
-            slot.upload(queue, &tile.frame);
-            slot.generation = Some(tile.generation);
+        if slot.generation != Some(generation) {
+            slot.upload(queue, frame);
+            slot.generation = Some(generation);
         }
-        slot.write_uniform(queue, tile.uv_scale, self.linearize);
+        slot.write_uniform(queue, transform, self.linearize);
     }
 }
 
@@ -460,7 +609,7 @@ impl Slot {
 
         let uniform = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("tile-uniform"),
-            size: 16,
+            size: 32,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -536,11 +685,15 @@ impl Slot {
         }
     }
 
-    fn write_uniform(&self, queue: &wgpu::Queue, uv_scale: [f32; 2], linearize: f32) {
-        let mut bytes = [0u8; 16];
-        bytes[0..4].copy_from_slice(&uv_scale[0].to_le_bytes());
-        bytes[4..8].copy_from_slice(&uv_scale[1].to_le_bytes());
-        bytes[8..12].copy_from_slice(&linearize.to_le_bytes());
+    fn write_uniform(&self, queue: &wgpu::Queue, transform: FitTransform, linearize: f32) {
+        let mut bytes = [0u8; 32];
+        bytes[0..4].copy_from_slice(&transform.uv_scale[0].to_le_bytes());
+        bytes[4..8].copy_from_slice(&transform.uv_scale[1].to_le_bytes());
+        bytes[8..12].copy_from_slice(&transform.uv_offset[0].to_le_bytes());
+        bytes[12..16].copy_from_slice(&transform.uv_offset[1].to_le_bytes());
+        bytes[16..20].copy_from_slice(&linearize.to_le_bytes());
+        let letterbox = if transform.letterbox { 1.0f32 } else { 0.0 };
+        bytes[20..24].copy_from_slice(&letterbox.to_le_bytes());
         queue.write_buffer(&self.uniform, 0, &bytes);
     }
 }
@@ -605,6 +758,70 @@ mod tests {
     fn a_zero_sized_cell_does_not_produce_a_nan() {
         let scale = cover_scale(640, 360, cell(0.0, 0.0));
         assert!(scale.iter().all(|s| s.is_finite()), "{scale:?}");
+    }
+
+    #[test]
+    fn the_fit_cycle_wraps_fill_fit_actual_size() {
+        assert_eq!(Fit::default(), Fit::Cover);
+        assert_eq!(Fit::Cover.cycle(), Fit::Contain);
+        assert_eq!(Fit::Contain.cycle(), Fit::Native1to1);
+        assert_eq!(Fit::Native1to1.cycle(), Fit::Cover);
+    }
+
+    #[test]
+    fn cover_never_letterboxes() {
+        // A crop fills the cell, so no sampled uv leaves [0,1] and no bars are
+        // needed: the same picture `ContentFit::Cover` drew.
+        let t = fit_transform(Fit::Cover, [0.0, 0.0], 640, 360, 300.0, 300.0, 1.0);
+        assert!(!t.letterbox, "the crop fits inside the cell");
+        assert!((t.uv_scale[0] - 0.5625).abs() < 1e-6, "{t:?}");
+        assert_eq!(t.uv_scale[1], 1.0);
+        assert_eq!(t.uv_offset, [0.0, 0.0]);
+    }
+
+    #[test]
+    fn contain_letterboxes_a_wide_picture_in_a_square_cell() {
+        // 640×360 (16:9) in a square cell: the width fills, the height gets
+        // bars, so the vertical scale grows past 1.
+        let t = fit_transform(Fit::Contain, [0.0, 0.0], 640, 360, 300.0, 300.0, 1.0);
+        assert_eq!(t.uv_scale[0], 1.0);
+        assert!((t.uv_scale[1] - 16.0 / 9.0).abs() < 1e-5, "{t:?}");
+        assert!(t.letterbox, "contain must paint bars, not smear edges");
+        assert_eq!(t.uv_offset, [0.0, 0.0]);
+    }
+
+    #[test]
+    fn contain_letterboxes_a_wide_picture_in_a_wide_cell() {
+        // A 2:1 cell for a 16:9 picture: the height fills, the width gets bars.
+        let t = fit_transform(Fit::Contain, [0.0, 0.0], 640, 360, 600.0, 300.0, 1.0);
+        assert!((t.uv_scale[0] - 2.0 / (16.0 / 9.0)).abs() < 1e-5, "{t:?}");
+        assert_eq!(t.uv_scale[1], 1.0);
+        assert!(t.letterbox);
+    }
+
+    #[test]
+    fn native_one_to_one_uses_device_pixels_not_logical() {
+        // A 320×180 logical cell at scale factor 2 is 640×360 device pixels —
+        // exactly the picture, so 1:1 means scale 1 and no bars.
+        let t = fit_transform(Fit::Native1to1, [0.0, 0.0], 640, 360, 320.0, 180.0, 2.0);
+        assert_eq!(t.uv_scale, [1.0, 1.0]);
+        assert_eq!(t.uv_offset, [0.0, 0.0]);
+        assert!(t.letterbox);
+        // A cell larger than the picture shows bars (scale > 1).
+        let big = fit_transform(Fit::Native1to1, [0.0, 0.0], 640, 360, 800.0, 600.0, 1.0);
+        assert!((big.uv_scale[0] - 1.25).abs() < 1e-6, "{big:?}");
+        assert!((big.uv_scale[1] - 600.0 / 360.0).abs() < 1e-6, "{big:?}");
+        // A cell smaller than the picture crops (scale < 1).
+        let small = fit_transform(Fit::Native1to1, [0.0, 0.0], 640, 360, 320.0, 180.0, 1.0);
+        assert_eq!(small.uv_scale, [0.5, 0.5]);
+    }
+
+    #[test]
+    fn native_pan_is_in_source_pixels() {
+        // Panning 64 source pixels right shifts the sampled uv by 64/640.
+        let t = fit_transform(Fit::Native1to1, [64.0, -36.0], 640, 360, 320.0, 180.0, 2.0);
+        assert!((t.uv_offset[0] - 0.1).abs() < 1e-6, "{t:?}");
+        assert!((t.uv_offset[1] + 0.1).abs() < 1e-6, "{t:?}");
     }
 
     #[test]

@@ -527,23 +527,25 @@ The screen-share encoder against the client's own decoder, on the content a came
 profile is worst at: razor-sharp near-black glyphs on a light grid, scrolled a few
 rows a frame. `crates/zoom-client-media/examples/screen_codec_bench.rs` encodes both
 screen tiers with `OpenH264Encoder::screen_encoder` (Cisco OpenH264,
-`ScreenContentRealTime` + `Complexity::Medium` + scene-cut detection on) and decodes
-every access unit with `decode::OpenH264`; the receipt is a fresh `--release` run.
+`ScreenContentRealTime`, complexity High at 720p / Medium at 1080p, frame-skip off,
+AdaptiveQuant/BackgroundDetection off, scene-cut detection on) and decodes every
+access unit with `decode::OpenH264`; the receipt is a fresh `--release` run.
 It is a probe, not a gate: the deterministic assertions live in
 `tests/screen_codec.rs` (3 tests), this file is the measured numbers.
 
 | File | What it is |
 |---|---|
-| `track2a1-screen-codec-2026-11-28.txt` | Tier numbers on this WSL2 host (x86_64, 16 threads): **1080p** 1920×1080 @3 Mbps / 24 fps — **118/180** frames encoded (62 rate-skipped), **PSNR-Y 32.14 dB**, encode **20.2 ms/frame avg / 38.4 ms p95**, decode 2.8 / 3.8 ms, **27.1 fps wall**, **2386 kbps** achieved; **720p** 1280×720 @1.75 Mbps — 130/180 encoded, **32.37 dB**, encode **8.6 / 16.5 ms**, decode 1.1 / 1.5 ms, **69.5 fps wall**, 999 kbps. `dims_preserved: true` on both (no stride/chroma shear), the opening frame is an IDR, and a forced mid-run keyframe recovered as an IDR at frame 90. The 1080p encode is the cost: ~20 ms/frame against a 41.7 ms (24 fps) budget, so one screen layer fits inside a 24 fps budget with room; a second layer would roughly double this and is **not expected** to fit (a cost-model inference, not measured — only one layer per tier was run). **Not measured:** any capture path (none exists yet) and any subjective sharpness — PSNR on synthetic text is a proxy, not the operator's eye. |
+| `track2a1-screen-codec-2026-11-28.txt` | Tier numbers on this WSL2 host (x86_64, 16 threads): **1080p** 1920×1080 @3 Mbps / 24 fps — **180/180** frames encoded (**0** rate-skipped), **PSNR-Y 31.37 dB**, encode **24.7 ms/frame avg / 28.6 ms p95**, decode 2.3 / 2.6 ms, **34.1 fps wall**, **2374 kbps** achieved; **720p** 1280×720 @1.75 Mbps — 180/180 encoded, **35.68 dB**, encode **14.4 / 19.9 ms**, decode 1.1 / 1.5 ms, **60.7 fps wall**, 1194 kbps. `dims_preserved: true` on both, opening frame an IDR, forced mid-run keyframe recovered as an IDR at frame 90. **Changed from 2A-1b:** frame-skip is off, so neither tier drops a picture now (was 62/180 at 1080p, 50/180 at 720p — a visible stall mid-scroll); the thorough search lifts 720p by **+3.3 dB**, while 1080p stays on the real-time search (the thorough search left too little headroom under the 24 fps frame interval at 1080p) so its PSNR is 0.8 dB lower because the same bit budget now covers every frame instead of two thirds. Achieved bitrates (1.2–2.4 Mbps) sit inside the 1.5–4.0 Mbps budget. OpenH264 logs one informational note, `bEnableFrameSkip = 0, bitrate can't be controlled ... without enabling skip frame`, which is the price of never dropping a frame; the AdaptiveQuant/BackgroundDetection screen-content warnings are gone. **Not measured:** any display-capture path (the bench uses synthetic text) and any subjective sharpness — PSNR on synthetic text is a proxy, not the operator's eye. |
 
-## Track 2A-1b gate (2026-11-28): `track2a1-gate-2026-11-28.txt`
+## Track 2A-1c gate (2026-11-28): `track2a1-gate-2026-11-28.txt`
 
 The literal verification output the ledger's screen-share section cites, so its
 `rc`/count figures have a receipt path. Same working tree as the screen-share
-media plane (encoders + SFU routing/gate), on top of the control-plane commit
-`5643cdf`. Host: WSL2 (Linux, `rustc 1.100.0`).
+client halves (web capture + Stage, desktop receiver + Stage, the `app.rs` wiring
+and the 2A-1c encoder revision), on top of `a9f2920`. Host: WSL2 (Linux,
+`rustc 1.100.0`).
 
 | File | What it is |
 |---|---|
-| `track2a1-gate-2026-11-28.txt` | `cargo fmt --all -- --check` → `fmt_rc=0`; `cargo clippy --workspace --all-targets -- -D warnings` → `clippy_rc=0`; `cargo test --workspace` → `test_rc=0` and **627 passed / 0 failed** in **both** `ZR_AUTH_MODE=anonymous` and `accounts`; plus the Windows MSVC-target clippy (`+1.100.0-x86_64-pc-windows-msvc --target x86_64-pc-windows-msvc --workspace --all-targets -- -D warnings` under `vcvars64`) → `msvc_clippy_rc=0`. |
+| `track2a1-gate-2026-11-28.txt` | `cargo fmt --all -- --check` → `fmt_rc=0`; `cargo clippy --workspace --all-targets -- -D warnings` → `clippy_rc=0`; `cargo test --workspace` → `test_rc=0` and **646 passed / 0 failed** in **both** `ZR_AUTH_MODE=anonymous` and `accounts`; plus the Windows MSVC-target clippy (`+1.100.0-x86_64-pc-windows-msvc --target x86_64-pc-windows-msvc --workspace --all-targets -- -D warnings` under `vcvars64`) → `msvc_clippy_rc=0`. |
 

@@ -600,11 +600,10 @@ export const SCREENS: Screen[] = [
 /**
  * Every difference that survives the port, with the value on each side.
  *
- * Only the meeting dock's *width* is here. Its buttons are the prototypes'
- * 44 px circles (restored), but the dock carries two controls fewer: the QR
- * lives on the share screen and chat is in the overflow, because a dock that
- * offers buttons which do nothing is worse than a dock that offers fewer. The
- * height, the circles and the divider are compared and must match.
+ * The meeting dock is not here: once the share control joined it, the shell's
+ * dock measures the prototype's 432 px width, and its 62 px height matches on
+ * every viewport whose width is comparable. Only geometry the port genuinely
+ * cannot match belongs below; the circles and the divider are compared and match.
  */
 export const DEVIATIONS: Deviation[] = [
   {
@@ -615,15 +614,6 @@ export const DEVIATIONS: Deviation[] = [
     shell: `"SF Mono", "Cascadia Code", ui-monospace, SFMono-Regular, "Roboto Mono", Consolas, monospace`,
     reason:
       "the shell's `--font-mono` adds the two generic system keywords before the design's list, so it still resolves to the same face; the rest of the list and the rendered metrics are identical",
-  },
-  {
-    screen: "meeting",
-    role: "block.dock",
-    prop: "box.width",
-    proto: "432px",
-    shell: "358px",
-    reason:
-      "two controls fewer by design: the QR lives on the share screen and chat/reactions are in the overflow, so the row of 44 px circles is shorter",
   },
   {
     screen: "share",
@@ -820,7 +810,7 @@ export const MEASUREMENT: Record<string, Measurement> = {
     fidelity: {
       max: { phone: 8, tablet: 8, desktop: 4 },
       reason:
-        "black stage, white-ringed speaker tile, 44 px circles and the dock's own metrics match the mockup — every role row above is equal. The number is the bar's and the grid's drawing, not their style: at 390 px the mockup's bar holds a logo, a chipped code, the P2P/E2EE pill and three labelled buttons where the product's holds the code, a connection dot and two icon buttons, and the mockup's dock runs 432 px into a 390 px viewport so its two tiles sit in a 263 px row against the product's 315 px; at 820 px the mockup stacks two 585 px tiles inside a 732 px stage and overflows its own grid; at 1440 px the same bar arrangement costs less because the bar is a smaller share of a larger screen. The dock's narrower width (358 px against 432 px, two fewer controls) is a declared deviation and is counted here, not waived",
+        "black stage, white-ringed speaker tile, 44 px circles and the dock's own metrics match the mockup — every role row above is equal. The number is the bar's and the grid's drawing, not their style: at 390 px the mockup's bar holds a logo, a chipped code, the P2P/E2EE pill and three labelled buttons where the product's holds the code, a connection dot and two icon buttons, and the mockup's dock runs 432 px into a 390 px viewport so its two tiles sit in a 263 px row against the product's 315 px; at 820 px the mockup stacks two 585 px tiles inside a 732 px stage and overflows its own grid; at 1440 px the same bar arrangement costs less because the bar is a smaller share of a larger screen. The dock's width now measures the mockup's 432 px (the share control brought it to parity), so no dock deviation is recorded and the fidelity is the bar's and the grid's drawing alone",
     },
   },
 };

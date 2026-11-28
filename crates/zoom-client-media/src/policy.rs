@@ -85,6 +85,27 @@ impl Priority {
     }
 }
 
+/// The priority classes for a meeting's slots, from the subscriber's layout:
+/// `cameras` camera slots first, then one screen slot each. Only the presenter's
+/// screen — the **Stage** — keeps the top class; a screen nobody is watching is
+/// `Hidden`, the first thing skipped, and every camera is `Visible`, so under
+/// pressure the cameras demote before the Stage.
+///
+/// This is the screen-share ranking kept beside the table it feeds: the product
+/// decision ("the Stage outranks the cameras") is one fact here rather than a
+/// comment in the media loop, and `the_stage_outranks_every_camera_so_cameras_
+/// demote_first` pins it.
+pub fn stage_priorities(cameras: usize, screens: usize, stage: Option<usize>) -> Vec<Priority> {
+    let mut out: Vec<Priority> = (0..cameras).map(|_| Priority::Visible).collect();
+    out.extend((0..screens).map(|_| Priority::Hidden));
+    if let Some(slot) = stage
+        && let Some(p) = out.get_mut(slot)
+    {
+        *p = Priority::Focused;
+    }
+    out
+}
+
 /// What to do with one stream's access units for now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DecodeAction {
@@ -641,6 +662,36 @@ mod tests {
         // And it stays pinned at the top.
         tick(&mut p, 5.0, 2_000);
         assert_eq!(p.pressure(), MAX_PRESSURE);
+    }
+
+    #[test]
+    fn the_stage_outranks_every_camera_so_cameras_demote_first() {
+        // Two cameras and two screens; the second publisher is presenting, so
+        // slot 3 (2 + 1) is the Stage.
+        let prios = stage_priorities(2, 2, Some(3));
+        assert_eq!(
+            prios,
+            vec![
+                Priority::Visible,
+                Priority::Visible,
+                Priority::Hidden,
+                Priority::Focused,
+            ]
+        );
+        // Drive to the level where both a camera and the Stage are touched: the
+        // camera throttles while the Stage is still full.
+        let mut p = LayerPolicy::new(1.0);
+        tick(&mut p, 5.0, 2_000);
+        tick(&mut p, 5.0, 2_000);
+        assert_eq!(p.pressure(), 2);
+        assert_eq!(p.action(prios[0]), DecodeAction::Throttle);
+        assert_eq!(
+            p.action(prios[3]),
+            DecodeAction::Full,
+            "the Stage demoted before a camera"
+        );
+        // And a screen nobody is watching is skipped before any camera.
+        assert_eq!(p.action(prios[2]), DecodeAction::Skip);
     }
 
     #[test]

@@ -293,6 +293,17 @@
     <div class="room-body" id="room-body">
       <div class="stage">
         <p id="room-banner" class="banner info" role="status" hidden></p>
+        <div id="stage-head" class="stage-head" hidden>
+          <span class="stage-head-text" id="stage-head-text"></span>
+          <div class="stage-tools" role="group" data-i18n-aria-label="room.screenTools">
+            <button type="button" id="b-fit" class="btn btn-ghost" aria-pressed="true"
+                    data-i18n="room.fit"></button>
+            <button type="button" id="b-native" class="btn btn-ghost" aria-pressed="false"
+                    data-i18n="room.actualSize"></button>
+            <button type="button" id="b-fullscreen" class="btn btn-ghost" aria-pressed="false"
+                    data-i18n="room.fullscreen"></button>
+          </div>
+        </div>
         <div id="tiles" data-layout="gallery" role="group" data-i18n-aria-label="room.stage"></div>
         <div class="stage-empty" id="stage-empty" hidden>
           <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
@@ -315,6 +326,7 @@
             <span data-icon="close"></span>
           </button>
         </div>
+        <div id="panel-share" class="panel-share" hidden></div>
         <div class="panel-body">
           <ul id="roster" class="plain-list"></ul>
         </div>
@@ -334,6 +346,10 @@
         <button type="button" id="b-cam" class="ctl" aria-pressed="false"
                 data-i18n-aria-label="room.cam" data-i18n-title="room.cam">
           <span data-icon="camera"></span>
+        </button>
+        <button type="button" id="b-screen" class="ctl" aria-pressed="false"
+                data-i18n-aria-label="room.shareScreenStart" data-i18n-title="room.shareScreenStart">
+          <span data-icon="monitor"></span>
         </button>
         <button type="button" id="b-share" class="ctl"
                 data-i18n-aria-label="room.invite" data-i18n-title="room.invite">

@@ -130,15 +130,99 @@ export async function joinRoom(
   });
 }
 
+/**
+ * Which content a video m-line carries, in the offer's own m-line order. The
+ * wire spelling is snake_case (`camera` | `screen`) and it is *positional*:
+ * `video_kinds[k]` describes the k-th `m=video` section. The SFU binds a screen
+ * share from this list instead of counting mids, and refuses a shape it cannot
+ * map (see `OfferBody::video_kinds`). Omitted entirely for the camera-only
+ * shape, which is what every client sent before screen share existed.
+ */
+export type VideoKind = "camera" | "screen";
+
 export async function offer(
   room: string,
   kind: "pub" | "sub",
   sdp: string,
+  opts: { wanted?: string[]; videoKinds?: VideoKind[] } = {},
 ): Promise<RTCSessionDescriptionInit> {
   const held = credentialFor(room);
-  return api<RTCSessionDescriptionInit>(
-    `/api/rooms/${encodeURIComponent(room)}/offer`,
-    { kind, sdp: { type: "offer", sdp } },
-    held?.token,
-  );
+  const body: Record<string, unknown> = { kind, sdp: { type: "offer", sdp } };
+  // Only send the fields that are meaningful for this shape, so a camera-only
+  // offer stays byte-identical to the one older servers accept.
+  if (opts.wanted && opts.wanted.length) body.wanted = opts.wanted;
+  if (opts.videoKinds && opts.videoKinds.length) body.video_kinds = opts.videoKinds;
+  return api<RTCSessionDescriptionInit>(`/api/rooms/${encodeURIComponent(room)}/offer`, body, held?.token);
+}
+
+/** One room's screen-share state, as `GET /api/rooms/{id}/state` reports it. */
+export type ShareState = { share_policy: "all" | "host_only"; presenter_id: string | null };
+
+type PostResult = { ok: boolean; status: number; body: unknown; error: string };
+
+/**
+ * A participant POST that returns the status instead of throwing. The share
+ * endpoints use their status as meaning (409 = someone else holds the stage),
+ * so a thrown error would erase the one fact the UI needs.
+ */
+async function participantPost(room: string, path: string, body?: unknown): Promise<PostResult> {
+  const held = credentialFor(room);
+  const headers: Record<string, string> = {};
+  if (body !== undefined) headers["content-type"] = "application/json";
+  if (held?.token) headers["authorization"] = `Bearer ${held.token}`;
+  const res = await fetch(`/api/rooms/${encodeURIComponent(room)}/${path}`, {
+    method: "POST",
+    headers: Object.keys(headers).length ? headers : undefined,
+    credentials: "same-origin",
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const text = await res.text().catch(() => "");
+  let parsed: unknown = null;
+  try {
+    parsed = text ? JSON.parse(text) : null;
+  } catch {
+    parsed = null;
+  }
+  const error =
+    parsed && typeof parsed === "object" && typeof (parsed as { error?: unknown }).error === "string"
+      ? (parsed as { error: string }).error
+      : text.trim();
+  return { ok: res.ok, status: res.status, body: parsed, error };
+}
+
+/**
+ * `POST /api/rooms/{id}/share` — claim the single presenter slot for yourself.
+ *
+ * The server is the authority: 409 means another participant is presenting and
+ * is *not* preempted; 403 means the room's policy forbids this role. The caller
+ * must not start capturing until this resolves `ok`.
+ */
+export async function startShare(
+  room: string,
+): Promise<{ ok: true; presenterId: string } | { ok: false; status: number; error: string }> {
+  const r = await participantPost(room, "share");
+  if (!r.ok) return { ok: false, status: r.status, error: r.error };
+  const presenterId =
+    r.body && typeof r.body === "object"
+      ? String((r.body as { presenter_id?: unknown }).presenter_id ?? "")
+      : "";
+  return { ok: true, presenterId };
+}
+
+/** `POST /api/rooms/{id}/stop-share` — end a share (self or a moderated stop). */
+export async function stopShare(
+  room: string,
+  participantId: string,
+): Promise<{ ok: boolean; status: number; error: string }> {
+  const r = await participantPost(room, "stop-share", { participant_id: participantId });
+  return { ok: r.ok, status: r.status, error: r.error };
+}
+
+/** `POST /api/rooms/{id}/share-policy` — host/co-host narrows or reopens sharing. */
+export async function setSharePolicy(
+  room: string,
+  policy: "all" | "host_only",
+): Promise<{ ok: boolean; status: number; error: string }> {
+  const r = await participantPost(room, "share-policy", { policy });
+  return { ok: r.ok, status: r.status, error: r.error };
 }

@@ -25,6 +25,9 @@ export type RosterEntry = {
 
 export type MuteMode = "strict" | "allow";
 
+/** Who may start a screen share: `all` (the product default) or `host_only`. */
+export type SharePolicy = "all" | "host_only";
+
 export type ServerMsg =
   | {
       type: "joined";
@@ -36,6 +39,10 @@ export type ServerMsg =
       started_at: number;
       server_now: number;
       ends_at: number | null;
+      /** Who may share here. Optional on the wire; `all` when a server predates it. */
+      share_policy?: SharePolicy;
+      /** The participant presenting their screen, if any: a joiner builds the Stage at once. */
+      presenter_id?: string | null;
     }
   | { type: "peer_joined"; entry: RosterEntry }
   | { type: "peer_left"; participant_id: string }
@@ -45,6 +52,8 @@ export type ServerMsg =
   | { type: "removed"; room_id: string }
   | { type: "expiry_warning"; minutes_left: number }
   | { type: "room_ended" }
+  | { type: "presenter_changed"; presenter_id: string | null }
+  | { type: "share_policy_changed"; policy: SharePolicy }
   | { type: "error"; code: string; message: string }
   | { type: "pong" };
 

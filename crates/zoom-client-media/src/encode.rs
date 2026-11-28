@@ -172,11 +172,18 @@ impl OpenH264Encoder {
     /// - [`UsageType::ScreenContentRealTime`] tells OpenH264 the source is a
     ///   screen, so it keeps edges instead of making the motion-optimised
     ///   decisions a moving camera frame wants.
-    /// - [`Complexity::Medium`] spends more search on that detail than the
-    ///   camera's `Low`; a screen frame is mostly static, so the extra work is
-    ///   affordable where a moving camera frame is not.
-    /// - `num_threads` is the machine's parallelism (2..=4): a 1080p screen
-    ///   frame is large, and single-threaded encode is the cost.
+    /// - the search effort is tiered by size: [`Complexity::High`] at 720p and
+    ///   below, [`Complexity::Medium`] above — the most thorough that still
+    ///   encodes a screen frame inside its 24 fps clock on the bench host (the
+    ///   2A-1c codec receipt holds the measured figures). Both spend more search
+    ///   than the camera's `Low`.
+    /// - `num_threads` is the machine's parallelism (2..=6): a 1080p screen
+    ///   frame is worth splitting, but a share should not take the whole machine
+    ///   from the call it is in.
+    /// - frame skipping is **off** (`.skip_frames(false)`): the rate controller
+    ///   must not drop a picture to hold its target, because a skipped frame on a
+    ///   shared desktop is a visible stall, not the invisible smoothing it is on
+    ///   a moving camera.
     /// - scene-cut detection stays **on** (the camera turns it off): a window
     ///   switch on a shared screen is a real scene cut whose IDR is worth
     ///   sending, which is what OpenH264 recommends for screen content.
@@ -223,7 +230,7 @@ impl OpenH264Encoder {
                 "{width}x{height} exceeds OpenH264's 3840x2160 limit"
             )));
         }
-        let params = config(content, fps, bitrate_bps);
+        let params = config(content, width, height, fps, bitrate_bps);
         let inner = H264::with_api_config(OpenH264API::from_source(), params)
             .map_err(|e| EncodeError::Unavailable(e.to_string()))?;
         Ok(Self {
@@ -241,7 +248,7 @@ impl OpenH264Encoder {
 /// say what the picture *is* and how hard to look at it. The camera arm is the
 /// config this crate shipped from M3, unchanged, so `OpenH264Encoder::new`'s
 /// behaviour is unchanged.
-fn config(content: Content, fps: u32, bitrate_bps: u32) -> EncoderConfig {
+fn config(content: Content, width: u32, height: u32, fps: u32, bitrate_bps: u32) -> EncoderConfig {
     let shared = EncoderConfig::new()
         .bitrate(BitRate::from_bps(bitrate_bps.max(1)))
         .max_frame_rate(FrameRate::from_hz(fps.max(1) as f32))
@@ -262,23 +269,54 @@ fn config(content: Content, fps: u32, bitrate_bps: u32) -> EncoderConfig {
             .num_threads(1),
         Content::Screen => shared
             .usage_type(UsageType::ScreenContentRealTime)
-            .complexity(Complexity::Medium)
+            .complexity(screen_complexity(width, height))
             .scene_change_detect(true)
+            // Two "screen content" analyses OpenH264 turns off by itself for
+            // this usage type — and warns about while doing it. Stated here so
+            // the intent is in the config and the decoder's stderr stays clean.
+            .adaptive_quantization(false)
+            .background_detection(false)
+            // Never drop a picture. The screen bench measured the encoder
+            // skipping 34% (1080p) and 28% (720p) of a scrolling-text field to
+            // hold its bitrate target — a visible stall every few frames on a
+            // shared desktop, where a skipped frame is not the invisible
+            // smoothing it is on a moving camera.
+            .skip_frames(false)
             .num_threads(screen_threads()),
     }
 }
 
-/// The encode-thread count for a screen layer: the machine's parallelism,
-/// floored at two and capped at four.
+/// The search effort for a screen layer: the most thorough that still encodes
+/// the picture inside a 24 fps budget on this machine.
 ///
-/// Two because a 1080p screen frame is worth splitting; four because OpenH264's
-/// slice-parallel search stops scaling well past a handful of threads, and a
-/// screen-share sender should not take the whole machine from the call it is in.
+/// `High` measures 35.68 dB on crisp text at 720p and still runs at more than
+/// twice real time (60.7 fps wall in the 2A-1c receipt), so the small tier takes
+/// it. The same search was not kept at 1080p: it left too little headroom under
+/// the 41.7 ms frame interval, and a live share must not fall behind its own
+/// frame clock, so the large tier stays on `Medium` (31.37 dB, 34.1 fps). The
+/// cutoff is 720p's pixel count.
+fn screen_complexity(width: u32, height: u32) -> Complexity {
+    let pixels = u64::from(width) * u64::from(height);
+    let (w, h) = SCREEN_720P;
+    if pixels <= u64::from(w) * u64::from(h) {
+        Complexity::High
+    } else {
+        Complexity::Medium
+    }
+}
+
+/// The encode-thread count for a screen layer: the machine's parallelism,
+/// floored at two and capped at six.
+///
+/// Two because a 1080p screen frame is worth splitting; six because the
+/// slice-parallel search still scales to there (four to six threads cut the
+/// 1080p encode by ~13% in the screen bench) and a screen-share sender should
+/// not take the whole machine from the call it is in.
 fn screen_threads() -> u16 {
     std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(2)
-        .clamp(2, 4) as u16
+        .clamp(2, 6) as u16
 }
 
 impl VideoEncoder for OpenH264Encoder {
@@ -443,6 +481,40 @@ mod tests {
             Err(e) => e,
         };
         assert!(matches!(err, EncodeError::Shape(_)), "{err}");
+    }
+
+    /// A shared desktop must not stutter mid-scroll because the rate controller
+    /// decided to drop a frame, so the screen profile never gives a picture up.
+    /// Run at a deliberately starved bitrate, where an encoder allowed to skip
+    /// would, and require every requested picture to come back.
+    #[test]
+    fn the_screen_profile_never_drops_a_picture() {
+        use crate::synthetic_send::CounterSource;
+        // 720p at 24 fps on 150 kbps is thinner than any real screen share.
+        let src = CounterSource::new(1280, 720, 24, 0x5c7e);
+        let mut enc =
+            OpenH264Encoder::screen_encoder(1280, 720, 24, 150_000).expect("screen encoder");
+        let mut encoded = 0u32;
+        for i in 0..90u64 {
+            if enc
+                .encode(&src.frame_at(i), false)
+                .expect("encode")
+                .is_some()
+            {
+                encoded += 1;
+            }
+        }
+        assert_eq!(encoded, 90, "the screen profile dropped a picture");
+    }
+
+    /// 720p is the cutoff: at or below it the thorough search still clears real
+    /// time, above it the real-time one is kept.
+    #[test]
+    fn the_screen_search_effort_tracks_the_tier() {
+        assert!(matches!(screen_complexity(1280, 720), Complexity::High));
+        assert!(matches!(screen_complexity(854, 480), Complexity::High));
+        assert!(matches!(screen_complexity(1920, 1080), Complexity::Medium));
+        assert!(matches!(screen_complexity(1280, 722), Complexity::Medium));
     }
 
     #[test]
