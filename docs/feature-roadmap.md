@@ -128,6 +128,17 @@ Reactions, a Waiting room, and Request to unmute (the host asks a participant to
 unmute). These fill §2's inert menu with real controls. Screen sharing is
 sequenced first and held to a crisp-text + smooth-motion bar.
 
+**Screen-sharing progress (2026-11-28).** The **server side is built**: the
+control plane (single presenter + policy, HTTP and WebSocket fan-out) and the
+media plane's server half (a dedicated OpenH264 screen profile, SFU routing of a
+`Screen`-tagged m-line, an RTP gate that admits only the presenter's screen, and a
+measured crisp-text receipt —
+[`perf/raw/track2a1-screen-codec-2026-11-28.txt`](perf/raw/track2a1-screen-codec-2026-11-28.txt)).
+**Not built:** display capture in either client (`getDisplayMedia` / WGC-DXGI), the
+client's second encoded track, and the Stage UI. Until capture lands, no screen is
+produced end to end; see
+[`status-ledger.md`](status-ledger.md#screen-share--the-control-plane-and-the-server-media-plane-2026-11-28).
+
 ### Track 3 — Advanced meeting features
 
 Meeting recording + video management (channels, 25 unique viewers, MP4 download),

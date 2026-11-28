@@ -209,10 +209,11 @@ pub struct OfferBody {
     /// The shipped clients send one `Camera` per participant (a subscriber one
     /// per wanted participant), so an absent or empty list means the same as a
     /// camera-only list: the shape that predates screen share. A screen share
-    /// will add a second, `Screen`-tagged m-line; carrying the tag on the wire
-    /// now lets the media plane bind it to a Stage rather than guess a mid.
-    /// The SFU does not read this yet — it is plumbed through the offer body
-    /// for the media-plane change that consumes it.
+    /// adds a second, `Screen`-tagged m-line, and the SFU reads this list to
+    /// bind it: a subscriber must offer either one `Camera` per participant or
+    /// a `Camera` then a `Screen` per participant (a whole number of
+    /// `[Camera, Screen]` pairs), and any other shape is refused rather than
+    /// allowed to bind a stream to the wrong tile.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub video_kinds: Vec<VideoKind>,
 }

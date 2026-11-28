@@ -521,3 +521,29 @@ roster assertions (`mic_muted` / `host_muted`) are unchanged.
 |---|---|
 | `native-consent-probe-2026-11-28.txt` | Two literal `-Native` runs on `2f3353c` + the fix: the tone test (its `getStats` energy/packets grow while its `waveform` probe reads `RMS 0.0000`), and the consent re-run (**2 passed**, allow + strict). States plainly what is **not** claimed: no acoustic result (packets, not PCM), and the committed `2f3353c` gate is red only at `e2e-native`. |
 
+## Track 2A-1 screen-share codec (2026-11-28): `track2a1-screen-codec-2026-11-28.txt`
+
+The screen-share encoder against the client's own decoder, on the content a camera
+profile is worst at: razor-sharp near-black glyphs on a light grid, scrolled a few
+rows a frame. `crates/zoom-client-media/examples/screen_codec_bench.rs` encodes both
+screen tiers with `OpenH264Encoder::screen_encoder` (Cisco OpenH264,
+`ScreenContentRealTime` + `Complexity::Medium` + scene-cut detection on) and decodes
+every access unit with `decode::OpenH264`; the receipt is a fresh `--release` run.
+It is a probe, not a gate: the deterministic assertions live in
+`tests/screen_codec.rs` (3 tests), this file is the measured numbers.
+
+| File | What it is |
+|---|---|
+| `track2a1-screen-codec-2026-11-28.txt` | Tier numbers on this WSL2 host (x86_64, 16 threads): **1080p** 1920×1080 @3 Mbps / 24 fps — **118/180** frames encoded (62 rate-skipped), **PSNR-Y 32.14 dB**, encode **20.2 ms/frame avg / 38.4 ms p95**, decode 2.8 / 3.8 ms, **27.1 fps wall**, **2386 kbps** achieved; **720p** 1280×720 @1.75 Mbps — 130/180 encoded, **32.37 dB**, encode **8.6 / 16.5 ms**, decode 1.1 / 1.5 ms, **69.5 fps wall**, 999 kbps. `dims_preserved: true` on both (no stride/chroma shear), the opening frame is an IDR, and a forced mid-run keyframe recovered as an IDR at frame 90. The 1080p encode is the cost: ~20 ms/frame against a 41.7 ms (24 fps) budget, so one screen layer fits inside a 24 fps budget with room; a second layer would roughly double this and is **not expected** to fit (a cost-model inference, not measured — only one layer per tier was run). **Not measured:** any capture path (none exists yet) and any subjective sharpness — PSNR on synthetic text is a proxy, not the operator's eye. |
+
+## Track 2A-1b gate (2026-11-28): `track2a1-gate-2026-11-28.txt`
+
+The literal verification output the ledger's screen-share section cites, so its
+`rc`/count figures have a receipt path. Same working tree as the screen-share
+media plane (encoders + SFU routing/gate), on top of the control-plane commit
+`5643cdf`. Host: WSL2 (Linux, `rustc 1.100.0`).
+
+| File | What it is |
+|---|---|
+| `track2a1-gate-2026-11-28.txt` | `cargo fmt --all -- --check` → `fmt_rc=0`; `cargo clippy --workspace --all-targets -- -D warnings` → `clippy_rc=0`; `cargo test --workspace` → `test_rc=0` and **627 passed / 0 failed** in **both** `ZR_AUTH_MODE=anonymous` and `accounts`; plus the Windows MSVC-target clippy (`+1.100.0-x86_64-pc-windows-msvc --target x86_64-pc-windows-msvc --workspace --all-targets -- -D warnings` under `vcvars64`) → `msvc_clippy_rc=0`. |
+

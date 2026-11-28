@@ -743,7 +743,9 @@ async fn remove_member(
                 }
             ) {
                 // `remove` cleared the slot; tell the Stage the same way a
-                // self-stop would.
+                // self-stop would, and revoke the removed presenter's screen
+                // authorization at the media plane.
+                app.media.set_screen_sharing(&body.participant_id, false);
                 app.hub
                     .broadcast_all(&room_id, ServerMsg::PresenterChanged { presenter_id: None });
             }
@@ -869,6 +871,10 @@ async fn start_share(
             ..
         }) => {
             let presenter_id = participant.as_str().to_string();
+            // Authorize the presenter's screen at the media plane: from here,
+            // their screen RTP may leave the SFU. Idempotent, so a retry by the
+            // presenter already holding the slot re-asserts the same grant.
+            app.media.set_screen_sharing(&presenter_id, true);
             // Only a real transition is news, and the service decides that
             // under its own lock: a presenter retrying their own start keeps
             // the slot without a second, identical stage-change frame.
@@ -902,6 +908,9 @@ async fn stop_share(
     let _order = app.stage_order.lock().unwrap();
     match app.rooms.stop_share(&room_id, &token, &target) {
         Ok(_) => {
+            // Revoke the stopped presenter's screen authorization at the media
+            // plane: no further screen frames leave the SFU for this label.
+            app.media.set_screen_sharing(&body.participant_id, false);
             app.hub
                 .broadcast_all(&room_id, ServerMsg::PresenterChanged { presenter_id: None });
             Json(serde_json::json!({ "stopped": body.participant_id })).into_response()
@@ -959,12 +968,27 @@ async fn offer(
     let Ok(offer) = serde_json::from_value::<zoom_media::sfu::SdpOffer>(body.sdp.clone()) else {
         return json_error(StatusCode::BAD_REQUEST, "unparseable SDP offer");
     };
+    // The offer's `m=video` kinds, mapped to the media plane's own copy at this
+    // seam (the SFU does not depend on the wire crate). Empty when the client
+    // sent none, which the SFU reads as the camera-only shape.
+    let video_kinds: Vec<zoom_media::VideoKind> = body
+        .video_kinds
+        .iter()
+        .map(|k| match k {
+            zoom_proto::api::VideoKind::Camera => zoom_media::VideoKind::Camera,
+            zoom_proto::api::VideoKind::Screen => zoom_media::VideoKind::Screen,
+        })
+        .collect();
     let label = me.as_str().to_string();
     // str0m serialises SdpAnswer as {type:"answer", sdp} — a valid
     // RTCSessionDescriptionInit, so the browser passes it straight into
     // setRemoteDescription. No wrapper around it.
     match body.kind.as_str() {
-        "pub" => match app.media.accept(offer, MediaRole::Pub, label, vec![]).await {
+        "pub" => match app
+            .media
+            .accept_kinds(offer, MediaRole::Pub, label, vec![], video_kinds)
+            .await
+        {
             Ok(answer) => Json(answer).into_response(),
             Err(e) => json_error(StatusCode::BAD_REQUEST, e),
         },
@@ -1004,17 +1028,24 @@ async fn offer(
                 }
             };
             let expect = wanted.len();
-            if video != expect || (audio != 0 && audio != expect) {
+            // One video m-line per participant (camera only) or two (camera then
+            // screen). The SFU refuses any other shape and checks the tags; this
+            // is the cheap count in front of it.
+            if (video != expect && video != 2 * expect) || (audio != 0 && audio != expect) {
                 return json_error(
                     StatusCode::BAD_REQUEST,
                     format!(
-                        "an offer for {} participants carries {video} video and {audio} audio \
-                         m-lines; expected {expect} video and 0 or {expect} audio",
-                        expect
+                        "an offer for {expect} participants carries {video} video and {audio} audio \
+                         m-lines; expected {expect} or {} video and 0 or {expect} audio",
+                        2 * expect
                     ),
                 );
             }
-            match app.media.accept(offer, MediaRole::Sub, label, wanted).await {
+            match app
+                .media
+                .accept_kinds(offer, MediaRole::Sub, label, wanted, video_kinds)
+                .await
+            {
                 Ok(answer) => Json(answer).into_response(),
                 Err(e) => json_error(StatusCode::BAD_REQUEST, e),
             }
