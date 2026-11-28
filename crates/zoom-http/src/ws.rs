@@ -265,6 +265,10 @@ async fn member_loop(
                 ..
             }
         ) {
+            // The leaver held the Stage: revoke their screen authorization at
+            // the media plane, then let every remaining client tear the Stage
+            // down on the cleared presenter.
+            app.media.set_screen_sharing(me_id.as_str(), false);
             app.hub.broadcast(
                 &room_id,
                 None,

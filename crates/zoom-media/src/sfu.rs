@@ -78,6 +78,17 @@ pub enum Role {
     Sub,
 }
 
+/// Which content a publisher's video m-line carries: the camera or the screen.
+///
+/// A local copy of `zoom_proto::api::VideoKind`: `zoom-media` does not depend on
+/// the wire crate (ADR-0023's layering test enforces it), so `zoom-http` maps
+/// between the two at the seam where both are in scope.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize)]
+pub enum VideoKind {
+    Camera,
+    Screen,
+}
+
 #[derive(Clone, Debug)]
 pub struct Config {
     pub ice_lite: bool,
@@ -113,6 +124,10 @@ pub struct Config {
     pub low_bps: u64,
     pub high_bps: u64,
     pub audio_bps: u64,
+    /// Screen-share egress budget in bit/s, for reporting and sizing only. A
+    /// screen share is a single stream with no layer policy, so `apply_policy`
+    /// (camera-only) never enforces it.
+    pub screen_bps: u64,
     /// Malformed access units one session may send inside
     /// `parse_error_window` before it is disconnected. 0 = unlimited (the
     /// parser still drops each frame; only the budget is off). A hostile or
@@ -151,6 +166,7 @@ impl Default for Config {
             low_bps: 250_000,
             high_bps: 700_000,
             audio_bps: 32_000,
+            screen_bps: 3_000_000,
             // 120/min is two bad access units a second sustained: far above
             // any real encoder's error rate, far below what it takes to keep a
             // core busy parsing garbage.
@@ -177,8 +193,9 @@ const SWEEP_PASSES: usize = 4;
 struct Sweep {
     /// Publisher access units to fan out, one entry per access unit.
     inbox: Vec<(u64, MediaData)>,
-    /// Subscriber keyframe requests to relay upstream.
-    kf_relay: Vec<(u64, Rid)>,
+    /// Subscriber keyframe requests to relay upstream: the publisher, which of
+    /// its streams (camera with a rid, or screen with none).
+    kf_relay: Vec<(u64, VideoKind, Option<Rid>)>,
     dg_out: u64,
     b_out: u64,
     drops: u64,
@@ -269,26 +286,44 @@ impl Bucket {
 pub struct Route {
     pub pub_label: String,
     pub pub_id: u64,
-    pub video_mid: Mid,
+    /// The subscriber's m-line for this publisher's camera stream.
+    pub camera_mid: Mid,
+    /// The subscriber's m-line for this publisher's screen stream, when the
+    /// offer carried one (screen-share shape). `None` in the camera-only shape
+    /// that predates screen share.
+    pub screen_mid: Option<Mid>,
     pub audio_mid: Option<Mid>,
     pub layer: Layer,
     /// Set when the layer changed: nothing is forwarded until a keyframe on the
     /// new layer arrives, otherwise the receiver decodes garbage.
     pub waiting_kf: bool,
+    /// The screen counterpart of `waiting_kf`. A screen share is a single
+    /// stream, so it has no layer, but it still gates on its first keyframe.
+    pub screen_waiting_kf: bool,
     /// A layer chosen by hand (host action / drill) instead of by the ranker.
     /// Pinned routes are skipped by `apply_policy` until the session ends: a
     /// quality choice that a 5 s tick silently reverses is not a choice.
     pub pinned: bool,
-    /// Last time this route relayed a receiver's keyframe request upstream
-    /// (throttle: a frozen decoder sends PLIs in a burst, the encoder must not).
+    /// Last time this route relayed a receiver's camera keyframe request
+    /// upstream (throttle: a frozen decoder sends PLIs in a burst, the encoder
+    /// must not).
     pub last_pli_at: Option<Instant>,
+    /// The screen counterpart of `last_pli_at`, kept on its own clock so a
+    /// camera PLI and a screen PLI cannot suppress each other — the same split
+    /// `kf_requested_at`/`screen_kf_requested_at` makes for retries.
+    pub screen_last_pli_at: Option<Instant>,
     /// When the keyframe request for a pending layer switch was last issued.
     /// `None` while `waiting_kf` means "due now". Requests are retried until a
     /// keyframe actually arrives: one lost or too-early PLI must not strand the
     /// receiver, because `waiting_kf` gates the route and nothing is forwarded.
     pub kf_requested_at: Option<Instant>,
+    /// The screen counterpart of `kf_requested_at`, kept separate so a camera
+    /// retry cadence cannot suppress the screen's.
+    pub screen_kf_requested_at: Option<Instant>,
     pub sent_frames: u64,
     pub sent_bytes: u64,
+    /// Of `sent_frames`, the ones that carried the screen stream.
+    pub screen_sent_frames: u64,
     pub recv_frames: u64,
     pub recv_bytes: u64,
     pub recv_gaps: u64,
@@ -297,19 +332,24 @@ pub struct Route {
 }
 
 impl Route {
-    fn new(pub_label: String, pub_id: u64, video_mid: Mid) -> Self {
+    fn new(pub_label: String, pub_id: u64, camera_mid: Mid) -> Self {
         Self {
             pub_label,
             pub_id,
-            video_mid,
+            camera_mid,
+            screen_mid: None,
             audio_mid: None,
             layer: Layer::Low,
             waiting_kf: true,
+            screen_waiting_kf: true,
             pinned: false,
             last_pli_at: None,
+            screen_last_pli_at: None,
             kf_requested_at: None,
+            screen_kf_requested_at: None,
             sent_frames: 0,
             sent_bytes: 0,
+            screen_sent_frames: 0,
             recv_frames: 0,
             recv_bytes: 0,
             recv_gaps: 0,
@@ -420,14 +460,22 @@ pub struct Client {
     pub connected: bool,
 
     // Publisher side.
-    pub pub_video: Option<Mid>,
+    pub pub_camera: Option<Mid>,
+    /// The screen m-line a publisher writes on, when it offered one (the
+    /// camera-then-screen shape). `None` for a camera-only publisher.
+    pub pub_screen: Option<Mid>,
     pub pub_audio: Option<Mid>,
     pub pub_frames_in: u64,
     pub pub_bytes_in: u64,
     pub pub_gaps_in: u64,
     pub pub_video_frames: u64,
+    /// Of `pub_video_frames`, the ones on the screen m-line.
+    pub pub_screen_frames: u64,
     pub pub_audio_frames: u64,
     pub pub_unmatched_frames: u64,
+    /// Which kind each of this publisher's video m-lines carries, bound from the
+    /// offer's `video_kinds` at accept time (Camera when the list is absent).
+    pub pub_kinds: HashMap<Mid, VideoKind>,
 
     // Subscriber side.
     /// One route per publisher this subscriber asked for, built at accept time
@@ -473,7 +521,7 @@ impl Client {
     fn route_by_mid(&mut self, mid: Mid) -> Option<&mut Route> {
         self.routes
             .iter_mut()
-            .find(|r| r.video_mid == mid || r.audio_mid == Some(mid))
+            .find(|r| r.camera_mid == mid || r.screen_mid == Some(mid) || r.audio_mid == Some(mid))
     }
 }
 
@@ -529,6 +577,8 @@ pub struct PubStat {
     pub connected: bool,
     pub frames_in: u64,
     pub video_frames: u64,
+    /// Of `video_frames`, the ones on the publisher's screen m-line.
+    pub screen_frames: u64,
     pub audio_frames: u64,
     pub unmatched_frames: u64,
     pub bytes_in: u64,
@@ -570,6 +620,8 @@ pub struct Skip {
     pub no_pt: u64,
     pub write_err: u64,
     pub audio_no_mid: u64,
+    /// Screen frames skipped because the route had no screen m-line.
+    pub screen_no_mid: u64,
 }
 
 #[derive(Serialize, Clone, Default)]
@@ -614,12 +666,17 @@ pub struct Stats {
     /// Audio access units from a host-muted publisher, dropped by the SFU
     /// itself (the client's cooperation is not required).
     pub muted_audio_drops: u64,
+    /// Screen access units dropped because the publisher was not the room's
+    /// authorized presenter. Nobody is authorized by default.
+    pub screen_gated_drops: u64,
     pub policy_ticks: u64,
     pub switches_total: u64,
     pub degrade_transitions: u64,
     pub degraded_now: usize,
     /// Configured per-subscriber budget (0 = policy driven by `top_h`).
     pub budget_kbps: u64,
+    /// Configured screen-share egress budget, reporting only.
+    pub screen_kbps: u64,
     /// Subscribers whose mandatory layers alone exceed the configured budget.
     pub subs_over_budget: usize,
     /// Media-thread loop instrumentation.
@@ -740,6 +797,11 @@ pub struct Sfu {
     /// the mute message.
     audio_gated: HashSet<String>,
     muted_audio_drops: u64,
+    /// Publisher labels authorized to have their screen RTP leave the SFU. The
+    /// room's current presenter is the only member ever added; nobody is
+    /// authorized by default.
+    screen_allowed: HashSet<String>,
+    screen_gated_drops: u64,
 }
 
 impl Sfu {
@@ -793,6 +855,8 @@ impl Sfu {
             dirty_map: true,
             audio_gated: HashSet::new(),
             muted_audio_drops: 0,
+            screen_allowed: HashSet::new(),
+            screen_gated_drops: 0,
         }
     }
 
@@ -842,6 +906,9 @@ impl Sfu {
         cfg.build()
     }
 
+    /// A camera-only accept: the shape every caller used before screen share.
+    /// The general exchange is [`Self::accept_offer_kinds`], which this passes
+    /// an empty `video_kinds` to.
     pub fn accept_offer(
         &mut self,
         offer: SdpOffer,
@@ -849,32 +916,96 @@ impl Sfu {
         label: String,
         wanted: Vec<String>,
     ) -> Result<(u64, SdpAnswer), String> {
+        self.accept_offer_kinds(offer, role, label, wanted, &[])
+    }
+
+    pub fn accept_offer_kinds(
+        &mut self,
+        offer: SdpOffer,
+        role: Role,
+        label: String,
+        wanted: Vec<String>,
+        video_kinds: &[VideoKind],
+    ) -> Result<(u64, SdpAnswer), String> {
         // A subscriber's routes are bound from its offer's own m-line order, so
-        // the offer and the wanted list have to agree. The answer carries one
-        // video m-line per wanted participant, matched to that list
-        // positionally: a trimmed list or one m-line more than there is an
-        // entry for would put a later participant's stream on the wrong slot.
-        // Refusing is the only outcome that cannot do that. `zoom-http` checks
-        // the same count before it gets here; the check lives here too, where
-        // the routes are actually built, so no other caller can bypass it.
-        // The parser bounds and validates every accepted offer, either role;
-        // only a subscriber's mids are used (a publisher's single video and
-        // audio m-lines are matched by kind in its `MediaAdded` events).
+        // the offer and the wanted list have to agree. The answer carries the
+        // offer's video m-lines matched to that list positionally: a trimmed
+        // list or one m-line more than there is an entry for would put a later
+        // participant's stream on the wrong slot. Refusing is the only outcome
+        // that cannot do that. `zoom-http` checks the same count before it gets
+        // here; the check lives here too, where the routes are actually built,
+        // so no other caller can bypass it.
+        //
+        // The parser bounds and validates every accepted offer, either role.
+        // The shape of a subscriber's routes comes from `video_kinds`, in the
+        // offer's own order:
+        //   * absent/empty -> one camera m-line per wanted participant, the
+        //     shape that predates screen share;
+        //   * [Camera; n]  -> the same camera-only shape, tagged explicitly;
+        //   * [Camera, Screen] repeated n times -> two m-lines per participant,
+        //     the k-th participant's camera at 2k and screen at 2k+1;
+        //   * anything else -> refused, because a wrong shape would bind a
+        //     stream to the wrong participant's tile.
+        // A publisher's tags are matched to its own video m-lines by kind.
         let (offer_video, offer_audio) = offer_mids(&offer.to_sdp_string())?;
-        if role == Role::Sub
-            && (offer_video.len() != wanted.len()
-                || (!offer_audio.is_empty() && offer_audio.len() != wanted.len()))
-        {
-            return Err(format!(
-                "a subscriber offer for {} participants carries {} video and {} audio \
-                 m-lines; the answer is matched to the list positionally, so it needs \
-                 exactly {} video and 0 or {} audio",
-                wanted.len(),
-                offer_video.len(),
-                offer_audio.len(),
-                wanted.len(),
-                wanted.len()
-            ));
+        let mut screen_shape = false;
+        if role == Role::Sub {
+            if video_kinds.is_empty() {
+                if offer_video.len() != wanted.len()
+                    || (!offer_audio.is_empty() && offer_audio.len() != wanted.len())
+                {
+                    return Err(format!(
+                        "a subscriber offer for {} participants carries {} video and {} audio \
+                         m-lines; the answer is matched to the list positionally, so it needs \
+                         exactly {} video and 0 or {} audio",
+                        wanted.len(),
+                        offer_video.len(),
+                        offer_audio.len(),
+                        wanted.len(),
+                        wanted.len()
+                    ));
+                }
+            } else {
+                if video_kinds.len() != offer_video.len() {
+                    return Err(format!(
+                        "a subscriber offer carries {} video m-lines but {} video_kinds tags; \
+                         they must agree, one tag per m-line",
+                        offer_video.len(),
+                        video_kinds.len()
+                    ));
+                }
+                let camera_only = video_kinds.iter().all(|k| *k == VideoKind::Camera);
+                let camera_screen = video_kinds.len() >= 2
+                    && video_kinds.len().is_multiple_of(2)
+                    && video_kinds
+                        .chunks(2)
+                        .all(|c| c[0] == VideoKind::Camera && c[1] == VideoKind::Screen);
+                if camera_only && offer_video.len() == wanted.len() {
+                    // The camera-only shape, tagged explicitly.
+                } else if camera_screen && offer_video.len() == 2 * wanted.len() {
+                    screen_shape = true;
+                } else {
+                    return Err(format!(
+                        "a subscriber offer with {} video m-lines and {} video_kinds tags is \
+                         not a supported shape for {} participants: it must be one Camera per \
+                         participant ({} m-lines) or a Camera then Screen per participant \
+                         ({} m-lines)",
+                        offer_video.len(),
+                        video_kinds.len(),
+                        wanted.len(),
+                        wanted.len(),
+                        2 * wanted.len()
+                    ));
+                }
+                if !offer_audio.is_empty() && offer_audio.len() != wanted.len() {
+                    return Err(format!(
+                        "a subscriber offer carries {} audio m-lines; expected 0 or {} (one \
+                         per participant)",
+                        offer_audio.len(),
+                        wanted.len()
+                    ));
+                }
+            }
         }
 
         let mut rtc = self.build_rtc(role);
@@ -888,27 +1019,48 @@ impl Sfu {
             .accept_offer(offer)
             .map_err(|e| format!("accept_offer: {e:?}"))?;
 
-        // One route per wanted publisher: its video mid is the k-th video
-        // m-line of the offer, its audio mid the k-th audio m-line when the
-        // subscriber offered any. `pub_id` is resolved by label, so a publisher
-        // that has not joined yet sits at 0 until `refresh_pub_ids` fills it in
-        // (the same sentinel a label with no session has always used).
+        // One route per wanted publisher. In the camera-only shape the k-th
+        // video m-line is the route's camera mid; in the screen shape the k-th
+        // participant's camera is at 2k and its screen at 2k+1. The audio mid is
+        // the k-th audio m-line when the subscriber offered any. `pub_id` is
+        // resolved by label, so a publisher that has not joined yet sits at 0
+        // until `refresh_pub_ids` fills it in (the same sentinel a label with no
+        // session has always used).
         let routes = if role == Role::Sub {
             wanted
                 .iter()
                 .enumerate()
                 .map(|(k, lbl)| {
+                    let (camera_mid, screen_mid) = if screen_shape {
+                        (offer_video[2 * k], Some(offer_video[2 * k + 1]))
+                    } else {
+                        (offer_video[k], None)
+                    };
                     let mut r = Route::new(
                         lbl.clone(),
                         self.pub_ids.get(lbl).copied().unwrap_or(0),
-                        offer_video[k],
+                        camera_mid,
                     );
+                    r.screen_mid = screen_mid;
                     r.audio_mid = offer_audio.get(k).copied();
                     r
                 })
                 .collect()
         } else {
             Vec::new()
+        };
+
+        // A publisher's video m-lines carry their kind from the offer's tags, in
+        // the offer's own order; an absent or shorter list is camera-only, the
+        // shape that predates screen share.
+        let pub_kinds: HashMap<Mid, VideoKind> = if role == Role::Pub {
+            offer_video
+                .iter()
+                .enumerate()
+                .map(|(i, m)| (*m, video_kinds.get(i).copied().unwrap_or(VideoKind::Camera)))
+                .collect()
+        } else {
+            HashMap::new()
         };
 
         self.next_id += 1;
@@ -919,14 +1071,17 @@ impl Sfu {
             role,
             rtc,
             connected: false,
-            pub_video: None,
+            pub_camera: None,
+            pub_screen: None,
             pub_audio: None,
             pub_frames_in: 0,
             pub_bytes_in: 0,
             pub_gaps_in: 0,
             pub_video_frames: 0,
+            pub_screen_frames: 0,
             pub_audio_frames: 0,
             pub_unmatched_frames: 0,
+            pub_kinds,
             routes,
             bwe_bps: 0,
             bwe_events: 0,
@@ -994,6 +1149,20 @@ impl Sfu {
         tracing::info!(label = %label, %muted, "audio gate");
     }
 
+    /// Authorize (or revoke) forwarding of publisher `label`'s screen video.
+    /// Screen RTP is dropped on the media thread unless its publisher's label is
+    /// in `screen_allowed`, so a publisher that is not the room's presenter
+    /// cannot have screen frames leave the SFU even if it keeps sending them.
+    /// Nobody is authorized by default; the room adds exactly the presenter.
+    pub fn set_screen_allowed(&mut self, label: &str, sharing: bool) {
+        if sharing {
+            self.screen_allowed.insert(label.to_string());
+        } else {
+            self.screen_allowed.remove(label);
+        }
+        tracing::info!(label = %label, %sharing, "screen gate");
+    }
+
     /// Force the layer of every route of one subscriber (by label) and pin it:
     /// the controlled version of what `apply_policy` does on a rank tick, used
     /// by the browser gate to switch a real Chrome encoder mid-stream and by a
@@ -1004,7 +1173,7 @@ impl Sfu {
     /// for a keyframe on the new rid, and count both.
     pub fn force_layer(&mut self, sub_label: &str, want: Layer) -> Result<usize, String> {
         self.refresh_pub_ids();
-        let mut jobs: Vec<(u64, Rid)> = Vec::new();
+        let mut jobs: Vec<(u64, VideoKind, Option<Rid>)> = Vec::new();
         let mut changed = 0usize;
         for c in self.clients.iter_mut() {
             if c.role != Role::Sub || c.label != sub_label {
@@ -1023,7 +1192,7 @@ impl Sfu {
                     r.kf_requested_at = None;
                     r.switches += 1;
                     self.switches_total += 1;
-                    jobs.push((r.pub_id, want.rid()));
+                    jobs.push((r.pub_id, VideoKind::Camera, Some(want.rid())));
                 }
             }
         }
@@ -1033,27 +1202,33 @@ impl Sfu {
                 want.name()
             ));
         }
-        for (pub_id, rid) in jobs {
-            self.pli(pub_id, rid);
+        for (pub_id, kind, rid) in jobs {
+            self.pli(pub_id, kind, rid);
         }
         Ok(changed)
     }
 
-    /// Ask one publisher for a fresh keyframe on one layer (a PLI). The
-    /// request is queued inside the session; it only leaves on the next poll.
-    fn pli(&mut self, pub_id: u64, rid: Rid) {
+    /// Ask one publisher for a fresh keyframe on one of its own streams (a PLI).
+    /// `kind` selects the publisher's camera or screen m-line — the receiver's
+    /// m-line for that stream is a different mid, so the request has to name the
+    /// publisher's own; `rid` names the camera layer it is forwarding and is
+    /// `None` for the screen (a single stream has no rid). The request is queued
+    /// inside the session; it only leaves on the next poll.
+    fn pli(&mut self, pub_id: u64, kind: VideoKind, rid: Option<Rid>) {
         let Some(pi) = self.clients.iter().position(|c| c.id == pub_id) else {
             return;
         };
-        let Some(mid) = self.clients[pi].pub_video else {
+        let mid = match kind {
+            VideoKind::Camera => self.clients[pi].pub_camera,
+            VideoKind::Screen => self.clients[pi].pub_screen,
+        };
+        let Some(mid) = mid else {
             return;
         };
         let Some(mut w) = self.clients[pi].rtc.writer(mid) else {
             return;
         };
-        if w.request_keyframe(Some(rid), KeyframeRequestKind::Pli)
-            .is_ok()
-        {
+        if w.request_keyframe(rid, KeyframeRequestKind::Pli).is_ok() {
             self.keyframe_requests += 1;
             self.clients[pi].dirty = true;
         }
@@ -1063,27 +1238,46 @@ impl Sfu {
     /// switch. A PLI can be lost, or reach the encoder before that rid is ready
     /// to produce one; because `waiting_kf` gates forwarding, an unanswered
     /// request is a permanent stall with the receiver still receiving nothing.
-    /// Retried at most every 300 ms per route.
+    /// Retried at most every 300 ms per stream. A route waiting on its screen's
+    /// first keyframe is retried the same way, on the publisher's screen stream,
+    /// from its own cadence so a camera retry cannot suppress it — but only
+    /// while that publisher may actually forward screen. A gated publisher's
+    /// screen never leaves the SFU, so nothing can clear `screen_waiting_kf` and
+    /// an ungated retry would ask it for a keyframe every 300 ms forever, one
+    /// PLI per subscriber route. The flag stays set, so the first keyframe is
+    /// still demanded the moment the gate opens.
     fn retry_keyframes(&mut self, now: Instant) {
-        let mut jobs: Vec<(u64, Rid)> = Vec::new();
+        let mut jobs: Vec<(u64, VideoKind, Option<Rid>)> = Vec::new();
         for c in self.clients.iter_mut().filter(|c| c.role == Role::Sub) {
             for r in c.routes.iter_mut() {
-                if !r.waiting_kf {
-                    continue;
+                if r.waiting_kf {
+                    let due = match r.kf_requested_at {
+                        None => true,
+                        Some(t) => now.saturating_duration_since(t) >= Duration::from_millis(300),
+                    };
+                    if due {
+                        r.kf_requested_at = Some(now);
+                        jobs.push((r.pub_id, VideoKind::Camera, Some(r.layer.rid())));
+                    }
                 }
-                let due = match r.kf_requested_at {
-                    None => true,
-                    Some(t) => now.saturating_duration_since(t) >= Duration::from_millis(300),
-                };
-                if due {
-                    r.kf_requested_at = Some(now);
-                    jobs.push((r.pub_id, r.layer.rid()));
+                if r.screen_waiting_kf
+                    && r.screen_mid.is_some()
+                    && self.screen_allowed.contains(&r.pub_label)
+                {
+                    let due = match r.screen_kf_requested_at {
+                        None => true,
+                        Some(t) => now.saturating_duration_since(t) >= Duration::from_millis(300),
+                    };
+                    if due {
+                        r.screen_kf_requested_at = Some(now);
+                        jobs.push((r.pub_id, VideoKind::Screen, None));
+                    }
                 }
             }
         }
-        for (pub_id, rid) in jobs {
+        for (pub_id, kind, rid) in jobs {
             if pub_id != 0 {
-                self.pli(pub_id, rid);
+                self.pli(pub_id, kind, rid);
             }
         }
     }
@@ -1233,8 +1427,9 @@ impl Sfu {
         let mut deadline = now + Duration::from_millis(5);
         let mut inbox: Vec<(u64, MediaData)> = Vec::new();
         // Keyframe requests received from subscribers, relayed to the right
-        // publisher after the client loop (self.pli needs &mut self).
-        let mut kf_relay: Vec<(u64, Rid)> = Vec::new();
+        // publisher after the client loop (self.pli needs &mut self): the
+        // publisher id, which of its streams, and the camera rid (or `None`).
+        let mut kf_relay: Vec<(u64, VideoKind, Option<Rid>)> = Vec::new();
         let sock = self.socket.clone();
         let cap_bps = self.cfg.cap_bps;
         let cfg = &self.cfg;
@@ -1322,7 +1517,16 @@ impl Sfu {
                                 // longer consulted for routing.
                                 if c.role == Role::Pub {
                                     if m.kind.is_video() {
-                                        c.pub_video = Some(m.mid);
+                                        let kind = c
+                                            .pub_kinds
+                                            .get(&m.mid)
+                                            .copied()
+                                            .unwrap_or(VideoKind::Camera);
+                                        if kind == VideoKind::Camera {
+                                            c.pub_camera = Some(m.mid);
+                                        } else {
+                                            c.pub_screen = Some(m.mid);
+                                        }
                                     } else {
                                         c.pub_audio = Some(m.mid);
                                     }
@@ -1340,8 +1544,11 @@ impl Sfu {
                                     if !d.contiguous {
                                         c.pub_gaps_in += 1;
                                     }
-                                    if c.pub_video == Some(d.mid) {
+                                    if c.pub_camera == Some(d.mid) {
                                         c.pub_video_frames += 1;
+                                    } else if c.pub_screen == Some(d.mid) {
+                                        c.pub_video_frames += 1;
+                                        c.pub_screen_frames += 1;
                                     } else if c.pub_audio == Some(d.mid) {
                                         c.pub_audio_frames += 1;
                                     } else {
@@ -1351,8 +1558,9 @@ impl Sfu {
                                     c.pub_bytes_in += d.data.len() as u64;
                                     inbox.push((c.id, d));
                                 } else if let Some(r) = c.route_by_mid(d.mid) {
-                                    // What the receiver actually got.
-                                    if d.mid == r.video_mid {
+                                    // What the receiver actually got: camera or
+                                    // screen, on the mid this route bound it to.
+                                    if d.mid == r.camera_mid || r.screen_mid == Some(d.mid) {
                                         if !d.contiguous {
                                             r.recv_gaps += 1;
                                         }
@@ -1379,22 +1587,41 @@ impl Sfu {
                                 // (packet loss, or a layer switch whose
                                 // keyframe it could not use) asks for a
                                 // keyframe. Answer from the publisher that can
-                                // produce one, on the rid this route is
-                                // forwarding. Throttled per route: a burst of
-                                // PLIs from one frozen decoder must not become
-                                // a burst at the encoder.
+                                // produce one, on the publisher's own stream for
+                                // this kind: the camera rid, or the screen.
+                                // Throttled per route: a burst of PLIs from one
+                                // frozen decoder must not become a burst at the
+                                // encoder.
                                 if c.role == Role::Sub
                                     && let Some(r) = c.route_by_mid(req.mid)
-                                    && r.video_mid == req.mid
                                 {
-                                    let recent = matches!(
-                                        r.last_pli_at,
-                                        Some(t) if now.saturating_duration_since(t)
-                                            < Duration::from_millis(250)
-                                    );
-                                    if !recent {
-                                        r.last_pli_at = Some(now);
-                                        kf_relay.push((r.pub_id, r.layer.rid()));
+                                    let is_camera = req.mid == r.camera_mid;
+                                    let is_screen = r.screen_mid == Some(req.mid);
+                                    if is_camera || is_screen {
+                                        // Camera and screen throttle on separate
+                                        // clocks: a camera PLI must not swallow
+                                        // the screen's, or a receiver that lost
+                                        // both references in one loss burst gets
+                                        // only one relayed.
+                                        let last = if is_camera {
+                                            &mut r.last_pli_at
+                                        } else {
+                                            &mut r.screen_last_pli_at
+                                        };
+                                        let recent = matches!(
+                                            *last,
+                                            Some(t) if now.saturating_duration_since(t)
+                                                < Duration::from_millis(250)
+                                        );
+                                        if !recent {
+                                            *last = Some(now);
+                                            let (kind, rid) = if is_camera {
+                                                (VideoKind::Camera, Some(r.layer.rid()))
+                                            } else {
+                                                (VideoKind::Screen, None)
+                                            };
+                                            kf_relay.push((r.pub_id, kind, rid));
+                                        }
                                     }
                                 }
                             }
@@ -1496,26 +1723,30 @@ impl Sfu {
         for (from, data) in s.inbox.drain(..) {
             self.forward(from, &data);
         }
-        // Subscriber keyframe requests, answered upstream on the rid each
-        // route is currently forwarding (never on a rid nobody asked for).
-        for (pub_id, rid) in s.kf_relay.drain(..) {
+        // Subscriber keyframe requests, answered upstream on the publisher's own
+        // camera or screen stream (never on a receiver mid, and never on a rid
+        // nobody asked for).
+        for (pub_id, kind, rid) in s.kf_relay.drain(..) {
             if pub_id != 0 {
-                self.pli(pub_id, rid);
+                self.pli(pub_id, kind, rid);
                 self.keyframe_relayed += 1;
             }
         }
     }
 
     /// Copy one publisher frame to every subscriber that asked for that
-    /// publisher, if and only if the frame belongs to the layer they chose.
-    /// No transcode: the depayloaded frame is re-payloaded for each receiver.
+    /// publisher: camera frames only if they belong to the layer the receiver
+    /// chose, screen frames whole (a screen share is a single stream with no
+    /// layer). No transcode: the depayloaded frame is re-payloaded for each
+    /// receiver.
     fn forward(&mut self, from: u64, data: &MediaData) {
         let Some(pi) = self.clients.iter().position(|c| c.id == from) else {
             return;
         };
-        let is_video = self.clients[pi].pub_video == Some(data.mid);
+        let is_camera = self.clients[pi].pub_camera == Some(data.mid);
+        let is_screen = self.clients[pi].pub_screen == Some(data.mid);
         let is_audio = self.clients[pi].pub_audio == Some(data.mid);
-        if !is_video && !is_audio {
+        if !is_camera && !is_screen && !is_audio {
             return;
         }
         // Host-mute enforcement: the muted publisher's audio never leaves the
@@ -1525,11 +1756,18 @@ impl Sfu {
             self.muted_audio_drops += 1;
             return;
         }
+        // Screen authorization: only the room's presenter may have screen RTP
+        // leave the SFU. Nobody is authorized by default, so an unauthorized
+        // publisher's screen frames are dropped here, before any write.
+        if is_screen && !self.screen_allowed.contains(&self.clients[pi].label) {
+            self.screen_gated_drops += 1;
+            return;
+        }
         let rid = data.rid;
-        if is_video && rid.is_none() {
+        if is_camera && rid.is_none() {
             self.video_no_rid += 1;
         }
-        let keyframe = is_video && is_keyframe(data);
+        let keyframe = (is_camera || is_screen) && is_keyframe(data);
         let n = self.clients.len();
         let mut writes = 0u64;
         let mut errors = 0u64;
@@ -1546,7 +1784,7 @@ impl Sfu {
                 if r.pub_id != from {
                     continue;
                 }
-                let mid = if is_video {
+                let mid = if is_camera {
                     // Layer selection is downstream: the receiver gets one
                     // stream per subscription, with no RID of its own.
                     match rid.and_then(Layer::of_rid) {
@@ -1568,7 +1806,30 @@ impl Sfu {
                         }
                         r.waiting_kf = false;
                     }
-                    r.video_mid
+                    r.camera_mid
+                } else if is_screen {
+                    // A screen share is a single stream: no rid, no layer
+                    // selection, so `apply_policy`/`force_layer` (camera-only)
+                    // never clamp it, by construction. The artificial cap_bps
+                    // bucket in `sweep` is unchanged and still applies to its
+                    // RTP. It gets its own first-keyframe gate, like the camera.
+                    match r.screen_mid {
+                        Some(m) => {
+                            if r.screen_waiting_kf {
+                                if !keyframe {
+                                    r.stalls += 1;
+                                    self.skips.stalled += 1;
+                                    continue;
+                                }
+                                r.screen_waiting_kf = false;
+                            }
+                            m
+                        }
+                        None => {
+                            self.skips.screen_no_mid += 1;
+                            continue;
+                        }
+                    }
                 } else {
                     match r.audio_mid {
                         Some(m) => m,
@@ -1599,10 +1860,7 @@ impl Sfu {
                     .is_ok()
                 {
                     c.dirty = true;
-                    if is_video {
-                        r.sent_frames += 1;
-                        r.sent_bytes += data.data.len() as u64;
-                    } else {
+                    if is_audio {
                         c.sent_audio += 1;
                         // The audio is transmitted on this subscriber's next
                         // poll turn; that turn's residence is measured there.
@@ -1611,6 +1869,12 @@ impl Sfu {
                             handoff_ns =
                                 Some(now.saturating_duration_since(data.network_time).as_nanos()
                                     as u64);
+                        }
+                    } else {
+                        r.sent_frames += 1;
+                        r.sent_bytes += data.data.len() as u64;
+                        if is_screen {
+                            r.screen_sent_frames += 1;
                         }
                     }
                     writes += 1;
@@ -1667,7 +1931,7 @@ impl Sfu {
             self.cfg.demote_ratio,
             self.cfg.pushing_ratio,
         );
-        let mut jobs: HashSet<(u64, Rid)> = HashSet::new();
+        let mut jobs: HashSet<(u64, VideoKind, Option<Rid>)> = HashSet::new();
         let mut switches = 0u64;
         let mut transitions = 0u64;
         let n = self.clients.len();
@@ -1776,7 +2040,7 @@ impl Sfu {
                     r.kf_requested_at = None;
                     r.switches += 1;
                     switches += 1;
-                    jobs.insert((r.pub_id, want.rid()));
+                    jobs.insert((r.pub_id, VideoKind::Camera, Some(want.rid())));
                 }
             }
         }
@@ -1784,8 +2048,8 @@ impl Sfu {
         self.switches_total += switches;
         self.degrade_transitions += transitions;
 
-        for (pub_id, rid) in jobs {
-            self.pli(pub_id, rid);
+        for (pub_id, kind, rid) in jobs {
+            self.pli(pub_id, kind, rid);
         }
     }
 
@@ -1872,7 +2136,9 @@ impl Sfu {
             skips: self.skips.clone(),
             video_no_rid: self.video_no_rid,
             muted_audio_drops: self.muted_audio_drops,
+            screen_gated_drops: self.screen_gated_drops,
             budget_kbps: self.cfg.budget_bps / 1000,
+            screen_kbps: self.cfg.screen_bps / 1000,
             loop_iters: self.loop_iters,
             full_batches: self.full_batches,
             max_batch: self.max_batch,
@@ -1934,6 +2200,7 @@ impl Sfu {
                         connected: c.connected,
                         frames_in: c.pub_frames_in,
                         video_frames: c.pub_video_frames,
+                        screen_frames: c.pub_screen_frames,
                         audio_frames: c.pub_audio_frames,
                         unmatched_frames: c.pub_unmatched_frames,
                         bytes_in: c.pub_bytes_in,
@@ -2066,6 +2333,9 @@ pub enum MediaJob {
         role: Role,
         label: String,
         wanted: Vec<String>,
+        /// The kind of each of the offer's `m=video` sections, in the offer's
+        /// own order. Empty means the camera-only shape.
+        video_kinds: Vec<VideoKind>,
         reply: tokio::sync::oneshot::Sender<Result<SdpAnswer, String>>,
     },
     /// Disconnect every session carrying `label` (a participant left the
@@ -2077,6 +2347,10 @@ pub enum MediaJob {
     /// Host-mute enforcement at the media plane: drop (or release) the audio
     /// of publisher `label`, regardless of client cooperation.
     GateAudio { label: String, muted: bool },
+    /// Screen authorization at the media plane: authorize (or revoke)
+    /// forwarding of publisher `label`'s screen video. Nobody is authorized
+    /// until the room says so.
+    ScreenGate { label: String, sharing: bool },
     /// Force one subscriber's layer (`to`), as `apply_policy` would but on
     /// demand: the drill/gate path that swaps a real Chrome encoder
     /// mid-stream and watches the PLI round-trip.
@@ -2112,6 +2386,20 @@ impl MediaHandle {
         label: String,
         wanted: Vec<String>,
     ) -> Result<SdpAnswer, String> {
+        self.accept_kinds(offer, role, label, wanted, Vec::new())
+            .await
+    }
+
+    /// The same exchange as [`Self::accept`], carrying the offer's `m=video`
+    /// kinds so the SFU can bind a screen m-line to its own route slot.
+    pub async fn accept_kinds(
+        &self,
+        offer: SdpOffer,
+        role: Role,
+        label: String,
+        wanted: Vec<String>,
+        video_kinds: Vec<VideoKind>,
+    ) -> Result<SdpAnswer, String> {
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.jobs
             .send(MediaJob::Accept {
@@ -2119,6 +2407,7 @@ impl MediaHandle {
                 role,
                 label,
                 wanted,
+                video_kinds,
                 reply: tx,
             })
             .map_err(|_| "media thread gone".to_string())?;
@@ -2139,6 +2428,18 @@ impl MediaHandle {
         label: String,
         wanted: Vec<String>,
     ) -> Result<SdpAnswer, String> {
+        self.accept_blocking_kinds(offer, role, label, wanted, Vec::new())
+    }
+
+    /// The blocking counterpart of [`Self::accept_kinds`].
+    pub fn accept_blocking_kinds(
+        &self,
+        offer: SdpOffer,
+        role: Role,
+        label: String,
+        wanted: Vec<String>,
+        video_kinds: Vec<VideoKind>,
+    ) -> Result<SdpAnswer, String> {
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.jobs
             .send(MediaJob::Accept {
@@ -2146,6 +2447,7 @@ impl MediaHandle {
                 role,
                 label,
                 wanted,
+                video_kinds,
                 reply: tx,
             })
             .map_err(|_| "media thread gone".to_string())?;
@@ -2174,6 +2476,16 @@ impl MediaHandle {
         let _ = self.jobs.send(MediaJob::GateAudio {
             label: label.to_string(),
             muted,
+        });
+    }
+
+    /// Screen authorization: authorize (or revoke) forwarding of publisher
+    /// `label`'s screen video at the media plane. Fire-and-forget, like
+    /// [`Self::set_audio_muted`].
+    pub fn set_screen_sharing(&self, label: &str, sharing: bool) {
+        let _ = self.jobs.send(MediaJob::ScreenGate {
+            label: label.to_string(),
+            sharing,
         });
     }
 
@@ -2274,10 +2586,11 @@ fn media_loop(
                     role,
                     label,
                     wanted,
+                    video_kinds,
                     reply,
                 } => {
                     let res = sfu
-                        .accept_offer(offer, role, label, wanted)
+                        .accept_offer_kinds(offer, role, label, wanted, &video_kinds)
                         .map(|(_, answer)| answer);
                     if let Err(e) = &res {
                         tracing::warn!("accept_offer failed: {e}");
@@ -2292,6 +2605,9 @@ fn media_loop(
                 }
                 MediaJob::GateAudio { label, muted } => {
                     sfu.gate_audio(&label, muted);
+                }
+                MediaJob::ScreenGate { label, sharing } => {
+                    sfu.set_screen_allowed(&label, sharing);
                 }
                 MediaJob::Switch {
                     sub_label,
@@ -2661,11 +2977,11 @@ mod tests {
         assert_eq!(sub.routes.len(), 2);
         assert_eq!(sub.routes[0].pub_label, "p2");
         assert_eq!(sub.routes[0].pub_id, p2);
-        assert_eq!(sub.routes[0].video_mid, vmids[0]);
+        assert_eq!(sub.routes[0].camera_mid, vmids[0]);
         assert_eq!(sub.routes[0].audio_mid, Some(amids[0]));
         assert_eq!(sub.routes[1].pub_label, "p1");
         assert_eq!(sub.routes[1].pub_id, p1);
-        assert_eq!(sub.routes[1].video_mid, vmids[1]);
+        assert_eq!(sub.routes[1].camera_mid, vmids[1]);
         assert_eq!(sub.routes[1].audio_mid, Some(amids[1]));
     }
 

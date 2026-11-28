@@ -54,6 +54,22 @@ impl std::fmt::Display for EncodeError {
 
 impl std::error::Error for EncodeError {}
 
+/// Which kind of picture a stream carries.
+///
+/// The camera and the screen are opposite pictures with opposite failure modes:
+/// a camera frame is smooth and low-detail but moves everywhere, while a screen
+/// frame is mostly static with razor-sharp text and hard colour edges. OpenH264
+/// takes the intended content as a hint and tunes its mode decision, search
+/// effort and rate control to it, so the two get two profiles rather than one
+/// config bent to fit both.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Content {
+    /// Camera video: smooth, low-detail, in motion.
+    Camera,
+    /// Screen content: static fields of sharp text and edges.
+    Screen,
+}
+
 /// One encoded picture: an Annex-B H.264 access unit (start codes intact, the
 /// same framing [`crate::decode`] consumes) and whether it is a keyframe.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -80,16 +96,48 @@ pub trait VideoEncoder {
     fn dimensions(&self) -> (u32, u32);
 }
 
+/// The two screen-share tiers, as `(width, height)` in pixels.
+///
+/// Both are the sizes a shared 16:9 display is encoded at, and both are even and
+/// non-empty. The encoder never scales: the caller hands a picture of exactly
+/// this size, or [`EncodeError::Shape`] says it does not match.
+pub const SCREEN_1080P: (u32, u32) = (1920, 1080);
+/// The 720p screen tier. See [`SCREEN_1080P`].
+pub const SCREEN_720P: (u32, u32) = (1280, 720);
+
+/// The screen-share frame-rate window, in frames per second.
+pub const SCREEN_FPS_MIN: u32 = 15;
+/// See [`SCREEN_FPS_MIN`].
+pub const SCREEN_FPS_MAX: u32 = 30;
+/// The screen-share default rate. Sharp text reads fine below camera rate, and
+/// the saved frames are bitrate the detail can spend.
+pub const SCREEN_FPS_DEFAULT: u32 = 24;
+
+/// Target bitrate for the 1080p screen tier, in bits per second.
+pub const SCREEN_1080P_BPS: u32 = 3_000_000;
+/// The ceiling a 1080p screen layer may borrow to: the target is
+/// [`SCREEN_1080P_BPS`], and a scene dense with text may ride up to this cap.
+pub const SCREEN_1080P_CAP_BPS: u32 = 4_000_000;
+/// Target bitrate for the 720p screen tier, in bits per second.
+pub const SCREEN_720P_BPS: u32 = 1_750_000;
+
 /// The software H.264 encoder: Cisco's OpenH264, the same library the decoder
 /// uses, so a loopback encodes and decodes with one implementation.
+///
+/// One encoder carries one [`Content`] profile, fixed at construction: the
+/// camera and the screen want different OpenH264 options, and a stream that
+/// changed content type mid-call would have to re-open the layer anyway — the
+/// reference chain belongs to the stream, as the module note above says.
 pub struct OpenH264Encoder {
     inner: H264,
     width: u32,
     height: u32,
+    content: Content,
 }
 
 impl OpenH264Encoder {
-    /// Build an encoder for `width`×`height` at `fps`, targeting `bitrate_bps`.
+    /// Build a **camera** encoder for `width`×`height` at `fps`, targeting
+    /// `bitrate_bps`.
     ///
     /// The profile is Baseline: every WebRTC receiver decodes it, and the
     /// product's two layers are small enough that Main/High buy nothing.
@@ -106,30 +154,131 @@ impl OpenH264Encoder {
     /// attribute; and it makes "the keyframe after a PLI" prove nothing. The
     /// two-second floor plus PLI bound recovery without it, and the rate
     /// controller re-tunes within a few frames of a real scene cut.
+    ///
+    /// The camera options are unchanged since M3 — the same OpenH264 settings
+    /// in a different assembly order — so the existing tests and receipts still
+    /// pin this constructor's behaviour.
     pub fn new(width: u32, height: u32, fps: u32, bitrate_bps: u32) -> Result<Self, EncodeError> {
+        Self::build(Content::Camera, width, height, fps, bitrate_bps)
+    }
+
+    /// Build a **screen-share** encoder for `width`×`height` at `fps`,
+    /// targeting `bitrate_bps`.
+    ///
+    /// Screen content is the camera's opposite: fields of razor-sharp text and
+    /// hard colour edges that OpenH264's camera profile softens. The knobs that
+    /// differ from the camera profile are:
+    ///
+    /// - [`UsageType::ScreenContentRealTime`] tells OpenH264 the source is a
+    ///   screen, so it keeps edges instead of making the motion-optimised
+    ///   decisions a moving camera frame wants.
+    /// - [`Complexity::Medium`] spends more search on that detail than the
+    ///   camera's `Low`; a screen frame is mostly static, so the extra work is
+    ///   affordable where a moving camera frame is not.
+    /// - `num_threads` is the machine's parallelism (2..=4): a 1080p screen
+    ///   frame is large, and single-threaded encode is the cost.
+    /// - scene-cut detection stays **on** (the camera turns it off): a window
+    ///   switch on a shared screen is a real scene cut whose IDR is worth
+    ///   sending, which is what OpenH264 recommends for screen content.
+    ///
+    /// `fps` and `bitrate_bps` are the tier's: pass [`SCREEN_FPS_DEFAULT`] (or a
+    /// rate in [`SCREEN_FPS_MIN`]..=[`SCREEN_FPS_MAX`]) and one of
+    /// [`SCREEN_1080P_BPS`] / [`SCREEN_720P_BPS`]. The picture must already be
+    /// the tier size — this encoder never downscales, and an odd or empty size
+    /// is refused with [`EncodeError::Shape`].
+    pub fn screen_encoder(
+        width: u32,
+        height: u32,
+        fps: u32,
+        bitrate_bps: u32,
+    ) -> Result<Self, EncodeError> {
+        Self::build(Content::Screen, width, height, fps, bitrate_bps)
+    }
+
+    /// The [`Content`] profile this encoder was built for.
+    pub fn content(&self) -> Content {
+        self.content
+    }
+
+    /// The one construction path both profiles take: check the picture's shape,
+    /// assemble the profile's config, and open OpenH264.
+    fn build(
+        content: Content,
+        width: u32,
+        height: u32,
+        fps: u32,
+        bitrate_bps: u32,
+    ) -> Result<Self, EncodeError> {
         if width == 0 || height == 0 || !width.is_multiple_of(2) || !height.is_multiple_of(2) {
             return Err(EncodeError::Shape(format!(
                 "{width}x{height} is not an even, non-empty picture"
             )));
         }
-        let config = EncoderConfig::new()
-            .bitrate(BitRate::from_bps(bitrate_bps.max(1)))
-            .max_frame_rate(FrameRate::from_hz(fps.max(1) as f32))
-            .usage_type(UsageType::CameraVideoRealTime)
-            .rate_control_mode(RateControlMode::Bitrate)
-            .profile(Profile::Baseline)
-            .complexity(Complexity::Low)
-            .intra_frame_period(IntraFramePeriod::from_num_frames(fps.max(1) * 2))
-            .scene_change_detect(false)
-            .num_threads(1);
-        let inner = H264::with_api_config(OpenH264API::from_source(), config)
+        // OpenH264's own limit is 3840 on the greater dimension and 2160 on the
+        // smaller — past it, it reports only an opaque initialization fault.
+        // Refused here, in every build, rather than left to an assertion so a
+        // caller passing an oversized picture gets an `EncodeError`, not a panic.
+        if width.max(height) > 3840 || width.min(height) > 2160 {
+            return Err(EncodeError::Shape(format!(
+                "{width}x{height} exceeds OpenH264's 3840x2160 limit"
+            )));
+        }
+        let params = config(content, fps, bitrate_bps);
+        let inner = H264::with_api_config(OpenH264API::from_source(), params)
             .map_err(|e| EncodeError::Unavailable(e.to_string()))?;
         Ok(Self {
             inner,
             width,
             height,
+            content,
         })
     }
+}
+
+/// The OpenH264 parameters for one [`Content`] profile.
+///
+/// Everything the two share is set once; the `match` adds only the options that
+/// say what the picture *is* and how hard to look at it. The camera arm is the
+/// config this crate shipped from M3, unchanged, so `OpenH264Encoder::new`'s
+/// behaviour is unchanged.
+fn config(content: Content, fps: u32, bitrate_bps: u32) -> EncoderConfig {
+    let shared = EncoderConfig::new()
+        .bitrate(BitRate::from_bps(bitrate_bps.max(1)))
+        .max_frame_rate(FrameRate::from_hz(fps.max(1) as f32))
+        .rate_control_mode(RateControlMode::Bitrate)
+        .profile(Profile::Baseline)
+        .intra_frame_period(IntraFramePeriod::from_num_frames(fps.max(1) * 2));
+    match content {
+        // The camera turns scene-cut IDRs off (see `new`). The screen leaves
+        // them on, which is what OpenH264 itself asks for on screen content: a
+        // window switch on a shared screen is a real scene cut and wants a
+        // fresh IDR, and the camera's reasons for disabling it — attributable
+        // PLI accounting and a per-frame cost model — are about motion, not a
+        // screen's discrete cuts.
+        Content::Camera => shared
+            .usage_type(UsageType::CameraVideoRealTime)
+            .complexity(Complexity::Low)
+            .scene_change_detect(false)
+            .num_threads(1),
+        Content::Screen => shared
+            .usage_type(UsageType::ScreenContentRealTime)
+            .complexity(Complexity::Medium)
+            .scene_change_detect(true)
+            .num_threads(screen_threads()),
+    }
+}
+
+/// The encode-thread count for a screen layer: the machine's parallelism,
+/// floored at two and capped at four.
+///
+/// Two because a 1080p screen frame is worth splitting; four because OpenH264's
+/// slice-parallel search stops scaling well past a handful of threads, and a
+/// screen-share sender should not take the whole machine from the call it is in.
+fn screen_threads() -> u16 {
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2)
+        .clamp(2, 4) as u16
 }
 
 impl VideoEncoder for OpenH264Encoder {
@@ -265,5 +414,56 @@ mod tests {
             .encode(&picture(640, 360, 0), false)
             .expect_err("a 640x360 picture into a 320x180 encoder");
         assert!(matches!(err, EncodeError::Shape(_)), "{err}");
+    }
+
+    #[test]
+    fn each_profile_is_recorded_and_a_screen_encoder_encodes() {
+        let camera = OpenH264Encoder::new(320, 180, 30, 250_000).expect("camera");
+        assert_eq!(camera.content(), Content::Camera);
+
+        let mut screen =
+            OpenH264Encoder::screen_encoder(320, 180, 24, 250_000).expect("screen encoder");
+        assert_eq!(screen.content(), Content::Screen);
+        assert_eq!(screen.dimensions(), (320, 180));
+        let out = screen
+            .encode(&picture(320, 180, 0), false)
+            .expect("encode")
+            .expect("a picture");
+        // The first picture of any stream is an IDR, whatever the profile.
+        assert!(
+            out.keyframe,
+            "the opening screen picture was not a keyframe"
+        );
+    }
+
+    #[test]
+    fn a_screen_encoder_refuses_an_odd_picture() {
+        let err = match OpenH264Encoder::screen_encoder(641, 360, 24, 1_750_000) {
+            Ok(_) => panic!("an odd width has no I420 chroma"),
+            Err(e) => e,
+        };
+        assert!(matches!(err, EncodeError::Shape(_)), "{err}");
+    }
+
+    #[test]
+    fn an_oversized_picture_is_refused_by_name() {
+        // Past OpenH264's 3840x2160 ceiling the library reports only an opaque
+        // initialization fault; both profiles refuse it up front instead, so a
+        // caller gets a named error and never a panic in a debug build.
+        for (w, h) in [(4000, 2160), (3840, 3000), (7680, 4320)] {
+            let camera = match OpenH264Encoder::new(w, h, 30, 1_000_000) {
+                Ok(_) => panic!("{w}x{h} exceeds the limit but the camera built"),
+                Err(e) => e,
+            };
+            assert!(matches!(camera, EncodeError::Shape(_)), "{camera}");
+            let screen = match OpenH264Encoder::screen_encoder(w, h, 24, 1_000_000) {
+                Ok(_) => panic!("{w}x{h} exceeds the limit but the screen built"),
+                Err(e) => e,
+            };
+            assert!(matches!(screen, EncodeError::Shape(_)), "{screen}");
+        }
+        // The ceiling itself is still accepted: 3840x2160 is the largest picture
+        // OpenH264 encodes, and refusing it would be an off-by-one.
+        OpenH264Encoder::new(3840, 2160, 30, 1_000_000).expect("3840x2160 is within the limit");
     }
 }

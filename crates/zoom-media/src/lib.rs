@@ -13,4 +13,4 @@ pub mod sfu;
 
 // The adapter-facing surface: everything zoomd/zoom-http need, without
 // importing str0m.
-pub use sfu::{Config, Layer, MediaHandle, MediaJob, Role, Stats, spawn, spawn_multi};
+pub use sfu::{Config, Layer, MediaHandle, MediaJob, Role, Stats, VideoKind, spawn, spawn_multi};

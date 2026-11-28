@@ -1,0 +1,58 @@
+screen_codec_bench - Track 2A-1 screen-share H.264 encode/decode (Cisco OpenH264)
+host: WSL2 (Linux), 2026-11-28
+command: cargo run --release -p zoom-client-media --example screen_codec_bench
+content: deterministic crisp-text field (near-black 5x7 glyphs on a light grid),
+         scrolled N rows/frame; both screen tiers; every access unit decoded.
+
+   Compiling parking_lot_core v0.9.12
+   Compiling parking_lot v0.12.5
+   Compiling generic_singleton v0.5.3
+   Compiling easyfft v0.4.2
+   Compiling nnnoiseless v0.5.2
+   Compiling zoom-client-media v0.1.0 (/mnt/c/Zoom-Rust/crates/zoom-client-media)
+    Finished `release` profile [optimized] target(s) in 47.88s
+     Running `target/release/examples/screen_codec_bench`
+screen_codec_bench: screen-share H.264 encode/decode (Cisco OpenH264)
+venue: os=linux arch=x86_64 triple=x86_64 profile=release parallelism=16
+[OpenH264] this = 0x0x5a46f8526af0, Warning:ParamValidation(), AdaptiveQuant(1) is not supported yet for screen content, auto turned off
+[OpenH264] this = 0x0x5a46f8526af0, Warning:ParamValidation(), BackgroundDetection(1) is not supported yet for screen content, auto turned off
+
+tier 1080p 1920x1080:
+  fps: 24
+  target_bitrate_bps: 3000000
+  frames_requested: 180
+  frames_encoded: 118
+  frames_skipped: 62
+  frames_decoded: 118
+  dims_preserved: true
+  psnr_y_db: 32.14
+  encode_ms_per_frame_avg: 20.176
+  encode_ms_per_frame_p95: 38.372
+  decode_ms_per_frame_avg: 2.834
+  decode_ms_per_frame_p95: 3.800
+  sustained_fps_wall: 27.1
+  run_wall_s: 4.353
+  achieved_bitrate_kbps: 2386
+  opening_idr: true
+  pli_keyframe_recovery: frame=90 idr=true
+[OpenH264] this = 0x0x5a46f85b4b30, Warning:ParamValidation(), AdaptiveQuant(1) is not supported yet for screen content, auto turned off
+[OpenH264] this = 0x0x5a46f85b4b30, Warning:ParamValidation(), BackgroundDetection(1) is not supported yet for screen content, auto turned off
+
+tier 720p 1280x720:
+  fps: 24
+  target_bitrate_bps: 1750000
+  frames_requested: 180
+  frames_encoded: 130
+  frames_skipped: 50
+  frames_decoded: 130
+  dims_preserved: true
+  psnr_y_db: 32.37
+  encode_ms_per_frame_avg: 8.645
+  encode_ms_per_frame_p95: 16.470
+  decode_ms_per_frame_avg: 1.141
+  decode_ms_per_frame_p95: 1.501
+  sustained_fps_wall: 69.5
+  run_wall_s: 1.871
+  achieved_bitrate_kbps: 999
+  opening_idr: true
+  pli_keyframe_recovery: frame=90 idr=true

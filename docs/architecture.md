@@ -92,9 +92,13 @@ browser gate):
   participant onto the wrong tile. Without `wanted` (the browser client) the
   server uses every other member in roster order, as before. An offer may also
   carry `video_kinds`: the kind of each `m=video` section (camera or screen), in
-  the offer's own order. The shipped clients send camera-only, so the field is
-  the wire slot a screen m-line will occupy; the media plane does not read it
-  yet.
+  the offer's own order. The SFU reads it: a subscriber must offer either one
+  `Camera` per participant or a `Camera` then a `Screen` per participant (a
+  whole number of `[Camera, Screen]` pairs), and any other shape is refused
+  rather than allowed to bind a stream to the wrong tile. A publisher's tags bind
+  its screen m-line to a screen route, and screen RTP is gated so only the room's
+  presenter may have it leave the SFU. The shipped clients still send
+  camera-only, so no screen track is produced yet.
 - **WebSocket** for presence: `joined`, `peer_joined`, `peer_left`,
   `media_state`, `room_ended`, `error`, `pong`, plus `presenter_changed` and
   `share_policy_changed` for the Stage. The passcode rides the query string
@@ -190,8 +194,11 @@ These are scope decisions, not omissions by accident:
 - **Chat, reactions, polls, whiteboard, host controls, dial pad: not wired yet.**
   The layout models where they go; the buttons are disabled and labelled. Nothing
   is faked.
-- **No screen sharing.** The SDP shape supports a second video stream; neither
-  the SFU policy nor the UI ships it in Phase 1.
+- **Screen sharing is server-side only.** The SFU routes a `Screen`-tagged
+  m-line as its own stream, gates it to the presenter, and a dedicated screen
+  encoder exists, but neither client captures a display yet (no
+  `getDisplayMedia` in `web/`, no WGC/DXGI backend in `zoom-desktop`) and there
+  is no Stage UI, so no real screen share runs end to end.
 - **No Zoom compatibility.** Different protocol, different identifiers,
   different storage. A client of this project cannot talk to Zoom, by design.
 - **Two locales, not 88.** Finding 7 is a statement about shipping strategy; this
@@ -345,3 +352,13 @@ rides `joined` for a client that arrives mid-share. The presenter transition and
 its fan-out are serialised under a single gate, so a concurrent start, stop,
 removal or socket leave reaches every client in the order it was applied rather
 than letting an older `presenter_changed` land last.
+
+**The same rule holds on the RTP.** The SFU forwards a publisher's screen stream
+only while that publisher's label is the authorized presenter (nobody by
+default), and a stage start, stop, removal or leave grants or revokes the
+forwarding alongside the fan-out, so a client that keeps sending screen RTP
+after losing the stage has it dropped at the media plane rather than merely asked
+to stop. The screen is a single stream with no simulcast layers, so the camera's
+layer policy never clamps it, and it is forwarded after audio in the same pass
+like every other stream. No client captures a display yet, so this gate is proven
+against a synthetic publisher, not a real screen.

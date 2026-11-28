@@ -740,33 +740,51 @@ blocked on a code defect here; the ear re-test is the acceptance on top of the
 measured sum. The one in-repo framing lever (10 ms Opus) was measured in L2c and
 **rejected for the default** — it makes Chrome buffer 150–250 ms (see L2c below).
 
-## Screen share — the server-side control plane (2026-11-28)
+## Screen share — the control plane and the server media plane (2026-11-28)
 
 Track 2's screen share is split in two: a **control plane** (who may share, who
 is sharing, and how every client learns it) and the **media plane** (capture,
-encode, the Stage UI, SFU routing). Only the control plane is done here. There is
-**no capture, no screen track and no Stage** in either client yet.
+encode, the Stage UI, SFU routing). The control plane (SH1–SH5) landed first; this
+pass adds the **server half of the media plane** — a dedicated screen encoder and
+the SFU's routing and presenter gate for a `Screen`-tagged m-line (SH6–SH9).
+Capture and the Stage UI are **not built**, and neither client produces a screen
+track yet, so screen share is not shippable end to end.
 
 | # | Item | Status | Evidence |
 |---|---|---|---|
 | SH1 | Screens are a single-presenter slot with a room policy | done | `zoom-domain/src/room.rs`: `share_policy`, `presenter`, `may_share`, `start_share`, `stop_share`, `set_share_policy`, `clear_presenter_if_gone`, and `RoomError::PresenterBusy { name }`; `Room::restore` heals a presenter who is no longer seated. Tests `zoom-domain::room::tests::{the_default_policy_lets_everyone_share_and_the_slot_is_single (L2063), a_host_only_policy_blocks_guests_but_not_the_host_or_a_cohost (L2097), changing_the_policy_is_host_or_cohost_only (L2123), narrowing_the_policy_does_not_evict_the_presenter (L2138), stopping_someone_elses_share_follows_the_moderation_matrix (L2164), leaving_removing_or_ending_the_room_clears_the_presenter (L2199), share_state_round_trips_through_the_snapshot_and_heals_a_stale_presenter (L2220), a_presenter_keeps_the_slot_when_retrying_after_the_policy_narrows (L2150)}` |
 | SH2 | The room service surfaces it as events | done | `zoom-app/src/rooms.rs`: `start_share` (L1131), `stop_share` (L1155), `set_share_policy` (L1175), `share_state` (L1290); `RoomEvent::{ShareStarted, ShareStopped, SharePolicyChanged}` (L170–187). `ShareStarted::changed` and `Left`/`Removed`'s `was_presenter` are decided inside the service's lock, so the HTTP/WS fan-out cannot race a concurrent start into a missed or duplicate `PresenterChanged`. Tests `zoom-app::rooms::tests::{starting_stopping_and_restricting_a_share_produce_events (L2539), a_stage_change_is_reported_only_when_it_happens (L2576), a_second_presenter_is_refused_with_the_holders_name (L2619), a_guest_cannot_change_policy_or_stop_another_presenter (L2635), share_policy_and_presenter_survive_a_restart (L2655)}` |
 | SH3 | HTTP endpoints and WebSocket fan-out | done | `zoom-http/src/api.rs`: `POST /api/rooms/{id}/share`, `/stop-share`, `/share-policy`, and `share_policy`/`presenter_id` on `GET .../state`; `PresenterBusy` maps to 409. `zoom-http/src/ws.rs`: both fields on `joined`, and a cleared presenter fanned out when a presenter leaves or is removed. Wire types `ServerMsg::{PresenterChanged, SharePolicyChanged}` and `RoomStateDto::{share_policy, presenter_id}` in `zoom-proto`. A transition and its `PresenterChanged` fan-out are serialised under one `App::stage_order` gate, so the four stage-changing paths (start, stop, remove, socket leave) cannot mutate and then broadcast in the opposite order and deliver an older frame last. Test `zoom-http::smoke::screen_share_is_enforced_over_http_and_fans_out` (smoke.rs) drives start → conflict (409, names the holder) → a retried start (idempotent, no duplicate frame) → policy change → stop → refusal (403) → a stale `stop-share` target (404, whether or not another participant is presenting) over real HTTP and a real WebSocket. Also `a_departing_presenter_clears_the_stage_for_the_room` and `removing_the_presenter_clears_the_stage_but_removing_a_guest_does_not` (a non-presenter's removal must not clear the stage) |
-| SH4 | The SDP offer carries a camera/screen tag | done (wire only) | `OfferBody::video_kinds` in `zoom-proto/src/api.rs`; the `Signaller::offer` seam extended through `zoom-client-media/src/session.rs`, `zoom-client-core/src/http.rs` and `zoom-desktop/src/media.rs`. **The SFU does not read the tag yet** — the shipped clients send camera-only, and routing a `Screen` m-line is the media-plane change below |
+| SH4 | The SDP offer carries a camera/screen tag | done | `OfferBody::video_kinds` in `zoom-proto/src/api.rs`; the `Signaller::offer` seam extended through `zoom-client-media/src/session.rs`, `zoom-client-core/src/http.rs` and `zoom-desktop/src/media.rs`. The SFU reads it (SH7): a `Screen`-tagged m-line binds to a screen route. The shipped clients still send camera-only, so the field is carried but no client produces a screen m-line yet |
 | SH5 | The wire contract is pinned by name | done | `zoom-proto/tests/wire_shape.rs`: `RoomStateDto`'s `share_policy`/`presenter_id` serialise by name, and an old `RoomStateDto` body (no fields) parses to the defaults (`share_policy: all`, no presenter); `joined`'s new fields are asserted and an old `joined` frame (no fields) parses to the defaults; `OfferBody::video_kinds` serialises as `["camera","screen"]` and is omitted when empty |
+| SH6 | A dedicated screen-share H.264 encoder profile | done | `zoom-client-media/src/encode.rs`: `Content::{Camera,Screen}`, `OpenH264Encoder::screen_encoder` (`ScreenContentRealTime`, `Complexity::Medium`, 2–4 threads, scene-cut detection **on** — OpenH264 asks for it on screen content), and the tier constants `SCREEN_1080P`/`SCREEN_720P`/`SCREEN_FPS_{MIN,MAX,DEFAULT}`/`SCREEN_{1080,720}P_BPS`. The camera path is unchanged (`OpenH264Encoder::new` delegates to one shared `build`; camera arm byte-identical). Tests `encode::tests::{each_profile_is_recorded_and_a_screen_encoder_encodes, a_screen_encoder_refuses_an_odd_picture}` and `tests/screen_codec.rs` (720p and 1080p crisp-text round-trips, opening IDR, forced mid-run IDR) |
+| SH7 | The SFU routes a `Screen`-tagged m-line as its own stream | done | `zoom-media/src/sfu.rs`: `Route.{camera_mid, screen_mid}`, `Client.{pub_camera, pub_screen, pub_kinds}`, `accept_offer_kinds` accepting, **for a subscriber**, camera-only or `[Camera, Screen]×n` (any other shape refused); a publisher's tags bind its own m-lines by kind, defaulting to `Camera`. Plus a screen-specific first-keyframe gate and 300 ms PLI cadence, and screen frames skipped by the camera layer policy by construction (`apply_policy`/`force_layer` stay camera-only). Audio is still forwarded before video. Tests `zoom-media/tests/screen.rs`: `camera_and_screen_coexist_on_different_mids`, `the_screen_is_not_clamped_to_the_camera_layer`, `audio_is_forwarded_under_a_heavy_screen_burst`, `a_subscriber_pli_on_the_screen_mid_is_relayed` |
+| SH8 | Screen RTP is gated to the authorized presenter | done | `sfu.rs`: `screen_allowed` + `forward`'s pre-write drop, `screen_gated_drops`, `MediaJob::ScreenGate` / `MediaHandle::set_screen_sharing`. `zoom-http/src/api.rs` grants on `ShareStarted`, revokes on `stop_share` and on `Removed { was_presenter }`; `ws.rs` revokes on `Left { was_presenter }`. Default: nobody may forward screen. Tests `unauthorized_screen_rtp_never_leaves_the_sfu` (0 frames, `screen_gated_drops > 0`), `revoking_the_screen_gate_stops_screen_forwarding` (the presenter keeps sending; forwarding stops and the drop counter rises, while the camera keeps flowing), and `a_gated_screen_is_never_asked_for_a_keyframe` (a gated publisher is never PLIed for a screen keyframe — no unbounded 300 ms retry while `screen_waiting_kf` cannot be cleared) |
+| SH9 | The screen tier is measured on crisp text | done | Receipt `docs/perf/raw/track2a1-screen-codec-2026-11-28.txt` from `examples/screen_codec_bench.rs` (release, WSL2 x86_64): 1080p PSNR-Y 32.14 dB, encode 20.2 ms avg / 38.4 ms p95, 27.1 fps wall, 2386 kbps; 720p 32.37 dB, 8.6/16.5 ms, 69.5 fps, 999 kbps; dims preserved, opening and forced IDRs decode. A synthetic-text proxy, not an eye check |
 
-**Verified this pass.** `cargo fmt --all -- --check` → rc 0; `cargo clippy
---workspace --all-targets -- -D warnings` → rc 0; `cargo test --workspace` green
-in **both** deployment modes (`ZR_AUTH_MODE=anonymous` and `accounts`): **613
-passed / 0 failed** each, including the new domain, app, proto and HTTP tests.
+**Verified this pass.** Receipt
+[`perf/raw/track2a1-gate-2026-11-28.txt`](perf/raw/track2a1-gate-2026-11-28.txt)
+holds the literal output: `cargo fmt --all -- --check` → `fmt_rc=0`; `cargo clippy
+--workspace --all-targets -- -D warnings` → `clippy_rc=0`; `cargo test --workspace`
+green in **both** deployment modes (`ZR_AUTH_MODE=anonymous` and `accounts`):
+**627 passed / 0 failed** each (`test_rc=0`), including the new encoder,
+screen-codec and SFU screen tests. The same receipt holds the Windows **MSVC**
+target clippy (`+1.100.0-x86_64-pc-windows-msvc --target x86_64-pc-windows-msvc`,
+`msvc_clippy_rc=0` under `vcvars64`); the host's default Windows toolchain is GNU,
+so that check names the toolchain and target explicitly.
 
-- **Unverified / Mock:** the `video_kinds` seam (SH4) is wire-only. No screen
-  m-line is produced, encoded, forwarded or rendered, so no media-plane result
-  was measured; the field is carried through the offer and ignored by the SFU.
+- **Unverified / Mock:** the media plane is driven by a **synthetic** publisher in
+  tests — real str0m endpoints over loopback UDP sending synthetic H.264 access
+  units — not a captured display. No client produces a screen m-line yet, so the
+  screen encoder and SFU routes are proven on synthetic content and synthetic
+  payloads; the "crisp text + smooth motion" bar is **measured** (SH9) but not
+  seen.
 
-**Not done — the media plane.** No screen capture (`getDisplayMedia` in `web/`,
-a WGC/DXGI backend in `zoom-desktop`), no second encoded track, no SFU route from
-a `Screen`-tagged m-line, and no Stage UI. The "crisp text + smooth motion" bar in
-[`feature-roadmap.md`](feature-roadmap.md) is therefore **not yet measurable** —
-nothing is captured or forwarded.
+**Not done — capture, the client track, and the Stage.** The SFU now routes a
+`Screen` m-line and a dedicated encoder exists, but no client captures a display
+(`getDisplayMedia` in `web/`, a WGC/DXGI backend in `zoom-desktop`), builds a
+second encoded track, or draws a Stage. Until one does, the screen plane is built
+and measured on synthetic input but not shipped end to end; the "crisp text +
+smooth motion" bar in [`feature-roadmap.md`](feature-roadmap.md) is measured on
+synthetic text (SH9), not judged by eye.
 
