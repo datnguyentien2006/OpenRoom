@@ -240,6 +240,12 @@ impl Tile {
         self.generation
     }
 
+    /// The source picture's pixel size, which is what a 1:1 fit counts device
+    /// pixels against and what decides whether the pan controls can move it.
+    pub fn source(&self) -> (u32, u32) {
+        (self.frame.width, self.frame.height)
+    }
+
     /// The frame this tile is showing. A test accessor: the renderer reads the
     /// field directly, so this exists for the tests that assert on pixels.
     #[cfg(test)]
@@ -345,6 +351,48 @@ fn cover_scale(source_width: u32, source_height: u32, bounds: Rectangle) -> [f32
     }
 }
 
+/// How far a [`Fit::Native1to1`] picture may be panned, in source pixels: half
+/// its overflow past the cell on each axis, and zero when it fits. The shader
+/// applies the same bound, so the control and the picture cannot disagree.
+pub fn one_to_one_pan_limit(
+    source_width: u32,
+    source_height: u32,
+    cell_width: f32,
+    cell_height: f32,
+    scale_factor: f32,
+) -> [f32; 2] {
+    let scale = scale_factor.max(1.0);
+    let overflow =
+        |source: u32, cell: f32| ((source as f32 - cell.max(1.0) * scale) / 2.0).max(0.0);
+    [
+        overflow(source_width, cell_width),
+        overflow(source_height, cell_height),
+    ]
+}
+
+/// Whether a picture at [`Fit::Native1to1`] is bigger than the cell it is drawn
+/// in, i.e. whether panning can reveal anything that is not already visible.
+///
+/// The pan controls exist only for that case: a centred picture with dead
+/// arrows beside it is the redundancy this answers.
+pub fn one_to_one_overflows(
+    source_width: u32,
+    source_height: u32,
+    cell_width: f32,
+    cell_height: f32,
+    scale_factor: f32,
+) -> bool {
+    one_to_one_pan_limit(
+        source_width,
+        source_height,
+        cell_width,
+        cell_height,
+        scale_factor,
+    )
+    .iter()
+    .any(|limit| *limit > 0.5)
+}
+
 /// The texture-coordinate transform a fit applies, as the fragment shader reads
 /// it: a scale and offset about the cell's centre, and whether fragments outside
 /// the picture should be painted black (letterboxing) rather than clamping to the
@@ -408,9 +456,25 @@ fn fit_transform(
         Fit::Native1to1 => {
             let device_w = cell_width.max(1.0) * scale_factor.max(1.0);
             let device_h = cell_height.max(1.0) * scale_factor.max(1.0);
+            // The pan can only move the picture as far as its own overflow:
+            // past that it paints bars. A picture that fits is centred, so a
+            // stale offset left over from a larger share cannot shift it off the
+            // middle of the Stage. Both bounds are in source pixels: the 1:1 fit
+            // draws a source pixel as a device pixel only where the picture
+            // overflows, and that is the only case a non-zero bound applies.
+            let [max_x, max_y] = one_to_one_pan_limit(
+                source_width,
+                source_height,
+                cell_width,
+                cell_height,
+                scale_factor,
+            );
             FitTransform {
                 uv_scale: [device_w / source_w, device_h / source_h],
-                uv_offset: [pan[0] / source_w, pan[1] / source_h],
+                uv_offset: [
+                    pan[0].clamp(-max_x, max_x) / source_w,
+                    pan[1].clamp(-max_y, max_y) / source_h,
+                ],
                 letterbox: true,
             }
         }
@@ -817,9 +881,84 @@ mod tests {
     #[test]
     fn native_pan_is_in_source_pixels() {
         // Panning 64 source pixels right shifts the sampled uv by 64/640.
-        let t = fit_transform(Fit::Native1to1, [64.0, -36.0], 640, 360, 320.0, 180.0, 2.0);
+        let t = fit_transform(Fit::Native1to1, [64.0, -36.0], 640, 360, 320.0, 180.0, 1.0);
         assert!((t.uv_offset[0] - 0.1).abs() < 1e-6, "{t:?}");
         assert!((t.uv_offset[1] + 0.1).abs() < 1e-6, "{t:?}");
+    }
+
+    #[test]
+    fn native_pan_stops_at_the_pictures_edge() {
+        // A 640-wide picture in a 320-wide cell can pan 160 source pixels each
+        // way; asking for more must not paint bars past its edge.
+        let edge = fit_transform(Fit::Native1to1, [160.0, 0.0], 640, 360, 320.0, 180.0, 1.0);
+        assert!((edge.uv_offset[0] - 0.25).abs() < 1e-6, "{edge:?}");
+        let past = fit_transform(
+            Fit::Native1to1,
+            [4000.0, -4000.0],
+            640,
+            360,
+            320.0,
+            180.0,
+            1.0,
+        );
+        assert_eq!(past.uv_offset, [0.25, -0.25], "{past:?}");
+        // Pressing the other way is bounded the same.
+        let negative = fit_transform(Fit::Native1to1, [-4000.0, 0.0], 640, 360, 320.0, 180.0, 1.0);
+        assert_eq!(negative.uv_offset, [-0.25, 0.0], "{negative:?}");
+    }
+
+    #[test]
+    fn a_picture_that_fits_is_centred_whatever_the_pan() {
+        // 640x360 inside an 800x600 cell at 1:1 leaves bars on both axes, so
+        // there is nothing to pan to: an offset left from a larger share must
+        // not shift the picture off the middle.
+        let t = fit_transform(
+            Fit::Native1to1,
+            [500.0, -500.0],
+            640,
+            360,
+            800.0,
+            600.0,
+            1.0,
+        );
+        assert_eq!(t.uv_offset, [0.0, 0.0], "{t:?}");
+    }
+
+    #[test]
+    fn the_pan_limit_and_the_visibility_test_agree_across_hidpi_factors() {
+        // The same 1920x1080 picture in a 1000x600 logical cell: at 1.0, 1.25
+        // and 1.5 it overflows and the limit shrinks as the device cell grows;
+        // at 2.0 the device cell is bigger than the picture, so it fits and the
+        // controls must not be drawn.
+        let expected = [
+            (1.0_f32, [460.0_f32, 240.0_f32], true),
+            (1.25, [335.0, 165.0], true),
+            (1.5, [210.0, 90.0], true),
+            (2.0, [0.0, 0.0], false),
+        ];
+        for (scale, limit, overflows) in expected {
+            let got = one_to_one_pan_limit(1920, 1080, 1000.0, 600.0, scale);
+            assert!(
+                (got[0] - limit[0]).abs() < 1e-3 && (got[1] - limit[1]).abs() < 1e-3,
+                "scale {scale}: limit {got:?}, expected {limit:?}"
+            );
+            assert_eq!(
+                one_to_one_overflows(1920, 1080, 1000.0, 600.0, scale),
+                overflows,
+                "scale {scale}: visibility disagrees with the limit {got:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_small_picture_in_a_large_stage_needs_no_pan_controls() {
+        // The iter-8 shape: a 320x300 decoded picture in a 1500x800 Stage at
+        // 1.25. The five pan buttons were drawn over content five times smaller
+        // than the Stage, where they could not move anything.
+        assert!(!one_to_one_overflows(320, 300, 1500.0, 800.0, 1.25));
+        // A 1-pixel overflow is not worth a control row either.
+        assert!(!one_to_one_overflows(801, 300, 800.0, 800.0, 1.0));
+        assert!(one_to_one_overflows(900, 300, 800.0, 800.0, 1.0));
     }
 
     #[test]

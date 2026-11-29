@@ -763,7 +763,8 @@ yet.
 | SH8 | Screen RTP is gated to the authorized presenter | done | `sfu.rs`: `screen_allowed` + `forward`'s pre-write drop, `screen_gated_drops`, `MediaJob::ScreenGate` / `MediaHandle::set_screen_sharing`. `zoom-http/src/api.rs` grants on `ShareStarted`, revokes on `stop_share` and on `Removed { was_presenter }`; `ws.rs` revokes on `Left { was_presenter }`. Default: nobody may forward screen. Tests `unauthorized_screen_rtp_never_leaves_the_sfu` (0 frames, `screen_gated_drops > 0`), `revoking_the_screen_gate_stops_screen_forwarding` (the presenter keeps sending; forwarding stops and the drop counter rises, while the camera keeps flowing), and `a_gated_screen_is_never_asked_for_a_keyframe` (a gated publisher is never PLIed for a screen keyframe — no unbounded 300 ms retry while `screen_waiting_kf` cannot be cleared) |
 | SH9 | The screen tier is measured on crisp text | done | Receipt `docs/perf/raw/track2a1-screen-codec-2026-11-28.txt` from `examples/screen_codec_bench.rs` (release, WSL2 x86_64): 1080p PSNR-Y **31.37 dB**, encode 24.7 ms avg / 28.6 ms p95, 34.1 fps wall, 2374 kbps, **0 frames skipped**; 720p **35.68 dB**, 14.4/19.9 ms, 60.7 fps, 1194 kbps, **0 skipped**; dims preserved, opening and forced IDRs decode. **Revised in 2A-1c** from the 2A-1b numbers (32.14/32.37 dB with 62/50 frames skipped): frame-skip disabled, and the 720p search raised to High. A synthetic-text proxy, not an eye check |
 | SH10 | The web client captures a display, sends a `Screen` track, and draws the Stage | done | `web/src/media.ts`: `getDisplayMedia` with `contentHint: "detail"`, a transceiver→`{index, camera|screen}` map as the primary path (a mid-position fallback covers an engine that hands back a different wrapper object), `video_kinds` in offer order, `degradationPreference: "maintain-resolution"` and a 3 Mbps sender cap on the screen, and a clean-rebuild renegotiation. `web/src/api.ts`: `startShare`/`stopShare`/`setSharePolicy` (409 `PresenterBusy` preserved as meaning); `web/src/screens/room.ts`: the Stage (`data-layout="stage"`), `#stage-head`, `#panel-share`, the `#b-screen` control and `presenter_changed`/`share_policy_changed` handlers; catalogs 188 = 188 (en/vi). Gate `web/e2e/screen.spec.ts` (5 tests, a real `zoomd` and the real SFU): the host shares and the guest decodes it (asserted from the guest's own RTP counters), the host stops a guest's share from the people panel, a host-only policy disables the guest's control, and two network-failure cases (own stop and moderated stop) abort the `/stop-share` POST with `page.route` and assert the in-place report, exactly one POST and no unhandled page error; the same spec asserts **0 axe WCAG A/AA violations** on the live Stage for presenter and viewer, and again on the Stage with the people panel open (policy control, stop control and the fit/1:1/fullscreen tools on screen at once). Only the desktop picker is stubbed (a canvas via `fakeDisplayInit`); the track, encoder, RTCPeerConnection and SFU are real |
-| SH11 | The desktop client receives a screen and draws the Stage with a fit choice | done | `zoom-client-media/src/{session,policy,seat}.rs`: `Subscriber::connect_with_screen` (`[Camera, Screen]` per publisher, screen m-line → its own slot), `stage_priorities` (Stage `Focused`, screens `Hidden`, cameras `Visible`), `ShareSignals` (`PresenterChanged`/`SharePolicyChanged` → the media loop). `zoom-desktop/src/{media,tile,grid,screens/mod,screens/meeting}.rs`: `Layout`/`ShareState` + `Event::{Layout,Share}` with a 500 ms share poll that re-ranks priorities, `Fit::{Cover,Contain,Native1to1}` + pan (the Stage offers contain and 1:1; `Cover` stays the grid tile's fit), the Stage with cameras in a horizontally scrolling strip of fixed 16:9 thumbnails (199×112 logical px), and `app.rs` wiring (`Message::Stage`, the two `on_media` arms). Unit-tested (policy table, offer tagging, fit/pan, stage arms); **not** exercised against a live two-client server, and there is **no desktop display capture** (no WGC/DXGI), so the desktop watches, it does not share |
+| SH11 | The desktop client receives a screen and draws the Stage with a fit choice | done | `zoom-client-media/src/{session,policy,seat}.rs`: `Subscriber::connect_with_screen` (`[Camera, Screen]` per publisher, screen m-line → its own slot), `stage_priorities` (Stage `Focused`, screens `Hidden`, cameras `Visible`), `ShareSignals` (`PresenterChanged`/`SharePolicyChanged` → the media loop). `zoom-desktop/src/{media,tile,grid,screens/mod,screens/meeting}.rs`: `Layout`/`ShareState` + `Event::{Layout,Share}` with a 500 ms share poll that re-ranks priorities, `Fit::{Cover,Contain,Native1to1}` + pan (the Stage offers contain and 1:1; `Cover` stays the grid tile's fit), the Stage with cameras in a horizontally scrolling strip of fixed 16:9 thumbnails (199×112 logical px), and `app.rs` wiring (`Message::Stage`, the two `on_media` arms). Unit-tested (policy table, offer tagging, fit/pan, stage arms) and **exercised against a live two-client server** in `.opencode/zr-cua-loop/iter-8/evidence.md` (WSL2 `zoomd`, a web publisher and the native viewer, Stage checkpoints `01`–`06` plus the received frames); that run found four UI defects — fullscreen kept all its chrome, the 1:1 fit drew five pan controls that could not move the picture, the Stage bar printed the participant id instead of the roster name, and Esc from a fullscreen Stage left the call. The fixes for all four are in the working tree (clamp + overflow-gated controls, roster names in `Layout`, a chrome-free fullscreen Stage with Esc restoring the window first); their live re-run is scheduled in
+`.opencode/zr-cua-loop/iter-9/` (not yet run). There is still **no desktop display capture** (no WGC/DXGI), so the desktop watches, it does not share |
 
 **Verified this pass.** Receipt
 [`perf/raw/track2a1-gate-2026-11-28.txt`](perf/raw/track2a1-gate-2026-11-28.txt)
@@ -779,21 +780,27 @@ target clippy (`+1.100.0-x86_64-pc-windows-msvc --target x86_64-pc-windows-msvc`
 `msvc_clippy_rc=0` under `vcvars64`); the host's default Windows toolchain is GNU,
 so that check names the toolchain and target explicitly.
 
-- **Unverified / Mock:** the desktop client's screen path is unit-tested, not
-  driven by a live two-client server, and it has no display capture. The web
-  client's end-to-end gate runs a real screen track through a real `zoomd`, but
-  its desktop picker is stubbed to a canvas (`getDisplayMedia` cannot open a real
-  desktop in headless Chrome); the encode, `RTCPeerConnection`, SFU route and
-  decode are all real. The "crisp text + smooth motion" bar is **measured** (SH9)
-  on synthetic text and asserted end-to-end only by frame counts, not judged by
-  eye.
+- **Unverified / Mock:** the desktop client's screen **capture** does not exist,
+  so it cannot share, only watch. Its receive and Stage path is **Verified** by
+  the live two-client run in `.opencode/zr-cua-loop/iter-8/evidence.md` (WSL2
+  `zoomd`, web publisher, native viewer; the four UI defects that run found are
+  fixed in the working tree and scheduled to be re-run in
+  `.opencode/zr-cua-loop/iter-9/`), while the same harness limits what that run
+  could show: the WSL NAT hop caps the decoded screen at ~292×318 for the
+  960×1040 window it shared (`iter-8/evidence.md:38`), so the picture is readable
+  but not sharp there. The web client's end-to-end gate runs a real screen track
+  through a real `zoomd`, but its desktop picker is stubbed to a canvas
+  (`getDisplayMedia` cannot open a real desktop in headless Chrome); the encode,
+  `RTCPeerConnection`, SFU route and decode are all real. The "crisp text +
+  smooth motion" bar is **measured** (SH9) on synthetic text and asserted
+  end-to-end only by frame counts, not judged by eye.
 
 **Not done — desktop capture and the eye check.** The web client now captures,
 sends and draws a screen end to end (SH10), and the desktop client receives and
 draws one (SH11). Remaining: a desktop display-capture backend (WGC on Windows,
-the PipeWire portal on Wayland) so the desktop can share as well as watch, a live
-two-client exercise of the desktop Stage, and the by-eye sharpness check on a
-real desktop; the "crisp text + smooth motion" bar in
-[`feature-roadmap.md`](feature-roadmap.md) is measured on synthetic text (SH9),
-not judged by eye.
+the PipeWire portal on Wayland) so the desktop can share as well as watch, the
+iter-9 live re-run of the desktop Stage after the four iter-8 fixes (not yet
+run), and the by-eye sharpness check on a real desktop; the "crisp text + smooth
+motion" bar in [`feature-roadmap.md`](feature-roadmap.md) is measured on
+synthetic text (SH9), not judged by eye.
 

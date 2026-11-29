@@ -246,6 +246,10 @@ pub struct Layout {
     /// The publishers this client subscribes to, in the subscriber's offer
     /// order. Empty until the first [`Event::Layout`].
     pub publishers: Vec<String>,
+    /// Display names, by participant id, from the roster the thread reads at
+    /// join. A participant who joined after this client has no entry, and the
+    /// Stage bar falls back to the id rather than inventing a name.
+    pub names: std::collections::BTreeMap<String, String>,
 }
 
 impl Layout {
@@ -256,6 +260,11 @@ impl Layout {
             .iter()
             .position(|p| p == id)
             .map(|i| self.publishers.len() + i)
+    }
+
+    /// The display name the roster gave participant `id`, if it was in it.
+    pub fn name_for(&self, id: &str) -> Option<&str> {
+        self.names.get(id).map(String::as_str)
     }
 }
 
@@ -1276,13 +1285,15 @@ fn run_inner(
         .map_err(|e| format!("cannot read the room's roster: {e}"))?;
     // Everyone but us, in roster order. The order is the contract: the SFU
     // answers a `[Camera, Screen]` pair of video m-lines per name, in this
-    // order, and `slot` indexes the camera (and audio) half of it.
-    let publishers: Vec<String> = roster
-        .members
-        .iter()
-        .map(|m| m.participant_id.clone())
-        .filter(|id| *id != me)
-        .collect();
+    // order, and `slot` indexes the camera (and audio) half of it. The names
+    // travel with them so the Stage bar can say who is sharing rather than
+    // showing the participant id it keys the layouts by.
+    let mut publishers = Vec::new();
+    let mut names = std::collections::BTreeMap::new();
+    for member in roster.members.iter().filter(|m| m.participant_id != me) {
+        publishers.push(member.participant_id.clone());
+        names.insert(member.participant_id.clone(), member.name.clone());
+    }
     if publishers.is_empty() {
         return Err("nobody else is in the room yet".to_string());
     }
@@ -1443,6 +1454,7 @@ fn run_inner(
     // the Stage and map a presenter id to its screen slot.
     let _ = events.unbounded_send(Event::Layout(Layout {
         publishers: publishers.clone(),
+        names,
     }));
 
     // One slot per m-line, in offer order: the cameras, then the screens.
