@@ -333,3 +333,45 @@ test.describe.serial("moderated screen share stop failure", () => {
     expect(pageErrors).toEqual([]);
   });
 });
+
+// A share whose capture never resolves must never claim the presenter slot.
+//
+// The claim is taken only after the display capture resolves, so a picker that
+// hangs leaves the room with no presenter, no Stage and an idle dock control.
+//
+// Negative proof: with the old claim-first order `POST /share` landed
+// immediately and fanned `presenter_changed` out, so `presenterId` became the
+// presenter's id and the guest's Stage opened (`data-layout="stage"`) while
+// nothing was publishing. The two assertions on those page/server facts
+// therefore fail under the old order; the dock guard is kept only because an
+// idle control is part of the same "nothing claimed" state. Every assertion
+// below is page or server state, never "the click did not throw".
+test.describe("screen share with a capture that never resolves", () => {
+  let pair: h.Pair;
+
+  test.beforeAll(async ({ browser }) => {
+    pair = await twoPersonRoomWithScreen(browser);
+  });
+
+  test.afterAll(async () => {
+    await pair?.close();
+  });
+
+  test("a capture that never resolves never claims the slot", async () => {
+    // Replace this page's stubbed picker with one that never settles: the
+    // `acquireScreen` await inside `toggleSharing` is left pending for the rest
+    // of the test, exactly like a picker a person never answers.
+    await pair.alice.evaluate(() => {
+      navigator.mediaDevices.getDisplayMedia = () => new Promise<MediaStream>(() => {});
+    });
+
+    await pair.alice.click("#b-screen");
+    // Long enough for the old order's claim POST to land and reach the guest.
+    await pair.alice.waitForTimeout(1500);
+
+    expect((await h.shareState(pair.bob)).presenterId).toBeNull();
+    await expect(pair.bob.locator("#tiles")).not.toHaveAttribute("data-layout", "stage");
+    await expect(pair.alice.locator("#b-screen")).not.toHaveAttribute("aria-pressed", "true");
+    await expect(pair.alice.locator("#tile-local-screen")).toHaveCount(0);
+  });
+});

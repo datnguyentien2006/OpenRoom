@@ -595,11 +595,12 @@ function paintShareControls(): void {
 /**
  * Start or stop this seat's share.
  *
- * Order matters: the server owns the single presenter slot, so it is claimed
- * *before* the display picker opens — a room that already has a presenter never
- * gets a picker that must then be cancelled. A cancelled or failed capture
- * releases the slot again rather than leaving it held by a share with nothing
- * to send.
+ * Order matters: the display picker is opened *before* the server's single
+ * presenter slot is claimed. The picker is not instantaneous — it can sit open
+ * until the person answers, or never — and a claim taken first would leave the
+ * room presenting a share with no publisher behind it. A refused claim releases
+ * the capture again, and a capture that yields no track never claims at all, so
+ * neither is left held by a share with nothing to send.
  */
 async function toggleSharing(): Promise<void> {
   if (!room) return;
@@ -613,20 +614,21 @@ async function toggleSharing(): Promise<void> {
   let screenPublishing = false;
   byId<HTMLButtonElement>("b-screen").disabled = true;
   try {
+    const stream = await media.acquireScreen();
+    if (!stream) {
+      flashMessage(t("room.screenCaptureCancelled"), "info");
+      return;
+    }
     const claim = await startShare(target);
     if (!claim.ok) {
+      // Nothing is publishing, so the capture is the only thing to undo.
+      media.releaseScreen();
       if (claim.status === 409) flashMessage(t("room.shareBusySomeone"), "warn");
       else if (claim.status === 403) flashMessage(t("room.shareNotPermitted"), "warn");
       else flashMessage(t("room.shareFailed", { status: claim.status }), "danger");
       return;
     }
     const me = getMe()?.participant_id ?? "";
-    const stream = await media.acquireScreen();
-    if (!stream) {
-      await stopShare(target, claim.presenterId || me).catch(() => undefined);
-      flashMessage(t("room.screenCaptureCancelled"), "info");
-      return;
-    }
     screenPublishing = true;
     const published = await media.publishScreen(target);
     screenPublishing = false;
@@ -651,8 +653,15 @@ async function toggleSharing(): Promise<void> {
       // tells the room, which is exactly the recovery this needs.
       await endLocalShare(false);
     } else {
+      // The capture is now held before any request, so a failure this early
+      // must drop it and hand back a slot this seat may have just claimed. Only
+      // this seat's own id is named: the room-global `presenterId` can point at
+      // another participant, and stopping *their* share is not this recovery's
+      // to do. A stale target is refused as "no such participant", so naming
+      // this seat is a no-op when the claim never landed.
+      media.releaseScreen();
       const me = getMe()?.participant_id ?? "";
-      await stopShare(target, presenterId ?? me).catch(() => undefined);
+      await stopShare(target, me).catch(() => undefined);
     }
   } finally {
     paintShareControls();

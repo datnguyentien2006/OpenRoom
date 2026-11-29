@@ -47,6 +47,8 @@ let captureError: string | null = null;
 let subKey = "";
 let roomId: string | null = null;
 let remoteOrder: Remote[] = [];
+/** Serialises publisher rebuilds: two `buildPublisher` calls never interleave. */
+let rebuildQueue: Promise<void> = Promise.resolve();
 
 export function setMediaEvents(next: MediaEvents): void {
   events = next;
@@ -147,10 +149,28 @@ export async function acquireScreen(): Promise<MediaStream | null> {
   }
 }
 
+/**
+ * Queue a publisher rebuild behind every rebuild already in flight.
+ *
+ * A rebuild closes `pubpc` and builds a new one, so two overlapping builds can
+ * close each other's connection — a fast stop followed by a re-share let the
+ * camera-only rebuild close the screen publisher. The chain itself always
+ * advances: a rejected build is swallowed on the queue and still reaches its
+ * own caller through the returned promise.
+ */
+function queueRebuild<T>(task: () => Promise<T>): Promise<T> {
+  const run = rebuildQueue.then(task);
+  rebuildQueue = run.then(
+    () => undefined,
+    () => undefined,
+  );
+  return run;
+}
+
 /** Create the simulcast publisher. Returns false when there is nothing to send. */
 export async function publish(room: string): Promise<boolean> {
   if (!localStream) return false;
-  await buildPublisher(room, null);
+  await queueRebuild(() => buildPublisher(room, null));
   return true;
 }
 
@@ -167,16 +187,27 @@ export async function publish(room: string): Promise<boolean> {
  * rebuild (`syncSubscriber`) has always done.
  */
 export async function publishScreen(room: string): Promise<boolean> {
-  const track = screenStream?.getVideoTracks()[0];
-  if (!track || !localStream) return false;
-  await buildPublisher(room, track);
-  return true;
+  // The track is read inside the queue, not before it: a rebuild queued ahead
+  // of this one (a stop's camera-only rebuild) can be overtaken by the screen
+  // ending, and reading early would hand `buildPublisher` a track that is
+  // already stopped — the "share with nothing behind it" case this closes.
+  return queueRebuild(async () => {
+    const track = screenStream?.getVideoTracks()[0];
+    if (!track || track.readyState !== "live" || !localStream) return false;
+    await buildPublisher(room, track);
+    return true;
+  });
 }
 
 /** Drop the screen m-line by rebuilding the publisher camera-only. */
 export async function stopScreenPublish(room: string): Promise<void> {
-  if (!pubpc || !localStream) return;
-  await buildPublisher(room, null);
+  // The "is there a publisher?" test runs inside the queue: a rebuild queued
+  // ahead of this one owns `pubpc`, so reading it now would test a connection
+  // that is about to be replaced.
+  await queueRebuild(async () => {
+    if (!pubpc || !localStream) return;
+    await buildPublisher(room, null);
+  });
 }
 
 async function buildPublisher(room: string, screen: MediaStreamTrack | null): Promise<void> {
