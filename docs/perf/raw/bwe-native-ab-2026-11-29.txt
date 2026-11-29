@@ -1,0 +1,106 @@
+# Publisher bitrate: WSL NAT hop vs native loopback - 2026-11-29
+
+Not a benchmark of SFU efficiency. This is the falsifier for the ~114 kbps
+`availableOutgoingBitrate` pin recorded as Finding 5.1 in
+`.opencode/zr-cua-loop/iter-6/diag-media.md`, and for the low-resolution Stage frame that
+`.opencode/zr-cua-loop/iter-6/diag-visual.md` lists as its first defect. Both are the same
+publisher-side estimate.
+
+Host: native Windows 11, repository `C:\Zoom-Rust`, HEAD `d9ccbbdcd93f05e9b0a8405e9abdb24c7ed69e24`.
+Everything here was run against that tree; the only source edit was the temporary, reverted
+provider switch in section 3.
+
+## 1. The question
+
+`iter-6` cleared the SFU: TWCC statuses in the measured window were 1,395/1,395 received with no
+loss and no large arrival delta, and no ingress bunching. That left two candidates for a publisher
+estimate that kept landing on 114,400 bit/s:
+
+1. **the harness path** - Chrome on Windows publishing to `zoomd` inside WSL2, across the WSL NAT
+   vEthernet, where inter-arrival delay is not the LAN's; or
+2. **Chrome's own controller on this host**, capping regardless of the path.
+
+The way to tell them apart is to remove the NAT hop and measure the same publisher again.
+
+## 2. Method
+
+One Playwright spec shares a screen from a repainting 960x540 canvas (the gate's own
+`fakeDisplayInit`) and, after a 5 s warm-up, samples once a second for 30 s:
+
+- the publisher's `candidate-pair` `availableOutgoingBitrate`;
+- each outbound encoding's `targetBitrate` and `qualityLimitationReason`;
+- the subscriber's `subStats()` decoded tile size.
+
+The same spec runs against two servers, changing nothing else:
+
+- **WSL arm.** `zoomd` in WSL2 reached from Windows Chrome across the NAT hop (media advertised
+  `172.19.217.76:7000`).
+- **native arm.** the MSVC `zoomd.exe` built from this tree, running on Windows, with media on
+  `127.0.0.1:7000` and no NAT hop.
+
+## 3. The blocker, and the provider switch that cleared it
+
+The native SFU could not complete a DTLS handshake under the tree's Windows provider,
+`str0m-wincrypto`. Eight consecutive attempts reached publisher ICE `Completed` and then never
+emitted `Event::MediaAdded` (`crates/zoom-media/src/sfu.rs:1710-1737`): no `publisher media added`
+line, no `candidate-pair`, 0 `framesSent` on every encoding. This is the wedge
+`windows-loopback-dtls-2026-11-26.txt` section 4 describes - a sticky `Failed` on a benign
+non-handshake status, no retransmission, nothing in the repository able to revive it.
+
+For the diagnostic build only, the Windows provider was switched to `str0m`'s `rust-crypto`
+feature (the same switch that doc measures at 5/20 failing vs 14/20). `cargo tree -p zoomd
+--target x86_64-pc-windows-msvc -e features` then shows `str0m-rust-crypto` and `dimpl` with no
+`wincrypto`. The rebuilt `zoomd.exe` has SHA-256
+`50B6CA03EB0301600A3CE791CD0C961D239AD13A78BD726D5DCC6A9ED4584893` and the first attempt
+completed DTLS. The edit is reverted; the shipped tree still pins `wincrypto` on Windows.
+
+## 4. Results
+
+Thirty samples per arm, 1 s apart, after a 5 s warm-up. `abr` is `availableOutgoingBitrate` in
+bit/s; the tile is the subscriber's decoded screen size; `ql` is `qualityLimitationReason`.
+
+| arm | path | provider | abr min | abr median | abr max | screen tile | ql |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| WSL | NAT hop | openssl | 114,400 | **114,400** | 187,646 | 320x180 (22), 480x270 (8) | `bandwidth` on all; `q`/screen at 30k on 28/30, `h` `null` |
+| native `rc1` | loopback | rust-crypto | 5,339,000 | **5,740,571** | 6,248,000 | 960x540 (26), 640x360 (4) | `none` 86/90 (screen `bandwidth` x4) |
+| native `rc2` | loopback | rust-crypto | 5,288,000 | **5,750,666** | 5,869,538 | 960x540 (26), 640x360 (4) | `none` 86/90 (screen `bandwidth` x4) |
+| native `rc3` | loopback | rust-crypto | 4,776,000 | **5,613,538** | 5,976,666 | 960x540 (26), 640x360 (4) | `none` 86/90 (screen `bandwidth` x4) |
+
+The medians differ by **~49-50x** (5,740,571 / 114,400 = 50.2). On the direct path the publisher
+is effectively unconstrained: `q` holds 187,000 bit/s and `h` 700,000 bit/s with `ql=none` on all
+30 samples, and the screen layer settles at its 3,000,000 bit/s cap after the ramp (a brief
+2,500,000 dip at samples 4-5). Of the 90 encoding-samples each
+native run produces, 86 are `ql=none`; the other 4 are the screen layer during the first 4 samples
+while the layer steps up — the same four samples whose tile is still 640x360. The subscriber then
+decodes the canvas at its own 960x540 for 26 of 30 samples.
+
+On the NAT path the `q` and screen layers sit at `targetBitrate` 30,000 with `ql=bandwidth` on 28
+of 30 samples; the four exceptions are `q` 59,599 (sample 0) / 35,647 (sample 1) and screen 55,017
+(sample 0) / 31,274 (sample 18), `h` reports `targetBitrate=null` with
+`ql=bandwidth` throughout, and the viewer's screen shrinks to 320x180. The estimate reads exactly
+114,400 on 19 of 30 samples and stays inside 114-125 kbps on 28 of 30; the two exceptions are the
+first sample (187,646) and the second (136,290).
+
+## 5. What this settles
+
+The ~114 kbps pin is **the harness path**, not `crates/` and not Chrome's controller on this host:
+the same controller reaches ~5.6 Mbps when the path is a direct loopback. With it, Finding 5.1 and
+`diag-visual` defect 1 (the low-resolution Stage frame) are a consequence of the WSL NAT ingress,
+not a product defect, and no `web/src/media.ts` or `crates/zoom-media` change is warranted for
+them.
+
+The wedge's blast radius is worth recording: it bites when the native Windows build is the DTLS
+**responder** (a Windows `zoomd`), not when it is the initiator. `crates/zoom-client-media/Cargo.toml`
+also pins `wincrypto`, yet the `iter-6` native viewer (that client) connected to the openssl WSL SFU
+without trouble. The Linux/openssl server the product ships is not affected.
+
+## 6. What this does not claim
+
+- It is **not** a provider-controlled experiment. The arms differ in path *and* in provider,
+  because `wincrypto` cannot complete DTLS as the SFU here at all. Both providers in the table do
+  retransmit, so neither arm is a no-retransmit degenerate, but the cause is attributed to the
+  path on the strength of the 50x gap and the full-resolution decode, not on a provider A/B.
+- It says nothing about a real wide-area network. A real WAN can be worse than this NAT hop; that
+  is ordinary adaptive behaviour, not a bug.
+- One publisher, one screen layer, 30 s per arm. It is a decisive difference, not a throughput
+  curve.

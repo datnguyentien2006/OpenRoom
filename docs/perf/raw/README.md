@@ -549,3 +549,19 @@ and the 2A-1c encoder revision), on top of `a9f2920`. Host: WSL2 (Linux,
 |---|---|
 | `track2a1-gate-2026-11-28.txt` | `cargo fmt --all -- --check` → `fmt_rc=0`; `cargo clippy --workspace --all-targets -- -D warnings` → `clippy_rc=0`; `cargo test --workspace` → `test_rc=0` and **646 passed / 0 failed** in **both** `ZR_AUTH_MODE=anonymous` and `accounts`; plus the Windows MSVC-target clippy (`+1.100.0-x86_64-pc-windows-msvc --target x86_64-pc-windows-msvc --workspace --all-targets -- -D warnings` under `vcvars64`) → `msvc_clippy_rc=0`. |
 
+
+## Publisher bitrate: WSL NAT hop vs native loopback (2026-11-29): `bwe-native-ab-2026-11-29.txt`
+
+The falsifier for the ~114 kbps `availableOutgoingBitrate` pin that
+`.opencode/zr-cua-loop/iter-6/diag-media.md` records as Finding 5.1, and for the
+low-resolution Stage frame in `iter-6/diag-visual.md` defect 1. One publisher, two
+servers, the same 30 s sampling: the estimate medians at **114,400 bit/s** across
+the WSL2 NAT hop and at **5.6-5.8 Mbit/s** on native loopback (three runs), with the
+subscriber's screen decoding 320x180 versus the canvas's own 960x540. It is the
+harness path, not `crates/` and not Chrome's controller. The native arm needed a
+temporary `rust-crypto` provider because `wincrypto` cannot complete DTLS as the SFU
+on Windows (8/8 attempts); that switch is reverted before any commit.
+
+| File | What it is |
+|---|---|
+| `bwe-native-ab-2026-11-29.txt` | The A/B. WSL arm: `availableOutgoingBitrate` min = median **114,400** (max 187,646; exactly 114,400 on 19/30 samples, 28/30 inside 114-125 kbps), `ql=bandwidth` throughout, `q`/screen at `targetBitrate` 30,000 on 28/30 and `h` `null`, subscriber screen 320x180. Native arm (`rc1`/`rc2`/`rc3`, loopback): medians **5,740,571 / 5,750,666 / 5,613,538**, `ql=none` on 86/90 encoding-samples (the screen layer is `bandwidth` during the 4-sample ramp; q 187k, h 700k, screen 3.0 Mbps otherwise), subscriber screen 960x540 for 26/30 samples. ~50x. Records the `str0m-wincrypto` DTLS blocker (8/8 attempts reached ICE Completed, never `Event::MediaAdded`) and that the wedge bites when the native build is the DTLS **responder**, not the initiator. |
