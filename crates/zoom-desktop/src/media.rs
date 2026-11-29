@@ -1239,6 +1239,18 @@ fn apply_priorities(pipeline: &mut Pipeline, cameras: usize, stage: Option<usize
     }
 }
 
+/// Drop the screen half of the frame buffer, leaving the cameras alone. Called
+/// when the presenter changes: the picture still in a screen slot is the last
+/// decode of the share that just ended, and a re-share that has claimed the
+/// Stage but not decoded yet would otherwise draw it again as if it were live.
+/// Camera slots are `0..cameras`, screens `cameras..frames.len()`, the same
+/// split the subscriber laid out.
+fn purge_screen_slots(frames: &mut [Option<(u64, Arc<YuvFrame>)>], cameras: usize) {
+    for cell in frames.iter_mut().skip(cameras) {
+        *cell = None;
+    }
+}
+
 fn run(start: Start, commands: Receiver<Command>, events: UnboundedSender<Event>, frames: Frames) {
     match run_inner(start, &commands, &events, &frames) {
         Ok(()) => {}
@@ -1716,6 +1728,7 @@ fn run_inner(
             let (presenter, policy) = share_signals.snapshot();
             let state = ShareState { presenter, policy };
             if !share_seen || state != last_share {
+                tracing::info!(presenter = ?state.presenter, policy = ?state.policy, "share state");
                 let stage_slot = state
                     .presenter
                     .as_deref()
@@ -1735,6 +1748,12 @@ fn run_inner(
                 }
                 last_share = state.clone();
                 share_seen = true;
+                // Purge the old share's screen picture before the UI is told
+                // who presents now: the new presenter has not decoded yet, so
+                // the stale screen would otherwise be drawn again as if live.
+                if let Ok(mut f) = frames.lock() {
+                    purge_screen_slots(&mut f, publishers.len());
+                }
                 let _ = events.unbounded_send(Event::Share(state));
             }
         }
@@ -1742,7 +1761,23 @@ fn run_inner(
         if now.duration_since(last_snapshot) >= SNAPSHOT_EVERY {
             last_snapshot = now;
             let stats = pipeline.stats();
-            tracing::debug!(report = %stats.report, pressure = stats.pressure, "media snapshot");
+            // The decoded dimensions each slot actually holds, read from the
+            // frame itself rather than any window geometry: `0:640x360,1:170x106`.
+            // A poisoned lock is reported as `absent` rather than panicking the
+            // media thread over a log line.
+            let dims = match frames.lock() {
+                Ok(f) => f
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(slot, cell)| {
+                        cell.as_ref()
+                            .map(|(_, f)| format!("{slot}:{}x{}", f.width, f.height))
+                    })
+                    .collect::<Vec<_>>()
+                    .join(","),
+                Err(_) => "absent".to_string(),
+            };
+            tracing::debug!(report = %stats.report, pressure = stats.pressure, dims = %dims, "media snapshot");
             if events
                 .unbounded_send(Event::Snapshot(Box::new(stats)))
                 .is_err()
@@ -2156,6 +2191,39 @@ mod tests {
         // is far above any count of grids that could ever run.
         assert!(live_id(0) > 1_000_000);
         assert_ne!(live_id(0), live_id(1));
+    }
+
+    #[test]
+    fn a_share_change_purges_only_the_screen_slots() {
+        // The iter-9 defect: a stopped share's last decoded picture survived in
+        // its screen slot, so a re-share that claimed the Stage but sent no
+        // frames drew it again. The purge drops every screen cell and leaves the
+        // cameras untouched — only the screen's owner changed.
+        let mut frames: Vec<Option<(u64, Arc<YuvFrame>)>> = vec![
+            Some((1, Arc::new(YuvFrame::black(640, 360)))),
+            Some((2, Arc::new(YuvFrame::black(320, 180)))),
+            Some((3, Arc::new(YuvFrame::black(1280, 720)))),
+            Some((4, Arc::new(YuvFrame::black(170, 106)))),
+        ];
+        purge_screen_slots(&mut frames, 2);
+        assert!(frames[0].is_some(), "camera 0 must be untouched");
+        assert!(frames[1].is_some(), "camera 1 must be untouched");
+        assert!(frames[2].is_none(), "screen 0 must be purged");
+        assert!(frames[3].is_none(), "screen 1 must be purged");
+    }
+
+    #[test]
+    fn the_purge_divides_camera_and_screen_slots_at_the_publisher_count() {
+        // The split is the publisher count: cameras are `0..2`, screens `2..6`.
+        // A camera next to a screen still keeps its frame.
+        let mut frames: Vec<Option<(u64, Arc<YuvFrame>)>> = (0..6)
+            .map(|i| Some((i as u64, Arc::new(YuvFrame::black(64, 64)))))
+            .collect();
+        purge_screen_slots(&mut frames, 2);
+        assert!(frames[0].is_some() && frames[1].is_some());
+        for (slot, cell) in frames.iter().enumerate().skip(2) {
+            assert!(cell.is_none(), "slot {slot} must be cleared");
+        }
     }
 
     #[test]
