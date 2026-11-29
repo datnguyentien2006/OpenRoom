@@ -41,6 +41,7 @@ let events: MediaEvents | null = null;
 let localStream: MediaStream | null = null;
 let screenStream: MediaStream | null = null;
 let pubpc: RTCPeerConnection | null = null;
+let screenSender: RTCRtpSender | null = null;
 let subpc: RTCPeerConnection | null = null;
 let captureError: string | null = null;
 let subKey = "";
@@ -132,9 +133,10 @@ export async function acquireScreen(): Promise<MediaStream | null> {
     screenStream = stream;
     const track = stream.getVideoTracks()[0];
     if (track) {
-      // Screen content is text and edges, not motion: tell the encoder not to
-      // trade resolution for frame rate.
-      track.contentHint = "detail";
+      // A live screen share needs a smooth frame rate: `"detail"` tells the UA
+      // to favour resolution at the expense of frame rate, which starved a
+      // measured 1080p share to ~2 fps.
+      track.contentHint = "motion";
       track.addEventListener("ended", () => events?.onScreenEnded());
     }
     return stream;
@@ -181,6 +183,7 @@ async function buildPublisher(room: string, screen: MediaStreamTrack | null): Pr
   roomId = room;
   pubpc?.close();
   pubpc = null;
+  screenSender = null;
   if (!localStream) return;
 
   const pc = new RTCPeerConnection({ iceServers: [] });
@@ -211,24 +214,50 @@ async function buildPublisher(room: string, screen: MediaStreamTrack | null): Pr
   // Only a screen share needs the tags; the camera-only shape omits the field.
   await exchange(pc, "pub", screen ? { videoKinds: ["camera", "screen"] } : {});
   if (screenTx) await tuneScreenSender(screenTx.sender);
+  screenSender = screenTx ? screenTx.sender : null;
 }
 
 /**
- * A screen share wants resolution, not frame rate: `maintain-resolution` stops
- * the encoder dropping to a blurry low layer when bandwidth dips, and the
+ * A live screen share wants both resolution *and* a smooth frame rate: the
  * bitrate ceiling is inside the 2.5–4 Mbit/s band the media plan budgets for a
- * 1080p share.
+ * 1080p share, `balanced` lets the encoder trade resolution and frame rate
+ * rather than starve fps, and an explicit 30 fps cap keeps the share live
+ * without letting it overrun that budget.
  */
 async function tuneScreenSender(sender: RTCRtpSender): Promise<void> {
   try {
     const params = sender.getParameters();
-    params.degradationPreference = "maintain-resolution";
+    params.degradationPreference = "balanced";
     const [first, ...rest] = params.encodings ?? [];
-    params.encodings = [{ ...(first ?? {}), maxBitrate: 3_000_000 }, ...rest];
+    params.encodings = [{ ...(first ?? {}), maxBitrate: 3_000_000, maxFramerate: 30 }, ...rest];
     await sender.setParameters(params);
   } catch (error) {
     console.warn("screen sender tuning unavailable", error);
   }
+}
+
+/**
+ * What the screen share actually applied: the live track's `contentHint` and
+ * the screen sender's current `getParameters()`. Read from the sender rather
+ * than a cached constant, so a test observes what the UA accepted. `null` when
+ * there is no screen share.
+ */
+export function screenSendInfo(): {
+  contentHint: string | null;
+  degradationPreference: string | null;
+  maxBitrate: number | null;
+  maxFramerate: number | null;
+} | null {
+  const track = screenStream?.getVideoTracks()[0];
+  if (!track || !screenSender) return null;
+  const params = screenSender.getParameters();
+  const first = params.encodings?.[0];
+  return {
+    contentHint: track.contentHint || null,
+    degradationPreference: params.degradationPreference ?? null,
+    maxBitrate: first?.maxBitrate ?? null,
+    maxFramerate: first?.maxFramerate ?? null,
+  };
 }
 
 /**
@@ -357,6 +386,7 @@ function preferH264(transceiver: RTCRtpTransceiver): void {
 export function teardown(): void {
   pubpc?.close();
   pubpc = null;
+  screenSender = null;
   subpc?.close();
   subpc = null;
   subKey = "";

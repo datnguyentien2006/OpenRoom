@@ -92,6 +92,17 @@ test.describe.serial("screen share", () => {
       .poll(() => tileWidth(pair.alice, "tile-local-screen"), { timeout: 30_000 })
       .toBeGreaterThan(0);
 
+    // The publisher applied the live-share tuning, read back from the real
+    // sender: `getDisplayMedia` is stubbed, but the `contentHint` assignment and
+    // `tuneScreenSender` still run. The old defaults (`detail` /
+    // `maintain-resolution`, no fps cap) starved a 1080p share to ~2 fps; a
+    // regression to either is a red gate.
+    const send = await h.screenSend(pair.alice);
+    expect(send?.contentHint).toBe("motion");
+    expect(send?.degradationPreference).toBe("balanced");
+    expect(send?.maxFramerate).toBe(30);
+    expect(send?.maxBitrate).toBe(3_000_000);
+
     // The server named the presenter to the other tab, and its Stage followed.
     await expect
       .poll(async () => (await h.shareState(pair.bob)).presenterId, { timeout: 20_000 })

@@ -25,6 +25,8 @@ declare global {
       /** The screen-share state the room view is painting (server-driven). */
       share: () => { presenterId: string | null; sharePolicy: "all" | "host_only"; sharing: boolean };
       capture: () => { error: string | null; video: boolean; audio: boolean };
+      /** The applied screen-share sender parameters (null when not sharing). */
+      screenSend: () => ReturnType<typeof media.screenSendInfo>;
       audioStats: () => Promise<{
         outbound: Array<{ packetsSent: number; bytesSent: number; audioLevel: number | null }>;
         inbound: Array<{
@@ -64,6 +66,29 @@ declare global {
       pubStats: () => Promise<
         Array<{ rid: string | null; frames: number; keyFrames: number; bytes: number }> | null
       >;
+      /**
+       * The publisher's *encoder-side* diagnostics: why the encoder is capped.
+       * `pubStats` carries only cumulative counters; this carries the live
+       * `framesPerSecond`, `targetBitrate` and `qualityLimitationReason` for each
+       * outbound video (and Chrome's view of the SFU's feedback). Diagnostic
+       * only — nothing here changes behaviour.
+       */
+      pubVideo: () => Promise<{
+        out: Array<{
+          rid: string | null;
+          frames: number;
+          fps: number | null;
+          targetBitrate: number | null;
+          qualityLimitationReason: string | null;
+        }>;
+        remoteInbound: Array<{
+          ssrc: number | null;
+          packetsLost: number;
+          jitter: number | null;
+          roundTripTime: number | null;
+          reportsReceived: number;
+        }>;
+      } | null>;
       subStats: () => Promise<{
         video: Array<{
           frames: number;
@@ -115,6 +140,8 @@ export function installHook(): void {
       video: (media.getLocalStream()?.getVideoTracks().length ?? 0) > 0,
       audio: (media.getLocalStream()?.getAudioTracks().length ?? 0) > 0,
     }),
+
+    screenSend: () => media.screenSendInfo(),
 
     audioStats: async () => {
       const pub = await media.publisherConnection()?.getStats();
@@ -240,6 +267,46 @@ export function installHook(): void {
           });
       });
       return out;
+    },
+
+    pubVideo: async () => {
+      const stats = await media.publisherConnection()?.getStats();
+      if (!stats) return null;
+      const out: Array<{
+        rid: string | null;
+        frames: number;
+        fps: number | null;
+        targetBitrate: number | null;
+        qualityLimitationReason: string | null;
+      }> = [];
+      const remoteInbound: Array<{
+        ssrc: number | null;
+        packetsLost: number;
+        jitter: number | null;
+        roundTripTime: number | null;
+        reportsReceived: number;
+      }> = [];
+      stats.forEach((report) => {
+        if (report.type === "outbound-rtp" && report.kind === "video" && !report.isRemote)
+          out.push({
+            rid: report.rid ?? null,
+            frames: report.framesEncoded ?? 0,
+            fps: report.framesPerSecond ?? null,
+            // What the encoder is being *told* to aim for: a collapse here with a
+            // high maxBitrate means the sender-side BWE, not the cap, is the limit.
+            targetBitrate: report.targetBitrate ?? null,
+            qualityLimitationReason: report.qualityLimitationReason ?? null,
+          });
+        if (report.type === "remote-inbound-rtp" && report.kind === "video")
+          remoteInbound.push({
+            ssrc: report.ssrc ?? null,
+            packetsLost: report.packetsLost ?? 0,
+            jitter: report.jitter ?? null,
+            roundTripTime: report.roundTripTime ?? null,
+            reportsReceived: report.reportsReceived ?? 0,
+          });
+      });
+      return { out, remoteInbound };
     },
 
     subStats: async () => {
