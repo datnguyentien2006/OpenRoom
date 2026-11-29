@@ -195,7 +195,8 @@ async function participantPost(room: string, path: string, body?: unknown): Prom
  *
  * The server is the authority: 409 means another participant is presenting and
  * is *not* preempted; 403 means the room's policy forbids this role. The caller
- * must not start capturing until this resolves `ok`.
+ * captures first and releases the capture when this does not resolve `ok`, so a
+ * picker that never resolves cannot claim a slot with nothing behind it.
  */
 export async function startShare(
   room: string,
