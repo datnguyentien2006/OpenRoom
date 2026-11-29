@@ -311,6 +311,34 @@ impl Peer {
         wrote
     }
 
+    /// Write one Annex-B H.264 access unit into our sending camera mid on a
+    /// single rid, so a test can keep one simulcast layer silent while the other
+    /// keeps producing. Returns whether the write was accepted.
+    fn write_camera_rid(&mut self, rid: &str, seq: u64, keyframe: bool, started: Instant) -> bool {
+        let Some(mid) = self.own_camera else {
+            return false;
+        };
+        let Some(w) = self.rtc.writer(mid) else {
+            return false;
+        };
+        let Some(pt) = w
+            .payload_params()
+            .find(|p| p.spec().codec == Codec::H264)
+            .map(|p| p.pt())
+        else {
+            return false;
+        };
+        let data = h264_frame(seq, 1200, keyframe);
+        let ok = w
+            .rid(Rid::from(rid))
+            .write(pt, Instant::now(), started.elapsed().into(), data)
+            .is_ok();
+        if ok {
+            self.written += 1;
+        }
+        ok
+    }
+
     /// Write one Annex-B H.264 access unit into our sending screen mid. A screen
     /// share is a single stream, so there is no rid to select.
     fn write_screen(&mut self, seq: u64, keyframe: bool, started: Instant) -> bool {
@@ -373,11 +401,15 @@ fn free_port() -> u16 {
 }
 
 fn spawn_sfu() -> (MediaHandle, u16) {
+    // Long rank period: the layer policy is not what most tests are about.
+    spawn_sfu_with(Duration::from_secs(3600))
+}
+
+fn spawn_sfu_with(rank_period: Duration) -> (MediaHandle, u16) {
     let port = free_port();
     let advertise: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
     let cfg = Config {
-        // Long rank period: the layer policy is not what these tests are about.
-        rank_period: Duration::from_secs(3600),
+        rank_period,
         ..Config::default()
     };
     let handle = zoom_media::spawn(advertise, port, cfg).expect("spawn sfu");
@@ -414,11 +446,40 @@ fn pump_sending(peers: &mut [Peer], sender: usize, dur: Duration, started: Insta
     }
 }
 
+/// Pump every peer while `sender` writes the camera on one rid only - the other
+/// simulcast encoding is deliberately kept silent, as a publisher that has
+/// stopped producing it would - plus one audio unit per pass, for `dur`.
+fn pump_one_rid(
+    peers: &mut [Peer],
+    sender: usize,
+    rid: &str,
+    seq: &mut u64,
+    dur: Duration,
+    started: Instant,
+) {
+    let until = Instant::now() + dur;
+    while Instant::now() < until {
+        for p in peers.iter_mut() {
+            let _ = p.pump();
+        }
+        peers[sender].write_camera_rid(rid, *seq, true, started);
+        peers[sender].write_audio(*seq, started);
+        *seq += 1;
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
 /// A publisher with a camera and a screen and a subscriber that wants it. The
 /// publisher's screen is authorized so the tests that are not about the gate
 /// can focus on forwarding. Returns the peers and the handle.
 async fn setup_authorized() -> (MediaHandle, Vec<Peer>) {
-    let (handle, _port) = spawn_sfu();
+    setup_authorized_with(Duration::from_secs(3600)).await
+}
+
+/// As `setup_authorized`, but with an explicit rank period so a test can let the
+/// layer policy tick inside its window.
+async fn setup_authorized_with(rank_period: Duration) -> (MediaHandle, Vec<Peer>) {
+    let (handle, _port) = spawn_sfu_with(rank_period);
     let mut peers = vec![
         Peer::connect(&handle, "p1", Role::Pub, vec![], true).await,
         Peer::connect(&handle, "s1", Role::Sub, vec!["p1".into()], true).await,
@@ -558,6 +619,374 @@ async fn the_screen_is_not_clamped_to_the_camera_layer() {
     assert!(
         peers[1].camera_frames_in > 5,
         "the camera never flowed under the pin"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_route_stuck_on_an_inactive_high_rid_stops_pliing() {
+    str0m::crypto::from_feature_flags().install_process_default();
+    let started = Instant::now();
+    let (handle, mut peers) = setup_authorized().await;
+
+    // Warm up on both rids so the camera route clears its first-keyframe gate
+    // and the publisher has a real two-encoding simulcast history.
+    pump_sending(&mut peers, 0, Duration::from_millis(1200), started);
+    assert!(
+        peers[1].camera_frames_in > 5,
+        "the camera never flowed during warm-up"
+    );
+
+    // Pin low and settle, so both rids have just been produced and the layer the
+    // next pin moves away from is unambiguous.
+    handle
+        .force_layer("s1", Layer::Low)
+        .await
+        .expect("the camera route was pinned to the low layer");
+    pump_sending(&mut peers, 0, Duration::from_millis(400), started);
+
+    // Stop the high rid: from here the publisher writes the low rid only, so `h`
+    // goes quiet. Hold it long enough that the last high frame is older than the
+    // retry's liveness window.
+    let mut seq = 0u64;
+    pump_one_rid(
+        &mut peers,
+        0,
+        "q",
+        &mut seq,
+        Duration::from_millis(1400),
+        started,
+    );
+
+    // Promote to high now. `waiting_kf` is armed, but the publisher is no longer
+    // producing `h`, so no high keyframe will ever arrive to clear it. Without a
+    // liveness gate the retry re-arms a PLI every 300 ms forever.
+    let changed = handle
+        .force_layer("s1", Layer::High)
+        .await
+        .expect("the camera route was pinned to the high layer");
+    assert!(changed >= 1, "no route was pinned to the high layer");
+
+    // First window: the retry notices `h` has gone quiet and falls back to the
+    // low rid that is still producing, so forwarding resumes.
+    pump_one_rid(
+        &mut peers,
+        0,
+        "q",
+        &mut seq,
+        Duration::from_millis(900),
+        started,
+    );
+    let plis_after_fallback = peers[0].camera_kf_requests_in;
+    let frames_after_fallback = peers[1].camera_frames_in;
+
+    // Second window, longer than the 300 ms retry cadence: a retry that never
+    // checks the rid re-fires several times here.
+    pump_one_rid(
+        &mut peers,
+        0,
+        "q",
+        &mut seq,
+        Duration::from_millis(1500),
+        started,
+    );
+
+    assert_eq!(
+        peers[0].camera_kf_requests_in, plis_after_fallback,
+        "the SFU kept re-arming a PLI for an inactive high rid \
+         ({plis_after_fallback} -> {})",
+        peers[0].camera_kf_requests_in
+    );
+    assert!(
+        peers[1]
+            .camera_frames_in
+            .saturating_sub(frames_after_fallback)
+            > 5,
+        "the route was silenced instead of falling back ({} -> {})",
+        frames_after_fallback,
+        peers[1].camera_frames_in
+    );
+}
+
+/// The mirror of the test above: a route whose selected rid is `q` goes quiet
+/// while `h` keeps producing, and must fall forward to `h` instead of re-firing
+/// a PLI at the dead low rid every 300 ms.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_route_stuck_on_an_inactive_low_rid_stops_pliing() {
+    str0m::crypto::from_feature_flags().install_process_default();
+    let started = Instant::now();
+    let (handle, mut peers) = setup_authorized().await;
+
+    // Warm up on both rids and pin high, so the layer the next pin moves away
+    // from is unambiguous and both rids have been produced.
+    pump_sending(&mut peers, 0, Duration::from_millis(1200), started);
+    assert!(
+        peers[1].camera_frames_in > 5,
+        "the camera never flowed during warm-up"
+    );
+    handle
+        .force_layer("s1", Layer::High)
+        .await
+        .expect("the camera route was pinned to the high layer");
+    pump_sending(&mut peers, 0, Duration::from_millis(400), started);
+
+    // Stop the low rid: the publisher writes `h` only, so `q` goes quiet past
+    // the retry's liveness window.
+    let mut seq = 0u64;
+    pump_one_rid(
+        &mut peers,
+        0,
+        "h",
+        &mut seq,
+        Duration::from_millis(1400),
+        started,
+    );
+
+    // Move down to the low rid now that `q` is dead. `waiting_kf` is armed, and
+    // no low keyframe will ever arrive to clear it, so without a liveness gate
+    // the retry re-arms a PLI for `q` every 300 ms forever.
+    let changed = handle
+        .force_layer("s1", Layer::Low)
+        .await
+        .expect("the camera route was pinned to the low layer");
+    assert!(changed >= 1, "no route was pinned to the low layer");
+
+    // First window: the retry notices `q` is quiet and falls forward to the live
+    // `h` rid, so forwarding resumes.
+    pump_one_rid(
+        &mut peers,
+        0,
+        "h",
+        &mut seq,
+        Duration::from_millis(900),
+        started,
+    );
+    let plis_after_fallback = peers[0].camera_kf_requests_in;
+    let frames_after_fallback = peers[1].camera_frames_in;
+
+    // Second window, longer than the 300 ms retry cadence: a retry that never
+    // checks the rid re-fires several times here.
+    pump_one_rid(
+        &mut peers,
+        0,
+        "h",
+        &mut seq,
+        Duration::from_millis(1500),
+        started,
+    );
+
+    assert_eq!(
+        peers[0].camera_kf_requests_in, plis_after_fallback,
+        "the SFU kept re-arming a PLI for an inactive low rid \
+         ({plis_after_fallback} -> {})",
+        peers[0].camera_kf_requests_in
+    );
+    assert!(
+        peers[1]
+            .camera_frames_in
+            .saturating_sub(frames_after_fallback)
+            > 5,
+        "the route was silenced instead of falling forward to `h` ({} -> {})",
+        frames_after_fallback,
+        peers[1].camera_frames_in
+    );
+}
+
+/// A host pin is deferred, not discarded: a route pinned high that falls back
+/// to the low rid while `h` is dead returns to high on its own once `h` is
+/// producing again, even though the fallback cleared the first-keyframe gate.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pinned_high_route_returns_to_high_when_the_rid_revives() {
+    str0m::crypto::from_feature_flags().install_process_default();
+    let started = Instant::now();
+    let (handle, mut peers) = setup_authorized().await;
+
+    // Warm up on both rids, then pin low so the route is deterministically on
+    // `q` with a clean gate before `h` is taken away.
+    pump_sending(&mut peers, 0, Duration::from_millis(1200), started);
+    handle
+        .force_layer("s1", Layer::Low)
+        .await
+        .expect("the camera route was pinned to the low layer");
+    pump_sending(&mut peers, 0, Duration::from_millis(400), started);
+
+    // `h` goes quiet, then pin high: the gate is armed but no high keyframe can
+    // arrive, so the route falls back to `q` and keeps the receiver fed. Frames
+    // during this `q`-only window prove the fallback happened - a route still on
+    // the dead `h` would forward nothing.
+    let mut seq = 0u64;
+    pump_one_rid(
+        &mut peers,
+        0,
+        "q",
+        &mut seq,
+        Duration::from_millis(1400),
+        started,
+    );
+    handle
+        .force_layer("s1", Layer::High)
+        .await
+        .expect("the camera route was pinned to the high layer");
+    // Let the pin reach the media thread. With the liveness gate the route falls
+    // back to `q` here and keeps forwarding; without it the route sits on the
+    // dead `h` and forwards nothing.
+    pump_one_rid(
+        &mut peers,
+        0,
+        "q",
+        &mut seq,
+        Duration::from_millis(400),
+        started,
+    );
+    let frames_before_fallback = peers[1].camera_frames_in;
+    pump_one_rid(
+        &mut peers,
+        0,
+        "q",
+        &mut seq,
+        Duration::from_millis(1200),
+        started,
+    );
+    let frames_on_low = peers[1].camera_frames_in;
+    assert!(
+        frames_on_low.saturating_sub(frames_before_fallback) > 5,
+        "the route did not fall back to the live low rid \
+         ({frames_before_fallback} -> {frames_on_low})"
+    );
+
+    // `h` comes back and `q` goes quiet. Video can keep arriving only if the
+    // route returned to the high layer - one still on the now-dead `q` drops
+    // everything.
+    pump_one_rid(
+        &mut peers,
+        0,
+        "h",
+        &mut seq,
+        Duration::from_millis(1600),
+        started,
+    );
+    assert!(
+        peers[1].camera_frames_in.saturating_sub(frames_on_low) > 5,
+        "the pinned route did not return to high when `h` revived \
+         ({frames_on_low} -> {})",
+        peers[1].camera_frames_in
+    );
+}
+
+/// Re-pinning a route while it is forwarding the fallback rid must follow the
+/// host, not be mistaken for "already on that layer". Otherwise the superseded
+/// pin survives and pulls the route back when the dead rid revives.
+#[tokio::test(flavor = "multi_thread")]
+async fn re_pinning_a_fallen_back_route_follows_the_host() {
+    str0m::crypto::from_feature_flags().install_process_default();
+    let started = Instant::now();
+    let (handle, mut peers) = setup_authorized().await;
+
+    // Deterministically on `q` with a clean gate.
+    pump_sending(&mut peers, 0, Duration::from_millis(1200), started);
+    handle
+        .force_layer("s1", Layer::Low)
+        .await
+        .expect("the camera route was pinned to the low layer");
+    pump_sending(&mut peers, 0, Duration::from_millis(400), started);
+
+    // `h` goes quiet, then pin high: the route falls back to `q` and keeps
+    // forwarding while the stored intent stays high.
+    let mut seq = 0u64;
+    pump_one_rid(
+        &mut peers,
+        0,
+        "q",
+        &mut seq,
+        Duration::from_millis(1400),
+        started,
+    );
+    handle
+        .force_layer("s1", Layer::High)
+        .await
+        .expect("the camera route was pinned to the high layer");
+    pump_one_rid(
+        &mut peers,
+        0,
+        "q",
+        &mut seq,
+        Duration::from_millis(1200),
+        started,
+    );
+
+    // The host now chooses the layer the route is already forwarding. That must
+    // be accepted and must replace the high intent.
+    let changed = handle
+        .force_layer("s1", Layer::Low)
+        .await
+        .expect("re-pinning to the fallback layer must be accepted");
+    assert!(changed >= 1, "the re-pin was silently ignored");
+
+    // Both rids produce again. A route whose intent is still high would snap
+    // back to `h`; the host's new low pin must hold.
+    pump_sending(&mut peers, 0, Duration::from_millis(1200), started);
+    let high_streams: usize = handle.stats().per_sub.iter().map(|s| s.high_streams).sum();
+    assert_eq!(
+        high_streams, 0,
+        "the route returned to the superseded high pin"
+    );
+}
+
+/// An unpinned route must not flap against the ranker. When the publisher emits
+/// only the low rid, a policy tick that promoted the route onto the dead high rid
+/// would be undone by the retry's liveness fallback on the next poll, and the
+/// tick after that would promote it again - churning switches and PLIs forever.
+/// The tick must not choose a rid the publisher is not producing.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unpinned_route_does_not_flap_on_a_dead_high_rid() {
+    str0m::crypto::from_feature_flags().install_process_default();
+    let started = Instant::now();
+    // A short rank period so several policy ticks land inside the window.
+    let (handle, mut peers) = setup_authorized_with(Duration::from_millis(300)).await;
+
+    // The publisher emits only the low rid, so `h` goes quiet and no keyframe can
+    // ever clear a route promoted onto it. The settle window is longer than the
+    // retry's liveness window plus a few rank ticks, so the one-time fall back to
+    // `q` is already done before the baseline and only churn would move it after.
+    let mut seq = 0u64;
+    pump_one_rid(
+        &mut peers,
+        0,
+        "q",
+        &mut seq,
+        Duration::from_millis(2200),
+        started,
+    );
+
+    let switches_before = handle.stats().switches_total;
+    let plis_before = peers[0].camera_kf_requests_in;
+    let frames_before = peers[1].camera_frames_in;
+
+    // Several rank ticks pass here.
+    pump_one_rid(
+        &mut peers,
+        0,
+        "q",
+        &mut seq,
+        Duration::from_millis(1800),
+        started,
+    );
+
+    let stats = handle.stats();
+    assert_eq!(
+        stats.switches_total, switches_before,
+        "the route flapped between the ranker and the retry ({} -> {})",
+        switches_before, stats.switches_total
+    );
+    assert_eq!(
+        peers[0].camera_kf_requests_in, plis_before,
+        "the SFU re-armed a PLI for the dead high rid ({} -> {})",
+        plis_before, peers[0].camera_kf_requests_in
+    );
+    assert!(
+        peers[1].camera_frames_in.saturating_sub(frames_before) > 20,
+        "the low rid stopped flowing ({} -> {})",
+        frames_before,
+        peers[1].camera_frames_in
     );
 }
 
@@ -730,5 +1159,46 @@ async fn revoking_the_screen_gate_stops_screen_forwarding() {
     assert!(
         handle.stats().screen_gated_drops > gated_before,
         "the revoked gate dropped no screen RTP, so it never actually applied"
+    );
+}
+
+/// The feedback lane to a publisher. The iter-1..4 investigation could only
+/// infer the SFU's RTCP from Chrome's `remote-inbound-rtp` (and got a fabricated
+/// zero when it tried); here it is asserted from the SFU's own egress counters.
+/// A publishing session whose TWCC count stays 0 is one whose send-side
+/// congestion control has nothing to ramp on, which is the shape of a sender
+/// pinned at its 30 kbps floor.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_sfu_sends_receiver_and_transport_cc_reports_to_a_publisher() {
+    str0m::crypto::from_feature_flags().install_process_default();
+    let started = Instant::now();
+    let (handle, _port) = spawn_sfu();
+
+    let mut peers = vec![Peer::connect(&handle, "p1", Role::Pub, vec![], true).await];
+    wait_connected(&mut peers, Duration::from_secs(10));
+
+    // Long enough for at least one receiver report (str0m's cadence is 1/s per
+    // receive stream) and for many TWCC intervals (one per 100 ms).
+    pump_sending(&mut peers, 0, Duration::from_secs(3), started);
+
+    let stats = handle.stats();
+    let p = stats
+        .per_pub
+        .iter()
+        .find(|p| p.label == "p1")
+        .expect("the publisher is in the stats");
+    assert!(
+        p.rtcp_twcc > 1,
+        "the SFU sent the publisher {} transport-cc reports; a sender needs them \
+         to raise its estimate above the initial one",
+        p.rtcp_twcc
+    );
+    assert!(
+        p.rtcp_rr > 0,
+        "the SFU sent the publisher no receiver reports"
+    );
+    assert_eq!(
+        p.gaps_in, 0,
+        "the SFU saw ingress loss, so the feedback it sends reports loss"
     );
 }

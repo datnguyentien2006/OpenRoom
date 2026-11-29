@@ -1846,6 +1846,21 @@ dropped_frames={} xruns={} errors={} recovered={} stalls={} ring_dropped={}",
         stats.device_dropped_frames,
     );
     for slot in &stats.slots {
+        // Per-slot video accounting: access units offered, withheld by the step
+        // budget or the governor, and pictures the decoder produced. The screen
+        // has its own slot, so this row is the receive-side half of the
+        // publish→forward→decode chain.
+        if slot.offered > 0 {
+            tracing::debug!(
+                "video slot participant={} offered={} pictures={} skipped={} gops={} frozen={}",
+                slot.label,
+                slot.offered,
+                slot.pictures,
+                slot.skipped,
+                slot.skipped_gops,
+                slot.frozen_frames,
+            );
+        }
         let Some(a) = &slot.audio else {
             continue;
         };

@@ -70,6 +70,15 @@ impl Layer {
             Layer::High => Self::RID_HIGH,
         }
     }
+
+    /// The other simulcast layer - what a route falls back to when the rid it
+    /// wants has stopped producing.
+    pub fn other(self) -> Layer {
+        match self {
+            Layer::Low => Layer::High,
+            Layer::High => Layer::Low,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize)]
@@ -185,6 +194,13 @@ impl Default for Config {
 /// the publisher's audio, one to transmit it to the subscriber); the rest
 /// drain a backlog without unbounded work under a flood.
 const SWEEP_PASSES: usize = 4;
+
+/// How long a camera rid counts as "still produced" after its last access unit.
+/// `retry_keyframes` treats a rid quieter than this as inactive: a keyframe
+/// request to it can never be answered, so re-asking is a PLI storm rather than
+/// recovery. `apply_policy` uses the same window to keep from promoting a route
+/// onto a rid the publisher is not emitting.
+const RID_LIVE: Duration = Duration::from_millis(1000);
 
 /// What one [`Sfu::sweep`] pass produced, before it is committed to the
 /// session's counters. Kept separate so `poll_all` can forward a pass and sweep
@@ -304,6 +320,11 @@ pub struct Route {
     /// Pinned routes are skipped by `apply_policy` until the session ends: a
     /// quality choice that a 5 s tick silently reverses is not a choice.
     pub pinned: bool,
+    /// The layer the host asked for with `force_layer`, kept while the route is
+    /// temporarily forwarding the other rid because the wanted one went quiet.
+    /// `None` on an unpinned route. The route returns to this layer on its own
+    /// once its rid is live again, so a pin is deferred, not discarded.
+    pub pinned_layer: Option<Layer>,
     /// Last time this route relayed a receiver's camera keyframe request
     /// upstream (throttle: a frozen decoder sends PLIs in a burst, the encoder
     /// must not).
@@ -329,6 +350,9 @@ pub struct Route {
     pub recv_gaps: u64,
     pub switches: u64,
     pub stalls: u64,
+    /// Of `stalls`, the ones on the screen's first-keyframe gate: a screen frame
+    /// withheld because this route had not yet seen a screen keyframe.
+    pub screen_stalls: u64,
 }
 
 impl Route {
@@ -343,6 +367,7 @@ impl Route {
             waiting_kf: true,
             screen_waiting_kf: true,
             pinned: false,
+            pinned_layer: None,
             last_pli_at: None,
             screen_last_pli_at: None,
             kf_requested_at: None,
@@ -355,6 +380,7 @@ impl Route {
             recv_gaps: 0,
             switches: 0,
             stalls: 0,
+            screen_stalls: 0,
         }
     }
 }
@@ -476,6 +502,33 @@ pub struct Client {
     /// Which kind each of this publisher's video m-lines carries, bound from the
     /// offer's `video_kinds` at accept time (Camera when the list is absent).
     pub pub_kinds: HashMap<Mid, VideoKind>,
+    /// Last RTP arrival per camera rid, refreshed as publisher media arrives.
+    /// `retry_keyframes` reads it to tell a rid the publisher has stopped
+    /// emitting (an inactive simulcast encoding) from one it is still producing:
+    /// only the latter can ever clear a route's `waiting_kf`.
+    pub pub_rid_last: HashMap<Rid, Instant>,
+
+    // RTCP this session has sent, by type. For a publisher these are the reports
+    // its send-side estimate is built from: RR (201), TWCC/transport-cc (205) and
+    // PSFB (206: PLI/FIR/REMB). Without them a sender's congestion control has
+    // nothing to ramp on, whatever the SDP promised.
+    pub rtcp_rr: u64,
+    pub rtcp_twcc: u64,
+    pub rtcp_psfb_pli: u64,
+    pub rtcp_psfb_fir: u64,
+    pub rtcp_psfb_remb: u64,
+    pub rtcp_other: u64,
+    /// TWCC's media SSRC and its packet statuses sit past byte 7 of the RTCP
+    /// packet, and str0m hands `Output::Transmit` SRTCP-protected bytes
+    /// (`protect_rtcp` in `session.rs`), so those fields are ciphertext here and
+    /// are deliberately not counted — a tally from them would be noise, not
+    /// evidence. Nothing is lost by omitting them: libWebRTC routes
+    /// transport-cc at the transport level and ignores TWCC's SSRC field, and
+    /// this SFU's ingress loss is already reported as `gaps_in`.
+    /// PLIs this SFU has queued for this publisher: `request_keyframe`
+    /// increments it when the request is written, which is before it leaves on
+    /// the next poll (`keyframe_requests` counts the same events globally).
+    pub pli_sent: u64,
 
     // Subscriber side.
     /// One route per publisher this subscriber asked for, built at accept time
@@ -583,6 +636,16 @@ pub struct PubStat {
     pub unmatched_frames: u64,
     pub bytes_in: u64,
     pub gaps_in: u64,
+    /// RTCP the SFU has sent this publisher, by type (see `Client`). A sender
+    /// whose TWCC count is 0 has no transport-cc feedback and will sit at its
+    /// minimum estimate.
+    pub rtcp_rr: u64,
+    pub rtcp_twcc: u64,
+    pub rtcp_psfb_pli: u64,
+    pub rtcp_psfb_fir: u64,
+    pub rtcp_psfb_remb: u64,
+    pub rtcp_other: u64,
+    pub pli_sent: u64,
 }
 
 #[derive(Serialize, Clone, Default)]
@@ -609,6 +672,11 @@ pub struct SubStat {
     pub demotions: u64,
     pub promotions: u64,
     pub cap_drops: u64,
+    /// Screen frames this subscriber's routes actually wrote to their send
+    /// queue — the number the SFU handed downstream.
+    pub screen_sent_frames: u64,
+    /// Screen frames withheld by a route's first-keyframe gate.
+    pub screen_stalls: u64,
 }
 
 #[derive(Serialize, Clone, Default)]
@@ -1082,6 +1150,14 @@ impl Sfu {
             pub_audio_frames: 0,
             pub_unmatched_frames: 0,
             pub_kinds,
+            pub_rid_last: HashMap::new(),
+            rtcp_rr: 0,
+            rtcp_twcc: 0,
+            rtcp_psfb_pli: 0,
+            rtcp_psfb_fir: 0,
+            rtcp_psfb_remb: 0,
+            rtcp_other: 0,
+            pli_sent: 0,
             routes,
             bwe_bps: 0,
             bwe_events: 0,
@@ -1169,6 +1245,10 @@ impl Sfu {
     /// future per-participant quality control. A pinned route is skipped by
     /// `apply_policy`, so the forced layer holds until the session ends.
     ///
+    /// If the pinned rid stops producing, `retry_keyframes` may forward the
+    /// other rid temporarily rather than starve the receiver, but it keeps this
+    /// layer as the intent and returns to it once its rid is live again.
+    ///
     /// Same semantics as a policy switch: mark `waiting_kf`, ask the publisher
     /// for a keyframe on the new rid, and count both.
     pub fn force_layer(&mut self, sub_label: &str, want: Layer) -> Result<usize, String> {
@@ -1180,11 +1260,15 @@ impl Sfu {
                 continue;
             }
             for r in c.routes.iter_mut() {
-                if r.layer == want && r.pinned {
+                // Compare the stored intent, not the transient forwarding layer:
+                // a pinned route may be forwarding the fallback rid while its pin
+                // still names the other one, and re-pinning must follow the host.
+                if r.pinned && r.pinned_layer == Some(want) {
                     continue;
                 }
                 let moved = r.layer != want;
                 r.pinned = true;
+                r.pinned_layer = Some(want);
                 changed += 1;
                 if moved {
                     r.layer = want;
@@ -1230,6 +1314,7 @@ impl Sfu {
         };
         if w.request_keyframe(rid, KeyframeRequestKind::Pli).is_ok() {
             self.keyframe_requests += 1;
+            self.clients[pi].pli_sent += 1;
             self.clients[pi].dirty = true;
         }
     }
@@ -1247,9 +1332,48 @@ impl Sfu {
     /// PLI per subscriber route. The flag stays set, so the first keyframe is
     /// still demanded the moment the gate opens.
     fn retry_keyframes(&mut self, now: Instant) {
+        // Snapshot per-rid camera liveness before the mutable pass below (which
+        // borrows `self.clients` mutably): the map lets the camera arm tell a rid
+        // the publisher has gone quiet on from one it is still emitting.
+        let mut rid_last: HashMap<(u64, Rid), Instant> = HashMap::new();
+        let mut pub_last: HashMap<u64, Instant> = HashMap::new();
+        for c in self.clients.iter().filter(|c| c.role == Role::Pub) {
+            if c.pub_camera.is_none() {
+                continue;
+            }
+            for (rid, t) in &c.pub_rid_last {
+                rid_last.insert((c.id, *rid), *t);
+                let e = pub_last.entry(c.id).or_insert(*t);
+                if *t > *e {
+                    *e = *t;
+                }
+            }
+        }
+
         let mut jobs: Vec<(u64, VideoKind, Option<Rid>)> = Vec::new();
         for c in self.clients.iter_mut().filter(|c| c.role == Role::Sub) {
             for r in c.routes.iter_mut() {
+                let pub_id = r.pub_id;
+                let live = |layer: Layer| {
+                    pub_id != 0
+                        && rid_last
+                            .get(&(pub_id, layer.rid()))
+                            .is_some_and(|t| now.saturating_duration_since(*t) < RID_LIVE)
+                };
+                // A pinned route that fell back to the other rid returns to the
+                // host's layer as soon as that rid is producing again. This runs
+                // outside the `waiting_kf` gate below: a successful fallback
+                // cleared that flag, so nothing else would bring the route back.
+                if let Some(pinned) = r.pinned_layer
+                    && r.layer != pinned
+                    && live(pinned)
+                {
+                    r.layer = pinned;
+                    r.waiting_kf = true;
+                    r.kf_requested_at = None;
+                    r.switches += 1;
+                    self.switches_total += 1;
+                }
                 if r.waiting_kf {
                     let due = match r.kf_requested_at {
                         None => true,
@@ -1260,9 +1384,44 @@ impl Sfu {
                     // at the `0` sentinel, and marking the clock then would eat
                     // the first (often only decisive) request until the next
                     // 300 ms tick.
-                    if due && r.pub_id != 0 {
-                        r.kf_requested_at = Some(now);
-                        jobs.push((r.pub_id, VideoKind::Camera, Some(r.layer.rid())));
+                    if due && pub_id != 0 {
+                        let pub_live = pub_last
+                            .get(&pub_id)
+                            .is_some_and(|t| now.saturating_duration_since(*t) < RID_LIVE);
+
+                        // The layer this route is meant to serve: the host's pin
+                        // if there is one, otherwise whatever the ranker put in
+                        // `r.layer`. It is the layer to return to once its rid
+                        // is producing again.
+                        let want = r.pinned_layer.unwrap_or(r.layer);
+                        // Forward from the wanted layer when it is live, else
+                        // from the other one when that is live. A rid the
+                        // publisher has stopped emitting can never answer a
+                        // keyframe request, so re-asking it every 300 ms is a
+                        // PLI storm, not recovery - switch to the rid that is
+                        // actually producing instead of starving the receiver.
+                        // With nothing live (`!pub_live`: cold start, or an idle
+                        // camera) keep the want as-is and ask: that request is
+                        // the only thing that starts the stream.
+                        let target = if live(want) {
+                            want
+                        } else if pub_live && live(want.other()) {
+                            want.other()
+                        } else {
+                            want
+                        };
+                        if target != r.layer {
+                            r.layer = target;
+                            r.switches += 1;
+                            self.switches_total += 1;
+                        }
+                        // Never ask a rid the publisher is not producing (when
+                        // the publisher is alive at all): the request cannot be
+                        // answered and retrying it is the storm this guards.
+                        if !pub_live || live(target) {
+                            r.kf_requested_at = Some(now);
+                            jobs.push((pub_id, VideoKind::Camera, Some(target.rid())));
+                        }
                     }
                 }
                 if r.screen_waiting_kf
@@ -1495,6 +1654,36 @@ impl Sfu {
                             let is_rtp = t.contents.len() >= 12
                                 && (t.contents[0] >> 6) == 2
                                 && t.contents[1] < 128;
+                            // Classify the RTCP this session emits. For a
+                            // publisher this is the feedback its send-side
+                            // congestion control is built from; counting it by
+                            // type is how we tell "the SFU never sent TWCC" from
+                            // "it sent TWCC". The RTCP header stays in the clear
+                            // under SRTCP, so the type is readable even though the
+                            // report body is not.
+                            let is_rtcp = t.contents.len() >= 8
+                                && (t.contents[0] >> 6) == 2
+                                && (192..=223).contains(&t.contents[1]);
+                            if is_rtcp {
+                                match t.contents[1] {
+                                    201 => c.rtcp_rr += 1,
+                                    205 => match t.contents[0] & 0x1f {
+                                        // RTPFB is shared: FMT 15 is transport-cc,
+                                        // FMT 1 is generic NACK. Count only TWCC, or
+                                        // this tally cannot tell the feedback a
+                                        // sender's estimate rides on from a NACK.
+                                        15 => c.rtcp_twcc += 1,
+                                        _ => c.rtcp_other += 1,
+                                    },
+                                    206 => match t.contents[0] & 0x1f {
+                                        1 => c.rtcp_psfb_pli += 1,
+                                        4 => c.rtcp_psfb_fir += 1,
+                                        15 => c.rtcp_psfb_remb += 1,
+                                        _ => c.rtcp_other += 1,
+                                    },
+                                    _ => c.rtcp_other += 1,
+                                }
+                            }
                             let allow = if cap_bps == 0 || !is_rtp || c.role != Role::Sub {
                                 true
                             } else {
@@ -1554,6 +1743,9 @@ impl Sfu {
                                     }
                                     if c.pub_camera == Some(d.mid) {
                                         c.pub_video_frames += 1;
+                                        if let Some(rid) = d.rid {
+                                            c.pub_rid_last.insert(rid, now);
+                                        }
                                     } else if c.pub_screen == Some(d.mid) {
                                         c.pub_video_frames += 1;
                                         c.pub_screen_frames += 1;
@@ -1835,6 +2027,7 @@ impl Sfu {
                             if r.screen_waiting_kf {
                                 if !keyframe {
                                     r.stalls += 1;
+                                    r.screen_stalls += 1;
                                     self.skips.stalled += 1;
                                     continue;
                                 }
@@ -1934,6 +2127,30 @@ impl Sfu {
         self.next_rank = now + self.cfg.rank_period;
         self.epoch = self.epoch.wrapping_add(1);
         self.policy_ticks += 1;
+
+        // Which camera rids each publisher is still producing, so the ranker
+        // only promotes onto a rid that can actually serve: a route promoted to
+        // High over a dead `h` would stall until `retry_keyframes` moved it back,
+        // and the next tick would promote it again - a flap every rank period.
+        let mut rid_live: HashMap<u64, [bool; 2]> = HashMap::new();
+        for p in self.clients.iter().filter(|c| c.role == Role::Pub) {
+            if p.pub_camera.is_none() {
+                continue;
+            }
+            let live = |layer: Layer| {
+                p.pub_rid_last
+                    .get(&layer.rid())
+                    .is_some_and(|t| now.saturating_duration_since(*t) < RID_LIVE)
+            };
+            rid_live.insert(p.id, [live(Layer::Low), live(Layer::High)]);
+        }
+        let live_of = |pub_id: u64, layer: Layer| {
+            let idx = match layer {
+                Layer::Low => 0,
+                Layer::High => 1,
+            };
+            rid_live.get(&pub_id).map(|l| l[idx]).unwrap_or(false)
+        };
 
         let (epoch, top_h, h, l, a) = (
             self.epoch,
@@ -2039,11 +2256,6 @@ impl Sfu {
             let mut order: Vec<usize> = (0..k).collect();
             order.sort_by_key(|i| rank_key(c.routes[*i].pub_id, epoch, sub_id));
             for (pos, ri) in order.into_iter().enumerate() {
-                let want = if pos < hi_n && allow_h {
-                    Layer::High
-                } else {
-                    Layer::Low
-                };
                 let r = &mut c.routes[ri];
                 // A pinned route is a deliberate choice; the ranker does not
                 // touch it. It also does not count against `hi_n` in practice:
@@ -2051,6 +2263,17 @@ impl Sfu {
                 if r.pinned {
                     continue;
                 }
+                // Promote only onto a rid the publisher is producing. When both
+                // are live this is the plain `pos < hi_n` ranking; when the low
+                // rid is dead but high is live, stay high rather than drop to a
+                // rid that cannot serve.
+                let high_live = live_of(r.pub_id, Layer::High);
+                let low_live = live_of(r.pub_id, Layer::Low);
+                let want = if allow_h && high_live && (pos < hi_n || !low_live) {
+                    Layer::High
+                } else {
+                    Layer::Low
+                };
                 if r.layer != want {
                     r.layer = want;
                     r.waiting_kf = true;
@@ -2222,6 +2445,13 @@ impl Sfu {
                         unmatched_frames: c.pub_unmatched_frames,
                         bytes_in: c.pub_bytes_in,
                         gaps_in: c.pub_gaps_in,
+                        rtcp_rr: c.rtcp_rr,
+                        rtcp_twcc: c.rtcp_twcc,
+                        rtcp_psfb_pli: c.rtcp_psfb_pli,
+                        rtcp_psfb_fir: c.rtcp_psfb_fir,
+                        rtcp_psfb_remb: c.rtcp_psfb_remb,
+                        rtcp_other: c.rtcp_other,
+                        pli_sent: c.pli_sent,
                     });
                 }
                 Role::Sub => {
@@ -2255,6 +2485,8 @@ impl Sfu {
                         demotions: c.demotions,
                         promotions: c.promotions,
                         cap_drops: c.cap_drops,
+                        screen_sent_frames: c.routes.iter().map(|r| r.screen_sent_frames).sum(),
+                        screen_stalls: c.routes.iter().map(|r| r.screen_stalls).sum(),
                     });
                 }
             }
