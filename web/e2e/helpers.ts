@@ -67,11 +67,18 @@ export type AudioStats = {
     readyState: string;
   }>;
 };
+export type ScreenSend = {
+  contentHint: string | null;
+  degradationPreference: string | null;
+  maxBitrate: number | null;
+  maxFramerate: number | null;
+};
 export type Zr = {
   tiles: () => Tile[];
   roster: () => RosterEntry[];
   share: () => { presenterId: string | null; sharePolicy: "all" | "host_only"; sharing: boolean };
   capture: () => { error: string | null; video: boolean; audio: boolean };
+  screenSend: () => ScreenSend | null;
   audioStats: () => Promise<AudioStats | null>;
   pubStats: () => Promise<PubStat[] | null>;
   subStats: () => Promise<SubStats | null>;
@@ -255,6 +262,11 @@ export async function audioStats(page: Page): Promise<AudioStats> {
 /** What this window's own capture did: the error string is the diagnostic. */
 export async function capture(page: Page): Promise<{ error: string | null; video: boolean; audio: boolean }> {
   return page.evaluate(() => window.__zr.capture());
+}
+
+/** What the screen share actually applied: contentHint and sender parameters. */
+export async function screenSend(page: Page): Promise<ScreenSend | null> {
+  return page.evaluate(() => window.__zr.screenSend());
 }
 
 export const audioOut = (a: AudioStats): number =>

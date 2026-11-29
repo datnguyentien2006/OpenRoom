@@ -53,6 +53,12 @@ __pycache__/
 # part of the product.
 /.opencode/
 
+# The zr-cua-loop worker's live visual-fix artifacts: screenshots, server/desktop logs and
+# the per-iteration status ledger. Run evidence, machine-local, never committed. Listed
+# explicitly (beyond the /.opencode/ rule above) so the evidence tree stays ignored even if
+# the broader rule is ever narrowed.
+/.opencode/zr-cua-loop/
+
 # The audit and parity harnesses' output when a gate run redirects it here
 # (ZR_UI_OUT): screenshots, captures, parity.md, a11y.md, index.md, the render
 # table. `-UpdateDocs` (or a deliberate `-Parity -Baseline`) writes the tracked
