@@ -22,9 +22,10 @@ use crate::app::{App, Message};
 use crate::i18n::{self, K, Lang};
 use crate::screens::Meeting;
 use crate::screens::frame;
+use crate::screens::presenter_label;
 use crate::style;
 use crate::theme::{Tokens, color, size};
-use crate::tile::{Fit, Tile};
+use crate::tile::{self, Fit, Tile};
 
 /// Columns in the grid. 25 tiles is 5×5, so the shape is square and every tile
 /// is the same size — a ragged last row would make one tile's cost different
@@ -48,6 +49,23 @@ const MAX_THUMBS: usize = 12;
 
 /// One press of a pan control, in source pixels.
 const PAN_STEP: f32 = 120.0;
+
+/// The Stage bar's height. Fixed, and applied to the bar itself, because the
+/// bar's own space is what the pan controls are gated on: the picture's box is
+/// the Stage minus this row and the strip, and both are exact.
+const BAR_H: f32 = 28.0;
+
+/// The scale factor the view assumes when it decides whether a 1:1 picture is
+/// bigger than the Stage. iced hands the real factor to the shader and not to
+/// the layout, so the view treats a logical pixel as a device pixel: that errs
+/// towards drawing the controls, and `tile::one_to_one_pan_limit` then clamps
+/// any press on a picture that actually fits to no movement at all.
+const PAN_SCALE: f32 = 1.0;
+
+/// The longest presenter name the Stage bar draws before it cuts to an ellipsis.
+/// The bar shares one row with four to eight controls, and a name that wraps
+/// pushes them off it.
+const NAME_MAX: usize = 40;
 
 /// What the Stage is showing. Pure, so the view's three arms are testable
 /// without a session, a decoder or a GPU.
@@ -132,10 +150,26 @@ pub fn on_stage(app: &mut App, msg: StageMsg) -> Task<Message> {
     Task::none()
 }
 
-/// Whether the pan controls are drawn. Only the 1:1 fit pans, so the arrows
-/// would be dead buttons in the two ratio modes.
-pub fn pan_controls(fit: Fit) -> bool {
-    fit.pans()
+/// Whether the pan controls are drawn. Only the 1:1 fit pans, and only while the
+/// picture is bigger than the Stage: with the whole picture on screen the arrows
+/// move nothing, and five dead buttons are what they did on every 1:1 share.
+pub fn pan_controls(fit: Fit, overflows: bool) -> bool {
+    fit.pans() && overflows
+}
+
+/// The presenter's name cut to one line. A display name is the participant's own
+/// and can be longer than the bar has room for; the cut is on a character
+/// boundary so a multi-byte name cannot be split mid-character.
+fn one_line(name: &str) -> String {
+    // A name that carries a newline (a pasted value) keeps its first line only:
+    // the bar is a fixed-height row, so the rest would be clipped anyway.
+    let name = name.split(['\r', '\n']).next().unwrap_or("");
+    if name.chars().count() <= NAME_MAX {
+        return name.to_string();
+    }
+    let mut cut: String = name.chars().take(NAME_MAX).collect();
+    cut.push('…');
+    cut
 }
 
 /// The fullscreen control's label: the action, so it names the mode it will
@@ -160,6 +194,21 @@ pub fn view<'a>(app: &'a App, tokens: Tokens) -> Element<'a, Message> {
 
     let live = meeting.live.is_some();
     let show_stats = app.show_stats;
+
+    if app.window_fullscreen && meeting.is_presenting() {
+        // A fullscreen Stage *is* the window. The header, the participant and
+        // camera lines, the camera strip (inside `stage`) and the dock are all
+        // chrome: leaving them on screen is what made the fullscreen control a
+        // relabelled button with nothing behind it. The Stage keeps one compact
+        // row - the presenter, the fits, and the way out - and Esc is the same
+        // way out (`app::on_key`).
+        //
+        // Gated on a Stage actually being on screen: a window that is still
+        // fullscreen when the share ends (or before the first layout arrives)
+        // draws the windowed layout rather than a bare grid with no control on
+        // it. `media::Event::Share` restores the mode on the same edge.
+        return crate::screens::page(tokens, stage(tokens, lang, meeting, true));
+    }
 
     // One line: what this screen is, and the opt-in for the numbers. The page's
     // own description, the running numbers and the decode report live behind
@@ -251,7 +300,7 @@ pub fn view<'a>(app: &'a App, tokens: Tokens) -> Element<'a, Message> {
 
     let body = column![
         head,
-        stage(tokens, lang, meeting, app.window_fullscreen),
+        stage(tokens, lang, meeting, false),
         dock(tokens, lang, meeting, app.headphones_ack)
     ]
     .spacing(size::S4)
@@ -314,6 +363,12 @@ fn stage<'a>(
 }
 
 /// The shared screen and the camera strip under it.
+///
+/// Laid out through `Responsive` because the pan controls are the one thing here
+/// that depends on the space the Stage actually got: the picture's box is the
+/// Stage minus the bar and (outside fullscreen) the strip, both fixed heights, so
+/// "is the 1:1 picture bigger than the Stage" is a real measurement rather than a
+/// guess about the window.
 fn share_stage<'a>(
     tokens: Tokens,
     lang: Lang,
@@ -321,57 +376,77 @@ fn share_stage<'a>(
     picture: Option<Tile>,
     fullscreen: bool,
 ) -> Element<'a, Message> {
-    let screen: Element<'a, Message> = match picture {
-        Some(tile) => tile_cell(tokens, tile),
-        None => container(
-            column![
-                text(i18n::t(lang, K::StageTitle)).size(16),
-                text(i18n::t(lang, K::StageWaiting))
-                    .size(12)
-                    .color(color(tokens.text_muted)),
-            ]
-            .spacing(size::S2)
-            .align_x(Alignment::Center),
-        )
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .center_x(Length::Fill)
-        .center_y(Length::Fill)
-        .style(move |_| style::stage(tokens))
-        .into(),
-    };
+    let source = picture.as_ref().map(|tile| tile.source());
 
-    // The cameras keep their place, so a share never hides the people: the same
-    // decoded pictures at a fixed 16:9 thumbnail, and the render governor's
-    // decision applies to them exactly as it did in the grid. The row scrolls
-    // sideways when the room outgrows the window; a single camera used to fill
-    // the whole width as a 1200 px band.
-    let mut strip = row![]
-        .spacing(size::S2)
-        .align_y(Alignment::Center)
-        .height(Length::Fixed(THUMB_H));
-    for tile in meeting.camera_tiles().into_iter().take(MAX_THUMBS) {
-        strip = strip.push(
-            container(shader(tile).width(Length::Fill).height(Length::Fill))
-                .width(Length::Fixed(THUMB_W))
-                .height(Length::Fixed(THUMB_H))
-                .style(move |_| style::tile(tokens)),
-        );
-    }
+    iced::widget::Responsive::new(move |avail| {
+        // Every sibling here is a fixed height, so the picture's box follows
+        // exactly: the bar, one column gap, and either the strip and its gap or
+        // nothing in fullscreen.
+        let below = if fullscreen { 0.0 } else { THUMB_H + size::S2 };
+        let stage_h = (avail.height - BAR_H - below - size::S2).max(1.0);
+        let overflows = source.is_some_and(|(width, height)| {
+            tile::one_to_one_overflows(width, height, avail.width.max(1.0), stage_h, PAN_SCALE)
+        });
 
-    column![
-        stage_bar(tokens, lang, meeting, fullscreen),
-        screen,
-        scrollable(strip)
-            .direction(scrollable::Direction::Horizontal(
-                scrollable::Scrollbar::new()
-            ))
+        let screen: Element<'a, Message> = match picture.clone() {
+            Some(picture) => tile_cell(tokens, picture),
+            None => container(
+                column![
+                    text(i18n::t(lang, K::StageTitle)).size(16),
+                    text(i18n::t(lang, K::StageWaiting))
+                        .size(12)
+                        .color(color(tokens.text_muted)),
+                ]
+                .spacing(size::S2)
+                .align_x(Alignment::Center),
+            )
             .width(Length::Fill)
-            .height(Length::Fixed(THUMB_H))
-    ]
-    .spacing(size::S2)
-    .width(Length::Fill)
-    .height(Length::Fill)
+            .height(Length::Fill)
+            .center_x(Length::Fill)
+            .center_y(Length::Fill)
+            .style(move |_| style::stage(tokens))
+            .into(),
+        };
+
+        let mut body = column![
+            stage_bar(tokens, lang, meeting, fullscreen, overflows),
+            screen
+        ]
+        .spacing(size::S2)
+        .width(Length::Fill)
+        .height(Length::Fill);
+
+        // The cameras keep their place, so a share never hides the people: the
+        // same decoded pictures at a fixed 16:9 thumbnail, and the render
+        // governor's decision applies to them exactly as it did in the grid. The
+        // row scrolls sideways when the room outgrows the window; a single
+        // camera used to fill the whole width as a 1200 px band. Fullscreen drops
+        // the strip: it is chrome, and the Stage is the meeting there.
+        if !fullscreen {
+            let mut strip = row![]
+                .spacing(size::S2)
+                .align_y(Alignment::Center)
+                .height(Length::Fixed(THUMB_H));
+            for tile in meeting.camera_tiles().into_iter().take(MAX_THUMBS) {
+                strip = strip.push(
+                    container(shader(tile).width(Length::Fill).height(Length::Fill))
+                        .width(Length::Fixed(THUMB_W))
+                        .height(Length::Fixed(THUMB_H))
+                        .style(move |_| style::tile(tokens)),
+                );
+            }
+            body = body.push(
+                scrollable(strip)
+                    .direction(scrollable::Direction::Horizontal(
+                        scrollable::Scrollbar::new(),
+                    ))
+                    .width(Length::Fill)
+                    .height(Length::Fixed(THUMB_H)),
+            );
+        }
+
+        body.into()
+    })
     .into()
 }
 
@@ -384,23 +459,27 @@ fn stage_bar<'a>(
     lang: Lang,
     meeting: &'a Meeting,
     fullscreen: bool,
+    picture_pans: bool,
 ) -> Element<'a, Message> {
     let mut bar = row![]
         .spacing(size::S2)
         .align_y(Alignment::Center)
-        .width(Length::Fill);
+        .width(Length::Fill)
+        // Fixed so the Stage's picture box is the Stage minus this row exactly,
+        // which is what the pan controls' visibility is computed from.
+        .height(Length::Fixed(BAR_H));
 
-    // Who is sharing, in the bar's own words. The desktop client has no
-    // display-name roster, so the presenter's participant id is the name it can
-    // honestly show; without an id it falls back to the generic title.
+    // Who is sharing, in the bar's own words: the roster's display name for the
+    // presenter, cut to one line, and the participant id only when the roster has
+    // no entry for it (a participant who joined after this client).
     let who = meeting
         .live
         .as_ref()
-        .and_then(|live| live.share.presenter.clone());
+        .and_then(|live| presenter_label(live.share.presenter.as_deref(), &live.layout));
     let title = match who {
         Some(name) => text(i18n::fill(
             i18n::t(lang, K::StageSharing),
-            &[("name", name)],
+            &[("name", one_line(&name))],
         ))
         .size(12),
         None => text(i18n::t(lang, K::StageTitle)).size(12),
@@ -430,7 +509,7 @@ fn stage_bar<'a>(
                 .on_press(Message::Stage(StageMsg::SetFullscreen(!fullscreen)))
                 .style(move |_, status| style::segment(tokens, status, fullscreen)),
         );
-        if pan_controls(live.fit) {
+        if pan_controls(live.fit, picture_pans) {
             for (label, msg) in [
                 (K::StagePanLeft, StageMsg::Pan(-PAN_STEP, 0.0)),
                 (K::StagePanRight, StageMsg::Pan(PAN_STEP, 0.0)),
@@ -731,9 +810,68 @@ mod tests {
     fn the_pan_controls_stand_only_in_the_one_to_one_fit() {
         // The two ratio fits scale the whole picture, so an arrow press would be
         // a button that does nothing.
-        assert!(!pan_controls(Fit::Cover));
-        assert!(!pan_controls(Fit::Contain));
-        assert!(pan_controls(Fit::Native1to1));
+        assert!(!pan_controls(Fit::Cover, true));
+        assert!(!pan_controls(Fit::Contain, true));
+        assert!(pan_controls(Fit::Native1to1, true));
+        // And 1:1 alone is not enough: with the whole picture on screen the five
+        // arrows moved nothing, which is the redundancy iter-8's 04 showed.
+        assert!(
+            !pan_controls(Fit::Native1to1, false),
+            "the pan controls were drawn for a picture that fits the Stage"
+        );
+    }
+
+    #[test]
+    fn the_views_scale_assumption_never_hides_a_control_that_works() {
+        // The view cannot read the real scale factor (iced gives it to the
+        // shader, not to layout), so it asks `one_to_one_overflows` with
+        // `PAN_SCALE`. That approximation is only acceptable in one direction: at
+        // a real factor of 1 or more the device cell is never smaller than the
+        // logical one, so a picture the view calls small is small for real, and
+        // the control row is never withheld from a picture that needs it. (It can
+        // still be drawn where a HiDPI cell makes the press a no-op; the clamp in
+        // `fit_transform` then turns that press into no movement.) Uses the
+        // production constant, so changing it to an unsound value fails here.
+        let cases = [
+            (1920_u32, 1080_u32, 1500.0_f32, 800.0_f32),
+            (1920, 1080, 1920.0, 1000.0),
+            (1600, 900, 1500.0, 800.0),
+            (960, 1038, 1900.0, 800.0),
+            (320, 180, 1500.0, 800.0),
+            (3840, 2160, 1920.0, 1080.0),
+        ];
+        for (src_w, src_h, cell_w, cell_h) in cases {
+            for scale in [1.0_f32, 1.25, 1.5, 1.75, 2.0, 3.0] {
+                if !tile::one_to_one_overflows(src_w, src_h, cell_w, cell_h, PAN_SCALE) {
+                    assert!(
+                        !tile::one_to_one_overflows(src_w, src_h, cell_w, cell_h, scale),
+                        "{src_w}x{src_h} in {cell_w}x{cell_h} at {scale}: the view hides a \
+                         control the device cell needs"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_long_presenter_name_is_cut_to_one_line() {
+        // The bar shares its row with the fits and the way out, so a name that
+        // wraps pushes them off it.
+        assert_eq!(one_line("WebHost"), "WebHost");
+        let long = "a".repeat(NAME_MAX + 10);
+        let cut = one_line(&long);
+        assert_eq!(cut.chars().count(), NAME_MAX + 1, "{cut:?}");
+        assert!(cut.ends_with('…'), "{cut:?}");
+        // A multi-byte name is cut on a character boundary, not mid-character.
+        let vietnamese = "Nguyễn Văn Đạt đang chia sẻ màn hình của cả nhóm";
+        let cut = one_line(vietnamese);
+        assert_eq!(cut.chars().count(), NAME_MAX + 1, "{cut:?}");
+        assert!(cut.ends_with('…'), "{cut:?}");
+        // A pasted name can carry a newline. The bar is one fixed-height row, so
+        // only the first line is ever visible: keep that and drop the rest
+        // rather than letting it be clipped mid-glyph.
+        assert_eq!(one_line("An\nBinh"), "An");
+        assert_eq!(one_line("An\r\nBinh"), "An");
     }
 
     #[test]

@@ -689,12 +689,35 @@ fn on_media(app: &mut App, event: media::Event) -> Task<Message> {
             {
                 live.layout = layout;
             }
+            // The Stage depends on the publisher list, not just on the presenter
+            // id. Keeping the window mode consistent with it costs nothing here
+            // and rules out a fullscreen grid with no toggle.
+            let still_presenting = app
+                .meeting
+                .as_ref()
+                .is_some_and(|meeting| meeting.is_presenting());
+            if !still_presenting {
+                restore = restore_windowed(app);
+            }
         }
         media::Event::Share(share) => {
+            // A share that ends takes the fullscreen with it: the Stage is what
+            // the window mode is for, and leaving it fullscreen over the camera
+            // grid would hide every control in the room. The test is the one the
+            // view gates on — `is_presenting`, not merely `presenter == None` —
+            // so a presenter switch to a client this one does not subscribe to
+            // (a late joiner) also gives the window back.
             if let Some(meeting) = &mut app.meeting
                 && let Some(live) = &mut meeting.live
             {
                 live.share = share;
+            }
+            let still_presenting = app
+                .meeting
+                .as_ref()
+                .is_some_and(|meeting| meeting.is_presenting());
+            if !still_presenting {
+                restore = restore_windowed(app);
             }
         }
         media::Event::Failed(message) => {
@@ -759,6 +782,13 @@ fn on_key(app: &mut App, event: keyboard::Event) -> Task<Message> {
     if key != Key::Named(Named::Escape) {
         return Task::none();
     }
+    on_escape(app)
+}
+
+/// What Escape means on the current screen: a fullscreen Stage gives the window
+/// back first, and only a windowed screen goes back one step. Split from
+/// [`on_key`] so the fullscreen branch is testable without building a key event.
+fn on_escape(app: &mut App) -> Task<Message> {
     match app.screen {
         // The welcome screen is the root: there is nowhere to go back to.
         Screen::Welcome => {}
@@ -772,7 +802,16 @@ fn on_key(app: &mut App, event: keyboard::Event) -> Task<Message> {
             app.notice = None;
             app.phase = JoinPhase::Idle;
         }
-        Screen::Meeting => return app.leave_meeting(),
+        Screen::Meeting => {
+            // A fullscreen Stage has its own way out, so Esc inside it gives the
+            // window back rather than dropping the call. The bar's button does
+            // the same thing, and `restore_windowed` is the one place that
+            // clears the flag and asks iced for the mode.
+            if app.window_fullscreen {
+                return restore_windowed(app);
+            }
+            return app.leave_meeting();
+        }
     }
     Task::none()
 }
@@ -1175,6 +1214,109 @@ mod tests {
     }
 
     #[test]
+    fn a_share_that_ends_gives_a_fullscreen_window_back() {
+        // The Stage is what the window mode is for. When the presenter stops, a
+        // window still fullscreen would be left showing the camera grid with no
+        // dock, no microphone and no leave: the mode has to follow the Stage.
+        let mut app = app_for_tests();
+        app.screen = Screen::Meeting;
+        let mut meeting = meeting_for_tests();
+        meeting.live = Some(live_for_tests());
+        app.meeting = Some(meeting);
+        app.window_fullscreen = true;
+
+        let _ = update(
+            &mut app,
+            Message::Media(media::Event::Share(media::ShareState {
+                presenter: None,
+                policy: "all".into(),
+            })),
+        );
+        assert!(
+            !app.window_fullscreen,
+            "the share ended and the window stayed fullscreen"
+        );
+
+        // A share that starts on a publisher this client subscribes to leaves
+        // the mode alone: the Stage is on screen and the person keeps the window
+        // they chose.
+        {
+            let live = app.meeting.as_mut().unwrap().live.as_mut().unwrap();
+            live.layout.publishers = vec!["p1".into()];
+        }
+        app.window_fullscreen = true;
+        let _ = update(
+            &mut app,
+            Message::Media(media::Event::Share(media::ShareState {
+                presenter: Some("p1".into()),
+                policy: "all".into(),
+            })),
+        );
+        assert!(
+            app.window_fullscreen,
+            "a share starting dropped the window out of fullscreen"
+        );
+
+        // A presenter switch to a late joiner this client does not subscribe to
+        // also takes the Stage away: the gate is `is_presenting`, not
+        // `presenter == None`, and a window left fullscreen here would show the
+        // grid with no toggle.
+        app.window_fullscreen = true;
+        let _ = update(
+            &mut app,
+            Message::Media(media::Event::Share(media::ShareState {
+                presenter: Some("late-joiner".into()),
+                policy: "all".into(),
+            })),
+        );
+        assert!(
+            !app.window_fullscreen,
+            "a presenter switch to an unsubscribed client left the window fullscreen"
+        );
+    }
+
+    #[test]
+    fn a_layout_that_drops_the_presenter_gives_a_fullscreen_window_back() {
+        // The Stage depends on the publisher list, not just the presenter id: a
+        // layout with the presenter absent leaves nothing to draw, and the
+        // window must not stay fullscreen on the grid.
+        let mut app = app_for_tests();
+        app.screen = Screen::Meeting;
+        let mut meeting = meeting_for_tests();
+        meeting.live = Some(live_for_tests());
+        app.meeting = Some(meeting);
+        app.window_fullscreen = true;
+        {
+            let live = app.meeting.as_mut().unwrap().live.as_mut().unwrap();
+            live.layout.publishers = vec!["p1".into()];
+            live.share.presenter = Some("p1".into());
+        }
+
+        // Still subscribed: a layout refresh leaves the window mode alone.
+        let _ = update(
+            &mut app,
+            Message::Media(media::Event::Layout(media::Layout {
+                publishers: vec!["p1".into()],
+                ..media::Layout::default()
+            })),
+        );
+        assert!(
+            app.window_fullscreen,
+            "a layout that keeps the presenter dropped fullscreen"
+        );
+
+        // The presenter is gone from the offer: restore.
+        let _ = update(
+            &mut app,
+            Message::Media(media::Event::Layout(media::Layout::default())),
+        );
+        assert!(
+            !app.window_fullscreen,
+            "the presenter left the offer and the window stayed fullscreen"
+        );
+    }
+
+    #[test]
     fn a_windowed_session_drops_without_a_window_task() {
         // The mirror of the three above: with no fullscreen to give back, the
         // restore is a no-op and the flag simply stays false.
@@ -1213,6 +1355,35 @@ mod tests {
         assert!(
             !app.window_fullscreen,
             "leaving fullscreen was not recorded"
+        );
+    }
+
+    #[test]
+    fn escape_leaves_fullscreen_before_it_leaves_the_meeting() {
+        // Esc used to drop the call from a fullscreen Stage: the one key a person
+        // presses to get out of fullscreen left the meeting instead. It must give
+        // the window back and stay in the room; a second Esc, now windowed, is
+        // the one that leaves.
+        let mut app = app_for_tests();
+        app.screen = Screen::Meeting;
+        let mut meeting = meeting_for_tests();
+        meeting.live = Some(live_for_tests());
+        app.meeting = Some(meeting);
+        app.window_fullscreen = true;
+
+        let _ = on_escape(&mut app);
+        assert!(!app.window_fullscreen, "Esc left the window fullscreen");
+        assert_eq!(
+            app.screen,
+            Screen::Meeting,
+            "Esc dropped the call instead of leaving fullscreen"
+        );
+
+        let _ = on_escape(&mut app);
+        assert_ne!(
+            app.screen,
+            Screen::Meeting,
+            "a windowed Esc no longer leaves the meeting"
         );
     }
 

@@ -126,6 +126,97 @@ fn the_meeting_screen_lays_out_the_grid() {
 }
 
 #[test]
+fn a_fullscreen_meeting_draws_no_app_chrome() {
+    // Fullscreen used to relabel the button and nothing else: the header, the
+    // participant line, the camera strip and the dock stayed on top of the Stage.
+    // A fullscreen Stage is the window, and Esc is the way out.
+    let mut app = app::test_model(Screen::Meeting);
+    app.meeting = Some(presenting_meeting());
+    app.window_fullscreen = true;
+    let mut ui = simulator(app::view(&app));
+
+    for (key, what) in [
+        (K::AppTitle, "the app header"),
+        (K::GridLiveTitle, "the participant line"),
+        (K::RoomLeave, "the dock"),
+    ] {
+        assert!(
+            ui.find(i18n::t(Lang::Vi, key)).is_err(),
+            "{what} was drawn over a fullscreen Stage"
+        );
+    }
+}
+
+#[test]
+fn a_fullscreen_window_with_no_stage_still_draws_its_controls() {
+    // The flag can outlive the Stage by a frame - the share ends, or the layout
+    // has not arrived - and a bare grid with no dock has no way out but the
+    // keyboard. The windowed layout is the answer, not an empty screen.
+    let mut app = app::test_model(Screen::Meeting);
+    app.meeting = Some(Meeting {
+        grid: Grid::new(30),
+        fps: 30,
+        name: "An".into(),
+        live: None,
+        mic: None,
+        camera: None,
+        stats: None,
+        aec: Default::default(),
+        render: Default::default(),
+    });
+    app.window_fullscreen = true;
+    let mut ui = simulator(app::view(&app));
+
+    assert!(
+        ui.find(i18n::t(Lang::Vi, K::RoomLeave)).is_ok(),
+        "a fullscreen window with no Stage drew no way out"
+    );
+}
+
+/// A meeting with one publisher presenting a 320x180 screen, so
+/// `is_presenting()` is true and the Stage - not the camera grid - is what the
+/// screen draws. The handle is the throwaway one the app's own tests build: it
+/// spawns, fails to reach `meet.example`, and only its frame buffer and layout
+/// matter here.
+fn presenting_meeting() -> Meeting {
+    let handle = crate::media::Handle::start(
+        crate::media::Start {
+            base: "https://meet.example".to_string(),
+            room: "hop-1".to_string(),
+            me: "me".to_string(),
+            token: zoom_client_core::secret::Secret::new("tok_test"),
+            cam: false,
+        },
+        0,
+    );
+    let frames = handle.frames();
+    let mut live = crate::screens::Live::new(handle, frames);
+    live.layout.publishers.push("p1".to_string());
+    live.layout
+        .names
+        .insert("p1".to_string(), "WebHost".to_string());
+    live.share.presenter = Some("p1".to_string());
+    // Camera slot 0, screen slot 1: the screen half follows the camera half.
+    let picture = std::sync::Arc::new(zoom_client_media::frame::YuvFrame::black(320, 180));
+    if let Ok(mut cells) = live.frames.lock() {
+        cells.clear();
+        cells.resize(2, None);
+        cells[1] = Some((1, picture));
+    }
+    Meeting {
+        grid: Grid::new(30),
+        fps: 30,
+        name: "An".into(),
+        live: Some(live),
+        mic: None,
+        camera: None,
+        stats: None,
+        aec: Default::default(),
+        render: Default::default(),
+    }
+}
+
+#[test]
 fn the_dock_shows_the_microphone_the_publisher_reports() {
     let mut app = app::test_model(Screen::Meeting);
     let meeting = Meeting {

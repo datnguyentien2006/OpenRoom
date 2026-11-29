@@ -266,6 +266,24 @@ pub fn pan_by(pan: [f32; 2], dx: f32, dy: f32) -> [f32; 2] {
     ]
 }
 
+/// The Stage bar's "who is sharing" name: the roster's display name for the
+/// presenter id, or the id itself when the roster has no entry (a participant
+/// who joined after this client) or an unusable one, or `None` when nobody is
+/// presenting. Pure so the fallback is testable without a session.
+///
+/// A display name is remote input. A blank or whitespace-only one would leave the
+/// bar reading " đang chia sẻ màn hình", so the id — which is always true — is
+/// what that case shows.
+pub fn presenter_label(presenter: Option<&str>, layout: &crate::media::Layout) -> Option<String> {
+    let id = presenter?;
+    let name = layout
+        .name_for(id)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .unwrap_or(id);
+    Some(name.to_string())
+}
+
 /// The page: the whole window, painted with the palette's background so the
 /// ink iced falls back to and the visible page agree.
 pub fn page<'a>(tokens: Tokens, content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
@@ -382,6 +400,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_stage_bar_names_the_presenter_from_the_roster() {
+        // The bar used to print the participant id because the client kept only
+        // the ids from the roster. The roster has the display name; the id is
+        // the fallback, not the label.
+        let mut layout = crate::media::Layout::default();
+        layout
+            .names
+            .insert("d5c961b03f5f6063631beebe9854c16e".into(), "WebHost".into());
+        assert_eq!(
+            presenter_label(Some("d5c961b03f5f6063631beebe9854c16e"), &layout).as_deref(),
+            Some("WebHost")
+        );
+        // A participant who joined after this client is not in the roster this
+        // thread read at join: the id is still true, so it is what is shown.
+        assert_eq!(
+            presenter_label(Some("ffffffffffffffffffffffffffffffff"), &layout).as_deref(),
+            Some("ffffffffffffffffffffffffffffffff")
+        );
+        // Nobody sharing: no name at all, and the bar falls back to its title.
+        assert_eq!(presenter_label(None, &layout), None);
+        // A display name is remote input: a blank or whitespace-only one would
+        // leave the bar reading " đang chia sẻ màn hình", so the id is used.
+        layout.names.insert("blank".into(), "   ".into());
+        assert_eq!(
+            presenter_label(Some("blank"), &layout).as_deref(),
+            Some("blank")
+        );
+    }
+
+    #[test]
     fn a_camera_slot_past_the_grid_table_is_still_governed() {
         use crate::grid::{Grid, TILE_H, TILE_W, TILES};
         let mut grid = Grid::new(30);
@@ -395,6 +443,7 @@ mod tests {
             .collect();
         let layout = crate::media::Layout {
             publishers: (0..TILES + 4).map(|i| format!("p{i}")).collect(),
+            ..Default::default()
         };
         let tiles = camera_tiles_for(&frames, &layout, &grid);
         assert_eq!(
