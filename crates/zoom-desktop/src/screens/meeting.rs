@@ -465,34 +465,71 @@ fn stage_bar<'a>(
 
 /// The camera grid: `COLUMNS` tiles per row, as many rows as the tile count
 /// needs. This is the whole screen when nobody is sharing.
+///
+/// Cells are laid out at [`grid_cell`]: a 16:9 box sized from the space the grid
+/// actually has, centred in the stage. Letting the row fill the stage's height
+/// instead made a one-camera room a ~194x775 vertical band (iter-6
+/// `06-stopped-grid.png`) because the cell took 1/5 of the width and all of the
+/// height, and the shader then cropped the picture to that column.
 fn grid_stage<'a>(tokens: Tokens, meeting: &'a Meeting) -> Element<'a, Message> {
     let tiles = meeting.tiles();
-    let mut rows = column![]
-        .spacing(size::S2)
-        .width(Length::Fill)
-        .height(Length::Fill);
+    iced::widget::Responsive::new(move |avail| {
+        let rows_n = tiles.len().div_ceil(COLUMNS).max(1);
+        let cell = grid_cell(avail, rows_n);
+        let mut rows = column![].spacing(size::S2);
 
-    for chunk in tiles.chunks(COLUMNS) {
-        let mut line = row![]
-            .spacing(size::S2)
+        for chunk in tiles.chunks(COLUMNS) {
+            let mut line = row![].spacing(size::S2);
+            for tile in chunk {
+                line = line.push(grid_cell_widget(tokens, tile.clone(), cell));
+            }
+            // A short last row is padded with empty space of the same width so
+            // the tiles above keep their size.
+            for _ in chunk.len()..COLUMNS {
+                line = line.push(iced::widget::Space::new().width(Length::Fixed(cell.width)));
+            }
+            rows = rows.push(line);
+        }
+
+        container(rows)
             .width(Length::Fill)
-            .height(Length::Fill);
-        for tile in chunk {
-            line = line.push(tile_cell(tokens, tile.clone()));
-        }
-        // A short last row (only possible if TILES stops being square) is padded
-        // with empty space so the tiles above keep their size.
-        for _ in chunk.len()..COLUMNS {
-            line = line.push(iced::widget::Space::new().width(Length::Fill));
-        }
-        rows = rows.push(line);
-    }
+            .height(Length::Fill)
+            .padding(size::S3)
+            .center_x(Length::Fill)
+            .center_y(Length::Fill)
+            .style(move |_| style::stage(tokens))
+            .into()
+    })
+    .into()
+}
 
-    container(rows)
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .padding(size::S3)
-        .style(move |_| style::stage(tokens))
+/// The box one grid tile gets inside `avail`, for a grid `rows` tall.
+///
+/// 16:9 is the shape a camera is captured in. The width comes from `COLUMNS`;
+/// the height follows from it and is only reduced (with the width, so the ratio
+/// holds) when the rows cannot all fit.
+fn grid_cell(avail: iced::Size, rows: usize) -> iced::Size {
+    const AR: f32 = 9.0 / 16.0;
+    let rows = rows.max(1);
+    let inner_w = (avail.width - 2.0 * size::S3 - (COLUMNS as f32 - 1.0) * size::S2).max(1.0);
+    let inner_h = (avail.height - 2.0 * size::S3 - (rows as f32 - 1.0) * size::S2).max(1.0);
+
+    let mut w = inner_w / COLUMNS as f32;
+    let mut h = w * AR;
+    let max_h = inner_h / rows as f32;
+    if h > max_h {
+        h = max_h;
+        w = h / AR;
+    }
+    iced::Size::new(w.max(1.0), h.max(1.0))
+}
+
+/// One grid cell at an explicit size: the frame, filling exactly that box.
+fn grid_cell_widget<'a>(tokens: Tokens, tile: Tile, cell: iced::Size) -> Element<'a, Message> {
+    container(shader(tile).width(Length::Fill).height(Length::Fill))
+        .width(Length::Fixed(cell.width))
+        .height(Length::Fixed(cell.height))
+        .style(move |_| style::tile(tokens))
         .into()
 }
 
@@ -705,6 +742,46 @@ mod tests {
         // A share that opened cropped was the live defect this pins shut.
         assert_eq!(crate::screens::STAGE_FIT, Fit::Contain);
         assert_ne!(crate::screens::STAGE_FIT, Fit::Cover);
+    }
+
+    #[test]
+    fn a_lone_grid_tile_keeps_a_camera_ratio() {
+        // iter-6 `06-stopped-grid.png`: one camera filled the row's height at
+        // 1/COLUMNS of its width and the shader cropped it into a ~194x775
+        // band. A cell must stay 16:9 whatever the tile count.
+        let cell = grid_cell(iced::Size::new(1920.0, 1080.0), 1);
+        assert!(
+            (cell.width / cell.height - 16.0 / 9.0).abs() < 1e-3,
+            "lone tile is {}x{} (ratio {:.3})",
+            cell.width,
+            cell.height,
+            cell.width / cell.height
+        );
+        assert!(
+            cell.height < 400.0,
+            "a lone tile took {} of the 1080 px stage",
+            cell.height
+        );
+    }
+
+    #[test]
+    fn every_grid_row_keeps_the_camera_ratio_and_fits() {
+        // A full 5x5 grid and a 6-row grid (30 participants) both have to fit
+        // the stage without losing the ratio or overflowing it.
+        for rows in [COLUMNS, COLUMNS + 1] {
+            let cell = grid_cell(iced::Size::new(1920.0, 1080.0), rows);
+            assert!(
+                (cell.width / cell.height - 16.0 / 9.0).abs() < 1e-3,
+                "{rows} rows: {}x{} is not 16:9",
+                cell.width,
+                cell.height
+            );
+            let used = rows as f32 * cell.height + (rows as f32 - 1.0) * size::S2 + 2.0 * size::S3;
+            assert!(
+                used <= 1080.0 + 1e-3,
+                "{rows} rows use {used} px of the 1080 px stage"
+            );
+        }
     }
 
     #[test]
