@@ -299,6 +299,8 @@ pub struct SlotView {
     pub priority: Priority,
     pub action: DecodeAction,
     pub offered: u64,
+    /// Pictures this slot's decoder produced — access units that became a frame.
+    pub pictures: u64,
     pub skipped: u64,
     /// Of `skipped`, the ones that opened a GOP: whole GOPs the governor dropped.
     pub skipped_gops: u64,
@@ -684,6 +686,7 @@ impl Pipeline {
                     priority: self.priorities[i],
                     action: self.policy.action(self.priorities[i]),
                     offered: self.counters[i].offered,
+                    pictures: self.counters[i].pictures,
                     skipped: self.counters[i].skipped,
                     skipped_gops: self.counters[i].skipped_gops,
                     frozen_frames: self.counters[i].frozen_frames,

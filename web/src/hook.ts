@@ -76,17 +76,37 @@ declare global {
       pubVideo: () => Promise<{
         out: Array<{
           rid: string | null;
+          ssrc: number | null;
           frames: number;
+          framesSent: number;
+          bytesSent: number;
           fps: number | null;
           targetBitrate: number | null;
           qualityLimitationReason: string | null;
+          qualityLimitationDurations: {
+            bandwidth: number | null;
+            cpu: number | null;
+            other: number | null;
+            none: number | null;
+          };
+          nackCount: number;
+          pliCount: number;
+          retransmittedPacketsSent: number;
         }>;
+        /** The nominated candidate pair: Chrome's own send-side estimate. */
+        bwe: {
+          availableOutgoingBitrate: number | null;
+          currentRoundTripTime: number | null;
+          totalRoundTripTime: number | null;
+          bytesSent: number | null;
+        } | null;
         remoteInbound: Array<{
           ssrc: number | null;
           packetsLost: number;
           jitter: number | null;
           roundTripTime: number | null;
           reportsReceived: number | null;
+          fractionLost: number | null;
         }>;
       } | null>;
       subStats: () => Promise<{
@@ -274,10 +294,22 @@ export function installHook(): void {
       if (!stats) return null;
       const out: Array<{
         rid: string | null;
+        ssrc: number | null;
         frames: number;
+        framesSent: number;
+        bytesSent: number;
         fps: number | null;
         targetBitrate: number | null;
         qualityLimitationReason: string | null;
+        qualityLimitationDurations: {
+          bandwidth: number | null;
+          cpu: number | null;
+          other: number | null;
+          none: number | null;
+        };
+        nackCount: number;
+        pliCount: number;
+        retransmittedPacketsSent: number;
       }> = [];
       // Chrome's view of what the far end reports back. `reportsReceived` is a
       // *provisional* W3C member that Chrome does not implement, so it is null
@@ -292,17 +324,42 @@ export function installHook(): void {
         jitter: number | null;
         roundTripTime: number | null;
         reportsReceived: number | null;
+        fractionLost: number | null;
       }> = [];
+      // Chrome's own send-side estimate lives on the nominated candidate pair,
+      // not on outbound-rtp. `availableOutgoingBitrate` is the number the
+      // bitrate allocator is allowed to spend; `targetBitrate` on each encoding
+      // is what it actually handed out.
+      let bwe: {
+        availableOutgoingBitrate: number | null;
+        currentRoundTripTime: number | null;
+        totalRoundTripTime: number | null;
+        bytesSent: number | null;
+      } | null = null;
       stats.forEach((report) => {
         if (report.type === "outbound-rtp" && report.kind === "video" && !report.isRemote)
           out.push({
             rid: report.rid ?? null,
+            ssrc: report.ssrc ?? null,
             frames: report.framesEncoded ?? 0,
+            // framesSent counts packets handed to the transport, so frames
+            // encoded but never sent (queue drop) show up as a gap here.
+            framesSent: report.framesSent ?? 0,
+            bytesSent: report.bytesSent ?? 0,
             fps: report.framesPerSecond ?? null,
             // What the encoder is being *told* to aim for: a collapse here with a
             // high maxBitrate means the sender-side BWE, not the cap, is the limit.
             targetBitrate: report.targetBitrate ?? null,
             qualityLimitationReason: report.qualityLimitationReason ?? null,
+            qualityLimitationDurations: {
+              bandwidth: report.qualityLimitationDurations?.bandwidth ?? null,
+              cpu: report.qualityLimitationDurations?.cpu ?? null,
+              other: report.qualityLimitationDurations?.other ?? null,
+              none: report.qualityLimitationDurations?.none ?? null,
+            },
+            nackCount: report.nackCount ?? 0,
+            pliCount: report.pliCount ?? 0,
+            retransmittedPacketsSent: report.retransmittedPacketsSent ?? 0,
           });
         if (report.type === "remote-inbound-rtp" && report.kind === "video")
           remoteInbound.push({
@@ -311,9 +368,18 @@ export function installHook(): void {
             jitter: report.jitter ?? null,
             roundTripTime: report.roundTripTime ?? null,
             reportsReceived: report.reportsReceived ?? null,
+            fractionLost: report.fractionLost ?? null,
           });
+        if (report.type === "candidate-pair" && report.state === "succeeded" && report.nominated) {
+          bwe = {
+            availableOutgoingBitrate: report.availableOutgoingBitrate ?? null,
+            currentRoundTripTime: report.currentRoundTripTime ?? null,
+            totalRoundTripTime: report.totalRoundTripTime ?? null,
+            bytesSent: report.bytesSent ?? null,
+          };
+        }
       });
-      return { out, remoteInbound };
+      return { out, bwe, remoteInbound };
     },
 
     subStats: async () => {
