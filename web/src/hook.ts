@@ -86,7 +86,7 @@ declare global {
           packetsLost: number;
           jitter: number | null;
           roundTripTime: number | null;
-          reportsReceived: number;
+          reportsReceived: number | null;
         }>;
       } | null>;
       subStats: () => Promise<{
@@ -279,12 +279,19 @@ export function installHook(): void {
         targetBitrate: number | null;
         qualityLimitationReason: string | null;
       }> = [];
+      // Chrome's view of what the far end reports back. `reportsReceived` is a
+      // *provisional* W3C member that Chrome does not implement, so it is null
+      // when absent — never coerced to 0, which reads as "no RTCP arrived" and
+      // is what a defaulted field nearly fooled this project into concluding.
+      // The honest tell is `jitter`/`roundTripTime`/`packetsLost`: Chrome
+      // populates those only from RTCP RR report blocks, so non-zero jitter
+      // proves the far end's reports are arriving.
       const remoteInbound: Array<{
         ssrc: number | null;
         packetsLost: number;
         jitter: number | null;
         roundTripTime: number | null;
-        reportsReceived: number;
+        reportsReceived: number | null;
       }> = [];
       stats.forEach((report) => {
         if (report.type === "outbound-rtp" && report.kind === "video" && !report.isRemote)
@@ -303,7 +310,7 @@ export function installHook(): void {
             packetsLost: report.packetsLost ?? 0,
             jitter: report.jitter ?? null,
             roundTripTime: report.roundTripTime ?? null,
-            reportsReceived: report.reportsReceived ?? 0,
+            reportsReceived: report.reportsReceived ?? null,
           });
       });
       return { out, remoteInbound };
