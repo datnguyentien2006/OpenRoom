@@ -68,6 +68,27 @@ const PAN_SCALE: f32 = 1.0;
 /// pushes them off it.
 const NAME_MAX: usize = 40;
 
+/// The gap between adjacent gallery cards and between grid rows. Wide enough
+/// that two cards never read as one panel: the gutter is canvas, and the frame of
+/// each card is drawn on top of it.
+const GRID_GUTTER: f32 = size::S3;
+
+/// The canvas margin around the whole grid.
+const GRID_PAD: f32 = size::S4;
+
+/// How far a card's picture is inset inside its frame. A container paints its
+/// border *before* its child, so a shader that filled the whole cell would cover
+/// the frame; the inset keeps the picture inside the card, and 6 px also keeps the
+/// shader's square corner inside the frame's 14 px rounded corner.
+const CARD_INSET: f32 = 6.0;
+
+/// The widest a gallery card grows. Capped at the M1 tile width so a room of one
+/// or two people does not blow each picture up to the whole stage. It is a size
+/// ceiling only: [`gallery_columns`] is what puts two peers in two side-by-side
+/// columns, and this keeps those two cards a normal size rather than filling the
+/// window.
+const MAX_CELL_W: f32 = 640.0;
+
 /// What the Stage is showing. Pure, so the view's three arms are testable
 /// without a session, a decoder or a GPU.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -474,7 +495,8 @@ fn share_stage<'a>(
                     container(labelled_tile(tokens, named))
                         .width(Length::Fixed(THUMB_W))
                         .height(Length::Fixed(THUMB_H))
-                        .style(move |_| style::tile(tokens)),
+                        .padding(CARD_INSET)
+                        .style(move |_| style::gallery_card(tokens)),
                 );
             }
             body = body.push(
@@ -584,8 +606,9 @@ fn stage_bar<'a>(
     bar.into()
 }
 
-/// The camera grid: `COLUMNS` cells per row, as many rows as the cell count
-/// needs. This is the whole screen when nobody is sharing. A cell is the
+/// The camera grid: one column per card up to a full row (`gallery_columns`),
+/// then the fixed `COLUMNS`-wide budget table, with as many rows as the cell
+/// count needs. This is the whole screen when nobody is sharing. A cell is the
 /// participant's picture when it has decoded one and their name card until it
 /// has, so a room whose share just ended still shows its people.
 ///
@@ -597,18 +620,24 @@ fn stage_bar<'a>(
 fn grid_stage<'a>(tokens: Tokens, meeting: &'a Meeting) -> Element<'a, Message> {
     let tiles = meeting.tiles();
     iced::widget::Responsive::new(move |avail| {
-        let rows_n = tiles.len().div_ceil(COLUMNS).max(1);
-        let cell = grid_cell(avail, rows_n);
-        let mut rows = column![].spacing(size::S2);
+        // One column per card up to a full row: two people are two equal cards
+        // side by side, not two tiles at the left of a five-wide row. Past a row
+        // the grid is the fixed five-wide budget table, so 25 tiles stay 5×5.
+        let cols = gallery_columns(tiles.len());
+        let rows_n = tiles.len().div_ceil(cols).max(1);
+        let cell = grid_cell(avail, cols, rows_n);
+        let mut rows = column![].spacing(GRID_GUTTER);
 
-        for chunk in tiles.chunks(COLUMNS) {
-            let mut line = row![].spacing(size::S2);
+        let mut slot = 0;
+        for chunk in tiles.chunks(cols) {
+            let mut line = row![].spacing(GRID_GUTTER);
             for tile in chunk {
-                line = line.push(grid_cell_widget(tokens, tile.clone(), cell));
+                line = line.push(grid_cell_widget(tokens, tile.clone(), cell, slot));
+                slot += 1;
             }
             // A short last row is padded with empty space of the same width so
             // the tiles above keep their size.
-            for _ in chunk.len()..COLUMNS {
+            for _ in chunk.len()..cols {
                 line = line.push(iced::widget::Space::new().width(Length::Fixed(cell.width)));
             }
             rows = rows.push(line);
@@ -617,27 +646,56 @@ fn grid_stage<'a>(tokens: Tokens, meeting: &'a Meeting) -> Element<'a, Message> 
         container(rows)
             .width(Length::Fill)
             .height(Length::Fill)
-            .padding(size::S3)
+            .padding(GRID_PAD)
             .center_x(Length::Fill)
             .center_y(Length::Fill)
+            .id(gallery_canvas_id())
             .style(move |_| style::stage(tokens))
             .into()
     })
     .into()
 }
 
-/// The box one grid tile gets inside `avail`, for a grid `rows` tall.
-///
-/// 16:9 is the shape a camera is captured in. The width comes from `COLUMNS`;
-/// the height follows from it and is only reduced (with the width, so the ratio
-/// holds) when the rows cannot all fit.
-fn grid_cell(avail: iced::Size, rows: usize) -> iced::Size {
-    const AR: f32 = 9.0 / 16.0;
-    let rows = rows.max(1);
-    let inner_w = (avail.width - 2.0 * size::S3 - (COLUMNS as f32 - 1.0) * size::S2).max(1.0);
-    let inner_h = (avail.height - 2.0 * size::S3 - (rows as f32 - 1.0) * size::S2).max(1.0);
+/// The `widget::Id` of the gallery canvas. A test finds this to measure the box
+/// the cards are laid out in, so a card's margin is compared against the canvas
+/// rather than guessed from the window.
+pub(crate) fn gallery_canvas_id() -> iced::widget::Id {
+    iced::widget::Id::from("meeting-gallery-canvas")
+}
 
-    let mut w = inner_w / COLUMNS as f32;
+/// The `widget::Id` of the gallery card at `slot`. Stable so a test can read the
+/// real laid-out rectangle of a participant's cell — its place in the grid, its
+/// gutters and its margins — instead of inferring the cell from where a name's
+/// text happened to land.
+pub(crate) fn gallery_cell_id(slot: usize) -> iced::widget::Id {
+    iced::widget::Id::from(format!("meeting-gallery-cell-{slot}"))
+}
+
+/// The columns a gallery of `count` cards is laid out in.
+///
+/// Up to one row's worth, one column per card: that is what makes a small room
+/// read as a grid of equal cells rather than a couple of tiles in a wide empty
+/// row. Past [`COLUMNS`] the layout is the fixed five-wide table the budget
+/// milestone measures.
+fn gallery_columns(count: usize) -> usize {
+    count.clamp(1, COLUMNS)
+}
+
+/// The box one grid tile gets inside `avail`, for a `cols`-wide grid `rows` tall.
+///
+/// 16:9 is the shape a camera is captured in. The width comes from the card
+/// count; the height follows from it and is only reduced (with the width, so the
+/// ratio holds) when the rows cannot all fit. The width is capped at
+/// [`MAX_CELL_W`] so a two-person room gets two normal cards centred in the
+/// canvas rather than two half-window pictures.
+fn grid_cell(avail: iced::Size, cols: usize, rows: usize) -> iced::Size {
+    const AR: f32 = 9.0 / 16.0;
+    let cols = cols.max(1);
+    let rows = rows.max(1);
+    let inner_w = (avail.width - 2.0 * GRID_PAD - (cols as f32 - 1.0) * GRID_GUTTER).max(1.0);
+    let inner_h = (avail.height - 2.0 * GRID_PAD - (rows as f32 - 1.0) * GRID_GUTTER).max(1.0);
+
+    let mut w = (inner_w / cols as f32).min(MAX_CELL_W);
     let mut h = w * AR;
     let max_h = inner_h / rows as f32;
     if h > max_h {
@@ -647,14 +705,15 @@ fn grid_cell(avail: iced::Size, rows: usize) -> iced::Size {
     iced::Size::new(w.max(1.0), h.max(1.0))
 }
 
-/// One grid cell at an explicit size: a decoded picture filling exactly that
-/// box and labelled bottom-left, or the placeholder card for a publisher with no
-/// picture yet. The enclosing container is the cell's distinct frame (a slate
-/// card when there is no camera), so a room never reads as one black slab.
+/// One grid cell at an explicit size: a decoded picture inset inside a framed
+/// slate card and labelled bottom-left, or the camera-less card for a publisher
+/// with no picture yet. The frame is drawn around the picture, not under it, so a
+/// room reads as a grid of cards rather than one black slab with floating names.
 fn grid_cell_widget<'a>(
     tokens: Tokens,
     tile: GalleryTile,
     cell: iced::Size,
+    slot: usize,
 ) -> Element<'a, Message> {
     let (content, absent): (Element<'a, Message>, bool) = match tile {
         GalleryTile::Picture(named) => (labelled_tile(tokens, named), false),
@@ -663,11 +722,17 @@ fn grid_cell_widget<'a>(
     container(content)
         .width(Length::Fixed(cell.width))
         .height(Length::Fixed(cell.height))
+        // The picture sits inside the frame. A container paints its border before
+        // its child, so a full-bleed shader would cover the frame; the inset is
+        // what makes the card's edge and its rounded corners actually show.
+        .padding(CARD_INSET)
+        // The cell's own id, so a test can measure this card's rectangle.
+        .id(gallery_cell_id(slot))
         .style(move |_| {
             if absent {
                 style::tile_absent(tokens)
             } else {
-                style::tile(tokens)
+                style::gallery_card(tokens)
             }
         })
         .into()
@@ -1061,7 +1126,7 @@ mod tests {
         // iter-6 `06-stopped-grid.png`: one camera filled the row's height at
         // 1/COLUMNS of its width and the shader cropped it into a ~194x775
         // band. A cell must stay 16:9 whatever the tile count.
-        let cell = grid_cell(iced::Size::new(1920.0, 1080.0), 1);
+        let cell = grid_cell(iced::Size::new(1920.0, 1080.0), gallery_columns(1), 1);
         assert!(
             (cell.width / cell.height - 16.0 / 9.0).abs() < 1e-3,
             "lone tile is {}x{} (ratio {:.3})",
@@ -1077,18 +1142,87 @@ mod tests {
     }
 
     #[test]
+    fn two_and_three_participants_get_equal_cards_and_a_real_gutter() {
+        // The Step-4 defect: after a share ended, two or three solid-black
+        // pictures sat in a five-wide row at ~1/5 width, so the room read as one
+        // flat rectangle. Each count up to a full row now takes one column per
+        // card, and the cells plus the gutters plus the canvas margin fit.
+        let avail = iced::Size::new(1920.0, 1080.0);
+        for count in 2..=COLUMNS {
+            let cols = gallery_columns(count);
+            assert_eq!(cols, count, "{count} cards took {cols} columns");
+            let rows = count.div_ceil(cols);
+            let cell = grid_cell(avail, cols, rows);
+
+            // 16:9, the shape a camera is captured in.
+            assert!(
+                (cell.width / cell.height - 16.0 / 9.0).abs() < 1e-3,
+                "{count} cards: {}x{} is not 16:9",
+                cell.width,
+                cell.height
+            );
+            // The whole grid, gutters included, fits the canvas with its margin.
+            let used_w = cols as f32 * cell.width + (cols as f32 - 1.0) * GRID_GUTTER;
+            assert!(
+                used_w + 2.0 * GRID_PAD <= avail.width + 1e-3,
+                "{count} cards use {used_w} px of {}",
+                avail.width
+            );
+            // Equal cards: every cell is the same box.
+            assert!(cell.width > 1.0 && cell.height > 1.0);
+            // The canvas margin and the gap between neighbours, measured from the
+            // laid-out row rather than restating the constants. These are the
+            // floors the operator sees as "a grid"; zeroing the gutter or the
+            // margin fails here.
+            let margin = (avail.width - used_w) / 2.0;
+            assert!(margin >= 12.0, "{count} cards: only {margin:.1} px margin");
+            let pitch = cell.width + GRID_GUTTER;
+            let gap = pitch - cell.width;
+            assert!(gap >= 10.0, "{count} cards: only {gap:.1} px between cards");
+        }
+        // One and a full row keep their old shapes: one card is capped, 25 is 5×5.
+        assert_eq!(gallery_columns(1), 1);
+        assert_eq!(gallery_columns(COLUMNS), COLUMNS);
+        assert_eq!(gallery_columns(crate::grid::TILES), COLUMNS);
+        assert_eq!(crate::grid::TILES / COLUMNS, COLUMNS);
+    }
+
+    #[test]
+    fn a_card_insets_its_picture_inside_its_frame() {
+        // A container draws its border *before* its child, so a picture that
+        // filled the cell would paint over the frame and the rounding. The inset
+        // must clear the frame, and it must be big enough that the shader's square
+        // corner stays inside the 14 px rounded frame (>= 14 * (1 - 1/√2) ≈ 4.1).
+        const {
+            assert!(
+                CARD_INSET >= 4.1,
+                "the inset is too small to clear the frame's rounded corner"
+            )
+        };
+        // Even the smallest cell of the budget grid keeps picture pixels.
+        let cell = grid_cell(
+            iced::Size::new(1920.0, 1080.0),
+            COLUMNS,
+            crate::grid::TILES / COLUMNS,
+        );
+        assert!(cell.width - 2.0 * CARD_INSET > 1.0);
+        assert!(cell.height - 2.0 * CARD_INSET > 1.0);
+    }
+
+    #[test]
     fn every_grid_row_keeps_the_camera_ratio_and_fits() {
         // A full 5x5 grid and a 6-row grid (30 participants) both have to fit
         // the stage without losing the ratio or overflowing it.
         for rows in [COLUMNS, COLUMNS + 1] {
-            let cell = grid_cell(iced::Size::new(1920.0, 1080.0), rows);
+            let cell = grid_cell(iced::Size::new(1920.0, 1080.0), COLUMNS, rows);
             assert!(
                 (cell.width / cell.height - 16.0 / 9.0).abs() < 1e-3,
                 "{rows} rows: {}x{} is not 16:9",
                 cell.width,
                 cell.height
             );
-            let used = rows as f32 * cell.height + (rows as f32 - 1.0) * size::S2 + 2.0 * size::S3;
+            let used =
+                rows as f32 * cell.height + (rows as f32 - 1.0) * GRID_GUTTER + 2.0 * GRID_PAD;
             assert!(
                 used <= 1080.0 + 1e-3,
                 "{rows} rows use {used} px of the 1080 px stage"

@@ -107,44 +107,63 @@ pub fn stage(t: Tokens) -> container::Style {
     }
 }
 
-/// One video tile. The edge is a translucent hairline rather than transparent:
-/// a near-black tile on the black Stage needs a visible frame, or two solid-black
-/// camera pictures read as one slab.
+/// The Stage's screen surface: the share fills it edge to edge, so it carries no
+/// frame. A container paints its border *before* its child, so a border here
+/// would be covered by the opaque picture anyway.
 pub fn tile(t: Tokens) -> container::Style {
     container::Style {
         background: Some(Background::Color(color(t.tile_bg))),
-        text_color: Some(color(t.on_accent)),
-        border: tile_frame(),
+        text_color: Some(Color::WHITE),
         ..container::Style::default()
     }
 }
 
-/// The card a participant with no camera picture gets: a slate tile, one step
-/// off the video tile's near-black so it reads as a person rather than a dead
-/// frame, with the same visible edge.
-pub fn tile_absent(t: Tokens) -> container::Style {
-    let bg = color(t.tile_bg);
+/// One framed gallery or Stage-strip card: a slate panel a step off the black
+/// canvas, with a light frame and rounded corners. The picture is inset inside
+/// this frame (`screens::meeting::CARD_INSET`): the container draws its border
+/// before its child, so a full-bleed shader would paint over the frame the card
+/// exists to show.
+pub fn gallery_card(t: Tokens) -> container::Style {
     container::Style {
-        background: Some(Background::Color(Color {
-            r: (bg.r + 0.10).min(1.0),
-            g: (bg.g + 0.10).min(1.0),
-            b: (bg.b + 0.12).min(1.0),
-            a: 1.0,
-        })),
+        background: Some(Background::Color(card_surface(t, [0.075, 0.075, 0.085]))),
         text_color: Some(Color::WHITE),
         border: tile_frame(),
         ..container::Style::default()
     }
 }
 
-/// The edge shared by a video tile and a camera-less card. Both tiles are
-/// near-black and always sit on the black Stage, so the frame is a fixed
+/// The card a participant with no camera picture gets: the same frame, lifted
+/// further so it reads as a person rather than a dead frame.
+pub fn tile_absent(t: Tokens) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(card_surface(t, [0.13, 0.13, 0.15]))),
+        text_color: Some(Color::WHITE),
+        border: tile_frame(),
+        ..container::Style::default()
+    }
+}
+
+/// The slate a framed card sits on: the near-black tile background lifted by
+/// `lift`, so a card is a distinct panel on the black Stage rather than the same
+/// black as the canvas behind it.
+fn card_surface(t: Tokens, lift: [f32; 3]) -> Color {
+    let bg = color(t.tile_bg);
+    Color {
+        r: (bg.r + lift[0]).min(1.0),
+        g: (bg.g + lift[1]).min(1.0),
+        b: (bg.b + lift[2]).min(1.0),
+        a: 1.0,
+    }
+}
+
+/// The edge shared by a framed card and a camera-less card. Both card surfaces
+/// are near-black and always sit on the black Stage, so the frame is a fixed
 /// translucent white rather than a surface token: it has to stay legible over
 /// near-black in both modes, which is what keeps two adjacent black pictures from
 /// merging into one slab.
 fn tile_frame() -> Border {
     Border {
-        color: Color::from_rgba(1.0, 1.0, 1.0, 0.35),
+        color: Color::from_rgba(1.0, 1.0, 1.0, 0.42),
         width: size::BORDER_STRONG,
         radius: Radius::from(14.0),
     }
@@ -424,21 +443,70 @@ mod tests {
     }
 
     #[test]
-    fn a_video_tile_has_a_visible_edge_and_a_camera_less_card_is_distinct() {
-        // The defect: the tile border was `Color::TRANSPARENT`, so two solid-black
-        // camera frames on the black Stage merged into one nameless slab.
+    fn a_gallery_card_frame_contrasts_with_the_stage_and_the_picture_surface() {
+        // The defect (Step 4): the card surface was within a few values of the
+        // black canvas and the frame was painted *under* the opaque shader, so a
+        // stopped share looked like one flat black rectangle with floating names.
+        // The surfaces measured here are the ones the renderer draws: the canvas
+        // is `stage`, the panel is `gallery_card`, and the frame has to separate
+        // both from the near-black picture that sits inside it.
         for t in [LIGHT, DARK] {
-            let frame = tile(t);
+            let canvas = mean_level_of_rgb(t.stage);
+            let Some(Background::Color(panel)) = gallery_card(t).background else {
+                panic!("a gallery card has no background");
+            };
+            let panel_level = mean_level(panel);
+            let picture = mean_level_of_rgb(t.tile_bg);
+
+            // The panel is a real step off the canvas, not the same black.
+            let panel_lift = panel_level - canvas;
             assert!(
-                frame.border.width > 0.0 && frame.border.color.a > 0.0,
-                "a video tile has no visible border"
+                panel_lift >= 20.0,
+                "{t:?}: the card panel is only {panel_lift:.1} above the canvas"
             );
+            // The picture is a step below the panel, so the inset reads as a well.
+            let picture_drop = panel_level - picture;
+            assert!(
+                picture_drop >= 10.0,
+                "{t:?}: the picture is only {picture_drop:.1} below the card panel"
+            );
+
+            // The frame is visible, and contrasts with BOTH the canvas and the
+            // panel it is drawn on.
+            let frame = gallery_card(t).border;
+            assert!(
+                frame.width >= size::BORDER_STRONG,
+                "{t:?}: frame {} px is thinner than a card frame",
+                frame.width
+            );
+            let ink = mean_level(frame.color);
+            assert!(
+                (ink - canvas).abs() >= 40.0,
+                "{t:?}: the frame ({ink:.0}) does not separate from the canvas ({canvas:.0})"
+            );
+            assert!(
+                (ink - panel_level).abs() >= 40.0,
+                "{t:?}: the frame ({ink:.0}) does not separate from the panel ({panel_level:.0})"
+            );
+
+            // A peer with no picture is still a distinct card.
             let absent = tile_absent(t);
             assert_ne!(
-                absent.background, frame.background,
-                "a camera-less card is the same black as a video frame"
+                absent.background,
+                gallery_card(t).background,
+                "{t:?}: a camera-less card is the same as a picture card"
             );
             assert!(absent.border.color.a > 0.0);
         }
+    }
+
+    /// A color's mean channel, 0..255. The design's tokens are 8-bit; this is the
+    /// "how bright is it" number the contrast floors above are stated in.
+    fn mean_level(c: Color) -> f32 {
+        (c.r + c.g + c.b) / 3.0 * 255.0
+    }
+
+    fn mean_level_of_rgb(rgb: [u8; 3]) -> f32 {
+        (f32::from(rgb[0]) + f32::from(rgb[1]) + f32::from(rgb[2])) / 3.0
     }
 }

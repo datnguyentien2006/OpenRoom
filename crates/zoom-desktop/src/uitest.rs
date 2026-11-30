@@ -625,61 +625,118 @@ fn a_recovering_camera_says_its_state_on_one_row() {
 }
 
 #[test]
-fn a_stopped_share_labels_every_gallery_tile_even_a_black_picture() {
-    // The defect: after `WebHost` stopped sharing, the two black 320x180 camera
-    // tiles merged into one nameless slab. Every gallery cell must now carry its
-    // participant's name — the picture tile too, not only the camera-less card.
-    let handle = crate::media::Handle::start(
-        crate::media::Start {
-            base: "https://meet.example".to_string(),
-            room: "hop-1".to_string(),
-            me: "me".to_string(),
-            token: zoom_client_core::secret::Secret::new("tok_test"),
-            cam: false,
-        },
-        0,
-    );
-    let frames = handle.frames();
-    let mut live = crate::screens::Live::new(handle, frames);
-    live.layout.publishers.push("p1".to_string());
-    live.layout.publishers.push("p2".to_string());
-    live.layout
-        .names
-        .insert("p1".to_string(), "WebHost".to_string());
-    live.layout
-        .names
-        .insert("p2".to_string(), "WebViewer".to_string());
-    live.share.presenter = None;
-    // p1 has a solid-black camera picture; p2 has not produced one.
-    let black = std::sync::Arc::new(zoom_client_media::frame::YuvFrame::black(320, 180));
-    if let Ok(mut cells) = live.frames.lock() {
-        cells.clear();
-        cells.resize(2, None);
-        cells[0] = Some((1, black));
+fn a_stopped_share_lays_out_a_grid_of_named_cards() {
+    // The Step-4 defect: after `WebHost` stopped sharing, two or three solid-black
+    // 320x180 pictures sat in a five-wide row at ~1/5 width with no visible frame,
+    // so the room read as one flat black rectangle with floating names. This
+    // renders the real view for 2 and 3 peers and measures what is on screen: one
+    // row of side-by-side cards with a real gutter between them, every card named.
+    for count in [2usize, 3] {
+        let names = ["WebHost", "WebViewer", "WebGuest"];
+        let handle = crate::media::Handle::start(
+            crate::media::Start {
+                base: "https://meet.example".to_string(),
+                room: "hop-1".to_string(),
+                me: "me".to_string(),
+                token: zoom_client_core::secret::Secret::new("tok_test"),
+                cam: false,
+            },
+            0,
+        );
+        let frames = handle.frames();
+        let mut live = crate::screens::Live::new(handle, frames);
+        for name in &names[..count] {
+            live.layout.publishers.push(name.to_string());
+            live.layout.names.insert(name.to_string(), name.to_string());
+        }
+        live.share.presenter = None;
+        // Every peer but the last sends a solid-black picture; the last is
+        // camera-less and must draw a named slate card.
+        let black = std::sync::Arc::new(zoom_client_media::frame::YuvFrame::black(320, 180));
+        if let Ok(mut cells) = live.frames.lock() {
+            cells.clear();
+            cells.resize(count, None);
+            for slot in 0..count.saturating_sub(1) {
+                cells[slot] = Some((1, black.clone()));
+            }
+        }
+
+        let mut app = app::test_model(Screen::Meeting);
+        app.meeting = Some(Meeting {
+            grid: Grid::new(30),
+            fps: 30,
+            name: "Me".into(),
+            live: Some(live),
+            mic: None,
+            camera: None,
+            stats: None,
+            aec: Default::default(),
+            render: Default::default(),
+        });
+        let mut ui = simulator(app::view(&app));
+
+        // The canvas the cards sit in, and each card's real rectangle. The card
+        // container carries a stable id, so this measures the cell the renderer
+        // laid out rather than where a name's text happened to land.
+        let canvas = ui
+            .find(crate::screens::meeting::gallery_canvas_id())
+            .expect("the gallery canvas is not on screen")
+            .bounds();
+        let mut cards = Vec::new();
+        for slot in 0..count {
+            let card = ui
+                .find(crate::screens::meeting::gallery_cell_id(slot))
+                .unwrap_or_else(|_| panic!("{count} peers: card {slot} is not on screen"))
+                .bounds();
+            assert!(
+                card.width > 1.0 && card.height > 1.0,
+                "{count} peers: card {slot} has no on-screen box"
+            );
+            cards.push(card);
+        }
+
+        // One row: every card shares a vertical band (not a stacked column).
+        let y = cards[0].center().y;
+        for (slot, card) in cards.iter().enumerate() {
+            assert!(
+                (card.center().y - y).abs() < 4.0,
+                "{count} peers: card {slot} is on a second row"
+            );
+        }
+        // A real gutter between adjacent cards: a zero gutter (the defect) or
+        // overlapping cells fails here.
+        for (slot, pair) in cards.windows(2).enumerate() {
+            let gap = pair[1].x - (pair[0].x + pair[0].width);
+            assert!(
+                gap >= 10.0,
+                "{count} peers: cards {slot}/{} are only {gap:.1} px apart",
+                slot + 1
+            );
+        }
+        // A real canvas margin: the first card starts clear of the canvas edge
+        // and the last ends clear of the other. A grid flush to the edge fails.
+        let left = cards[0].x - canvas.x;
+        let right = (canvas.x + canvas.width) - (cards[count - 1].x + cards[count - 1].width);
+        assert!(left >= 12.0, "{count} peers: only {left:.1} px left margin");
+        assert!(
+            right >= 12.0,
+            "{count} peers: only {right:.1} px right margin"
+        );
+
+        // Every participant's name is inside its own card, so no name floats on
+        // the shared canvas — the defect's "floating names" cannot pass.
+        for (slot, name) in names[..count].iter().enumerate() {
+            let name = ui
+                .find(*name)
+                .unwrap_or_else(|_| panic!("{count} peers: {name} is not on screen"))
+                .bounds();
+            let card = cards[slot].expand(0.5);
+            assert!(
+                name.is_within(&card),
+                "{count} peers: {name:?} is outside its card ({card:?})"
+            );
+        }
     }
-
-    let mut app = app::test_model(Screen::Meeting);
-    app.meeting = Some(Meeting {
-        grid: Grid::new(30),
-        fps: 30,
-        name: "Me".into(),
-        live: Some(live),
-        mic: None,
-        camera: None,
-        stats: None,
-        aec: Default::default(),
-        render: Default::default(),
-    });
-    let mut ui = simulator(app::view(&app));
-
-    assert!(
-        ui.find("WebHost").is_ok(),
-        "a picture tile with a black frame had no participant name"
-    );
-    assert!(
-        ui.find("WebViewer").is_ok(),
-        "a camera-less peer had no card with its name"
-    );
 }
 
 #[test]
