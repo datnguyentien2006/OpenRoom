@@ -12,6 +12,9 @@
 #   .\scripts\e2e.ps1 -Audio             # audio gate only (tone in, energy out)
 #   .\scripts\e2e.ps1 -Native            # the NATIVE client publishes; Chrome receives
 #                                        #   (opt-in; spawns zoom-desktop in WSL)
+#   .\scripts\e2e.ps1 -NativeServer      # serve from the native Windows zoomd.exe on
+#                                        #   127.0.0.1 (no WSL NAT hop: HD media)
+#   .\scripts\e2e.ps1 -NativeServer -Serve   # same, but for a human to drive
 #   .\scripts\e2e.ps1 -Perf              # the opt-in perf probes (audio-latency,
 #                                        #   clientload, native-interop); long
 #   .\scripts\e2e.ps1 -SendLatency       # hop-by-hop send-path latency table,
@@ -36,6 +39,16 @@ param(
   [switch]$Drill,
   [switch]$Audio,
   [switch]$Native,
+  # Serve from the native Windows `zoomd.exe` instead of WSL. The WSL2 NAT hop
+  # caps a publisher's estimate at ~114 kbps (`docs/perf/raw/bwe-native-ab-2026-11-29.txt`),
+  # which blurs the gallery and the Stage on every client; loopback has no hop.
+  # Requires `cargo build --release -p zoomd --target x86_64-pc-windows-msvc`.
+  [switch]$NativeServer,
+  # The interface address the native venue's SDP answer advertises first. Needed
+  # on a host whose only non-loopback adapters are `vEthernet*` (WSL/Hyper-V):
+  # auto-detection refuses rather than advertise loopback-only, because that
+  # answer leaves every Chrome client `Checking -> Disconnected`.
+  [string]$AdvertiseIp,
   [switch]$Perf,
   [switch]$SendLatency,
   [switch]$Audit,
@@ -89,6 +102,14 @@ function Invoke-Native([string]$exe, [string[]]$argv, [switch]$Quiet) {
 }
 
 if ($Tls -and $Lan) { throw "-Tls and -Lan are mutually exclusive" }
+# The TLS and LAN gates exist to exercise the WSL venue (the Secure cookie is
+# dropped on a non-loopback origin, which is the point of the LAN run), and the
+# native client gate spawns a WSL `zoom-desktop` that cannot reach a Windows
+# loopback server under NAT. Both are refused here rather than silently testing
+# something else.
+if ($NativeServer -and ($Tls -or $Lan)) { throw "-NativeServer serves plain HTTP on 127.0.0.1; it is incompatible with -Tls/-Lan" }
+if ($NativeServer -and $Native) { throw "-NativeServer and -Native are different venues (a Windows server vs a WSL client); run them separately" }
+if ($AdvertiseIp -and -not $NativeServer) { throw "-AdvertiseIp names the native venue's advertised interface; it needs -NativeServer" }
 # Recording a parity baseline is a deliberate documentation update: the baseline
 # is a tracked input, so a `-Baseline` run must write the tracked tree, not the
 # ignored one.
@@ -98,11 +119,39 @@ $scheme = if ($Tls) { "https" } else { "http" }
 
 # --- prerequisites -----------------------------------------------------------
 
-$wslIp = ((Invoke-Native wsl @("-d", $Distro, "--", "hostname", "-I") -Quiet).out -join " " -split '\s+')[0]
-if (-not $wslIp) { throw "no WSL eth0 address from 'wsl -d $Distro -- hostname -I'" }
-$hostName = if ($Tls -or $Lan) { $wslIp } else { "localhost" }
+# The native venue is a Windows server: the browser reaches it with no vEthernet
+# hop, which is the whole point of the mode. The answer must still name a real
+# interface address: an answer listing only 127.0.0.1 left every Chrome client
+# `Checking -> Disconnected` (its local candidate is a real interface, and it
+# forms no usable pair against a loopback-only remote). List the host's LAN
+# address first and loopback second, exactly the iter-7 native config that
+# reached ICE `Completed`.
+$mediaIp = "127.0.0.1"
+$advertiseToml = "`"127.0.0.1:7000`""
+if ($NativeServer) {
+  $hostName = "localhost"
+  $lanIp = if ($AdvertiseIp) {
+    $AdvertiseIp
+  } else {
+    (Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
+      Where-Object { $_.IPAddress -notlike '127.*' -and $_.IPAddress -notlike '169.254.*' -and $_.InterfaceAlias -notlike 'vEthernet*' } |
+      Select-Object -First 1 -ExpandProperty IPAddress)
+  }
+  if (-not $lanIp) {
+    throw "-NativeServer found no LAN IPv4 address to advertise; pass -AdvertiseIp <addr> (a loopback-only answer leaves every Chrome client Checking -> Disconnected)"
+  }
+  $advertiseToml = "[`"${lanIp}:7000`", `"127.0.0.1:7000`"]"
+  $mediaIp = "${lanIp}, 127.0.0.1"
+  Write-Host "server: native Windows zoomd.exe (no WSL NAT hop)"
+} else {
+  $wslIp = ((Invoke-Native wsl @("-d", $Distro, "--", "hostname", "-I") -Quiet).out -join " " -split '\s+')[0]
+  if (-not $wslIp) { throw "no WSL eth0 address from 'wsl -d $Distro -- hostname -I'" }
+  $mediaIp = $wslIp
+  $advertiseToml = "`"${wslIp}:7000`""
+  $hostName = if ($Tls -or $Lan) { $wslIp } else { "localhost" }
+}
 $baseUrl = "${scheme}://${hostName}:$Port"
-Write-Host "base url: $baseUrl   (media advertised at ${wslIp}:7000)"
+Write-Host "base url: $baseUrl   (media advertised at ${mediaIp}:7000)"
 
 # A host candidate only works if a reply sent *to* it reaches the browser. Under
 # mirrored networking without `hostAddressLoopback`, WSL treats the host's own LAN
@@ -119,6 +168,8 @@ Write-Host "base url: $baseUrl   (media advertised at ${wslIp}:7000)"
 # NAT mode would reject a working venue, which is exactly what happened. So read
 # the mode first (`wslinfo --networking-mode`; if the tool is absent the check is
 # skipped, restoring the pre-LAN behaviour) and assert only when mirrored.
+$netMode = ""
+if (-not $NativeServer) {
 $netMode = ((Invoke-Native wsl @("-d", $Distro, "--", "wslinfo", "--networking-mode") -Quiet).out -join " ").Trim()
 if ($netMode -eq "mirrored") {
   $route = (Invoke-Native wsl @("-d", $Distro, "--", "ip", "route", "get", $wslIp) -Quiet).out
@@ -131,6 +182,7 @@ if ($netMode -eq "mirrored") {
   }
 }
 Write-Host "wsl networking mode: $netMode"
+}
 
 $cert = $null
 if ($Tls) {
@@ -150,13 +202,24 @@ $log = Join-Path $tmp "zoomd.e2e.log"
 # A server left behind by an interrupted run keeps the port and answers
 # /healthz, so the gate would happily test the wrong binary in the wrong auth
 # mode. Stop it first and refuse to continue while the port is still held.
-$stopZoomd = "pkill -f 'zoom[d]' >/dev/null 2>&1; " +
-  "for i in `$(seq 1 25); do ss -ltn 2>/dev/null | grep -q ':$Port ' || exit 0; sleep 0.2; done; " +
-  "pkill -9 -f 'zoom[d]' >/dev/null 2>&1; sleep 0.3"
-Invoke-Native wsl @("-d", $Distro, "--", "bash", "-c", $stopZoomd) -Quiet | Out-Null
-$stillHeld = (Invoke-Native wsl @("-d", $Distro, "--", "bash", "-c", "ss -ltn 2>/dev/null | grep -c ':$Port ' || true") -Quiet).out -join ""
-if (($stillHeld -replace '\D', '') -ne "0" -and $stillHeld.Trim() -ne "") {
-  throw "port $Port is still held inside WSL after stopping zoomd; free it before running the gate"
+if ($NativeServer) {
+  # A native zoomd left behind by an interrupted run keeps the port and answers
+  # /healthz, so the gate would test the wrong binary in the wrong auth mode.
+  # Stop it first and refuse to continue while the port is still held.
+  Get-Process zoomd -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+  Start-Sleep -Milliseconds 500
+  $held = (Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue | Measure-Object).Count
+  if ($held -gt 0) { throw "port $Port is still held on Windows after stopping zoomd; free it before running the gate" }
+} else {
+  # The [z] bracket keeps pkill from matching this script's own command line.
+  $stopZoomd = "pkill -f 'zoom[d]' >/dev/null 2>&1; " +
+    "for i in `$(seq 1 25); do ss -ltn 2>/dev/null | grep -q ':$Port ' || exit 0; sleep 0.2; done; " +
+    "pkill -9 -f 'zoom[d]' >/dev/null 2>&1; sleep 0.3"
+  Invoke-Native wsl @("-d", $Distro, "--", "bash", "-c", $stopZoomd) -Quiet | Out-Null
+  $stillHeld = (Invoke-Native wsl @("-d", $Distro, "--", "bash", "-c", "ss -ltn 2>/dev/null | grep -c ':$Port ' || true") -Quiet).out -join ""
+  if (($stillHeld -replace '\D', '') -ne "0" -and $stillHeld.Trim() -ne "") {
+    throw "port $Port is still held inside WSL after stopping zoomd; free it before running the gate"
+  }
 }
 Set-Content -Path $log -Value "" -Encoding ASCII
 $cfgWsl = ToWsl $cfg
@@ -191,7 +254,7 @@ accounts = "memory"
 [http]
 listen = "0.0.0.0:$Port"
 web_dir = "web/dist"
-advertise = "${wslIp}:7000"
+advertise = ${advertiseToml}
 
 [auth]
 session_ttl_secs = 86400
@@ -242,9 +305,24 @@ try {
 
 # --- zoomd -------------------------------------------------------------------
 
-# The [z] bracket keeps pkill from matching this script's own command line.
-$launch = "cd /mnt/c/Zoom-Rust && exec $zoomd $cfgWsl >> $logWsl 2>&1"
-$server = Start-Process wsl -PassThru -WindowStyle Hidden -ArgumentList @("-d", $Distro, "--", "bash", "-lc", $launch)
+if ($NativeServer) {
+  # Media on 127.0.0.1: no vEthernet hop, so a publisher's estimate is not pinned
+  # at the WSL2 NAT floor. The binary is the MSVC release build, which is the one
+  # the client's loopback tests and the operator's manual test also run.
+  $nativeZoomd = Join-Path $root "target\x86_64-pc-windows-msvc\release\zoomd.exe"
+  if (-not (Test-Path $nativeZoomd)) {
+    throw ("missing $nativeZoomd - build it first:`n" +
+      "  cargo build --release -p zoomd --target x86_64-pc-windows-msvc")
+  }
+  if (-not $env:RUST_LOG) { $env:RUST_LOG = "info" }
+  Write-Host "zoomd binary: $nativeZoomd"
+  $server = Start-Process -FilePath $nativeZoomd -ArgumentList @($cfg) -WorkingDirectory $root `
+    -PassThru -WindowStyle Hidden -RedirectStandardOutput $log -RedirectStandardError "$log.err"
+} else {
+  # The [z] bracket keeps pkill from matching this script's own command line.
+  $launch = "cd /mnt/c/Zoom-Rust && exec $zoomd $cfgWsl >> $logWsl 2>&1"
+  $server = Start-Process wsl -PassThru -WindowStyle Hidden -ArgumentList @("-d", $Distro, "--", "bash", "-lc", $launch)
+}
 
 $curl = @("-s", "-o", "NUL", "-w", "%{http_code}", "--max-time", "2")
 if ($Tls) { $curl += "-k" }
@@ -280,7 +358,8 @@ if ($Serve) {
   try {
     while ($true) { Start-Sleep -Seconds 60 }
   } finally {
-    Invoke-Native wsl @("-d", $Distro, "--", "bash", "-c", "pkill -f 'zoom[d]'") -Quiet | Out-Null
+    if ($NativeServer) { Get-Process zoomd -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue }
+    else { Invoke-Native wsl @("-d", $Distro, "--", "bash", "-c", "pkill -f 'zoom[d]'") -Quiet | Out-Null }
     Stop-Process -Id $server.Id -Force -ErrorAction SilentlyContinue
   }
   exit 0
@@ -420,7 +499,8 @@ try {
   $code = $run.code
 } finally {
   Pop-Location
-  Invoke-Native wsl @("-d", $Distro, "--", "bash", "-c", "pkill -f 'zoom[d]'") -Quiet | Out-Null
+  if ($NativeServer) { Get-Process zoomd -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue }
+  else { Invoke-Native wsl @("-d", $Distro, "--", "bash", "-c", "pkill -f 'zoom[d]'") -Quiet | Out-Null }
   Stop-Process -Id $server.Id -Force -ErrorAction SilentlyContinue
 }
 

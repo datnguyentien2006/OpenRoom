@@ -102,28 +102,44 @@ impl Meeting {
             self.grid.observe_render(frame_ms, non_media_cores, dt);
         }
     }
-    /// The camera grid: decoded participant cameras once the media thread has
-    /// produced any, and the synthetic grid before that (or when there is no
-    /// session). Only the camera slots (`0..n`) are drawn here; the presenter's
-    /// screen drives the Stage ([`stage_tile`](Self::stage_tile)) instead of a
-    /// black grid cell. A camera with no picture yet is skipped rather than
-    /// black-filled, so a room of seven shows seven tiles, not seven plus two
-    /// blanks. The render governor still drops a tile it decides not to draw.
-    pub fn tiles(&self) -> Vec<crate::tile::Tile> {
+    /// The camera gallery: one card per publisher this client subscribes to —
+    /// the camera slots `0..publishers.len()` — whether or not that slot has a
+    /// decoded picture, and the synthetic grid before the layout arrives (or
+    /// when there is no session). A slot with a picture is the shader tile; a
+    /// slot without one is a placeholder card carrying the participant's name,
+    /// so a room never collapses to a black slab when a presenter stops sharing.
+    /// The presenter's screen drives the Stage ([`stage_tile`](Self::stage_tile))
+    /// and never appears here. The render governor still drops a cell it decides
+    /// not to draw.
+    pub fn tiles(&self) -> Vec<crate::tile::GalleryTile> {
         let Some(live) = &self.live else {
-            return self.grid.tiles();
+            return self
+                .grid
+                .tiles()
+                .into_iter()
+                .map(crate::tile::GalleryTile::Picture)
+                .collect();
         };
-        // A session with no picture at all is still the synthetic grid: those
-        // frames are the renderer's baseline before the first decode arrives.
-        let nothing_yet = live
-            .frames
-            .lock()
-            .map(|frames| !frames.iter().any(|cell| cell.is_some()))
-            .unwrap_or(true);
-        if nothing_yet {
-            return self.grid.tiles();
+        // With no publisher slots yet — the layout has not arrived — the
+        // synthetic grid is the renderer's baseline, exactly as it was before
+        // the first decode.
+        if live.layout.publishers.is_empty() {
+            return self
+                .grid
+                .tiles()
+                .into_iter()
+                .map(crate::tile::GalleryTile::Picture)
+                .collect();
         }
-        self.camera_tiles()
+        let guard = live.frames.lock();
+        let frames: &[Option<(u64, std::sync::Arc<zoom_client_media::frame::YuvFrame>)>] =
+            match &guard {
+                Ok(frames) => frames.as_slice(),
+                // A poisoned buffer costs the pictures, not the cards: every slot
+                // still draws its placeholder rather than collapsing to black.
+                Err(_) => &[],
+            };
+        gallery_tiles_for(frames, &live.layout, &self.grid)
     }
 
     /// The live camera tiles alone: the strip under a shared screen. There is no
@@ -205,6 +221,50 @@ fn camera_tiles_for(
             })
         })
         .collect()
+}
+
+/// The gallery cells for a live session: one per publisher the client
+/// subscribes to (camera slots `0..publishers.len()`), each kept only when the
+/// grid's render governor draws its slot. A slot with a decoded picture is the
+/// shader [`Tile`](crate::tile::Tile); a slot without one is a
+/// [`Placeholder`](crate::tile::Placeholder) card, so the gallery always has one
+/// cell per participant instead of an empty black Stage after a share ends.
+///
+/// The presenter's screen is never a cell here: this only walks the camera
+/// half, and a stale frame in a screen slot (`publishers.len() + i`) cannot
+/// turn a card into a picture or keep the gallery empty.
+fn gallery_tiles_for(
+    frames: &[Option<(u64, std::sync::Arc<zoom_client_media::frame::YuvFrame>)>],
+    layout: &crate::media::Layout,
+    grid: &crate::grid::Grid,
+) -> Vec<crate::tile::GalleryTile> {
+    (0..layout.publishers.len())
+        .filter(|slot| grid.render_action(*slot).draw)
+        .map(
+            |slot| match frames.get(slot).and_then(|cell| cell.as_ref()) {
+                Some((generation, frame)) => crate::tile::GalleryTile::Picture(
+                    crate::tile::Tile::new(crate::media::live_id(slot), *generation, frame.clone()),
+                ),
+                None => crate::tile::GalleryTile::Placeholder(crate::tile::Placeholder {
+                    name: participant_label(layout, slot),
+                }),
+            },
+        )
+        .collect()
+}
+
+/// The name the gallery draws on a publisher's card: the roster's display name
+/// for the participant at `slot`, or the participant id when the roster has no
+/// entry (a participant who joined after this client) or an unusable one. The id
+/// is always true, so it is the fallback; a name is never invented.
+fn participant_label(layout: &crate::media::Layout, slot: usize) -> String {
+    let id = layout.publishers.get(slot).map_or("", String::as_str);
+    layout
+        .name_for(id)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .unwrap_or(id)
+        .to_string()
 }
 
 /// The live media thread and the buffer of newest decoded pictures per slot.
@@ -452,6 +512,67 @@ mod tests {
             "a camera slot past the grid table was drawn"
         );
         assert_eq!(tiles[0].id(), crate::media::live_id(0));
+    }
+
+    #[test]
+    fn a_stopped_share_leaves_a_card_for_every_publisher() {
+        // The defect: a stale decoded screen frame sat in a SCREEN slot
+        // (`publishers.len() + i`), the old `nothing_yet` check saw it and
+        // returned `camera_tiles()` — empty with no camera pictures — so the
+        // grid laid out zero tiles over the black stage. With no presenter the
+        // gallery must draw one card per publisher from the layout, names and
+        // all, and never treat a screen frame as a camera.
+        let handle = crate::media::Handle::start(
+            crate::media::Start {
+                base: "https://meet.example".to_string(),
+                room: "hop-1".to_string(),
+                me: "me".to_string(),
+                token: zoom_client_core::secret::Secret::new("tok_test"),
+                cam: false,
+            },
+            0,
+        );
+        let frames = handle.frames();
+        let mut live = Live::new(handle, frames);
+        live.layout.publishers.push("p1".to_string());
+        live.layout.publishers.push("p2".to_string());
+        live.layout.names.insert("p1".to_string(), "An".to_string());
+        live.layout
+            .names
+            .insert("p2".to_string(), "Binh".to_string());
+        live.share.presenter = None;
+        // Two camera slots and two screen slots; only a screen slot decoded. The
+        // stale screen frame is what used to make `nothing_yet` false.
+        let stale = std::sync::Arc::new(zoom_client_media::frame::YuvFrame::black(320, 180));
+        if let Ok(mut cells) = live.frames.lock() {
+            cells.clear();
+            cells.resize(4, None);
+            cells[2] = Some((1, std::sync::Arc::clone(&stale)));
+        }
+        let meeting = Meeting {
+            grid: crate::grid::Grid::new(30),
+            fps: 30,
+            name: "Me".into(),
+            live: Some(live),
+            mic: None,
+            camera: None,
+            stats: None,
+            aec: Default::default(),
+            render: Default::default(),
+        };
+
+        let tiles = meeting.tiles();
+        assert_eq!(tiles.len(), 2, "one card per publisher, not a black slab");
+        let names: Vec<String> = tiles
+            .iter()
+            .map(|tile| match tile {
+                crate::tile::GalleryTile::Placeholder(card) => card.name.clone(),
+                crate::tile::GalleryTile::Picture(_) => {
+                    panic!("a camera slot with no picture was drawn as a picture")
+                }
+            })
+            .collect();
+        assert_eq!(names, vec!["An".to_string(), "Binh".to_string()]);
     }
 
     #[test]

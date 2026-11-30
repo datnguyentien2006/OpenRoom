@@ -165,3 +165,34 @@ block still applies to a *bare* PowerShell build script, which is why every
 command goes through `vcvars64`. `windows.yml` is still dispatch-only and has
 never run. The per-platform provider is `wincrypto` on Windows (the amendment
 above), and this is the first real confirmation of a Windows build end to end.
+
+## Amendment — the SFU's Windows provider is `aws-lc-rs` (2026-11-30)
+
+"The per-platform provider is `wincrypto` on Windows" above is a statement about
+the *client*, `zoom-client-media`, and it stays: that client is always the DTLS
+initiator and its handshakes complete. It was never a statement about the other
+end. The SFU (`crates/zoom-media`, i.e. `zoomd`) is the DTLS **responder**, and
+`wincrypto`'s handshake match treats any status that is not `SEC_E_OK`/`SEC_I_*`
+as a permanent `Failed` while its `handle_timeout` is a no-op, so a benign
+non-handshake status wedges the responder for good: 8/8 native attempts reached
+ICE `Completed` and never emitted `MediaAdded`
+(`perf/raw/windows-loopback-dtls-2026-11-26.txt` §4,
+`perf/raw/bwe-native-ab-2026-11-29.txt` §3). `crates/zoom-media/Cargo.toml` now
+selects str0m's `aws-lc-rs` on `cfg(windows)`; unix keeps `openssl` and the
+client keeps `wincrypto`.
+
+The first responder candidate was str0m's pure-Rust `rust-crypto`. It did clear
+the wedge — a diagnostic build completed DTLS on its first attempt and sustained
+a ~5.7 Mbit/s publisher estimate on loopback
+(`perf/raw/bwe-native-ab-2026-11-29.txt` §4) — but it is not shipped: it pulls
+`crypto-bigint 0.5.5`, which carries RUSTSEC-2026-0387 (timing variability), and
+the fix (`crypto-bigint` 0.7.6) cannot be adopted because `dimpl` →
+`elliptic-curve 0.13` pins `crypto-bigint ^0.5`. `cargo deny --workspace check`
+and `cargo audit` therefore fail on it, and `deny.toml` forbids ignoring a
+fixable vulnerability. `aws-lc-rs` is str0m's own default backend, is
+advisory-clean, and completes DTLS as the responder: on the native `zoomd.exe` it
+runs `web/e2e/screen.spec.ts` **7/7**, the share-and-decode and the
+late-join/re-share survival test included. It is not pure Rust — `aws-lc-sys`
+compiles from source with cmake and a C toolchain (the host's Visual Studio Build
+Tools provide one) — but it links statically, so no Windows build needs OpenSSL
+headers or a DLL.

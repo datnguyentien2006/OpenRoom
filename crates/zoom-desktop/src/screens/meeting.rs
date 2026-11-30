@@ -21,11 +21,12 @@ use iced::{Alignment, Element, Length, Task};
 use crate::app::{App, Message};
 use crate::i18n::{self, K, Lang};
 use crate::screens::Meeting;
+use crate::screens::STAGE_FIT;
 use crate::screens::frame;
 use crate::screens::presenter_label;
 use crate::style;
 use crate::theme::{Tokens, color, size};
-use crate::tile::{self, Fit, Tile};
+use crate::tile::{self, Fit, GalleryTile, Tile};
 
 /// Columns in the grid. 25 tiles is 5×5, so the shape is square and every tile
 /// is the same size — a ragged last row would make one tile's cost different
@@ -124,6 +125,23 @@ pub fn on_stage(app: &mut App, msg: StageMsg) -> Task<Message> {
         // that drops the session can still give the window back
         // (`app::restore_windowed`).
         app.window_fullscreen = on;
+        // Entering fullscreen refits the Stage; leaving it does not, so a 1:1
+        // the user chose inside fullscreen survives the way back.
+        let entering = if on {
+            app.meeting
+                .as_mut()
+                .and_then(|meeting| meeting.live.as_mut())
+        } else {
+            None
+        };
+        if let Some(live) = entering {
+            // The fullscreen Stage is the whole window, so the picture must fill
+            // it at once: a 1:1 fit left over from windowed mode opened
+            // fullscreen still at 1:1 — a small picture floating in black. Reset
+            // both the fit and the pan.
+            live.fit = STAGE_FIT;
+            live.pan = [0.0, 0.0];
+        }
         let mode = if on {
             iced::window::Mode::Fullscreen
         } else {
@@ -239,31 +257,55 @@ pub fn view<'a>(app: &'a App, tokens: Tokens) -> Element<'a, Message> {
     // guess from a button that flipped back. One line, always on: a stale "on"
     // or a silently dead toggle is the one thing this screen must never show.
     if let Some(camera) = meeting.camera.as_ref() {
-        let line = if camera.is_recovering() {
-            format!(
-                "{} · lost {} · retries {}",
-                camera.state.label(),
-                camera.counters.lost,
-                camera.counters.retries
-            )
-        } else {
-            camera.state.label().to_string()
-        };
-        head = head.push(text(line).size(11).color(color(tokens.text_muted)));
-        // The reason the device is down, not only that it is: a camera held by
-        // another application otherwise looks like a dead toggle. Gated on
-        // `is_recovering()` so it clears the moment the camera runs again; the
-        // supervisor clears `last_error` only when a frame flows.
-        if camera.is_recovering()
-            && let Some(reason) = camera.last_error.as_deref()
-        {
-            head = head.push(
-                text(i18n::fill(
-                    i18n::t(lang, K::RoomCamError),
-                    &[("reason", reason.to_string())],
+        if camera.is_recovering() {
+            // One compact inline row while the supervisor recovers a lost or
+            // unavailable camera: the state and its counters, the reason when
+            // there is one, and a retry that re-asserts the camera on
+            // (`RetryCam`). It is not the dock's toggle: a `Lost`/`Retrying`
+            // camera is already on, so the toggle would release the device
+            // instead of retrying it.
+            // This used to be two stacked lines — a muted badge and a red reason
+            // — announcing the same state twice; it is one row, always.
+            let mut line = row![
+                text(format!(
+                    "{} · lost {} · retries {}",
+                    camera.state.label(),
+                    camera.counters.lost,
+                    camera.counters.retries
                 ))
                 .size(11)
-                .color(color(tokens.danger)),
+                .color(color(tokens.text_muted))
+            ]
+            .spacing(size::S2)
+            .align_y(Alignment::Center);
+            // The reason is folded into the same row — never a second stacked
+            // line. Only its first line is kept: the row is one fixed-height
+            // line, so a pasted multi-line value must not split it.
+            if let Some(reason) = camera.last_error.as_deref() {
+                let reason = reason.split(['\r', '\n']).next().unwrap_or_default();
+                line = line.push(
+                    text(i18n::fill(
+                        i18n::t(lang, K::RoomCamError),
+                        &[("reason", reason.to_string())],
+                    ))
+                    .size(11)
+                    .color(color(tokens.danger)),
+                );
+            }
+            line = line.push(
+                button(text(i18n::t(lang, K::CommonRetry)).size(11))
+                    .padding([size::S1, size::S2])
+                    .on_press(Message::RetryCam)
+                    .style(move |_, status| style::outlined(tokens, status)),
+            );
+            head = head.push(line);
+        } else {
+            // Normal operation: the plain state, as before, with no retry for a
+            // camera that is working.
+            head = head.push(
+                text(camera.state.label())
+                    .size(11)
+                    .color(color(tokens.text_muted)),
             );
         }
     }
@@ -542,8 +584,10 @@ fn stage_bar<'a>(
     bar.into()
 }
 
-/// The camera grid: `COLUMNS` tiles per row, as many rows as the tile count
-/// needs. This is the whole screen when nobody is sharing.
+/// The camera grid: `COLUMNS` cells per row, as many rows as the cell count
+/// needs. This is the whole screen when nobody is sharing. A cell is the
+/// participant's picture when it has decoded one and their name card until it
+/// has, so a room whose share just ended still shows its people.
 ///
 /// Cells are laid out at [`grid_cell`]: a 16:9 box sized from the space the grid
 /// actually has, centred in the stage. Letting the row fill the stage's height
@@ -603,13 +647,50 @@ fn grid_cell(avail: iced::Size, rows: usize) -> iced::Size {
     iced::Size::new(w.max(1.0), h.max(1.0))
 }
 
-/// One grid cell at an explicit size: the frame, filling exactly that box.
-fn grid_cell_widget<'a>(tokens: Tokens, tile: Tile, cell: iced::Size) -> Element<'a, Message> {
-    container(shader(tile).width(Length::Fill).height(Length::Fill))
+/// One grid cell at an explicit size: a decoded picture filling exactly that
+/// box, or the placeholder card for a publisher with no picture yet. The
+/// enclosing `style::tile` container is the cell's distinct frame either way.
+fn grid_cell_widget<'a>(
+    tokens: Tokens,
+    tile: GalleryTile,
+    cell: iced::Size,
+) -> Element<'a, Message> {
+    let content: Element<'a, Message> = match tile {
+        GalleryTile::Picture(picture) => shader(picture)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into(),
+        GalleryTile::Placeholder(card) => placeholder_card(&card),
+    };
+    container(content)
         .width(Length::Fixed(cell.width))
         .height(Length::Fixed(cell.height))
         .style(move |_| style::tile(tokens))
         .into()
+}
+
+/// A publisher's card when their camera has no picture yet: their initials,
+/// centred, with their display name underneath. The enclosing `style::tile`
+/// container supplies the distinct background and border, so the cell reads as
+/// a participant rather than a hole in the grid; no fake picture is drawn. The
+/// tile's background is black in both modes, so the card's ink is white rather
+/// than a surface token that assumes what is behind it.
+fn placeholder_card<'a>(card: &tile::Placeholder) -> Element<'a, Message> {
+    container(
+        column![
+            text(card.initials()).size(28).color(iced::Color::WHITE),
+            text(one_line(&card.name))
+                .size(12)
+                .color(iced::Color::from_rgba(1.0, 1.0, 1.0, 0.75)),
+        ]
+        .spacing(size::S1)
+        .align_x(Alignment::Center),
+    )
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .center_x(Length::Fill)
+    .center_y(Length::Fill)
+    .into()
 }
 
 /// One cell: the frame, filling its bounds.
@@ -755,6 +836,59 @@ fn dock<'a>(
 mod tests {
     use super::*;
     use crate::grid::{Grid, TILE_H, TILE_W, TILES};
+
+    /// A live session backed by a throwaway media handle pointed at an
+    /// unreachable base: the thread reports `Failed` and exits, but `Live` is
+    /// `Some`, which is the Stage's precondition. Same pattern as the app's own
+    /// `live_for_tests`.
+    fn live_for_tests() -> crate::screens::Live {
+        let handle = crate::media::Handle::start(
+            crate::media::Start {
+                base: "https://meet.example".to_string(),
+                room: "hop-1".to_string(),
+                me: "me".to_string(),
+                token: zoom_client_core::secret::Secret::new("tok_test"),
+                cam: false,
+            },
+            0,
+        );
+        let frames = handle.frames();
+        crate::screens::Live::new(handle, frames)
+    }
+
+    /// An app on the meeting screen with a live session: enough to drive the
+    /// Stage's fullscreen/fit transitions, which only touch the model.
+    fn app_with_live_stage() -> App {
+        let mut app = crate::app::test_model(crate::screens::Screen::Meeting);
+        app.meeting = Some(Meeting {
+            grid: Grid::new(30),
+            fps: 30,
+            name: "An".into(),
+            live: Some(live_for_tests()),
+            mic: None,
+            camera: None,
+            stats: None,
+            aec: Default::default(),
+            render: Default::default(),
+        });
+        app
+    }
+
+    fn stage_fit(app: &App) -> Fit {
+        app.meeting
+            .as_ref()
+            .and_then(|meeting| meeting.live.as_ref())
+            .map(|live| live.fit)
+            .expect("the live Stage is the fixture")
+    }
+
+    fn stage_pan(app: &App) -> [f32; 2] {
+        app.meeting
+            .as_ref()
+            .and_then(|meeting| meeting.live.as_ref())
+            .map(|live| live.pan)
+            .expect("the live Stage is the fixture")
+    }
 
     #[test]
     fn the_grid_is_square_at_m1s_tile_count() {
@@ -930,6 +1064,44 @@ mod tests {
         // there was no fullscreen control at all.)
         assert_eq!(fullscreen_label(false), K::StageFullscreen);
         assert_eq!(fullscreen_label(true), K::StageWindowed);
+    }
+
+    #[test]
+    fn entering_fullscreen_refits_the_stage_whole() {
+        // The defect: pressing Fullscreen while 1:1 was active left the Stage
+        // stuck at 1:1, a small picture floating in the middle of a fullscreen
+        // window. Entering fullscreen must open on the room's Stage fit (`Contain`)
+        // with the pan centred, so the picture fills the Stage at once. The fit
+        // buttons read `live.fit == fit`, so `Contain` is the one marked pressed.
+        let mut app = app_with_live_stage();
+        let _ = on_stage(&mut app, StageMsg::SetFit(Fit::Native1to1));
+        assert_eq!(stage_fit(&app), Fit::Native1to1);
+
+        let _ = on_stage(&mut app, StageMsg::SetFullscreen(true));
+        assert_eq!(
+            stage_fit(&app),
+            Fit::Contain,
+            "fullscreen left the Stage at 1:1"
+        );
+        assert_eq!(stage_pan(&app), [0.0, 0.0]);
+    }
+
+    #[test]
+    fn a_fit_chosen_in_fullscreen_survives_the_way_back() {
+        // Entering fullscreen refits to `Contain`, but the user may still choose
+        // 1:1 inside it, and leaving fullscreen must not refit that choice away.
+        let mut app = app_with_live_stage();
+        let _ = on_stage(&mut app, StageMsg::SetFit(Fit::Native1to1));
+        let _ = on_stage(&mut app, StageMsg::SetFullscreen(true));
+        let _ = on_stage(&mut app, StageMsg::SetFit(Fit::Native1to1));
+        assert_eq!(stage_fit(&app), Fit::Native1to1);
+
+        let _ = on_stage(&mut app, StageMsg::SetFullscreen(false));
+        assert_eq!(
+            stage_fit(&app),
+            Fit::Native1to1,
+            "leaving fullscreen refitted the Stage"
+        );
     }
 
     #[test]

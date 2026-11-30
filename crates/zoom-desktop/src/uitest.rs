@@ -480,6 +480,45 @@ fn the_dock_shows_the_camera_error_and_clears_it_when_the_camera_runs() {
 }
 
 #[test]
+fn the_camera_recovery_row_retries_instead_of_toggling_the_camera_off() {
+    use crate::media::CameraReply;
+    use zoom_client_media::camera_supervisor::{CameraState, Counters};
+
+    // The live shape: a device another application holds. `Lost` is `is_on()`,
+    // so the dock's `ToggleCam` would compute `!is_on() == false` and *release*
+    // the camera. The recovery row's button must emit `RetryCam`, whose handler
+    // re-asserts "on" (fresh backoff/budget) and never closes the device.
+    let meeting = |camera| Meeting {
+        grid: Grid::new(30),
+        fps: 30,
+        name: "An".into(),
+        live: None,
+        mic: None,
+        camera,
+        stats: None,
+        aec: Default::default(),
+        render: Default::default(),
+    };
+
+    let mut app = app::test_model(Screen::Meeting);
+    app.meeting = Some(meeting(Some(CameraReply {
+        state: CameraState::Lost,
+        counters: Counters::default(),
+        last_error: Some("another application is using the camera".to_string()),
+    })));
+
+    let retry = i18n::t(Lang::Vi, K::CommonRetry);
+    let mut ui = simulator(app::view(&app));
+    ui.click(retry)
+        .expect("the recovery row's Retry was not clickable");
+    let messages: Vec<app::Message> = ui.into_messages().collect();
+    assert!(
+        matches!(messages.as_slice(), [app::Message::RetryCam]),
+        "the recovery row's Retry must emit RetryCam, not the dock's ToggleCam: {messages:?}"
+    );
+}
+
+#[test]
 fn acknowledging_headphones_hides_the_echo_warning() {
     // The directive's visible warning is a statement about the audio path, not a
     // script: a participant who confirms they are on headphones stops seeing it

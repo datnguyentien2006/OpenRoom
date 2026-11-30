@@ -333,6 +333,46 @@ impl shader::Primitive for TilePrimitive {
     }
 }
 
+/// One cell of the camera gallery.
+///
+/// The gallery draws one cell per publisher the client subscribes to, so a room
+/// whose presenter stops sharing keeps its participants on screen instead of
+/// collapsing to a single black slab. A slot with a decoded picture is the
+/// shader's [`Tile`]; a slot still waiting for one is a [`Placeholder`] card, so
+/// every subscribed slot is drawn and no fake picture is ever shown.
+#[derive(Debug, Clone)]
+pub enum GalleryTile {
+    /// A decoded picture, drawn by the shader exactly as before.
+    Picture(Tile),
+    /// A publisher with no decoded picture yet: a card carrying their name.
+    Placeholder(Placeholder),
+}
+
+/// The card the gallery draws for a subscribed publisher whose camera has not
+/// produced a picture yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Placeholder {
+    /// The name to show: the roster's display name for the publisher, or the
+    /// participant id when the roster has no entry. Never an invented name.
+    pub name: String,
+}
+
+impl Placeholder {
+    /// The initials drawn large on the card: the first character of the first
+    /// two words of the name, uppercased. A single-word name gives one letter.
+    /// The name is never empty here (it falls back to the participant id), so
+    /// this always has at least one character.
+    pub fn initials(&self) -> String {
+        let mut initials = String::new();
+        for word in self.name.split_whitespace().take(2) {
+            if let Some(first) = word.chars().next() {
+                initials.extend(first.to_uppercase());
+            }
+        }
+        initials
+    }
+}
+
 /// How to fit a picture into a cell without distorting it: the same thing
 /// `ContentFit::Cover` did for the image widget, as a texture-coordinate scale.
 ///
@@ -1039,6 +1079,20 @@ mod tests {
         let drawn =
             <Tile as Program<()>>::draw(&tile, &(), mouse::Cursor::Unavailable, cell(4.0, 2.0));
         assert!(Arc::ptr_eq(&drawn.frame, &frame));
+    }
+
+    #[test]
+    fn a_placeholder_takes_the_initials_of_the_first_two_words() {
+        // The card draws one or two letters, uppercased: the first character of
+        // up to two words. A single-word name (or a bare participant id) gives
+        // one letter, which is all there is to take.
+        let initials = |name: &str| Placeholder { name: name.into() }.initials();
+        assert_eq!(initials("An Binh"), "AB");
+        assert_eq!(initials("WebHost"), "W");
+        assert_eq!(initials("nguyễn văn đạt"), "NV");
+        assert_eq!(initials("d5c961b03f5f6063631beebe9854c16e"), "D");
+        // Extra whitespace must not invent a letter.
+        assert_eq!(initials("  An   Binh  "), "AB");
     }
 
     /// One wgpu device, or `None` where the machine has no adapter at all.

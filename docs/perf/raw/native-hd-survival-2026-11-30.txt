@@ -1,0 +1,155 @@
+# Native SFU HD screen, and survival across a late join - 2026-11-30
+
+Not a benchmark. This closes two questions left open by
+`bwe-native-ab-2026-11-29.txt`:
+
+1. Does the native-Windows SFU deliver a **1280x720** screen to both a browser viewer
+   and the native desktop client at a healthy bitrate, now that the SFU ships
+   `str0m`'s `aws-lc-rs` on Windows instead of the `wincrypto` CNG provider?
+2. Does a browser viewer's decoded screen **survive** a subscribe-only third peer
+   joining mid-share, leaving, and the host stopping and re-sharing?
+
+The 2026-11-29 A/B answered a different question (where the ~114 kbps publisher
+estimate came from) and left the native SFU unable to complete DTLS unless the
+provider was switched by hand for the diagnostic build. That switch is now the
+shipped configuration: `crates/zoom-media/Cargo.toml` selects `str0m`'s `openssl`
+feature on unix and `aws-lc-rs` on `cfg(windows)`, per the ADR-0023 amendment of
+2026-11-30.
+
+**Provenance of the numbers below.** §2 was measured on a build that carried
+str0m's pure-Rust `rust-crypto` on `cfg(windows)` — the first responder candidate.
+That provider completed DTLS and produced the run below, but it was dropped
+before the commit: it pulls `crypto-bigint 0.5.5`, which carries
+RUSTSEC-2026-0387 (timing variability), and `dimpl`'s `elliptic-curve 0.13` pin
+leaves no upgrade path, so `cargo deny`/`audit` fail on it. The shipped provider
+is `aws-lc-rs` (see above). The media path these numbers measure — encode, SFU
+forwarding, decode — is not provider-specific; only the DTLS/SRTP handshake and
+cipher implementation differ. On the shipped `aws-lc-rs` build,
+`web/e2e/screen.spec.ts` runs **7/7** against the native `zoomd.exe`, including
+the share-and-decode test and the late-join / stop-and-re-share survival test —
+the end-to-end re-proof on the configuration this commit ships.
+
+Host: native Windows 11, repository `C:\Zoom-Rust`, HEAD `f7f67dc`, plus the
+changes this commit ships (the Windows `aws-lc-rs` pin, the `-NativeServer`
+venue in `scripts/e2e.ps1`, and the desktop Stage fixes). The SFU binary is the
+MSVC `zoomd.exe` at `target/x86_64-pc-windows-msvc/release/zoomd.exe`.
+
+## 1. Method
+
+One temporary Playwright spec (`web/e2e/zz-iter12-native.spec.ts`, deleted before
+the commit; its JSON output is in the gitignored
+`.opencode/zr-cua-loop/iter-12/`) runs one topology:
+
+- **WebHost** publishes a real 1280x720 @ 30 fps display surface (a repainting
+  canvas with fine monospace text, so the screen encoder has crisp detail to
+  keep) and, by default, its camera.
+- **WebViewer** is subscribe-only (its `getUserMedia` throws `NotFoundError`,
+  the camera-unavailable shape).
+- **StageView** is the real native `zoom-desktop.exe`, joined with
+  `ZR_VIDEO=off` (subscribe-only, no camera), the same shape a camera-less
+  desktop client has.
+
+Command:
+
+```
+.\scripts\e2e.ps1 -NativeServer -Spec zz-iter12-native.spec.ts
+```
+
+`-NativeServer` starts the Windows `zoomd.exe` on `0.0.0.0:8080` and advertises
+the host's LAN address first and loopback second
+(`["192.168.100.189:7000", "127.0.0.1:7000"]`), then runs Playwright against
+`http://localhost:8080`.
+
+### A venue bug found and fixed while measuring
+
+The very first attempt advertised **loopback only** (`["127.0.0.1:7000"]`). Every
+Chrome client then went ICE `Checking -> Disconnected` in about 2 ms: Chrome's
+local candidates are real interfaces, and a loopback-only remote list forms no
+usable pair against them, so no media ever connected and the viewer never drew a
+screen tile.
+
+Advertising the host's LAN address first (the iter-7 native config that reached
+ICE `Completed`) fixed it. From the second attempt on, the answer lists
+`["192.168.100.189:7000", "127.0.0.1:7000"]`: attempt 2 connected and drew the
+screen, and failed only the spec's own over-strict `qualityLimitationReason`
+assertion; attempt 3 connected and failed only its reset-count assertion; attempt
+4 passed. The `-NativeServer` branch of `scripts/e2e.ps1` now always advertises
+LAN-first, and refuses to start (`-AdvertiseIp <addr>` overrides) when it finds no
+LAN IPv4 address, so it cannot silently fall back to the loopback-only answer
+that broke attempt 1.
+
+## 2. Results
+
+### 2a. HD and bitrate (Blocker 1)
+
+Twenty samples over ~10 s after the viewer had drawn the screen, plus a 34 s
+native-desktop probe window.
+
+| quantity | value |
+| --- | --- |
+| publisher `availableOutgoingBitrate` peak | **6,366,000** bit/s |
+| publisher `availableOutgoingBitrate` median | **6,366,000** bit/s |
+| screen encoding `targetBitrate` median / peak | **3,000,000 / 3,000,000** bit/s |
+| screen `qualityLimitationReason` | `bandwidth` on 20/20 samples |
+| browser viewer decoded | **1280x720**, 210 frames, **20.1 fps** measured |
+| native StageView decoded | **1280x720**, 674 pictures / 34 s = **19.8 fps** |
+| native StageView screen slot `frozen_frames` | **0** |
+
+`qualityLimitationReason === "bandwidth"` on every sample is expected here, not a
+throttle: `f7f67dc` pins the screen sender's ceiling at 3 Mbit/s
+(`web/src/media.ts:261`, re-applied in `tuneScreenSender`). A ceiling-limited
+encoder reports `bandwidth`; the honest "not limited by the path" evidence is the
+encoding's own `targetBitrate` riding that ceiling at 3,000,000 bit/s while the
+path estimate is 6.37 Mbit/s. (The 2026-11-29 A/B saw `ql=none` because it
+predates `f7f67dc` and had no 3 Mbit/s ceiling.)
+
+The native desktop's own probe (`.opencode/zr-cua-loop/iter-12/stageview-probe.json`,
+slot 0) corroborates the same presenter and screen:
+
+```
+slot 0: label 99db7dbe015383f251abb98b9e11b828, pictures 674, frozen_frames 0
+```
+
+`stageview.stderr.log` shows the matching snapshot line
+`dims=0:1280x720,2:640x360` and `share state presenter=Some("99db7dbe...")`. Slot 0
+is the presenter's screen at 1280x720; slot 2 is the same presenter's camera at
+640x360 (`frozen_frames 288`, a static test camera) and is not the screen.
+
+### 2b. Survival across join / leave / re-share (Blocker 2)
+
+The viewer's screen tile (`#tile-remote-screen-*`, width `w`) and its decoded
+frame delta were sampled once a second through three windows. `w > 0` on every
+sample means the tile never vanished. A delta of exactly 0 would be a frozen
+second; a negative delta is the inbound stats counter restarting when the
+viewer's subscriber is rebuilt (a fresh receiver), which is not a stall.
+
+| window | samples | min tile width | advancing (>0) | resets (<0) | frozen (==0) |
+| --- | --- | --- | --- | --- | --- |
+| native peer present (30 s) | 30 | **640** | 28 | 2 (t5 -289, t10 -24) | **0** |
+| after peer left (6 s) | 6 | **640** | 5 | 1 (t1 -761) | **0** |
+| after stop + re-share (6 s) | 6 | **640** | 6 | 0 | **0** |
+
+The screen tile was present for every one of the 42 samples across all three
+transitions, and no sample was a frozen second. The two join resets and one leave
+reset are the viewer's `peer_joined` subscriber rebuild (`web/src/screens/room.ts`
+`syncSubscriber` -> `web/src/media.ts` `buildSubscriber`) replacing the inbound
+receiver; its `framesDecoded` restarts, so that single sample's delta is negative
+by construction. The screen itself keeps decoding through the rebuild.
+
+## 3. What this does and does not claim
+
+- It claims the native SFU completes DTLS with Chrome and the native client and
+  delivers a 1280x720 screen at ~20 fps to both, over a 6.37 Mbit/s path, and
+  that a browser viewer's screen never disappears or freezes while a third peer
+  joins, leaves, or while the host re-shares. The HD/bitrate/survival figures are
+  the `rust-crypto` measurement in §2; the shipped `aws-lc-rs` build carries the
+  same path and completes the same DTLS/decode/share/re-share flow, re-proven 7/7
+  by `web/e2e/screen.spec.ts`.
+- It does not claim a bitrate beyond the 3 Mbit/s screen ceiling: that ceiling is
+  a product choice in `web/src/media.ts`, not a path limit, and raising it is a
+  separate decision.
+- The provider provenance (why the SFU, the DTLS responder, needs a non-`wincrypto`
+  backend, why `rust-crypto` was tried and dropped for RUSTSEC-2026-0387, and why
+  the client does not need the same) is
+  `docs/perf/raw/windows-loopback-dtls-2026-11-26.txt` and the ADR-0023 amendment;
+  this record is the end-to-end confirmation on that path.
