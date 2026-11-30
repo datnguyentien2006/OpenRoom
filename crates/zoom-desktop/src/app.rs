@@ -421,6 +421,12 @@ pub enum Message {
     /// device) or off (releasing it). The media thread's supervisor does the
     /// opening and closing; this only flips the switch.
     ToggleCam,
+    /// The camera-recovery row's Retry: re-assert the camera on so the
+    /// supervisor starts a fresh attempt budget at once. It is deliberately not
+    /// [`ToggleCam`](Self::ToggleCam): a camera in `Lost`/`Retrying` is already
+    /// `is_on()`, so the toggle would compute `false` and release the device
+    /// instead of retrying it.
+    RetryCam,
     /// The participant confirmed they are on headphones, hiding the echo warning
     /// for the rest of this meeting (ADR-0030's echo-off arm, made visible rather
     /// than assumed; it stands only under the `ZR_AEC=off` opt-out).
@@ -507,6 +513,7 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
         Message::LeaveMeeting => return app.leave_meeting(),
         Message::ToggleMic => toggle_mic(app),
         Message::ToggleCam => toggle_cam(app),
+        Message::RetryCam => retry_cam(app),
         Message::AckHeadphones => app.headphones_ack = true,
         Message::Stage(message) => return meeting::on_stage(app, message),
         Message::ToggleStats => app.show_stats = !app.show_stats,
@@ -648,6 +655,22 @@ fn toggle_cam(app: &mut App) {
     };
     live.handle
         .send(media::Command::SetCamEnabled(!camera.is_on()));
+}
+
+/// The recovery row's Retry: re-assert the camera on.
+///
+/// A camera in `Lost`/`Retrying` is already `is_on()`, so the dock's toggle
+/// (`!is_on()`) would send `false` and *release* the device. Retry is always
+/// `true`: the supervisor treats a manual on as fresh intent, resets the grown
+/// backoff and the attempt budget, and starts a new attempt at once (see
+/// `camera_supervisor.rs`'s `a_camera_that_never_opens_pauses_and_a_retry_restarts_it`).
+fn retry_cam(app: &mut App) {
+    let Some(meeting) = &app.meeting else { return };
+    let Some(live) = &meeting.live else { return };
+    if meeting.camera.is_none() {
+        return;
+    }
+    live.handle.send(media::Command::SetCamEnabled(true));
 }
 
 /// The grid keeps drawing through all three outcomes. A snapshot is stored for

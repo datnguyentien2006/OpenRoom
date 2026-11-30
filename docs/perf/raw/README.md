@@ -565,3 +565,19 @@ on Windows (8/8 attempts); that switch is reverted before any commit.
 | File | What it is |
 |---|---|
 | `bwe-native-ab-2026-11-29.txt` | The A/B. WSL arm: `availableOutgoingBitrate` min = median **114,400** (max 187,646; exactly 114,400 on 19/30 samples, 28/30 inside 114-125 kbps), `ql=bandwidth` throughout, `q`/screen at `targetBitrate` 30,000 on 28/30 and `h` `null`, subscriber screen 320x180. Native arm (`rc1`/`rc2`/`rc3`, loopback): medians **5,740,571 / 5,750,666 / 5,613,538**, `ql=none` on 86/90 encoding-samples (the screen layer is `bandwidth` during the 4-sample ramp; q 187k, h 700k, screen 3.0 Mbps otherwise), subscriber screen 960x540 for 26/30 samples. ~50x. Records the `str0m-wincrypto` DTLS blocker (8/8 attempts reached ICE Completed, never `Event::MediaAdded`) and that the wedge bites when the native build is the DTLS **responder**, not the initiator. |
+
+## Native SFU HD screen and survival across a late join (2026-11-30): `native-hd-survival-2026-11-30.txt`
+
+The end-to-end confirmation that the native SFU can carry an HD screen. The
+2026-11-29 record's "reverted before any commit" note no longer holds:
+`crates/zoom-media/Cargo.toml` now ships str0m's `aws-lc-rs` on `cfg(windows)`
+(ADR-0023 amendment, 2026-11-30); the `rust-crypto` switch the A/B used was the
+first candidate but is dropped for RUSTSEC-2026-0387 (`crypto-bigint 0.5.5`). One
+native `zoomd.exe` serves a 1280x720 screen from a browser `WebHost` to a
+subscribe-only browser `WebViewer` and to the real native `zoom-desktop.exe`; the
+viewer's screen is sampled through a third peer joining, leaving, and a
+stop/re-share.
+
+| File | What it is |
+|---|---|
+| `native-hd-survival-2026-11-30.txt` | Blocker 1: publisher `availableOutgoingBitrate` **6,366,000** bit/s (peak and median), screen encoding `targetBitrate` **3,000,000** (the pinned `f7f67dc` ceiling; `ql=bandwidth` on 20/20 is the ceiling, not the path), browser viewer decoded **1280x720 @ 20.1 fps**, native StageView **1280x720**, 674 pictures / 34 s = **19.8 fps**, screen slot `frozen_frames 0`. Blocker 2: viewer screen tile present at every sample (`w>=640`) across join (30 s), leave (6 s) and re-share (6 s) — **0 frozen seconds**; the only negative frame deltas are the subscriber rebuild's stats-counter resets (2 during join, 1 at leave). §2 is the `rust-crypto` measurement; the shipped `aws-lc-rs` build carries the same path, re-proven 7/7 by `web/e2e/screen.spec.ts` on the native server. Also records the `-NativeServer` venue fix: a loopback-only SDP answer left every Chrome client `Checking -> Disconnected`, so it now advertises the LAN address first and loopback second. |

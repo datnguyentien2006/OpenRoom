@@ -615,9 +615,12 @@ fn note_parse_error(c: &mut Client, cfg: &Config, now: Instant) -> bool {
 /// purpose: an unparseable datagram never reaches `handle_input` here - the
 /// `DatagramRecv` conversion (`data.try_into()`) drops it first. Tolerating the
 /// error bounds a peer that keeps sending junk; it does not revive a wedged
-/// handshake. Under `wincrypto` a failed DTLS handshake stays `Failed`
-/// (`docs/perf/raw/windows-loopback-dtls-2026-11-26.txt`), so the session still
-/// lingers to its caller's timeout.
+/// handshake. `wincrypto` - the provider the *client* uses on Windows, not this
+/// SFU - stays `Failed` forever once its handshake match hits a non-handshake
+/// status (`docs/perf/raw/windows-loopback-dtls-2026-11-26.txt`), so a session
+/// that wedged there would still linger to its caller's timeout. This crate
+/// uses `aws-lc-rs` on Windows for exactly that reason
+/// (`crates/zoom-media/Cargo.toml`).
 fn is_bad_datagram(e: &str0m::error::RtcError) -> bool {
     use str0m::error::RtcError;
     matches!(e, RtcError::Packet(..) | RtcError::Dtls(..))
