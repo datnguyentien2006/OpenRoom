@@ -117,7 +117,12 @@ impl Meeting {
                 .grid
                 .tiles()
                 .into_iter()
-                .map(crate::tile::GalleryTile::Picture)
+                .map(|tile| {
+                    crate::tile::GalleryTile::Picture(crate::tile::NamedTile::new(
+                        tile,
+                        String::new(),
+                    ))
+                })
                 .collect();
         };
         // With no publisher slots yet — the layout has not arrived — the
@@ -128,7 +133,12 @@ impl Meeting {
                 .grid
                 .tiles()
                 .into_iter()
-                .map(crate::tile::GalleryTile::Picture)
+                .map(|tile| {
+                    crate::tile::GalleryTile::Picture(crate::tile::NamedTile::new(
+                        tile,
+                        String::new(),
+                    ))
+                })
                 .collect();
         }
         let guard = live.frames.lock();
@@ -145,8 +155,9 @@ impl Meeting {
     /// The live camera tiles alone: the strip under a shared screen. There is no
     /// synthetic fallback here — under a Stage the strip shows the people
     /// actually sending, and a room with none shows no strip rather than 25
-    /// placeholders.
-    pub fn camera_tiles(&self) -> Vec<crate::tile::Tile> {
+    /// placeholders. Each tile carries its participant's name, so the strip
+    /// labels the people it draws.
+    pub fn camera_tiles(&self) -> Vec<crate::tile::NamedTile> {
         let Some(live) = &self.live else {
             return Vec::new();
         };
@@ -205,7 +216,7 @@ fn camera_tiles_for(
     frames: &[Option<(u64, std::sync::Arc<zoom_client_media::frame::YuvFrame>)>],
     layout: &crate::media::Layout,
     grid: &crate::grid::Grid,
-) -> Vec<crate::tile::Tile> {
+) -> Vec<crate::tile::NamedTile> {
     // Before the layout arrives every slot is treated as a camera: that is the
     // pre-screen shape, and the layout lands long before the first picture.
     let cameras = if layout.publishers.is_empty() {
@@ -217,7 +228,10 @@ fn camera_tiles_for(
         .filter(|slot| grid.render_action(*slot).draw)
         .filter_map(|slot| {
             frames[slot].as_ref().map(|(generation, frame)| {
-                crate::tile::Tile::new(crate::media::live_id(slot), *generation, frame.clone())
+                crate::tile::NamedTile::new(
+                    crate::tile::Tile::new(crate::media::live_id(slot), *generation, frame.clone()),
+                    participant_label(layout, slot),
+                )
             })
         })
         .collect()
@@ -242,9 +256,16 @@ fn gallery_tiles_for(
         .filter(|slot| grid.render_action(*slot).draw)
         .map(
             |slot| match frames.get(slot).and_then(|cell| cell.as_ref()) {
-                Some((generation, frame)) => crate::tile::GalleryTile::Picture(
-                    crate::tile::Tile::new(crate::media::live_id(slot), *generation, frame.clone()),
-                ),
+                Some((generation, frame)) => {
+                    crate::tile::GalleryTile::Picture(crate::tile::NamedTile::new(
+                        crate::tile::Tile::new(
+                            crate::media::live_id(slot),
+                            *generation,
+                            frame.clone(),
+                        ),
+                        participant_label(layout, slot),
+                    ))
+                }
                 None => crate::tile::GalleryTile::Placeholder(crate::tile::Placeholder {
                     name: participant_label(layout, slot),
                 }),
@@ -511,7 +532,7 @@ mod tests {
             1,
             "a camera slot past the grid table was drawn"
         );
-        assert_eq!(tiles[0].id(), crate::media::live_id(0));
+        assert_eq!(tiles[0].tile.id(), crate::media::live_id(0));
     }
 
     #[test]
@@ -573,6 +594,61 @@ mod tests {
             })
             .collect();
         assert_eq!(names, vec!["An".to_string(), "Binh".to_string()]);
+    }
+
+    #[test]
+    fn a_picture_tile_carries_its_participants_name() {
+        // The gallery and the camera strip label a decoded picture with its
+        // participant, so a solid-black frame still says who it is. Before the
+        // name was carried on the tile, only a placeholder had one.
+        let handle = crate::media::Handle::start(
+            crate::media::Start {
+                base: "https://meet.example".to_string(),
+                room: "hop-1".to_string(),
+                me: "me".to_string(),
+                token: zoom_client_core::secret::Secret::new("tok_test"),
+                cam: false,
+            },
+            0,
+        );
+        let frames = handle.frames();
+        let mut live = Live::new(handle, frames);
+        live.layout.publishers.push("p1".to_string());
+        live.layout
+            .names
+            .insert("p1".to_string(), "WebHost".to_string());
+        let picture = std::sync::Arc::new(zoom_client_media::frame::YuvFrame::black(320, 180));
+        if let Ok(mut cells) = live.frames.lock() {
+            cells.clear();
+            cells.resize(1, None);
+            cells[0] = Some((1, picture));
+        }
+        let meeting = Meeting {
+            grid: crate::grid::Grid::new(30),
+            fps: 30,
+            name: "Me".into(),
+            live: Some(live),
+            mic: None,
+            camera: None,
+            stats: None,
+            aec: Default::default(),
+            render: Default::default(),
+        };
+
+        match &meeting.tiles()[0] {
+            crate::tile::GalleryTile::Picture(named) => assert_eq!(
+                named.name, "WebHost",
+                "a decoded gallery tile lost its participant name"
+            ),
+            crate::tile::GalleryTile::Placeholder(_) => {
+                panic!("a decoded slot was drawn as a placeholder")
+            }
+        }
+        assert_eq!(
+            meeting.camera_tiles()[0].name,
+            "WebHost",
+            "a camera-strip tile lost its participant name"
+        );
     }
 
     #[test]

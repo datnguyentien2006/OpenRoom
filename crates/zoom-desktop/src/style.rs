@@ -107,16 +107,57 @@ pub fn stage(t: Tokens) -> container::Style {
     }
 }
 
-/// One video tile.
+/// One video tile. The edge is a translucent hairline rather than transparent:
+/// a near-black tile on the black Stage needs a visible frame, or two solid-black
+/// camera pictures read as one slab.
 pub fn tile(t: Tokens) -> container::Style {
     container::Style {
         background: Some(Background::Color(color(t.tile_bg))),
         text_color: Some(color(t.on_accent)),
-        border: Border {
-            color: Color::TRANSPARENT,
-            width: size::BORDER_HAIRLINE,
-            radius: Radius::from(14.0),
-        },
+        border: tile_frame(),
+        ..container::Style::default()
+    }
+}
+
+/// The card a participant with no camera picture gets: a slate tile, one step
+/// off the video tile's near-black so it reads as a person rather than a dead
+/// frame, with the same visible edge.
+pub fn tile_absent(t: Tokens) -> container::Style {
+    let bg = color(t.tile_bg);
+    container::Style {
+        background: Some(Background::Color(Color {
+            r: (bg.r + 0.10).min(1.0),
+            g: (bg.g + 0.10).min(1.0),
+            b: (bg.b + 0.12).min(1.0),
+            a: 1.0,
+        })),
+        text_color: Some(Color::WHITE),
+        border: tile_frame(),
+        ..container::Style::default()
+    }
+}
+
+/// The edge shared by a video tile and a camera-less card. Both tiles are
+/// near-black and always sit on the black Stage, so the frame is a fixed
+/// translucent white rather than a surface token: it has to stay legible over
+/// near-black in both modes, which is what keeps two adjacent black pictures from
+/// merging into one slab.
+fn tile_frame() -> Border {
+    Border {
+        color: Color::from_rgba(1.0, 1.0, 1.0, 0.35),
+        width: size::BORDER_STRONG,
+        radius: Radius::from(14.0),
+    }
+}
+
+/// The participant name over a video tile: white ink on a translucent dark pill.
+/// It sits on the picture, not on a surface token, so it is the same pill in both
+/// modes; the pill's fill is what keeps the ink legible on a bright frame.
+pub fn name_pill(_t: Tokens) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(Color::from_rgba(0.0, 0.0, 0.0, 0.55))),
+        text_color: Some(Color::WHITE),
+        border: Border::default().rounded(size::RADIUS_SM),
         ..container::Style::default()
     }
 }
@@ -380,5 +421,24 @@ mod tests {
     fn the_dock_leave_control_keeps_white_ink_on_red() {
         let s = dock_button(LIGHT, button::Status::Active, false);
         assert_eq!(s.text_color, Color::WHITE);
+    }
+
+    #[test]
+    fn a_video_tile_has_a_visible_edge_and_a_camera_less_card_is_distinct() {
+        // The defect: the tile border was `Color::TRANSPARENT`, so two solid-black
+        // camera frames on the black Stage merged into one nameless slab.
+        for t in [LIGHT, DARK] {
+            let frame = tile(t);
+            assert!(
+                frame.border.width > 0.0 && frame.border.color.a > 0.0,
+                "a video tile has no visible border"
+            );
+            let absent = tile_absent(t);
+            assert_ne!(
+                absent.background, frame.background,
+                "a camera-less card is the same black as a video frame"
+            );
+            assert!(absent.border.color.a > 0.0);
+        }
     }
 }

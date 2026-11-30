@@ -333,17 +333,39 @@ impl shader::Primitive for TilePrimitive {
     }
 }
 
+/// A decoded tile with the participant name that labels it.
+///
+/// The gallery and the camera strip draw the name over the picture, so a video
+/// tile identifies its participant even when the frame itself is solid black (a
+/// covered or dark camera). An empty name means there is no participant to name
+/// — the synthetic budget grid — and draws no label rather than inventing one.
+#[derive(Debug, Clone)]
+pub struct NamedTile {
+    /// The decoded picture.
+    pub tile: Tile,
+    /// The roster's display name, or the participant id when the roster has no
+    /// entry. Empty when the slot has no participant to name.
+    pub name: String,
+}
+
+impl NamedTile {
+    pub fn new(tile: Tile, name: String) -> Self {
+        Self { tile, name }
+    }
+}
+
 /// One cell of the camera gallery.
 ///
 /// The gallery draws one cell per publisher the client subscribes to, so a room
 /// whose presenter stops sharing keeps its participants on screen instead of
 /// collapsing to a single black slab. A slot with a decoded picture is the
-/// shader's [`Tile`]; a slot still waiting for one is a [`Placeholder`] card, so
-/// every subscribed slot is drawn and no fake picture is ever shown.
+/// shader's [`Tile`], labelled with its participant's name; a slot still waiting
+/// for one is a [`Placeholder`] card, so every subscribed slot is drawn and no
+/// fake picture is ever shown.
 #[derive(Debug, Clone)]
 pub enum GalleryTile {
-    /// A decoded picture, drawn by the shader exactly as before.
-    Picture(Tile),
+    /// A decoded picture, drawn by the shader and labelled with its name.
+    Picture(NamedTile),
     /// A publisher with no decoded picture yet: a card carrying their name.
     Placeholder(Placeholder),
 }
