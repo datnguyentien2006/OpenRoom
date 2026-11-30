@@ -373,7 +373,20 @@ async function syncSubscriber(): Promise<void> {
   // wanted participant, so it is requested for the whole list or not at all.
   // This seat's own share is a local tile and leaves the shape alone.
   const remoteScreen = presenterId !== null && presenterId !== me;
-  await media.syncSubscriber(room, remotes, remoteScreen);
+  try {
+    await media.syncSubscriber(room, remotes, remoteScreen);
+  } catch (error) {
+    // The rebuild is atomic: a refused offer leaves the previous subscription
+    // (and its tiles) live. Report it and retry once so a transient failure
+    // does not strand the room until the next roster change.
+    setRoomError((error as Error).message);
+    try {
+      await media.syncSubscriber(room, remotes, remoteScreen);
+    } catch (retry) {
+      setRoomError((retry as Error).message);
+      return;
+    }
+  }
   paintFlags();
 }
 

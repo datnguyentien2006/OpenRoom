@@ -14,7 +14,7 @@
 // room's painted share state (`__zr.share()`), and the tiles the DOM shows.
 // "The click did not throw" is never the assertion.
 
-import { test, expect, Browser } from "@playwright/test";
+import { test, expect, Browser, BrowserContext, Page } from "@playwright/test";
 import AxeBuilder from "@axe-core/playwright";
 import * as h from "./helpers";
 
@@ -94,9 +94,11 @@ test.describe.serial("screen share", () => {
 
     // The publisher applied the live-share tuning, read back from the real
     // sender: `getDisplayMedia` is stubbed, but the `contentHint` assignment and
-    // `tuneScreenSender` still run. The old defaults (`detail` /
-    // `maintain-resolution`, no fps cap) starved a 1080p share to ~2 fps; a
-    // regression to either is a red gate.
+    // `tuneScreenSender` still run. The old defaults (`detail`, no fps cap)
+    // starved a 1080p share to ~2 fps; a regression to either is a red gate.
+    // `balanced` is deliberate: under a bandwidth pin it yields resolution
+    // instead of freezing the picture (`maintain-resolution` measured worse on
+    // the constrained arm — see `docs/perf/raw/bwe-native-ab-2026-11-29.txt`).
     const send = await h.screenSend(pair.alice);
     expect(send?.contentHint).toBe("motion");
     expect(send?.degradationPreference).toBe("balanced");
@@ -373,5 +375,79 @@ test.describe("screen share with a capture that never resolves", () => {
     await expect(pair.bob.locator("#tiles")).not.toHaveAttribute("data-layout", "stage");
     await expect(pair.alice.locator("#b-screen")).not.toHaveAttribute("aria-pressed", "true");
     await expect(pair.alice.locator("#tile-local-screen")).toHaveCount(0);
+  });
+});
+
+// A late joiner must not tear a live screen down.
+//
+// The operator's manual test: `WebHost` shares, `WebViewer` is watching, then
+// `StageView` joins. `WebViewer` lost the screen completely — on the initial
+// share and on a stop -> 1080p re-share. The viewer's subscriber rebuild was
+// not serialised and committed `subKey`/`subpc` before the offer was accepted,
+// so an overlapped or refused rebuild closed the working pc, cleared the tiles
+// and then suppressed every later rebuild.
+//
+// Negative proof: the late-join rebuild's offer is failed exactly once. With
+// the atomic, serialised swap the previous subscription stays live (the tile
+// keeps decoding) and the room's retry rebuilds; with the old code the offer
+// failure had already cleared the tiles and committed the key, so the screen
+// stayed blank and the width assertion fails.
+test.describe("late join and re-share keep the viewer's screen", () => {
+  let pair: h.Pair;
+  let ctxC: BrowserContext;
+  let carol: Page;
+
+  test.beforeAll(async ({ browser }) => {
+    pair = await twoPersonRoomWithScreen(browser);
+    ctxC = await browser.newContext();
+    carol = await ctxC.newPage();
+    await h.installFakeDisplay(carol);
+    await h.signIn(carol, h.accountId("e2esc"));
+
+    // The host shares; the viewer decodes the real screen m-line.
+    await pair.alice.click("#b-screen");
+    await expect(pair.alice.locator("#b-screen")).toHaveAttribute("aria-pressed", "true");
+    await expect
+      .poll(() => tileWidth(pair.bob, "tile-remote-screen-"), { timeout: 40_000 })
+      .toBeGreaterThan(0);
+  });
+
+  test.afterAll(async () => {
+    await ctxC?.close();
+    await pair?.close();
+  });
+
+  test("a late joiner's refused rebuild does not blank the viewer's screen", async () => {
+    // Fail exactly the NEXT subscriber offer the viewer sends (the late-join
+    // rebuild). Later offers pass through, so the room's retry can recover.
+    let aborts = 0;
+    await pair.bob.route("**/api/rooms/*/offer", async (route) => {
+      if (aborts === 0) {
+        aborts += 1;
+        await route.abort();
+        return;
+      }
+      await route.continue();
+    });
+
+    await h.joinRoom(carol, pair.room);
+    await expect.poll(() => aborts, { timeout: 20_000 }).toBe(1);
+
+    // The working subscription was never torn down: the screen is still live,
+    // not a cleared tile waiting forever.
+    await expect
+      .poll(() => tileWidth(pair.bob, "tile-remote-screen-"), { timeout: 20_000 })
+      .toBeGreaterThan(0);
+    await expect(pair.bob.locator("#tiles")).toHaveAttribute("data-layout", "stage");
+
+    // A stop -> re-share (the operator's second repro) still lands.
+    await pair.alice.click("#b-screen");
+    await expect(pair.alice.locator("#b-screen")).toHaveAttribute("aria-pressed", "false");
+    await pair.alice.click("#b-screen");
+    await expect(pair.alice.locator("#b-screen")).toHaveAttribute("aria-pressed", "true");
+    await expect
+      .poll(() => tileWidth(pair.bob, "tile-remote-screen-"), { timeout: 40_000 })
+      .toBeGreaterThan(0);
+    expect((await h.shareState(pair.bob)).presenterId).toBe(pair.aliceId);
   });
 });
