@@ -72,6 +72,7 @@ export type ScreenSend = {
   degradationPreference: string | null;
   maxBitrate: number | null;
   maxFramerate: number | null;
+  scaleResolutionDownBy: number | null;
 };
 export type Zr = {
   tiles: () => Tile[];
