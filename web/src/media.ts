@@ -167,6 +167,24 @@ function queueRebuild<T>(task: () => Promise<T>): Promise<T> {
   return run;
 }
 
+/** Serialises subscriber rebuilds: two calls never close each other's pc. */
+let subRebuildQueue: Promise<void> = Promise.resolve();
+/**
+ * Bumped by `teardown`. A rebuild captures it when it is queued and refuses to
+ * commit if it changed: an exchange still in flight across a leave used to
+ * resurrect a pc for a room that no longer exists.
+ */
+let subGeneration = 0;
+
+function queueSubRebuild<T>(task: () => Promise<T>): Promise<T> {
+  const run = subRebuildQueue.then(task);
+  subRebuildQueue = run.then(
+    () => undefined,
+    () => undefined,
+  );
+  return run;
+}
+
 /** Create the simulcast publisher. Returns false when there is nothing to send. */
 export async function publish(room: string): Promise<boolean> {
   if (!localStream) return false;
@@ -234,7 +252,14 @@ async function buildPublisher(room: string, screen: MediaStreamTrack | null): Pr
 
   let screenTx: RTCRtpTransceiver | null = null;
   if (screen) {
-    screenTx = pc.addTransceiver("video", { direction: "sendrecv" });
+    // Set the ceiling at creation, not after the first offer: a transceiver
+    // that starts at the browser default and is only raised in
+    // `tuneScreenSender` ramps from a lower bitrate, the "brief dip" a healthy
+    // path still showed. The camera has always set its encodings this way.
+    screenTx = pc.addTransceiver("video", {
+      direction: "sendrecv",
+      sendEncodings: [{ maxBitrate: 3_000_000, maxFramerate: 30, active: true }],
+    });
     preferH264(screenTx);
     await screenTx.sender.replaceTrack(screen);
   }
@@ -249,11 +274,19 @@ async function buildPublisher(room: string, screen: MediaStreamTrack | null): Pr
 }
 
 /**
- * A live screen share wants both resolution *and* a smooth frame rate: the
- * bitrate ceiling is inside the 2.5–4 Mbit/s band the media plan budgets for a
- * 1080p share, `balanced` lets the encoder trade resolution and frame rate
- * rather than starve fps, and an explicit 30 fps cap keeps the share live
- * without letting it overrun that budget.
+ * A live screen share wants resolution *and* a smooth frame rate: the bitrate
+ * ceiling is inside the 2.5–4 Mbit/s band the media plan budgets for a 1080p
+ * share, `balanced` lets the encoder trade resolution and frame rate rather
+ * than starve fps, and an explicit 30 fps cap keeps the share live without
+ * letting it overrun that budget.
+ *
+ * `maintain-resolution` was reconsidered for iter-11 and rejected on evidence:
+ * the 1280x720→320x180 stair-step is the WSL2 NAT hop's ~114 kbps estimate
+ * (`docs/perf/raw/bwe-native-ab-2026-11-29.txt` §4-5, `ql=bandwidth` on 28/30
+ * samples vs `ql=none` at 5.6 Mbit/s on a direct path), not a sender defect.
+ * Under that pin `maintain-resolution` would hold the full picture at ~1 fps —
+ * a frozen share — which is worse for a viewer than a smaller moving one, and
+ * a healthy path already keeps the source resolution without it.
  */
 async function tuneScreenSender(sender: RTCRtpSender): Promise<void> {
   try {
@@ -304,23 +337,41 @@ export function screenSendInfo(): {
  * order). The SFU refuses any other shape rather than bind a stream to the
  * wrong m-line.
  */
-export async function syncSubscriber(room: string, remotes: Remote[], withScreen: boolean): Promise<void> {
+export function syncSubscriber(room: string, remotes: Remote[], withScreen: boolean): Promise<void> {
+  // The publisher has been queued since the screen-publish fix; the subscriber
+  // needs the same guarantee. A participant joining while this seat is
+  // mid-rebuild (the late-join + stop/re-share order the operator reported) let
+  // one rebuild close the other's pc mid-exchange, and a failed exchange left
+  // `subKey`/`subpc` committed so every later rebuild was suppressed — the
+  // shared screen stayed blank for good.
+  const generation = subGeneration;
+  return queueSubRebuild(() => buildSubscriber(room, remotes, withScreen, generation));
+}
+
+async function buildSubscriber(
+  room: string,
+  remotes: Remote[],
+  withScreen: boolean,
+  generation: number,
+): Promise<void> {
+  // Queued before a teardown: the room is gone, so there is nothing to build.
+  if (generation !== subGeneration) return;
   roomId = room;
   const key = `${withScreen ? "s" : "c"}:${remotes.map((r) => r.participant_id).join(",")}`;
   if (key === subKey && subpc) return;
-  subKey = key;
-  remoteOrder = remotes;
-  if (subpc) {
-    subpc.close();
+
+  // Nobody left: drop the old subscription and its tiles outright, nothing to
+  // build.
+  if (remotes.length === 0) {
+    subpc?.close();
     subpc = null;
+    subKey = key;
+    remoteOrder = [];
+    events?.onResubscribe();
+    return;
   }
-  // Rebuilt subscriber = new track ids: the previous tiles (and their audio
-  // elements) are stale and must go, or the gallery accumulates dead media.
-  events?.onResubscribe();
-  if (remotes.length === 0) return;
 
   const pc = new RTCPeerConnection({ iceServers: [] });
-  subpc = pc;
   // The transceiver object is the mapping key: `ontrack` hands back the very
   // transceiver `addTransceiver` returned, so a table from it to
   // {participant index, camera|screen} replaces the old `floor(mid/2)`
@@ -342,9 +393,20 @@ export async function syncSubscriber(room: string, remotes: Remote[], withScreen
   for (let i = 0; i < remotes.length; i++) {
     pc.addTransceiver("audio", { direction: "recvonly" });
   }
+  // `ontrack` can fire before *or* after the answer resolves, so the swap is
+  // committed only once the server has accepted it: until then every delivery
+  // is buffered, and a rejected exchange discards them (the working
+  // subscription and its tiles are never touched).
+  let committed = false;
+  const buffered: Array<() => void> = [];
+  const deliver = (fn: () => void): void => {
+    if (committed) fn();
+    else buffered.push(fn);
+  };
   pc.ontrack = (event) => {
     if (event.track.kind === "audio") {
-      events?.onRemoteAudio(event.track);
+      const track = event.track;
+      deliver(() => events?.onRemoteAudio(track));
       return;
     }
     const candidate = slots.get(event.transceiver);
@@ -365,13 +427,40 @@ export async function syncSubscriber(room: string, remotes: Remote[], withScreen
     if (!slot) return;
     // The answer carries no msid, so `event.streams` is empty: build a stream
     // from the track itself.
+    const trackId = event.track.id;
     const stream = event.streams[0] ?? new MediaStream([event.track]);
-    events?.onRemoteVideo(event.track.id, stream, slot.index, slot.kind);
+    deliver(() => events?.onRemoteVideo(trackId, stream, slot.index, slot.kind));
   };
-  await exchange(pc, "sub", {
-    wanted: remotes.map((r) => r.participant_id),
-    videoKinds,
-  });
+  try {
+    await exchange(pc, "sub", {
+      wanted: remotes.map((r) => r.participant_id),
+      videoKinds,
+    });
+  } catch (error) {
+    // The offer was refused or the exchange was closed: abandon only the new
+    // pc. `subKey`/`subpc` still name the working subscription, so the next
+    // roster change rebuilds instead of the guard suppressing it.
+    pc.close();
+    throw error;
+  }
+  // A leave landed while this exchange was in flight: abandon the new pc rather
+  // than resurrect a subscription for a room that no longer exists.
+  if (generation !== subGeneration) {
+    pc.close();
+    return;
+  }
+  // Accepted: swap atomically. Closing the old pc and clearing its tiles before
+  // the new tracks are delivered would leave a hole if anything threw in
+  // between, so the commit is a single synchronous block.
+  const old = subpc;
+  subpc = pc;
+  subKey = key;
+  remoteOrder = remotes;
+  old?.close();
+  events?.onResubscribe();
+  committed = true;
+  for (const put of buffered) put();
+  buffered.length = 0;
 }
 
 async function exchange(
@@ -421,6 +510,7 @@ export function teardown(): void {
   subpc?.close();
   subpc = null;
   subKey = "";
+  subGeneration += 1;
   roomId = null;
   remoteOrder = [];
   releaseStream();
