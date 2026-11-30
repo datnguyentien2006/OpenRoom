@@ -572,6 +572,117 @@ fn acknowledging_headphones_hides_the_echo_warning() {
 }
 
 #[test]
+fn a_recovering_camera_says_its_state_on_one_row() {
+    // The defect: the header stacked the state+counter badge above the red reason,
+    // two lines for one condition. They are one row now. If they are stacked
+    // again the two texts no longer share a vertical centre, so that is what this
+    // pins — not merely that both strings exist.
+    use crate::media::CameraReply;
+    use zoom_client_media::camera_supervisor::{CameraState, Counters};
+
+    const REASON: &str = "the camera stopped producing frames";
+    let meeting = |state| Meeting {
+        grid: Grid::new(30),
+        fps: 30,
+        name: "An".into(),
+        live: None,
+        mic: None,
+        camera: Some(CameraReply {
+            state,
+            counters: Counters {
+                lost: 5,
+                retries: 5,
+                ..Counters::default()
+            },
+            last_error: Some(REASON.to_string()),
+        }),
+        stats: None,
+        aec: Default::default(),
+        render: Default::default(),
+    };
+
+    for state in [CameraState::Lost, CameraState::Paused] {
+        let mut app = app::test_model(Screen::Meeting);
+        app.meeting = Some(meeting(state));
+        let mut ui = simulator(app::view(&app));
+
+        let badge = ui
+            .find(format!("{} · lost 5 · retries 5", state.label()))
+            .expect("the camera state row is not on screen");
+        let reason = ui
+            .find(i18n::fill(
+                i18n::t(Lang::Vi, K::RoomCamError),
+                &[("reason", REASON.to_string())],
+            ))
+            .expect("the camera reason is not on screen");
+
+        let dy = (badge.bounds().center().y - reason.bounds().center().y).abs();
+        assert!(
+            dy < 4.0,
+            "{state:?}: the camera state and its reason are on two lines (dy={dy})"
+        );
+    }
+}
+
+#[test]
+fn a_stopped_share_labels_every_gallery_tile_even_a_black_picture() {
+    // The defect: after `WebHost` stopped sharing, the two black 320x180 camera
+    // tiles merged into one nameless slab. Every gallery cell must now carry its
+    // participant's name — the picture tile too, not only the camera-less card.
+    let handle = crate::media::Handle::start(
+        crate::media::Start {
+            base: "https://meet.example".to_string(),
+            room: "hop-1".to_string(),
+            me: "me".to_string(),
+            token: zoom_client_core::secret::Secret::new("tok_test"),
+            cam: false,
+        },
+        0,
+    );
+    let frames = handle.frames();
+    let mut live = crate::screens::Live::new(handle, frames);
+    live.layout.publishers.push("p1".to_string());
+    live.layout.publishers.push("p2".to_string());
+    live.layout
+        .names
+        .insert("p1".to_string(), "WebHost".to_string());
+    live.layout
+        .names
+        .insert("p2".to_string(), "WebViewer".to_string());
+    live.share.presenter = None;
+    // p1 has a solid-black camera picture; p2 has not produced one.
+    let black = std::sync::Arc::new(zoom_client_media::frame::YuvFrame::black(320, 180));
+    if let Ok(mut cells) = live.frames.lock() {
+        cells.clear();
+        cells.resize(2, None);
+        cells[0] = Some((1, black));
+    }
+
+    let mut app = app::test_model(Screen::Meeting);
+    app.meeting = Some(Meeting {
+        grid: Grid::new(30),
+        fps: 30,
+        name: "Me".into(),
+        live: Some(live),
+        mic: None,
+        camera: None,
+        stats: None,
+        aec: Default::default(),
+        render: Default::default(),
+    });
+    let mut ui = simulator(app::view(&app));
+
+    assert!(
+        ui.find("WebHost").is_ok(),
+        "a picture tile with a black frame had no participant name"
+    );
+    assert!(
+        ui.find("WebViewer").is_ok(),
+        "a camera-less peer had no card with its name"
+    );
+}
+
+#[test]
 fn a_rendered_screen_is_deterministic_and_theme_sensitive() {
     // Two renders of one view must agree byte for byte, and the dark theme must
     // not — that is what proves the renderer is painting our tokens rather than

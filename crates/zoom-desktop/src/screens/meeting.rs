@@ -15,7 +15,7 @@
 //! with the camera tiles in a strip beneath it — the cameras keep their place, so
 //! a share never hides the people.
 
-use iced::widget::{button, column, container, row, scrollable, shader, text};
+use iced::widget::{Stack, button, column, container, row, scrollable, shader, text};
 use iced::{Alignment, Element, Length, Task};
 
 use crate::app::{App, Message};
@@ -469,9 +469,9 @@ fn share_stage<'a>(
                 .spacing(size::S2)
                 .align_y(Alignment::Center)
                 .height(Length::Fixed(THUMB_H));
-            for tile in meeting.camera_tiles().into_iter().take(MAX_THUMBS) {
+            for named in meeting.camera_tiles().into_iter().take(MAX_THUMBS) {
                 strip = strip.push(
-                    container(shader(tile).width(Length::Fill).height(Length::Fill))
+                    container(labelled_tile(tokens, named))
                         .width(Length::Fixed(THUMB_W))
                         .height(Length::Fixed(THUMB_H))
                         .style(move |_| style::tile(tokens)),
@@ -648,33 +648,73 @@ fn grid_cell(avail: iced::Size, rows: usize) -> iced::Size {
 }
 
 /// One grid cell at an explicit size: a decoded picture filling exactly that
-/// box, or the placeholder card for a publisher with no picture yet. The
-/// enclosing `style::tile` container is the cell's distinct frame either way.
+/// box and labelled bottom-left, or the placeholder card for a publisher with no
+/// picture yet. The enclosing container is the cell's distinct frame (a slate
+/// card when there is no camera), so a room never reads as one black slab.
 fn grid_cell_widget<'a>(
     tokens: Tokens,
     tile: GalleryTile,
     cell: iced::Size,
 ) -> Element<'a, Message> {
-    let content: Element<'a, Message> = match tile {
-        GalleryTile::Picture(picture) => shader(picture)
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .into(),
-        GalleryTile::Placeholder(card) => placeholder_card(&card),
+    let (content, absent): (Element<'a, Message>, bool) = match tile {
+        GalleryTile::Picture(named) => (labelled_tile(tokens, named), false),
+        GalleryTile::Placeholder(card) => (placeholder_card(&card), true),
     };
     container(content)
         .width(Length::Fixed(cell.width))
         .height(Length::Fixed(cell.height))
-        .style(move |_| style::tile(tokens))
+        .style(move |_| {
+            if absent {
+                style::tile_absent(tokens)
+            } else {
+                style::tile(tokens)
+            }
+        })
+        .into()
+}
+
+/// A decoded picture with its participant's name pinned bottom-left. The label is
+/// drawn over the video, so a tile identifies its participant even when the frame
+/// is solid black. An empty name (the synthetic budget grid) draws no label: there
+/// is no participant to name, and inventing one would be a lie on the screen.
+///
+/// The stack clips: a display name long enough to outrun a thumbnail is cut at the
+/// tile's edge instead of spilling over the neighbouring cell.
+fn labelled_tile<'a>(tokens: Tokens, named: tile::NamedTile) -> Element<'a, Message> {
+    let mut stack = Stack::new()
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .clip(true)
+        .push(shader(named.tile).width(Length::Fill).height(Length::Fill));
+    if !named.name.is_empty() {
+        stack = stack.push(
+            container(name_pill(tokens, &named.name))
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .padding(size::S2)
+                .align_x(iced::alignment::Horizontal::Left)
+                .align_y(iced::alignment::Vertical::Bottom),
+        );
+    }
+    stack.into()
+}
+
+/// The participant's name in a dark pill, sized for one line over a video tile.
+/// The pill's own background is what keeps white ink legible on a bright frame as
+/// well as a black one.
+fn name_pill<'a>(tokens: Tokens, name: &str) -> Element<'a, Message> {
+    container(text(one_line(name)).size(11).color(iced::Color::WHITE))
+        .padding([size::S1, size::S2])
+        .style(move |_| style::name_pill(tokens))
         .into()
 }
 
 /// A publisher's card when their camera has no picture yet: their initials,
-/// centred, with their display name underneath. The enclosing `style::tile`
-/// container supplies the distinct background and border, so the cell reads as
-/// a participant rather than a hole in the grid; no fake picture is drawn. The
-/// tile's background is black in both modes, so the card's ink is white rather
-/// than a surface token that assumes what is behind it.
+/// centred, with their display name underneath. The enclosing
+/// `style::tile_absent` container supplies the slate background and visible
+/// border, so the cell reads as a participant rather than a hole in the grid or a
+/// raw black rectangle; no fake picture is drawn. The card is dark in both modes,
+/// so its ink is white rather than a surface token that assumes what is behind it.
 fn placeholder_card<'a>(card: &tile::Placeholder) -> Element<'a, Message> {
     container(
         column![
@@ -1076,6 +1116,19 @@ mod tests {
         let mut app = app_with_live_stage();
         let _ = on_stage(&mut app, StageMsg::SetFit(Fit::Native1to1));
         assert_eq!(stage_fit(&app), Fit::Native1to1);
+        // A panned 1:1 is the shape the operator was left in: the offset has to
+        // be centred too, or the fullscreen Stage opens off the picture's edge.
+        let _ = on_stage(&mut app, StageMsg::Pan(PAN_STEP, PAN_STEP));
+        assert_ne!(stage_pan(&app), [0.0, 0.0], "the pan did not move");
+
+        // Negative control: a 1:1 chosen while windowed is not reset by anything
+        // short of the fullscreen transition. Without this the `Contain` below
+        // could be a global reset that also threw away a deliberate 1:1.
+        let mut windowed = app_with_live_stage();
+        let _ = on_stage(&mut windowed, StageMsg::SetFit(Fit::Native1to1));
+        let _ = on_stage(&mut windowed, StageMsg::Pan(PAN_STEP, PAN_STEP));
+        assert_eq!(stage_fit(&windowed), Fit::Native1to1);
+        assert_ne!(stage_pan(&windowed), [0.0, 0.0]);
 
         let _ = on_stage(&mut app, StageMsg::SetFullscreen(true));
         assert_eq!(
