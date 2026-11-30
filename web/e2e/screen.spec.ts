@@ -114,14 +114,17 @@ test.describe.serial("screen share", () => {
     // sender: `getDisplayMedia` is stubbed, but the `contentHint` assignment and
     // `tuneScreenSender` still run. The old defaults (`detail`, no fps cap)
     // starved a 1080p share to ~2 fps; a regression to either is a red gate.
-    // `balanced` is deliberate: under a bandwidth pin it yields resolution
-    // instead of freezing the picture (`maintain-resolution` measured worse on
-    // the constrained arm — see `docs/perf/raw/bwe-native-ab-2026-11-29.txt`).
+    // `maintain-resolution` plus a 1280x720 cap: the native stage decoded full
+    // 1080p at 6.4 fps and 720p at 29.1 fps (`docs/perf/raw/
+    // step2-hd-screen-2026-11-30.txt`). This stub is 960x540, already below the
+    // cap, so `screenScale` must leave it at 1 - a blanket 1.5 would shrink it
+    // to 640x360 for no bitrate saving.
     const send = await h.screenSend(pair.alice);
     expect(send?.contentHint).toBe("motion");
-    expect(send?.degradationPreference).toBe("balanced");
+    expect(send?.degradationPreference).toBe("maintain-resolution");
     expect(send?.maxFramerate).toBe(30);
     expect(send?.maxBitrate).toBe(3_000_000);
+    expect(send?.scaleResolutionDownBy).toBe(1);
 
     // The server named the presenter to the other tab, and its Stage followed.
     await expect

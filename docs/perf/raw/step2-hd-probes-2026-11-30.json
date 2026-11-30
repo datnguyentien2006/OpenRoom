@@ -1,0 +1,919 @@
+{
+ "record": "docs/perf/raw/step2-hd-screen-2026-11-30.txt",
+ "captured": "2026-11-30",
+ "head": "92cce377",
+ "spec": ".opencode/zr-cua-loop/step2-hd/step2-hd.spec.ts (archived; copy to web/e2e/ to run)",
+ "note": "Verbatim ZR_BUDGET_PROBE JSONs, one per arm. Each probe's `commit` field holds the arm tag, not a git commit. window_s is the probe's own measurement window; per_slot[].pictures/window_s is the decoded fps quoted in the record.",
+ "arms": {
+  "before": {
+   "commit": "step2-before",
+   "cpu_pct": {},
+   "frames": {},
+   "machine": "win-native",
+   "media": {
+    "audio": {
+     "device_dropped_frames": 0,
+     "device_errors": 0,
+     "device_queued_frames": 480,
+     "device_recoveries": 0,
+     "device_stalls": 0,
+     "device_underruns": 3,
+     "pacer": {
+      "blocks": 2010,
+      "capped": 0,
+      "catchups": 0,
+      "resyncs": 0
+     }
+    },
+    "budget_cores": 1,
+    "connected": true,
+    "decode": {
+     "audio": {
+      "hardware": {
+       "errors": 0,
+       "frames": 0,
+       "units": 0
+      },
+      "software": {
+       "errors": 0,
+       "frames": 4014,
+       "units": 4014
+      }
+     },
+     "gaps": 4,
+     "hardware_share": 0,
+     "keyframe_requests": 155,
+     "video": {
+      "hardware": {
+       "errors": 0,
+       "frames": 0,
+       "units": 0
+      },
+      "software": {
+       "errors": 1,
+       "frames": 1775,
+       "units": 1776
+      }
+     }
+    },
+    "load_cores": 0,
+    "mix": {
+     "clipped_samples": 0,
+     "dropped_frames": 0,
+     "frames_mixed": 1929600,
+     "starved_frames": 0
+    },
+    "per_slot": [
+     {
+      "action": "Full",
+      "audio": {
+       "arrival_delay_ms": 21.36289999999974,
+       "concealed_frames": 1006,
+       "duplicates": 0,
+       "forced_skip_frames": 17177,
+       "jitter_duplicates": 0,
+       "jitter_frames": 2711,
+       "jitter_mean_ms": 0.74888041973245,
+       "jitter_p50_ms": 0.630600000000002,
+       "jitter_p95_ms": 1.742500000000001,
+       "jitter_p99_ms": 2.3251999999999997,
+       "jitter_resyncs": 2,
+       "late_packets": 0,
+       "lost_packets": 0,
+       "mixer_frames": 0,
+       "mouth_to_ear_ms": 87.8420666666664,
+       "packets": 2004,
+       "path_underruns": 3,
+       "peak_arrival_delay_ms": 41.474899999997206,
+       "peak_depth_frames": 9590,
+       "plc_bursts": 2,
+       "plc_frames": 1920,
+       "ratio": 0.9995584831472303,
+       "ratio_clamped": 1069,
+       "reorder_flushes": 2,
+       "reorder_packets": 0,
+       "resets": 0,
+       "talkspurts": 0,
+       "target_frames": 1139
+      },
+      "frozen_frames": 0,
+      "label": "2acf74cdd03e047cf94c94734bd2428c",
+      "offered": 2806,
+      "pictures": 794,
+      "priority": "Visible",
+      "skipped": 8,
+      "skipped_gops": 0
+     },
+     {
+      "action": "Full",
+      "audio": {
+       "arrival_delay_ms": 2.399900000003896,
+       "concealed_frames": 773,
+       "duplicates": 0,
+       "forced_skip_frames": 17222,
+       "jitter_duplicates": 0,
+       "jitter_frames": 3804,
+       "jitter_mean_ms": 0.7234227355811164,
+       "jitter_p50_ms": 0.626100000000001,
+       "jitter_p95_ms": 1.7323999999999984,
+       "jitter_p99_ms": 5.7701,
+       "jitter_resyncs": 2,
+       "late_packets": 0,
+       "lost_packets": 0,
+       "mixer_frames": 0,
+       "mouth_to_ear_ms": 91.6499000000039,
+       "packets": 2006,
+       "path_underruns": 2,
+       "peak_arrival_delay_ms": 41.529299999996994,
+       "peak_depth_frames": 9593,
+       "plc_bursts": 2,
+       "plc_frames": 1920,
+       "ratio": 0.999001487576521,
+       "ratio_clamped": 871,
+       "reorder_flushes": 2,
+       "reorder_packets": 0,
+       "resets": 0,
+       "talkspurts": 0,
+       "target_frames": 1133
+      },
+      "frozen_frames": 0,
+      "label": "50cb4fd47cbc006c78fd8953f8bf99ff",
+      "offered": 2809,
+      "pictures": 797,
+      "priority": "Visible",
+      "skipped": 6,
+      "skipped_gops": 0
+     },
+     {
+      "action": "Full",
+      "audio": null,
+      "frozen_frames": 218,
+      "label": "2acf74cdd03e047cf94c94734bd2428c",
+      "offered": 764,
+      "pictures": 184,
+      "priority": "Focused",
+      "skipped": 579,
+      "skipped_gops": 0
+     },
+     {
+      "action": "Full",
+      "audio": null,
+      "frozen_frames": 0,
+      "label": "50cb4fd47cbc006c78fd8953f8bf99ff",
+      "offered": 0,
+      "pictures": 0,
+      "priority": "Hidden",
+      "skipped": 0,
+      "skipped_gops": 0
+     }
+    ],
+    "pressure": 0,
+    "slots": 4
+   },
+   "profile": "release",
+   "render": {
+    "level": 0,
+    "load": 0
+   },
+   "rss_kb": {
+    "meeting_max": 0
+   },
+   "screen": "meeting",
+   "startup_ms": {
+    "iced_init_to_first_frame": 2675.25,
+    "process_to_iced_init": 4.6,
+    "total": 2679.86
+   },
+   "tiles": 25,
+   "window_s": 40
+  },
+  "after": {
+   "commit": "step2-after",
+   "cpu_pct": {},
+   "frames": {},
+   "machine": "win-native",
+   "media": {
+    "audio": {
+     "device_dropped_frames": 0,
+     "device_errors": 0,
+     "device_queued_frames": 1440,
+     "device_recoveries": 0,
+     "device_stalls": 0,
+     "device_underruns": 5,
+     "pacer": {
+      "blocks": 2010,
+      "capped": 0,
+      "catchups": 1,
+      "resyncs": 0
+     }
+    },
+    "budget_cores": 1,
+    "connected": true,
+    "decode": {
+     "audio": {
+      "hardware": {
+       "errors": 0,
+       "frames": 0,
+       "units": 0
+      },
+      "software": {
+       "errors": 0,
+       "frames": 4018,
+       "units": 4018
+      }
+     },
+     "gaps": 6,
+     "hardware_share": 0,
+     "keyframe_requests": 69,
+     "video": {
+      "hardware": {
+       "errors": 0,
+       "frames": 0,
+       "units": 0
+      },
+      "software": {
+       "errors": 3,
+       "frames": 2055,
+       "units": 2058
+      }
+     }
+    },
+    "load_cores": 0,
+    "mix": {
+     "clipped_samples": 0,
+     "dropped_frames": 0,
+     "frames_mixed": 1929600,
+     "starved_frames": 0
+    },
+    "per_slot": [
+     {
+      "action": "Full",
+      "audio": {
+       "arrival_delay_ms": 1.1755999999962796,
+       "concealed_frames": 1817,
+       "duplicates": 0,
+       "forced_skip_frames": 16879,
+       "jitter_duplicates": 0,
+       "jitter_frames": 4904,
+       "jitter_mean_ms": 0.8316197919175341,
+       "jitter_p50_ms": 0.7343000000000002,
+       "jitter_p95_ms": 1.8705000000000007,
+       "jitter_p99_ms": 4.0911,
+       "jitter_resyncs": 2,
+       "late_packets": 0,
+       "lost_packets": 0,
+       "mixer_frames": 0,
+       "mouth_to_ear_ms": 133.34226666666297,
+       "packets": 2006,
+       "path_underruns": 2,
+       "peak_arrival_delay_ms": 41.20860000000093,
+       "peak_depth_frames": 9591,
+       "plc_bursts": 3,
+       "plc_frames": 2880,
+       "ratio": 0.9990015710808142,
+       "ratio_clamped": 1337,
+       "reorder_flushes": 3,
+       "reorder_packets": 0,
+       "resets": 0,
+       "talkspurts": 0,
+       "target_frames": 1159
+      },
+      "frozen_frames": 12,
+      "label": "f9cf3f42597ff69fd7025d9f6532b323",
+      "offered": 2810,
+      "pictures": 787,
+      "priority": "Visible",
+      "skipped": 16,
+      "skipped_gops": 0
+     },
+     {
+      "action": "Full",
+      "audio": {
+       "arrival_delay_ms": 0.713800000001541,
+       "concealed_frames": 1778,
+       "duplicates": 0,
+       "forced_skip_frames": 26213,
+       "jitter_duplicates": 0,
+       "jitter_frames": 4035,
+       "jitter_mean_ms": 0.5299466030733605,
+       "jitter_p50_ms": 0.6884999999999981,
+       "jitter_p95_ms": 1.6707000000000007,
+       "jitter_p99_ms": 2.1467000000000014,
+       "jitter_resyncs": 3,
+       "late_packets": 0,
+       "lost_packets": 0,
+       "mixer_frames": 0,
+       "mouth_to_ear_ms": 114.77630000000154,
+       "packets": 2006,
+       "path_underruns": 3,
+       "peak_arrival_delay_ms": 21.921200000001306,
+       "peak_depth_frames": 9594,
+       "plc_bursts": 3,
+       "plc_frames": 2880,
+       "ratio": 0.9990000003193616,
+       "ratio_clamped": 1497,
+       "reorder_flushes": 3,
+       "reorder_packets": 0,
+       "resets": 0,
+       "talkspurts": 0,
+       "target_frames": 1087
+      },
+      "frozen_frames": 1,
+      "label": "ffa04477764d7b4dd53d5da740798940",
+      "offered": 2810,
+      "pictures": 801,
+      "priority": "Visible",
+      "skipped": 3,
+      "skipped_gops": 0
+     },
+     {
+      "action": "Full",
+      "audio": null,
+      "frozen_frames": 204,
+      "label": "f9cf3f42597ff69fd7025d9f6532b323",
+      "offered": 853,
+      "pictures": 467,
+      "priority": "Focused",
+      "skipped": 384,
+      "skipped_gops": 0
+     },
+     {
+      "action": "Full",
+      "audio": null,
+      "frozen_frames": 0,
+      "label": "ffa04477764d7b4dd53d5da740798940",
+      "offered": 0,
+      "pictures": 0,
+      "priority": "Hidden",
+      "skipped": 0,
+      "skipped_gops": 0
+     }
+    ],
+    "pressure": 0,
+    "slots": 4
+   },
+   "profile": "release",
+   "render": {
+    "level": 0,
+    "load": 0
+   },
+   "rss_kb": {
+    "meeting_max": 0
+   },
+   "screen": "meeting",
+   "startup_ms": {
+    "iced_init_to_first_frame": 2860.39,
+    "process_to_iced_init": 4.61,
+    "total": 2865
+   },
+   "tiles": 25,
+   "window_s": 40
+  },
+  "varB": {
+   "commit": "step2-varB",
+   "cpu_pct": {},
+   "frames": {},
+   "machine": "win-native",
+   "media": {
+    "audio": {
+     "device_dropped_frames": 0,
+     "device_errors": 0,
+     "device_queued_frames": 1440,
+     "device_recoveries": 0,
+     "device_stalls": 0,
+     "device_underruns": 6,
+     "pacer": {
+      "blocks": 2010,
+      "capped": 0,
+      "catchups": 3,
+      "resyncs": 0
+     }
+    },
+    "budget_cores": 1,
+    "connected": true,
+    "decode": {
+     "audio": {
+      "hardware": {
+       "errors": 0,
+       "frames": 0,
+       "units": 0
+      },
+      "software": {
+       "errors": 0,
+       "frames": 4015,
+       "units": 4015
+      }
+     },
+     "gaps": 5,
+     "hardware_share": 0,
+     "keyframe_requests": 168,
+     "video": {
+      "hardware": {
+       "errors": 0,
+       "frames": 0,
+       "units": 0
+      },
+      "software": {
+       "errors": 2,
+       "frames": 1857,
+       "units": 1859
+      }
+     }
+    },
+    "load_cores": 0,
+    "mix": {
+     "clipped_samples": 0,
+     "dropped_frames": 0,
+     "frames_mixed": 1929600,
+     "starved_frames": 0
+    },
+    "per_slot": [
+     {
+      "action": "Full",
+      "audio": {
+       "arrival_delay_ms": 0.9019000000023425,
+       "concealed_frames": 1598,
+       "duplicates": 0,
+       "forced_skip_frames": 17011,
+       "jitter_duplicates": 0,
+       "jitter_frames": 5397,
+       "jitter_mean_ms": 1.4483053792308946,
+       "jitter_p50_ms": 0.7213000000000012,
+       "jitter_p95_ms": 9.618599999999997,
+       "jitter_p99_ms": 19.9936,
+       "jitter_resyncs": 2,
+       "late_packets": 0,
+       "lost_packets": 0,
+       "mixer_frames": 0,
+       "mouth_to_ear_ms": 143.33940000000234,
+       "packets": 2007,
+       "path_underruns": 6,
+       "peak_arrival_delay_ms": 29.743600000001535,
+       "peak_depth_frames": 9590,
+       "plc_bursts": 2,
+       "plc_frames": 1920,
+       "ratio": 0.9990083053917393,
+       "ratio_clamped": 605,
+       "reorder_flushes": 2,
+       "reorder_packets": 0,
+       "resets": 0,
+       "talkspurts": 0,
+       "target_frames": 1307
+      },
+      "frozen_frames": 1,
+      "label": "a6030967108eb7ad67b946197db157e7",
+      "offered": 2811,
+      "pictures": 798,
+      "priority": "Visible",
+      "skipped": 5,
+      "skipped_gops": 0
+     },
+     {
+      "action": "Full",
+      "audio": {
+       "arrival_delay_ms": 1.3956999999997777,
+       "concealed_frames": 640,
+       "duplicates": 0,
+       "forced_skip_frames": 17527,
+       "jitter_duplicates": 0,
+       "jitter_frames": 5116,
+       "jitter_mean_ms": 0.6693670829542381,
+       "jitter_p50_ms": 0.7488000000000008,
+       "jitter_p95_ms": 8.393300000000002,
+       "jitter_p99_ms": 19.4391,
+       "jitter_resyncs": 2,
+       "late_packets": 0,
+       "lost_packets": 0,
+       "mixer_frames": 0,
+       "mouth_to_ear_ms": 137.97903333333312,
+       "packets": 2003,
+       "path_underruns": 6,
+       "peak_arrival_delay_ms": 41.87990000000097,
+       "peak_depth_frames": 9594,
+       "plc_bursts": 3,
+       "plc_frames": 2880,
+       "ratio": 0.9990002540830616,
+       "ratio_clamped": 790,
+       "reorder_flushes": 3,
+       "reorder_packets": 0,
+       "resets": 0,
+       "talkspurts": 0,
+       "target_frames": 1120
+      },
+      "frozen_frames": 1,
+      "label": "149a150f06fd93d02e24a079458ddeb7",
+      "offered": 2807,
+      "pictures": 802,
+      "priority": "Visible",
+      "skipped": 1,
+      "skipped_gops": 0
+     },
+     {
+      "action": "Full",
+      "audio": null,
+      "frozen_frames": 390,
+      "label": "a6030967108eb7ad67b946197db157e7",
+      "offered": 1189,
+      "pictures": 257,
+      "priority": "Focused",
+      "skipped": 932,
+      "skipped_gops": 0
+     },
+     {
+      "action": "Full",
+      "audio": null,
+      "frozen_frames": 0,
+      "label": "149a150f06fd93d02e24a079458ddeb7",
+      "offered": 0,
+      "pictures": 0,
+      "priority": "Hidden",
+      "skipped": 0,
+      "skipped_gops": 0
+     }
+    ],
+    "pressure": 0,
+    "slots": 4
+   },
+   "profile": "release",
+   "render": {
+    "level": 0,
+    "load": 0
+   },
+   "rss_kb": {
+    "meeting_max": 0
+   },
+   "screen": "meeting",
+   "startup_ms": {
+    "iced_init_to_first_frame": 2469.45,
+    "process_to_iced_init": 4.23,
+    "total": 2473.68
+   },
+   "tiles": 25,
+   "window_s": 40
+  },
+  "final": {
+   "commit": "step2-final",
+   "cpu_pct": {},
+   "frames": {},
+   "machine": "win-native",
+   "media": {
+    "audio": {
+     "device_dropped_frames": 0,
+     "device_errors": 0,
+     "device_queued_frames": 960,
+     "device_recoveries": 0,
+     "device_stalls": 0,
+     "device_underruns": 4,
+     "pacer": {
+      "blocks": 2009,
+      "capped": 0,
+      "catchups": 0,
+      "resyncs": 0
+     }
+    },
+    "budget_cores": 1,
+    "connected": true,
+    "decode": {
+     "audio": {
+      "hardware": {
+       "errors": 0,
+       "frames": 0,
+       "units": 0
+      },
+      "software": {
+       "errors": 0,
+       "frames": 4014,
+       "units": 4014
+      }
+     },
+     "gaps": 1,
+     "hardware_share": 0,
+     "keyframe_requests": 114,
+     "video": {
+      "hardware": {
+       "errors": 0,
+       "frames": 0,
+       "units": 0
+      },
+      "software": {
+       "errors": 2,
+       "frames": 2031,
+       "units": 2033
+      }
+     }
+    },
+    "load_cores": 0,
+    "mix": {
+     "clipped_samples": 0,
+     "dropped_frames": 0,
+     "frames_mixed": 1928640,
+     "starved_frames": 0
+    },
+    "per_slot": [
+     {
+      "action": "Full",
+      "audio": {
+       "arrival_delay_ms": 0.8266000000052287,
+       "concealed_frames": 943,
+       "duplicates": 0,
+       "forced_skip_frames": 0,
+       "jitter_duplicates": 0,
+       "jitter_frames": 2509,
+       "jitter_mean_ms": 0.8422926959339091,
+       "jitter_p50_ms": 0.6273000000000007,
+       "jitter_p95_ms": 1.9516000000000013,
+       "jitter_p99_ms": 3.6181999999999985,
+       "jitter_resyncs": 0,
+       "late_packets": 0,
+       "lost_packets": 0,
+       "mixer_frames": 0,
+       "mouth_to_ear_ms": 73.09743333333856,
+       "packets": 2008,
+       "path_underruns": 1,
+       "peak_arrival_delay_ms": 41.98309999999772,
+       "peak_depth_frames": 2889,
+       "plc_bursts": 0,
+       "plc_frames": 0,
+       "ratio": 0.9995908592935628,
+       "ratio_clamped": 2,
+       "reorder_flushes": 0,
+       "reorder_packets": 0,
+       "resets": 0,
+       "talkspurts": 0,
+       "target_frames": 1162
+      },
+      "frozen_frames": 0,
+      "label": "5aebac3877a2ad92335d3f1a7c1b27c9",
+      "offered": 2811,
+      "pictures": 803,
+      "priority": "Visible",
+      "skipped": 0,
+      "skipped_gops": 0
+     },
+     {
+      "action": "Full",
+      "audio": {
+       "arrival_delay_ms": 1.313299999996076,
+       "concealed_frames": 1011,
+       "duplicates": 0,
+       "forced_skip_frames": 7944,
+       "jitter_duplicates": 0,
+       "jitter_frames": 4698,
+       "jitter_mean_ms": 0.8240210931215356,
+       "jitter_p50_ms": 0.6480999999999987,
+       "jitter_p95_ms": 1.8593000000000015,
+       "jitter_p99_ms": 7.552300000000001,
+       "jitter_resyncs": 1,
+       "late_packets": 0,
+       "lost_packets": 0,
+       "mixer_frames": 0,
+       "mouth_to_ear_ms": 119.18829999999608,
+       "packets": 2005,
+       "path_underruns": 7,
+       "peak_arrival_delay_ms": 44.18980000000161,
+       "peak_depth_frames": 8641,
+       "plc_bursts": 1,
+       "plc_frames": 960,
+       "ratio": 0.9990119934694927,
+       "ratio_clamped": 934,
+       "reorder_flushes": 1,
+       "reorder_packets": 0,
+       "resets": 0,
+       "talkspurts": 0,
+       "target_frames": 1157
+      },
+      "frozen_frames": 0,
+      "label": "e12fd9ac59ba6207fb8369c141245bdf",
+      "offered": 2808,
+      "pictures": 803,
+      "priority": "Visible",
+      "skipped": 0,
+      "skipped_gops": 0
+     },
+     {
+      "action": "Full",
+      "audio": null,
+      "frozen_frames": 247,
+      "label": "5aebac3877a2ad92335d3f1a7c1b27c9",
+      "offered": 1061,
+      "pictures": 425,
+      "priority": "Focused",
+      "skipped": 634,
+      "skipped_gops": 0
+     },
+     {
+      "action": "Full",
+      "audio": null,
+      "frozen_frames": 0,
+      "label": "e12fd9ac59ba6207fb8369c141245bdf",
+      "offered": 0,
+      "pictures": 0,
+      "priority": "Hidden",
+      "skipped": 0,
+      "skipped_gops": 0
+     }
+    ],
+    "pressure": 0,
+    "slots": 4
+   },
+   "profile": "release",
+   "render": {
+    "level": 0,
+    "load": 0
+   },
+   "rss_kb": {
+    "meeting_max": 0
+   },
+   "screen": "meeting",
+   "startup_ms": {
+    "iced_init_to_first_frame": 2740.57,
+    "process_to_iced_init": 4.93,
+    "total": 2745.49
+   },
+   "tiles": 25,
+   "window_s": 40
+  },
+  "final2": {
+   "commit": "step2-final2",
+   "cpu_pct": {},
+   "frames": {},
+   "machine": "win-native",
+   "media": {
+    "audio": {
+     "device_dropped_frames": 0,
+     "device_errors": 0,
+     "device_queued_frames": 480,
+     "device_recoveries": 0,
+     "device_stalls": 0,
+     "device_underruns": 5,
+     "pacer": {
+      "blocks": 2009,
+      "capped": 0,
+      "catchups": 0,
+      "resyncs": 0
+     }
+    },
+    "budget_cores": 1,
+    "connected": true,
+    "decode": {
+     "audio": {
+      "hardware": {
+       "errors": 0,
+       "frames": 0,
+       "units": 0
+      },
+      "software": {
+       "errors": 0,
+       "frames": 4016,
+       "units": 4016
+      }
+     },
+     "gaps": 6,
+     "hardware_share": 0,
+     "keyframe_requests": 4,
+     "video": {
+      "hardware": {
+       "errors": 0,
+       "frames": 0,
+       "units": 0
+      },
+      "software": {
+       "errors": 4,
+       "frames": 2770,
+       "units": 2774
+      }
+     }
+    },
+    "load_cores": 0,
+    "mix": {
+     "clipped_samples": 0,
+     "dropped_frames": 0,
+     "frames_mixed": 1928640,
+     "starved_frames": 0
+    },
+    "per_slot": [
+     {
+      "action": "Full",
+      "audio": {
+       "arrival_delay_ms": 0.9487999999961971,
+       "concealed_frames": 3060,
+       "duplicates": 0,
+       "forced_skip_frames": 27245,
+       "jitter_duplicates": 0,
+       "jitter_frames": 4865,
+       "jitter_mean_ms": 0.9841365936505244,
+       "jitter_p50_ms": 0.6434999999999982,
+       "jitter_p95_ms": 1.7041,
+       "jitter_p99_ms": 2.497700000000002,
+       "jitter_resyncs": 3,
+       "late_packets": 0,
+       "lost_packets": 0,
+       "mixer_frames": 0,
+       "mouth_to_ear_ms": 112.30296666666285,
+       "packets": 2005,
+       "path_underruns": 3,
+       "peak_arrival_delay_ms": 23.436800000000034,
+       "peak_depth_frames": 9600,
+       "plc_bursts": 3,
+       "plc_frames": 2880,
+       "ratio": 0.999000000019054,
+       "ratio_clamped": 1828,
+       "reorder_flushes": 3,
+       "reorder_packets": 0,
+       "resets": 0,
+       "talkspurts": 0,
+       "target_frames": 1196
+      },
+      "frozen_frames": 1,
+      "label": "41f66848a84e5e0222f095c0194bc32b",
+      "offered": 2809,
+      "pictures": 802,
+      "priority": "Visible",
+      "skipped": 0,
+      "skipped_gops": 0
+     },
+     {
+      "action": "Full",
+      "audio": {
+       "arrival_delay_ms": 1.407799999999071,
+       "concealed_frames": 1438,
+       "duplicates": 0,
+       "forced_skip_frames": 27210,
+       "jitter_duplicates": 0,
+       "jitter_frames": 4582,
+       "jitter_mean_ms": 0.6728809879788504,
+       "jitter_p50_ms": 0.6619999999999994,
+       "jitter_p95_ms": 1.8330000000000013,
+       "jitter_p99_ms": 2.503100000000001,
+       "jitter_resyncs": 3,
+       "late_packets": 0,
+       "lost_packets": 0,
+       "mixer_frames": 0,
+       "mouth_to_ear_ms": 106.86613333333241,
+       "packets": 2005,
+       "path_underruns": 3,
+       "peak_arrival_delay_ms": 22.238500000000272,
+       "peak_depth_frames": 9600,
+       "plc_bursts": 3,
+       "plc_frames": 2880,
+       "ratio": 0.9990000144513086,
+       "ratio_clamped": 1451,
+       "reorder_flushes": 3,
+       "reorder_packets": 0,
+       "resets": 0,
+       "talkspurts": 0,
+       "target_frames": 1121
+      },
+      "frozen_frames": 1,
+      "label": "a459dc4e6d2654baf993eaa3e6abb51b",
+      "offered": 2809,
+      "pictures": 802,
+      "priority": "Visible",
+      "skipped": 0,
+      "skipped_gops": 0
+     },
+     {
+      "action": "Full",
+      "audio": null,
+      "frozen_frames": 0,
+      "label": "41f66848a84e5e0222f095c0194bc32b",
+      "offered": 1171,
+      "pictures": 1166,
+      "priority": "Focused",
+      "skipped": 5,
+      "skipped_gops": 0
+     },
+     {
+      "action": "Full",
+      "audio": null,
+      "frozen_frames": 0,
+      "label": "a459dc4e6d2654baf993eaa3e6abb51b",
+      "offered": 0,
+      "pictures": 0,
+      "priority": "Hidden",
+      "skipped": 0,
+      "skipped_gops": 0
+     }
+    ],
+    "pressure": 0,
+    "slots": 4
+   },
+   "profile": "release",
+   "render": {
+    "level": 0,
+    "load": 0
+   },
+   "rss_kb": {
+    "meeting_max": 0
+   },
+   "screen": "meeting",
+   "startup_ms": {
+    "iced_init_to_first_frame": 2774.92,
+    "process_to_iced_init": 5.08,
+    "total": 2780.01
+   },
+   "tiles": 25,
+   "window_s": 40
+  }
+ }
+}

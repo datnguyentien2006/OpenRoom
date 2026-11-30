@@ -581,3 +581,31 @@ stop/re-share.
 | File | What it is |
 |---|---|
 | `native-hd-survival-2026-11-30.txt` | Blocker 1: publisher `availableOutgoingBitrate` **6,366,000** bit/s (peak and median), screen encoding `targetBitrate` **3,000,000** (the pinned `f7f67dc` ceiling; `ql=bandwidth` on 20/20 is the ceiling, not the path), browser viewer decoded **1280x720 @ 20.1 fps**, native StageView **1280x720**, 674 pictures / 34 s = **19.8 fps**, screen slot `frozen_frames 0`. Blocker 2: viewer screen tile present at every sample (`w>=640`) across join (30 s), leave (6 s) and re-share (6 s) - **0 frozen seconds**; the only negative frame deltas are the subscriber rebuild's stats-counter resets (2 during join, 1 at leave). That is decode continuity, not stage visibility; the stage-tile layer (exactly one `.tile.screen`, the visible one decoded) is a separate assertion added to the same late-join test on 2026-11-30 after an empty placeholder tile was found covering the share. §2 is the `rust-crypto` measurement; the shipped `aws-lc-rs` build carries the same path, re-proven 7/7 by `web/e2e/screen.spec.ts` on the native server. Also records the `-NativeServer` venue fix: a loopback-only SDP answer left every Chrome client `Checking -> Disconnected`, so it now advertises the LAN address first and loopback second. |
+
+## Step 2: an HD screen share beside two cameras on the native server (2026-11-30): `step2-hd-screen-2026-11-30.txt`
+
+The Step 2 shape on the native `zoomd.exe`: a browser shares a 1920x1080 desktop
+beside two 1280x720 browser cameras, and the real `zoom-desktop.exe` subscribes
+with `ZR_CAMERA=fault:always` (camera `Lost -> Paused`, `frames=0`). Five arms
+separate three causes. `before`: 184/764 screen units decoded = **4.6 fps**,
+75.8% skipped, 218 frozen, 155 keyframe requests, native mostly 640x360. `after`
+(the SFU holds every camera at the low layer while a share is delivered and adds
+`screen_bps` to the subscriber budget) = **11.7 fps**, 45.0% skipped, floor
+640x360. `varB` (add `maintain-resolution`, no cap) holds 1920x1080 but runs
+**6.4 fps**, 78.4% skipped, 390 frozen: full resolution converts the 3 Mbit/s
+ceiling into missing frames. `final` (a 1280x720 cap plus `maintain-resolution`)
+holds 1280x720 at both ends for the whole window and still runs **10.6 fps**.
+`final2` (`MAX_VIDEO_UNITS_PER_STEP` 1 -> 2) = **29.1 fps**, 5 units skipped
+(0.4%), **0 frozen**, **4 keyframe requests** in 40 s, 1280x720 on host, viewer
+and native, `ql=none` on 50/55 samples. The same window decoded both 320x180
+camera slots at 20 fps each, which is why the per-step budget, not decode cost,
+is the third cause. The Step 2 spec (`zr-cua-loop/step2-hd/step2-hd.spec.ts`,
+archived under gitignored `.opencode/`; copy it to `web/e2e/` to run) asserts
+nothing; the pass criterion is the media gate's decoded screen fps >= 15. Not
+measured: a human legibility grade at 720p, the WSL2 venue, and sources other
+than 1920x1080 (the cap is a formula in `screenScale`).
+
+| File | What it is |
+|---|---|
+| `step2-hd-screen-2026-11-30.txt` | The five-arm record: topology, command, the screen-decoded / skipped / frozen / keyframe table, host-encode and native `dims=` resolution histograms per arm, the three source changes, the rejected 1080p arm, and the explicit list of what was not measured. |
+| `step2-hd-probes-2026-11-30.json` | The five native `ZR_BUDGET_PROBE` JSONs verbatim, one per arm. `per_slot[].pictures / window_s` reproduces every fps quoted above; `skipped`, `frozen_frames`, `decode.keyframe_requests` and `decode.video.software.errors` are the rest of the table. Each probe's `commit` field holds the arm tag, not a git commit. |

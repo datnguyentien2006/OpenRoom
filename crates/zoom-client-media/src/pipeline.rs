@@ -75,10 +75,16 @@ const MAX_REORDER_PENDING: usize = 32;
 /// How many video access units one slot may hand the decoder in a single
 /// [`Pipeline::step`]. A software decoder on a 1080p screen cannot take a whole
 /// backlog in one step, and a backlog that is decoded every step never shrinks —
-/// the live "screen share is laggy" symptom. One unit per slot per step keeps the
-/// picture advancing and drops the rest of the batch; a drop asks for a keyframe
-/// so the decoder resumes on a chain it still has.
-const MAX_VIDEO_UNITS_PER_STEP: u32 = 1;
+/// the live "screen share is laggy" symptom. One is too strict, though: with a
+/// 1280x720 share beside two camera thumbnails the native client decoded 10.6
+/// fps of 1061 offered units (634 skipped, 114 keyframe requests) while the same
+/// window decoded both 320x180 cameras at 20 fps each, so decode cost was not
+/// the limit — the one-unit budget was. Two units took that topology to 29.1 fps
+/// with 5 skipped and 4 keyframe requests
+/// (`docs/perf/raw/step2-hd-screen-2026-11-30.txt`). A larger batch still
+/// overruns the bound: the remainder is dropped and resynced on a keyframe as
+/// before.
+const MAX_VIDEO_UNITS_PER_STEP: u32 = 2;
 
 /// The shortest gap between two keyframe requests this pipeline makes for one
 /// slot. The session throttles its own loss-driven requests at the same 300 ms;
@@ -728,10 +734,11 @@ impl Pipeline {
             // video is dropped is exactly the tile that can end the step frozen,
             // so this counts offer-before-decision, not decode-after.
             self.counters[slot].offered_tick += 1;
-            // Backlog first: the budget for this step is the first unit in the
-            // batch, which is contiguous with the last picture decoded. Anything
-            // behind it is latency, not picture, and decoding it would leave the
-            // next step further behind still. Drop it and ask for a keyframe.
+            // Backlog first: the budget for this step is the first two units in
+            // the batch, which are contiguous with the last picture decoded.
+            // Anything behind those is latency, not picture, and decoding it
+            // would leave the next step further behind still. Drop it and ask
+            // for a keyframe.
             if !self.video_seen[slot].admit() {
                 self.counters[slot].skipped += 1;
                 // The unit is dropped here, before the policy sees it, so the
@@ -1056,18 +1063,19 @@ mod tests {
     }
 
     #[test]
-    fn a_backlogged_slot_decodes_one_unit_a_step_and_drops_the_rest() {
+    fn a_backlogged_slot_decodes_two_units_a_step_and_drops_the_rest() {
         // The live "share is laggy" shape: many access units arrive in one step
-        // because the decoder fell behind. Only the first is contiguous with the
-        // last picture, so it is the one that fits this step; the rest are
-        // dropped (and, in `step`, become one keyframe request).
+        // because the decoder fell behind. Two of them fit the step — the normal
+        // one-to-two-frame batch a publisher emits between steps — so they are
+        // decoded; the rest are backlog, dropped and resynced on a keyframe.
         let mut budget = StepBudget::default();
         budget.reset();
         assert!(budget.admit(), "the first unit of a step is always decoded");
-        assert!(!budget.admit(), "a second unit is backlog, not picture");
+        assert!(budget.admit(), "the second unit of the batch fits the step");
+        assert!(!budget.admit(), "a third unit is backlog, not picture");
         assert!(!budget.admit());
         budget.reset();
-        assert!(budget.admit(), "a fresh step admits the next unit again");
+        assert!(budget.admit(), "a fresh step admits the next batch again");
     }
 
     #[test]

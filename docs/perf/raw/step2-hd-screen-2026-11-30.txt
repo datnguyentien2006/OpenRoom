@@ -1,0 +1,158 @@
+Step 2: an HD screen share beside two cameras, on the native server
+===================================================================
+2026-11-30. HEAD 92cce37. Every number below was produced on this host on that
+date by the commands in this file; nothing is estimated.
+
+Symptom
+-------
+A browser presenter shares a 1920x1080 desktop while a second browser and a real
+zoom-desktop.exe ("StageView") watch. A 1280x720 camera is published by each
+browser. On the native stage the share arrived mostly at 640x360 and advanced at
+4.6 fps, with 76% of the screen access units dropped.
+
+Topology
+--------
+WebHost    Chrome. Camera 1280x720 plus a 1920x1080 canvas repainting at 30 Hz,
+           published as a real Screen track (getDisplayMedia replaced by an init
+           script; canvas.captureStream(30)).
+WebViewer  Chrome. Camera 1280x720. Watches the share.
+StageView  target/x86_64-pc-windows-msvc/release/zoom-desktop.exe with
+           ZR_CAMERA=fault:always and no ZR_PUBLISH: the camera opens and every
+           pull fails, so the client sits Lost -> Paused with frames=0. It is not
+           a synthetic-frame substitute.
+Server     native Windows zoomd.exe (-NativeServer), plain HTTP on
+           127.0.0.1:8080, media advertised on the LAN IPv4.
+
+Command (identical for all five arms; only the tag changes). Copy
+`.opencode/zr-cua-loop/step2-hd/step2-hd.spec.ts` to `web/e2e/` first; it is
+archived under the gitignored loop tree so the default gate never collects it.
+-----------------------------------------------------------
+  $env:ZR_STEP2_TAG='<arm>'
+  .\scripts\e2e.ps1 -NativeServer -Spec step2-hd.spec.ts
+
+That spec asserts nothing. It samples encoder, decoder, tile and
+SFU state once a second for 20 s without the native client and 35 s with it, and
+the native client writes a 40 s ZR_BUDGET_PROBE JSON. The pass criterion is the
+media gate's check (b) in .opencode/agents/zr-diag-media.md: decoded screen fps
+>= 15 with no FIFO-lag accumulation.
+
+The screen figures below are the native probe's `Focused` slot over its 40 s
+window: decoded pictures / offered units, the resulting fps, skipped units,
+frozen steps, and the probe's keyframe-request count.
+
+Arms
+----
+arm     change under test                                  screen decoded      skipped       frozen  kf req
+before  unmodified tree                                    184/764  = 4.6 fps  579 (75.8%)   218     155
+after   SFU holds cameras low while a share is delivered   467/853  = 11.7 fps 384 (45.0%)   204     69
+varB    + maintain-resolution at full 1080p                257/1189 = 6.4 fps  932 (78.4%)   390     168
+final   SFU + 1280x720 cap + maintain-resolution           425/1061 = 10.6 fps 634 (59.8%)   247     114
+final2  + MAX_VIDEO_UNITS_PER_STEP 1 -> 2                  1166/1171 = 29.1 fps    5 (0.4%)     0       4
+
+Host screen encode, and the native's decoded resolution (last slot of its
+per-second `dims=` report, 80 reports per arm):
+
+arm     host encode, one-second samples           native last-slot resolutions
+before  480x270..1280x720; ql=bandwidth 55/55     640x360 40, 480x270 26, 960x540 8, 1280x720 5, 320x180 1
+after   640x360..1920x1080; ql=bandwidth 55/55    640x360 60, 1280x720 11, 960x540 8, 320x180 1
+varB    1920x1080; ql=none 51/55, bandwidth 4     1920x1080 79, 320x180 1
+final   1280x720;  ql=none 47/55, bandwidth 8     1280x720 79, 320x180 1
+final2  1280x720;  ql=none 50/55, bandwidth 5     1280x720 78, 320x180 2
+
+The two 320x180 rows in `final2` are its first two `dims=` reports, before the
+screen slot was established; from report 3 on the slot is 1280x720. In `before`
+and `after` the share itself moves between four sizes; in `varB`, `final` and
+`final2` it is one size for the whole window.
+
+What each change did
+--------------------
+1. SFU: while a screen is actually being delivered to a subscriber (authorized
+   publisher, screen m-line, first screen frame past the route's keyframe gate),
+   every camera is held at the low layer and `screen_bps` is added to that
+   subscriber's budget. `before` -> `after` on the same sender settings: 4.6 ->
+   11.7 fps, native floor 640x360 with 45% of units still skipped. The demotion
+   is visible in `final2` too: both camera slots decoded 320x180 at 20 fps each
+   while the screen slot decoded 1280x720. Test:
+   `a_delivered_screen_holds_the_cameras_low`.
+
+2. Sender: the share is capped at 1280x720 (`scaleResolutionDownBy` chosen from
+   the capture size) and encoded with `maintain-resolution`. With `balanced` the
+   sender walked 1280x720 -> 960x540 -> 640x360 even after the SFU stopped
+   promoting the cameras; `ql=bandwidth` on 55/55 samples of both `before` and
+   `after` is the 3 Mbit/s ceiling at 1080p, not the path. At a 720p ceiling the
+   host encode and the native decode both stay at 1280x720 for every sample of
+   `final` and `final2`. `final` is the honest price of this alone: resolution
+   stopped moving, and the share still ran at 10.6 fps.
+
+3. Per-step decode budget: one video access unit per slot per step was the
+   remaining limit. In `final` the same window decoded both 320x180 cameras at
+   20 fps each, so decode cost was not what capped the share at 10.6 fps of 1061
+   offered units; the one-unit budget was. `MAX_VIDEO_UNITS_PER_STEP` 1 -> 2 in
+   `final2` took the screen to 1166/1171 (29.1 fps) with 5 units skipped, 0
+   frozen steps and 4 keyframe requests in 40 s, at the same 1280x720 on both
+   ends. A batch larger than two still overruns the bound and is dropped and
+   resynced on a keyframe, as before.
+
+Final state (`final2`), from the trace's 55 one-second samples
+--------------------------------------------------------------
+- Host screen encode: 1280x720 on every sample; `ql=none` on 50/55, the other 5
+  being the first samples of each phase while `targetBitrate` ramps to 3.0
+  Mbit/s. `targetBitrate` moves between 2.0 and 3.0 Mbit/s under the cap.
+- WebViewer inbound screen: 1280x720, 29 fps, 1037 frames decoded, 0 PLIs at the
+  last sample.
+- Native: screen 1280x720; cameras 320x180 at 20 fps each; 4 keyframe requests
+  and 6 decode gaps in 40 s; 4 software decode errors in 2774 video units
+  (0.14%). Decode errors were 1-4 in every arm including `before`, so they are
+  not attributed to these changes and were not diagnosed here.
+
+Rejected: a full-resolution share
+---------------------------------
+`varB` (maintain-resolution, no 720p cap) held the native at 1920x1080 for the
+whole window and still failed badly: 6.4 fps, 932 of 1189 units skipped (78.4%),
+390 frozen steps, 168 keyframe requests. Holding 1080p converts the bitrate
+ceiling into missing frames. 1280x720 is the tier where this host's software
+decoder keeps up; the cap leaves 44% of the 1080p pixel count to encode at the
+same 3 Mbit/s.
+
+What is NOT measured
+--------------------
+- Text legibility at 720p was not graded by a human. The per-capture screenshots
+  exist (see Artifacts) but no legibility claim is made here.
+- All five arms are native loopback. The WSL2 NAT-hop venue was not re-run for
+  this step.
+- The scale factor is arithmetic in `screenScale` (`web/src/media.ts`). Only a
+  1920x1080 source was measured; 2560x1440 and sub-720p sources are reasoned
+  from the formula, not measured.
+- The per-step budget's exact effect on loop cadence was not instrumented; the
+  evidence for it is the `final` vs `final2` pair, which differs only in that
+  constant.
+- CPU and RSS: the probe's `cpu_pct` and `rss_kb` arrays are empty in this mode,
+  so no cost comparison across arms is claimed.
+
+Source changes
+--------------
+- `crates/zoom-media/src/sfu.rs`: `showing_screen` (line 2184), `hi_n = 0`
+  while a share is delivered (2219), budget plus `screen_bps` (2229); test
+  `a_delivered_screen_holds_the_cameras_low` (3376).
+- `web/src/media.ts`: `tuneScreenSender` (299), `screenScale` (325).
+- `crates/zoom-client-media/src/pipeline.rs`: `MAX_VIDEO_UNITS_PER_STEP` (87).
+- `web/e2e/screen.spec.ts`: the share-tuning assertions now expect
+  `maintain-resolution` and `scaleResolutionDownBy` 1 for the gate's 960x540
+  stub; `web/e2e/helpers.ts` exposes that field so the gate can read it.
+
+Artifacts
+---------
+Committed:
+- `docs/perf/raw/step2-hd-screen-2026-11-30.txt`   this record
+- `docs/perf/raw/step2-hd-probes-2026-11-30.json`  the five 40 s probe JSONs,
+                                                   verbatim, one per arm
+
+Local only (`.opencode/` is gitignored):
+- `zr-cua-loop/step2-hd/step2-hd.spec.ts`           the reproducer, archived so
+                                                   the gate does not collect it
+- `zr-cua-loop/step2-hd/trace-<arm>.json`          per-second host/viewer/SFU
+                                                   samples, five arms
+- `zr-cua-loop/step2-hd/native-<arm>.dims.txt`     the native's `dims=` lines
+- `zr-cua-loop/step2-hd/viewer-<arm>-b{5..35}.png`,
+  `host-<arm>-b{5..35}.png`                         stage captures
+- `zr-cua-loop/step2-hd/zoom-desktop-<arm>.log`    the native client's log

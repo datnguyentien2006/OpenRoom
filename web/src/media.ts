@@ -274,30 +274,60 @@ async function buildPublisher(room: string, screen: MediaStreamTrack | null): Pr
 }
 
 /**
- * A live screen share wants resolution *and* a smooth frame rate: the bitrate
- * ceiling is inside the 2.5–4 Mbit/s band the media plan budgets for a 1080p
- * share, `balanced` lets the encoder trade resolution and frame rate rather
- * than starve fps, and an explicit 30 fps cap keeps the share live without
- * letting it overrun that budget.
+ * A live screen share is capped at **1280x720** and held there: the scale
+ * factor takes a 1920x1080 desktop to 1280x720, a 2560x1440 one to 1280x720,
+ * and a source already at or below 720p keeps its own size.
+ * `maintain-resolution` stops the encoder trading that resolution away for
+ * frame rate.
  *
- * `maintain-resolution` was reconsidered for iter-11 and rejected on evidence:
- * the 1280x720→320x180 stair-step is the WSL2 NAT hop's ~114 kbps estimate
- * (`docs/perf/raw/bwe-native-ab-2026-11-29.txt` §4-5, `ql=bandwidth` on 28/30
- * samples vs `ql=none` at 5.6 Mbit/s on a direct path), not a sender defect.
- * Under that pin `maintain-resolution` would hold the full picture at ~1 fps —
- * a frozen share — which is worse for a viewer than a smaller moving one, and
- * a healthy path already keeps the source resolution without it.
+ * Why 720p and not the source 1080p: measured on the native `zoomd` path
+ * (`zr-cua-loop/step2-hd/stageview-probe-*.json`, 40 s windows), the same
+ * topology decoded 1920x1080 at 6.4 fps with 78% of screen access units
+ * skipped, and 1280x720 at 29.1 fps with 0.4% skipped and none frozen. 720p is
+ * the tier the software decoder sustains on that host; the media gate asks for
+ * `>= 15 fps`.
+ *
+ * Why `maintain-resolution` now (iter-11 withdrew it): with `balanced`, the
+ * share stair-stepped 1280x720 -> 960x540 -> 640x360 once the native joined,
+ * even after the SFU stopped promoting the cameras (`step2-hd` `after` run:
+ * floor 640x360, 45% of units skipped). Holding resolution at a 720p ceiling
+ * keeps the share sharp and degrades to fewer frames rather than a 1 fps
+ * freeze at full 1080p under a constrained path. The cap leaves 44% of the
+ * 1080p pixel count to encode, inside the media plan's share budget at the
+ * same 3 Mbit/s ceiling.
  */
 async function tuneScreenSender(sender: RTCRtpSender): Promise<void> {
   try {
     const params = sender.getParameters();
-    params.degradationPreference = "balanced";
+    params.degradationPreference = "maintain-resolution";
     const [first, ...rest] = params.encodings ?? [];
-    params.encodings = [{ ...(first ?? {}), maxBitrate: 3_000_000, maxFramerate: 30 }, ...rest];
+    params.encodings = [
+      {
+        ...(first ?? {}),
+        maxBitrate: 3_000_000,
+        maxFramerate: 30,
+        scaleResolutionDownBy: screenScale(sender.track),
+      },
+      ...rest,
+    ];
     await sender.setParameters(params);
   } catch (error) {
     console.warn("screen sender tuning unavailable", error);
   }
+}
+
+/**
+ * The factor that caps a share at 1280x720 without shrinking one that is
+ * already smaller. A fixed factor would be wrong in both directions: 1.5 turns
+ * a 1280x720 window share into 853x480, and would leave a 4K desktop at
+ * 2560x1440. An unknown capture size leaves the source untouched.
+ */
+function screenScale(track: MediaStreamTrack | null): number {
+  const settings = track?.getSettings();
+  const width = settings?.width ?? 0;
+  const height = settings?.height ?? 0;
+  if (width <= 0 || height <= 0) return 1;
+  return Math.max(1, width / 1280, height / 720);
 }
 
 /**
@@ -311,6 +341,7 @@ export function screenSendInfo(): {
   degradationPreference: string | null;
   maxBitrate: number | null;
   maxFramerate: number | null;
+  scaleResolutionDownBy: number | null;
 } | null {
   const track = screenStream?.getVideoTracks()[0];
   if (!track || !screenSender) return null;
@@ -321,6 +352,7 @@ export function screenSendInfo(): {
     degradationPreference: params.degradationPreference ?? null,
     maxBitrate: first?.maxBitrate ?? null,
     maxFramerate: first?.maxFramerate ?? null,
+    scaleResolutionDownBy: first?.scaleResolutionDownBy ?? null,
   };
 }
 

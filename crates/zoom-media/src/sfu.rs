@@ -133,9 +133,11 @@ pub struct Config {
     pub low_bps: u64,
     pub high_bps: u64,
     pub audio_bps: u64,
-    /// Screen-share egress budget in bit/s, for reporting and sizing only. A
-    /// screen share is a single stream with no layer policy, so `apply_policy`
-    /// (camera-only) never enforces it.
+    /// Screen-share egress budget in bit/s. A screen share is a single stream
+    /// with no layer policy of its own, so `apply_policy` never clamps it; while
+    /// one is being delivered, the cameras are held at the low layer and this
+    /// is added to the subscriber's budget so the estimate is sized for what is
+    /// actually on the wire.
     pub screen_bps: u64,
     /// Malformed access units one session may send inside
     /// `parse_error_window` before it is disconnected. 0 = unlimited (the
@@ -2173,6 +2175,25 @@ impl Sfu {
         let mut transitions = 0u64;
         let n = self.clients.len();
 
+        // Which subscribers are actually being sent the presenter's screen right
+        // now: the route carries a screen m-line, the publisher is the one the
+        // room authorized, and its first forwarded screen frame has cleared the
+        // route's keyframe gate (so this is a delivered share, not an authorized
+        // publisher that never started sending). Computed before the mutable
+        // pass because reading `screen_allowed` inside it would borrow `self`.
+        let showing_screen: Vec<bool> = self
+            .clients
+            .iter()
+            .map(|c| {
+                c.role == Role::Sub
+                    && c.routes.iter().any(|r| {
+                        r.screen_mid.is_some()
+                            && !r.screen_waiting_kf
+                            && self.screen_allowed.contains(&r.pub_label)
+                    })
+            })
+            .collect();
+
         for si in 0..n {
             if self.clients[si].role != Role::Sub {
                 continue;
@@ -2186,7 +2207,18 @@ impl Sfu {
             // What the budget affords: audio and the low layer are mandatory, and only
             // spare bits can promote a stream to high. Without a budget the
             // configured `top_h` is the answer.
-            let hi_n = if self.cfg.budget_bps > 0 {
+            //
+            // A delivered screen share changes the answer: the screen is the
+            // focus, so every camera is an off-focus thumbnail at the low layer
+            // and the share's own budget is reserved. Promoting the cameras
+            // beside the share is what starved the native client: it had to
+            // decode two 1280x720 cameras plus the screen, skipped most of the
+            // share's access units, and its per-GOP PLIs drove the sender's
+            // `balanced` encoder down a resolution ladder on a path whose
+            // estimate never moved.
+            let hi_n = if showing_screen[si] {
+                0
+            } else if self.cfg.budget_bps > 0 {
                 let base = k as u64 * (l + a);
                 let extra = h.saturating_sub(l).max(1);
                 let spare = self.cfg.budget_bps.saturating_sub(base);
@@ -2194,7 +2226,12 @@ impl Sfu {
             } else {
                 top_h.min(k)
             };
-            let budget = hi_n as u64 * h + (k - hi_n) as u64 * l + k as u64 * a;
+            let screen = if showing_screen[si] {
+                self.cfg.screen_bps
+            } else {
+                0
+            };
+            let budget = hi_n as u64 * h + (k - hi_n) as u64 * l + k as u64 * a + screen;
             c.budget_bps = budget;
 
             // Measured egress, and an honest view for the estimator of what we
@@ -3325,6 +3362,116 @@ mod tests {
         assert!(
             sub.routes[0].kf_requested_at.is_some(),
             "a bound, waiting route was never asked for a keyframe"
+        );
+    }
+
+    /// Cameras are ranked normally until the presenter's screen is actually
+    /// being delivered; from then on every camera is held at the low layer and
+    /// the share is counted in the subscriber's budget. This is the
+    /// native-client shape a share collapsed on: two 1280x720 cameras beside
+    /// the screen made it skip most screen access units, and its per-GOP PLIs
+    /// pushed the sender's `balanced` encoder down a resolution ladder while the
+    /// path estimate never moved.
+    #[test]
+    fn a_delivered_screen_holds_the_cameras_low() {
+        let mut sfu = new_sfu();
+        accept_pub(&mut sfu, "p1");
+        accept_pub(&mut sfu, "p2");
+
+        // Both rids live, as they are after a warm-up: the ranker may promote.
+        // `pub_camera` is what `apply_policy` tests before it trusts
+        // `pub_rid_last` at all, so the fake publisher has to look bound.
+        let mark_live = |sfu: &mut Sfu, at: Instant| {
+            for c in sfu.clients.iter_mut().filter(|c| c.role == Role::Pub) {
+                if c.pub_camera.is_none() {
+                    c.pub_camera = Some(Mid::from("v0"));
+                }
+                c.pub_rid_last.insert(Layer::Low.rid(), at);
+                c.pub_rid_last.insert(Layer::High.rid(), at);
+            }
+        };
+
+        // The screen shape: Camera then Screen for each participant.
+        let kinds = [
+            VideoKind::Camera,
+            VideoKind::Screen,
+            VideoKind::Camera,
+            VideoKind::Screen,
+        ];
+        sfu.accept_offer_kinds(
+            offer(4, 2, Direction::RecvOnly),
+            Role::Sub,
+            "s".to_string(),
+            vec!["p1".to_string(), "p2".to_string()],
+            &kinds,
+        )
+        .expect("screen-shape subscriber accepted");
+        sfu.refresh_pub_ids();
+
+        let layers = |sfu: &Sfu| {
+            sfu.clients
+                .iter()
+                .find(|c| c.label == "s")
+                .expect("sub")
+                .routes
+                .iter()
+                .map(|r| r.layer)
+                .collect::<Vec<_>>()
+        };
+
+        // Authorized but not yet delivered (the route is still gated on its
+        // first screen keyframe): the camera policy is untouched.
+        let t0 = Instant::now() + Duration::from_millis(10);
+        mark_live(&mut sfu, t0);
+        sfu.set_screen_allowed("p1", true);
+        sfu.apply_policy(t0);
+        assert_eq!(
+            layers(&sfu),
+            vec![Layer::High, Layer::High],
+            "an authorized share that has not delivered a frame demoted the cameras"
+        );
+
+        // The presenter's first screen frame has been forwarded.
+        {
+            let sub = sfu
+                .clients
+                .iter_mut()
+                .find(|c| c.label == "s")
+                .expect("sub");
+            assert_eq!(sub.routes[0].pub_label, "p1");
+            sub.routes[0].screen_waiting_kf = false;
+        }
+        let t1 = t0 + Duration::from_secs(6);
+        mark_live(&mut sfu, t1);
+        sfu.apply_policy(t1);
+        assert_eq!(
+            layers(&sfu),
+            vec![Layer::Low, Layer::Low],
+            "a delivered screen left a camera promoted beside it"
+        );
+        let cfg = Config::default();
+        let sub = sfu.clients.iter().find(|c| c.label == "s").expect("sub");
+        assert_eq!(
+            sub.budget_bps,
+            2 * cfg.low_bps + 2 * cfg.audio_bps + cfg.screen_bps,
+            "the budget did not reserve the share it is sending"
+        );
+
+        // Revoked (the share stopped): the next tick promotes the cameras again.
+        sfu.set_screen_allowed("p1", false);
+        let t2 = t1 + Duration::from_secs(6);
+        mark_live(&mut sfu, t2);
+        sfu.apply_policy(t2);
+        assert_eq!(
+            layers(&sfu),
+            vec![Layer::High, Layer::High],
+            "cameras stayed low after the share ended"
+        );
+        let sub = sfu.clients.iter().find(|c| c.label == "s").expect("sub");
+        assert_eq!(
+            sub.budget_bps,
+            2 * cfg.high_bps + 2 * cfg.audio_bps,
+            "a stopped share was still counted in the budget"
         );
     }
 }
