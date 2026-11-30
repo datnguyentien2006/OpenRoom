@@ -110,7 +110,10 @@ impl Meeting {
     /// so a room never collapses to a black slab when a presenter stops sharing.
     /// The presenter's screen drives the Stage ([`stage_tile`](Self::stage_tile))
     /// and never appears here. The render governor still drops a cell it decides
-    /// not to draw.
+    /// not to draw. The local client is not one of its own subscribers, so the
+    /// card count is the number of *remote* publishers: a three-person room
+    /// (two peers plus this client) draws two cards, not three, and that is the
+    /// room's shape rather than a missing tile.
     pub fn tiles(&self) -> Vec<crate::tile::GalleryTile> {
         let Some(live) = &self.live else {
             return self
