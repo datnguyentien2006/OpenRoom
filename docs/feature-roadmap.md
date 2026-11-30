@@ -134,7 +134,7 @@ WebSocket fan-out) and the media plane (a dedicated OpenH264 screen profile, SFU
 routing of a `Screen`-tagged m-line, and an RTP gate that admits only the
 presenter's screen), with a measured crisp-text receipt —
 [`perf/raw/track2a1-screen-codec-2026-11-28.txt`](perf/raw/track2a1-screen-codec-2026-11-28.txt).
-The web client captures a display (`getDisplayMedia`, `contentHint: "detail"`),
+The web client captures a display (`getDisplayMedia`, `contentHint: "motion"`),
 sends it as a second encoded track tagged `Screen`, and draws the Stage; the
 browser gate `web/e2e/screen.spec.ts` shares through a real `zoomd` and asserts
 the far side decodes it. The desktop client receives a shared screen and draws

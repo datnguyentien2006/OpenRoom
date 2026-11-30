@@ -136,12 +136,24 @@ reset are the viewer's `peer_joined` subscriber rebuild (`web/src/screens/room.t
 receiver; its `framesDecoded` restarts, so that single sample's delta is negative
 by construction. The screen itself keeps decoding through the rebuild.
 
+This samples the **first** `#tile-remote-screen-*` match and its frame delta, so
+it proves decode continuity, not which screen tile the stage paints on top: a
+second, empty `.tile.screen` stacked over the presenter's would leave every
+figure here unchanged. See the stage-visibility note in §3.
+
 ## 3. What this does and does not claim
 
 - It claims the native SFU completes DTLS with Chrome and the native client and
   delivers a 1280x720 screen at ~20 fps to both, over a 6.37 Mbit/s path, and
-  that a browser viewer's screen never disappears or freezes while a third peer
-  joins, leaves, or while the host re-shares. The HD/bitrate/survival figures are
+  that the presenter's screen **track** keeps decoding - never freezes, never
+  loses its tile - while a third peer joins, leaves, or while the host
+  re-shares. It measures the decoder, not the stage. The stage-visibility layer
+  was found broken on 2026-11-30: a camera-less peer's empty Screen m-line became
+  a `.tile.screen` and, because the stage stacks screen tiles in one grid cell,
+  painted over the presenter's share (a black stage until that peer left). The
+  fix is `web/src/screens/room.ts` (`onRemoteVideo`), and the same `screen.spec.ts`
+  late-join test now asserts exactly one `.tile.screen` and that the visible one
+  decodes. The HD/bitrate/survival figures are
   the `rust-crypto` measurement in §2; the shipped `aws-lc-rs` build carries the
   same path and completes the same DTLS/decode/share/re-share flow, re-proven 7/7
   by `web/e2e/screen.spec.ts`.

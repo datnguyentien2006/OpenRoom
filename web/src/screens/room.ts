@@ -107,6 +107,15 @@ export function initRoom(): void {
   media.setMediaEvents({
     onLocal: () => undefined,
     onRemoteVideo: (trackId, stream, index, kind) => {
+      // The SFU's screen shape is a Camera+Screen pair for *every* wanted
+      // participant, so a camera-only peer still delivers a muted, frameless
+      // Screen track. Rendering that adds an empty `.tile.screen`, and the stage
+      // stacks every screen tile in one grid cell (screens.css `data-layout=
+      // "stage"`), so the newest empty tile paints over the presenter's real
+      // share: the screen goes black on join and only returns when that peer
+      // leaves. Only the presenter's screen is a tile; the rest are shape
+      // placeholders with nothing to show.
+      if (kind === "screen" && remotes[index]?.participant_id !== presenterId) return;
       const key = kind === "screen" ? `remote-screen-${trackId}` : `remote-${trackId}`;
       const member = remotes[index];
       const label =

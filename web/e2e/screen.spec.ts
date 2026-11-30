@@ -62,6 +62,24 @@ async function tileWidth(page: import("@playwright/test").Page, prefix: string):
   return all.find((t) => t.id.startsWith(prefix))?.w ?? 0;
 }
 
+/**
+ * Decoded width of the screen tile the person actually sees. The stage grid
+ * puts every `.tile.screen` in one cell (`#tiles[data-layout="stage"] >
+ * .tile.screen` in `screens.css`), so the LAST one in DOM order paints on top:
+ * reading the first tile would miss an empty placeholder drawn over the share.
+ */
+async function stageScreenWidth(page: import("@playwright/test").Page): Promise<number> {
+  return page.evaluate(() => {
+    const videos = [...document.querySelectorAll<HTMLVideoElement>("#tiles > .tile.screen video")];
+    return videos[videos.length - 1]?.videoWidth ?? 0;
+  });
+}
+
+/** Screen tiles on the stage: exactly one, the presenter's, may exist. */
+function screenTileCount(page: import("@playwright/test").Page): Promise<number> {
+  return page.locator("#tiles > .tile.screen").count();
+}
+
 // One room for the whole file, in meeting order: host shares and stops, guest
 // shares and is stopped by the host, host narrows the policy. Serial because
 // each step builds on the room the previous one left.
@@ -440,6 +458,31 @@ test.describe("late join and re-share keep the viewer's screen", () => {
       .toBeGreaterThan(0);
     await expect(pair.bob.locator("#tiles")).toHaveAttribute("data-layout", "stage");
 
+    // Carol is camera-only, but the SFU's screen shape gives every wanted
+    // participant a Screen m-line, so her m-line is an empty, muted
+    // placeholder. It must not become a stage tile: the stage stacks screen
+    // tiles in one grid cell, so an empty one appended after the presenter's
+    // paints over the share and only goes away when that peer leaves.
+    //
+    // Wait for the rebuild that includes Carol before counting: both cameras
+    // must decode, and tracks are delivered in m-line order, so by the time
+    // Carol's camera is visible her Screen slot has already been handled. A
+    // bare poll for "1" would pass on the old subscription before the rebuild
+    // commits and miss exactly this bug.
+    await expect
+      .poll(
+        async () => {
+          const all = await h.tiles(pair.bob);
+          return all.filter(
+            (t) => t.id.startsWith("tile-remote-") && !t.id.startsWith("tile-remote-screen-") && t.w > 0,
+          ).length;
+        },
+        { timeout: 30_000 },
+      )
+      .toBe(2);
+    expect(await screenTileCount(pair.bob)).toBe(1);
+    await expect.poll(() => stageScreenWidth(pair.bob), { timeout: 20_000 }).toBeGreaterThan(0);
+
     // A stop -> re-share (the operator's second repro) still lands.
     await pair.alice.click("#b-screen");
     await expect(pair.alice.locator("#b-screen")).toHaveAttribute("aria-pressed", "false");
@@ -448,6 +491,11 @@ test.describe("late join and re-share keep the viewer's screen", () => {
     await expect
       .poll(() => tileWidth(pair.bob, "tile-remote-screen-"), { timeout: 40_000 })
       .toBeGreaterThan(0);
+    // Carol is still in the room: the re-shared screen must be the one on the
+    // stage, not covered by her placeholder. The rebuild settles on 1 (the
+    // presenter's) with the fix and on 2 without it, so a poll is decisive.
+    await expect.poll(() => screenTileCount(pair.bob), { timeout: 20_000 }).toBe(1);
+    await expect.poll(() => stageScreenWidth(pair.bob), { timeout: 40_000 }).toBeGreaterThan(0);
     expect((await h.shareState(pair.bob)).presenterId).toBe(pair.aliceId);
   });
 });
