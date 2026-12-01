@@ -180,6 +180,21 @@ struct Shared {
     /// frame tick. Only a screen with frames sets them.
     render_level: u8,
     render_load: f32,
+    /// The last screen-slot picture generation the tick loop saw, and when it
+    /// first saw it. A generation that has not advanced is the same picture: no
+    /// new sample, and therefore no claim of smoothness from a still frame.
+    screen_generation: Option<u64>,
+    screen_last_at: Option<Instant>,
+    /// Which Stage slot the two fields above belong to. A presenter change or a
+    /// new share switches the slot, and generations of two slots are not
+    /// comparable, so the switch must start a fresh baseline rather than be
+    /// billed as a gap.
+    screen_slot: Option<usize>,
+    /// Wall-clock gaps between successive new screen pictures, in milliseconds.
+    /// This is the frame-pacing measurement: a `Presented` clock would describe
+    /// the UI's redraws, not whether a new picture arrived, and the Step 6
+    /// freezes were frames that never arrived at all.
+    screen_gaps_ms: Vec<f32>,
 }
 
 /// The probe, held by the app. `None` in every normal run.
@@ -328,6 +343,49 @@ impl Probe {
         }
     }
 
+    /// Record the Stage's current picture: which slot, and its generation.
+    ///
+    /// The gap is measured between changes of the generation — i.e. between new
+    /// pictures — not between redraws of the same picture. A freeze shows up as
+    /// one long gap, which is the number the quarterly-average FPS hid in Step
+    /// 6. Called only from a meeting tick with a probe present.
+    ///
+    /// `None` means the Stage has no picture at all (a share that stopped or has
+    /// not started): the baseline is dropped, so a re-share, a late start or a
+    /// presenter switch cannot be billed as one enormous stall. A picture on a
+    /// different slot than before starts a fresh baseline for the same reason —
+    /// the generations of two slots are not comparable.
+    pub fn frame_seen(&self, picture: Option<(usize, u64)>) {
+        let Ok(mut shared) = self.shared.lock() else {
+            return;
+        };
+        let Some((slot, generation)) = picture else {
+            shared.screen_slot = None;
+            shared.screen_generation = None;
+            shared.screen_last_at = None;
+            return;
+        };
+        if shared.screen_slot != Some(slot) {
+            // A new Stage slot (or the first picture of the run): start the
+            // baseline here instead of measuring across the switch.
+            shared.screen_slot = Some(slot);
+            shared.screen_generation = Some(generation);
+            shared.screen_last_at = Some(Instant::now());
+            return;
+        }
+        if shared.screen_generation == Some(generation) {
+            return;
+        }
+        let now = Instant::now();
+        if let Some(previous) = shared.screen_last_at {
+            shared
+                .screen_gaps_ms
+                .push((now.duration_since(previous).as_secs_f64() * 1000.0) as f32);
+        }
+        shared.screen_generation = Some(generation);
+        shared.screen_last_at = Some(now);
+    }
+
     /// Record a media snapshot; the first one opens a meeting run's window.
     ///
     /// Called for every [`Stats`] the media thread publishes, so the last one
@@ -355,6 +413,12 @@ impl Probe {
             shared.window_started = Some(Instant::now());
             shared.cpu_ticks_at_start = process_cpu_ticks();
             shared.threads_at_start = thread_cpu();
+            // The pacing window opens with the measurement window: a gap is
+            // only meaningful between two new pictures inside the same window.
+            shared.screen_generation = None;
+            shared.screen_last_at = None;
+            shared.screen_slot = None;
+            shared.screen_gaps_ms.clear();
             // Start the per-frame CPU clock here, so the first tick's delta is
             // a frame's work rather than the startup's.
             shared.last_cpu_ns = cpu_ns();
@@ -621,7 +685,40 @@ fn report(meta: &Sampler, state: &Shared) -> serde_json::Value {
             }),
         );
     }
+    // The frame-pacing record: how long the operator waited between two new
+    // pictures of the share. Stalls are the metric the average FPS hid — Step 6
+    // averaged 53.3 fps through 500-1000 ms freezes.
+    if !state.screen_gaps_ms.is_empty()
+        && let Some(object) = report.as_object_mut()
+    {
+        object.insert("frame_gaps".into(), gap_summary(&state.screen_gaps_ms));
+    }
     report
+}
+
+/// The pacing summary of inter-picture gaps: percentiles, worst case, and the
+/// stall counts that a mean would hide.
+///
+/// `gaps` are milliseconds between successive new screen pictures. `p50_ms` is
+/// the cadence the viewer actually saw; `stalls_100_ms` / `stalls_250_ms` count
+/// gaps at or past those thresholds, which no average can express. `report()`
+/// only inserts this summary when at least one gap was seen, so an empty `gaps`
+/// never reaches the published probe — the zero shape below is defensive and is
+/// pinned by the test, not a state the JSON reports.
+fn gap_summary(gaps: &[f32]) -> serde_json::Value {
+    let mut sorted = gaps.to_vec();
+    // `max` before the percentile calls (which sort in place), so the worst gap
+    // never depends on the order the percentiles happen to run in.
+    let max = sorted.iter().copied().fold(0.0_f32, f32::max);
+    serde_json::json!({
+        "count": sorted.len(),
+        "p50_ms": round(percentile(&mut sorted, 0.50)),
+        "p95_ms": round(percentile(&mut sorted, 0.95)),
+        "p99_ms": round(percentile(&mut sorted, 0.99)),
+        "max_ms": round(max),
+        "stalls_100_ms": gaps.iter().filter(|g| **g >= 100.0).count(),
+        "stalls_250_ms": gaps.iter().filter(|g| **g >= 250.0).count(),
+    })
 }
 
 fn write_and_exit(path: &std::path::Path, json: &serde_json::Value) -> ! {
@@ -823,6 +920,69 @@ fn round(value: f32) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gap_summary_reports_stalls_a_mean_would_hide() {
+        // The Step 6 shape: mostly 33 ms with a 500 ms freeze and a 120 ms dip.
+        // The mean sits near 40 ms and calls it fine; the percentiles and stall
+        // counts are what the operator actually felt.
+        let gaps = [33.0_f32, 33.0, 33.0, 500.0, 33.0, 120.0, 33.0];
+        let summary = gap_summary(&gaps);
+        assert_eq!(summary["count"], 7);
+        assert_eq!(summary["p50_ms"], 33.0);
+        assert_eq!(summary["max_ms"], 500.0);
+        assert_eq!(summary["stalls_100_ms"], 2);
+        assert_eq!(summary["stalls_250_ms"], 1);
+
+        // A steady 30 fps cadence has no stalls and a worst case at its cadence.
+        let steady = [33.3_f32; 30];
+        let summary = gap_summary(&steady);
+        assert_eq!(summary["stalls_100_ms"], 0);
+        assert_eq!(summary["stalls_250_ms"], 0);
+        assert_eq!(summary["max_ms"], 33.3);
+
+        // Defensive: `report()` omits `frame_gaps` when nothing was measured, so
+        // `gap_summary(&[])` never reaches the JSON — but it must not invent a
+        // perfect score if it ever does.
+        let summary = gap_summary(&[]);
+        assert_eq!(summary["count"], 0);
+        assert_eq!(summary["stalls_250_ms"], 0);
+    }
+
+    #[test]
+    fn a_stopped_share_or_a_new_slot_starts_a_fresh_gap_baseline() {
+        // The gap is between new pictures of the same picture stream. A share
+        // that stops (`None`) or a presenter change (a different Stage slot) must
+        // rebase instead of billing the whole dead interval as one enormous
+        // stall — otherwise the probe's own evidence for the freeze fix carries
+        // a false 20 000 ms gap after every Share-Stop and re-share.
+        let probe = Probe {
+            screen: Screen::Meeting,
+            process_start: Instant::now(),
+            shared: Arc::new(Mutex::new(Shared::default())),
+        };
+        probe.frame_seen(Some((0, 1)));
+        // The same picture again: no sample, and no claim of smoothness from a
+        // still frame.
+        probe.frame_seen(Some((0, 1)));
+        // A new picture on the same slot: exactly one gap.
+        probe.frame_seen(Some((0, 2)));
+        // The share stops, then a picture arrives on the same slot: the dead
+        // interval is not a gap.
+        probe.frame_seen(None);
+        probe.frame_seen(Some((0, 3)));
+        // A different slot: its generations are not comparable, so no gap.
+        probe.frame_seen(Some((1, 1)));
+        let shared = probe.shared.lock().expect("probe lock");
+        assert_eq!(
+            shared.screen_gaps_ms.len(),
+            1,
+            "only a new picture on the same slot is a gap: {:?}",
+            shared.screen_gaps_ms
+        );
+        assert_eq!(shared.screen_slot, Some(1), "the slot switched");
+        assert_eq!(shared.screen_generation, Some(1));
+    }
 
     #[test]
     fn the_welcome_window_is_the_idle_one() {

@@ -191,6 +191,11 @@ acceptance the relevant parts are:
   `frozen_frames`. `frozen_frames` is the one to watch for criterion 5: a tile
   that keeps showing a stale picture while content arrives is the visible form of
   a governor that has gone too far, or of a decoder that has stopped.
+- `frame_gaps` — the present-side pacing record: `p50_ms`/`p95_ms`/`p99_ms`/
+  `max_ms` (and `count`) of the gaps between new screen pictures, plus
+  `stalls_100_ms` / `stalls_250_ms`. An average frame rate cannot show a 0.5 s
+  freeze; this is the number that can. It is absent — not zero — when no new
+  screen picture was seen in the window.
 - `cpu_threads` — the window's CPU split by thread, which is how a leak in one
   worker (rather than in the process) is attributed.
 

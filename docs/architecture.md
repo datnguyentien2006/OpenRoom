@@ -367,14 +367,15 @@ layer policy never clamps it, and it is forwarded after audio in the same pass
 like every other stream.
 
 **The two client halves.** The web client captures a display with
-`getDisplayMedia` (`contentHint: "text"` — with the 60 fps ceiling set at
-transceiver creation every hint reaches ~55-57 fps at 1080p, and `"text"` does it
-at the lowest measured encoder target, ~3.2 against ~4.8-5.9 Mbit/s for the
-others — so text stays crisp and motion stays smooth), sends it as a second
-`m=video` m-line tagged `Screen` after
-its camera, asks the sender for `maintain-resolution` degradation at up to 12
-Mbps and 60 fps with a 1080p default, and walks a three-rung hysteretic ladder
-(`1080p60 -> 1080p30 -> 720p30`, and back) on sustained weak bandwidth
+`getDisplayMedia` (`contentHint: "text"`: the Step 6 A/B, run at that step's
+60 fps ceiling, put it at the lowest encoder target of the four hints — ~3.2
+against ~4.8-5.9 Mbit/s. That A/B was not re-run at the 30 fps ceiling, so the
+ordering is carried over rather than re-measured, but `"text"` stays the
+cheapest hint at the lower bitrate and keeps text crisp). It sends the track as a
+second `m=video` m-line tagged `Screen` after
+its camera, asks the sender for `maintain-resolution` degradation at up to 6
+Mbps and 30 fps with a 1080p default, and walks a three-rung hysteretic ladder
+(`1080p30 -> 720p30 -> 720p15`, and back) on sustained weak bandwidth
 (`web/src/screen-tier.ts`). It draws the presenter's screen on the
 Stage with the camera tiles in a strip. The desktop client subscribes to a
 publisher's camera-then-screen pair (`Subscriber::connect_with_screen`) and draws
@@ -389,3 +390,21 @@ screen route and decode path is now proven end to end on a real track through a
 real SFU. The drop side of the RTP gate — an unauthorized publisher's screen RTP
 never leaving the SFU — remains proven by the synthetic-publisher tests in
 `crates/zoom-media/tests/screen.rs`.
+
+**What paces the desktop's share.** One media thread reads the socket, decodes
+every video slot and mixes audio, so one `Pipeline::step` may not hold it for a
+frame period: the step has a 10 ms wall budget (`STEP_DECODE_BUDGET`) shared by
+all slots, with the unit count as a backstop, and the first unit a slot offers in
+a step is always admitted. A unit the budget cannot fit waits in
+that slot's queue, bounded at 60 units (`MAX_VIDEO_BACKLOG`) — one second of a
+60 fps stream, two at the 30 fps this share runs — and drained in order, so the
+chain survives the deferral and the picture still arrives; only a queue past that
+bound is dropped and resynced on a keyframe. On this host
+(Step 6B, `.opencode/zr-cua-loop/step6b-smooth/diag-after.md`) that held the media
+thread's 500 ms snapshot cadence across a 60 s 1080p30 window with the screen
+slot at 29.5 fps and no skipped or frozen pictures, while the audio ring stayed
+at `device_ms 10` with no catchups. The present tick is a separate clock: the
+probe's `frame_gaps` measures the interval between new pictures and showed p50
+33.33 ms, but it also showed 100–1000 ms gaps in some runs with a healthy media
+thread underneath them, so the share's *decode* path is bounded and the *present*
+path still has an open tail this change does not close.

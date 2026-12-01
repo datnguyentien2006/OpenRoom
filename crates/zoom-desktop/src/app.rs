@@ -48,10 +48,13 @@ pub const DEFAULT_SERVER: &str = "http://localhost:8080";
 /// target (ADR-0020) and the rate the budget is stated at.
 pub const MEETING_FPS: Fps = 30;
 
-/// The frame rate a meeting presents at while a media thread is live. A 1080p
-/// share at 60 fps must not be halved by the UI clock, so the live meeting runs
-/// its frame clock at 60 Hz; the synthetic grid (a budget probe, no seat) keeps
-/// `MEETING_FPS`, the 30 fps its budget is stated at.
+/// The frame rate a meeting presents at while a media thread is live. A 30 fps
+/// share on a 60 Hz panel lands on every second vsync; a 30 Hz frame clock could
+/// only ever present at the capture rate and would quantise the pacing
+/// measurement to 33 ms, so the live meeting runs its frame clock at 60 Hz and
+/// the probe's `frame_gaps` can see a 2:1 cadence at all. The synthetic grid (a
+/// budget probe, no seat) keeps `MEETING_FPS`, the 30 fps its budget is stated
+/// at.
 pub const LIVE_FPS: Fps = 60;
 
 /// The frame clock rate for a meeting: `LIVE_FPS` when a media thread exists,
@@ -455,6 +458,33 @@ pub enum Message {
     CloseRequested,
 }
 
+/// The Stage slot and the generation of the picture it currently shows, if any.
+///
+/// The buffer's `u64` advances on every published picture and is stored beside
+/// it, so a value that has not changed is the same picture still on screen. A
+/// probe sample is only taken when this changes; a still share therefore adds no
+/// gaps and cannot look smooth by standing still. The slot is returned with the
+/// generation because a presenter change switches it: the probe must rebase
+/// there, not bill the switch as a gap between two incomparable slots.
+fn screen_generation(meeting: &Meeting) -> Option<(usize, u64)> {
+    let slot = meeting.stage_slot()?;
+    let live = meeting.live.as_ref()?;
+    let frames = live.frames.lock().ok()?;
+    frames
+        .get(slot)
+        .and_then(|cell| cell.as_ref())
+        .map(|(generation, _)| (slot, *generation))
+}
+
+/// What the present tick hands [`Probe::frame_seen`](crate::probe::Probe::frame_seen):
+/// the Stage's slot and picture generation, or `None` when there is no meeting
+/// (or no picture). `None` is not "no sample" — the probe clears its baseline on
+/// it, so leaving a meeting or a share stopping never bills the absence as one
+/// enormous stall on the first picture after the return.
+fn stage_picture(meeting: Option<&Meeting>) -> Option<(usize, u64)> {
+    meeting.and_then(screen_generation)
+}
+
 pub fn update(app: &mut App, message: Message) -> Task<Message> {
     match message {
         Message::Net(event) => on_net(app, event),
@@ -473,6 +503,16 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
             }
             if let (Some(probe), Some((level, load))) = (&app.probe, render) {
                 probe.render(level, load);
+            }
+            // Feed the probe the Stage's current picture generation. The 60 Hz
+            // tick is the present clock, so a gap between successive generations
+            // is exactly the stall the operator saw — measured on frames that
+            // actually arrived, not on the UI's redraw cadence. `None` is passed
+            // when there is no meeting at all, so leaving one clears the gap
+            // baseline instead of billing the whole absence as a stall on the
+            // first picture after a rejoin.
+            if let Some(probe) = &app.probe {
+                probe.frame_seen(stage_picture(app.meeting.as_ref()));
             }
         }
         Message::Presented(at) => {
@@ -1216,6 +1256,72 @@ mod tests {
         );
         let frames = handle.frames();
         Live::new(handle, frames)
+    }
+
+    #[test]
+    fn the_tick_feeds_the_probe_the_stage_slot_and_its_generation() {
+        // This is the decision the `Message::Tick` arm hands to
+        // `Probe::frame_seen`. A `None` there is the leave/share-stop signal
+        // that rebases the probe's gap baseline; reverting it to "only when a
+        // meeting exists" is what billed a whole absence as one giant gap.
+        assert_eq!(
+            stage_picture(None),
+            None,
+            "no meeting must reach the probe as None, not as no sample"
+        );
+
+        let mut meeting = meeting_for_tests();
+        let mut live = live_for_tests();
+        live.layout.publishers = vec!["bob".to_string()];
+        live.share.presenter = Some("bob".to_string());
+        // One publisher means one camera and one screen: the screen is slot 1.
+        let slot = live
+            .layout
+            .screen_slot_for("bob")
+            .expect("bob is subscribed");
+        assert_eq!(slot, 1);
+        // The live thread never publishes here, so the buffer is built by hand.
+        live.frames = std::sync::Arc::new(std::sync::Mutex::new(vec![None; 2]));
+        meeting.live = Some(live);
+
+        assert_eq!(
+            stage_picture(Some(&meeting)),
+            None,
+            "a Stage with no picture yields no generation"
+        );
+        let frame = || std::sync::Arc::new(zoom_client_media::frame::YuvFrame::black(2, 2));
+        meeting
+            .live
+            .as_ref()
+            .expect("live")
+            .frames
+            .lock()
+            .expect("frames")[slot] = Some((7, frame()));
+        assert_eq!(
+            stage_picture(Some(&meeting)),
+            Some((slot, 7)),
+            "the slot is returned with the generation so a presenter change rebases"
+        );
+        meeting
+            .live
+            .as_ref()
+            .expect("live")
+            .frames
+            .lock()
+            .expect("frames")[slot] = Some((8, frame()));
+        assert_eq!(
+            stage_picture(Some(&meeting)),
+            Some((slot, 8)),
+            "a new picture on the same slot is a new generation"
+        );
+
+        // The share stops: still a meeting, but nothing on the Stage.
+        meeting.live.as_mut().expect("live").share.presenter = None;
+        assert_eq!(
+            stage_picture(Some(&meeting)),
+            None,
+            "a stopped share must pass None so the probe rebases"
+        );
     }
 
     #[test]

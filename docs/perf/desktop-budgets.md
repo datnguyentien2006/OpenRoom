@@ -1452,6 +1452,17 @@ welcome screen, which has no frames, rather than reported as a zero that would
 read as "a quiet renderer". The level is applied per tile through
 `RenderAction` — fewer tiles, lower drawn resolution, lower redraw rate (ADR-0029).
 
+`frame_gaps` is the pacing record, written on a `meeting` run from the 60 Hz
+present tick: the gaps between successive **new** pictures of the Stage. A
+generation that has not advanced is the same picture, so a still share adds no
+sample and cannot read as smooth by standing still; a freeze is one long gap.
+`p50_ms` is the cadence the viewer actually saw, `p95_ms`/`p99_ms`/`max_ms` the
+tail, and `stalls_100_ms` / `stalls_250_ms` count gaps at or past those
+thresholds — the numbers an average frame rate hides. It is absent, not zero,
+whenever no new screen picture was seen in the window — no meeting, no share, or
+a share that produced fewer than two pictures — so a missing pacing record cannot
+read as a perfect one.
+
 A `meeting` run adds one key, `media` — the media thread's last `Stats`
 snapshot — and does not open its window until that snapshot first arrives:
 
