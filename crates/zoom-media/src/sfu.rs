@@ -1983,6 +1983,20 @@ impl Sfu {
             self.video_no_rid += 1;
         }
         let keyframe = (is_camera || is_screen) && is_keyframe(data);
+        // Step 6D's ingress stamp: one line per screen access unit, before any
+        // subscriber gate, so `in` is the relay's arrival side of the corridor.
+        if is_screen {
+            crate::trace::emit(
+                "in",
+                format_args!(
+                    ",\"ts\":{},\"seq\":{},\"contig\":{},\"kb\":{}",
+                    data.time.numer(),
+                    **data.seq_range.start(),
+                    data.contiguous,
+                    data.data.len() / 1024
+                ),
+            );
+        }
         let n = self.clients.len();
         let mut writes = 0u64;
         let mut errors = 0u64;
@@ -2076,6 +2090,20 @@ impl Sfu {
                     .is_ok()
                 {
                     c.dirty = true;
+                    if is_screen {
+                        // Step 6D's egress stamp: the same access unit queued
+                        // for this subscriber. `in` and `out` share a frame's
+                        // RTP timestamp, so the two hops line up per frame.
+                        crate::trace::emit(
+                            "out",
+                            format_args!(
+                                ",\"ts\":{},\"seq\":{},\"sub\":{}",
+                                data.time.numer(),
+                                **data.seq_range.start(),
+                                c.id
+                            ),
+                        );
+                    }
                     if is_audio {
                         c.sent_audio += 1;
                         // The audio is transmitted on this subscriber's next

@@ -861,6 +861,21 @@ impl Pipeline {
             // exactly the tile that can end the step frozen, so this counts
             // offer-before-decision, not decode-after.
             self.counters[slot].offered_tick += 1;
+            // Step 6D's arrival stamp: the socket-to-pipeline edge. `ts` is the
+            // RTP timestamp, shared with the SFU's `in`/`out` lines, so a frame
+            // can be followed from publish to decode.
+            crate::trace::emit(
+                "arr",
+                format_args!(
+                    ",\"ts\":{},\"seq\":{},\"contig\":{},\"slot\":{},\"kf\":{},\"net\":{}",
+                    m.time.numer(),
+                    m.seq,
+                    m.contiguous,
+                    slot,
+                    m.keyframe,
+                    crate::trace::UnixMsOf(m.network_time)
+                ),
+            );
             self.video_unit(m, false, frames);
         } else {
             // Audio is never deferred or skipped: it is a few percent of the
@@ -958,8 +973,23 @@ impl Pipeline {
         }
         let decoder = self.video[slot].as_mut().expect("just built");
         let path = decoder.path();
-        if let Some(frame) = self.report.record_video(path, decoder.decode(&m.data)) {
+        let started = Instant::now();
+        let decoded = decoder.decode(&m.data);
+        let decode_ms = started.elapsed().as_secs_f64() * 1000.0;
+        if let Some(frame) = self.report.record_video(path, decoded) {
             frames.push((slot, Arc::new(frame)));
+            // Step 6D's publish stamp: this picture is the one `generation`
+            // will carry to the Stage on the same pass. `ts` ties it back to
+            // the `arr` line for the same access unit.
+            crate::trace::emit(
+                "dec",
+                format_args!(
+                    ",\"slot\":{},\"ts\":{},\"ms\":{decode_ms:.3},\"kf\":{}",
+                    slot,
+                    m.time.numer(),
+                    m.keyframe
+                ),
+            );
             if m.keyframe {
                 // A fresh IDR re-anchors the chain: nothing left to resync, and
                 // the next flush may ask at once rather than waiting out a

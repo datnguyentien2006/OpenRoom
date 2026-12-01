@@ -412,4 +412,11 @@ held p50 16.67 ms with an 18 ms worst case and none past 100 ms, and the handler
 body (`tick_work`) ran at p50 0.10 ms, so the UI thread never stopped — the gaps
 are the spacing of the decoded pictures the media thread publishes, 8–29 of them
 past 100 ms in a 60 s window depending on the run. That is the open tail this
-change does not close.
+change does not close. Step 6D traced one run at every hop
+(`.opencode/zr-cua-loop/step6d-corridor/diag.md`, with the seam in
+`crates/zoom-media/src/trace.rs` and `crates/zoom-client-media/src/trace.rs`
+behind `ZR_HOP_TRACE`): the gaps are already present at `zoomd`'s ingress, the
+relay forwards each to within a millisecond, and the subscriber's depacketizer
+hold (≤ 35 ms) and decode (≤ 62 ms) add none of their own — the publisher's own
+capture loop kept a 33–35 ms cadence inside a 1243 ms ingress gap, so the
+spacing is set before the first packet reaches the SFU.
