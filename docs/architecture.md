@@ -437,5 +437,12 @@ of the eight arms, so Chromium answered a second ask with an IDR queued behind t
 `SCREEN_KF_HOLD` (1.2 s) now holds the screen's relay and retry for the largest measured
 keyframe's transmit time, while the camera keeps its 250/300 ms cadence because its
 keyframe is a few KB
-(`sfu::tests::a_screen_keyframe_is_not_re_asked_inside_one_keyframes_transmit`). The
-post-fix corridor window is not in this record.
+(`sfu::tests::a_screen_keyframe_is_not_re_asked_inside_one_keyframes_transmit`). A post-fix
+corridor window at the shipped defaults — three 60 s runs,
+`.opencode/zr-cua-loop/step6e-publisher/diag-after.md` — shows the hold's scope: screen PLIs
+to the publisher read 3–5 against 9 in the pre-fix Step 6D window, and keyframe pairs closer
+than 1.2 s read 1–2 against 3, while the ≥100 ms corridor does not close. Its worst gap in
+every run is the share-start keyframe itself — 707–714 KB in `r2`/`r3` and the Step 6D
+window, 468 KB in the slower `r1` start — about one second on the wire. The capture loop
+keeps firing through it, so what remains is one large access unit's transmit time at the
+ceiling, not a stacked ask.
