@@ -80,8 +80,10 @@ export type TierSample = {
   qualityLimitationReason?: string | null;
   framesPerSecond?: number | null;
 };
+/** The three rungs of the adaptive screen ladder, best first. */
+export type ScreenTierName = "1080p60" | "1080p30" | "720p30";
 /** The live tier the share holds and whether the adaptive poll is armed. */
-export type TierInfo = { tier: "1080p" | "720p"; scale: number; running: boolean } | null;
+export type TierInfo = { tier: ScreenTierName; scale: number; running: boolean } | null;
 export type Zr = {
   tiles: () => Tile[];
   roster: () => RosterEntry[];
@@ -89,7 +91,7 @@ export type Zr = {
   capture: () => { error: string | null; video: boolean; audio: boolean };
   screenSend: () => ScreenSend | null;
   screenTier: () => TierInfo;
-  screenTierSample: (sample: TierSample) => "1080p" | "720p";
+  screenTierSample: (sample: TierSample) => ScreenTierName;
   screenTierPause: () => void;
   screenTierResume: () => void;
   audioStats: () => Promise<AudioStats | null>;
@@ -288,7 +290,7 @@ export async function screenTier(page: Page): Promise<TierInfo> {
 }
 
 /** Feed one synthetic tier sample to the live policy; returns the new tier. */
-export async function screenTierSample(page: Page, sample: TierSample): Promise<"1080p" | "720p"> {
+export async function screenTierSample(page: Page, sample: TierSample): Promise<ScreenTierName> {
   return page.evaluate((s) => window.__zr.screenTierSample(s), sample);
 }
 

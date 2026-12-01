@@ -48,6 +48,18 @@ pub const DEFAULT_SERVER: &str = "http://localhost:8080";
 /// target (ADR-0020) and the rate the budget is stated at.
 pub const MEETING_FPS: Fps = 30;
 
+/// The frame rate a meeting presents at while a media thread is live. A 1080p
+/// share at 60 fps must not be halved by the UI clock, so the live meeting runs
+/// its frame clock at 60 Hz; the synthetic grid (a budget probe, no seat) keeps
+/// `MEETING_FPS`, the 30 fps its budget is stated at.
+pub const LIVE_FPS: Fps = 60;
+
+/// The frame clock rate for a meeting: `LIVE_FPS` when a media thread exists,
+/// else `MEETING_FPS`. A pure function so the choice is unit-testable.
+fn meeting_fps(live: bool) -> Fps {
+    if live { LIVE_FPS } else { MEETING_FPS }
+}
+
 /// The room-ID rules assumed before `GET /api/mode` answers. They are the web
 /// client's defaults (`web/src/screens/welcome.ts`), and the server is still the
 /// authority: these only decide what the form says while the user types.
@@ -273,9 +285,11 @@ impl App {
     /// else. `cam_on` is the camera's initial state: the pre-join toggle on the
     /// join path, on for a host who just started the meeting.
     fn enter_meeting(&mut self, name: &str, cam_on: bool) {
-        let mut grid = crate::grid::Grid::new(MEETING_FPS);
-        grid.open(MEETING_FPS);
+        // Start the media thread first: whether it exists decides the frame clock.
         let live = self.start_media(cam_on);
+        let fps = meeting_fps(live.is_some());
+        let mut grid = crate::grid::Grid::new(fps);
+        grid.open(fps);
         // The render governor acts on a live meeting — the product path — and is
         // held off on the synthetic grid, which is the renderer's 25-tile
         // throughput baseline: the M2 frame budget asks whether 25 tiles fit in a
@@ -286,7 +300,7 @@ impl App {
         }
         self.meeting = Some(Meeting {
             grid,
-            fps: MEETING_FPS,
+            fps,
             name: name.to_string(),
             live,
             mic: None,
@@ -1110,6 +1124,17 @@ mod tests {
         let app = app_for_tests();
         let notice = validate(&app, false).unwrap_err();
         assert_eq!(notice.heading, i18n::t(Lang::Vi, K::ErrNameRequired));
+    }
+
+    #[test]
+    fn a_live_meeting_presents_at_60_hz_and_a_synthetic_grid_at_30() {
+        assert_eq!(meeting_fps(true), 60, "a live share must present at 60 Hz");
+        assert_eq!(
+            meeting_fps(false),
+            30,
+            "the synthetic budget grid stays at 30 fps"
+        );
+        assert_ne!(LIVE_FPS, MEETING_FPS, "the two clocks must be distinct");
     }
 
     #[test]

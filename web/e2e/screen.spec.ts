@@ -112,18 +112,21 @@ test.describe.serial("screen share", () => {
 
     // The publisher applied the tier tuning, read back from the real sender:
     // `getDisplayMedia` is stubbed, but the `contentHint` assignment and
-    // `tuneScreenSender` still run. The share now defaults to 1080p with a
-    // 6 Mbit/s ceiling and holds `maintain-resolution`, so the encoder keeps
-    // resolution and drops frames rather than blurring; it steps down to 720p
-    // automatically only when the sender's own transport says the path cannot
-    // carry it. The stub is 960x540, at or below 1080p, so `tierScale` at the
-    // 1080p default must leave it at 1 - a blanket 1.5 would shrink it to
-    // 640x360 for no bitrate saving.
+    // `tuneScreenSender` still run. The share now defaults to 1080p60: a 12
+    // Mbit/s / 60 fps ceiling, `contentHint = "text"` (a measured A/B showed it
+    // holds ~55 fps at the lowest encoder target, ~3.2 vs ~4.8-5.9 Mbit/s for
+    // the other hints; the ~33 fps an early sample showed was the old 30 fps
+    // create-time ceiling, not the hint), and
+    // `maintain-resolution` so the encoder keeps resolution and drops frames
+    // rather than blurring. It steps down the ladder automatically only when the
+    // sender's own transport says the path cannot carry it. The stub is 960x540,
+    // at or below 1080p, so `tierScale` at the top rung must leave it at 1 - a
+    // blanket 1.5 would shrink it to 640x360 for no bitrate saving.
     const send = await h.screenSend(pair.alice);
-    expect(send?.contentHint).toBe("detail");
+    expect(send?.contentHint).toBe("text");
     expect(send?.degradationPreference).toBe("maintain-resolution");
-    expect(send?.maxFramerate).toBe(30);
-    expect(send?.maxBitrate).toBe(6_000_000);
+    expect(send?.maxFramerate).toBe(60);
+    expect(send?.maxBitrate).toBe(12_000_000);
     expect(send?.scaleResolutionDownBy).toBe(1);
 
     // The adaptive tier poll is wired to this sender, not merely unit-testable
@@ -135,23 +138,31 @@ test.describe.serial("screen share", () => {
     await pair.alice.evaluate(() => window.__zr.screenTierPause());
     expect((await h.screenTier(pair.alice))?.running, "pause disarms the poll").toBe(false);
 
-    // Three weak votes step down and four healthy votes step back up (the
-    // controller's own thresholds). Injected samples use the wall clock, so the
-    // 5 s cooldown is respected by polling until each transition lands. The stub
-    // is 960x540, so the scale stays 1 in both tiers; what this drives is the
-    // tier the live share holds, which is exactly the poll's output.
+    // The ladder: three weak votes step down one rung (1080p60 -> 1080p30) and
+    // another three step the resolution down (1080p30 -> 720p30); four healthy
+    // votes climb back one rung at a time. Injected samples use the wall clock,
+    // so the 5 s cooldown is respected by polling until each transition lands.
+    // The stub is 960x540, so `tierScale` stays 1 at both 1080p rungs and the
+    // 720p rung; what this drives is the tier the live share holds, which is
+    // exactly the poll's output.
     const weak: h.TierSample = { availableOutgoingBitrate: 2_000_000 };
     await expect
-      .poll(() => h.screenTierSample(pair.alice, weak), { timeout: 20_000, intervals: [1_000] })
-      .toBe("720p");
+      .poll(() => h.screenTierSample(pair.alice, weak), { timeout: 40_000, intervals: [1_000] })
+      .toBe("1080p30");
+    await expect
+      .poll(() => h.screenTierSample(pair.alice, weak), { timeout: 40_000, intervals: [1_000] })
+      .toBe("720p30");
     const healthy: h.TierSample = {
-      availableOutgoingBitrate: 5_000_000,
+      availableOutgoingBitrate: 10_000_000,
       qualityLimitationReason: "none",
     };
     await expect
-      .poll(() => h.screenTierSample(pair.alice, healthy), { timeout: 20_000, intervals: [1_000] })
-      .toBe("1080p");
-    expect((await h.screenTier(pair.alice))?.tier, "the share is back at 1080p").toBe("1080p");
+      .poll(() => h.screenTierSample(pair.alice, healthy), { timeout: 40_000, intervals: [1_000] })
+      .toBe("1080p30");
+    await expect
+      .poll(() => h.screenTierSample(pair.alice, healthy), { timeout: 40_000, intervals: [1_000] })
+      .toBe("1080p60");
+    expect((await h.screenTier(pair.alice))?.tier, "the share recovered to 1080p60").toBe("1080p60");
 
     await pair.alice.evaluate(() => window.__zr.screenTierResume());
     expect((await h.screenTier(pair.alice))?.running, "resume re-arms the poll").toBe(true);
