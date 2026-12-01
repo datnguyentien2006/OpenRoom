@@ -446,3 +446,17 @@ every run is the share-start keyframe itself — 707–714 KB in `r2`/`r3` and t
 window, 468 KB in the slower `r1` start — about one second on the wire. The capture loop
 keeps firing through it, so what remains is one large access unit's transmit time at the
 ceiling, not a stacked ask.
+
+**Step 6F tested whether the sender can shrink that startup keyframe, and it cannot**
+(`.opencode/zr-cua-loop/step6f-ceiling/diag-ab.md`). The levers were measured over 60 s `1080p30`
+`-NativeServer` runs reading `zoomd`'s ingress trace directly. Raising both the client tier and
+the server `screen_bps` to 12 Mbit/s left the share-start keyframe at 704 KB — the pacer runs at
+the send-side bandwidth estimate, not the configured `maxBitrate`. Every run whose capture
+`contentHint` was a named value — the shipped `"text"` (five runs) plus the `12 Mbit/s`, `detail`
+and `balanced`-degradation variants (three runs) — opened with a 700–713 KB keyframe. Leaving the
+hint unset was unstable rather than better: its six runs split 3/3 between 163–394 KB and
+680–709 KB, and neither build moved the viewer's worst stall (text 1.06–2.18 s, mean 1.5 s; unset
+0.78–2.64 s, mean 1.4 s), because the stall is dominated by connection and decode setup, not the
+keyframe's transmit time. The steady-state encoder target is the same either way (~4.3 Mbit/s for
+`"text"`, ~4.2 for unset). `contentHint: "text"` stays: with no measured benefit to the alternative
+and its keyframe size unstable, the existing deterministic default is what ships.
