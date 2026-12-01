@@ -1,4 +1,4 @@
-﻿//! The budget probe: what the app measures about itself, and when it stops.
+//! The budget probe: what the app measures about itself, and when it stops.
 //!
 //! Contract (docs/perf/desktop-budgets.md §Probe contract): when
 //! `ZR_BUDGET_PROBE` names a path, the app writes one JSON object there and
@@ -195,6 +195,19 @@ struct Shared {
     /// the UI's redraws, not whether a new picture arrived, and the Step 6
     /// freezes were frames that never arrived at all.
     screen_gaps_ms: Vec<f32>,
+    /// Wall-clock gaps between successive `Message::Tick` receipts, independent
+    /// of whether a new picture arrived. A gap here is the present clock not
+    /// running; a `screen_gaps_ms` gap with a clean `tick_gaps_ms` is the media
+    /// side not publishing. Read together they say which side of the buffer a
+    /// stall lives on, which an inter-picture gap alone cannot.
+    tick_gaps_ms: Vec<f32>,
+    last_tick_at: Option<Instant>,
+    /// When the current tick started. `frame_seen` runs at the end of the same
+    /// tick, so the difference bills the handler's own work — our code, plus the
+    /// grid only on a screen that still draws it — separately from time the
+    /// thread spent away from `update`.
+    tick_started_at: Option<Instant>,
+    tick_work_ms: Vec<f32>,
 }
 
 /// The probe, held by the app. `None` in every normal run.
@@ -305,6 +318,18 @@ impl Probe {
             return;
         };
 
+        // The tick clock runs before the CPU reading: on a host without `/proc`
+        // the frame-time signal is absent, but the present clock is exactly what
+        // the gap analysis needs.
+        let now = Instant::now();
+        if let Some(previous) = shared.last_tick_at {
+            shared
+                .tick_gaps_ms
+                .push((now.duration_since(previous).as_secs_f64() * 1000.0) as f32);
+        }
+        shared.last_tick_at = Some(now);
+        shared.tick_started_at = Some(now);
+
         let Some(cpu) = cpu_ns() else {
             return;
         };
@@ -359,6 +384,14 @@ impl Probe {
         let Ok(mut shared) = self.shared.lock() else {
             return;
         };
+        // Close out the tick this call ends: the handler's own cost, which is
+        // what our code (and, until Step 6C, the invisible grid) added to the
+        // clock, as opposed to the time the thread was not in `update` at all.
+        if let Some(started) = shared.tick_started_at.take() {
+            shared
+                .tick_work_ms
+                .push((Instant::now().duration_since(started).as_secs_f64() * 1000.0) as f32);
+        }
         let Some((slot, generation)) = picture else {
             shared.screen_slot = None;
             shared.screen_generation = None;
@@ -419,8 +452,19 @@ impl Probe {
             shared.screen_last_at = None;
             shared.screen_slot = None;
             shared.screen_gaps_ms.clear();
-            // Start the per-frame CPU clock here, so the first tick's delta is
-            // a frame's work rather than the startup's.
+            // Start the tick clocks with the window too: a tick that ran while
+            // the join was still settling is not a sample of this run, and
+            // carrying it would publish a count that does not fit the window
+            // the report names.
+            shared.tick_gaps_ms.clear();
+            shared.tick_work_ms.clear();
+            shared.last_tick_at = None;
+            shared.tick_started_at = None;
+            // And the per-frame CPU clock: its deltas are labelled with the same
+            // window, so a join-time frame's cost is dropped with it and the
+            // baseline restarts, leaving the first delta a frame's work rather
+            // than the startup's.
+            shared.frame_cpu_ms.clear();
             shared.last_cpu_ns = cpu_ns();
         }
     }
@@ -692,6 +736,20 @@ fn report(meta: &Sampler, state: &Shared) -> serde_json::Value {
         && let Some(object) = report.as_object_mut()
     {
         object.insert("frame_gaps".into(), gap_summary(&state.screen_gaps_ms));
+    }
+    // The same summary for the present clock itself, and for the handler's own
+    // work. Together with `frame_gaps` these separate "the UI thread stopped
+    // running" from "the media thread stopped publishing" from "our own tick
+    // body got slow" — the three causes an inter-picture gap alone conflates.
+    if !state.tick_gaps_ms.is_empty()
+        && let Some(object) = report.as_object_mut()
+    {
+        object.insert("tick_gaps".into(), gap_summary(&state.tick_gaps_ms));
+    }
+    if !state.tick_work_ms.is_empty()
+        && let Some(object) = report.as_object_mut()
+    {
+        object.insert("tick_work".into(), gap_summary(&state.tick_work_ms));
     }
     report
 }
@@ -982,6 +1040,124 @@ mod tests {
         );
         assert_eq!(shared.screen_slot, Some(1), "the slot switched");
         assert_eq!(shared.screen_generation, Some(1));
+    }
+
+    #[test]
+    fn the_tick_clock_and_the_handler_body_are_reported_apart_from_the_pictures() {
+        // A meeting run measures three intervals: between pictures
+        // (`frame_gaps`), between ticks (`tick_gaps`) and inside the handler
+        // between the two (`tick_work`). Step 6C needed exactly this split to
+        // tell "the UI thread stopped running" from "the pictures stopped
+        // arriving", which an inter-picture gap alone conflates.
+        let probe = Probe {
+            screen: Screen::Meeting,
+            process_start: Instant::now(),
+            shared: Arc::new(Mutex::new(Shared::default())),
+        };
+        // Three ticks, a new picture on the last: two tick gaps and three
+        // handler samples, but one picture gap — the clocks are independent.
+        probe.ticked();
+        probe.frame_seen(Some((0, 1)));
+        probe.ticked();
+        probe.frame_seen(Some((0, 1)));
+        probe.ticked();
+        probe.frame_seen(Some((0, 2)));
+
+        let meta = Sampler {
+            screen: Screen::Meeting,
+            window_s: MEETING_WINDOW_S,
+            shared: probe.shared.clone(),
+            iced_init_ms: 0.0,
+            commit: "test".into(),
+            machine: "test".into(),
+            tiles: 25,
+            path: PathBuf::from("unused"),
+        };
+        let state = {
+            let s = probe.shared.lock().expect("probe lock");
+            Shared {
+                screen_gaps_ms: s.screen_gaps_ms.clone(),
+                tick_gaps_ms: s.tick_gaps_ms.clone(),
+                tick_work_ms: s.tick_work_ms.clone(),
+                ..Shared::default()
+            }
+        };
+        let j = report(&meta, &state);
+        assert_eq!(j["frame_gaps"]["count"], 1, "only a new picture is a gap");
+        assert_eq!(j["tick_gaps"]["count"], 2, "every tick but the first");
+        assert_eq!(j["tick_work"]["count"], 3, "every tick closes its own work");
+
+        // An idle screen has no frame clock, so there is no tick to report:
+        // absent rather than a zero that reads like a present clock that never
+        // missed a beat.
+        let idle = Sampler {
+            screen: Screen::Welcome,
+            window_s: IDLE_WINDOW_S,
+            shared: probe.shared.clone(),
+            iced_init_ms: 0.0,
+            commit: "test".into(),
+            machine: "test".into(),
+            tiles: 25,
+            path: PathBuf::from("unused"),
+        };
+        let j = report(&idle, &Shared::default());
+        assert!(j.get("tick_gaps").is_none());
+        assert!(j.get("tick_work").is_none());
+        assert!(j.get("frame_gaps").is_none());
+    }
+
+    #[test]
+    fn the_tick_clocks_open_with_the_window_they_are_labelled_with() {
+        // A meeting probe starts counting at `enter_meeting`, but its window
+        // opens later: at the first presented frame and the first live media
+        // snapshot. A tick from the join is not a sample of the run, and
+        // carrying it publishes a count that does not fit `window_s` — the
+        // first run of this clock reported 3640 tick gaps for a 60 s window at
+        // 60 Hz. Opening the window drops them, exactly as it drops the picture
+        // gaps.
+        let probe = Probe {
+            screen: Screen::Meeting,
+            process_start: Instant::now(),
+            shared: Arc::new(Mutex::new(Shared::default())),
+        };
+        probe.ticked();
+        probe.frame_seen(Some((0, 1)));
+        probe.ticked();
+        probe.frame_seen(Some((0, 1)));
+
+        // Not ready: a meeting waits for live media, so nothing is cleared yet.
+        {
+            let mut s = probe.shared.lock().expect("probe lock");
+            // A frame-CPU delta is pushed only where `/proc` is readable, so on
+            // this host it is normally empty; seed one so the assertion below
+            // tests the clear rather than a vector that was never written.
+            s.frame_cpu_ms.push(1.0);
+            probe.start_window(&mut s);
+            assert!(s.window_started.is_none());
+            assert_eq!(s.tick_gaps_ms.len(), 1, "an unopened window clears nothing");
+            assert_eq!(s.tick_work_ms.len(), 2);
+            assert_eq!(s.frame_cpu_ms.len(), 1);
+        }
+
+        // Ready: the window opens and the pre-window ticks go with it.
+        {
+            let mut s = probe.shared.lock().expect("probe lock");
+            s.first_frame_ms = Some(0.0);
+            s.media_live = true;
+            probe.start_window(&mut s);
+            assert!(s.window_started.is_some(), "the window opened");
+            assert!(
+                s.tick_gaps_ms.is_empty(),
+                "pre-window tick gaps are dropped"
+            );
+            assert!(s.tick_work_ms.is_empty(), "pre-window work is dropped");
+            assert!(s.last_tick_at.is_none(), "the gap baseline restarts");
+            assert!(s.tick_started_at.is_none(), "no half-open tick survives");
+            assert!(
+                s.frame_cpu_ms.is_empty(),
+                "pre-window frame costs are dropped"
+            );
+        }
     }
 
     #[test]

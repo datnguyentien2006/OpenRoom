@@ -405,6 +405,11 @@ thread's 500 ms snapshot cadence across a 60 s 1080p30 window with the screen
 slot at 29.5 fps and no skipped or frozen pictures, while the audio ring stayed
 at `device_ms 10` with no catchups. The present tick is a separate clock: the
 probe's `frame_gaps` measures the interval between new pictures and showed p50
-33.33 ms, but it also showed 100–1000 ms gaps in some runs with a healthy media
-thread underneath them, so the share's *decode* path is bounded and the *present*
-path still has an open tail this change does not close.
+33.33 ms, but it also showed 100–1400 ms gaps in some runs with a healthy media
+thread underneath them. Step 6C split that clock
+(`.opencode/zr-cua-loop/step6c-all3-smooth/diag.md`): `tick_gaps` between ticks
+held p50 16.67 ms with an 18 ms worst case and none past 100 ms, and the handler
+body (`tick_work`) ran at p50 0.10 ms, so the UI thread never stopped — the gaps
+are the spacing of the decoded pictures the media thread publishes, 8–29 of them
+past 100 ms in a 60 s window depending on the run. That is the open tail this
+change does not close.

@@ -155,6 +155,21 @@ impl Meeting {
         gallery_tiles_for(frames, &live.layout, &self.grid)
     }
 
+    /// Whether the synthetic grid is what this meeting paints this tick.
+    ///
+    /// The grid's frames are a placeholder. A meeting with no session draws
+    /// them, and so does one whose subscriber layout has not arrived yet — see
+    /// [`tiles`](Self::tiles). Once a layout with publishers exists, that method
+    /// draws the decoded frames instead and no synthetic frame reaches the
+    /// screen, so [`Grid::tick`](crate::grid::Grid::tick) would regenerate 25
+    /// frames 60 times a second for pictures nothing draws.
+    pub fn shows_grid_frames(&self) -> bool {
+        match &self.live {
+            None => true,
+            Some(live) => live.layout.publishers.is_empty(),
+        }
+    }
+
     /// The live camera tiles alone: the strip under a shared screen. There is no
     /// synthetic fallback here — under a Stage the strip shows the people
     /// actually sending, and a room with none shows no strip rather than 25
