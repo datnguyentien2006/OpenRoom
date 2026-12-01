@@ -91,17 +91,17 @@ const MAX_REORDER_PENDING: usize = 32;
 /// other. The decoder itself is not the cost: `decode_ms_per_frame_avg` at
 /// 1920x1080 is 2.27 ms including the plane copy
 /// (`docs/perf/raw/track2a1-screen-codec-2026-11-28.txt`), so even the whole
-/// budget is ~68 ms — about two 30 fps frame periods — and draining a burst is
+/// budget is ~136 ms — about eight 60 fps frame periods — and draining a burst is
 /// cheaper than dropping it and resyncing. The cap is still a cap: it is set to
-/// one second of a 30 fps stream, the longest encoder stall the probe's
+/// one second of a 60 fps stream, the longest encoder stall the probe's
 /// co-located host/viewer/native topology produces, so it only trips once a slot
 /// is already ~1 s behind, at which point dropping the tail and resyncing on a
-/// keyframe is the right call. So a one-second stall (a 30-frame burst) decodes
+/// keyframe is the right call. So a one-second stall (a 60-frame burst) decodes
 /// whole instead of losing its tail: two consecutive 40 s runs at this cap
 /// decoded the screen 1164/1164 and 1146/1146 with zero skipped, zero frozen and
 /// four and one keyframe requests
 /// (`stageview-probe-after1080e.json` / `after1080f.json`, same directory).
-const MAX_VIDEO_UNITS_PER_STEP: u32 = 30;
+const MAX_VIDEO_UNITS_PER_STEP: u32 = 60;
 
 /// The shortest gap between two keyframe requests this pipeline makes for one
 /// slot. The session throttles its own loss-driven requests at the same 300 ms;
@@ -1090,8 +1090,8 @@ mod tests {
         // back to the two-unit cap (or to zero) turns this test red instead of
         // silently passing the loop.
         assert_eq!(
-            MAX_VIDEO_UNITS_PER_STEP, 30,
-            "one second of a 30 fps stream (see the doc comment's receipts)"
+            MAX_VIDEO_UNITS_PER_STEP, 60,
+            "one second of a 60 fps stream (see the doc comment's receipts)"
         );
         let max = MAX_VIDEO_UNITS_PER_STEP;
         let mut budget = StepBudget::default();

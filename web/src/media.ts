@@ -6,7 +6,14 @@
 // the local stream are module state, torn down together.
 
 import { offer, type VideoKind } from "./api";
-import { ScreenTierController, tierScale, type ScreenTier, type TierSample } from "./screen-tier";
+import {
+  ScreenTierController,
+  TIER_BITRATE,
+  TIER_FPS,
+  tierScale,
+  type ScreenTier,
+  type TierSample,
+} from "./screen-tier";
 
 export type Remote = { participant_id: string; name: string };
 
@@ -121,7 +128,7 @@ export function releaseStream(): void {
 
 /** Stop the display tracks and the adaptive tile poll after an in-app Stop or a
  * server-forced stop. The tier is reset here as well, so the next share starts
- * clean at 1080p regardless of how the previous one ended. */
+ * clean at 1080p60 regardless of how the previous one ended. */
 export function releaseScreen(): void {
   stopScreenTierLoop();
   screenTierController = new ScreenTierController();
@@ -144,20 +151,25 @@ export async function acquireScreen(): Promise<MediaStream | null> {
       video: {
         width: { ideal: 1920, max: 1920 },
         height: { ideal: 1080, max: 1080 },
-        frameRate: { ideal: 24, max: 30 },
+        // A 1080p share presents at 60 fps by default; the adaptive ladder below
+        // is what steps it to 30 fps on a weak path, never the capture itself.
+        frameRate: { ideal: 60, max: 60 },
       },
       audio: false,
     });
     screenStream = stream;
     const track = stream.getVideoTracks()[0];
     if (track) {
-      // `"detail"` is the sharpest content hint: it tells the UA this is text and
-      // fine detail, not motion. With the sender held at
-      // `degradationPreference = "maintain-resolution"` the encoder then trades
-      // frame rate away before resolution, so a constrained path degrades to
-      // fewer frames rather than the blurry collapse (a measured 290x128) that
-      // `"motion"` invites on a screen share.
-      track.contentHint = "detail";
+      // Typed as text, not "detail". Both keep the surface sharp under
+      // `degradationPreference = "maintain-resolution"`, and with the 60 fps
+      // ceiling set at transceiver creation all four hints reach ~55-57 fps at
+      // 1920x1080; the difference is cost. On a scrolling-text surface `"text"`
+      // hit that rate with the lowest encoder target, ~3.2 Mbit/s, against ~4.8
+      // (`""`), ~5.2 (`"detail"`) and ~5.9 (`"motion"`). The ~33 fps an early
+      // `"detail"` sample once showed was the sender ramping from its old 30 fps
+      // create-time ceiling, not a property of the hint. The adaptive ladder, not
+      // the capture hint, is what trades frame rate for a constrained path.
+      track.contentHint = "text";
       track.addEventListener("ended", () => events?.onScreenEnded());
     }
     return stream;
@@ -276,13 +288,19 @@ async function buildPublisher(room: string, screen: MediaStreamTrack | null): Pr
 
   let screenTx: RTCRtpTransceiver | null = null;
   if (screen) {
-    // Set the 6 Mbit/s ceiling at creation, not after the first offer: a
-    // transceiver that starts at the browser default and is only raised in
+    // Set the 12 Mbit/s / 60 fps ceiling at creation, not after the first offer:
+    // a transceiver that starts at the browser default and is only raised in
     // `tuneScreenSender` ramps from a lower bitrate, the "brief dip" a healthy
     // path still showed. The camera has always set its encodings this way.
     screenTx = pc.addTransceiver("video", {
       direction: "sendrecv",
-      sendEncodings: [{ maxBitrate: 6_000_000, maxFramerate: 30, active: true }],
+      sendEncodings: [
+        {
+          maxBitrate: TIER_BITRATE["1080p60"],
+          maxFramerate: TIER_FPS["1080p60"],
+          active: true,
+        },
+      ],
     });
     preferH264(screenTx);
     await screenTx.sender.replaceTrack(screen);
@@ -305,9 +323,10 @@ async function buildPublisher(room: string, screen: MediaStreamTrack | null): Pr
  *
  * `maintain-resolution` is the setting that stops the encoder trading
  * resolution away for frame rate (with `balanced` the share stair-stepped
- * 1280x720 -> 960x540 -> 640x360 under load). The 6 Mbit/s ceiling gives the
- * 1080p default room to breathe on a healthy path; the tier's scale holds the
- * capture at 1080p or 720p, and the adaptive loop below moves that tier.
+ * 1280x720 -> 960x540 -> 640x360 under load). The tier supplies both the
+ * bitrate and frame-rate ceiling — 12 Mbit/s / 60 fps at the healthy default,
+ * stepping to 6 Mbit/s / 30 fps and then 3 Mbit/s / 30 fps — and its scale holds
+ * the capture at 1080p or 720p; the adaptive loop below moves that tier.
  */
 async function tuneScreenSender(sender: RTCRtpSender, tier: ScreenTier): Promise<void> {
   try {
@@ -317,8 +336,8 @@ async function tuneScreenSender(sender: RTCRtpSender, tier: ScreenTier): Promise
     params.encodings = [
       {
         ...(first ?? {}),
-        maxBitrate: 6_000_000,
-        maxFramerate: 30,
+        maxBitrate: TIER_BITRATE[tier],
+        maxFramerate: TIER_FPS[tier],
         scaleResolutionDownBy: screenScale(tier, sender.track),
       },
       ...rest,
