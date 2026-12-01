@@ -367,9 +367,11 @@ layer policy never clamps it, and it is forwarded after audio in the same pass
 like every other stream.
 
 **The two client halves.** The web client captures a display with
-`getDisplayMedia` (constrained to `contentHint: "motion"`), sends it as a second
-`m=video` m-line tagged `Screen` after its camera, asks the sender for
-`balanced` degradation at up to 3 Mbps, and draws the presenter's screen on the
+`getDisplayMedia` (`contentHint: "detail"` so text stays crisp), sends it as a
+second `m=video` m-line tagged `Screen` after its camera, asks the sender for
+`maintain-resolution` degradation at up to 6 Mbps with a 1080p default, and
+steps the sender down to 720p on sustained weak bandwidth and back up after a
+healthy cooldown (`web/src/screen-tier.ts`). It draws the presenter's screen on the
 Stage with the camera tiles in a strip. The desktop client subscribes to a
 publisher's camera-then-screen pair (`Subscriber::connect_with_screen`) and draws
 the same Stage, with a fit choice — contain, or 1:1 with a pan — plus a

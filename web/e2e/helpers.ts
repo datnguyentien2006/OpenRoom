@@ -74,12 +74,24 @@ export type ScreenSend = {
   maxFramerate: number | null;
   scaleResolutionDownBy: number | null;
 };
+/** One synthetic sample for the adaptive tier policy (mirrors `TierSample`). */
+export type TierSample = {
+  availableOutgoingBitrate?: number | null;
+  qualityLimitationReason?: string | null;
+  framesPerSecond?: number | null;
+};
+/** The live tier the share holds and whether the adaptive poll is armed. */
+export type TierInfo = { tier: "1080p" | "720p"; scale: number; running: boolean } | null;
 export type Zr = {
   tiles: () => Tile[];
   roster: () => RosterEntry[];
   share: () => { presenterId: string | null; sharePolicy: "all" | "host_only"; sharing: boolean };
   capture: () => { error: string | null; video: boolean; audio: boolean };
   screenSend: () => ScreenSend | null;
+  screenTier: () => TierInfo;
+  screenTierSample: (sample: TierSample) => "1080p" | "720p";
+  screenTierPause: () => void;
+  screenTierResume: () => void;
   audioStats: () => Promise<AudioStats | null>;
   pubStats: () => Promise<PubStat[] | null>;
   subStats: () => Promise<SubStats | null>;
@@ -268,6 +280,16 @@ export async function capture(page: Page): Promise<{ error: string | null; video
 /** What the screen share actually applied: contentHint and sender parameters. */
 export async function screenSend(page: Page): Promise<ScreenSend | null> {
   return page.evaluate(() => window.__zr.screenSend());
+}
+
+/** The live adaptive tier the share holds, its applied scale, poll state. */
+export async function screenTier(page: Page): Promise<TierInfo> {
+  return page.evaluate(() => window.__zr.screenTier());
+}
+
+/** Feed one synthetic tier sample to the live policy; returns the new tier. */
+export async function screenTierSample(page: Page, sample: TierSample): Promise<"1080p" | "720p"> {
+  return page.evaluate((s) => window.__zr.screenTierSample(s), sample);
 }
 
 export const audioOut = (a: AudioStats): number =>

@@ -199,8 +199,8 @@ to this section's count.
 
 | Location | Lines | What it is |
 |---|---:|---|
-| `web/src/` | 4 993 (28 `.ts` + 5 `.css`) | The browser UI: screens, components, media capture, signalling. The only code that runs in a browser. |
-| `web/e2e/` + `web/*.config.ts` | 4 307 | Playwright gates: e2e behaviour, parity screenshots, axe audit — test code, shipped nowhere. |
+| `web/src/` | 6 810 (32 `.ts` + 5 `.css`) | The browser UI: screens, components, media capture, signalling. The only code that runs in a browser. |
+| `web/e2e/` + `web/*.config.ts` | 8 108 | Playwright gates: e2e behaviour, parity screenshots, axe audit — test code, shipped nowhere. |
 | `scripts/` | — | `*.ps1` / `*.sh` entry points, plus two Python helpers (`clean-room-audit.py`, `gen-vi-review.py`) that scan the tree. No product code. |
 
 `web/node_modules/` is a local install and is gitignored; nothing from it is
@@ -275,5 +275,7 @@ cargo tree -e normal -i wasm-bindgen   # -> "nothing to print"
 
 # web source
 find web/src -type f \( -name '*.ts' -o -name '*.css' \) -print0 | xargs -0 cat | wc -l
+# web/e2e/ AND the top-level web/*.config.ts files (the 8 108 row)
 find web/e2e -type f -name '*.ts' -print0 | xargs -0 cat | wc -l
+find web -maxdepth 1 -type f -name '*.config.ts' -print0 | xargs -0 cat | wc -l
 ```
