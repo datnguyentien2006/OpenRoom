@@ -24,7 +24,7 @@
 //! returns are the same [`YuvFrame`] the renderer already draws. Both seams are
 //! the traits, so a device backend is a new implementation, not a rewrite.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -87,46 +87,118 @@ const MAX_REORDER_PENDING: usize = 32;
 /// 1080p (`.opencode/zr-cua-loop/step5-1080p/stageview-probe-before1080.json`,
 /// 40 s): the screen slot was *offered* 957 units and decoded 423 (10.6 fps)
 /// with 515 rejected by this budget and 111 keyframe requests. Every rejection
-/// also breaks the chain and asks for an IDR, so the drop and the PLI feed each
-/// other. The decoder itself is not the cost: `decode_ms_per_frame_avg` at
+/// also broke the chain and asked for an IDR, so the drop and the PLI fed each
+/// other — the behaviour [`MAX_VIDEO_BACKLOG`] now replaces with a bounded queue.
+/// The decoder itself is not the cost: `decode_ms_per_frame_avg` at
 /// 1920x1080 is 2.27 ms including the plane copy
-/// (`docs/perf/raw/track2a1-screen-codec-2026-11-28.txt`), so even the whole
-/// budget is ~136 ms — about eight 60 fps frame periods — and draining a burst is
-/// cheaper than dropping it and resyncing. The cap is still a cap: it is set to
-/// one second of a 60 fps stream, the longest encoder stall the probe's
-/// co-located host/viewer/native topology produces, so it only trips once a slot
-/// is already ~1 s behind, at which point dropping the tail and resyncing on a
-/// keyframe is the right call. So a one-second stall (a 60-frame burst) decodes
-/// whole instead of losing its tail: two consecutive 40 s runs at this cap
-/// decoded the screen 1164/1164 and 1146/1146 with zero skipped, zero frozen and
-/// four and one keyframe requests
-/// (`stageview-probe-after1080e.json` / `after1080f.json`, same directory).
+/// (`docs/perf/raw/track2a1-screen-codec-2026-11-28.txt`).
+///
+/// **This cap is now a backstop, not the rule.** The rule is
+/// [`STEP_DECODE_BUDGET`]: a step stops at 10 ms of video work, which is what
+/// keeps the media thread free to mix audio. The count is kept so a batch with an
+/// absurd number of units still ends; at 2.27 ms a frame the 10 ms deadline trips
+/// around four units, so nothing reaches 60 except on a host fast enough that the
+/// deadline never trips at all.
 const MAX_VIDEO_UNITS_PER_STEP: u32 = 60;
 
 /// The shortest gap between two keyframe requests this pipeline makes for one
 /// slot. The session throttles its own loss-driven requests at the same 300 ms;
 /// the pipeline must not ask a publisher faster than the session would, or a
-/// decoder that stays behind turns every trimmed step into a PLI.
+/// decoder that stays behind turns every dropped (queue-overflow) unit into a PLI.
 const RESYNC_INTERVAL: Duration = Duration::from_millis(300);
 
-/// One slot's per-step video budget. Reset at the top of every `step`, so the
-/// cap bounds work per step rather than per stream lifetime.
-#[derive(Clone, Copy, Debug, Default)]
+/// How long one [`Pipeline::step`] may spend decoding video before it stops and
+/// queues the rest of the batch. The media thread is also the audio mixer and
+/// the socket reader (`crates/zoom-desktop/src/media.rs`), so a step that blocks
+/// for hundreds of milliseconds starves the speaker ring — the `device_ms 60 /
+/// xruns=10` signature beside the 500-1000 ms video freezes in Step 6. Ten
+/// milliseconds is under one 60 Hz present period: a step that overruns it would
+/// miss the very frame it decoded. Bounded here, the loop stays responsive and
+/// the next step drains the queue **in order**, so the chain the budget deferred
+/// is still intact — a unit is only dropped (and the chain broken) when the queue
+/// itself overflows ([`MAX_VIDEO_BACKLOG`]), which is the genuine "behind" case.
+const STEP_DECODE_BUDGET: Duration = Duration::from_millis(10);
+
+/// How many units one slot may queue behind the wall budget. A burst the budget
+/// cannot finish in a step is drained over the next few instead of dropped, so
+/// the picture a slow host could not decode this step still arrives — just later
+/// — and the chain the queue preserves costs no keyframe. The bound is
+/// [`MAX_VIDEO_UNITS_PER_STEP`], i.e. one second of a 60 fps stream and **two
+/// seconds at the 30 fps this share actually runs** (`docs/architecture.md`); that
+/// two-second figure is the worst-case queue latency, and only there — past it the
+/// slot is genuinely behind and the queue is flushed and resynced rather than
+/// grown, so latency cannot build without bound.
+const MAX_VIDEO_BACKLOG: usize = MAX_VIDEO_UNITS_PER_STEP as usize;
+
+/// One slot's per-step video budget: this slot's count cap and the step-wide wall
+/// deadline. Reset at the top of every `step`, so both bound work per step rather
+/// than per stream lifetime.
+///
+/// The deadline is the load-shedding rule and is shared by every slot of the step
+/// (one `Instant` computed once, so N slots do not each get 10 ms); the count cap
+/// is per slot and stays as a backstop for a pathological burst. The **first unit**
+/// of each slot's step is always admitted, so a host slower than the budget still
+/// advances instead of starving — the lesson of the one-unit budget that decoded
+/// 10.6 fps of 1061 units. The exception is keyed on the first unit, not on the
+/// first decoded picture: a slot whose chain is broken (after a wire gap, or while
+/// the decoder is still returning `None`) produces no picture, and keying it on
+/// pictures would let a whole 60-unit burst reach the decoder on the thread that
+/// must mix audio.
+///
+/// There is no `Default`: a budget always carries a concrete deadline, and `step`
+/// arms every slot at the top of each step. A step that forgot to re-arm would hit
+/// the count cap after one step of units — loud (the tile stops and the resync
+/// asks for a keyframe), never a silent decode of a whole backlog. That is the
+/// intended failure direction: a missed arming must not disable the bound.
+#[derive(Clone, Copy, Debug)]
 struct StepBudget {
     seen: u32,
+    deadline: Instant,
 }
 
 impl StepBudget {
-    fn reset(&mut self) {
-        self.seen = 0;
+    /// A budget already expired at `deadline`: `Pipeline::new` arms each slot
+    /// this way, so the first step decodes at most one unit per slot until
+    /// [`reset`](Self::reset) arms the real one.
+    fn new(deadline: Instant) -> Self {
+        Self { seen: 0, deadline }
     }
 
-    /// Count a unit and say whether it fits. `false` means drop it and resync on
-    /// a keyframe.
-    fn admit(&mut self) -> bool {
-        self.seen += 1;
-        self.seen <= MAX_VIDEO_UNITS_PER_STEP
+    fn reset(&mut self, deadline: Instant) {
+        self.seen = 0;
+        self.deadline = deadline;
     }
+
+    /// Count a unit and say whether it fits. `false` means the unit is queued for
+    /// a later step (or, if the slot's queue is already full, dropped and
+    /// resynced on a keyframe).
+    fn admit(&mut self, now: Instant) -> bool {
+        self.seen += 1;
+        if self.seen > MAX_VIDEO_UNITS_PER_STEP {
+            return false;
+        }
+        let over_time = self.seen > 1 && now >= self.deadline;
+        !over_time
+    }
+}
+
+/// Queue a unit the wall budget refused. `Err(unit)` hands the unit back when
+/// the queue is already full: the caller then flushes, drops and resyncs. `Ok`
+/// means it was queued. `at_front` keeps a drained unit ahead of the ones that
+/// were already waiting, so a slot's chain stays in order across a deferral.
+///
+/// Pure over the queue, so the bound and the ordering are pinned by a test
+/// without a decoder or a live session.
+fn queue_refused(backlog: &mut VecDeque<Media>, m: Media, at_front: bool) -> Result<(), Media> {
+    if backlog.len() >= MAX_VIDEO_BACKLOG {
+        return Err(m);
+    }
+    if at_front {
+        backlog.push_front(m);
+    } else {
+        backlog.push_back(m);
+    }
+    Ok(())
 }
 
 /// The slots with a pending resync whose throttle window has expired, each
@@ -391,7 +463,16 @@ pub struct Pipeline {
     recorder: Option<Recorder>,
     /// Per-slot video budget for the current [`step`](Self::step).
     video_seen: Vec<StepBudget>,
-    /// Slots whose chain a trimmed backlog broke and that still need a fresh
+    /// How long one step may spend decoding video, shared by every slot. The
+    /// product default is [`STEP_DECODE_BUDGET`]; [`with_step_budget`](Self::with_step_budget)
+    /// swaps it for a measurement run (or for a test that wants the deferral to
+    /// fire on a host whose decoder is faster than the budget).
+    step_budget: Duration,
+    /// Per-slot video units the wall budget deferred this step, kept in order so
+    /// the chain survives into the next step. Bounded by [`MAX_VIDEO_BACKLOG`];
+    /// past that the slot is genuinely behind and is flushed and resynced.
+    video_backlog: Vec<VecDeque<Media>>,
+    /// Slots whose chain a flushed backlog broke and that still need a fresh
     /// keyframe. A persistent flag rather than a per-step list: the request is
     /// throttled, so a step that lands inside the throttle window must not
     /// forget the need — the decoder would stay broken with nothing asking.
@@ -440,7 +521,9 @@ impl Pipeline {
             pull_buf: vec![0.0; block_frames],
             jitter_cfg: JitterConfig::lan(),
             recorder: None,
-            video_seen: vec![StepBudget::default(); n],
+            video_seen: vec![StepBudget::new(now); n],
+            step_budget: STEP_DECODE_BUDGET,
+            video_backlog: (0..n).map(|_| VecDeque::new()).collect(),
             resync_wanted: vec![false; n],
             resync_due: vec![None; n],
             connected: false,
@@ -452,6 +535,16 @@ impl Pipeline {
     /// be called before the pipeline steps; the sweep applies its policy here.
     pub fn with_jitter(mut self, cfg: JitterConfig) -> Self {
         self.jitter_cfg = cfg;
+        self
+    }
+
+    /// Measurement override for the per-step video budget: how long one
+    /// [`step`](Self::step) may spend decoding before it defers the rest. The
+    /// product default is [`STEP_DECODE_BUDGET`]; a measurement run, or a test
+    /// that wants the deferral to fire on a host whose decoder is faster than the
+    /// budget, sets it explicitly.
+    pub fn with_step_budget(mut self, budget: Duration) -> Self {
+        self.step_budget = budget;
         self
     }
 
@@ -537,9 +630,27 @@ impl Pipeline {
     pub fn step(&mut self, wait: Duration) -> Step {
         let pump = self.subscriber.pump(wait);
         let mut frames = Vec::new();
-        // A fresh step: every slot may hand the decoder up to the budget again.
+        // A fresh step: every slot may hand the decoder up to the budget again, and
+        // all slots share one deadline. The deadline is measured from here, after
+        // the socket read, so packet parsing cannot eat the decode budget and a
+        // step that finds nothing to decode still returns at once.
+        let deadline = Instant::now() + self.step_budget;
         for b in &mut self.video_seen {
-            b.reset();
+            b.reset(deadline);
+        }
+        // Drain what an earlier step deferred first, in order. These units are
+        // contiguous with the last picture decoded, so decoding them keeps the
+        // chain the budget deferred rather than broke; draining before this
+        // step's arrivals preserves per-slot order (older queued units first).
+        for slot in 0..self.video_backlog.len() {
+            while let Some(m) = self.video_backlog[slot].pop_front() {
+                if self.video_unit(m, true, &mut frames) {
+                    continue;
+                }
+                // The budget is spent again: `video_unit` put the unit back at
+                // the front, so this slot waits for the next step.
+                break;
+            }
         }
         for event in pump.events {
             match event {
@@ -548,12 +659,12 @@ impl Pipeline {
                 Event::Media(m) => self.on_media(m, &mut frames),
             }
         }
-        // A slot whose chain broke — a trimmed backlog, or a unit that decoded
-        // to no picture — is asked for one IDR so the decoder resumes on a
-        // frame it still has, but no faster than the session's own loss
-        // throttle: a decoder that stays behind must not turn each step into a
-        // PLI. The flag stays set until a keyframe is actually decoded, so a
-        // throttled step does not forget the need.
+        // A slot whose chain broke — a policy drop, a unit that decoded to no
+        // picture, or a queue that overflowed — is asked for one IDR so the
+        // decoder resumes on a frame it still has, but no faster than the
+        // session's own loss throttle: a decoder that stays behind must not turn
+        // each step into a PLI. The flag stays set until a keyframe is actually
+        // decoded, so a throttled step does not forget the need.
         for slot in due_resyncs(&self.resync_wanted, &mut self.resync_due, Instant::now()) {
             let _ = self.subscriber.request_keyframe(slot);
         }
@@ -738,8 +849,6 @@ impl Pipeline {
     /// One access unit: apply the policy, decode if allowed, and account for it.
     fn on_media(&mut self, m: Media, frames: &mut Vec<(usize, Arc<YuvFrame>)>) {
         let slot = m.slot;
-        let priority = self.priorities[slot];
-        let action = self.policy.action(priority);
         self.counters[slot].offered += 1;
 
         if !m.contiguous {
@@ -747,52 +856,89 @@ impl Pipeline {
         }
 
         if m.kind == Kind::Video {
-            // Offered, whether or not the governor lets it through. A tile whose
-            // video is dropped is exactly the tile that can end the step frozen,
-            // so this counts offer-before-decision, not decode-after.
+            // Offered, whether or not the governor lets it through and whether
+            // or not the wall budget defers it. A tile whose video is dropped is
+            // exactly the tile that can end the step frozen, so this counts
+            // offer-before-decision, not decode-after.
             self.counters[slot].offered_tick += 1;
-            // Backlog first: the budget for this step is the first
-            // `MAX_VIDEO_UNITS_PER_STEP` units in the batch, which are contiguous
-            // with the last picture decoded. Anything behind those is latency,
-            // not picture, and decoding it would leave the next step further
-            // behind still. Drop it and ask for a keyframe.
-            if !self.video_seen[slot].admit() {
-                self.counters[slot].skipped += 1;
-                // The unit is dropped here, before the policy sees it, so the
-                // chain the policy is tracking no longer reaches the decoder:
-                // mark it broken so the policy refuses the next non-keyframe
-                // rather than handing it a reference the drop took away.
-                self.states[slot].break_chain();
-                self.resync_wanted[slot] = true;
-                return;
-            }
-            // The decision carries per-stream GOP/chain state: `Throttle` drops
-            // whole GOPs and `Skip` drops everything, either of which leaves the
-            // decoder to resume on a keyframe rather than on a unit whose
-            // reference went with it.
-            if !action.decode(m.keyframe, &mut self.states[slot]) {
-                self.counters[slot].skipped += 1;
-                if m.keyframe {
-                    // A refused keyframe is a refused GOP: `Throttle` drops whole
-                    // GOPs and `Skip` drops everything, so this is the point at
-                    // which the governor's decision became a missing picture
-                    // rather than a smaller one.
-                    self.counters[slot].skipped_gops += 1;
-                }
-                return;
-            }
-            let before = frames.len();
-            self.decode_video(slot, &m, frames);
-            if frames.len() > before {
-                self.counters[slot].pictures += 1;
-                self.counters[slot].decoded_tick += 1;
-            }
+            self.video_unit(m, false, frames);
         } else {
-            // Audio is never skipped: it is a few percent of the load and a
-            // dropped word is worse than a dropped frame. The policy's pressure
-            // is about video; the mixer's own bounds cover the audio path.
+            // Audio is never deferred or skipped: it is a few percent of the
+            // load and a dropped word is worse than a dropped frame. The
+            // policy's pressure is about video; the mixer's own bounds cover the
+            // audio path.
             self.decode_audio(slot, &m);
         }
+    }
+
+    /// Apply the per-step wall budget and the governor to one video unit.
+    ///
+    /// A unit the budget cannot fit is queued — at the front when it is the head
+    /// of the slot's backlog being drained this step (`at_front`), at the back
+    /// when it is a fresh arrival — so the slot's chain stays contiguous into the
+    /// next step and the picture still arrives, just later. Only a queue that is
+    /// already full is a genuine drop: the slot is more than [`MAX_VIDEO_BACKLOG`]
+    /// behind, so its queue and this unit are discarded and one keyframe is
+    /// asked for through the existing throttle.
+    ///
+    /// Returns true when the unit was consumed (decoded or dropped), false when
+    /// it was queued for a later step.
+    fn video_unit(
+        &mut self,
+        m: Media,
+        at_front: bool,
+        frames: &mut Vec<(usize, Arc<YuvFrame>)>,
+    ) -> bool {
+        let slot = m.slot;
+        if !self.video_seen[slot].admit(Instant::now()) {
+            let Err(m) = queue_refused(&mut self.video_backlog[slot], m, at_front) else {
+                return false;
+            };
+            // More than the queue can hold: the slot cannot catch up. Drop the
+            // whole queue and this unit, break the chain the drop tore, and ask
+            // for a keyframe — the same recovery a trimmed backlog used to need.
+            // Every dropped unit is counted, not just the one that overflowed:
+            // they were offered and will never become pictures, so leaving them
+            // out would make the skip total undercount a flush by the whole
+            // queue depth.
+            self.counters[slot].skipped += 1;
+            if m.keyframe {
+                self.counters[slot].skipped_gops += 1;
+            }
+            for queued in self.video_backlog[slot].drain(..) {
+                self.counters[slot].skipped += 1;
+                if queued.keyframe {
+                    self.counters[slot].skipped_gops += 1;
+                }
+            }
+            self.states[slot].break_chain();
+            self.resync_wanted[slot] = true;
+            return true;
+        }
+        // The decision carries per-stream GOP/chain state: `Throttle` drops
+        // whole GOPs and `Skip` drops everything, either of which leaves the
+        // decoder to resume on a keyframe rather than on a unit whose
+        // reference went with it.
+        let priority = self.priorities[slot];
+        let action = self.policy.action(priority);
+        if !action.decode(m.keyframe, &mut self.states[slot]) {
+            self.counters[slot].skipped += 1;
+            if m.keyframe {
+                // A refused keyframe is a refused GOP: `Throttle` drops whole
+                // GOPs and `Skip` drops everything, so this is the point at
+                // which the governor's decision became a missing picture
+                // rather than a smaller one.
+                self.counters[slot].skipped_gops += 1;
+            }
+            return true;
+        }
+        let before = frames.len();
+        self.decode_video(slot, &m, frames);
+        if frames.len() > before {
+            self.counters[slot].pictures += 1;
+            self.counters[slot].decoded_tick += 1;
+        }
+        true
     }
 
     fn decode_video(&mut self, slot: usize, m: &Media, frames: &mut Vec<(usize, Arc<YuvFrame>)>) {
@@ -816,7 +962,7 @@ impl Pipeline {
             frames.push((slot, Arc::new(frame)));
             if m.keyframe {
                 // A fresh IDR re-anchors the chain: nothing left to resync, and
-                // the next trim may ask at once rather than waiting out a
+                // the next flush may ask at once rather than waiting out a
                 // throttle window that belonged to the old break.
                 self.resync_wanted[slot] = false;
                 self.resync_due[slot] = None;
@@ -824,7 +970,7 @@ impl Pipeline {
         } else if !m.data.is_empty() {
             // A unit that decoded to no picture means this decoder lost its
             // reference. Ask for a keyframe, but through the same resync
-            // throttle a trimmed backlog uses (`step` makes the request): a
+            // throttle a flushed backlog uses (`step` makes the request): a
             // decoder that stays behind must not turn every step into a PLI.
             self.resync_wanted[slot] = true;
         }
@@ -1080,32 +1226,92 @@ mod tests {
     }
 
     #[test]
-    fn a_backlogged_slot_decodes_one_budget_a_step_and_drops_the_rest() {
+    fn a_backlogged_slot_admits_one_budget_a_step_and_the_cap_is_a_backstop() {
         // The live "share is laggy" shape: many access units arrive in one step
         // because the decoder fell behind. One budget's worth fits the step —
         // the burst a 1080p screen leaves behind while a step is spent on a
-        // 1080p decode and its plane copy — so they are decoded; the rest are
-        // backlog, dropped and resynced on a keyframe.
+        // 1080p decode and its plane copy — and the rest are deferred to the
+        // next step (see `MAX_VIDEO_BACKLOG`), not silently dropped. Past the
+        // count cap the budget refuses too; that is the pathological backstop.
         // The bound is a policy, not a formula: pin the value so a regression
         // back to the two-unit cap (or to zero) turns this test red instead of
         // silently passing the loop.
         assert_eq!(
             MAX_VIDEO_UNITS_PER_STEP, 60,
-            "one second of a 60 fps stream (see the doc comment's receipts)"
+            "the count cap is a backstop; the wall budget is the rule"
         );
         let max = MAX_VIDEO_UNITS_PER_STEP;
-        let mut budget = StepBudget::default();
-        budget.reset();
+        let base = Instant::now();
+        let deadline = base + Duration::from_secs(3_600);
+        let mut budget = StepBudget::new(deadline);
         for n in 1..=max {
-            assert!(budget.admit(), "unit {n} of a {max}-unit step must decode");
+            assert!(
+                budget.admit(base),
+                "unit {n} of a {max}-unit step must decode"
+            );
         }
         assert!(
-            !budget.admit(),
+            !budget.admit(base),
             "the unit past the budget is backlog, not picture"
         );
-        assert!(!budget.admit());
-        budget.reset();
-        assert!(budget.admit(), "a fresh step admits the next batch again");
+        assert!(!budget.admit(base));
+        budget.reset(deadline);
+        assert!(
+            budget.admit(base),
+            "a fresh step admits the next batch again"
+        );
+    }
+
+    #[test]
+    fn the_step_wall_budget_sheds_backlog_but_never_starves_a_slot() {
+        // The stall fix: a step must not spend more than `STEP_DECODE_BUDGET`
+        // decoding video, because the same thread mixes audio below it. Past the
+        // deadline the unit is queued for the next step (see `MAX_VIDEO_BACKLOG`);
+        // the first unit of a step is always admitted so a host slower than the
+        // budget still advances instead of starving.
+        let base = Instant::now();
+        let deadline = base + STEP_DECODE_BUDGET;
+        // Inside the deadline: admit.
+        let mut budget = StepBudget::new(deadline);
+        assert!(
+            budget.admit(base),
+            "a unit inside the wall budget must decode"
+        );
+        // At the deadline, past the first unit: refuse.
+        assert!(
+            !budget.admit(deadline),
+            "a unit at the deadline is backlog, not picture"
+        );
+        // Past the deadline with nothing admitted yet this step: admit one, so a
+        // host slower than the budget still advances instead of starving.
+        budget.reset(deadline);
+        assert!(
+            budget.admit(deadline + Duration::from_millis(1)),
+            "the first unit of a step is admitted even when the host is slow"
+        );
+        // ... and only that one: the unit after it waits for the next step.
+        assert!(
+            !budget.admit(deadline + Duration::from_millis(2)),
+            "after the first unit the deadline applies"
+        );
+        // The exception is keyed on the first *unit*, not the first decoded
+        // picture. A slot with a broken chain (a wire gap, or a decoder still one
+        // unit behind) produces no picture at all, and a picture-keyed exception
+        // would then hand a whole 60-unit burst to the decoder on the thread that
+        // mixes audio — the exact stall this budget exists to prevent.
+        budget.reset(deadline);
+        let mut admitted = 0;
+        for i in 0..MAX_VIDEO_UNITS_PER_STEP {
+            if budget.admit(deadline + Duration::from_millis(u64::from(i))) {
+                admitted += 1;
+            }
+        }
+        assert_eq!(
+            admitted, 1,
+            "a slot that never produces a picture must still stop at one unit per step"
+        );
+        // Pinned so a regression to a zero budget (or none at all) is red.
+        assert_eq!(STEP_DECODE_BUDGET, Duration::from_millis(10));
     }
 
     #[test]
@@ -1137,10 +1343,11 @@ mod tests {
     }
 
     #[test]
-    fn a_trimmed_backlog_breaks_the_chain_so_only_a_keyframe_resumes_it() {
-        // The unit dropped for budget was never handed to the policy, so the
-        // policy must not keep decoding P-frames against a reference it no
-        // longer has. `break_chain` is where the pipeline says so.
+    fn a_broken_chain_resumes_only_on_a_keyframe() {
+        // A unit the pipeline drops — a queue overflow, or a decode that lost
+        // its reference — leaves the policy with a chain it can no longer
+        // continue. `break_chain` is where the pipeline says so, and only a
+        // keyframe resumes it.
         let mut state = DecodeState::default();
         // A keyframe starts the chain, then a P-frame is kept.
         assert!(DecodeAction::Full.decode(true, &mut state));
@@ -1169,6 +1376,109 @@ mod tests {
         assert_eq!(p.action(Priority::Focused), DecodeAction::Skip);
         // ...which is the whole squeeze the policy can apply.
         assert_eq!(p.action(Priority::Hidden), DecodeAction::Skip);
+    }
+
+    #[test]
+    fn the_step_budget_starts_each_step_fresh_so_a_slow_host_still_advances() {
+        // `step` resets every slot's budget at the top of each step, which is
+        // what makes the first unit of every step admissible even when the host
+        // is slower than `STEP_DECODE_BUDGET`. The count is kept inside
+        // `StepBudget` and `admit` takes no caller-supplied number, so a stale or
+        // cumulative count cannot be passed in silently; the count cap is what
+        // makes a missed `reset` loud rather than silent. The deadline is in the
+        // past throughout — the slow-host shape.
+        let base = Instant::now();
+        let deadline = base + STEP_DECODE_BUDGET;
+        let now = deadline + Duration::from_millis(50);
+
+        // A missed `reset` is loud: `seen` keeps growing, so after one step's
+        // worth of units the slot refuses everything — the tile freezes and the
+        // resync asks for a keyframe (which `step` reports), rather than the
+        // budget quietly decoding an unbounded backlog.
+        let mut unarmed = StepBudget::new(now);
+        let mut admitted = 0;
+        for _ in 0..=MAX_VIDEO_UNITS_PER_STEP {
+            if unarmed.admit(now) {
+                admitted += 1;
+            }
+        }
+        assert_eq!(
+            admitted, 1,
+            "an unarmed budget admits one unit and then stops, never a whole backlog"
+        );
+
+        let mut budget = StepBudget::new(now);
+        for step in 0..3 {
+            budget.reset(deadline);
+            assert!(
+                budget.admit(now),
+                "step {step}: the first unit of a step must be admitted on a slow host"
+            );
+            // A second unit, past the deadline, waits for the next step.
+            assert!(
+                !budget.admit(now),
+                "step {step}: past the deadline a trailing unit waits for the next step"
+            );
+        }
+        assert_eq!(
+            budget.seen, 2,
+            "the count is per step, not cumulative: the reset is what refreshes it"
+        );
+    }
+
+    fn test_unit(seq: u64) -> Media {
+        Media {
+            slot: 0,
+            kind: Kind::Video,
+            rid: None,
+            keyframe: false,
+            contiguous: true,
+            seq,
+            time: Duration::from_millis(seq * 33).into(),
+            network_time: Instant::now(),
+            data: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_refused_unit_queues_in_order_and_only_a_full_queue_overflows() {
+        // The wall budget defers to a bounded, ordered queue: a unit refused this
+        // step is decoded next step, in the order it arrived, so the chain
+        // survives. Only a queue past its bound is a genuine drop.
+        let mut q: VecDeque<Media> = VecDeque::new();
+        assert!(queue_refused(&mut q, test_unit(1), false).is_ok());
+        assert!(queue_refused(&mut q, test_unit(2), false).is_ok());
+        assert!(queue_refused(&mut q, test_unit(3), false).is_ok());
+        let seqs: Vec<u64> = q.iter().map(|m| m.seq).collect();
+        assert_eq!(seqs, vec![1, 2, 3], "fresh arrivals queue at the back");
+        // A drained head that is refused again goes back to the FRONT, so the
+        // slot's order survives the deferral.
+        let head = q.pop_front().expect("head");
+        assert_eq!(head.seq, 1);
+        assert!(queue_refused(&mut q, head, true).is_ok());
+        let seqs: Vec<u64> = q.iter().map(|m| m.seq).collect();
+        assert_eq!(seqs, vec![1, 2, 3], "a re-deferred head stays at the front");
+        // The bound: 60 units — one second of a 60 fps stream, two at the 30 fps this
+        // share runs. The unit past it is handed back for the caller to flush and
+        // resync — it does not grow the queue and is not silently dropped here.
+        while q.len() < MAX_VIDEO_BACKLOG {
+            let n = q.back().map(|m| m.seq).unwrap_or(0) + 1;
+            assert!(queue_refused(&mut q, test_unit(n), false).is_ok());
+        }
+        assert_eq!(q.len(), MAX_VIDEO_BACKLOG);
+        assert!(
+            queue_refused(&mut q, test_unit(9_999), false).is_err(),
+            "a unit past the bound must be handed back, not queued"
+        );
+        assert_eq!(
+            q.len(),
+            MAX_VIDEO_BACKLOG,
+            "an overflow must not mutate the queue"
+        );
+        assert_eq!(
+            MAX_VIDEO_BACKLOG, 60,
+            "the queue bound is 60 units: one second of 60 fps, two of the 30 fps share"
+        );
     }
 
     /// What a bursty run measured. Shared by the reading-length run and the

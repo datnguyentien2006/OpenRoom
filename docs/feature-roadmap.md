@@ -135,8 +135,8 @@ routing of a `Screen`-tagged m-line, and an RTP gate that admits only the
 presenter's screen), with a measured crisp-text receipt —
 [`perf/raw/track2a1-screen-codec-2026-11-28.txt`](perf/raw/track2a1-screen-codec-2026-11-28.txt).
 The web client captures a display (`getDisplayMedia`, `contentHint: "text"`),
-sends it as a second encoded track tagged `Screen` on a 1080p60 default with a 12
-Mbit/s ceiling and a hysteretic automatic ladder (`1080p60 -> 1080p30 -> 720p30`,
+sends it as a second encoded track tagged `Screen` on a 1080p30 default with a 6
+Mbit/s ceiling and a hysteretic automatic ladder (`1080p30 -> 720p30 -> 720p15`,
 and back one rung at a time) on a weak path, and
 draws the Stage; the browser gate `web/e2e/screen.spec.ts` shares through a real
 `zoomd` and asserts the far side decodes it. The desktop client receives a shared screen and draws

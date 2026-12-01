@@ -74,22 +74,36 @@ fn h264_frame(seed: u64, target: usize, keyframe: bool) -> Vec<u8> {
 
 fn spawn_sfu() -> (MediaHandle, SocketAddr) {
     // Probe-bind for a free port, then hand it to the SFU.
-    let probe = UdpSocket::bind("127.0.0.1:0").expect("probe bind");
-    let addr = probe.local_addr().expect("probe addr");
-    drop(probe);
-    let handle = zoom_media::spawn(
-        addr,
-        addr.port(),
-        Config {
-            // The layer policy is not what this test is about: keep every route
-            // on the low layer, so "which rid arrived" is a fact and not a race
-            // against the ranker and its bandwidth estimator.
-            top_h: 0,
-            rank_period: Duration::from_secs(3600),
-            ..Config::default()
-        },
-    )
-    .expect("spawn the media thread");
+    //
+    // The SFU binds with `SO_REUSEADDR`, which on Windows lets a second socket
+    // bind a port that is already live and then silently split the datagrams
+    // between them — the tests would time out on "the publisher never connected"
+    // for no visible reason. The probe-drop-to-bind window is what makes that
+    // possible between two tests in this binary, so serialise it: no other
+    // `spawn_sfu` can be inside the window while this one is.
+    static SPAWN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _serialised = SPAWN
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let (addr, handle) = {
+        let probe = UdpSocket::bind("127.0.0.1:0").expect("probe bind");
+        let addr = probe.local_addr().expect("probe addr");
+        drop(probe);
+        let handle = zoom_media::spawn(
+            addr,
+            addr.port(),
+            Config {
+                // The layer policy is not what this test is about: keep every route
+                // on the low layer, so "which rid arrived" is a fact and not a race
+                // against the ranker and its bandwidth estimator.
+                top_h: 0,
+                rank_period: Duration::from_secs(3600),
+                ..Config::default()
+            },
+        )
+        .expect("spawn the media thread");
+        (addr, handle)
+    };
     (handle, addr)
 }
 
@@ -795,4 +809,102 @@ fn the_pipeline_turns_one_session_into_pictures_a_mix_and_a_policy_decision() {
         "a tile that decoded nothing was not counted as frozen"
     );
     assert_eq!(after.pressure, 4, "the policy did not reach full pressure");
+}
+
+#[test]
+fn the_step_budget_defers_a_queued_burst_without_dropping_it() {
+    let (handle, _addr) = spawn_sfu();
+    let signaller = Direct {
+        handle: handle.clone(),
+        label: "burst".to_string(),
+    };
+    let mut publisher = Publisher::connect(&handle, "camera");
+    let subscriber = Subscriber::connect(&["camera".to_string()], &signaller).expect("session up");
+    // A zero wall budget makes the deferral deterministic instead of dependent
+    // on this host's decode speed: each step admits exactly one unit (the
+    // first-unit exception) and defers the rest — the shape a host slower than
+    // the budget sees, without having to build one.
+    let mut pipeline = Pipeline::new(subscriber, 48_000, 1, 1.0)
+        .expect("pipeline")
+        .with_step_budget(Duration::ZERO);
+
+    let until = Instant::now() + Duration::from_secs(10);
+    let mut connected = false;
+    while Instant::now() < until && !(publisher.connected && connected) {
+        publisher.pump();
+        connected = pipeline.step(Duration::from_millis(2)).connected;
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(connected, "the pipeline never connected");
+
+    let source = SyntheticSource::new(96, 64, 30, 0x51ed);
+    let picture = source.frame_at(0);
+    // Generous windows: the SFU's forwarding pace on this host occasionally
+    // stalls for seconds at a time (the pre-existing `connect_both` flake), and
+    // the subject here is the budget, not the harness's timing.
+    let until = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < until && pipeline.stats().report.video_frames() == 0 {
+        publisher.send_picture(&picture);
+        publisher.pump();
+        let _ = pipeline.step(Duration::from_millis(2));
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(
+        pipeline.stats().report.video_frames() > 0,
+        "the first picture never decoded"
+    );
+
+    // Publish a burst without stepping, then let the SFU forward it, so the next
+    // step finds several access units already queued in one pump.
+    // The SFU forwards a publish cycle's units only as the publisher keeps
+    // pumping, so a fixed sleep is not enough under a loaded test run: pump for
+    // up to two seconds and let the socket queue the burst before the single
+    // step below reads it. Four units is all the assertion needs.
+    const BURST: usize = 4;
+    for _ in 0..BURST {
+        publisher.send_picture(&picture);
+        publisher.pump();
+    }
+    for _ in 0..200 {
+        publisher.pump();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let before = pipeline.stats();
+    let _ = pipeline.step(Duration::from_millis(2));
+    let after = pipeline.stats();
+    let offered = after.slots[0].offered - before.slots[0].offered;
+    let decoded = after.report.video_frames() - before.report.video_frames();
+    assert!(
+        offered >= 2,
+        "the burst did not queue up: {offered} unit(s) reached the pipeline (need one to decode and one to defer)"
+    );
+    assert_eq!(
+        decoded, 1,
+        "a step past its wall budget decodes exactly the first unit; it decoded {decoded} of {offered}"
+    );
+    assert_eq!(
+        after.slots[0].skipped, before.slots[0].skipped,
+        "a deferred unit was dropped instead of queued"
+    );
+
+    // Drain exactly what arrived in that step (`offered`), not the burst size:
+    // the count is the harness's truth, so a short arrival fails at the guard
+    // above instead of surfacing here as a bogus "never drained".
+    let target = before.slots[0].pictures + offered;
+    let until = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < until && pipeline.stats().slots[0].pictures < target {
+        let _ = pipeline.step(Duration::from_millis(2));
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let done = pipeline.stats();
+    assert!(
+        done.slots[0].pictures >= target,
+        "the deferred backlog never drained: {} of {target} pictures",
+        done.slots[0].pictures
+    );
+    assert_eq!(
+        done.slots[0].skipped, before.slots[0].skipped,
+        "draining the deferred backlog skipped a unit"
+    );
 }

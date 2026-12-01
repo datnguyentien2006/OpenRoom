@@ -81,7 +81,7 @@ export type TierSample = {
   framesPerSecond?: number | null;
 };
 /** The three rungs of the adaptive screen ladder, best first. */
-export type ScreenTierName = "1080p60" | "1080p30" | "720p30";
+export type ScreenTierName = "1080p30" | "720p30" | "720p15";
 /** The live tier the share holds and whether the adaptive poll is armed. */
 export type TierInfo = { tier: ScreenTierName; scale: number; running: boolean } | null;
 export type Zr = {

@@ -3,44 +3,49 @@
 // `RTCPeerConnection` — so the decision logic is unit-testable in Node
 // (`web/e2e/screen-tier.spec.ts`) without a browser or a server.
 //
-// The share defaults to the best rung — 1080p at 60 fps — and walks down a
+// The share defaults to the smooth rung — 1080p at 30 fps — and walks down a
 // single ladder when the sender's own transport says the path cannot carry it,
-// then walks back up when it can. There are three rungs, and the ladder degrades
-// in the order that costs the viewer least: first the frame rate (1080p60 ->
-// 1080p30, which keeps text sharp and motion smooth enough), then the
-// resolution (1080p30 -> 720p30). The policy is deliberately sticky
-// (downSamples/upSamples + cooldown) so a single bad second degrades the share
-// instead of flapping it.
+// then walks back up when it can. 30 fps on a 60 Hz panel is a clean 2:1 cadence
+// (33.3 ms per frame), so a frame lands on every second VSync with no pulldown
+// judder; 60 fps was dropped because it saturated the encoder and the receiver
+// for no gain in smoothness. The ladder degrades in the order that costs the
+// viewer least: first the resolution (1080p30 -> 720p30, which keeps a steady
+// 30 fps), then the frame rate as a last resort (720p30 -> 720p15) so a very weak
+// path stays connected and readable instead of collapsing to a tiny blurry tile.
+// The policy is deliberately sticky (downSamples/upSamples + cooldown) so a
+// single bad second degrades the share instead of flapping it.
 
-export type ScreenTier = "1080p60" | "1080p30" | "720p30";
+export type ScreenTier = "1080p30" | "720p30" | "720p15";
 
 /** The capture size each tier holds the source at. */
 export const TIER_SIZE: Record<ScreenTier, { width: number; height: number }> = {
-  "1080p60": { width: 1920, height: 1080 },
   "1080p30": { width: 1920, height: 1080 },
   "720p30": { width: 1280, height: 720 },
+  "720p15": { width: 1280, height: 720 },
 };
 
 /** The sender's frame-rate ceiling each tier asks of the encoder. */
 export const TIER_FPS: Record<ScreenTier, number> = {
-  "1080p60": 60,
   "1080p30": 30,
   "720p30": 30,
+  "720p15": 15,
 };
 
 /**
- * The sender's bitrate ceiling each tier asks of the encoder. Sized to the
- * measured encode of a crisp 1080p scrolling-text surface: ~12 Mbit/s carries
- * 1080p60, half that carries 1080p30, and a quarter carries 720p30.
+ * The sender's bitrate ceiling each tier asks of the encoder. Sized to a crisp
+ * 1080p30 scrolling-text surface: 6 Mbit/s carries 1080p30, 2.5 Mbit/s carries
+ * 720p30, and 1.2 Mbit/s carries the 720p15 floor. The top rung is half the old
+ * 60 fps ceiling (12 Mbit/s); the lower two are tuned below half (3 -> 2.5, 3 ->
+ * 1.2 Mbit/s) because they also drop the frame rate.
  */
 export const TIER_BITRATE: Record<ScreenTier, number> = {
-  "1080p60": 12_000_000,
   "1080p30": 6_000_000,
-  "720p30": 3_000_000,
+  "720p30": 2_500_000,
+  "720p15": 1_200_000,
 };
 
 /** The ladder, best rung first. */
-export const TIER_LADDER: readonly ScreenTier[] = ["1080p60", "1080p30", "720p30"];
+export const TIER_LADDER: readonly ScreenTier[] = ["1080p30", "720p30", "720p15"];
 
 /**
  * One poll of the sender's transport. Every field is optional and nullable on
@@ -54,10 +59,17 @@ export type TierSample = {
 };
 
 export type TierPolicy = {
-  /** Below this send-side estimate a sample is a step-down vote. */
-  stepDownBelowBps: number;
-  /** At or above this estimate (with no quality limitation) a step-up vote. */
-  stepUpAboveBps: number;
+  /**
+   * Below this send-side estimate the current rung is a step-down vote. Keyed by
+   * rung, because each rung must be judged against what *it* needs: one absolute
+   * floor either demotes a lower rung that is already meeting its own rate or
+   * leaves it on a path it cannot fill. Absent at the floor, which has nowhere
+   * lower to go.
+   */
+  stepDownBelowBps: Partial<Record<ScreenTier, number>>;
+  /** At or above this estimate (with no quality limitation) a step-up vote from
+   * that rung. Absent at the top rung. */
+  stepUpAboveBps: Partial<Record<ScreenTier, number>>;
   /** Under "bandwidth" limitation, a frame rate below this is a step-down vote. */
   lowFps: number;
   /** Consecutive weak votes needed before stepping down one rung. */
@@ -69,12 +81,16 @@ export type TierPolicy = {
 };
 
 export const DEFAULT_TIER_POLICY: TierPolicy = {
-  // A 1080p60 share with the shipped `"text"` hint targets ~3.2 Mbit/s (Step 6
-  // A/B: ~55 fps), so an estimate under 4 Mbit/s is too close to the requirement
-  // to hold the top rung, and 8 Mbit/s is comfortably enough to climb back. The
-  // band between is neutral: neither vote.
-  stepDownBelowBps: 4_000_000,
-  stepUpAboveBps: 8_000_000,
+  // The 1080p30 sender's `targetBitrate` rose 2.59 -> 4.35 Mbit/s across the
+  // 58 s Step 6B window (the receipt's publisher table), so an estimate under 3
+  // Mbit/s is below what the top rung actually asks and is a step-down vote. At
+  // 720p30 the share asks 2.5 Mbit/s, so 1.8 Mbit/s is that rung's floor.
+  // Recovery is judged against the rung above: four healthy votes from 720p30
+  // need enough for the top rung, and a 5 Mbit/s recovery floor sits above the
+  // measured peak and below the 6 Mbit/s ceiling — a floor at the ceiling could
+  // never be met from 720p30, stranding the share one rung down for good.
+  stepDownBelowBps: { "1080p30": 3_000_000, "720p30": 1_800_000 },
+  stepUpAboveBps: { "720p30": 5_000_000, "720p15": 2_200_000 },
   lowFps: 24,
   downSamples: 3,
   upSamples: 4,
@@ -89,14 +105,16 @@ export const DEFAULT_TIER_POLICY: TierPolicy = {
  *    `qualityLimitationReason`, `framesPerSecond` is not null/undefined. A
  *    non-informative sample leaves the tier and BOTH streaks unchanged — absent
  *    stats are neither a vote nor a reset.
- *  - WEAK (a step-down vote): the send-side estimate is below `stepDownBelowBps`,
+ *  - WEAK (a step-down vote): the send-side estimate is below this rung's
+ *    `stepDownBelowBps`,
  *    or the encoder is bandwidth-limited and running below `lowFps`.
- *  - HEALTHY (a step-up vote): the estimate is at or above `stepUpAboveBps` and
+ *  - HEALTHY (a step-up vote): the estimate is at or above this rung's
+ *    `stepUpAboveBps` and
  *    the encoder reports no quality limitation.
  *  - Any other informative sample is neutral and resets BOTH streaks to 0.
  *  - A rung change is allowed only when its streak has reached its threshold AND
  *    `nowMs - lastChangeMs >= cooldownMs`. A step moves exactly one rung, so
- *    recovery is `720p30 -> 1080p30 -> 1080p60` and the ladder never jumps.
+ *    recovery is `720p15 -> 720p30 -> 1080p30` and the ladder never jumps.
  *
  * `lastChangeMs` seeded with the first observation's timestamp: before the first
  * change there is no change to cool down from, but the cooldown still measures
@@ -112,7 +130,7 @@ export class ScreenTierController {
   private upStreak = 0;
   private lastChangeMs: number | null = null;
 
-  constructor(policy: TierPolicy = DEFAULT_TIER_POLICY, start: ScreenTier = "1080p60") {
+  constructor(policy: TierPolicy = DEFAULT_TIER_POLICY, start: ScreenTier = "1080p30") {
     this.policy = policy;
     this.current = start;
   }
@@ -134,11 +152,13 @@ export class ScreenTierController {
     const reason = sample.qualityLimitationReason;
     const fps = sample.framesPerSecond;
 
+    const downBelow = this.policy.stepDownBelowBps[this.current];
+    const upAbove = this.policy.stepUpAboveBps[this.current];
     const weak =
-      (bitrate != null && bitrate < this.policy.stepDownBelowBps) ||
+      (bitrate != null && downBelow !== undefined && bitrate < downBelow) ||
       (reason === "bandwidth" && fps != null && fps < this.policy.lowFps);
     const healthy =
-      bitrate != null && bitrate >= this.policy.stepUpAboveBps && reason === "none";
+      bitrate != null && upAbove !== undefined && bitrate >= upAbove && reason === "none";
 
     if (weak) {
       this.downStreak += 1;
@@ -174,8 +194,8 @@ export class ScreenTierController {
 /**
  * The `scaleResolutionDownBy` that brings a `width`x`height` capture to `tier`:
  * the larger of the two axis ratios, never below 1 so a source already at or
- * below the tier keeps its own size. A 1920x1080 source is 1.0 at both 1080p
- * rungs and 1.5 at 720p; a 2560x1440 source is 1440/1080 at 1080p and 2.0 at
+ * below the tier keeps its own size. A 1920x1080 source is 1.0 at 1080p30 and
+ * 1.5 at the 720p rungs; a 2560x1440 source is 1440/1080 at 1080p30 and 2.0 at
  * 720p; a 960x540 source is 1.0 at every rung. Non-positive dimensions (an
  * unknown capture size) return 1, which leaves the source untouched.
  */

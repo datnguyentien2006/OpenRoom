@@ -137,8 +137,8 @@ pub struct Config {
     /// with no layer policy of its own, so `apply_policy` never clamps it; while
     /// one is being delivered, the cameras are held at the low layer and this
     /// is added to the subscriber's budget so the estimate is sized for what is
-    /// actually on the wire. The default reserves 12 Mbit/s, enough to afford a
-    /// crisp 1080p share at 60 fps.
+    /// actually on the wire. The default reserves 6 Mbit/s, enough to afford a
+    /// crisp 1080p share at a steady 30 fps.
     pub screen_bps: u64,
     /// Malformed access units one session may send inside
     /// `parse_error_window` before it is disconnected. 0 = unlimited (the
@@ -178,7 +178,7 @@ impl Default for Config {
             low_bps: 250_000,
             high_bps: 700_000,
             audio_bps: 32_000,
-            screen_bps: 12_000_000,
+            screen_bps: 6_000_000,
             // 120/min is two bad access units a second sustained: far above
             // any real encoder's error rate, far below what it takes to keep a
             // core busy parsing garbage.
@@ -3364,6 +3364,15 @@ mod tests {
             sub.routes[0].kf_requested_at.is_some(),
             "a bound, waiting route was never asked for a keyframe"
         );
+    }
+
+    #[test]
+    fn the_screen_budget_is_sized_for_a_steady_1080p30_share() {
+        // Step 6B dropped the share from 60 fps to 30 fps and halved the
+        // ceiling, so the reserved egress must follow: a budget sized for a
+        // 12 Mbit/s 60 fps stream would size the estimate for a stream the
+        // encoder no longer produces.
+        assert_eq!(super::Config::default().screen_bps, 6_000_000);
     }
 
     /// Cameras are ranked normally until the presenter's screen is actually
