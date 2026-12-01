@@ -10,6 +10,7 @@
 //! rewrite.
 
 pub mod sfu;
+mod trace;
 
 // The adapter-facing surface: everything zoomd/zoom-http need, without
 // importing str0m.
