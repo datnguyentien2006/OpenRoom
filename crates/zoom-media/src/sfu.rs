@@ -205,6 +205,17 @@ const SWEEP_PASSES: usize = 4;
 /// onto a rid the publisher is not emitting.
 const RID_LIVE: Duration = Duration::from_millis(1000);
 
+/// How long a screen keyframe request is held before the SFU asks again. A
+/// 1080p keyframe is a *huge* frame: the Step 6E A/B measured screen access
+/// units reaching 732 KB — 0.98 s at the 6 Mbit/s ceiling, but up to 1.16 s on
+/// the wire once pacing is counted — so the camera's 250 ms relay throttle and
+/// 300 ms retry both re-ask inside a large keyframe's own transmit time, and
+/// the publisher answers each with a fresh IDR that queues behind the last on
+/// its pacer: one requested keyframe becomes a start-up storm of stacked ones.
+/// The screen re-asks on a hold that covers the largest measured transmit time;
+/// the camera is a 320x180 layer of a few KB and keeps its fast cadence.
+const SCREEN_KF_HOLD: Duration = Duration::from_millis(1200);
+
 /// What one [`Sfu::sweep`] pass produced, before it is committed to the
 /// session's counters. Kept separate so `poll_all` can forward a pass and sweep
 /// again before returning.
@@ -1329,14 +1340,15 @@ impl Sfu {
     /// switch. A PLI can be lost, or reach the encoder before that rid is ready
     /// to produce one; because `waiting_kf` gates forwarding, an unanswered
     /// request is a permanent stall with the receiver still receiving nothing.
-    /// Retried at most every 300 ms per stream. A route waiting on its screen's
-    /// first keyframe is retried the same way, on the publisher's screen stream,
-    /// from its own cadence so a camera retry cannot suppress it — but only
-    /// while that publisher may actually forward screen. A gated publisher's
-    /// screen never leaves the SFU, so nothing can clear `screen_waiting_kf` and
-    /// an ungated retry would ask it for a keyframe every 300 ms forever, one
-    /// PLI per subscriber route. The flag stays set, so the first keyframe is
-    /// still demanded the moment the gate opens.
+    /// Retried at most every 300 ms per stream, except the screen, which holds
+    /// for `SCREEN_KF_HOLD` because one of its keyframes takes far longer to
+    /// reach the wire. A route waiting on its screen's first keyframe is retried
+    /// on the publisher's screen stream from its own cadence so a camera retry
+    /// cannot suppress it — but only while that publisher may actually forward
+    /// screen. A gated publisher's screen never leaves the SFU, so nothing can
+    /// clear `screen_waiting_kf` and an ungated retry would ask it for a
+    /// keyframe every hold forever, one PLI per subscriber route. The flag stays
+    /// set, so the first keyframe is still demanded the moment the gate opens.
     fn retry_keyframes(&mut self, now: Instant) {
         // Snapshot per-rid camera liveness before the mutable pass below (which
         // borrows `self.clients` mutably): the map lets the camera arm tell a rid
@@ -1436,7 +1448,7 @@ impl Sfu {
                 {
                     let due = match r.screen_kf_requested_at {
                         None => true,
-                        Some(t) => now.saturating_duration_since(t) >= Duration::from_millis(300),
+                        Some(t) => now.saturating_duration_since(t) >= SCREEN_KF_HOLD,
                     };
                     // Same rule as the camera arm: never mark the clock for a
                     // `pub_id` of 0, or the first screen PLI is swallowed and
@@ -1814,10 +1826,21 @@ impl Sfu {
                                         } else {
                                             &mut r.screen_last_pli_at
                                         };
+                                        // A camera keyframe is a few KB, so a
+                                        // 250 ms hold is a burst guard; a screen
+                                        // keyframe takes over a second to reach
+                                        // the wire, so re-relaying inside that
+                                        // window stacks IDRs on the pacer
+                                        // (`SCREEN_KF_HOLD`).
+                                        let hold = if is_camera {
+                                            Duration::from_millis(250)
+                                        } else {
+                                            SCREEN_KF_HOLD
+                                        };
                                         let recent = matches!(
                                             *last,
                                             Some(t) if now.saturating_duration_since(t)
-                                                < Duration::from_millis(250)
+                                                < hold
                                         );
                                         if !recent {
                                             let (kind, rid) = if is_camera {
@@ -1830,7 +1853,7 @@ impl Sfu {
                                             // unbound route is the `0` sentinel,
                                             // and `forward_all` drops its relay,
                                             // so marking the clock here would
-                                            // swallow a real PLI for 250 ms
+                                            // swallow a real PLI for the hold
                                             // without ever asking anyone.
                                             if r.pub_id != 0 {
                                                 *last = Some(now);
@@ -3391,6 +3414,62 @@ mod tests {
         assert!(
             sub.routes[0].kf_requested_at.is_some(),
             "a bound, waiting route was never asked for a keyframe"
+        );
+    }
+
+    /// A screen keyframe is an order of magnitude larger than a camera's, so the
+    /// screen's re-ask cadence must wait for one to fit on the wire. Step 6E
+    /// measured screen access units reaching 732 KB — 0.98 s at the 6 Mbit/s
+    /// ceiling, up to 1.16 s observed — so the camera's 300 ms re-ask turns a
+    /// large keyframe into a stacked storm, because the publisher answers each
+    /// request with a fresh IDR that queues behind the last on its pacer.
+    #[test]
+    fn a_screen_keyframe_is_not_re_asked_inside_one_keyframes_transmit() {
+        let mut sfu = new_sfu();
+        accept_pub(&mut sfu, "p1");
+        let kinds = [VideoKind::Camera, VideoKind::Screen];
+        sfu.accept_offer_kinds(
+            offer(2, 1, Direction::RecvOnly),
+            Role::Sub,
+            "s".to_string(),
+            vec!["p1".to_string()],
+            &kinds,
+        )
+        .expect("screen-shape subscriber accepted");
+        sfu.refresh_pub_ids();
+        // The presenter may forward screen RTP; the route still waits on its
+        // first screen keyframe, which is the default (`Route::new`).
+        sfu.set_screen_allowed("p1", true);
+
+        let asked = |sfu: &Sfu| {
+            sfu.clients
+                .iter()
+                .find(|c| c.label == "s")
+                .expect("sub")
+                .routes[0]
+                .screen_kf_requested_at
+        };
+
+        // The first ask is due immediately, so a late joiner is not delayed.
+        let t0 = Instant::now() + Duration::from_millis(10);
+        sfu.retry_keyframes(t0);
+        assert_eq!(asked(&sfu), Some(t0), "the first screen ask was not made");
+
+        // A camera would have re-asked by now (300 ms); the screen must not.
+        sfu.retry_keyframes(t0 + Duration::from_millis(300));
+        assert_eq!(
+            asked(&sfu),
+            Some(t0),
+            "a second screen keyframe was asked for before the first could reach the wire"
+        );
+
+        // Past the largest keyframe's transmit time, the retry is spent again.
+        let t1 = t0 + SCREEN_KF_HOLD;
+        sfu.retry_keyframes(t1);
+        assert_eq!(
+            asked(&sfu),
+            Some(t1),
+            "the screen keyframe was never re-asked after the hold"
         );
     }
 

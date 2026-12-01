@@ -563,7 +563,7 @@ async fn a_gated_screen_is_never_asked_for_a_keyframe() {
     // The default gate: nobody may forward screen, so no screen frame is ever
     // forwarded and the subscriber's screen route stays "waiting for its first
     // keyframe" for as long as the call lasts. The retry must not fire in that
-    // state — an ungated retry would PLI the publisher every 300 ms forever.
+    // state - an ungated retry would PLI the publisher every 1.2 s forever.
     let mut peers = vec![
         Peer::connect(&handle, "p1", Role::Pub, vec![], true).await,
         Peer::connect(&handle, "s1", Role::Sub, vec!["p1".into()], true).await,
@@ -579,8 +579,8 @@ async fn a_gated_screen_is_never_asked_for_a_keyframe() {
     );
     let after_warmup = peers[0].screen_kf_requests_in;
 
-    // A second window longer than the 300 ms retry cadence: a retry that never
-    // checks the gate fires several times here.
+    // A second window longer than the SCREEN_KF_HOLD (1.2 s) retry cadence: a
+    // retry that never checks the gate fires here.
     pump_sending(&mut peers, 0, Duration::from_millis(1500), started);
 
     assert_eq!(
@@ -1059,6 +1059,69 @@ async fn a_subscriber_pli_on_the_screen_mid_is_relayed() {
         "the subscriber's screen keyframe request was not relayed \
          (relayed {before} -> {})",
         after.keyframe_relayed
+    );
+}
+
+/// A screen keyframe takes far longer to reach the wire than a camera's, so the
+/// SFU holds a relayed screen PLI for `SCREEN_KF_HOLD`: a second subscriber PLI
+/// inside that hold must not become a second IDR stacked behind the first, and
+/// the next one after the hold must relay again. (The first relay is
+/// `a_subscriber_pli_on_the_screen_mid_is_relayed`.)
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_screen_pli_inside_the_hold_is_dropped() {
+    str0m::crypto::from_feature_flags().install_process_default();
+    let started = Instant::now();
+    let (handle, mut peers) = setup_authorized().await;
+
+    // Warm up so the route exists and the screen flows. No PLI has been sent,
+    // so `screen_last_pli_at` is still `None` and the first probe relays
+    // unconditionally.
+    pump_sending(&mut peers, 0, Duration::from_millis(800), started);
+    assert!(
+        peers[1].screen_frames_in > 0,
+        "the screen never flowed, so there is no screen route to key-frame"
+    );
+
+    let screen_mid = peers[1].screen_mids[0];
+    let pli = |peers: &mut [Peer]| {
+        let mut w = peers[1]
+            .rtc
+            .writer(screen_mid)
+            .expect("the subscriber has a writer on its screen mid");
+        w.request_keyframe(None, KeyframeRequestKind::Pli)
+            .expect("the PLI was sent");
+    };
+    // The stats snapshot refreshes every 500 ms, so each observation pumps past
+    // one refresh rather than reading a stale count.
+    let stats = || handle.stats().keyframe_relayed;
+
+    let r0 = stats();
+    pli(&mut peers);
+    pump_sending(&mut peers, 0, Duration::from_millis(600), started);
+    let r1 = stats();
+    assert!(
+        r1 > r0,
+        "the first screen PLI after the hold was not relayed ({r0} -> {r1})"
+    );
+
+    // Inside the 1.2 s hold: the relay is suppressed.
+    pli(&mut peers);
+    pump_sending(&mut peers, 0, Duration::from_millis(600), started);
+    let r2 = stats();
+    assert_eq!(
+        r2, r1,
+        "a second screen PLI inside SCREEN_KF_HOLD was relayed ({r1} -> {r2})"
+    );
+
+    // Past the hold: the relay is spent again. 1500 ms leaves a clear margin
+    // over the 1.2 s hold measured from the last relay.
+    pump_sending(&mut peers, 0, Duration::from_millis(1500), started);
+    pli(&mut peers);
+    pump_sending(&mut peers, 0, Duration::from_millis(600), started);
+    let r3 = stats();
+    assert!(
+        r3 > r2,
+        "a screen PLI after the hold was not relayed ({r2} -> {r3})"
     );
 }
 

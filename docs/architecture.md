@@ -420,3 +420,22 @@ relay forwards each to within a millisecond, and the subscriber's depacketizer
 hold (≤ 35 ms) and decode (≤ 62 ms) add none of their own — the publisher's own
 capture loop kept a 33–35 ms cadence inside a 1243 ms ingress gap, so the
 spacing is set before the first packet reaches the SFU.
+
+**Step 6E tested the publisher's allocation directly.** Eight 60 s arms changed only the
+sender's live parameters — camera `q`/`h` layers on and off, the screen ceiling 6 vs
+8 Mbit/s, `priority`/`networkPriority` high, `contentHint` text vs motion,
+`degradationPreference` maintain-resolution vs balanced
+(`.opencode/zr-cua-loop/step6e-publisher/`). None moved the corridor: every arm kept the
+screen on the D3D12 hardware encoder at 1920x1080/29–30 fps and ~2.6–3.1 Mbit/s with
+`qualityLimitationReason` `none`, and every arm still showed an ingress gap up to
+0.8–1.2 s; the camera's upper `h` layer encoded zero frames in every arm. What the trace
+shows instead is a keyframe-transmit effect. Screen access units on this content reach
+732 KB — 0.98 s at the 6 Mbit/s ceiling, up to 1.16 s on the wire once pacing is counted —
+and the largest keyframe is 732 KB. The SFU re-asked on the camera's 250 ms relay / 300 ms
+retry cadence; the 250 ms sampler caught two screen keyframes on consecutive samples in six
+of the eight arms, so Chromium answered a second ask with an IDR queued behind the first.
+`SCREEN_KF_HOLD` (1.2 s) now holds the screen's relay and retry for the largest measured
+keyframe's transmit time, while the camera keeps its 250/300 ms cadence because its
+keyframe is a few KB
+(`sfu::tests::a_screen_keyframe_is_not_re_asked_inside_one_keyframes_transmit`). The
+post-fix corridor window is not in this record.
