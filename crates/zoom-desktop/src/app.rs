@@ -498,7 +498,16 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
                 // Measure this tick's frame cost and, once per interval, step the
                 // render governor; then apply its decision to the tiles.
                 meeting.sample_render();
-                meeting.grid.tick();
+                // The grid's synthetic frames are only the picture before a
+                // subscriber layout arrives (or with no session at all). Once a
+                // layout exists the decoded frames are drawn instead, so ticking
+                // the grid regenerates 25 frames per tick for nothing. Measured
+                // on this host (`.opencode/zr-cua-loop/step6c-all3-smooth/diag.md`):
+                // the handler's own work drops from p50 0.66 ms to 0.10 ms a tick,
+                // 0.034 of a core — small, but it is work nothing draws.
+                if meeting.shows_grid_frames() {
+                    meeting.grid.tick();
+                }
                 render = Some((meeting.grid.render_pressure(), meeting.grid.render_load()));
             }
             if let (Some(probe), Some((level, load))) = (&app.probe, render) {
@@ -1321,6 +1330,57 @@ mod tests {
             stage_picture(Some(&meeting)),
             None,
             "a stopped share must pass None so the probe rebases"
+        );
+    }
+
+    #[test]
+    fn a_live_layout_stops_ticking_grid_frames_nothing_draws() {
+        // The synthetic grid is only the picture with no session, or before the
+        // subscriber layout arrives. Once a layout exists the meeting draws
+        // decoded frames and no synthetic frame reaches the screen, so the tick
+        // must not regenerate 25 of them. Reverting the `shows_grid_frames`
+        // guard on `Message::Tick` makes the last assertion fail while the first
+        // two keep passing.
+        let mut app = app_for_tests();
+        app.meeting = Some(meeting_for_tests());
+
+        // No session: the grid is the picture, so a tick generates.
+        let before = app.meeting.as_ref().expect("meeting").grid.generated();
+        let _ = update(&mut app, Message::Tick);
+        assert_eq!(
+            app.meeting.as_ref().expect("meeting").grid.generated(),
+            before + 1,
+            "with no session the synthetic grid must advance"
+        );
+
+        // A session whose layout has not arrived: still the grid's picture.
+        let mut live = live_for_tests();
+        live.frames = std::sync::Arc::new(std::sync::Mutex::new(vec![None; 2]));
+        app.meeting.as_mut().expect("meeting").live = Some(live);
+        let before = app.meeting.as_ref().expect("meeting").grid.generated();
+        let _ = update(&mut app, Message::Tick);
+        assert_eq!(
+            app.meeting.as_ref().expect("meeting").grid.generated(),
+            before + 1,
+            "a session without a layout still draws the grid"
+        );
+
+        // A layout with a publisher: the decoded frames are the picture.
+        app.meeting
+            .as_mut()
+            .expect("meeting")
+            .live
+            .as_mut()
+            .expect("live")
+            .layout
+            .publishers
+            .push("bob".to_string());
+        let before = app.meeting.as_ref().expect("meeting").grid.generated();
+        let _ = update(&mut app, Message::Tick);
+        assert_eq!(
+            app.meeting.as_ref().expect("meeting").grid.generated(),
+            before,
+            "a live layout must not regenerate frames nothing draws"
         );
     }
 
