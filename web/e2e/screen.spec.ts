@@ -110,21 +110,51 @@ test.describe.serial("screen share", () => {
       .poll(() => tileWidth(pair.alice, "tile-local-screen"), { timeout: 30_000 })
       .toBeGreaterThan(0);
 
-    // The publisher applied the live-share tuning, read back from the real
-    // sender: `getDisplayMedia` is stubbed, but the `contentHint` assignment and
-    // `tuneScreenSender` still run. The old defaults (`detail`, no fps cap)
-    // starved a 1080p share to ~2 fps; a regression to either is a red gate.
-    // `maintain-resolution` plus a 1280x720 cap: the native stage decoded full
-    // 1080p at 6.4 fps and 720p at 29.1 fps (`docs/perf/raw/
-    // step2-hd-screen-2026-11-30.txt`). This stub is 960x540, already below the
-    // cap, so `screenScale` must leave it at 1 - a blanket 1.5 would shrink it
-    // to 640x360 for no bitrate saving.
+    // The publisher applied the tier tuning, read back from the real sender:
+    // `getDisplayMedia` is stubbed, but the `contentHint` assignment and
+    // `tuneScreenSender` still run. The share now defaults to 1080p with a
+    // 6 Mbit/s ceiling and holds `maintain-resolution`, so the encoder keeps
+    // resolution and drops frames rather than blurring; it steps down to 720p
+    // automatically only when the sender's own transport says the path cannot
+    // carry it. The stub is 960x540, at or below 1080p, so `tierScale` at the
+    // 1080p default must leave it at 1 - a blanket 1.5 would shrink it to
+    // 640x360 for no bitrate saving.
     const send = await h.screenSend(pair.alice);
-    expect(send?.contentHint).toBe("motion");
+    expect(send?.contentHint).toBe("detail");
     expect(send?.degradationPreference).toBe("maintain-resolution");
     expect(send?.maxFramerate).toBe(30);
-    expect(send?.maxBitrate).toBe(3_000_000);
+    expect(send?.maxBitrate).toBe(6_000_000);
     expect(send?.scaleResolutionDownBy).toBe(1);
+
+    // The adaptive tier poll is wired to this sender, not merely unit-testable
+    // in isolation: it is armed once the share starts, a pause disarms it, and
+    // injected samples move the tier the live share holds and back. Deleting
+    // `startScreenTierLoop`/`stopScreenTierLoop` in `media.ts`, or the hook
+    // exports, fails here.
+    expect((await h.screenTier(pair.alice))?.running, "the poll is armed with the share").toBe(true);
+    await pair.alice.evaluate(() => window.__zr.screenTierPause());
+    expect((await h.screenTier(pair.alice))?.running, "pause disarms the poll").toBe(false);
+
+    // Three weak votes step down and four healthy votes step back up (the
+    // controller's own thresholds). Injected samples use the wall clock, so the
+    // 5 s cooldown is respected by polling until each transition lands. The stub
+    // is 960x540, so the scale stays 1 in both tiers; what this drives is the
+    // tier the live share holds, which is exactly the poll's output.
+    const weak: h.TierSample = { availableOutgoingBitrate: 2_000_000 };
+    await expect
+      .poll(() => h.screenTierSample(pair.alice, weak), { timeout: 20_000, intervals: [1_000] })
+      .toBe("720p");
+    const healthy: h.TierSample = {
+      availableOutgoingBitrate: 5_000_000,
+      qualityLimitationReason: "none",
+    };
+    await expect
+      .poll(() => h.screenTierSample(pair.alice, healthy), { timeout: 20_000, intervals: [1_000] })
+      .toBe("1080p");
+    expect((await h.screenTier(pair.alice))?.tier, "the share is back at 1080p").toBe("1080p");
+
+    await pair.alice.evaluate(() => window.__zr.screenTierResume());
+    expect((await h.screenTier(pair.alice))?.running, "resume re-arms the poll").toBe(true);
 
     // The server named the presenter to the other tab, and its Stage followed.
     await expect

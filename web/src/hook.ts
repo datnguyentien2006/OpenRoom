@@ -27,6 +27,20 @@ declare global {
       capture: () => { error: string | null; video: boolean; audio: boolean };
       /** The applied screen-share sender parameters (null when not sharing). */
       screenSend: () => ReturnType<typeof media.screenSendInfo>;
+      /** The adaptive screen tier and the scale it is currently applied at. */
+      screenTier: () => ReturnType<typeof media.screenTierInfo>;
+      /**
+       * Diagnostic: feed one synthetic tier sample to the live tier policy and
+       * return the resulting tier. Nothing here changes behaviour unless a
+       * sample is supplied.
+       */
+      screenTierSample: (sample: Parameters<typeof media.injectScreenSample>[0]) => ReturnType<
+        typeof media.injectScreenSample
+      >;
+      /** Diagnostic: stop the adaptive tier poll so injected samples are not raced. */
+      screenTierPause: () => void;
+      /** Diagnostic: restart the adaptive tier poll for the live share. */
+      screenTierResume: () => void;
       audioStats: () => Promise<{
         outbound: Array<{ packetsSent: number; bytesSent: number; audioLevel: number | null }>;
         inbound: Array<{
@@ -162,6 +176,14 @@ export function installHook(): void {
     }),
 
     screenSend: () => media.screenSendInfo(),
+
+    screenTier: () => media.screenTierInfo(),
+
+    screenTierSample: (sample) => media.injectScreenSample(sample),
+
+    screenTierPause: () => media.pauseScreenTierLoop(),
+
+    screenTierResume: () => media.resumeScreenTierLoop(),
 
     audioStats: async () => {
       const pub = await media.publisherConnection()?.getStats();

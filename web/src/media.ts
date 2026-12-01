@@ -6,6 +6,7 @@
 // the local stream are module state, torn down together.
 
 import { offer, type VideoKind } from "./api";
+import { ScreenTierController, tierScale, type ScreenTier, type TierSample } from "./screen-tier";
 
 export type Remote = { participant_id: string; name: string };
 
@@ -42,6 +43,17 @@ let localStream: MediaStream | null = null;
 let screenStream: MediaStream | null = null;
 let pubpc: RTCPeerConnection | null = null;
 let screenSender: RTCRtpSender | null = null;
+/** The live share's tier, moved by `startScreenTierLoop`; reset on release. */
+let screenTierController = new ScreenTierController();
+/** The adaptive poll's interval id, or null when no share is sampling. */
+let screenTierTimer: number | null = null;
+/**
+ * Bumped on every start/stop. A poll that is still awaiting `getStats()` when
+ * the publisher is rebuilt must not act on the loop that replaced it: it checks
+ * this token before observing and before stopping, so a late rejection cannot
+ * kill the new share's poll or move the controller behind the new sender's back.
+ */
+let screenTierGeneration = 0;
 let subpc: RTCPeerConnection | null = null;
 let captureError: string | null = null;
 let subKey = "";
@@ -107,8 +119,12 @@ export function releaseStream(): void {
   localStream = null;
 }
 
-/** Stop the display tracks after an in-app Stop or a server-forced stop. */
+/** Stop the display tracks and the adaptive tile poll after an in-app Stop or a
+ * server-forced stop. The tier is reset here as well, so the next share starts
+ * clean at 1080p regardless of how the previous one ended. */
 export function releaseScreen(): void {
+  stopScreenTierLoop();
+  screenTierController = new ScreenTierController();
   if (!screenStream) return;
   for (const track of screenStream.getTracks()) track.stop();
   screenStream = null;
@@ -135,10 +151,13 @@ export async function acquireScreen(): Promise<MediaStream | null> {
     screenStream = stream;
     const track = stream.getVideoTracks()[0];
     if (track) {
-      // A live screen share needs a smooth frame rate: `"detail"` tells the UA
-      // to favour resolution at the expense of frame rate, which starved a
-      // measured 1080p share to ~2 fps.
-      track.contentHint = "motion";
+      // `"detail"` is the sharpest content hint: it tells the UA this is text and
+      // fine detail, not motion. With the sender held at
+      // `degradationPreference = "maintain-resolution"` the encoder then trades
+      // frame rate away before resolution, so a constrained path degrades to
+      // fewer frames rather than the blurry collapse (a measured 290x128) that
+      // `"motion"` invites on a screen share.
+      track.contentHint = "detail";
       track.addEventListener("ended", () => events?.onScreenEnded());
     }
     return stream;
@@ -230,6 +249,11 @@ export async function stopScreenPublish(room: string): Promise<void> {
 
 async function buildPublisher(room: string, screen: MediaStreamTrack | null): Promise<void> {
   roomId = room;
+  // The tier poll belongs to one publisher: stop it before this rebuild owns
+  // `pubpc`/`screenSender`, and restart it below only if a screen is part of the
+  // rebuild. A camera-only rebuild therefore leaves no poll pointing at a sender
+  // that no longer exists.
+  stopScreenTierLoop();
   pubpc?.close();
   pubpc = null;
   screenSender = null;
@@ -252,13 +276,13 @@ async function buildPublisher(room: string, screen: MediaStreamTrack | null): Pr
 
   let screenTx: RTCRtpTransceiver | null = null;
   if (screen) {
-    // Set the ceiling at creation, not after the first offer: a transceiver
-    // that starts at the browser default and is only raised in
+    // Set the 6 Mbit/s ceiling at creation, not after the first offer: a
+    // transceiver that starts at the browser default and is only raised in
     // `tuneScreenSender` ramps from a lower bitrate, the "brief dip" a healthy
     // path still showed. The camera has always set its encodings this way.
     screenTx = pc.addTransceiver("video", {
       direction: "sendrecv",
-      sendEncodings: [{ maxBitrate: 3_000_000, maxFramerate: 30, active: true }],
+      sendEncodings: [{ maxBitrate: 6_000_000, maxFramerate: 30, active: true }],
     });
     preferH264(screenTx);
     await screenTx.sender.replaceTrack(screen);
@@ -269,34 +293,23 @@ async function buildPublisher(room: string, screen: MediaStreamTrack | null): Pr
 
   // Only a screen share needs the tags; the camera-only shape omits the field.
   await exchange(pc, "pub", screen ? { videoKinds: ["camera", "screen"] } : {});
-  if (screenTx) await tuneScreenSender(screenTx.sender);
+  if (screenTx) {
+    await tuneScreenSender(screenTx.sender, screenTierController.tier);
+    startScreenTierLoop(screenTx.sender);
+  }
   screenSender = screenTx ? screenTx.sender : null;
 }
 
 /**
- * A live screen share is capped at **1280x720** and held there: the scale
- * factor takes a 1920x1080 desktop to 1280x720, a 2560x1440 one to 1280x720,
- * and a source already at or below 720p keeps its own size.
- * `maintain-resolution` stops the encoder trading that resolution away for
- * frame rate.
+ * Apply the current tier's sender parameters to a live screen share.
  *
- * Why 720p and not the source 1080p: measured on the native `zoomd` path
- * (`zr-cua-loop/step2-hd/stageview-probe-*.json`, 40 s windows), the same
- * topology decoded 1920x1080 at 6.4 fps with 78% of screen access units
- * skipped, and 1280x720 at 29.1 fps with 0.4% skipped and none frozen. 720p is
- * the tier the software decoder sustains on that host; the media gate asks for
- * `>= 15 fps`.
- *
- * Why `maintain-resolution` now (iter-11 withdrew it): with `balanced`, the
- * share stair-stepped 1280x720 -> 960x540 -> 640x360 once the native joined,
- * even after the SFU stopped promoting the cameras (`step2-hd` `after` run:
- * floor 640x360, 45% of units skipped). Holding resolution at a 720p ceiling
- * keeps the share sharp and degrades to fewer frames rather than a 1 fps
- * freeze at full 1080p under a constrained path. The cap leaves 44% of the
- * 1080p pixel count to encode, inside the media plan's share budget at the
- * same 3 Mbit/s ceiling.
+ * `maintain-resolution` is the setting that stops the encoder trading
+ * resolution away for frame rate (with `balanced` the share stair-stepped
+ * 1280x720 -> 960x540 -> 640x360 under load). The 6 Mbit/s ceiling gives the
+ * 1080p default room to breathe on a healthy path; the tier's scale holds the
+ * capture at 1080p or 720p, and the adaptive loop below moves that tier.
  */
-async function tuneScreenSender(sender: RTCRtpSender): Promise<void> {
+async function tuneScreenSender(sender: RTCRtpSender, tier: ScreenTier): Promise<void> {
   try {
     const params = sender.getParameters();
     params.degradationPreference = "maintain-resolution";
@@ -304,9 +317,9 @@ async function tuneScreenSender(sender: RTCRtpSender): Promise<void> {
     params.encodings = [
       {
         ...(first ?? {}),
-        maxBitrate: 3_000_000,
+        maxBitrate: 6_000_000,
         maxFramerate: 30,
-        scaleResolutionDownBy: screenScale(sender.track),
+        scaleResolutionDownBy: screenScale(tier, sender.track),
       },
       ...rest,
     ];
@@ -317,24 +330,84 @@ async function tuneScreenSender(sender: RTCRtpSender): Promise<void> {
 }
 
 /**
- * The factor that caps a share at 1280x720 without shrinking one that is
- * already smaller. A fixed factor would be wrong in both directions: 1.5 turns
- * a 1280x720 window share into 853x480, and would leave a 4K desktop at
- * 2560x1440. An unknown capture size leaves the source untouched.
+ * The factor that holds a share at `tier` without shrinking a source already at
+ * or below it. A fixed factor would be wrong in both directions: 1.5 turns a
+ * 1280x720 window share into 853x480, and would leave a 4K desktop at
+ * 2560x1440. An unknown capture size (missing settings) leaves the source
+ * untouched, which `tierScale` expresses as 1.
  */
-function screenScale(track: MediaStreamTrack | null): number {
+function screenScale(tier: ScreenTier, track: MediaStreamTrack | null): number {
   const settings = track?.getSettings();
-  const width = settings?.width ?? 0;
-  const height = settings?.height ?? 0;
-  if (width <= 0 || height <= 0) return 1;
-  return Math.max(1, width / 1280, height / 720);
+  return tierScale(tier, settings?.width ?? 0, settings?.height ?? 0);
+}
+
+/** Stop the adaptive tier poll if one is running. */
+function stopScreenTierLoop(): void {
+  screenTierGeneration += 1;
+  if (screenTierTimer !== null) {
+    window.clearInterval(screenTierTimer);
+    screenTierTimer = null;
+  }
 }
 
 /**
- * What the screen share actually applied: the live track's `contentHint` and
- * the screen sender's current `getParameters()`. Read from the sender rather
- * than a cached constant, so a test observes what the UA accepted. `null` when
- * there is no screen share.
+ * Sample the live share's transport once a second and let the tier controller
+ * decide whether to change tier. `availableOutgoingBitrate` is a transport stat
+ * (the nominated candidate pair on `pubpc`), not a sender stat; the encoder's
+ * `qualityLimitationReason`/`framesPerSecond` are on its own outbound video
+ * report. Anything absent stays absent (never coerced to 0). A closed sender
+ * (the share ended or the publisher rebuilt) makes `getStats()` reject: the
+ * loop then stops quietly.
+ */
+function startScreenTierLoop(sender: RTCRtpSender): void {
+  stopScreenTierLoop();
+  const generation = screenTierGeneration;
+  screenTierTimer = window.setInterval(() => {
+    void pollScreenTier(sender, generation);
+  }, 1000);
+}
+
+async function pollScreenTier(sender: RTCRtpSender, generation: number): Promise<void> {
+  try {
+    const sample: TierSample = {};
+    const stats = await sender.getStats();
+    stats.forEach((report) => {
+      if (
+        report.type === "outbound-rtp" &&
+        report.kind === "video" &&
+        (report.frameWidth != null || report.mid != null)
+      ) {
+        sample.qualityLimitationReason = report.qualityLimitationReason ?? null;
+        sample.framesPerSecond = report.framesPerSecond ?? null;
+      }
+    });
+    const transport = await pubpc?.getStats();
+    transport?.forEach((report) => {
+      if (
+        report.type === "candidate-pair" &&
+        report.state === "succeeded" &&
+        report.nominated === true &&
+        report.availableOutgoingBitrate != null
+      ) {
+        sample.availableOutgoingBitrate = report.availableOutgoingBitrate;
+      }
+    });
+    // This loop was stopped or replaced while the stats were in flight: the
+    // sender and controller now belong to a newer generation, so touch neither.
+    if (generation !== screenTierGeneration) return;
+    const before = screenTierController.tier;
+    const after = screenTierController.observe(sample, Date.now());
+    if (after !== before) await tuneScreenSender(sender, after);
+  } catch {
+    if (generation === screenTierGeneration) stopScreenTierLoop();
+  }
+}
+
+/**
+ * What the screen share actually applied: the live track's `contentHint`, the
+ * screen sender's current `getParameters()`, and the tier the adaptive loop is
+ * holding. Read from the sender rather than a cached constant, so a test
+ * observes what the UA accepted. `null` when there is no screen share.
  */
 export function screenSendInfo(): {
   contentHint: string | null;
@@ -342,6 +415,7 @@ export function screenSendInfo(): {
   maxBitrate: number | null;
   maxFramerate: number | null;
   scaleResolutionDownBy: number | null;
+  tier: ScreenTier;
 } | null {
   const track = screenStream?.getVideoTracks()[0];
   if (!track || !screenSender) return null;
@@ -353,7 +427,55 @@ export function screenSendInfo(): {
     maxBitrate: first?.maxBitrate ?? null,
     maxFramerate: first?.maxFramerate ?? null,
     scaleResolutionDownBy: first?.scaleResolutionDownBy ?? null,
+    tier: screenTierController.tier,
   };
+}
+
+/**
+ * The tier the share is holding and the scale currently applied to it, or
+ * `null` when there is no share. `scale` reads the live sender's parameters (so
+ * it is what the UA accepted), defaulting to 1 if the encoding has no scale yet.
+ * `running` reports whether the adaptive poll is armed for this share, so the
+ * loop's start/stop wiring is observable from a gate.
+ */
+export function screenTierInfo(): { tier: ScreenTier; scale: number; running: boolean } | null {
+  if (!screenStream || !screenSender) return null;
+  const scale = screenSender.getParameters().encodings?.[0]?.scaleResolutionDownBy ?? null;
+  return { tier: screenTierController.tier, scale: scale ?? 1, running: screenTierTimer !== null };
+}
+
+/**
+ * Diagnostic entry point (the bundle exposes `window.__zr`): feed one synthetic
+ * `TierSample` to the tier controller as if a poll had produced it, and apply a
+ * new tier to the live sender if the sample moved it. Returns the resulting
+ * tier. It exists so a drill can drive the step-down/step-up policy against a
+ * real sender without waiting on real congestion; it changes nothing unless the
+ * caller supplies a sample.
+ */
+export function injectScreenSample(sample: TierSample): ScreenTier {
+  const before = screenTierController.tier;
+  const tier = screenTierController.observe(sample, Date.now());
+  if (tier !== before && screenSender) void tuneScreenSender(screenSender, tier);
+  return tier;
+}
+
+/**
+ * Diagnostic entry point (the bundle exposes `window.__zr`): stop the adaptive
+ * tier poll so a drill can feed samples through `injectScreenSample` without the
+ * real 1 s poll racing them. Idempotent and a no-op when no share is sampling;
+ * it does not touch the tier state or the live sender.
+ */
+export function pauseScreenTierLoop(): void {
+  stopScreenTierLoop();
+}
+
+/**
+ * Diagnostic entry point (the bundle exposes `window.__zr`): restart the adaptive
+ * tier poll for the live share. A no-op when there is no screen sender or the
+ * poll is already running.
+ */
+export function resumeScreenTierLoop(): void {
+  if (screenSender && screenTierTimer === null) startScreenTierLoop(screenSender);
 }
 
 /**
