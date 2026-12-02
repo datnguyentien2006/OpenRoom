@@ -1128,15 +1128,24 @@ mod tests {
         // Not ready: a meeting waits for live media, so nothing is cleared yet.
         {
             let mut s = probe.shared.lock().expect("probe lock");
-            // A frame-CPU delta is pushed only where `/proc` is readable, so on
-            // this host it is normally empty; seed one so the assertion below
-            // tests the clear rather than a vector that was never written.
+            // Product code pushes a frame-CPU delta only where `/proc` is
+            // readable, and the first tick only sets the baseline, so on Linux
+            // the vector already holds one entry at this point and on Windows
+            // none; seed one more so the assertion below tests what
+            // `start_window` does to the vector rather than a length that is
+            // host-dependent. Compare against the seeded length, not a
+            // constant, so an unopened window clearing the vector still fails.
+            let seeded = s.frame_cpu_ms.len() + 1;
             s.frame_cpu_ms.push(1.0);
             probe.start_window(&mut s);
             assert!(s.window_started.is_none());
             assert_eq!(s.tick_gaps_ms.len(), 1, "an unopened window clears nothing");
             assert_eq!(s.tick_work_ms.len(), 2);
-            assert_eq!(s.frame_cpu_ms.len(), 1);
+            assert_eq!(
+                s.frame_cpu_ms.len(),
+                seeded,
+                "an unopened window does not clear frame costs"
+            );
         }
 
         // Ready: the window opens and the pre-window ticks go with it.

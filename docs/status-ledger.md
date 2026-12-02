@@ -10,7 +10,7 @@ column is the commit that carries the evidence, or `step 1` for this pass.
 | 0 | `zr-ear/` ignored, never committed; scan rejects `*.wav`/`*.raw` and the path | done | `.gitignore`; `scripts/sensitive-scan.ps1`; `git rev-list --all -- zr-ear` = 0 | 5003157 |
 | 1a-i | TLS gate for the anonymous flow (`-Tls -Repeat 3`), current tree | done | both halves on `6310cc4`: accounts `-Tls -Repeat 3` **3 passed** (Secure+HttpOnly cookie stored, `/api/me` 200, wss roster 1) and anonymous `-Tls -AuthMode anonymous -Spec tls.spec.ts -Repeat 3` **3 passed** (secure context, `getUserMedia`, wss roster, no cookie); `scripts/e2e.ps1` gained `-AuthMode` because one server is one mode | step 7 |
 | 1a-ii | `-Audio -Repeat 3`, current tree | done | `gate.ps1 -Full` on `571e98e`: e2e-audio **3 passed** (receipt `docs/perf/gate-latest.txt`) | step 8 |
-| 1a-iii | `-Drill -Repeat 3`, current tree | done | `gate.ps1 -Full` on `571e98e`: e2e-drill **3 passed** | step 8 |
+| 1a-iii | `-Drill -Repeat 3`, current tree | done | `gate.ps1 -Full` on `571e98e`: e2e-drill **3 passed** on the WSL NAT venue, where the drill is flaky (`perf/p1-gate.md` §6: **4 of 6** over two invocations), not deterministic; at HEAD it fails **0 of 3** on WSL and passes 3/3 on native loopback, so `gate.ps1` now runs drill+plain on `-NativeServer` (receipt `perf/raw/gate-venue-native-2026-12-02.txt`) | step 8 |
 | 1a-iv | `-Parity`, current tree | done | `gate.ps1 -Full` on `571e98e`: e2e-parity **4 passed** | step 8 |
 | 1a-v | `-Audit` (axe), current tree | done | `gate.ps1 -Full` on `571e98e`: e2e-audit **13 passed** | step 8 |
 | 1b-i | Clean-room audit re-run on current CSS/markup | done | `docs/ui/clean-room-audit.md` — REVIEW: 2 phrase-level, 5 colour, 0 identifier overlaps | step 1 |

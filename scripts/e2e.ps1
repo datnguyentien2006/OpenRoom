@@ -42,7 +42,8 @@ param(
   # Serve from the native Windows `zoomd.exe` instead of WSL. The WSL2 NAT hop
   # caps a publisher's estimate at ~114 kbps (`docs/perf/raw/bwe-native-ab-2026-11-29.txt`),
   # which blurs the gallery and the Stage on every client; loopback has no hop.
-  # Requires `cargo build --release -p zoomd --target x86_64-pc-windows-msvc`.
+  # Requires `.\scripts\build-native-zoomd.ps1` (builds the MSVC release zoomd
+  # and proves its embedded SHA is HEAD's; `binary-sha.sh` cannot see this exe).
   [switch]$NativeServer,
   # The interface address the native venue's SDP answer advertises first. Needed
   # on a host whose only non-loopback adapters are `vEthernet*` (WSL/Hyper-V):
@@ -312,8 +313,22 @@ if ($NativeServer) {
   $nativeZoomd = Join-Path $root "target\x86_64-pc-windows-msvc\release\zoomd.exe"
   if (-not (Test-Path $nativeZoomd)) {
     throw ("missing $nativeZoomd - build it first:`n" +
-      "  cargo build --release -p zoomd --target x86_64-pc-windows-msvc")
+      "  .\scripts\build-native-zoomd.ps1")
   }
+  # Prove the exe is HEAD's before booting it. `scripts/binary-sha.sh` checks the
+  # WSL release binaries, which is what every other browser step boots; this
+  # Windows exe is not under `$HOME`, so a stale build would otherwise be what
+  # the venue measures. `zoomd --version` prints the SHA its build.rs stamped.
+  $headSha = (& git -C $root rev-parse HEAD).Trim()
+  $verLine = (& $nativeZoomd --version 2>&1 | Select-Object -First 1)
+  $shaMatch = [regex]::Match("$verLine", '\(git ([0-9a-fA-F]{7,40})\)')
+  if (-not $shaMatch.Success) {
+    throw "the native zoomd at $nativeZoomd reports no git SHA ($verLine); rebuild with .\scripts\build-native-zoomd.ps1"
+  }
+  if ($shaMatch.Groups[1].Value -ne $headSha) {
+    throw "the native zoomd at $nativeZoomd was built from $($shaMatch.Groups[1].Value), HEAD is $headSha; rebuild with .\scripts\build-native-zoomd.ps1"
+  }
+  Write-Host "native zoomd: $verLine"
   if (-not $env:RUST_LOG) { $env:RUST_LOG = "info" }
   Write-Host "zoomd binary: $nativeZoomd"
   $server = Start-Process -FilePath $nativeZoomd -ArgumentList @($cfg) -WorkingDirectory $root `

@@ -41,6 +41,15 @@
     `-Repeat 3` steps also pin the number of distinct tests they exercise
     (`expectTests`), so a test that silently drops out fails the step even
     though `N x 3` still divides evenly.
+
+    The HD steps run on the native loopback venue. `e2e-plain` and `e2e-drill`
+    boot the native Windows `zoomd.exe` (`scripts/e2e.ps1 -NativeServer`), built
+    and HEAD-proved by `scripts/build-native-zoomd.ps1`, not the WSL binary: the
+    WSL2 NAT hop pins a publisher's `availableOutgoingBitrate` at ~114 kbps
+    (`docs/perf/raw/bwe-native-ab-2026-11-29.txt`), and `web/e2e/ridswitch.spec.ts`
+    asserts a >=1000 px baseline a pinned publisher cannot feed. The WSL venue
+    keeps the `-Audio`, `-Tls` and `-Native` tiers, so the NAT path is still
+    exercised.
     `-InjectVenueSkip <spec>` injects a synthetic venue-missing skip (the
     classifier's negative control); `-UpdateDocs` writes the audit/parity
     artefacts into the tracked docs/ui/ instead of a git-ignored directory;
@@ -160,10 +169,16 @@ if ($Full) {
         # warm target dir can hold a zoomd from an older commit, and a "green
         # gate" must describe the committed code.
         @{ name = "build-release"; cmd = "cargo build --release -p zoomd -p zoom-desktop --features zoom-desktop/audio-device"; env = "" },
+        # The HD browser steps boot the native MSVC `zoomd.exe` (`-NativeServer`),
+        # which `binary-sha.sh` cannot see (it is not under `$HOME`); this builds it
+        # and proves its embedded SHA is HEAD's before any `-NativeServer` step runs.
+        @{ name = "build-native"; win = $true; file = "scripts/build-native-zoomd.ps1"; args = @() },
         @{ name = "binary-sha";    cmd = "bash scripts/binary-sha.sh";                     env = "" },
-        @{ name = "e2e-plain";  win = $true; file = "scripts/e2e.ps1"; args = @() },
+        # Plain and drill run on the native loopback venue: the nil-hop path the
+        # drill's HD premise needs. `-Audio`/`-Tls`/`-Native` stay on WSL below.
+        @{ name = "e2e-plain";  win = $true; file = "scripts/e2e.ps1"; args = @("-NativeServer") },
         @{ name = "e2e-audio";  win = $true; file = "scripts/e2e.ps1"; args = @("-Audio", "-Repeat", "3"); expectTests = 1 },
-        @{ name = "e2e-drill";  win = $true; file = "scripts/e2e.ps1"; args = @("-Drill", "-Repeat", "3"); expectTests = 1 },
+        @{ name = "e2e-drill";  win = $true; file = "scripts/e2e.ps1"; args = @("-NativeServer", "-Drill", "-Repeat", "3"); expectTests = 1 },
         @{ name = "e2e-tls";    win = $true; file = "scripts/e2e.ps1"; args = @("-Tls", "-Repeat", "3"); expectTests = 2 },
         @{ name = "e2e-native"; win = $true; file = "scripts/e2e.ps1"; args = @("-Native") },
         @{ name = "e2e-parity"; win = $true; file = "scripts/e2e.ps1"; args = @("-Parity") },
@@ -179,18 +194,23 @@ if ($Full -and $Perf) {
 }
 
 # The classifier's switches ride every browser step, so one `-Full` receipt shows
-# the same skip policy for every tier.
+# the same skip policy for every tier. Only `scripts/e2e.ps1` accepts them; the
+# `build-native` step is also a `win` step but is `scripts/build-native-zoomd.ps1`,
+# which would reject `-AllowSkippedBrowser`/`-InjectVenueSkip`/`-UpdateDocs` and
+# fail the run before any browser step.
 $browserArgs = @()
 if ($AllowSkippedBrowser) { $browserArgs += "-AllowSkippedBrowser" }
 if ($InjectVenueSkip) { $browserArgs += @("-InjectVenueSkip", $InjectVenueSkip) }
 if ($UpdateDocs) { $browserArgs += "-UpdateDocs" }
 if ($browserArgs.Count -gt 0) {
-    foreach ($s in $steps) { if ($s.win) { $s.args = @($s.args) + $browserArgs } }
+    foreach ($s in $steps) {
+        if ($s.win -and $s.file -eq "scripts/e2e.ps1") { $s.args = @($s.args) + $browserArgs }
+    }
 }
 
 if ($Only.Count -gt 0) {
     $steps = @($steps | Where-Object { $Only -contains $_.name })
-    if ($steps.Count -eq 0) { throw "-Only matched no step; names are: fmt, clippy, camera, audio-latency, audio-detector, doc-refs, build-zoomd, test-anon, test-accounts, deny, audit, and (with -Full) build-release, binary-sha, e2e-*" }
+    if ($steps.Count -eq 0) { throw "-Only matched no step; names are: fmt, clippy, camera, audio-latency, audio-detector, doc-refs, build-zoomd, test-anon, test-accounts, deny, audit, and (with -Full) build-release, build-native, binary-sha, e2e-*" }
 }
 
 function ToWslPath([string]$p) {
@@ -226,6 +246,7 @@ Add "======================"
 Add "started:   $($started.ToString('yyyy-MM-dd HH:mm:ss zzz'))"
 Add "repo:      $($root -replace '\\', '/')"
 Add "wsl:       $Distro  ($wslRoot)"
+if ($Full) { Add "venue:     e2e-plain/e2e-drill on the native loopback zoomd.exe (no WSL NAT hop); audio/tls/native on WSL $Distro" }
 Add "branch:    $branch"
 Add "head:      $head"
 Add "subject:   $subject"
