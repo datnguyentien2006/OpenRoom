@@ -180,8 +180,8 @@ keys! {
     GridLiveNote => "grid.live.note",
 
     // The Stage: the presenter's shared screen, shown whole beside the cameras.
-    // A receiver never draws a share button — the room's policy says who may
-    // share — so these are the screens a viewer needs, not a broadcaster's.
+    // The dock's own share button lives with the other dock controls; these are
+    // the Stage's tools, which a viewer and a presenter see alike.
     StageTitle => "stage.title",
     // Before the first keyframe of a share: the presenter exists, the picture
     // does not, and an empty black cell would look like a decode fault.
@@ -197,7 +197,7 @@ keys! {
     StagePanDown => "stage.panDown",
     StageResetPan => "stage.resetPan",
     // The room's share policy, shown when only the host may share: it explains
-    // why this client offers no share button of its own.
+    // why a press from this client would be refused.
     StagePolicyHostOnly => "stage.policyHostOnly",
     // Who is sharing, as the bar's own sentence. `{name}` is filled by
     // `i18n::fill`; the desktop client has no display-name roster, so the

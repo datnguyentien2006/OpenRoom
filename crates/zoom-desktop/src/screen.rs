@@ -74,19 +74,29 @@ pub struct ScreenOffer {
     pub open: OpenSource,
 }
 
-/// The screen source this run asks for, or `None` when the meeting offers no
-/// screen share at all.
+/// The screen source this run asks for, or `None` when the meeting has no
+/// screen to offer.
 ///
-/// Unset means off: no share is offered, so a meeting that publishes nothing
-/// draws no share control at all, and one that publishes with no screen source
-/// draws it disabled, with `RoomShareUnavailable` beside it. Setting `ZR_SCREEN`
-/// turns the share on and picks the backend through
+/// An explicit `ZR_SCREEN` always picks the backend through
 /// [`ScreenSource::from_env`](zoom_client_media::screen_source::ScreenSource::from_env)
 /// (`synthetic`, `fault:open`, `fault:mid`, or `wgc` on a build that has it).
+/// Unset opens the real Windows display on a `screen-wgc` build - the product's
+/// default, so an interactive meeting can share without any variable - and no
+/// source on a build that cannot capture, where the dock draws the control
+/// disabled with `RoomShareUnavailable` rather than offering a test pattern as
+/// if it were the desktop.
 pub fn source_from_env() -> Option<OpenSource> {
-    std::env::var_os("ZR_SCREEN")?;
-    let open: OpenSource = Arc::new(ScreenSource::from_env);
-    Some(open)
+    open_source(std::env::var_os("ZR_SCREEN").is_some())
+}
+
+/// The decision behind [`source_from_env`], pure so a test drives both arms
+/// without touching the process-global environment.
+fn open_source(screen_set: bool) -> Option<OpenSource> {
+    if screen_set || zoom_client_media::screen_source::SCREEN_WGC {
+        Some(Arc::new(ScreenSource::from_env))
+    } else {
+        None
+    }
 }
 
 /// What the screen thread needs at start-up.
@@ -594,6 +604,23 @@ mod tests {
     use super::*;
     use std::sync::Mutex;
     use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn a_meeting_opens_a_screen_only_where_the_build_can_capture() {
+        // An explicit `ZR_SCREEN` always offers a source, whatever the build.
+        assert!(
+            open_source(true).is_some(),
+            "an explicit ZR_SCREEN must offer a source"
+        );
+        // Unset: the real Windows display on a `screen-wgc` build and nothing
+        // elsewhere, so a build that cannot capture draws the control disabled
+        // instead of offering a picture it cannot produce.
+        assert_eq!(
+            open_source(false).is_some(),
+            zoom_client_media::screen_source::SCREEN_WGC,
+            "an unset ZR_SCREEN must open a source exactly when the build can capture"
+        );
+    }
 
     /// A floor that records its calls and can refuse a claim, so the state
     /// machine is tested without a server.

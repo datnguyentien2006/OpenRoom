@@ -899,9 +899,10 @@ fn a_claim_in_flight_disables_the_share_control_and_refuses_a_second_press() {
 fn a_publishing_meeting_with_no_screen_source_draws_a_disabled_control_that_says_why() {
     use crate::media::ScreenReply;
 
-    // A meeting that publishes but has no screen source (`ZR_SCREEN` unset)
-    // reports `control:false`. The dock must draw the control (not hide it) and
-    // the status line must say why, so the button is not a silent dead end.
+    // A meeting that publishes but has no screen source (a build without
+    // `screen-wgc`, `ZR_SCREEN` unset) reports `control:false`. The dock must
+    // draw the control (not hide it) and the status line must say why, so the
+    // button is not a silent dead end.
     let mut app = app::test_model(Screen::Meeting);
     app.meeting = Some(plain_meeting());
     app.screen_share = Some(ScreenReply {
@@ -1052,6 +1053,76 @@ fn a_remote_presenter_this_client_cannot_see_is_named_on_the_dock() {
     assert!(
         ui.find(crate::screens::meeting::dock_status_id()).is_err(),
         "the dock duplicated the Stage bar's presenter name"
+    );
+}
+
+#[test]
+fn an_interactive_join_draws_the_share_control_even_when_the_camera_is_lost() {
+    use crate::media::{AecChoice, CameraReply};
+    use zoom_client_media::camera_supervisor::{CameraState, Counters};
+
+    // The operator's report: a normal interactive join with the webcam busy in
+    // another app (camera Lost), and the dock drew no Share button at all. A
+    // product meeting now reports a share reply from its first tick, and the
+    // dock must draw it inside the shipped 980x640 window whatever the camera
+    // did.
+    let mut app = app::test_model(Screen::Meeting);
+    app.meeting = Some(Meeting {
+        grid: Grid::new(30),
+        fps: 30,
+        name: "An".into(),
+        live: None,
+        mic: None,
+        camera: Some(CameraReply {
+            state: CameraState::Lost,
+            counters: Counters::default(),
+            last_error: Some("the camera is busy".into()),
+        }),
+        stats: None,
+        aec: AecChoice::HeadsetOnly,
+        render: Default::default(),
+    });
+    // The exact reply a product meeting emits on its first tick with a screen
+    // source: taken from the real function, so this test fails if that first
+    // reply stops backing the control.
+    app.screen_share = Some(crate::media::initial_screen_reply(true));
+    assert!(
+        app.screen_share.as_ref().is_some_and(|r| r.control),
+        "a product meeting with a screen offer must start with a backed Share control"
+    );
+
+    let mut ui = iced_test::Simulator::with_size(
+        iced_test::core::Settings::default(),
+        (980.0_f32, 640.0_f32),
+        app::view(&app),
+    );
+    let dock = ui
+        .find(crate::screens::meeting::dock_id())
+        .expect("the dock is not on screen")
+        .bounds();
+    let share = ui
+        .find(crate::screens::meeting::dock_control_id("share"))
+        .expect("a normal join with a lost camera drew no Share control")
+        .bounds();
+    assert!(
+        share.width > 1.0 && share.height > 1.0,
+        "the Share control has no on-screen box: {share:?}"
+    );
+    assert!(
+        share.x >= 0.0
+            && share.y >= 0.0
+            && share.x + share.width <= 980.5
+            && share.y + share.height <= 640.5
+            && share.is_within(&dock),
+        "the Share control is outside the dock or the 980x640 window: {share:?} dock {dock:?}"
+    );
+    // And it is the action the dock offers, not a dead label.
+    ui.click(crate::screens::meeting::dock_control_id("share"))
+        .expect("the Share control was not clickable");
+    let messages: Vec<app::Message> = ui.into_messages().collect();
+    assert!(
+        matches!(messages.as_slice(), [app::Message::ToggleShare]),
+        "the Share control must emit ToggleShare: {messages:?}"
     );
 }
 

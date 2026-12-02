@@ -143,10 +143,11 @@ draws the Stage; the browser gate `web/e2e/screen.spec.ts` shares through a real
 the Stage (contain / 1:1 with a pan / fullscreen; `Cover` stays the grid tile's
 fit), and its Windows display-capture backend
 (`screen_wgc.rs`, feature `screen-wgc`, WGC over D3D11) opened this host's
-primary display on 2026-12-02. The desktop **now starts a share too**: when
-launched with `ZR_SCREEN` it offers a `Screen`-tagged m-line, claims the room's
-presenter slot, opens the display on its own capture thread and encodes it with the
-screen profile; the state machine, offer shape and encoder thread are
+primary display on 2026-12-02. The desktop **now starts a share too**: it has a
+screen source when `ZR_SCREEN` names one and, unset, opens the real display on
+a build with the `screen-wgc` feature; it offers a `Screen`-tagged m-line, claims the
+room's presenter slot, opens the display on its own capture thread and encodes it
+with the screen profile; the state machine, offer shape and encoder thread are
 unit-tested, and the start path has now been run end to end against a live
 server with the synthetic source ([receipt](perf/raw/screen-live-2026-12-02.txt)).
 **Remaining:** a live run from a real display (WGC through the wire, Windows and

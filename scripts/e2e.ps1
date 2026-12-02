@@ -445,7 +445,7 @@ if ($SendLatency) {
     }
     if (-not (Test-Path $exe)) {
       throw ("no native client at $exe; build it with:`n" +
-        "  cargo build --release -p zoom-desktop --features audio-device,camera-mf --target x86_64-pc-windows-msvc")
+        "  cargo build --release -p zoom-desktop --features audio-device,camera-mf,screen-wgc --target x86_64-pc-windows-msvc")
     }
     $headSha = ((Invoke-Native git @("-C", $root, "rev-parse", "HEAD") -Quiet).out -join "").Trim()
     if (-not $headSha) { throw "could not read HEAD with 'git -C $root rev-parse HEAD'" }
@@ -457,7 +457,7 @@ if ($SendLatency) {
     if ($m.Groups[1].Value -ne $headSha) {
       throw "the native client was built from $($m.Groups[1].Value), HEAD is $headSha; rebuild it"
     }
-    if ($verLine -notmatch '\[audio: audio-device\]') {
+    if ($verLine -notmatch '\[audio: audio-device,') {
       throw "the native client was built without --features audio-device: the real microphone is absent"
     }
     Write-Host "native client: $verLine"

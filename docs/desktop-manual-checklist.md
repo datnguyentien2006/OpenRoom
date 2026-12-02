@@ -197,8 +197,9 @@ not a network call.
 ([`perf/m2-closure.md`](perf/m2-closure.md) §4). On 2026-11-26 the native
 bring-up built the real thing under **MSVC**: `cargo build --release -p
 zoom-desktop --features audio-device,camera-mf --target x86_64-pc-windows-msvc`
-finished and `zoom-desktop.exe` (16.0 MB) runs `--version`
-(`zoom-desktop 0.1.0 (git b9083dd8…) [audio: audio-device]`). The media crate's
+finished and `zoom-desktop.exe` (16.0 MB) runs `--version` and printed
+`zoom-desktop 0.1.0 (git b9083dd8…) [audio: audio-device]` (the line has since
+gained `camera:` and `screen:` markers). The media crate's
 `audio_device` example opened the real WASAPI devices: `caps` reported the
 machine's `48000 Hz, 2 ch, F32` output and input, `tone` played 440 Hz with
 **0 device underruns / 0 backend errors / 0 stalls** and an output delay of
@@ -281,10 +282,21 @@ with readable text. The pure converter in the same crate
 tested on Linux, so the pixel mapping is checked without a display. The adapter
 is now wired to the send path (SH13): the dock's share control claims the
 room's presenter slot, the offer carries a `Screen`-tagged m-line, and the capture
-thread opens the display and runs `OpenH264Encoder::screen_encoder`. Launch
-with `ZR_SCREEN=synthetic` (or `fault:open` / `fault:mid` to exercise the
-failure paths), or `ZR_SCREEN=wgc` on a `screen-wgc` build, alongside
-`ZR_PUBLISH`. That wiring was run live end to end through a real server with
+thread opens the display and runs `OpenH264Encoder::screen_encoder`. The feature
+is off in the default build, so a Windows product build enables it (the desktop
+forwards it under its own name):
+
+```powershell
+cargo build --release -p zoom-desktop --features audio-device,camera-mf,screen-wgc --target x86_64-pc-windows-msvc
+```
+
+On that build with no variable set the meeting opens the real display and draws a
+pressable Share control - the case rows 21-24 exercise; a build without the
+feature (or the WSL binary) draws it disabled with `RoomShareUnavailable`; `ZR_SCREEN=synthetic` (or `fault:open` / `fault:mid`)
+makes a headless run reproducible or exercises the failure paths, and
+`ZR_SCREEN=wgc` names the display explicitly. `ZR_PUBLISH` still selects an
+instrument publisher (`tone`/`speech`/`mic`); a share no longer needs it. That
+wiring was run live end to end through a real server with
 the synthetic source ([receipt](perf/raw/screen-live-2026-12-02.txt)): the client
 claimed the presenter slot, a real Chrome decoded its `Screen`-tagged tile, and a
 stop released the floor. Rows 21-24 below still need a person on a real display

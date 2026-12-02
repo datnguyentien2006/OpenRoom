@@ -438,7 +438,7 @@ rebuilt with audio-device is fine — this is not a gate run):
 
 ```bash
 BIN=$HOME/zoomrs-target/release/zoom-desktop
-$BIN --version        # must print: ... [audio: audio-device]
+$BIN --version        # must print: ... [audio: audio-device, ...]
 ZR_LOG=info ZR_SERVER=http://127.0.0.1:8080 ZR_ROOM=<the room id> ZR_NAME=Send \
   ZR_PUBLISH=mic $BIN
 ```

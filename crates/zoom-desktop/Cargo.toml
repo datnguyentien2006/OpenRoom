@@ -38,6 +38,16 @@ audio-device = ["zoom-client-media/audio-device"]
 camera-v4l = ["zoom-client-media/camera-v4l"]
 camera-mf = ["zoom-client-media/camera-mf"]
 
+# The real display capture, forwarded to the media crate (SH13). Windows-only,
+# like the camera, and off by default: without it the dock's Share control is
+# drawn disabled with `RoomShareUnavailable`, because a build that cannot
+# capture must not offer a test pattern as if it were the desktop. Enable it on
+# the Windows product build so a normal interactive meeting can share. Enabling
+# it on a non-Windows target is the media crate's own compile error.
+#
+#   cargo build --release -p zoom-desktop --features audio-device,camera-mf,screen-wgc --target x86_64-pc-windows-msvc
+screen-wgc = ["zoom-client-media/screen-wgc"]
+
 # Headless UI tests (`iced_test`): a `Simulator` renders a screen off-screen so a
 # test can find text, click controls and pin a snapshot, with no window and no
 # compositor. It is a dev-dependency so it never reaches the shipped binary.

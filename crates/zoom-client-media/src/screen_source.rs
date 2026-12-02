@@ -26,6 +26,13 @@ use crate::capture::{Capture, Switchable};
 use crate::frame::YuvFrame;
 use crate::synthetic::SyntheticSource;
 
+/// Whether this build can capture a display through Windows Graphics Capture.
+///
+/// A compile-time fact of the crate that owns the `screen-wgc` feature, exported
+/// so `zoom-desktop --version` can state it: the desktop forwards the feature
+/// under its own `screen-wgc` name and cannot `cfg!` another crate's feature.
+pub const SCREEN_WGC: bool = cfg!(all(target_os = "windows", feature = "screen-wgc"));
+
 /// Which screen path a [`ScreenSource`] wraps. A name, for a log line or a
 /// test's assertion — the point of choosing a backend is to be able to say
 /// which one a run used.
