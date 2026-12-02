@@ -137,7 +137,7 @@ need cmake, a vendored OpenSSL, or `aws-lc`.
 
 ## 4. `unsafe` in our own code
 
-**73 occurrences, in nine files** — measured with the project's usual grep
+**102 occurrences, in twelve files** - measured with the project's usual grep
 (`grep -o unsafe` counts the word, so a couple of prose uses in doc comments are
 included; those are noted below):
 
@@ -145,10 +145,13 @@ included; those are noted below):
 $ grep -rl 'unsafe' crates --include='*.rs' | while read -r f; do
     echo "$(grep -o 'unsafe' "$f" | wc -l) $f"; done | sort -rn
 33 crates/zoom-client-media/src/camera_mf.rs
+18 crates/zoom-client-media/src/screen_wgc.rs
 11 crates/zoom-client-media/src/record.rs
  9 crates/zoom-client-media/src/camera_v4l.rs
  8 crates/zoom-client-media/src/device.rs
+ 7 crates/zoom-client-media/tests/aec3_no_alloc.rs
  6 crates/zoom-desktop/src/win_timer.rs
+ 4 crates/zoom-client-media/src/ns.rs
  2 crates/zoom-client-media/tests/record_sigint.rs
  2 crates/zoom-client-media/examples/capture_diag.rs
  1 crates/zoom-desktop/src/camera.rs
@@ -157,9 +160,10 @@ $ grep -rl 'unsafe' crates --include='*.rs' | while read -r f; do
 
 Nothing else in the tree contains the keyword, and no crate declares
 `#![forbid(unsafe_code)]`, so the boundary is held by measurement, not by an
-attribute. The two one-hit files are prose (`unsafe impl Send` in a doc
-comment), not code. The real occurrences come in a small number of shapes, and
-each rests on one stated invariant:
+attribute. The two one-hit files and `ns.rs` are prose (`unsafe impl Send` in a
+doc comment, and a module doc that says the dependency, not this module, carries
+the `unsafe`), not call sites. The real occurrences come in a small number of
+shapes, and each rests on one stated invariant:
 
 | File | # | What it is | The invariant it relies on |
 |---|---:|---|---|
@@ -170,6 +174,9 @@ each rests on one stated invariant:
 | `record_sigint.rs` | 2 | the unix SIGINT test's `extern "C"` `raise` declaration and call | it names only `raise`, and the test's own process is the sole signal target |
 | `capture_diag.rs` | 2 | the diagnostic example's Windows-only `winmm` `timeBeginPeriod` declaration and call, so the probe drains the ring on the same 1 ms timer the product uses | the call takes a millisecond period and no pointer, is idempotent at period 1, and the whole function is an empty no-op off Windows |
 | `win_timer.rs` | 6 | the `winmm` timer-resolution FFI (`timeBeginPeriod`/`timeEndPeriod`) and the `avrt` MMCSS FFI (`AvSetMmThreadCharacteristicsW`/`AvRevertMmThreadCharacteristics`), with their `unsafe` call sites | the timer pair is refcounted per process, so every `acquire` is matched by a `drop`; the MMCSS guard is reverted on the thread that registered it; the calls take no pointer the caller does not own (the `"Pro Audio"` task name is a static NUL-terminated UTF-16 array) |
+| `screen_wgc.rs` | 18 | the Windows Graphics Capture surface: COM MTA `CoInitializeEx`/`CoUninitialize`, the D3D11 device and the staging texture's `Map`/`Unmap`, the free-threaded WGC frame pool, the `IGraphicsCaptureItemInterop` cast, the WinRT device wrap, and the GDI monitor reads (`EnumDisplayMonitors` with its `extern "system"` callback and `LPARAM` deref, `GetMonitorInfoW`, `MonitorFromPoint`) | the COM apartment is held by an RAII guard for as long as the capture lives; every mapped texture is unmapped on the same thread before its frame is closed, because an unclosed frame pins a pool buffer; the enumeration callback's `LPARAM` is the address of a live `Vec<HMONITOR>` that outlives the call and nothing else touches it meanwhile |
+| `aec3_no_alloc.rs` | 7 | the test's counting `GlobalAlloc` (`alloc`/`dealloc`/`realloc` and the `System` calls inside them), so the test can prove AEC3 allocates nothing on the audio path | each method forwards to `System` with the caller's own layout and pointer unchanged; `alloc` and `realloc` bump a counter and `dealloc` does not (frees are not counted), and the counters are `thread_local!` `Cell`s, so a test on another thread cannot interfere |
+| `ns.rs` | 4 | prose only: the module doc saying the dependency carries the `unsafe`, not this module | nothing to prove: there is no call site, the grep counts the word |
 
 The two camera files are the Step-2 additions (`camera_v4l`, `camera_mf`);
 `device.rs` and `record.rs` predate them (M2), with `record.rs`'s count grown by
@@ -178,6 +185,10 @@ request. `win_timer.rs` is the Windows-port addition: its FFI is Windows-only,
 but the module itself compiles on every platform and supplies a no-op / `None`
 implementation elsewhere (`main.rs` declares `mod win_timer;` unconditionally).
 `capture_diag.rs` is the diagnostic example added with the Windows audio round.
+`screen_wgc.rs` is the SH12 display-capture addition, and the monitor picker added
+four GDI sites to it (the enumeration callback, the deref inside it, and the
+`EnumDisplayMonitors` / `GetMonitorInfoW` calls); `aec3_no_alloc.rs` is the M3 AEC
+test's allocator; `ns.rs`'s four are prose.
 The `libc`, `ring`,
 `windows` and
 `openh264` dependencies use `unsafe` internally, as any FFI must; that is §3, not

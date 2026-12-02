@@ -210,15 +210,23 @@ These are scope decisions, not omissions by accident:
   2026-12-02 ([receipt](perf/raw/screen-wgc-2026-12-02.txt)). The desktop can
   now also **start** a share: it has a screen source when launched with
   `ZR_SCREEN` (a synthetic or fault source, or `wgc`) and, with no variable
-  set, opens the real display on a build that has the `screen-wgc` feature. The dock's
-  share control
+  set, opens the real display on a build that has the `screen-wgc` feature. A
+  display picker in the dock chooses which attached monitor a share captures
+  (window capture is still out of scope), and a local share draws its own capture
+  on the Stage: a client cannot subscribe to itself, so the capture thread's own
+  frame is the picture, not a decode round trip. The dock's share control
   claims the room's presenter slot over `POST /share`, offers a `Screen`-tagged
   m-line beside the camera's, opens the display on its own capture thread, and encodes
   it with `OpenH264Encoder::screen_encoder` into the same SFU route the web
-  client uses. That start path is unit-tested (the claim, the offer shape, the
-  state machine, the encoder thread) and has been run end to end against a live
-  server with the synthetic source; WGC capture through the wire and the manual
-  screen-share rows (a person on a real display) stay UNVERIFIED. The
+  client uses. The capture loop is paced to an absolute deadline, so it holds the
+  24 fps screen tier instead of work-plus-sleep, and each access unit is stamped
+  with the wall clock read when its picture arrived. That start path is unit-tested
+  (the claim, the offer shape, the state machine, the encoder thread, the picker,
+  the local preview and the pacing) and the core of it has been run end to end
+  against a live server with the synthetic source; the picker, the local preview
+  and the pacing postdate that run and are unit-tested only. WGC capture through
+  the wire and the manual screen-share rows (a person on a real display) stay
+  UNVERIFIED. The
   Wayland portal remains the gap.
 - **No Zoom compatibility.** Different protocol, different identifiers,
   different storage. A client of this project cannot talk to Zoom, by design.
@@ -401,16 +409,18 @@ fullscreen toggle, and it
 re-ranks decode priorities so a Stage demotes cameras first. That desktop path is
 built and unit-tested, and it now also starts a share through the same
 `Screen`-tagged route (a synthetic, fault or WGC source, chosen by `ZR_SCREEN`
-or, unset, the real display on a `screen-wgc` build; the dock control claims the
-presenter slot and the capture thread opens the display and runs the screen
-encoder). The start path is unit-tested and was run live end to end
-through a real server with the synthetic source
-([receipt](perf/raw/screen-live-2026-12-02.txt)). The
+or, unset, the real display on a `screen-wgc` build; the dock's display picker
+selects which attached monitor, the control claims the presenter slot, and the
+capture thread opens the display and runs the screen encoder, with the local
+presenter's own frame drawn on the Stage). The start path is unit-tested and its
+core was run live end to end through a real server with the synthetic source
+([receipt](perf/raw/screen-live-2026-12-02.txt)); the picker, the local preview
+and the pacing postdate that run and are unit-tested only. The
 `screen.spec.ts` browser gate runs a real capture
-track through the real SFU against a real `zoomd` (the desktop picker is stubbed
-to a canvas, but every encode, route and decode hop is real), so the authorized
-screen route and decode path is now proven end to end on a real track through a
-real SFU. The drop side of the RTP gate — an unauthorized publisher's screen RTP
+track through the real SFU against a real `zoomd` (the browser's display chooser
+is stubbed to a canvas, but every encode, route and decode hop is real), so the
+authorized screen route and decode path is now proven end to end on a real track
+through a real SFU. The drop side of the RTP gate — an unauthorized publisher's screen RTP
 never leaving the SFU — remains proven by the synthetic-publisher tests in
 `crates/zoom-media/tests/screen.rs`.
 
@@ -420,8 +430,9 @@ frame period: the step has a 10 ms wall budget (`STEP_DECODE_BUDGET`) shared by
 all slots, with the unit count as a backstop, and the first unit a slot offers in
 a step is always admitted. A unit the budget cannot fit waits in
 that slot's queue, bounded at 60 units (`MAX_VIDEO_BACKLOG`) — one second of a
-60 fps stream, two at the 30 fps this share runs — and drained in order, so the
-chain survives the deferral and the picture still arrives; only a queue past that
+60 fps stream, two at the 30 fps the web client's share ran in that window — and
+drained in order, so the chain survives the deferral and the picture still
+arrives; only a queue past that
 bound is dropped and resynced on a keyframe. On this host
 (Step 6B, `.opencode/zr-cua-loop/step6b-smooth/diag-after.md`) that held the media
 thread's 500 ms snapshot cadence across a 60 s 1080p30 window with the screen

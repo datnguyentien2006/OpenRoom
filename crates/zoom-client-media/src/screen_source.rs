@@ -42,7 +42,7 @@ pub enum ScreenBackend {
     Synthetic,
     /// A fault double ([`FaultScreen`]).
     Fault,
-    /// The real Windows Graphics Capture primary display.
+    /// The real Windows Graphics Capture display (whichever monitor was chosen).
     Wgc,
 }
 
@@ -55,6 +55,46 @@ impl ScreenBackend {
             Self::Wgc => "wgc",
         }
     }
+}
+
+/// Which display a share captures.
+///
+/// The default is the primary display, so a share started without a choice (a
+/// measurement run, a test seam) behaves exactly as before the picker existed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum CaptureTarget {
+    #[default]
+    Primary,
+    /// A monitor by its position in the host's enumeration order (0 = the
+    /// first monitor the host reports, the primary on a normal desktop). The
+    /// picker in [`ScreenSource::targets`] hands back this same index.
+    Monitor(u32),
+}
+
+impl std::fmt::Display for CaptureTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CaptureTarget::Primary => f.write_str("Primary display"),
+            CaptureTarget::Monitor(index) => write!(f, "Display {index}"),
+        }
+    }
+}
+
+/// What a picker row needs to name one display, without the words: the numbers
+/// and flags come from the capture backend, and the dock builds the sentence
+/// from `i18n`, so the picker reads in the meeting's language rather than the
+/// backend's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TargetLabel {
+    /// One attached monitor. `number` is the row's 1-based position, the name a
+    /// failed size read falls back to.
+    Monitor {
+        number: u32,
+        size: Option<(u32, u32)>,
+        primary: bool,
+    },
+    /// The single row a build with no capture backend offers: the whole screen.
+    WholeScreen,
 }
 
 /// The size a synthetic screen produces and a fault double reports: the send
@@ -192,7 +232,7 @@ pub enum ScreenSource {
     Synthetic(SyntheticSource),
     /// A fault double, for the error paths.
     Fault(FaultScreen),
-    /// The real Windows Graphics Capture primary display.
+    /// The real Windows Graphics Capture display (whichever monitor was chosen).
     #[cfg(all(target_os = "windows", feature = "screen-wgc"))]
     Wgc(crate::screen_wgc::WgcScreen),
 }
@@ -201,6 +241,53 @@ impl ScreenSource {
     /// Pick a backend from `ZR_SCREEN`. See `parse` for the mapping.
     pub fn from_env() -> Result<ScreenSource, String> {
         Self::parse(std::env::var("ZR_SCREEN").ok().as_deref())
+    }
+
+    /// Open the display `target` names, for a meeting that let the user choose.
+    ///
+    /// An explicit `ZR_SCREEN` wins exactly as it does in
+    /// [`from_env`](Self::from_env): the synthetic and fault backends are test
+    /// seams with no display, so the chosen monitor has no meaning and is
+    /// ignored. On a build with no capture backend the synthetic picture stands
+    /// in, again as `from_env` does, rather than failing a share the build never
+    /// offered to capture.
+    pub fn from_target(target: CaptureTarget) -> Result<ScreenSource, String> {
+        if std::env::var_os("ZR_SCREEN").is_some() {
+            return Self::from_env();
+        }
+        #[cfg(all(target_os = "windows", feature = "screen-wgc"))]
+        {
+            crate::screen_wgc::WgcScreen::open_target(target)
+                .map(ScreenSource::Wgc)
+                .map_err(|e| {
+                    format!("opening {target} through Windows Graphics Capture failed: {e}")
+                })
+        }
+        #[cfg(not(all(target_os = "windows", feature = "screen-wgc")))]
+        {
+            let _ = target;
+            default_source()
+        }
+    }
+
+    /// The displays this host offers, in a fixed order, for the dock's picker.
+    ///
+    /// Each entry pairs a handle [`from_target`](Self::from_target) can open
+    /// with the [`TargetLabel`] the dock turns into a sentence. The primary is
+    /// listed first and the order is otherwise stable while no display is
+    /// attached or removed, which is the window a picker occupies. A build with
+    /// no capture backend (or a failed enumeration) reports one
+    /// [`TargetLabel::WholeScreen`] entry, so a picker always has something to
+    /// show and a share always has a target.
+    pub fn targets() -> Vec<(CaptureTarget, TargetLabel)> {
+        #[cfg(all(target_os = "windows", feature = "screen-wgc"))]
+        {
+            let found = crate::screen_wgc::display_targets();
+            if !found.is_empty() {
+                return found;
+            }
+        }
+        vec![(CaptureTarget::Primary, TargetLabel::WholeScreen)]
     }
 
     /// The environment mapping on its own, so a test can drive every value
@@ -463,6 +550,47 @@ mod tests {
             (frame.width, frame.height),
             (1280, 720),
             "the leaf ignored the target the enum forwarded"
+        );
+    }
+
+    #[test]
+    fn targets_always_offer_a_display_and_name_the_primary_first() {
+        let found = ScreenSource::targets();
+        assert!(!found.is_empty(), "a share picker must have a display");
+        // The first row is the default every share starts on. Pinning it to
+        // Primary keeps a picker's initial selection and a no-choice share from
+        // naming two different displays.
+        assert_eq!(
+            found[0].0,
+            CaptureTarget::Primary,
+            "the picker's first row must be the primary the default share captures"
+        );
+        // No duplicate handles: a picker that drew the same display twice would
+        // let the user "choose" one thing along two rows.
+        let unique: std::collections::HashSet<CaptureTarget> =
+            found.iter().map(|(target, _)| *target).collect();
+        assert_eq!(unique.len(), found.len(), "two rows name one display");
+        // Every row is labelled with a display the dock can name: a whole-screen
+        // row, or a monitor row whose number is its 1-based position.
+        assert!(
+            found
+                .iter()
+                .enumerate()
+                .all(|(index, (_, label))| match label {
+                    TargetLabel::WholeScreen => true,
+                    TargetLabel::Monitor { number, .. } => *number == index as u32 + 1,
+                }),
+            "a display row carries no usable label"
+        );
+    }
+
+    #[cfg(not(all(target_os = "windows", feature = "screen-wgc")))]
+    #[test]
+    fn off_windows_the_one_display_is_the_whole_screen() {
+        assert_eq!(
+            ScreenSource::targets(),
+            vec![(CaptureTarget::Primary, TargetLabel::WholeScreen)],
+            "a build with no capture backend must still offer a target to pick"
         );
     }
 }

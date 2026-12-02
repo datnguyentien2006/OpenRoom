@@ -50,6 +50,7 @@ use zoom_client_media::pipeline::{Pipeline, Stats};
 use zoom_client_media::playback::{AudioCapture, NullDevice, Playback};
 use zoom_client_media::policy::{Priority, stage_priorities};
 use zoom_client_media::publish::Sender as AudioSender;
+use zoom_client_media::screen_source::CaptureTarget;
 use zoom_client_media::seat::Seat;
 use zoom_client_media::send::{PacketSink, SendPath, VideoPacket};
 use zoom_client_media::session::{Signaller, Subscriber};
@@ -57,7 +58,7 @@ use zoom_client_media::synthetic_send::{Paced, ToneCapture, WavReplay};
 use zoom_proto::api::VideoKind;
 
 use crate::camera::{Camera, SHUTDOWN_BOUND};
-use crate::screen::{Floor, OpenSource, ScreenOffer, ScreenRuntime, ShareNotice};
+use crate::screen::{Floor, OpenSource, PreviewSlot, ScreenOffer, ScreenRuntime, ShareNotice};
 use crate::video::{VIDEO_FPS, VIDEO_QUEUE_CAP, VideoSend, VideoSetup};
 
 /// The mixer's rate and width on a machine with no device: what every Opus
@@ -604,8 +605,12 @@ fn suppressor_for(sel: Option<&str>) -> Box<dyn Suppressor> {
 /// atoms, so a host mute reaches it without a message.)
 enum SendCmd {
     SelfMuted(bool),
-    /// Start or stop this client's screen share.
-    Share(bool),
+    /// Start or stop this client's screen share. A start captures `target`; a
+    /// stop ignores it, so the two states share one variant.
+    Share {
+        on: bool,
+        target: CaptureTarget,
+    },
 }
 
 /// The far-end reference the loop hands the send thread: a block the speaker
@@ -644,6 +649,11 @@ struct SendSetup {
     /// `screen-wgc` feature): the keyframe mask and the capture factory. `Some` adds a
     /// single-stream `Screen`-tagged m-line beside the camera's.
     screen: Option<ScreenOffer>,
+    /// The local Stage's preview slot, shared with the UI. The capture thread
+    /// writes the frame it encodes, so a local share has a picture without a
+    /// decode round trip through the SFU. Always present; only the screen
+    /// runtime writes it.
+    preview: PreviewSlot,
 }
 
 /// How many played blocks may wait for the send thread. Eight is 160 ms at the
@@ -720,12 +730,13 @@ impl AudioSend {
         }
     }
 
-    /// Ask the send thread to start or stop the screen share. The thread owns
-    /// the claim, the capture and the frames, so the request is a message, not
-    /// a call: the UI never waits on a display opening or a 409.
-    fn set_screen(&self, on: bool) {
+    /// Ask the send thread to start or stop the screen share, capturing
+    /// `target` when it starts. The thread owns the claim, the capture and the
+    /// frames, so the request is a message, not a call: the UI never waits on a
+    /// display opening or a 409.
+    fn set_screen(&self, on: bool, target: CaptureTarget) {
         if let Some(tx) = &self.commands {
-            let _ = tx.send(SendCmd::Share(on));
+            let _ = tx.send(SendCmd::Share { on, target });
         }
     }
 
@@ -863,7 +874,7 @@ where
     // there are none.
     match commands.recv_timeout(SEND_TICK) {
         Ok(SendCmd::SelfMuted(muted)) => set_self_mic(path, tell, events, muted),
-        Ok(SendCmd::Share(on)) => apply_share(screen.as_deref_mut(), on, events),
+        Ok(SendCmd::Share { on, target }) => apply_share(screen.as_deref_mut(), on, target, events),
         Err(mpsc::RecvTimeoutError::Timeout) => {}
         Err(mpsc::RecvTimeoutError::Disconnected) => return SendStep::Closed,
     }
@@ -871,7 +882,7 @@ where
     while let Ok(command) = commands.try_recv() {
         match command {
             SendCmd::SelfMuted(muted) => set_self_mic(path, tell, events, muted),
-            SendCmd::Share(on) => apply_share(screen.as_deref_mut(), on, events),
+            SendCmd::Share { on, target } => apply_share(screen.as_deref_mut(), on, target, events),
         }
     }
     // Fold in every played block waiting, oldest first, so the reference reaches
@@ -979,6 +990,7 @@ fn send_worker(
         video,
         me,
         screen,
+        preview,
     } = setup;
 
     let (mut path, mut sender, mut screen) = match build_publisher(
@@ -991,6 +1003,7 @@ fn send_worker(
         video.as_ref(),
         &me,
         screen,
+        preview,
     ) {
         Ok(pair) => pair,
         Err(e) => {
@@ -1149,6 +1162,7 @@ fn meeting_offer(
 fn apply_share<F: Floor + Send + Sync + 'static>(
     screen: Option<&mut ScreenRuntime<F>>,
     on: bool,
+    target: CaptureTarget,
     events: &UnboundedSender<Event>,
 ) {
     let mut notify = |notice: ShareNotice| report_screen(&notice, events);
@@ -1158,7 +1172,7 @@ fn apply_share<F: Floor + Send + Sync + 'static>(
             // answer lands the dock reports the in-flight state and refuses
             // another press, so a double click cannot queue two claims.
             let _ = events.unbounded_send(Event::Screen(share_claiming()));
-            runtime.start(&mut notify);
+            runtime.start(target, &mut notify);
         }
         (Some(runtime), false) => runtime.stop(&mut notify),
         // A meeting that offered no screen m-line has no share to start;
@@ -1233,6 +1247,7 @@ fn build_publisher(
     video: Option<&Arc<std::sync::atomic::AtomicU64>>,
     me: &str,
     screen: Option<ScreenOffer>,
+    preview: PreviewSlot,
 ) -> Result<(SendPath, AudioSender, Option<ScreenRuntime<HttpFloor>>), String> {
     let capture: Box<dyn AudioCapture> = match mode {
         Publish::Tone => Box::new(Paced::new(ToneCapture::a440())),
@@ -1300,6 +1315,7 @@ fn build_publisher(
             pli_enabled(),
             sender.has_screen(),
             offer.open,
+            preview,
         )),
         None => None,
     };
@@ -1338,9 +1354,10 @@ pub enum Command {
     /// (opening a device) or off (releasing it).
     SetCamEnabled(bool),
     /// The participant pressed the screen-share control: claim the room's
-    /// presenter slot and start capturing, or give the slot back and stop.
-    /// Ignored when this meeting offered no screen m-line; the reply says so.
-    SetScreen(bool),
+    /// presenter slot and start capturing `target`, or give the slot back and
+    /// stop. Ignored when this meeting offered no screen m-line; the reply says
+    /// so. `target` is ignored on a stop.
+    SetScreen { on: bool, target: CaptureTarget },
 }
 
 /// The microphone state the UI shows, read from the send path's one policy.
@@ -1431,6 +1448,10 @@ pub struct Handle {
     commands: Sender<Command>,
     events: Arc<Mutex<Option<UnboundedReceiver<Event>>>>,
     frames: Frames,
+    /// The local share's preview slot, created here and shared with the capture
+    /// thread, so the UI can draw the frame this client is encoding without a
+    /// decode round trip. `None` while nothing is shared.
+    preview: PreviewSlot,
     /// Set by the media thread as its last act, after the camera's bounded
     /// shutdown. The exit paths wait on it (F8) so a leave can be sure the device
     /// is closed without ever blocking past the camera's own bound.
@@ -1462,8 +1483,10 @@ impl Handle {
         let (command_tx, command_rx) = mpsc::channel::<Command>();
         let (event_tx, event_rx) = iced::futures::channel::mpsc::unbounded::<Event>();
         let frames: Frames = Arc::new(Mutex::new(vec![None; slots]));
+        let preview: PreviewSlot = Arc::new(Mutex::new(None));
 
         let thread_frames = Arc::clone(&frames);
+        let thread_preview = Arc::clone(&preview);
         let stopped = Arc::new(AtomicBool::new(false));
         let thread_stopped = Arc::clone(&stopped);
         std::thread::Builder::new()
@@ -1472,7 +1495,7 @@ impl Handle {
                 // The thread's last act, whichever way `run` returns: the signal
                 // the exit paths wait on. It is set *after* `run`, so a `true`
                 // from `wait_stopped` means the camera shutdown already ran.
-                run(start, command_rx, event_tx, thread_frames);
+                run(start, command_rx, event_tx, thread_frames, thread_preview);
                 thread_stopped.store(true, Ordering::Release);
             })
             .expect("the media thread could not be started");
@@ -1481,6 +1504,7 @@ impl Handle {
             commands: command_tx,
             events: Arc::new(Mutex::new(Some(event_rx))),
             frames,
+            preview,
             stopped,
             id: NEXT.fetch_add(1, Ordering::Relaxed),
         }
@@ -1490,6 +1514,14 @@ impl Handle {
     /// frames inside it.
     pub fn frames(&self) -> Frames {
         Arc::clone(&self.frames)
+    }
+
+    /// The local share's preview slot. The UI clones this, not the frame inside
+    /// it; the capture thread is the only writer, and the screen runtime clears
+    /// the slot on every stop, loss and refused claim, so a stopped share leaves
+    /// no picture on the Stage.
+    pub fn preview(&self) -> PreviewSlot {
+        Arc::clone(&self.preview)
     }
 
     pub fn send(&self, command: Command) {
@@ -1604,8 +1636,14 @@ fn purge_screen_slots(frames: &mut [Option<(u64, Arc<YuvFrame>)>], cameras: usiz
     }
 }
 
-fn run(start: Start, commands: Receiver<Command>, events: UnboundedSender<Event>, frames: Frames) {
-    match run_inner(start, &commands, &events, &frames) {
+fn run(
+    start: Start,
+    commands: Receiver<Command>,
+    events: UnboundedSender<Event>,
+    frames: Frames,
+    preview: PreviewSlot,
+) {
+    match run_inner(start, &commands, &events, &frames, &preview) {
         Ok(()) => {}
         Err(message) => {
             let _ = events.unbounded_send(Event::Failed(message));
@@ -1619,6 +1657,7 @@ fn run_inner(
     commands: &Receiver<Command>,
     events: &UnboundedSender<Event>,
     frames: &Frames,
+    preview: &PreviewSlot,
 ) -> Result<(), String> {
     // The token has exactly one owner: it moves into the signaller, which is the
     // only thing that puts it on the wire. A copy would be a second place to leak
@@ -1785,6 +1824,7 @@ fn run_inner(
                 video: video_offer,
                 me: me.clone(),
                 screen: screen_offer,
+                preview: Arc::clone(preview),
             },
             video_rx,
         )?),
@@ -1891,9 +1931,9 @@ fn run_inner(
                     c.set_enabled(on);
                 }
             }
-            Ok(Command::SetScreen(on)) => {
+            Ok(Command::SetScreen { on, target }) => {
                 if let Some(p) = &publisher {
-                    p.set_screen(on);
+                    p.set_screen(on, target);
                 }
             }
             Err(mpsc::TryRecvError::Empty) => {}
@@ -2042,7 +2082,9 @@ fn run_inner(
                         on,
                         "screen share toggled by ZR_SCREEN_CONTROL (measurement)"
                     );
-                    p.set_screen(on);
+                    // The measurement driver names no display; the default
+                    // primary is what a gate run has always captured.
+                    p.set_screen(on, CaptureTarget::Primary);
                 }
             }
         }
@@ -2640,6 +2682,27 @@ mod tests {
     }
 
     #[test]
+    fn a_chosen_display_reaches_the_share_command() {
+        // The dock picks a display; the send path must forward that exact
+        // target, or the picker would silently capture the primary and the row
+        // the user chose would be a lie.
+        let (tx, rx) = mpsc::channel::<SendCmd>();
+        let send = AudioSend {
+            commands: Some(tx),
+            reference: None,
+            worker: None,
+        };
+        send.set_screen(true, CaptureTarget::Monitor(1));
+        match rx.try_recv() {
+            Ok(SendCmd::Share { on, target }) => {
+                assert!(on, "a start must carry on = true");
+                assert_eq!(target, CaptureTarget::Monitor(1));
+            }
+            _ => panic!("set_screen did not forward a Share command"),
+        }
+    }
+
+    #[test]
     fn a_dispatched_start_reports_claiming_before_the_floor_answers() {
         // `apply_share` sends the in-flight reply itself, before it hands the
         // start to the runtime, so the dock shows "Starting..." for the whole
@@ -2655,14 +2718,20 @@ mod tests {
             }
         }
         let open: crate::screen::OpenSource =
-            Arc::new(|| Err("no capture in this test".to_string()));
+            Arc::new(|_: CaptureTarget| Err("no capture in this test".to_string()));
         // `allow` is false on purpose: the runtime refuses the start at once,
         // so the only reply the dock can get before that refusal is the
         // claiming one, and the assertion isolates it.
-        let mut runtime =
-            ScreenRuntime::new(StubFloor, Arc::new(AtomicU64::new(0)), true, false, open);
+        let mut runtime = ScreenRuntime::new(
+            StubFloor,
+            Arc::new(AtomicU64::new(0)),
+            true,
+            false,
+            open,
+            Arc::new(Mutex::new(None)),
+        );
         let (tx, mut rx) = iced::futures::channel::mpsc::unbounded::<Event>();
-        apply_share(Some(&mut runtime), true, &tx);
+        apply_share(Some(&mut runtime), true, CaptureTarget::Primary, &tx);
         let mut replies = Vec::new();
         while let Ok(event) = rx.try_recv() {
             if let Event::Screen(reply) = event {
@@ -2709,7 +2778,8 @@ mod tests {
         // and starts the control pressable. A call-site revert (ignoring the
         // source) is caught by `-D warnings`: `screen_source` becomes unused,
         // and `source_from_env` left with no caller.
-        let open: OpenSource = Arc::new(zoom_client_media::screen_source::ScreenSource::from_env);
+        let open: OpenSource =
+            Arc::new(zoom_client_media::screen_source::ScreenSource::from_target);
         let (publish, offer, reply) = meeting_offer(None, Some(Arc::clone(&open)));
         assert!(
             matches!(publish, Some(Publish::Product)),

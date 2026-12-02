@@ -1130,6 +1130,7 @@ fn an_interactive_join_draws_the_share_control_even_when_the_camera_is_lost() {
 fn the_dock_stays_in_bounds_with_no_overlapping_controls_at_the_shipped_window_size() {
     use crate::media::{AecChoice, CameraReply, MicReply, ScreenReply};
     use zoom_client_media::camera_supervisor::{CameraState, Counters};
+    use zoom_client_media::screen_source::{CaptureTarget, TargetLabel};
 
     // The widest the dock gets: a name, a share failure line, the echo warning,
     // and all four controls, at the window the app actually opens (980x640,
@@ -1159,6 +1160,26 @@ fn the_dock_stays_in_bounds_with_no_overlapping_controls_at_the_shipped_window_s
         control: true,
         error: Some("the display is busy".to_string()),
     });
+    // The picker is part of the widest dock, with the longest labels a host can
+    // produce. Leaving it out would test a dock nobody sees.
+    app.share_targets = vec![
+        (
+            CaptureTarget::Primary,
+            TargetLabel::Monitor {
+                number: 1,
+                size: Some((3840, 2160)),
+                primary: true,
+            },
+        ),
+        (
+            CaptureTarget::Monitor(1),
+            TargetLabel::Monitor {
+                number: 2,
+                size: Some((2560, 1440)),
+                primary: false,
+            },
+        ),
+    ];
 
     let mut ui = iced_test::Simulator::with_size(
         iced_test::core::Settings::default(),
@@ -1177,7 +1198,7 @@ fn the_dock_stays_in_bounds_with_no_overlapping_controls_at_the_shipped_window_s
         "the dock is not within the 980x640 window: {dock:?}"
     );
     let mut rects = Vec::new();
-    for id in ["mic", "cam", "share", "leave"] {
+    for id in ["mic", "cam", "share-target", "share", "leave"] {
         let r = ui
             .find(crate::screens::meeting::dock_control_id(id))
             .unwrap_or_else(|_| panic!("the {id} control is not on screen"))
@@ -1200,6 +1221,70 @@ fn the_dock_stays_in_bounds_with_no_overlapping_controls_at_the_shipped_window_s
         assert!(
             a.x + a.width <= b.x + 0.5,
             "{a_id} and {b_id} overlap: {a:?} {b:?}"
+        );
+    }
+}
+
+#[test]
+fn the_display_picker_is_drawn_only_while_a_share_can_start() {
+    use crate::media::ScreenReply;
+    use zoom_client_media::screen_source::{CaptureTarget, TargetLabel};
+
+    let mut app = app::test_model(Screen::Meeting);
+    app.meeting = Some(Meeting {
+        grid: Grid::new(30),
+        fps: 30,
+        name: "An".into(),
+        live: None,
+        mic: None,
+        camera: None,
+        stats: None,
+        aec: Default::default(),
+        render: Default::default(),
+    });
+    app.share_targets = vec![(
+        CaptureTarget::Primary,
+        TargetLabel::Monitor {
+            number: 1,
+            size: Some((1920, 1080)),
+            primary: true,
+        },
+    )];
+
+    // Idle: the picker is offered beside Share, so a person can choose before
+    // pressing it.
+    app.screen_share = Some(ScreenReply {
+        sharing: false,
+        claiming: false,
+        control: true,
+        error: None,
+    });
+    // The simulator borrows the app for as long as it lives, so each state is
+    // rendered in its own scope before the model is changed again.
+    {
+        let mut ui = simulator(app::view(&app));
+        assert!(
+            ui.find(crate::screens::meeting::dock_control_id("share-target"))
+                .is_ok(),
+            "an idle meeting with a screen source must offer the display picker"
+        );
+    }
+
+    // Sharing or claiming: a target chosen now could not open until the next
+    // start, so the picker is not drawn rather than lying about what the next
+    // click would capture.
+    for (sharing, claiming) in [(true, false), (false, true)] {
+        app.screen_share = Some(ScreenReply {
+            sharing,
+            claiming,
+            control: true,
+            error: None,
+        });
+        let mut ui = simulator(app::view(&app));
+        assert!(
+            ui.find(crate::screens::meeting::dock_control_id("share-target"))
+                .is_err(),
+            "a share in flight (sharing {sharing}, claiming {claiming}) must not offer a picker"
         );
     }
 }

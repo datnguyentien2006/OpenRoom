@@ -15,8 +15,10 @@
 //! with the camera tiles in a strip beneath it — the cameras keep their place, so
 //! a share never hides the people.
 
-use iced::widget::{Stack, button, column, container, row, scrollable, shader, text};
+use iced::widget::{Stack, button, column, container, pick_list, row, scrollable, shader, text};
 use iced::{Alignment, Element, Length, Task};
+
+use zoom_client_media::screen_source::{CaptureTarget, TargetLabel};
 
 use crate::app::{App, Message};
 use crate::i18n::{self, K, Lang};
@@ -370,6 +372,8 @@ pub fn view<'a>(app: &'a App, tokens: Tokens) -> Element<'a, Message> {
             meeting,
             app.headphones_ack,
             app.screen_share.as_ref(),
+            &app.share_targets,
+            app.share_target,
         )
     ]
     .spacing(size::S4)
@@ -422,7 +426,10 @@ fn stage<'a>(
     meeting: &'a Meeting,
     fullscreen: bool,
 ) -> Element<'a, Message> {
-    let picture = meeting.stage_tile();
+    // A remote share's decoded frame, or this client's own preview when it is
+    // the presenter: the room's slot cannot name the local sharer, so a local
+    // share falls back to the capture thread's frame.
+    let picture = meeting.stage_tile().or_else(|| meeting.local_stage());
     let presenting = meeting.is_presenting();
     match stage_screen(presenting, picture.is_some()) {
         StageScreen::Grid => grid_stage(tokens, meeting),
@@ -833,6 +840,64 @@ pub fn echo_warning_visible(
     mic_present && !headphones_ack && !aec.cancels_echo()
 }
 
+/// The dock's display picker: wide enough for a size label such as
+/// `3840x2160 (primary)`, and no wider, so the control cannot push Leave off the
+/// row at the shipped window size. The Vietnamese primary marker is kept to the
+/// one word that fits this width.
+const SHARE_TARGET_WIDTH: f32 = 170.0;
+
+/// One row of the display picker: the target a share would open, and the
+/// sentence the dock drew for it. `pick_list` labels an item with its `Display`,
+/// so the finished sentence lives here rather than in `CaptureTarget`'s own
+/// `Display` (which names the primary or numbered display without a size).
+#[derive(Clone, Debug)]
+struct DisplayChoice {
+    target: CaptureTarget,
+    label: String,
+}
+
+/// The dock's sentence for one picker row, in the meeting's language: the
+/// backend reports only numbers and flags, so a Vietnamese session does not get
+/// an English picker.
+fn target_label(lang: Lang, label: TargetLabel) -> String {
+    match label {
+        TargetLabel::WholeScreen => i18n::t(lang, K::RoomShareDisplayWhole).to_string(),
+        TargetLabel::Monitor {
+            number,
+            size,
+            primary,
+        } => {
+            let name = match size {
+                Some((width, height)) => format!("{width}x{height}"),
+                // A size read that failed still names the display by its row.
+                None => i18n::fill(
+                    i18n::t(lang, K::RoomShareDisplayNumbered),
+                    &[("number", number.to_string())],
+                ),
+            };
+            if primary {
+                format!("{name} ({})", i18n::t(lang, K::RoomShareDisplayPrimary))
+            } else {
+                name
+            }
+        }
+    }
+}
+
+impl std::fmt::Display for DisplayChoice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.label)
+    }
+}
+
+impl PartialEq for DisplayChoice {
+    fn eq(&self, other: &Self) -> bool {
+        // The target is the identity: two rows are the same display even if a
+        // re-enumeration gave it a new label.
+        self.target == other.target
+    }
+}
+
 /// The floating dock. Leaving is the one control a meeting cannot do without.
 /// The microphone control appears only when the media thread reported one — a
 /// subscribe-only meeting (a receiver, or the budget grid) has no microphone to
@@ -847,6 +912,8 @@ fn dock<'a>(
     meeting: &'a Meeting,
     headphones_ack: bool,
     screen: Option<&'a crate::media::ScreenReply>,
+    share_targets: &'a [(CaptureTarget, TargetLabel)],
+    share_target: CaptureTarget,
 ) -> Element<'a, Message> {
     let mic = match meeting.mic {
         Some(mic) => {
@@ -917,6 +984,47 @@ fn dock<'a>(
         }
         container(press).id(dock_control_id("share"))
     });
+
+    // The display picker: which monitor a share captures. It sits with the
+    // control it configures, and only when the meeting can back a share. A
+    // target chosen while a share is starting or live could not open until the
+    // next start, so the picker is shown only when a choice would take effect;
+    // iced's pick_list has no disabled state in this version to express the lock.
+    let can_pick =
+        screen.is_some_and(|screen| screen.control && !screen.sharing && !screen.claiming);
+    let target = if can_pick {
+        let options: Vec<DisplayChoice> = share_targets
+            .iter()
+            .map(|(target, label)| DisplayChoice {
+                target: *target,
+                label: target_label(lang, *label),
+            })
+            .collect();
+        let selected = share_targets
+            .iter()
+            .find(|(target, _)| *target == share_target)
+            .map(|(target, label)| DisplayChoice {
+                target: *target,
+                label: target_label(lang, *label),
+            });
+        Some(
+            container(
+                pick_list(options, selected, |choice: DisplayChoice| {
+                    Message::ShareTarget(choice.target)
+                })
+                .text_size(12)
+                .padding([size::S1, size::S2])
+                // A picker that sized to its longest monitor label would push
+                // Leave off the dock at the shipped window width; a fixed width
+                // keeps the row stable as displays change.
+                .width(Length::Fixed(SHARE_TARGET_WIDTH))
+                .style(move |_: &iced::Theme, status| style::pick_list(tokens, status)),
+            )
+            .id(dock_control_id("share-target")),
+        )
+    } else {
+        None
+    };
 
     // One line of share feedback, above the controls it explains rather than in
     // a log the person who pressed Share never reads. A failure or a live share
@@ -1014,7 +1122,7 @@ fn dock<'a>(
             None
         };
 
-    let controls = row![mic, cam, share, leave]
+    let controls = row![mic, cam, target, share, leave]
         .spacing(size::S2)
         .align_y(Alignment::Center);
 
@@ -1164,6 +1272,53 @@ mod tests {
             "the tile count no longer fills {COLUMNS} columns"
         );
         assert_eq!(TILES / COLUMNS, COLUMNS, "the grid is no longer square");
+    }
+
+    #[test]
+    fn the_picker_names_a_display_in_the_meetings_language() {
+        // The capture backend reports numbers and a flag; the words are the
+        // dock's. An English sentence in a Vietnamese session is the bug this
+        // pins.
+        let primary = TargetLabel::Monitor {
+            number: 1,
+            size: Some((1920, 1080)),
+            primary: true,
+        };
+        assert_eq!(
+            target_label(Lang::En, primary),
+            "1920x1080 (primary)",
+            "the English sentence"
+        );
+        assert_eq!(
+            target_label(Lang::Vi, primary),
+            format!(
+                "1920x1080 ({})",
+                i18n::t(Lang::Vi, K::RoomShareDisplayPrimary)
+            ),
+            "the Vietnamese sentence"
+        );
+        assert_ne!(
+            target_label(Lang::En, primary),
+            target_label(Lang::Vi, primary),
+            "the picker said the same thing in both languages"
+        );
+
+        // The whole-screen fallback and a failed size read are words too.
+        assert_eq!(
+            target_label(Lang::En, TargetLabel::WholeScreen),
+            i18n::t(Lang::En, K::RoomShareDisplayWhole)
+        );
+        assert_eq!(
+            target_label(
+                Lang::En,
+                TargetLabel::Monitor {
+                    number: 2,
+                    size: None,
+                    primary: false,
+                }
+            ),
+            "Display 2"
+        );
     }
 
     #[test]

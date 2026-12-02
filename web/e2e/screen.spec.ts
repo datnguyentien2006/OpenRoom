@@ -303,6 +303,74 @@ test.describe.serial("screen share", () => {
       .toBe("all");
     await expect(pair.bob.locator("#b-screen")).toBeEnabled();
   });
+
+  test("a peer joining keeps a fullscreen viewer on the shared screen", async ({ browser }) => {
+    // Bob shares to Alice; Alice takes the screen fullscreen through the real
+    // dock control, so the click carries user activation. Carol joining is a
+    // subscriber rebuild, and the rebuild used to remove the screen tile — the
+    // fullscreen element — because the tile id was keyed on the track, which
+    // changes on every rebuild. Removing it exited fullscreen for good.
+    const ctxC = await browser.newContext();
+    const carol = await ctxC.newPage();
+    try {
+      await h.installFakeDisplay(carol);
+      await h.signIn(carol, h.accountId("e2esc"));
+
+      await pair.bob.click("#b-screen");
+      await expect
+        .poll(() => tileWidth(pair.alice, "tile-remote-screen-"), { timeout: 40_000 })
+        .toBeGreaterThan(0);
+
+      await pair.alice.click("#b-fullscreen");
+      const id = await pair.alice.evaluate(
+        () =>
+          document.querySelector<HTMLElement>('#tiles .tile.screen[id^="tile-remote-screen"]')!.id,
+      );
+      // The whole point is that the browser was fullscreening that node, so a
+      // refused request is a broken test, not a tolerated environment.
+      const wasFull = await pair.alice.evaluate(() => document.fullscreenElement !== null);
+      expect(wasFull, "the Fullscreen control must actually engage").toBe(true);
+
+      // Carol joins: the rebuild that used to remove the fullscreen tile.
+      await h.joinRoom(carol, pair.room);
+      // Both remote cameras (Bob's and Carol's) now decode, so the rebuild that
+      // includes Carol has committed before the identity is checked. Tracks are
+      // delivered in m-line order, so a bare wait for Carol's own tile could
+      // pass on the old subscription and miss the bug.
+      await expect
+        .poll(
+          async () => {
+            const all = await h.tiles(pair.alice);
+            return all.filter(
+              (t) =>
+                t.id.startsWith("tile-remote-") &&
+                !t.id.startsWith("tile-remote-screen-") &&
+                t.w > 0,
+            ).length;
+          },
+          { timeout: 30_000 },
+        )
+        .toBe(2);
+
+      // The SAME DOM node survived the rebuild...
+      expect(
+        await pair.alice.evaluate((elId) => document.getElementById(elId) !== null, id),
+      ).toBe(true);
+      // ...and the viewer is still fullscreen on that same node.
+      expect(
+        await pair.alice.evaluate((elId) => document.fullscreenElement?.id === elId, id),
+      ).toBe(true);
+
+      // Bob stops: the stale remote tile goes, and fullscreen with it.
+      await pair.bob.click("#b-screen");
+      await expect
+        .poll(() => tileWidth(pair.alice, "tile-remote-screen-"), { timeout: 20_000 })
+        .toBe(0);
+      expect(await pair.alice.evaluate(() => document.fullscreenElement === null)).toBe(true);
+    } finally {
+      await ctxC.close();
+    }
+  });
 });
 
 // The stop request can fail at the network layer, where `fetch` rejects instead

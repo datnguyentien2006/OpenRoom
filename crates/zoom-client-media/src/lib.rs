@@ -67,9 +67,10 @@
 //!   (`screen-wgc`): Windows Graphics Capture delivers a Direct3D 11 texture and
 //!   the adapter copies it to a CPU-readable staging texture and converts it.
 //!   It opened this host's primary display on 2026-12-02 and produced real
-//!   frames (receipt: `docs/perf/raw/screen-wgc-2026-12-02.txt`), but it is
-//!   **not wired** to the send path yet — the desktop still watches a share
-//!   rather than starting one.
+//!   frames (receipt: `docs/perf/raw/screen-wgc-2026-12-02.txt`). It is wired
+//!   to the send path (SH13): the desktop starts a share, and the dock's picker
+//!   chooses which monitor it opens. WGC capture through the wire has still not
+//!   been run.
 //! - [`camera_supervisor`] — the camera on its own thread. Camera-off *releases*
 //!   the device (honouring the hardware light), a hung pull cannot freeze the UI,
 //!   the encoder or shutdown, and a lost device is retried on a bounded backoff

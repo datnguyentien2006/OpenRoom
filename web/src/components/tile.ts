@@ -48,9 +48,13 @@ export function removeTile(key: string): void {
   document.getElementById(`tile-${key}`)?.remove();
 }
 
-/** Remove every remote tile and audio element (a subscriber rebuild). */
-export function clearRemoteTiles(container: HTMLElement): void {
+/** Remove every remote tile and audio element (a subscriber rebuild).
+ *  `keep` is the element the browser is currently fullscreening: removing it
+ *  is what exits fullscreen, so a rebuild keeps it and `addTile` swaps its
+ *  stream in place. */
+export function clearRemoteTiles(container: HTMLElement, keep?: HTMLElement | null): void {
   for (const el of [...container.children]) {
+    if (el === keep) continue;
     const id = el.id;
     if (id.startsWith("tile-remote-") || id.startsWith("audio-")) el.remove();
   }
