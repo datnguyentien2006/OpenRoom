@@ -141,10 +141,13 @@ and back one rung at a time) on a weak path, and
 draws the Stage; the browser gate `web/e2e/screen.spec.ts` shares through a real
 `zoomd` and asserts the far side decodes it. The desktop client receives a shared screen and draws
 the Stage (contain / 1:1 with a pan / fullscreen; `Cover` stays the grid tile's
-fit) but has **no display-capture backend yet**
-(WGC/DXGI), so it watches a share, not starts one. **Remaining:** desktop capture,
-and the by-eye sharpness check on a real desktop (the codec bar is measured on
-synthetic text, SH9). See
+fit), and its Windows display-capture backend
+(`screen_wgc.rs`, feature `screen-wgc`, WGC over D3D11) opened this host's
+primary display on 2026-12-02, but the backend is **not wired to start-share**
+(no control, no `Screen` offer tag, no screen-encoder call), so it still
+watches a share rather than starting one. **Remaining:** that wiring (Windows)
+and the Wayland portal, and the by-eye sharpness check on a real desktop (the
+codec bar is measured on synthetic text, SH9). See
 [`status-ledger.md`](status-ledger.md#screen-share--the-media-plane-and-the-two-client-halves-2026-11-28).
 
 ### Track 3 — Advanced meeting features
