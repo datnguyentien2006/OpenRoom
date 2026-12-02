@@ -61,6 +61,15 @@
 //!   layouts are measured, `camera-mf` on Windows). Both were written
 //!   **UNVERIFIED**: this venue has no camera, so they are compile-checked and
 //!   the device run is `docs/desktop-manual-checklist.md` §1.
+//! - [`screen`] — the screen path's BGRA-to-I420 conversion, pure and tested
+//!   without a display; a display backend converts through it.
+//! - `screen_wgc` — the Windows display backend, cfg-gated and off by default
+//!   (`screen-wgc`): Windows Graphics Capture delivers a Direct3D 11 texture and
+//!   the adapter copies it to a CPU-readable staging texture and converts it.
+//!   It opened this host's primary display on 2026-12-02 and produced real
+//!   frames (receipt: `docs/perf/raw/screen-wgc-2026-12-02.txt`), but it is
+//!   **not wired** to the send path yet — the desktop still watches a share
+//!   rather than starting one.
 //! - [`camera_supervisor`] — the camera on its own thread. Camera-off *releases*
 //!   the device (honouring the hardware light), a hung pull cannot freeze the UI,
 //!   the encoder or shutdown, and a lost device is retried on a bounded backoff
@@ -148,6 +157,14 @@ pub mod record;
 pub mod report;
 mod resample;
 pub mod scale;
+pub mod screen;
+#[cfg(all(target_os = "windows", feature = "screen-wgc"))]
+pub mod screen_wgc;
+#[cfg(all(not(target_os = "windows"), feature = "screen-wgc"))]
+compile_error!(
+    "the `screen-wgc` feature is Windows-only: it binds Windows Graphics Capture and \
+     D3D11. Enable it only on a Windows target."
+);
 pub mod seat;
 pub mod send;
 pub mod session;

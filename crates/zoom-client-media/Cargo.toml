@@ -69,15 +69,30 @@ str0m = { workspace = true, features = ["openssl"] }
 
 [target.'cfg(windows)'.dependencies]
 str0m = { workspace = true, features = ["wincrypto"] }
-# The Windows camera backend (`src/camera_mf.rs`), behind `camera-mf`. Media
-# Foundation is an OS component, not a redistributable, so this adds no system
-# package to the build: `windows` is the official Rust projection of the Win32
-# headers, pure Rust plus the platform import libraries, with no `bindgen` step.
-# Only the Media Foundation surface and COM's allocator are enabled.
+# The two Windows backends: the camera (`src/camera_mf.rs`, Media Foundation)
+# behind `camera-mf`, and the screen (`src/screen_wgc.rs`, Windows Graphics
+# Capture) behind `screen-wgc`. Both are OS components, not redistributables, so
+# this adds no system package to the build: `windows` is the official Rust
+# projection of the Win32 headers, pure Rust plus the platform import libraries,
+# with no `bindgen` step. The features below are the union of what the two
+# backends touch; Cargo features are additive, so enabling either backend builds
+# the same projected headers and no new crate enters the lock.
 windows = { version = "0.62", optional = true, features = [
+    "Foundation",
+    "Graphics_Capture",
+    "Graphics_DirectX",
+    "Graphics_DirectX_Direct3D11",
     "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
     "Win32_Media_MediaFoundation",
     "Win32_System_Com",
+    "Win32_System_WinRT",
+    "Win32_System_WinRT_Direct3D11",
+    "Win32_System_WinRT_Graphics_Capture",
 ] }
 # The `#[implement]` callback in `src/camera_mf.rs` expands to absolute
 # `::windows_core::...` paths, so the crate that declares the callback must name
@@ -117,6 +132,13 @@ camera-v4l = ["dep:libc"]
 # needs no `libclang` and no system package — the same "nothing to install"
 # property `camera-v4l` has. Media Foundation is part of Windows.
 camera-mf = ["dep:windows", "dep:windows-core"]
+
+# The Windows screen backend (`src/screen_wgc.rs`). Windows-only, off by
+# default. Windows Graphics Capture and D3D11 ship with Windows, so this also
+# installs nothing; `windows` and `windows-core` are the same crates
+# `camera-mf` uses, and the feature list on the dependency above already covers
+# the capture/D3D11 surface.
+screen-wgc = ["dep:windows", "dep:windows-core"]
 
 [[example]]
 # The M2 item 2 device drill. It is the only thing in the crate that needs the

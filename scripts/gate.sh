@@ -10,17 +10,32 @@ case "$1" in
   # The two camera adapters live behind non-default features (`camera-v4l`,
   # `camera-mf`), so no other step compiles them and without this they rot. This
   # is the "compile-checked only" the M3 plan promises: v4l2 against the host,
-  # Media Foundation against the mingw target when it is installed. Neither opens
-  # a device — `docs/desktop-manual-checklist.md` owns that.
+  # Media Foundation against the mingw target when the target and its binutils
+  # (`dlltool`) are installed. Neither opens a device —
+  # `docs/desktop-manual-checklist.md` owns that.
   camera)
     rc=0
     cargo clippy -p zoom-client-media --all-targets --features camera-v4l -- -D warnings || rc=1
-    if rustup target list --installed 2>/dev/null | grep -qx x86_64-pc-windows-gnu; then
+    if rustup target list --installed 2>/dev/null | grep -qx x86_64-pc-windows-gnu && command -v dlltool >/dev/null 2>&1; then
       cargo clippy --target x86_64-pc-windows-gnu -p zoom-client-media --features camera-mf -- -D warnings || rc=1
     else
-      echo "camera: x86_64-pc-windows-gnu not installed; the Media Foundation adapter is not checked here"
+      echo "camera: x86_64-pc-windows-gnu + dlltool not installed; the Media Foundation adapter is not checked here"
     fi
     test "$rc" -eq 0
+    ;;
+  # The Windows screen adapter lives behind the non-default `screen-wgc`
+  # feature, so no other step compiles it. Compile-checked only, against the
+  # mingw target when it is installed; that needs mingw binutils (`dlltool`),
+  # not just the Rust std target, so an absent target or `dlltool` skips this
+  # check. The pure
+  # converter (`src/screen.rs`) is in the default build and covered by `test`;
+  # the device run is `docs/desktop-manual-checklist.md` §5.
+  screen)
+    if rustup target list --installed 2>/dev/null | grep -qx x86_64-pc-windows-gnu && command -v dlltool >/dev/null 2>&1; then
+      cargo clippy --target x86_64-pc-windows-gnu -p zoom-client-media --all-targets --features screen-wgc -- -D warnings
+    else
+      echo "screen: x86_64-pc-windows-gnu + dlltool not installed; the Windows Graphics Capture adapter is not checked here"
+    fi
     ;;
   # The virtual-time audio-latency bound, alone, so its measured numbers show.
   audio-latency) bash scripts/audio-latency.sh ;;
@@ -44,6 +59,6 @@ case "$1" in
   build-zoomd)   cargo build -p zoomd ;;
   deny)   cargo deny --workspace check 2>&1 ;;
   audit)  cargo audit 2>&1 ;;
-  *) echo "usage: $0 fmt|fmtfix|clippy|camera|audio-latency|audio-detector|doc-refs|build-zoomd|test|test-anon|test-accounts|deny|audit" >&2; exit 2 ;;
+  *) echo "usage: $0 fmt|fmtfix|clippy|camera|screen|audio-latency|audio-detector|doc-refs|build-zoomd|test|test-anon|test-accounts|deny|audit" >&2; exit 2 ;;
 esac
 echo "RC=$?"

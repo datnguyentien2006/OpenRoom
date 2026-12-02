@@ -268,7 +268,34 @@ WSLg's forwarding, not this client.
 **Never claim Vietnamese typing works.** Only row 16, filled in on native
 Windows, can say that.
 
-## 5. Screen sharing (M4 — not runnable yet)
+## 5. Screen sharing (desktop capture backend exists; the share control is not wired)
+
+The Windows adapter (`crates/zoom-client-media/src/screen_wgc.rs`, feature
+`screen-wgc`) **opened the primary display of this host on 2026-12-02** through
+`examples/screen_probe.rs` ([receipt](perf/raw/screen-wgc-2026-12-02.txt)):
+1920x1080, 29/30 frames (one tick had no new frame; the probe does not record
+which), pixel luma
+16..235 with 219 distinct values, and the written luma plane is the live desktop
+with readable text. The pure converter in the same crate
+(`crates/zoom-client-media/src/screen.rs`) is in the default build and unit
+tested on Linux, so the pixel mapping is checked without a display. The adapter
+is **not wired to the send path yet**: no start-share control opens it, it does
+not tag a `Screen` track in the offer, and it does not call the screen encoder,
+so the desktop still watches a share rather than starting one. Rows 21-24 below
+stay UNVERIFIED until that wiring exists; the capture path is what the probe
+proves.
+
+```powershell
+# Windows, in a normal shell on an interactive desktop, MSVC toolchain
+cargo run -p zoom-client-media --features screen-wgc --example screen_probe -- 60
+# optional second argument: write the last luma plane (P5 PGM) for an eye check
+cargo run -p zoom-client-media --features screen-wgc --example screen_probe -- 30 out.pgm
+```
+
+A service session has no interactive desktop, and WGC is expected to deliver
+nothing there: the probe would print the empty count and exit non-zero. A flat
+luma range or a single luma value is the warning sign for a frozen or protected
+surface.
 
 | # | Do | Expect | Status |
 |---|---|---|---|

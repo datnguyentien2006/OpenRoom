@@ -157,8 +157,8 @@ feature, which is the only part of a camera backend this machine can execute.
 **Compile-checked by a gate step, not by hope.** A feature-gated adapter that no
 gate enables is dead code with a long half-life, so `scripts/gate.sh camera`
 (and the matching `gate.ps1` step, in `gate-all`'s `all`) clippy-checks both —
-Media Foundation only when the mingw target is installed, and it says so in the
-receipt when it is not.
+Media Foundation only when the mingw target and its `dlltool` are installed, and
+it says so in the receipt when either is not.
 
 **UNVERIFIED, and extended for the operator.** `docs/desktop-manual-checklist.md`
 §1 now names the exact command per platform (`examples/camera_probe.rs`, which

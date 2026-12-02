@@ -639,3 +639,25 @@ whole `-Full` gate is then green (§4 of the receipt).
 | File | What it is |
 |---|---|
 | `gate-venue-native-2026-12-02.txt` | The venue diagnosis and fix, plus the probe-assertion fix. Symptom: `e2e-plain` **48 passed, 1 failed** (the `ridswitch.spec.ts` baseline assert), `e2e-drill` **0 of 3**, and `test-anon`/`test-accounts` stopped at the probe test, all at `0113cf7`. Evidence: at `0113cf7` the same client fails the drill **0 of 3** on WSL NAT and passes **3 passed** on native loopback (venue the only variable), and the `571e98e` worktree also fails **0 of 3** on WSL; plus the NAT-pin attribution from the A/B. Fix: `scripts/gate.ps1` points `e2e-plain`/`e2e-drill` at `-NativeServer`, adds a `build-native` step (`scripts/build-native-zoomd.ps1`), and reports the venue in the receipt; `probe.rs` compares against the seeded length. Full `-Full` re-run: **verdict PASS**, every step rc=0, `test-anon`/`test-accounts` **714 passed** each, `e2e-plain` **49 passed**, `e2e-drill` **3 passed**, skip classes unchanged. |
+
+## Windows display capture through WGC (2026-12-02): `screen-wgc-2026-12-02.txt`
+
+The first device run of the desktop's Windows display-capture backend, the last
+media-plane piece Track 2A was missing. `crates/zoom-client-media/src/screen_wgc.rs`
+(feature `screen-wgc`) drives Windows Graphics Capture over D3D11 behind the
+`Capture` seam: COM MTA, a BGRA device with a WARP fallback, the primary
+monitor's `GraphicsCaptureItem`, a free-threaded frame pool, one STAGING copy and
+one `Map` per frame, and the pure `src/screen.rs` converter (BGRA8 -> I420,
+BT.601 limited range, 2x2 chroma average). On this host's 1920x1080 primary
+display the probe pulled **29/30 frames** with pixel luma **16..235** across
+**219 distinct values**, and the last luma plane, converted to a PNG outside the
+repo, is the live desktop with readable text. MSVC clippy is rc=0 and the
+converter's 5 unit tests pass on Linux. The backend is **not wired to
+start-share** yet: the desktop still watches a share rather than starting one,
+so the manual rows 21-24 stay UNVERIFIED. This is a developer-run receipt, not a
+gate artifact; the gate has no Windows runner, and its new `screen` step is a
+compile check that skips when the mingw target or `dlltool` is absent.
+
+| File | What it is |
+|---|---|
+| `screen-wgc-2026-12-02.txt` | The first device run of WGC screen capture: the MSVC clippy result, the probe output (1920x1080, 29/30 frames, luma 16..235 / 219 values), the converter's 5 tests, and an explicit list of what it does and does not prove (no send-path wiring, one monitor, no timing claim). |

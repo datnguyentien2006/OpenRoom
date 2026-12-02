@@ -1,0 +1,102 @@
+# Windows display capture (WGC) - first device run - 2026-12-02
+
+Host: this Windows machine (MSVC toolchain 1.100.0-x86_64-pc-windows-msvc,
+under vcvars64 from the VS 2022 Build Tools). Display: the primary monitor,
+1920x1080, interactive desktop.
+
+Tree: `69dcd82` plus the uncommitted files this run is about
+(`crates/zoom-client-media/src/screen.rs`,
+`crates/zoom-client-media/src/screen_wgc.rs`,
+`crates/zoom-client-media/examples/screen_probe.rs`, the `screen-wgc` feature
+in `crates/zoom-client-media/Cargo.toml`, and the module registration in
+`crates/zoom-client-media/src/lib.rs`). This is a developer-run receipt, not a
+gate artifact: the gate has no Windows runner.
+
+## What was added
+
+- `src/screen.rs`: the pure BGRA8/BGRX8 -> I420 converter (BT.601 limited
+  range, 2x2 chroma averaging, a padded row stride honoured). It is in the
+  default build on every platform, so the Linux gate tests it without a display.
+- `src/screen_wgc.rs`: the Windows Graphics Capture adapter behind the
+  `screen-wgc` feature (Windows only). It initializes COM (MTA), creates a
+  BGRA-capable D3D11 device (hardware, WARP fallback), wraps it as the WinRT
+  `IDirect3DDevice`, resolves the primary monitor to a `GraphicsCaptureItem`,
+  starts a free-threaded frame pool, copies each frame's texture to a reusable
+  STAGING texture, maps it once, converts BGRA to I420, and closes the frame.
+- `examples/screen_probe.rs`: the device proof, the screen twin of
+  `examples/camera_probe.rs`. Optional args: frame count (default 60) and a
+  path to write the last luma plane as a binary PGM.
+
+## Build and compile check (MSVC)
+
+```
+cargo +1.100.0-x86_64-pc-windows-msvc clippy -p zoom-client-media --all-targets \
+  --features screen-wgc --target x86_64-pc-windows-msvc -- -D warnings
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 3.13s
+CLIPPY_RC=0
+```
+
+The same command under the host's default GNU toolchain fails before this
+crate, at `getrandom`/`windows-sys`: `error calling dlltool: program not
+found`. That is the missing mingw binutils on this host, not this code; the
+gate's `screen` step skips the cross check when the mingw target or `dlltool`
+is absent.
+
+## Device run
+
+```
+cargo +1.100.0-x86_64-pc-windows-msvc run -p zoom-client-media \
+  --features screen-wgc --example screen_probe --target x86_64-pc-windows-msvc \
+  -- 30 <temp>\screen-frame.pgm
+     Running `target\x86_64-pc-windows-msvc\debug\examples\screen_probe.exe 30 ...`
+capturing the primary display at 1920x1080
+pulled 29/30 frames (1 empty), mean luma 224..225, pixels 16..235, 219 luma values
+wrote the last luma plane to <temp>\screen-frame.pgm
+RUN_RC=0
+```
+
+The PGM was converted to a PNG outside the repository (a plain zlib PNG writer;
+no project dependency) and looked at: it is the live desktop - the browser, its
+text, the taskbar and the clock - at the monitor's real 1920x1080. The luma
+range 16..235 with 219 distinct values is the numeric form of that: a frozen or
+protected surface would show one value or a near-flat range. The probe does not
+record which tick was empty, so the one empty pull is a tick with no new frame,
+nothing more specific.
+
+## Converter unit tests (Linux, default features)
+
+```
+cargo test -p zoom-client-media --lib screen::
+running 5 tests
+test screen::tests::odd_sizes_and_short_buffers_are_refused ... ok
+test screen::tests::red_maps_to_high_v_and_low_u ... ok
+test screen::tests::blue_maps_to_high_u_and_low_v ... ok
+test screen::tests::white_is_full_scale_luma_with_neutral_chroma ... ok
+test screen::tests::a_padded_stride_is_skipped_per_row ... ok
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 270 filtered out
+```
+
+## What this proves
+
+- WGC is supported on this Windows build, the primary monitor resolves to a
+  capturable item, and the D3D11 path (device -> WinRT device -> free-threaded
+  pool -> session -> frame -> STAGING copy -> Map) runs.
+- The BGRA readback and the I420 conversion agree with a real desktop's pixels:
+  a readable picture with a wide luma distribution, not a flat surface.
+- 29 of 30 pulls returned a frame at the probe's 30 fps pacing.
+
+## What this does not prove
+
+- It is not wired to the send path. The desktop still watches a share rather
+  than starting one; no start/stop control, no screen track in the offer, and
+  no screen-profile encoder call is exercised here.
+- One monitor, one resolution, one machine. Window capture, a display picker,
+  a mid-share mode change, a second monitor, and a protected/DRM surface are
+  not exercised. The adapter captures the primary monitor; the module header
+  records window capture, a picker and mid-share resolution changes as out of
+  scope, and the second-monitor and protected-surface cases are untested here.
+- The picture quality is the capture path's, not the codec's. The screen
+  encoder's crisp-text bar is measured separately
+  (`perf/raw/track2a1-screen-codec-2026-11-28.txt`).
+- No frame timing is claimed. The probe pulls on a fixed 33 ms sleep; the
+  capture-to-encode budget (ADR-0009) needs the send path wired first.

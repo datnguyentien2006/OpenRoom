@@ -81,6 +81,15 @@ jobs:
         # §1 owns that, and this runner has no camera.
         run: cargo check --locked -p zoom-client-media --features camera-mf --all-targets
 
+      - name: cargo check (Windows Graphics Capture screen adapter)
+        timeout-minutes: 15
+        # `screen-wgc` is likewise off by default, so only this step compiles
+        # `screen_wgc.rs` and `examples/screen_probe.rs` against MSVC and the
+        # real SDK headers. It builds, nothing opens a display - this runner has
+        # no interactive desktop, so the device run stays with the operator
+        # (`docs/desktop-manual-checklist.md` §5).
+        run: cargo check --locked -p zoom-client-media --features screen-wgc --all-targets
+
       - name: cargo test (headless)
         timeout-minutes: 30
         # The desktop UI tests use iced_test's off-screen `Simulator` and the
