@@ -122,8 +122,10 @@ pub struct App {
     pub prejoin: Prejoin,
     pub meeting: Option<Meeting>,
     /// This client's own screen share, once the media thread reports one. `None`
-    /// on a meeting that offered no screen m-line, so the dock shows no control
-    /// it cannot back - the same rule the microphone and the camera follow.
+    /// when the meeting publishes nothing, so the dock draws no share control at
+    /// all; `Some` with `control:false` when it publishes but has no screen
+    /// source, so the dock draws the control disabled instead of hiding a
+    /// capability this deployment could not back.
     pub screen_share: Option<media::ScreenReply>,
     pub phase: JoinPhase,
     pub notice: Option<Notice>,
@@ -450,6 +452,9 @@ pub enum Message {
     /// `is_on()`, so the toggle would compute `false` and release the device
     /// instead of retrying it.
     RetryCam,
+    /// The dock's dismissal of the share status line, the way a notice's
+    /// close works: the sentence clears without waiting for the next report.
+    DismissShareError,
     /// The dock's screen-share control: claim the room's presenter slot and
     /// start capturing, or give the slot back and stop. The media thread owns
     /// the claim, the capture and the frames; this only flips the switch.
@@ -588,6 +593,11 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
         Message::ToggleCam => toggle_cam(app),
         Message::RetryCam => retry_cam(app),
         Message::ToggleShare => toggle_share(app),
+        Message::DismissShareError => {
+            if let Some(screen) = app.screen_share.as_mut() {
+                screen.error = None;
+            }
+        }
         Message::AckHeadphones => app.headphones_ack = true,
         Message::Stage(message) => return meeting::on_stage(app, message),
         Message::ToggleStats => app.show_stats = !app.show_stats,
@@ -749,18 +759,22 @@ fn retry_cam(app: &mut App) {
 
 /// The screen-share control: flip the switch the send thread reads.
 ///
-/// A meeting with no screen m-line has no `screen_share`, so there is nothing to
-/// press - the same rule the microphone and the camera follow. The command names
-/// the *new* state from the last report, so a double press cannot land twice in
-/// one direction; the thread answers with an `Event::Screen` either way, which is
-/// what keeps the label and the capture from disagreeing.
+/// A meeting with no screen m-line has no `screen_share`, or one with
+/// `control:false`; either way there is nothing to press - the same rule the
+/// microphone and the camera follow. The command names the *new* state from the
+/// last report, so a double press cannot land twice in one direction; the thread
+/// answers with an `Event::Screen` either way, which is what keeps the label and
+/// the capture from disagreeing.
 fn toggle_share(app: &mut App) {
     let Some(meeting) = &app.meeting else { return };
     let Some(live) = &meeting.live else { return };
     let Some(screen) = app.screen_share.as_ref() else {
         return;
     };
-    if !screen.control {
+    // A claim in flight is already the command this press would send; a second
+    // one would queue behind the first and cannot cancel it, so the press is
+    // refused until the thread answers (the dock disables the button too).
+    if !screen.control || screen.claiming {
         return;
     }
     live.handle.send(media::Command::SetScreen(!screen.sharing));

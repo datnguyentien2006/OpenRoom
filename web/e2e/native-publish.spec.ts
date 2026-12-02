@@ -24,7 +24,11 @@
 //     a host mute silences the far end; in an allow room only the guest's own
 //     unmute brings his voice back; in a strict room the host's release leaves
 //     him muted until he unmutes himself. The headless guest presses its own mic
-//     control through `ZR_MIC_CONTROL`, the same `MediaState` the dock sends.
+//     control through `ZR_MIC_CONTROL`, the same `MediaState` the dock sends;
+//   - the SHARE START path (SH13), driven through `ZR_SCREEN_CONTROL`: the
+//     native client claims the room's presenter slot, a `Screen`-tagged stream
+//     reaches Chrome and decodes into a `tile-remote-screen-...`, and a stop
+//     releases the slot and ends the stream.
 //
 // Opt-in, like the interop drill, so the default browser gate is unchanged:
 //
@@ -205,10 +209,14 @@ async function packetsArriving(page: import("@playwright/test").Page, ms = 1200)
  *  control sends. */
 /** Press one of the native guest's own controls through its file driver.
  *
- *  `mic` is the `ZR_MIC_CONTROL` verb set; `cam` is `ZR_CAMERA_CONTROL`. Both are
- *  measurement-only: the product polls nothing with the variable unset, and on
- *  the wire each is the same client command the dock's control sends. */
-function writeCtl(file: string, verb: "mute" | "unmute" | "off" | "on"): void {
+ *  `mic` is `ZR_MIC_CONTROL`, `cam` is `ZR_CAMERA_CONTROL` and the share is
+ *  `ZR_SCREEN_CONTROL` (`start`/`stop`). All three are measurement-only: the
+ *  product polls nothing with the variable unset, and on the wire each is the
+ *  same client command the dock's own control sends. */
+function writeCtl(
+  file: string,
+  verb: "mute" | "unmute" | "off" | "on" | "start" | "stop",
+): void {
   spawnSync("wsl", ["-d", DISTRO, "--", "bash", "-lc", `printf %s ${verb} > ${file}`], {
     stdio: "ignore",
   });
@@ -716,6 +724,27 @@ async function videoSnapshot(page: import("@playwright/test").Page): Promise<{
   };
 }
 
+/** The viewer's decoded remote screen tile: its width and how many frames the
+ *  `<video>` has presented.
+ *
+ *  A `Screen`-tagged stream is routed only to the room's presenter's
+ *  subscribers, and the DOM names its tile `tile-remote-screen-...`, so this
+ *  reads the screen and nothing else — the camera is a different tile. Width 0
+ *  means no decoded screen; the frame count is Chrome's own playback count for
+ *  that element, so a frozen first frame cannot pass as "arriving". */
+async function screenTile(
+  page: import("@playwright/test").Page,
+): Promise<{ w: number; frames: number }> {
+  return page.evaluate(() => {
+    const v = Array.from(document.querySelectorAll<HTMLVideoElement>("#tiles video")).find(
+      (el) => (el.closest("div")?.id ?? "").startsWith("tile-remote-screen-"),
+    );
+    if (!v) return { w: 0, frames: 0 };
+    const q = v.getVideoPlaybackQuality();
+    return { w: v.videoWidth, frames: q?.totalVideoFrames ?? 0 };
+  });
+}
+
 /** The rendered picture: mean luma and how many distinct colours it holds.
  *
  *  `getStats` counts frames; it cannot say the frames are a picture. This draws
@@ -1215,6 +1244,116 @@ test("camera off stops the video while the audio keeps flowing, and on resumes i
       native.kill();
     }
     spawnSync("wsl", ["-d", DISTRO, "--", "bash", "-lc", `rm -f ${camCtl}`]);
+    await ctx.close();
+  }
+});
+
+test("a real Chrome decodes the native client's shared screen through the SFU", async ({
+  browser,
+}) => {
+  test.skip(
+    !process.env.ZR_NATIVE_PUBLISH,
+    "opt-in Native gate (set ZR_NATIVE_PUBLISH=1); needs the WSL desktop client and zoomd",
+  );
+  const ctx = await browser.newContext();
+  const alice = await ctx.newPage();
+  const name = `NativeScreen${Date.now().toString(36)}`;
+  const screenCtl = `/tmp/zr-screen-ctl-${Date.now().toString(36)}`;
+  let native: ReturnType<typeof spawn> | undefined;
+
+  try {
+    await h.signIn(alice, `e2escreen${Date.now().toString(36)}`);
+    const room = await h.createRoom(alice);
+    const { child } = spawnPublisher(room, name, "tone", undefined, undefined, WINDOW_S + 30, {
+      ZR_SCREEN: "synthetic",
+      ZR_SCREEN_CONTROL: screenCtl,
+    });
+    native = child;
+    native.on("error", (e) => console.log(`native spawn error: ${e.message}`));
+
+    // The publisher's seat: the room's presenter slot is named by this id, so it
+    // is how "the native client is the presenter" is checked below.
+    const seat = await h.poll(
+      async () => (await h.roster(alice)).find((r) => r.name === name)?.participant_id,
+      (id) => !!id,
+      30_000,
+      "the native publisher's seat to appear in the roster",
+    );
+    console.log(`room ${room}; native seat ${seat}`);
+
+    // No share yet: the viewer holds no decoded screen. A share the viewer cannot
+    // see (no presenter claim) cannot manufacture this tile, so the negative is
+    // real, and width 0 keeps a bound-but-empty route from counting.
+    await sleep(2000);
+    const before = await screenTile(alice);
+    console.log(`before start: screen tile ${before.w}px, ${before.frames} frames`);
+    expect(before.w, "a screen was decoded before the share started").toBe(0);
+
+    // Start the share through the measurement driver — the same command the
+    // dock's share control sends: the floor claim, the Screen-tagged offer and
+    // the capture thread all run exactly as the product's.
+    writeCtl(screenCtl, "start");
+
+    // 1. The room records the native client as the presenter: the claim landed
+    //    at the server, not just in the client.
+    await h.poll(
+      () => h.shareState(alice),
+      (s) => s.presenterId === seat,
+      30_000,
+      "the room to record the native client as the presenter",
+    );
+    console.log("the native client holds the presenter slot");
+
+    // 2. Chrome decoded a real screen: a Screen-tagged tile with a width, which
+    //    only exists when a decoded picture arrived.
+    const shown = await h.poll(
+      () => screenTile(alice),
+      (t) => t.w > 0,
+      45_000,
+      "Chrome to decode the native screen tile",
+    );
+    console.log(`screen tile decoded at ${shown.w}px wide`);
+
+    // 3. The picture keeps arriving: the presented-frame count grew, so this is a
+    //    stream and not one frozen frame.
+    await h.poll(
+      () => screenTile(alice),
+      (t) => t.frames > shown.frames + 5,
+      30_000,
+      "screen frames to keep arriving",
+    );
+
+    // 4. Stop releases the floor and the stream stops. The count is Chrome's
+    //    own inbound RTP (`videoSnapshot`), not the DOM: the screen tile is
+    //    purged the moment the floor clears, so a DOM read would report "no
+    //    frames" whether the stream stopped or the element was merely removed.
+    //    The publisher sends no camera, so the viewer's inbound video is
+    //    exactly this screen. A live count is required first, or a tile that
+    //    was already gone would make the cease-check pass by reading 0.
+    const beforeStop = await videoSnapshot(alice);
+    console.log(`before stop: inbound video frames ${beforeStop.frames}`);
+    expect(beforeStop.frames, "no screen frames before stop").toBeGreaterThan(5);
+    writeCtl(screenCtl, "stop");
+    await sleep(3000);
+    const afterStop = await videoSnapshot(alice);
+    console.log(`stop: inbound video frames ${beforeStop.frames} -> ${afterStop.frames}`);
+    expect(
+      afterStop.frames - beforeStop.frames,
+      "screen frames kept arriving after stop",
+    ).toBeLessThanOrEqual(2);
+    await h.poll(
+      () => h.shareState(alice),
+      (s) => s.presenterId == null,
+      20_000,
+      "the presenter slot to be released",
+    );
+    console.log("the share stopped and the floor was released");
+  } finally {
+    if (native && native.exitCode === null) {
+      spawnSync("wsl", ["-d", DISTRO, "--", "pkill", "-f", "release/zoom-desktop"]);
+      native.kill();
+    }
+    spawnSync("wsl", ["-d", DISTRO, "--", "bash", "-lc", `rm -f ${screenCtl}`]);
     await ctx.close();
   }
 });

@@ -145,6 +145,33 @@ fn read_camera_control(path: &std::path::Path) -> Option<bool> {
     }
 }
 
+/// How often the media loop re-reads the screen-control file.
+const SCREEN_CONTROL_POLL: Duration = Duration::from_millis(100);
+
+/// A measurement-only screen-share driver, from `ZR_SCREEN_CONTROL`.
+///
+/// The same shape and the same reason as [`mic_control_path`] and
+/// [`camera_control_path`]: the `-Native` gate has to observe the desktop
+/// *start* a share end to end through a server — the floor claim, the
+/// `Screen`-tagged offer and the encoded frames — and the participant is
+/// headless there. The file holds `start` or `stop`, and the loop applies it
+/// exactly as the dock's share control does ([`Command::SetScreen`] → the send
+/// thread's `apply_share`), so the claim, the report and the teardown are the
+/// product's. With the variable unset the loop polls nothing.
+fn screen_control_path() -> Option<std::path::PathBuf> {
+    std::env::var_os("ZR_SCREEN_CONTROL").map(std::path::PathBuf::from)
+}
+
+/// The verb in the screen-control file: `Some(true)` for `start`, `Some(false)`
+/// for `stop`, `None` for anything else (an empty or absent file is no change).
+fn read_screen_control(path: &std::path::Path) -> Option<bool> {
+    match std::fs::read_to_string(path).ok()?.trim() {
+        "start" => Some(true),
+        "stop" => Some(false),
+        _ => None,
+    }
+}
+
 /// Apply the participant's own microphone choice: flip the policy, tell the room
 /// (so the server's SFU gate follows the participant's own state), and report it
 /// to the UI. Runs on the send thread, which owns the path; `tell` is the room
@@ -289,8 +316,13 @@ pub struct ShareState {
 pub struct ScreenReply {
     /// Whether this client is sharing right now.
     pub sharing: bool,
-    /// Whether this meeting offered a screen m-line, so the dock shows a
-    /// control only when a share can actually be backed.
+    /// A share transition is in flight: the claim has been sent and its
+    /// answer has not arrived, so the dock says so and refuses a second
+    /// press. False while stopped, and while another transition runs.
+    pub claiming: bool,
+    /// Whether this meeting offered a screen m-line, so the dock's control is
+    /// pressable only when a share can be backed. A publishing meeting with no
+    /// screen source draws it disabled, with `RoomShareUnavailable` beside it.
     pub control: bool,
     /// The sentence from a start that failed or a share that died.
     pub error: Option<String>,
@@ -977,16 +1009,19 @@ fn report_screen(notice: &ShareNotice, events: &UnboundedSender<Event>) {
     let reply = match notice {
         ShareNotice::Started => ScreenReply {
             sharing: true,
+            claiming: false,
             control: true,
             error: None,
         },
         ShareNotice::Stopped => ScreenReply {
             sharing: false,
+            claiming: false,
             control: true,
             error: None,
         },
         ShareNotice::Failed(reason) => ScreenReply {
             sharing: false,
+            claiming: false,
             control: true,
             error: Some(reason.clone()),
         },
@@ -994,16 +1029,59 @@ fn report_screen(notice: &ShareNotice, events: &UnboundedSender<Event>) {
     let _ = events.unbounded_send(Event::Screen(reply));
 }
 
+/// The in-flight state a start is reported with: emitted the instant the start
+/// is dispatched, before the floor claim's HTTP round trip answers. `claiming`
+/// is what the dock shows "Starting..." for and what refuses a second press, so
+/// it is the one field a silent revert would visibly break.
+fn share_claiming() -> ScreenReply {
+    ScreenReply {
+        sharing: false,
+        claiming: true,
+        control: true,
+        error: None,
+    }
+}
+
+/// The share state a meeting starts with, or `None` when its dock draws no
+/// share control at all: backed when a screen m-line was offered, disabled but
+/// drawn when the meeting publishes with no screen source (`ZR_SCREEN` unset),
+/// and nothing when the meeting publishes nothing.
+fn initial_screen_reply(has_screen_offer: bool, has_publish: bool) -> Option<ScreenReply> {
+    if has_screen_offer {
+        Some(ScreenReply {
+            sharing: false,
+            claiming: false,
+            control: true,
+            error: None,
+        })
+    } else if has_publish {
+        Some(ScreenReply {
+            sharing: false,
+            claiming: false,
+            control: false,
+            error: None,
+        })
+    } else {
+        None
+    }
+}
+
 /// Start or stop the share, and report what happened. Both command reads call
 /// this, so the waited-for command and a drained one behave the same.
-fn apply_share(
-    screen: Option<&mut ScreenRuntime<HttpFloor>>,
+fn apply_share<F: Floor + Send + Sync + 'static>(
+    screen: Option<&mut ScreenRuntime<F>>,
     on: bool,
     events: &UnboundedSender<Event>,
 ) {
     let mut notify = |notice: ShareNotice| report_screen(&notice, events);
     match (screen, on) {
-        (Some(runtime), true) => runtime.start(&mut notify),
+        (Some(runtime), true) => {
+            // The claim is an HTTP round trip on the floor thread; until its
+            // answer lands the dock reports the in-flight state and refuses
+            // another press, so a double click cannot queue two claims.
+            let _ = events.unbounded_send(Event::Screen(share_claiming()));
+            runtime.start(&mut notify);
+        }
         (Some(runtime), false) => runtime.stop(&mut notify),
         // A meeting that offered no screen m-line has no share to start;
         // saying so is what keeps the control honest if a command ever
@@ -1011,6 +1089,7 @@ fn apply_share(
         (None, _) => {
             let _ = events.unbounded_send(Event::Screen(ScreenReply {
                 sharing: false,
+                claiming: false,
                 control: false,
                 error: Some("this meeting has no screen share to start".to_string()),
             }));
@@ -1599,7 +1678,11 @@ fn run_inner(
             open,
         })
     });
-    let screen_control = screen_offer.is_some();
+    let has_screen_offer = screen_offer.is_some();
+    // Whether this meeting publishes anything at all: a publishing meeting with
+    // no screen source still draws the control, disabled, rather than hiding a
+    // capability this deployment simply cannot back.
+    let has_publish = publish.is_some();
 
     // The audio send path on its own thread (Step 4 safety): the device and the
     // offer come up on that thread, and `start` waits for both so a failure is
@@ -1625,14 +1708,9 @@ fn run_inner(
             video_rx,
         )?),
     };
-    if screen_control {
-        // The dock's share control, from the first tick the way the camera's
-        // is: a publisher with a screen m-line and nothing being sent.
-        let _ = events.unbounded_send(Event::Screen(ScreenReply {
-            sharing: false,
-            control: true,
-            error: None,
-        }));
+    // The dock's share control, from the first tick the way the camera's is.
+    if let Some(reply) = initial_screen_reply(has_screen_offer, has_publish) {
+        let _ = events.unbounded_send(Event::Screen(reply));
     }
 
     let signaller = Http {
@@ -1700,6 +1778,10 @@ fn run_inner(
     let camera_control = camera_control_path();
     let mut last_camera_poll = Instant::now();
     let mut camera_control_applied: Option<bool> = None;
+    // The measurement-only screen driver, on the same reasoning.
+    let screen_control = screen_control_path();
+    let mut last_screen_poll = Instant::now();
+    let mut screen_control_applied: Option<bool> = None;
 
     // The share state the UI was last told, the Stage slot the priorities were
     // last set for, and the poll clock. A presenter change re-ranks the slots and
@@ -1861,6 +1943,27 @@ fn run_inner(
                 mic_control_applied = Some(muted);
                 if let Some(p) = &publisher {
                     p.self_muted(muted);
+                }
+            }
+        }
+
+        // The measurement-only screen driver: apply the file's verb as the
+        // participant's own share choice, through the same command the dock's
+        // control sends. The product never reads it.
+        if let Some(path) = &screen_control
+            && now.duration_since(last_screen_poll) >= SCREEN_CONTROL_POLL
+        {
+            last_screen_poll = now;
+            if let Some(on) = read_screen_control(path)
+                && Some(on) != screen_control_applied
+            {
+                screen_control_applied = Some(on);
+                if let Some(p) = &publisher {
+                    tracing::warn!(
+                        on,
+                        "screen share toggled by ZR_SCREEN_CONTROL (measurement)"
+                    );
+                    p.set_screen(on);
                 }
             }
         }
@@ -2405,6 +2508,140 @@ mod tests {
         // is far above any count of grids that could ever run.
         assert!(live_id(0) > 1_000_000);
         assert_ne!(live_id(0), live_id(1));
+    }
+
+    #[test]
+    fn the_screen_control_file_reads_only_start_and_stop() {
+        // The measurement-only share driver: an unknown verb, an empty file and
+        // a missing file must all be "no change", or a stale verb would re-fire
+        // the claim on every poll.
+        let path = std::env::temp_dir().join(format!(
+            "zr-screen-ctl-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("the clock is after 1970")
+                .as_nanos()
+        ));
+        std::fs::write(&path, "start\n").expect("write the control file");
+        assert_eq!(
+            read_screen_control(&path),
+            Some(true),
+            "start arms the share"
+        );
+        std::fs::write(&path, "stop").expect("write the control file");
+        assert_eq!(read_screen_control(&path), Some(false), "stop releases it");
+        std::fs::write(&path, "pause").expect("write the control file");
+        assert_eq!(
+            read_screen_control(&path),
+            None,
+            "an unknown verb is no change"
+        );
+        std::fs::write(&path, "").expect("write the control file");
+        assert_eq!(
+            read_screen_control(&path),
+            None,
+            "an empty file is no change"
+        );
+        std::fs::remove_file(&path).expect("remove the control file");
+        assert_eq!(
+            read_screen_control(&path),
+            None,
+            "a missing file is no change"
+        );
+    }
+
+    #[test]
+    fn a_dispatched_start_reports_claiming_before_the_floor_answers() {
+        // `apply_share` sends the in-flight reply itself, before it hands the
+        // start to the runtime, so the dock shows "Starting..." for the whole
+        // claim round trip. Deleting that send must fail here: the first reply
+        // would then be the runtime's own notice, not the claiming one.
+        struct StubFloor;
+        impl Floor for StubFloor {
+            fn claim(&self) -> Result<(), String> {
+                Ok(())
+            }
+            fn release(&self) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        let open: crate::screen::OpenSource =
+            Arc::new(|| Err("no capture in this test".to_string()));
+        // `allow` is false on purpose: the runtime refuses the start at once,
+        // so the only reply the dock can get before that refusal is the
+        // claiming one, and the assertion isolates it.
+        let mut runtime =
+            ScreenRuntime::new(StubFloor, Arc::new(AtomicU64::new(0)), true, false, open);
+        let (tx, mut rx) = iced::futures::channel::mpsc::unbounded::<Event>();
+        apply_share(Some(&mut runtime), true, &tx);
+        let mut replies = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            if let Event::Screen(reply) = event {
+                replies.push(reply);
+            }
+        }
+        assert_eq!(
+            replies.first(),
+            Some(&share_claiming()),
+            "a dispatched start must report the in-flight state first"
+        );
+    }
+
+    #[test]
+    fn a_meeting_starts_with_the_share_control_its_offer_can_back() {
+        // Backed: a screen m-line was offered, so the control starts pressable.
+        assert_eq!(
+            initial_screen_reply(true, true),
+            Some(ScreenReply {
+                sharing: false,
+                claiming: false,
+                control: true,
+                error: None,
+            })
+        );
+        // Publishing with no screen source: drawn but disabled, so the dock can
+        // say the session has no share rather than showing a dead button.
+        assert_eq!(
+            initial_screen_reply(false, true),
+            Some(ScreenReply {
+                sharing: false,
+                claiming: false,
+                control: false,
+                error: None,
+            })
+        );
+        // No publisher at all: no share control, the same as no camera.
+        assert_eq!(initial_screen_reply(false, false), None);
+    }
+
+    #[test]
+    fn share_notices_map_to_the_docks_states() {
+        let (tx, mut rx) = iced::futures::channel::mpsc::unbounded::<Event>();
+        report_screen(&ShareNotice::Started, &tx);
+        report_screen(&ShareNotice::Stopped, &tx);
+        report_screen(&ShareNotice::Failed("the floor refused".to_string()), &tx);
+        let mut states = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            if let Event::Screen(reply) = event {
+                states.push(reply);
+            }
+        }
+        assert_eq!(states.len(), 3, "one reply per notice");
+        assert!(
+            states[0].sharing && !states[0].claiming && states[0].error.is_none(),
+            "Started is sharing, not claiming, with no error"
+        );
+        assert!(
+            !states[1].sharing && !states[1].claiming && states[1].error.is_none(),
+            "Stopped is idle, with no error"
+        );
+        assert!(
+            !states[2].sharing
+                && !states[2].claiming
+                && states[2].error.as_deref() == Some("the floor refused"),
+            "Failed carries the reason and is not left claiming"
+        );
     }
 
     #[test]

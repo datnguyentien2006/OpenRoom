@@ -653,11 +653,15 @@ display the probe pulled **29/30 frames** with pixel luma **16..235** across
 **219 distinct values**, and the last luma plane, converted to a PNG outside the
 repo, is the live desktop with readable text. MSVC clippy is rc=0 and the
 converter's 5 unit tests passed on Linux at that commit. The backend is now wired to the
-desktop's start-share path (SH13, under `ZR_SCREEN`), which is unit-tested but
-not yet run live, so the manual rows 21-24 stay UNVERIFIED. This is a developer-run receipt, not a
+desktop's start-share path (SH13, under `ZR_SCREEN`), which was later run live
+end to end through a real server with the synthetic source
+([`screen-live-2026-12-02.txt`](screen-live-2026-12-02.txt)); WGC capture through
+the wire, and the manual rows 21-24 (a person on a real display), stay
+UNVERIFIED. This is a developer-run receipt, not a
 gate artifact; the gate has no Windows runner, and its new `screen` step is a
 compile check that skips when the mingw target or `dlltool` is absent.
 
 | File | What it is |
 |---|---|
+| `screen-live-2026-12-02.txt` | The desktop's start-share path run live end to end through a real `zoomd`: the synthetic source claimed the presenter slot, a real Chrome decoded a `Screen`-tagged tile at 1920px, and a stop released the floor (inbound video frames 12 -> 0). Records what it does and does not prove (synthetic source, headless participant). |
 | `screen-wgc-2026-12-02.txt` | The first device run of WGC screen capture: the MSVC clippy result, the probe output (1920x1080, 29/30 frames, luma 16..235 / 219 values), the converter's 5 tests, and an explicit list of what it does and does not prove (written before the start-share wiring: no send path, one monitor, no timing claim). |

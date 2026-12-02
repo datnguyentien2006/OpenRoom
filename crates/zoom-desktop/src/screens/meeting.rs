@@ -865,7 +865,7 @@ fn dock<'a>(
             if mic.control_enabled {
                 press = press.on_press(Message::ToggleMic);
             }
-            Some(press)
+            Some(container(press).id(dock_control_id("mic")))
         }
         None => None,
     };
@@ -885,41 +885,105 @@ fn dock<'a>(
         } else {
             K::RoomCamOff
         };
-        button(text(i18n::t(lang, label)).size(14))
-            .padding([size::S2, size::S6])
-            .on_press(Message::ToggleCam)
-            .style(move |_, status| style::dock_button(tokens, status, true))
+        container(
+            button(text(i18n::t(lang, label)).size(14))
+                .padding([size::S2, size::S6])
+                .on_press(Message::ToggleCam)
+                .style(move |_, status| style::dock_button(tokens, status, true)),
+        )
+        .id(dock_control_id("cam"))
     });
 
     // The screen-share control, the third of the dock's publisher switches.
-    // Present only when the media thread reported a screen m-line, so a meeting
-    // that cannot share shows no button it cannot back. The label is the action
-    // the send thread will take, from its own last report.
+    // Present when the media thread reported a screen m-line (a share can be
+    // backed), or — disabled — when the meeting publishes but this deployment
+    // has no screen source. The label is the action the send thread will take,
+    // from its own last report; while a claim is in flight it says so and the
+    // control refuses a second press, so a double click cannot queue two claims.
     let share = screen.map(|screen| {
-        let label = if screen.sharing {
-            K::RoomShareStop
+        let (label, active) = if screen.claiming {
+            (K::RoomShareStarting, false)
+        } else if screen.sharing {
+            (K::RoomShareStop, true)
         } else {
-            K::RoomShare
+            (K::RoomShare, false)
         };
         let mut press = button(text(i18n::t(lang, label)).size(14))
             .padding([size::S2, size::S6])
-            .style(move |_, status| style::dock_button(tokens, status, screen.sharing));
-        if screen.control {
+            .style(move |_, status| style::dock_button(tokens, status, active));
+        if screen.control && !screen.claiming {
             press = press.on_press(Message::ToggleShare);
         }
-        press
+        container(press).id(dock_control_id("share"))
     });
-    // A start that failed, or a share that died mid-call: the send thread's own
-    // sentence, kept beside the controls it explains rather than left in a log
-    // the person who pressed Share never reads.
-    let share_error: Option<Element<'a, Message>> = screen
-        .and_then(|screen| screen.error.as_deref())
-        .map(|reason| text(reason).size(12).color(color(tokens.danger)).into());
 
-    let leave = button(text(i18n::t(lang, K::RoomLeave)).size(14))
-        .padding([size::S2, size::S6])
-        .on_press(Message::LeaveMeeting)
-        .style(move |_, status| style::dock_button(tokens, status, false));
+    // One line of share feedback, above the controls it explains rather than in
+    // a log the person who pressed Share never reads. A failure or a live share
+    // outranks the floor-busy note, and every sentence is a single line (only the
+    // reason's first line) so the dock cannot grow into a second row of chrome.
+    let share_status: Option<Element<'a, Message>> = match screen {
+        Some(screen) if screen.error.is_some() => {
+            let reason = screen
+                .error
+                .as_deref()
+                .unwrap_or_default()
+                .split(['\r', '\n'])
+                .next()
+                .unwrap_or_default();
+            Some(dock_status_line(
+                tokens,
+                lang,
+                i18n::fill(
+                    i18n::t(lang, K::RoomShareError),
+                    &[("reason", reason.to_string())],
+                ),
+                Some((K::CommonDismiss, Message::DismissShareError)),
+                true,
+            ))
+        }
+        Some(screen) if screen.sharing => Some(dock_status_line(
+            tokens,
+            lang,
+            i18n::t(lang, K::RoomShareSharing).to_string(),
+            Some((K::RoomShareStop, Message::ToggleShare)),
+            false,
+        )),
+        // A publishing meeting with no screen source: the control above is drawn
+        // disabled, and this says why rather than leaving a dead button unexplained.
+        Some(screen) if !screen.control => Some(dock_status_line(
+            tokens,
+            lang,
+            i18n::t(lang, K::RoomShareUnavailable).to_string(),
+            None,
+            false,
+        )),
+        // Floor awareness: another participant holds the presenter slot and this
+        // client cannot see their Stage (the presenter is not one of its
+        // subscribers), so naming them here is the only place the room's state
+        // shows. When the Stage is on screen its own bar already says who.
+        _ => meeting
+            .live
+            .as_ref()
+            .filter(|live| live.share.presenter.is_some() && !meeting.is_presenting())
+            .and_then(|live| presenter_label(live.share.presenter.as_deref(), &live.layout))
+            .map(|name| {
+                dock_status_line(
+                    tokens,
+                    lang,
+                    i18n::fill(i18n::t(lang, K::StageSharing), &[("name", name)]),
+                    None,
+                    false,
+                )
+            }),
+    };
+
+    let leave = container(
+        button(text(i18n::t(lang, K::RoomLeave)).size(14))
+            .padding([size::S2, size::S6])
+            .on_press(Message::LeaveMeeting)
+            .style(move |_, status| style::dock_button(tokens, status, false)),
+    )
+    .id(dock_control_id("leave"));
     // The directive's "headset-only mode with a visible warning", made visible.
     // The shipped canceller is now AEC3, so the banner is off by default; it is
     // about the audio path the media thread actually selected, so it stands only
@@ -953,21 +1017,82 @@ fn dock<'a>(
         .spacing(size::S2)
         .align_y(Alignment::Center);
 
-    container(
-        row![
-            text(&meeting.name).size(13),
-            share_error,
-            echo_off,
-            iced::widget::Space::new().width(Length::Fill),
-            controls
+    let bar = row![
+        text(&meeting.name).size(13),
+        echo_off,
+        iced::widget::Space::new().width(Length::Fill),
+        controls
+    ]
+    .spacing(size::S3)
+    .align_y(Alignment::Center)
+    .width(Length::Fill);
+
+    // The share status is one line above the controls; with none, the dock is
+    // the single row it always was, so the common case costs no height.
+    let inner: Element<'a, Message> = match share_status {
+        Some(line) => column![
+            container(line).width(Length::Fill).id(dock_status_id()),
+            bar
         ]
-        .spacing(size::S3)
-        .align_y(Alignment::Center)
-        .width(Length::Fill),
-    )
-    .padding(size::S2)
-    .style(move |_| style::dock(tokens))
-    .into()
+        .spacing(size::S1)
+        .width(Length::Fill)
+        .into(),
+        None => bar.into(),
+    };
+
+    container(inner)
+        .padding(size::S2)
+        .style(move |_| style::dock(tokens))
+        .id(dock_id())
+        .into()
+}
+
+/// One line of share feedback: the sentence, and the direct action that
+/// resolves it. The action is a small outlined button when there is one (stop
+/// a live share, dismiss a failure) and nothing otherwise. It is a single row,
+/// so a reason is folded to its first line before it is handed here.
+fn dock_status_line<'a>(
+    tokens: Tokens,
+    lang: Lang,
+    sentence: String,
+    action: Option<(K, Message)>,
+    danger: bool,
+) -> Element<'a, Message> {
+    let mut line = row![text(sentence).size(12).color(color(if danger {
+        tokens.danger
+    } else {
+        tokens.text
+    }))]
+    .spacing(size::S2)
+    .align_y(Alignment::Center);
+    if let Some((label, message)) = action {
+        line = line.push(
+            button(text(i18n::t(lang, label)).size(11))
+                .padding([size::S1, size::S2])
+                .on_press(message)
+                .style(move |_, status| style::outlined(tokens, status)),
+        );
+    }
+    line.into()
+}
+
+/// The `widget::Id` of the dock bar. A test measures the whole control strip so
+/// a control that overflows the window or the dock fails there rather than by
+/// eye.
+pub(crate) fn dock_id() -> iced::widget::Id {
+    iced::widget::Id::from("meeting-dock")
+}
+
+/// The `widget::Id` of one dock control (`mic`, `cam`, `share`, `leave`), so a
+/// test can read each control's real rectangle and prove the strip stays in
+/// bounds with no overlapping buttons at the shipped window size.
+pub(crate) fn dock_control_id(name: &str) -> iced::widget::Id {
+    iced::widget::Id::from(format!("meeting-dock-{name}"))
+}
+
+/// The `widget::Id` of the dock's share status line.
+pub(crate) fn dock_status_id() -> iced::widget::Id {
+    iced::widget::Id::from("meeting-dock-status")
 }
 
 #[cfg(test)]

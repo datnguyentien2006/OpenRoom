@@ -195,8 +195,9 @@ These are scope decisions, not omissions by accident:
   The layout models where they go; the buttons are disabled and labelled. Nothing
   is faked.
 - **Screen sharing: built end to end in the web client, and built in the
-  desktop** — watching a share is verified live (SH11), while the desktop's
-  *start* path is unit-tested and not yet run live (SH13). The
+  desktop** — watching a share is verified live (SH11), and the desktop's
+  *start* path has been run live end to end through a real server with the
+  synthetic source (SH13, [receipt](perf/raw/screen-live-2026-12-02.txt)). The
   SFU routes a `Screen`-tagged m-line as its own stream and gates it to the
   presenter; the web client captures a display with `getDisplayMedia`, sends the
   screen as a second encoded track, and draws the Stage. The desktop client
@@ -212,8 +213,9 @@ These are scope decisions, not omissions by accident:
   m-line beside the camera's, opens the display on its own capture thread, and encodes
   it with `OpenH264Encoder::screen_encoder` into the same SFU route the web
   client uses. That start path is unit-tested (the claim, the offer shape, the
-  state machine, the encoder thread) but has **not** been run end to end
-  against a live server, so the manual screen-share rows stay UNVERIFIED. The
+  state machine, the encoder thread) and has been run end to end against a live
+  server with the synthetic source; WGC capture through the wire and the manual
+  screen-share rows (a person on a real display) stay UNVERIFIED. The
   Wayland portal remains the gap.
 - **No Zoom compatibility.** Different protocol, different identifiers,
   different storage. A client of this project cannot talk to Zoom, by design.
@@ -397,7 +399,9 @@ re-ranks decode priorities so a Stage demotes cameras first. That desktop path i
 built and unit-tested, and it now also starts a share through the same
 `Screen`-tagged route (`ZR_SCREEN`; synthetic, fault or WGC source; the dock
 control claims the presenter slot and the capture thread opens the display and runs
-the screen encoder). The start path is unit-tested, not yet run live. The
+the screen encoder). The start path is unit-tested and was run live end to end
+through a real server with the synthetic source
+([receipt](perf/raw/screen-live-2026-12-02.txt)). The
 `screen.spec.ts` browser gate runs a real capture
 track through the real SFU against a real `zoomd` (the desktop picker is stubbed
 to a canvas, but every encode, route and decode hop is real), so the authorized
