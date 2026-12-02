@@ -77,10 +77,10 @@ pub struct ScreenOffer {
 /// The screen source this run asks for, or `None` when the meeting offers no
 /// screen share at all.
 ///
-/// Unset means off, the same way `ZR_CAMERA` unset means a build with no camera
-/// backend opens nothing: a meeting with no share offers no share control, so
-/// the dock never shows a button it cannot back. Setting `ZR_SCREEN` turns the
-/// share on and picks the backend through
+/// Unset means off: no share is offered, so a meeting that publishes nothing
+/// draws no share control at all, and one that publishes with no screen source
+/// draws it disabled, with `RoomShareUnavailable` beside it. Setting `ZR_SCREEN`
+/// turns the share on and picks the backend through
 /// [`ScreenSource::from_env`](zoom_client_media::screen_source::ScreenSource::from_env)
 /// (`synthetic`, `fault:open`, `fault:mid`, or `wgc` on a build that has it).
 pub fn source_from_env() -> Option<OpenSource> {

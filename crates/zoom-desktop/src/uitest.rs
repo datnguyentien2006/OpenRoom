@@ -794,3 +794,341 @@ fn a_rendered_screen_is_deterministic_and_theme_sensitive() {
         let _ = std::fs::remove_file(file);
     }
 }
+
+/// A subscribe-only meeting with no microphone, camera or session: the dock
+/// draws only the share control (and leave), so the share tests exercise that
+/// control without a publisher deciding anything.
+fn plain_meeting() -> Meeting {
+    Meeting {
+        grid: Grid::new(30),
+        fps: 30,
+        name: "An".into(),
+        live: None,
+        mic: None,
+        camera: None,
+        stats: None,
+        aec: Default::default(),
+        render: Default::default(),
+    }
+}
+
+#[test]
+fn the_share_control_starts_a_share_and_the_running_share_offers_to_stop() {
+    use crate::media::ScreenReply;
+
+    // Idle and backed: the control offers to start, and a press dispatches the
+    // start command. A button left unwired would emit nothing here.
+    let mut app = app::test_model(Screen::Meeting);
+    app.meeting = Some(plain_meeting());
+    app.screen_share = Some(ScreenReply {
+        sharing: false,
+        claiming: false,
+        control: true,
+        error: None,
+    });
+    {
+        let mut ui = simulator(app::view(&app));
+        assert!(
+            ui.find(i18n::t(Lang::Vi, K::RoomShare)).is_ok(),
+            "an idle share showed no start control"
+        );
+        ui.click(crate::screens::meeting::dock_control_id("share"))
+            .expect("the share control was not clickable");
+        let messages: Vec<app::Message> = ui.into_messages().collect();
+        assert!(
+            matches!(messages.as_slice(), [app::Message::ToggleShare]),
+            "the share control must emit ToggleShare: {messages:?}"
+        );
+    }
+
+    // Running: the label flips to stop and the status line says so with a
+    // direct stop action, so the state is visible without hunting the button.
+    app.screen_share = Some(ScreenReply {
+        sharing: true,
+        claiming: false,
+        control: true,
+        error: None,
+    });
+    let mut ui = simulator(app::view(&app));
+    assert!(
+        ui.find(i18n::t(Lang::Vi, K::RoomShareSharing)).is_ok(),
+        "a running share did not say so on the dock"
+    );
+    assert!(
+        ui.find(i18n::t(Lang::Vi, K::RoomShareStop)).is_ok(),
+        "a running share offered no stop"
+    );
+    ui.click(crate::screens::meeting::dock_control_id("share"))
+        .expect("the stop control was not clickable");
+    let messages: Vec<app::Message> = ui.into_messages().collect();
+    assert!(
+        matches!(messages.as_slice(), [app::Message::ToggleShare]),
+        "the stop control must emit ToggleShare: {messages:?}"
+    );
+}
+
+#[test]
+fn a_claim_in_flight_disables_the_share_control_and_refuses_a_second_press() {
+    use crate::media::ScreenReply;
+
+    let mut app = app::test_model(Screen::Meeting);
+    app.meeting = Some(plain_meeting());
+    app.screen_share = Some(ScreenReply {
+        sharing: false,
+        claiming: true,
+        control: true,
+        error: None,
+    });
+    let mut ui = simulator(app::view(&app));
+    assert!(
+        ui.find(i18n::t(Lang::Vi, K::RoomShareStarting)).is_ok(),
+        "a claim in flight was not named on the dock"
+    );
+    // The button carries no message while the claim is in flight: a second press
+    // would queue behind the first and could not cancel it, so the control is
+    // disabled and this click must produce nothing.
+    let _ = ui.click(crate::screens::meeting::dock_control_id("share"));
+    let messages: Vec<app::Message> = ui.into_messages().collect();
+    assert!(
+        messages.is_empty(),
+        "a claiming share control dispatched a second command: {messages:?}"
+    );
+}
+
+#[test]
+fn a_publishing_meeting_with_no_screen_source_draws_a_disabled_control_that_says_why() {
+    use crate::media::ScreenReply;
+
+    // A meeting that publishes but has no screen source (`ZR_SCREEN` unset)
+    // reports `control:false`. The dock must draw the control (not hide it) and
+    // the status line must say why, so the button is not a silent dead end.
+    let mut app = app::test_model(Screen::Meeting);
+    app.meeting = Some(plain_meeting());
+    app.screen_share = Some(ScreenReply {
+        sharing: false,
+        claiming: false,
+        control: false,
+        error: None,
+    });
+    let mut ui = simulator(app::view(&app));
+    assert!(
+        ui.find(i18n::t(Lang::Vi, K::RoomShareUnavailable)).is_ok(),
+        "a disabled share control did not say why on the dock"
+    );
+    // The control carries no message: pressing a share the session cannot back
+    // must dispatch nothing, not a start that would only fail later.
+    let _ = ui.click(crate::screens::meeting::dock_control_id("share"));
+    let messages: Vec<app::Message> = ui.into_messages().collect();
+    assert!(
+        messages.is_empty(),
+        "a disabled share control dispatched a command: {messages:?}"
+    );
+}
+
+#[test]
+fn a_share_failure_shows_one_dismissible_line_and_clears() {
+    use crate::media::ScreenReply;
+
+    const REASON: &str = "the display is busy";
+    let expected = || {
+        i18n::fill(
+            i18n::t(Lang::Vi, K::RoomShareError),
+            &[("reason", REASON.to_string())],
+        )
+    };
+
+    let mut app = app::test_model(Screen::Meeting);
+    app.meeting = Some(plain_meeting());
+    app.screen_share = Some(ScreenReply {
+        sharing: false,
+        claiming: false,
+        control: true,
+        error: Some(REASON.to_string()),
+    });
+    {
+        let mut ui = simulator(app::view(&app));
+        assert!(
+            ui.find(expected()).is_ok(),
+            "a failed share did not show the send thread's reason"
+        );
+        ui.click(i18n::t(Lang::Vi, K::CommonDismiss))
+            .expect("the share error's Dismiss was not clickable");
+        let messages: Vec<app::Message> = ui.into_messages().collect();
+        assert!(
+            matches!(messages.as_slice(), [app::Message::DismissShareError]),
+            "the Dismiss action must emit DismissShareError: {messages:?}"
+        );
+    }
+
+    // The handler itself clears the sentence, not a hand-built reply: a
+    // DismissShareError arm that stopped clearing would fail here.
+    let _ = app::update(&mut app, app::Message::DismissShareError);
+    assert!(
+        app.screen_share
+            .as_ref()
+            .expect("a share reply")
+            .error
+            .is_none(),
+        "DismissShareError did not clear the failure"
+    );
+    // Cleared: the line is gone, so a recovered share does not keep a stale
+    // failure on the dock (the discipline the camera banner follows).
+    let mut ui = simulator(app::view(&app));
+    assert!(
+        ui.find(expected()).is_err(),
+        "a cleared share still showed the stale failure"
+    );
+}
+
+#[test]
+fn a_multi_line_share_reason_is_folded_to_one_line() {
+    use crate::media::ScreenReply;
+
+    let mut app = app::test_model(Screen::Meeting);
+    app.meeting = Some(plain_meeting());
+    app.screen_share = Some(ScreenReply {
+        sharing: false,
+        claiming: false,
+        control: true,
+        error: Some("first line\nsecond line".to_string()),
+    });
+    let mut ui = simulator(app::view(&app));
+    let folded = i18n::fill(
+        i18n::t(Lang::Vi, K::RoomShareError),
+        &[("reason", "first line".to_string())],
+    );
+    let unfurled = i18n::fill(
+        i18n::t(Lang::Vi, K::RoomShareError),
+        &[("reason", "first line\nsecond line".to_string())],
+    );
+    assert!(
+        ui.find(folded).is_ok(),
+        "the share banner did not draw the reason's first line"
+    );
+    assert!(
+        ui.find(unfurled).is_err(),
+        "a pasted multi-line reason split the one-line share banner"
+    );
+}
+
+#[test]
+fn a_remote_presenter_this_client_cannot_see_is_named_on_the_dock() {
+    use crate::media::ScreenReply;
+
+    // A presenter the client does not subscribe to: `is_presenting()` is false,
+    // so the Stage draws the camera grid and the dock is the only place the
+    // room's share shows. The dock names the presenter so a Share press is not a
+    // mystery.
+    let mut app = app::test_model(Screen::Meeting);
+    let mut meeting = presenting_meeting();
+    if let Some(live) = meeting.live.as_mut() {
+        live.layout.publishers.clear();
+        live.layout.names.clear();
+        live.share.presenter = Some("ghost".to_string());
+    }
+    app.meeting = Some(meeting);
+    app.screen_share = Some(ScreenReply {
+        sharing: false,
+        claiming: false,
+        control: true,
+        error: None,
+    });
+    {
+        let mut ui = simulator(app::view(&app));
+        let expected = i18n::fill(
+            i18n::t(Lang::Vi, K::StageSharing),
+            &[("name", "ghost".to_string())],
+        );
+        assert!(
+            ui.find(expected).is_ok(),
+            "a remote presenter this client cannot see was not named on the dock"
+        );
+    }
+
+    // A subscribed presenter draws the Stage, whose own bar already names them:
+    // the dock stays quiet so the name is not printed twice.
+    app.meeting = Some(presenting_meeting());
+    let mut ui = simulator(app::view(&app));
+    assert!(
+        ui.find(crate::screens::meeting::dock_status_id()).is_err(),
+        "the dock duplicated the Stage bar's presenter name"
+    );
+}
+
+#[test]
+fn the_dock_stays_in_bounds_with_no_overlapping_controls_at_the_shipped_window_size() {
+    use crate::media::{AecChoice, CameraReply, MicReply, ScreenReply};
+    use zoom_client_media::camera_supervisor::{CameraState, Counters};
+
+    // The widest the dock gets: a name, a share failure line, the echo warning,
+    // and all four controls, at the window the app actually opens (980x640,
+    // `main.rs`).
+    let mut app = app::test_model(Screen::Meeting);
+    app.meeting = Some(Meeting {
+        grid: Grid::new(30),
+        fps: 30,
+        name: "An".into(),
+        live: None,
+        mic: Some(MicReply {
+            sending: true,
+            control_enabled: true,
+        }),
+        camera: Some(CameraReply {
+            state: CameraState::Running,
+            counters: Counters::default(),
+            last_error: None,
+        }),
+        stats: None,
+        aec: AecChoice::HeadsetOnly,
+        render: Default::default(),
+    });
+    app.screen_share = Some(ScreenReply {
+        sharing: false,
+        claiming: false,
+        control: true,
+        error: Some("the display is busy".to_string()),
+    });
+
+    let mut ui = iced_test::Simulator::with_size(
+        iced_test::core::Settings::default(),
+        (980.0_f32, 640.0_f32),
+        app::view(&app),
+    );
+    let dock = ui
+        .find(crate::screens::meeting::dock_id())
+        .expect("the dock is not on screen")
+        .bounds();
+    assert!(
+        dock.x >= 0.0
+            && dock.y >= 0.0
+            && dock.x + dock.width <= 980.5
+            && dock.y + dock.height <= 640.5,
+        "the dock is not within the 980x640 window: {dock:?}"
+    );
+    let mut rects = Vec::new();
+    for id in ["mic", "cam", "share", "leave"] {
+        let r = ui
+            .find(crate::screens::meeting::dock_control_id(id))
+            .unwrap_or_else(|_| panic!("the {id} control is not on screen"))
+            .bounds();
+        assert!(
+            r.width > 1.0 && r.height > 1.0,
+            "the {id} control has no on-screen box: {r:?}"
+        );
+        assert!(
+            r.is_within(&dock),
+            "the {id} control is outside the dock: {r:?}"
+        );
+        rects.push((id, r));
+    }
+    // Left to right in the row, with a real gap or zero overlap: two controls
+    // sharing pixels fails here.
+    for pair in rects.windows(2) {
+        let (a_id, a) = pair[0];
+        let (b_id, b) = pair[1];
+        assert!(
+            a.x + a.width <= b.x + 0.5,
+            "{a_id} and {b_id} overlap: {a:?} {b:?}"
+        );
+    }
+}

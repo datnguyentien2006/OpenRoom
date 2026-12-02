@@ -161,6 +161,14 @@ keys! {
     // own last report (`room.share` starts one, `room.shareStop` ends it).
     RoomShare => "room.share",
     RoomShareStop => "room.shareStop",
+    // While the claim is in flight: the label says what is happening and the
+    // button is disabled, so a double click cannot queue a second claim.
+    RoomShareStarting => "room.shareStarting",
+    // The dock's one-line share status: the live share with a direct stop, the
+    // reason a start failed or a share died, and the no-source note.
+    RoomShareSharing => "room.shareSharing",
+    RoomShareError => "room.shareError",
+    RoomShareUnavailable => "room.shareUnavailable",
     // The supervisor's own reason when it cannot open the camera or has lost it
     // (another application holding the device, a backend error), shown while the
     // camera is recovering so a blocked toggle is not a silent one. `{reason}` is
@@ -208,6 +216,7 @@ keys! {
     CommonOn => "common.on",
     CommonOff => "common.off",
     CommonRetry => "common.retry",
+    CommonDismiss => "common.dismiss",
     CommonLanguage => "nav.language",
     CommonTheme => "nav.theme",
     CommonServer => "common.server",
@@ -339,6 +348,13 @@ const EN: &[(&str, &str)] = &[
     ("room.camOff", "Start video"),
     ("room.share", "Share screen"),
     ("room.shareStop", "Stop sharing"),
+    ("room.shareStarting", "Starting…"),
+    ("room.shareSharing", "You are sharing your screen"),
+    ("room.shareError", "Cannot share your screen: {reason}"),
+    (
+        "room.shareUnavailable",
+        "Screen sharing isn't set up for this session",
+    ),
     ("room.camError", "Camera unavailable: {reason}"),
     ("grid.title", "25 tiles, synthetic frames"),
     (
@@ -375,6 +391,7 @@ const EN: &[(&str, &str)] = &[
     ("common.on", "On"),
     ("common.off", "Off"),
     ("common.retry", "Try again"),
+    ("common.dismiss", "Dismiss"),
     ("nav.language", "Language"),
     ("nav.theme", "Switch between the light and dark theme"),
     ("common.server", "Server"),
@@ -506,6 +523,13 @@ const VI: &[(&str, &str)] = &[
     ("room.camOff", "Bật video"),
     ("room.share", "Chia sẻ màn hình"),
     ("room.shareStop", "Dừng chia sẻ"),
+    ("room.shareStarting", "Đang bắt đầu…"),
+    ("room.shareSharing", "Bạn đang chia sẻ màn hình"),
+    ("room.shareError", "Không thể chia sẻ màn hình: {reason}"),
+    (
+        "room.shareUnavailable",
+        "Phiên này chưa thiết lập chia sẻ màn hình",
+    ),
     ("room.camError", "Camera không khả dụng: {reason}"),
     ("grid.title", "25 ô, khung hình tổng hợp"),
     (
@@ -542,6 +566,7 @@ const VI: &[(&str, &str)] = &[
     ("common.on", "Bật"),
     ("common.off", "Tắt"),
     ("common.retry", "Thử lại"),
+    ("common.dismiss", "Bỏ qua"),
     ("nav.language", "Ngôn ngữ"),
     ("nav.theme", "Chuyển giao diện sáng hoặc tối"),
     ("common.server", "Máy chủ"),

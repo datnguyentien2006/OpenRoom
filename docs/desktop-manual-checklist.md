@@ -268,7 +268,7 @@ WSLg's forwarding, not this client.
 **Never claim Vietnamese typing works.** Only row 16, filled in on native
 Windows, can say that.
 
-## 5. Screen sharing (the desktop share path is wired; the live run is not done)
+## 5. Screen sharing (the desktop share path is wired and run live with a synthetic source; rows 21-24 still need a real display)
 
 The Windows adapter (`crates/zoom-client-media/src/screen_wgc.rs`, feature
 `screen-wgc`) **opened the primary display of this host on 2026-12-02** through
@@ -284,9 +284,12 @@ room's presenter slot, the offer carries a `Screen`-tagged m-line, and the captu
 thread opens the display and runs `OpenH264Encoder::screen_encoder`. Launch
 with `ZR_SCREEN=synthetic` (or `fault:open` / `fault:mid` to exercise the
 failure paths), or `ZR_SCREEN=wgc` on a `screen-wgc` build, alongside
-`ZR_PUBLISH`. That wiring is unit-tested but has **not** been run live against a
-server, so rows 21-24 below stay UNVERIFIED until that run; the capture path is
-what the probe proves.
+`ZR_PUBLISH`. That wiring was run live end to end through a real server with
+the synthetic source ([receipt](perf/raw/screen-live-2026-12-02.txt)): the client
+claimed the presenter slot, a real Chrome decoded its `Screen`-tagged tile, and a
+stop released the floor. Rows 21-24 below still need a person on a real display
+(the run used the synthetic source, not WGC capture), so they stay UNVERIFIED;
+the capture path is what the probe proves.
 
 ```powershell
 # Windows, in a normal shell on an interactive desktop, MSVC toolchain

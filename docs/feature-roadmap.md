@@ -147,8 +147,10 @@ primary display on 2026-12-02. The desktop **now starts a share too**: when
 launched with `ZR_SCREEN` it offers a `Screen`-tagged m-line, claims the room's
 presenter slot, opens the display on its own capture thread and encodes it with the
 screen profile; the state machine, offer shape and encoder thread are
-unit-tested, but the start path has **not** been run end to end against a live
-server yet. **Remaining:** that live run (Windows and Wayland), the Wayland
+unit-tested, and the start path has now been run end to end against a live
+server with the synthetic source ([receipt](perf/raw/screen-live-2026-12-02.txt)).
+**Remaining:** a live run from a real display (WGC through the wire, Windows and
+Wayland), the Wayland
 PipeWire portal, and the by-eye sharpness check on a real desktop (the codec
 bar is measured on synthetic text, SH9). See
 [`status-ledger.md`](status-ledger.md#screen-share--the-media-plane-and-the-two-client-halves-2026-11-28).

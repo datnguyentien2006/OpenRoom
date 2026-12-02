@@ -1,0 +1,76 @@
+Track 2A / SH13 - the desktop client starts a screen share, run live end to end
+================================================================================
+date:     2026-12-02
+host:      Windows (real Chrome via Playwright) + WSL2 Ubuntu-24.04 (zoomd, the
+           WSL release zoom-desktop as the publisher)
+command:   .\scripts\e2e.ps1 -Native -Spec @("native-publish.spec.ts","--grep","shared screen")
+           (ZR_NATIVE_WINDOW=25)
+base:      http://localhost:8080   (media advertised at 172.19.217.76:7000)
+tier:      -Native (browser/native, opt-in). NOT the default Rust gate; the
+           default gate does not run browser specs.
+
+Binary identity (the gate's own binary-sha step):
+  HEAD sha:   ffdf04c34dbb8c8676e0f3a6e6e717a89ee49f1e
+  binary:     zoomd 0.1.0 (git ffdf04c34dbb8c8676e0f3a6e6e717a89ee49f1e)
+  binary:     zoom-desktop 0.1.0 (git ffdf04c34dbb8c8676e0f3a6e6e717a89ee49f1e) [audio: audio-device]
+  binary-sha: PASS (release zoomd zoom-desktop built from HEAD; zoom-desktop carries audio-device)
+
+  NOTE: the run used release binaries built from the working tree at HEAD
+  ffdf04c. `crates/zoom-desktop/build.rs` stamps `git rev-parse HEAD`, so a
+  tree built on that commit reports the commit with no dirty marker. The code
+  under test is the SH13 wiring plus this pass's dock in-flight ("claiming")
+  state, its disabled-control path, and the measurement driver.
+
+Test `web/e2e/native-publish.spec.ts` ("a real Chrome decodes the native
+client's shared screen through the SFU") - literal Playwright output:
+
+  Running 1 test using 1 worker
+  [1/1] e2e\native-publish.spec.ts:1251:5 > a real Chrome decodes the native client's shared screen through the SFU
+  room roommx5s1qsm13k; native seat 950a55e5616fa11ebe21952f06f08c99
+  before start: screen tile 0px, 0 frames
+  the native client holds the presenter slot
+  screen tile decoded at 1920px wide
+  before stop: inbound video frames 12
+  stop: inbound video frames 12 -> 0
+  the share stopped and the floor was released
+  1 passed (11.9s)
+
+  skip-classes: auth-mode=0 lan-only=0 env-gated=0 venue-missing=0
+  skip-classes PASS: every skip is auth-mode, lan-only or env-gated
+
+e2e exit code: 0
+
+How the share was driven: the native client was spawned with `ZR_PUBLISH=tone`,
+`ZR_SCREEN=synthetic` and `ZR_SCREEN_CONTROL=<file>`; the spec wrote `start`,
+then `stop`, to that file. The media loop in `crates/zoom-desktop/src/media.rs`
+polls it and calls the publisher's `set_screen`, which sends the same share
+command the dock's `Command::SetScreen` sends. The claim, the offer tag, the
+capture thread and the teardown are the product's, not a test double. The
+driver is measurement-only: with `ZR_SCREEN_CONTROL` unset the loop polls
+nothing.
+
+What this proves:
+  - the desktop start path runs end to end through a real server: the room
+    records the native client as the presenter (`POST /share` accepted);
+  - the SFU routes a `Screen`-tagged stream and a real Chrome decodes it into a
+    `tile-remote-screen-...` at 1920px (the synthetic source's size), so this is
+    a decoded picture, not just a bound route;
+  - the picture keeps arriving: Chrome's own inbound video frames reached 12;
+  - `stop` releases the floor: Chrome's inbound video frames fall to 0 and the
+    room's presenter slot clears.
+
+What this does NOT prove:
+  - a real display was captured on the wire: the source is `synthetic`
+    (`ScreenSource::Synthetic`), so the WGC backend through the send path is not
+    exercised here. WGC capture was proved separately on this host's primary
+    display (`screen-wgc-2026-12-02.txt`);
+  - a person pressed the dock control: the client is headless, so the run
+    drives the participant's own share through the measurement driver. The dock
+    control, its in-flight ("Starting...") label, the no-second-press guard and
+    the failure line are covered by the headless tests in
+    `crates/zoom-desktop/src/uitest.rs`;
+  - the desktop-manual-checklist rows 21-24 (a person on a real display), which
+    stay UNVERIFIED.
+
+This is a developer-run receipt, not a gate artifact: the default gate is Rust
+only and the -Native tier is opt-in.
