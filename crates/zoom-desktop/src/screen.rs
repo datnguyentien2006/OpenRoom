@@ -23,9 +23,10 @@ use std::time::{Duration, Instant};
 
 use zoom_client_media::capture::Capture;
 use zoom_client_media::encode::{OpenH264Encoder, VideoEncoder};
+use zoom_client_media::frame::YuvFrame;
 use zoom_client_media::scale::scaled_to;
 use zoom_client_media::screen::fit_even;
-use zoom_client_media::screen_source::ScreenSource;
+use zoom_client_media::screen_source::{CaptureTarget, ScreenSource};
 use zoom_client_media::send::{PacketSink, ScreenPacket};
 
 /// The 1080p screen tier: the box every capture is fitted into, from the
@@ -61,11 +62,27 @@ pub enum ScreenMsg {
     End(ScreenEnd),
 }
 
-/// Opens a capture source on the thread that will read it. An Arc of a function
-/// rather than the source itself, so a source whose backend is not Send (the
-/// WGC one) never crosses a thread boundary. It is callable repeatedly, so a
-/// stop followed by a start opens a fresh capture.
-pub type OpenSource = Arc<dyn Fn() -> Result<ScreenSource, String> + Send + Sync>;
+/// The newest frame this client is sharing, for the local Stage.
+///
+/// The room's presenter slot is "who is presenting *to* this client", which a
+/// client can never be, so the subscriber's decoded frames cannot show a local
+/// share. The capture thread publishes the frame it is about to encode here and
+/// the meeting screen reads it: the same picture the encoder sends, without a
+/// decode round trip through the SFU and back.
+#[derive(Clone, Debug)]
+pub struct PreviewFrame {
+    pub generation: u64,
+    pub frame: Arc<YuvFrame>,
+}
+
+/// Written by the capture thread, read by the UI. `None` when nothing is shared.
+pub type PreviewSlot = Arc<std::sync::Mutex<Option<PreviewFrame>>>;
+
+/// Opens a capture source on the thread that will read it, for the display the
+/// caller chose. An Arc of a function rather than the source itself, so a source
+/// whose backend is not Send (the WGC one) never crosses a thread boundary. It
+/// is callable repeatedly, so a stop followed by a start opens a fresh capture.
+pub type OpenSource = Arc<dyn Fn(CaptureTarget) -> Result<ScreenSource, String> + Send + Sync>;
 
 /// The screen half of a publisher's setup: the keyframe mask shared with the
 /// session, and the factory that opens the capture.
@@ -93,7 +110,9 @@ pub fn source_from_env() -> Option<OpenSource> {
 /// without touching the process-global environment.
 fn open_source(screen_set: bool) -> Option<OpenSource> {
     if screen_set || zoom_client_media::screen_source::SCREEN_WGC {
-        Some(Arc::new(ScreenSource::from_env))
+        // `from_target` honours an explicit `ZR_SCREEN` exactly as `from_env`
+        // does, so the test and fault backends still ignore the chosen display.
+        Some(Arc::new(ScreenSource::from_target))
     } else {
         None
     }
@@ -102,6 +121,8 @@ fn open_source(screen_set: bool) -> Option<OpenSource> {
 /// What the screen thread needs at start-up.
 pub struct ScreenSetup {
     pub open: OpenSource,
+    /// The display this share captures. Passed to `open` on the capture thread.
+    pub target: CaptureTarget,
     /// The screen keyframe mask, shared with the publisher session: the session
     /// sets the low bit on an incoming PLI, this thread takes it with a swap.
     pub pli: Arc<AtomicU64>,
@@ -113,6 +134,9 @@ pub struct ScreenSetup {
     /// up.
     pub base_ms: u64,
     pub tx: SyncSender<ScreenMsg>,
+    /// Where the captured frame is published for the local Stage. Cleared by the
+    /// runtime when the share ends, so a stale picture cannot outlive it.
+    pub preview: PreviewSlot,
 }
 
 /// A handle to the screen thread. Dropping it stops the thread and joins it,
@@ -130,18 +154,11 @@ pub struct ScreenSend {
 impl ScreenSend {
     /// Start the capture-and-encode thread. The source is opened inside it.
     pub fn start(setup: ScreenSetup) -> Result<Self, String> {
-        let ScreenSetup {
-            open,
-            pli,
-            honour_pli,
-            base_ms,
-            tx,
-        } = setup;
         let stop = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&stop);
         let worker = thread::Builder::new()
             .name("zr-screen-send".into())
-            .spawn(move || screen_worker(open, pli, honour_pli, base_ms, tx, flag))
+            .spawn(move || screen_worker(setup, flag))
             .map_err(|e| format!("cannot start the screen send thread: {e}"))?;
         Ok(Self {
             stop,
@@ -179,19 +196,25 @@ fn take_keyframe_request(pli: &AtomicU64, honour_pli: bool) -> bool {
 /// encode at the share's rate.
 ///
 /// Opening and encoding happen here, and the frames cross a bounded channel.
-/// The pull is paced to SCREEN_FPS and a pull that has no new frame simply
-/// waits: a slow encode must drop a stale frame rather than build a backlog,
-/// which the bounded channel enforces (a full queue refuses the newest access
-/// unit instead of growing).
-fn screen_worker(
-    open: OpenSource,
-    pli: Arc<AtomicU64>,
-    honour_pli: bool,
-    base_ms: u64,
-    tx: SyncSender<ScreenMsg>,
-    stop: Arc<AtomicBool>,
-) {
-    let mut source = match open() {
+/// The pull is paced to a deadline one frame interval apart, not to a sleep
+/// after each pull: `WgcScreen::frame` is a non-blocking try, so adding a fixed
+/// sleep to its own cost would double the period and halve the share's real
+/// rate. The access unit's timestamp is the wall clock of its capture, so a slow
+/// encode reports the gap it actually had rather than the rate the loop aimed
+/// for. A pull that has no new frame simply waits; a slow encode must drop a
+/// stale frame rather than build a backlog, which the bounded channel enforces
+/// (a full queue refuses the newest access unit instead of growing).
+fn screen_worker(setup: ScreenSetup, stop: Arc<AtomicBool>) {
+    let ScreenSetup {
+        open,
+        target,
+        pli,
+        honour_pli,
+        base_ms,
+        tx,
+        preview,
+    } = setup;
+    let mut source = match open(target) {
         Ok(source) => source,
         Err(e) => {
             let _ = tx.send(ScreenMsg::End(ScreenEnd::Lost(e)));
@@ -225,10 +248,16 @@ fn screen_worker(
 
     let interval = Duration::from_secs_f64(1.0 / f64::from(SCREEN_FPS));
     let started = Instant::now();
+    let mut next = Instant::now();
     let mut index: u64 = 0;
     while !stop.load(Ordering::Acquire) {
         match source.frame(started.elapsed()) {
             Some(frame) => {
+                // The capture clock is read the moment the picture arrives, not
+                // when the encoder is done: an access unit is timed by when it
+                // was captured, so a slow encode reports the gap it actually
+                // had instead of re-dating every frame to its own encode time.
+                let captured = started.elapsed();
                 // A source that honoured the target (WGC) hands back the box
                 // size already; one that did not (the synthetic doubles) is
                 // rescaled here.
@@ -237,13 +266,28 @@ fn screen_worker(
                 } else {
                     scaled_to(&frame, w, h)
                 };
+                // Publish the frame for the local Stage before encoding it. The
+                // encoder reads a borrow and the preview wants the same picture,
+                // so one Arc is shared rather than a second copy of the planes;
+                // the generation is the capture index, so the UI can tell a new
+                // share frame from a redraw of the same one.
+                let frame = Arc::new(frame);
+                if let Ok(mut slot) = preview.lock() {
+                    *slot = Some(PreviewFrame {
+                        generation: index,
+                        frame: Arc::clone(&frame),
+                    });
+                }
                 // A keyframe request is a bit, not a call: read and clear it, so
                 // one PLI produces one IDR and a storm cannot stack them.
                 let force = take_keyframe_request(&pli, honour_pli);
                 if let Ok(Some(encoded)) = encoder.encode(&frame, force) {
                     let packet = ScreenPacket {
                         bytes: encoded.bytes,
-                        rtp_ms: base_ms + index * 1000 / u64::from(SCREEN_FPS),
+                        // The access unit's time is when it was captured, not
+                        // the index times the intended interval and not the
+                        // moment its encode finished.
+                        rtp_ms: base_ms + captured.as_millis() as u64,
                         keyframe: encoded.keyframe,
                     };
                     match tx.try_send(ScreenMsg::Packet(packet)) {
@@ -270,7 +314,33 @@ fn screen_worker(
                 }
             }
         }
-        thread::sleep(interval);
+        // Pace to an absolute deadline. A slow encode or a stalled display that
+        // fell a whole frame behind resyncs here rather than emitting a burst of
+        // catch-up frames.
+        let (deadline, wait) = pace(next, Instant::now(), interval);
+        next = deadline;
+        if let Some(wait) = wait {
+            thread::sleep(wait);
+        }
+    }
+}
+
+/// Where the pacer stands after one iteration: the deadline the next iteration
+/// paces from, and how long to wait for it.
+///
+/// Pure arithmetic on instants, so the deadline, the wait and the resync are
+/// unit-tested without a clock or a sleeping thread. A loop that fell more than
+/// a whole interval behind (a slow encode, a stalled display) resyncs to `now`
+/// instead of emitting a burst of catch-up frames; a loop a little behind, or
+/// exactly on time, ticks at once without stretching the next frame.
+fn pace(next: Instant, now: Instant, interval: Duration) -> (Instant, Option<Duration>) {
+    let target = next + interval;
+    if target > now {
+        (target, Some(target - now))
+    } else if now.duration_since(target) > interval {
+        (now, None)
+    } else {
+        (target, None)
     }
 }
 
@@ -389,6 +459,13 @@ pub struct ScreenRuntime<F: Floor> {
     /// frames into no track.
     allow: bool,
     open: OpenSource,
+    /// The local Stage's preview slot. The capture thread writes the frame it
+    /// encodes; this runtime clears it on every return to Idle, so a stopped
+    /// share never leaves a picture behind for the Stage to draw.
+    preview: PreviewSlot,
+    /// The display the next share captures, chosen by the UI and handed to
+    /// `open` when the grant arrives.
+    pending: CaptureTarget,
     /// When this runtime was built, on the meeting's own monotonic clock. Each
     /// share's media clock starts here plus the time since, so a restart never
     /// rewinds the m-line's RTP timestamps.
@@ -406,6 +483,7 @@ impl<F: Floor + Send + Sync + 'static> ScreenRuntime<F> {
         honour_pli: bool,
         allow: bool,
         open: OpenSource,
+        preview: PreviewSlot,
     ) -> Self {
         let floor = Arc::new(floor);
         #[cfg(test)]
@@ -427,6 +505,8 @@ impl<F: Floor + Send + Sync + 'static> ScreenRuntime<F> {
             honour_pli,
             allow,
             open,
+            preview,
+            pending: CaptureTarget::Primary,
             started: Instant::now(),
             phase: Phase::Idle,
             send: None,
@@ -454,12 +534,12 @@ impl<F: Floor + Send + Sync + 'static> ScreenRuntime<F> {
         self.published
     }
 
-    /// Ask for the floor and start capturing once it is granted. The claim runs
-    /// on the floor thread and [`poll`](Self::poll) opens the capture when the
-    /// answer arrives, so a claim cannot lengthen a send tick. The floor is
-    /// released when the capture will not open, so a start that fails leaves
+    /// Ask for the floor and start capturing `target` once it is granted. The
+    /// claim runs on the floor thread and [`poll`](Self::poll) opens the capture
+    /// when the answer arrives, so a claim cannot lengthen a send tick. The floor
+    /// is released when the capture will not open, so a start that fails leaves
     /// the room exactly as it was.
-    pub fn start(&mut self, notify: &mut dyn FnMut(ShareNotice)) {
+    pub fn start(&mut self, target: CaptureTarget, notify: &mut dyn FnMut(ShareNotice)) {
         if !self.allow {
             notify(ShareNotice::Failed(
                 "this meeting was not started with a screen source (set ZR_SCREEN)".to_string(),
@@ -469,6 +549,10 @@ impl<F: Floor + Send + Sync + 'static> ScreenRuntime<F> {
         if !matches!(self.phase, Phase::Idle) {
             return;
         }
+        // A fresh claim must not draw the last share's picture while it waits:
+        // the slot is cleared here as well as on the way out.
+        self.clear_preview();
+        self.pending = target;
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         if self.floor_tx.send(FloorCmd::Claim(reply_tx)).is_err() {
             notify(ShareNotice::Failed(
@@ -499,6 +583,9 @@ impl<F: Floor + Send + Sync + 'static> ScreenRuntime<F> {
             Ok(()) => self.open_capture(notify),
             Err(e) => {
                 self.phase = Phase::Idle;
+                // Belt and braces: a refused claim is another way back to Idle,
+                // and no picture should survive one.
+                self.clear_preview();
                 notify(ShareNotice::Failed(e));
             }
         }
@@ -511,10 +598,12 @@ impl<F: Floor + Send + Sync + 'static> ScreenRuntime<F> {
         let (tx, rx) = mpsc::sync_channel::<ScreenMsg>(SCREEN_QUEUE_CAP);
         let setup = ScreenSetup {
             open: Arc::clone(&self.open),
+            target: self.pending,
             pli: Arc::clone(&self.pli),
             honour_pli: self.honour_pli,
             base_ms: self.started.elapsed().as_millis() as u64,
             tx,
+            preview: Arc::clone(&self.preview),
         };
         match ScreenSend::start(setup) {
             Ok(send) => {
@@ -526,9 +615,20 @@ impl<F: Floor + Send + Sync + 'static> ScreenRuntime<F> {
             }
             Err(e) => {
                 self.phase = Phase::Idle;
+                self.clear_preview();
                 let _ = self.floor_tx.send(FloorCmd::Release);
                 notify(ShareNotice::Failed(e));
             }
+        }
+    }
+
+    /// Forget the local preview. Called on every transition back to Idle, so a
+    /// frame the capture thread wrote can never be drawn over a share that has
+    /// ended; a poisoned lock is ignored because there is nothing to do but
+    /// leave it empty.
+    fn clear_preview(&self) {
+        if let Ok(mut slot) = self.preview.lock() {
+            *slot = None;
         }
     }
 
@@ -542,6 +642,9 @@ impl<F: Floor + Send + Sync + 'static> ScreenRuntime<F> {
                 self.rx = None;
                 self.send = None;
                 self.phase = Phase::Idle;
+                // The capture thread is joined (its handle dropped above), so no
+                // further frame can be written; clearing now cannot race it.
+                self.clear_preview();
                 // Queued, not waited on: the send thread keeps its tick, and
                 // the release still lands after anything ahead of it.
                 let _ = self.floor_tx.send(FloorCmd::Release);
@@ -555,6 +658,7 @@ impl<F: Floor + Send + Sync + 'static> ScreenRuntime<F> {
                 // polls again still cannot leave the slot held.
                 self.phase = Phase::Idle;
                 self.claim = None;
+                self.clear_preview();
                 let _ = self.floor_tx.send(FloorCmd::CancelClaim);
                 tracing::info!("screen share stopped while the claim was in flight");
                 notify(ShareNotice::Stopped);
@@ -588,6 +692,7 @@ impl<F: Floor + Send + Sync + 'static> ScreenRuntime<F> {
                     self.rx = None;
                     self.send = None;
                     self.phase = Phase::Idle;
+                    self.clear_preview();
                     let _ = self.floor_tx.send(FloorCmd::Release);
                     tracing::warn!(error = %reason, "screen share lost mid-share");
                     notify(ShareNotice::Failed(reason));
@@ -729,10 +834,15 @@ mod tests {
         }
     }
 
+    /// A fresh, empty preview slot, the shape the media thread hands a runtime.
+    fn preview() -> PreviewSlot {
+        Arc::new(Mutex::new(None))
+    }
+
     /// A factory over the fault double, so the share's frames and its death are
     /// deterministic (the fault double counts pulls, not the clock).
     fn fault(after: u32) -> OpenSource {
-        Arc::new(move || {
+        Arc::new(move |_target: CaptureTarget| {
             Ok(ScreenSource::Fault(
                 zoom_client_media::screen_source::FaultScreen::mid_share(after),
             ))
@@ -741,7 +851,7 @@ mod tests {
 
     /// A factory over the deterministic animated source.
     fn synthetic() -> OpenSource {
-        Arc::new(|| {
+        Arc::new(|_target: CaptureTarget| {
             Ok(ScreenSource::Synthetic(
                 zoom_client_media::synthetic::SyntheticSource::new(
                     SCREEN_WIDTH,
@@ -767,12 +877,30 @@ mod tests {
         }
     }
 
+    /// Wait until the capture factory has been called `want` times.
+    ///
+    /// `ScreenSend::start` spawns the thread and returns, and the thread calls
+    /// `open` on it, so an assertion straight after a start races that spawn.
+    /// This waits for the factory's own record rather than for a wall clock.
+    fn wait_for_opens(seen: &Mutex<Vec<CaptureTarget>>, want: usize) {
+        let until = Instant::now() + Duration::from_secs(2);
+        while seen
+            .lock()
+            .expect("the open recorder is not poisoned")
+            .len()
+            < want
+            && Instant::now() < until
+        {
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     /// Ask for a share and pump until the claim is answered.
     fn start_now<F: Floor + Send + Sync + 'static>(
         runtime: &mut ScreenRuntime<F>,
         notices: &mut Vec<ShareNotice>,
     ) {
-        runtime.start(&mut |n| notices.push(n));
+        runtime.start(CaptureTarget::Primary, &mut |n| notices.push(n));
         settle(runtime, notices);
     }
 
@@ -807,8 +935,14 @@ mod tests {
     #[test]
     fn a_refused_floor_starts_no_encoder_and_releases_nothing() {
         let floor = FakeFloor::refusing("the room refused the share: conflict");
-        let mut runtime =
-            ScreenRuntime::new(floor, Arc::new(AtomicU64::new(0)), true, true, synthetic());
+        let mut runtime = ScreenRuntime::new(
+            floor,
+            Arc::new(AtomicU64::new(0)),
+            true,
+            true,
+            synthetic(),
+            preview(),
+        );
         let mut notices = Vec::new();
         start_now(&mut runtime, &mut notices);
         assert_eq!(
@@ -828,10 +962,16 @@ mod tests {
     #[test]
     fn a_screen_missing_its_m_line_is_refused() {
         let floor = FakeFloor::new();
-        let mut runtime =
-            ScreenRuntime::new(floor, Arc::new(AtomicU64::new(0)), true, false, synthetic());
+        let mut runtime = ScreenRuntime::new(
+            floor,
+            Arc::new(AtomicU64::new(0)),
+            true,
+            false,
+            synthetic(),
+            preview(),
+        );
         let mut notices = Vec::new();
-        runtime.start(&mut |n| notices.push(n));
+        runtime.start(CaptureTarget::Primary, &mut |n| notices.push(n));
         assert!(matches!(notices.as_slice(), [ShareNotice::Failed(_)]));
         assert_eq!(
             runtime.floor.claims.load(Ordering::SeqCst),
@@ -843,8 +983,14 @@ mod tests {
     #[test]
     fn a_mid_share_loss_releases_the_floor_and_reports_it() {
         let floor = FakeFloor::new();
-        let mut runtime =
-            ScreenRuntime::new(floor, Arc::new(AtomicU64::new(0)), true, true, fault(2));
+        let mut runtime = ScreenRuntime::new(
+            floor,
+            Arc::new(AtomicU64::new(0)),
+            true,
+            true,
+            fault(2),
+            preview(),
+        );
         let mut ignored = Vec::new();
         start_now(&mut runtime, &mut ignored);
         assert!(
@@ -883,11 +1029,17 @@ mod tests {
         // the answer is taken on a later tick. A stop in that window must
         // still give the slot back once the claim is granted.
         let floor = SlowFloor::new(Duration::from_millis(250));
-        let mut runtime =
-            ScreenRuntime::new(floor, Arc::new(AtomicU64::new(0)), true, true, synthetic());
+        let mut runtime = ScreenRuntime::new(
+            floor,
+            Arc::new(AtomicU64::new(0)),
+            true,
+            true,
+            synthetic(),
+            preview(),
+        );
         let mut notices = Vec::new();
         let began = Instant::now();
-        runtime.start(&mut |n| notices.push(n));
+        runtime.start(CaptureTarget::Primary, &mut |n| notices.push(n));
         assert!(
             began.elapsed() < Duration::from_millis(100),
             "start waited for the claim: {:?}",
@@ -927,13 +1079,19 @@ mod tests {
         // it does not, the room keeps this participant as the presenter and
         // every other would-be sharer gets 409 until this client leaves.
         let floor = SlowFloor::new(Duration::from_millis(150));
-        let mut runtime =
-            ScreenRuntime::new(floor, Arc::new(AtomicU64::new(0)), true, true, synthetic());
+        let mut runtime = ScreenRuntime::new(
+            floor,
+            Arc::new(AtomicU64::new(0)),
+            true,
+            true,
+            synthetic(),
+            preview(),
+        );
         // The runtime owns the floor; keep a handle so the counters are still
         // readable after the runtime is dropped.
         let floor = Arc::clone(&runtime.floor);
         let mut notices = Vec::new();
-        runtime.start(&mut |n| notices.push(n));
+        runtime.start(CaptureTarget::Primary, &mut |n| notices.push(n));
         assert!(runtime.is_claiming());
         runtime.stop(&mut |n| notices.push(n));
         assert!(notices.contains(&ShareNotice::Stopped));
@@ -959,11 +1117,17 @@ mod tests {
         // presenter slot, which is exactly the bug the guard prevents.
         let delay = Duration::from_millis(150);
         let floor = SlowFloor::refusing(delay, "the room refused the share: conflict");
-        let mut runtime =
-            ScreenRuntime::new(floor, Arc::new(AtomicU64::new(0)), true, true, synthetic());
+        let mut runtime = ScreenRuntime::new(
+            floor,
+            Arc::new(AtomicU64::new(0)),
+            true,
+            true,
+            synthetic(),
+            preview(),
+        );
         let floor = Arc::clone(&runtime.floor);
         let mut notices = Vec::new();
-        runtime.start(&mut |n| notices.push(n));
+        runtime.start(CaptureTarget::Primary, &mut |n| notices.push(n));
         assert!(runtime.is_claiming());
         runtime.stop(&mut |n| notices.push(n));
         assert!(notices.contains(&ShareNotice::Stopped));
@@ -986,8 +1150,14 @@ mod tests {
     #[test]
     fn a_stop_releases_the_floor() {
         let floor = FakeFloor::new();
-        let mut runtime =
-            ScreenRuntime::new(floor, Arc::new(AtomicU64::new(0)), true, true, synthetic());
+        let mut runtime = ScreenRuntime::new(
+            floor,
+            Arc::new(AtomicU64::new(0)),
+            true,
+            true,
+            synthetic(),
+            preview(),
+        );
         let mut notices = Vec::new();
         start_now(&mut runtime, &mut notices);
         assert!(runtime.is_sharing());
@@ -1001,8 +1171,14 @@ mod tests {
     #[test]
     fn a_synthetic_share_publishes_frames() {
         let floor = FakeFloor::new();
-        let mut runtime =
-            ScreenRuntime::new(floor, Arc::new(AtomicU64::new(0)), true, true, synthetic());
+        let mut runtime = ScreenRuntime::new(
+            floor,
+            Arc::new(AtomicU64::new(0)),
+            true,
+            true,
+            synthetic(),
+            preview(),
+        );
         let mut notices = Vec::new();
         start_now(&mut runtime, &mut notices);
         assert!(
@@ -1028,8 +1204,14 @@ mod tests {
         // noticed a dropped queue would never be joined. Dropping a runtime
         // that is mid-share must therefore terminate rather than hang.
         let floor = FakeFloor::new();
-        let mut runtime =
-            ScreenRuntime::new(floor, Arc::new(AtomicU64::new(0)), true, true, synthetic());
+        let mut runtime = ScreenRuntime::new(
+            floor,
+            Arc::new(AtomicU64::new(0)),
+            true,
+            true,
+            synthetic(),
+            preview(),
+        );
         let mut ignored = Vec::new();
         start_now(&mut runtime, &mut ignored);
         assert!(runtime.is_sharing());
@@ -1085,6 +1267,253 @@ mod tests {
             pli.load(Ordering::SeqCst),
             1,
             "a screen-less meeting consumed the bit"
+        );
+    }
+
+    /// A sink that records each screen access unit's timestamp, so a test can
+    /// assert the clock the worker stamped.
+    #[derive(Default)]
+    struct TimestampSink {
+        rtp: Vec<u64>,
+    }
+
+    impl PacketSink for TimestampSink {
+        fn write_audio(&mut self, _packet: &[u8], _rtp_ms: u64) -> bool {
+            false
+        }
+
+        fn write_screen(&mut self, packet: &ScreenPacket) -> bool {
+            self.rtp.push(packet.rtp_ms);
+            true
+        }
+    }
+
+    #[test]
+    fn the_requested_capture_target_reaches_the_open_factory() {
+        // The dock picks a display; the runtime must hand that exact target to
+        // the factory that opens the capture. The factory is a recording fake,
+        // so no display is touched and both a default and a numbered choice are
+        // covered.
+        for target in [CaptureTarget::Primary, CaptureTarget::Monitor(1)] {
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let recorder = Arc::clone(&seen);
+            let open: OpenSource = Arc::new(move |requested: CaptureTarget| {
+                recorder.lock().unwrap().push(requested);
+                Ok(ScreenSource::Synthetic(
+                    zoom_client_media::synthetic::SyntheticSource::new(
+                        SCREEN_WIDTH,
+                        SCREEN_HEIGHT,
+                        30,
+                        1,
+                    ),
+                ))
+            });
+            let floor = FakeFloor::new();
+            let mut runtime = ScreenRuntime::new(
+                floor,
+                Arc::new(AtomicU64::new(0)),
+                true,
+                true,
+                open,
+                preview(),
+            );
+            let mut notices = Vec::new();
+            runtime.start(target, &mut |n| notices.push(n));
+            settle(&mut runtime, &mut notices);
+            wait_for_opens(&seen, 1);
+            assert_eq!(
+                seen.lock()
+                    .expect("the open recorder is not poisoned")
+                    .as_slice(),
+                &[target],
+                "the runtime did not pass {target:?} to the open factory"
+            );
+            runtime.stop(&mut |n| notices.push(n));
+        }
+    }
+
+    #[test]
+    fn a_second_share_opens_the_display_chosen_for_it() {
+        // A restart must not reuse the first share's display: the picker hands
+        // the runtime a target on every start, and a runtime that kept the old
+        // one would capture a monitor the person did not choose for the new
+        // share. One runtime, two starts, so the second `start` is the only
+        // thing that can update the target.
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let recorder = Arc::clone(&seen);
+        let open: OpenSource = Arc::new(move |requested: CaptureTarget| {
+            recorder.lock().unwrap().push(requested);
+            Ok(ScreenSource::Synthetic(
+                zoom_client_media::synthetic::SyntheticSource::new(
+                    SCREEN_WIDTH,
+                    SCREEN_HEIGHT,
+                    30,
+                    1,
+                ),
+            ))
+        });
+        let mut runtime = ScreenRuntime::new(
+            FakeFloor::new(),
+            Arc::new(AtomicU64::new(0)),
+            true,
+            true,
+            open,
+            preview(),
+        );
+        let mut notices = Vec::new();
+        for target in [CaptureTarget::Primary, CaptureTarget::Monitor(1)] {
+            runtime.start(target, &mut |n| notices.push(n));
+            settle(&mut runtime, &mut notices);
+            assert!(runtime.is_sharing(), "the {target:?} share did not start");
+            runtime.stop(&mut |n| notices.push(n));
+        }
+        assert_eq!(
+            seen.lock()
+                .expect("the open recorder is not poisoned")
+                .as_slice(),
+            &[CaptureTarget::Primary, CaptureTarget::Monitor(1)],
+            "a restarted share opened the display from the first share"
+        );
+    }
+
+    #[test]
+    fn a_share_publishes_a_preview_frame_and_a_stop_clears_it() {
+        // Defect A: the encoded frame was dropped, so nothing reached the UI and
+        // a local presenter's Stage was the camera grid. The capture thread
+        // publishes the frame it encodes; a stop must clear it so a stale picture
+        // cannot outlive the share.
+        let slot = preview();
+        let floor = FakeFloor::new();
+        let mut runtime = ScreenRuntime::new(
+            floor,
+            Arc::new(AtomicU64::new(0)),
+            true,
+            true,
+            synthetic(),
+            Arc::clone(&slot),
+        );
+        let mut notices = Vec::new();
+        start_now(&mut runtime, &mut notices);
+        assert!(runtime.is_sharing());
+        // The synthetic source paces on the wall clock, so wait a couple of
+        // frame intervals. The first frame is generation zero, so a non-zero
+        // generation also proves the slot keeps being replaced.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let generation = slot.lock().unwrap().as_ref().map(|frame| frame.generation);
+            if generation.is_some_and(|generation| generation > 0) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "no preview frame was published during the share"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        runtime.stop(&mut |n| notices.push(n));
+        assert!(
+            slot.lock().unwrap().is_none(),
+            "a stopped share left a preview frame for the Stage to draw"
+        );
+    }
+
+    #[test]
+    fn the_pacer_waits_out_the_rest_of_the_interval_when_it_is_early() {
+        // Defect C was a sleep *after* the work, so the period was work + interval.
+        // Absolute-deadline pacing plans from the previous deadline instead: an
+        // iteration that finished early waits only the remainder.
+        let interval = Duration::from_millis(33);
+        let now = Instant::now();
+        let next = now - Duration::from_millis(10);
+        let (deadline, wait) = pace(next, now, interval);
+        assert_eq!(deadline, next + interval, "the deadline must not slide");
+        assert_eq!(
+            wait,
+            Some(Duration::from_millis(23)),
+            "an early loop must wait the remainder of the interval, not the whole one"
+        );
+    }
+
+    #[test]
+    fn the_pacer_ticks_at_once_when_it_is_on_time_or_slightly_late() {
+        // A loop a few milliseconds behind must not stretch the next frame: it
+        // runs now and keeps the original cadence, so the error never compounds.
+        let interval = Duration::from_millis(33);
+        let now = Instant::now();
+
+        let on_time = now - interval;
+        let (deadline, wait) = pace(on_time, now, interval);
+        assert_eq!(deadline, now, "an on-time loop keeps its deadline");
+        assert_eq!(wait, None, "an on-time loop must not sleep");
+
+        let slightly_late = now - Duration::from_millis(40);
+        let (deadline, wait) = pace(slightly_late, now, interval);
+        assert_eq!(
+            deadline,
+            slightly_late + interval,
+            "being a few milliseconds late must not move the deadline"
+        );
+        assert_eq!(wait, None, "a slightly late loop must not sleep");
+    }
+
+    #[test]
+    fn the_pacer_resyncs_instead_of_bursting_after_a_whole_interval_behind() {
+        // A slow encode or a stalled display can fall far behind. Emitting a
+        // catch-up burst would stamp a run of frames with near-identical times,
+        // so the pacer drops the backlog and re-bases the deadline on now.
+        let interval = Duration::from_millis(33);
+        let now = Instant::now();
+        let next = now - Duration::from_millis(200);
+        let (deadline, wait) = pace(next, now, interval);
+        assert_eq!(deadline, now, "a whole interval behind must resync to now");
+        assert_eq!(wait, None, "the resync ticks immediately");
+    }
+
+    #[test]
+    fn a_paced_share_stamps_each_access_unit_with_its_capture_clock() {
+        // The wire clock must reflect when the picture was captured, not a frame
+        // index: encode jitter and a dropped pull would otherwise make rtp_ms
+        // drift away from the media. The fault double yields a frame on every
+        // poll, so this pins the timestamp source without asserting a rate (a
+        // wall-clock rate check is load-flaky on a busy builder; the `pace` unit
+        // tests above cover the cadence arithmetic exactly).
+        let floor = FakeFloor::new();
+        let mut runtime = ScreenRuntime::new(
+            floor,
+            Arc::new(AtomicU64::new(0)),
+            true,
+            true,
+            fault(u32::MAX),
+            preview(),
+        );
+        let mut notices = Vec::new();
+        let began = Instant::now();
+        start_now(&mut runtime, &mut notices);
+        let mut sink = TimestampSink::default();
+        let deadline = began + Duration::from_secs(30);
+        while sink.rtp.len() < 4 && Instant::now() < deadline {
+            runtime.drain(&mut sink, &mut |n| notices.push(n));
+            thread::sleep(Duration::from_millis(5));
+        }
+        runtime.stop(&mut |n| notices.push(n));
+        assert!(
+            sink.rtp.len() >= 4,
+            "the share published {} access units, wanted 4",
+            sink.rtp.len()
+        );
+        assert!(
+            sink.rtp.windows(2).all(|pair| pair[1] > pair[0]),
+            "rtp_ms did not strictly increase: {:?}",
+            sink.rtp
+        );
+        // The first stamp is the share's base plus a capture time, not a
+        // hardcoded zero, and it is measured on the same clock that started the
+        // share.
+        let wall = began.elapsed().as_millis() as u64;
+        assert!(
+            sink.rtp[0] <= wall,
+            "rtp_ms {} claims a capture in the future (wall {wall})",
+            sink.rtp[0]
         );
     }
 }

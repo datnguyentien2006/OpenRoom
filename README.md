@@ -91,7 +91,7 @@ trusts it on a Windows client.
 ## Test
 
 ```sh
-cargo test --workspace         # 38 tests: domain, app, HTTP smoke
+cargo test --workspace         # domain, app, HTTP smoke, media, desktop
 ./scripts/e2e.ps1              # the browser gates (real Chrome, fake devices)
 ./scripts/e2e.ps1 -Tls         # same, over HTTPS on the WSL address:8443
 ./scripts/e2e.ps1 -Drill       # the simulcast/PLI drill only

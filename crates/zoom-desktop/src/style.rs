@@ -10,6 +10,7 @@
 //! reads `button(..).style(move |_, status| style::filled(t, status))`.
 
 use iced::border::Radius;
+use iced::widget::pick_list as pick_list_widget;
 use iced::widget::{button, checkbox, container, qr_code, text_input};
 use iced::{Background, Border, Color, Shadow, Vector};
 
@@ -342,6 +343,28 @@ pub fn field(t: Tokens, status: text_input::Status) -> text_input::Style {
         placeholder: color(t.text_muted),
         value: color(t.text),
         selection: color(t.border_strong),
+    }
+}
+
+/// The display picker: the field's surface and hairline, with the pick list's
+/// own text and handle colours. Hovered and open darken the border the way the
+/// text field's focus does, so the two inputs read as one family.
+pub fn pick_list(t: Tokens, status: pick_list_widget::Status) -> pick_list_widget::Style {
+    let border_color = match status {
+        pick_list_widget::Status::Opened { .. } => color(t.border_dark),
+        pick_list_widget::Status::Hovered => color(t.border_strong),
+        pick_list_widget::Status::Active => color(t.border),
+    };
+    pick_list_widget::Style {
+        text_color: color(t.text),
+        placeholder_color: color(t.text_muted),
+        handle_color: color(t.text_muted),
+        background: Background::Color(color(t.surface_subtle)),
+        border: Border {
+            color: border_color,
+            width: size::BORDER_HAIRLINE,
+            radius: Radius::from(size::RADIUS_SM),
+        },
     }
 }
 

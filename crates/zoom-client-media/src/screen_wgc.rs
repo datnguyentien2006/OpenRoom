@@ -11,12 +11,17 @@
 //!
 //! # Shape
 //!
-//! [WgcScreen::open_primary] initializes COM (MTA), creates a BGRA-capable
+//! [WgcScreen::open_target] initializes COM (MTA), creates a BGRA-capable
 //! D3D11 device, wraps it as the WinRT IDirect3DDevice WGC requires, resolves
-//! the primary monitor to a GraphicsCaptureItem, and starts a free-threaded
+//! the chosen monitor to a GraphicsCaptureItem, and starts a free-threaded
 //! frame pool. [Capture::frame] asks the pool for the next frame, copies it to
 //! the staging texture, converts BGRA to I420 ([crate::screen]), and closes
 //! the frame so the pool can reuse it.
+//!
+//! [display_targets] enumerates the attached monitors with
+//! `EnumDisplayMonitors`, labels each with its size and primary flag, and
+//! orders the primary first; [WgcScreen::open_target] addresses a row by that
+//! same index, so the display a picker shows is the one a share opens.
 //!
 //! Free-threaded matters: the pool is pulled from the media thread, not from a
 //! dispatcher thread, and WGC delivers into it from its own. Each frame is
@@ -25,9 +30,9 @@
 //!
 //! # What is not here
 //!
-//! - Window capture and a picker. IGraphicsCaptureItemInterop offers
-//!   CreateForWindow as well as CreateForMonitor; the item already carries its
-//!   size. A picker is a UI question, not a capture one.
+//! - Window capture. IGraphicsCaptureItemInterop offers CreateForWindow as
+//!   well as CreateForMonitor, and the item already carries its size, but no
+//!   window path is built: the dock and this backend offer monitors only.
 //! - Resolution changes mid-share. WGC signals them through the pool's Recreate
 //!   event. Until that is handled, a monitor whose mode changes needs the
 //!   source reopened; the frame's own size is read per pull, so a changed frame
@@ -51,7 +56,7 @@ use windows::Graphics::Capture::{
 };
 use windows::Graphics::DirectX::Direct3D11::{IDirect3DDevice, IDirect3DSurface};
 use windows::Graphics::DirectX::DirectXPixelFormat;
-use windows::Win32::Foundation::{HMODULE, POINT};
+use windows::Win32::Foundation::{HMODULE, LPARAM, POINT, RECT, TRUE};
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_11_0,
 };
@@ -64,22 +69,151 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
-use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint};
+use windows::Win32::Graphics::Gdi::{
+    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTOPRIMARY, MONITORINFO,
+    MonitorFromPoint,
+};
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::System::WinRT::Direct3D11::{
     CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
 };
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 use windows::Win32::System::WinRT::RoGetActivationFactory;
-use windows::core::{HRESULT, HSTRING, Interface, Result as WinResult};
+use windows::core::{BOOL, HRESULT, HSTRING, Interface, Result as WinResult};
 
 use crate::capture::Capture;
 use crate::frame::YuvFrame;
 use crate::screen::{bgra_to_i420, bgra_to_i420_fit};
+use crate::screen_source::{CaptureTarget, TargetLabel};
 
 /// A named failure for the cases the API reports as a bare E_FAIL.
 fn fail(message: &str) -> windows::core::Error {
     windows::core::Error::new(HRESULT(0x8000_4005u32 as i32), message)
+}
+
+/// The displays a share can open, in a fixed order, for the dock's picker.
+///
+/// Each entry pairs the handle [`WgcScreen::open_target`] opens with the
+/// [`TargetLabel`] the dock turns into a sentence: the monitor's size from
+/// `GetMonitorInfoW`, and the `MONITORINFOF_PRIMARY` flag on the one that is
+/// primary. The primary is put first and paired with [`CaptureTarget::Primary`],
+/// so the default share and the picker's first row name the same display even
+/// if the driver enumerates another monitor first. The order is stable while no
+/// display is attached or removed, which is the window a picker occupies.
+pub fn display_targets() -> Vec<(CaptureTarget, TargetLabel)> {
+    ordered_monitors()
+        .into_iter()
+        .enumerate()
+        .map(|(index, monitor)| {
+            // Index 0 is the display a no-choice share opens, so it is paired
+            // with `Primary`; every later row is addressed by this same ordered
+            // index. `open_target` resolves through `ordered_monitors` too, so
+            // the row a picker hands back is the monitor a share opens.
+            let target = if index == 0 {
+                CaptureTarget::Primary
+            } else {
+                CaptureTarget::Monitor(index as u32)
+            };
+            (target, monitor_label(index, monitor))
+        })
+        .collect()
+}
+
+/// `MONITORINFOF_PRIMARY` from WinUser.h, the bit `GetMonitorInfoW` sets on the
+/// primary monitor's `MONITORINFO::dwFlags`. The symbolic constant lives in the
+/// `Win32_UI_WindowsAndMessaging` feature, which this crate does not enable for
+/// a display read; naming the documented value keeps the primary flag the
+/// picker's label carries honest without widening the build.
+const MONITORINFOF_PRIMARY: u32 = 1;
+
+/// The host's monitor handles with the primary moved to the front.
+///
+/// Both [`display_targets`] and [`WgcScreen::open_target`] address monitors by
+/// their position here, so a picker row's index is exactly the display a share
+/// opens. `EnumDisplayMonitors` does not promise the primary first, so the
+/// ordering is imposed rather than assumed.
+fn ordered_monitors() -> Vec<HMONITOR> {
+    let mut monitors = enumerate_monitors();
+    if let Some(primary) = monitors.iter().position(|monitor| is_primary(*monitor)) {
+        monitors.swap(0, primary);
+    }
+    monitors
+}
+
+/// Whether `monitor` is the host's primary display.
+fn is_primary(monitor: HMONITOR) -> bool {
+    monitor_info(monitor).is_some_and(|info| info.dwFlags & MONITORINFOF_PRIMARY != 0)
+}
+
+/// `GetMonitorInfoW`'s fill for one monitor, or `None` if the call fails (a
+/// monitor unplugged between the enumeration and this read).
+fn monitor_info(monitor: HMONITOR) -> Option<MONITORINFO> {
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        rcMonitor: RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        },
+        rcWork: RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        },
+        dwFlags: 0,
+    };
+    // SAFETY: `monitor` is a live handle from `EnumDisplayMonitors`, and `info`
+    // is a correctly sized `MONITORINFO` the call fills in.
+    let ok = unsafe { GetMonitorInfoW(monitor, &mut info) };
+    ok.as_bool().then_some(info)
+}
+
+/// What the dock needs to label one monitor: its 1-based row number, its size,
+/// and whether it is primary.
+///
+/// A `GetMonitorInfoW` failure is not fatal: the row still names its display by
+/// number, it just cannot show a size.
+fn monitor_label(index: usize, monitor: HMONITOR) -> TargetLabel {
+    let info = monitor_info(monitor);
+    TargetLabel::Monitor {
+        number: (index + 1) as u32,
+        size: info.map(|info| {
+            (
+                (info.rcMonitor.right - info.rcMonitor.left) as u32,
+                (info.rcMonitor.bottom - info.rcMonitor.top) as u32,
+            )
+        }),
+        primary: info.is_some_and(|info| info.dwFlags & MONITORINFOF_PRIMARY != 0),
+    }
+}
+
+/// The monitor handles the host enumerates, in display-driver order.
+fn enumerate_monitors() -> Vec<HMONITOR> {
+    /// Collects one monitor per callback into the `Vec` the caller passed as
+    /// `dwdata`. The OS calls this on the enumerating thread, one monitor at a
+    /// time, before `EnumDisplayMonitors` returns.
+    unsafe extern "system" fn collect(
+        monitor: HMONITOR,
+        _hdc: HDC,
+        _rect: *mut RECT,
+        data: LPARAM,
+    ) -> BOOL {
+        // SAFETY: `data` is the address of the live `Vec<HMONITOR>` in
+        // `enumerate_monitors`, which outlives the whole enumeration call and
+        // is not touched elsewhere while the OS is calling this.
+        let list = unsafe { &mut *(data.0 as *mut Vec<HMONITOR>) };
+        list.push(monitor);
+        TRUE
+    }
+
+    let mut monitors: Vec<HMONITOR> = Vec::new();
+    let data = LPARAM(&mut monitors as *mut Vec<HMONITOR> as isize);
+    // A returning FALSE leaves `monitors` with whatever the OS had delivered up
+    // to that point; an empty list is handled by the caller.
+    let _ = unsafe { EnumDisplayMonitors(None, None, Some(collect), data) };
+    monitors
 }
 
 /// A thread's COM apartment, held for as long as the capture needs it.
@@ -127,7 +261,7 @@ struct Staging {
     format: i32,
 }
 
-/// The primary display, open and producing frames.
+/// A display (whichever [`WgcScreen::open_target`] opened), producing frames.
 pub struct WgcScreen {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
@@ -153,6 +287,14 @@ impl WgcScreen {
     /// The size is the monitor's at open; [Capture::dimensions] reports what
     /// the first frame actually carried if it differs.
     pub fn open_primary() -> WinResult<Self> {
+        Self::open_target(CaptureTarget::Primary)
+    }
+
+    /// Open the display `target` names: the primary, or the `index`-th monitor
+    /// in [`display_targets`]'s order. An index that no longer maps to an
+    /// attached display is an error, not a silent fall back to the primary: a
+    /// picker that opened a different screen would look like it worked.
+    pub fn open_target(target: CaptureTarget) -> WinResult<Self> {
         let com = ComApartment::init()?;
 
         // IsSupported is the documented gate: WGC can be absent on a Windows
@@ -174,10 +316,22 @@ impl WgcScreen {
         let inspectable = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi) }?;
         let winrt_device: IDirect3DDevice = inspectable.cast()?;
 
-        // The primary monitor is the one containing the desktop origin.
-        let monitor = unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) };
+        let monitor = match target {
+            // The primary monitor is the one containing the desktop origin.
+            CaptureTarget::Primary => unsafe {
+                MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY)
+            },
+            CaptureTarget::Monitor(index) => {
+                // The same ordered list the picker drew, so the index it handed
+                // back names the monitor that opens here.
+                let monitors = ordered_monitors();
+                *monitors
+                    .get(index as usize)
+                    .ok_or_else(|| fail("the chosen display is no longer attached"))?
+            }
+        };
         if monitor.is_invalid() {
-            return Err(fail("no primary monitor was found"));
+            return Err(fail("the requested monitor was not found"));
         }
         let interop: IGraphicsCaptureItemInterop = unsafe {
             RoGetActivationFactory(&HSTRING::from(
@@ -188,7 +342,7 @@ impl WgcScreen {
 
         let size = item.Size()?;
         if size.Width <= 0 || size.Height <= 0 {
-            return Err(fail("the primary monitor reports a non-positive size"));
+            return Err(fail("the requested monitor reports a non-positive size"));
         }
 
         // Two buffers is the minimum and enough: the pull closes each frame

@@ -169,6 +169,12 @@ keys! {
     RoomShareSharing => "room.shareSharing",
     RoomShareError => "room.shareError",
     RoomShareUnavailable => "room.shareUnavailable",
+    // The display picker's own words. The capture backend reports only a size
+    // and a flag; the dock spells out the primary marker, the whole-screen
+    // fallback, and the numbered row a failed size read falls back to.
+    RoomShareDisplayPrimary => "room.shareDisplayPrimary",
+    RoomShareDisplayWhole => "room.shareDisplayWhole",
+    RoomShareDisplayNumbered => "room.shareDisplayNumbered",
     // The supervisor's own reason when it cannot open the camera or has lost it
     // (another application holding the device, a backend error), shown while the
     // camera is recovering so a blocked toggle is not a silent one. `{reason}` is
@@ -355,6 +361,9 @@ const EN: &[(&str, &str)] = &[
         "room.shareUnavailable",
         "Screen sharing isn't set up for this session",
     ),
+    ("room.shareDisplayPrimary", "primary"),
+    ("room.shareDisplayWhole", "Entire screen"),
+    ("room.shareDisplayNumbered", "Display {number}"),
     ("room.camError", "Camera unavailable: {reason}"),
     ("grid.title", "25 tiles, synthetic frames"),
     (
@@ -530,6 +539,9 @@ const VI: &[(&str, &str)] = &[
         "room.shareUnavailable",
         "Phiên này chưa thiết lập chia sẻ màn hình",
     ),
+    ("room.shareDisplayPrimary", "chính"),
+    ("room.shareDisplayWhole", "Toàn màn hình"),
+    ("room.shareDisplayNumbered", "Màn hình {number}"),
     ("room.camError", "Camera không khả dụng: {reason}"),
     ("grid.title", "25 ô, khung hình tổng hợp"),
     (

@@ -190,11 +190,11 @@ impl Meeting {
         self.tiles().len()
     }
 
-    /// Whether the room is sharing a screen this client subscribes to. The
-    /// Stage takes the screen when it is; the camera grid is the whole screen
-    /// when it is not.
+    /// Whether a screen is on the Stage: a share this client subscribes to, or
+    /// this client's own share (which it cannot subscribe to). The camera grid
+    /// is the whole screen when neither is true.
     pub fn is_presenting(&self) -> bool {
-        self.stage_slot().is_some()
+        self.stage_slot().is_some() || self.local_stage().is_some()
     }
 
     /// The screen slot the room is presenting, if the presenter is one of the
@@ -217,6 +217,29 @@ impl Meeting {
         Some(
             crate::tile::Tile::new(crate::media::live_id(slot), *generation, frame.clone())
                 .with_fit(live.fit, live.pan),
+        )
+    }
+
+    /// The Stage for a share this client is *running*, not watching.
+    ///
+    /// The room's presenter slot names who is presenting *to* this client, and a
+    /// client is never one of its own subscribers, so [`stage_tile`](Self::stage_tile)
+    /// cannot draw a local share. The capture thread publishes the frame it is
+    /// encoding into [`Live::preview`], and that is the picture the Stage draws
+    /// here: the same frame the encoder sends, with no decode round trip through
+    /// the SFU. `None` while nothing is shared — the runtime clears the slot on
+    /// every stop and loss, so a stale frame cannot outlive its share.
+    pub fn local_stage(&self) -> Option<crate::tile::Tile> {
+        let live = self.live.as_ref()?;
+        let slot = live.preview.lock().ok()?;
+        let frame = slot.as_ref()?;
+        Some(
+            crate::tile::Tile::new(
+                LOCAL_STAGE_ID,
+                frame.generation,
+                std::sync::Arc::clone(&frame.frame),
+            )
+            .with_fit(live.fit, live.pan),
         )
     }
 }
@@ -310,6 +333,9 @@ fn participant_label(layout: &crate::media::Layout, slot: usize) -> String {
 pub struct Live {
     pub handle: crate::media::Handle,
     pub frames: crate::media::Frames,
+    /// The local share's preview slot, shared with the capture thread: the frame
+    /// this client is encoding, for the Stage when this client presents.
+    pub preview: crate::screen::PreviewSlot,
     /// The publishers, in the subscriber's offer order: cameras `0..n`, screens
     /// `n..2n`. Empty until the media thread's `Layout` event arrives.
     pub layout: crate::media::Layout,
@@ -329,14 +355,22 @@ pub struct Live {
 /// keeps the default from drifting back to a crop.
 pub const STAGE_FIT: crate::tile::Fit = crate::tile::Fit::Contain;
 
+/// The texture id a local share's Stage tile uses. It must not collide with a
+/// decoded slot's [`crate::media::live_id`] (which counts from `1 << 40`), so a
+/// local preview and a remote picture can never share one GPU texture.
+pub const LOCAL_STAGE_ID: u64 = 1 << 45;
+
 impl Live {
     /// A live session with no layout, presenter or fit yet: the media thread's
     /// events fill them in, and the camera grid is what the screen shows until
     /// they do.
     pub fn new(handle: crate::media::Handle, frames: crate::media::Frames) -> Self {
+        // Read the slot before the handle moves into the struct.
+        let preview = handle.preview();
         Self {
             handle,
             frames,
+            preview,
             layout: crate::media::Layout::default(),
             share: crate::media::ShareState::default(),
             fit: STAGE_FIT,
@@ -667,6 +701,60 @@ mod tests {
             "WebHost",
             "a camera-strip tile lost its participant name"
         );
+    }
+
+    #[test]
+    fn a_local_share_draws_its_own_preview_on_the_stage() {
+        // A client cannot subscribe to its own publisher, so the room's
+        // presenter slot never names a local sharer and `stage_tile` is None.
+        // The capture thread's preview slot is what puts the local share on the
+        // Stage; while it is empty there is nothing to present, and once the
+        // slot is cleared the Stage must go back to the grid.
+        let handle = crate::media::Handle::start(
+            crate::media::Start {
+                base: "https://meet.example".to_string(),
+                room: "hop-1".to_string(),
+                me: "me".to_string(),
+                token: zoom_client_core::secret::Secret::new("tok_test"),
+                cam: false,
+            },
+            0,
+        );
+        let frames = handle.frames();
+        let live = Live::new(handle, frames);
+        let meeting = Meeting {
+            grid: crate::grid::Grid::new(30),
+            fps: 30,
+            name: "Me".into(),
+            live: Some(live),
+            mic: None,
+            camera: None,
+            stats: None,
+            aec: Default::default(),
+            render: Default::default(),
+        };
+        assert!(
+            meeting.local_stage().is_none(),
+            "an idle meeting drew a local preview"
+        );
+        assert!(!meeting.is_presenting());
+
+        let frame = std::sync::Arc::new(zoom_client_media::frame::YuvFrame::black(320, 180));
+        let preview = &meeting.live.as_ref().unwrap().preview;
+        *preview.lock().unwrap() = Some(crate::screen::PreviewFrame {
+            generation: 3,
+            frame,
+        });
+        let tile = meeting.local_stage().expect("a shared frame must draw");
+        assert_eq!(tile.id(), LOCAL_STAGE_ID);
+        assert!(meeting.is_presenting(), "a local share must take the Stage");
+
+        *preview.lock().unwrap() = None;
+        assert!(
+            meeting.local_stage().is_none(),
+            "a cleared preview must not draw"
+        );
+        assert!(!meeting.is_presenting());
     }
 
     #[test]

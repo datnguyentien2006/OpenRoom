@@ -116,7 +116,7 @@ export function initRoom(): void {
       // leaves. Only the presenter's screen is a tile; the rest are shape
       // placeholders with nothing to show.
       if (kind === "screen" && remotes[index]?.participant_id !== presenterId) return;
-      const key = kind === "screen" ? `remote-screen-${trackId}` : `remote-${trackId}`;
+      const key = kind === "screen" ? `remote-screen-${remotes[index]?.participant_id ?? trackId}` : `remote-${trackId}`;
       const member = remotes[index];
       const label =
         kind === "screen"
@@ -132,7 +132,8 @@ export function initRoom(): void {
       attachRemoteAudio(byId("tiles"), track, (error) => setError("room-error", t("room.playbackBlocked", { error })));
     },
     onResubscribe: () => {
-      clearRemoteTiles(byId("tiles"));
+      const keep = document.fullscreenElement instanceof HTMLElement ? document.fullscreenElement : null;
+      clearRemoteTiles(byId("tiles"), keep);
       tileIndex = new Map();
     },
     onAudioBlocked: (error) => setError("room-error", t("room.playbackBlocked", { error })),
@@ -588,6 +589,16 @@ function paintStage(): void {
   }
   paintStageTools();
   paintLayout();
+  // A kept tile (see `onResubscribe`) outlives the rebuild that removes it from
+  // the subscriber, so every remote screen tile that is not the current
+  // presenter's must go: the room stopped sharing, or the slot moved to someone
+  // else. Leaving it would paint the previous screen over the new stage.
+  const stageId = presenterId === null ? null : `tile-remote-screen-${presenterId}`;
+  for (const stale of byId("tiles").querySelectorAll<HTMLElement>('.tile.screen[id^="tile-remote-screen"]')) {
+    if (stale.id === stageId) continue;
+    if (document.fullscreenElement === stale) void document.exitFullscreen().catch(() => undefined);
+    stale.remove();
+  }
 }
 
 /** Whether the server would let this seat claim the stage right now. */

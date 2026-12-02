@@ -28,6 +28,7 @@ use zoom_client_core::http::ApiError;
 use zoom_client_core::join::{JoinFailure, JoinPhase, Role, Seated};
 use zoom_client_core::roomid::{self, RoomIdError};
 use zoom_client_core::secret::Secret;
+use zoom_client_media::screen_source::{CaptureTarget, TargetLabel};
 use zoom_proto::api::{CreateRoom, Issued, JoinRoom, Mode, RoomIdRules};
 
 use crate::grid::Fps;
@@ -127,6 +128,12 @@ pub struct App {
     /// of hiding a capability; `None` only before the first reply, or when the
     /// media thread failed to start.
     pub screen_share: Option<media::ScreenReply>,
+    /// The displays a share can capture, for the dock's picker. Enumerated once
+    /// at startup; a display attached mid-meeting is not offered until a restart.
+    pub share_targets: Vec<(CaptureTarget, TargetLabel)>,
+    /// The display the next share will capture. Chosen in the dock, and ignored
+    /// while a share is starting or live (the picker is only shown when idle).
+    pub share_target: CaptureTarget,
     pub phase: JoinPhase,
     pub notice: Option<Notice>,
     /// The copy button whose label is currently "Copied", and the clock that
@@ -191,6 +198,8 @@ impl App {
             prejoin: Prejoin::default(),
             meeting: None,
             screen_share: None,
+            share_targets: zoom_client_media::screen_source::ScreenSource::targets(),
+            share_target: CaptureTarget::Primary,
             phase: JoinPhase::Idle,
             notice: boot_notice,
             copy: None,
@@ -459,6 +468,9 @@ pub enum Message {
     /// start capturing, or give the slot back and stop. The media thread owns
     /// the claim, the capture and the frames; this only flips the switch.
     ToggleShare,
+    /// The dock's display picker: choose which display the next share captures.
+    /// Ignored while a share is starting or live.
+    ShareTarget(CaptureTarget),
     /// The participant confirmed they are on headphones, hiding the echo warning
     /// for the rest of this meeting (ADR-0030's echo-off arm, made visible rather
     /// than assumed; it stands only under the `ZR_AEC=off` opt-out).
@@ -593,6 +605,18 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
         Message::ToggleCam => toggle_cam(app),
         Message::RetryCam => retry_cam(app),
         Message::ToggleShare => toggle_share(app),
+        Message::ShareTarget(target) => {
+            // A target chosen mid-share could not open until the next start; the
+            // dock only shows the picker when idle, but the guard keeps the model
+            // honest if a stale message lands.
+            if !app
+                .screen_share
+                .as_ref()
+                .is_some_and(|screen| screen.sharing || screen.claiming)
+            {
+                app.share_target = target;
+            }
+        }
         Message::DismissShareError => {
             if let Some(screen) = app.screen_share.as_mut() {
                 screen.error = None;
@@ -777,7 +801,11 @@ fn toggle_share(app: &mut App) {
     if !screen.control || screen.claiming {
         return;
     }
-    live.handle.send(media::Command::SetScreen(!screen.sharing));
+    let target = app.share_target;
+    live.handle.send(media::Command::SetScreen {
+        on: !screen.sharing,
+        target,
+    });
 }
 
 /// The grid keeps drawing through all three outcomes. A snapshot is stored for
@@ -1187,6 +1215,8 @@ pub(crate) fn test_model(screen: Screen) -> App {
         prejoin: crate::screens::Prejoin::default(),
         meeting: None,
         screen_share: None,
+        share_targets: Vec::new(),
+        share_target: CaptureTarget::Primary,
         phase: JoinPhase::Idle,
         notice: None,
         copy: None,
@@ -1216,6 +1246,8 @@ mod tests {
             prejoin: Prejoin::default(),
             meeting: None,
             screen_share: None,
+            share_targets: Vec::new(),
+            share_target: CaptureTarget::Primary,
             phase: JoinPhase::Idle,
             notice: None,
             copy: None,
@@ -1272,6 +1304,42 @@ mod tests {
             notice.detail.is_some(),
             "the length sentence carries numbers"
         );
+    }
+
+    #[test]
+    fn a_target_chosen_mid_share_waits_for_the_next_one() {
+        // The dock only draws the picker when a choice would take effect, but a
+        // stale message can still land; the model must not swap the display
+        // under a claim or a live share.
+        use crate::media::ScreenReply;
+
+        let mut app = app_for_tests();
+        let reply = |sharing: bool, claiming: bool| ScreenReply {
+            sharing,
+            claiming,
+            control: true,
+            error: None,
+        };
+        app.screen_share = Some(reply(true, false));
+        let _ = update(&mut app, Message::ShareTarget(CaptureTarget::Monitor(1)));
+        assert_eq!(
+            app.share_target,
+            CaptureTarget::Primary,
+            "a live share took a new target"
+        );
+
+        app.screen_share = Some(reply(false, true));
+        let _ = update(&mut app, Message::ShareTarget(CaptureTarget::Monitor(1)));
+        assert_eq!(
+            app.share_target,
+            CaptureTarget::Primary,
+            "a claim in flight took a new target"
+        );
+
+        // Idle is the state a choice is for.
+        app.screen_share = Some(reply(false, false));
+        let _ = update(&mut app, Message::ShareTarget(CaptureTarget::Monitor(1)));
+        assert_eq!(app.share_target, CaptureTarget::Monitor(1));
     }
 
     #[test]

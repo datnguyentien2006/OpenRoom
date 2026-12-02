@@ -291,7 +291,7 @@ cargo build --release -p zoom-desktop --features audio-device,camera-mf,screen-w
 ```
 
 On that build with no variable set the meeting opens the real display and draws a
-pressable Share control - the case rows 21-24 exercise; a build without the
+pressable Share control and a display picker - the case rows 21-24 exercise; a build without the
 feature (or the WSL binary) draws it disabled with `RoomShareUnavailable`; `ZR_SCREEN=synthetic` (or `fault:open` / `fault:mid`)
 makes a headless run reproducible or exercises the failure paths, and
 `ZR_SCREEN=wgc` names the display explicitly. `ZR_PUBLISH` still selects an
@@ -299,7 +299,10 @@ instrument publisher (`tone`/`speech`/`mic`); a share no longer needs it. That
 wiring was run live end to end through a real server with
 the synthetic source ([receipt](perf/raw/screen-live-2026-12-02.txt)): the client
 claimed the presenter slot, a real Chrome decoded its `Screen`-tagged tile, and a
-stop released the floor. Rows 21-24 below still need a person on a real display
+stop released the floor. A local share now draws its own capture on the Stage (a
+client cannot subscribe to itself), and the dock's display picker chooses which
+attached monitor is captured; rows 21-24 should cover both, and row 21 does. They
+still need a person on a real display
 (the run used the synthetic source, not WGC capture), so they stay UNVERIFIED;
 the capture path is what the probe proves.
 
@@ -317,9 +320,9 @@ surface.
 
 | # | Do | Expect | Status |
 |---|---|---|---|
-| 21 | Windows: share a window, then the whole screen, then stop | the far end sees the right surface at a readable resolution; stop restores the camera tile | UNVERIFIED |
+| 21 | Windows, two monitors attached: share one from the dock's picker, then stop and share the other | the far end sees the chosen monitor at a readable resolution, the local Stage shows the same capture, stop restores the camera tile, and the second share opens the monitor just chosen | UNVERIFIED |
 | 22 | Linux/Wayland: share through the PipeWire portal | the picker appears once, the chosen surface is shared, and cancelling does not hang the meeting | UNVERIFIED |
-| 23 | Share a window that is playing video | frame rate and motion are usable; the share does not stall the receive path | UNVERIFIED |
+| 23 | Share a monitor that is playing video | frame rate and motion are usable; the share does not stall the receive path | UNVERIFIED |
 | 24 | Share while a second monitor is attached, then unplug it | the share survives or degrades to a documented fallback, not a black tile | UNVERIFIED |
 
 ## 6. What to report back
@@ -333,7 +336,7 @@ camera: model, negotiated WxH @ rate ___   pulled __/60 (empty __), luma __..__
 mic: device, level at speech ___          mute/unmute: ok / ___
 echo: rows 9-11 pass/fail, headset-only mode shown: y/n
 windows: rows 12-13 and 15-20 pass/fail (row 14 verified for the device path); scaling; IME; installer size ___ MB
-screen share: rows 21-24 pass/fail; which surface
+screen share: rows 21-24 pass/fail; which monitor
 anything that felt wrong (and what you expected):
 ```
 

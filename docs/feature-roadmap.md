@@ -145,11 +145,17 @@ fit), and its Windows display-capture backend
 (`screen_wgc.rs`, feature `screen-wgc`, WGC over D3D11) opened this host's
 primary display on 2026-12-02. The desktop **now starts a share too**: it has a
 screen source when `ZR_SCREEN` names one and, unset, opens the real display on
-a build with the `screen-wgc` feature; it offers a `Screen`-tagged m-line, claims the
-room's presenter slot, opens the display on its own capture thread and encodes it
-with the screen profile; the state machine, offer shape and encoder thread are
-unit-tested, and the start path has now been run end to end against a live
-server with the synthetic source ([receipt](perf/raw/screen-live-2026-12-02.txt)).
+a build with the `screen-wgc` feature; a dock picker chooses which attached
+monitor is captured, it offers a `Screen`-tagged m-line, claims the room's
+presenter slot, opens the display on its own capture thread and encodes it with
+the screen profile, and the presenter's own frame draws on the Stage (a client
+cannot subscribe to itself). The capture loop is paced to an absolute deadline,
+so it holds the 24 fps screen tier, and stamps each access unit with the wall
+clock read when its picture arrived. The state machine, offer shape, encoder
+thread, picker, local preview and pacing are unit-tested, and the start path has
+been run end to end against a live server with the synthetic source
+([receipt](perf/raw/screen-live-2026-12-02.txt)); the picker, self-preview and
+pacing postdate that run and are unit-tested only.
 **Remaining:** a live run from a real display (WGC through the wire, Windows and
 Wayland), the Wayland
 PipeWire portal, and the by-eye sharpness check on a real desktop (the codec
