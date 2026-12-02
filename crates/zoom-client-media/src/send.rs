@@ -79,6 +79,19 @@ pub struct VideoPacket {
     pub keyframe: bool,
 }
 
+/// One encoded screen-share access unit on its way to the wire: the Annex-B
+/// bytes, its place on the 90 kHz video clock, and whether it is a keyframe.
+///
+/// A screen share is a single stream, so there is no layer here — unlike
+/// [`VideoPacket`], which names one of two simulcast layers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScreenPacket {
+    pub bytes: Vec<u8>,
+    /// Place on the video media clock, in milliseconds.
+    pub rtp_ms: u64,
+    pub keyframe: bool,
+}
+
 /// Where finished Opus packets go. The product's is
 /// [`crate::publish::Sender`] over a real UDP socket; a test counts packets and
 /// their media clock without a peer.
@@ -94,6 +107,13 @@ pub trait PacketSink {
     fn write_video(&mut self, _packet: &VideoPacket) -> bool {
         false
     }
+
+    /// Send one encoded screen-share access unit. The default refuses, so a
+    /// sink without a screen track (every test double, and a meeting that never
+    /// shares) is complete without implementing it.
+    fn write_screen(&mut self, _packet: &ScreenPacket) -> bool {
+        false
+    }
 }
 
 impl PacketSink for Sender {
@@ -103,6 +123,10 @@ impl PacketSink for Sender {
 
     fn write_video(&mut self, packet: &VideoPacket) -> bool {
         Sender::write_video(self, packet.layer, &packet.bytes, packet.rtp_ms)
+    }
+
+    fn write_screen(&mut self, packet: &ScreenPacket) -> bool {
+        Sender::write_screen(self, &packet.bytes, packet.rtp_ms)
     }
 }
 

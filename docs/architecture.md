@@ -194,7 +194,9 @@ These are scope decisions, not omissions by accident:
 - **Chat, reactions, polls, whiteboard, host controls, dial pad: not wired yet.**
   The layout models where they go; the buttons are disabled and labelled. Nothing
   is faked.
-- **Screen sharing: built in the web client, receive-only in the desktop.** The
+- **Screen sharing: built end to end in the web client, and built in the
+  desktop** — watching a share is verified live (SH11), while the desktop's
+  *start* path is unit-tested and not yet run live (SH13). The
   SFU routes a `Screen`-tagged m-line as its own stream and gates it to the
   presenter; the web client captures a display with `getDisplayMedia`, sends the
   screen as a second encoded track, and draws the Stage. The desktop client
@@ -203,11 +205,16 @@ These are scope decisions, not omissions by accident:
   Windows display-capture backend now exists
   (`crates/zoom-client-media/src/screen_wgc.rs`, feature `screen-wgc`, WGC over
   D3D11) and produced a real 1920x1080 frame from this host's primary monitor on
-  2026-12-02 ([receipt](perf/raw/screen-wgc-2026-12-02.txt)), but it is not wired
-  to a start-share control, the `Screen` offer tag, or the screen encoder, so a
-  desktop user still watches a share rather than starting one. That wiring and
-  the Wayland portal are the remaining gap; the rest of the share plane is
-  built.
+  2026-12-02 ([receipt](perf/raw/screen-wgc-2026-12-02.txt)). The desktop can
+  now also **start** a share when launched with `ZR_SCREEN` (a synthetic or
+  fault source, or `wgc` on a `screen-wgc` build): the dock's share control
+  claims the room's presenter slot over `POST /share`, offers a `Screen`-tagged
+  m-line beside the camera's, opens the display on its own capture thread, and encodes
+  it with `OpenH264Encoder::screen_encoder` into the same SFU route the web
+  client uses. That start path is unit-tested (the claim, the offer shape, the
+  state machine, the encoder thread) but has **not** been run end to end
+  against a live server, so the manual screen-share rows stay UNVERIFIED. The
+  Wayland portal remains the gap.
 - **No Zoom compatibility.** Different protocol, different identifiers,
   different storage. A client of this project cannot talk to Zoom, by design.
 - **Two locales, not 88.** Finding 7 is a statement about shipping strategy; this
@@ -387,9 +394,11 @@ publisher's camera-then-screen pair (`Subscriber::connect_with_screen`) and draw
 the same Stage, with a fit choice — contain, or 1:1 with a pan — plus a
 fullscreen toggle, and it
 re-ranks decode priorities so a Stage demotes cameras first. That desktop path is
-built and unit-tested; its Windows display-capture backend exists (WGC over
-D3D11, SH12) but is not wired to a start-share control, so it watches a share
-rather than starting one. The `screen.spec.ts` browser gate runs a real capture
+built and unit-tested, and it now also starts a share through the same
+`Screen`-tagged route (`ZR_SCREEN`; synthetic, fault or WGC source; the dock
+control claims the presenter slot and the capture thread opens the display and runs
+the screen encoder). The start path is unit-tested, not yet run live. The
+`screen.spec.ts` browser gate runs a real capture
 track through the real SFU against a real `zoomd` (the desktop picker is stubbed
 to a canvas, but every encode, route and decode hop is real), so the authorized
 screen route and decode path is now proven end to end on a real track through a

@@ -75,7 +75,7 @@ use windows::core::{HRESULT, HSTRING, Interface, Result as WinResult};
 
 use crate::capture::Capture;
 use crate::frame::YuvFrame;
-use crate::screen::bgra_to_i420;
+use crate::screen::{bgra_to_i420, bgra_to_i420_fit};
 
 /// A named failure for the cases the API reports as a bare E_FAIL.
 fn fail(message: &str) -> windows::core::Error {
@@ -136,6 +136,11 @@ pub struct WgcScreen {
     staging: Option<Staging>,
     width: u32,
     height: u32,
+    /// The size the caller wants frames converted at, when it is smaller than
+    /// the display. The conversion then averages the downscale rather than
+    /// handing the caller a native frame to resample. `None` converts at the
+    /// display's own size.
+    target: Option<(u32, u32)>,
     open: bool,
     /// Declared last so it drops last: the WinRT objects are released before
     /// the apartment they were created in is torn down.
@@ -205,6 +210,7 @@ impl WgcScreen {
             staging: None,
             width: size.Width as u32,
             height: size.Height as u32,
+            target: None,
             open: true,
             _com: com,
         })
@@ -318,7 +324,27 @@ impl WgcScreen {
             None
         } else {
             let bytes = unsafe { std::slice::from_raw_parts(mapped.pData as *const u8, len) };
-            bgra_to_i420(bytes, width, height, mapped.RowPitch)
+            match self.target {
+                // The box average runs here, while the pixels are still BGRA:
+                // a 4K desktop sent at 1080p keeps its text and cursor edges
+                // instead of dropping three of every four pixels. A target the
+                // frame cannot satisfy (a display mode that changed mid-share)
+                // falls back to a native conversion floored to even, and the
+                // caller rescales; the floor is what keeps an odd mode from
+                // failing the share, since I420 cannot hold an odd axis.
+                Some((tw, th)) => bgra_to_i420_fit(bytes, width, height, mapped.RowPitch, tw, th)
+                    .or_else(|| {
+                        bgra_to_i420_fit(
+                            bytes,
+                            width,
+                            height,
+                            mapped.RowPitch,
+                            (width & !1).max(2),
+                            (height & !1).max(2),
+                        )
+                    }),
+                None => bgra_to_i420(bytes, width, height, mapped.RowPitch),
+            }
         };
         unsafe { self.context.Unmap(dst, 0) };
 
@@ -357,7 +383,14 @@ impl Capture for WgcScreen {
     }
 
     fn dimensions(&self) -> (u32, u32) {
-        (self.width, self.height)
+        // Before a target is set this is the display's size, which is what the
+        // caller fits into its box; afterwards it is the size frames come back
+        // at, which is what the caller compares a frame against.
+        self.target.unwrap_or((self.width, self.height))
+    }
+
+    fn set_target_size(&mut self, width: u32, height: u32) {
+        self.target = Some((width, height));
     }
 
     fn is_open(&self) -> bool {

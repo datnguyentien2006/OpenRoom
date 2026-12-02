@@ -1,0 +1,461 @@
+//! The screen capture seam: one type the desktop holds without knowing which
+//! backend it got, and the environment switch that chooses it.
+//!
+//! A camera has [`crate::camera_supervisor`] to keep a device behind a state
+//! machine; the screen has the display itself. This module is the join between
+//! "start a share" and "which display path am I on": [`ScreenSource`] is the
+//! [`Capture`](crate::capture::Capture) the code above drives, and
+//! [`ScreenSource::from_env`] picks the backend from `ZR_SCREEN`, so a gate run,
+//! a fault injection and a real Windows desktop share all arrive through one
+//! constructor and one type.
+//!
+//! [`SyntheticSource`] is the default away from Windows: a deterministic
+//! 1920×1080 30 fps picture, so the send path and its measurements run on a
+//! machine with no display at all. [`FaultScreen`] is the injection a share's
+//! error paths need — an open that fails, or a share that dies part way through
+//! — without waiting for a monitor to unplug.
+//!
+//! The Windows Graphics Capture backend is a `cfg`-gated leaf: this module names
+//! it only under `target_os = "windows"` **and** the `screen-wgc` feature, so
+//! every other build compiles and tests the same seam. Dropping the wrapped
+//! source releases the capture session (the WGC type's own `Drop`).
+
+use std::time::Duration;
+
+use crate::capture::{Capture, Switchable};
+use crate::frame::YuvFrame;
+use crate::synthetic::SyntheticSource;
+
+/// Which screen path a [`ScreenSource`] wraps. A name, for a log line or a
+/// test's assertion — the point of choosing a backend is to be able to say
+/// which one a run used.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScreenBackend {
+    /// The deterministic in-process picture ([`SyntheticSource`]).
+    Synthetic,
+    /// A fault double ([`FaultScreen`]).
+    Fault,
+    /// The real Windows Graphics Capture primary display.
+    Wgc,
+}
+
+impl ScreenBackend {
+    /// A short name for a log line.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Synthetic => "synthetic",
+            Self::Fault => "fault",
+            Self::Wgc => "wgc",
+        }
+    }
+}
+
+/// The size a synthetic screen produces and a fault double reports: the send
+/// path's 1080p encode size, so a caller can lay out before the first frame.
+const SCREEN_WIDTH: u32 = 1920;
+const SCREEN_HEIGHT: u32 = 1080;
+const SCREEN_FPS: crate::Fps = 30;
+
+/// A fixed seed, so two runs of the synthetic screen are the same bytes and a
+/// snapshot of this path compares.
+const SCREEN_SEED: u32 = 1;
+
+/// How many frames a `ZR_SCREEN=fault:mid` share produces before it dies: three
+/// seconds at 30 fps, long enough for a caller to have built everything above
+/// it before the loss arrives.
+const MID_SHARE_FRAMES: u32 = SCREEN_FPS * 3;
+
+/// A screen that fails on purpose: the injection a share's error path needs.
+///
+/// Two shapes, both taken from the product's own failure modes.
+/// [`open_failure`](FaultScreen::open_failure) models a display that will not
+/// open (a locked session, a capture API that refused): the source is born
+/// closed and never yields a frame, so a caller sees a clean open failure rather
+/// than a live source that merely happens to be quiet.
+/// [`mid_share`](FaultScreen::mid_share) models a share that dies while it is
+/// running: it produces `after` frames and then reports itself closed — the same
+/// shape a real adapter takes when its capture session ends (the Media
+/// Foundation reader sets `open = false` and returns no frame on the failing
+/// pull).
+pub struct FaultScreen {
+    width: u32,
+    height: u32,
+    /// The size a caller fitted this double to, when it did. A real capture
+    /// source that can convert at the encode size reports and produces it; the
+    /// double does the same, so the desktop's "did the source honour the
+    /// target" check is exercised off Windows too. `None` is the source's own
+    /// size.
+    target: Option<(u32, u32)>,
+    /// Frames still to deliver. Zero means "nothing left": either an
+    /// open-failure double that never had any, or a mid-share double whose
+    /// budget is spent.
+    remaining: u32,
+    open: bool,
+}
+
+impl FaultScreen {
+    /// A display that fails to open: closed from the first pull, never frames.
+    ///
+    /// The source itself is the open failure, so `from_env` can hand back a
+    /// value either way — the caller reads [`Capture::is_open`] and sees `false`
+    /// immediately, which is the clean signal the requirement asks for.
+    pub fn open_failure() -> Self {
+        Self {
+            width: SCREEN_WIDTH,
+            height: SCREEN_HEIGHT,
+            target: None,
+            remaining: 0,
+            open: false,
+        }
+    }
+
+    /// A share that runs for `after` frames and then ends, reporting itself
+    /// closed. [`Capture::is_open`] stays true while the frames flow; the pull
+    /// after the budget is the loss, and it answers `None` and closes together.
+    pub fn mid_share(after: u32) -> Self {
+        Self {
+            width: SCREEN_WIDTH,
+            height: SCREEN_HEIGHT,
+            target: None,
+            remaining: after,
+            open: true,
+        }
+    }
+
+    /// The size this double hands frames back at: its own, or the target a
+    /// caller fitted it to.
+    fn output_size(&self) -> (u32, u32) {
+        self.target.unwrap_or((self.width, self.height))
+    }
+
+    /// A frame for the pull about to be counted. Deterministic: the luma is a
+    /// function of the frames left, so two runs are the same bytes and a test
+    /// can tell the pulls apart without reading a clock.
+    fn frame_at(&self) -> YuvFrame {
+        let (w, h) = self.output_size();
+        let mut frame = YuvFrame::black(w, h);
+        frame.y.fill(16 + (self.remaining % 220) as u8);
+        frame
+    }
+}
+
+impl Capture for FaultScreen {
+    fn frame(&mut self, _now: Duration) -> Option<YuvFrame> {
+        // The pull count, not the clock, is this double's script: a test wants
+        // a fixed number of frames, and the clock is what it is testing around.
+        if !self.open {
+            return None;
+        }
+        if self.remaining == 0 {
+            // The budget is spent, so this pull is the loss: mark the device
+            // shut and answer None, the same shape a real adapter takes, and the
+            // reason is_open exists beside frame.
+            self.open = false;
+            return None;
+        }
+        self.remaining -= 1;
+        Some(self.frame_at())
+    }
+
+    fn dimensions(&self) -> (u32, u32) {
+        self.output_size()
+    }
+
+    fn is_open(&self) -> bool {
+        self.open
+    }
+
+    fn set_target_size(&mut self, width: u32, height: u32) {
+        self.target = Some((width, height));
+    }
+}
+
+impl Switchable for FaultScreen {
+    fn set_enabled(&mut self, enabled: bool) {
+        // A fault double is a test's to drive; turning it off stops frames,
+        // turning it back on resumes while any budget remains.
+        self.open = enabled;
+    }
+}
+
+/// The screen capture source, whichever backend the build and the environment
+/// chose.
+pub enum ScreenSource {
+    /// A deterministic picture with no display: the default off Windows.
+    Synthetic(SyntheticSource),
+    /// A fault double, for the error paths.
+    Fault(FaultScreen),
+    /// The real Windows Graphics Capture primary display.
+    #[cfg(all(target_os = "windows", feature = "screen-wgc"))]
+    Wgc(crate::screen_wgc::WgcScreen),
+}
+
+impl ScreenSource {
+    /// Pick a backend from `ZR_SCREEN`. See `parse` for the mapping.
+    pub fn from_env() -> Result<ScreenSource, String> {
+        Self::parse(std::env::var("ZR_SCREEN").ok().as_deref())
+    }
+
+    /// The environment mapping on its own, so a test can drive every value
+    /// without touching the process-global variable (`from_env` is the only
+    /// caller that reads it, which is what keeps the mapping testable in
+    /// parallel).
+    ///
+    /// Unset picks WGC on a Windows build with `screen-wgc` and the synthetic
+    /// source everywhere else. `synthetic` forces the picture; `fault:open` and
+    /// `fault:mid` select the two fault doubles (the open that fails, and a
+    /// share that dies after [`MID_SHARE_FRAMES`] frames); `wgc` asks for the
+    /// real display and is an error where it was not compiled in. Anything else
+    /// is an error rather than a silent fallback — a typo in a run's `ZR_SCREEN`
+    /// should be visible, not quietly change which backend ran.
+    fn parse(value: Option<&str>) -> Result<ScreenSource, String> {
+        match value {
+            None => default_source(),
+            Some("synthetic") => Ok(ScreenSource::Synthetic(synthetic())),
+            Some("fault:open") => Ok(ScreenSource::Fault(FaultScreen::open_failure())),
+            Some("fault:mid") => Ok(ScreenSource::Fault(FaultScreen::mid_share(
+                MID_SHARE_FRAMES,
+            ))),
+            Some("wgc") => wgc(),
+            Some(other) => Err(format!(
+                "ZR_SCREEN={other:?} is not a screen source; expected synthetic, \
+                 fault:open, fault:mid or wgc"
+            )),
+        }
+    }
+
+    /// Which backend this source is. Cheap and `Copy`, for a log line.
+    pub fn backend(&self) -> ScreenBackend {
+        match self {
+            ScreenSource::Synthetic(_) => ScreenBackend::Synthetic,
+            ScreenSource::Fault(_) => ScreenBackend::Fault,
+            #[cfg(all(target_os = "windows", feature = "screen-wgc"))]
+            ScreenSource::Wgc(_) => ScreenBackend::Wgc,
+        }
+    }
+
+    /// A short name for a log line: the backend's own label.
+    pub fn label(&self) -> &'static str {
+        self.backend().label()
+    }
+}
+
+/// The synthetic screen: 1920×1080 at 30 fps, seeded so it is reproducible.
+fn synthetic() -> SyntheticSource {
+    SyntheticSource::new(SCREEN_WIDTH, SCREEN_HEIGHT, SCREEN_FPS, SCREEN_SEED)
+}
+
+#[cfg(all(target_os = "windows", feature = "screen-wgc"))]
+fn default_source() -> Result<ScreenSource, String> {
+    // The real display is the Windows default; a failure to open it is
+    // reported, never swapped for the synthetic picture behind the caller's
+    // back (that would make "why is my share a test pattern" unanswerable).
+    wgc()
+}
+
+#[cfg(not(all(target_os = "windows", feature = "screen-wgc")))]
+fn default_source() -> Result<ScreenSource, String> {
+    Ok(ScreenSource::Synthetic(synthetic()))
+}
+
+#[cfg(all(target_os = "windows", feature = "screen-wgc"))]
+fn wgc() -> Result<ScreenSource, String> {
+    crate::screen_wgc::WgcScreen::open_primary()
+        .map(ScreenSource::Wgc)
+        .map_err(|e| {
+            format!("opening the primary display through Windows Graphics Capture failed: {e}")
+        })
+}
+
+#[cfg(not(all(target_os = "windows", feature = "screen-wgc")))]
+fn wgc() -> Result<ScreenSource, String> {
+    Err("the `wgc` screen backend needs a Windows build with the `screen-wgc` feature".to_string())
+}
+
+impl Capture for ScreenSource {
+    fn frame(&mut self, now: Duration) -> Option<YuvFrame> {
+        match self {
+            ScreenSource::Synthetic(s) => s.frame(now),
+            ScreenSource::Fault(f) => f.frame(now),
+            #[cfg(all(target_os = "windows", feature = "screen-wgc"))]
+            ScreenSource::Wgc(w) => w.frame(now),
+        }
+    }
+
+    fn dimensions(&self) -> (u32, u32) {
+        match self {
+            ScreenSource::Synthetic(s) => s.dimensions(),
+            ScreenSource::Fault(f) => f.dimensions(),
+            #[cfg(all(target_os = "windows", feature = "screen-wgc"))]
+            ScreenSource::Wgc(w) => w.dimensions(),
+        }
+    }
+
+    fn is_open(&self) -> bool {
+        match self {
+            ScreenSource::Synthetic(s) => s.is_open(),
+            ScreenSource::Fault(f) => f.is_open(),
+            #[cfg(all(target_os = "windows", feature = "screen-wgc"))]
+            ScreenSource::Wgc(w) => w.is_open(),
+        }
+    }
+
+    fn set_target_size(&mut self, width: u32, height: u32) {
+        // The enum has to forward this, not inherit the default no-op: the
+        // whole point of the call is that the WGC backend converts at the
+        // encode size while the pixels are still BGRA, and a default here
+        // would leave that path unreachable — the box average would never run.
+        match self {
+            // The synthetic picture is the source that ignores the target: it
+            // keeps the default no-op and hands back its own size, which is the
+            // branch where the desktop rescales after the fact.
+            ScreenSource::Synthetic(s) => s.set_target_size(width, height),
+            // The fault double honours it, so the desktop's "did the source
+            // take the target" check runs off Windows against a leaf that can.
+            ScreenSource::Fault(f) => f.set_target_size(width, height),
+            // The real leaf: its `readback` performs the box average at this
+            // size, which is the path the whole call exists to reach.
+            #[cfg(all(target_os = "windows", feature = "screen-wgc"))]
+            ScreenSource::Wgc(w) => w.set_target_size(width, height),
+        }
+    }
+}
+
+impl Switchable for ScreenSource {
+    fn set_enabled(&mut self, enabled: bool) {
+        match self {
+            ScreenSource::Synthetic(s) => s.set_enabled(enabled),
+            ScreenSource::Fault(f) => f.set_enabled(enabled),
+            #[cfg(all(target_os = "windows", feature = "screen-wgc"))]
+            // WGC has no pause: its capture session ends by dropping the source,
+            // which the owner above this seam holds. A `set_enabled` that
+            // pretended to stop it would be a method that lies, so a share stop
+            // drops the whole `ScreenSource` instead.
+            ScreenSource::Wgc(_) => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_maps_every_known_string() {
+        assert_eq!(
+            ScreenSource::parse(Some("synthetic")).unwrap().backend(),
+            ScreenBackend::Synthetic
+        );
+        assert_eq!(
+            ScreenSource::parse(Some("synthetic")).unwrap().label(),
+            "synthetic"
+        );
+        assert_eq!(
+            ScreenSource::parse(Some("fault:open")).unwrap().backend(),
+            ScreenBackend::Fault
+        );
+        assert_eq!(
+            ScreenSource::parse(Some("fault:mid")).unwrap().backend(),
+            ScreenBackend::Fault
+        );
+        // Anything else is refused rather than silently defaulted.
+        assert!(ScreenSource::parse(Some("nonsense")).is_err());
+        assert!(ScreenSource::parse(Some("")).is_err());
+    }
+
+    #[cfg(not(all(target_os = "windows", feature = "screen-wgc")))]
+    #[test]
+    fn unset_defaults_to_synthetic_and_wgc_is_refused_here() {
+        assert_eq!(
+            ScreenSource::parse(None).unwrap().backend(),
+            ScreenBackend::Synthetic
+        );
+        assert!(ScreenSource::parse(Some("wgc")).is_err());
+    }
+
+    #[test]
+    fn the_synthetic_screen_is_1920x1080_and_clocked_at_thirty() {
+        let mut src = ScreenSource::parse(Some("synthetic")).unwrap();
+        assert_eq!(src.dimensions(), (1920, 1080));
+        let first = src.frame(Duration::ZERO).expect("the first frame");
+        assert_eq!((first.width, first.height), (1920, 1080));
+        // A second pull inside the same 1/30 s is not a new frame...
+        assert!(
+            src.frame(Duration::from_millis(5)).is_none(),
+            "a pull inside the frame interval produced a duplicate"
+        );
+        // ...and the next interval does produce one.
+        assert!(src.frame(Duration::from_millis(34)).is_some());
+    }
+
+    #[test]
+    fn the_synthetic_screen_is_deterministic() {
+        // Two screens built the same way are the same bytes at the same time,
+        // which is what makes a snapshot of this path meaningful.
+        let mut a = ScreenSource::parse(Some("synthetic")).unwrap();
+        let mut b = ScreenSource::parse(Some("synthetic")).unwrap();
+        assert_eq!(a.frame(Duration::ZERO), b.frame(Duration::ZERO));
+    }
+
+    #[test]
+    fn an_open_failure_double_is_closed_and_never_frames() {
+        let mut src = ScreenSource::parse(Some("fault:open")).unwrap();
+        assert_eq!(src.backend(), ScreenBackend::Fault);
+        assert!(
+            !src.is_open(),
+            "the open-failure source reports itself open"
+        );
+        assert!(src.frame(Duration::ZERO).is_none());
+        assert!(src.frame(Duration::from_millis(100)).is_none());
+    }
+
+    #[test]
+    fn a_mid_share_double_yields_exactly_after_frames_then_none() {
+        let mut src = ScreenSource::Fault(FaultScreen::mid_share(3));
+        assert!(src.is_open());
+        assert!(src.frame(Duration::ZERO).is_some());
+        assert!(src.frame(Duration::from_millis(1)).is_some());
+        assert!(src.frame(Duration::from_millis(2)).is_some());
+        assert!(src.is_open(), "the share is alive through its frames");
+        // The pull after the budget is the loss: no frame, and closed from then
+        // on, forever.
+        assert!(src.frame(Duration::from_millis(3)).is_none());
+        assert!(!src.is_open(), "the lost share still reports open");
+        assert!(src.frame(Duration::from_millis(4)).is_none());
+        assert!(src.frame(Duration::from_millis(999)).is_none());
+    }
+
+    #[test]
+    fn a_fault_double_is_switchable() {
+        let mut src = ScreenSource::Fault(FaultScreen::mid_share(9));
+        src.set_enabled(false);
+        assert!(!src.is_open());
+        assert!(src.frame(Duration::ZERO).is_none());
+        src.set_enabled(true);
+        assert!(src.is_open());
+        assert!(src.frame(Duration::ZERO).is_some());
+    }
+
+    #[test]
+    fn the_enum_forwards_the_target_to_its_leaf() {
+        // The leaked finding: `bgra_to_i420_fit` is only reachable if the
+        // target actually reaches the leaf that converts. A default no-op on
+        // the enum would leave the whole box-average path dead, and the real
+        // WGC leaf cannot be exercised here, so this pins the forwarding
+        // against the one leaf that can be.
+        let mut src = ScreenSource::Fault(FaultScreen::mid_share(3));
+        assert_eq!(src.dimensions(), (1920, 1080));
+        src.set_target_size(1280, 720);
+        assert_eq!(
+            src.dimensions(),
+            (1280, 720),
+            "the enum did not forward the target to the leaf"
+        );
+        let frame = src.frame(Duration::ZERO).expect("a frame");
+        assert_eq!(
+            (frame.width, frame.height),
+            (1280, 720),
+            "the leaf ignored the target the enum forwarded"
+        );
+    }
+}

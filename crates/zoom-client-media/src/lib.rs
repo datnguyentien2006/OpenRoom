@@ -158,6 +158,7 @@ pub mod report;
 mod resample;
 pub mod scale;
 pub mod screen;
+pub mod screen_source;
 #[cfg(all(target_os = "windows", feature = "screen-wgc"))]
 pub mod screen_wgc;
 #[cfg(all(not(target_os = "windows"), feature = "screen-wgc"))]

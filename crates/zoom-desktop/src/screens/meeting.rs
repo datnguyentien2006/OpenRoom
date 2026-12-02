@@ -364,7 +364,13 @@ pub fn view<'a>(app: &'a App, tokens: Tokens) -> Element<'a, Message> {
     let body = column![
         head,
         stage(tokens, lang, meeting, false),
-        dock(tokens, lang, meeting, app.headphones_ack)
+        dock(
+            tokens,
+            lang,
+            meeting,
+            app.headphones_ack,
+            app.screen_share.as_ref(),
+        )
     ]
     .spacing(size::S4)
     .width(Length::Fill)
@@ -840,6 +846,7 @@ fn dock<'a>(
     lang: Lang,
     meeting: &'a Meeting,
     headphones_ack: bool,
+    screen: Option<&'a crate::media::ScreenReply>,
 ) -> Element<'a, Message> {
     let mic = match meeting.mic {
         Some(mic) => {
@@ -884,6 +891,31 @@ fn dock<'a>(
             .style(move |_, status| style::dock_button(tokens, status, true))
     });
 
+    // The screen-share control, the third of the dock's publisher switches.
+    // Present only when the media thread reported a screen m-line, so a meeting
+    // that cannot share shows no button it cannot back. The label is the action
+    // the send thread will take, from its own last report.
+    let share = screen.map(|screen| {
+        let label = if screen.sharing {
+            K::RoomShareStop
+        } else {
+            K::RoomShare
+        };
+        let mut press = button(text(i18n::t(lang, label)).size(14))
+            .padding([size::S2, size::S6])
+            .style(move |_, status| style::dock_button(tokens, status, screen.sharing));
+        if screen.control {
+            press = press.on_press(Message::ToggleShare);
+        }
+        press
+    });
+    // A start that failed, or a share that died mid-call: the send thread's own
+    // sentence, kept beside the controls it explains rather than left in a log
+    // the person who pressed Share never reads.
+    let share_error: Option<Element<'a, Message>> = screen
+        .and_then(|screen| screen.error.as_deref())
+        .map(|reason| text(reason).size(12).color(color(tokens.danger)).into());
+
     let leave = button(text(i18n::t(lang, K::RoomLeave)).size(14))
         .padding([size::S2, size::S6])
         .on_press(Message::LeaveMeeting)
@@ -917,13 +949,14 @@ fn dock<'a>(
             None
         };
 
-    let controls = row![mic, cam, leave]
+    let controls = row![mic, cam, share, leave]
         .spacing(size::S2)
         .align_y(Alignment::Center);
 
     container(
         row![
             text(&meeting.name).size(13),
+            share_error,
             echo_off,
             iced::widget::Space::new().width(Length::Fill),
             controls

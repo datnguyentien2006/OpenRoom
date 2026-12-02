@@ -35,7 +35,8 @@ use std::time::{Duration, Instant};
 use iced::futures::Stream;
 use iced::futures::channel::mpsc::{UnboundedReceiver, UnboundedSender};
 
-use zoom_client_core::http::{Api, OfferKind, TcpTransport};
+use zoom_client_core::http::{Api, ApiError, OfferKind, TcpTransport};
+use zoom_client_core::join::JoinFailure;
 use zoom_client_core::secret::Secret;
 use zoom_client_media::aec::{EchoCanceller, Nlms, NoCanceller};
 use zoom_client_media::aec3::Aec3Canceller;
@@ -56,6 +57,7 @@ use zoom_client_media::synthetic_send::{Paced, ToneCapture, WavReplay};
 use zoom_proto::api::VideoKind;
 
 use crate::camera::{Camera, SHUTDOWN_BOUND};
+use crate::screen::{Floor, ScreenOffer, ScreenRuntime, ShareNotice};
 use crate::video::{VIDEO_FPS, VIDEO_QUEUE_CAP, VideoSend, VideoSetup};
 
 /// The mixer's rate and width on a machine with no device: what every Opus
@@ -276,6 +278,22 @@ pub struct ShareState {
     pub presenter: Option<String>,
     /// "all" | "host_only", as the server stated it. Empty until `Joined`.
     pub policy: String,
+}
+
+/// The local screen share, as the send thread last reported it.
+///
+/// Distinct from [`ShareState`], which is the *room's* presenter and policy:
+/// this is this client's own share, and it is what the dock's share control
+/// reads.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScreenReply {
+    /// Whether this client is sharing right now.
+    pub sharing: bool,
+    /// Whether this meeting offered a screen m-line, so the dock shows a
+    /// control only when a share can actually be backed.
+    pub control: bool,
+    /// The sentence from a start that failed or a share that died.
+    pub error: Option<String>,
 }
 
 /// Everything the thread needs to start: the deployment, the room, who we are.
@@ -514,6 +532,8 @@ fn suppressor_for(sel: Option<&str>) -> Box<dyn Suppressor> {
 /// atoms, so a host mute reaches it without a message.)
 enum SendCmd {
     SelfMuted(bool),
+    /// Start or stop this client's screen share.
+    Share(bool),
 }
 
 /// The far-end reference the loop hands the send thread: a block the speaker
@@ -545,6 +565,12 @@ struct SendSetup {
     /// video m-line with two simulcast layers; `None` is an audio-only publisher
     /// (no camera, or `ZR_VIDEO=off`).
     video: Option<Arc<std::sync::atomic::AtomicU64>>,
+    /// This client's participant id, for the stop-share body.
+    me: String,
+    /// The screen half of the offer, when `ZR_SCREEN` asked for one: the
+    /// keyframe mask and the capture factory. `Some` adds a single-stream
+    /// `Screen`-tagged m-line beside the camera's.
+    screen: Option<ScreenOffer>,
 }
 
 /// How many played blocks may wait for the send thread. Eight is 160 ms at the
@@ -618,6 +644,15 @@ impl AudioSend {
     fn self_muted(&self, muted: bool) {
         if let Some(tx) = &self.commands {
             let _ = tx.send(SendCmd::SelfMuted(muted));
+        }
+    }
+
+    /// Ask the send thread to start or stop the screen share. The thread owns
+    /// the claim, the capture and the frames, so the request is a message, not
+    /// a call: the UI never waits on a display opening or a 409.
+    fn set_screen(&self, on: bool) {
+        if let Some(tx) = &self.commands {
+            let _ = tx.send(SendCmd::Share(on));
         }
     }
 
@@ -732,6 +767,7 @@ fn send_pass<Se, T>(
     commands: &Receiver<SendCmd>,
     references: &Receiver<Reference>,
     videos: Option<&Receiver<VideoPacket>>,
+    mut screen: Option<&mut ScreenRuntime<HttpFloor>>,
     output_delay: &AtomicU64,
     mic_signals: &zoom_client_media::seat::MicSignals,
     events: &UnboundedSender<Event>,
@@ -753,12 +789,16 @@ where
     // there are none.
     match commands.recv_timeout(SEND_TICK) {
         Ok(SendCmd::SelfMuted(muted)) => set_self_mic(path, tell, events, muted),
+        Ok(SendCmd::Share(on)) => apply_share(screen.as_deref_mut(), on, events),
         Err(mpsc::RecvTimeoutError::Timeout) => {}
         Err(mpsc::RecvTimeoutError::Disconnected) => return SendStep::Closed,
     }
     // Drain whatever else arrived without waiting again.
-    while let Ok(SendCmd::SelfMuted(muted)) = commands.try_recv() {
-        set_self_mic(path, tell, events, muted);
+    while let Ok(command) = commands.try_recv() {
+        match command {
+            SendCmd::SelfMuted(muted) => set_self_mic(path, tell, events, muted),
+            SendCmd::Share(on) => apply_share(screen.as_deref_mut(), on, events),
+        }
     }
     // Fold in every played block waiting, oldest first, so the reference reaches
     // the canceller in the order the speaker played it.
@@ -805,6 +845,17 @@ where
             let _ = session.write_video(&packet);
         }
     }
+    // The screen share is drained after the camera for the same reason, and
+    // bounded the same way: a share must not lengthen the pass past an audio
+    // frame. `drain` also ends the share (and gives the floor back) when the
+    // capture died, so the loss is visible on the pass that sees it.
+    if let Some(runtime) = screen {
+        let mut notify = |notice: ShareNotice| report_screen(&notice, events);
+        // A claim answered since the last tick is opened here; both calls
+        // only look at what already arrived, so neither waits.
+        runtime.poll(&mut notify);
+        runtime.drain(&mut *session, &mut notify);
+    }
     if !session.serve(SEND_TICK) {
         return SendStep::Session;
     }
@@ -847,9 +898,11 @@ fn send_worker(
         mic_signals,
         outbox,
         video,
+        me,
+        screen,
     } = setup;
 
-    let (mut path, mut sender) = match build_publisher(
+    let (mut path, mut sender, mut screen) = match build_publisher(
         &mode,
         &base,
         &room,
@@ -857,6 +910,8 @@ fn send_worker(
         &output_delay,
         recorder,
         video.as_ref(),
+        &me,
+        screen,
     ) {
         Ok(pair) => pair,
         Err(e) => {
@@ -884,6 +939,7 @@ fn send_worker(
             &commands,
             &references,
             videos.as_ref(),
+            screen.as_mut(),
             &output_delay,
             &mic_signals,
             &events,
@@ -901,6 +957,13 @@ fn send_worker(
         }
     }
 
+    // A share still up when the meeting ends gives the presenter slot back:
+    // dropping the runtime alone would close the capture but leave the room
+    // believing this participant is presenting.
+    if let Some(runtime) = screen.as_mut() {
+        runtime.stop(&mut |_| {});
+    }
+
     // One last line at shutdown: the periodic line is once a minute, so a short
     // call would otherwise log no audio-path counters at all. Reached on a clean
     // stop and on a dead session alike, and `AudioSend`'s own drop joins this
@@ -908,8 +971,90 @@ fn send_worker(
     log_send(&path, &sender, &output_delay);
 }
 
+/// Turn a share notice into the dock's state. One place, so the started,
+/// stopped and failed arms cannot disagree about what `control` means.
+fn report_screen(notice: &ShareNotice, events: &UnboundedSender<Event>) {
+    let reply = match notice {
+        ShareNotice::Started => ScreenReply {
+            sharing: true,
+            control: true,
+            error: None,
+        },
+        ShareNotice::Stopped => ScreenReply {
+            sharing: false,
+            control: true,
+            error: None,
+        },
+        ShareNotice::Failed(reason) => ScreenReply {
+            sharing: false,
+            control: true,
+            error: Some(reason.clone()),
+        },
+    };
+    let _ = events.unbounded_send(Event::Screen(reply));
+}
+
+/// Start or stop the share, and report what happened. Both command reads call
+/// this, so the waited-for command and a drained one behave the same.
+fn apply_share(
+    screen: Option<&mut ScreenRuntime<HttpFloor>>,
+    on: bool,
+    events: &UnboundedSender<Event>,
+) {
+    let mut notify = |notice: ShareNotice| report_screen(&notice, events);
+    match (screen, on) {
+        (Some(runtime), true) => runtime.start(&mut notify),
+        (Some(runtime), false) => runtime.stop(&mut notify),
+        // A meeting that offered no screen m-line has no share to start;
+        // saying so is what keeps the control honest if a command ever
+        // arrives anyway.
+        (None, _) => {
+            let _ = events.unbounded_send(Event::Screen(ScreenReply {
+                sharing: false,
+                control: false,
+                error: Some("this meeting has no screen share to start".to_string()),
+            }));
+        }
+    }
+}
+
+/// The room's presenter slot over the typed HTTP client: the product's
+/// [`Floor`]. Claiming is `POST /share` (self-only); releasing is
+/// `POST /stop-share` naming this participant. Both are blocking requests;
+/// [`ScreenRuntime`] performs them on its own floor thread, never on the send
+/// thread, which pumps audio at a 1 ms tick.
+struct HttpFloor {
+    api: Api<TcpTransport>,
+    room: String,
+    me: String,
+    token: Secret,
+}
+
+impl Floor for HttpFloor {
+    fn claim(&self) -> Result<(), String> {
+        match self.api.start_share(&self.room, &self.token) {
+            Ok(_) => Ok(()),
+            // The share route has exactly one 409: the single-presenter rule.
+            // `JoinFailure` (the client's shared refusal classification) files
+            // any 409 as `Full`, so the sentence is written here rather than
+            // shown as the join screen's `full`.
+            Err(ApiError::Refused(JoinFailure::Full { .. })) => {
+                Err("someone else is presenting".to_string())
+            }
+            Err(e) => Err(format!("the room refused the share: {e}")),
+        }
+    }
+
+    fn release(&self) -> Result<(), String> {
+        self.api
+            .stop_share(&self.room, &self.token, &self.me)
+            .map_err(|e| e.to_string())
+    }
+}
+
 /// Build the capture path and its RTP session. Runs on the send thread because
 /// the capture device must be created where it is read.
+#[allow(clippy::too_many_arguments)]
 fn build_publisher(
     mode: &Publish,
     base: &str,
@@ -918,7 +1063,9 @@ fn build_publisher(
     output_delay: &AtomicU64,
     recorder: Option<zoom_client_media::record::Recorder>,
     video: Option<&Arc<std::sync::atomic::AtomicU64>>,
-) -> Result<(SendPath, AudioSender), String> {
+    me: &str,
+    screen: Option<ScreenOffer>,
+) -> Result<(SendPath, AudioSender, Option<ScreenRuntime<HttpFloor>>), String> {
     let capture: Box<dyn AudioCapture> = match mode {
         Publish::Tone => Box::new(Paced::new(ToneCapture::a440())),
         Publish::Speech(path) => {
@@ -951,21 +1098,51 @@ fn build_publisher(
         server: route(base),
         kind: OfferKind::Pub,
     };
-    let sender = match video {
-        // The mask is shared with the encoder thread *before* the offer, so the
-        // session can fold an incoming PLI into it from the first packet.
-        Some(pli) => AudioSender::connect_with_video(&signaller, Arc::clone(pli)),
-        None => AudioSender::connect(&signaller),
+    // The masks are shared with the encoder threads *before* the offer, so a
+    // session can fold an incoming PLI into one from the first packet. The
+    // screen's is taken out of the offer here because the runtime below owns
+    // the factory, not the mask.
+    let screen_pli = screen.as_ref().map(|offer| Arc::clone(&offer.pli));
+    let sender = match (video, screen_pli) {
+        (Some(pli), Some(screen)) => {
+            AudioSender::connect_with_video_and_screen(&signaller, Some(Arc::clone(pli)), screen)
+        }
+        (Some(pli), None) => AudioSender::connect_with_video(&signaller, Arc::clone(pli)),
+        (None, Some(screen)) => {
+            AudioSender::connect_with_video_and_screen(&signaller, None, screen)
+        }
+        (None, None) => AudioSender::connect(&signaller),
     }
     .map_err(|e| e.to_string())?;
+    // The presenter slot is claimed over the same typed client the offer went
+    // through, with a copy of the credential (the signaller above takes the
+    // original): a claim is a blocking request and this is the thread that may
+    // make one. `allow` is the session's own answer about the m-line, so a
+    // runtime can never believe it has a track the offer did not create.
+    let screen = match screen {
+        Some(offer) => Some(ScreenRuntime::new(
+            HttpFloor {
+                api: Api::new(TcpTransport::parse(base).map_err(|e| e.to_string())?),
+                room: room.to_string(),
+                me: me.to_string(),
+                token: Secret::new(token.expose().to_string()),
+            },
+            offer.pli,
+            pli_enabled(),
+            sender.has_screen(),
+            offer.open,
+        )),
+        None => None,
+    };
     tracing::info!(
         mode = ?mode,
         canceller = path.canceller_name(),
         ns = path.suppressor_name(),
         video = sender.has_video(),
+        screen = sender.has_screen(),
         "publishing into the room (ZR_PUBLISH)"
     );
-    Ok((path, sender))
+    Ok((path, sender, screen))
 }
 
 /// What the UI asks the media thread to do.
@@ -991,6 +1168,10 @@ pub enum Command {
     /// The participant pressed the camera control: turn the meeting's camera on
     /// (opening a device) or off (releasing it).
     SetCamEnabled(bool),
+    /// The participant pressed the screen-share control: claim the room's
+    /// presenter slot and start capturing, or give the slot back and stop.
+    /// Ignored when this meeting offered no screen m-line; the reply says so.
+    SetScreen(bool),
 }
 
 /// The microphone state the UI shows, read from the send path's one policy.
@@ -1064,6 +1245,9 @@ pub enum Event {
     /// The room's presenter or share policy changed. Sent once at startup and on
     /// every change.
     Share(ShareState),
+    /// This client's own screen share changed (a start, a stop, a loss). Sent
+    /// once at startup and on every transition, like `Camera`.
+    Screen(ScreenReply),
     /// The meeting could not be joined to the media at all, or the session is
     /// over. Either way the sentence is for the user.
     Failed(String),
@@ -1403,6 +1587,20 @@ fn run_inner(
         _ => None,
     };
 
+    // The screen share, when `ZR_SCREEN` names a source and this meeting
+    // publishes at all: an offer with a screen m-line and nothing being sent
+    // yet. It is offered up front because the SFU binds a publisher's routes
+    // from the offer; a share cannot appear mid-call without a renegotiation
+    // this client does not have, so the m-line exists for the whole meeting and
+    // the control decides whether frames ride it.
+    let screen_offer = publish.as_ref().and_then(|_| {
+        crate::screen::source_from_env().map(|open| ScreenOffer {
+            pli: Arc::new(AtomicU64::new(0)),
+            open,
+        })
+    });
+    let screen_control = screen_offer.is_some();
+
     // The audio send path on its own thread (Step 4 safety): the device and the
     // offer come up on that thread, and `start` waits for both so a failure is
     // still this meeting's to report. `None` when `ZR_PUBLISH` is unset — no
@@ -1421,10 +1619,21 @@ fn run_inner(
                 mic_signals: Arc::clone(&mic_signals),
                 outbox: seat.outbox(),
                 video: video_offer,
+                me: me.clone(),
+                screen: screen_offer,
             },
             video_rx,
         )?),
     };
+    if screen_control {
+        // The dock's share control, from the first tick the way the camera's
+        // is: a publisher with a screen m-line and nothing being sent.
+        let _ = events.unbounded_send(Event::Screen(ScreenReply {
+            sharing: false,
+            control: true,
+            error: None,
+        }));
+    }
 
     let signaller = Http {
         api,
@@ -1519,6 +1728,11 @@ fn run_inner(
             Ok(Command::SetCamEnabled(on)) => {
                 if let Some(c) = &camera {
                     c.set_enabled(on);
+                }
+            }
+            Ok(Command::SetScreen(on)) => {
+                if let Some(p) = &publisher {
+                    p.set_screen(on);
                 }
             }
             Err(mpsc::TryRecvError::Empty) => {}
@@ -2457,6 +2671,7 @@ mod tests {
             &cmd_rx,
             &ref_rx,
             None,
+            None,
             &output_delay,
             &mic,
             &ev_tx,
@@ -2477,6 +2692,7 @@ mod tests {
             &mut session,
             &cmd_rx,
             &ref_rx,
+            None,
             None,
             &output_delay,
             &mic,
@@ -2561,6 +2777,7 @@ mod tests {
                         &mut session,
                         &cmd_rx,
                         &ref_rx,
+                        None,
                         None,
                         &output_delay,
                         &mic,
@@ -2730,6 +2947,7 @@ mod tests {
                 &cmd_rx,
                 &ref_rx,
                 Some(&vid_rx),
+                None,
                 &output_delay,
                 &mic,
                 &ev_tx,
@@ -2831,6 +3049,7 @@ mod tests {
                 &cmd_rx,
                 &ref_rx,
                 Some(&vid_rx),
+                None,
                 &output_delay,
                 &mic,
                 &ev_tx,

@@ -1112,15 +1112,19 @@ mod tests {
         // device returns at once rather than after a grown delay.
         let events = Arc::new(Events::default());
         let mut sup = CameraSupervisor::with_params(scripted(&events, Script::FailOnce), fast());
-        // The lost counter is bumped *before* the state flips to `Lost` (the
-        // reason must be set first, so a poll never reads `Lost` beside an empty
-        // reason). Waiting on the counter alone can therefore return in that
-        // window, while the camera is still `Running`; wait for the state to
-        // leave `Running` so the recovery this test proves is a real one.
+        // `lost` alone can be read in the window between the counter bump and
+        // the state flip, so it does not prove a *recovered* camera. `opens`
+        // is bumped again when the worker reopens after that loss, so a second
+        // open alongside a loss proves the recovery this test claims. Both are
+        // monotonic: the test may poll long after the fact instead of having
+        // to catch the few-millisecond `Lost` window, which a descheduled test
+        // thread on a loaded machine misses outright.
         assert!(
-            wait_until(Duration::from_millis(1000), || sup.counters().lost >= 1
-                && sup.state() != CameraState::Running),
-            "the injected error never landed: {:?}, state {:?}",
+            wait_until(Duration::from_millis(1000), || {
+                let c = sup.counters();
+                c.lost >= 1 && c.opens >= 2
+            }),
+            "the injected error never landed or was never reopened: {:?}, state {:?}",
             sup.counters(),
             sup.state()
         );

@@ -155,7 +155,7 @@ const LUMA: [i32; 256] = {
 };
 
 #[inline]
-fn clamp8(v: i32) -> u8 {
+pub(crate) fn clamp8(v: i32) -> u8 {
     v.clamp(0, 255) as u8
 }
 

@@ -25,9 +25,10 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
+use serde::Deserialize;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use zoom_proto::api::{CreateRoom, Issued, JoinRoom, Mode, Roster, VideoKind};
+use zoom_proto::api::{CreateRoom, Issued, JoinRoom, Mode, Roster, StopShareBody, VideoKind};
 
 use crate::join::JoinFailure;
 use crate::secret::Secret;
@@ -392,6 +393,21 @@ impl OfferKind {
     }
 }
 
+/// Who the server says holds the presenter slot, the answer to a floor claim.
+///
+/// `POST /api/rooms/{id}/share` answers `{"presenter_id": "..."}`: the id of
+/// the participant now presenting, which on a self-claim is the caller's own
+/// id. The field is `#[serde(default)]` because it is the one field that can be
+/// absent — a server that answers a claim without naming the holder, or an
+/// older build, still parses to the empty id rather than failing the call. An
+/// empty `presenter_id` therefore means "the server confirmed the claim but
+/// named no one", and the caller must not read it as a stranger's id.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct ShareClaim {
+    #[serde(default)]
+    pub presenter_id: String,
+}
+
 /// The typed calls. `T` is the transport; the binary uses [`TcpTransport`].
 pub struct Api<T: Transport> {
     transport: T,
@@ -485,6 +501,52 @@ impl<T: Transport> Api<T> {
         })
     }
 
+    /// `POST /api/rooms/{id}/share` - claim the single presenter slot. The server
+    /// is the authority: 409 means someone else is presenting and is NOT preempted;
+    /// 403 means the room policy forbids this participant.
+    ///
+    /// The call carries no body: the claim names the caller through the
+    /// credential it presents, so there is nothing to send but the token. The
+    /// claim binds no capture of its own, so both orders are safe. A caller
+    /// that opens its source first (the web client) never claims when the open
+    /// fails, and drops the capture if the claim is refused; one that claims
+    /// first (the desktop does) releases the slot when the source it then opens
+    /// does not come up. Either way a failed start cannot leave the slot held
+    /// with nothing behind it.
+    pub fn start_share(&self, room_id: &str, token: &Secret) -> Result<ShareClaim, ApiError> {
+        self.exchange(Request {
+            method: "POST",
+            path: format!("/api/rooms/{}/share", encode_segment(room_id)),
+            body: None,
+            bearer: Some(token.expose().to_string()),
+        })
+    }
+
+    /// `POST /api/rooms/{id}/stop-share` - end a share (self, or a moderated stop
+    /// naming another participant).
+    ///
+    /// The target is always named: a presenter stops itself, a moderator stops
+    /// someone else, and the domain decides which of the two this credential
+    /// may do. The server's answer carries a summary the caller does not read,
+    /// so a 2xx is accepted with its body ignored.
+    pub fn stop_share(
+        &self,
+        room_id: &str,
+        token: &Secret,
+        participant_id: &str,
+    ) -> Result<(), ApiError> {
+        let body = serde_json::to_vec(&StopShareBody {
+            participant_id: participant_id.to_string(),
+        })
+        .map_err(|e| ApiError::Decode(format!("cannot encode the stop-share: {e}")))?;
+        self.exchange_no_body(Request {
+            method: "POST",
+            path: format!("/api/rooms/{}/stop-share", encode_segment(room_id)),
+            body: Some(body),
+            bearer: Some(token.expose().to_string()),
+        })
+    }
+
     fn get_json<R: DeserializeOwned>(&self, path: &str) -> Result<R, ApiError> {
         self.exchange(Request {
             method: "GET",
@@ -514,6 +576,23 @@ impl<T: Transport> Api<T> {
         if (200..300).contains(&response.status) {
             serde_json::from_slice(&response.body)
                 .map_err(|e| ApiError::Decode(format!("{}: {e}", request.path)))
+        } else {
+            Err(ApiError::Refused(JoinFailure::from_refusal(
+                response.status,
+                &response.text(),
+            )))
+        }
+    }
+
+    /// The same exchange as [`exchange`](Self::exchange), for a call whose
+    /// success body the caller does not need. A 2xx is success whatever it says
+    /// — including an empty body, which is not valid JSON and would otherwise be
+    /// reported as a contract violation — while a non-2xx keeps the server's
+    /// sentence and its class exactly as `exchange` does.
+    fn exchange_no_body(&self, request: Request) -> Result<(), ApiError> {
+        let response = self.transport.request(&request)?;
+        if (200..300).contains(&response.status) {
+            Ok(())
         } else {
             Err(ApiError::Refused(JoinFailure::from_refusal(
                 response.status,
@@ -670,6 +749,79 @@ mod tests {
         // the browser client already send.
         assert!(sent.get("wanted").is_none(), "{sent}");
         assert_eq!(sent["video_kinds"], serde_json::json!(["camera"]));
+    }
+
+    #[test]
+    fn starting_a_share_claims_the_slot_at_the_share_route_with_the_credential() {
+        let api = Api::new(Fake::new(200, r#"{"presenter_id":"p-share"}"#));
+        let claim = api
+            .start_share("hop#1", &Secret::new("tok_live_9f3a"))
+            .unwrap();
+        assert_eq!(
+            claim,
+            ShareClaim {
+                presenter_id: "p-share".into()
+            }
+        );
+
+        let seen = api.transport().seen.lock().unwrap();
+        assert_eq!(seen[0].method, "POST");
+        assert_eq!(seen[0].path, "/api/rooms/hop%231/share");
+        assert_eq!(seen[0].bearer.as_deref(), Some("tok_live_9f3a"));
+        // The floor claim is its own route. It must never be sent to the media
+        // `offer` path, where a bodyless POST would be read as a malformed SDP
+        // offer instead of a claim to the stage.
+        assert_ne!(seen[0].path, "/api/rooms/hop%231/offer");
+        assert!(
+            seen[0].body.is_none(),
+            "the claim names the caller by its credential"
+        );
+    }
+
+    #[test]
+    fn a_share_answer_that_omits_the_presenter_id_reads_as_no_one_named() {
+        // The field is optional on the wire; a body without it must decode to
+        // the empty id, not fail the call or panic.
+        let api = Api::new(Fake::new(200, "{}"));
+        let claim = api
+            .start_share("hop-1", &Secret::new("tok_live_9f3a"))
+            .unwrap();
+        assert_eq!(claim.presenter_id, "");
+    }
+
+    #[test]
+    fn stopping_a_share_names_the_target_in_the_wire_body() {
+        let api = Api::new(Fake::new(200, r#"{"stopped":"p-2"}"#));
+        api.stop_share("hop#1", &Secret::new("tok_live_9f3a"), "p-2")
+            .unwrap();
+
+        let seen = api.transport().seen.lock().unwrap();
+        assert_eq!(seen[0].method, "POST");
+        assert_eq!(seen[0].path, "/api/rooms/hop%231/stop-share");
+        assert_eq!(seen[0].bearer.as_deref(), Some("tok_live_9f3a"));
+        let sent: serde_json::Value =
+            serde_json::from_slice(seen[0].body.as_ref().unwrap()).unwrap();
+        assert_eq!(sent, serde_json::json!({ "participant_id": "p-2" }));
+    }
+
+    #[test]
+    fn a_bodyless_stop_share_success_is_still_success() {
+        // The caller does not read this answer; a 2xx with nothing in it is an
+        // ended share, not a contract violation.
+        let api = Api::new(Fake::new(200, ""));
+        api.stop_share("hop-1", &Secret::new("tok_live_9f3a"), "p-2")
+            .unwrap();
+    }
+
+    #[test]
+    fn a_share_the_server_refuses_keeps_its_class() {
+        // 409 = someone else is presenting; it must arrive as a refusal, not a
+        // transport error, so the caller can leave its claim unresolved.
+        let api = Api::new(Fake::new(409, r#"{"error":"someone else is presenting"}"#));
+        let error = api
+            .start_share("hop-1", &Secret::new("tok_live_9f3a"))
+            .unwrap_err();
+        assert!(matches!(error, ApiError::Refused(_)), "{error:?}");
     }
 
     #[test]

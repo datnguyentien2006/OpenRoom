@@ -268,7 +268,7 @@ WSLg's forwarding, not this client.
 **Never claim Vietnamese typing works.** Only row 16, filled in on native
 Windows, can say that.
 
-## 5. Screen sharing (desktop capture backend exists; the share control is not wired)
+## 5. Screen sharing (the desktop share path is wired; the live run is not done)
 
 The Windows adapter (`crates/zoom-client-media/src/screen_wgc.rs`, feature
 `screen-wgc`) **opened the primary display of this host on 2026-12-02** through
@@ -279,11 +279,14 @@ which), pixel luma
 with readable text. The pure converter in the same crate
 (`crates/zoom-client-media/src/screen.rs`) is in the default build and unit
 tested on Linux, so the pixel mapping is checked without a display. The adapter
-is **not wired to the send path yet**: no start-share control opens it, it does
-not tag a `Screen` track in the offer, and it does not call the screen encoder,
-so the desktop still watches a share rather than starting one. Rows 21-24 below
-stay UNVERIFIED until that wiring exists; the capture path is what the probe
-proves.
+is now wired to the send path (SH13): the dock's share control claims the
+room's presenter slot, the offer carries a `Screen`-tagged m-line, and the capture
+thread opens the display and runs `OpenH264Encoder::screen_encoder`. Launch
+with `ZR_SCREEN=synthetic` (or `fault:open` / `fault:mid` to exercise the
+failure paths), or `ZR_SCREEN=wgc` on a `screen-wgc` build, alongside
+`ZR_PUBLISH`. That wiring is unit-tested but has **not** been run live against a
+server, so rows 21-24 below stay UNVERIFIED until that run; the capture path is
+what the probe proves.
 
 ```powershell
 # Windows, in a normal shell on an interactive desktop, MSVC toolchain
