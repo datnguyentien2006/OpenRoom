@@ -66,6 +66,16 @@ pub struct SendStats {
     /// m-line. Evidence that a PLI reached this client, whatever the encoder did
     /// with it.
     pub video_keyframe_requests: u64,
+    /// Screen-share access units handed to the wire. A screen share is one
+    /// stream, not a layer pair, so it is counted apart from `video_packets`.
+    pub screen_packets: u64,
+    pub screen_bytes: u64,
+    /// Screen access units not sent, split out from the pre-connect window for
+    /// the same reason as `video_dropped`.
+    pub screen_dropped: u64,
+    pub screen_dropped_preconnect: u64,
+    /// Incoming RTCP keyframe requests on the screen m-line.
+    pub screen_keyframe_requests: u64,
 }
 
 /// What a send pump produced.
@@ -94,6 +104,10 @@ pub struct Sender {
     local: SocketAddr,
     audio: Mid,
     video: Option<VideoTrack>,
+    /// The screen-share m-line, when this publisher offers one. A screen share
+    /// is a single encode (no simulcast layers), so it is one track with one
+    /// keyframe mask, distinct from the camera two-layer `video`.
+    screen: Option<VideoTrack>,
     connected: bool,
     /// When ICE last said `Disconnected`, if it has not recovered since.
     disconnected_at: Option<Instant>,
@@ -128,27 +142,45 @@ impl Sender {
     /// (`OfferBody::kind = "pub"`); the server ignores the wanted list for a
     /// publisher, so none is passed.
     pub fn connect<S: Signaller + ?Sized>(signaller: &S) -> Result<Self, SessionError> {
-        Self::offer(signaller, None)
+        Self::offer(signaller, None, None)
     }
 
-    /// Offer the audio m-line *and* a simulcast video m-line (`q`/`h`), and
-    /// complete the answer exchange.
+    /// Offer the audio m-line *and* a simulcast camera video m-line (`q`/`h`),
+    /// and complete the answer exchange.
     ///
-    /// `pli` is the shared two-bit keyframe mask: this session sets a layer's bit
-    /// on every incoming RTCP PLI/FIR, and the caller's encoder thread reads and
-    /// clears it. Sharing it at construction (rather than reading it back out of
-    /// the session) is what lets the encoder thread own the mask while this
-    /// session — on the audio send thread — owns the socket.
+    /// `pli` is the shared two-bit camera keyframe mask: this session sets a
+    /// layer's bit on every incoming RTCP PLI/FIR, and the caller's encoder
+    /// thread reads and clears it. Sharing it at construction (rather than
+    /// reading it back out of the session) is what lets the encoder thread own
+    /// the mask while this session — on the audio send thread — owns the socket.
     pub fn connect_with_video<S: Signaller + ?Sized>(
         signaller: &S,
         pli: Arc<AtomicU64>,
     ) -> Result<Self, SessionError> {
-        Self::offer(signaller, Some(pli))
+        Self::offer(signaller, Some(pli), None)
+    }
+
+    /// Offer the audio m-line, an optional simulcast camera m-line, and a
+    /// single-stream screen-share m-line.
+    ///
+    /// The `video_kinds` beside the offer are in m-line order — `Camera` for the
+    /// camera section, then `Screen` — which is how the SFU binds each section
+    /// to a route (`zoom-media::sfu`). The screen is one encode with no
+    /// simulcast layers, exactly the shape the web publisher offers, so a
+    /// browser viewer decodes it without a renegotiation. Passing `None` for the
+    /// camera is a screen-only publisher (a meeting with no camera).
+    pub fn connect_with_video_and_screen<S: Signaller + ?Sized>(
+        signaller: &S,
+        camera: Option<Arc<AtomicU64>>,
+        screen: Arc<AtomicU64>,
+    ) -> Result<Self, SessionError> {
+        Self::offer(signaller, camera, Some(screen))
     }
 
     fn offer<S: Signaller + ?Sized>(
         signaller: &S,
-        pli: Option<Arc<AtomicU64>>,
+        camera: Option<Arc<AtomicU64>>,
+        screen: Option<Arc<AtomicU64>>,
     ) -> Result<Self, SessionError> {
         let socket = bind_socket()?;
         let bound = socket.local_addr().map_err(SessionError::Socket)?;
@@ -163,10 +195,15 @@ impl Sender {
         // One audio m-line: the same `m=audio ... sendonly` the web client
         // offers, so the SFU needs no special case for the native sender.
         let audio = change.add_media(MediaKind::Audio, Direction::SendOnly, None, None, None);
-        // One video m-line with two send layers. The RIDs are the letters the
-        // SFU's layer policy parses (`q` low, `h` high, ADR-0009); str0m turns
-        // them into the `a=simulcast:send q;h` line and a rid RTP extension.
-        let video = pli.map(|pli| {
+        // The video m-lines, in the order the SFU reads `video_kinds`: the
+        // camera first, then the screen. The camera carries two send layers
+        // whose RIDs the SFU's layer policy parses (`q` low, `h` high, ADR-0009);
+        // str0m turns them into the `a=simulcast:send q;h` line and a rid RTP
+        // extension. The screen is a single stream with no simulcast, the shape
+        // a shared desktop wants (there is nothing to layer) and the one the
+        // browser publisher offers.
+        let mut kinds = Vec::new();
+        let video = camera.map(|pli| {
             let mut simulcast = Simulcast::new();
             simulcast.add_send_layer(SimulcastLayer::new(Layer::Q.rid()));
             simulcast.add_send_layer(SimulcastLayer::new(Layer::H.rid()));
@@ -177,16 +214,25 @@ impl Sender {
                 None,
                 Some(simulcast),
             );
+            kinds.push(VideoKind::Camera);
+            VideoTrack::new(mid, pli)
+        });
+        let screen = screen.map(|pli| {
+            let mid = change.add_media(MediaKind::Video, Direction::SendOnly, None, None, None);
+            kinds.push(VideoKind::Screen);
             VideoTrack::new(mid, pli)
         });
         let (offer, pending) = change.apply().ok_or(SessionError::NoChanges)?;
-        // One camera video m-line. A screen share will add a second,
-        // `Screen`-tagged m-line to this offer; the SFU does not route it yet.
+        // The tags travel beside the SDP, in the offer's own m-line order: a
+        // `Camera` for the camera section and a `Screen` for the screen section,
+        // the same list the browser publisher sends. The SFU binds a publisher's
+        // routes from it, so a tag in the wrong position would put a screen on
+        // the camera route.
         let answer = signaller
             .offer(
                 serde_json::to_value(&offer).map_err(|e| SessionError::Encode(e.to_string()))?,
                 &[],
-                &[VideoKind::Camera],
+                &kinds,
             )
             .map_err(SessionError::Signalling)?;
         accept_answer(&mut rtc, pending, answer)?;
@@ -197,6 +243,7 @@ impl Sender {
             local: advertise,
             audio,
             video,
+            screen,
             connected: false,
             disconnected_at: None,
             pending: Vec::new(),
@@ -323,9 +370,61 @@ impl Sender {
         }
     }
 
-    /// Whether this session offered the video m-line.
+    /// Send one encoded H.264 screen-share access unit. `rtp_ms` is the access
+    /// unit's place on the 90 kHz video clock, in milliseconds. Returns whether
+    /// it reached the wire, counted exactly like [`write_video`](Self::write_video).
+    ///
+    /// The screen is a single stream: unlike the camera there is no layer to
+    /// name, so the write carries no RID. A session offered without a screen
+    /// m-line refuses and counts, rather than silently succeeding.
+    pub fn write_screen(&mut self, packet: &[u8], rtp_ms: u64) -> bool {
+        let Some(screen) = &self.screen else {
+            self.stats.screen_dropped += 1;
+            return false;
+        };
+        let mid = screen.mid;
+        let time: MediaTime = Duration::from_millis(rtp_ms).into();
+
+        if !self.connected {
+            self.stats.screen_dropped_preconnect += 1;
+            return false;
+        }
+        let Some(writer) = self.rtc.writer(mid) else {
+            self.stats.screen_dropped += 1;
+            return false;
+        };
+        let Some(pt) = writer
+            .payload_params()
+            .find(|p| p.spec().codec == Codec::H264)
+            .map(|p| p.pt())
+        else {
+            self.stats.screen_dropped += 1;
+            return false;
+        };
+        match writer.write(pt, Instant::now(), time, packet.to_vec()) {
+            Ok(()) => {
+                self.stats.screen_packets += 1;
+                self.stats.screen_bytes += packet.len() as u64;
+                if self.flush().is_err() {
+                    self.connected = false;
+                }
+                true
+            }
+            Err(_) => {
+                self.stats.screen_dropped += 1;
+                false
+            }
+        }
+    }
+
+    /// Whether this session offered the camera video m-line.
     pub fn has_video(&self) -> bool {
         self.video.is_some()
+    }
+
+    /// Whether this session offered the screen-share m-line.
+    pub fn has_screen(&self) -> bool {
+        self.screen.is_some()
     }
 
     /// Poll str0m until it has nothing left to hand over, transmitting every
@@ -471,6 +570,13 @@ impl Sender {
                         video.pli.fetch_or(bits, Ordering::AcqRel);
                         self.stats.video_keyframe_requests += 1;
                     }
+                } else if let Some(screen) = &self.screen
+                    && screen.mid == request.mid
+                {
+                    // A screen share is one stream: any request is for it whole,
+                    // whatever the receiver named.
+                    screen.pli.fetch_or(1, Ordering::AcqRel);
+                    self.stats.screen_keyframe_requests += 1;
                 }
                 true
             }
@@ -482,6 +588,7 @@ impl Sender {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
 
     struct Echo(serde_json::Value);
 
@@ -501,5 +608,80 @@ mod tests {
         let echo = Echo(serde_json::json!({ "not": "an answer" }));
         let err = Sender::connect(&echo).err().expect("refused");
         assert!(matches!(err, SessionError::Answer(_)), "{err}");
+    }
+
+    /// Every offer the fake signaller saw, as the SDP text plus the tags
+    /// beside it, in the order the sender produced them.
+    type Offers = Arc<Mutex<Vec<(String, Vec<VideoKind>)>>>;
+
+    /// A signaller that keeps every offer it was handed and then refuses the
+    /// answer. The offer is built before the exchange, so a refusal still leaves
+    /// the shape to assert on - which is the only thing an SDP does here that a
+    /// unit test can pin without a peer.
+    #[derive(Default)]
+    struct Capture(Offers);
+
+    impl Signaller for Capture {
+        fn offer(
+            &self,
+            sdp: serde_json::Value,
+            _wanted: &[String],
+            video_kinds: &[VideoKind],
+        ) -> Result<serde_json::Value, String> {
+            // The SDP travels as one JSON string, so the text is unwrapped
+            // before it is stored: asserting on lines needs the real newlines.
+            let text = sdp
+                .get("sdp")
+                .and_then(|v| v.as_str())
+                .or_else(|| sdp.as_str())
+                .map(str::to_string)
+                .unwrap_or_else(|| sdp.to_string());
+            self.0.lock().unwrap().push((text, video_kinds.to_vec()));
+            Err("the test never answers".to_string())
+        }
+    }
+
+    fn offered(capture: &Capture) -> (String, Vec<VideoKind>) {
+        let all = capture.0.lock().unwrap();
+        all.first().cloned().expect("one offer")
+    }
+
+    #[test]
+    fn a_screen_offer_tags_camera_then_screen_and_layers_only_the_camera() {
+        let capture = Capture::default();
+        let pli = Arc::new(AtomicU64::new(0));
+        let _ = Sender::connect_with_video_and_screen(&capture, Some(Arc::clone(&pli)), pli);
+        let (sdp, kinds) = offered(&capture);
+
+        // The tags ride beside the SDP in m-line order: the SFU binds a
+        // publisher's routes from this list, so a camera after a screen would
+        // put the desktop's screen on its camera route.
+        assert_eq!(kinds, vec![VideoKind::Camera, VideoKind::Screen]);
+        let video: Vec<&str> = sdp.lines().filter(|l| l.starts_with("m=video ")).collect();
+        assert_eq!(
+            video.len(),
+            2,
+            "one camera m-line and one screen m-line: {sdp}"
+        );
+        // Two send layers on the camera; a screen has nothing to layer.
+        assert_eq!(sdp.matches("a=simulcast:send q;h").count(), 1);
+        // The screen section is the one after the second `m=video`, and it
+        // carries no rid or simulcast attribute: the browser publisher's shape.
+        let screen = sdp.split("m=video ").nth(2).expect("a second video m-line");
+        assert!(
+            !screen.contains("a=simulcast") && !screen.contains("a=rid:"),
+            "the screen m-line carries a layer: {screen}"
+        );
+    }
+
+    #[test]
+    fn a_camera_only_offer_tags_one_camera_and_no_screen() {
+        let capture = Capture::default();
+        let pli = Arc::new(AtomicU64::new(0));
+        let _ = Sender::connect_with_video(&capture, pli);
+        let (sdp, kinds) = offered(&capture);
+        assert_eq!(kinds, vec![VideoKind::Camera]);
+        assert_eq!(sdp.matches("m=video ").count(), 1);
+        assert_eq!(sdp.matches("a=simulcast:send q;h").count(), 1);
     }
 }

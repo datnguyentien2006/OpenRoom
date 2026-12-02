@@ -45,6 +45,7 @@ mod media;
 mod net;
 mod probe;
 mod procstat;
+mod screen;
 mod screens;
 mod signal;
 mod stream_once;

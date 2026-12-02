@@ -121,6 +121,10 @@ pub struct App {
     pub share: Option<Share>,
     pub prejoin: Prejoin,
     pub meeting: Option<Meeting>,
+    /// This client's own screen share, once the media thread reports one. `None`
+    /// on a meeting that offered no screen m-line, so the dock shows no control
+    /// it cannot back - the same rule the microphone and the camera follow.
+    pub screen_share: Option<media::ScreenReply>,
     pub phase: JoinPhase,
     pub notice: Option<Notice>,
     /// The copy button whose label is currently "Copied", and the clock that
@@ -184,6 +188,7 @@ impl App {
             share: None,
             prejoin: Prejoin::default(),
             meeting: None,
+            screen_share: None,
             phase: JoinPhase::Idle,
             notice: boot_notice,
             copy: None,
@@ -356,6 +361,7 @@ impl App {
             }
         }
         self.meeting = None;
+        self.screen_share = None;
         self.screen = Screen::Welcome;
         self.phase = JoinPhase::Idle;
         self.notice = None;
@@ -444,6 +450,10 @@ pub enum Message {
     /// `is_on()`, so the toggle would compute `false` and release the device
     /// instead of retrying it.
     RetryCam,
+    /// The dock's screen-share control: claim the room's presenter slot and
+    /// start capturing, or give the slot back and stop. The media thread owns
+    /// the claim, the capture and the frames; this only flips the switch.
+    ToggleShare,
     /// The participant confirmed they are on headphones, hiding the echo warning
     /// for the rest of this meeting (ADR-0030's echo-off arm, made visible rather
     /// than assumed; it stands only under the `ZR_AEC=off` opt-out).
@@ -577,6 +587,7 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
         Message::ToggleMic => toggle_mic(app),
         Message::ToggleCam => toggle_cam(app),
         Message::RetryCam => retry_cam(app),
+        Message::ToggleShare => toggle_share(app),
         Message::AckHeadphones => app.headphones_ack = true,
         Message::Stage(message) => return meeting::on_stage(app, message),
         Message::ToggleStats => app.show_stats = !app.show_stats,
@@ -736,6 +747,25 @@ fn retry_cam(app: &mut App) {
     live.handle.send(media::Command::SetCamEnabled(true));
 }
 
+/// The screen-share control: flip the switch the send thread reads.
+///
+/// A meeting with no screen m-line has no `screen_share`, so there is nothing to
+/// press - the same rule the microphone and the camera follow. The command names
+/// the *new* state from the last report, so a double press cannot land twice in
+/// one direction; the thread answers with an `Event::Screen` either way, which is
+/// what keeps the label and the capture from disagreeing.
+fn toggle_share(app: &mut App) {
+    let Some(meeting) = &app.meeting else { return };
+    let Some(live) = &meeting.live else { return };
+    let Some(screen) = app.screen_share.as_ref() else {
+        return;
+    };
+    if !screen.control {
+        return;
+    }
+    live.handle.send(media::Command::SetScreen(!screen.sharing));
+}
+
 /// The grid keeps drawing through all three outcomes. A snapshot is stored for
 /// the header; a failure becomes a banner carrying the thread's own sentence and
 /// drops the live handle so the `Ended` that follows is not a second notice; an
@@ -767,6 +797,14 @@ fn on_media(app: &mut App, event: media::Event) -> Task<Message> {
         media::Event::Camera(reply) => {
             if let Some(meeting) = &mut app.meeting {
                 meeting.camera = Some(reply);
+            }
+        }
+        media::Event::Screen(reply) => {
+            // The share belongs to this meeting: a report that arrives after the
+            // user left has no meeting to land in, and must not leave a control
+            // behind for the next one.
+            if app.meeting.is_some() {
+                app.screen_share = Some(reply);
             }
         }
         media::Event::Layout(layout) => {
@@ -817,6 +855,9 @@ fn on_media(app: &mut App, event: media::Event) -> Task<Message> {
                 // goes with it, for the same reason.
                 meeting.camera = None;
             }
+            // The share lived on that thread too, so its control goes with the
+            // thread rather than staying as a button nothing reads.
+            app.screen_share = None;
             app.notice = Some(Notice {
                 heading: i18n::t(app.lang, K::ErrMedia).to_string(),
                 detail: Some(message),
@@ -831,6 +872,7 @@ fn on_media(app: &mut App, event: media::Event) -> Task<Message> {
             {
                 meeting.mic = None;
                 meeting.camera = None;
+                app.screen_share = None;
                 app.notice = Some(Notice {
                     heading: i18n::t(app.lang, K::ErrMedia).to_string(),
                     detail: Some(i18n::t(app.lang, K::ErrMediaEnded).to_string()),
@@ -1130,6 +1172,7 @@ pub(crate) fn test_model(screen: Screen) -> App {
         share: None,
         prejoin: crate::screens::Prejoin::default(),
         meeting: None,
+        screen_share: None,
         phase: JoinPhase::Idle,
         notice: None,
         copy: None,
@@ -1158,6 +1201,7 @@ mod tests {
             share: None,
             prejoin: Prejoin::default(),
             meeting: None,
+            screen_share: None,
             phase: JoinPhase::Idle,
             notice: None,
             copy: None,

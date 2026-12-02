@@ -157,6 +157,10 @@ keys! {
     // the action the supervisor will take, from its own state.
     RoomCam => "room.cam",
     RoomCamOff => "room.camOff",
+    // The dock's screen-share control: the label is the action, from the share's
+    // own last report (`room.share` starts one, `room.shareStop` ends it).
+    RoomShare => "room.share",
+    RoomShareStop => "room.shareStop",
     // The supervisor's own reason when it cannot open the camera or has lost it
     // (another application holding the device, a backend error), shown while the
     // camera is recovering so a blocked toggle is not a silent one. `{reason}` is
@@ -333,6 +337,8 @@ const EN: &[(&str, &str)] = &[
     ("room.headphonesAck", "I'm on headphones"),
     ("room.cam", "Stop video"),
     ("room.camOff", "Start video"),
+    ("room.share", "Share screen"),
+    ("room.shareStop", "Stop sharing"),
     ("room.camError", "Camera unavailable: {reason}"),
     ("grid.title", "25 tiles, synthetic frames"),
     (
@@ -498,6 +504,8 @@ const VI: &[(&str, &str)] = &[
     ("room.headphonesAck", "Tôi đang dùng tai nghe"),
     ("room.cam", "Tắt video"),
     ("room.camOff", "Bật video"),
+    ("room.share", "Chia sẻ màn hình"),
+    ("room.shareStop", "Dừng chia sẻ"),
     ("room.camError", "Camera không khả dụng: {reason}"),
     ("grid.title", "25 ô, khung hình tổng hợp"),
     (

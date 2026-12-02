@@ -652,12 +652,12 @@ BT.601 limited range, 2x2 chroma average). On this host's 1920x1080 primary
 display the probe pulled **29/30 frames** with pixel luma **16..235** across
 **219 distinct values**, and the last luma plane, converted to a PNG outside the
 repo, is the live desktop with readable text. MSVC clippy is rc=0 and the
-converter's 5 unit tests pass on Linux. The backend is **not wired to
-start-share** yet: the desktop still watches a share rather than starting one,
-so the manual rows 21-24 stay UNVERIFIED. This is a developer-run receipt, not a
+converter's 5 unit tests passed on Linux at that commit. The backend is now wired to the
+desktop's start-share path (SH13, under `ZR_SCREEN`), which is unit-tested but
+not yet run live, so the manual rows 21-24 stay UNVERIFIED. This is a developer-run receipt, not a
 gate artifact; the gate has no Windows runner, and its new `screen` step is a
 compile check that skips when the mingw target or `dlltool` is absent.
 
 | File | What it is |
 |---|---|
-| `screen-wgc-2026-12-02.txt` | The first device run of WGC screen capture: the MSVC clippy result, the probe output (1920x1080, 29/30 frames, luma 16..235 / 219 values), the converter's 5 tests, and an explicit list of what it does and does not prove (no send-path wiring, one monitor, no timing claim). |
+| `screen-wgc-2026-12-02.txt` | The first device run of WGC screen capture: the MSVC clippy result, the probe output (1920x1080, 29/30 frames, luma 16..235 / 219 values), the converter's 5 tests, and an explicit list of what it does and does not prove (written before the start-share wiring: no send path, one monitor, no timing claim). |

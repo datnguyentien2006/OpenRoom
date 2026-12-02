@@ -29,6 +29,17 @@ pub trait Capture {
 
     /// Whether the device is open. A closed device that reports frames is a bug.
     fn is_open(&self) -> bool;
+
+    /// Ask the source to hand frames back at `width`×`height` when it can do
+    /// better than a post-conversion rescale: screen capture averages the
+    /// downscale instead of dropping pixels, which is the difference between
+    /// readable text and aliased text at 1080p. The default is a no-op, so a
+    /// source that cannot average at the capture size (a camera, or a synthetic
+    /// picture that hands back the size it was built for) ignores it, and the
+    /// caller rescales the frame itself. A source that can — the Windows
+    /// capture backend, and the fault double that models its target handling —
+    /// overrides it.
+    fn set_target_size(&mut self, _width: u32, _height: u32) {}
 }
 
 /// A source that can be turned on and off, for the pre-join camera toggle.
