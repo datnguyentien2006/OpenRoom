@@ -521,9 +521,9 @@ fn share_stage<'a>(
 }
 
 /// The Stage's own bar: who is sharing, one button per fit (the pressed one is
-/// the mode in force), a fullscreen toggle, and — in 1:1 — the pan controls. The
-/// room's share policy appears here when it is the reason this
-/// client has no share control of its own.
+/// the mode in force), a fullscreen toggle, and - in 1:1 - the pan controls. The
+/// room's share policy appears here when only the host may share, so a guest
+/// reads why the room would refuse a claim.
 fn stage_bar<'a>(
     tokens: Tokens,
     lang: Lang,
@@ -895,10 +895,11 @@ fn dock<'a>(
     });
 
     // The screen-share control, the third of the dock's publisher switches.
-    // Present when the media thread reported a screen m-line (a share can be
-    // backed), or — disabled — when the meeting publishes but this deployment
-    // has no screen source. The label is the action the send thread will take,
-    // from its own last report; while a claim is in flight it says so and the
+    // Present whenever the media thread reports a share state: pressable when a
+    // screen m-line was offered, and disabled when this deployment cannot back
+    // one (no capture, or no publisher). The label is the action the send
+    // thread will take, from its own last report; while a claim is in flight it
+    // says so and the
     // control refuses a second press, so a double click cannot queue two claims.
     let share = screen.map(|screen| {
         let (label, active) = if screen.claiming {
@@ -948,8 +949,8 @@ fn dock<'a>(
             Some((K::RoomShareStop, Message::ToggleShare)),
             false,
         )),
-        // A publishing meeting with no screen source: the control above is drawn
-        // disabled, and this says why rather than leaving a dead button unexplained.
+        // A meeting with no screen source: the control above is drawn disabled,
+        // and this says why rather than leaving a dead button unexplained.
         Some(screen) if !screen.control => Some(dock_status_line(
             tokens,
             lang,

@@ -121,11 +121,11 @@ pub struct App {
     pub share: Option<Share>,
     pub prejoin: Prejoin,
     pub meeting: Option<Meeting>,
-    /// This client's own screen share, once the media thread reports one. `None`
-    /// when the meeting publishes nothing, so the dock draws no share control at
-    /// all; `Some` with `control:false` when it publishes but has no screen
-    /// source, so the dock draws the control disabled instead of hiding a
-    /// capability this deployment could not back.
+    /// This client's own screen share, once the media thread reports one. `Some`
+    /// with `control:false` when the meeting cannot back a share (a build
+    /// without display capture), so the dock draws the control disabled instead
+    /// of hiding a capability; `None` only before the first reply, or when the
+    /// media thread failed to start.
     pub screen_share: Option<media::ScreenReply>,
     pub phase: JoinPhase,
     pub notice: Option<Notice>,
@@ -759,8 +759,8 @@ fn retry_cam(app: &mut App) {
 
 /// The screen-share control: flip the switch the send thread reads.
 ///
-/// A meeting with no screen m-line has no `screen_share`, or one with
-/// `control:false`; either way there is nothing to press - the same rule the
+/// A meeting with no screen m-line gets a `control:false` reply, so there is
+/// nothing to press - the same rule the
 /// microphone and the camera follow. The command names the *new* state from the
 /// last report, so a double press cannot land twice in one direction; the thread
 /// answers with an `Event::Screen` either way, which is what keeps the label and

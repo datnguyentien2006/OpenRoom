@@ -8,10 +8,10 @@
 # closes that gap: each embeds the commit it was built from
 # (`crates/zoomd/build.rs` and `crates/zoom-desktop/build.rs` ->
 # `cargo:rustc-env=ZR_GIT_SHA`, printed by `--version`), and here that SHA is
-# required to equal `git rev-parse HEAD`. `zoom-desktop` must also report
-# `[audio: audio-device]`: the native spec publishes the real microphone, so a
-# build without `--features audio-device` is a stale binary in everything but its
-# SHA and is failed here too.
+# required to equal `git rev-parse HEAD`. `zoom-desktop` must also report its
+# `audio: audio-device` marker: the native spec publishes the real
+# microphone, so a build without `--features audio-device` is a stale binary
+# in everything but its SHA and is failed here too.
 #
 # The send-latency native mode publishes from the Windows MSVC `zoom-desktop.exe`,
 # which is not under `$HOME`; `scripts/e2e.ps1` proves that exe's SHA and feature
@@ -56,7 +56,7 @@ for name in "${names[@]}"; do
   # send-latency specs publish from; without it the dock opens with no mic
   # controls and the spec fails for the wrong reason. Its `--version` states the
   # feature, so a stripped build is failed here rather than at the mic.
-  if [ "$name" = "zoom-desktop" ] && ! printf '%s' "$line" | grep -q '\[audio: audio-device\]'; then
+  if [ "$name" = "zoom-desktop" ] && ! printf '%s' "$line" | grep -q '\[audio: audio-device,'; then
     echo "$name: FAIL (built without --features audio-device: the real microphone is absent)"
     rc=1
   fi

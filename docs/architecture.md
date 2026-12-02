@@ -97,8 +97,9 @@ browser gate):
   whole number of `[Camera, Screen]` pairs), and any other shape is refused
   rather than allowed to bind a stream to the wrong tile. A publisher's tags bind
   its screen m-line to a screen route, and screen RTP is gated so only the room's
-  presenter may have it leave the SFU. The shipped clients still send
-  camera-only, so no screen track is produced yet.
+  presenter may have it leave the SFU. The web client tags a `Screen` m-line
+  once a share starts, and the desktop adds one whenever it has a screen source
+  (an explicit `ZR_SCREEN`, or the real display on a `screen-wgc` build).
 - **WebSocket** for presence: `joined`, `peer_joined`, `peer_left`,
   `media_state`, `room_ended`, `error`, `pong`, plus `presenter_changed` and
   `share_policy_changed` for the Stage. The passcode rides the query string
@@ -207,8 +208,10 @@ These are scope decisions, not omissions by accident:
   (`crates/zoom-client-media/src/screen_wgc.rs`, feature `screen-wgc`, WGC over
   D3D11) and produced a real 1920x1080 frame from this host's primary monitor on
   2026-12-02 ([receipt](perf/raw/screen-wgc-2026-12-02.txt)). The desktop can
-  now also **start** a share when launched with `ZR_SCREEN` (a synthetic or
-  fault source, or `wgc` on a `screen-wgc` build): the dock's share control
+  now also **start** a share: it has a screen source when launched with
+  `ZR_SCREEN` (a synthetic or fault source, or `wgc`) and, with no variable
+  set, opens the real display on a build that has the `screen-wgc` feature. The dock's
+  share control
   claims the room's presenter slot over `POST /share`, offers a `Screen`-tagged
   m-line beside the camera's, opens the display on its own capture thread, and encodes
   it with `OpenH264Encoder::screen_encoder` into the same SFU route the web
@@ -397,9 +400,10 @@ the same Stage, with a fit choice — contain, or 1:1 with a pan — plus a
 fullscreen toggle, and it
 re-ranks decode priorities so a Stage demotes cameras first. That desktop path is
 built and unit-tested, and it now also starts a share through the same
-`Screen`-tagged route (`ZR_SCREEN`; synthetic, fault or WGC source; the dock
-control claims the presenter slot and the capture thread opens the display and runs
-the screen encoder). The start path is unit-tested and was run live end to end
+`Screen`-tagged route (a synthetic, fault or WGC source, chosen by `ZR_SCREEN`
+or, unset, the real display on a `screen-wgc` build; the dock control claims the
+presenter slot and the capture thread opens the display and runs the screen
+encoder). The start path is unit-tested and was run live end to end
 through a real server with the synthetic source
 ([receipt](perf/raw/screen-live-2026-12-02.txt)). The
 `screen.spec.ts` browser gate runs a real capture

@@ -64,12 +64,14 @@ use app::App;
 
 fn main() -> iced::Result {
     // `--version`/`-V` reports the commit this binary was built from (`ZR_GIT_SHA`,
-    // stamped by build.rs) plus whether the real microphone was compiled in, and
-    // exits before the window subsystem or any device is touched. `binary-sha.sh`
+    // stamped by build.rs) plus which media backends were compiled in, and exits
+    // before the window subsystem or any device is touched. `binary-sha.sh`
     // reads both: a stale binary, and a feature-stripped one, are the same hazard
     // — the browser tier boots this binary as a publisher with the real
     // microphone (`ZR_PUBLISH=mic`), which a build without `audio-device` cannot
     // do, so the gate must fail it here rather than open a dock with no mic.
+    // It also states the camera and screen backends, so a binary built without
+    // the capture feature the operator needs is visible before a meeting starts.
     let args: Vec<String> = std::env::args().collect();
     if matches!(args.get(1).map(String::as_str), Some("--version" | "-V")) {
         // A compile-time fact of *this* binary: `cfg!` reads the `audio-device`
@@ -79,11 +81,28 @@ fn main() -> iced::Result {
         } else {
             "none"
         };
+        let camera = if cfg!(feature = "camera-mf") {
+            "camera-mf"
+        } else if cfg!(feature = "camera-v4l") {
+            "camera-v4l"
+        } else {
+            "none"
+        };
+        // Windows Graphics Capture is a feature of zoom-client-media, which this
+        // crate forwards as its own `screen-wgc`; the media crate exports the
+        // compile-time fact so this binary can state it.
+        let screen = if zoom_client_media::screen_source::SCREEN_WGC {
+            "screen-wgc"
+        } else {
+            "none"
+        };
         println!(
-            "zoom-desktop {} (git {}) [audio: {}]",
+            "zoom-desktop {} (git {}) [audio: {}, camera: {}, screen: {}]",
             env!("CARGO_PKG_VERSION"),
             env!("ZR_GIT_SHA"),
-            audio
+            audio,
+            camera,
+            screen
         );
         std::process::exit(0);
     }

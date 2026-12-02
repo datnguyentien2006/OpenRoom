@@ -57,7 +57,7 @@ use zoom_client_media::synthetic_send::{Paced, ToneCapture, WavReplay};
 use zoom_proto::api::VideoKind;
 
 use crate::camera::{Camera, SHUTDOWN_BOUND};
-use crate::screen::{Floor, ScreenOffer, ScreenRuntime, ShareNotice};
+use crate::screen::{Floor, OpenSource, ScreenOffer, ScreenRuntime, ShareNotice};
 use crate::video::{VIDEO_FPS, VIDEO_QUEUE_CAP, VideoSend, VideoSetup};
 
 /// The mixer's rate and width on a machine with no device: what every Opus
@@ -321,8 +321,8 @@ pub struct ScreenReply {
     /// press. False while stopped, and while another transition runs.
     pub claiming: bool,
     /// Whether this meeting offered a screen m-line, so the dock's control is
-    /// pressable only when a share can be backed. A publishing meeting with no
-    /// screen source draws it disabled, with `RoomShareUnavailable` beside it.
+    /// pressable only when a share can be backed. A meeting with no screen
+    /// source draws it disabled, with `RoomShareUnavailable` beside it.
     pub control: bool,
     /// The sentence from a start that failed or a share that died.
     pub error: Option<String>,
@@ -342,12 +342,15 @@ pub struct Start {
     pub cam: bool,
 }
 
-/// What a measurement run publishes, from `ZR_PUBLISH`.
+/// What a publisher sends, from `ZR_PUBLISH` or the product's own default.
 ///
-/// A product call sends the microphone; until the capture adapter exists
-/// (Step 2's leftover), the send path is exercised with a synthetic source whose
-/// level is known, which is exactly what the smoke gate needs a receiver to
-/// check. Unset means the client only subscribes, the product's current shape.
+/// A measurement run names a source whose level is known, which is exactly what
+/// the smoke gate needs a receiver to check. An unset `ZR_PUBLISH` is the
+/// product's interactive meeting, which opens [`Publish::Product`] when it can
+/// back a screen share (see `run_inner`); a measurement client stays
+/// subscribe-only only when it has nothing to share. The product's own audio
+/// m-line carries silence, because the interactive meeting sends the screen and
+/// has no microphone control yet.
 #[derive(Clone, Debug)]
 pub enum Publish {
     /// A 440 Hz tone, the audio twin of the counter frame.
@@ -358,10 +361,33 @@ pub enum Publish {
     /// The machine's own microphone (the WSLg input path). This is the ear
     /// round's mode: what the operator speaks is what Chrome receives.
     Mic,
+    /// The product's interactive publisher, opened when `ZR_PUBLISH` is unset
+    /// and the meeting can back a screen share.
+    ///
+    /// It publishes the camera when one is configured and a `Screen`-tagged
+    /// m-line the user can start; its audio m-line, which every publisher offer
+    /// carries, sends silence because the interactive meeting has no microphone
+    /// control yet. That is what makes a launched meeting able to share with one
+    /// click, with no variable to set.
+    Product,
 }
 
-/// Read `ZR_PUBLISH` (`tone`, `speech` or `mic`), or `None` for a subscribe-only
-/// run.
+impl Publish {
+    /// Whether this publisher carries a microphone the dock can mute.
+    ///
+    /// [`Publish::Product`]'s audio m-line is silence, so it shows no microphone
+    /// control it cannot back; the other modes are real or generated sources a
+    /// mute acts on.
+    fn carries_microphone(&self) -> bool {
+        !matches!(self, Publish::Product)
+    }
+}
+
+/// Read `ZR_PUBLISH` (`tone`, `speech` or `mic`), or `None` when it is unset.
+///
+/// Unset is not "subscribe-only" on its own: `run_inner` turns it into
+/// [`Publish::Product`] when the meeting can back a screen share, so a launched
+/// meeting offers one.
 fn publish_mode() -> Result<Option<Publish>, String> {
     match std::env::var("ZR_PUBLISH").as_deref() {
         Ok("tone") => Ok(Some(Publish::Tone)),
@@ -375,6 +401,20 @@ fn publish_mode() -> Result<Option<Publish>, String> {
         Ok(other) => Err(format!(
             "ZR_PUBLISH={other:?} is not `tone`, `speech` or `mic`"
         )),
+    }
+}
+
+/// Whether this meeting publishes at all, and with which source.
+///
+/// `ZR_PUBLISH` names a measurement source and always wins. With it unset, the
+/// product's interactive meeting opens [`Publish::Product`] when it can back a
+/// screen share, so the Share control is pressable from the first tick with no
+/// variable set; a meeting with no screen source stays subscribe-only.
+fn publish_for(zr_publish: Option<Publish>, has_screen: bool) -> Option<Publish> {
+    match zr_publish {
+        Some(mode) => Some(mode),
+        None if has_screen => Some(Publish::Product),
+        None => None,
     }
 }
 
@@ -599,9 +639,10 @@ struct SendSetup {
     video: Option<Arc<std::sync::atomic::AtomicU64>>,
     /// This client's participant id, for the stop-share body.
     me: String,
-    /// The screen half of the offer, when `ZR_SCREEN` asked for one: the
-    /// keyframe mask and the capture factory. `Some` adds a single-stream
-    /// `Screen`-tagged m-line beside the camera's.
+    /// The screen half of the offer, when this meeting has a screen source (an
+    /// explicit `ZR_SCREEN`, or the real display on a build with the
+    /// `screen-wgc` feature): the keyframe mask and the capture factory. `Some` adds a
+    /// single-stream `Screen`-tagged m-line beside the camera's.
     screen: Option<ScreenOffer>,
 }
 
@@ -802,6 +843,7 @@ fn send_pass<Se, T>(
     mut screen: Option<&mut ScreenRuntime<HttpFloor>>,
     output_delay: &AtomicU64,
     mic_signals: &zoom_client_media::seat::MicSignals,
+    report_mic: bool,
     events: &UnboundedSender<Event>,
     tell: &mut T,
     state: &mut SendState,
@@ -848,7 +890,12 @@ where
         path.mic_mut().on_host_mute(host_muted, m);
         state.applied_mode = Some(m);
         state.applied_host_muted = Some(host_muted);
-        let _ = events.unbounded_send(Event::Mic(mic_reply(path)));
+        // A publisher with no microphone of its own (the product's screen-only
+        // one) follows the room's rules on its silent track but draws no control
+        // over it.
+        if report_mic {
+            let _ = events.unbounded_send(Event::Mic(mic_reply(path)));
+        }
     }
 
     // The device layer's own delay, read *live*: the capture callback's gap
@@ -953,8 +1000,9 @@ fn send_worker(
     };
 
     // The first microphone reply, once the room's rules are known, so the dock
-    // shows a control that matches the policy from its first tick.
-    if mic_signals.mode().is_some() {
+    // shows a control that matches the policy from its first tick. The product's
+    // screen-only publisher has no microphone to mute, so it reports none.
+    if reports_mic(&mode, mic_signals.mode().is_some()) {
         let _ = events.unbounded_send(Event::Mic(mic_reply(&path)));
     }
     if ready.send(Ok(())).is_err() {
@@ -974,6 +1022,7 @@ fn send_worker(
             screen.as_mut(),
             &output_delay,
             &mic_signals,
+            mode.carries_microphone(),
             &events,
             &mut tell,
             &mut state,
@@ -1042,28 +1091,57 @@ fn share_claiming() -> ScreenReply {
     }
 }
 
-/// The share state a meeting starts with, or `None` when its dock draws no
-/// share control at all: backed when a screen m-line was offered, disabled but
-/// drawn when the meeting publishes with no screen source (`ZR_SCREEN` unset),
-/// and nothing when the meeting publishes nothing.
-fn initial_screen_reply(has_screen_offer: bool, has_publish: bool) -> Option<ScreenReply> {
-    if has_screen_offer {
-        Some(ScreenReply {
-            sharing: false,
-            claiming: false,
-            control: true,
-            error: None,
-        })
-    } else if has_publish {
-        Some(ScreenReply {
-            sharing: false,
-            claiming: false,
-            control: false,
-            error: None,
-        })
-    } else {
-        None
+/// The share state every meeting starts with.
+///
+/// Backed when a screen m-line was offered, so the control starts pressable.
+/// Drawn disabled otherwise - a build that cannot capture, or a meeting with no
+/// publisher - so the dock shows the control (with `RoomShareUnavailable`)
+/// rather than hiding a capability this deployment cannot back.
+pub(crate) fn initial_screen_reply(has_screen_offer: bool) -> ScreenReply {
+    ScreenReply {
+        sharing: false,
+        claiming: false,
+        control: has_screen_offer,
+        error: None,
     }
+}
+
+/// Pair the meeting's publisher with its screen source: the offer the SFU binds
+/// and the dock's first reply.
+///
+/// A publisher with a source offers a `Screen` m-line; every meeting still
+/// reports a reply, disabled when there is no offer to back it.
+fn offer_for(
+    publish: Option<&Publish>,
+    screen: Option<OpenSource>,
+) -> (Option<ScreenOffer>, ScreenReply) {
+    let offer = publish.and_then(|_| {
+        screen.map(|open| ScreenOffer {
+            pli: Arc::new(AtomicU64::new(0)),
+            open,
+        })
+    });
+    let reply = initial_screen_reply(offer.is_some());
+    (offer, reply)
+}
+
+/// The meeting's publisher, its screen offer and the dock's first reply,
+/// decided as one so the three cannot disagree.
+///
+/// A screen source with no `ZR_PUBLISH` selects [`Publish::Product`]; a source
+/// with a publisher also produces the offer that tags a Screen m-line, and the
+/// reply backs the control exactly when that offer exists. It is offered up
+/// front because the SFU binds a publisher's routes from the offer; a share
+/// cannot appear mid-call without a renegotiation this client does not have, so
+/// the m-line exists for the whole meeting and the control decides whether
+/// frames ride it.
+fn meeting_offer(
+    zr_publish: Option<Publish>,
+    screen: Option<OpenSource>,
+) -> (Option<Publish>, Option<ScreenOffer>, ScreenReply) {
+    let publish = publish_for(zr_publish, screen.is_some());
+    let (offer, reply) = offer_for(publish.as_ref(), screen);
+    (publish, offer, reply)
 }
 
 /// Start or stop the share, and report what happened. Both command reads call
@@ -1131,6 +1209,17 @@ impl Floor for HttpFloor {
     }
 }
 
+/// The audio a screen-only publisher sends: silence.
+///
+/// Every publisher offer carries an audio m-line (the SFU binds a publisher's
+/// routes from its m-lines), so a meeting whose publisher exists for the screen
+/// still needs one. A zero-amplitude tone is exactly silence and keeps the
+/// real-time pacing a live microphone has, so the send loop's cadence is
+/// unchanged and nothing audible reaches the room.
+fn silent_capture() -> Box<dyn AudioCapture> {
+    Box::new(Paced::new(ToneCapture::new(OPUS_RATE, 1, 0.0, 0.0)))
+}
+
 /// Build the capture path and its RTP session. Runs on the send thread because
 /// the capture device must be created where it is read.
 #[allow(clippy::too_many_arguments)]
@@ -1153,6 +1242,7 @@ fn build_publisher(
             Box::new(Paced::new(wav))
         }
         Publish::Mic => open_microphone()?,
+        Publish::Product => silent_capture(),
     };
     // The device layer's own delay as it stands now: the capture buffer below
     // the ring (`InputCallbackInfo`) plus the output buffer above the speaker
@@ -1219,7 +1309,7 @@ fn build_publisher(
         ns = path.suppressor_name(),
         video = sender.has_video(),
         screen = sender.has_screen(),
-        "publishing into the room (ZR_PUBLISH)"
+        "publishing into the room"
     );
     Ok((path, sender, screen))
 }
@@ -1601,9 +1691,18 @@ fn run_inner(
     // `aec_dev_delay_ms=0.0`.
     let output_delay = Arc::new(AtomicU64::new(playback.output_delay_us()));
 
-    // Whether this meeting publishes at all, read once. The camera and the video
-    // thread are only started when there is a session to send into.
-    let publish = publish_mode()?;
+    // The screen source this meeting can offer, once: an explicit `ZR_SCREEN`,
+    // or the real Windows display on a `screen-wgc` build. `None` means the
+    // build cannot capture, so no screen m-line is offered.
+    let screen_source = crate::screen::source_from_env();
+
+    // Whether this meeting publishes at all, the screen offer that goes with it
+    // and the dock's first reply, decided together so they cannot drift: a
+    // screen source makes an unset `ZR_PUBLISH` select the product publisher,
+    // which is what tags the Screen m-line the control then backs. The camera
+    // and the video thread are only started when there is a session to send
+    // into.
+    let (publish, screen_offer, first_screen_reply) = meeting_offer(publish_mode()?, screen_source);
 
     // The camera: one supervisor on its own thread, built with the meeting's
     // initial on/off state *before* its worker starts, so a meeting that begins
@@ -1666,28 +1765,10 @@ fn run_inner(
         _ => None,
     };
 
-    // The screen share, when `ZR_SCREEN` names a source and this meeting
-    // publishes at all: an offer with a screen m-line and nothing being sent
-    // yet. It is offered up front because the SFU binds a publisher's routes
-    // from the offer; a share cannot appear mid-call without a renegotiation
-    // this client does not have, so the m-line exists for the whole meeting and
-    // the control decides whether frames ride it.
-    let screen_offer = publish.as_ref().and_then(|_| {
-        crate::screen::source_from_env().map(|open| ScreenOffer {
-            pli: Arc::new(AtomicU64::new(0)),
-            open,
-        })
-    });
-    let has_screen_offer = screen_offer.is_some();
-    // Whether this meeting publishes anything at all: a publishing meeting with
-    // no screen source still draws the control, disabled, rather than hiding a
-    // capability this deployment simply cannot back.
-    let has_publish = publish.is_some();
-
     // The audio send path on its own thread (Step 4 safety): the device and the
     // offer come up on that thread, and `start` waits for both so a failure is
-    // still this meeting's to report. `None` when `ZR_PUBLISH` is unset — no
-    // publisher, no microphone, and the dock shows no control.
+    // still this meeting's to report. `None` when the meeting has no publisher
+    // at all: an instrument run with no `ZR_PUBLISH` and nothing to share.
     let mut publisher = match publish {
         None => None,
         Some(mode) => Some(AudioSend::start(
@@ -1709,9 +1790,7 @@ fn run_inner(
         )?),
     };
     // The dock's share control, from the first tick the way the camera's is.
-    if let Some(reply) = initial_screen_reply(has_screen_offer, has_publish) {
-        let _ = events.unbounded_send(Event::Screen(reply));
-    }
+    let _ = events.unbounded_send(Event::Screen(first_screen_reply));
 
     let signaller = Http {
         api,
@@ -2260,6 +2339,15 @@ resyncs={} path_underruns={} mouth_to_ear_ms={:.1}",
     }
 }
 
+/// Whether a publisher reports a microphone reply to the dock.
+///
+/// Only a publisher that carries its own microphone reports one, and only once
+/// the room's rules have arrived. The product's screen-only publisher follows
+/// the rules on its silent track but draws no control over it.
+fn reports_mic(mode: &Publish, rules_arrived: bool) -> bool {
+    rules_arrived && mode.carries_microphone()
+}
+
 /// The microphone state the UI shows, read from the send path's one policy.
 fn mic_reply(path: &SendPath) -> MicReply {
     let mic = path.mic();
@@ -2592,27 +2680,161 @@ mod tests {
     fn a_meeting_starts_with_the_share_control_its_offer_can_back() {
         // Backed: a screen m-line was offered, so the control starts pressable.
         assert_eq!(
-            initial_screen_reply(true, true),
-            Some(ScreenReply {
+            initial_screen_reply(true),
+            ScreenReply {
                 sharing: false,
                 claiming: false,
                 control: true,
                 error: None,
-            })
+            }
         );
-        // Publishing with no screen source: drawn but disabled, so the dock can
-        // say the session has no share rather than showing a dead button.
+        // No screen source (a build that cannot capture, or no publisher):
+        // drawn but disabled, never omitted. This is the operator's defect - a
+        // normal join showed no Share button.
         assert_eq!(
-            initial_screen_reply(false, true),
-            Some(ScreenReply {
+            initial_screen_reply(false),
+            ScreenReply {
                 sharing: false,
                 claiming: false,
                 control: false,
                 error: None,
-            })
+            }
         );
-        // No publisher at all: no share control, the same as no camera.
-        assert_eq!(initial_screen_reply(false, false), None);
+    }
+
+    #[test]
+    fn a_meeting_offer_pairs_the_publisher_the_screen_and_the_reply() {
+        // The decision `run_inner` delegates to: a screen source with no
+        // `ZR_PUBLISH` selects the product publisher, offers a Screen m-line
+        // and starts the control pressable. A call-site revert (ignoring the
+        // source) is caught by `-D warnings`: `screen_source` becomes unused,
+        // and `source_from_env` left with no caller.
+        let open: OpenSource = Arc::new(zoom_client_media::screen_source::ScreenSource::from_env);
+        let (publish, offer, reply) = meeting_offer(None, Some(Arc::clone(&open)));
+        assert!(
+            matches!(publish, Some(Publish::Product)),
+            "a source with no ZR_PUBLISH must open the product publisher"
+        );
+        assert!(
+            offer.is_some(),
+            "a publisher with a source must offer a Screen m-line"
+        );
+        assert!(reply.control, "an offered share must start pressable");
+
+        // A named measurement source still wins and still offers the screen.
+        let (publish, offer, reply) = meeting_offer(Some(Publish::Tone), Some(open));
+        assert!(matches!(publish, Some(Publish::Tone)));
+        assert!(offer.is_some());
+        assert!(reply.control);
+
+        // No source: no publisher, no offer, and the dock draws the control
+        // disabled rather than omitting it.
+        let (publish, offer, reply) = meeting_offer(None, None);
+        assert!(publish.is_none());
+        assert!(offer.is_none());
+        assert!(!reply.control, "no offer means a disabled control");
+    }
+
+    #[test]
+    fn a_product_meeting_publishes_only_when_it_has_a_screen_source() {
+        // The selection that makes the reported fix work: with `ZR_PUBLISH`
+        // unset a meeting that can capture opens the product publisher (and so
+        // offers a screen m-line), and one that cannot stays subscribe-only. A
+        // named measurement source always wins.
+        assert!(matches!(publish_for(None, true), Some(Publish::Product)));
+        assert!(publish_for(None, false).is_none());
+        assert!(matches!(
+            publish_for(Some(Publish::Tone), true),
+            Some(Publish::Tone)
+        ));
+        assert!(matches!(
+            publish_for(Some(Publish::Tone), false),
+            Some(Publish::Tone)
+        ));
+    }
+
+    #[test]
+    fn the_product_publisher_reports_no_microphone() {
+        // The product's screen-only publisher sends silence, so it must not draw
+        // a Mute control over a track it cannot back. The measurement sources
+        // all carry audio a mute acts on.
+        assert!(!Publish::Product.carries_microphone());
+        assert!(Publish::Mic.carries_microphone());
+        assert!(Publish::Tone.carries_microphone());
+        assert!(Publish::Speech("speech.wav".into()).carries_microphone());
+    }
+
+    #[test]
+    fn only_a_microphone_publisher_reports_its_first_reply() {
+        // The first reply draws the dock's Mute control. The product's silent
+        // track must report none, and no publisher reports one before the
+        // room's rules have arrived.
+        assert!(reports_mic(&Publish::Mic, true));
+        assert!(reports_mic(&Publish::Tone, true));
+        assert!(!reports_mic(&Publish::Product, true));
+        assert!(!reports_mic(&Publish::Mic, false));
+    }
+
+    #[test]
+    fn a_screen_only_publisher_never_reports_a_microphone() {
+        // The product's screen-only publisher sends silence, so a rule change
+        // detected on its silent track must not put a Mute control over it. A
+        // publisher that carries a microphone must still report the same
+        // change, so this pins the suppression rather than the event channel.
+        for (mode, expected) in [(&Publish::Product, 0), (&Publish::Mic, 1)] {
+            let report_mic = mode.carries_microphone();
+            let (_cmd_tx, cmd_rx) = mpsc::channel::<SendCmd>();
+            let (_ref_tx, ref_rx) = mpsc::sync_channel::<Reference>(REFERENCE_QUEUE_CAP);
+            let (ev_tx, mut ev_rx) = iced::futures::channel::mpsc::unbounded::<Event>();
+            // The signals stay at their pre-join defaults (`mode()` is `None`,
+            // `host_muted()` is false), while the state says the last pass saw a
+            // host mute under an `allow` room. This pass detects a host unmute
+            // and would report it if this publisher had a microphone.
+            let mic = zoom_client_media::seat::MicSignals::default();
+            let output_delay = AtomicU64::new(0);
+            let mut path = SendPath::new(
+                silent_capture(),
+                Box::new(
+                    OpusPureEncoder::new(OPUS_RATE, 1, encode_config()).expect("an Opus encoder"),
+                ),
+                Box::new(NoCanceller),
+                MicPolicy::new(),
+            )
+            .expect("a send path over the silent capture");
+            let mut session = CountingSession {
+                sent: Arc::new(AtomicU64::new(0)),
+                stop: Arc::new(AtomicBool::new(false)),
+                served: 0,
+            };
+            let mut state = SendState::new();
+            state.applied_mode = Some(MicMode::Allow);
+            state.applied_host_muted = Some(true);
+            let mut tell = |_muted: bool| {};
+            let _ = send_pass(
+                &mut path,
+                &mut session,
+                &cmd_rx,
+                &ref_rx,
+                None,
+                None,
+                &output_delay,
+                &mic,
+                report_mic,
+                &ev_tx,
+                &mut tell,
+                &mut state,
+            );
+            let mut mics = 0;
+            while let Ok(event) = ev_rx.try_recv() {
+                if matches!(event, Event::Mic(_)) {
+                    mics += 1;
+                }
+            }
+            assert_eq!(
+                mics, expected,
+                "{mode:?}: a detected rule change must be reported only by a publisher that has a microphone"
+            );
+        }
     }
 
     #[test]
@@ -2911,6 +3133,7 @@ mod tests {
             None,
             &output_delay,
             &mic,
+            true,
             &ev_tx,
             &mut tell,
             &mut state,
@@ -2933,6 +3156,7 @@ mod tests {
             None,
             &output_delay,
             &mic,
+            true,
             &ev_tx,
             &mut tell,
             &mut state,
@@ -3018,6 +3242,7 @@ mod tests {
                         None,
                         &output_delay,
                         &mic,
+                        true,
                         &ev_tx,
                         &mut tell,
                         &mut state,
@@ -3187,6 +3412,7 @@ mod tests {
                 None,
                 &output_delay,
                 &mic,
+                true,
                 &ev_tx,
                 &mut tell,
                 &mut state,
@@ -3289,6 +3515,7 @@ mod tests {
                 None,
                 &output_delay,
                 &mic,
+                true,
                 &ev_tx,
                 &mut tell,
                 &mut state,
