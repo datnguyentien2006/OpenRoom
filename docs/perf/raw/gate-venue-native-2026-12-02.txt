@@ -1,0 +1,143 @@
+# Gate red at `0113cf7`: the HD-step venue, and the probe assertion - 2026-12-02
+
+Not a benchmark. This records the two independent causes of the red `-Full` gate
+at `0113cf7` and their fixes: `e2e-plain`/`e2e-drill` were red because the drill's
+HD premise cannot hold on the WSL2 NAT venue (§2), and `test-anon`/`test-accounts`
+were red on a host-dependent assertion (§5). The same tree is green on the full
+gate after the fixes (§4).
+
+Host: native Windows 11, repository `C:\Zoom-Rust`. WSL2 Ubuntu-24.04,
+`wslinfo --networking-mode` = **nat** (the shipped default; see
+[`../../project-memory.md`](../../project-memory.md) and `scripts/lan-revert.ps1`).
+
+## 1. The symptom
+
+`scripts/gate.ps1 -Full` at `0113cf7`. Its step summary (the rolling receipt
+`docs/perf/gate-latest.txt` has since been overwritten by the green re-run in
+§4):
+
+```
+  test-anon     rc=101  (557 passed)
+  test-accounts rc=101  (557 passed)
+  e2e-plain     rc=1
+  e2e-drill     rc=1
+  verdict: FAIL
+```
+
+The `test-*` failures are Blocker 1, the probe assertion of §5; the `e2e-*`
+failures are Blocker 2, the venue (§2-§4).
+
+| step | rc | result |
+| --- | --- | --- |
+| `test-anon` / `test-accounts` | 101 | the run stopped at the failing probe test after **557 passed** (the green run in §4 counts **714**) |
+| `e2e-plain` | 1 | **48 passed, 1 failed** - the failure is `web/e2e/ridswitch.spec.ts` |
+| `e2e-drill` | 1 | **0 of 3** - every repeat fails its baseline poll (`web/e2e/ridswitch.spec.ts:51-61`, a 60 s timeout) |
+
+`web/e2e/ridswitch.spec.ts:81` asserts the subscriber's **baseline** remote tile
+is `>= 1000` px before anything is forced. That premise is HD: a publisher whose
+`availableOutgoingBitrate` sits below the `h` rid's 700 kbps cap can never feed
+it, so the baseline never opens and the drill times out at its first poll.
+
+## 2. It is the venue, not the code
+
+The drill's premise needs an un-pinned publisher estimate, and the WSL2 NAT hop
+is exactly where that estimate is pinned:
+
+- [`bwe-native-ab-2026-11-29.txt`](bwe-native-ab-2026-11-29.txt): the same
+  publisher's estimate medians at **114,400 bit/s** across the WSL2 NAT hop and
+  **~5.6 Mbit/s** on native loopback (three runs; medians differ ~50x). Its
+  section 5 concludes: "no `web/src/media.ts` or `crates/zoom-media` change is
+  warranted."
+- [`../p1-gate.md`](../p1-gate.md) section 6 records the drill **4 of 6** on
+  plain (NAT) loopback on 2026-11-20, with the failure named at the up-switch;
+  section 8's clean **3 passed** is under mirrored networking on 2026-11-23, not
+  NAT.
+
+Bisect and venue comparison. The drill's first poll asserts the baseline (see
+§1): it never opens, and `web/e2e/helpers.ts:341`'s 60 s `poll` throws:
+
+| tree | command | venue | result |
+| --- | --- | --- | --- |
+| current (`0113cf7`) | `.\scripts\e2e.ps1 -Drill -Repeat 3` | WSL2 NAT | **0 of 3** (§1's RED run) |
+| current (`0113cf7`) | `.\scripts\e2e.ps1 -NativeServer -Drill -Repeat 3` | native loopback | **3 passed** |
+| `571e98e` worktree | `.\scripts\e2e.ps1 -Drill -Repeat 3` | WSL2 NAT | **0 of 3** |
+
+Rows 1 and 2 are the **same client at the same commit**, so the venue is the only
+variable between a failure and a pass: the delineator is the venue's publisher
+estimate, not the code. Row 3 shows the WSL failure is not new to this range -
+the `571e98e` client (the commit `docs/status-ledger.md` row 1a-iii records as
+`e2e-drill 3 passed`) fails the same way on WSL. That ledger pass was a single
+WSL-NAT sample, and the drill is flaky there rather than deterministic:
+[`../p1-gate.md`](../p1-gate.md) section 6 records it **4 of 6** over two
+invocations on plain loopback.
+
+The drill exercises the camera simulcast layers, and those carry the same
+parameters in both trees: `q` 250 kbps / scale 4 and `h` 700 kbps / scale 1
+(`web/src/media.ts:284-285` at HEAD, `:97-98` at `571e98e`). The file otherwise
+changed substantially for the screen-share work, so it is **not** byte-identical
+in the interval; the only camera-path delta is a `maxFramerate: 15` added to the
+`q` layer, which does not raise the `h` layer the premise asserts.
+
+## 3. The change
+
+- `scripts/gate.ps1`: `e2e-plain` runs `-NativeServer`; `e2e-drill` runs
+  `-NativeServer -Drill -Repeat 3`. `-Audio`, `-Tls` and `-Native` stay on WSL,
+  so the NAT path is still exercised (audio media, the Secure cookie on a
+  non-loopback origin, and a WSL client publishing through the SFU).
+- `scripts/build-native-zoomd.ps1` (new): builds the MSVC release `zoomd.exe`
+  under `vcvars64` and proves its embedded git SHA is HEAD's. `binary-sha.sh`
+  checks the WSL release binaries; this exe is not under `$HOME`, so it needs its
+  own proof. `-Full` runs it as the `build-native` step before any
+  `-NativeServer` step.
+- `scripts/e2e.ps1`: the `-NativeServer` branch proves the exe's SHA is HEAD's
+  before booting it, the same guard the `-Native` branch already makes for the
+  WSL binaries.
+
+## 4. Receipt (green)
+
+`scripts/gate.ps1 -Full` on this tree after both fixes (`head: 0113cf7`, tree
+DIRTY - the seven changed paths under test). Receipt `docs/perf/gate-latest.txt`,
+started 08:10:05, elapsed 1,174.3 s; **verdict PASS**, every step `rc=0`:
+
+| step | rc | result |
+| --- | --- | --- |
+| `test-anon` / `test-accounts` | 0 | **714 passed, 0 failed** each (was the probe failure, §5) |
+| `build-release` | 0 | WSL release `zoomd` + `zoom-desktop` (audio-device) built |
+| `build-native` | 0 | `native-zoomd: PASS (built from 0113cf7420bdf67f5072bae7c6aa7d0a8a10ddb3)` |
+| `binary-sha` | 0 | release `zoomd`/`zoom-desktop` built from HEAD |
+| `e2e-plain` | 0 | **49 passed, 0 failed** (`-NativeServer`; was 48 passed, 1 failed on WSL) |
+| `e2e-audio` | 0 | 3 passed (unchanged, WSL) |
+| `e2e-drill` | 0 | **3 passed** (`-NativeServer -Drill -Repeat 3`; was 0 of 3 on WSL) |
+| `e2e-tls` | 0 | 3 passed + 3 skipped (unchanged, WSL) |
+| `e2e-native` / `e2e-parity` / `e2e-audit` | 0 | unchanged |
+
+Skip classes are unchanged on the native venue: `auth-mode=2 lan-only=1
+env-gated=11 venue-missing=0`, the same set the WSL run reports.
+
+## 5. Blocker 1: the probe assertion
+
+`test-anon`/`test-accounts` were also red, on
+`crates/zoom-desktop/src/probe.rs`'s
+`the_tick_clocks_open_with_the_window_they_are_labelled_with`. The test seeded
+one entry into `frame_cpu_ms` and then asserted the post-seed length was exactly
+`1`. But product code pushes a frame-CPU delta only where `/proc` is readable,
+and the first tick only sets the baseline, so on Linux the vector already holds
+one entry at the seed point and on Windows none: the post-seed length is **2** on
+Linux (the WSL gate) and **1** on Windows. The fix seeds one more entry and
+compares against the seeded length, which keeps the control honest - an unopened
+window that cleared the vector would fail - without a host-dependent constant.
+The full gate's `test-anon`/`test-accounts` now read **714 passed, 0 failed**
+each (§4).
+
+## 6. What this does not claim
+
+- It is **not** a claim that the WSL venue regressed in the product. The
+  estimate pin is the NAT hop ([`bwe-native-ab-2026-11-29.txt`](bwe-native-ab-2026-11-29.txt)),
+  and `571e98e` fails on it too.
+- It does **not** move the WSL media tiers. Only the two HD browser steps run on
+  the native venue; the audio, TLS and native-client tiers still run on WSL, and
+  the `-Tls`/`-Lan` venues stay the only place the non-loopback cookie is proven.
+- The native legend needs a **real (non-`vEthernet`) LAN IPv4** to advertise
+  (the loopback-only answer leaves Chrome `Checking -> Disconnected`); the
+  `-NativeServer` branch refuses to start without one rather than answer
+  loopback-only.

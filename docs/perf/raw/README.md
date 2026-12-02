@@ -609,3 +609,33 @@ than 1920x1080 (the cap is a formula in `screenScale`).
 |---|---|
 | `step2-hd-screen-2026-11-30.txt` | The five-arm record: topology, command, the screen-decoded / skipped / frozen / keyframe table, host-encode and native `dims=` resolution histograms per arm, the three source changes, the rejected 1080p arm, and the explicit list of what was not measured. |
 | `step2-hd-probes-2026-11-30.json` | The five native `ZR_BUDGET_PROBE` JSONs verbatim, one per arm. `per_slot[].pictures / window_s` reproduces every fps quoted above; `skipped`, `frozen_frames`, `decode.keyframe_requests` and `decode.video.software.errors` are the rest of the table. Each probe's `commit` field holds the arm tag, not a git commit. |
+
+## The `-Full` gate's HD steps move to the native venue (2026-12-02): `gate-venue-native-2026-12-02.txt`
+
+The `-Full` gate at `0113cf7` was red in four steps from two causes. The two HD
+browser steps were red on the WSL2 NAT venue: `web/e2e/ridswitch.spec.ts:81`
+asserts the subscriber's **baseline** remote tile is `>= 1000` px before anything
+is forced - an HD premise that cannot hold when the NAT hop pins the publisher's
+`availableOutgoingBitrate` at ~114 kbps
+([`bwe-native-ab-2026-11-29.txt`](bwe-native-ab-2026-11-29.txt)). At `0113cf7`
+the **same client** fails the drill **0 of 3** on WSL NAT and passes **3 passed**
+on native loopback, so the venue is the only variable between fail and pass; a
+`git worktree` bisect of **`571e98e`** (the commit `docs/status-ledger.md`
+records as `e2e-drill 3 passed`) also fails **0 of 3** on WSL, so the failure is
+not new to that range. The camera simulcast layers carry the same parameters in
+both trees (`q` 250 kbps / scale 4, `h` 700 kbps / scale 1; the file changed
+substantially for the screen-share work, so it is not byte-identical). The two
+steps now boot the native Windows `zoomd.exe`
+(`scripts/e2e.ps1 -NativeServer`, no NAT hop); `-Audio`, `-Tls` and `-Native` stay
+on WSL, so the NAT path is still exercised. `scripts/build-native-zoomd.ps1`
+(new) builds the MSVC release exe under `vcvars64` and proves its embedded git SHA
+is HEAD's (`binary-sha.sh` cannot see this exe - it is not under `$HOME`), and the
+`-NativeServer` branch of `scripts/e2e.ps1` re-proves that SHA before it boots.
+The gate's other red steps, `test-anon`/`test-accounts`, were a host-dependent
+assertion in `crates/zoom-desktop/src/probe.rs` (a `frame_cpu_ms.len()` that is
+`2` on Linux, `1` on Windows); the fix compares against the seeded length. The
+whole `-Full` gate is then green (§4 of the receipt).
+
+| File | What it is |
+|---|---|
+| `gate-venue-native-2026-12-02.txt` | The venue diagnosis and fix, plus the probe-assertion fix. Symptom: `e2e-plain` **48 passed, 1 failed** (the `ridswitch.spec.ts` baseline assert), `e2e-drill` **0 of 3**, and `test-anon`/`test-accounts` stopped at the probe test, all at `0113cf7`. Evidence: at `0113cf7` the same client fails the drill **0 of 3** on WSL NAT and passes **3 passed** on native loopback (venue the only variable), and the `571e98e` worktree also fails **0 of 3** on WSL; plus the NAT-pin attribution from the A/B. Fix: `scripts/gate.ps1` points `e2e-plain`/`e2e-drill` at `-NativeServer`, adds a `build-native` step (`scripts/build-native-zoomd.ps1`), and reports the venue in the receipt; `probe.rs` compares against the seeded length. Full `-Full` re-run: **verdict PASS**, every step rc=0, `test-anon`/`test-accounts` **714 passed** each, `e2e-plain` **49 passed**, `e2e-drill` **3 passed**, skip classes unchanged. |
