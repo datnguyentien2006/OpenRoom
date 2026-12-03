@@ -276,6 +276,12 @@ pub struct WgcScreen {
     /// display's own size.
     target: Option<(u32, u32)>,
     open: bool,
+    /// Measurement only: the last frame's GPU copy+map cost and CPU
+    /// conversion cost, so the stage bench can report them apart. Four clock
+    /// reads per frame (two `Instant::now()` plus two `elapsed()`) — negligible
+    /// against the copy and the convert; the capture path never reads them.
+    last_copy: Duration,
+    last_convert: Duration,
     /// Declared last so it drops last: the WinRT objects are released before
     /// the apartment they were created in is torn down.
     _com: ComApartment,
@@ -366,6 +372,8 @@ impl WgcScreen {
             height: size.Height as u32,
             target: None,
             open: true,
+            last_copy: Duration::ZERO,
+            last_convert: Duration::ZERO,
             _com: com,
         })
     }
@@ -457,6 +465,7 @@ impl WgcScreen {
         let staging = self.staging_texture(width, height, desc.Format)?;
         let dst: &ID3D11Resource = &staging;
         let src: &ID3D11Resource = &texture;
+        let copy_started = std::time::Instant::now();
         unsafe {
             self.context.CopyResource(dst, src);
         }
@@ -470,6 +479,8 @@ impl WgcScreen {
             self.context
                 .Map(dst, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
         }?;
+        self.last_copy = copy_started.elapsed();
+        let convert_started = std::time::Instant::now();
         let len = (mapped.RowPitch as usize).saturating_mul(height as usize);
         // SAFETY: Map filled pData with the staging texture's own bytes and
         // RowPitch with its row stride; the converter copies out of the slice
@@ -500,6 +511,7 @@ impl WgcScreen {
                 None => bgra_to_i420(bytes, width, height, mapped.RowPitch),
             }
         };
+        self.last_convert = convert_started.elapsed();
         unsafe { self.context.Unmap(dst, 0) };
 
         // Keep dimensions() truthful if the monitor's frame is not the size the
@@ -508,6 +520,14 @@ impl WgcScreen {
         self.height = height;
 
         converted.ok_or_else(|| fail("the captured frame could not be converted to I420"))
+    }
+}
+
+impl WgcScreen {
+    /// The last frame's (GPU copy + map, CPU conversion) cost. Measurement
+    /// only: the stage bench reports the two stages apart with it.
+    pub fn last_stage_costs(&self) -> (Duration, Duration) {
+        (self.last_copy, self.last_convert)
     }
 }
 

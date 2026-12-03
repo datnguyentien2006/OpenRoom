@@ -2233,7 +2233,30 @@ impl Sfu {
         // route's keyframe gate (so this is a delivered share, not an authorized
         // publisher that never started sending). Computed before the mutable
         // pass because reading `screen_allowed` inside it would borrow `self`.
-        let showing_screen: Vec<bool> = self
+        //
+        // The presenter's own subscriber session has no route to its own screen
+        // — a publisher is never one of its own `publishers` — so the route
+        // test cannot see it. It decodes the same remote cameras as a viewer and
+        // additionally runs the 1080p encode (it has no screen of its own to
+        // decode), so a promoted camera beside its own share costs it more than
+        // it costs a viewer. It has to be recognized by label: the label whose
+        // pub session has put screen RTP on the wire and is still authorized.
+        // Without this the one client that is also encoding the share kept
+        // decoding every remote camera at the high layer, which is exactly the
+        // compact the rule exists to prevent.
+        let delivering: HashSet<&str> = self
+            .clients
+            .iter()
+            .filter(|c| {
+                c.role == Role::Pub
+                    && c.pub_screen_frames > 0
+                    && self.screen_allowed.contains(&c.label)
+            })
+            .map(|c| c.label.as_str())
+            .collect();
+        // The route test alone: the subscriber has the presenter's screen on
+        // its own wire, so its plan and its reserved bits carry it.
+        let receiving_screen: Vec<bool> = self
             .clients
             .iter()
             .map(|c| {
@@ -2243,6 +2266,17 @@ impl Sfu {
                             && !r.screen_waiting_kf
                             && self.screen_allowed.contains(&r.pub_label)
                     })
+            })
+            .collect();
+        // What is on the Stage, and so what reprices the cameras: a subscriber
+        // receiving the share, or the presenter's own session delivering it
+        // (which has no screen route of its own to test).
+        let showing_screen: Vec<bool> = self
+            .clients
+            .iter()
+            .zip(receiving_screen.iter())
+            .map(|(c, &receiving)| {
+                receiving || (c.role == Role::Sub && delivering.contains(c.label.as_str()))
             })
             .collect();
 
@@ -2278,7 +2312,7 @@ impl Sfu {
             } else {
                 top_h.min(k)
             };
-            let screen = if showing_screen[si] {
+            let screen = if receiving_screen[si] {
                 self.cfg.screen_bps
             } else {
                 0
@@ -3589,6 +3623,110 @@ mod tests {
             sub.budget_bps,
             2 * cfg.high_bps + 2 * cfg.audio_bps,
             "a stopped share was still counted in the budget"
+        );
+    }
+
+    /// The presenter's own subscriber session is held low too. A publisher is
+    /// never one of its own `publishers`, so it has no route carrying the
+    /// screen m-line and the route test above cannot see it. It runs the 1080p
+    /// encode as well as the decode, so a promoted camera beside its own share
+    /// costs it more than it costs a viewer.
+    #[test]
+    fn the_presenters_own_subscriber_session_holds_the_cameras_low() {
+        let mut sfu = new_sfu();
+        // p1 shares: one camera and one screen m-line.
+        sfu.accept_offer_kinds(
+            offer(2, 1, Direction::SendRecv),
+            Role::Pub,
+            "p1".to_string(),
+            Vec::new(),
+            &[VideoKind::Camera, VideoKind::Screen],
+        )
+        .expect("presenter accepted");
+        accept_pub(&mut sfu, "p2");
+
+        // The same participant's subscriber session, asking for the other
+        // participant only -- its own label is never in its publisher list.
+        sfu.accept_offer_kinds(
+            offer(2, 1, Direction::RecvOnly),
+            Role::Sub,
+            "p1".to_string(),
+            vec!["p2".to_string()],
+            &[VideoKind::Camera, VideoKind::Screen],
+        )
+        .expect("the presenter's subscriber accepted");
+        sfu.refresh_pub_ids();
+
+        let mark_live = |sfu: &mut Sfu, at: Instant| {
+            for c in sfu.clients.iter_mut().filter(|c| c.role == Role::Pub) {
+                if c.pub_camera.is_none() {
+                    c.pub_camera = Some(Mid::from("v0"));
+                }
+                c.pub_rid_last.insert(Layer::Low.rid(), at);
+                c.pub_rid_last.insert(Layer::High.rid(), at);
+            }
+        };
+        let layer = |sfu: &Sfu| {
+            sfu.clients
+                .iter()
+                .find(|c| c.label == "p1" && c.role == Role::Sub)
+                .expect("presenter's subscriber")
+                .routes[0]
+                .layer
+        };
+
+        // Authorized, but its pub half has not put a screen frame on the wire
+        // yet: no share is being delivered, so the cameras rank as usual.
+        let t0 = Instant::now() + Duration::from_millis(10);
+        mark_live(&mut sfu, t0);
+        sfu.set_screen_allowed("p1", true);
+        sfu.apply_policy(t0);
+        assert_eq!(
+            layer(&sfu),
+            Layer::High,
+            "a share that has sent no screen frame demoted the presenter's cameras"
+        );
+
+        // The first screen frame arrives on p1's pub session. Its subscriber
+        // half must now hold the remote camera low (it has no screen route, so
+        // the share is not added to its budget).
+        {
+            let p1 = sfu
+                .clients
+                .iter_mut()
+                .find(|c| c.label == "p1" && c.role == Role::Pub)
+                .expect("presenter");
+            p1.pub_screen_frames = 1;
+        }
+        let t1 = t0 + Duration::from_secs(6);
+        mark_live(&mut sfu, t1);
+        sfu.apply_policy(t1);
+        assert_eq!(
+            layer(&sfu),
+            Layer::Low,
+            "the presenter decoded a remote camera beside its own share"
+        );
+        let cfg = Config::default();
+        let sub = sfu
+            .clients
+            .iter()
+            .find(|c| c.label == "p1" && c.role == Role::Sub)
+            .expect("presenter's subscriber");
+        assert_eq!(
+            sub.budget_bps,
+            cfg.low_bps + cfg.audio_bps,
+            "the presenter's own session reserved screen bits it has no route for"
+        );
+
+        // The share stops: the presenter's cameras rank normally again.
+        sfu.set_screen_allowed("p1", false);
+        let t2 = t1 + Duration::from_secs(6);
+        mark_live(&mut sfu, t2);
+        sfu.apply_policy(t2);
+        assert_eq!(
+            layer(&sfu),
+            Layer::High,
+            "the presenter's cameras stayed low after its share ended"
         );
     }
 }
