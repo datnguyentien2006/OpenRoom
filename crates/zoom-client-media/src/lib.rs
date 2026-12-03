@@ -174,6 +174,7 @@ pub mod simulcast;
 pub mod synthetic;
 pub mod synthetic_send;
 mod trace;
+pub mod window_list;
 
 /// Frames per second, as a whole number. The product's targets are 15 and 30;
 /// nothing here needs a rational rate, and an integer keeps the frame clock

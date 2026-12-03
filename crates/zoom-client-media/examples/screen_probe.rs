@@ -1,17 +1,24 @@
-//! Pull frames from the primary display through Windows Graphics Capture.
+//! Pull frames from a display or a window through Windows Graphics Capture.
 //!
 //! This is the device proof for the WGC backend, the screen twin of
 //! examples/camera_probe.rs:
 //!
 //!     cargo run -p zoom-client-media --features screen-wgc --example screen_probe
+//!     cargo run -p zoom-client-media --features screen-wgc --example screen_probe -- --list
+//!     cargo run -p zoom-client-media --features screen-wgc --example screen_probe -- --window 0x1A2B [frames] [dump.pgm]
 //!
-//! One optional argument, frames (default 60), paced at 30 fps; a second
-//! optional argument writes the last frame's luma plane as a binary PGM for an
-//! eye check. It prints the monitor size at open, how many pulls returned a
-//! frame, and the luma distribution across them - a frozen or protected desktop
-//! shows as a flat range or a single value, which is exactly the failure a
-//! compile cannot catch. It needs an interactive desktop; in a service session
-//! WGC delivers nothing and the probe exits non-zero.
+//! `--list` prints the same rows the share picker offers - the index, the
+//! `CaptureTarget` a share would open, and the label - and exits without
+//! capturing, which is how a window row's handle is discovered on a real
+//! desktop. `--window` captures that window instead of the primary display.
+//!
+//! Otherwise the first argument is a frame count (default 60), paced at 30 fps,
+//! and the second writes the last frame's luma plane as a binary PGM for an eye
+//! check. It prints the target's size at open, how many pulls returned a frame,
+//! and the luma distribution across them - a frozen or protected desktop shows
+//! as a flat range or a single value, which is exactly the failure a compile
+//! cannot catch. It needs an interactive desktop; in a service session WGC
+//! delivers nothing and the probe exits non-zero.
 
 #[cfg(all(target_os = "windows", feature = "screen-wgc"))]
 mod real {
@@ -19,24 +26,68 @@ mod real {
     use std::time::Duration;
 
     use zoom_client_media::capture::Capture;
+    use zoom_client_media::screen_source::{CaptureTarget, ScreenSource};
     use zoom_client_media::screen_wgc::WgcScreen;
 
-    pub fn run() {
-        let frames: u32 = std::env::args()
-            .nth(1)
-            .and_then(|a| a.parse().ok())
-            .unwrap_or(60);
-        let dump = std::env::args().nth(2);
+    /// A handle as the picker prints it (`0x…`) or as a plain decimal.
+    fn parse_handle(raw: &str) -> Option<u64> {
+        match raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")) {
+            Some(hex) => u64::from_str_radix(hex, 16).ok(),
+            None => raw.parse().ok(),
+        }
+    }
 
-        let mut screen = match WgcScreen::open_primary() {
+    pub fn run() {
+        let mut argv: Vec<String> = std::env::args().skip(1).collect();
+
+        // `--list` answers "what can I share" with no capture at all: the
+        // enumeration is the backend's own, so the rows are the picker's rows.
+        if argv.iter().any(|arg| arg == "--list") {
+            let rows = ScreenSource::targets();
+            println!("{} shareable target(s)", rows.len());
+            for (index, (target, label)) in rows.iter().enumerate() {
+                println!("{index:>2}  {target:<20}  {label:?}");
+            }
+            return;
+        }
+
+        // `--window <hwnd>` selects a window; the remaining arguments keep
+        // their meaning, so a window probe takes the same frame count and dump
+        // path as a display probe.
+        let mut target = CaptureTarget::Primary;
+        if let Some(pos) = argv.iter().position(|arg| arg == "--window") {
+            let raw = match argv.get(pos + 1) {
+                Some(raw) => raw.clone(),
+                None => {
+                    eprintln!("screen_probe: --window needs an HWND (decimal or 0x-prefixed)");
+                    std::process::exit(2);
+                }
+            };
+            match parse_handle(&raw) {
+                Some(handle) => target = CaptureTarget::Window(handle),
+                None => {
+                    eprintln!(
+                        "screen_probe: --window needs an HWND (decimal or 0x-prefixed), got {raw:?}"
+                    );
+                    std::process::exit(2);
+                }
+            }
+            let end = (pos + 1).min(argv.len() - 1);
+            argv.drain(pos..=end);
+        }
+
+        let frames: u32 = argv.first().and_then(|a| a.parse().ok()).unwrap_or(60);
+        let dump = argv.get(1).cloned();
+
+        let mut screen = match WgcScreen::open_target(target) {
             Ok(screen) => screen,
             Err(e) => {
-                eprintln!("screen_probe: could not open the primary display: {e}");
+                eprintln!("screen_probe: could not open {target}: {e}");
                 std::process::exit(1);
             }
         };
         let (w, h) = screen.dimensions();
-        println!("capturing the primary display at {w}x{h}");
+        println!("capturing {target} at {w}x{h}");
 
         let interval = Duration::from_millis(33);
         let mut got = 0u32;
@@ -81,7 +132,10 @@ mod real {
             }
         }
         if got == 0 {
-            eprintln!("warning: no frame was delivered - WGC needs an interactive desktop");
+            eprintln!(
+                "warning: no frame was delivered - WGC needs an interactive desktop, \
+                 and a minimized window delivers none"
+            );
             std::process::exit(1);
         }
     }

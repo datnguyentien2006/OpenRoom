@@ -825,6 +825,7 @@ fn the_share_control_starts_a_share_and_the_running_share_offers_to_stop() {
         claiming: false,
         control: true,
         error: None,
+        target_closed: false,
     });
     {
         let mut ui = simulator(app::view(&app));
@@ -849,6 +850,7 @@ fn the_share_control_starts_a_share_and_the_running_share_offers_to_stop() {
         claiming: false,
         control: true,
         error: None,
+        target_closed: false,
     });
     let mut ui = simulator(app::view(&app));
     assert!(
@@ -879,6 +881,7 @@ fn a_claim_in_flight_disables_the_share_control_and_refuses_a_second_press() {
         claiming: true,
         control: true,
         error: None,
+        target_closed: false,
     });
     let mut ui = simulator(app::view(&app));
     assert!(
@@ -911,6 +914,7 @@ fn a_publishing_meeting_with_no_screen_source_draws_a_disabled_control_that_says
         claiming: false,
         control: false,
         error: None,
+        target_closed: false,
     });
     let mut ui = simulator(app::view(&app));
     assert!(
@@ -946,6 +950,7 @@ fn a_share_failure_shows_one_dismissible_line_and_clears() {
         claiming: false,
         control: true,
         error: Some(REASON.to_string()),
+        target_closed: false,
     });
     {
         let mut ui = simulator(app::view(&app));
@@ -993,6 +998,7 @@ fn a_multi_line_share_reason_is_folded_to_one_line() {
         claiming: false,
         control: true,
         error: Some("first line\nsecond line".to_string()),
+        target_closed: false,
     });
     let mut ui = simulator(app::view(&app));
     let folded = i18n::fill(
@@ -1034,6 +1040,7 @@ fn a_remote_presenter_this_client_cannot_see_is_named_on_the_dock() {
         claiming: false,
         control: true,
         error: None,
+        target_closed: false,
     });
     {
         let mut ui = simulator(app::view(&app));
@@ -1131,7 +1138,6 @@ fn an_interactive_join_draws_the_share_control_even_when_the_camera_is_lost() {
 fn the_dock_stays_in_bounds_with_no_overlapping_controls_at_the_shipped_window_size() {
     use crate::media::{AecChoice, CameraReply, MicReply, ScreenReply};
     use zoom_client_media::camera_supervisor::{CameraState, Counters};
-    use zoom_client_media::screen_source::{CaptureTarget, TargetLabel};
 
     // The widest the dock gets: a name, a share failure line, the echo warning,
     // and all four controls, at the window the app actually opens (980x640,
@@ -1160,28 +1166,11 @@ fn the_dock_stays_in_bounds_with_no_overlapping_controls_at_the_shipped_window_s
         claiming: false,
         control: true,
         error: Some("the display is busy".to_string()),
+        target_closed: false,
     });
-    // The picker is part of the widest dock, with the longest labels a host can
-    // produce. Leaving it out would test a dock nobody sees.
-    app.share_targets = vec![
-        (
-            CaptureTarget::Primary,
-            TargetLabel::Monitor {
-                number: 1,
-                size: Some((3840, 2160)),
-                primary: true,
-            },
-        ),
-        (
-            CaptureTarget::Monitor(1),
-            TargetLabel::Monitor {
-                number: 2,
-                size: Some((2560, 1440)),
-                primary: false,
-            },
-        ),
-    ];
-
+    // The picker is no longer part of the dock (it is an overlay), so the dock's
+    // own width is what this measures: a name, a share failure line, the echo
+    // warning, and the four controls.
     let mut ui = iced_test::Simulator::with_size(
         iced_test::core::Settings::default(),
         (980.0_f32, 640.0_f32),
@@ -1199,7 +1188,7 @@ fn the_dock_stays_in_bounds_with_no_overlapping_controls_at_the_shipped_window_s
         "the dock is not within the 980x640 window: {dock:?}"
     );
     let mut rects = Vec::new();
-    for id in ["mic", "cam", "share-target", "share", "leave"] {
+    for id in ["mic", "cam", "share", "leave"] {
         let r = ui
             .find(crate::screens::meeting::dock_control_id(id))
             .unwrap_or_else(|_| panic!("the {id} control is not on screen"))
@@ -1227,21 +1216,21 @@ fn the_dock_stays_in_bounds_with_no_overlapping_controls_at_the_shipped_window_s
 }
 
 #[test]
-fn the_display_picker_is_drawn_only_while_a_share_can_start() {
+fn the_share_button_always_opens_the_picker() {
     use crate::media::ScreenReply;
     use zoom_client_media::screen_source::{CaptureTarget, TargetLabel};
 
+    // A 1-monitor meeting: Share must still open the picker, never auto-start
+    // the only display. The control keeps emitting ToggleShare; the model turns
+    // that into "open the picker".
     let mut app = app::test_model(Screen::Meeting);
-    app.meeting = Some(Meeting {
-        grid: Grid::new(30),
-        fps: 30,
-        name: "An".into(),
-        live: None,
-        mic: None,
-        camera: None,
-        stats: None,
-        aec: Default::default(),
-        render: Default::default(),
+    app.meeting = Some(plain_meeting());
+    app.screen_share = Some(ScreenReply {
+        sharing: false,
+        claiming: false,
+        control: true,
+        error: None,
+        target_closed: false,
     });
     app.share_targets = vec![(
         CaptureTarget::Primary,
@@ -1251,43 +1240,239 @@ fn the_display_picker_is_drawn_only_while_a_share_can_start() {
             primary: true,
         },
     )];
+    {
+        let mut ui = simulator(app::view(&app));
+        ui.click(crate::screens::meeting::dock_control_id("share"))
+            .expect("the share control was not clickable");
+        let messages: Vec<app::Message> = ui.into_messages().collect();
+        assert!(
+            matches!(messages.as_slice(), [app::Message::ToggleShare]),
+            "the share control must emit ToggleShare: {messages:?}"
+        );
+    }
 
-    // Idle: the picker is offered beside Share, so a person can choose before
-    // pressing it.
+    // With the picker open (the state ToggleShare produces), the panel is on
+    // screen with both sections and the monitor row, all inside the window.
+    app.share_picker_open = true;
+    let mut ui = iced_test::Simulator::with_size(
+        iced_test::core::Settings::default(),
+        (980.0_f32, 640.0_f32),
+        app::view(&app),
+    );
+    let window = iced::Rectangle {
+        x: 0.0,
+        y: 0.0,
+        width: 980.0,
+        height: 640.0,
+    };
+    let panel = ui
+        .find(crate::screens::meeting::share_picker_id())
+        .expect("the picker panel is not on screen")
+        .bounds();
+    assert!(
+        panel.is_within(&window),
+        "the picker panel is outside the 980x640 window: {panel:?}"
+    );
+    for text in [
+        i18n::t(Lang::Vi, K::RoomSharePickerTitle),
+        i18n::t(Lang::Vi, K::RoomSharePickerScreens),
+        i18n::t(Lang::Vi, K::RoomSharePickerWindows),
+        i18n::t(Lang::Vi, K::RoomSharePickerRefresh),
+        i18n::t(Lang::Vi, K::RoomSharePickerCancel),
+    ] {
+        let found = ui
+            .find(text)
+            .unwrap_or_else(|_| panic!("the picker did not draw {text:?}"))
+            .bounds();
+        assert!(
+            found.is_within(&window),
+            "{text:?} is outside the 980x640 window: {found:?}"
+        );
+    }
+    let row = ui
+        .find(crate::screens::meeting::share_picker_row_id(0))
+        .expect("the picker drew no monitor row")
+        .bounds();
+    assert!(
+        row.is_within(&window),
+        "the monitor row is outside the 980x640 window: {row:?}"
+    );
+}
+
+#[test]
+fn the_picker_lists_screens_and_windows_and_starts_the_chosen_window() {
+    use crate::media::ScreenReply;
+    use zoom_client_media::screen_source::{CaptureTarget, TargetLabel};
+
+    let window_target = CaptureTarget::Window(0x1234);
+    let window_title = "ZoomShareTarget";
+    let mut app = app::test_model(Screen::Meeting);
+    app.meeting = Some(plain_meeting());
     app.screen_share = Some(ScreenReply {
         sharing: false,
         claiming: false,
         control: true,
         error: None,
+        target_closed: false,
     });
-    // The simulator borrows the app for as long as it lives, so each state is
-    // rendered in its own scope before the model is changed again.
+    app.share_targets = vec![
+        (
+            CaptureTarget::Primary,
+            TargetLabel::Monitor {
+                number: 1,
+                size: Some((1920, 1080)),
+                primary: true,
+            },
+        ),
+        (
+            window_target,
+            TargetLabel::Window {
+                title: window_title.to_string(),
+            },
+        ),
+    ];
+    app.share_picker_open = true;
+
+    let window = iced::Rectangle {
+        x: 0.0,
+        y: 0.0,
+        width: 980.0,
+        height: 640.0,
+    };
+
+    // The window's title is on screen, inside the window, and clicking its row
+    // starts exactly that window.
     {
-        let mut ui = simulator(app::view(&app));
+        let mut ui = iced_test::Simulator::with_size(
+            iced_test::core::Settings::default(),
+            (980.0_f32, 640.0_f32),
+            app::view(&app),
+        );
+        let title = ui
+            .find(window_title)
+            .expect("the picker did not list the window title")
+            .bounds();
         assert!(
-            ui.find(crate::screens::meeting::dock_control_id("share-target"))
-                .is_ok(),
-            "an idle meeting with a screen source must offer the display picker"
+            title.is_within(&window),
+            "the window title is outside the 980x640 window: {title:?}"
+        );
+        // Row 1 is the window (row 0 is the monitor), by its index in `targets`.
+        ui.click(crate::screens::meeting::share_picker_row_id(1))
+            .expect("the window row was not clickable");
+        let messages: Vec<app::Message> = ui.into_messages().collect();
+        assert!(
+            matches!(
+                messages.as_slice(),
+                [app::Message::StartShare(target)] if *target == window_target
+            ),
+            "the window row must emit StartShare(window): {messages:?}"
         );
     }
 
-    // Sharing or claiming: a target chosen now could not open until the next
-    // start, so the picker is not drawn rather than lying about what the next
-    // click would capture.
-    for (sharing, claiming) in [(true, false), (false, true)] {
-        app.screen_share = Some(ScreenReply {
-            sharing,
-            claiming,
-            control: true,
-            error: None,
-        });
-        let mut ui = simulator(app::view(&app));
+    // Cancel closes the picker without starting anything.
+    {
+        let mut ui = iced_test::Simulator::with_size(
+            iced_test::core::Settings::default(),
+            (980.0_f32, 640.0_f32),
+            app::view(&app),
+        );
+        ui.click(crate::screens::meeting::share_picker_cancel_id())
+            .expect("the picker's Cancel was not clickable");
+        let messages: Vec<app::Message> = ui.into_messages().collect();
         assert!(
-            ui.find(crate::screens::meeting::dock_control_id("share-target"))
-                .is_err(),
-            "a share in flight (sharing {sharing}, claiming {claiming}) must not offer a picker"
+            matches!(messages.as_slice(), [app::Message::CloseSharePicker]),
+            "Cancel must emit CloseSharePicker: {messages:?}"
         );
     }
+
+    // Refresh re-enumerates the targets.
+    {
+        let mut ui = iced_test::Simulator::with_size(
+            iced_test::core::Settings::default(),
+            (980.0_f32, 640.0_f32),
+            app::view(&app),
+        );
+        ui.click(crate::screens::meeting::share_picker_refresh_id())
+            .expect("the picker's Refresh was not clickable");
+        let messages: Vec<app::Message> = ui.into_messages().collect();
+        assert!(
+            matches!(messages.as_slice(), [app::Message::RefreshShareTargets]),
+            "Refresh must emit RefreshShareTargets: {messages:?}"
+        );
+    }
+}
+
+#[test]
+fn a_closed_window_share_returns_to_the_gallery_with_one_notice() {
+    use crate::media::ScreenReply;
+
+    // A live local share with its own preview: the fixture really is on the
+    // Stage, so "back to the gallery" is a transition rather than a state that
+    // holds for any screen reply.
+    let mut app = app::test_model(Screen::Meeting);
+    app.meeting = Some(local_share_meeting());
+    app.capture_excluded = true;
+    app.screen_share = Some(ScreenReply {
+        sharing: true,
+        claiming: false,
+        control: true,
+        error: None,
+        target_closed: false,
+    });
+    assert!(
+        app.meeting
+            .as_ref()
+            .is_some_and(|meeting| meeting.is_presenting()),
+        "the fixture must be on the Stage before the window closes"
+    );
+
+    // What the runtime does with `ScreenEnd::TargetClosed`: the capture
+    // thread's preview is cleared, the share is no longer live, and the flag
+    // says why. `is_presenting` is the fact `meeting::stage` reads to choose
+    // the grid over the Stage, so this is the gallery return.
+    if let Some(live) = app
+        .meeting
+        .as_ref()
+        .and_then(|meeting| meeting.live.as_ref())
+    {
+        let mut slot = live.preview.lock().expect("the preview slot");
+        *slot = None;
+    }
+    app.screen_share = Some(ScreenReply {
+        sharing: false,
+        claiming: false,
+        control: true,
+        error: None,
+        target_closed: true,
+    });
+
+    let mut ui = simulator(app::view(&app));
+    // `Simulator` has no count selectors in this version, so the exactly-once
+    // claim is made as presence plus the absence of the sharing sentence the
+    // closed share must have replaced.
+    let notice = i18n::t(Lang::Vi, K::RoomShareWindowClosed);
+    let found = ui
+        .find(notice)
+        .expect("a closed window share was not named on the dock")
+        .bounds();
+    assert!(
+        ui.find(i18n::t(Lang::Vi, K::RoomShareSharing)).is_err(),
+        "a closed window share still claimed to be sharing"
+    );
+    assert!(
+        app.meeting
+            .as_ref()
+            .is_some_and(|meeting| !meeting.is_presenting()),
+        "a closed window share did not return to the gallery"
+    );
+    let dock = ui
+        .find(crate::screens::meeting::dock_id())
+        .expect("the dock is not on screen")
+        .bounds();
+    assert!(
+        found.is_within(&dock),
+        "the closed-window notice is outside the dock: {found:?} dock {dock:?}"
+    );
 }
 
 /// A local share's own preview is what a share this client runs puts on the
@@ -1304,6 +1489,7 @@ fn a_local_share_is_drawn_only_when_the_window_is_excluded() {
         claiming: false,
         control: true,
         error: None,
+        target_closed: false,
     });
 
     // Not excluded: the preview is withheld, and the Stage says why.

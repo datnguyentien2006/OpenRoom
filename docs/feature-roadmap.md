@@ -145,21 +145,26 @@ fit), and its Windows display-capture backend
 (`screen_wgc.rs`, feature `screen-wgc`, WGC over D3D11) opened this host's
 primary display on 2026-12-02. The desktop **now starts a share too**: it has a
 screen source when `ZR_SCREEN` names one and, unset, opens the real display on
-a build with the `screen-wgc` feature; a dock picker chooses which attached
-monitor is captured, it offers a `Screen`-tagged m-line, claims the room's
-presenter slot, opens the display on its own capture thread and encodes it with
-the screen profile, and the presenter's own frame draws on the Stage (a client
-cannot subscribe to itself). The capture loop is paced to an absolute deadline,
-so it holds the 24 fps screen tier, and stamps each access unit with the wall
-clock read when its picture arrived. The state machine, offer shape, encoder
-thread, picker, local preview and pacing are unit-tested, and the start path has
-been run end to end against a live server with the synthetic source
+a build with the `screen-wgc` feature; pressing Share always opens a dock picker
+listing the shareable targets - every attached monitor and every capturable
+top-level window on a Windows capture build, the whole screen elsewhere - with
+Refresh and Cancel, and the chosen one is captured; it offers a `Screen`-tagged
+m-line, claims the room's presenter slot, opens that monitor or window on its own
+capture thread and encodes it with the screen profile, and the presenter's own
+frame draws on the Stage (a client cannot subscribe to itself). A window share
+whose window closes ends as its own notice, not a failure. The capture loop is
+paced to an absolute deadline, so it holds the 24 fps screen tier, and stamps
+each access unit with the wall clock read when its picture arrived. The
+always-open picker (screens and windows) and the closed-window end landed
+2026-12-03. The state machine, offer shape, encoder thread, picker (screens and
+windows), local preview and pacing are unit-tested, and the start path has been run end to end against a
+live server with the synthetic source
 ([receipt](perf/raw/screen-live-2026-12-02.txt)); the picker, self-preview and
 pacing postdate that run and are unit-tested only.
-**Remaining:** a live run from a real display (WGC through the wire, Windows and
-Wayland), the Wayland
-PipeWire portal, and the by-eye sharpness check on a real desktop (the codec
-bar is measured on synthetic text, SH9). See
+**Remaining:** a live run from a real display (WGC through the wire, a monitor and
+a top-level window, on Windows and Wayland), the Wayland PipeWire portal, and the
+by-eye sharpness check on a real desktop (the codec bar is measured on synthetic
+text, SH9). See
 [`status-ledger.md`](status-ledger.md#screen-share--the-media-plane-and-the-two-client-halves-2026-11-28).
 
 ### Track 3 — Advanced meeting features

@@ -20,8 +20,17 @@
 //!
 //! [display_targets] enumerates the attached monitors with
 //! `EnumDisplayMonitors`, labels each with its size and primary flag, and
-//! orders the primary first; [WgcScreen::open_target] addresses a row by that
-//! same index, so the display a picker shows is the one a share opens.
+//! orders the primary first; [window_targets] enumerates the top-level
+//! application windows with `EnumWindows` and keeps the shareable ones
+//! ([`crate::window_list::is_shareable_window`]); [share_targets] is the two
+//! lists a picker shows. [WgcScreen::open_target] addresses each row by its own
+//! handle (`CreateForMonitor` for a display, `CreateForWindow` for a window), so
+//! the row a picker shows is the target a share opens.
+//!
+//! A window share carries no hall of mirrors: WGC reads that window's own
+//! surface, so the sharing client's Stage is never inside the picture. The
+//! monitor route keeps its `WDA_EXCLUDEFROMCAPTURE` exclusion (the desktop's
+//! `affinity.rs`) for exactly that reason.
 //!
 //! Free-threaded matters: the pool is pulled from the media thread, not from a
 //! dispatcher thread, and WGC delivers into it from its own. Each frame is
@@ -30,16 +39,15 @@
 //!
 //! # What is not here
 //!
-//! - Window capture. IGraphicsCaptureItemInterop offers CreateForWindow as
-//!   well as CreateForMonitor, and the item already carries its size, but no
-//!   window path is built: the dock and this backend offer monitors only.
-//! - Resolution changes mid-share. WGC signals them through the pool's Recreate
-//!   event. Until that is handled, a monitor whose mode changes needs the
-//!   source reopened; the frame's own size is read per pull, so a changed frame
-//!   is converted at its real size instead of being mis-strided.
 //! - The capture border. WGC draws it by default (SetIsBorderRequired is the
 //!   API that removes it, Windows 11 22H2+), and it captures the cursor by
 //!   default, which is what a shared screen wants.
+//!
+//! Size changes mid-share are handled, not left to a reopen: a frame whose
+//! `ContentSize` differs from the pool's is dropped, the pool is `Recreate`d at
+//! the new size, and the next frame is converted there. A window's `Closed`
+//! event flips an atomic that `is_open` folds in, so a window the user closes
+//! ends the share on the capture thread's next pull instead of hanging.
 //!
 //! # Verification
 //!
@@ -49,14 +57,17 @@
 //! and pulled real 1920x1080 frames through the code below; its recorded output
 //! is the device proof (docs/perf/raw/screen-wgc-2026-12-02.txt).
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use windows::Foundation::TypedEventHandler;
 use windows::Graphics::Capture::{
     Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
 };
 use windows::Graphics::DirectX::Direct3D11::{IDirect3DDevice, IDirect3DSurface};
 use windows::Graphics::DirectX::DirectXPixelFormat;
-use windows::Win32::Foundation::{HMODULE, LPARAM, POINT, RECT, TRUE};
+use windows::Win32::Foundation::{HMODULE, HWND, LPARAM, POINT, RECT, TRUE};
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_11_0,
 };
@@ -64,6 +75,9 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ,
     D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
     D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Resource, ID3D11Texture2D,
+};
+use windows::Win32::Graphics::Dwm::{
+    DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
@@ -79,12 +93,18 @@ use windows::Win32::System::WinRT::Direct3D11::{
 };
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 use windows::Win32::System::WinRT::RoGetActivationFactory;
-use windows::core::{BOOL, HRESULT, HSTRING, Interface, Result as WinResult};
+use windows::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, GW_OWNER, GWL_EXSTYLE, GetWindow, GetWindowLongPtrW, GetWindowRect,
+    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+    WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+};
+use windows::core::{BOOL, HRESULT, HSTRING, IInspectable, Interface, Result as WinResult};
 
 use crate::capture::Capture;
 use crate::frame::YuvFrame;
 use crate::screen::{bgra_to_i420, bgra_to_i420_fit};
 use crate::screen_source::{CaptureTarget, TargetLabel};
+use crate::window_list::{TITLE_MAX, WindowFacts, clean_title, is_shareable_window};
 
 /// A named failure for the cases the API reports as a bare E_FAIL.
 fn fail(message: &str) -> windows::core::Error {
@@ -117,6 +137,143 @@ pub fn display_targets() -> Vec<(CaptureTarget, TargetLabel)> {
             (target, monitor_label(index, monitor))
         })
         .collect()
+}
+
+/// The shareable top-level application windows, as picker rows.
+///
+/// `EnumWindows` visits windows in Z-order (the most recently used first), and
+/// each handle is filtered by [`is_shareable_window`] from its own Win32 facts:
+/// hidden, minimized, zero-area, DWM-cloaked, tool, owned, untitled and
+/// this-client's-own windows are all excluded. The row's handle is the same
+/// `HWND` [`WgcScreen::open_target`] resolves through `CreateForWindow`, so the
+/// window a picker shows is the one a share captures.
+pub fn window_targets() -> Vec<(CaptureTarget, TargetLabel)> {
+    enumerate_windows()
+        .into_iter()
+        .filter_map(window_row)
+        .collect()
+}
+
+/// Every row a share picker shows: the displays first (primary first), then the
+/// shareable windows. The order matters only for the initial selection, which
+/// is [`CaptureTarget::Primary`].
+pub fn share_targets() -> Vec<(CaptureTarget, TargetLabel)> {
+    let mut rows = display_targets();
+    rows.extend(window_targets());
+    rows
+}
+
+/// The handles `EnumWindows` offers, un-filtered and in Z-order.
+fn enumerate_windows() -> Vec<HWND> {
+    /// Collects one window per callback into the `Vec` the caller passed as
+    /// `dwdata`. The OS calls this on the enumerating thread, one window at a
+    /// time, before `EnumWindows` returns.
+    unsafe extern "system" fn collect(window: HWND, data: LPARAM) -> BOOL {
+        // SAFETY: `data` is the address of the live `Vec<HWND>` in
+        // `enumerate_windows`, which outlives the whole enumeration call and is
+        // not touched elsewhere while the OS is calling this.
+        let list = unsafe { &mut *(data.0 as *mut Vec<HWND>) };
+        list.push(window);
+        TRUE
+    }
+
+    let mut windows: Vec<HWND> = Vec::new();
+    let data = LPARAM(&mut windows as *mut Vec<HWND> as isize);
+    // A failing enumeration leaves whatever the OS delivered; an empty list is
+    // handled by the caller.
+    let _ = unsafe { EnumWindows(Some(collect), data) };
+    windows
+}
+
+/// One window's facts, from the Win32 queries `is_shareable_window` decides on.
+/// A query that fails leaves its field at the value that keeps the window out
+/// of the picker: a window this backend cannot measure is not one to share.
+fn window_facts(window: HWND) -> WindowFacts {
+    // The dimensions come from the DWM's extended frame bounds, which is the
+    // rectangle the compositor actually shows (no invisible resize border); a
+    // window whose frame DWM cannot describe falls back to `GetWindowRect`.
+    let (mut width, mut height) = (0i32, 0i32);
+    let mut bounds = RECT::default();
+    let dwm = unsafe {
+        DwmGetWindowAttribute(
+            window,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            (&mut bounds as *mut RECT).cast(),
+            std::mem::size_of::<RECT>() as u32,
+        )
+    };
+    if dwm.is_ok() {
+        width = bounds.right - bounds.left;
+        height = bounds.bottom - bounds.top;
+    } else {
+        let mut rect = RECT::default();
+        if unsafe { GetWindowRect(window, &mut rect) }.is_ok() {
+            width = rect.right - rect.left;
+            height = rect.bottom - rect.top;
+        }
+    }
+
+    let mut cloaked: u32 = 0;
+    let cloaked_ok = unsafe {
+        DwmGetWindowAttribute(
+            window,
+            DWMWA_CLOAKED,
+            (&mut cloaked as *mut u32).cast(),
+            std::mem::size_of::<u32>() as u32,
+        )
+    }
+    .is_ok();
+
+    let ex_style = unsafe { GetWindowLongPtrW(window, GWL_EXSTYLE) as u32 };
+
+    let mut process_id: u32 = 0;
+    unsafe { GetWindowThreadProcessId(window, Some(&mut process_id)) };
+
+    WindowFacts {
+        visible: unsafe { IsWindowVisible(window) }.as_bool(),
+        iconic: unsafe { IsIconic(window) }.as_bool(),
+        width,
+        height,
+        // A failed read is treated as not-cloaked: the other guards still
+        // apply, and a window the DWM cannot describe is rare.
+        cloaked: cloaked_ok && cloaked != 0,
+        tool_window: ex_style & WS_EX_TOOLWINDOW.0 != 0,
+        app_window: ex_style & WS_EX_APPWINDOW.0 != 0,
+        // `GetWindow(hwnd, GW_OWNER)` is an error exactly when there is no
+        // owner: a window with one is an owned popup or dialog.
+        owned: unsafe { GetWindow(window, GW_OWNER) }.is_ok(),
+        title: clean_title(&window_title(window), TITLE_MAX).unwrap_or_default(),
+        process_id,
+        own_process_id: std::process::id(),
+    }
+}
+
+/// A window's own title, or the empty string when it has none.
+fn window_title(window: HWND) -> String {
+    let len = unsafe { GetWindowTextLengthW(window) };
+    if len <= 0 {
+        return String::new();
+    }
+    // One extra unit for the terminating NUL the API writes.
+    let mut buffer = vec![0u16; len as usize + 1];
+    let written = unsafe { GetWindowTextW(window, &mut buffer) };
+    let written = written.max(0) as usize;
+    String::from_utf16_lossy(&buffer[..written.min(buffer.len())])
+}
+
+/// A picker row for `window`, or `None` when [`is_shareable_window`] refuses it.
+fn window_row(window: HWND) -> Option<(CaptureTarget, TargetLabel)> {
+    if window.is_invalid() {
+        return None;
+    }
+    let facts = window_facts(window);
+    if !is_shareable_window(&facts) {
+        return None;
+    }
+    Some((
+        CaptureTarget::Window(window.0 as usize as u64),
+        TargetLabel::Window { title: facts.title },
+    ))
 }
 
 /// `MONITORINFOF_PRIMARY` from WinUser.h, the bit `GetMonitorInfoW` sets on the
@@ -266,6 +423,21 @@ pub struct WgcScreen {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     pool: Direct3D11CaptureFramePool,
+    /// The WinRT device the pool was created with. `Recreate` needs it again
+    /// when a window (or a display whose mode changed) changes size mid-share.
+    winrt_device: IDirect3DDevice,
+    /// The item whose `Closed` event ends the share. Kept so the handler can be
+    /// removed on drop, and so a monitor/window closed mid-share is observable.
+    item: GraphicsCaptureItem,
+    /// The token `GraphicsCaptureItem::Closed` returned, for `RemoveClosed`.
+    closed_token: i64,
+    /// Set from the item's `Closed` event: the window was closed (or the system
+    /// retired the item). `is_open` folds it in, so the capture thread ends the
+    /// share on its next pull instead of waiting forever on a dead item.
+    closed: Arc<AtomicBool>,
+    /// The frame size the pool currently delivers. A frame of another size is
+    /// the signal to `Recreate` the pool before converting.
+    pool_size: (i32, i32),
     session: GraphicsCaptureSession,
     staging: Option<Staging>,
     width: u32,
@@ -296,10 +468,11 @@ impl WgcScreen {
         Self::open_target(CaptureTarget::Primary)
     }
 
-    /// Open the display `target` names: the primary, or the `index`-th monitor
-    /// in [`display_targets`]'s order. An index that no longer maps to an
-    /// attached display is an error, not a silent fall back to the primary: a
-    /// picker that opened a different screen would look like it worked.
+    /// Open the target `target` names: the primary, the `index`-th monitor in
+    /// [`display_targets`]'s order, or a top-level window by its handle
+    /// (`CreateForWindow`). A handle that no longer maps to an attached display
+    /// or a live window is an error, not a silent fall back to the primary: a
+    /// picker that opened a different target would look like it worked.
     pub fn open_target(target: CaptureTarget) -> WinResult<Self> {
         let com = ComApartment::init()?;
 
@@ -322,33 +495,52 @@ impl WgcScreen {
         let inspectable = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi) }?;
         let winrt_device: IDirect3DDevice = inspectable.cast()?;
 
-        let monitor = match target {
-            // The primary monitor is the one containing the desktop origin.
-            CaptureTarget::Primary => unsafe {
-                MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY)
-            },
-            CaptureTarget::Monitor(index) => {
-                // The same ordered list the picker drew, so the index it handed
-                // back names the monitor that opens here.
-                let monitors = ordered_monitors();
-                *monitors
-                    .get(index as usize)
-                    .ok_or_else(|| fail("the chosen display is no longer attached"))?
-            }
-        };
-        if monitor.is_invalid() {
-            return Err(fail("the requested monitor was not found"));
-        }
         let interop: IGraphicsCaptureItemInterop = unsafe {
             RoGetActivationFactory(&HSTRING::from(
                 "Windows.Graphics.Capture.GraphicsCaptureItem",
             ))
         }?;
-        let item: GraphicsCaptureItem = unsafe { interop.CreateForMonitor(monitor) }?;
+        // A monitor opens by handle; a window opens by its own `HWND` through
+        // the same interop factory (`CreateForWindow`). Both produce the same
+        // `GraphicsCaptureItem`, so everything below is one path.
+        let item: GraphicsCaptureItem = match target {
+            // The primary monitor is the one containing the desktop origin.
+            CaptureTarget::Primary => {
+                let monitor =
+                    unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) };
+                if monitor.is_invalid() {
+                    return Err(fail("the requested monitor was not found"));
+                }
+                unsafe { interop.CreateForMonitor(monitor) }?
+            }
+            CaptureTarget::Monitor(index) => {
+                // The same ordered list the picker drew, so the index it handed
+                // back names the monitor that opens here.
+                let monitors = ordered_monitors();
+                let monitor = *monitors
+                    .get(index as usize)
+                    .ok_or_else(|| fail("the chosen display is no longer attached"))?;
+                if monitor.is_invalid() {
+                    return Err(fail("the requested monitor was not found"));
+                }
+                unsafe { interop.CreateForMonitor(monitor) }?
+            }
+            CaptureTarget::Window(handle) => {
+                // The handle is the `HWND` the picker row carried; a window
+                // closed between the picker and this call is refused rather
+                // than silently swapped for another target.
+                let window = HWND(handle as usize as *mut std::ffi::c_void);
+                if window.is_invalid() {
+                    return Err(fail("the chosen window is no longer open"));
+                }
+                unsafe { interop.CreateForWindow(window) }
+                    .map_err(|_| fail("the chosen window is no longer open"))?
+            }
+        };
 
         let size = item.Size()?;
         if size.Width <= 0 || size.Height <= 0 {
-            return Err(fail("the requested monitor reports a non-positive size"));
+            return Err(fail("the requested target reports a non-positive size"));
         }
 
         // Two buffers is the minimum and enough: the pull closes each frame
@@ -360,12 +552,32 @@ impl WgcScreen {
             size,
         )?;
         let session = pool.CreateCaptureSession(&item)?;
+
+        // The item's `Closed` event is the one signal a window share cannot
+        // poll for: a closed window delivers no frame and no error, so without
+        // this the capture thread would sit on a dead item until the user
+        // pressed Stop. The flag is read by `is_open`, which the capture thread
+        // already checks on every empty pull.
+        let closed = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&closed);
+        let handler =
+            TypedEventHandler::<GraphicsCaptureItem, IInspectable>::new(move |_sender, _args| {
+                flag.store(true, Ordering::Release);
+                Ok(())
+            });
+        let closed_token = item.Closed(&handler)?;
+
         session.StartCapture()?;
 
         Ok(Self {
             device,
             context,
             pool,
+            winrt_device,
+            item,
+            closed_token,
+            closed,
+            pool_size: (size.Width, size.Height),
             session,
             staging: None,
             width: size.Width as u32,
@@ -533,7 +745,7 @@ impl WgcScreen {
 
 impl Capture for WgcScreen {
     fn frame(&mut self, _now: Duration) -> Option<YuvFrame> {
-        if !self.open {
+        if !self.is_open() {
             return None;
         }
         // TryGetNextFrame is the non-blocking pull: Err here is "nothing new
@@ -542,6 +754,48 @@ impl Capture for WgcScreen {
             Ok(frame) => frame,
             Err(_) => return None,
         };
+
+        // A window (or a display whose mode changed) can change size mid-share.
+        // The pool was created for the old size, so a frame of another size is
+        // the signal to recreate it before converting rather than reading a
+        // stale buffer. This frame is dropped; the recreated pool delivers the
+        // next one at the new size.
+        let content = frame.ContentSize().ok();
+        let (width, height) = content
+            .map(|size| (size.Width, size.Height))
+            .unwrap_or((0, 0));
+        if width <= 0 || height <= 0 {
+            // A minimized window reports a zero content size. Skip the frame,
+            // closing it so the pool can reuse the buffer, and keep the share
+            // open: restoring the window resumes frames.
+            let _ = frame.Close();
+            return None;
+        }
+        if (width, height) != self.pool_size {
+            let _ = frame.Close();
+            if self
+                .pool
+                .Recreate(
+                    &self.winrt_device,
+                    DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                    2,
+                    windows::Graphics::SizeInt32 {
+                        Width: width,
+                        Height: height,
+                    },
+                )
+                .is_ok()
+            {
+                self.pool_size = (width, height);
+                // Report the new size to a caller that never set an explicit
+                // target, so `dimensions` describes the frames actually
+                // delivered rather than the window's size at open.
+                self.width = width as u32;
+                self.height = height as u32;
+            }
+            return None;
+        }
+
         let converted = self.readback(&frame);
         // Release the frame whether or not the readback worked. WGC will not
         // hand out a buffer it still considers checked out, so a dropped close
@@ -568,14 +822,19 @@ impl Capture for WgcScreen {
     }
 
     fn is_open(&self) -> bool {
-        self.open
+        // A closed item (a window the user closed, or a display the system
+        // retired) ends the share even though the pool has not errored: the
+        // event is the only signal a window share gets.
+        self.open && !self.closed.load(Ordering::Acquire)
     }
 }
 
 impl Drop for WgcScreen {
     fn drop(&mut self) {
-        // End capture before the pool and the device go away. Both are best
-        // effort on the way out; a failure here has no caller to report to.
+        // Detach the closed handler before tearing the item down, then end
+        // capture before the pool and the device go away. All best effort on
+        // the way out; a failure here has no caller to report to.
+        let _ = self.item.RemoveClosed(self.closed_token);
         let _ = self.session.Close();
         let _ = self.pool.Close();
     }

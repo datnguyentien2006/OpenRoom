@@ -15,7 +15,7 @@
 //! with the camera tiles in a strip beneath it — the cameras keep their place, so
 //! a share never hides the people.
 
-use iced::widget::{Stack, button, column, container, pick_list, row, scrollable, shader, text};
+use iced::widget::{Stack, button, column, container, row, scrollable, shader, text};
 use iced::{Alignment, Element, Length, Task};
 
 use zoom_client_media::screen_source::{CaptureTarget, TargetLabel};
@@ -395,7 +395,7 @@ pub fn view<'a>(app: &'a App, tokens: Tokens) -> Element<'a, Message> {
         }
     }
 
-    let body = column![
+    let body: Element<'a, Message> = column![
         head,
         stage(tokens, lang, meeting, false, local),
         dock(
@@ -410,7 +410,23 @@ pub fn view<'a>(app: &'a App, tokens: Tokens) -> Element<'a, Message> {
     ]
     .spacing(size::S4)
     .width(Length::Fill)
-    .height(Length::Fill);
+    .height(Length::Fill)
+    .into();
+
+    // The always-open picker is an overlay over the meeting while a choice is
+    // pending: Share opened it and no share is live or starting. Over the body,
+    // not instead of it, so the room stays visible behind the panel.
+    let body: Element<'a, Message> = match app.screen_share.as_ref() {
+        Some(screen)
+            if app.share_picker_open && screen.control && !screen.sharing && !screen.claiming =>
+        {
+            Stack::new()
+                .push(body)
+                .push(share_picker(tokens, lang, &app.share_targets))
+                .into()
+        }
+        _ => body,
+    };
 
     frame(tokens, app, body)
 }
@@ -892,26 +908,29 @@ pub fn echo_warning_visible(
     mic_present && !headphones_ack && !aec.cancels_echo()
 }
 
-/// The dock's display picker: wide enough for a size label such as
-/// `3840x2160 (primary)`, and no wider, so the control cannot push Leave off the
-/// row at the shipped window size. The Vietnamese primary marker is kept to the
-/// one word that fits this width.
-const SHARE_TARGET_WIDTH: f32 = 170.0;
+/// The longest window title the picker row and the active-share sentence draw
+/// before cutting to an ellipsis. Wider than a presenter name because a title is
+/// the only thing that tells two windows apart, but still one line so a
+/// path-like title cannot stretch the row.
+const WINDOW_TITLE_MAX: usize = 60;
 
-/// One row of the display picker: the target a share would open, and the
-/// sentence the dock drew for it. `pick_list` labels an item with its `Display`,
-/// so the finished sentence lives here rather than in `CaptureTarget`'s own
-/// `Display` (which names the primary or numbered display without a size).
-#[derive(Clone, Debug)]
-struct DisplayChoice {
-    target: CaptureTarget,
-    label: String,
+/// A window's title cut to one line for the picker row and the active-share
+/// status. The capture backend already collapses it to one line; a very long
+/// title is cut to [`WINDOW_TITLE_MAX`] on a character boundary.
+fn window_title(title: &str) -> String {
+    let title = title.split(['\r', '\n']).next().unwrap_or("");
+    if title.chars().count() <= WINDOW_TITLE_MAX {
+        return title.to_string();
+    }
+    let mut cut: String = title.chars().take(WINDOW_TITLE_MAX).collect();
+    cut.push_str("...");
+    cut
 }
 
 /// The dock's sentence for one picker row, in the meeting's language: the
 /// backend reports only numbers and flags, so a Vietnamese session does not get
 /// an English picker.
-fn target_label(lang: Lang, label: TargetLabel) -> String {
+fn target_label(lang: Lang, label: &TargetLabel) -> String {
     match label {
         TargetLabel::WholeScreen => i18n::t(lang, K::RoomShareDisplayWhole).to_string(),
         TargetLabel::Monitor {
@@ -927,26 +946,13 @@ fn target_label(lang: Lang, label: TargetLabel) -> String {
                     &[("number", number.to_string())],
                 ),
             };
-            if primary {
+            if *primary {
                 format!("{name} ({})", i18n::t(lang, K::RoomShareDisplayPrimary))
             } else {
                 name
             }
         }
-    }
-}
-
-impl std::fmt::Display for DisplayChoice {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.label)
-    }
-}
-
-impl PartialEq for DisplayChoice {
-    fn eq(&self, other: &Self) -> bool {
-        // The target is the identity: two rows are the same display even if a
-        // re-enumeration gave it a new label.
-        self.target == other.target
+        TargetLabel::Window { title } => window_title(title),
     }
 }
 
@@ -1037,47 +1043,6 @@ fn dock<'a>(
         container(press).id(dock_control_id("share"))
     });
 
-    // The display picker: which monitor a share captures. It sits with the
-    // control it configures, and only when the meeting can back a share. A
-    // target chosen while a share is starting or live could not open until the
-    // next start, so the picker is shown only when a choice would take effect;
-    // iced's pick_list has no disabled state in this version to express the lock.
-    let can_pick =
-        screen.is_some_and(|screen| screen.control && !screen.sharing && !screen.claiming);
-    let target = if can_pick {
-        let options: Vec<DisplayChoice> = share_targets
-            .iter()
-            .map(|(target, label)| DisplayChoice {
-                target: *target,
-                label: target_label(lang, *label),
-            })
-            .collect();
-        let selected = share_targets
-            .iter()
-            .find(|(target, _)| *target == share_target)
-            .map(|(target, label)| DisplayChoice {
-                target: *target,
-                label: target_label(lang, *label),
-            });
-        Some(
-            container(
-                pick_list(options, selected, |choice: DisplayChoice| {
-                    Message::ShareTarget(choice.target)
-                })
-                .text_size(12)
-                .padding([size::S1, size::S2])
-                // A picker that sized to its longest monitor label would push
-                // Leave off the dock at the shipped window width; a fixed width
-                // keeps the row stable as displays change.
-                .width(Length::Fixed(SHARE_TARGET_WIDTH))
-                .style(move |_: &iced::Theme, status| style::pick_list(tokens, status)),
-            )
-            .id(dock_control_id("share-target")),
-        )
-    } else {
-        None
-    };
-
     // One line of share feedback, above the controls it explains rather than in
     // a log the person who pressed Share never reads. A failure or a live share
     // outranks the floor-busy note, and every sentence is a single line (only the
@@ -1103,16 +1068,40 @@ fn dock<'a>(
                 true,
             ))
         }
-        // The status is an indicator only: the dock's share control, right of
-        // it, is the single Stop action. An action button here too is what made
-        // two "Stop sharing" buttons sit on the bar at once.
-        Some(screen) if screen.sharing => Some(dock_status_line(
+        // A window share that ended because its window closed: the share is
+        // over, but nothing failed, so the sentence is neutral ink with the same
+        // Dismiss the failure line offers.
+        Some(screen) if screen.target_closed => Some(dock_status_line(
             tokens,
             lang,
-            i18n::t(lang, K::RoomShareSharing).to_string(),
+            i18n::t(lang, K::RoomShareWindowClosed).to_string(),
             action.clone(),
             false,
         )),
+        // The status is an indicator only: the dock's share control, right of
+        // it, is the single Stop action. An action button here too is what made
+        // two "Stop sharing" buttons sit on the bar at once. The sentence names
+        // the target the share was started on, when the picker's rows still know
+        // it; a stale list falls back to the plain "you are sharing" line.
+        Some(screen) if screen.sharing => {
+            let sentence = share_targets
+                .iter()
+                .find(|(target, _)| *target == share_target)
+                .map(|(_, label)| {
+                    i18n::fill(
+                        i18n::t(lang, K::RoomShareSharingTarget),
+                        &[("name", target_label(lang, label))],
+                    )
+                })
+                .unwrap_or_else(|| i18n::t(lang, K::RoomShareSharing).to_string());
+            Some(dock_status_line(
+                tokens,
+                lang,
+                sentence,
+                action.clone(),
+                false,
+            ))
+        }
         // A meeting with no screen source: the control above is drawn disabled,
         // and this says why rather than leaving a dead button unexplained.
         Some(screen) if !screen.control => Some(dock_status_line(
@@ -1178,7 +1167,7 @@ fn dock<'a>(
             None
         };
 
-    let controls = row![mic, cam, target, share, leave]
+    let controls = row![mic, cam, share, leave]
         .spacing(size::S2)
         .align_y(Alignment::Center);
 
@@ -1219,7 +1208,10 @@ fn dock<'a>(
 /// pair the operator saw. Pure so the rule is a value a test can pin.
 fn share_status_action(screen: Option<&crate::media::ScreenReply>) -> Option<(K, Message)> {
     match screen {
-        Some(reply) if reply.error.is_some() => {
+        // A failure and a closed window both leave a sentence that will not
+        // clear on its own, so both offer Dismiss. A live share's sentence is a
+        // status, and its one action is the dock's share control to its right.
+        Some(reply) if reply.error.is_some() || reply.target_closed => {
             Some((K::CommonDismiss, Message::DismissShareError))
         }
         _ => None,
@@ -1258,6 +1250,136 @@ fn dock_status_line<'a>(
     line.into()
 }
 
+/// The always-open target picker: a panel over the meeting listing the screens
+/// and windows a share can capture, with Refresh and Cancel. It is drawn while
+/// `app.share_picker_open`, so pressing Share always offers a choice — a laptop
+/// with one monitor gets the picker, never a silent auto-start. Selecting a row
+/// starts that exact target.
+///
+/// The panel is an opaque card over the body: the room stays visible around it,
+/// which is what makes "overlay" honest rather than a second screen. The list is
+/// scrollable at a fixed height so a host with many windows scrolls inside the
+/// panel rather than growing it off the window.
+fn share_picker<'a>(
+    tokens: Tokens,
+    lang: Lang,
+    targets: &'a [(CaptureTarget, TargetLabel)],
+) -> Element<'a, Message> {
+    let header = row![
+        text(i18n::t(lang, K::RoomSharePickerTitle)).size(14),
+        iced::widget::Space::new().width(Length::Fill),
+        container(
+            button(text(i18n::t(lang, K::RoomSharePickerRefresh)).size(12))
+                .padding([size::S1, size::S2])
+                .on_press(Message::RefreshShareTargets)
+                .style(move |_, status| style::outlined(tokens, status)),
+        )
+        .id(share_picker_refresh_id()),
+        container(
+            button(text(i18n::t(lang, K::RoomSharePickerCancel)).size(12))
+                .padding([size::S1, size::S2])
+                .on_press(Message::CloseSharePicker)
+                .style(move |_, status| style::outlined(tokens, status)),
+        )
+        .id(share_picker_cancel_id()),
+    ]
+    .spacing(size::S2)
+    .align_y(Alignment::Center)
+    .width(Length::Fill);
+
+    let mut list = column![].spacing(size::S1).width(Length::Fill);
+    list = list.push(
+        text(i18n::t(lang, K::RoomSharePickerScreens))
+            .size(11)
+            .color(color(tokens.text_muted)),
+    );
+    for (index, (target, label)) in targets.iter().enumerate() {
+        if matches!(
+            label,
+            TargetLabel::Monitor { .. } | TargetLabel::WholeScreen
+        ) {
+            list = list.push(share_picker_row(
+                index,
+                *target,
+                target_label(lang, label),
+                tokens,
+            ));
+        }
+    }
+    list = list.push(
+        text(i18n::t(lang, K::RoomSharePickerWindows))
+            .size(11)
+            .color(color(tokens.text_muted)),
+    );
+    let mut windows = 0usize;
+    for (index, (target, label)) in targets.iter().enumerate() {
+        if matches!(label, TargetLabel::Window { .. }) {
+            windows += 1;
+            list = list.push(share_picker_row(
+                index,
+                *target,
+                target_label(lang, label),
+                tokens,
+            ));
+        }
+    }
+    if windows == 0 {
+        list = list.push(
+            text(i18n::t(lang, K::RoomSharePickerNoWindows))
+                .size(11)
+                .color(color(tokens.text_muted)),
+        );
+    }
+
+    let panel = container(
+        column![
+            header,
+            scrollable(list)
+                .height(Length::Fixed(320.0))
+                .width(Length::Fill),
+        ]
+        .spacing(size::S2)
+        .width(Length::Fill),
+    )
+    .width(Length::Fixed(460.0))
+    .padding(size::S4)
+    .style(move |_| style::inset(tokens))
+    .id(share_picker_id());
+
+    container(panel)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .center_x(Length::Fill)
+        .center_y(Length::Fill)
+        .into()
+}
+
+/// One picker row: a full-width, left-aligned button that starts a share on the
+/// target it names. The `container` carries the row's `Id` (iced buttons have
+/// none) so a test can read the row's real rectangle and click it.
+fn share_picker_row<'a>(
+    index: usize,
+    target: CaptureTarget,
+    label: String,
+    tokens: Tokens,
+) -> Element<'a, Message> {
+    container(
+        button(
+            text(label)
+                .size(13)
+                .width(Length::Fill)
+                .align_x(Alignment::Start),
+        )
+        .width(Length::Fill)
+        .padding([size::S1, size::S2])
+        .on_press(Message::StartShare(target))
+        .style(move |_, status| style::outlined(tokens, status)),
+    )
+    .width(Length::Fill)
+    .id(share_picker_row_id(index))
+    .into()
+}
+
 /// The `widget::Id` of the dock bar. A test measures the whole control strip so
 /// a control that overflows the window or the dock fails there rather than by
 /// eye.
@@ -1275,6 +1397,27 @@ pub(crate) fn dock_control_id(name: &str) -> iced::widget::Id {
 /// The `widget::Id` of the dock's share status line.
 pub(crate) fn dock_status_id() -> iced::widget::Id {
     iced::widget::Id::from("meeting-dock-status")
+}
+
+/// The `widget::Id` of the always-open share picker panel.
+pub(crate) fn share_picker_id() -> iced::widget::Id {
+    iced::widget::Id::from("meeting-share-picker")
+}
+
+/// The `widget::Id` of one picker row, by its index in the target list, so a
+/// test can click the exact row it draws.
+pub(crate) fn share_picker_row_id(index: usize) -> iced::widget::Id {
+    iced::widget::Id::from(format!("meeting-share-picker-row-{index}"))
+}
+
+/// The `widget::Id` of the picker's Refresh action.
+pub(crate) fn share_picker_refresh_id() -> iced::widget::Id {
+    iced::widget::Id::from("meeting-share-picker-refresh")
+}
+
+/// The `widget::Id` of the picker's Cancel action.
+pub(crate) fn share_picker_cancel_id() -> iced::widget::Id {
+    iced::widget::Id::from("meeting-share-picker-cancel")
 }
 
 #[cfg(test)]
@@ -1358,12 +1501,12 @@ mod tests {
             primary: true,
         };
         assert_eq!(
-            target_label(Lang::En, primary),
+            target_label(Lang::En, &primary),
             "1920x1080 (primary)",
             "the English sentence"
         );
         assert_eq!(
-            target_label(Lang::Vi, primary),
+            target_label(Lang::Vi, &primary),
             format!(
                 "1920x1080 ({})",
                 i18n::t(Lang::Vi, K::RoomShareDisplayPrimary)
@@ -1371,20 +1514,20 @@ mod tests {
             "the Vietnamese sentence"
         );
         assert_ne!(
-            target_label(Lang::En, primary),
-            target_label(Lang::Vi, primary),
+            target_label(Lang::En, &primary),
+            target_label(Lang::Vi, &primary),
             "the picker said the same thing in both languages"
         );
 
         // The whole-screen fallback and a failed size read are words too.
         assert_eq!(
-            target_label(Lang::En, TargetLabel::WholeScreen),
+            target_label(Lang::En, &TargetLabel::WholeScreen),
             i18n::t(Lang::En, K::RoomShareDisplayWhole)
         );
         assert_eq!(
             target_label(
                 Lang::En,
-                TargetLabel::Monitor {
+                &TargetLabel::Monitor {
                     number: 2,
                     size: None,
                     primary: false,
@@ -1392,6 +1535,39 @@ mod tests {
             ),
             "Display 2"
         );
+
+        // A window row is its title, in whichever language the meeting speaks:
+        // the title is the backend's data, not a catalogue sentence, so it is
+        // the same in both — but it must never fall through to a display word.
+        let window = TargetLabel::Window {
+            title: "ZoomShareTarget".to_string(),
+        };
+        assert_eq!(target_label(Lang::En, &window), "ZoomShareTarget");
+        assert_eq!(target_label(Lang::Vi, &window), "ZoomShareTarget");
+        assert_ne!(
+            target_label(Lang::Vi, &window),
+            i18n::t(Lang::Vi, K::RoomShareDisplayWhole)
+        );
+    }
+
+    #[test]
+    fn a_long_window_title_is_cut_to_one_line() {
+        // The picker row is a fixed-height line; a path-like title must not
+        // stretch it, and the cut has to land on a character boundary so a
+        // multi-byte title is not split mid-character.
+        let long = "a".repeat(WINDOW_TITLE_MAX + 10);
+        let cut = window_title(&long);
+        assert_eq!(cut.chars().count(), WINDOW_TITLE_MAX + 3, "{cut:?}");
+        assert!(cut.ends_with("..."), "{cut:?}");
+        let vietnamese = "Cửa sổ rất dài tên với nhiều ký tự tiếng Việt có dấu cần được cắt gọn lại để vừa một dòng";
+        let cut = window_title(vietnamese);
+        assert_eq!(cut.chars().count(), WINDOW_TITLE_MAX + 3, "{cut:?}");
+        assert!(cut.ends_with("..."), "{cut:?}");
+        // A short title is returned whole, and a newline keeps only the first
+        // line (the backend already collapsed it, but a stray one cannot split
+        // the row).
+        assert_eq!(window_title("ZoomShareTarget"), "ZoomShareTarget");
+        assert_eq!(window_title("An\nBinh"), "An");
     }
 
     #[test]
@@ -1467,6 +1643,7 @@ mod tests {
             claiming: false,
             control: true,
             error: None,
+            target_closed: false,
         };
         assert!(
             share_status_action(Some(&sharing)).is_none(),
@@ -1477,6 +1654,7 @@ mod tests {
             claiming: false,
             control: true,
             error: Some("boom".into()),
+            target_closed: false,
         };
         assert!(
             share_status_action(Some(&failed)).is_some(),

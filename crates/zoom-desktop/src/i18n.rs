@@ -175,6 +175,17 @@ keys! {
     RoomShareDisplayPrimary => "room.shareDisplayPrimary",
     RoomShareDisplayWhole => "room.shareDisplayWhole",
     RoomShareDisplayNumbered => "room.shareDisplayNumbered",
+    // The always-open target picker: the panel's title and section headings,
+    // the empty-windows note, the two panel actions, and the active-share
+    // sentence that names the chosen target.
+    RoomSharePickerTitle => "room.sharePickerTitle",
+    RoomSharePickerScreens => "room.sharePickerScreens",
+    RoomSharePickerWindows => "room.sharePickerWindows",
+    RoomSharePickerNoWindows => "room.sharePickerNoWindows",
+    RoomSharePickerRefresh => "room.sharePickerRefresh",
+    RoomSharePickerCancel => "room.sharePickerCancel",
+    RoomShareSharingTarget => "room.shareSharingTarget",
+    RoomShareWindowClosed => "room.shareWindowClosed",
     // The supervisor's own reason when it cannot open the camera or has lost it
     // (another application holding the device, a backend error), shown while the
     // camera is recovering so a blocked toggle is not a silent one. `{reason}` is
@@ -369,6 +380,14 @@ const EN: &[(&str, &str)] = &[
     ("room.shareDisplayPrimary", "primary"),
     ("room.shareDisplayWhole", "Entire screen"),
     ("room.shareDisplayNumbered", "Display {number}"),
+    ("room.sharePickerTitle", "Choose what to share"),
+    ("room.sharePickerScreens", "Screens"),
+    ("room.sharePickerWindows", "Windows"),
+    ("room.sharePickerNoWindows", "No shareable windows"),
+    ("room.sharePickerRefresh", "Refresh"),
+    ("room.sharePickerCancel", "Cancel"),
+    ("room.shareSharingTarget", "Sharing: {name}"),
+    ("room.shareWindowClosed", "The shared window was closed"),
     ("room.camError", "Camera unavailable: {reason}"),
     ("grid.title", "25 tiles, synthetic frames"),
     (
@@ -551,6 +570,14 @@ const VI: &[(&str, &str)] = &[
     ("room.shareDisplayPrimary", "chính"),
     ("room.shareDisplayWhole", "Toàn màn hình"),
     ("room.shareDisplayNumbered", "Màn hình {number}"),
+    ("room.sharePickerTitle", "Chọn nội dung chia sẻ"),
+    ("room.sharePickerScreens", "Màn hình"),
+    ("room.sharePickerWindows", "Cửa sổ"),
+    ("room.sharePickerNoWindows", "Không có cửa sổ để chia sẻ"),
+    ("room.sharePickerRefresh", "Làm mới"),
+    ("room.sharePickerCancel", "Hủy"),
+    ("room.shareSharingTarget", "Đang chia sẻ: {name}"),
+    ("room.shareWindowClosed", "Cửa sổ được chia sẻ đã đóng"),
     ("room.camError", "Camera không khả dụng: {reason}"),
     ("grid.title", "25 ô, khung hình tổng hợp"),
     (

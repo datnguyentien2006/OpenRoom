@@ -128,12 +128,18 @@ pub struct App {
     /// of hiding a capability; `None` only before the first reply, or when the
     /// media thread failed to start.
     pub screen_share: Option<media::ScreenReply>,
-    /// The displays a share can capture, for the dock's picker. Enumerated once
-    /// at startup; a display attached mid-meeting is not offered until a restart.
+    /// The displays and windows a share can capture, for the dock's picker.
+    /// Enumerated at startup, re-read when the picker's Refresh is pressed and
+    /// whenever Share is pressed, so a display attached mid-meeting is offered.
     pub share_targets: Vec<(CaptureTarget, TargetLabel)>,
     /// The display the next share will capture. Chosen in the dock, and ignored
     /// while a share is starting or live (the picker is only shown when idle).
     pub share_target: CaptureTarget,
+    /// The always-open target picker: false unless Share was pressed and no
+    /// share is live. Pressing Share enumerates the displays and windows and
+    /// opens it, so a laptop with one monitor still gets a choice rather than a
+    /// silent auto-start; choosing a row (or Cancel) closes it.
+    pub share_picker_open: bool,
     pub phase: JoinPhase,
     pub notice: Option<Notice>,
     /// The copy button whose label is currently "Copied", and the clock that
@@ -211,6 +217,7 @@ impl App {
             screen_share: None,
             share_targets: zoom_client_media::screen_source::ScreenSource::targets(),
             share_target: CaptureTarget::Primary,
+            share_picker_open: false,
             phase: JoinPhase::Idle,
             notice: boot_notice,
             copy: None,
@@ -386,6 +393,7 @@ impl App {
         }
         self.meeting = None;
         self.screen_share = None;
+        self.share_picker_open = false;
         self.screen = Screen::Welcome;
         self.phase = JoinPhase::Idle;
         self.notice = None;
@@ -503,11 +511,17 @@ pub enum Message {
     DismissShareError,
     /// The dock's screen-share control: claim the room's presenter slot and
     /// start capturing, or give the slot back and stop. The media thread owns
-    /// the claim, the capture and the frames; this only flips the switch.
+    /// the claim, the capture and the frames; this only flips the switch. While
+    /// idle it opens the target picker rather than auto-starting a display.
     ToggleShare,
-    /// The dock's display picker: choose which display the next share captures.
-    /// Ignored while a share is starting or live.
-    ShareTarget(CaptureTarget),
+    /// The picker chose a target: select it, close the picker and start sharing
+    /// it. Ignored when the picker is not open.
+    StartShare(CaptureTarget),
+    /// The picker's Cancel: close it without starting anything.
+    CloseSharePicker,
+    /// The picker's Refresh: re-enumerate the displays and windows, keeping the
+    /// current choice when it still exists.
+    RefreshShareTargets,
     /// The participant confirmed they are on headphones, hiding the echo warning
     /// for the rest of this meeting (ADR-0030's echo-off arm, made visible rather
     /// than assumed; it stands only under the `ZR_AEC=off` opt-out).
@@ -647,21 +661,37 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
         Message::ToggleCam => toggle_cam(app),
         Message::RetryCam => retry_cam(app),
         Message::ToggleShare => toggle_share(app),
-        Message::ShareTarget(target) => {
-            // A target chosen mid-share could not open until the next start; the
-            // dock only shows the picker when idle, but the guard keeps the model
-            // honest if a stale message lands.
-            if !app
-                .screen_share
-                .as_ref()
-                .is_some_and(|screen| screen.sharing || screen.claiming)
-            {
+        Message::StartShare(target) => {
+            // A chosen row only takes effect while the picker is open and the
+            // meeting can back a share; a stale message lands harmlessly.
+            if app.share_picker_open && share_can_start(app) {
                 app.share_target = target;
+                app.share_picker_open = false;
+                start_share(app);
+            }
+        }
+        Message::CloseSharePicker => app.share_picker_open = false,
+        Message::RefreshShareTargets => {
+            app.share_targets = zoom_client_media::screen_source::ScreenSource::targets();
+            // Keep the current choice when it survived the refresh; otherwise
+            // fall back to the first row (the primary display), or the default
+            // when the host offered nothing.
+            if !app
+                .share_targets
+                .iter()
+                .any(|(target, _)| *target == app.share_target)
+            {
+                app.share_target = app
+                    .share_targets
+                    .first()
+                    .map(|(target, _)| *target)
+                    .unwrap_or(CaptureTarget::Primary);
             }
         }
         Message::DismissShareError => {
             if let Some(screen) = app.screen_share.as_mut() {
                 screen.error = None;
+                screen.target_closed = false;
             }
         }
         Message::AckHeadphones => app.headphones_ack = true,
@@ -834,7 +864,10 @@ fn retry_cam(app: &mut App) {
     live.handle.send(media::Command::SetCamEnabled(true));
 }
 
-/// The screen-share control: flip the switch the send thread reads.
+/// The screen-share control: stop a live share at once, or - when idle -
+/// enumerate the displays and windows and open the picker, so a press never
+/// auto-starts the one display a laptop happens to have. A chosen row is what
+/// flips the switch the send thread reads.
 ///
 /// A meeting with no screen m-line gets a `control:false` reply, so there is
 /// nothing to press - the same rule the
@@ -854,11 +887,55 @@ fn toggle_share(app: &mut App) {
     if !screen.control || screen.claiming {
         return;
     }
-    let target = app.share_target;
-    live.handle.send(media::Command::SetScreen {
-        on: !screen.sharing,
-        target,
-    });
+    // A live share's press is the stop, exactly as before.
+    if screen.sharing {
+        live.handle.send(media::Command::SetScreen {
+            on: false,
+            target: app.share_target,
+        });
+        return;
+    }
+    // Idle: enumerate the displays and windows and open the picker. A press
+    // never auto-starts the one display a laptop happens to have, so a share
+    // always begins from an explicit choice.
+    app.share_targets = zoom_client_media::screen_source::ScreenSource::targets();
+    app.share_picker_open = true;
+}
+
+/// Whether an idle meeting could start a share right now: a screen m-line is
+/// offered and no share is starting or live. Pure so the picker's choice and
+/// the control share one rule.
+fn share_can_start(app: &App) -> bool {
+    app.screen_share
+        .as_ref()
+        .is_some_and(|screen| screen.control && !screen.claiming && !screen.sharing)
+}
+
+/// The command that starts a share on the target the picker chose, or `None`
+/// when none may start. Split out as a value so what is dispatched is a thing a
+/// test can read, with no media thread behind it.
+fn share_start_command(app: &App) -> Option<media::Command> {
+    share_can_start(app).then_some(media::Command::SetScreen {
+        on: true,
+        target: app.share_target,
+    })
+}
+
+/// Start a share on the chosen target. The media thread owns the claim and the
+/// capture; this only sends the command, and is a no-op when a share is already
+/// starting or live so a stale choice cannot queue a second start.
+fn start_share(app: &mut App) {
+    let Some(command) = share_start_command(app) else {
+        return;
+    };
+    let Some(live) = app
+        .meeting
+        .as_ref()
+        .and_then(|meeting| meeting.live.as_ref())
+    else {
+        return;
+    };
+    live.handle.send(command);
 }
 
 /// The grid keeps drawing through all three outcomes. A snapshot is stored for
@@ -895,6 +972,13 @@ fn on_media(app: &mut App, event: media::Event) -> Task<Message> {
             }
         }
         media::Event::Screen(reply) => {
+            // Any reply that starts, claims, fails or ends a share means no
+            // choice is pending: the picker's row was taken (or the share died
+            // on its own), so close it rather than leave a stale panel over the
+            // live share.
+            if reply.sharing || reply.claiming || reply.error.is_some() || reply.target_closed {
+                app.share_picker_open = false;
+            }
             // The share belongs to this meeting: a report that arrives after the
             // user left has no meeting to land in, and must not leave a control
             // behind for the next one.
@@ -1273,6 +1357,7 @@ pub(crate) fn test_model(screen: Screen) -> App {
         screen_share: None,
         share_targets: Vec::new(),
         share_target: CaptureTarget::Primary,
+        share_picker_open: false,
         phase: JoinPhase::Idle,
         notice: None,
         copy: None,
@@ -1306,6 +1391,7 @@ mod tests {
             screen_share: None,
             share_targets: Vec::new(),
             share_target: CaptureTarget::Primary,
+            share_picker_open: false,
             phase: JoinPhase::Idle,
             notice: None,
             copy: None,
@@ -1367,39 +1453,99 @@ mod tests {
     }
 
     #[test]
-    fn a_target_chosen_mid_share_waits_for_the_next_one() {
-        // The dock only draws the picker when a choice would take effect, but a
-        // stale message can still land; the model must not swap the display
-        // under a claim or a live share.
+    fn a_share_press_opens_the_picker_and_a_chosen_row_starts_it() {
+        // The 1-monitor laptop defect: Share used to auto-start the only display.
+        // It must always open the picker, and only a chosen row may start a
+        // share on that exact target. The live handle is the idle meeting the
+        // dock draws; nothing is sent on the auto-start path, so this proves the
+        // picker opened by the model's own state.
         use crate::media::ScreenReply;
 
         let mut app = app_for_tests();
-        let reply = |sharing: bool, claiming: bool| ScreenReply {
-            sharing,
-            claiming,
+        let mut meeting = meeting_for_tests();
+        meeting.live = Some(live_for_tests());
+        app.meeting = Some(meeting);
+        app.share_targets = vec![(
+            CaptureTarget::Monitor(1),
+            TargetLabel::Monitor {
+                number: 1,
+                size: Some((1920, 1080)),
+                primary: true,
+            },
+        )];
+        app.share_target = CaptureTarget::Primary;
+        app.screen_share = Some(ScreenReply {
+            sharing: false,
+            claiming: false,
             control: true,
             error: None,
-        };
-        app.screen_share = Some(reply(true, false));
-        let _ = update(&mut app, Message::ShareTarget(CaptureTarget::Monitor(1)));
+            target_closed: false,
+        });
+
+        let _ = update(&mut app, Message::ToggleShare);
+        assert!(
+            app.share_picker_open,
+            "Share must open the picker, whatever the display count"
+        );
         assert_eq!(
             app.share_target,
             CaptureTarget::Primary,
-            "a live share took a new target"
+            "a Share press auto-started a target instead of opening the picker"
         );
 
-        app.screen_share = Some(reply(false, true));
-        let _ = update(&mut app, Message::ShareTarget(CaptureTarget::Monitor(1)));
+        let _ = update(&mut app, Message::StartShare(CaptureTarget::Monitor(1)));
         assert_eq!(
             app.share_target,
-            CaptureTarget::Primary,
-            "a claim in flight took a new target"
+            CaptureTarget::Monitor(1),
+            "the chosen row did not become the share target"
         );
+        assert!(
+            !app.share_picker_open,
+            "choosing a row must close the picker"
+        );
+    }
 
-        // Idle is the state a choice is for.
-        app.screen_share = Some(reply(false, false));
-        let _ = update(&mut app, Message::ShareTarget(CaptureTarget::Monitor(1)));
-        assert_eq!(app.share_target, CaptureTarget::Monitor(1));
+    #[test]
+    fn a_chosen_window_row_dispatches_a_share_on_that_exact_window() {
+        // The headline behaviour the picker exists for: the command the model
+        // hands the media thread names the row the user clicked, not the
+        // primary display. The handle records what it was sent, so deleting
+        // the dispatch - or reverting the target to `Primary` - fails here.
+        use crate::media::{Command, ScreenReply};
+
+        let mut app = app_for_tests();
+        let mut meeting = meeting_for_tests();
+        meeting.live = Some(live_for_tests());
+        app.meeting = Some(meeting);
+        app.share_picker_open = true;
+        app.screen_share = Some(ScreenReply {
+            sharing: false,
+            claiming: false,
+            control: true,
+            error: None,
+            target_closed: false,
+        });
+
+        let chosen = CaptureTarget::Window(4242);
+        let _ = update(&mut app, Message::StartShare(chosen));
+
+        assert!(!app.share_picker_open, "starting a share closes the picker");
+        assert_eq!(app.share_target, chosen);
+
+        let sent = app
+            .meeting
+            .as_ref()
+            .and_then(|meeting| meeting.live.as_ref())
+            .expect("the live meeting")
+            .handle
+            .sent_commands();
+        assert!(
+            sent.iter().any(|command| matches!(
+                command,
+                Command::SetScreen { on: true, target } if *target == chosen
+            )),
+            "no SetScreen on the chosen window was dispatched: {sent:?}"
+        );
     }
 
     #[test]
@@ -1732,6 +1878,7 @@ mod tests {
                 claiming: false,
                 control: true,
                 error: None,
+                target_closed: false,
             })
         };
         let _ = update(&mut app, Message::Media(reply(true)));

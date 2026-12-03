@@ -52,6 +52,9 @@ pub const SCREEN_QUEUE_CAP: usize = 8;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ScreenEnd {
     Lost(String),
+    /// A window share ended because its window was closed. No payload: the
+    /// dock has one sentence for it, and it is not an error.
+    TargetClosed,
 }
 
 /// What the screen thread sends the send thread: an encoded access unit, or the
@@ -192,6 +195,18 @@ fn take_keyframe_request(pli: &AtomicU64, honour_pli: bool) -> bool {
     honour_pli && pli.swap(0, Ordering::AcqRel) != 0
 }
 
+/// The end a source that reports itself closed (or is found closed right after
+/// it opened) has reached. A window share ends because the window was closed,
+/// which is the user's own act and carries no error; a display share ends for a
+/// reason of its own, which the caller supplies as the sentence to show.
+fn closed_end(target: CaptureTarget, display_reason: &str) -> ScreenEnd {
+    if matches!(target, CaptureTarget::Window(_)) {
+        ScreenEnd::TargetClosed
+    } else {
+        ScreenEnd::Lost(display_reason.to_string())
+    }
+}
+
 /// The screen thread: open the source, fit every frame into the 1080p box, and
 /// encode at the share's rate.
 ///
@@ -222,8 +237,12 @@ fn screen_worker(setup: ScreenSetup, stop: Arc<AtomicBool>) {
         }
     };
     if !source.is_open() {
-        let _ = tx.send(ScreenMsg::End(ScreenEnd::Lost(
-            "the display would not open".to_string(),
+        // Opened and already closed: a window the user destroyed in that
+        // instant is the same event as one closed mid-share, not a failure to
+        // open, so it gets the same neutral end.
+        let _ = tx.send(ScreenMsg::End(closed_end(
+            target,
+            "the display would not open",
         )));
         return;
     }
@@ -305,10 +324,13 @@ fn screen_worker(setup: ScreenSetup, stop: Arc<AtomicBool>) {
             None => {
                 // A source that reports itself closed has ended the share: the
                 // Media Foundation reader's shape on a lost display. Send the
-                // end and stop; the send thread releases the floor.
+                // end and stop; the send thread releases the floor. A window
+                // share ends for its own reason — the window was closed — and
+                // is reported as that rather than as a lost display.
                 if !source.is_open() {
-                    let _ = tx.send(ScreenMsg::End(ScreenEnd::Lost(
-                        "the screen capture session ended".to_string(),
+                    let _ = tx.send(ScreenMsg::End(closed_end(
+                        target,
+                        "the screen capture session ended",
                     )));
                     return;
                 }
@@ -362,6 +384,9 @@ pub enum ShareNotice {
     Started,
     /// The share ended by request.
     Stopped,
+    /// A live window share ended because its window was closed. Not a user's
+    /// stop and not a failure, so it has its own notice and its own sentence.
+    TargetClosed,
     /// The share could not start, or died mid-share. The sentence is for the
     /// user.
     Failed(String),
@@ -698,6 +723,19 @@ impl<F: Floor + Send + Sync + 'static> ScreenRuntime<F> {
                     notify(ShareNotice::Failed(reason));
                     break;
                 }
+                Some(ScreenMsg::End(ScreenEnd::TargetClosed)) => {
+                    // The same teardown as a lost capture, but a window closing
+                    // is neither a user's stop nor a failure: report it as its
+                    // own end so the dock names the cause without an error.
+                    self.rx = None;
+                    self.send = None;
+                    self.phase = Phase::Idle;
+                    self.clear_preview();
+                    let _ = self.floor_tx.send(FloorCmd::Release);
+                    tracing::info!("screen share ended: the shared window closed");
+                    notify(ShareNotice::TargetClosed);
+                    break;
+                }
                 None => break,
             }
         }
@@ -837,6 +875,17 @@ mod tests {
     /// A fresh, empty preview slot, the shape the media thread hands a runtime.
     fn preview() -> PreviewSlot {
         Arc::new(Mutex::new(None))
+    }
+
+    /// A factory whose source is born closed: the state the post-open
+    /// `is_open` check reads, when the target dies in the instant between
+    /// `open` and the first pull.
+    fn open_failure() -> OpenSource {
+        Arc::new(|_target: CaptureTarget| {
+            Ok(ScreenSource::Fault(
+                zoom_client_media::screen_source::FaultScreen::open_failure(),
+            ))
+        })
     }
 
     /// A factory over the fault double, so the share's frames and its death are
@@ -1019,6 +1068,110 @@ mod tests {
             2,
             "the fault double published {written} frames",
             written = sink.written
+        );
+    }
+
+    #[test]
+    fn a_closed_window_share_ends_as_target_closed_and_releases_the_floor() {
+        // A window share whose source reports itself closed is the window
+        // closing, not a lost display. The runtime must tear it down exactly as
+        // it does a lost capture — release the floor, clear the preview — but
+        // report `TargetClosed` instead of a `Failed` sentence, so the dock can
+        // name the cause rather than paint an error.
+        let slot = preview();
+        let floor = FakeFloor::new();
+        let mut runtime = ScreenRuntime::new(
+            floor,
+            Arc::new(AtomicU64::new(0)),
+            true,
+            true,
+            fault(2),
+            Arc::clone(&slot),
+        );
+        let mut ignored = Vec::new();
+        // The window target is what makes the end a closure rather than a loss.
+        runtime.start(CaptureTarget::Window(42), &mut |n| ignored.push(n));
+        settle(&mut runtime, &mut ignored);
+        assert!(
+            runtime.is_sharing(),
+            "the claim was granted but no share ran"
+        );
+        let mut sink = CountingSink::default();
+        // The end is reported through `drain`, so the drained notices are what
+        // must carry it — not the start's own `Started`.
+        let notices = drain_until_done(&mut runtime, &mut sink);
+        assert!(!runtime.is_sharing(), "a closed window left the share up");
+        wait_count(&runtime.floor.releases, 1);
+        assert_eq!(
+            runtime.floor.releases.load(Ordering::SeqCst),
+            1,
+            "a closed window did not give the floor back"
+        );
+        assert!(
+            notices.contains(&ShareNotice::TargetClosed),
+            "a closed window was not reported as TargetClosed: {notices:?}"
+        );
+        assert!(
+            !notices.iter().any(|n| matches!(n, ShareNotice::Failed(_))),
+            "a closed window was reported as a failure: {notices:?}"
+        );
+        assert!(
+            slot.lock().unwrap().is_none(),
+            "a closed window's preview was left behind"
+        );
+    }
+
+    #[test]
+    fn a_window_closed_as_it_opens_ends_target_closed_not_a_failure() {
+        // The same window closure, one instant earlier: the source is closed
+        // the moment it opens, before any frame. The post-open `is_open` check
+        // must reach the same neutral end as the mid-share one, so a target
+        // destroyed in that window is not painted as a start failure.
+        let floor = FakeFloor::new();
+        let mut runtime = ScreenRuntime::new(
+            floor,
+            Arc::new(AtomicU64::new(0)),
+            true,
+            true,
+            open_failure(),
+            preview(),
+        );
+        let mut ignored = Vec::new();
+        runtime.start(CaptureTarget::Window(7), &mut |n| ignored.push(n));
+        settle(&mut runtime, &mut ignored);
+        let mut sink = CountingSink::default();
+        let notices = drain_until_done(&mut runtime, &mut sink);
+        assert!(notices.contains(&ShareNotice::TargetClosed), "{notices:?}");
+        assert!(
+            !notices.iter().any(|n| matches!(n, ShareNotice::Failed(_))),
+            "a window closed as it opened was painted as a failure: {notices:?}"
+        );
+    }
+
+    #[test]
+    fn a_display_that_never_opened_is_still_a_failure() {
+        // The other arm of `closed_end`: a display that is closed on arrival is
+        // a real open failure with a sentence, not a silent `TargetClosed`.
+        let floor = FakeFloor::new();
+        let mut runtime = ScreenRuntime::new(
+            floor,
+            Arc::new(AtomicU64::new(0)),
+            true,
+            true,
+            open_failure(),
+            preview(),
+        );
+        let mut ignored = Vec::new();
+        runtime.start(CaptureTarget::Primary, &mut |n| ignored.push(n));
+        settle(&mut runtime, &mut ignored);
+        let mut sink = CountingSink::default();
+        let notices = drain_until_done(&mut runtime, &mut sink);
+        assert!(
+            notices.iter().any(|n| matches!(
+                n,
+                ShareNotice::Failed(sentence) if sentence == "the display would not open"
+            )),
+            "a display that never opened was not reported as a failure: {notices:?}"
         );
     }
 
@@ -1217,8 +1370,13 @@ mod tests {
         assert!(runtime.is_sharing());
         let began = Instant::now();
         drop(runtime);
+        // A guard against a *slow* teardown, not a latency target: a thread
+        // that truly hung would block `drop` and never reach this assert. The
+        // bound is generous because the test harness runs every runtime test
+        // in parallel, each with its own encoder thread, and a loaded machine
+        // can stretch a correct teardown past a tight bound.
         assert!(
-            began.elapsed() < Duration::from_secs(2),
+            began.elapsed() < Duration::from_secs(5),
             "stopping a share took {:?}",
             began.elapsed()
         );

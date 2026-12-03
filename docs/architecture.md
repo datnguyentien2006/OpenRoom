@@ -210,9 +210,14 @@ These are scope decisions, not omissions by accident:
   2026-12-02 ([receipt](perf/raw/screen-wgc-2026-12-02.txt)). The desktop can
   now also **start** a share: it has a screen source when launched with
   `ZR_SCREEN` (a synthetic or fault source, or `wgc`) and, with no variable
-  set, opens the real display on a build that has the `screen-wgc` feature. A
-  display picker in the dock chooses which attached monitor a share captures
-  (window capture is still out of scope), and a local share draws its own capture
+  set, opens the real display on a build that has the `screen-wgc` feature. WGC
+  now captures a chosen **top-level window** as well as a monitor: a window share
+  reads that window's own surface, so the sharing client's Stage is never inside
+  the picture. Pressing Share **always opens a picker** in the dock — a
+  **Screens** section and a **Windows** section, with Refresh and Cancel — so a
+  one-monitor laptop is never silently locked into sharing its only display;
+  choosing a row starts that exact monitor or window, and the dock's status line
+  names it. A local share draws its own capture
   on the Stage: a client cannot subscribe to itself, so the capture thread's own
   frame is the picture, not a decode round trip. The dock's share control
   claims the room's presenter slot over `POST /share`, offers a `Screen`-tagged
@@ -225,7 +230,8 @@ These are scope decisions, not omissions by accident:
   the local preview and the pacing) and the core of it has been run end to end
   against a live server with the synthetic source; the picker, the local preview
   and the pacing postdate that run and are unit-tested only. WGC capture through
-  the wire and the manual screen-share rows (a person on a real display) stay
+  the wire, window (as opposed to monitor) capture through the wire, and the
+  manual screen-share rows (a person on a real display) stay
   UNVERIFIED. The
   Wayland portal remains the gap.
 - **No Zoom compatibility.** Different protocol, different identifiers,
@@ -237,11 +243,13 @@ These are scope decisions, not omissions by accident:
 
 ## 8. Verification
 
-- **130 Rust tests per auth mode** (260 runs, `cargo test --workspace`, `passed=130
-  failed=0` in each of `ZR_AUTH_MODE=anonymous` and `ZR_AUTH_MODE=accounts`,
-  per `perf/gate-latest.txt`): domain rules and room lifecycle, authentication,
-  plans, rooms and hub fan-out, the media plane, and HTTP smoke tests that drive
-  the real router.
+- **The whole Rust suite, twice** (`cargo test --workspace` in each of
+  `ZR_AUTH_MODE=anonymous` and `ZR_AUTH_MODE=accounts`, `failed=0` in both):
+  domain rules and room lifecycle, authentication, plans, rooms and hub fan-out,
+  the media plane, and HTTP smoke tests that drive the real router. The passed
+  count is not repeated here: `perf/gate-latest.txt` records it for the run that
+  authorised the commit, and the gate rewrites that file every time, which is how
+  a number copied into prose goes stale.
 - **Browser gates** in real Chrome with fake media devices
   (`scripts/e2e.ps1`, spec files in `web/e2e/`): two participants both encoding
   two simulcast rids and decoding each other's video; forced `q`↔`h` switches
@@ -409,13 +417,17 @@ fullscreen toggle, and it
 re-ranks decode priorities so a Stage demotes cameras first. That desktop path is
 built and unit-tested, and it now also starts a share through the same
 `Screen`-tagged route (a synthetic, fault or WGC source, chosen by `ZR_SCREEN`
-or, unset, the real display on a `screen-wgc` build; the dock's display picker
-selects which attached monitor, the control claims the presenter slot, and the
-capture thread opens the display and runs the screen encoder, with the local
+or, unset, the real display on a `screen-wgc` build; pressing Share always opens
+a picker (a Screens section and a Windows section, with Refresh and Cancel)
+listing the shareable targets - on a Windows capture build every attached monitor
+and every capturable top-level window, elsewhere the whole screen - and the
+chosen one is captured: the control claims the presenter slot, and the capture
+thread opens that monitor or window and runs the screen encoder, with the local
 presenter's own frame drawn on the Stage). The start path is unit-tested and its
 core was run live end to end through a real server with the synthetic source
-([receipt](perf/raw/screen-live-2026-12-02.txt)); the picker, the local preview
-and the pacing postdate that run and are unit-tested only. The
+([receipt](perf/raw/screen-live-2026-12-02.txt)); the picker (screens and
+windows), the local preview and the pacing postdate that run and are
+unit-tested only. The
 `screen.spec.ts` browser gate runs a real capture
 track through the real SFU against a real `zoomd` (the browser's display chooser
 is stubbed to a canvas, but every encode, route and decode hop is real), so the
