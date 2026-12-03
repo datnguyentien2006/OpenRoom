@@ -106,6 +106,16 @@ pub enum StageScreen {
     Presenting,
 }
 
+/// This client's own share, as the Stage needs it: whether it is running, and
+/// whether the window is excluded from desktop capture, so the captured display
+/// cannot contain the Stage mirroring itself. `excluded` is only consulted while
+/// `sharing` is true.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LocalShare {
+    pub sharing: bool,
+    pub excluded: bool,
+}
+
 /// The Stage's state from the two facts the model holds: whether there is a
 /// presenter slot at all, and whether a picture has arrived for it.
 pub fn stage_screen(presenting: bool, has_picture: bool) -> StageScreen {
@@ -113,6 +123,19 @@ pub fn stage_screen(presenting: bool, has_picture: bool) -> StageScreen {
         (false, _) => StageScreen::Grid,
         (true, false) => StageScreen::Waiting,
         (true, true) => StageScreen::Presenting,
+    }
+}
+
+/// The card the Stage shows when it has no picture. A local share whose window
+/// could not be excluded from capture withholds its preview on purpose - drawing
+/// it would mirror the display inside itself - so its card says the preview is
+/// off rather than that a keyframe is late. Any other missing picture is a share
+/// still waiting for its first decoded frame. Pure so both cases are testable.
+pub fn stage_card(local: LocalShare) -> K {
+    if local.sharing && !local.excluded {
+        K::StageBlocked
+    } else {
+        K::StageWaiting
     }
 }
 
@@ -235,6 +258,15 @@ pub fn view<'a>(app: &'a App, tokens: Tokens) -> Element<'a, Message> {
 
     let live = meeting.live.is_some();
     let show_stats = app.show_stats;
+    // This client's own share, for the Stage: the banner's own words and the
+    // preview's safety both depend on it.
+    let local = LocalShare {
+        sharing: app
+            .screen_share
+            .as_ref()
+            .is_some_and(|screen| screen.sharing),
+        excluded: app.capture_excluded,
+    };
 
     if app.window_fullscreen && meeting.is_presenting() {
         // A fullscreen Stage *is* the window. The header, the participant and
@@ -248,7 +280,7 @@ pub fn view<'a>(app: &'a App, tokens: Tokens) -> Element<'a, Message> {
         // fullscreen when the share ends (or before the first layout arrives)
         // draws the windowed layout rather than a bare grid with no control on
         // it. `media::Event::Share` restores the mode on the same edge.
-        return crate::screens::page(tokens, stage(tokens, lang, meeting, true));
+        return crate::screens::page(tokens, stage(tokens, lang, meeting, true, local));
     }
 
     // One line: what this screen is, and the opt-in for the numbers. The page's
@@ -365,7 +397,7 @@ pub fn view<'a>(app: &'a App, tokens: Tokens) -> Element<'a, Message> {
 
     let body = column![
         head,
-        stage(tokens, lang, meeting, false),
+        stage(tokens, lang, meeting, false, local),
         dock(
             tokens,
             lang,
@@ -425,16 +457,23 @@ fn stage<'a>(
     lang: Lang,
     meeting: &'a Meeting,
     fullscreen: bool,
+    local: LocalShare,
 ) -> Element<'a, Message> {
     // A remote share's decoded frame, or this client's own preview when it is
     // the presenter: the room's slot cannot name the local sharer, so a local
-    // share falls back to the capture thread's frame.
-    let picture = meeting.stage_tile().or_else(|| meeting.local_stage());
+    // share falls back to the capture thread's frame. A local share whose window
+    // could not be excluded from capture draws no preview at all: the captured
+    // display would contain the Stage and mirror it inside itself without end.
+    let picture = if local.sharing && !local.excluded {
+        None
+    } else {
+        meeting.stage_tile().or_else(|| meeting.local_stage())
+    };
     let presenting = meeting.is_presenting();
     match stage_screen(presenting, picture.is_some()) {
         StageScreen::Grid => grid_stage(tokens, meeting),
-        StageScreen::Waiting => share_stage(tokens, lang, meeting, None, fullscreen),
-        StageScreen::Presenting => share_stage(tokens, lang, meeting, picture, fullscreen),
+        StageScreen::Waiting => share_stage(tokens, lang, meeting, None, fullscreen, local),
+        StageScreen::Presenting => share_stage(tokens, lang, meeting, picture, fullscreen, local),
     }
 }
 
@@ -451,6 +490,7 @@ fn share_stage<'a>(
     meeting: &'a Meeting,
     picture: Option<Tile>,
     fullscreen: bool,
+    local: LocalShare,
 ) -> Element<'a, Message> {
     let source = picture.as_ref().map(|tile| tile.source());
 
@@ -469,7 +509,7 @@ fn share_stage<'a>(
             None => container(
                 column![
                     text(i18n::t(lang, K::StageTitle)).size(16),
-                    text(i18n::t(lang, K::StageWaiting))
+                    text(i18n::t(lang, stage_card(local)))
                         .size(12)
                         .color(color(tokens.text_muted)),
                 ]
@@ -485,7 +525,7 @@ fn share_stage<'a>(
         };
 
         let mut body = column![
-            stage_bar(tokens, lang, meeting, fullscreen, overflows),
+            stage_bar(tokens, lang, meeting, fullscreen, overflows, local.sharing),
             screen
         ]
         .spacing(size::S2)
@@ -527,6 +567,26 @@ fn share_stage<'a>(
     .into()
 }
 
+/// The Stage bar's "who is sharing" sentence.
+///
+/// A remote presenter is named by the roster's display name, cut to one line,
+/// and falls back to the participant id only when the roster has no entry for
+/// them (a participant who joined after this client). The id is always true, so
+/// an unknown presenter still reads as someone rather than as an empty sentence.
+/// The local sharer is the exception: its own id is never in the roster (a
+/// client is not one of its own subscribers), so naming it by id would print the
+/// raw 32-hex participant id. It says so in words instead. Pure so the rule is a
+/// value a test can pin.
+fn stage_bar_title(lang: Lang, who: Option<String>, me_sharing: bool) -> String {
+    if me_sharing {
+        return i18n::t(lang, K::RoomShareSharing).to_string();
+    }
+    match who {
+        Some(name) => i18n::fill(i18n::t(lang, K::StageSharing), &[("name", one_line(&name))]),
+        None => i18n::t(lang, K::StageTitle).to_string(),
+    }
+}
+
 /// The Stage's own bar: who is sharing, one button per fit (the pressed one is
 /// the mode in force), a fullscreen toggle, and - in 1:1 - the pan controls. The
 /// room's share policy appears here when only the host may share, so a guest
@@ -537,6 +597,7 @@ fn stage_bar<'a>(
     meeting: &'a Meeting,
     fullscreen: bool,
     picture_pans: bool,
+    me_sharing: bool,
 ) -> Element<'a, Message> {
     let mut bar = row![]
         .spacing(size::S2)
@@ -546,21 +607,12 @@ fn stage_bar<'a>(
         // which is what the pan controls' visibility is computed from.
         .height(Length::Fixed(BAR_H));
 
-    // Who is sharing, in the bar's own words: the roster's display name for the
-    // presenter, cut to one line, and the participant id only when the roster has
-    // no entry for it (a participant who joined after this client).
+    // Who is sharing, in the bar's own words.
     let who = meeting
         .live
         .as_ref()
         .and_then(|live| presenter_label(live.share.presenter.as_deref(), &live.layout));
-    let title = match who {
-        Some(name) => text(i18n::fill(
-            i18n::t(lang, K::StageSharing),
-            &[("name", one_line(&name))],
-        ))
-        .size(12),
-        None => text(i18n::t(lang, K::StageTitle)).size(12),
-    };
+    let title = text(stage_bar_title(lang, who, me_sharing)).size(12);
     bar = bar.push(container(title.color(color(tokens.text_muted))).width(Length::Fill));
 
     if let Some(live) = meeting.live.as_ref() {
@@ -1030,6 +1082,7 @@ fn dock<'a>(
     // a log the person who pressed Share never reads. A failure or a live share
     // outranks the floor-busy note, and every sentence is a single line (only the
     // reason's first line) so the dock cannot grow into a second row of chrome.
+    let action = share_status_action(screen);
     let share_status: Option<Element<'a, Message>> = match screen {
         Some(screen) if screen.error.is_some() => {
             let reason = screen
@@ -1046,15 +1099,18 @@ fn dock<'a>(
                     i18n::t(lang, K::RoomShareError),
                     &[("reason", reason.to_string())],
                 ),
-                Some((K::CommonDismiss, Message::DismissShareError)),
+                action.clone(),
                 true,
             ))
         }
+        // The status is an indicator only: the dock's share control, right of
+        // it, is the single Stop action. An action button here too is what made
+        // two "Stop sharing" buttons sit on the bar at once.
         Some(screen) if screen.sharing => Some(dock_status_line(
             tokens,
             lang,
             i18n::t(lang, K::RoomShareSharing).to_string(),
-            Some((K::RoomShareStop, Message::ToggleShare)),
+            action.clone(),
             false,
         )),
         // A meeting with no screen source: the control above is drawn disabled,
@@ -1063,7 +1119,7 @@ fn dock<'a>(
             tokens,
             lang,
             i18n::t(lang, K::RoomShareUnavailable).to_string(),
-            None,
+            action.clone(),
             false,
         )),
         // Floor awareness: another participant holds the presenter slot and this
@@ -1080,7 +1136,7 @@ fn dock<'a>(
                     tokens,
                     lang,
                     i18n::fill(i18n::t(lang, K::StageSharing), &[("name", name)]),
-                    None,
+                    action.clone(),
                     false,
                 )
             }),
@@ -1156,6 +1212,20 @@ fn dock<'a>(
         .into()
 }
 
+/// The action a share-status sentence offers, from this client's own share
+/// reply. Only a failure is dismissible there; a live share's sentence is a
+/// status, and its one action is the dock's share control to its right (the
+/// single "Dừng chia sẻ"). A stop button on the sentence too is the duplicate
+/// pair the operator saw. Pure so the rule is a value a test can pin.
+fn share_status_action(screen: Option<&crate::media::ScreenReply>) -> Option<(K, Message)> {
+    match screen {
+        Some(reply) if reply.error.is_some() => {
+            Some((K::CommonDismiss, Message::DismissShareError))
+        }
+        _ => None,
+    }
+}
+
 /// One line of share feedback: the sentence, and the direct action that
 /// resolves it. The action is a small outlined button when there is one (stop
 /// a live share, dismiss a failure) and nothing otherwise. It is a single row,
@@ -1170,7 +1240,10 @@ fn dock_status_line<'a>(
     let mut line = row![text(sentence).size(12).color(color(if danger {
         tokens.danger
     } else {
-        tokens.text
+        // The dock is a dark bar in both modes: `tokens.text` is black in the
+        // light mode and would paint dark text on the dark bar. The dock's own
+        // ink is what the rest of the bar uses.
+        style::DOCK_INK
     }))]
     .spacing(size::S2)
     .align_y(Alignment::Center);
@@ -1357,6 +1430,59 @@ mod tests {
         // so the view draws the waiting sentence until the first keyframe lands.
         assert_eq!(stage_screen(true, false), StageScreen::Waiting);
         assert_ne!(stage_screen(true, false), StageScreen::Presenting);
+    }
+
+    #[test]
+    fn a_local_share_names_itself_and_never_by_its_own_id() {
+        // Defect A: the Stage banner painted the raw 32-hex participant id for
+        // the sharer, because the local client is not in its own roster and
+        // `presenter_label` falls back to the id. A remote presenter still falls
+        // back to the id (the honest label for someone this client cannot name);
+        // the local sharer says so in words. Reverting `stage_bar_title` to the
+        // id fallback makes this fail.
+        let hex = "81c4fe229d183afd1664a97df6e2b0a4";
+        assert_eq!(
+            stage_bar_title(Lang::Vi, Some(hex.to_string()), false),
+            i18n::fill(
+                i18n::t(Lang::Vi, K::StageSharing),
+                &[("name", hex.to_string())]
+            ),
+        );
+        let local = stage_bar_title(Lang::Vi, Some(hex.to_string()), true);
+        assert_eq!(local, i18n::t(Lang::Vi, K::RoomShareSharing));
+        assert!(
+            !local.contains(hex),
+            "the local sharer was named by its raw id: {local}"
+        );
+    }
+
+    #[test]
+    fn a_running_share_offers_one_stop_and_not_two() {
+        // Defect C: the status sentence and the share control both offered
+        // "Dừng chia sẻ", so two stop buttons sat on the bar at once. Only a
+        // failure's sentence carries an action of its own (Dismiss). Reverting
+        // the stop action onto the live-share arm makes this fail.
+        let sharing = crate::media::ScreenReply {
+            sharing: true,
+            claiming: false,
+            control: true,
+            error: None,
+        };
+        assert!(
+            share_status_action(Some(&sharing)).is_none(),
+            "a running share drew a second stop on the status line"
+        );
+        let failed = crate::media::ScreenReply {
+            sharing: false,
+            claiming: false,
+            control: true,
+            error: Some("boom".into()),
+        };
+        assert!(
+            share_status_action(Some(&failed)).is_some(),
+            "a failed share offered no dismiss"
+        );
+        assert!(share_status_action(None).is_none());
     }
 
     #[test]

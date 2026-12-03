@@ -7,6 +7,7 @@
 //!
 //! The modules, and why each exists:
 //!
+//! - [`affinity`] — keeps this window out of the desktop it captures.
 //! - [`app`] — the model, the messages, the one `update`.
 //! - [`screens`] — welcome, share, pre-join, meeting; pure functions of the model.
 //! - [`net`] — the signalling worker thread and the channel it answers on.
@@ -33,6 +34,7 @@
 //! [`zoom_client_core::join::JoinPhase`], and the token inside it is a `Secret`
 //! that cannot be printed. Nothing here writes to disk.
 
+mod affinity;
 mod app;
 mod camera;
 #[cfg(test)]

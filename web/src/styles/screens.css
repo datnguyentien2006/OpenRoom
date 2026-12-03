@@ -519,13 +519,30 @@
   object-fit: none;
 }
 
-/* Fullscreened, the screen tile *is* the viewport: the tile chrome and the
-   640 px cap would only letterbox it against black. */
-#tiles > .tile.screen:fullscreen {
+/* Fullscreen is taken on `#tiles`, the room's tile container, not on the screen
+   tile: the container is the one node a subscriber rebuild never replaces, so a
+   peer joining cannot detach the fullscreen element. Fullscreened, the room
+   shows the screen alone: the strip and every other tile step aside. */
+#tiles:fullscreen {
+  display: grid;
+  grid-template-columns: 1fr;
+  grid-template-rows: 1fr;
+  gap: 0;
+  background: #000000;
+}
+
+#tiles:fullscreen > .tile:not(.screen) {
+  display: none;
+}
+
+#tiles:fullscreen > .tile.screen {
+  grid-column: 1;
+  grid-row: 1;
   max-height: none;
-  height: 100vh;
+  height: auto;
   border: 0;
   border-radius: 0;
+  aspect-ratio: auto;
   background: #000000;
 }
 

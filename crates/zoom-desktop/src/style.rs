@@ -182,10 +182,16 @@ pub fn name_pill(_t: Tokens) -> container::Style {
     }
 }
 
+/// The dock's own ink: a light grey that reads on the translucent dark bar in
+/// both themes. The bar is dark regardless of the mode, so a sentence painted on
+/// it must use this and not `tokens.text` (black in the light mode), which would
+/// be dark text on the dark bar.
+pub const DOCK_INK: [u8; 3] = [0xf2, 0xf2, 0xf3];
+
 /// The floating meeting dock.
 pub fn dock(_t: Tokens) -> container::Style {
     container::Style {
-        text_color: Some(Color::from_rgb8(0xf2, 0xf2, 0xf3)),
+        text_color: Some(color(DOCK_INK)),
         background: Some(Background::Color(Color::from_rgba(0.07, 0.07, 0.08, 0.85))),
         border: Border {
             color: Color::from_rgba(1.0, 1.0, 1.0, 0.12),
@@ -457,6 +463,21 @@ mod tests {
         let active = field(LIGHT, text_input::Status::Active);
         let focused = field(LIGHT, text_input::Status::Focused { is_hovered: false });
         assert!(focused.border.width > active.border.width);
+    }
+
+    #[test]
+    fn the_dock_ink_is_light_on_the_dark_bar() {
+        // Defect B: the dock status sentence was painted `tokens.text`, which is
+        // black in the light mode, on the dock's dark bar. The bar is dark in
+        // both modes, so its sentence must use the dock's own light ink. The
+        // style must spend `DOCK_INK` and it must stay light; reverting either
+        // makes this fail.
+        assert_eq!(dock(LIGHT).text_color, Some(color(DOCK_INK)));
+        assert_eq!(dock(DARK).text_color, Some(color(DOCK_INK)));
+        assert!(
+            DOCK_INK.iter().all(|&channel| channel >= 0xC0),
+            "the dock ink is too dark to read on the dark bar: {DOCK_INK:?}"
+        );
     }
 
     #[test]

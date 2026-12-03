@@ -841,8 +841,9 @@ fn the_share_control_starts_a_share_and_the_running_share_offers_to_stop() {
         );
     }
 
-    // Running: the label flips to stop and the status line says so with a
-    // direct stop action, so the state is visible without hunting the button.
+    // Running: the status line says a share is live and the share control's own
+    // label flips to stop — the one stop control on the bar, so there is exactly
+    // one place to press rather than a duplicate on the status line too.
     app.screen_share = Some(ScreenReply {
         sharing: true,
         claiming: false,
@@ -1286,5 +1287,88 @@ fn the_display_picker_is_drawn_only_while_a_share_can_start() {
                 .is_err(),
             "a share in flight (sharing {sharing}, claiming {claiming}) must not offer a picker"
         );
+    }
+}
+
+/// A local share's own preview is what a share this client runs puts on the
+/// Stage, and it is drawn only when the window is verifiably out of the
+/// captured display. When the exclusion was refused, drawing it would mirror
+/// the display inside itself, so the Stage shows the `stage.blocked` card.
+/// Reverting the `LocalShare.excluded` gate in `meeting::stage` fails this.
+#[test]
+fn a_local_share_is_drawn_only_when_the_window_is_excluded() {
+    let mut app = app::test_model(Screen::Meeting);
+    app.meeting = Some(local_share_meeting());
+    app.screen_share = Some(crate::media::ScreenReply {
+        sharing: true,
+        claiming: false,
+        control: true,
+        error: None,
+    });
+
+    // Not excluded: the preview is withheld, and the Stage says why.
+    app.capture_excluded = false;
+    {
+        let mut ui = simulator(app::view(&app));
+        assert!(
+            ui.find(i18n::t(Lang::Vi, K::StageBlocked)).is_ok(),
+            "an unexcluded local share did not show the blocked card"
+        );
+        assert!(
+            ui.find(i18n::t(Lang::Vi, K::StageWaiting)).is_err(),
+            "an unexcluded local share claimed to be waiting for a keyframe"
+        );
+    }
+
+    // Excluded: the preview is safe, so the Stage draws it and not the card.
+    // Only the absence of the blocked card would also hold if the Stage hid the
+    // preview whenever this client shares at all; the absence of the waiting card
+    // is what proves the picture itself is drawn.
+    app.capture_excluded = true;
+    {
+        let mut ui = simulator(app::view(&app));
+        assert!(
+            ui.find(i18n::t(Lang::Vi, K::StageBlocked)).is_err(),
+            "an excluded local share still withheld its preview"
+        );
+        assert!(
+            ui.find(i18n::t(Lang::Vi, K::StageWaiting)).is_err(),
+            "an excluded local share drew a card instead of its preview"
+        );
+    }
+}
+
+/// A meeting running its own share: the capture thread's preview slot is what
+/// `local_stage` reads, so the Stage has a picture with no remote presenter.
+fn local_share_meeting() -> Meeting {
+    let handle = crate::media::Handle::start(
+        crate::media::Start {
+            base: "https://meet.example".to_string(),
+            room: "hop-1".to_string(),
+            me: "me".to_string(),
+            token: zoom_client_core::secret::Secret::new("tok_test"),
+            cam: false,
+        },
+        0,
+    );
+    let frames = handle.frames();
+    let live = crate::screens::Live::new(handle, frames);
+    let picture = std::sync::Arc::new(zoom_client_media::frame::YuvFrame::black(320, 180));
+    if let Ok(mut slot) = live.preview.lock() {
+        *slot = Some(crate::screen::PreviewFrame {
+            generation: 1,
+            frame: picture,
+        });
+    }
+    Meeting {
+        grid: Grid::new(30),
+        fps: 30,
+        name: "An".into(),
+        live: Some(live),
+        mic: None,
+        camera: None,
+        stats: None,
+        aec: Default::default(),
+        render: Default::default(),
     }
 }

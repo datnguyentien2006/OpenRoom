@@ -116,7 +116,13 @@ export function initRoom(): void {
       // leaves. Only the presenter's screen is a tile; the rest are shape
       // placeholders with nothing to show.
       if (kind === "screen" && remotes[index]?.participant_id !== presenterId) return;
-      const key = kind === "screen" ? `remote-screen-${remotes[index]?.participant_id ?? trackId}` : `remote-${trackId}`;
+      // The screen tile is keyed on the server's presenter slot, not on the
+      // track id (`remotes[index]` is a transient view that a rebuild can shift
+      // under a buffered delivery). `presenterId` is stable for the whole share,
+      // so a peer joining re-creates the tile under the same key. The fullscreen
+      // element is the `#tiles` container (see `toggleScreenFullscreen`), which
+      // no rebuild replaces, so a rebuild cannot detach it and drop the viewer.
+      const key = kind === "screen" ? `remote-screen-${presenterId}` : `remote-${trackId}`;
       const member = remotes[index];
       const label =
         kind === "screen"
@@ -593,10 +599,19 @@ function paintStage(): void {
   // the subscriber, so every remote screen tile that is not the current
   // presenter's must go: the room stopped sharing, or the slot moved to someone
   // else. Leaving it would paint the previous screen over the new stage.
+  // Fullscreen is taken on `#tiles` (see `toggleScreenFullscreen`), a node no
+  // rebuild replaces, so a screen tile coming or going cannot exit it. It is
+  // given back only when the share really ends: the presenter slot is empty.
+  if (presenterId === null && document.fullscreenElement !== null) {
+    void document.exitFullscreen().catch(() => undefined);
+  }
   const stageId = presenterId === null ? null : `tile-remote-screen-${presenterId}`;
   for (const stale of byId("tiles").querySelectorAll<HTMLElement>('.tile.screen[id^="tile-remote-screen"]')) {
     if (stale.id === stageId) continue;
-    if (document.fullscreenElement === stale) void document.exitFullscreen().catch(() => undefined);
+    // Never detach the element the browser is fullscreening: detaching it is
+    // what exits fullscreen. With the room fullscreened that is `#tiles`, not a
+    // tile, but the guard keeps any fullscreen target safe.
+    if (stale === document.fullscreenElement) continue;
     stale.remove();
   }
 }
@@ -847,8 +862,11 @@ async function toggleScreenFullscreen(): Promise<void> {
       await document.exitFullscreen();
       return;
     }
-    const screen = byId("tiles").querySelector<HTMLElement>(".tile.screen");
-    await (screen ?? byId("tiles")).requestFullscreen();
+    // Fullscreen the room's tile container, never a screen tile: the container
+    // outlives every subscriber rebuild, so a peer joining (whose screen track
+    // arrives under a fresh tile) cannot detach the fullscreen element and drop
+    // the viewer out. The CSS makes the container show the screen alone.
+    await byId("tiles").requestFullscreen();
   } catch (error) {
     setRoomError(t("room.fullscreenFailed", { error: (error as Error).message }));
   }
