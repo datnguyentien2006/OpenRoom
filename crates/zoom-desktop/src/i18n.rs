@@ -192,6 +192,11 @@ keys! {
     // Before the first keyframe of a share: the presenter exists, the picture
     // does not, and an empty black cell would look like a decode fault.
     StageWaiting => "stage.waiting",
+    // A local share whose window could not be excluded from capture: the
+    // Stage deliberately draws no preview (it would mirror the display inside
+    // itself), so it says the preview is off rather than that a keyframe is
+    // late.
+    StageBlocked => "stage.blocked",
     // The fit controls name the shape they select. There is no "fill (crop)"
     // button: a shared screen opens whole and stays whole, so cropping is only
     // ever the grid tiles' fit, not a choice the Stage offers.
@@ -375,6 +380,10 @@ const EN: &[(&str, &str)] = &[
         "grid.live.note",
         "Each tile is a picture decoded from the room, uploaded as I420 planes and colour-converted on the GPU.",
     ),
+    (
+        "stage.blocked",
+        "This window cannot be hidden from the capture, so its preview is off.",
+    ),
     ("stage.title", "Screen share"),
     (
         "stage.waiting",
@@ -552,6 +561,10 @@ const VI: &[(&str, &str)] = &[
     (
         "grid.live.note",
         "Mỗi ô là một khung hình giải mã từ phòng, tải lên dưới dạng ba mặt phẳng I420 và đổi màu trên GPU.",
+    ),
+    (
+        "stage.blocked",
+        "Không thể ẩn cửa sổ này khỏi bản chụp, nên phần xem trước đã tắt.",
     ),
     ("stage.title", "Chia sẻ màn hình"),
     (

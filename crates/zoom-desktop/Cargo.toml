@@ -46,7 +46,20 @@ camera-mf = ["zoom-client-media/camera-mf"]
 # it on a non-Windows target is the media crate's own compile error.
 #
 #   cargo build --release -p zoom-desktop --features audio-device,camera-mf,screen-wgc --target x86_64-pc-windows-msvc
-screen-wgc = ["zoom-client-media/screen-wgc"]
+screen-wgc = ["zoom-client-media/screen-wgc", "dep:windows-sys"]
+
+# The window's capture exclusion (Fix 3: the hall of mirrors).
+# `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` keeps this window out of
+# Windows Graphics Capture, so a monitor share cannot capture its own Stage and
+# mirror it inside itself. Bindings only, no C and no system package; the same
+# `windows-sys` that `zoom-client-media` already links for its console handler,
+# so no new crate enters the lock. Windows-only, and enabled with `screen-wgc`:
+# that is the only build a share needs it for.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, optional = true, features = [
+    "Win32_Foundation",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
 # Headless UI tests (`iced_test`): a `Simulator` renders a screen off-screen so a
 # test can find text, click controls and pin a snapshot, with no window and no

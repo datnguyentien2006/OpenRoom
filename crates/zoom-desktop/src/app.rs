@@ -157,6 +157,17 @@ pub struct App {
     /// back rather than leaving the next Stage reading `false` over a
     /// still-fullscreen window.
     pub window_fullscreen: bool,
+    /// Whether this client's own window is currently excluded from desktop
+    /// capture ([`crate::affinity`]). Set while a local share runs, so the
+    /// captured display cannot contain the Stage mirroring itself, and cleared
+    /// when the share stops. When the exclusion cannot be applied the Stage
+    /// draws a static card in place of the live preview.
+    pub capture_excluded: bool,
+    /// The value the last [`crate::affinity`] task asked the window thread for.
+    /// A refusal clears `capture_excluded` but leaves this, so the next media
+    /// event does not re-issue the call (and re-show the preview the refusal was
+    /// meant to withdraw) until the share itself toggles.
+    pub capture_exclusion_attempted: Option<bool>,
 }
 
 impl App {
@@ -207,6 +218,8 @@ impl App {
             headphones_ack: false,
             show_stats: false,
             window_fullscreen: false,
+            capture_excluded: false,
+            capture_exclusion_attempted: Some(false),
         };
 
         app.probe = Probe::from_env(process_start, Instant::now());
@@ -383,8 +396,10 @@ impl App {
         // The acknowledgement is about the meeting just left; the next one warns
         // again until it is acknowledged again.
         self.headphones_ack = false;
-        // A Stage that took the window fullscreen must give it back.
-        restore_windowed(self)
+        // A Stage that took the window fullscreen must give it back, and the
+        // window's capture exclusion goes with the share that set it.
+        let capture = sync_capture_exclusion(self);
+        Task::batch([restore_windowed(self), capture])
     }
 
     /// Re-check the deployment after a failed `GET /api/mode`.
@@ -408,6 +423,28 @@ fn restore_windowed(app: &mut App) -> Task<Message> {
     } else {
         Task::none()
     }
+}
+
+/// Keep this window's capture exclusion in step with the local share: excluded
+/// while a share runs, plain otherwise. A no-op unless the wanted state differs
+/// from the one the last task asked for, so a stream of `Screen` reports issues
+/// at most one window round-trip per transition. `capture_excluded` is set
+/// optimistically before the task is issued, so a running share never flashes
+/// the fallback card while the window thread answers;
+/// [`Message::CaptureExcluded`] refines it if the platform refused the call, and
+/// [`App::capture_exclusion_attempted`] keeps a refusal from being re-issued on
+/// every later event.
+fn sync_capture_exclusion(app: &mut App) -> Task<Message> {
+    let want = app
+        .screen_share
+        .as_ref()
+        .is_some_and(|screen| screen.sharing);
+    if app.capture_exclusion_attempted == Some(want) {
+        return Task::none();
+    }
+    app.capture_exclusion_attempted = Some(want);
+    app.capture_excluded = want;
+    crate::affinity::task(want).map(Message::CaptureExcluded)
 }
 
 /// Every interaction the app understands. A screen returns one of these; it
@@ -479,6 +516,11 @@ pub enum Message {
     Stage(meeting::StageMsg),
     /// The meeting header's opt-in for the measurement lines.
     ToggleStats,
+    /// The result of applying (or clearing) this window's capture exclusion
+    /// ([`crate::affinity`]). `false` means the platform refused it, so the
+    /// Stage shows a static card instead of a live preview that would mirror
+    /// the captured display into itself.
+    CaptureExcluded(bool),
     /// The window asked to close. Handled here (rather than by iced's default
     /// immediate exit) so leaving — and the bounded camera shutdown on the way
     /// out — runs first; see `main.rs` and F8.
@@ -623,6 +665,17 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
             }
         }
         Message::AckHeadphones => app.headphones_ack = true,
+        Message::CaptureExcluded(applied) => {
+            // Only a refusal matters: a success is already the optimistic state
+            // `sync_capture_exclusion` set before it issued the task, and a
+            // result that lands after the share stopped is harmless either way.
+            // The refusal drops the applied flag but not
+            // `capture_exclusion_attempted`, so the call is not re-issued on
+            // every later media event.
+            if !applied {
+                app.capture_excluded = false;
+            }
+        }
         Message::Stage(message) => return meeting::on_stage(app, message),
         Message::ToggleStats => app.show_stats = !app.show_stats,
         // Leaving runs the same path the Leave button does; `stop_meeting` then
@@ -925,7 +978,10 @@ fn on_media(app: &mut App, event: media::Event) -> Task<Message> {
             restore = restore_windowed(app);
         }
     }
-    restore
+    // The local share's capture exclusion follows the reply that just landed:
+    // applied when a share starts, cleared when it stops or the thread dies. A
+    // no-op on every other event.
+    Task::batch([restore, sync_capture_exclusion(app)])
 }
 
 /// The keys the app handles itself.
@@ -1224,6 +1280,8 @@ pub(crate) fn test_model(screen: Screen) -> App {
         headphones_ack: false,
         show_stats: false,
         window_fullscreen: false,
+        capture_excluded: false,
+        capture_exclusion_attempted: Some(false),
     }
 }
 
@@ -1255,6 +1313,8 @@ mod tests {
             headphones_ack: false,
             show_stats: false,
             window_fullscreen: false,
+            capture_excluded: false,
+            capture_exclusion_attempted: Some(false),
         }
     }
 
@@ -1653,6 +1713,56 @@ mod tests {
         assert!(
             !app.window_fullscreen,
             "the presenter left the offer and the window stayed fullscreen"
+        );
+    }
+
+    #[test]
+    fn the_capture_exclusion_follows_the_local_share() {
+        // Fix 3: the window is excluded from desktop capture exactly while a
+        // local share runs, so the captured display cannot contain the Stage
+        // mirroring itself. A stop clears it; a platform refusal drops the
+        // optimistic flag so the Stage draws the static card rather than a
+        // recursive preview.
+        let mut app = app_for_tests();
+        app.screen = Screen::Meeting;
+        app.meeting = Some(meeting_for_tests());
+        let reply = |sharing: bool| {
+            media::Event::Screen(media::ScreenReply {
+                sharing,
+                claiming: false,
+                control: true,
+                error: None,
+            })
+        };
+        let _ = update(&mut app, Message::Media(reply(true)));
+        assert!(
+            app.capture_excluded,
+            "a running share did not exclude the window from capture"
+        );
+        let _ = update(&mut app, Message::Media(reply(false)));
+        assert!(
+            !app.capture_excluded,
+            "a stopped share left the window excluded"
+        );
+
+        // A refusal the window thread reports drops the flag the optimistic
+        // state had set, so the Stage stops drawing a preview it cannot make
+        // safe.
+        let _ = update(&mut app, Message::Media(reply(true)));
+        assert!(app.capture_excluded);
+        let _ = update(&mut app, Message::CaptureExcluded(false));
+        assert!(
+            !app.capture_excluded,
+            "a refused exclusion stayed marked applied"
+        );
+
+        // The refusal latches: a later media event does not re-issue the call, so
+        // the flag stays down and the Stage keeps the static card instead of
+        // flickering the unsafe preview back on every 500 ms Snapshot.
+        let _ = update(&mut app, Message::Media(reply(true)));
+        assert!(
+            !app.capture_excluded,
+            "a refused exclusion was re-applied on the next media event"
         );
     }
 

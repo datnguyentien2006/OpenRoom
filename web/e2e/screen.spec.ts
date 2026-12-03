@@ -321,15 +321,44 @@ test.describe.serial("screen share", () => {
         .poll(() => tileWidth(pair.alice, "tile-remote-screen-"), { timeout: 40_000 })
         .toBeGreaterThan(0);
 
+      // Count every fullscreen transition from before the control is pressed, so
+      // the entry event itself is never mistaken for a drop: the baseline is
+      // snapshotted only once fullscreen has engaged. Anything counted beyond
+      // the baseline is a real drop and/or re-enter.
+      await pair.alice.evaluate(() => {
+        const w = window as unknown as { __fsChanges?: number };
+        w.__fsChanges = 0;
+        document.addEventListener("fullscreenchange", () => {
+          w.__fsChanges = (w.__fsChanges ?? 0) + 1;
+        });
+      });
+
       await pair.alice.click("#b-fullscreen");
       const id = await pair.alice.evaluate(
         () =>
           document.querySelector<HTMLElement>('#tiles .tile.screen[id^="tile-remote-screen"]')!.id,
       );
-      // The whole point is that the browser was fullscreening that node, so a
-      // refused request is a broken test, not a tolerated environment.
+      // The whole point is that the browser engaged fullscreen, so a refused
+      // request is a broken test, not a tolerated environment.
       const wasFull = await pair.alice.evaluate(() => document.fullscreenElement !== null);
       expect(wasFull, "the Fullscreen control must actually engage").toBe(true);
+      // It is the room's tile container that is fullscreened, never a screen
+      // tile: the container survives every rebuild, so a peer join cannot
+      // detach the fullscreen element (detaching it is what exits fullscreen).
+      expect(await pair.alice.evaluate(() => document.fullscreenElement?.id)).toBe("tiles");
+      // Wait for the entry's own fullscreenchange to be delivered, then take the
+      // running count as the baseline.
+      await expect
+        .poll(() =>
+          pair.alice.evaluate(
+            () => (window as unknown as { __fsChanges?: number }).__fsChanges ?? 0,
+          ),
+        )
+        .toBeGreaterThan(0);
+      await pair.alice.evaluate(() => {
+        const w = window as unknown as { __fsChanges?: number; __fsBaseline?: number };
+        w.__fsBaseline = w.__fsChanges ?? 0;
+      });
 
       // Carol joins: the rebuild that used to remove the fullscreen tile.
       await h.joinRoom(carol, pair.room);
@@ -352,14 +381,20 @@ test.describe.serial("screen share", () => {
         )
         .toBe(2);
 
-      // The SAME DOM node survived the rebuild...
+      // The screen tile is still on the page under its stable key after the
+      // rebuild (the fullscreen element itself is `#tiles`, checked next)...
       expect(
         await pair.alice.evaluate((elId) => document.getElementById(elId) !== null, id),
       ).toBe(true);
-      // ...and the viewer is still fullscreen on that same node.
+      // ...the viewer is still fullscreen, on the room container...
+      expect(await pair.alice.evaluate(() => document.fullscreenElement?.id)).toBe("tiles");
+      // ...and the rebuild produced no fullscreen transition beyond the entry.
       expect(
-        await pair.alice.evaluate((elId) => document.fullscreenElement?.id === elId, id),
-      ).toBe(true);
+        await pair.alice.evaluate(() => {
+          const w = window as unknown as { __fsChanges?: number; __fsBaseline?: number };
+          return (w.__fsChanges ?? 0) - (w.__fsBaseline ?? 0);
+        }),
+      ).toBe(0);
 
       // Bob stops: the stale remote tile goes, and fullscreen with it.
       await pair.bob.click("#b-screen");
