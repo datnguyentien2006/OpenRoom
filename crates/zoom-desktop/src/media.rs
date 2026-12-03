@@ -327,6 +327,11 @@ pub struct ScreenReply {
     pub control: bool,
     /// The sentence from a start that failed or a share that died.
     pub error: Option<String>,
+    /// True exactly when a live window share ended because its window was
+    /// closed. It is the one end that is neither the user's stop nor an error:
+    /// the send thread reports it so the dock can name the cause without
+    /// painting a failure. Mutually exclusive with `error`.
+    pub target_closed: bool,
 }
 
 /// Everything the thread needs to start: the deployment, the room, who we are.
@@ -1066,7 +1071,8 @@ fn send_worker(
 }
 
 /// Turn a share notice into the dock's state. One place, so the started,
-/// stopped and failed arms cannot disagree about what `control` means.
+/// stopped, closed-window and failed arms cannot disagree about what `control`
+/// means, and only the closed-window arm sets `target_closed`.
 fn report_screen(notice: &ShareNotice, events: &UnboundedSender<Event>) {
     let reply = match notice {
         ShareNotice::Started => ScreenReply {
@@ -1074,18 +1080,30 @@ fn report_screen(notice: &ShareNotice, events: &UnboundedSender<Event>) {
             claiming: false,
             control: true,
             error: None,
+            target_closed: false,
         },
         ShareNotice::Stopped => ScreenReply {
             sharing: false,
             claiming: false,
             control: true,
             error: None,
+            target_closed: false,
+        },
+        // A live window share whose window closed: not the user's stop and not
+        // an error, so it is reported as its own end and the dock names it.
+        ShareNotice::TargetClosed => ScreenReply {
+            sharing: false,
+            claiming: false,
+            control: true,
+            error: None,
+            target_closed: true,
         },
         ShareNotice::Failed(reason) => ScreenReply {
             sharing: false,
             claiming: false,
             control: true,
             error: Some(reason.clone()),
+            target_closed: false,
         },
     };
     let _ = events.unbounded_send(Event::Screen(reply));
@@ -1101,6 +1119,7 @@ fn share_claiming() -> ScreenReply {
         claiming: true,
         control: true,
         error: None,
+        target_closed: false,
     }
 }
 
@@ -1116,6 +1135,7 @@ pub(crate) fn initial_screen_reply(has_screen_offer: bool) -> ScreenReply {
         claiming: false,
         control: has_screen_offer,
         error: None,
+        target_closed: false,
     }
 }
 
@@ -1184,6 +1204,7 @@ fn apply_share<F: Floor + Send + Sync + 'static>(
                 claiming: false,
                 control: false,
                 error: Some("this meeting has no screen share to start".to_string()),
+                target_closed: false,
             }));
         }
     }
@@ -1456,6 +1477,11 @@ pub struct Handle {
     /// shutdown. The exit paths wait on it (F8) so a leave can be sure the device
     /// is closed without ever blocking past the camera's own bound.
     stopped: Arc<AtomicBool>,
+    /// Every command this handle dispatched, in order. Test-only: the UI tests
+    /// that assert *which* command a control sends read this instead of trying
+    /// to observe the media thread, which may be gone by then.
+    #[cfg(test)]
+    sent: Arc<Mutex<Vec<Command>>>,
     id: u64,
 }
 
@@ -1506,6 +1532,8 @@ impl Handle {
             frames,
             preview,
             stopped,
+            #[cfg(test)]
+            sent: Arc::new(Mutex::new(Vec::new())),
             id: NEXT.fetch_add(1, Ordering::Relaxed),
         }
     }
@@ -1525,9 +1553,24 @@ impl Handle {
     }
 
     pub fn send(&self, command: Command) {
+        #[cfg(test)]
+        if let Ok(mut sent) = self.sent.lock() {
+            sent.push(command.clone());
+        }
         // A closed channel means the thread has exited, which a leave does on
         // purpose; a command after that is not an error.
         let _ = self.commands.send(command);
+    }
+
+    /// Every command this handle dispatched, in order. Test-only, so a UI test
+    /// can assert the exact command a control produced without a media thread
+    /// that outlives the assertion.
+    #[cfg(test)]
+    pub fn sent_commands(&self) -> Vec<Command> {
+        self.sent
+            .lock()
+            .map(|sent| sent.clone())
+            .unwrap_or_default()
     }
 
     /// Wait up to `bound` for the media thread to finish. `true` if it did.
@@ -2755,6 +2798,7 @@ mod tests {
                 claiming: false,
                 control: true,
                 error: None,
+                target_closed: false,
             }
         );
         // No screen source (a build that cannot capture, or no publisher):
@@ -2767,6 +2811,7 @@ mod tests {
                 claiming: false,
                 control: false,
                 error: None,
+                target_closed: false,
             }
         );
     }
@@ -2913,13 +2958,14 @@ mod tests {
         report_screen(&ShareNotice::Started, &tx);
         report_screen(&ShareNotice::Stopped, &tx);
         report_screen(&ShareNotice::Failed("the floor refused".to_string()), &tx);
+        report_screen(&ShareNotice::TargetClosed, &tx);
         let mut states = Vec::new();
         while let Ok(event) = rx.try_recv() {
             if let Event::Screen(reply) = event {
                 states.push(reply);
             }
         }
-        assert_eq!(states.len(), 3, "one reply per notice");
+        assert_eq!(states.len(), 4, "one reply per notice");
         assert!(
             states[0].sharing && !states[0].claiming && states[0].error.is_none(),
             "Started is sharing, not claiming, with no error"
@@ -2933,6 +2979,15 @@ mod tests {
                 && !states[2].claiming
                 && states[2].error.as_deref() == Some("the floor refused"),
             "Failed carries the reason and is not left claiming"
+        );
+        // A closed window is its own end: not sharing, not claiming, no error,
+        // and the dock's one flag for naming it.
+        assert!(
+            !states[3].sharing
+                && !states[3].claiming
+                && states[3].error.is_none()
+                && states[3].target_closed,
+            "TargetClosed must say so without an error"
         );
     }
 

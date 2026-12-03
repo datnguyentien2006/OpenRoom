@@ -69,6 +69,12 @@ pub enum CaptureTarget {
     /// first monitor the host reports, the primary on a normal desktop). The
     /// picker in [`ScreenSource::targets`] hands back this same index.
     Monitor(u32),
+    /// A top-level application window, by its stable native handle (the Win32
+    /// `HWND` widened to `u64`). A window capture carries no hall of mirrors:
+    /// Windows Graphics Capture reads that window's own surface, so the sharing
+    /// client's Stage is never inside the picture. The handle is the identity a
+    /// refreshed picker and a live share agree on.
+    Window(u64),
 }
 
 impl std::fmt::Display for CaptureTarget {
@@ -76,6 +82,7 @@ impl std::fmt::Display for CaptureTarget {
         match self {
             CaptureTarget::Primary => f.write_str("Primary display"),
             CaptureTarget::Monitor(index) => write!(f, "Display {index}"),
+            CaptureTarget::Window(handle) => write!(f, "Window {handle:#x}"),
         }
     }
 }
@@ -84,7 +91,7 @@ impl std::fmt::Display for CaptureTarget {
 /// and flags come from the capture backend, and the dock builds the sentence
 /// from `i18n`, so the picker reads in the meeting's language rather than the
 /// backend's.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TargetLabel {
     /// One attached monitor. `number` is the row's 1-based position, the name a
     /// failed size read falls back to.
@@ -93,6 +100,10 @@ pub enum TargetLabel {
         size: Option<(u32, u32)>,
         primary: bool,
     },
+    /// One shareable top-level window, named by its title. The title is already
+    /// cut to one line by the backend; the dock draws it as the picker row and
+    /// in the active-share status.
+    Window { title: String },
     /// The single row a build with no capture backend offers: the whole screen.
     WholeScreen,
 }
@@ -270,19 +281,22 @@ impl ScreenSource {
         }
     }
 
-    /// The displays this host offers, in a fixed order, for the dock's picker.
+    /// The targets this host offers, in a fixed order, for the dock's picker.
     ///
     /// Each entry pairs a handle [`from_target`](Self::from_target) can open
-    /// with the [`TargetLabel`] the dock turns into a sentence. The primary is
-    /// listed first and the order is otherwise stable while no display is
-    /// attached or removed, which is the window a picker occupies. A build with
-    /// no capture backend (or a failed enumeration) reports one
-    /// [`TargetLabel::WholeScreen`] entry, so a picker always has something to
-    /// show and a share always has a target.
+    /// with the [`TargetLabel`] the dock turns into a sentence: the monitors
+    /// (primary first) and then the shareable top-level windows. The order is
+    /// stable while no display is attached or removed and no window is opened
+    /// or closed, which is the window a picker occupies; the picker's Refresh
+    /// re-enumerates. A build with no capture backend (or a failed enumeration)
+    /// reports one [`TargetLabel::WholeScreen`] entry, so a picker always has
+    /// something to show and a share always has a target.
     pub fn targets() -> Vec<(CaptureTarget, TargetLabel)> {
         #[cfg(all(target_os = "windows", feature = "screen-wgc"))]
         {
-            let found = crate::screen_wgc::display_targets();
+            // Monitors first (primary first), then the shareable windows. A
+            // host with no display at all still gets the whole-screen row.
+            let found = crate::screen_wgc::share_targets();
             if !found.is_empty() {
                 return found;
             }
@@ -569,9 +583,10 @@ mod tests {
         // let the user "choose" one thing along two rows.
         let unique: std::collections::HashSet<CaptureTarget> =
             found.iter().map(|(target, _)| *target).collect();
-        assert_eq!(unique.len(), found.len(), "two rows name one display");
-        // Every row is labelled with a display the dock can name: a whole-screen
-        // row, or a monitor row whose number is its 1-based position.
+        assert_eq!(unique.len(), found.len(), "two rows name one target");
+        // Every row is labelled with a target the dock can name: a whole-screen
+        // row, a monitor row whose number is its 1-based position, or a window
+        // row whose title the filter already made non-empty.
         assert!(
             found
                 .iter()
@@ -579,8 +594,9 @@ mod tests {
                 .all(|(index, (_, label))| match label {
                     TargetLabel::WholeScreen => true,
                     TargetLabel::Monitor { number, .. } => *number == index as u32 + 1,
+                    TargetLabel::Window { title } => !title.trim().is_empty(),
                 }),
-            "a display row carries no usable label"
+            "a picker row carries no usable label"
         );
     }
 
