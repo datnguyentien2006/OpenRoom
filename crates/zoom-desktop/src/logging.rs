@@ -14,7 +14,12 @@
 //!   link cannot reach the file even if a future call site logs one by mistake.
 //!
 //! The level comes from `ZR_LOG` (falling back to `RUST_LOG`), the directory
-//! from `ZR_LOG_DIR`. Both are read once, at startup.
+//! from `ZR_LOG_DIR`. Both are read once, at startup. When the level turns
+//! `info` on, the two wgpu targets (`wgpu_hal`, `wgpu_core`) are held at
+//! `warn` unless the level names them or a parent target: `wgpu_hal`'s DX12
+//! backend logs every generated shader at `info`, and `wgpu_core`'s per-frame
+//! device chatter is a debug aid - hundreds of lines that bury the capture and
+//! render lines a defect is read from.
 
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
@@ -22,6 +27,7 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
+use tracing::level_filters::LevelFilter;
 use tracing::{Event, Subscriber};
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::fmt::format::Format;
@@ -38,9 +44,11 @@ const KEEP: usize = 3;
 /// Install the process's subscriber. Idempotent: a second call is a no-op, so a
 /// test that sets one up first is not overwritten.
 pub fn init() {
-    let filter = EnvFilter::try_from_env("ZR_LOG")
-        .or_else(|_| EnvFilter::try_from_default_env())
-        .unwrap_or_else(|_| EnvFilter::new("info"));
+    // The filter is derived rather than read straight from the environment:
+    // the shader compilers are quieted unless the operator named them (see
+    // `directives`). A malformed value falls back to `info` instead of
+    // panicking at startup.
+    let filter = filter();
 
     let stderr_layer = tracing_subscriber::fmt::layer()
         .event_format(Redacting::new())
@@ -63,6 +71,99 @@ pub fn init() {
             let _ = registry.try_init();
         }
     }
+}
+
+/// Crate targets whose generated-code dump is noise at `info`.
+///
+/// `wgpu_hal`'s DX12 backend logs every shader it translates ("Naga generated
+/// shader for ..."), so a `RUST_LOG=info` session writes hundreds of lines of
+/// HLSL - our own tile shader alone is two of them - and buries the capture,
+/// encode and render lines a defect is read from. `wgpu_core` is the same
+/// class: its per-frame device chatter is a debug aid, not a running log.
+const QUIET: [&str; 2] = ["wgpu_hal", "wgpu_core"];
+
+/// The process's filter, from `ZR_LOG` (falling back to `RUST_LOG`).
+fn filter() -> EnvFilter {
+    let zr = std::env::var("ZR_LOG").ok();
+    let rust = std::env::var("RUST_LOG").ok();
+    EnvFilter::try_new(directives(zr.as_deref(), rust.as_deref()))
+        .unwrap_or_else(|_| EnvFilter::new("info"))
+}
+
+/// The directive list `filter` parses: the operator's own, plus a `warn`
+/// override for the two quiet targets when the level would otherwise enable
+/// their `info`-level chatter.
+///
+/// `ZR_LOG` wins over `RUST_LOG`, and a blank value counts as unset, so
+/// `ZR_LOG=` does not silently drop a `RUST_LOG` the gate set. The override is
+/// only added when the chosen list turns `info` on: a `warn` level is already
+/// at the level the override would set, and an `error`/`off` level would be
+/// raised by the more specific `wgpu_hal=warn`, re-enabling warn-level lines
+/// the operator filtered out. A target the operator names, or a parent such as
+/// `wgpu`, is never overridden either.
+pub fn directives(zr: Option<&str>, rust: Option<&str>) -> String {
+    let chosen = [zr, rust]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .find(|value| !value.is_empty())
+        .unwrap_or("info");
+    let mut directives = chosen.to_string();
+    if !enables_info(chosen) {
+        return directives;
+    }
+    for target in QUIET {
+        if !names_target(chosen, target) && !names_ancestor(chosen, target) {
+            directives.push(',');
+            directives.push_str(target);
+            directives.push_str("=warn");
+        }
+    }
+    directives
+}
+
+/// Whether a directive list turns `info` on globally, which is what makes the
+/// DX12 shader dump appear.
+///
+/// Only a target-less level directive counts. A list of `target=level`
+/// directives leaves every unlisted target off (there is no default directive),
+/// so it needs no quieting and must be returned untouched. The word is parsed
+/// with `LevelFilter`, so both spellings `EnvFilter` accepts are covered: a
+/// name (`info`, case-insensitive) and a number (`3`, and `03`).
+fn enables_info(directives: &str) -> bool {
+    let mut level = None;
+    for directive in directives.split(',') {
+        let word = directive.trim();
+        if word.is_empty() || word.contains('=') || word.contains('[') {
+            continue;
+        }
+        if let Ok(parsed) = word.parse::<LevelFilter>() {
+            level = Some(parsed);
+        }
+    }
+    level.is_some_and(|level| level >= LevelFilter::INFO)
+}
+
+/// Whether a directive names a target that `target` sits under as a prefix
+/// (`wgpu` covers `wgpu_hal` and `wgpu_core`), so a longer `target=warn`
+/// directive would outrank it and undo the operator's setting.
+fn names_ancestor(directives: &str, target: &str) -> bool {
+    directives.split(',').any(|directive| {
+        let name = directive.split('=').next().unwrap_or_default().trim();
+        !name.is_empty() && !name.contains('[') && target.starts_with(name)
+    })
+}
+
+/// Whether a directive list already sets `target`, or a module inside it
+/// (`wgpu_hal::dx12=debug` counts, and so does a bare `wgpu_hal`).
+fn names_target(directives: &str, target: &str) -> bool {
+    directives.split(',').any(|directive| {
+        let name = directive.split('=').next().unwrap_or_default().trim();
+        name == target
+            || name
+                .strip_prefix(target)
+                .is_some_and(|rest| rest.starts_with("::"))
+    })
 }
 
 /// The per-user directory the log file lives in: `ZR_LOG_DIR` if set, else the
@@ -299,6 +400,112 @@ impl<'a> MakeWriter<'a> for FileSink {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_default_log_quiets_the_shader_compilers() {
+        // A run with neither variable set still has to be readable: the whole
+        // point of the override is that `info` does not mean "and every
+        // generated shader".
+        assert_eq!(directives(None, None), "info,wgpu_hal=warn,wgpu_core=warn");
+        assert_eq!(
+            directives(Some("info"), None),
+            "info,wgpu_hal=warn,wgpu_core=warn"
+        );
+    }
+
+    #[test]
+    fn a_global_level_still_gets_the_quiet_overrides() {
+        // `debug` does not name `wgpu_hal`, so the shader dump (an `info`
+        // event) is quieted; the rest of the app keeps its level.
+        assert_eq!(
+            directives(Some("debug"), None),
+            "debug,wgpu_hal=warn,wgpu_core=warn"
+        );
+    }
+
+    #[test]
+    fn an_explicit_target_is_left_alone() {
+        // The negative proof: a user who names the target keeps their level,
+        // and only the target they did *not* name is appended. Reverting the
+        // `names_target` guard appends a second, contradictory directive.
+        assert_eq!(
+            directives(None, Some("info,wgpu_hal=debug")),
+            "info,wgpu_hal=debug,wgpu_core=warn"
+        );
+        assert_eq!(
+            directives(Some("wgpu_hal::dx12=off,wgpu_core=trace"), None),
+            "wgpu_hal::dx12=off,wgpu_core=trace"
+        );
+    }
+
+    #[test]
+    fn zr_log_wins_and_a_blank_one_falls_through() {
+        assert_eq!(
+            directives(Some("warn"), Some("trace")),
+            "warn",
+            "warn is already the level the override would set; appending it would change nothing"
+        );
+        assert_eq!(
+            directives(Some("   "), Some("debug")),
+            "debug,wgpu_hal=warn,wgpu_core=warn",
+            "a blank ZR_LOG must not discard RUST_LOG"
+        );
+    }
+
+    #[test]
+    fn a_quieter_global_level_is_left_alone() {
+        // A list at or below `warn` is returned exactly as written. `warn` is
+        // already the level the override would set, and `off`/`error` would be
+        // raised by the more specific `wgpu_hal=warn` (a longer target wins),
+        // re-enabling warn-level lines the operator filtered out.
+        assert_eq!(directives(Some("off"), None), "off");
+        assert_eq!(directives(Some("error"), None), "error");
+        assert_eq!(directives(Some("warn"), None), "warn");
+        assert_eq!(directives(Some("OFF"), None), "OFF");
+    }
+
+    #[test]
+    fn a_numeric_level_is_parsed_the_same_as_its_name() {
+        // `EnvFilter` accepts a level as a number too (0=off .. 5=trace), so a
+        // numeric `info` must be quieted and a numeric `warn` left alone.
+        assert_eq!(
+            directives(Some("3"), None),
+            "3,wgpu_hal=warn,wgpu_core=warn"
+        );
+        assert_eq!(
+            directives(Some("03"), None),
+            "03,wgpu_hal=warn,wgpu_core=warn",
+            "a zero-padded level parses to the same number"
+        );
+        assert_eq!(directives(Some("2"), None), "2");
+        assert_eq!(
+            directives(Some("5"), None),
+            "5,wgpu_hal=warn,wgpu_core=warn"
+        );
+    }
+
+    #[test]
+    fn an_uppercase_level_quiets_like_its_lowercase_name() {
+        assert_eq!(
+            directives(Some("INFO"), None),
+            "INFO,wgpu_hal=warn,wgpu_core=warn"
+        );
+    }
+
+    #[test]
+    fn a_parent_target_is_not_overridden() {
+        // `wgpu=off` matches `wgpu_hal` by prefix. A longer `wgpu_hal=warn`
+        // directive would win the specificity comparison and re-enable the
+        // dump, so a parent target suppresses the override as well.
+        assert_eq!(directives(Some("info,wgpu=off"), None), "info,wgpu=off");
+        // The named target keeps its level in place; only the other quiet
+        // target is appended.
+        assert_eq!(
+            directives(Some("debug,wgpu_core=off"), None),
+            "debug,wgpu_core=off,wgpu_hal=warn"
+        );
+    }
+
     use std::sync::Arc;
 
     #[test]

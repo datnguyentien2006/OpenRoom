@@ -102,7 +102,11 @@ no longer on this list: Mesa's D3D12 driver reaches the WSLg UHD through a windo
 under `GALLIUM_DRIVER=d3d12` (the default Vulkan path is lavapipe, which is why
 the miss first appeared). See
 [budgets](perf/desktop-budgets.md#the-hardware-renderer-this-host-has-and-the-two-ways-in).
-**Client:** `crates/zoom-desktop`, iced 0.14.0, WSL2/WSLg for development.
+**Client:** `crates/zoom-desktop`, iced 0.14.0, WSL2/WSLg for development. On
+Windows the binary asks wgpu for DX12 unless `WGPU_BACKEND` names a backend, so a
+`vulkan` run stays a one-variable comparison (the Vulkan run ended a Share click
+in a hang that 2A-2.4B traced to a media-thread NVIDIA driver fault, not the
+picker; the DX12 run shared for six minutes clean).
 **Server:** unchanged, except that wire types move to `crates/zoom-proto`.
 
 ## 1. Crates and the arrows between them

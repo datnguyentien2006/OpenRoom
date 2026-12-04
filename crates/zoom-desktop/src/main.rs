@@ -39,6 +39,7 @@ mod app;
 mod camera;
 #[cfg(test)]
 mod e2e;
+mod gpu;
 mod grid;
 mod i18n;
 mod link;
@@ -122,6 +123,13 @@ fn main() -> iced::Result {
     // silent without it, and the audio-path line is what a latency defect leaves
     // behind. Idempotent, so a test that installed one first is not replaced.
     logging::init();
+
+    // Pick the GPU backend before iced builds its event loop and enumerates
+    // adapters. An explicit `WGPU_BACKEND` is honoured as-is; otherwise Windows
+    // renders through DX12. The host's Vulkan default ended a Share click in a
+    // hang that 2A-2.4B traced to a media-thread driver fault, and the DX12 run
+    // shared a screen cleanly for six minutes.
+    gpu::apply_default_backend();
 
     // Raise Windows' 15.6 ms timer tick to 1 ms before any media loop starts, so
     // the audio send loop's 1 ms wake and the camera's 5 ms poll are honoured.
