@@ -731,6 +731,25 @@ pub fn view(app: &App) -> Element<'_, Message> {
     }
 }
 
+/// Whether the app asks iced for an event after every presented frame.
+///
+/// The probe wants them to time a frame. A fullscreen Stage wants them for a
+/// different reason: under DX12 a presented frame could otherwise sit unchanged
+/// while the window stayed responsive and the media threads kept their 10 s
+/// heartbeats, yet the picture did not move until fullscreen was left (see
+/// `.opencode/zr-cua-loop/phase2a2-dx12/diag-dx12.md`). A `frames()`
+/// subscription makes iced request, lay out and present a frame on every vsync,
+/// so the Stage's tile is prepared and the swapchain exercised even in a lull
+/// between media messages. The cost is one repaint per vsync, and only while a
+/// Stage owns the window.
+pub fn wants_frame_events(app: &App) -> bool {
+    app.window_fullscreen
+        || app
+            .probe
+            .as_ref()
+            .is_some_and(|probe| probe.wants_frame_events())
+}
+
 pub fn subscription(app: &App) -> Subscription<Message> {
     let mut subs = Vec::new();
 
@@ -750,9 +769,7 @@ pub fn subscription(app: &App) -> Subscription<Message> {
     if let Some((_, delay)) = &app.copy {
         subs.push(delay.subscription().map(|_| Message::CopyExpired));
     }
-    if let Some(probe) = &app.probe
-        && probe.wants_frame_events()
-    {
+    if wants_frame_events(app) {
         subs.push(iced::window::frames().map(Message::Presented));
     }
     // Esc is the one key the app handles; the subscription only sees keys no
@@ -1984,6 +2001,40 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_fullscreen_stage_asks_for_a_frame_every_vsync() {
+        // The DX12 freeze left the picture still while the window answered: no
+        // media message was pending, so nothing asked iced to present. The
+        // fullscreen Stage has to keep asking, or the last frame it drew stays
+        // on screen until fullscreen is left.
+        let mut app = app_for_tests();
+        app.screen = Screen::Meeting;
+        app.meeting = Some(meeting_for_tests());
+        app.probe = None;
+        app.window_fullscreen = false;
+        assert!(
+            !wants_frame_events(&app),
+            "a windowed meeting with no probe asked for frame events"
+        );
+
+        app.window_fullscreen = true;
+        assert!(
+            wants_frame_events(&app),
+            "a fullscreen Stage did not ask for a frame per vsync"
+        );
+    }
+
+    #[test]
+    fn leaving_fullscreen_stops_the_frame_requests() {
+        // The subscription must relax when the Stage gives the window back, or
+        // every later windowed screen repaints at the monitor's rate for no
+        // reason.
+        let mut app = app_for_tests();
+        app.window_fullscreen = true;
+        assert!(wants_frame_events(&app));
+        app.window_fullscreen = false;
+        assert!(!wants_frame_events(&app));
+    }
     #[test]
     fn the_fullscreen_action_is_a_no_op_without_a_live_session() {
         // The synthetic budget grid has no Stage for fullscreen to act on.
