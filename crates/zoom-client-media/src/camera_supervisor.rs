@@ -189,6 +189,12 @@ struct Shared {
     /// attempt is not held behind the delays a run of failures grew. The worker
     /// owns the backoff value, so the request is passed to it this way.
     reset_backoff: AtomicBool,
+    /// Set by [`CameraSupervisor::request_reopen`]: the worker drops the device
+    /// it holds and opens a fresh one on the next iteration. This is how a caller
+    /// retargets the worker to a new device (a picker change) without tearing the
+    /// supervisor down and starting another — the frames, state and counters stay
+    /// on the one thread the UI already watches.
+    device_change: AtomicBool,
     /// The sentence from the most recent failure — a failed open or a device
     /// that was lost — for the desktop's log. Cleared once a frame flows again.
     last_error: Mutex<Option<String>>,
@@ -213,6 +219,7 @@ impl Shared {
             retries: AtomicU64::new(0),
             frames: AtomicU64::new(0),
             reset_backoff: AtomicBool::new(false),
+            device_change: AtomicBool::new(false),
             last_error: Mutex::new(None),
             frame: Mutex::new(None),
             finished: Mutex::new(false),
@@ -340,6 +347,19 @@ impl CameraSupervisor {
             // frame actually flows (the `clear_last_error` before `Running`).
             self.shared.reset_backoff.store(true, Ordering::Release);
         }
+    }
+
+    /// Ask the worker to release the device it holds and open a fresh one,
+    /// without a new supervisor.
+    ///
+    /// This is the retarget a picker change needs: the caller's open closure
+    /// already answers with the newly picked device, so dropping the current one
+    /// and reopening is all that changes. The change is asynchronous; read
+    /// [`state`](Self::state) to see it land. A device that was parked in
+    /// [`Paused`](CameraState::Paused) also gets its attempt budget back, so a
+    /// retarget is a fresh start rather than a retry the budget refuses.
+    pub fn request_reopen(&self) {
+        self.shared.device_change.store(true, Ordering::Release);
     }
 
     /// Whether the camera is currently asked to be on.
@@ -492,6 +512,21 @@ fn run(shared: Arc<Shared>, mut open: OpenDevice) {
         if shared.reset_backoff.swap(false, Ordering::AcqRel) {
             backoff = shared.params.backoff_base;
             attempts = 0;
+        }
+        // A retarget (a new device picked) is consumed here, before the
+        // enabled/attempt/device checks below: the device currently held belongs
+        // to the old pick, so it is released, the published frame is cleared,
+        // and the budget is reset so the next iteration reopens whatever the
+        // open closure now answers with. Clearing the device here rather than
+        // only setting a flag is what makes the reopen immediate instead of
+        // waiting for a loss the old device may never report.
+        if shared.device_change.swap(false, Ordering::AcqRel) {
+            if device.take().is_some() {
+                shared.drops.fetch_add(1, Ordering::Relaxed);
+            }
+            *shared.frame.lock().expect("frame mutex") = None;
+            attempts = 0;
+            backoff = shared.params.backoff_base;
         }
         if !shared.enabled.load(Ordering::Acquire) {
             // Off means released, not paused: drop the device so its fd/handle
@@ -786,6 +821,36 @@ mod tests {
             }),
             "camera-on did not reopen the device: state {:?}, opens {} (was {opens_before})",
             sup.state(),
+            events.opens.load(Ordering::Relaxed)
+        );
+        assert_eq!(sup.shutdown(), Shutdown::Closed);
+    }
+
+    #[test]
+    fn a_reopen_request_releases_the_device_and_opens_a_second_one() {
+        // A picker change retargets the running worker: it must drop the device
+        // it holds and open again, and the state must settle back to a live one.
+        // A second open — not merely a drop — is the proof the request took.
+        let events = Arc::new(Events::default());
+        let mut sup = CameraSupervisor::with_params(scripted(&events, Script::Healthy), fast());
+        assert!(wait_until(Duration::from_millis(500), || sup.state()
+            == CameraState::Running));
+        let opens_before = events.opens.load(Ordering::Relaxed);
+
+        sup.request_reopen();
+
+        assert!(
+            wait_until(Duration::from_millis(500), || {
+                events.opens.load(Ordering::Relaxed) > opens_before
+                    && matches!(sup.state(), CameraState::Running | CameraState::Opening)
+            }),
+            "a reopen request did not open a second device: opens {}, state {:?}",
+            events.opens.load(Ordering::Relaxed),
+            sup.state()
+        );
+        assert!(
+            events.opens.load(Ordering::Relaxed) >= 2,
+            "the opens counter did not reach 2: {}",
             events.opens.load(Ordering::Relaxed)
         );
         assert_eq!(sup.shutdown(), Shutdown::Closed);

@@ -18,6 +18,7 @@
 use iced::widget::{Stack, button, column, container, row, scrollable, shader, text};
 use iced::{Alignment, Element, Length, Task};
 
+use zoom_client_media::device_select::{DeviceInfo, DeviceKind, DeviceSelection, FallbackReason};
 use zoom_client_media::screen_source::{CaptureTarget, TargetLabel};
 
 use crate::app::{App, Message};
@@ -298,6 +299,21 @@ pub fn view<'a>(app: &'a App, tokens: Tokens) -> Element<'a, Message> {
     .align_y(Alignment::Center)
     .width(Length::Fill);
     top = top.push(iced::widget::Space::new().width(Length::Fill));
+    // The device control lives in the header, not the dock: the dock strip is
+    // a fixed four-button shape the layout tests pin, and the picker is a
+    // meeting-wide choice rather than a per-call toggle. Only a live meeting
+    // (one with a media handle) can switch a device.
+    if live {
+        top = top.push(
+            container(
+                button(text(i18n::t(lang, K::RoomDevicesButton)).size(11))
+                    .padding([size::S1, size::S3])
+                    .on_press(Message::ToggleDevices)
+                    .style(move |_, status| style::segment(tokens, status, app.devices_open)),
+            )
+            .id(devices_button_id()),
+        );
+    }
     top = top.push(
         button(text(i18n::t(lang, K::StatsToggle)).size(11))
             .padding([size::S1, size::S3])
@@ -418,16 +434,26 @@ pub fn view<'a>(app: &'a App, tokens: Tokens) -> Element<'a, Message> {
     // The always-open picker is an overlay over the meeting while a choice is
     // pending: Share opened it and no share is live or starting. Over the body,
     // not instead of it, so the room stays visible behind the panel.
-    let body: Element<'a, Message> = match app.screen_share.as_ref() {
-        Some(screen)
-            if app.share_picker_open && screen.control && !screen.sharing && !screen.claiming =>
-        {
-            Stack::new()
-                .push(body)
-                .push(share_picker(tokens, lang, &app.share_targets))
-                .into()
+    let body: Element<'a, Message> = if app.devices_open {
+        Stack::new()
+            .push(body)
+            .push(device_picker(tokens, lang, app))
+            .into()
+    } else {
+        match app.screen_share.as_ref() {
+            Some(screen)
+                if app.share_picker_open
+                    && screen.control
+                    && !screen.sharing
+                    && !screen.claiming =>
+            {
+                Stack::new()
+                    .push(body)
+                    .push(share_picker(tokens, lang, &app.share_targets))
+                    .into()
+            }
+            _ => body,
         }
-        _ => body,
     };
 
     frame(tokens, app, body)
@@ -1478,6 +1504,226 @@ pub(crate) fn share_picker_refresh_id() -> iced::widget::Id {
 /// The `widget::Id` of the picker's Cancel action.
 pub(crate) fn share_picker_cancel_id() -> iced::widget::Id {
     iced::widget::Id::from("meeting-share-picker-cancel")
+}
+
+/// The `widget::Id` of the header's device control.
+pub(crate) fn devices_button_id() -> iced::widget::Id {
+    iced::widget::Id::from("meeting-devices-button")
+}
+
+/// The `widget::Id` of the device modal panel.
+pub(crate) fn device_picker_id() -> iced::widget::Id {
+    iced::widget::Id::from("meeting-device-picker")
+}
+
+/// The `widget::Id` of the device modal's Refresh action.
+pub(crate) fn device_picker_refresh_id() -> iced::widget::Id {
+    iced::widget::Id::from("meeting-device-picker-refresh")
+}
+
+/// The `widget::Id` of the device modal's Close action.
+pub(crate) fn device_picker_cancel_id() -> iced::widget::Id {
+    iced::widget::Id::from("meeting-device-picker-cancel")
+}
+
+/// The `widget::Id` of one device row: `slot` is `0` for the always-first
+/// "System default" row and `index + 1` for a listed device.
+pub(crate) fn device_picker_row_id(kind: DeviceKind, slot: usize) -> iced::widget::Id {
+    iced::widget::Id::from(format!("meeting-device-picker-{}-{slot}", kind.key()))
+}
+
+/// The device modal: three sections — microphones, speakers, cameras — each
+/// with a "System default" row first and the machine's devices under it, the
+/// active one marked, and a one-line fallback notice when a switch landed
+/// elsewhere. The panel mirrors the share picker's shape so the two overlays
+/// read alike.
+fn device_picker<'a>(tokens: Tokens, lang: Lang, app: &'a App) -> Element<'a, Message> {
+    let header = row![
+        text(i18n::t(lang, K::RoomDevicesTitle)).size(14),
+        iced::widget::Space::new().width(Length::Fill),
+        container(
+            button(text(i18n::t(lang, K::RoomSharePickerRefresh)).size(12))
+                .padding([size::S1, size::S2])
+                .on_press(Message::RefreshDevices)
+                .style(move |_, status| style::outlined(tokens, status)),
+        )
+        .id(device_picker_refresh_id()),
+        container(
+            button(text(i18n::t(lang, K::CommonClose)).size(12))
+                .padding([size::S1, size::S2])
+                .on_press(Message::CloseDevices)
+                .style(move |_, status| style::outlined(tokens, status)),
+        )
+        .id(device_picker_cancel_id()),
+    ]
+    .spacing(size::S2)
+    .align_y(Alignment::Center)
+    .width(Length::Fill);
+
+    let mut list = column![].spacing(size::S1).width(Length::Fill);
+    if let Some((kind, reason)) = app.device_notice {
+        list = list.push(
+            text(device_notice_text(lang, kind, reason))
+                .size(11)
+                .color(color(tokens.danger)),
+        );
+    }
+    list = list.push(device_section(
+        tokens,
+        lang,
+        K::RoomDevicesMics,
+        &app.devices.mics,
+        DeviceKind::Mic,
+        &app.mic_device,
+    ));
+    list = list.push(device_section(
+        tokens,
+        lang,
+        K::RoomDevicesSpeakers,
+        &app.devices.speakers,
+        DeviceKind::Speaker,
+        &app.speaker_device,
+    ));
+    list = list.push(device_section(
+        tokens,
+        lang,
+        K::RoomDevicesCameras,
+        &app.devices.cameras,
+        DeviceKind::Camera,
+        &app.camera_device,
+    ));
+
+    let panel = container(
+        column![
+            header,
+            scrollable(list)
+                .height(Length::Fixed(320.0))
+                .width(Length::Fill),
+        ]
+        .spacing(size::S2)
+        .width(Length::Fill),
+    )
+    .width(Length::Fixed(460.0))
+    .padding(size::S4)
+    .style(move |_| style::inset(tokens))
+    .id(device_picker_id());
+
+    container(panel)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .center_x(Length::Fill)
+        .center_y(Length::Fill)
+        .into()
+}
+
+/// One device section: its heading, the always-first OS-default row, and the
+/// listed devices (or a "None found" line when the backend returned none).
+fn device_section<'a>(
+    tokens: Tokens,
+    lang: Lang,
+    heading: K,
+    list: &'a [DeviceInfo],
+    kind: DeviceKind,
+    current: &DeviceSelection,
+) -> Element<'a, Message> {
+    let mut col = column![
+        text(i18n::t(lang, heading))
+            .size(11)
+            .color(color(tokens.text_muted)),
+    ]
+    .spacing(size::S1)
+    .width(Length::Fill);
+    col = col.push(device_row(
+        tokens,
+        i18n::t(lang, K::RoomDevicesDefault).to_string(),
+        kind,
+        0,
+        DeviceSelection::Default,
+        current.is_default(),
+    ));
+    for (index, dev) in list.iter().enumerate() {
+        col = col.push(device_row(
+            tokens,
+            dev.label.clone(),
+            kind,
+            index + 1,
+            DeviceSelection::Specific(dev.id.clone()),
+            current.id() == Some(dev.id.as_str()),
+        ));
+    }
+    if list.is_empty() {
+        col = col.push(
+            text(i18n::t(lang, K::RoomDevicesNone))
+                .size(11)
+                .color(color(tokens.text_muted)),
+        );
+    }
+    col.into()
+}
+
+/// One device row: a full-width, left-aligned button that switches to the device
+/// it names. The active row carries a check mark so the modal says which device
+/// is in use. The `container` carries the row's `Id` (iced buttons have none) so
+/// a test can read the row's rectangle and click it.
+fn device_row<'a>(
+    tokens: Tokens,
+    label: String,
+    kind: DeviceKind,
+    slot: usize,
+    sel: DeviceSelection,
+    active: bool,
+) -> Element<'a, Message> {
+    let label = if active {
+        format!("✓ {label}")
+    } else {
+        label
+    };
+    container(
+        button(
+            text(label)
+                .size(13)
+                .width(Length::Fill)
+                .align_x(Alignment::Start),
+        )
+        .width(Length::Fill)
+        .padding([size::S1, size::S2])
+        .on_press(device_message(kind, sel))
+        .style(move |_, status| style::outlined(tokens, status)),
+    )
+    .width(Length::Fill)
+    .id(device_picker_row_id(kind, slot))
+    .into()
+}
+
+/// The message one device row sends, from the section it lives in.
+fn device_message(kind: DeviceKind, sel: DeviceSelection) -> Message {
+    match kind {
+        DeviceKind::Mic => Message::PickMic(sel),
+        DeviceKind::Speaker => Message::PickSpeaker(sel),
+        DeviceKind::Camera => Message::PickCamera(sel),
+    }
+}
+
+/// The one-line fallback: which kind fell back and why, filled into
+/// `room.devicesNotice`.
+fn device_notice_text(lang: Lang, kind: DeviceKind, reason: FallbackReason) -> String {
+    let kind_label = match kind {
+        DeviceKind::Mic => i18n::t(lang, K::RoomDevicesMics),
+        DeviceKind::Speaker => i18n::t(lang, K::RoomDevicesSpeakers),
+        DeviceKind::Camera => i18n::t(lang, K::RoomDevicesCameras),
+    };
+    let reason_label = match reason {
+        FallbackReason::Lost => i18n::t(lang, K::RoomDevicesReasonLost),
+        FallbackReason::OpenFailed => i18n::t(lang, K::RoomDevicesReasonFailed),
+        FallbackReason::NoDevices => i18n::t(lang, K::RoomDevicesReasonNone),
+    };
+    i18n::fill(
+        i18n::t(lang, K::RoomDevicesNotice),
+        &[
+            ("kind", kind_label.to_string()),
+            ("reason", reason_label.to_string()),
+        ],
+    )
 }
 
 #[cfg(test)]

@@ -28,6 +28,9 @@ use zoom_client_core::http::ApiError;
 use zoom_client_core::join::{JoinFailure, JoinPhase, Role, Seated};
 use zoom_client_core::roomid::{self, RoomIdError};
 use zoom_client_core::secret::Secret;
+use zoom_client_media::device_select::{
+    DeviceInventory, DeviceKind, DeviceSelection, FallbackReason,
+};
 use zoom_client_media::screen_source::{CaptureTarget, TargetLabel};
 use zoom_proto::api::{CreateRoom, Issued, JoinRoom, Mode, RoomIdRules};
 
@@ -174,6 +177,20 @@ pub struct App {
     /// event does not re-issue the call (and re-show the preview the refusal was
     /// meant to withdraw) until the share itself toggles.
     pub capture_exclusion_attempted: Option<bool>,
+    /// The last device inventory the media thread reported, for the device
+    /// modal's rows. Empty until the first `RefreshDevices` answer arrives.
+    pub devices: DeviceInventory,
+    /// Whether the device modal is open. Only one overlay is up at a time:
+    /// opening this closes the share picker, and opening the picker closes this.
+    pub devices_open: bool,
+    /// The microphone, speaker and camera the participant picked, remembered so
+    /// the modal can mark the active row. `Default` follows the OS default.
+    pub mic_device: DeviceSelection,
+    pub speaker_device: DeviceSelection,
+    pub camera_device: DeviceSelection,
+    /// The one-line fallback a live switch or a hot-plug loss raised, held while
+    /// the modal is open. Cleared when the modal opens or a new pick is made.
+    pub device_notice: Option<(DeviceKind, FallbackReason)>,
     /// The microphone level sampled on the last frame-clock tick, `0.0..=1.0`,
     /// for the dock's meter. Read lock-free from the media handle's meter slot —
     /// a display, not a signal, so it rides the tick rather than a message.
@@ -239,6 +256,12 @@ impl App {
             window_fullscreen: false,
             capture_excluded: false,
             capture_exclusion_attempted: Some(false),
+            devices: DeviceInventory::default(),
+            devices_open: false,
+            mic_device: DeviceSelection::Default,
+            speaker_device: DeviceSelection::Default,
+            camera_device: DeviceSelection::Default,
+            device_notice: None,
             mic_level: 0.0,
             ptt_active: false,
             ptt_restore: None,
@@ -409,6 +432,13 @@ impl App {
         self.meeting = None;
         self.screen_share = None;
         self.share_picker_open = false;
+        self.devices_open = false;
+        self.device_notice = None;
+        // The picks belong to the meeting just left; the next media thread
+        // starts on the OS default, so the modal must not tick a stale row.
+        self.mic_device = DeviceSelection::Default;
+        self.speaker_device = DeviceSelection::Default;
+        self.camera_device = DeviceSelection::Default;
         self.screen = Screen::Welcome;
         self.phase = JoinPhase::Idle;
         self.notice = None;
@@ -545,6 +575,18 @@ pub enum Message {
     /// The picker's Refresh: re-enumerate the displays and windows, keeping the
     /// current choice when it still exists.
     RefreshShareTargets,
+    /// The meeting header's device control: open the modal (re-enumerating the
+    /// machine's microphones, speakers and cameras) or close it.
+    ToggleDevices,
+    /// The device modal's Close: hide it without changing any device.
+    CloseDevices,
+    /// The device modal's Refresh: re-enumerate and answer with `Devices`.
+    RefreshDevices,
+    /// The device modal chose a microphone, speaker or camera. The media thread
+    /// performs the switch; a pick that cannot be opened falls back with a notice.
+    PickMic(DeviceSelection),
+    PickSpeaker(DeviceSelection),
+    PickCamera(DeviceSelection),
     /// The participant confirmed they are on headphones, hiding the echo warning
     /// for the rest of this meeting (ADR-0030's echo-off arm, made visible rather
     /// than assumed; it stands only under the `ZR_AEC=off` opt-out).
@@ -747,6 +789,12 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
                     .unwrap_or(CaptureTarget::Primary);
             }
         }
+        Message::ToggleDevices => toggle_devices(app),
+        Message::CloseDevices => app.devices_open = false,
+        Message::RefreshDevices => refresh_devices(app),
+        Message::PickMic(sel) => pick_device(app, DeviceKind::Mic, sel),
+        Message::PickSpeaker(sel) => pick_device(app, DeviceKind::Speaker, sel),
+        Message::PickCamera(sel) => pick_device(app, DeviceKind::Camera, sel),
         Message::DismissShareError => {
             if let Some(screen) = app.screen_share.as_mut() {
                 screen.error = None;
@@ -988,7 +1036,70 @@ fn toggle_share(app: &mut App) {
     // is choosing a screen.
     app.share_targets = zoom_client_media::screen_source::ScreenSource::targets();
     app.share_picker_open = true;
+    // Only one overlay is up at a time.
+    app.devices_open = false;
     let _ = on_ptt_release(app);
+}
+
+/// The live meeting's media handle, cloned so a caller can send a command
+/// without holding a borrow of `app`.
+fn media_handle(app: &App) -> Option<media::Handle> {
+    app.meeting
+        .as_ref()?
+        .live
+        .as_ref()
+        .map(|live| live.handle.clone())
+}
+
+/// The meeting header's device control: open the device modal, re-enumerating
+/// the machine's devices off the UI thread, or close it. Opening it ends any
+/// push-to-talk — a held Space must not talk while the pointer picks a device —
+/// and closes the share picker, so only one overlay is ever up.
+fn toggle_devices(app: &mut App) {
+    if app.devices_open {
+        app.devices_open = false;
+        return;
+    }
+    if media_handle(app).is_none() {
+        return;
+    }
+    app.share_picker_open = false;
+    let _ = on_ptt_release(app);
+    app.device_notice = None;
+    app.devices_open = true;
+    refresh_devices(app);
+}
+
+/// Ask the media thread to re-enumerate the machine's devices. A no-op when no
+/// meeting holds a media handle (the modal is only reachable from one).
+fn refresh_devices(app: &mut App) {
+    if let Some(handle) = media_handle(app) {
+        handle.refresh_devices();
+    }
+}
+
+/// Apply a chosen device. The media thread performs the switch; this records the
+/// pick so the modal can mark the row, and clears the fallback line a previous
+/// pick raised.
+fn pick_device(app: &mut App, kind: DeviceKind, sel: DeviceSelection) {
+    let Some(handle) = media_handle(app) else {
+        return;
+    };
+    match kind {
+        DeviceKind::Mic => {
+            handle.switch_mic(sel.clone());
+            app.mic_device = sel;
+        }
+        DeviceKind::Speaker => {
+            handle.switch_speaker(sel.clone());
+            app.speaker_device = sel;
+        }
+        DeviceKind::Camera => {
+            handle.switch_camera(sel.clone());
+            app.camera_device = sel;
+        }
+    }
+    app.device_notice = None;
 }
 
 /// Whether an idle meeting could start a share right now: a screen m-line is
@@ -1082,6 +1193,15 @@ fn on_media(app: &mut App, event: media::Event) -> Task<Message> {
                 app.screen_share = Some(reply);
             }
         }
+        media::Event::Devices(inv) => {
+            app.devices = inv;
+        }
+        media::Event::DeviceNotice { kind, reason } => {
+            // A switch that fell back, or an active device that went away: one
+            // line over the modal. The pick is kept — were the device to return,
+            // the same row would work again — so this is a report, not a reset.
+            app.device_notice = Some((kind, reason));
+        }
         media::Event::Layout(layout) => {
             if let Some(meeting) = &mut app.meeting
                 && let Some(live) = &mut meeting.live
@@ -1133,6 +1253,10 @@ fn on_media(app: &mut App, event: media::Event) -> Task<Message> {
             // The share lived on that thread too, so its control goes with the
             // thread rather than staying as a button nothing reads.
             app.screen_share = None;
+            // The device modal lived on the same meeting; close it so it does
+            // not linger over a dead meeting whose controls no longer read.
+            app.devices_open = false;
+            app.device_notice = None;
             app.notice = Some(Notice {
                 heading: i18n::t(app.lang, K::ErrMedia).to_string(),
                 detail: Some(message),
@@ -1148,6 +1272,9 @@ fn on_media(app: &mut App, event: media::Event) -> Task<Message> {
                 meeting.mic = None;
                 meeting.camera = None;
                 app.screen_share = None;
+                // The modal lived on that meeting; close it with the thread.
+                app.devices_open = false;
+                app.device_notice = None;
                 app.notice = Some(Notice {
                     heading: i18n::t(app.lang, K::ErrMedia).to_string(),
                     detail: Some(i18n::t(app.lang, K::ErrMediaEnded).to_string()),
@@ -1232,6 +1359,10 @@ fn on_ptt_press(app: &mut App) -> Task<Message> {
         // Auto-repeat while the key is held: the first press already acted.
         return Task::none();
     }
+    // While the device modal is up, Space picks in the panel rather than talks.
+    if app.devices_open {
+        return Task::none();
+    }
     let Some(meeting) = &app.meeting else {
         return Task::none();
     };
@@ -1279,6 +1410,12 @@ fn on_ptt_release(app: &mut App) -> Task<Message> {
 /// back first, and only a windowed screen goes back one step. Split from
 /// [`on_key`] so the fullscreen branch is testable without building a key event.
 fn on_escape(app: &mut App) -> Task<Message> {
+    // An open device modal takes Esc first: it closes the panel rather than
+    // leaving the call or giving back a fullscreen Stage.
+    if app.devices_open {
+        app.devices_open = false;
+        return Task::none();
+    }
     match app.screen {
         // The welcome screen is the root: there is nowhere to go back to.
         Screen::Welcome => {}
@@ -1547,6 +1684,12 @@ pub(crate) fn test_model(screen: Screen) -> App {
         window_fullscreen: false,
         capture_excluded: false,
         capture_exclusion_attempted: Some(false),
+        devices: DeviceInventory::default(),
+        devices_open: false,
+        mic_device: DeviceSelection::Default,
+        speaker_device: DeviceSelection::Default,
+        camera_device: DeviceSelection::Default,
+        device_notice: None,
         mic_level: 0.0,
         ptt_active: false,
         ptt_restore: None,
@@ -1584,6 +1727,12 @@ mod tests {
             window_fullscreen: false,
             capture_excluded: false,
             capture_exclusion_attempted: Some(false),
+            devices: DeviceInventory::default(),
+            devices_open: false,
+            mic_device: DeviceSelection::Default,
+            speaker_device: DeviceSelection::Default,
+            camera_device: DeviceSelection::Default,
+            device_notice: None,
             mic_level: 0.0,
             ptt_active: false,
             ptt_restore: None,
@@ -1987,6 +2136,276 @@ mod tests {
             }),
         );
         assert!(!app.ptt_active, "a strict host mute left push-to-talk held");
+    }
+
+    #[test]
+    fn the_device_control_opens_the_modal_and_asks_for_an_inventory() {
+        // The header control is the modal's only door, and it must ask the
+        // media thread for a fresh inventory each time it opens rather than
+        // show a stale one from a device the user has since unplugged.
+        let mut app = app_for_tests();
+        let mut meeting = meeting_for_tests();
+        meeting.live = Some(live_for_tests());
+        app.meeting = Some(meeting);
+        app.share_picker_open = true;
+
+        let _ = update(&mut app, Message::ToggleDevices);
+        assert!(
+            app.devices_open,
+            "the device control did not open the modal"
+        );
+        assert!(
+            !app.share_picker_open,
+            "the share picker and the device modal were both up"
+        );
+        assert!(
+            live_commands(&app)
+                .iter()
+                .any(|command| matches!(command, crate::media::Command::RefreshDevices)),
+            "opening the modal did not ask for an inventory"
+        );
+
+        let _ = update(&mut app, Message::ToggleDevices);
+        assert!(!app.devices_open, "a second press did not close the modal");
+    }
+
+    #[test]
+    fn opening_the_device_modal_ends_push_to_talk() {
+        // Space picks in the panel, so a hold from before the modal opened must
+        // not keep the microphone open behind it.
+        use crate::media::MicReply;
+        let mut app = app_for_tests();
+        let mut meeting = meeting_for_tests();
+        meeting.live = Some(live_for_tests());
+        meeting.mic = Some(MicReply {
+            sending: false,
+            control_enabled: true,
+        });
+        app.meeting = Some(meeting);
+
+        let _ = on_ptt_press(&mut app);
+        assert!(app.ptt_active);
+
+        let _ = update(&mut app, Message::ToggleDevices);
+        assert!(app.devices_open);
+        assert!(!app.ptt_active, "the modal opened over a held Space");
+        assert!(sent_mic(&app, true), "the microphone was left open");
+    }
+
+    #[test]
+    fn push_to_talk_is_refused_while_the_device_modal_is_open() {
+        use crate::media::MicReply;
+        let mut app = app_for_tests();
+        let mut meeting = meeting_for_tests();
+        meeting.live = Some(live_for_tests());
+        meeting.mic = Some(MicReply {
+            sending: false,
+            control_enabled: true,
+        });
+        app.meeting = Some(meeting);
+        app.devices_open = true;
+
+        let _ = on_ptt_press(&mut app);
+        assert!(
+            !app.ptt_active,
+            "Space talked while the device panel was up"
+        );
+        assert!(
+            live_commands(&app).is_empty(),
+            "a refused press sent a command"
+        );
+    }
+
+    #[test]
+    fn a_device_pick_dispatches_the_switch_and_marks_the_row() {
+        // Each section's row must reach the media thread as its own kind's
+        // switch, and the model must record the pick so the modal marks it.
+        use crate::media::Command;
+        use zoom_client_media::device_select::DeviceId;
+
+        let mut app = app_for_tests();
+        let mut meeting = meeting_for_tests();
+        meeting.live = Some(live_for_tests());
+        app.meeting = Some(meeting);
+
+        let mic = DeviceSelection::Specific(DeviceId::new("mic-1"));
+        let speaker = DeviceSelection::Specific(DeviceId::new("spk-1"));
+        let camera = DeviceSelection::Specific(DeviceId::new("cam-1"));
+
+        let _ = update(&mut app, Message::PickMic(mic.clone()));
+        let _ = update(&mut app, Message::PickSpeaker(speaker.clone()));
+        let _ = update(&mut app, Message::PickCamera(camera.clone()));
+
+        assert_eq!(app.mic_device, mic);
+        assert_eq!(app.speaker_device, speaker);
+        assert_eq!(app.camera_device, camera);
+
+        let sent = live_commands(&app);
+        assert!(
+            sent.iter()
+                .any(|c| matches!(c, Command::SwitchMic(s) if *s == mic)),
+            "no microphone switch was dispatched: {sent:?}"
+        );
+        assert!(
+            sent.iter()
+                .any(|c| matches!(c, Command::SwitchSpeaker(s) if *s == speaker)),
+            "no speaker switch was dispatched: {sent:?}"
+        );
+        assert!(
+            sent.iter()
+                .any(|c| matches!(c, Command::SwitchCamera(s) if *s == camera)),
+            "no camera switch was dispatched: {sent:?}"
+        );
+    }
+
+    #[test]
+    fn a_device_pick_clears_the_fallback_notice() {
+        // A new pick begins a new attempt, so the line reporting the previous
+        // fallback must go rather than sit over the fresh choice.
+        let mut app = app_for_tests();
+        let mut meeting = meeting_for_tests();
+        meeting.live = Some(live_for_tests());
+        app.meeting = Some(meeting);
+        app.device_notice = Some((DeviceKind::Camera, FallbackReason::Lost));
+
+        let _ = update(&mut app, Message::PickSpeaker(DeviceSelection::Default));
+        assert!(
+            app.device_notice.is_none(),
+            "a new pick left the previous fallback notice up"
+        );
+    }
+
+    #[test]
+    fn a_fallback_notice_from_the_media_thread_is_held() {
+        // A live switch that fell back, or a device that went away: the media
+        // thread reports it. The pick is kept — were the device to return, the
+        // same row works again — so this is a report, not a reset.
+        use zoom_client_media::device_select::DeviceId;
+        let mut app = app_for_tests();
+        let sel = DeviceSelection::Specific(DeviceId::new("cam-gone"));
+        app.camera_device = sel.clone();
+
+        let _ = on_media(
+            &mut app,
+            media::Event::DeviceNotice {
+                kind: DeviceKind::Camera,
+                reason: FallbackReason::Lost,
+            },
+        );
+        assert_eq!(
+            app.device_notice,
+            Some((DeviceKind::Camera, FallbackReason::Lost))
+        );
+        assert_eq!(
+            app.camera_device, sel,
+            "the notice reset the pick it reported on"
+        );
+    }
+
+    #[test]
+    fn an_inventory_from_the_media_thread_fills_the_modal() {
+        use zoom_client_media::device_select::{DeviceId, DeviceInfo};
+        let mut app = app_for_tests();
+        app.devices = DeviceInventory::default();
+
+        let inv = DeviceInventory {
+            mics: vec![DeviceInfo {
+                id: DeviceId::new("m"),
+                label: "Mic".into(),
+                is_default: true,
+            }],
+            speakers: Vec::new(),
+            cameras: Vec::new(),
+        };
+        let _ = on_media(&mut app, media::Event::Devices(inv.clone()));
+        assert_eq!(app.devices, inv, "the modal never received the inventory");
+    }
+
+    #[test]
+    fn closing_the_device_modal_leaves_the_devices_alone() {
+        // Close is not "revert": the modal is a view, and a pick has already
+        // been applied when the row was clicked.
+        use zoom_client_media::device_select::DeviceId;
+        let mut app = app_for_tests();
+        let mut meeting = meeting_for_tests();
+        meeting.live = Some(live_for_tests());
+        app.meeting = Some(meeting);
+        app.devices_open = true;
+        let mic = DeviceSelection::Specific(DeviceId::new("mic-1"));
+        app.mic_device = mic.clone();
+
+        let _ = update(&mut app, Message::CloseDevices);
+        assert!(!app.devices_open);
+        assert_eq!(app.mic_device, mic, "closing the modal changed a device");
+        assert!(
+            !live_commands(&app)
+                .iter()
+                .any(|c| matches!(c, crate::media::Command::SwitchMic(_))),
+            "closing the modal dispatched a switch"
+        );
+    }
+
+    #[test]
+    fn escape_closes_the_device_modal_before_the_meeting() {
+        // Esc belongs to the topmost overlay: an open device modal closes rather
+        // than leaving the call or dropping a fullscreen Stage.
+        let mut app = app_for_tests();
+        app.screen = Screen::Meeting;
+        let mut meeting = meeting_for_tests();
+        meeting.live = Some(live_for_tests());
+        app.meeting = Some(meeting);
+        app.devices_open = true;
+        app.window_fullscreen = true;
+
+        let _ = on_escape(&mut app);
+        assert!(!app.devices_open, "Esc did not close the device modal");
+        assert_eq!(app.screen, Screen::Meeting, "Esc left the meeting instead");
+        assert!(app.window_fullscreen, "Esc gave up the fullscreen Stage");
+    }
+
+    #[test]
+    fn leaving_a_meeting_closes_the_device_modal() {
+        let mut app = app_for_tests();
+        app.screen = Screen::Meeting;
+        let mut meeting = meeting_for_tests();
+        meeting.live = Some(live_for_tests());
+        app.meeting = Some(meeting);
+        app.devices_open = true;
+        app.device_notice = Some((DeviceKind::Camera, FallbackReason::Lost));
+
+        let _ = update(&mut app, Message::LeaveMeeting);
+        assert!(!app.devices_open);
+        assert!(app.device_notice.is_none());
+    }
+
+    #[test]
+    fn the_share_picker_and_device_modal_are_never_both_up() {
+        // Both are overlays over the grid; two at once would stack panels and
+        // each would steal Esc and Space.
+        let mut app = app_for_tests();
+        let mut meeting = meeting_for_tests();
+        meeting.live = Some(live_for_tests());
+        app.meeting = Some(meeting);
+
+        let _ = update(&mut app, Message::ToggleDevices);
+        assert!(app.devices_open);
+        app.screen_share = Some(crate::media::ScreenReply {
+            sharing: false,
+            claiming: false,
+            control: true,
+            error: None,
+            target_closed: false,
+        });
+        let _ = update(&mut app, Message::ToggleShare);
+        assert!(app.share_picker_open);
+        assert!(!app.devices_open, "the picker opened over the device modal");
+
+        let _ = update(&mut app, Message::ToggleDevices);
+        assert!(app.devices_open);
+        assert!(
+            !app.share_picker_open,
+            "the device modal opened over the picker"
+        );
     }
 
     /// A meeting with no live thread: enough to drive the paths that drop a

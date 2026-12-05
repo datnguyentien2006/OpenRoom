@@ -587,6 +587,27 @@ impl Pipeline {
         self.mixer.channels()
     }
 
+    /// Retarget the mixer at a new output device's format.
+    ///
+    /// A speaker switch swaps the device under a running meeting, and the new
+    /// device may run at a different rate or width than the mixer was built for.
+    /// Rebuilding the mixer and the block cadence here keeps
+    /// [`mix_block`](Self::mix_block) producing exactly what
+    /// [`Playback::write`](crate::playback::Playback::write) expects, with no
+    /// resampling in the app. Only the mixer and the block size change: the
+    /// participants' jitter buffers run at the crate's internal rate and the
+    /// mixer resamples on push, so the decode state is untouched.
+    pub fn retarget_output(&mut self, mix_rate: u32, mix_channels: u16) -> Result<(), MixError> {
+        self.mixer = Mixer::new(mix_rate, mix_channels)?;
+        self.block_frames = (mix_rate * BLOCK_MS / 1000).max(1) as usize;
+        self.pull_buf = vec![0.0; self.block_frames];
+        self.mix_buf.clear();
+        // Re-anchor the play-out clock at the new cadence. `start` is left
+        // alone, so the device-time estimate keeps running across the switch.
+        let now = Instant::now();
+        self.pacer = AudioPacer::new(now, PaceConfig::audio(mix_rate, self.block_frames));
+        Ok(())
+    }
     /// How this stream ranks, for the governor's table.
     pub fn set_priority(&mut self, slot: usize, priority: Priority) {
         if let Some(p) = self.priorities.get_mut(slot) {

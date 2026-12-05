@@ -64,7 +64,7 @@ stalled device look the same — check the lens before filing it.
 | 1 | `v4l2-ctl --list-devices`, then `v4l2-ctl -d /dev/video0 --list-formats-ext` (Linux) | the camera's formats and rates, so the adapter's `negotiated` line can be checked against reality rather than taken on trust | UNVERIFIED |
 | 2 | Run the probe above | `negotiated` is a size the camera really offers (row 1); `pulled 60/60`; `empty` is 0 or a small startup count, not most of them; the luma range **moves** | **RUN 2026-11-26 on this host — not a pass.** Windows/MF: the probe negotiated 640×480 but pulled only 12/60 and the picture was a near-flat gray. This host's camera is slow (~8 fps, device-limited — 43/150 at VGA, 10/60 at 720p — not a bug) and has nothing in front of it. The adapter ran; the camera did not meet the expectation. Receipt: [`perf/raw/windows-native-2026-11-26.txt`](perf/raw/windows-native-2026-11-26.txt) |
 | 3 | Point the probe at a camera then unplug it (or `Ctrl-C` the device from another shell) | no panic, no hang: the adapter stops the stream and reports no frame, and the camera light goes out. Recovering needs a fresh `open` — the adapter closes a device that errors rather than retrying it, so a re-plug is a new process | UNVERIFIED |
-| 4 | Second camera / phone as USB webcam: `V4l2Camera::open("/dev/video2", w, h)` or `MfCamera::open(1, w, h)` | the named device opens and captures. **No selection UI is exercised**: the adapter takes a path (Linux) or an index (Windows), and the tile's device picker is not built yet — that row belongs to the meeting screen, not to this adapter | UNVERIFIED |
+| 4 | Second camera / phone as USB webcam: `V4l2Camera::open("/dev/video2", w, h)` or `MfCamera::open(1, w, h)` | the named device opens and captures. **This row drives the adapter directly**; the meeting screen's device picker (§2a) reaches these adapters through `V4l2Camera::open_selected` (Linux) / `MfCamera::open_selected` (Windows) | UNVERIFIED |
 | 4b | Turn the camera **off**, then **on** (the camera button's seam) | off **releases** the device — the light goes out and the camera shows as free to another app (`v4l2-ctl --list-devices` on Linux, Settings on Windows); on opens a fresh device and frames resume. This is [`CameraSupervisor`](../crates/zoom-client-media/src/camera_supervisor.rs), which *drops* the device rather than [`Switchable`](../crates/zoom-client-media/src/capture.rs)'s pause-only toggle | UNVERIFIED |
 | 4c | Cover/stall the camera or unplug it mid-preview, then replug | the tile shows **camera lost — retrying** and, if the device stays gone past the attempt budget (`Params::max_attempts`, default 5), parks at **camera unavailable — retry** with no further opens; a device that returns within the budget comes back to **camera on** by itself, otherwise pressing the camera control starts a fresh budget; the app never freezes while the device is gone | UNVERIFIED |
 
@@ -97,7 +97,7 @@ re-filed:
   MF is asynchronous — but the trait still cannot *close* an object while
   `frame()` holds `&mut self`, so the bound is a safety net for a bad source.
 
-## 2. Real microphone (M3 — the level meter and Mute are wired; the gain slider and device switch are not built)
+## 2. Real microphone (M3 — the level meter, Mute and the device switch are wired; the gain slider is not built)
 
 | # | Do | Expect | Status |
 |---|---|---|---|
@@ -105,7 +105,35 @@ re-filed:
 | 6 | Mute, then speak | the meter stops and the far end receives nothing; unmute restores it within a frame | UNVERIFIED |
 | 6a | Hold `Space` while muted, then release; then hold it and give another window focus | the dock reads "Talking" and the far end hears you only while held; the release restores the previous mute state; losing window focus (or opening the share picker) re-mutes at once | UNVERIFIED |
 | 7 | Move the input gain slider to both ends | audible/visible change with no clipping at the top and no abrupt jump | UNVERIFIED |
-| 8 | Switch input device while in a meeting | capture restarts on the new device; the meeting is not dropped | UNVERIFIED |
+| 8 | Open **Devices** in the meeting header and pick another microphone | the send path reopens on the chosen device — the level meter follows it — and the meeting is not dropped; closing the panel changes nothing | UNVERIFIED |
+
+## 2a. Choosing a device, and losing one (W2-L2)
+
+The meeting header's **Devices** control opens a modal with three sections —
+microphone, speaker and camera — each led by a **System default** row and then
+the machine's devices, the active one ticked. A pick is sent to the media thread,
+which reopens that device on the thread that owns it: the microphone on the send
+thread (a cpal stream is `!Send`), the speaker in the media loop (which retargets
+the decode mixer to the new device's rate and channel count), the camera through
+`CameraSupervisor::request_reopen`. The pick type and the picker's data model are
+[`device_select.rs`](../crates/zoom-client-media/src/device_select.rs); the
+fallback policy is applied by the switch engine where the device is opened, which
+decides by open success: `Default` is a live instruction to follow the OS default
+**re-resolved on every open**, so a headset plugged in mid-meeting becomes the
+microphone with no click; a specific pick that has gone away falls back to the OS
+default; a kind with nothing left degrades (silence, no camera) rather than
+failing the meeting, and a lost device is reported as *lost* even when the reopen
+lands back on the same pick. A build with no `audio-device` feature enumerates no
+audio endpoints, so the audio sections read *None found* rather than showing a
+device the build cannot open.
+
+| # | Do | Expect | Status |
+|---|---|---|---|
+| 8a | Open **Devices** with a meeting running | three sections, each with **System default** first and the machine's devices under it, the active one ticked; Refresh re-enumerates | UNVERIFIED |
+| 8b | Switch the speaker to a device that runs at a different rate (44.1 vs 48 kHz) or channel count | playback continues on it with no glitch, no resample artefact and no dropped meeting | UNVERIFIED |
+| 8c | Switch the camera to a second camera | the self-view opens the new camera; the previous camera's last frame does not freeze on the tile | UNVERIFIED |
+| 8d | Open **Devices** while holding `Space` | push-to-talk ends on open, and `Space` picks in the panel rather than talking | UNVERIFIED |
+| 8e | Pick a device another application holds open (WASAPI exclusive mode), or one just unplugged | the meeting continues on the System default and the panel shows the one-line fallback ("… couldn't be opened; using the system default") | UNVERIFIED |
 
 ## 3. Echo cancellation, by ear (M3 decision)
 

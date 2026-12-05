@@ -140,6 +140,9 @@ pub mod conceal;
 pub mod decode;
 #[cfg(feature = "audio-device")]
 pub mod device;
+// The selection model is pure and ungated: it enumerates nothing and opens
+// nothing, so the gate (Linux) and the product (Windows) test the same rules.
+pub mod device_select;
 pub mod ear;
 pub mod encode;
 pub mod fade;

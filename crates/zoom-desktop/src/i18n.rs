@@ -190,6 +190,21 @@ keys! {
     RoomSharePickerCancel => "room.sharePickerCancel",
     RoomShareSharingTarget => "room.shareSharingTarget",
     RoomShareWindowClosed => "room.shareWindowClosed",
+    // The device modal: the header button that opens it, the panel and its
+    // three sections, the always-first "system default" row, and the one-line
+    // notice a live switch or a hot-plug fallback raises over the panel.
+    RoomDevicesButton => "room.devices",
+    RoomDevicesTitle => "room.devicesTitle",
+    RoomDevicesMics => "room.devicesMics",
+    RoomDevicesSpeakers => "room.devicesSpeakers",
+    RoomDevicesCameras => "room.devicesCameras",
+    RoomDevicesDefault => "room.devicesDefault",
+    RoomDevicesNone => "room.devicesNone",
+    // "{kind}: {reason}" — the fallback line, filled by `i18n::fill`.
+    RoomDevicesNotice => "room.devicesNotice",
+    RoomDevicesReasonLost => "room.devicesReasonLost",
+    RoomDevicesReasonFailed => "room.devicesReasonFailed",
+    RoomDevicesReasonNone => "room.devicesReasonNone",
     // The supervisor's own reason when it cannot open the camera or has lost it
     // (another application holding the device, a backend error), shown while the
     // camera is recovering so a blocked toggle is not a silent one. `{reason}` is
@@ -394,6 +409,26 @@ const EN: &[(&str, &str)] = &[
     ("room.sharePickerCancel", "Cancel"),
     ("room.shareSharingTarget", "Sharing: {name}"),
     ("room.shareWindowClosed", "The shared window was closed"),
+    ("room.devices", "Devices"),
+    ("room.devicesTitle", "Microphone, speaker and camera"),
+    ("room.devicesMics", "Microphone"),
+    ("room.devicesSpeakers", "Speaker"),
+    ("room.devicesCameras", "Camera"),
+    ("room.devicesDefault", "System default"),
+    ("room.devicesNone", "None found"),
+    ("room.devicesNotice", "{kind}: {reason}"),
+    (
+        "room.devicesReasonLost",
+        "unavailable now; using the system default",
+    ),
+    (
+        "room.devicesReasonFailed",
+        "couldn't be opened; using the system default",
+    ),
+    (
+        "room.devicesReasonNone",
+        "none available; the meeting continues without one",
+    ),
     ("room.camError", "Camera unavailable: {reason}"),
     ("grid.title", "25 tiles, synthetic frames"),
     (
@@ -586,6 +621,26 @@ const VI: &[(&str, &str)] = &[
     ("room.sharePickerCancel", "Hủy"),
     ("room.shareSharingTarget", "Đang chia sẻ: {name}"),
     ("room.shareWindowClosed", "Cửa sổ được chia sẻ đã đóng"),
+    ("room.devices", "Thiết bị"),
+    ("room.devicesTitle", "Micrô, loa và camera"),
+    ("room.devicesMics", "Micrô"),
+    ("room.devicesSpeakers", "Loa"),
+    ("room.devicesCameras", "Camera"),
+    ("room.devicesDefault", "Mặc định hệ thống"),
+    ("room.devicesNone", "Không tìm thấy"),
+    ("room.devicesNotice", "{kind}: {reason}"),
+    (
+        "room.devicesReasonLost",
+        "hiện không khả dụng; dùng mặc định hệ thống",
+    ),
+    (
+        "room.devicesReasonFailed",
+        "không mở được; dùng mặc định hệ thống",
+    ),
+    (
+        "room.devicesReasonNone",
+        "không có thiết bị nào; cuộc họp vẫn tiếp tục",
+    ),
     ("room.camError", "Camera không khả dụng: {reason}"),
     ("grid.title", "25 ô, khung hình tổng hợp"),
     (

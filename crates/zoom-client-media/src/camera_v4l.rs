@@ -328,6 +328,15 @@ impl V4l2Camera {
         Self::open("/dev/video0", width, height)
     }
 
+    /// Open the capture node at `path`, the id [`enumerate`] returned.
+    ///
+    /// A V4L2 node *is* its path, so this is exactly [`open`](Self::open): the
+    /// method exists so a caller holding an inventory entry can open it without
+    /// knowing that the id and the open argument are the same string.
+    pub fn open_selected(path: &str, width: u32, height: u32) -> Result<Self, CameraError> {
+        Self::open(path, width, height)
+    }
+
     fn prepare(fd: libc::c_int, width: u32, height: u32) -> Result<Self, CameraError> {
         // Capability: the node must be able to capture and to stream.
         let mut cap: V4l2Capability = unsafe { std::mem::zeroed() };
@@ -504,6 +513,56 @@ impl V4l2Camera {
     }
 }
 
+/// Enumerate capture nodes as `(path id, card name, is_default)`; the first
+/// capture node is the default.
+///
+/// Scans `/dev/video0`..=`/dev/video31` — the range the kernel's default
+/// `video_nr` allocation stays well inside — and keeps a node only if it opens
+/// and reports itself a streaming capture device, using the same `device_caps`
+/// preference [`prepare`](V4l2Camera) uses. The label is the driver's `card`
+/// string, trimmed of its NUL padding; a blank one is named by its id downstream.
+/// The fd is closed before moving on, so a listing holds no device. A node that
+/// will not open or is not a camera is skipped, never an error: a machine with no
+/// webcam lists no cameras, which is the truth.
+pub fn enumerate() -> Vec<(String, String, bool)> {
+    let mut out = Vec::new();
+    for index in 0..32 {
+        let path = format!("/dev/video{index}");
+        let Ok(cpath) = std::ffi::CString::new(path.as_str()) else {
+            continue;
+        };
+        let fd = unsafe { libc::open(cpath.as_ptr(), libc::O_RDWR | libc::O_NONBLOCK) };
+        if fd < 0 {
+            continue;
+        }
+        let mut cap: V4l2Capability = unsafe { std::mem::zeroed() };
+        let queried = ioctl(fd, VIDIOC_QUERYCAP, &mut cap).is_ok();
+        unsafe { libc::close(fd) };
+        if !queried {
+            continue;
+        }
+        let caps = if cap.capabilities & CAP_DEVICE_CAPS != 0 {
+            cap.device_caps
+        } else {
+            cap.capabilities
+        };
+        if caps & CAP_VIDEO_CAPTURE == 0 || caps & CAP_STREAMING == 0 {
+            continue;
+        }
+        let label = card_label(&cap.card);
+        let is_default = out.is_empty();
+        out.push((path, label, is_default));
+    }
+    out
+}
+
+/// The `card` field as a trimmed, lossy UTF-8 string: the kernel pads it with
+/// NULs and the name is whatever the driver wrote before the first one.
+fn card_label(card: &[u8; 32]) -> String {
+    let end = card.iter().position(|&b| b == 0).unwrap_or(card.len());
+    String::from_utf8_lossy(&card[..end]).into_owned()
+}
+
 fn new_buffer(index: u32) -> V4l2Buffer {
     V4l2Buffer {
         index,
@@ -656,5 +715,16 @@ mod tests {
     fn the_fourcc_codes_match_the_header() {
         assert_eq!(PIX_FMT_YUV420, 0x3231_5559);
         assert_eq!(PIX_FMT_YUYV, 0x5659_5559);
+    }
+
+    /// The driver's `card` field is a 32-byte buffer the kernel NUL-pads; the
+    /// label is only the bytes before the first NUL, so a trailing padding run
+    /// does not leak into the picker.
+    #[test]
+    fn the_card_label_stops_at_the_first_nul() {
+        let mut card = [0u8; 32];
+        card[..10].copy_from_slice(b"USB Webcam");
+        assert_eq!(card_label(&card), "USB Webcam");
+        assert_eq!(card_label(&[0u8; 32]), "");
     }
 }
