@@ -217,6 +217,79 @@ fn presenting_meeting() -> Meeting {
 }
 
 #[test]
+fn the_self_view_draws_a_gallery_cell_at_the_shipped_window_size() {
+    use zoom_client_media::camera_supervisor::{CameraState, Counters};
+
+    // The operator's defect: a one-person room drew a blank card where the local
+    // camera should be. With a running camera and a decoded frame, the self-view
+    // must be a real gallery cell at the 980x640 window the app opens.
+    let handle = crate::media::Handle::start(
+        crate::media::Start {
+            base: "https://meet.example".to_string(),
+            room: "hop-1".to_string(),
+            me: "me".to_string(),
+            token: zoom_client_core::secret::Secret::new("tok_test"),
+            cam: false,
+        },
+        0,
+    );
+    let frames = handle.frames();
+    let live = crate::screens::Live::new(handle, frames);
+    let self_frame = std::sync::Arc::new(zoom_client_media::frame::YuvFrame::black(640, 360));
+    if let Ok(mut slot) = live.camera_preview.lock() {
+        *slot = Some(crate::screen::PreviewFrame {
+            generation: 1,
+            frame: self_frame,
+        });
+    }
+    let mut app = app::test_model(Screen::Meeting);
+    app.meeting = Some(Meeting {
+        grid: Grid::new(30),
+        fps: 30,
+        name: "An".into(),
+        live: Some(live),
+        mic: None,
+        camera: Some(crate::media::CameraReply {
+            state: CameraState::Running,
+            counters: Counters::default(),
+            last_error: None,
+        }),
+        stats: None,
+        aec: Default::default(),
+        render: Default::default(),
+    });
+
+    let mut ui = iced_test::Simulator::with_size(
+        iced_test::core::Settings::default(),
+        (980.0_f32, 640.0_f32),
+        app::view(&app),
+    );
+    let cell = ui
+        .find(crate::screens::meeting::gallery_cell_id(0))
+        .expect("the self-view drew no gallery cell at 980x640")
+        .bounds();
+    assert!(
+        cell.width > 1.0 && cell.height > 1.0,
+        "the self-view cell has no box: {cell:?}"
+    );
+    assert!(
+        cell.x >= 0.0
+            && cell.y >= 0.0
+            && cell.x + cell.width <= 980.5
+            && cell.y + cell.height <= 640.5,
+        "the self-view cell is outside the 980x640 window: {cell:?}"
+    );
+    // A one-person room draws the one person, not the 25-cell synthetic
+    // baseline: the second cell must not exist. This is what separates the
+    // self-view from the grid it replaced.
+    assert!(
+        ui.find(crate::screens::meeting::gallery_cell_id(1))
+            .is_err(),
+        "a one-person self-view drew more than one gallery cell"
+    );
+}
+
+#[test]
 fn the_dock_shows_the_microphone_the_publisher_reports() {
     let mut app = app::test_model(Screen::Meeting);
     let meeting = Meeting {

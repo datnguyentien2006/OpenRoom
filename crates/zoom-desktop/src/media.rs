@@ -59,7 +59,9 @@ use zoom_proto::api::VideoKind;
 
 use crate::camera::{Camera, SHUTDOWN_BOUND};
 use crate::screen::{Floor, OpenSource, PreviewSlot, ScreenOffer, ScreenRuntime, ShareNotice};
-use crate::video::{VIDEO_FPS, VIDEO_QUEUE_CAP, VideoSend, VideoSetup};
+use crate::video::{
+    CameraPreviewSlot, VIDEO_FPS, VIDEO_QUEUE_CAP, VideoSend, VideoSetup, clear_camera_preview,
+};
 
 /// The mixer's rate and width on a machine with no device: what every Opus
 /// stream decodes to and what the null sink accepts. With the `audio-device`
@@ -1473,6 +1475,11 @@ pub struct Handle {
     /// thread, so the UI can draw the frame this client is encoding without a
     /// decode round trip. `None` while nothing is shared.
     preview: PreviewSlot,
+    /// The local camera's self-view slot, created here and shared with the video
+    /// encode thread, so the UI can draw the frame this client is sending
+    /// without a decode round trip. `None` until the first frame is published,
+    /// and again once the camera stops producing.
+    camera_preview: CameraPreviewSlot,
     /// Set by the media thread as its last act, after the camera's bounded
     /// shutdown. The exit paths wait on it (F8) so a leave can be sure the device
     /// is closed without ever blocking past the camera's own bound.
@@ -1510,9 +1517,11 @@ impl Handle {
         let (event_tx, event_rx) = iced::futures::channel::mpsc::unbounded::<Event>();
         let frames: Frames = Arc::new(Mutex::new(vec![None; slots]));
         let preview: PreviewSlot = Arc::new(Mutex::new(None));
+        let camera_preview: CameraPreviewSlot = Arc::new(Mutex::new(None));
 
         let thread_frames = Arc::clone(&frames);
         let thread_preview = Arc::clone(&preview);
+        let thread_camera_preview = Arc::clone(&camera_preview);
         let stopped = Arc::new(AtomicBool::new(false));
         let thread_stopped = Arc::clone(&stopped);
         std::thread::Builder::new()
@@ -1521,7 +1530,14 @@ impl Handle {
                 // The thread's last act, whichever way `run` returns: the signal
                 // the exit paths wait on. It is set *after* `run`, so a `true`
                 // from `wait_stopped` means the camera shutdown already ran.
-                run(start, command_rx, event_tx, thread_frames, thread_preview);
+                run(
+                    start,
+                    command_rx,
+                    event_tx,
+                    thread_frames,
+                    thread_preview,
+                    thread_camera_preview,
+                );
                 thread_stopped.store(true, Ordering::Release);
             })
             .expect("the media thread could not be started");
@@ -1531,6 +1547,7 @@ impl Handle {
             events: Arc::new(Mutex::new(Some(event_rx))),
             frames,
             preview,
+            camera_preview,
             stopped,
             #[cfg(test)]
             sent: Arc::new(Mutex::new(Vec::new())),
@@ -1550,6 +1567,14 @@ impl Handle {
     /// no picture on the Stage.
     pub fn preview(&self) -> PreviewSlot {
         Arc::clone(&self.preview)
+    }
+
+    /// The local camera's self-view slot. The UI clones this, not the frame
+    /// inside it; the encode thread is the only writer and the media loop clears
+    /// it whenever the camera stops producing, so a released camera leaves no
+    /// frozen picture on the grid.
+    pub fn camera_preview(&self) -> CameraPreviewSlot {
+        Arc::clone(&self.camera_preview)
     }
 
     pub fn send(&self, command: Command) {
@@ -1685,8 +1710,16 @@ fn run(
     events: UnboundedSender<Event>,
     frames: Frames,
     preview: PreviewSlot,
+    camera_preview: CameraPreviewSlot,
 ) {
-    match run_inner(start, &commands, &events, &frames, &preview) {
+    match run_inner(
+        start,
+        &commands,
+        &events,
+        &frames,
+        &preview,
+        &camera_preview,
+    ) {
         Ok(()) => {}
         Err(message) => {
             let _ = events.unbounded_send(Event::Failed(message));
@@ -1701,6 +1734,7 @@ fn run_inner(
     events: &UnboundedSender<Event>,
     frames: &Frames,
     preview: &PreviewSlot,
+    camera_preview: &CameraPreviewSlot,
 ) -> Result<(), String> {
     // The token has exactly one owner: it moves into the signaller, which is the
     // only thing that puts it on the wire. A copy would be a second place to leak
@@ -1829,6 +1863,7 @@ fn run_inner(
                 honour_pli: pli_enabled(),
                 governed: governor_enabled(),
                 tx,
+                camera_preview: Arc::clone(camera_preview),
             }) {
                 Ok(v) => {
                     tracing::info!(fps = VIDEO_FPS, "video send thread started");
@@ -1973,6 +2008,11 @@ fn run_inner(
                 if let Some(c) = &camera {
                     c.set_enabled(on);
                 }
+                // A release drops the self-view at once: the picture must not
+                // outlive the press, before the supervisor's state lands.
+                if !on {
+                    clear_camera_preview(camera_preview);
+                }
             }
             Ok(Command::SetScreen { on, target }) => {
                 if let Some(p) = &publisher {
@@ -2022,6 +2062,12 @@ fn run_inner(
                 reason = reason.as_deref().unwrap_or(""),
                 "camera state changed"
             );
+            // Off, Paused, Lost and Retrying produce no picture: drop the last
+            // self-view frame so a stopped camera shows the placeholder rather
+            // than a frozen face.
+            if !matches!(reply.state, CameraState::Running) {
+                clear_camera_preview(camera_preview);
+            }
             let _ = events.unbounded_send(Event::Camera(reply));
         }
 
@@ -2044,6 +2090,7 @@ fn run_inner(
         {
             tracing::warn!("the video send thread ended; no more video is sent");
             video_send = None;
+            clear_camera_preview(camera_preview);
         }
 
         // The seat is the membership. If the server closed the room socket —
@@ -2659,6 +2706,43 @@ pub fn live_id(slot: usize) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stopped_camera_leaves_no_self_view_frame() {
+        // Off, Lost, Retrying: the media loop empties the slot. A frozen face
+        // must not outlive the camera's last frame.
+        let slot: CameraPreviewSlot = Arc::new(Mutex::new(Some(crate::screen::PreviewFrame {
+            generation: 1,
+            frame: Arc::new(YuvFrame::black(320, 180)),
+        })));
+        clear_camera_preview(&slot);
+        assert!(
+            slot.lock().expect("the slot lock").is_none(),
+            "clearing a stopped camera left its last frame behind"
+        );
+    }
+
+    #[test]
+    fn clearing_survives_a_poisoned_self_view_slot() {
+        // A UI thread that panicked while cloning the frame poisons the lock.
+        // The face must still come off the screen.
+        let slot: CameraPreviewSlot = Arc::new(Mutex::new(Some(crate::screen::PreviewFrame {
+            generation: 1,
+            frame: Arc::new(YuvFrame::black(2, 2)),
+        })));
+        let poison = Arc::clone(&slot);
+        let _ = std::thread::spawn(move || {
+            let _guard = poison.lock().expect("the slot lock");
+            panic!("poison the slot");
+        })
+        .join();
+        clear_camera_preview(&slot);
+        let cleared = match slot.lock() {
+            Ok(held) => held.is_none(),
+            Err(poisoned) => poisoned.into_inner().is_none(),
+        };
+        assert!(cleared, "a poisoned slot kept a stale self-view frame");
+    }
 
     #[test]
     fn the_route_comes_from_the_base_url_not_a_guess() {

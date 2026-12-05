@@ -549,11 +549,12 @@ fn share_stage<'a>(
         .height(Length::Fill);
 
         // The cameras keep their place, so a share never hides the people: the
-        // same decoded pictures at a fixed 16:9 thumbnail, and the render
-        // governor's decision applies to them exactly as it did in the grid. The
-        // row scrolls sideways when the room outgrows the window; a single
-        // camera used to fill the whole width as a 1200 px band. Fullscreen drops
-        // the strip: it is chrome, and the Stage is the meeting there.
+        // same decoded pictures at a fixed 16:9 thumbnail, the render governor's
+        // decision applying to the remote ones exactly as it did in the grid
+        // (the local self-view is one canvas and is not governed). The row
+        // scrolls sideways when the room outgrows the window; a single camera
+        // used to fill the whole width as a 1200 px band. Fullscreen drops the
+        // strip: it is chrome, and the Stage is the meeting there.
         if !fullscreen {
             let mut strip = row![]
                 .spacing(size::S2)

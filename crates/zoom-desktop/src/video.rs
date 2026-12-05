@@ -167,6 +167,57 @@ fn stage_of(code: u64) -> Stage {
     }
 }
 
+/// The newest camera frame this client is encoding, for its own self-view.
+///
+/// The carrier is the local screen share's [`PreviewFrame`](crate::screen::PreviewFrame) —
+/// a generation and the frame — so the UI reads both local pictures the same
+/// way. The video encode thread publishes here with `try_lock`, so a UI that is
+/// mid-frame (cloning the `Arc`) skips one write instead of stalling the 30 fps
+/// encode; the same thread and the media loop both empty it when the camera
+/// stops producing. The frame is shared by `Arc`, never copied, so the bytes
+/// OpenH264 reads on the wire path are never touched.
+pub type CameraPreviewSlot = Arc<std::sync::Mutex<Option<crate::screen::PreviewFrame>>>;
+
+/// Publish `frame` as the newest self-view, without blocking.
+///
+/// `try_lock` only: a contended slot drops this write and the next frame wins.
+/// Returns whether the write landed, which is what the unit test pins. The
+/// frame is shared by reference — `Arc::clone` of the same allocation the
+/// encoder is about to consume — so the outbound picture is provably untouched.
+fn publish_camera_preview(
+    slot: &CameraPreviewSlot,
+    generation: u64,
+    frame: &Arc<zoom_client_media::frame::YuvFrame>,
+) -> bool {
+    match slot.try_lock() {
+        Ok(mut held) => {
+            *held = Some(crate::screen::PreviewFrame {
+                generation,
+                frame: Arc::clone(frame),
+            });
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// Empty the self-view slot: the camera is not producing, so the UI must drop
+/// the last picture rather than freeze it. Clearing across a poisoned lock is
+/// deliberate — a UI thread that panicked mid-clone must not leave a stale
+/// frame stuck on the grid for the rest of the meeting.
+///
+/// Both the media loop and the encode thread call this. The media loop clears
+/// on the state *transition*; the encode thread clears on every interval it
+/// sees the camera not producing, which closes the race where a frame published
+/// just after the transition would otherwise stick. A blocking `lock` is fine:
+/// the UI holds the slot only for the instant it clones the `Arc`.
+pub fn clear_camera_preview(slot: &CameraPreviewSlot) {
+    match slot.lock() {
+        Ok(mut held) => *held = None,
+        Err(poisoned) => *poisoned.into_inner() = None,
+    }
+}
+
 /// What the video thread needs to start.
 pub struct VideoSetup {
     /// The camera's frames, shared read-only; this thread never owns a device.
@@ -186,6 +237,9 @@ pub struct VideoSetup {
     pub governed: bool,
     /// Where encoded access units go: the session thread's bounded queue.
     pub tx: SyncSender<VideoPacket>,
+    /// The local self-view slot: the frame this thread is encoding, published
+    /// for the UI before the encode so the person can see themselves.
+    pub camera_preview: CameraPreviewSlot,
 }
 
 /// A handle to the video send thread.
@@ -251,6 +305,7 @@ fn run(setup: VideoSetup, stop: Arc<AtomicBool>, shared: Arc<Shared>) {
         honour_pli,
         governed,
         tx,
+        camera_preview,
     } = setup;
 
     let mut simulcast = match if governed {
@@ -349,6 +404,12 @@ fn run(setup: VideoSetup, stop: Arc<AtomicBool>, shared: Arc<Shared>) {
         }
 
         if !matches!(state, CameraState::Running | CameraState::Opening) {
+            // The camera is not producing: drop the last self-view frame so a
+            // stopped camera shows its name card, never a frozen face. This runs
+            // every interval, so it also closes the race where the media loop
+            // cleared on the transition and this thread published once more
+            // before it observed the state change.
+            clear_camera_preview(&camera_preview);
             if let Some((_, generation)) = reader.latest() {
                 last_generation = generation.max(last_generation);
             }
@@ -361,6 +422,13 @@ fn run(setup: VideoSetup, stop: Arc<AtomicBool>, shared: Arc<Shared>) {
             && generation != last_generation
         {
             last_generation = generation;
+            // Publish the frame this thread is about to encode as the local
+            // self-view, before the encode. `try_lock`: a UI holding the slot
+            // for the instant it clones the `Arc` skips this write and the next
+            // frame wins, so the self-view can never add jitter to the wire
+            // path. The `Arc` is cloned, not the pixels, so the frame OpenH264
+            // reads below is the exact buffer it would have read without this.
+            let _ = publish_camera_preview(&camera_preview, generation, &frame);
             // The layers *this* frame was asked to force, so a keyframe can be
             // attributed to the request that caused it and not to the periodic
             // IDR that happens to share the frame.
@@ -530,6 +598,60 @@ mod tests {
     use zoom_client_media::capture::Capture;
     use zoom_client_media::synthetic_send::CounterSource;
 
+    fn a_preview_frame() -> Arc<zoom_client_media::frame::YuvFrame> {
+        Arc::new(zoom_client_media::frame::YuvFrame::black(320, 180))
+    }
+
+    #[test]
+    fn a_contended_self_view_slot_drops_the_write_instead_of_blocking() {
+        // The UI holds the slot for the instant it clones the `Arc`. A write that
+        // arrived then must be skipped, never waited on: the self-view must not
+        // add jitter to the 30 fps encode loop.
+        let slot: CameraPreviewSlot = Arc::new(std::sync::Mutex::new(None));
+        let frame = a_preview_frame();
+        let held = slot.lock().expect("the slot lock");
+        assert!(
+            !publish_camera_preview(&slot, 1, &frame),
+            "a held slot must skip the write, not block on it"
+        );
+        assert!(
+            slot.try_lock().is_err(),
+            "the skipped write must leave the held lock untouched"
+        );
+        drop(held);
+        // Once the UI is done, the latest frame lands.
+        assert!(publish_camera_preview(&slot, 2, &frame));
+        let got = slot
+            .lock()
+            .expect("the slot lock")
+            .clone()
+            .expect("a frame");
+        assert_eq!(got.generation, 2, "the newest frame must win");
+    }
+
+    #[test]
+    fn the_self_view_shares_the_encoded_frame_without_copying_or_mutating_it() {
+        // The bytes OpenH264 sends must be the exact buffer the self-view shows:
+        // the slot clones the `Arc`, never the planes, and never writes into them.
+        let slot: CameraPreviewSlot = Arc::new(std::sync::Mutex::new(None));
+        let frame = a_preview_frame();
+        let before = (*frame).clone();
+        assert!(publish_camera_preview(&slot, 7, &frame));
+        let got = slot
+            .lock()
+            .expect("the slot lock")
+            .clone()
+            .expect("a frame");
+        assert!(
+            Arc::ptr_eq(&got.frame, &frame),
+            "the self-view copied the frame instead of sharing it"
+        );
+        assert_eq!(
+            *got.frame, before,
+            "the self-view mutated the frame the encoder reads"
+        );
+    }
+
     /// A camera supervisor over the synthetic counter, at test millisecond
     /// timing. The video thread reads it exactly as it reads a real device.
     fn synthetic_camera() -> CameraSupervisor {
@@ -573,6 +695,7 @@ mod tests {
             honour_pli: true,
             governed: false,
             tx,
+            camera_preview: Arc::new(std::sync::Mutex::new(None)),
         })
         .expect("video thread");
 
@@ -615,6 +738,7 @@ mod tests {
             honour_pli: true,
             governed: false,
             tx,
+            camera_preview: Arc::new(std::sync::Mutex::new(None)),
         })
         .expect("video thread");
 
@@ -670,6 +794,7 @@ mod tests {
             honour_pli: true,
             governed: false,
             tx,
+            camera_preview: Arc::new(std::sync::Mutex::new(None)),
         })
         .expect("video thread");
 
@@ -739,12 +864,14 @@ mod tests {
         let mut cam = synthetic_camera();
         let (tx, rx) = mpsc::sync_channel(VIDEO_QUEUE_CAP);
         let pli = Arc::new(AtomicU64::new(0));
+        let preview: CameraPreviewSlot = Arc::new(std::sync::Mutex::new(None));
         let mut video = VideoSend::start(VideoSetup {
             reader: cam.reader(),
             pli: Arc::clone(&pli),
             honour_pli: true,
             governed: false,
             tx,
+            camera_preview: Arc::clone(&preview),
         })
         .expect("video thread");
 
@@ -756,9 +883,20 @@ mod tests {
             }),
             "no video before camera-off"
         );
+        // While the camera runs, the thread publishes the frame it is encoding
+        // as the self-view.
+        assert!(
+            wait_until(Duration::from_secs(1), || preview
+                .lock()
+                .expect("the slot lock")
+                .is_some()),
+            "the running camera published no self-view frame"
+        );
 
-        // Off: the supervisor releases the device and publishes no new frame,
-        // so after one frame interval nothing more may be encoded.
+        // Off: the supervisor releases the device and publishes no new frame, so
+        // after one frame interval nothing more may be encoded — and the encode
+        // thread must drop the self-view frame, so a stopped camera shows its
+        // name card rather than a frozen face.
         cam.set_enabled(false);
         assert!(wait_until(Duration::from_millis(500), || cam.state()
             == CameraState::Off));
@@ -775,8 +913,13 @@ mod tests {
             "camera-off still produced {} video packets",
             packets.len()
         );
+        assert!(
+            preview.lock().expect("the slot lock").is_none(),
+            "camera-off left a frozen self-view frame"
+        );
 
-        // On: a fresh device and a fresh picture; packets resume.
+        // On: a fresh device and a fresh picture; packets — and the self-view —
+        // resume.
         cam.set_enabled(true);
         let mut resumed = Vec::new();
         assert!(
@@ -785,6 +928,13 @@ mod tests {
                 !resumed.is_empty()
             }),
             "video did not resume after camera-on"
+        );
+        assert!(
+            wait_until(Duration::from_secs(1), || preview
+                .lock()
+                .expect("the slot lock")
+                .is_some()),
+            "the resumed camera published no self-view frame"
         );
 
         video.stop();
@@ -808,6 +958,7 @@ mod tests {
             honour_pli: true,
             governed: false,
             tx,
+            camera_preview: Arc::new(std::sync::Mutex::new(None)),
         })
         .expect("video thread");
 
@@ -888,6 +1039,7 @@ mod tests {
             honour_pli: false,
             governed: false,
             tx,
+            camera_preview: Arc::new(std::sync::Mutex::new(None)),
         })
         .expect("video thread");
 

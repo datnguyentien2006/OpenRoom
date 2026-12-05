@@ -207,6 +207,10 @@ pub struct Tile {
     /// The 1:1 pan offset, in source pixels; positive reveals the right/bottom.
     /// Ignored by any fit but [`Fit::Native1to1`].
     pan: [f32; 2],
+    /// Mirror the picture horizontally about its cell's centre. True for the
+    /// local self-view — the convention a video call and a bathroom mirror
+    /// share — and false for every other tile.
+    mirror: bool,
 }
 
 impl Tile {
@@ -217,6 +221,7 @@ impl Tile {
             frame,
             fit: Fit::Cover,
             pan: [0.0, 0.0],
+            mirror: false,
         }
     }
 
@@ -225,6 +230,18 @@ impl Tile {
     pub fn with_fit(mut self, fit: Fit, pan: [f32; 2]) -> Self {
         self.fit = fit;
         self.pan = pan;
+        self
+    }
+
+    /// Mirror the picture horizontally about its cell's centre.
+    ///
+    /// The local self-view is mirrored the way a mirror is (a raised right hand
+    /// reads on the left), which is what every video call does so the picture
+    /// answers the person in it; a remote tile and a shared screen are pictures
+    /// of a world, not of the viewer, and are not. It rides the fit's existing
+    /// UV transform, so it costs one negated uniform and no draw.
+    pub fn with_mirror(mut self, mirror: bool) -> Self {
+        self.mirror = mirror;
         self
     }
 
@@ -252,6 +269,13 @@ impl Tile {
     pub fn frame(&self) -> &YuvFrame {
         &self.frame
     }
+
+    /// Whether this tile is drawn mirrored. Test-only, like [`frame`](Self::frame):
+    /// the renderer reads the field directly.
+    #[cfg(test)]
+    pub fn is_mirrored(&self) -> bool {
+        self.mirror
+    }
 }
 
 impl<Message> Program<Message> for Tile {
@@ -270,6 +294,7 @@ impl<Message> Program<Message> for Tile {
             frame: self.frame.clone(),
             fit: self.fit,
             pan: self.pan,
+            mirror: self.mirror,
         }
     }
 }
@@ -283,6 +308,7 @@ pub struct TilePrimitive {
     frame: Arc<YuvFrame>,
     fit: Fit,
     pan: [f32; 2],
+    mirror: bool,
 }
 
 impl shader::Primitive for TilePrimitive {
@@ -299,7 +325,7 @@ impl shader::Primitive for TilePrimitive {
         // `bounds` is the cell in logical pixels; the viewport's scale factor is
         // what turns it into device pixels, which only the 1:1 fit needs. The
         // ratio-based fits cancel it out.
-        let transform = fit_transform(
+        let mut transform = fit_transform(
             self.fit,
             self.pan,
             self.frame.width,
@@ -308,6 +334,9 @@ impl shader::Primitive for TilePrimitive {
             bounds.height,
             viewport.scale_factor(),
         );
+        if self.mirror {
+            transform = transform.mirrored();
+        }
         pipeline.upload(
             device,
             queue,
@@ -464,6 +493,23 @@ struct FitTransform {
     uv_scale: [f32; 2],
     uv_offset: [f32; 2],
     letterbox: bool,
+}
+
+impl FitTransform {
+    /// Reflect the picture horizontally about the cell's centre.
+    ///
+    /// The shader computes `(uv - 0.5) * uv_scale + 0.5 + uv_offset`, and a
+    /// fragment at `u` must show what the fragment at `1 - u` showed, i.e. the
+    /// transform `f` must satisfy `f'(u) = f(1 - u)`. Negating the x scale gives
+    /// exactly that; the offset is the picture's pan in texture space, and a
+    /// reflection about the *cell's* centre leaves it unchanged. (Negating the
+    /// offset too would flip about the texture centre instead, which coincides
+    /// only when the offset is zero.) The letterbox test is symmetric under
+    /// `x -> 1 - x`, and `-0.0` compares equal to `0.0`, so nothing else changes.
+    fn mirrored(mut self) -> Self {
+        self.uv_scale[0] = -self.uv_scale[0];
+        self
+    }
 }
 
 /// The transform for one fit. `cell_width`/`cell_height` are logical pixels and
@@ -921,6 +967,67 @@ mod tests {
         assert!((t.uv_scale[0] - 2.0 / (16.0 / 9.0)).abs() < 1e-5, "{t:?}");
         assert_eq!(t.uv_scale[1], 1.0);
         assert!(t.letterbox);
+    }
+
+    #[test]
+    fn a_mirrored_fit_reflects_the_picture_about_its_centre() {
+        // The self-view is mirrored the way a mirror is: the fragment at `u`
+        // shows what the fragment at `1 - u` showed. The test walks every fit,
+        // including a panned `Native1to1`, because a non-zero offset is exactly
+        // the case a "negate the offset too" mistake gets wrong while still
+        // looking right at offset zero.
+        let sample = |t: &FitTransform, u: f32| (u - 0.5) * t.uv_scale[0] + 0.5 + t.uv_offset[0];
+        for (fit, pan) in [
+            (Fit::Cover, [0.0, 0.0]),
+            (Fit::Contain, [0.0, 0.0]),
+            (Fit::Native1to1, [40.0, -12.0]),
+        ] {
+            let plain = fit_transform(fit, pan, 640, 360, 300.0, 300.0, 1.0);
+            let flipped = plain.mirrored();
+            assert_eq!(flipped.uv_scale[0], -plain.uv_scale[0], "{fit:?}");
+            assert_eq!(flipped.uv_scale[1], plain.uv_scale[1], "{fit:?}");
+            // A reflection about the cell's centre leaves the pan and the
+            // letterbox flag exactly as they were.
+            assert_eq!(flipped.uv_offset, plain.uv_offset, "{fit:?}");
+            assert_eq!(flipped.letterbox, plain.letterbox, "{fit:?}");
+            for u in [0.0, 0.25, 0.5, 0.75, 1.0] {
+                assert!(
+                    (sample(&flipped, u) - sample(&plain, 1.0 - u)).abs() < 1e-6,
+                    "{fit:?} at u={u}: {} != {}",
+                    sample(&flipped, u),
+                    sample(&plain, 1.0 - u)
+                );
+            }
+            // Applying it twice is the identity, so a stale mirror cannot drift.
+            assert_eq!(flipped.mirrored(), plain, "{fit:?}");
+        }
+    }
+
+    #[test]
+    fn only_a_tile_built_with_mirror_draws_mirrored() {
+        let frame = Arc::new(YuvFrame::black(640, 360));
+        let plain = Tile::new(1, 1, Arc::clone(&frame));
+        let mirrored = Tile::new(2, 1, Arc::clone(&frame)).with_mirror(true);
+        let bounds = cell(300.0, 300.0);
+        let p = <Tile as Program<crate::app::Message>>::draw(
+            &plain,
+            &(),
+            mouse::Cursor::Unavailable,
+            bounds,
+        );
+        let m = <Tile as Program<crate::app::Message>>::draw(
+            &mirrored,
+            &(),
+            mouse::Cursor::Unavailable,
+            bounds,
+        );
+        assert!(!p.mirror, "a plain tile draws mirrored");
+        assert!(
+            m.mirror,
+            "a self-view tile did not reach the primitive mirrored"
+        );
+        assert!(!plain.is_mirrored());
+        assert!(mirrored.is_mirrored());
     }
 
     #[test]
