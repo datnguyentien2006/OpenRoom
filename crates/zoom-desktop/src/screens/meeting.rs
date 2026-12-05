@@ -403,6 +403,8 @@ pub fn view<'a>(app: &'a App, tokens: Tokens) -> Element<'a, Message> {
             lang,
             meeting,
             app.headphones_ack,
+            app.mic_level,
+            app.ptt_active,
             app.screen_share.as_ref(),
             &app.share_targets,
             app.share_target,
@@ -957,6 +959,34 @@ fn target_label(lang: Lang, label: &TargetLabel) -> String {
     }
 }
 
+/// The dock microphone level bar: a fixed track with a fill proportional to the
+/// live capture level. The number comes from the media handle's lock-free slot,
+/// so a redraw is the only cost of drawing it. The fill takes an id of its own
+/// so a test measures the fill's width, not the constant track.
+fn mic_meter(tokens: Tokens, level: f32) -> Element<'static, Message> {
+    // The meter's drawn width, in logical pixels: wide enough for a word to rise
+    // above the floor, narrow enough to sit under a dock button. The bar's height
+    // is a hairline that still shows fill against the track.
+    const WIDTH: f32 = 56.0;
+    const HEIGHT: f32 = 6.0;
+    let fill = WIDTH * level.clamp(0.0, 1.0);
+    container(
+        row![
+            container(iced::widget::Space::new().height(Length::Fill))
+                .width(Length::Fixed(fill))
+                .id(dock_control_id("mic-meter-fill"))
+                .style(move |_| style::meter_fill(tokens)),
+            iced::widget::Space::new().width(Length::Fill),
+        ]
+        .height(Length::Fill),
+    )
+    .width(Length::Fixed(WIDTH))
+    .height(Length::Fixed(HEIGHT))
+    .id(dock_control_id("mic-meter"))
+    .style(move |_| style::meter_track(tokens))
+    .into()
+}
+
 /// The floating dock. Leaving is the one control a meeting cannot do without.
 /// The microphone control appears only when the media thread reported one — a
 /// subscribe-only meeting (a receiver, or the budget grid) has no microphone to
@@ -965,11 +995,16 @@ fn target_label(lang: Lang, label: &TargetLabel) -> String {
 /// capture will actually do: red and "Unmute" while muted, plain and "Mute"
 /// while sending, and disabled under a strict host mute the participant cannot
 /// clear. The name on the left is the participant's own.
+#[allow(clippy::too_many_arguments)]
 fn dock<'a>(
     tokens: Tokens,
     lang: Lang,
     meeting: &'a Meeting,
     headphones_ack: bool,
+    // The live capture level, `0.0..=1.0`, for the meter (`app.mic_level`), and
+    // whether push-to-talk is held, so the cue reads "Talking" (`app.ptt_active`).
+    mic_level: f32,
+    ptt_active: bool,
     screen: Option<&'a crate::media::ScreenReply>,
     share_targets: &'a [(CaptureTarget, TargetLabel)],
     share_target: CaptureTarget,
@@ -991,7 +1026,31 @@ fn dock<'a>(
             if mic.control_enabled {
                 press = press.on_press(Message::ToggleMic);
             }
-            Some(container(press).id(dock_control_id("mic")))
+            // Under the button: the level meter and the push-to-talk cue, but
+            // only while talking is the participant's to do. A strict host mute
+            // disables the button, so a cue under it would name a shortcut that
+            // does nothing; the row is left off with the control it teaches.
+            let mut microphone = column![press].spacing(size::S1).align_x(Alignment::Center);
+            if mic.control_enabled {
+                // While the key is held the cue reads "Talking" in the text ink;
+                // otherwise it names the shortcut in the muted ink, so the
+                // control teaches itself rather than hiding a keyboard-only
+                // action.
+                let (cue_key, cue_ink) = if ptt_active {
+                    (K::RoomPttTalking, tokens.text)
+                } else {
+                    (K::RoomPttHint, tokens.text_muted)
+                };
+                microphone = microphone.push(
+                    row![
+                        mic_meter(tokens, mic_level),
+                        text(i18n::t(lang, cue_key)).size(10).color(color(cue_ink)),
+                    ]
+                    .spacing(size::S1)
+                    .align_y(Alignment::Center),
+                );
+            }
+            Some(container(microphone).id(dock_control_id("mic")))
         }
         None => None,
     };

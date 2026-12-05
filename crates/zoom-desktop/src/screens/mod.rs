@@ -412,6 +412,11 @@ pub struct Live {
     /// the frame this client is sending, for its own tile. `None` until the
     /// first frame is published, and again once the camera stops producing.
     pub camera_preview: crate::video::CameraPreviewSlot,
+    /// The dock microphone meter's slot, shared with the capture tap the media
+    /// thread builds: `LevelTap::read` writes the block's level and the send
+    /// loop's mute gate zeroes it. The UI reads it lock-free, once per tick, to
+    /// draw the meter — it is a display, not a signal, so it takes no message.
+    pub mic: crate::media::MicLevel,
     /// The publishers, in the subscriber's offer order: cameras `0..n`, screens
     /// `n..2n`. Empty until the media thread's `Layout` event arrives.
     pub layout: crate::media::Layout,
@@ -450,11 +455,13 @@ impl Live {
         // Read the slots before the handle moves into the struct.
         let preview = handle.preview();
         let camera_preview = handle.camera_preview();
+        let mic = handle.mic_level();
         Self {
             handle,
             frames,
             preview,
             camera_preview,
+            mic,
             layout: crate::media::Layout::default(),
             share: crate::media::ShareState::default(),
             fit: STAGE_FIT,

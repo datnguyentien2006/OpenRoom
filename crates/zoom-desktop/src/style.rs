@@ -327,6 +327,29 @@ pub fn segment(t: Tokens, status: button::Status, active: bool) -> button::Style
     }
 }
 
+// -- the dock microphone meter ----------------------------------------------
+
+/// The meter's track: the quiet channel the level moves inside, a small pill so
+/// the bar reads as one control under the microphone button.
+pub fn meter_track(t: Tokens) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(color(t.surface_3))),
+        border: Border::default().rounded(size::RADIUS_SM),
+        ..container::Style::default()
+    }
+}
+
+/// The meter's filled portion. The palette is monochrome, so the level is drawn
+/// in the text ink — visible in both modes and the same "signal" ink the dock's
+/// own labels use, rather than a green the design table does not have.
+pub fn meter_fill(t: Tokens) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(color(t.text))),
+        border: Border::default().rounded(size::RADIUS_SM),
+        ..container::Style::default()
+    }
+}
+
 // -- inputs ------------------------------------------------------------------
 
 /// A text field: `--surface-subtle` fill, hairline, focus darkens the border.
@@ -433,6 +456,23 @@ mod tests {
         assert_eq!(qr(LIGHT).cell, color(LIGHT.text));
         assert_eq!(qr(DARK).cell, color(DARK.text));
         assert_eq!(qr(LIGHT).background, color(LIGHT.surface));
+    }
+
+    #[test]
+    fn the_meter_fill_is_ink_on_a_quieter_track() {
+        for t in [LIGHT, DARK] {
+            assert_eq!(
+                meter_fill(t).background,
+                Some(Background::Color(color(t.text)))
+            );
+            assert_eq!(
+                meter_track(t).background,
+                Some(Background::Color(color(t.surface_3)))
+            );
+            // The track and the fill are distinct surfaces, or the level is
+            // invisible whatever its width.
+            assert_ne!(meter_fill(t).background, meter_track(t).background);
+        }
     }
 
     #[test]

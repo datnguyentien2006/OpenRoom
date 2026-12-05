@@ -146,6 +146,10 @@ keys! {
     RoomMicMute => "room.micMute",
     RoomMicUnmute => "room.micUnmute",
     RoomMicHostMuted => "room.micHostMuted",
+    // Push-to-talk: the cue while `Space` is held and the standing hint that
+    // names the shortcut.
+    RoomPttTalking => "room.pttTalking",
+    RoomPttHint => "room.pttHint",
     // The visible warning the directive requires when echo cancellation is off:
     // under `ZR_AEC=off`/`headset-only` the client sends un-cancelled audio, so
     // speakers would loop.
@@ -364,6 +368,8 @@ const EN: &[(&str, &str)] = &[
     ("room.micMute", "Mute"),
     ("room.micUnmute", "Unmute"),
     ("room.micHostMuted", "Muted by host"),
+    ("room.pttTalking", "Talking"),
+    ("room.pttHint", "Hold Space to talk"),
     ("room.echoOff", "Echo cancellation off — use headphones"),
     ("room.headphonesAck", "I'm on headphones"),
     ("room.cam", "Stop video"),
@@ -554,6 +560,8 @@ const VI: &[(&str, &str)] = &[
     ("room.micMute", "Tắt micrô"),
     ("room.micUnmute", "Bật micrô"),
     ("room.micHostMuted", "Chủ trì đã tắt micrô"),
+    ("room.pttTalking", "Đang nói"),
+    ("room.pttHint", "Giữ Space để nói"),
     ("room.echoOff", "Chưa khử tiếng vọng — hãy dùng tai nghe"),
     ("room.headphonesAck", "Tôi đang dùng tai nghe"),
     ("room.cam", "Tắt video"),
