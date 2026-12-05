@@ -345,6 +345,125 @@ fn the_dock_shows_the_microphone_the_publisher_reports() {
         ui.find(i18n::t(Lang::Vi, K::RoomMicHostMuted)).is_ok(),
         "a strict host mute did not name itself on the dock"
     );
+    assert!(
+        ui.find(i18n::t(Lang::Vi, K::RoomPttHint)).is_err(),
+        "a strict host mute named a shortcut that does nothing"
+    );
+}
+
+/// The dock's microphone meter and its push-to-talk cue, laid out at the
+/// window size the manual run uses. A build that draws the meter but never sizes
+/// it, or that leaves the cue off, fails here without a GPU.
+#[test]
+fn the_dock_draws_the_level_meter_and_the_push_to_talk_cue() {
+    // Built per render rather than once: the simulator borrows the view, which
+    // borrows `app`, so a fresh one after each mutation of the level is the
+    // honest way to see what a redraw draws.
+    fn render(app: &crate::app::App) -> iced_test::Simulator<'_, crate::app::Message> {
+        iced_test::Simulator::with_size(
+            iced_test::core::Settings::default(),
+            (980.0_f32, 640.0_f32),
+            app::view(app),
+        )
+    }
+
+    let mut app = app::test_model(Screen::Meeting);
+    app.meeting = Some(Meeting {
+        grid: Grid::new(30),
+        fps: 30,
+        name: "An".into(),
+        live: None,
+        mic: Some(crate::media::MicReply {
+            sending: true,
+            control_enabled: true,
+        }),
+        camera: None,
+        stats: None,
+        aec: Default::default(),
+        render: Default::default(),
+    });
+
+    // The track carries a box and the shortcut is named rather than hidden.
+    app.mic_level = 0.5;
+    let half = {
+        let mut ui = render(&app);
+        assert!(
+            ui.find(i18n::t(Lang::Vi, K::RoomPttHint)).is_ok(),
+            "the dock did not name the push-to-talk shortcut"
+        );
+        ui.find(crate::screens::meeting::dock_control_id("mic-meter"))
+            .expect("the meter track drew nothing");
+        ui.find(crate::screens::meeting::dock_control_id("mic-meter-fill"))
+            .expect("the meter fill drew nothing at half scale")
+            .bounds()
+            .width
+    };
+
+    // Full scale: the fill grows inside the constant track.
+    app.mic_level = 1.0;
+    {
+        let mut ui = render(&app);
+        let full = ui
+            .find(crate::screens::meeting::dock_control_id("mic-meter-fill"))
+            .expect("the meter fill drew nothing")
+            .bounds();
+        let track = ui
+            .find(crate::screens::meeting::dock_control_id("mic-meter"))
+            .expect("the meter track drew nothing")
+            .bounds();
+        assert!(
+            full.width > half + 10.0,
+            "a louder meter grew no fill: half={half} full={:?}",
+            full
+        );
+        assert!(
+            full.width <= track.width + 0.5,
+            "the meter fill overflowed its track: fill={full:?} track={track:?}"
+        );
+    }
+
+    // Silence: the fill has no box at all — a zero-width container is not laid
+    // out — so nothing is drawn over the constant track.
+    app.mic_level = 0.0;
+    {
+        let mut ui = render(&app);
+        let silent = ui.find(crate::screens::meeting::dock_control_id("mic-meter-fill"));
+        assert!(
+            silent.map_or(true, |fill| fill.bounds().width == 0.0),
+            "the meter drew a fill at silence"
+        );
+    }
+
+    // Held: the cue switches from the hint to "Talking".
+    app.mic_level = 0.0;
+    app.ptt_active = true;
+    {
+        let mut ui = render(&app);
+        assert!(
+            ui.find(i18n::t(Lang::Vi, K::RoomPttTalking)).is_ok(),
+            "a held push-to-talk did not say so"
+        );
+        assert!(
+            ui.find(i18n::t(Lang::Vi, K::RoomPttHint)).is_err(),
+            "the hint stayed on screen while talking"
+        );
+    }
+
+    // No microphone: no meter and no cue, the same rule the button follows.
+    if let Some(meeting) = &mut app.meeting {
+        meeting.mic = None;
+    }
+    app.ptt_active = false;
+    let mut ui = render(&app);
+    assert!(
+        ui.find(crate::screens::meeting::dock_control_id("mic-meter"))
+            .is_err(),
+        "a meeting with no microphone drew a meter"
+    );
+    assert!(
+        ui.find(i18n::t(Lang::Vi, K::RoomPttHint)).is_err(),
+        "a meeting with no microphone named a shortcut that does nothing"
+    );
 }
 
 #[test]

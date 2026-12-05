@@ -174,6 +174,18 @@ pub struct App {
     /// event does not re-issue the call (and re-show the preview the refusal was
     /// meant to withdraw) until the share itself toggles.
     pub capture_exclusion_attempted: Option<bool>,
+    /// The microphone level sampled on the last frame-clock tick, `0.0..=1.0`,
+    /// for the dock's meter. Read lock-free from the media handle's meter slot —
+    /// a display, not a signal, so it rides the tick rather than a message.
+    pub mic_level: f32,
+    /// Whether push-to-talk is held: true from a `Space` press until its release,
+    /// cleared early by a window blur, by the share picker opening, by leaving
+    /// the meeting, or by a strict host mute arriving. While set, the dock's cue
+    /// reads "Talking".
+    pub ptt_active: bool,
+    /// The microphone's effective `sending` state when push-to-talk began, put
+    /// back when it ends. `None` while push-to-talk is idle.
+    ptt_restore: Option<bool>,
 }
 
 impl App {
@@ -227,6 +239,9 @@ impl App {
             window_fullscreen: false,
             capture_excluded: false,
             capture_exclusion_attempted: Some(false),
+            mic_level: 0.0,
+            ptt_active: false,
+            ptt_restore: None,
         };
 
         app.probe = Probe::from_env(process_start, Instant::now());
@@ -404,6 +419,11 @@ impl App {
         // The acknowledgement is about the meeting just left; the next one warns
         // again until it is acknowledged again.
         self.headphones_ack = false;
+        // Push-to-talk is about the meeting just left, and the meter's level is
+        // this meeting's; the next one starts idle and silent.
+        self.ptt_active = false;
+        self.ptt_restore = None;
+        self.mic_level = 0.0;
         // A Stage that took the window fullscreen must give it back, and the
         // window's capture exclusion goes with the share that set it.
         let capture = sync_capture_exclusion(self);
@@ -467,8 +487,11 @@ pub enum Message {
     Tick,
     /// A presented frame, for the budget probe.
     Presented(Instant),
-    /// A key press, for the two navigation shortcuts (Esc).
+    /// A key event, for the navigation shortcuts (Esc, Tab) and push-to-talk.
     Key(keyboard::Event),
+    /// A window focus change. Losing focus ends push-to-talk: the key-up that
+    /// would end it is delivered to whatever window took focus, not to this one.
+    WindowFocused(bool),
 
     ToggleLanguage,
     ToggleTheme,
@@ -568,11 +591,38 @@ fn stage_picture(meeting: Option<&Meeting>) -> Option<(usize, u64)> {
     meeting.and_then(screen_generation)
 }
 
+/// The level the dock's meter shows on a tick: the capture level sampled from
+/// the lock-free slot, but only while the media thread reports the microphone as
+/// sending.
+///
+/// The slot can still hold the last live block for the span of a muting pass —
+/// the capture tap writes it before the send loop's mute gate zeroes it — so a
+/// truthful meter refuses a level it cannot back. It applies the same rule the
+/// dock uses to decide whether to draw a microphone control at all: no reply, no
+/// control, no level; and a mute, no level. `0.0` when no meeting is live.
+fn dock_mic_level(meeting: Option<&Meeting>) -> f32 {
+    let Some(meeting) = meeting else {
+        return 0.0;
+    };
+    if !meeting.mic.is_some_and(|mic| mic.sending) {
+        return 0.0;
+    }
+    meeting
+        .live
+        .as_ref()
+        .map_or(0.0, |live| media::read_mic_level(&live.mic))
+}
+
 pub fn update(app: &mut App, message: Message) -> Task<Message> {
     match message {
         Message::Net(event) => on_net(app, event),
         Message::Media(event) => return on_media(app, event),
         Message::Tick => {
+            // The dock's meter is a display, not a signal: sample the capture
+            // level once per frame-clock tick. `dock_mic_level` refuses a level
+            // the microphone is not sending, closing the mid-pass window the
+            // capture tap leaves open.
+            app.mic_level = dock_mic_level(app.meeting.as_ref());
             if let Some(probe) = &app.probe {
                 probe.ticked();
             }
@@ -615,6 +665,13 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
             }
         }
         Message::Key(event) => return on_key(app, event),
+        Message::WindowFocused(focused) => {
+            // Losing focus ends push-to-talk: the key-up that would end it is
+            // delivered to whatever window took focus, not to us.
+            if !focused {
+                return on_ptt_release(app);
+            }
+        }
 
         Message::ToggleLanguage => app.lang = app.lang.toggle(),
         Message::ToggleTheme => app.dark = !app.dark,
@@ -774,9 +831,19 @@ pub fn subscription(app: &App) -> Subscription<Message> {
     if wants_frame_events(app) {
         subs.push(iced::window::frames().map(Message::Presented));
     }
-    // Esc is the one key the app handles; the subscription only sees keys no
-    // widget consumed, so it never steals a keystroke from a text field.
+    // The keys the app handles: Esc and Tab, and Space for push-to-talk. The
+    // subscription only sees keys no widget consumed, so a focused text field's
+    // Space stays a space and never becomes a talk press.
     subs.push(iced::keyboard::listen().map(Message::Key));
+    // Focus is what ends a held push-to-talk when the key-up lands elsewhere.
+    // `window::events` is the only place a blur is observable.
+    subs.push(
+        iced::window::events().filter_map(|(_id, event)| match event {
+            iced::window::Event::Focused => Some(Message::WindowFocused(true)),
+            iced::window::Event::Unfocused => Some(Message::WindowFocused(false)),
+            _ => None,
+        }),
+    );
     // The window-close request, subscribed unconditionally: the app decides
     // whether leaving and the bounded camera shutdown run first (main.rs sets
     // `exit_on_close_request(false)` so this is where a close lands).
@@ -916,9 +983,12 @@ fn toggle_share(app: &mut App) {
     }
     // Idle: enumerate the displays and windows and open the picker. A press
     // never auto-starts the one display a laptop happens to have, so a share
-    // always begins from an explicit choice.
+    // always begins from an explicit choice. Opening the picker ends any
+    // push-to-talk: a held Space must not leave the mic open while the pointer
+    // is choosing a screen.
     app.share_targets = zoom_client_media::screen_source::ScreenSource::targets();
     app.share_picker_open = true;
+    let _ = on_ptt_release(app);
 }
 
 /// Whether an idle meeting could start a share right now: a screen m-line is
@@ -983,6 +1053,13 @@ fn on_media(app: &mut App, event: media::Event) -> Task<Message> {
         media::Event::Mic(mic) => {
             if let Some(meeting) = &mut app.meeting {
                 meeting.mic = Some(mic);
+            }
+            // A strict host mute takes the microphone away, possibly mid-hold:
+            // the press that unmuted it must not outlive the permission, or the
+            // cue would read "Talking" over a gated meter. End push-to-talk the
+            // way a release would, restoring the state from before the press.
+            if !mic.control_enabled {
+                let _ = on_ptt_release(app);
             }
         }
         media::Event::Camera(reply) => {
@@ -1094,12 +1171,27 @@ fn on_media(app: &mut App, event: media::Event) -> Task<Message> {
 /// because iced 0.14 does not move focus on Tab by itself — `focus_next` is a
 /// public operation, and nothing calls it unless the app does. Buttons are not
 /// focusable in this toolkit at all, so the ring stops at the fields; that is
-/// the gap `docs/desktop-a11y.md` records rather than hides.
+/// the gap `docs/desktop-a11y.md` records rather than hides. Esc goes back one
+/// step (or leaves fullscreen), and a held Space is push-to-talk.
 fn on_key(app: &mut App, event: keyboard::Event) -> Task<Message> {
-    let keyboard::Event::KeyPressed { key, modifiers, .. } = event else {
-        return Task::none();
-    };
+    match event {
+        keyboard::Event::KeyPressed { key, modifiers, .. } => on_key_pressed(app, key, modifiers),
+        // Push-to-talk is momentary: the release ends it. Every other key-up is
+        // ignored, so the app stays out of the way of keys it does not own.
+        keyboard::Event::KeyReleased { key, .. } => {
+            if is_space(&key) {
+                on_ptt_release(app)
+            } else {
+                Task::none()
+            }
+        }
+        _ => Task::none(),
+    }
+}
 
+/// The key-down half of [`on_key`]: Tab moves focus, Esc goes back, Space talks.
+/// Split out so the modifier-sensitive branches sit in one place.
+fn on_key_pressed(app: &mut App, key: Key, modifiers: keyboard::Modifiers) -> Task<Message> {
     if key == Key::Named(Named::Tab) {
         return if modifiers.shift() {
             operation::focus_previous()
@@ -1107,11 +1199,80 @@ fn on_key(app: &mut App, event: keyboard::Event) -> Task<Message> {
             operation::focus_next()
         };
     }
+    if key == Key::Named(Named::Escape) {
+        return on_escape(app);
+    }
+    if is_space(&key) {
+        return on_ptt_press(app);
+    }
+    Task::none()
+}
 
-    if key != Key::Named(Named::Escape) {
+/// Whether a key is the space bar, which is the push-to-talk key. Windows and
+/// Linux report it as `Named::Space`; a character space is accepted too so the
+/// shortcut is the same key on every platform and in every test.
+fn is_space(key: &Key) -> bool {
+    match key {
+        Key::Named(Named::Space) => true,
+        Key::Character(text) => text.as_str() == " ",
+        _ => false,
+    }
+}
+
+/// Push-to-talk: while `Space` is held, the microphone transmits.
+///
+/// It is an overlay on the dock's latch, not a second latch. The press records
+/// the effective `sending` state the media thread last reported and unmutes only
+/// a muted capture; the release puts that state back, so a participant who was
+/// already open stays open and one who was muted is muted again. The room's rule
+/// is respected: a strict host mute disables the control, so a press is refused
+/// against [`media::MicReply::control_enabled`](crate::media::MicReply).
+fn on_ptt_press(app: &mut App) -> Task<Message> {
+    if app.ptt_active {
+        // Auto-repeat while the key is held: the first press already acted.
         return Task::none();
     }
-    on_escape(app)
+    let Some(meeting) = &app.meeting else {
+        return Task::none();
+    };
+    let Some(live) = &meeting.live else {
+        return Task::none();
+    };
+    let Some(mic) = meeting.mic else {
+        return Task::none();
+    };
+    if !mic.control_enabled {
+        return Task::none();
+    }
+    app.ptt_active = true;
+    app.ptt_restore = Some(mic.sending);
+    // Only a muted capture needs an unmute; an open one is already sending.
+    if !mic.sending {
+        live.handle.send(media::Command::SetMicMuted(false));
+    }
+    Task::none()
+}
+
+/// End push-to-talk and put the microphone back where it was.
+fn on_ptt_release(app: &mut App) -> Task<Message> {
+    if !app.ptt_active {
+        return Task::none();
+    }
+    app.ptt_active = false;
+    let restore = app.ptt_restore.take();
+    // Only a press that unmuted the capture needs a restoring command; a press
+    // on an already-open mic changed nothing.
+    if restore != Some(false) {
+        return Task::none();
+    }
+    if let Some(live) = app
+        .meeting
+        .as_ref()
+        .and_then(|meeting| meeting.live.as_ref())
+    {
+        live.handle.send(media::Command::SetMicMuted(true));
+    }
+    Task::none()
 }
 
 /// What Escape means on the current screen: a fullscreen Stage gives the window
@@ -1386,6 +1547,9 @@ pub(crate) fn test_model(screen: Screen) -> App {
         window_fullscreen: false,
         capture_excluded: false,
         capture_exclusion_attempted: Some(false),
+        mic_level: 0.0,
+        ptt_active: false,
+        ptt_restore: None,
     }
 }
 
@@ -1420,6 +1584,9 @@ mod tests {
             window_fullscreen: false,
             capture_excluded: false,
             capture_exclusion_attempted: Some(false),
+            mic_level: 0.0,
+            ptt_active: false,
+            ptt_restore: None,
         }
     }
 
@@ -1581,6 +1748,245 @@ mod tests {
             !app.headphones_ack,
             "leaving cleared it, so the next meeting warns again"
         );
+    }
+
+    /// Every command the test meeting's handle was sent, in order.
+    fn live_commands(app: &App) -> Vec<crate::media::Command> {
+        app.meeting
+            .as_ref()
+            .and_then(|meeting| meeting.live.as_ref())
+            .expect("a live meeting")
+            .handle
+            .sent_commands()
+    }
+
+    /// Whether the handle was sent any `SetMicMuted` with the given argument.
+    fn sent_mic(app: &App, muted: bool) -> bool {
+        live_commands(app)
+            .iter()
+            .any(|command| matches!(command, crate::media::Command::SetMicMuted(m) if *m == muted))
+    }
+
+    #[test]
+    fn push_to_talk_unmutes_a_muted_mic_and_restores_it_on_release() {
+        // The product rule: while `Space` is held the microphone transmits, and
+        // the release puts back the state from before the press. A muted mic is
+        // unmuted on the way down and muted again on the way up.
+        use crate::media::MicReply;
+        let mut app = app_for_tests();
+        let mut meeting = meeting_for_tests();
+        meeting.live = Some(live_for_tests());
+        meeting.mic = Some(MicReply {
+            sending: false,
+            control_enabled: true,
+        });
+        app.meeting = Some(meeting);
+
+        let _ = on_ptt_press(&mut app);
+        assert!(app.ptt_active, "a press with a usable mic must talk");
+        assert!(
+            sent_mic(&app, false),
+            "a muted mic must be unmuted while talking"
+        );
+
+        // Auto-repeat while the key is held must not send a second unmute.
+        let _ = on_ptt_press(&mut app);
+        let unmutes = live_commands(&app)
+            .iter()
+            .filter(|command| matches!(command, crate::media::Command::SetMicMuted(false)))
+            .count();
+        assert_eq!(unmutes, 1, "a held key sent more than one unmute");
+
+        let _ = on_ptt_release(&mut app);
+        assert!(!app.ptt_active, "the release must end push-to-talk");
+        assert!(
+            sent_mic(&app, true),
+            "the mic must go back to muted on release"
+        );
+    }
+
+    #[test]
+    fn push_to_talk_on_an_open_mic_changes_nothing() {
+        // A participant already talking keeps talking: the press sends no
+        // command and the release puts nothing back.
+        use crate::media::MicReply;
+        let mut app = app_for_tests();
+        let mut meeting = meeting_for_tests();
+        meeting.live = Some(live_for_tests());
+        meeting.mic = Some(MicReply {
+            sending: true,
+            control_enabled: true,
+        });
+        app.meeting = Some(meeting);
+
+        let _ = on_ptt_press(&mut app);
+        assert!(app.ptt_active);
+        let _ = on_ptt_release(&mut app);
+        assert!(!app.ptt_active);
+        assert!(
+            live_commands(&app).is_empty(),
+            "push-to-talk touched an already-open mic"
+        );
+    }
+
+    #[test]
+    fn push_to_talk_is_refused_under_a_strict_host_mute() {
+        // The mic belongs to the host until they release it, so there is no
+        // talk to push: the press is refused and nothing is sent.
+        use crate::media::MicReply;
+        let mut app = app_for_tests();
+        let mut meeting = meeting_for_tests();
+        meeting.live = Some(live_for_tests());
+        meeting.mic = Some(MicReply {
+            sending: false,
+            control_enabled: false,
+        });
+        app.meeting = Some(meeting);
+
+        let _ = on_ptt_press(&mut app);
+        assert!(!app.ptt_active, "a host-held mic must not open on Space");
+        assert!(
+            live_commands(&app).is_empty(),
+            "a refused push-to-talk sent a command"
+        );
+    }
+
+    #[test]
+    fn losing_window_focus_ends_push_to_talk() {
+        // The key-up that would end push-to-talk is delivered to whatever took
+        // focus, so a blur is the only event that can end it — and it must put
+        // the microphone back.
+        use crate::media::MicReply;
+        let mut app = app_for_tests();
+        let mut meeting = meeting_for_tests();
+        meeting.live = Some(live_for_tests());
+        meeting.mic = Some(MicReply {
+            sending: false,
+            control_enabled: true,
+        });
+        app.meeting = Some(meeting);
+
+        let _ = on_ptt_press(&mut app);
+        assert!(app.ptt_active);
+        let _ = update(&mut app, Message::WindowFocused(false));
+        assert!(!app.ptt_active, "a blur must end push-to-talk");
+        assert!(
+            sent_mic(&app, true),
+            "the mic was left open across the blur"
+        );
+    }
+
+    #[test]
+    fn the_push_to_talk_key_is_the_space_bar() {
+        assert!(is_space(&Key::Named(Named::Space)));
+        assert!(is_space(&Key::Character(" ".into())));
+        assert!(!is_space(&Key::Named(Named::Tab)));
+        assert!(!is_space(&Key::Character("a".into())));
+    }
+
+    #[test]
+    fn the_meter_refuses_a_level_the_microphone_is_not_sending() {
+        // The capture tap runs before the send loop's mute gate, so on a muted
+        // pass the slot can still hold the last live block. A tick must not draw
+        // it: the meter shows a level only while the media thread reports the
+        // microphone as sending — the same rule that decides whether the dock
+        // draws a microphone control at all.
+        use crate::media::MicReply;
+        let mut meeting = meeting_for_tests();
+        let live = live_for_tests();
+        // A loud block already in the slot: only the gate can hide it.
+        crate::media::store_mic_level(&live.mic, 1.0);
+        meeting.live = Some(live);
+
+        meeting.mic = Some(MicReply {
+            sending: false,
+            control_enabled: true,
+        });
+        assert_eq!(
+            dock_mic_level(Some(&meeting)),
+            0.0,
+            "a muted microphone showed a live level"
+        );
+
+        meeting.mic = Some(MicReply {
+            sending: true,
+            control_enabled: true,
+        });
+        assert_eq!(
+            dock_mic_level(Some(&meeting)),
+            1.0,
+            "a sending microphone hid its level"
+        );
+
+        meeting.mic = None;
+        assert_eq!(
+            dock_mic_level(Some(&meeting)),
+            0.0,
+            "an unreported microphone showed a level"
+        );
+        assert_eq!(dock_mic_level(None), 0.0, "no meeting showed a level");
+    }
+
+    #[test]
+    fn a_tick_publishes_the_meter_only_while_the_microphone_sends() {
+        // The gate lives in the `Message::Tick` arm, which is where the UI reads
+        // the slot; `dock_mic_level`'s own test would still pass if that call
+        // were dropped. Seeding the slot loud and driving a tick pins the wiring,
+        // not just the helper.
+        use crate::media::MicReply;
+        let mut app = app_for_tests();
+        let mut meeting = meeting_for_tests();
+        let live = live_for_tests();
+        crate::media::store_mic_level(&live.mic, 1.0);
+        meeting.live = Some(live);
+        meeting.mic = Some(MicReply {
+            sending: false,
+            control_enabled: true,
+        });
+        app.meeting = Some(meeting);
+
+        let _ = update(&mut app, Message::Tick);
+        assert_eq!(
+            app.mic_level, 0.0,
+            "a tick drew a level the microphone is not sending"
+        );
+
+        app.meeting.as_mut().expect("meeting").mic = Some(MicReply {
+            sending: true,
+            control_enabled: true,
+        });
+        let _ = update(&mut app, Message::Tick);
+        assert_eq!(
+            app.mic_level, 1.0,
+            "a tick hid the level of a sending microphone"
+        );
+    }
+
+    #[test]
+    fn a_strict_host_mute_ends_push_to_talk_mid_hold() {
+        // The permission can be revoked while the key is held; the press must not
+        // outlive it, or the cue would read "Talking" over a gated meter.
+        use crate::media::MicReply;
+        let mut app = app_for_tests();
+        let mut meeting = meeting_for_tests();
+        meeting.live = Some(live_for_tests());
+        meeting.mic = Some(MicReply {
+            sending: true,
+            control_enabled: true,
+        });
+        app.meeting = Some(meeting);
+
+        let _ = on_ptt_press(&mut app);
+        assert!(app.ptt_active, "an open mic must talk on press");
+
+        let _ = on_media(
+            &mut app,
+            media::Event::Mic(MicReply {
+                sending: false,
+                control_enabled: false,
+            }),
+        );
+        assert!(!app.ptt_active, "a strict host mute left push-to-talk held");
     }
 
     /// A meeting with no live thread: enough to drive the paths that drop a

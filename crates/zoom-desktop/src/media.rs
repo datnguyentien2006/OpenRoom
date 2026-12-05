@@ -26,7 +26,7 @@
 //! tile's priority and reads the policy's decision back out of the snapshot.
 
 use std::net::{SocketAddr, ToSocketAddrs};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -357,8 +357,8 @@ pub struct Start {
 /// product's interactive meeting, which opens [`Publish::Product`] when it can
 /// back a screen share (see `run_inner`); a measurement client stays
 /// subscribe-only only when it has nothing to share. The product's own audio
-/// m-line carries silence, because the interactive meeting sends the screen and
-/// has no microphone control yet.
+/// m-line carries the machine's microphone, so the dock's Mute/PTT control and
+/// its level meter act on real voice.
 #[derive(Clone, Debug)]
 pub enum Publish {
     /// A 440 Hz tone, the audio twin of the counter frame.
@@ -372,22 +372,27 @@ pub enum Publish {
     /// The product's interactive publisher, opened when `ZR_PUBLISH` is unset
     /// and the meeting can back a screen share.
     ///
-    /// It publishes the camera when one is configured and a `Screen`-tagged
-    /// m-line the user can start; its audio m-line, which every publisher offer
-    /// carries, sends silence because the interactive meeting has no microphone
-    /// control yet. That is what makes a launched meeting able to share with one
-    /// click, with no variable to set.
+    /// It publishes the camera when one is configured, a `Screen`-tagged m-line
+    /// the user can start, and the machine's own microphone on its audio m-line,
+    /// which every publisher offer carries. The dock's Mute/PTT control and its
+    /// level meter act on that capture; when no device can be opened the audio
+    /// falls back to a silent track, so a share never fails for want of a
+    /// microphone. That is what makes a launched meeting able to share and to
+    /// speak with one click, with no variable to set.
     Product,
 }
 
 impl Publish {
     /// Whether this publisher carries a microphone the dock can mute.
     ///
-    /// [`Publish::Product`]'s audio m-line is silence, so it shows no microphone
-    /// control it cannot back; the other modes are real or generated sources a
-    /// mute acts on.
+    /// Every mode does: the measurement sources are real or generated, and the
+    /// product's interactive meeting opens the machine's microphone (falling back
+    /// to silence only when no device can be opened, which a mute still acts on).
+    /// Written as an exhaustive match so a new variant must decide here.
     fn carries_microphone(&self) -> bool {
-        !matches!(self, Publish::Product)
+        match self {
+            Publish::Tone | Publish::Speech(_) | Publish::Mic | Publish::Product => true,
+        }
     }
 }
 
@@ -661,6 +666,10 @@ struct SendSetup {
     /// decode round trip through the SFU. Always present; only the screen
     /// runtime writes it.
     preview: PreviewSlot,
+    /// The dock's meter slot, created by the handle and shared with the capture
+    /// tap the send thread builds: `LevelTap::read` writes the block's level, and
+    /// `send_pass` zeroes it whenever the microphone is muted. `0.0` otherwise.
+    mic_level: MicLevel,
 }
 
 /// How many played blocks may wait for the send thread. Eight is 160 ms at the
@@ -862,6 +871,7 @@ fn send_pass<Se, T>(
     output_delay: &AtomicU64,
     mic_signals: &zoom_client_media::seat::MicSignals,
     report_mic: bool,
+    mic_level: &MicLevel,
     events: &UnboundedSender<Event>,
     tell: &mut T,
     state: &mut SendState,
@@ -908,9 +918,9 @@ where
         path.mic_mut().on_host_mute(host_muted, m);
         state.applied_mode = Some(m);
         state.applied_host_muted = Some(host_muted);
-        // A publisher with no microphone of its own (the product's screen-only
-        // one) follows the room's rules on its silent track but draws no control
-        // over it.
+        // Report the room's microphone rule change to the dock so its control
+        // follows the policy; only a publisher that carries a microphone reports
+        // one (a subscribe-only meeting has no publisher here at all).
         if report_mic {
             let _ = events.unbounded_send(Event::Mic(mic_reply(path)));
         }
@@ -930,6 +940,17 @@ where
     path.set_connected(session.connected());
 
     path.pump(session);
+    // A muted microphone is silent to the room whatever the voice level is, and
+    // the dock's meter must agree: publish `0.0` on every pass the capture is not
+    // sending (a self-mute, or a host mute), on top of whatever the capture tap
+    // wrote. A tick that lands mid-pass, between the tap's write and this one,
+    // must not show that loud block either; the dock's own `sending` gate
+    // (`app::dock_mic_level`) refuses it, so the meter never flickers on a mute.
+    // The device is still read - AEC3 keeps its state across the mute - it simply
+    // is not heard.
+    if !path.mic().sending() {
+        store_mic_level(mic_level, 0.0);
+    }
     // Video is written *after* the microphone's frame for this pass, so the
     // audio packet is already on the wire before any encoder backlog is
     // touched. Draining is bounded so a video burst cannot lengthen the pass
@@ -998,6 +1019,7 @@ fn send_worker(
         me,
         screen,
         preview,
+        mic_level,
     } = setup;
 
     let (mut path, mut sender, mut screen) = match build_publisher(
@@ -1011,6 +1033,7 @@ fn send_worker(
         &me,
         screen,
         preview,
+        &mic_level,
     ) {
         Ok(pair) => pair,
         Err(e) => {
@@ -1020,8 +1043,9 @@ fn send_worker(
     };
 
     // The first microphone reply, once the room's rules are known, so the dock
-    // shows a control that matches the policy from its first tick. The product's
-    // screen-only publisher has no microphone to mute, so it reports none.
+    // shows a control that matches the policy from its first tick. A publisher
+    // that carries no microphone reports none; a subscribe-only meeting has no
+    // publisher at all.
     if reports_mic(&mode, mic_signals.mode().is_some()) {
         let _ = events.unbounded_send(Event::Mic(mic_reply(&path)));
     }
@@ -1043,6 +1067,7 @@ fn send_worker(
             &output_delay,
             &mic_signals,
             mode.carries_microphone(),
+            &mic_level,
             &events,
             &mut tell,
             &mut state,
@@ -1246,15 +1271,154 @@ impl Floor for HttpFloor {
     }
 }
 
-/// The audio a screen-only publisher sends: silence.
+/// The audio a publisher with no usable microphone sends: silence.
 ///
 /// Every publisher offer carries an audio m-line (the SFU binds a publisher's
 /// routes from its m-lines), so a meeting whose publisher exists for the screen
 /// still needs one. A zero-amplitude tone is exactly silence and keeps the
 /// real-time pacing a live microphone has, so the send loop's cadence is
-/// unchanged and nothing audible reaches the room.
+/// unchanged and nothing audible reaches the room. It is the product publisher's
+/// fallback when no capture device can be opened, so a screen share never fails
+/// for want of a microphone.
 fn silent_capture() -> Box<dyn AudioCapture> {
     Box::new(Paced::new(ToneCapture::new(OPUS_RATE, 1, 0.0, 0.0)))
+}
+
+/// The live microphone level the dock's meter draws: the send path's most recent
+/// capture block, as an `f32` in `0.0..=1.0`, published lock-free.
+///
+/// `f32::to_bits` in an `AtomicU32`: the audio thread stores with one `Relaxed`
+/// write and the UI loads the same way, so the real-time thread takes no lock,
+/// sends no message and allocates nothing to feed the meter. `0.0` before the
+/// first block, and again whenever a muting pass last wrote it.
+pub type MicLevel = Arc<AtomicU32>;
+
+/// Read the meter level: the inverse of [`store_mic_level`].
+pub fn read_mic_level(slot: &MicLevel) -> f32 {
+    f32::from_bits(slot.load(Ordering::Relaxed))
+}
+
+/// Store the meter level, clamped to `0.0..=1.0` and NaN-safe, as one `Relaxed`
+/// write.
+pub fn store_mic_level(slot: &MicLevel, level: f32) {
+    let level = if level.is_finite() {
+        level.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    slot.store(level.to_bits(), Ordering::Relaxed);
+}
+
+/// The meter's floor: a block quieter than -60 dBFS reads as silence.
+const METER_FLOOR_DB: f32 = -60.0;
+/// How much of the gap a new, louder block closes in one step: a word lands at
+/// once rather than easing up.
+const METER_ATTACK: f32 = 0.55;
+/// How much of the gap a quieter block closes: a pause eases off rather than
+/// snapping the bar to zero.
+const METER_DECAY: f32 = 0.12;
+
+/// Map a block's RMS to the meter's `0.0..=1.0` scale.
+///
+/// The scale is in decibels, so a soft word moves the bar the way the ear hears
+/// it rather than the way the amplitude squares. Silence and a non-finite input
+/// are `0.0`; `0 dBFS` is `1.0`. Pure, so it is tested directly.
+fn level_from_rms(rms: f32) -> f32 {
+    if !rms.is_finite() || rms <= 0.0 {
+        return 0.0;
+    }
+    let db = 20.0 * rms.log10();
+    ((db - METER_FLOOR_DB) / -METER_FLOOR_DB).clamp(0.0, 1.0)
+}
+
+/// A capture decorator that publishes the block's spoken level for the dock's
+/// meter, lock-free.
+///
+/// The send path owns the boxed device and never exposes the samples it drains,
+/// so the meter taps the capture on the way in: `read` forwards the device's
+/// samples and, from the same buffer it just filled, computes the block's RMS,
+/// maps it through [`level_from_rms`], applies a fast-attack/slow-decay envelope
+/// and stores it with [`store_mic_level`]. This is the capture side, before the
+/// canceller and the suppressor - exactly what a hardware microphone level meter
+/// shows. No allocation and no lock: one `Relaxed` atomic store per block.
+struct LevelTap {
+    inner: Box<dyn AudioCapture>,
+    slot: MicLevel,
+    /// The envelope carried between blocks.
+    smoothed: f32,
+}
+
+impl LevelTap {
+    fn new(inner: Box<dyn AudioCapture>, slot: MicLevel) -> Self {
+        Self {
+            inner,
+            slot,
+            smoothed: 0.0,
+        }
+    }
+}
+
+impl AudioCapture for LevelTap {
+    fn sample_rate(&self) -> u32 {
+        self.inner.sample_rate()
+    }
+
+    fn channels(&self) -> u16 {
+        self.inner.channels()
+    }
+
+    fn read(&mut self, out: &mut [f32]) -> usize {
+        let n = self.inner.read(out);
+        if n > 0 {
+            let mut sum = 0.0f64;
+            for &sample in &out[..n] {
+                let sample = if sample.is_finite() { sample } else { 0.0 };
+                sum += f64::from(sample) * f64::from(sample);
+            }
+            let rms = (sum / n as f64).sqrt() as f32;
+            let target = level_from_rms(rms);
+            let k = if target > self.smoothed {
+                METER_ATTACK
+            } else {
+                METER_DECAY
+            };
+            self.smoothed += (target - self.smoothed) * k;
+        }
+        store_mic_level(&self.slot, self.smoothed);
+        n
+    }
+
+    fn level(&self) -> f32 {
+        // The trait's `level` is the block's raw RMS, not the perceptually
+        // mapped, enveloped value the meter draws, so a generic consumer reads
+        // the same quantity from this decorator as from any other capture. The
+        // dock reads the meter slot, not this.
+        self.inner.level()
+    }
+
+    fn queued_frames(&self) -> u32 {
+        self.inner.queued_frames()
+    }
+
+    fn block_frames(&self) -> u32 {
+        self.inner.block_frames()
+    }
+
+    fn capture_delay_us_avg(&self) -> u64 {
+        self.inner.capture_delay_us_avg()
+    }
+
+    fn capture_delay_us_pct(&self, p: f64) -> u64 {
+        self.inner.capture_delay_us_pct(p)
+    }
+
+    fn capture_delay_is_backend(&self) -> bool {
+        self.inner.capture_delay_is_backend()
+    }
+
+    fn dropped_samples(&self) -> u64 {
+        self.inner.dropped_samples()
+    }
 }
 
 /// Build the capture path and its RTP session. Runs on the send thread because
@@ -1271,6 +1435,7 @@ fn build_publisher(
     me: &str,
     screen: Option<ScreenOffer>,
     preview: PreviewSlot,
+    mic_level: &MicLevel,
 ) -> Result<(SendPath, AudioSender, Option<ScreenRuntime<HttpFloor>>), String> {
     let capture: Box<dyn AudioCapture> = match mode {
         Publish::Tone => Box::new(Paced::new(ToneCapture::a440())),
@@ -1280,8 +1445,23 @@ fn build_publisher(
             Box::new(Paced::new(wav))
         }
         Publish::Mic => open_microphone()?,
-        Publish::Product => silent_capture(),
+        // The interactive meeting opens the machine's microphone: this is the
+        // publisher the dock's Mute/PTT control acts on. A host with no capture
+        // device - or a build without `audio-device` - still runs the meeting as
+        // a screen-only publisher sending silence, so a share never fails for
+        // want of a microphone.
+        Publish::Product => match open_microphone() {
+            Ok(mic) => mic,
+            Err(e) => {
+                tracing::warn!(error = %e, "no microphone; the product publisher sends silence");
+                silent_capture()
+            }
+        },
     };
+    // The dock's meter taps the capture before the send path owns it. `read`
+    // publishes the block's level lock-free; the send loop zeroes it whenever
+    // the microphone is muted.
+    let capture: Box<dyn AudioCapture> = Box::new(LevelTap::new(capture, Arc::clone(mic_level)));
     // The device layer's own delay as it stands now: the capture buffer below
     // the ring (`InputCallbackInfo`) plus the output buffer above the speaker
     // (`OutputCallbackInfo`). At open the callbacks have not run, so this is
@@ -1480,6 +1660,10 @@ pub struct Handle {
     /// without a decode round trip. `None` until the first frame is published,
     /// and again once the camera stops producing.
     camera_preview: CameraPreviewSlot,
+    /// The dock's meter slot, created here and shared with the capture tap the
+    /// send thread builds. The UI clones this and reads it lock-free; the send
+    /// thread is the only writer.
+    mic_level: MicLevel,
     /// Set by the media thread as its last act, after the camera's bounded
     /// shutdown. The exit paths wait on it (F8) so a leave can be sure the device
     /// is closed without ever blocking past the camera's own bound.
@@ -1518,10 +1702,12 @@ impl Handle {
         let frames: Frames = Arc::new(Mutex::new(vec![None; slots]));
         let preview: PreviewSlot = Arc::new(Mutex::new(None));
         let camera_preview: CameraPreviewSlot = Arc::new(Mutex::new(None));
+        let mic_level: MicLevel = Arc::new(AtomicU32::new(0));
 
         let thread_frames = Arc::clone(&frames);
         let thread_preview = Arc::clone(&preview);
         let thread_camera_preview = Arc::clone(&camera_preview);
+        let thread_mic_level = Arc::clone(&mic_level);
         let stopped = Arc::new(AtomicBool::new(false));
         let thread_stopped = Arc::clone(&stopped);
         std::thread::Builder::new()
@@ -1537,6 +1723,7 @@ impl Handle {
                     thread_frames,
                     thread_preview,
                     thread_camera_preview,
+                    thread_mic_level,
                 );
                 thread_stopped.store(true, Ordering::Release);
             })
@@ -1548,6 +1735,7 @@ impl Handle {
             frames,
             preview,
             camera_preview,
+            mic_level,
             stopped,
             #[cfg(test)]
             sent: Arc::new(Mutex::new(Vec::new())),
@@ -1575,6 +1763,13 @@ impl Handle {
     /// frozen picture on the grid.
     pub fn camera_preview(&self) -> CameraPreviewSlot {
         Arc::clone(&self.camera_preview)
+    }
+
+    /// The dock's meter slot. The UI clones this, not the level inside it; the
+    /// send thread is the only writer (`LevelTap::read` and `send_pass`'s mute
+    /// gate), and a reader takes no lock.
+    pub fn mic_level(&self) -> MicLevel {
+        Arc::clone(&self.mic_level)
     }
 
     pub fn send(&self, command: Command) {
@@ -1711,6 +1906,7 @@ fn run(
     frames: Frames,
     preview: PreviewSlot,
     camera_preview: CameraPreviewSlot,
+    mic_level: MicLevel,
 ) {
     match run_inner(
         start,
@@ -1719,6 +1915,7 @@ fn run(
         &frames,
         &preview,
         &camera_preview,
+        mic_level,
     ) {
         Ok(()) => {}
         Err(message) => {
@@ -1735,6 +1932,7 @@ fn run_inner(
     frames: &Frames,
     preview: &PreviewSlot,
     camera_preview: &CameraPreviewSlot,
+    mic_level: MicLevel,
 ) -> Result<(), String> {
     // The token has exactly one owner: it moves into the signaller, which is the
     // only thing that puts it on the wire. A copy would be a second place to leak
@@ -1903,6 +2101,7 @@ fn run_inner(
                 me: me.clone(),
                 screen: screen_offer,
                 preview: Arc::clone(preview),
+                mic_level: Arc::clone(&mic_level),
             },
             video_rx,
         )?),
@@ -2473,9 +2672,9 @@ resyncs={} path_underruns={} mouth_to_ear_ms={:.1}",
 
 /// Whether a publisher reports a microphone reply to the dock.
 ///
-/// Only a publisher that carries its own microphone reports one, and only once
-/// the room's rules have arrived. The product's screen-only publisher follows
-/// the rules on its silent track but draws no control over it.
+/// Only a publisher that carries a microphone reports one, and only once the
+/// room's rules have arrived. A subscribe-only meeting has no publisher here at
+/// all, so its dock draws no control.
 fn reports_mic(mode: &Publish, rules_arrived: bool) -> bool {
     rules_arrived && mode.carries_microphone()
 }
@@ -2953,44 +3152,48 @@ mod tests {
     }
 
     #[test]
-    fn the_product_publisher_reports_no_microphone() {
-        // The product's screen-only publisher sends silence, so it must not draw
-        // a Mute control over a track it cannot back. The measurement sources
-        // all carry audio a mute acts on.
-        assert!(!Publish::Product.carries_microphone());
+    fn every_publisher_carries_a_microphone_now() {
+        // The product's interactive meeting opens the machine's microphone, so
+        // its publisher carries one too and the dock draws a Mute control over
+        // it. The measurement sources all carry audio a mute acts on; the
+        // exhaustive match in `carries_microphone` makes a new variant a compile
+        // error here rather than a silent "no control".
+        assert!(Publish::Product.carries_microphone());
         assert!(Publish::Mic.carries_microphone());
         assert!(Publish::Tone.carries_microphone());
         assert!(Publish::Speech("speech.wav".into()).carries_microphone());
     }
 
     #[test]
-    fn only_a_microphone_publisher_reports_its_first_reply() {
-        // The first reply draws the dock's Mute control. The product's silent
-        // track must report none, and no publisher reports one before the
-        // room's rules have arrived.
+    fn a_microphone_publisher_reports_its_first_reply_once_the_rules_arrive() {
+        // The first reply draws the dock's Mute control. Every publisher carries
+        // a microphone now, but none reports one before the room's rules have
+        // arrived.
         assert!(reports_mic(&Publish::Mic, true));
         assert!(reports_mic(&Publish::Tone, true));
-        assert!(!reports_mic(&Publish::Product, true));
+        assert!(reports_mic(&Publish::Product, true));
         assert!(!reports_mic(&Publish::Mic, false));
     }
 
     #[test]
-    fn a_screen_only_publisher_never_reports_a_microphone() {
-        // The product's screen-only publisher sends silence, so a rule change
-        // detected on its silent track must not put a Mute control over it. A
-        // publisher that carries a microphone must still report the same
-        // change, so this pins the suppression rather than the event channel.
-        for (mode, expected) in [(&Publish::Product, 0), (&Publish::Mic, 1)] {
+    fn a_rule_change_is_reported_by_a_publisher_that_has_a_microphone() {
+        // A publisher whose capture carries a microphone must report a detected
+        // room-rule change so the dock's control follows the policy. This drives
+        // the send loop's exact rule-change arm; the suppression case (no
+        // microphone) is a subscribe-only meeting, which has no publisher here
+        // at all.
+        for mode in [&Publish::Product, &Publish::Mic] {
             let report_mic = mode.carries_microphone();
             let (_cmd_tx, cmd_rx) = mpsc::channel::<SendCmd>();
             let (_ref_tx, ref_rx) = mpsc::sync_channel::<Reference>(REFERENCE_QUEUE_CAP);
             let (ev_tx, mut ev_rx) = iced::futures::channel::mpsc::unbounded::<Event>();
             // The signals stay at their pre-join defaults (`mode()` is `None`,
             // `host_muted()` is false), while the state says the last pass saw a
-            // host mute under an `allow` room. This pass detects a host unmute
-            // and would report it if this publisher had a microphone.
+            // host mute under an `allow` room. This pass detects a host unmute and
+            // reports it.
             let mic = zoom_client_media::seat::MicSignals::default();
             let output_delay = AtomicU64::new(0);
+            let mic_level: MicLevel = Arc::new(AtomicU32::new(0));
             let mut path = SendPath::new(
                 silent_capture(),
                 Box::new(
@@ -3019,6 +3222,7 @@ mod tests {
                 &output_delay,
                 &mic,
                 report_mic,
+                &mic_level,
                 &ev_tx,
                 &mut tell,
                 &mut state,
@@ -3030,10 +3234,153 @@ mod tests {
                 }
             }
             assert_eq!(
-                mics, expected,
-                "{mode:?}: a detected rule change must be reported only by a publisher that has a microphone"
+                mics, 1,
+                "{mode:?}: a detected rule change must be reported by its microphone publisher"
             );
         }
+    }
+
+    #[test]
+    fn the_meter_scale_is_bounded_nan_free_and_perceptual() {
+        // Silence and a non-finite block read as silent; full scale is 1.0; the
+        // mapping is monotone and in range across the span.
+        assert_eq!(level_from_rms(0.0), 0.0);
+        assert_eq!(level_from_rms(-0.5), 0.0);
+        assert_eq!(level_from_rms(f32::NAN), 0.0);
+        assert_eq!(level_from_rms(f32::INFINITY), 0.0);
+        assert!(
+            (level_from_rms(1.0) - 1.0).abs() < 1e-6,
+            "0 dBFS is full scale"
+        );
+        // The floor is -60 dBFS: a 0.001 RMS block is effectively silent.
+        assert!(level_from_rms(0.001) < 0.02, "the floor is near silence");
+        let mid = level_from_rms(0.1); // -20 dBFS
+        assert!(mid > 0.6 && mid < 0.7, "-20 dBFS sits two thirds up: {mid}");
+        let quiet = level_from_rms(0.01); // -40 dBFS
+        assert!(mid > quiet, "a louder block must read higher");
+    }
+
+    #[test]
+    fn the_meter_slot_round_trips_and_clamps() {
+        let slot: MicLevel = Arc::new(AtomicU32::new(0));
+        assert_eq!(read_mic_level(&slot), 0.0);
+        store_mic_level(&slot, 0.75);
+        assert!((read_mic_level(&slot) - 0.75).abs() < 1e-6);
+        // Out-of-range and non-finite inputs are clamped, never stored raw.
+        store_mic_level(&slot, 3.0);
+        assert_eq!(read_mic_level(&slot), 1.0);
+        store_mic_level(&slot, -1.0);
+        assert_eq!(read_mic_level(&slot), 0.0);
+        store_mic_level(&slot, f32::NAN);
+        assert_eq!(read_mic_level(&slot), 0.0);
+    }
+
+    #[test]
+    fn the_capture_tap_attacks_fast_and_decays_slowly() {
+        let slot: MicLevel = Arc::new(AtomicU32::new(0));
+        // A 440 Hz full-scale tone: RMS ~0.707, so the block raises the meter.
+        let mut tap = LevelTap::new(
+            Box::new(ToneCapture::new(OPUS_RATE, 1, 440.0, 1.0)),
+            Arc::clone(&slot),
+        );
+        let mut buf = vec![0.0f32; 480]; // 10 ms at 48 kHz
+        tap.read(&mut buf);
+        let attacked = read_mic_level(&slot);
+        assert!(
+            attacked > 0.5,
+            "a full-scale block raises the meter: {attacked}"
+        );
+        // Swap to silence: the level eases down rather than snapping to zero.
+        tap.inner = Box::new(ToneCapture::new(OPUS_RATE, 1, 440.0, 0.0));
+        tap.read(&mut buf);
+        let decayed = read_mic_level(&slot);
+        assert!(decayed < attacked, "a silent block lowers the meter");
+        assert!(
+            decayed > 0.0,
+            "the decay eases off rather than snapping: {decayed}"
+        );
+        const {
+            assert!(
+                METER_ATTACK > METER_DECAY,
+                "the attack must be faster than the decay"
+            )
+        };
+    }
+
+    #[test]
+    fn the_capture_tap_forwards_the_raw_level_not_the_meter_value() {
+        // `AudioCapture::level` is the block's raw RMS, not the perceptually
+        // mapped, enveloped value the meter draws. A decorator returning the
+        // latter would mislead any generic consumer, so this pins the
+        // forwarding rather than the meter's number.
+        let slot: MicLevel = Arc::new(AtomicU32::new(0));
+        let mut tap = LevelTap::new(
+            Box::new(ToneCapture::new(OPUS_RATE, 1, 440.0, 1.0)),
+            Arc::clone(&slot),
+        );
+        let mut buf = vec![0.0f32; 480];
+        tap.read(&mut buf);
+        let rms = tap.level();
+        assert!(
+            (rms - std::f32::consts::FRAC_1_SQRT_2).abs() < 0.02,
+            "the tap did not forward the block RMS: {rms}"
+        );
+        assert!(
+            rms > read_mic_level(&slot) + 0.1,
+            "the tap forwarded the meter's enveloped value, not the RMS: \
+             rms={rms} meter={}",
+            read_mic_level(&slot)
+        );
+    }
+
+    #[test]
+    fn a_muting_pass_zeroes_the_meter() {
+        // The send loop's gate, made a value: on a pass where the capture is not
+        // sending (a self-mute), the meter is published as 0.0 however loud the
+        // capture was, so the dock cannot show a live voice over a muted track.
+        // Reverting the gate in `send_pass` fails this test.
+        let (_cmd_tx, cmd_rx) = mpsc::channel::<SendCmd>();
+        let (_ref_tx, ref_rx) = mpsc::sync_channel::<Reference>(REFERENCE_QUEUE_CAP);
+        let (ev_tx, _ev_rx) = iced::futures::channel::mpsc::unbounded::<Event>();
+        let mic = zoom_client_media::seat::MicSignals::default();
+        let output_delay = AtomicU64::new(0);
+        // Pre-set the slot loud, so a zero after the pass can only be the gate.
+        let mic_level: MicLevel = Arc::new(AtomicU32::new(1.0f32.to_bits()));
+        let mut path = SendPath::new(
+            Box::new(ToneCapture::new(OPUS_RATE, 1, 440.0, 1.0)),
+            Box::new(OpusPureEncoder::new(OPUS_RATE, 1, encode_config()).expect("an Opus encoder")),
+            Box::new(NoCanceller),
+            MicPolicy::new(),
+        )
+        .expect("a send path over a full-scale capture");
+        path.mic_mut().set_self_muted(true);
+        let mut session = CountingSession {
+            sent: Arc::new(AtomicU64::new(0)),
+            stop: Arc::new(AtomicBool::new(false)),
+            served: 0,
+        };
+        let mut state = SendState::new();
+        let mut tell = |_muted: bool| {};
+        let _ = send_pass(
+            &mut path,
+            &mut session,
+            &cmd_rx,
+            &ref_rx,
+            None,
+            None,
+            &output_delay,
+            &mic,
+            true,
+            &mic_level,
+            &ev_tx,
+            &mut tell,
+            &mut state,
+        );
+        assert_eq!(
+            read_mic_level(&mic_level),
+            0.0,
+            "a muting pass must zero the meter"
+        );
     }
 
     #[test]
@@ -3318,6 +3665,7 @@ mod tests {
         let (ev_tx, _ev_rx) = iced::futures::channel::mpsc::unbounded::<Event>();
         let mic = zoom_client_media::seat::MicSignals::default();
         let output_delay = AtomicU64::new(18_000);
+        let mic_level: MicLevel = Arc::new(AtomicU32::new(0));
         let mut path = SendPath::new(
             Box::new(DelayedCapture { delay_us: 25_000 }),
             Box::new(OpusPureEncoder::new(OPUS_RATE, 1, encode_config()).expect("an Opus encoder")),
@@ -3343,6 +3691,7 @@ mod tests {
             &output_delay,
             &mic,
             true,
+            &mic_level,
             &ev_tx,
             &mut tell,
             &mut state,
@@ -3366,6 +3715,7 @@ mod tests {
             &output_delay,
             &mic,
             true,
+            &mic_level,
             &ev_tx,
             &mut tell,
             &mut state,
@@ -3439,6 +3789,7 @@ mod tests {
                 let mut state = SendState::new();
                 let mut tell = |_muted: bool| {};
                 let output_delay = AtomicU64::new(0);
+                let mic_level: MicLevel = Arc::new(AtomicU32::new(0));
                 let mut ticks: Vec<Instant> = Vec::new();
                 loop {
                     ticks.push(Instant::now());
@@ -3452,6 +3803,7 @@ mod tests {
                         &output_delay,
                         &mic,
                         true,
+                        &mic_level,
                         &ev_tx,
                         &mut tell,
                         &mut state,
@@ -3581,6 +3933,7 @@ mod tests {
         let (ev_tx, _ev_rx) = iced::futures::channel::mpsc::unbounded::<Event>();
         let mic = zoom_client_media::seat::MicSignals::default();
         let output_delay = AtomicU64::new(0);
+        let mic_level: MicLevel = Arc::new(AtomicU32::new(0));
         let (vid_tx, vid_rx) = mpsc::channel::<VideoPacket>();
         // Far more than one pass can drain, so the queue is never empty when the
         // audio write happens.
@@ -3622,6 +3975,7 @@ mod tests {
                 &output_delay,
                 &mic,
                 true,
+                &mic_level,
                 &ev_tx,
                 &mut tell,
                 &mut state,
@@ -3686,6 +4040,7 @@ mod tests {
         let (ev_tx, _ev_rx) = iced::futures::channel::mpsc::unbounded::<Event>();
         let mic = zoom_client_media::seat::MicSignals::default();
         let output_delay = AtomicU64::new(0);
+        let mic_level: MicLevel = Arc::new(AtomicU32::new(0));
         let (vid_tx, vid_rx) = mpsc::channel::<VideoPacket>();
         for i in 0..600u64 {
             vid_tx
@@ -3725,6 +4080,7 @@ mod tests {
                 &output_delay,
                 &mic,
                 true,
+                &mic_level,
                 &ev_tx,
                 &mut tell,
                 &mut state,

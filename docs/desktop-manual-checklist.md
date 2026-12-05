@@ -97,12 +97,13 @@ re-filed:
   MF is asynchronous — but the trait still cannot *close* an object while
   `frame()` holds `&mut self`, so the bound is a safety net for a bad source.
 
-## 2. Real microphone (M3 — not runnable yet)
+## 2. Real microphone (M3 — the level meter and Mute are wired; the gain slider and device switch are not built)
 
 | # | Do | Expect | Status |
 |---|---|---|---|
 | 5 | Speak at a normal level; watch the level meter | the meter tracks speech, sits near silence between phrases, and does not pin | UNVERIFIED |
 | 6 | Mute, then speak | the meter stops and the far end receives nothing; unmute restores it within a frame | UNVERIFIED |
+| 6a | Hold `Space` while muted, then release; then hold it and give another window focus | the dock reads "Talking" and the far end hears you only while held; the release restores the previous mute state; losing window focus (or opening the share picker) re-mutes at once | UNVERIFIED |
 | 7 | Move the input gain slider to both ends | audible/visible change with no clipping at the top and no abrupt jump | UNVERIFIED |
 | 8 | Switch input device while in a meeting | capture restarts on the new device; the meeting is not dropped | UNVERIFIED |
 
