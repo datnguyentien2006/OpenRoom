@@ -102,71 +102,131 @@ impl Meeting {
             self.grid.observe_render(frame_ms, non_media_cores, dt);
         }
     }
-    /// The camera gallery: one card per publisher this client subscribes to —
-    /// the camera slots `0..publishers.len()` — whether or not that slot has a
-    /// decoded picture, and the synthetic grid before the layout arrives (or
-    /// when there is no session). A slot with a picture is the shader tile; a
-    /// slot without one is a placeholder card carrying the participant's name,
-    /// so a room never collapses to a black slab when a presenter stops sharing.
-    /// The presenter's screen drives the Stage ([`stage_tile`](Self::stage_tile))
-    /// and never appears here. The render governor still drops a cell it decides
-    /// not to draw. The local client is not one of its own subscribers, so the
-    /// card count is the number of *remote* publishers: a three-person room
-    /// (two peers plus this client) draws two cards, not three, and that is the
+    /// The camera gallery: this client's own self-view cell (when the build has
+    /// a camera), then one card per publisher it subscribes to — the camera
+    /// slots `0..publishers.len()` — whether or not that slot has a decoded
+    /// picture. A slot with a picture is the shader tile; a slot without one is
+    /// a placeholder card carrying the participant's name, so a room never
+    /// collapses to a black slab when a presenter stops sharing. The presenter's
+    /// screen drives the Stage ([`stage_tile`](Self::stage_tile)) and never
+    /// appears here. The render governor still drops a *remote* cell it decides
+    /// not to draw; the self-view is one canvas of this client's own picture and
+    /// is not governed. The local client is not one of its own subscribers, so
+    /// the remote count is the number of *peers*: a three-person room (two peers
+    /// plus this client) draws the self-view and two peer cards, and that is the
     /// room's shape rather than a missing tile.
     pub fn tiles(&self) -> Vec<crate::tile::GalleryTile> {
         let Some(live) = &self.live else {
-            return self
-                .grid
-                .tiles()
-                .into_iter()
-                .map(|tile| {
-                    crate::tile::GalleryTile::Picture(crate::tile::NamedTile::new(
-                        tile,
-                        String::new(),
-                    ))
-                })
-                .collect();
+            return self.synthetic_tiles();
         };
-        // With no publisher slots yet — the layout has not arrived — the
-        // synthetic grid is the renderer's baseline, exactly as it was before
-        // the first decode.
-        if live.layout.publishers.is_empty() {
-            return self
-                .grid
-                .tiles()
-                .into_iter()
-                .map(|tile| {
-                    crate::tile::GalleryTile::Picture(crate::tile::NamedTile::new(
-                        tile,
-                        String::new(),
-                    ))
-                })
-                .collect();
+        // The remote publishers this client subscribes to: empty until the
+        // layout arrives, and empty when this client is alone. The self-view
+        // below is separate because a client is never one of its own
+        // subscribers.
+        let remote: Vec<crate::tile::GalleryTile> = if live.layout.publishers.is_empty() {
+            Vec::new()
+        } else {
+            let guard = live.frames.lock();
+            let frames: &[Option<(u64, std::sync::Arc<zoom_client_media::frame::YuvFrame>)>] =
+                match &guard {
+                    Ok(frames) => frames.as_slice(),
+                    // A poisoned buffer costs the pictures, not the cards: every
+                    // slot still draws its placeholder rather than collapsing to
+                    // black.
+                    Err(_) => &[],
+                };
+            gallery_tiles_for(frames, &live.layout, &self.grid)
+        };
+        // The local camera leads the grid, so a one-person room shows that
+        // person rather than the synthetic baseline, and a larger room shows the
+        // viewer beside the people they are watching.
+        match self.self_cell() {
+            Some(cell) => {
+                let mut tiles = Vec::with_capacity(remote.len() + 1);
+                tiles.push(cell);
+                tiles.extend(remote);
+                tiles
+            }
+            // A build with no camera keeps the pre-self-view shapes exactly: the
+            // synthetic grid before a layout, the remote gallery after.
+            None if remote.is_empty() => self.synthetic_tiles(),
+            None => remote,
         }
-        let guard = live.frames.lock();
-        let frames: &[Option<(u64, std::sync::Arc<zoom_client_media::frame::YuvFrame>)>] =
-            match &guard {
-                Ok(frames) => frames.as_slice(),
-                // A poisoned buffer costs the pictures, not the cards: every slot
-                // still draws its placeholder rather than collapsing to black.
-                Err(_) => &[],
-            };
-        gallery_tiles_for(frames, &live.layout, &self.grid)
+    }
+
+    /// The synthetic grid as gallery cells: the renderer's baseline before a
+    /// subscriber layout arrives, or with no session at all. One source per
+    /// cell, unnamed — there is no participant to label.
+    fn synthetic_tiles(&self) -> Vec<crate::tile::GalleryTile> {
+        self.grid
+            .tiles()
+            .into_iter()
+            .map(|tile| {
+                crate::tile::GalleryTile::Picture(crate::tile::NamedTile::new(tile, String::new()))
+            })
+            .collect()
+    }
+
+    /// Whether this meeting draws a self-view cell: a live session in a build
+    /// with a camera. Without a camera (a headless build, or a subscribe-only
+    /// meeting) there is nothing to show and the grid is unchanged.
+    fn shows_self_view(&self) -> bool {
+        self.live.is_some() && self.camera.is_some()
+    }
+
+    /// This client's own camera picture, for the self-view tile: the newest frame
+    /// the video encode thread published, mirrored the way a mirror is. `None`
+    /// while the camera is off, has been lost, or has not produced a frame yet.
+    ///
+    /// A client is never one of its own subscribers, so the room's decoded-frame
+    /// buffer can never hold it; the encode thread's slot is the only source, and
+    /// both the media loop and the encode thread empty it the moment the camera
+    /// stops producing.
+    fn self_tile(&self) -> Option<crate::tile::NamedTile> {
+        let live = self.live.as_ref()?;
+        let slot = live.camera_preview.lock().ok()?;
+        let frame = slot.as_ref()?;
+        Some(crate::tile::NamedTile::new(
+            crate::tile::Tile::new(
+                LOCAL_CAMERA_ID,
+                frame.generation,
+                std::sync::Arc::clone(&frame.frame),
+            )
+            .with_mirror(true),
+            self.name.clone(),
+        ))
+    }
+
+    /// The self-view gallery cell: the picture when a frame has arrived, the
+    /// participant's name card until it has (to match the gallery's own rule for
+    /// a remote camera), or `None` when the meeting draws no self-view at all.
+    fn self_cell(&self) -> Option<crate::tile::GalleryTile> {
+        if !self.shows_self_view() {
+            return None;
+        }
+        Some(match self.self_tile() {
+            Some(tile) => crate::tile::GalleryTile::Picture(tile),
+            None => crate::tile::GalleryTile::Placeholder(crate::tile::Placeholder {
+                name: self.name.clone(),
+            }),
+        })
     }
 
     /// Whether the synthetic grid is what this meeting paints this tick.
     ///
     /// The grid's frames are a placeholder. A meeting with no session draws
-    /// them, and so does one whose subscriber layout has not arrived yet — see
-    /// [`tiles`](Self::tiles). Once a layout with publishers exists, that method
-    /// draws the decoded frames instead and no synthetic frame reaches the
-    /// screen, so [`Grid::tick`](crate::grid::Grid::tick) would regenerate 25
-    /// frames 60 times a second for pictures nothing draws.
+    /// them, and so does a session with no self-view whose subscriber layout has
+    /// not arrived yet — see [`tiles`](Self::tiles). A self-view cell draws the
+    /// person, and once a layout with publishers exists the decoded frames are
+    /// drawn instead; in either case no synthetic frame reaches the screen, so
+    /// [`Grid::tick`](crate::grid::Grid::tick) would regenerate 25 frames 60
+    /// times a second for pictures nothing draws.
     pub fn shows_grid_frames(&self) -> bool {
         match &self.live {
             None => true,
-            Some(live) => live.layout.publishers.is_empty(),
+            // A self-view cell draws the person, not the synthetic baseline: the
+            // grid's frames would be generated for a picture nothing draws.
+            Some(live) => live.layout.publishers.is_empty() && !self.shows_self_view(),
         }
     }
 
@@ -179,10 +239,22 @@ impl Meeting {
         let Some(live) = &self.live else {
             return Vec::new();
         };
-        let Ok(frames) = live.frames.lock() else {
-            return Vec::new();
+        // Drop the frames guard before reading the self-view slot: the two are
+        // different mutexes and nothing here should hold one while taking the
+        // other.
+        let mut tiles = {
+            let Ok(frames) = live.frames.lock() else {
+                return Vec::new();
+            };
+            camera_tiles_for(&frames, &live.layout, &self.grid)
         };
-        camera_tiles_for(&frames, &live.layout, &self.grid)
+        // This client's own camera leads the strip, the way it leads the grid: a
+        // client is not one of its own subscribers, so the strip would otherwise
+        // never show the person running this build.
+        if let Some(self_tile) = self.self_tile() {
+            tiles.insert(0, self_tile);
+        }
+        tiles
     }
 
     /// The tile count the stage currently draws.
@@ -336,6 +408,10 @@ pub struct Live {
     /// The local share's preview slot, shared with the capture thread: the frame
     /// this client is encoding, for the Stage when this client presents.
     pub preview: crate::screen::PreviewSlot,
+    /// The local camera's self-view slot, shared with the video encode thread:
+    /// the frame this client is sending, for its own tile. `None` until the
+    /// first frame is published, and again once the camera stops producing.
+    pub camera_preview: crate::video::CameraPreviewSlot,
     /// The publishers, in the subscriber's offer order: cameras `0..n`, screens
     /// `n..2n`. Empty until the media thread's `Layout` event arrives.
     pub layout: crate::media::Layout,
@@ -360,17 +436,25 @@ pub const STAGE_FIT: crate::tile::Fit = crate::tile::Fit::Contain;
 /// local preview and a remote picture can never share one GPU texture.
 pub const LOCAL_STAGE_ID: u64 = 1 << 45;
 
+/// The texture id the local self-view tile uses. Distinct from a decoded slot's
+/// [`crate::media::live_id`] (which counts from `1 << 40`) and from the local
+/// share's [`LOCAL_STAGE_ID`] (`1 << 45`), so a self-view, a remote picture and
+/// a local share can never share one GPU texture.
+pub const LOCAL_CAMERA_ID: u64 = 1 << 44;
+
 impl Live {
     /// A live session with no layout, presenter or fit yet: the media thread's
     /// events fill them in, and the camera grid is what the screen shows until
     /// they do.
     pub fn new(handle: crate::media::Handle, frames: crate::media::Frames) -> Self {
-        // Read the slot before the handle moves into the struct.
+        // Read the slots before the handle moves into the struct.
         let preview = handle.preview();
+        let camera_preview = handle.camera_preview();
         Self {
             handle,
             frames,
             preview,
+            camera_preview,
             layout: crate::media::Layout::default(),
             share: crate::media::ShareState::default(),
             fit: STAGE_FIT,
@@ -585,6 +669,168 @@ mod tests {
             "a camera slot past the grid table was drawn"
         );
         assert_eq!(tiles[0].tile.id(), crate::media::live_id(0));
+    }
+
+    /// A live meeting with a camera supervisor in `state`, no publishers and no
+    /// share: the shape a one-person room has the instant they join.
+    fn self_view_meeting(state: zoom_client_media::camera_supervisor::CameraState) -> Meeting {
+        let handle = crate::media::Handle::start(
+            crate::media::Start {
+                base: "https://meet.example".to_string(),
+                room: "hop-1".to_string(),
+                me: "me".to_string(),
+                token: zoom_client_core::secret::Secret::new("tok_test"),
+                cam: false,
+            },
+            0,
+        );
+        let frames = handle.frames();
+        let live = Live::new(handle, frames);
+        Meeting {
+            grid: crate::grid::Grid::new(30),
+            fps: 30,
+            name: "Me".into(),
+            live: Some(live),
+            mic: None,
+            camera: Some(crate::media::CameraReply {
+                state,
+                counters: zoom_client_media::camera_supervisor::Counters::default(),
+                last_error: None,
+            }),
+            stats: None,
+            aec: Default::default(),
+            render: Default::default(),
+        }
+    }
+
+    #[test]
+    fn a_running_camera_leads_the_grid_with_the_mirrored_self_view() {
+        use zoom_client_media::camera_supervisor::CameraState;
+        let meeting = self_view_meeting(CameraState::Running);
+        // The self-view replaces the synthetic baseline in a one-person room: 25
+        // generated frames nothing draws is exactly the waste to avoid.
+        assert!(
+            !meeting.shows_grid_frames(),
+            "the synthetic baseline was generated behind a self-view"
+        );
+        // Before the first frame the cell is the participant's name card...
+        match &meeting.tiles()[0] {
+            crate::tile::GalleryTile::Placeholder(card) => assert_eq!(card.name, "Me"),
+            crate::tile::GalleryTile::Picture(_) => panic!("no frame yet drew a picture"),
+        }
+        // ...and once a frame arrives it becomes the mirrored picture.
+        let frame = std::sync::Arc::new(zoom_client_media::frame::YuvFrame::black(320, 180));
+        if let Some(live) = meeting.live.as_ref()
+            && let Ok(mut slot) = live.camera_preview.lock()
+        {
+            *slot = Some(crate::screen::PreviewFrame {
+                generation: 5,
+                frame,
+            });
+        }
+        let tiles = meeting.tiles();
+        assert_eq!(tiles.len(), 1, "a one-person room draws the one person");
+        match &tiles[0] {
+            crate::tile::GalleryTile::Picture(named) => {
+                assert_eq!(
+                    named.tile.id(),
+                    LOCAL_CAMERA_ID,
+                    "the self-view did not use its own texture id"
+                );
+                assert_eq!(named.name, "Me");
+                assert!(named.tile.is_mirrored(), "the self-view is not mirrored");
+            }
+            crate::tile::GalleryTile::Placeholder(_) => panic!("a frame did not become a picture"),
+        }
+    }
+
+    #[test]
+    fn turning_the_camera_off_clears_the_self_view() {
+        use zoom_client_media::camera_supervisor::CameraState;
+        let meeting = self_view_meeting(CameraState::Running);
+        let live = meeting.live.as_ref().expect("a live meeting");
+        let frame = std::sync::Arc::new(zoom_client_media::frame::YuvFrame::black(320, 180));
+        if let Ok(mut slot) = live.camera_preview.lock() {
+            *slot = Some(crate::screen::PreviewFrame {
+                generation: 1,
+                frame,
+            });
+        }
+        assert!(matches!(
+            meeting.tiles()[0],
+            crate::tile::GalleryTile::Picture(_)
+        ));
+        // What the media loop does on Off / Lost / Retrying / a leave: empty the
+        // slot. A stale frozen face must not stay stuck on the grid.
+        if let Ok(mut slot) = live.camera_preview.lock() {
+            *slot = None;
+        }
+        match &meeting.tiles()[0] {
+            crate::tile::GalleryTile::Placeholder(card) => assert_eq!(card.name, "Me"),
+            crate::tile::GalleryTile::Picture(_) => {
+                panic!("a cleared camera still shows a picture")
+            }
+        }
+    }
+
+    #[test]
+    fn a_meeting_without_a_camera_keeps_the_synthetic_baseline() {
+        // The negative control: a build with no camera (or a subscribe-only
+        // meeting) must not change the grid the budget milestone measures.
+        let handle = crate::media::Handle::start(
+            crate::media::Start {
+                base: "https://meet.example".to_string(),
+                room: "hop-1".to_string(),
+                me: "me".to_string(),
+                token: zoom_client_core::secret::Secret::new("tok_test"),
+                cam: false,
+            },
+            0,
+        );
+        let frames = handle.frames();
+        let live = Live::new(handle, frames);
+        let meeting = Meeting {
+            grid: crate::grid::Grid::new(30),
+            fps: 30,
+            name: "Me".into(),
+            live: Some(live),
+            mic: None,
+            camera: None,
+            stats: None,
+            aec: Default::default(),
+            render: Default::default(),
+        };
+        assert!(meeting.shows_grid_frames());
+        assert_eq!(meeting.tiles().len(), crate::grid::TILES);
+    }
+
+    #[test]
+    fn the_self_view_leads_the_camera_strip_under_a_share() {
+        use zoom_client_media::camera_supervisor::CameraState;
+        let mut meeting = self_view_meeting(CameraState::Running);
+        let live = meeting.live.as_mut().expect("a live meeting");
+        live.layout.publishers.push("p1".to_string());
+        live.layout
+            .names
+            .insert("p1".to_string(), "WebHost".to_string());
+        let remote = std::sync::Arc::new(zoom_client_media::frame::YuvFrame::black(320, 180));
+        if let Ok(mut cells) = live.frames.lock() {
+            cells.clear();
+            cells.resize(1, None);
+            cells[0] = Some((1, remote));
+        }
+        let self_frame = std::sync::Arc::new(zoom_client_media::frame::YuvFrame::black(320, 180));
+        if let Ok(mut slot) = live.camera_preview.lock() {
+            *slot = Some(crate::screen::PreviewFrame {
+                generation: 1,
+                frame: self_frame,
+            });
+        }
+        let strip = meeting.camera_tiles();
+        assert_eq!(strip.len(), 2, "self plus one remote");
+        assert_eq!(strip[0].tile.id(), LOCAL_CAMERA_ID);
+        assert_eq!(strip[0].name, "Me");
+        assert_eq!(strip[1].name, "WebHost");
     }
 
     #[test]

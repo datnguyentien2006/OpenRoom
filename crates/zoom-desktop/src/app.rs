@@ -581,11 +581,13 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
                 // Measure this tick's frame cost and, once per interval, step the
                 // render governor; then apply its decision to the tiles.
                 meeting.sample_render();
-                // The grid's synthetic frames are only the picture before a
-                // subscriber layout arrives (or with no session at all). Once a
-                // layout exists the decoded frames are drawn instead, so ticking
-                // the grid regenerates 25 frames per tick for nothing. Measured
-                // on this host (`.opencode/zr-cua-loop/step6c-all3-smooth/diag.md`):
+                // The grid's synthetic frames are the picture only with no
+                // session, or — before the subscriber layout arrives — in a
+                // session with no self-view. Once a layout exists the decoded
+                // frames are drawn instead, and a self-view draws the person, so
+                // ticking the grid regenerates 25 frames per tick for nothing.
+                // Measured on this host
+                // (`.opencode/zr-cua-loop/step6c-all3-smooth/diag.md`):
                 // the handler's own work drops from p50 0.66 ms to 0.10 ms a tick,
                 // 0.034 of a core — small, but it is work nothing draws.
                 if meeting.shows_grid_frames() {
@@ -1684,10 +1686,11 @@ mod tests {
 
     #[test]
     fn a_live_layout_stops_ticking_grid_frames_nothing_draws() {
-        // The synthetic grid is only the picture with no session, or before the
-        // subscriber layout arrives. Once a layout exists the meeting draws
-        // decoded frames and no synthetic frame reaches the screen, so the tick
-        // must not regenerate 25 of them. Reverting the `shows_grid_frames`
+        // The synthetic grid is the picture only with no session, or — before
+        // the subscriber layout arrives — with no self-view. Once a layout
+        // exists the meeting draws decoded frames, and a self-view draws the
+        // person, so no synthetic frame reaches the screen and the tick must not
+        // regenerate 25 of them. Reverting the `shows_grid_frames`
         // guard on `Message::Tick` makes the last assertion fail while the first
         // two keep passing.
         let mut app = app_for_tests();
