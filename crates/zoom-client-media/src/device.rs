@@ -75,6 +75,7 @@ use cpal::{FromSample, Sample, SampleFormat, SizedSample};
 
 use crate::callback::{Tpdf, next_chunk};
 use crate::conceal::BoundaryConceal;
+use crate::device_select::DeviceSelection;
 use crate::playback::{AudioCapture, Playback};
 
 /// The ring's depth in device blocks. Four blocks is the pacer's cap (80 ms at
@@ -296,6 +297,107 @@ impl fmt::Display for DeviceError {
 
 impl std::error::Error for DeviceError {}
 
+/// Enumerate the machine's input (capture) devices as `(id, label, is_default)`.
+///
+/// The id is cpal's own device-id string ([`cpal::DeviceId`]'s `Display`), which
+/// [`crate::device_select::DeviceId`] carries opaquely and hands straight back to
+/// [`open_input`]. The list is the host's own order, unmodified, so the picker
+/// shows the user the order the OS does. A device whose id cannot be read is
+/// skipped rather than shown as an unopenable row; a device whose friendly name
+/// cannot be read is kept with a blank label, which
+/// [`crate::device_select::sanitize_devices`] then names by its id.
+pub fn enumerate_input() -> Vec<(String, String, bool)> {
+    let host = cpal::default_host();
+    let default_id = host.default_input_device().and_then(|d| d.id().ok());
+    let Ok(devices) = host.input_devices() else {
+        return Vec::new();
+    };
+    devices
+        .filter_map(|device| {
+            let id = device.id().ok()?;
+            let label = device
+                .description()
+                .map(|d| d.name().to_owned())
+                .unwrap_or_default();
+            let is_default = default_id.as_ref() == Some(&id);
+            Some((id.to_string(), label, is_default))
+        })
+        .collect()
+}
+
+/// Enumerate the machine's output (playback) devices as `(id, label, is_default)`.
+/// The mirror of [`enumerate_input`] for the speaker side, with the same rules.
+pub fn enumerate_output() -> Vec<(String, String, bool)> {
+    let host = cpal::default_host();
+    let default_id = host.default_output_device().and_then(|d| d.id().ok());
+    let Ok(devices) = host.output_devices() else {
+        return Vec::new();
+    };
+    devices
+        .filter_map(|device| {
+            let id = device.id().ok()?;
+            let label = device
+                .description()
+                .map(|d| d.name().to_owned())
+                .unwrap_or_default();
+            let is_default = default_id.as_ref() == Some(&id);
+            Some((id.to_string(), label, is_default))
+        })
+        .collect()
+}
+
+/// The concrete input device `sel` names: the OS default, or the device whose
+/// cpal id the selection carries.
+fn input_device_for(sel: &DeviceSelection) -> Result<cpal::Device, DeviceError> {
+    let host = cpal::default_host();
+    match sel {
+        DeviceSelection::Default => host
+            .default_input_device()
+            .ok_or_else(|| DeviceError("no default input device".into())),
+        DeviceSelection::Specific(id) => {
+            let parsed = id
+                .as_str()
+                .parse::<cpal::DeviceId>()
+                .map_err(|e| DeviceError(format!("invalid input device id {id}: {e}")))?;
+            host.device_by_id(&parsed)
+                .ok_or_else(|| DeviceError(format!("input device not found: {id}")))
+        }
+    }
+}
+
+/// The concrete output device `sel` names: the OS default, or the device whose
+/// cpal id the selection carries.
+fn output_device_for(sel: &DeviceSelection) -> Result<cpal::Device, DeviceError> {
+    let host = cpal::default_host();
+    match sel {
+        DeviceSelection::Default => host
+            .default_output_device()
+            .ok_or_else(|| DeviceError("no default output device".into())),
+        DeviceSelection::Specific(id) => {
+            let parsed = id
+                .as_str()
+                .parse::<cpal::DeviceId>()
+                .map_err(|e| DeviceError(format!("invalid output device id {id}: {e}")))?;
+            host.device_by_id(&parsed)
+                .ok_or_else(|| DeviceError(format!("output device not found: {id}")))
+        }
+    }
+}
+
+/// Open the microphone selected by `sel`; [`DeviceSelection::Default`] opens the
+/// OS default device, resolved live.
+pub fn open_input(sel: &DeviceSelection) -> Result<CpalCapture, DeviceError> {
+    let device = input_device_for(sel)?;
+    CpalCapture::open_on(device)
+}
+
+/// Open the speaker selected by `sel`; [`DeviceSelection::Default`] opens the OS
+/// default device, resolved live.
+pub fn open_output(sel: &DeviceSelection) -> Result<CpalPlayback, DeviceError> {
+    let device = output_device_for(sel)?;
+    CpalPlayback::open_on(device)
+}
+
 /// One producer, one consumer, no lock.
 ///
 /// `head` is where the producer writes next, `tail` where the consumer reads
@@ -463,6 +565,13 @@ struct Shared {
     /// stream running; counted separately so a clean run does not read as a
     /// wall of errors.
     recoveries: AtomicU64,
+    /// Whether the backend ever reported the device gone (`DeviceNotAvailable`)
+    /// or the route moved (`DeviceChanged`). Latched once set. A caller reads
+    /// this to decide it should reopen the selection — on a loss to fall back to
+    /// another device, on a route change to follow the new default — rather than
+    /// keep trusting the counters it polls. An `Xrun` is a recovery and
+    /// deliberately does not set it (see [`note_backend`](Shared::note_backend)).
+    lost: AtomicBool,
     /// The pulse ALSA shim's transient `snd_pcm_avail_delay` EIO (`I/O error
     /// (5)`), which the stream survives. On WSLg the `RDPSink` is a moving
     /// target — `pactl` measured its latency at 578 692 µs and 582 301 µs five
@@ -554,6 +663,7 @@ impl Shared {
             underruns: AtomicU64::new(0),
             errors: AtomicU64::new(0),
             recoveries: AtomicU64::new(0),
+            lost: AtomicBool::new(false),
             backend_stalls: AtomicU64::new(0),
             level_bits: AtomicU32::new(0.0f32.to_bits()),
             last_block_frames: AtomicU32::new(0),
@@ -714,10 +824,19 @@ impl Shared {
     /// counting it with the faults made a clean two-minute run read
     /// `errors=258` (the user's log) while the audio never stopped. Everything
     /// else is a real backend error.
+    ///
+    /// A `DeviceNotAvailable` or `DeviceChanged` latches [`lost`](Shared::lost):
+    /// the device is gone, or the route moved to another one, so the app should
+    /// reopen its selection rather than assume this handle still names the
+    /// intended device. The event is still counted below, so the counters keep
+    /// their meaning.
     fn note_backend(&self, kind: cpal::ErrorKind, message: &str) {
         if kind == cpal::ErrorKind::Xrun {
             self.recoveries.fetch_add(1, Ordering::Relaxed);
             return;
+        }
+        if kind == cpal::ErrorKind::DeviceNotAvailable || kind == cpal::ErrorKind::DeviceChanged {
+            self.lost.store(true, Ordering::Release);
         }
         // The pulse shim behind WSLg reports `snd_pcm_avail_delay` as EIO while
         // the server re-negotiates the sink; the callbacks resume, so it is a
@@ -874,10 +993,13 @@ impl CpalPlayback {
     /// The device's rate and width are the mixer's target format: opening at
     /// the device's native config is what avoids a second resample downstream.
     pub fn open() -> Result<Self, DeviceError> {
-        let host = cpal::default_host();
-        let device = host
-            .default_output_device()
-            .ok_or_else(|| DeviceError("no default output device".into()))?;
+        open_output(&DeviceSelection::Default)
+    }
+
+    /// Open `device` at its own default configuration. Shared by the OS-default
+    /// path and a specific pick, so a selected device is opened exactly as the
+    /// default would have been.
+    fn open_on(device: cpal::Device) -> Result<Self, DeviceError> {
         let supported = device
             .default_output_config()
             .map_err(|e| DeviceError(format!("default output config: {e}")))?;
@@ -895,6 +1017,13 @@ impl CpalPlayback {
             channels: config.channels,
             shared,
         })
+    }
+
+    /// Whether the backend has reported this device gone or the route moved.
+    /// Once true, a caller reopens the selection (`open_output`) rather than
+    /// reusing this value, which still names the old device.
+    pub fn device_lost(&self) -> bool {
+        self.shared.lost.load(Ordering::Relaxed)
     }
 
     /// The device name and format, for a report.
@@ -980,6 +1109,10 @@ impl Playback for CpalPlayback {
         (self.shared.ring.len() / usize::from(self.channels.max(1))) as u32
     }
 
+    fn device_lost(&self) -> bool {
+        CpalPlayback::device_lost(self)
+    }
+
     fn output_delay_us(&self) -> u64 {
         self.output_delay_us_avg()
     }
@@ -1016,10 +1149,13 @@ pub struct CpalCapture {
 impl CpalCapture {
     /// Open the default input device at its own default configuration.
     pub fn open() -> Result<Self, DeviceError> {
-        let host = cpal::default_host();
-        let device = host
-            .default_input_device()
-            .ok_or_else(|| DeviceError("no default input device".into()))?;
+        open_input(&DeviceSelection::Default)
+    }
+
+    /// Open `device` at its own default configuration, with the capture-side
+    /// period pinned to the product's default. Shared by the OS-default path and
+    /// a specific pick.
+    fn open_on(device: cpal::Device) -> Result<Self, DeviceError> {
         let supported = device
             .default_input_config()
             .map_err(|e| DeviceError(format!("default input config: {e}")))?;
@@ -1056,6 +1192,13 @@ impl CpalCapture {
             channels: config.channels,
             shared,
         })
+    }
+
+    /// Whether the backend has reported this device gone or the route moved.
+    /// Once true, a caller reopens the selection (`open_input`) rather than
+    /// reusing this value, which still names the old device.
+    pub fn device_lost(&self) -> bool {
+        self.shared.lost.load(Ordering::Relaxed)
     }
 
     /// The device name and format, for a report.
@@ -1212,6 +1355,10 @@ impl AudioCapture for CpalCapture {
 
     fn dropped_samples(&self) -> u64 {
         CpalCapture::dropped_samples(self)
+    }
+
+    fn device_lost(&self) -> bool {
+        CpalCapture::device_lost(self)
     }
 }
 
@@ -1619,5 +1766,24 @@ mod tests {
         // Before a callback fixes the period there is nothing honest to quote.
         assert_eq!(capture_period_us(0, 48_000), 0);
         assert_eq!(capture_period_us(320, 0), 0);
+    }
+
+    /// A `DeviceNotAvailable` or `DeviceChanged` latches `lost`; an `Xrun` does
+    /// not. The flag is what tells a caller the handle is dead, so it must not be
+    /// confused with a recoverable buffer event the stream survives.
+    #[test]
+    fn a_lost_device_sets_the_flag_and_an_xrun_does_not() {
+        let s = Shared::new(64);
+        assert!(!s.lost.load(Ordering::Relaxed));
+        s.note_backend(
+            cpal::ErrorKind::Xrun,
+            "a buffer underrun or overrun occurred",
+        );
+        assert!(
+            !s.lost.load(Ordering::Relaxed),
+            "an xrun is recovered by the stream and is not a device loss"
+        );
+        s.note_backend(cpal::ErrorKind::DeviceChanged, "the default device changed");
+        assert!(s.lost.load(Ordering::Relaxed));
     }
 }

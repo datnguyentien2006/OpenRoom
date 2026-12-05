@@ -811,6 +811,47 @@ fn the_pipeline_turns_one_session_into_pictures_a_mix_and_a_policy_decision() {
     assert_eq!(after.pressure, 4, "the policy did not reach full pressure");
 }
 
+/// A speaker switch re-targets the mixer while the meeting runs: the next block
+/// must be exactly what the new device's `Playback::write` expects (its rate and
+/// width), and a format the mixer cannot express must leave the working one in
+/// place rather than half-converted.
+#[test]
+fn retargeting_the_output_rebuilds_the_mixer_at_the_device_format() {
+    let (handle, _addr) = spawn_sfu();
+    let signaller = Direct {
+        handle: handle.clone(),
+        label: "retarget".to_string(),
+    };
+    let subscriber = Subscriber::connect(&["camera".to_string()], &signaller).expect("session up");
+    let mut pipeline = Pipeline::new(subscriber, 48_000, 1, 1.0).expect("pipeline");
+    assert_eq!(pipeline.sample_rate(), 48_000);
+    assert_eq!(pipeline.channels(), 1);
+    assert_eq!(pipeline.block_frames(), 960);
+
+    pipeline
+        .retarget_output(44_100, 2)
+        .expect("44.1 kHz stereo is mixable");
+    assert_eq!(pipeline.sample_rate(), 44_100);
+    assert_eq!(pipeline.channels(), 2);
+    assert_eq!(pipeline.block_frames(), 882, "20 ms at 44.1 kHz");
+    let block = pipeline
+        .mix_block()
+        .expect("an empty mixer still fills a block");
+    assert_eq!(
+        block.len(),
+        882 * 2,
+        "the block is not the new device's shape"
+    );
+
+    // A format the mixer cannot express is refused; the running mixer and block
+    // size stay the ones the current device asked for.
+    assert!(pipeline.retarget_output(0, 2).is_err());
+    assert!(pipeline.retarget_output(48_000, 3).is_err());
+    assert_eq!(pipeline.sample_rate(), 44_100);
+    assert_eq!(pipeline.channels(), 2);
+    assert_eq!(pipeline.block_frames(), 882);
+}
+
 #[test]
 fn the_step_budget_defers_a_queued_burst_without_dropping_it() {
     let (handle, _addr) = spawn_sfu();

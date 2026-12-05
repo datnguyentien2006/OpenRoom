@@ -24,8 +24,8 @@
 //! supervisor's own thread and the only thing that waits for it is a *bounded*
 //! [`Camera::shutdown`].
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use zoom_client_media::Fps;
@@ -33,6 +33,7 @@ use zoom_client_media::camera_supervisor::{
     CameraState, CameraSupervisor, Counters, OpenDevice, Params, Shutdown,
 };
 use zoom_client_media::capture::Capture;
+use zoom_client_media::device_select::DeviceSelection;
 use zoom_client_media::frame::YuvFrame;
 use zoom_client_media::synthetic_send::CounterSource;
 
@@ -145,27 +146,80 @@ pub fn open_device(source: Source) -> OpenDevice {
                 )) as Box<dyn Capture>)
             })
         }
-        Source::Real => real_device(),
+        // A direct caller gets a real camera on the OS default, but it is not
+        // switchable: the pick a switch stores into lives with [`Camera::start`],
+        // the entry point that keeps a handle to it. [`Camera::switch`] then
+        // reports `false`, surfaced as a notice — never a silent no-op.
+        Source::Real => real_device(Arc::new(Mutex::new(DeviceSelection::Default))),
     }
 }
 
+/// The machine's cameras as `(id, label, is_default)`, for the device picker.
+///
+/// Empty when no camera backend was compiled into this binary. The id is stable
+/// across a replug — Media Foundation's symbolic link on Windows, the
+/// `/dev/videoN` path on Linux — so a switch and a recovery bind the same
+/// physical camera.
 #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "camera-v4l"))]
-fn real_device() -> OpenDevice {
+pub fn enumerate() -> Vec<(String, String, bool)> {
+    zoom_client_media::camera_v4l::enumerate()
+}
+
+#[cfg(all(target_os = "windows", feature = "camera-mf"))]
+pub fn enumerate() -> Vec<(String, String, bool)> {
+    zoom_client_media::camera_mf::enumerate()
+}
+
+#[cfg(not(any(
+    all(target_os = "linux", target_arch = "x86_64", feature = "camera-v4l"),
+    all(target_os = "windows", feature = "camera-mf")
+)))]
+pub fn enumerate() -> Vec<(String, String, bool)> {
+    Vec::new()
+}
+
+/// The real-camera factory. It reads the shared `target` on every open, so a
+/// switch changes which device the *next* open binds without rebuilding the
+/// supervisor: [`Camera::switch`] stores the pick and asks the worker to reopen.
+///
+/// A specific pick that has gone away falls back to the default device rather
+/// than failing the reopen, so an unplug recovers on the default and a replug
+/// with the same id binds that camera again.
+#[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "camera-v4l"))]
+fn real_device(target: Arc<Mutex<DeviceSelection>>) -> OpenDevice {
     use zoom_client_media::camera_v4l::V4l2Camera;
-    Box::new(|| {
-        V4l2Camera::first(WIDTH, HEIGHT)
-            .map(|c| Box::new(c) as Box<dyn Capture>)
-            .map_err(|e| format!("v4l2 camera: {e}"))
+    Box::new(move || {
+        let sel = target.lock().map(|t| t.clone()).unwrap_or_default();
+        let opened = match sel.id() {
+            Some(path) => V4l2Camera::open_selected(path, WIDTH, HEIGHT),
+            None => V4l2Camera::first(WIDTH, HEIGHT),
+        };
+        match opened {
+            Ok(c) => Ok(Box::new(c) as Box<dyn Capture>),
+            Err(e) => match sel.id().is_some().then(|| V4l2Camera::first(WIDTH, HEIGHT)) {
+                Some(Ok(c)) => Ok(Box::new(c) as Box<dyn Capture>),
+                _ => Err(format!("v4l2 camera: {e}")),
+            },
+        }
     })
 }
 
 #[cfg(all(target_os = "windows", feature = "camera-mf"))]
-fn real_device() -> OpenDevice {
+fn real_device(target: Arc<Mutex<DeviceSelection>>) -> OpenDevice {
     use zoom_client_media::camera_mf::MfCamera;
-    Box::new(|| {
-        MfCamera::first(WIDTH, HEIGHT)
-            .map(|c| Box::new(c) as Box<dyn Capture>)
-            .map_err(|e| format!("media foundation camera: {e}"))
+    Box::new(move || {
+        let sel = target.lock().map(|t| t.clone()).unwrap_or_default();
+        let opened = match sel.id() {
+            Some(id) => MfCamera::open_selected(id, WIDTH, HEIGHT),
+            None => MfCamera::first(WIDTH, HEIGHT),
+        };
+        match opened {
+            Ok(c) => Ok(Box::new(c) as Box<dyn Capture>),
+            Err(e) => match sel.id().is_some().then(|| MfCamera::first(WIDTH, HEIGHT)) {
+                Some(Ok(c)) => Ok(Box::new(c) as Box<dyn Capture>),
+                _ => Err(format!("media foundation camera: {e}")),
+            },
+        }
     })
 }
 
@@ -173,7 +227,7 @@ fn real_device() -> OpenDevice {
     all(target_os = "linux", target_arch = "x86_64", feature = "camera-v4l"),
     all(target_os = "windows", feature = "camera-mf")
 )))]
-fn real_device() -> OpenDevice {
+fn real_device(_target: Arc<Mutex<DeviceSelection>>) -> OpenDevice {
     Box::new(|| Err("no camera backend in this build".to_string()))
 }
 
@@ -231,6 +285,10 @@ impl Capture for FaultSource {
 pub struct Camera {
     supervisor: CameraSupervisor,
     last: CameraState,
+    /// The real camera's current pick, shared with the worker's `OpenDevice`
+    /// closure. `None` for a synthetic, fault or backend-less camera: there is
+    /// nothing to retarget, and [`switch`](Self::switch) reports that.
+    target: Option<Arc<Mutex<DeviceSelection>>>,
 }
 
 impl Camera {
@@ -243,6 +301,15 @@ impl Camera {
     pub fn start(source: Source, enabled: bool) -> Option<Self> {
         match source {
             Source::None => None,
+            Source::Real => {
+                let target = Arc::new(Mutex::new(DeviceSelection::Default));
+                Some(Self::build(
+                    real_device(Arc::clone(&target)),
+                    Params::default(),
+                    enabled,
+                    Some(target),
+                ))
+            }
             other => Some(Self::with_factory(
                 open_device(other),
                 Params::default(),
@@ -255,8 +322,19 @@ impl Camera {
     ///
     /// The fault-injection tests build the supervisor through this, so they
     /// exercise the same [`Camera`] the meeting does rather than the supervisor
-    /// directly — the wiring inside `zoom-desktop` is what is under test.
+    /// directly — the wiring inside `zoom-desktop` is what is under test. A
+    /// camera built this way carries no pick target, so [`switch`](Self::switch)
+    /// reports `false`; [`start`](Self::start) is the entry that keeps it.
     pub fn with_factory(open: OpenDevice, params: Params, enabled: bool) -> Self {
+        Self::build(open, params, enabled, None)
+    }
+
+    fn build(
+        open: OpenDevice,
+        params: Params,
+        enabled: bool,
+        target: Option<Arc<Mutex<DeviceSelection>>>,
+    ) -> Self {
         Self {
             supervisor: CameraSupervisor::with_params_and_state(open, params, enabled),
             last: if enabled {
@@ -264,7 +342,42 @@ impl Camera {
             } else {
                 CameraState::Off
             },
+            target,
         }
+    }
+
+    /// Switch to another camera by its stable id, or back to the system default.
+    ///
+    /// Returns `false` when this camera is not a real, switchable device — a
+    /// synthetic or fault source, or a build with no backend — so the caller can
+    /// say so rather than pretend. On a real camera the pick is stored and the
+    /// supervisor is asked to drop the current device and reopen on it; the swap
+    /// is asynchronous, so read [`state`](Self::state) to see it land.
+    pub fn switch(&self, sel: &DeviceSelection) -> bool {
+        let Some(target) = &self.target else {
+            return false;
+        };
+        // A poisoned lock means another thread panicked holding the pick, so
+        // which device a reopen would bind is unknowable: report the switch as
+        // not taken rather than store into it and pretend it landed.
+        match target.lock() {
+            Ok(mut t) => *t = sel.clone(),
+            Err(_) => return false,
+        }
+        self.supervisor.request_reopen();
+        true
+    }
+
+    /// Build a switchable camera around an explicit factory and target, for the
+    /// switch tests. The factory must read `target`, as [`real_device`] does.
+    #[cfg(test)]
+    pub fn with_switchable_factory(
+        open: OpenDevice,
+        params: Params,
+        enabled: bool,
+        target: Arc<Mutex<DeviceSelection>>,
+    ) -> Self {
+        Self::build(open, params, enabled, Some(target))
     }
 
     /// Turn the camera on or off. Off releases the device (the fd/handle closes
@@ -411,6 +524,68 @@ mod tests {
             cam.counters()
         );
         assert_eq!(cam.shutdown(SHUTDOWN_BOUND), Shutdown::Closed);
+    }
+
+    #[test]
+    fn a_camera_switch_reopens_the_device_the_pick_names() {
+        // `switch` must change which device the *next* open binds, not only
+        // record the pick: the supervisor reopens through the same factory,
+        // which reads the shared target. The factory here has the real one's
+        // shape — a closure over the shared `DeviceSelection` that opens the
+        // picked camera and records what it bound.
+        use zoom_client_media::device_select::DeviceId;
+
+        let opened: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
+        let target = Arc::new(Mutex::new(DeviceSelection::Default));
+        let factory: OpenDevice = {
+            let opened = Arc::clone(&opened);
+            let target = Arc::clone(&target);
+            let mut inner = open_device(Source::Synthetic);
+            Box::new(move || {
+                let sel = target.lock().map(|t| t.clone()).unwrap_or_default();
+                opened
+                    .lock()
+                    .expect("opened")
+                    .push(sel.id().map(str::to_string));
+                inner()
+            })
+        };
+        let cam = Camera::with_switchable_factory(factory, fast(), true, Arc::clone(&target));
+
+        assert!(
+            wait_until(Duration::from_millis(500), || cam.state()
+                == CameraState::Running),
+            "never reached Running: {:?}",
+            cam.state()
+        );
+        // The first open followed the default, so it named no id.
+        assert_eq!(
+            opened.lock().expect("opened").last().cloned(),
+            Some(None),
+            "the first open did not follow the default"
+        );
+
+        let sel = DeviceSelection::Specific(DeviceId::new("cam-2"));
+        assert!(cam.switch(&sel), "a switchable camera refused a switch");
+        assert_eq!(*target.lock().expect("target"), sel);
+
+        assert!(
+            wait_until(Duration::from_millis(500), || {
+                opened.lock().expect("opened").last().cloned() == Some(Some("cam-2".to_string()))
+            }),
+            "the switch did not reopen on the picked device: {:?}",
+            opened.lock().expect("opened")
+        );
+    }
+
+    #[test]
+    fn a_source_that_is_not_a_real_device_refuses_a_switch() {
+        // A synthetic or fault camera has nothing to retarget; `switch` reports
+        // that rather than pretend a device changed.
+        use zoom_client_media::device_select::DeviceId;
+        let cam = Camera::with_factory(open_device(Source::Synthetic), fast(), true);
+        let sel = DeviceSelection::Specific(DeviceId::new("cam-2"));
+        assert!(!cam.switch(&sel), "a non-real camera accepted a switch");
     }
 
     /// A source whose `frame()` blocks until the test releases it — the "hung

@@ -68,8 +68,9 @@ use std::time::Duration;
 
 use windows::Win32::Media::MediaFoundation::{
     IMFActivate, IMFAttributes, IMFMediaEvent, IMFMediaSource, IMFSample, IMFSourceReader,
-    IMFSourceReaderCallback, IMFSourceReaderCallback_Impl, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE,
-    MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID, MF_E_NOTACCEPTING, MF_MT_FRAME_SIZE,
+    IMFSourceReaderCallback, IMFSourceReaderCallback_Impl, MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME,
+    MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID,
+    MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK, MF_E_NOTACCEPTING, MF_MT_FRAME_SIZE,
     MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_SOURCE_READER_ASYNC_CALLBACK,
     MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, MF_SOURCE_READER_FIRST_VIDEO_STREAM,
     MF_SOURCE_READERF_ENDOFSTREAM, MF_VERSION, MFCreateAttributes, MFCreateMediaType,
@@ -79,7 +80,7 @@ use windows::Win32::Media::MediaFoundation::{
 use windows::Win32::System::Com::{
     COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
 };
-use windows::core::{HRESULT, Ref, Result as WinResult, implement};
+use windows::core::{GUID, HRESULT, PWSTR, Ref, Result as WinResult, implement};
 
 use crate::camera::{nv12_to_i420, packed_yuyv_to_i420};
 use crate::capture::{Capture, Switchable};
@@ -146,6 +147,99 @@ fn step<T>(what: &str, r: WinResult<T>) -> WinResult<T> {
         let labeled = windows::core::Error::new(e.code(), format!("{what}: {}", e.message()));
         windows::core::Error::new(e.code(), describe_open_error(&labeled))
     })
+}
+
+/// Enumerate the machine's video-capture devices as
+/// `(stable id, friendly name, is_default)`.
+///
+/// The stable id is the device's Media Foundation **symbolic link**
+/// (`MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK`) — the same string
+/// [`MfCamera::open_selected`] matches, stable across a replug and a reboot. The
+/// first device is the default, matching [`MfCamera::first`]. A device whose
+/// symbolic link cannot be read is skipped: a handle nothing can reopen is not a
+/// device. A device whose friendly name cannot be read is kept with a blank
+/// label, which the selection model's `sanitize_devices` names by its id.
+///
+/// COM is initialized and MF started for the enumeration and torn down again
+/// before this returns, so merely listing devices holds neither. A machine where
+/// either will not start yields an empty list rather than a panic — no cameras is
+/// the truth there.
+pub fn enumerate() -> Vec<(String, String, bool)> {
+    let Ok(_com) = ComApartment::init() else {
+        return Vec::new();
+    };
+    let Ok(_mf) = MfSession::start() else {
+        return Vec::new();
+    };
+    let Ok(activates) = enumerate_activates() else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(activates.len());
+    for activate in &activates {
+        let id = read_attr_string(
+            activate,
+            &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK,
+        )
+        .unwrap_or_default();
+        if id.is_empty() {
+            continue;
+        }
+        let label =
+            read_attr_string(activate, &MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME).unwrap_or_default();
+        let is_default = out.is_empty();
+        out.push((id, label, is_default));
+    }
+    out
+}
+
+/// The machine's video-capture devices as Media Foundation activation objects.
+///
+/// The caller must hold an MF session open across both this call and the use of
+/// the returned `IMFActivate`s: they are MF objects, and `MFShutdown` (which a
+/// dropped [`MfSession`] performs) must not happen under them. The device array
+/// MF allocates is freed here; the activation objects are cloned into the vector
+/// and owned by the caller.
+fn enumerate_activates() -> WinResult<Vec<IMFActivate>> {
+    let enum_attrs = step("MFCreateAttributes", unsafe { new_attributes(1) })?;
+    step("SetGUID", unsafe {
+        enum_attrs.SetGUID(
+            &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE,
+            &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID,
+        )
+    })?;
+    let mut count: u32 = 0;
+    let mut devices: *mut Option<IMFActivate> = std::ptr::null_mut();
+    step("MFEnumDeviceSources", unsafe {
+        MFEnumDeviceSources(&enum_attrs, &mut devices, &mut count)
+    })?;
+    if devices.is_null() || count == 0 {
+        unsafe { CoTaskMemFree(Some(devices as *const c_void)) };
+        return Ok(Vec::new());
+    }
+    let mut activates = Vec::with_capacity(count as usize);
+    for index in 0..count as usize {
+        if let Some(activate) = unsafe { (*devices.add(index)).clone() } {
+            activates.push(activate);
+        }
+    }
+    unsafe { CoTaskMemFree(Some(devices as *const c_void)) };
+    Ok(activates)
+}
+
+/// Read one string attribute from `attrs`, copying it out and freeing the
+/// `CoTaskMem` buffer MF allocated.
+///
+/// `None` when the attribute is absent or its value is not valid UTF-16; the
+/// caller decides whether that is a skip (an id) or a blank label (a name).
+fn read_attr_string(attrs: &IMFAttributes, key: &GUID) -> Option<String> {
+    let mut value = PWSTR::null();
+    let mut len: u32 = 0;
+    if unsafe { attrs.GetAllocatedString(key, &mut value, &mut len) }.is_err() || value.is_null() {
+        return None;
+    }
+    let text = unsafe { value.to_string() }.ok();
+    unsafe { CoTaskMemFree(Some(value.as_ptr() as *const c_void)) };
+    text
 }
 
 /// A thread's COM apartment, held for as long as the camera needs it.
@@ -393,28 +487,72 @@ impl MfCamera {
         // MFStartup before anything else MF, and the guard shuts it down on
         // every return path — including the errors below.
         let mf = step("MfSession::start", MfSession::start())?;
-
-        // Enumerate video capture devices.
-        let enum_attrs = step("MFCreateAttributes", unsafe { new_attributes(1) })?;
-        step("SetGUID", unsafe {
-            enum_attrs.SetGUID(
-                &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE,
-                &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID,
-            )
-        })?;
-        let mut count: u32 = 0;
-        let mut devices: *mut Option<IMFActivate> = std::ptr::null_mut();
-        step("MFEnumDeviceSources", unsafe {
-            MFEnumDeviceSources(&enum_attrs, &mut devices, &mut count)
-        })?;
-        if count == 0 || devices.is_null() {
-            unsafe { CoTaskMemFree(Some(devices as *const c_void)) };
+        let activates = enumerate_activates()?;
+        if activates.is_empty() {
             return Err(not_found());
         }
-        let activate = unsafe { (*devices.add(index.min(count as usize - 1))).clone() };
-        unsafe { CoTaskMemFree(Some(devices as *const c_void)) };
-        let activate = activate.ok_or_else(not_found)?;
+        // The index is clamped, so asking for camera 3 of 2 opens the last.
+        let last = activates.len() - 1;
+        let activate = activates
+            .into_iter()
+            .nth(index.min(last))
+            .ok_or_else(not_found)?;
+        Self::open_activate(mf, com, activate, width, height)
+    }
 
+    /// Open the camera whose Media Foundation symbolic link is `id`.
+    ///
+    /// The id is one [`enumerate`] returned. When no device matches — the camera
+    /// was unplugged between the list and the open — the first camera is opened
+    /// instead, which is the graceful fallback the picker's selection model asks
+    /// for; an empty device list is [`not_found`].
+    pub fn open_selected(id: &str, width: u32, height: u32) -> WinResult<Self> {
+        let com = step("ComApartment::init", ComApartment::init())?;
+        let mf = step("MfSession::start", MfSession::start())?;
+        let activates = enumerate_activates()?;
+        if activates.is_empty() {
+            return Err(not_found());
+        }
+        // First exact match wins; the first device is remembered so a gone id
+        // still opens a camera rather than failing.
+        let mut fallback = None;
+        let mut chosen = None;
+        for (index, activate) in activates.iter().enumerate() {
+            let link = read_attr_string(
+                activate,
+                &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK,
+            )
+            .unwrap_or_default();
+            if link == id {
+                chosen = Some(activate.clone());
+                break;
+            }
+            if index == 0 {
+                fallback = Some(activate.clone());
+            }
+        }
+        let activate = chosen.or(fallback).ok_or_else(not_found)?;
+        Self::open_activate(mf, com, activate, width, height)
+    }
+
+    /// Build a camera from an already-activated device source: the source
+    /// reader, the format negotiation and the first armed request, all under a
+    /// live MF session.
+    ///
+    /// The `mf`/`com` guards are passed in rather than made here because the
+    /// `IMFActivate` the caller selected was created while that same session was
+    /// open: releasing them and starting a second session would leave the
+    /// activation object dangling across an `MFShutdown`, which the SDK forbids.
+    /// They are declared *before* `activate` so that, on every return path, the
+    /// activation object is released first and `MFShutdown` runs last — the order
+    /// the SDK requires (parameters drop in reverse declaration order).
+    fn open_activate(
+        mf: MfSession,
+        com: ComApartment,
+        activate: IMFActivate,
+        width: u32,
+        height: u32,
+    ) -> WinResult<Self> {
         // Activate the device into a media source, then wrap it in a reader.
         let source: IMFMediaSource = step("ActivateObject", unsafe { activate.ActivateObject() })?;
 

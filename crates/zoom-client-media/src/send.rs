@@ -359,6 +359,55 @@ impl SendPath {
         self
     }
 
+    /// Replace the capture device mid-meeting, for a live microphone switch.
+    ///
+    /// The microphone policy is deliberately **not** touched: the participant's
+    /// own mute and the room's host mute are properties of the participant, not
+    /// of the device, so a switch never unmutes a muted user. Everything that
+    /// described the *old* device is re-seeded: the resampler is rebuilt for the
+    /// new rate (a device may run at a different one), the startup fade and
+    /// resume ramp restart, the frame queues and the play-to-capture delay
+    /// estimate are cleared, and the noise suppressor is reset so it is not
+    /// carrying the previous room's noise profile. The canceller is a parameter
+    /// because the caller builds it for the new device's delay — the acoustic
+    /// path changed, so its old alignment is meaningless.
+    ///
+    /// Returns an error without changing anything if the new capture cannot be
+    /// mixed (an unsupported channel count, or no sample rate), the same checks
+    /// [`SendPath::new`] makes.
+    pub fn swap_capture(
+        &mut self,
+        capture: Box<dyn AudioCapture>,
+        canceller: Box<dyn EchoCanceller>,
+        device_delay_frames: usize,
+    ) -> Result<(), String> {
+        let channels = capture.channels();
+        if channels != 1 && channels != 2 {
+            return Err(format!(
+                "audio capture has {channels} channels; the send path mixes 1 or 2"
+            ));
+        }
+        if capture.sample_rate() == 0 {
+            return Err("audio capture has no sample rate".into());
+        }
+        self.capture = capture;
+        self.canceller = canceller;
+        self.resampler = Resampler::new(channels as usize);
+        self.fade = StartupFade::new();
+        self.resume_ramp = 0;
+        self.was_sending = false;
+        self.mono.clear();
+        self.mono_front_index = 0;
+        self.stamps.clear();
+        self.reference.clear();
+        self.estimator = DelayEstimator::new(0, 2 * OPUS_RATE as usize / 10);
+        self.device_delay_frames = 0;
+        self.applied_delay = None;
+        self.set_device_delay(device_delay_frames);
+        self.suppressor.reset();
+        Ok(())
+    }
+
     /// The device-layer delay in milliseconds, as last refreshed by
     /// [`set_device_delay`](Self::set_device_delay). `0` only when the device
     /// reports no timestamps (a synthetic capture); a WSLg/Pulse capture reports
@@ -414,6 +463,13 @@ impl SendPath {
     /// when it reports none. It is the buffer below the ring.
     pub fn capture_delay_us_avg(&self) -> u64 {
         self.capture.capture_delay_us_avg()
+    }
+
+    /// Whether the capture backend has reported its device gone or the route
+    /// moved. The send thread reads it to reopen the current selection rather
+    /// than drain a handle that will never fill again.
+    pub fn capture_lost(&self) -> bool {
+        self.capture.device_lost()
     }
 
     /// The capture backend's capture-to-callback delay at percentile `p`, in
@@ -1367,6 +1423,104 @@ mod tests {
                 *s += 0.25;
             }
         }
+    }
+
+    /// A mid-meeting microphone swap hands the send path a new device under the
+    /// same meeting. Everything derived from the old device must follow it: the
+    /// resampler's width, the canceller opened with it, the play-to-capture
+    /// estimate (re-seeded, not inherited), and the fade-in. The participant's
+    /// mute is not device state and must survive. A capture the path cannot mix
+    /// is refused without disturbing the working one.
+    #[test]
+    fn a_swapped_capture_rebuilds_what_depends_on_the_device() {
+        let mut path = SendPath::new(
+            Box::new(Burst {
+                samples: vec![0.0; 960],
+                rate: 48_000,
+                channels: 1,
+            }),
+            encoder(),
+            Box::new(NoCanceller),
+            MicPolicy::new(),
+        )
+        .expect("send path");
+        assert_eq!(path.capture_format(), (48_000, 1));
+        assert_eq!(path.resampler.src_ch(), 1);
+        path.mic_mut().set_self_muted(true);
+        path.set_device_delay(480);
+
+        let spy = Arc::new(Mutex::new(Vec::new()));
+        path.swap_capture(
+            Box::new(Burst {
+                samples: vec![0.0; 960],
+                rate: 44_100,
+                channels: 2,
+            }),
+            Box::new(SpyCanceller {
+                seen: Arc::clone(&spy),
+            }),
+            480,
+        )
+        .expect("a stereo 44.1 kHz capture is mixable");
+
+        assert_eq!(path.capture_format(), (44_100, 2));
+        assert_eq!(
+            path.canceller_name(),
+            "spy",
+            "the canceller was not swapped"
+        );
+        assert_eq!(
+            path.resampler.src_ch(),
+            2,
+            "the resampler still expects mono"
+        );
+        assert!(
+            path.mic().self_muted(),
+            "the swap cleared the participant's mute"
+        );
+        assert_eq!(path.device_delay_ms(), 10.0);
+        assert_eq!(
+            path.estimated_delay_ms(),
+            None,
+            "the old device's delay estimate survived the swap"
+        );
+        assert!(
+            !path.fadein_done(),
+            "the fade-in must restart on a fresh device"
+        );
+
+        // Refused: a width the send path cannot mix, and a device with no rate.
+        // Neither may replace a capture that is working.
+        let err = path
+            .swap_capture(
+                Box::new(Burst {
+                    samples: Vec::new(),
+                    rate: 48_000,
+                    channels: 3,
+                }),
+                Box::new(NoCanceller),
+                0,
+            )
+            .unwrap_err();
+        assert!(err.contains("3 channels"), "{err}");
+        let err = path
+            .swap_capture(
+                Box::new(Burst {
+                    samples: Vec::new(),
+                    rate: 0,
+                    channels: 1,
+                }),
+                Box::new(NoCanceller),
+                0,
+            )
+            .unwrap_err();
+        assert!(err.contains("no sample rate"), "{err}");
+        assert_eq!(
+            path.capture_format(),
+            (44_100, 2),
+            "a refused swap replaced the working capture"
+        );
+        assert_eq!(path.canceller_name(), "spy");
     }
 
     /// A suppressor that records the first sample of every frame and changes

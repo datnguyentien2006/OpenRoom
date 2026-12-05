@@ -47,6 +47,14 @@ pub trait Playback {
         0
     }
 
+    /// Whether the backend has reported this device gone or the route moved.
+    /// Once true, the caller reopens its selection (re-resolving the OS default
+    /// on every open) rather than keep writing a handle that still names the old
+    /// device. `false` for a sink with no real device ([`NullDevice`]).
+    fn device_lost(&self) -> bool {
+        false
+    }
+
     /// Frames the device had to discard because the producer outran it. Zero on
     /// a sink that stores nothing; a rising number on a real device means the
     /// pacer is not keeping up with the format it was built for.
@@ -111,6 +119,14 @@ pub trait AudioCapture {
     /// The most recent block's RMS level in `0.0..=1.0`, for a meter. `0.0`
     /// before any block has arrived.
     fn level(&self) -> f32;
+
+    /// Whether the backend has reported this device gone or the route moved.
+    /// Once true, the caller reopens its selection rather than drain a handle
+    /// that will never fill again — reopening re-resolves the OS default live.
+    /// `false` for a source with no real device behind it.
+    fn device_lost(&self) -> bool {
+        false
+    }
 
     /// Frames waiting in the device's ring right now, `0` when the source has
     /// no ring (a synthetic generator, a null device). The send path reads it

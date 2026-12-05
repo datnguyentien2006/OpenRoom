@@ -1595,6 +1595,141 @@ fn the_picker_lists_screens_and_windows_and_starts_the_chosen_window() {
 }
 
 #[test]
+fn the_device_modal_lists_every_kind_and_its_rows_switch_that_kind() {
+    use zoom_client_media::device_select::{
+        DeviceId, DeviceInfo, DeviceInventory, DeviceKind, DeviceSelection,
+    };
+
+    // One device per section: a row wired to the wrong kind would send another
+    // kind's pick, which the message assertions below catch.
+    let mic = DeviceId::new("mic-1");
+    let speaker = DeviceId::new("spk-1");
+    let camera = DeviceId::new("cam-1");
+    let mut app = app::test_model(Screen::Meeting);
+    app.meeting = Some(plain_meeting());
+    app.devices = DeviceInventory {
+        mics: vec![DeviceInfo {
+            id: mic.clone(),
+            label: "Mic One".into(),
+            is_default: false,
+        }],
+        speakers: vec![DeviceInfo {
+            id: speaker.clone(),
+            label: "Speaker One".into(),
+            is_default: false,
+        }],
+        cameras: vec![DeviceInfo {
+            id: camera.clone(),
+            label: "Camera One".into(),
+            is_default: false,
+        }],
+    };
+    app.devices_open = true;
+
+    // Every section is drawn, and each listed device is a real clickable row.
+    {
+        let mut ui = iced_test::Simulator::with_size(
+            iced_test::core::Settings::default(),
+            (980.0_f32, 640.0_f32),
+            app::view(&app),
+        );
+        for heading in [
+            K::RoomDevicesMics,
+            K::RoomDevicesSpeakers,
+            K::RoomDevicesCameras,
+        ] {
+            ui.find(i18n::t(Lang::Vi, heading))
+                .unwrap_or_else(|_| panic!("the modal did not draw {heading:?}"));
+        }
+        for dev in ["Mic One", "Speaker One", "Camera One"] {
+            ui.find(dev)
+                .unwrap_or_else(|_| panic!("the modal did not draw the row {dev:?}"));
+        }
+        ui.click(crate::screens::meeting::device_picker_row_id(
+            DeviceKind::Mic,
+            1,
+        ))
+        .expect("the microphone row was not clickable");
+        ui.click(crate::screens::meeting::device_picker_row_id(
+            DeviceKind::Speaker,
+            1,
+        ))
+        .expect("the speaker row was not clickable");
+        ui.click(crate::screens::meeting::device_picker_row_id(
+            DeviceKind::Camera,
+            1,
+        ))
+        .expect("the camera row was not clickable");
+        let messages: Vec<app::Message> = ui.into_messages().collect();
+        assert_eq!(messages.len(), 3, "not one message per row: {messages:?}");
+        assert!(
+            matches!(&messages[0], app::Message::PickMic(DeviceSelection::Specific(id)) if id.as_str() == "mic-1"),
+            "the microphone row sent {:?}",
+            messages[0]
+        );
+        assert!(
+            matches!(&messages[1], app::Message::PickSpeaker(DeviceSelection::Specific(id)) if id.as_str() == "spk-1"),
+            "the speaker row sent {:?}",
+            messages[1]
+        );
+        assert!(
+            matches!(&messages[2], app::Message::PickCamera(DeviceSelection::Specific(id)) if id.as_str() == "cam-1"),
+            "the camera row sent {:?}",
+            messages[2]
+        );
+    }
+
+    // Refresh asks for a fresh inventory, and Close dismisses the modal.
+    {
+        let mut ui = iced_test::Simulator::with_size(
+            iced_test::core::Settings::default(),
+            (980.0_f32, 640.0_f32),
+            app::view(&app),
+        );
+        ui.click(crate::screens::meeting::device_picker_refresh_id())
+            .expect("the modal's Refresh was not clickable");
+        let messages: Vec<app::Message> = ui.into_messages().collect();
+        assert!(
+            matches!(messages.as_slice(), [app::Message::RefreshDevices]),
+            "Refresh must emit RefreshDevices: {messages:?}"
+        );
+    }
+    {
+        let mut ui = iced_test::Simulator::with_size(
+            iced_test::core::Settings::default(),
+            (980.0_f32, 640.0_f32),
+            app::view(&app),
+        );
+        ui.click(crate::screens::meeting::device_picker_cancel_id())
+            .expect("the modal's Close was not clickable");
+        let messages: Vec<app::Message> = ui.into_messages().collect();
+        assert!(
+            matches!(messages.as_slice(), [app::Message::CloseDevices]),
+            "Close must emit CloseDevices: {messages:?}"
+        );
+    }
+
+    // The header control is the modal's door, and it is drawn only for a live
+    // meeting: with no media handle there would be nothing to switch.
+    let mut header_app = app::test_model(Screen::Meeting);
+    header_app.meeting = Some(presenting_meeting());
+    {
+        let mut ui = iced_test::Simulator::with_size(
+            iced_test::core::Settings::default(),
+            (980.0_f32, 640.0_f32),
+            app::view(&header_app),
+        );
+        ui.click(crate::screens::meeting::devices_button_id())
+            .expect("the header device control was not clickable");
+        let messages: Vec<app::Message> = ui.into_messages().collect();
+        assert!(
+            matches!(messages.as_slice(), [app::Message::ToggleDevices]),
+            "the header control must emit ToggleDevices: {messages:?}"
+        );
+    }
+}
+
+#[test]
 fn a_closed_window_share_returns_to_the_gallery_with_one_notice() {
     use crate::media::ScreenReply;
 
