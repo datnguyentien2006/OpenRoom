@@ -18,11 +18,14 @@
 use iced::widget::{Stack, button, column, container, row, scrollable, shader, text, text_input};
 use iced::{Alignment, Element, Length, Task};
 
+use zoom_client_core::join::Role;
 use zoom_client_media::device_select::{DeviceInfo, DeviceKind, DeviceSelection, FallbackReason};
 use zoom_client_media::screen_source::{CaptureTarget, TargetLabel};
+use zoom_proto::api::SharePolicy;
 
 use crate::app::{App, Message};
 use crate::i18n::{self, K, Lang};
+use crate::net;
 use crate::screens::Meeting;
 use crate::screens::PanelTab;
 use crate::screens::STAGE_FIT;
@@ -249,6 +252,107 @@ fn fullscreen_label(fullscreen: bool) -> K {
     }
 }
 
+/// The room-wide moderation strip: the lock badge every participant sees, then
+/// the switches a host or co-host owns — lock/unlock, the share policy, and
+/// stopping another participant's share (a co-host only a guest's). `None` when
+/// an open room is seen by a guest, so nothing is drawn that the server would
+/// refuse. Gated on the server's own statement of this client's role, not on how
+/// the seat was created.
+fn host_strip<'a>(
+    tokens: Tokens,
+    lang: Lang,
+    app: &'a App,
+    meeting: &'a Meeting,
+) -> Option<Element<'a, Message>> {
+    let moderator = app.my_role().is_some_and(Role::can_moderate);
+    if !app.room_locked && !moderator {
+        return None;
+    }
+    let mut bar = row![].spacing(size::S1).align_y(Alignment::Center);
+    if app.room_locked {
+        bar = bar.push(
+            container(
+                text(i18n::t(lang, K::RoomLocked))
+                    .size(11)
+                    .color(color(tokens.text_muted)),
+            )
+            .id(room_lock_badge_id()),
+        );
+    }
+    if moderator {
+        let locked = app.room_locked;
+        let lock_key = if locked {
+            K::RoomUnlockRoom
+        } else {
+            K::RoomLockRoom
+        };
+        bar = bar.push(
+            container(
+                button(text(i18n::t(lang, lock_key)).size(11))
+                    .padding([size::S1, size::S3])
+                    .on_press(Message::Moderate(net::ModAction::Lock(!locked)))
+                    .style(move |_, status| style::segment(tokens, status, locked)),
+            )
+            .id(host_lock_id()),
+        );
+        let host_only = meeting
+            .live
+            .as_ref()
+            .is_some_and(|live| live.share.policy == "host_only");
+        let (policy_key, next) = if host_only {
+            (K::RoomSharePolicyAll, SharePolicy::All)
+        } else {
+            (K::RoomSharePolicyHostOnly, SharePolicy::HostOnly)
+        };
+        bar = bar.push(
+            container(
+                button(text(i18n::t(lang, policy_key)).size(11))
+                    .padding([size::S1, size::S3])
+                    .on_press(Message::Moderate(net::ModAction::SharePolicy(next)))
+                    .style(move |_, status| style::segment(tokens, status, host_only)),
+            )
+            .id(host_share_policy_id()),
+        );
+        if let Some(presenter) = meeting
+            .live
+            .as_ref()
+            .and_then(|live| live.share.presenter.clone())
+            .filter(|id| Some(id.as_str()) != app.me())
+        {
+            // A host may stop any other participant's share; a co-host only a
+            // guest's, which is the rule the server enforces. Draw no button the
+            // server would refuse.
+            let is_host = app.my_role() == Some(Role::Host);
+            let presenter_is_guest = app
+                .roster
+                .iter()
+                .find(|e| e.participant_id == presenter)
+                .is_some_and(|e| e.role == "guest");
+            if is_host || presenter_is_guest {
+                let name = meeting
+                    .live
+                    .as_ref()
+                    .and_then(|live| live.layout.name_for(&presenter))
+                    .filter(|name| !name.trim().is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| presenter.clone());
+                let stop = button(
+                    text(i18n::fill(
+                        i18n::t(lang, K::RoomStopPresenter),
+                        &[("name", name)],
+                    ))
+                    .size(11),
+                )
+                .padding([size::S1, size::S3])
+                .on_press(Message::Moderate(net::ModAction::StopShare(presenter)))
+                .style(move |_, status| style::dock_button(tokens, status, true));
+                bar = bar.push(container(stop).id(host_stop_presenter_id()));
+            }
+        }
+    }
+    Some(bar.into())
+}
+
 pub fn view<'a>(app: &'a App, tokens: Tokens) -> Element<'a, Message> {
     let lang = app.lang;
 
@@ -348,7 +452,29 @@ pub fn view<'a>(app: &'a App, tokens: Tokens) -> Element<'a, Message> {
         }
     }
 
+    if let Some(strip) = host_strip(tokens, lang, app, meeting) {
+        top = top.push(strip);
+    }
+
     let mut head = column![top].spacing(size::S2).width(Length::Fill);
+
+    // A refused moderation call is one line under the header, with the server's
+    // own reason and a Dismiss: a control that did nothing must not look dead.
+    if let Some(sentence) = app.moderation_notice.as_deref() {
+        let line = row![
+            text(sentence).size(11).color(color(tokens.danger)),
+            container(
+                button(text(i18n::t(lang, K::CommonDismiss)).size(11))
+                    .padding([size::S1, size::S2])
+                    .on_press(Message::DismissModeration)
+                    .style(move |_, status| style::outlined(tokens, status)),
+            )
+            .id(moderation_dismiss_id()),
+        ]
+        .spacing(size::S2)
+        .align_y(Alignment::Center);
+        head = head.push(container(line).id(moderation_notice_id()));
+    }
 
     // The camera's own state, and its loss/retry counters while it is
     // recovering: what makes "it recovered" a fact on the screen rather than a
@@ -1479,9 +1605,150 @@ fn people_body<'a>(tokens: Tokens, lang: Lang, app: &'a App) -> Element<'a, Mess
         .width(Length::Fill);
     for entry in &app.roster {
         let is_me = Some(entry.participant_id.as_str()) == app.me();
-        list = list.push(roster_row(tokens, lang, entry, is_me));
+        list = list.push(roster_row(tokens, lang, app, entry, is_me));
     }
     scrollable(list).height(Length::Fill).into()
+}
+
+/// One small per-peer action: the label with the participant's name filled in,
+/// and the `widget::Id` a test presses. A muted-by-host peer offers "allow to
+/// speak" instead of "mute", so the control names the state it will reach.
+fn host_button<'a>(
+    tokens: Tokens,
+    lang: Lang,
+    key: K,
+    name: &str,
+    id_suffix: String,
+    message: Message,
+) -> Element<'a, Message> {
+    container(
+        button(
+            text(i18n::fill(
+                i18n::t(lang, key),
+                &[("name", name.to_string())],
+            ))
+            .size(10),
+        )
+        .padding([size::S1, size::S2])
+        .on_press(message)
+        .style(move |_, status| style::segment(tokens, status, false)),
+    )
+    .id(roster_action_id(&id_suffix))
+    .into()
+}
+
+/// The per-peer actions on a roster row: mute (or allow to speak), remove, and
+/// — for the host alone — transfer the host role and appoint or revoke a
+/// co-host. A co-host may mute and remove guests, which is what the server
+/// grants them; the host-only controls stay off their screen.
+fn roster_actions<'a>(
+    tokens: Tokens,
+    lang: Lang,
+    entry: &'a zoom_proto::ws::RosterEntry,
+    is_host: bool,
+) -> Element<'a, Message> {
+    let name = one_line(&entry.name);
+    let id = entry.participant_id.clone();
+    let mut actions = row![].spacing(size::S1).align_y(Alignment::Center);
+    let (mic_key, mic_action) = if entry.host_muted {
+        (K::RoomReleaseMember, net::ModAction::Release(id.clone()))
+    } else {
+        (K::RoomMuteMember, net::ModAction::Mute(id.clone()))
+    };
+    actions = actions.push(host_button(
+        tokens,
+        lang,
+        mic_key,
+        &name,
+        format!("{id}-mic"),
+        Message::Moderate(mic_action),
+    ));
+    actions = actions.push(host_button(
+        tokens,
+        lang,
+        K::RoomRemoveMember,
+        &name,
+        format!("{id}-remove"),
+        Message::ArmRemove(id.clone()),
+    ));
+    if is_host {
+        actions = actions.push(host_button(
+            tokens,
+            lang,
+            K::RoomMakeHost,
+            &name,
+            format!("{id}-host"),
+            Message::Moderate(net::ModAction::MakeHost(id.clone())),
+        ));
+        let (cohost_key, cohost_action) = if entry.role == "cohost" {
+            (
+                K::RoomRevokeCohost,
+                net::ModAction::MakeCoHost {
+                    participant_id: id.clone(),
+                    co_host: false,
+                },
+            )
+        } else {
+            (
+                K::RoomMakeCohost,
+                net::ModAction::MakeCoHost {
+                    participant_id: id.clone(),
+                    co_host: true,
+                },
+            )
+        };
+        actions = actions.push(host_button(
+            tokens,
+            lang,
+            cohost_key,
+            &name,
+            format!("{id}-cohost"),
+            Message::Moderate(cohost_action),
+        ));
+    }
+    actions.into()
+}
+
+/// The removal confirmation: the question, the consequence, and the two answers.
+/// Armed by `Message::ArmRemove` and cleared by either button, so a removal is
+/// never a single misclick away.
+fn remove_confirm<'a>(
+    tokens: Tokens,
+    lang: Lang,
+    entry: &'a zoom_proto::ws::RosterEntry,
+) -> Element<'a, Message> {
+    let name = one_line(&entry.name);
+    let id = entry.participant_id.clone();
+    column![
+        text(i18n::fill(
+            i18n::t(lang, K::RoomRemoveTitle),
+            &[("name", name.clone())],
+        ))
+        .size(11),
+        text(i18n::t(lang, K::RoomRemoveBody))
+            .size(10)
+            .color(color(tokens.text_muted)),
+        row![
+            container(
+                button(text(i18n::t(lang, K::RoomRemoveConfirm)).size(10))
+                    .padding([size::S1, size::S2])
+                    .on_press(Message::Moderate(net::ModAction::Remove(id.clone())))
+                    .style(move |_, status| style::segment(tokens, status, true)),
+            )
+            .id(remove_confirm_id(&id)),
+            container(
+                button(text(i18n::t(lang, K::RoomRemoveCancel)).size(10))
+                    .padding([size::S1, size::S2])
+                    .on_press(Message::CancelRemove)
+                    .style(move |_, status| style::segment(tokens, status, false)),
+            )
+            .id(remove_cancel_id(&id)),
+        ]
+        .spacing(size::S1),
+    ]
+    .spacing(size::S1)
+    .width(Length::Fill)
+    .into()
 }
 
 /// One roster row: the name (marked for this client), the role, and the
@@ -1490,6 +1757,7 @@ fn people_body<'a>(tokens: Tokens, lang: Lang, app: &'a App) -> Element<'a, Mess
 fn roster_row<'a>(
     tokens: Tokens,
     lang: Lang,
+    app: &'a App,
     entry: &'a zoom_proto::ws::RosterEntry,
     is_me: bool,
 ) -> Element<'a, Message> {
@@ -1518,7 +1786,7 @@ fn roster_row<'a>(
     }
 
     let speaking = entry.speaking && !entry.mic_muted;
-    container(
+    let mut body = column![
         row![
             text(name).size(13),
             text(i18n::t(lang, role_key))
@@ -1531,18 +1799,36 @@ fn roster_row<'a>(
         ]
         .spacing(size::S1)
         .align_y(Alignment::Center)
-        .width(Length::Fill),
-    )
-    .padding([size::S1, size::S2])
-    .width(Length::Fill)
-    .style(move |_| {
-        if speaking {
-            style::inset(tokens)
+        .width(Length::Fill)
+    ]
+    .spacing(size::S1)
+    .width(Length::Fill);
+
+    // A moderator acts on everyone but themselves - a co-host on guests only, the
+    // rule the server enforces. The target's role gates the row too, so the UI
+    // never draws a control the server would refuse.
+    let can_moderate = app.my_role().is_some_and(Role::can_moderate);
+    let is_host = app.my_role() == Some(Role::Host);
+    let target_is_guest = entry.role == "guest";
+    if can_moderate && !is_me && (is_host || target_is_guest) {
+        if app.remove_pending.as_deref() == Some(entry.participant_id.as_str()) {
+            body = body.push(remove_confirm(tokens, lang, entry));
         } else {
-            container::Style::default()
+            body = body.push(roster_actions(tokens, lang, entry, is_host));
         }
-    })
-    .into()
+    }
+
+    container(body)
+        .padding([size::S1, size::S2])
+        .width(Length::Fill)
+        .style(move |_| {
+            if speaking {
+                style::inset(tokens)
+            } else {
+                container::Style::default()
+            }
+        })
+        .into()
 }
 
 /// The Chat face: the transcript (scrolling) over a composer row. Empty until the
@@ -1807,6 +2093,56 @@ pub(crate) fn panel_id() -> iced::widget::Id {
 /// tab by its own rectangle.
 pub(crate) fn panel_tab_id(name: &str) -> iced::widget::Id {
     iced::widget::Id::from(format!("meeting-panel-tab-{name}"))
+}
+
+/// The `widget::Id` of the header's lock/unlock control, so a test can prove a
+/// moderator is offered it and a guest is not.
+pub(crate) fn host_lock_id() -> iced::widget::Id {
+    iced::widget::Id::from("meeting-host-lock")
+}
+
+/// The `widget::Id` of the room-lock badge every participant sees, so a test
+/// can prove a guest is shown that the room is locked.
+pub(crate) fn room_lock_badge_id() -> iced::widget::Id {
+    iced::widget::Id::from("meeting-room-lock-badge")
+}
+
+/// The `widget::Id` of the meeting's moderation-refusal line, so a test can
+/// prove a refused action is shown rather than swallowed.
+pub(crate) fn moderation_notice_id() -> iced::widget::Id {
+    iced::widget::Id::from("meeting-moderation-notice")
+}
+
+/// The `widget::Id` of that line's Dismiss control.
+pub(crate) fn moderation_dismiss_id() -> iced::widget::Id {
+    iced::widget::Id::from("meeting-moderation-dismiss")
+}
+
+/// The `widget::Id` of the header's share-policy control.
+pub(crate) fn host_share_policy_id() -> iced::widget::Id {
+    iced::widget::Id::from("meeting-host-share-policy")
+}
+
+/// The `widget::Id` of the header's stop-presenter control.
+pub(crate) fn host_stop_presenter_id() -> iced::widget::Id {
+    iced::widget::Id::from("meeting-host-stop-presenter")
+}
+
+/// The `widget::Id` of one roster action, keyed by `<participant>-<action>`
+/// (`bob-mic`, `bob-remove`, `bob-host`, `bob-cohost`), so a test can press
+/// the exact action it draws for a peer.
+pub(crate) fn roster_action_id(suffix: &str) -> iced::widget::Id {
+    iced::widget::Id::from(format!("meeting-roster-action-{suffix}"))
+}
+
+/// The `widget::Id` of the removal confirmation's confirm control.
+pub(crate) fn remove_confirm_id(participant: &str) -> iced::widget::Id {
+    iced::widget::Id::from(format!("meeting-remove-confirm-{participant}"))
+}
+
+/// The `widget::Id` of the removal confirmation's cancel control.
+pub(crate) fn remove_cancel_id(participant: &str) -> iced::widget::Id {
+    iced::widget::Id::from(format!("meeting-remove-cancel-{participant}"))
 }
 
 /// The `widget::Id` of the chat composer's text input, so a test can type into

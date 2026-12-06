@@ -494,6 +494,9 @@ pub struct RoomState {
     /// This client's own hand, as the server last stated it. The button is
     /// optimistic; this is the truth that follows.
     pub my_hand: bool,
+    /// Whether the room is locked, as the server last stated it. Room-wide, so
+    /// every participant shows the same badge.
+    pub locked: bool,
 }
 
 /// The local screen share, as the send thread last reported it.
@@ -1960,6 +1963,10 @@ pub enum Event {
     /// The meeting could not be joined to the media at all, or the session is
     /// over. Either way the sentence is for the user.
     Failed(String),
+    /// A host removed this member: the socket closed because they were removed,
+    /// not because the room ended. The screen names the removal and returns to
+    /// the start, exactly as the join-time refusal would.
+    Removed,
     /// The session ended cleanly (a leave, or the SFU dropped us).
     Ended,
 }
@@ -2250,7 +2257,7 @@ fn run(
     camera_preview: CameraPreviewSlot,
     mic_level: MicLevel,
 ) {
-    match run_inner(
+    let removed = match run_inner(
         start,
         &commands,
         &events,
@@ -2259,12 +2266,20 @@ fn run(
         &camera_preview,
         mic_level,
     ) {
-        Ok(()) => {}
+        Ok(removed) => removed,
         Err(message) => {
             let _ = events.unbounded_send(Event::Failed(message));
+            false
         }
+    };
+    if removed {
+        // A host removed this member, so the session ended as a removal, not a
+        // plain end: the screen names the cause instead of the generic
+        // "session ended" notice.
+        let _ = events.unbounded_send(Event::Removed);
+    } else {
+        let _ = events.unbounded_send(Event::Ended);
     }
-    let _ = events.unbounded_send(Event::Ended);
 }
 
 fn run_inner(
@@ -2275,7 +2290,7 @@ fn run_inner(
     preview: &PreviewSlot,
     camera_preview: &CameraPreviewSlot,
     mic_level: MicLevel,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     // The token has exactly one owner: it moves into the signaller, which is the
     // only thing that puts it on the wire. A copy would be a second place to leak
     // from, which is why `Secret` is not `Clone`.
@@ -2813,7 +2828,8 @@ fn run_inner(
         // The seat is the membership. If the server closed the room socket —
         // the meeting ended, or a host removed this member — there is nobody
         // left to receive from and every later call would be refused, so the
-        // meeting is over; the screen shows the session-ended notice.
+        // meeting is over; the caller names the cause it was told (a removal
+        // or a plain end).
         if !seat.is_alive() {
             break;
         }
@@ -3017,6 +3033,7 @@ fn run_inner(
                     roster: snapshot.roster,
                     chat: snapshot.chat,
                     my_hand: snapshot.my_hand,
+                    locked: snapshot.locked,
                 };
                 if last_room.as_ref() != Some(&state) {
                     last_room = Some(state.clone());
@@ -3127,7 +3144,9 @@ fn run_inner(
             "record mode finished: taps and the offline reference are on disk"
         );
     }
-    Ok(())
+    // Whether the session ended *as a removal* rather than a plain end, so the
+    // caller can report the cause it was told.
+    Ok(presence_signals.removed())
 }
 
 /// Write the record-mode taps and the offline reference before the measurement

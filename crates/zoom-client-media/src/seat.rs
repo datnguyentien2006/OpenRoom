@@ -252,6 +252,13 @@ pub struct PresenceSignals {
     /// This client's own hand, as the server last stated it. The UI is optimistic
     /// on the button; this is the truth that follows.
     my_hand: AtomicBool,
+    /// The room's lock state, from the `RoomLocked` frame. False until a frame
+    /// states it, which is the honest default: an unlocked room draws no badge.
+    locked: AtomicBool,
+    /// A host removed this member. The socket closes right after this frame, so
+    /// it is the only signal that tells a removal apart from an ordinary end;
+    /// the media loop reads it before it reports why the session stopped.
+    removed: AtomicBool,
     /// Bumped on every applied frame, so a poller can ask "anything new?" before
     /// it clones.
     version: AtomicU64,
@@ -265,6 +272,8 @@ pub struct PresenceSnapshot {
     pub roster: Vec<RosterEntry>,
     pub chat: Vec<ChatLine>,
     pub my_hand: bool,
+    /// The room's lock state, shown to every participant.
+    pub locked: bool,
 }
 
 impl PresenceSignals {
@@ -393,6 +402,19 @@ impl PresenceSignals {
                 drop(chat);
                 self.bump();
             }
+            // The room's lock is room-wide state every participant shows; it
+            // rides the presence snapshot so the UI needs no fourth sink.
+            ServerMsg::RoomLocked { locked } => {
+                self.locked.store(*locked, Ordering::Release);
+                self.bump();
+            }
+            // A host removed this member. The socket closes right after, so
+            // this frame is what tells a removal apart from a plain end; the
+            // media loop asks for it before it reports why the session stopped.
+            ServerMsg::Removed { .. } => {
+                self.removed.store(true, Ordering::Release);
+                self.bump();
+            }
             _ => {}
         }
     }
@@ -424,6 +446,7 @@ impl PresenceSignals {
                 .cloned()
                 .collect(),
             my_hand: self.my_hand.load(Ordering::Acquire),
+            locked: self.locked.load(Ordering::Acquire),
         }
     }
 
@@ -431,6 +454,12 @@ impl PresenceSignals {
     /// corrected by the server's `hand_raised` frame through the snapshot.
     pub fn my_hand(&self) -> bool {
         self.my_hand.load(Ordering::Acquire)
+    }
+
+    /// Whether a host removed this member, lock-free. Read by the media loop's
+    /// shutdown path to name the removal rather than a plain session end.
+    pub fn removed(&self) -> bool {
+        self.removed.load(Ordering::Acquire)
     }
 }
 /// The socket's write half: what this client tells the room about itself.
@@ -1095,6 +1124,28 @@ mod tests {
         assert!(v > 0);
         p.on_msg(&ServerMsg::Pong);
         assert_eq!(p.version(), v, "a no-op frame bumped the version");
+    }
+
+    #[test]
+    fn the_lock_and_a_removal_ride_the_presence_signals() {
+        let p = PresenceSignals::default();
+        assert!(!p.snapshot().locked);
+        assert!(!p.removed());
+
+        // The room lock is room-wide state: the frame sets it and clears it.
+        p.on_msg(&ServerMsg::RoomLocked { locked: true });
+        assert!(p.snapshot().locked, "the room lock was dropped");
+        p.on_msg(&ServerMsg::RoomLocked { locked: false });
+        assert!(!p.snapshot().locked);
+
+        // A removal is what tells the session end apart from a plain one.
+        p.on_msg(&ServerMsg::Removed {
+            room_id: "r".into(),
+        });
+        assert!(
+            p.removed(),
+            "the removal frame did not mark the session as a removal"
+        );
     }
 
     fn line(id: &str, sender: &str, text: &str) -> ChatLine {

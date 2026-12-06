@@ -28,7 +28,10 @@ use std::time::Duration;
 use serde::Deserialize;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use zoom_proto::api::{CreateRoom, Issued, JoinRoom, Mode, Roster, StopShareBody, VideoKind};
+use zoom_proto::api::{
+    CoHostBody, CreateRoom, Issued, JoinRoom, LockBody, Mode, Roster, SharePolicy, SharePolicyBody,
+    StopShareBody, TargetBody, VideoKind,
+};
 
 use crate::join::JoinFailure;
 use crate::secret::Secret;
@@ -547,6 +550,123 @@ impl<T: Transport> Api<T> {
         })
     }
 
+    /// `POST /api/rooms/{id}/lock` - a host or co-host locks or unlocks the
+    /// room. Locking refuses new arrivals; already-seated members are unaffected.
+    pub fn set_locked(&self, room_id: &str, token: &Secret, locked: bool) -> Result<(), ApiError> {
+        let body = serde_json::to_vec(&LockBody { locked })
+            .map_err(|e| ApiError::Decode(format!("cannot encode the lock: {e}")))?;
+        self.moderate(room_id, "lock", body, token)
+    }
+
+    /// `POST /api/rooms/{id}/mute` - a host (any participant) or co-host (a guest
+    /// only) forces a participant's microphone down. In a strict room the
+    /// participant's own media-state updates cannot clear it while the mute
+    /// stands; in the default allow mode their own unmute is accepted and clears
+    /// the flag (ADR-0018).
+    pub fn mute(
+        &self,
+        room_id: &str,
+        token: &Secret,
+        participant_id: &str,
+    ) -> Result<(), ApiError> {
+        self.target_post(room_id, "mute", participant_id, token)
+    }
+
+    /// `POST /api/rooms/{id}/release` - lift a host mute so the participant may
+    /// unmute themselves again (ADR-0018).
+    pub fn release(
+        &self,
+        room_id: &str,
+        token: &Secret,
+        participant_id: &str,
+    ) -> Result<(), ApiError> {
+        self.target_post(room_id, "release", participant_id, token)
+    }
+
+    /// `POST /api/rooms/{id}/remove` - a host or co-host removes a participant.
+    /// The seat is gone and re-entry is refused until an allow-back (ADR-0017).
+    pub fn remove(
+        &self,
+        room_id: &str,
+        token: &Secret,
+        participant_id: &str,
+    ) -> Result<(), ApiError> {
+        self.target_post(room_id, "remove", participant_id, token)
+    }
+
+    /// `POST /api/rooms/{id}/host` - transfer the host role to another seated
+    /// participant. Only the current host may do this.
+    pub fn set_host(
+        &self,
+        room_id: &str,
+        token: &Secret,
+        participant_id: &str,
+    ) -> Result<(), ApiError> {
+        self.target_post(room_id, "host", participant_id, token)
+    }
+
+    /// `POST /api/rooms/{id}/co-host` - a host appoints a co-host or revokes one.
+    pub fn set_co_host(
+        &self,
+        room_id: &str,
+        token: &Secret,
+        participant_id: &str,
+        co_host: bool,
+    ) -> Result<(), ApiError> {
+        let body = serde_json::to_vec(&CoHostBody {
+            participant_id: participant_id.to_string(),
+            co_host,
+        })
+        .map_err(|e| ApiError::Decode(format!("cannot encode the co-host: {e}")))?;
+        self.moderate(room_id, "co-host", body, token)
+    }
+
+    /// `POST /api/rooms/{id}/share-policy` - a host or co-host narrows screen
+    /// sharing to the host, or reopens it to everyone.
+    pub fn set_share_policy(
+        &self,
+        room_id: &str,
+        token: &Secret,
+        policy: SharePolicy,
+    ) -> Result<(), ApiError> {
+        let body = serde_json::to_vec(&SharePolicyBody { policy })
+            .map_err(|e| ApiError::Decode(format!("cannot encode the share policy: {e}")))?;
+        self.moderate(room_id, "share-policy", body, token)
+    }
+
+    /// A moderation call that names one participant ([`TargetBody`]): mute,
+    /// release, remove and host-transfer all share this shape.
+    fn target_post(
+        &self,
+        room_id: &str,
+        action: &str,
+        participant_id: &str,
+        token: &Secret,
+    ) -> Result<(), ApiError> {
+        let body = serde_json::to_vec(&TargetBody {
+            participant_id: participant_id.to_string(),
+        })
+        .map_err(|e| ApiError::Decode(format!("cannot encode the {action}: {e}")))?;
+        self.moderate(room_id, action, body, token)
+    }
+
+    /// POST one moderation body to `/api/rooms/{id}/{action}` and accept a 2xx
+    /// whose success body the caller does not read.
+    fn moderate(
+        &self,
+        room_id: &str,
+        action: &str,
+        body: Vec<u8>,
+        token: &Secret,
+    ) -> Result<(), ApiError> {
+        self.exchange_no_body(Request {
+            method: "POST",
+            path: format!("/api/rooms/{}/{}", encode_segment(room_id), action),
+            body: Some(body),
+            bearer: Some(token.expose().to_string()),
+        })
+    }
+
     fn get_json<R: DeserializeOwned>(&self, path: &str) -> Result<R, ApiError> {
         self.exchange(Request {
             method: "GET",
@@ -802,6 +922,49 @@ mod tests {
         let sent: serde_json::Value =
             serde_json::from_slice(seen[0].body.as_ref().unwrap()).unwrap();
         assert_eq!(sent, serde_json::json!({ "participant_id": "p-2" }));
+    }
+
+    #[test]
+    fn the_moderation_calls_hit_their_routes_with_the_credential_and_body() {
+        let api = Api::new(Fake::new(200, ""));
+        let token = Secret::new("tok_live_9f3a");
+        api.set_locked("hop#1", &token, true).unwrap();
+        api.mute("hop#1", &token, "p-2").unwrap();
+        api.release("hop#1", &token, "p-2").unwrap();
+        api.remove("hop#1", &token, "p-2").unwrap();
+        api.set_host("hop#1", &token, "p-2").unwrap();
+        api.set_co_host("hop#1", &token, "p-2", true).unwrap();
+        api.set_share_policy("hop#1", &token, SharePolicy::HostOnly)
+            .unwrap();
+
+        let seen = api.transport().seen.lock().unwrap();
+        let paths: Vec<&str> = seen.iter().map(|r| r.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            vec![
+                "/api/rooms/hop%231/lock",
+                "/api/rooms/hop%231/mute",
+                "/api/rooms/hop%231/release",
+                "/api/rooms/hop%231/remove",
+                "/api/rooms/hop%231/host",
+                "/api/rooms/hop%231/co-host",
+                "/api/rooms/hop%231/share-policy",
+            ]
+        );
+        for request in seen.iter() {
+            assert_eq!(request.method, "POST");
+            assert_eq!(request.bearer.as_deref(), Some("tok_live_9f3a"));
+        }
+        let body = |i: usize| -> serde_json::Value {
+            serde_json::from_slice(seen[i].body.as_ref().unwrap()).unwrap()
+        };
+        assert_eq!(body(0), serde_json::json!({ "locked": true }));
+        assert_eq!(body(1), serde_json::json!({ "participant_id": "p-2" }));
+        assert_eq!(
+            body(5),
+            serde_json::json!({ "participant_id": "p-2", "co_host": true })
+        );
+        assert_eq!(body(6), serde_json::json!({ "policy": "host_only" }));
     }
 
     #[test]

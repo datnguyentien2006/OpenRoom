@@ -21,7 +21,8 @@ use iced::futures::Stream;
 use iced::futures::channel::mpsc::{UnboundedReceiver, UnboundedSender};
 use zoom_client_core::http::{Api, ApiError, TcpTransport, TransportError};
 use zoom_client_core::join::JoinFailure;
-use zoom_proto::api::{CreateRoom, Issued, JoinRoom, Mode};
+use zoom_client_core::secret::Secret;
+use zoom_proto::api::{CreateRoom, Issued, JoinRoom, Mode, SharePolicy};
 
 /// What the UI asks the worker to do. One variant per call the M1 screens make.
 #[derive(Debug)]
@@ -32,6 +33,41 @@ pub enum Command {
     Create(CreateRoom),
     /// `POST /api/rooms/{id}/join`.
     Join { room_id: String, body: JoinRoom },
+    /// A host/co-host moderation call. The credential is carried as a
+    /// [`Secret`], so the derived `Debug` on this enum redacts it instead of
+    /// printing the bytes.
+    Moderate {
+        room_id: String,
+        token: Secret,
+        action: ModAction,
+    },
+}
+
+/// One host/co-host moderation action. Each variant maps to one HTTP route in
+/// `zoom-http`; the room's own fan-out is the state the UI follows, so this is
+/// carried mainly so a refusal can be shown to the moderator.
+#[derive(Clone, Debug)]
+pub enum ModAction {
+    /// `POST /lock` - lock or unlock the room.
+    Lock(bool),
+    /// `POST /mute` - force a participant's microphone down.
+    Mute(String),
+    /// `POST /release` - lift a host mute.
+    Release(String),
+    /// `POST /remove` - remove a participant.
+    Remove(String),
+    /// `POST /host` - transfer the host role.
+    MakeHost(String),
+    /// `POST /co-host` - appoint or revoke a co-host.
+    MakeCoHost {
+        participant_id: String,
+        co_host: bool,
+    },
+    /// `POST /share-policy` - narrow or reopen who may share.
+    SharePolicy(SharePolicy),
+    /// `POST /stop-share` - end a presenter's share, naming them: a moderator
+    /// stopping someone else's share.
+    StopShare(String),
 }
 
 /// What came back.
@@ -40,6 +76,10 @@ pub enum Event {
     Mode(Result<Mode, ApiError>),
     Created(Result<Issued, ApiError>),
     Joined(Result<Issued, ApiError>),
+    /// A moderation call's answer. A success needs no UI of its own, because the
+    /// room fans the resulting state change back out; a refusal is shown to the
+    /// moderator as one line on the meeting screen.
+    Moderated(Result<(), ApiError>),
 }
 
 /// A cheap, shareable handle to the worker.
@@ -152,6 +192,28 @@ fn run(
             Command::Mode => Event::Mode(api.mode()),
             Command::Create(request) => Event::Created(api.create(&request)),
             Command::Join { room_id, body } => Event::Joined(api.join(&room_id, &body)),
+            Command::Moderate {
+                room_id,
+                token: credential,
+                action,
+            } => {
+                let result = match &action {
+                    ModAction::Lock(locked) => api.set_locked(&room_id, &credential, *locked),
+                    ModAction::Mute(id) => api.mute(&room_id, &credential, id),
+                    ModAction::Release(id) => api.release(&room_id, &credential, id),
+                    ModAction::Remove(id) => api.remove(&room_id, &credential, id),
+                    ModAction::MakeHost(id) => api.set_host(&room_id, &credential, id),
+                    ModAction::MakeCoHost {
+                        participant_id,
+                        co_host,
+                    } => api.set_co_host(&room_id, &credential, participant_id, *co_host),
+                    ModAction::SharePolicy(policy) => {
+                        api.set_share_policy(&room_id, &credential, *policy)
+                    }
+                    ModAction::StopShare(id) => api.stop_share(&room_id, &credential, id),
+                };
+                Event::Moderated(result)
+            }
         };
         if events.unbounded_send(event).is_err() {
             // The subscription is gone: nothing will ever read another answer.
