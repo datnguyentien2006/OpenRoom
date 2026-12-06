@@ -96,6 +96,26 @@ fn the_prejoin_screen_shows_the_room_and_both_toggles() {
 }
 
 #[test]
+fn the_prejoin_screen_offers_a_preview_a_meter_and_a_speaker_test() {
+    let app = app::test_model(Screen::Prejoin);
+    let mut ui = simulator(app::view(&app));
+
+    assert!(
+        ui.find(i18n::t(Lang::Vi, K::PrejoinPreview)).is_ok(),
+        "the camera preview heading is missing"
+    );
+    assert!(
+        ui.find(i18n::t(Lang::Vi, K::PrejoinTestSpeaker)).is_ok(),
+        "the speaker test is missing"
+    );
+    // The meter's own label, drawn with the level bar under the preview.
+    assert!(
+        ui.find(i18n::t(Lang::Vi, K::PrejoinMic)).is_ok(),
+        "the microphone meter label is missing"
+    );
+}
+
+#[test]
 fn the_meeting_screen_lays_out_the_grid() {
     let mut app = app::test_model(Screen::Meeting);
     app.meeting = Some(Meeting {
@@ -186,6 +206,10 @@ fn presenting_meeting() -> Meeting {
             me: "me".to_string(),
             token: zoom_client_core::secret::Secret::new("tok_test"),
             cam: false,
+            initial_mic_muted: false,
+            mic_device: zoom_client_media::device_select::DeviceSelection::Default,
+            speaker_device: zoom_client_media::device_select::DeviceSelection::Default,
+            camera_device: zoom_client_media::device_select::DeviceSelection::Default,
         },
         0,
     );
@@ -230,6 +254,10 @@ fn the_self_view_draws_a_gallery_cell_at_the_shipped_window_size() {
             me: "me".to_string(),
             token: zoom_client_core::secret::Secret::new("tok_test"),
             cam: false,
+            initial_mic_muted: false,
+            mic_device: zoom_client_media::device_select::DeviceSelection::Default,
+            speaker_device: zoom_client_media::device_select::DeviceSelection::Default,
+            camera_device: zoom_client_media::device_select::DeviceSelection::Default,
         },
         0,
     );
@@ -832,6 +860,10 @@ fn a_stopped_share_lays_out_a_grid_of_named_cards() {
                 me: "me".to_string(),
                 token: zoom_client_core::secret::Secret::new("tok_test"),
                 cam: false,
+                initial_mic_muted: false,
+                mic_device: zoom_client_media::device_select::DeviceSelection::Default,
+                speaker_device: zoom_client_media::device_select::DeviceSelection::Default,
+                camera_device: zoom_client_media::device_select::DeviceSelection::Default,
             },
             0,
         );
@@ -1861,6 +1893,10 @@ fn local_share_meeting() -> Meeting {
             me: "me".to_string(),
             token: zoom_client_core::secret::Secret::new("tok_test"),
             cam: false,
+            initial_mic_muted: false,
+            mic_device: zoom_client_media::device_select::DeviceSelection::Default,
+            speaker_device: zoom_client_media::device_select::DeviceSelection::Default,
+            camera_device: zoom_client_media::device_select::DeviceSelection::Default,
         },
         0,
     );

@@ -138,6 +138,14 @@ keys! {
     PrejoinJoinReceiver => "prejoin.joinReceiver",
     PrejoinMicUnavailable => "prejoin.micUnavailable",
     PrejoinCamUnavailable => "prejoin.camUnavailable",
+    // The lobby preview: the panel heading, the speaker test and its two
+    // answers, and the line the camera-recovery state draws while the device is
+    // gone.
+    PrejoinPreview => "prejoin.preview",
+    PrejoinTestSpeaker => "prejoin.testSpeaker",
+    PrejoinSpeakerPlayed => "prejoin.speakerPlayed",
+    PrejoinSpeakerUnavailable => "prejoin.speakerUnavailable",
+    PrejoinCameraLost => "prejoin.cameraLost",
 
     RoomStage => "room.stage",
     RoomLeave => "room.leave",
@@ -376,6 +384,20 @@ const EN: &[(&str, &str)] = &[
         "prejoin.camUnavailable",
         "No camera in this build: the tiles are synthetic until M2.",
     ),
+    ("prejoin.preview", "Camera preview"),
+    ("prejoin.testSpeaker", "Test speaker"),
+    (
+        "prejoin.speakerPlayed",
+        "Test tone played on the selected speaker.",
+    ),
+    (
+        "prejoin.speakerUnavailable",
+        "Could not play a test tone on the selected speaker.",
+    ),
+    (
+        "prejoin.cameraLost",
+        "The camera is unavailable - retrying.",
+    ),
     ("room.stage", "Meeting tiles"),
     ("room.leave", "Leave"),
     ("room.people", "Participants"),
@@ -587,6 +609,17 @@ const VI: &[(&str, &str)] = &[
     (
         "prejoin.camUnavailable",
         "Bản dựng này chưa có camera: các ô là khung hình tổng hợp cho tới M2.",
+    ),
+    ("prejoin.preview", "Xem trước camera"),
+    ("prejoin.testSpeaker", "Thử loa"),
+    ("prejoin.speakerPlayed", "Đã phát âm thử trên loa đã chọn."),
+    (
+        "prejoin.speakerUnavailable",
+        "Không phát được âm thử trên loa đã chọn.",
+    ),
+    (
+        "prejoin.cameraLost",
+        "Camera không khả dụng - đang thử lại.",
     ),
     ("room.stage", "Các ô video cuộc họp"),
     ("room.leave", "Rời"),

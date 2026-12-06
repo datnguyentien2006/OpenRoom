@@ -28,6 +28,7 @@ use zoom_client_core::http::ApiError;
 use zoom_client_core::join::{JoinFailure, JoinPhase, Role, Seated};
 use zoom_client_core::roomid::{self, RoomIdError};
 use zoom_client_core::secret::Secret;
+use zoom_client_media::camera_supervisor::CameraState;
 use zoom_client_media::device_select::{
     DeviceInventory, DeviceKind, DeviceSelection, FallbackReason,
 };
@@ -36,6 +37,7 @@ use zoom_proto::api::{CreateRoom, Issued, JoinRoom, Mode, RoomIdRules};
 
 use crate::grid::Fps;
 use crate::i18n::{self, K, Lang};
+use crate::lobby;
 use crate::media;
 use crate::net;
 use crate::probe::{Probe, Screen as ProbeScreen};
@@ -191,6 +193,18 @@ pub struct App {
     /// The one-line fallback a live switch or a hot-plug loss raised, held while
     /// the modal is open. Cleared when the modal opens or a new pick is made.
     pub device_notice: Option<(DeviceKind, FallbackReason)>,
+    /// The pre-join lobby's local-only preview: the camera and the microphone
+    /// opened on this machine while the user sits on the pre-join screen, with
+    /// no socket and no room. `Some` only on that screen, and released - the
+    /// devices closed, bounded - before the meeting's media thread starts, so
+    /// Windows' exclusive camera is never asked for twice at once.
+    pub lobby: Option<lobby::Handle>,
+    /// The lobby preview's newest camera state, for the preview's lost-camera
+    /// line. `None` until the preview reports one.
+    pub lobby_camera: Option<CameraState>,
+    /// The lobby's last speaker-test answer, or `None` before the test is
+    /// pressed (and after it is cleared).
+    pub lobby_speaker: Option<lobby::SpeakerTest>,
     /// The microphone level sampled on the last frame-clock tick, `0.0..=1.0`,
     /// for the dock's meter. Read lock-free from the media handle's meter slot —
     /// a display, not a signal, so it rides the tick rather than a message.
@@ -262,6 +276,9 @@ impl App {
             speaker_device: DeviceSelection::Default,
             camera_device: DeviceSelection::Default,
             device_notice: None,
+            lobby: None,
+            lobby_camera: None,
+            lobby_speaker: None,
             mic_level: 0.0,
             ptt_active: false,
             ptt_restore: None,
@@ -309,8 +326,9 @@ impl App {
                     cam: true,
                 };
                 self.screen = Screen::Prejoin;
+                start_lobby(self);
             }
-            ProbeScreen::Grid => self.enter_meeting("Probe", false),
+            ProbeScreen::Grid => self.enter_meeting("Probe", false, true),
             ProbeScreen::Meeting => self.enter_live_meeting(),
         }
     }
@@ -325,7 +343,7 @@ impl App {
     /// that does not exist. `ZR_NAME` and `ZR_PASSCODE` are optional.
     fn enter_live_meeting(&mut self) {
         let Ok(room) = std::env::var("ZR_ROOM") else {
-            self.enter_meeting("Probe", false);
+            self.enter_meeting("Probe", false, true);
             return;
         };
         let name = std::env::var("ZR_NAME").unwrap_or_else(|_| "Probe".to_string());
@@ -359,11 +377,23 @@ impl App {
 
     /// Enter the meeting: build the grid, open its frame clock, and — when this
     /// client holds a seat — start the media thread that subscribes to everyone
-    /// else. `cam_on` is the camera's initial state: the pre-join toggle on the
-    /// join path, on for a host who just started the meeting.
-    fn enter_meeting(&mut self, name: &str, cam_on: bool) {
-        // Start the media thread first: whether it exists decides the frame clock.
-        let live = self.start_media(cam_on);
+    /// else. `cam_on` is the camera's initial state (the pre-join toggle on the
+    /// join path, on for a host who just started the meeting); `mic_on` is the
+    /// microphone's, likewise the lobby's answer.
+    ///
+    /// The pre-join lobby's preview is released first: its camera and microphone
+    /// handles are closed, bounded, before the media thread opens them, which is
+    /// the one stop-before-start order in the build ([lobby::handoff]).
+    fn enter_meeting(&mut self, name: &str, cam_on: bool, mic_on: bool) {
+        let preview = self.lobby.take();
+        let live = lobby::handoff(
+            preview
+                .as_ref()
+                .map(|handle| handle as &dyn lobby::PreviewSession),
+            || self.start_media(cam_on, mic_on),
+        );
+        self.lobby_camera = None;
+        self.lobby_speaker = None;
         let fps = meeting_fps(live.is_some());
         let mut grid = crate::grid::Grid::new(fps);
         grid.open(fps);
@@ -398,7 +428,7 @@ impl App {
     /// because `Secret` is deliberately not `Clone`, and this is the sanctioned
     /// shape of that: the media thread is the one thing that will put it on the
     /// wire.
-    fn start_media(&self, cam_on: bool) -> Option<Live> {
+    fn start_media(&self, cam_on: bool, mic_on: bool) -> Option<Live> {
         let JoinPhase::Seated(seat) = &self.phase else {
             return None;
         };
@@ -409,6 +439,13 @@ impl App {
                 me: seat.participant_id.clone(),
                 token: Secret::new(seat.token.expose()),
                 cam: cam_on,
+                // The lobby's answers, carried in: the meeting opens the devices
+                // the user picked there and starts muted if they chose so, so the
+                // handoff continues the lobby rather than resetting it.
+                initial_mic_muted: !mic_on,
+                mic_device: self.mic_device.clone(),
+                speaker_device: self.speaker_device.clone(),
+                camera_device: self.camera_device.clone(),
             },
             0,
         );
@@ -434,6 +471,9 @@ impl App {
         self.share_picker_open = false;
         self.devices_open = false;
         self.device_notice = None;
+        // A lobby preview could only still be up if the screen changed without a
+        // stop; release its devices before the next meeting reaches for them.
+        stop_lobby(self);
         // The picks belong to the meeting just left; the next media thread
         // starts on the OS default, so the modal must not tick a stale row.
         self.mic_device = DeviceSelection::Default;
@@ -513,6 +553,8 @@ pub enum Message {
     Net(net::Event),
     /// An event from the meeting's media thread.
     Media(media::Event),
+    /// An event from the pre-join lobby's local-only preview thread.
+    Lobby(lobby::Event),
     /// One frame-clock tick from the grid's ticker.
     Tick,
     /// A presented frame, for the budget probe.
@@ -545,6 +587,8 @@ pub enum Message {
     PrejoinCam(bool),
     PrejoinJoin,
     PrejoinBack,
+    /// The lobby's speaker test: play a short local tone on the picked speaker.
+    TestSpeaker,
 
     LeaveMeeting,
     /// The dock's microphone control.
@@ -659,12 +703,20 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
     match message {
         Message::Net(event) => on_net(app, event),
         Message::Media(event) => return on_media(app, event),
+        Message::Lobby(event) => on_lobby(app, event),
         Message::Tick => {
             // The dock's meter is a display, not a signal: sample the capture
             // level once per frame-clock tick. `dock_mic_level` refuses a level
             // the microphone is not sending, closing the mid-pass window the
-            // capture tap leaves open.
-            app.mic_level = dock_mic_level(app.meeting.as_ref());
+            // capture tap leaves open. On the pre-join screen there is no
+            // meeting, so the lobby preview's own slot is the meter.
+            app.mic_level = if let Some(meeting) = &app.meeting {
+                dock_mic_level(Some(meeting))
+            } else if let Some(lobby) = &app.lobby {
+                media::read_mic_level(&lobby.mic_level())
+            } else {
+                0.0
+            };
             if let Some(probe) = &app.probe {
                 probe.ticked();
             }
@@ -739,7 +791,7 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
             let name = app.form.name.trim().to_string();
             // A host who just created the room joins with the camera on, the
             // product's default; the pre-join toggle is the guest's path.
-            app.enter_meeting(&name, true);
+            app.enter_meeting(&name, true, true);
         }
         Message::ShareDone => {
             app.share = None;
@@ -748,13 +800,30 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
             app.notice = None;
         }
 
-        Message::PrejoinMic(on) => app.prejoin.mic = on,
-        Message::PrejoinCam(on) => app.prejoin.cam = on,
+        Message::PrejoinMic(on) => {
+            app.prejoin.mic = on;
+            if let Some(lobby) = &app.lobby {
+                lobby.send(lobby::Command::SetMicMuted(!on));
+            }
+        }
+        Message::PrejoinCam(on) => {
+            app.prejoin.cam = on;
+            if let Some(lobby) = &app.lobby {
+                lobby.send(lobby::Command::SetCam(on));
+            }
+        }
         Message::PrejoinJoin => join_now(app),
         Message::PrejoinBack => {
+            stop_lobby(app);
             app.screen = Screen::Welcome;
             app.notice = None;
             app.phase = JoinPhase::Idle;
+        }
+        Message::TestSpeaker => {
+            app.lobby_speaker = None;
+            if let Some(lobby) = &app.lobby {
+                lobby.send(lobby::Command::TestSpeaker);
+            }
         }
 
         Message::LeaveMeeting => return app.leave_meeting(),
@@ -857,6 +926,18 @@ pub fn wants_frame_events(app: &App) -> bool {
             .is_some_and(|probe| probe.wants_frame_events())
 }
 
+/// Whether the pre-join lobby's preview needs the per-vsync frame clock.
+///
+/// The preview is a picture and a meter with no event stream of its own: once
+/// the camera reaches `Running` the lobby sends nothing more, so without a
+/// frame clock the well would hold one stale frame and the bar would never
+/// move. True exactly while a preview is up; the meeting's own clock is the
+/// grid ticker, so the two never both apply ([`App::enter_meeting`] releases the
+/// lobby before the grid is built).
+pub fn wants_lobby_frame_clock(app: &App) -> bool {
+    app.lobby.is_some()
+}
+
 pub fn subscription(app: &App) -> Subscription<Message> {
     let mut subs = Vec::new();
 
@@ -865,6 +946,13 @@ pub fn subscription(app: &App) -> Subscription<Message> {
     }
     if let Some(live) = app.meeting.as_ref().and_then(|m| m.live.as_ref()) {
         subs.push(media::subscription(&live.handle).map(Message::Media));
+    }
+    if let Some(lobby) = &app.lobby {
+        subs.push(lobby::subscription(lobby).map(Message::Lobby));
+    }
+    if wants_lobby_frame_clock(app) {
+        // One tick per vsync; the meeting's own clock is the grid ticker below.
+        subs.push(iced::window::frames().map(|_| Message::Tick));
     }
     if let Some(meeting) = &app.meeting
         && let Some(ticker) = meeting.grid.ticker()
@@ -929,7 +1017,8 @@ fn on_net(app: &mut App, event: net::Event) {
                 let name = app.form.name.trim().to_string();
                 app.phase = JoinPhase::Seated(seat(&issued, Role::Guest, &name));
                 let cam = app.prejoin.cam;
-                app.enter_meeting(&name, cam);
+                let mic = app.prejoin.mic;
+                app.enter_meeting(&name, cam, mic);
             }
             Err(error) => {
                 app.phase = JoinPhase::Failed(net::describe(&error));
@@ -1051,6 +1140,55 @@ fn media_handle(app: &App) -> Option<media::Handle> {
         .map(|live| live.handle.clone())
 }
 
+/// Whether a device modal can open: some thread is up to receive the picks. The
+/// modal is shared by the meeting and the pre-join lobby, so either the meeting's
+/// media handle or the lobby's preview makes it reachable.
+fn has_device_target(app: &App) -> bool {
+    media_handle(app).is_some() || app.lobby.is_some()
+}
+
+/// Open the pre-join lobby's local preview. The camera source is the
+/// environment's, so a build with no backend passes `Source::None` and the
+/// preview shows the placeholder rather than failing. Any preview already up is
+/// released first, so the screen holds exactly one.
+fn start_lobby(app: &mut App) {
+    stop_lobby(app);
+    app.lobby = Some(lobby::Handle::start(
+        lobby::Config {
+            cam: app.prejoin.cam,
+            mic_muted: !app.prejoin.mic,
+            mic: app.mic_device.clone(),
+            speaker: app.speaker_device.clone(),
+            camera: app.camera_device.clone(),
+        },
+        crate::camera::source_from_env(),
+    ));
+}
+
+/// Release the lobby preview's devices, bounded, and forget it. A no-op when no
+/// preview is running. The meeting handoff stops the preview through
+/// [`lobby::handoff`], not here, so the stop-before-start order stays in one
+/// place.
+fn stop_lobby(app: &mut App) {
+    if let Some(preview) = app.lobby.take() {
+        preview.stop(crate::camera::SHUTDOWN_BOUND);
+    }
+    app.lobby_camera = None;
+    app.lobby_speaker = None;
+}
+
+/// The pre-join lobby's answers. The same shapes the media thread reports, so
+/// the shared device modal and the preview read one vocabulary.
+fn on_lobby(app: &mut App, event: lobby::Event) {
+    match event {
+        lobby::Event::Devices(inventory) => app.devices = inventory,
+        lobby::Event::Camera(state) => app.lobby_camera = Some(state),
+        lobby::Event::DeviceNotice { kind, reason } => app.device_notice = Some((kind, reason)),
+        lobby::Event::SpeakerTest(result) => app.lobby_speaker = Some(result),
+        lobby::Event::Stopped => {}
+    }
+}
+
 /// The meeting header's device control: open the device modal, re-enumerating
 /// the machine's devices off the UI thread, or close it. Opening it ends any
 /// push-to-talk — a held Space must not talk while the pointer picks a device —
@@ -1060,7 +1198,7 @@ fn toggle_devices(app: &mut App) {
         app.devices_open = false;
         return;
     }
-    if media_handle(app).is_none() {
+    if !has_device_target(app) {
         return;
     }
     app.share_picker_open = false;
@@ -1070,34 +1208,41 @@ fn toggle_devices(app: &mut App) {
     refresh_devices(app);
 }
 
-/// Ask the media thread to re-enumerate the machine's devices. A no-op when no
-/// meeting holds a media handle (the modal is only reachable from one).
+/// Ask the active thread to re-enumerate the machine's devices: the meeting's
+/// media thread, or the pre-join lobby's preview. A no-op when neither is up.
 fn refresh_devices(app: &mut App) {
     if let Some(handle) = media_handle(app) {
         handle.refresh_devices();
+    } else if let Some(lobby) = &app.lobby {
+        lobby.send(lobby::Command::RefreshDevices);
     }
 }
 
-/// Apply a chosen device. The media thread performs the switch; this records the
-/// pick so the modal can mark the row, and clears the fallback line a previous
-/// pick raised.
+/// Apply a chosen device. The active thread — the meeting's media thread, or the
+/// pre-join lobby's preview — performs the switch; this records the pick so the
+/// modal can mark the row, and clears the fallback line a previous pick raised.
 fn pick_device(app: &mut App, kind: DeviceKind, sel: DeviceSelection) {
-    let Some(handle) = media_handle(app) else {
-        return;
-    };
+    match media_handle(app) {
+        Some(handle) => match kind {
+            DeviceKind::Mic => handle.switch_mic(sel.clone()),
+            DeviceKind::Speaker => handle.switch_speaker(sel.clone()),
+            DeviceKind::Camera => handle.switch_camera(sel.clone()),
+        },
+        None => {
+            let Some(lobby) = &app.lobby else {
+                return;
+            };
+            match kind {
+                DeviceKind::Mic => lobby.send(lobby::Command::SwitchMic(sel.clone())),
+                DeviceKind::Speaker => lobby.send(lobby::Command::SwitchSpeaker(sel.clone())),
+                DeviceKind::Camera => lobby.send(lobby::Command::SwitchCamera(sel.clone())),
+            }
+        }
+    }
     match kind {
-        DeviceKind::Mic => {
-            handle.switch_mic(sel.clone());
-            app.mic_device = sel;
-        }
-        DeviceKind::Speaker => {
-            handle.switch_speaker(sel.clone());
-            app.speaker_device = sel;
-        }
-        DeviceKind::Camera => {
-            handle.switch_camera(sel.clone());
-            app.camera_device = sel;
-        }
+        DeviceKind::Mic => app.mic_device = sel,
+        DeviceKind::Speaker => app.speaker_device = sel,
+        DeviceKind::Camera => app.camera_device = sel,
     }
     app.device_notice = None;
 }
@@ -1425,6 +1570,7 @@ fn on_escape(app: &mut App) -> Task<Message> {
             app.phase = JoinPhase::Idle;
         }
         Screen::Prejoin => {
+            stop_lobby(app);
             app.screen = Screen::Welcome;
             app.notice = None;
             app.phase = JoinPhase::Idle;
@@ -1495,6 +1641,9 @@ fn to_prejoin(app: &mut App) {
     app.screen = Screen::Prejoin;
     app.notice = None;
     app.phase = JoinPhase::Idle;
+    // Open the local preview: the camera and the microphone on this machine,
+    // stopped again the moment the meeting starts.
+    start_lobby(app);
 }
 
 /// The pre-join screen's join button: mint the credential.
@@ -1690,6 +1839,9 @@ pub(crate) fn test_model(screen: Screen) -> App {
         speaker_device: DeviceSelection::Default,
         camera_device: DeviceSelection::Default,
         device_notice: None,
+        lobby: None,
+        lobby_camera: None,
+        lobby_speaker: None,
         mic_level: 0.0,
         ptt_active: false,
         ptt_restore: None,
@@ -1733,10 +1885,161 @@ mod tests {
             speaker_device: DeviceSelection::Default,
             camera_device: DeviceSelection::Default,
             device_notice: None,
+            lobby: None,
+            lobby_camera: None,
+            lobby_speaker: None,
             mic_level: 0.0,
             ptt_active: false,
             ptt_restore: None,
         }
+    }
+
+    /// Land on the pre-join screen the way the welcome button does, so the
+    /// lobby starts with the same answers a user's would.
+    fn to_prejoin_for_test() -> App {
+        let mut app = app_for_tests();
+        app.form.name = "An".to_string();
+        app.form.join_room = "hop-1234".to_string();
+        to_prejoin(&mut app);
+        app
+    }
+
+    #[test]
+    fn the_pre_join_screen_opens_the_lobby_and_back_releases_it() {
+        let mut app = to_prejoin_for_test();
+        assert_eq!(app.screen, Screen::Prejoin);
+        assert!(app.lobby.is_some(), "the preview did not start");
+        let _ = update(&mut app, Message::PrejoinBack);
+        assert_eq!(app.screen, Screen::Welcome);
+        assert!(app.lobby.is_none(), "the preview was not released");
+    }
+
+    #[test]
+    fn the_pre_join_toggles_command_the_lobby_preview() {
+        let mut app = to_prejoin_for_test();
+        let handle = app.lobby.clone().expect("a preview");
+        let _ = update(&mut app, Message::PrejoinCam(false));
+        let _ = update(&mut app, Message::PrejoinMic(false));
+        let sent = handle.sent_commands();
+        assert!(
+            sent.contains(&lobby::Command::SetCam(false)),
+            "the camera toggle sent no command: {sent:?}"
+        );
+        assert!(
+            sent.contains(&lobby::Command::SetMicMuted(true)),
+            "the microphone toggle sent no command: {sent:?}"
+        );
+        assert!(!app.prejoin.cam && !app.prejoin.mic);
+    }
+
+    #[test]
+    fn a_pre_join_speaker_test_reaches_the_lobby_and_clears_its_answer() {
+        let mut app = to_prejoin_for_test();
+        app.lobby_speaker = Some(lobby::SpeakerTest::Played);
+        let handle = app.lobby.clone().expect("a preview");
+        let _ = update(&mut app, Message::TestSpeaker);
+        assert!(
+            app.lobby_speaker.is_none(),
+            "the old answer was not cleared"
+        );
+        assert!(
+            handle
+                .sent_commands()
+                .contains(&lobby::Command::TestSpeaker)
+        );
+    }
+
+    #[test]
+    fn a_pre_join_device_pick_reaches_the_lobby() {
+        let mut app = to_prejoin_for_test();
+        let handle = app.lobby.clone().expect("a preview");
+        pick_device(&mut app, DeviceKind::Mic, DeviceSelection::Default);
+        assert!(
+            handle
+                .sent_commands()
+                .contains(&lobby::Command::SwitchMic(DeviceSelection::Default)),
+            "the pick did not reach the preview"
+        );
+    }
+
+    #[test]
+    fn entering_a_meeting_releases_the_lobby_preview() {
+        let mut app = to_prejoin_for_test();
+        assert!(app.lobby.is_some());
+        // No seat, so no media thread starts, but the preview is still released
+        // by the same stop-before-start handoff the seated path uses.
+        app.enter_meeting("An", true, true);
+        assert!(app.lobby.is_none(), "the preview outlived the handoff");
+        assert_eq!(app.screen, Screen::Meeting);
+    }
+
+    #[test]
+    fn lobby_events_land_on_the_preview_state() {
+        let mut app = app_for_tests();
+        on_lobby(&mut app, lobby::Event::Camera(CameraState::Lost));
+        assert_eq!(app.lobby_camera, Some(CameraState::Lost));
+        on_lobby(
+            &mut app,
+            lobby::Event::SpeakerTest(lobby::SpeakerTest::Unavailable),
+        );
+        assert_eq!(app.lobby_speaker, Some(lobby::SpeakerTest::Unavailable));
+        on_lobby(
+            &mut app,
+            lobby::Event::DeviceNotice {
+                kind: DeviceKind::Speaker,
+                reason: FallbackReason::OpenFailed,
+            },
+        );
+        assert_eq!(
+            app.device_notice,
+            Some((DeviceKind::Speaker, FallbackReason::OpenFailed))
+        );
+        on_lobby(&mut app, lobby::Event::Devices(DeviceInventory::default()));
+        on_lobby(&mut app, lobby::Event::Stopped);
+    }
+
+    #[test]
+    fn the_pre_join_tick_samples_the_lobby_meter() {
+        // The Tick arm samples the lobby's lock-free level slot; the clock that
+        // schedules those ticks on the pre-join screen is
+        // `wants_lobby_frame_clock`, tested on its own below.
+        let mut app = to_prejoin_for_test();
+        let slot = app.lobby.as_ref().expect("a preview").mic_level();
+        media::store_mic_level(&slot, 0.6);
+        let _ = update(&mut app, Message::Tick);
+        assert!(
+            app.mic_level > 0.5,
+            "the lobby meter was not sampled: {}",
+            app.mic_level
+        );
+    }
+
+    #[test]
+    fn the_pre_join_screen_asks_for_a_lobby_frame_clock() {
+        // The preview is a picture and a meter with no event stream of its own,
+        // so its screen needs the per-vsync clock; a screen with no preview
+        // does not. This is the predicate the subscription gates the clock on.
+        let mut app = app_for_tests();
+        assert!(!wants_lobby_frame_clock(&app));
+        app.lobby = Some(lobby::Handle::start(
+            lobby::Config::default(),
+            crate::camera::Source::None,
+        ));
+        assert!(wants_lobby_frame_clock(&app));
+    }
+
+    #[test]
+    fn escaping_the_pre_join_screen_releases_the_lobby() {
+        // Esc is the other way off the pre-join screen; it must release the
+        // preview's devices exactly as the Back button does.
+        let mut app = to_prejoin_for_test();
+        assert!(app.lobby.is_some());
+        let _ = on_escape(&mut app);
+        assert_eq!(app.screen, Screen::Welcome);
+        assert!(
+            app.lobby.is_none(),
+            "Esc left the preview holding the camera and microphone"
+        );
     }
 
     #[test]
@@ -2436,6 +2739,10 @@ mod tests {
                 me: "me".to_string(),
                 token: Secret::new("tok_test"),
                 cam: false,
+                initial_mic_muted: false,
+                mic_device: zoom_client_media::device_select::DeviceSelection::Default,
+                speaker_device: zoom_client_media::device_select::DeviceSelection::Default,
+                camera_device: zoom_client_media::device_select::DeviceSelection::Default,
             },
             0,
         );
