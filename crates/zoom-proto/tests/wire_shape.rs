@@ -106,14 +106,26 @@ fn roster_entry_is_snake_case_and_complete() {
         mic_muted: true,
         camera_off: false,
         host_muted: true,
+        hand_raised: true,
+        speaking: false,
     };
     assert_eq!(
         serde_json::to_value(&e).unwrap(),
         json!({
             "participant_id": "p1", "name": "An", "role": "host",
-            "mic_muted": true, "camera_off": false, "host_muted": true
+            "mic_muted": true, "camera_off": false, "host_muted": true,
+            "hand_raised": true, "speaking": false
         })
     );
+    // Both new fields are optional on the way in: a roster entry from a server
+    // that predates them parses, and reads as hand down and not speaking.
+    let old: RosterEntry = serde_json::from_value(json!({
+        "participant_id": "p1", "name": "An", "role": "guest",
+        "mic_muted": false, "camera_off": false, "host_muted": false
+    }))
+    .unwrap();
+    assert!(!old.hand_raised);
+    assert!(!old.speaking);
 }
 
 #[test]
@@ -140,6 +152,8 @@ fn socket_messages_are_tagged_by_type() {
             mic_muted: false,
             camera_off: false,
             host_muted: false,
+            hand_raised: false,
+            speaking: false,
         },
         roster: vec![],
         mute_mode: "allow".into(),
@@ -219,6 +233,64 @@ fn an_offer_names_each_video_m_line() {
             .unwrap()
             .get("video_kinds")
             .is_none()
+    );
+}
+
+#[test]
+fn the_collaboration_messages_are_tagged_by_type() {
+    // The client -> server side: hand, speech activity, and chat.
+    assert_eq!(
+        serde_json::to_value(ClientMsg::SetHand { raised: true }).unwrap(),
+        json!({ "type": "set_hand", "raised": true })
+    );
+    assert_eq!(
+        serde_json::to_value(ClientMsg::Speaking { speaking: false }).unwrap(),
+        json!({ "type": "speaking", "speaking": false })
+    );
+    assert_eq!(
+        serde_json::to_value(ClientMsg::ChatSend { text: "hi".into() }).unwrap(),
+        json!({ "type": "chat_send", "text": "hi" })
+    );
+
+    // The server -> client side: the same facts, plus the room's history.
+    assert_eq!(
+        serde_json::to_value(ServerMsg::HandRaised {
+            participant_id: "p2".into(),
+            raised: true,
+        })
+        .unwrap(),
+        json!({ "type": "hand_raised", "participant_id": "p2", "raised": true })
+    );
+    assert_eq!(
+        serde_json::to_value(ServerMsg::Speaking {
+            participant_id: "p2".into(),
+            speaking: true,
+        })
+        .unwrap(),
+        json!({ "type": "speaking", "participant_id": "p2", "speaking": true })
+    );
+    let line = ChatLine {
+        msg_id: "m1".into(),
+        sender_id: "p2".into(),
+        sender_name: "Binh".into(),
+        sent_at_ms: 1_800_000_000_000,
+        text: "xin chao".into(),
+    };
+    assert_eq!(
+        serde_json::to_value(ServerMsg::Chat { line: line.clone() }).unwrap(),
+        json!({
+            "type": "chat",
+            "line": {
+                "msg_id": "m1", "sender_id": "p2", "sender_name": "Binh",
+                "sent_at_ms": 1800000000000u64, "text": "xin chao"
+            }
+        })
+    );
+    assert_eq!(
+        serde_json::to_value(ServerMsg::ChatHistory { lines: vec![line] }).unwrap(),
+        json!({ "type": "chat_history", "lines": [ {
+            "msg_id": "m1", "sender_id": "p2", "sender_name": "Binh",
+            "sent_at_ms": 1800000000000u64, "text": "xin chao" } ] })
     );
 }
 

@@ -682,8 +682,107 @@ function preferH264(transceiver: RTCRtpTransceiver): void {
   }
 }
 
+/* -- local speaking (the active-speaker signal) ----------------------------- */
+
+/**
+ * RMS above which speech starts. Chrome's noise suppression and gain control run
+ * before this point, so the scale is the capture scale; the value sits above
+ * room tone and below normal speech.
+ */
+const SPEAKING_ONSET = 0.04;
+/** How long the signal stays "speaking" after the last loud sample (ms). */
+const SPEAKING_HOLD_MS = 900;
+/** How often the analyser is sampled (ms). */
+const SPEAKING_POLL_MS = 250;
+
+let speakingTimer: number | null = null;
+/** The AudioContext that owns the analyser; closed on stop. */
+let speakingContext: AudioContext | null = null;
+let speakingAnalyser: AnalyserNode | null = null;
+let speakingBuffer: Float32Array<ArrayBuffer> | null = null;
+/** The last state handed to the room, so only a transition is emitted. */
+let speakingState = false;
+/** `performance.now()` of the last sample above the onset threshold. */
+let speakingLastLoud = 0;
+let speakingHandler: ((speaking: boolean) => void) | null = null;
+
+/**
+ * Derive this participant's speaking state from the live microphone.
+ *
+ * One `AnalyserNode` on the mic track, sampled four times a second: RMS above
+ * {@link SPEAKING_ONSET} starts speech, and it holds for {@link SPEAKING_HOLD_MS}
+ * after the last loud sample so the gaps between words do not flicker. Only a
+ * transition reaches `onChange` — and, from the room, the wire — so a room of
+ * quiet people is silent. A disabled track, a dead track, or a hidden tab forces
+ * the signal down at once: the tab is not capturable and the client must not
+ * claim speech it is not producing.
+ */
+export function startSpeakingLoop(onChange: (speaking: boolean) => void): void {
+  stopSpeakingLoop();
+  speakingHandler = onChange;
+  const track = micTrack();
+  if (!track || typeof AudioContext === "undefined") return;
+  const ctx = new AudioContext();
+  const analyser = ctx.createAnalyser();
+  analyser.fftSize = 1024;
+  // The source is connected to the analyser only, never to `ctx.destination`:
+  // this must not play the microphone back into the room.
+  ctx.createMediaStreamSource(new MediaStream([track])).connect(analyser);
+  void ctx.resume().catch(() => undefined);
+  speakingContext = ctx;
+  speakingAnalyser = analyser;
+  speakingBuffer = new Float32Array(analyser.fftSize);
+  speakingState = false;
+  speakingLastLoud = 0;
+  speakingTimer = window.setInterval(() => sampleSpeaking(track), SPEAKING_POLL_MS);
+}
+
+function sampleSpeaking(track: MediaStreamTrack): void {
+  const analyser = speakingAnalyser;
+  const buffer = speakingBuffer;
+  const handler = speakingHandler;
+  if (!analyser || !buffer || !handler) return;
+  const live =
+    track.enabled && track.readyState === "live" && document.visibilityState === "visible";
+  let next = false;
+  if (live) {
+    analyser.getFloatTimeDomainData(buffer);
+    // `for..of` yields `number` even under `noUncheckedIndexedAccess`;
+    // `buffer[i]` would be `number | undefined` and needs a guard.
+    let sum = 0;
+    for (const sample of buffer) sum += sample * sample;
+    const rms = Math.sqrt(sum / buffer.length);
+    const now = performance.now();
+    if (rms >= SPEAKING_ONSET) speakingLastLoud = now;
+    next = rms >= SPEAKING_ONSET || now - speakingLastLoud < SPEAKING_HOLD_MS;
+  } else {
+    speakingLastLoud = 0;
+  }
+  if (next !== speakingState) {
+    speakingState = next;
+    handler(next);
+  }
+}
+
+/** Stop the speaking poll and close its audio context. Idempotent. */
+export function stopSpeakingLoop(): void {
+  if (speakingTimer !== null) {
+    window.clearInterval(speakingTimer);
+    speakingTimer = null;
+  }
+  const ctx = speakingContext;
+  speakingContext = null;
+  speakingAnalyser = null;
+  speakingBuffer = null;
+  speakingHandler = null;
+  speakingState = false;
+  speakingLastLoud = 0;
+  if (ctx) void ctx.close().catch(() => undefined);
+}
+
 /** Close everything and release the camera/microphone and any display capture. */
 export function teardown(): void {
+  stopSpeakingLoop();
   pubpc?.close();
   pubpc = null;
   screenSender = null;

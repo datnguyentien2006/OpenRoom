@@ -147,6 +147,13 @@ export const en: Record<string, string> = {
   "room.muted": "microphone off",
   "room.camOffFlag": "camera off",
   "room.handRaised": "hand raised",
+  "room.speaking": "speaking",
+  "room.presenting": "presenting",
+  "room.lowerHand": "Lower hand",
+  "room.chatPlaceholder": "Message…",
+  "room.send": "Send",
+  "room.chatEmpty": "No messages yet",
+  "room.chatUnread": "Chat, {n} unread",
 
   "room.shareScreenStart": "Share screen",
   "room.shareScreenStop": "Stop sharing",

@@ -32,5 +32,5 @@ A **synthetic gallery** built through the shell's own tile primitives (`window._
 ## What this does and does not say
 
 - **Does**: the render path stays in the sub-millisecond-to-low-millisecond range per update at both 2 and 25 tiles, with no long task; adding tiles scales the per-tick cost roughly with the number of tiles that change, not with the gallery size.
-- **Does not**: it is not a 100-participant load test (that is ADR-0010's job), it does not measure decode/encode, and the synthetic ticks only exercise `addTile`, `setTileFlags` and `setTileLabel` — there is no speaking indicator or per-tile quality in the product to drive.
+- **Does not**: it is not a 100-participant load test (that is ADR-0010's job), it does not measure decode/encode, and the synthetic ticks only exercise `addTile`, `setTileFlags` and `setTileLabel` — there is no per-tile quality in the product to drive, and the speaking indicator is not exercised here.
 - Mutation counts are what a `MutationObserver` saw (attributes + childList + characterData); logical writes are the primitive calls the harness made.

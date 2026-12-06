@@ -234,8 +234,8 @@ test("render cost: first paint, meeting (2 tiles), synthetic gallery 2 vs 25", a
   lines.push(
     "- **Does not**: it is not a 100-participant load test (that is ADR-0010's job), it does " +
       "not measure decode/encode, and the synthetic ticks only exercise `addTile`, " +
-      "`setTileFlags` and `setTileLabel` — there is no speaking indicator or per-tile quality " +
-      "in the product to drive.",
+      "`setTileFlags` and `setTileLabel` — there is no per-tile quality in the product to " +
+      "drive, and the speaking indicator is not exercised here.",
   );
   lines.push(
     "- Mutation counts are what a `MutationObserver` saw (attributes + childList + characterData); " +

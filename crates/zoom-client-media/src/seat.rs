@@ -30,9 +30,10 @@
 //! reads a flag — the same shape the S6 measurement harness proved, which is the
 //! only reason to trust the handshake before this crate had one.
 
+use std::collections::VecDeque;
 use std::io::ErrorKind;
 use std::net::TcpStream;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -46,9 +47,16 @@ use tungstenite::{Error as WsError, Message, WebSocket};
 
 use zoom_client_core::http::encode_segment;
 use zoom_client_core::secret::Secret;
-use zoom_proto::ws::{ClientMsg, SUBPROTOCOL, ServerMsg, TOKEN_PROTOCOL_PREFIX};
+use zoom_proto::ws::{
+    ChatLine, ClientMsg, RosterEntry, SUBPROTOCOL, ServerMsg, TOKEN_PROTOCOL_PREFIX,
+};
 
 use crate::mic::MicMode;
+
+/// The most chat lines the client keeps, mirroring the server's own ring buffer
+/// so a long meeting cannot grow the transcript without bound. Older lines drop
+/// first, exactly as they do on the server.
+pub const CHAT_MAX_LINES: usize = 500;
 
 /// How long the reader blocks on the socket before it re-checks its stop flag.
 /// Short enough that a leave joins the thread promptly; long enough that an idle
@@ -223,6 +231,208 @@ impl ShareSignals {
     }
 }
 
+/// The room's live presence, as the socket reports it, shared with the media
+/// thread and — through it — the UI: the roster (with each participant's hand
+/// and speaking flags), the recent chat, and this client's own hand state.
+///
+/// The reader thread writes it; the media thread reads a snapshot on a poll and
+/// hands the UI any change. Same short-mutex shape as [`MicSignals`] and
+/// [`ShareSignals`]: the reader must never block on the media loop and the media
+/// loop must never block on the socket. A monotonic `version` lets a poller skip
+/// the clone of the roster and transcript when nothing has arrived.
+#[derive(Debug, Default)]
+pub struct PresenceSignals {
+    /// This client's own participant id, learned from `Joined`.
+    me: Mutex<Option<String>>,
+    /// The room's roster, as the last snapshot or delta stated it. `Joined`,
+    /// `Roster` and `PeerJoined`/`PeerLeft` all land here.
+    roster: Mutex<Vec<RosterEntry>>,
+    /// Recent chat, oldest first, bounded to [`CHAT_MAX_LINES`].
+    chat: Mutex<VecDeque<ChatLine>>,
+    /// This client's own hand, as the server last stated it. The UI is optimistic
+    /// on the button; this is the truth that follows.
+    my_hand: AtomicBool,
+    /// Bumped on every applied frame, so a poller can ask "anything new?" before
+    /// it clones.
+    version: AtomicU64,
+}
+
+/// One read of the room's presence: the roster, the transcript and this client's
+/// own hand, cloned out under the locks in one call so a poller never sees a
+/// half-applied frame.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PresenceSnapshot {
+    pub roster: Vec<RosterEntry>,
+    pub chat: Vec<ChatLine>,
+    pub my_hand: bool,
+}
+
+impl PresenceSignals {
+    /// Apply one server message. The presence frames (join, leave, roster, media
+    /// state, hand, speaking, chat) land here; the mic-rule and share frames are
+    /// handled by the sibling signal structs, and everything else is ignored.
+    fn on_msg(&self, msg: &ServerMsg) {
+        match msg {
+            ServerMsg::Joined { you, roster, .. } => {
+                *self.me.lock().expect("presence") = Some(you.participant_id.clone());
+                self.my_hand.store(you.hand_raised, Ordering::Release);
+                *self.roster.lock().expect("presence") = roster.clone();
+                self.bump();
+            }
+            ServerMsg::PeerJoined { entry } => {
+                let mut roster = self.roster.lock().expect("presence");
+                match roster
+                    .iter_mut()
+                    .find(|e| e.participant_id == entry.participant_id)
+                {
+                    Some(existing) => *existing = entry.clone(),
+                    None => roster.push(entry.clone()),
+                }
+                drop(roster);
+                self.bump();
+            }
+            ServerMsg::PeerLeft { participant_id } => {
+                self.roster
+                    .lock()
+                    .expect("presence")
+                    .retain(|e| &e.participant_id != participant_id);
+                self.bump();
+            }
+            ServerMsg::Roster { roster } => {
+                *self.roster.lock().expect("presence") = roster.clone();
+                // A snapshot may carry our own hand after a reconnect, so find
+                // ourselves in it rather than trusting a stale local flag.
+                let me = self.me.lock().expect("presence").clone();
+                if let Some(id) = me
+                    && let Some(entry) = roster.iter().find(|e| e.participant_id == id)
+                {
+                    self.my_hand.store(entry.hand_raised, Ordering::Release);
+                }
+                self.bump();
+            }
+            ServerMsg::MediaState {
+                participant_id,
+                mic_muted,
+                camera_off,
+                host_muted,
+            } => {
+                if let Some(entry) = self
+                    .roster
+                    .lock()
+                    .expect("presence")
+                    .iter_mut()
+                    .find(|e| &e.participant_id == participant_id)
+                {
+                    entry.mic_muted = *mic_muted;
+                    entry.camera_off = *camera_off;
+                    entry.host_muted = *host_muted;
+                    // A muted mic is not speaking: keep the room's own invariant
+                    // rather than showing a speaking dot over a silenced mic.
+                    if *mic_muted {
+                        entry.speaking = false;
+                    }
+                }
+                self.bump();
+            }
+            ServerMsg::HandRaised {
+                participant_id,
+                raised,
+            } => {
+                if let Some(entry) = self
+                    .roster
+                    .lock()
+                    .expect("presence")
+                    .iter_mut()
+                    .find(|e| &e.participant_id == participant_id)
+                {
+                    entry.hand_raised = *raised;
+                }
+                if self.is_me(participant_id) {
+                    self.my_hand.store(*raised, Ordering::Release);
+                }
+                self.bump();
+            }
+            ServerMsg::Speaking {
+                participant_id,
+                speaking,
+            } => {
+                if let Some(entry) = self
+                    .roster
+                    .lock()
+                    .expect("presence")
+                    .iter_mut()
+                    .find(|e| &e.participant_id == participant_id)
+                {
+                    entry.speaking = *speaking;
+                }
+                self.bump();
+            }
+            ServerMsg::Chat { line } => {
+                let mut chat = self.chat.lock().expect("presence");
+                // The join prologue can deliver a line both in the history
+                // snapshot and as a buffered frame; ids are monotonic, so a
+                // line already held is dropped rather than appended twice.
+                if !chat.iter().any(|held| held.msg_id == line.msg_id) {
+                    chat.push_back(line.clone());
+                    while chat.len() > CHAT_MAX_LINES {
+                        chat.pop_front();
+                    }
+                }
+                drop(chat);
+                self.bump();
+            }
+            ServerMsg::ChatHistory { lines } => {
+                let mut chat = self.chat.lock().expect("presence");
+                chat.clear();
+                // Oldest first, keeping the newest `CHAT_MAX_LINES` exactly as the
+                // server's own ring would.
+                let start = lines.len().saturating_sub(CHAT_MAX_LINES);
+                for line in &lines[start..] {
+                    chat.push_back(line.clone());
+                }
+                drop(chat);
+                self.bump();
+            }
+            _ => {}
+        }
+    }
+
+    fn is_me(&self, id: &str) -> bool {
+        self.me.lock().expect("presence").as_deref() == Some(id)
+    }
+
+    fn bump(&self) {
+        self.version.fetch_add(1, Ordering::Release);
+    }
+
+    /// A monotonically increasing count of applied presence frames. A poller
+    /// reads it first and only clones the snapshot when it has changed.
+    pub fn version(&self) -> u64 {
+        self.version.load(Ordering::Acquire)
+    }
+
+    /// The room's roster, transcript and this client's hand, cloned under the
+    /// locks.
+    pub fn snapshot(&self) -> PresenceSnapshot {
+        PresenceSnapshot {
+            roster: self.roster.lock().expect("presence").clone(),
+            chat: self
+                .chat
+                .lock()
+                .expect("presence")
+                .iter()
+                .cloned()
+                .collect(),
+            my_hand: self.my_hand.load(Ordering::Acquire),
+        }
+    }
+
+    /// This client's own hand state, lock-free. The UI's optimistic flip is
+    /// corrected by the server's `hand_raised` frame through the snapshot.
+    pub fn my_hand(&self) -> bool {
+        self.my_hand.load(Ordering::Acquire)
+    }
+}
 /// The socket's write half: what this client tells the room about itself.
 ///
 /// The reader thread owns the socket, so a write is a message on a channel the
@@ -230,12 +440,14 @@ impl ShareSignals {
 /// blocked write there would stall the audio clock — and costs at most one read
 /// timeout ([`IDLE_READ`]) of latency on a toggle.
 ///
-/// The one message is [`ClientMsg::MediaState`], and it is not cosmetic: the
-/// server releases its SFU audio gate for a host-muted publisher **only** when
-/// the participant's own state arrives saying the mic is up (allow mode, where a
-/// self-unmute spends the host's mute). Without this report an allow-mode unmute
-/// resumed the capture while the SFU kept dropping every packet — the client
-/// looked unmuted and was still silent to everyone else.
+/// The messages are [`ClientMsg::MediaState`], and the collab half
+/// ([`Outbox::set_hand`], [`Outbox::send_chat`], [`Outbox::set_speaking`]). The
+/// media-state report is not cosmetic: the server releases its SFU audio gate
+/// for a host-muted publisher **only** when the participant's own state arrives
+/// saying the mic is up (allow mode, where a self-unmute spends the host's
+/// mute). Without this report an allow-mode unmute resumed the capture while the
+/// SFU kept dropping every packet — the client looked unmuted and was still
+/// silent to everyone else.
 #[derive(Clone, Debug)]
 pub struct Outbox {
     tx: Sender<ClientMsg>,
@@ -259,6 +471,25 @@ impl Outbox {
         // the meeting teardown own that condition, not this call.
         let _ = self.tx.send(msg);
     }
+
+    /// Raise or lower this participant's hand. The room decides whether it is
+    /// news; the `hand_raised` fan-out is the truth the button follows.
+    pub fn set_hand(&self, raised: bool) {
+        let _ = self.tx.send(ClientMsg::SetHand { raised });
+    }
+
+    /// Post a chat message. The server trims, rejects an empty body, caps the
+    /// length and rate-limits a burst, so the body is sent as typed; the UI
+    /// clears its composer on send rather than waiting for the answer.
+    pub fn send_chat(&self, text: String) {
+        let _ = self.tx.send(ClientMsg::ChatSend { text });
+    }
+
+    /// Report this participant's speech activity. Sent only on a transition, so
+    /// a room of quiet people is silent on the wire.
+    pub fn set_speaking(&self, speaking: bool) {
+        let _ = self.tx.send(ClientMsg::Speaking { speaking });
+    }
 }
 
 /// The wire word for the room's mute mode, as a code `MicSignals` stores.
@@ -277,6 +508,7 @@ pub struct Seat {
     url: String,
     mic: Arc<MicSignals>,
     share: Arc<ShareSignals>,
+    presence: Arc<PresenceSignals>,
     out: Outbox,
 }
 
@@ -318,6 +550,7 @@ impl Seat {
         let alive = Arc::new(AtomicBool::new(true));
         let mic = Arc::new(MicSignals::default());
         let share = Arc::new(ShareSignals::default());
+        let presence = Arc::new(PresenceSignals::default());
         let (tx, rx) = std::sync::mpsc::channel();
         let reader = std::thread::Builder::new()
             .name("zr-room".into())
@@ -326,7 +559,8 @@ impl Seat {
                 let alive = Arc::clone(&alive);
                 let mic = Arc::clone(&mic);
                 let share = Arc::clone(&share);
-                move || reader(socket, stop, alive, mic, share, rx)
+                let presence = Arc::clone(&presence);
+                move || reader(socket, stop, alive, mic, share, presence, rx)
             })
             .map_err(|e| {
                 SeatError::Connect(format!("cannot start the room socket's reader: {e}"))
@@ -339,6 +573,7 @@ impl Seat {
             url,
             mic: mic.clone(),
             share: Arc::clone(&share),
+            presence: Arc::clone(&presence),
             out: Outbox { tx, mic },
         })
     }
@@ -370,6 +605,13 @@ impl Seat {
         Arc::clone(&self.share)
     }
 
+    /// The room's live presence — roster, chat and this client's hand — as the
+    /// socket reports it. Cloneable and lock-free to read, so the media loop can
+    /// poll it once a snapshot and hand the UI any change.
+    pub fn presence(&self) -> Arc<PresenceSignals> {
+        Arc::clone(&self.presence)
+    }
+
     /// The socket's write half, for reporting this client's own media state.
     /// Sending is a channel push, so the media loop never blocks on the socket.
     pub fn outbox(&self) -> Outbox {
@@ -392,20 +634,23 @@ impl Drop for Seat {
 /// Read the socket until the server closes it or the seat is dropped, and write
 /// whatever the media thread has queued for the room.
 ///
-/// Presence is the UI's business, not the receive path's, so most messages are
-/// only counted as reads. The exceptions are the room's microphone rules and the
-/// write half: a host mute or a `mute_mode` change is applied to [`MicSignals`] so
-/// the send path complies, and [`ClientMsg::MediaState`] from the media thread is
-/// put on the wire before the next read, so an allow-mode unmute reaches the
-/// server's SFU gate. A message that does not decode is ignored — the server's own
-/// contract is additive, and a client that closed on an unknown event would be one
-/// field away from a broken meeting.
+/// The room's microphone rules go to [`MicSignals`] (so the send path complies),
+/// its share state to [`ShareSignals`] and its presence — roster, chat, hand and
+/// speaking — to [`PresenceSignals`] (which the media thread polls for the UI).
+/// Messages the media thread has queued for the room — [`ClientMsg::MediaState`]
+/// and the collab half — are put on the wire before the next read, so an
+/// allow-mode unmute or a chat line does not wait a whole `IDLE_READ`. A message
+/// that does not decode is ignored — the server's own contract is additive, and a
+/// client that closed on an unknown event would be one field away from a broken
+/// meeting.
+#[allow(clippy::too_many_arguments)]
 fn reader(
     mut socket: WebSocket<MaybeTlsStream<TcpStream>>,
     stop: Arc<AtomicBool>,
     alive: Arc<AtomicBool>,
     mic: Arc<MicSignals>,
     share: Arc<ShareSignals>,
+    presence: Arc<PresenceSignals>,
     out: std::sync::mpsc::Receiver<ClientMsg>,
 ) {
     while !stop.load(Ordering::Relaxed) {
@@ -427,6 +672,7 @@ fn reader(
                 if let Ok(msg) = serde_json::from_str::<ServerMsg>(text.as_str()) {
                     mic.on_msg(&msg);
                     share.on_msg(&msg);
+                    presence.on_msg(&msg);
                 }
                 // `read` queues a pong for a ping; `flush` puts it on the wire.
                 let _ = socket.flush();
@@ -569,6 +815,8 @@ mod tests {
             mic_muted: host_muted,
             camera_off: false,
             host_muted,
+            hand_raised: false,
+            speaking: false,
         }
     }
 
@@ -753,6 +1001,197 @@ mod tests {
                 mic_muted: true,
                 camera_off: false
             }
+        );
+    }
+
+    #[test]
+    fn presence_tracks_the_roster_hand_and_speaking() {
+        let p = PresenceSignals::default();
+        // Nothing before `Joined`.
+        assert!(!p.my_hand());
+        assert!(p.snapshot().roster.is_empty());
+
+        p.on_msg(&ServerMsg::Joined {
+            room_id: "r".into(),
+            you: {
+                let mut me = entry("me", false);
+                me.hand_raised = true;
+                me
+            },
+            roster: vec![entry("me", false), entry("bob", false)],
+            mute_mode: "allow".into(),
+            started_at: 0,
+            server_now: 0,
+            ends_at: None,
+            share_policy: "all".into(),
+            presenter_id: None,
+        });
+        assert!(p.my_hand(), "the join's own hand was dropped");
+        assert_eq!(p.snapshot().roster.len(), 2);
+
+        // A new peer joins, someone else raises a hand, and one speaks.
+        p.on_msg(&ServerMsg::PeerJoined {
+            entry: entry("carol", false),
+        });
+        p.on_msg(&ServerMsg::HandRaised {
+            participant_id: "bob".into(),
+            raised: true,
+        });
+        p.on_msg(&ServerMsg::Speaking {
+            participant_id: "bob".into(),
+            speaking: true,
+        });
+        let snap = p.snapshot();
+        assert_eq!(snap.roster.len(), 3);
+        let bob = snap
+            .roster
+            .iter()
+            .find(|e| e.participant_id == "bob")
+            .unwrap();
+        assert!(bob.hand_raised && bob.speaking);
+        // Our own hand is still up: a peer's frame did not touch it.
+        assert!(snap.my_hand);
+
+        // Lowering our hand updates both the roster row and `my_hand`.
+        p.on_msg(&ServerMsg::HandRaised {
+            participant_id: "me".into(),
+            raised: false,
+        });
+        assert!(!p.my_hand());
+        assert!(
+            !p.snapshot()
+                .roster
+                .iter()
+                .find(|e| e.participant_id == "me")
+                .unwrap()
+                .hand_raised
+        );
+
+        // A muted mic clears the speaking flag.
+        p.on_msg(&ServerMsg::MediaState {
+            participant_id: "bob".into(),
+            mic_muted: true,
+            camera_off: false,
+            host_muted: false,
+        });
+        assert!(
+            !p.snapshot()
+                .roster
+                .iter()
+                .find(|e| e.participant_id == "bob")
+                .unwrap()
+                .speaking
+        );
+
+        // A peer leaving drops the row.
+        p.on_msg(&ServerMsg::PeerLeft {
+            participant_id: "carol".into(),
+        });
+        assert_eq!(p.snapshot().roster.len(), 2);
+
+        // `version` advances on every applied frame, so a poller can skip a
+        // clone when nothing arrived.
+        let v = p.version();
+        assert!(v > 0);
+        p.on_msg(&ServerMsg::Pong);
+        assert_eq!(p.version(), v, "a no-op frame bumped the version");
+    }
+
+    fn line(id: &str, sender: &str, text: &str) -> ChatLine {
+        ChatLine {
+            msg_id: id.into(),
+            sender_id: sender.into(),
+            sender_name: sender.into(),
+            sent_at_ms: 0,
+            text: text.into(),
+        }
+    }
+
+    #[test]
+    fn chat_history_lands_and_a_chat_frame_appends() {
+        let p = PresenceSignals::default();
+        p.on_msg(&ServerMsg::ChatHistory {
+            lines: vec![line("1", "bob", "hi"), line("2", "me", "hello")],
+        });
+        assert_eq!(p.snapshot().chat.len(), 2);
+        p.on_msg(&ServerMsg::Chat {
+            line: line("3", "carol", "hey"),
+        });
+        let chat = p.snapshot().chat;
+        assert_eq!(chat.len(), 3);
+        assert_eq!(chat.last().unwrap().msg_id, "3");
+        assert_eq!(chat.last().unwrap().text, "hey");
+    }
+
+    #[test]
+    fn a_chat_line_already_in_history_is_not_appended_twice() {
+        // The join prologue registers the socket before the history snapshot
+        // is read, so a line stored in that window arrives in `ChatHistory`
+        // and again as a `chat` frame. The id is what keeps it from rendering
+        // twice.
+        let p = PresenceSignals::default();
+        p.on_msg(&ServerMsg::ChatHistory {
+            lines: vec![line("1", "bob", "hi"), line("2", "bob", "again")],
+        });
+        p.on_msg(&ServerMsg::Chat {
+            line: line("2", "bob", "again"),
+        });
+        let chat = p.snapshot().chat;
+        assert_eq!(
+            chat.len(),
+            2,
+            "the duplicate history line was appended again"
+        );
+        assert_eq!(chat.last().unwrap().msg_id, "2");
+        // A genuinely new line still appends.
+        p.on_msg(&ServerMsg::Chat {
+            line: line("3", "carol", "new"),
+        });
+        assert_eq!(p.snapshot().chat.len(), 3);
+    }
+
+    #[test]
+    fn chat_history_is_ring_bounded_like_the_servers() {
+        let p = PresenceSignals::default();
+        // More history than the cap: the newest `CHAT_MAX_LINES` are kept.
+        let lines: Vec<ChatLine> = (0..CHAT_MAX_LINES + 5)
+            .map(|i| line(&format!("m{i}"), "bob", "x"))
+            .collect();
+        p.on_msg(&ServerMsg::ChatHistory { lines });
+        let chat = p.snapshot().chat;
+        assert_eq!(chat.len(), CHAT_MAX_LINES);
+        assert_eq!(chat.first().unwrap().msg_id, "m5");
+        // Live frames past the cap drop the oldest the same way.
+        for i in 0..3 {
+            p.on_msg(&ServerMsg::Chat {
+                line: line(&format!("live{i}"), "bob", "x"),
+            });
+        }
+        let chat = p.snapshot().chat;
+        assert_eq!(chat.len(), CHAT_MAX_LINES);
+        assert_eq!(chat.last().unwrap().msg_id, "live2");
+    }
+
+    #[test]
+    fn the_outbox_sends_hand_chat_and_speaking() {
+        let mic = Arc::new(MicSignals::default());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let out = Outbox { tx, mic };
+        out.set_hand(true);
+        assert_eq!(
+            rx.try_recv().expect("the hand reached the socket's queue"),
+            ClientMsg::SetHand { raised: true }
+        );
+        out.send_chat("hi".into());
+        assert_eq!(
+            rx.try_recv().expect("the chat reached the socket's queue"),
+            ClientMsg::ChatSend { text: "hi".into() }
+        );
+        out.set_speaking(true);
+        assert_eq!(
+            rx.try_recv()
+                .expect("the speaking reached the socket's queue"),
+            ClientMsg::Speaking { speaking: true }
         );
     }
 }

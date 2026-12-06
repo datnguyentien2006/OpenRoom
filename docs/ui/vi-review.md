@@ -1,6 +1,6 @@
 # Vietnamese catalog review
 
-Every user-visible string the shell can render, in Vietnamese: **156 keys**, the complete catalog and nothing else. Generated from `web/src/catalog.vi.ts` by `python scripts/gen-vi-review.py`; the English column is the same key from `catalog.en.ts` and is there only to say what the string is for, not to be reviewed.
+Every user-visible string the shell can render, in Vietnamese: **195 keys**, the complete catalog and nothing else. Generated from `web/src/catalog.vi.ts` by `python scripts/gen-vi-review.py`; the English column is the same key from `catalog.en.ts` and is there only to say what the string is for, not to be reviewed.
 
 `{n}`, `{name}` and similar braces are runtime substitutions and are replaced before the string reaches the screen. Review the Vietnamese around them.
 
@@ -72,7 +72,7 @@ Every user-visible string the shell can render, in Vietnamese: **156 keys**, the
 | `conn.reconnecting` | Đang kết nối lại |
 | `conn.closed` | Mất kết nối |
 
-## In the meeting (62)
+## In the meeting (94)
 
 | key | text |
 |---|---|
@@ -114,7 +114,6 @@ Every user-visible string the shell can render, in Vietnamese: **156 keys**, the
 | `room.expiring` | Cuộc họp sẽ kết thúc sau {minutes} phút. |
 | `room.raiseHand` | Giơ tay |
 | `room.reactions` | Cảm xúc |
-| `room.shareScreen` | Chia sẻ màn hình |
 | `room.polls` | Bình chọn |
 | `room.whiteboard` | Bảng trắng |
 | `room.hostTools` | Công cụ chủ trì |
@@ -124,12 +123,45 @@ Every user-visible string the shell can render, in Vietnamese: **156 keys**, the
 | `room.muted` | micrô đang tắt |
 | `room.camOffFlag` | camera đang tắt |
 | `room.handRaised` | đã giơ tay |
+| `room.speaking` | đang nói |
+| `room.presenting` | đang chia sẻ |
+| `room.lowerHand` | Hạ tay |
+| `room.chatPlaceholder` | Tin nhắn… |
+| `room.send` | Gửi |
+| `room.chatEmpty` | Chưa có tin nhắn |
+| `room.chatUnread` | Trò chuyện, {n} chưa đọc |
+| `room.shareScreenStart` | Chia sẻ màn hình |
+| `room.shareScreenStop` | Dừng chia sẻ |
+| `room.sharingName` | {name} đang chia sẻ màn hình |
+| `room.sharingYou` | Bạn đang chia sẻ màn hình |
+| `room.shareBusySomeone` | Ai đó đang chia sẻ màn hình |
+| `room.shareNotPermitted` | Chỉ chủ trì được chia sẻ màn hình trong cuộc họp này. |
+| `room.shareFailed` | Không thể bắt đầu chia sẻ màn hình ({status}). |
+| `room.stopShareFailed` | Không thể dừng chia sẻ màn hình ({status}). |
+| `room.stopShareFailedNetwork` | Không báo được cho phòng là đã dừng chia sẻ: {error} |
+| `room.screenCaptureCancelled` | Đã huỷ chia sẻ màn hình. |
+| `room.screenTools` | Điều khiển xem màn hình |
+| `room.fit` | Vừa khung |
+| `room.actualSize` | 1:1 |
+| `room.fullscreen` | Toàn màn hình |
+| `room.exitFullscreen` | Thoát toàn màn hình |
+| `room.screen` | Màn hình |
+| `room.screenOf` | Màn hình của {name} |
+| `room.sharePolicy` | Chia sẻ màn hình |
+| `room.sharePolicyAll` | Mọi người đều có thể chia sẻ |
+| `room.sharePolicyHostOnly` | Chỉ chủ trì |
+| `room.stopPresenter` | Dừng chia sẻ màn hình của {name} |
+| `room.shareEnded` | Đã kết thúc chia sẻ màn hình. |
+| `room.shareStoppedByHost` | Chủ trì đã dừng chia sẻ màn hình. |
+| `room.screenFailed` | Không thể bắt đầu chia sẻ màn hình: không có luồng màn hình. |
+| `room.fullscreenFailed` | Không dùng được toàn màn hình ({error}). |
 | `room.lockRoom` | Khóa cuộc họp |
 | `room.unlockRoom` | Mở khóa cuộc họp |
 | `room.locked` | đã khóa |
 | `room.lockedAnnounce` | Cuộc họp đã khóa. Người mới không thể vào. |
 | `room.unlockedAnnounce` | Cuộc họp đã mở khóa. |
 | `room.muteMember` | Tắt micrô của {name} |
+| `room.releaseMember` | Cho {name} nói |
 | `room.removeMember` | Đưa {name} ra khỏi cuộc họp |
 | `room.removeTitle` | Đưa {name} ra khỏi cuộc họp? |
 | `room.removeBody` | Họ sẽ trở về màn hình chính và được biết rằng chủ trì đã đưa họ ra. |
@@ -155,7 +187,7 @@ Every user-visible string the shell can render, in Vietnamese: **156 keys**, the
 | `settings.camera.note` | Thiết bị thu hình ưu tiên. |
 | `settings.about` | Giới thiệu |
 
-## Other (45)
+## Other (52)
 
 | key | text |
 |---|---|
@@ -170,6 +202,9 @@ Every user-visible string the shell can render, in Vietnamese: **156 keys**, the
 | `welcome.passcodePlaceholder` | không bắt buộc |
 | `welcome.roomIdHint` | {min}–{max} ký tự. Mọi ký tự in được — chữ, số, ký hiệu — nhưng không có dấu cách hay ký tự vô hình. |
 | `welcome.random` | Mã ngẫu nhiên |
+| `welcome.generate` | Tạo mật khẩu |
+| `welcome.showPass` | Hiện |
+| `welcome.hidePass` | Ẩn |
 | `welcome.create.title` | Bắt đầu cuộc họp |
 | `welcome.create.note` | Bạn trở thành chủ trì. Mã do bạn chọn; mật khẩu là không bắt buộc. |
 | `welcome.create.button` | Tạo và chia sẻ |
@@ -179,6 +214,7 @@ Every user-visible string the shell can render, in Vietnamese: **156 keys**, the
 | `share.eyebrow` | Phòng đã sẵn sàng |
 | `share.title` | Chia sẻ cuộc họp |
 | `share.subtitle` | Gửi liên kết hoặc đưa mã QR. Mật khẩu (nếu có) nằm trong liên kết và không bao giờ tới máy chủ. |
+| `share.unreachable` | Trang này đang mở ở địa chỉ chỉ máy tính này truy cập được, nên liên kết mời sẽ không mở được trên thiết bị khác. Hãy dùng địa chỉ mạng LAN. |
 | `share.creds.title` | Thông tin phòng |
 | `share.roomId` | Mã cuộc họp |
 | `share.passcode` | Mật khẩu phòng |
@@ -188,10 +224,13 @@ Every user-visible string the shell can render, in Vietnamese: **156 keys**, the
 | `share.enter` | Vào cuộc họp |
 | `share.done` | Xong |
 | `share.copy` | Sao chép |
+| `share.showPass` | Hiện |
+| `share.hidePass` | Ẩn |
 | `share.copyDenied` | Không sao chép tự động được. Giá trị đang hiện trên màn hình — hãy chọn và sao chép. |
 | `share.qr.title` | Mã QR |
 | `share.qr.alt` | Mã QR chứa liên kết mời |
 | `share.qr.note` | Quét mã này sẽ mở cuộc họp với mã và mật khẩu đã điền sẵn. |
+| `share.qr.warn` | Ai nhìn thấy mã này đều có thể vào. Chỉ chia sẻ với người bạn tin tưởng. |
 | `share.qr.download` | Tải PNG |
 | `share.qr.print` | In |
 | `invite.title` | Mời mọi người |
@@ -209,6 +248,6 @@ Every user-visible string the shell can render, in Vietnamese: **156 keys**, the
 
 ## What is not in this table
 
-- Nothing. `en` and `vi` hold the same 156 keys, and every string the shell renders is one of them: the only other literals in `web/src` are internal (SVG path data in `icons.ts`, DOM selectors, CSS class names, thrown diagnostics).
+- Nothing. `en` and `vi` hold the same 195 keys, and every string the shell renders is one of them: the only other literals in `web/src` are internal (SVG path data in `icons.ts`, DOM selectors, CSS class names, thrown diagnostics).
 
 Regenerate with `python scripts/gen-vi-review.py`; `--check` exits non-zero if this file no longer matches the catalog.

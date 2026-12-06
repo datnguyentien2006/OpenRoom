@@ -28,9 +28,9 @@ and screen maps back to that evidence is in
 - **A real pre-join step** — preview, device choice, mute-before-entry; a window
   without a camera joins as a receiver instead of failing silently.
 - **Two languages** — English and Vietnamese, per browser.
-- **Controls that are honest** — chat, reactions, polls, whiteboard, host tools
-  and dial pad are visible, disabled, and labelled "not wired yet". Nothing is
-  faked.
+- **Controls that are honest** — reactions, polls, whiteboard, host tools
+  and dial pad are visible, disabled, and labelled "not wired yet"; in-meeting
+  chat and a raised hand are wired end to end. Nothing is faked.
 - **Meeting length** — unlimited meeting duration is configured; memory stability
   is verified for 4 hours at 20 participants (RSS fills to ≈406 MB in the first
   hour, +0.1 MB/h over the last two, `docs/perf/soak-2026-11-19.md`).
@@ -133,10 +133,10 @@ shell ADR-0013.
 ## Scope
 
 Phase 1 is a working two-participant (and beyond, within the plan cap) meeting:
-signalling, SFU, UI, gates. Not yet built: chat, reactions, polling, whiteboard,
-host moderation beyond layer forcing, screen sharing, recordings, phone, and the
-sharded media plane (ADR-0010). `legacy/` holds the Phase-0 signalling rebuild
-whose chat/phone/notes/clips domain models Phase 1 does not surface yet.
+signalling, SFU, UI, gates. Not yet built: reactions, polling, whiteboard,
+host moderation beyond layer forcing, recordings, phone, and the sharded media
+plane (ADR-0010). `legacy/` holds the Phase-0 signalling rebuild whose
+phone/notes/clips domain models Phase 1 does not surface yet.
 
 ## Licence
 

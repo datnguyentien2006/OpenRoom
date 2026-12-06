@@ -1921,3 +1921,159 @@ fn local_share_meeting() -> Meeting {
         render: Default::default(),
     }
 }
+
+#[test]
+fn the_collab_drawer_draws_beside_the_stage_and_stays_in_the_window() {
+    use zoom_proto::ws::{ChatLine, RosterEntry};
+
+    let entry = |id: &str, name: &str, role: &str, hand: bool, mic_muted: bool| RosterEntry {
+        participant_id: id.into(),
+        name: name.into(),
+        role: role.into(),
+        mic_muted,
+        camera_off: false,
+        host_muted: false,
+        hand_raised: hand,
+        speaking: false,
+    };
+
+    let mut app = app::test_model(Screen::Meeting);
+    app.meeting = Some(Meeting {
+        grid: Grid::new(30),
+        fps: 30,
+        name: "An".into(),
+        live: None,
+        mic: None,
+        camera: None,
+        stats: None,
+        aec: Default::default(),
+        render: Default::default(),
+    });
+    app.roster = vec![
+        entry("me", "An", "host", false, false),
+        entry("bob", "Bob", "guest", true, true),
+    ];
+    app.chat = vec![ChatLine {
+        msg_id: "1".into(),
+        sender_id: "bob".into(),
+        sender_name: "Bob".into(),
+        sent_at_ms: 0,
+        text: "xin chao".into(),
+    }];
+    app.panel = Some(crate::screens::PanelTab::People);
+
+    // Participants: the panel draws beside the meeting column, inside the window.
+    let mut ui = iced_test::Simulator::with_size(
+        iced_test::core::Settings::default(),
+        (980.0_f32, 640.0_f32),
+        app::view(&app),
+    );
+    let panel = ui
+        .find(crate::screens::meeting::panel_id())
+        .expect("the drawer is not on screen")
+        .bounds();
+    let dock = ui
+        .find(crate::screens::meeting::dock_id())
+        .expect("the dock is not on screen")
+        .bounds();
+    assert!(
+        panel.x >= 0.0
+            && panel.y >= 0.0
+            && panel.x + panel.width <= 980.5
+            && panel.y + panel.height <= 640.5,
+        "the drawer is outside the 980x640 window: {panel:?}"
+    );
+    assert!(
+        panel.x >= dock.x + dock.width - 0.5,
+        "the drawer overlaps the meeting column instead of sitting beside it: panel {panel:?} dock {dock:?}"
+    );
+    assert!(
+        ui.find(crate::screens::meeting::panel_tab_id("people"))
+            .is_ok(),
+        "the Participants tab did not draw"
+    );
+    assert!(
+        ui.find(crate::screens::meeting::panel_tab_id("chat"))
+            .is_ok(),
+        "the Chat tab did not draw"
+    );
+    assert!(
+        ui.find("Bob").is_ok(),
+        "the roster did not name the participant"
+    );
+    // The simulator holds an immutable borrow of `app`; release it before
+    // switching the tab and building the second view.
+    drop(ui);
+
+    // Chat: the transcript and the composer both draw.
+    app.panel = Some(crate::screens::PanelTab::Chat);
+    let mut ui = iced_test::Simulator::with_size(
+        iced_test::core::Settings::default(),
+        (980.0_f32, 640.0_f32),
+        app::view(&app),
+    );
+    assert!(
+        ui.find(crate::screens::meeting::chat_input_id()).is_ok(),
+        "the chat composer did not draw"
+    );
+    assert!(
+        ui.find("xin chao").is_ok(),
+        "the chat transcript did not draw its line"
+    );
+}
+
+#[test]
+fn the_raise_hand_control_is_drawn_and_toggles_its_label() {
+    let mut app = app::test_model(Screen::Meeting);
+    app.meeting = Some(presenting_meeting());
+
+    // Hand down: the control offers to raise, and pressing it emits the toggle.
+    let mut ui = iced_test::Simulator::with_size(
+        iced_test::core::Settings::default(),
+        (980.0_f32, 640.0_f32),
+        app::view(&app),
+    );
+    let dock = ui
+        .find(crate::screens::meeting::dock_id())
+        .expect("the dock is not on screen")
+        .bounds();
+    let hand = ui
+        .find(crate::screens::meeting::dock_control_id("hand"))
+        .expect("a live meeting drew no Raise hand control")
+        .bounds();
+    assert!(
+        hand.width > 1.0 && hand.height > 1.0,
+        "the hand control has no on-screen box: {hand:?}"
+    );
+    assert!(
+        hand.is_within(&dock),
+        "the hand control is outside the dock: {hand:?}"
+    );
+    assert!(
+        ui.find(i18n::t(Lang::Vi, K::RoomRaiseHand)).is_ok(),
+        "the control did not offer to raise a hand"
+    );
+    ui.click(crate::screens::meeting::dock_control_id("hand"))
+        .expect("the Raise hand control was not clickable");
+    let messages: Vec<app::Message> = ui.into_messages().collect();
+    assert!(
+        matches!(messages.as_slice(), [app::Message::ToggleHand]),
+        "the hand control must emit ToggleHand: {messages:?}"
+    );
+
+    // Hand up: the label flips to the action that puts it down.
+    app.hand_raised = true;
+    let mut ui = iced_test::Simulator::with_size(
+        iced_test::core::Settings::default(),
+        (980.0_f32, 640.0_f32),
+        app::view(&app),
+    );
+    assert!(
+        ui.find(i18n::t(Lang::Vi, K::RoomLowerHand)).is_ok(),
+        "a raised hand did not offer to lower it"
+    );
+    assert!(
+        ui.find(i18n::t(Lang::Vi, K::RoomRaiseHand)).is_err(),
+        "a raised hand still offered to raise"
+    );
+}

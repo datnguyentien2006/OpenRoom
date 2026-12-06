@@ -545,8 +545,10 @@ async fn moderation_is_enforced_over_http_and_fans_out() {
     let guest = join_room(base, "mods", "guestuser", "", None).await;
     let mut guest_ws = connect_ws(&ws_url, &guest.token).await.unwrap();
     assert_eq!(next_json(&mut guest_ws).await["you"]["role"], "guest");
-    // The host learns about the guest.
-    assert_eq!(next_json(&mut host_ws).await["type"], "peer_joined");
+    // The host learns about the guest. The join handshake is Joined then
+    // ChatHistory, so drain to the frame this step is about rather than
+    // assuming it is the very next one.
+    next_of_type(&mut host_ws, "peer_joined").await;
 
     // A guest may not lock the room, and the refusal names the rule.
     let denied = client()
@@ -1267,6 +1269,166 @@ async fn a_strict_room_and_the_host_release_route_let_the_guest_speak_again() {
         .await
         .unwrap();
     assert_eq!(refused.status(), 403);
+
+    server.shutdown.send(()).unwrap();
+}
+
+#[tokio::test]
+async fn hand_speaking_and_chat_travel_over_the_socket() {
+    // W2-L4's server side, end to end: a raised hand, the active-speaker
+    // signal and a chat line are each the room's own decision (the seat is the
+    // author, never the frame), fanned out to everyone, and a late joiner is
+    // handed the history it missed.
+    let server = spawn_server().await;
+    let base = &server.base;
+    let host = create_room(&server, "lounge", "hostuser", "", None).await;
+    let ws_url = format!("{}/api/rooms/lounge/ws", base.replace("http", "ws"));
+
+    let mut host_ws = connect_ws(&ws_url, &host.token).await.unwrap();
+    let joined = next_json(&mut host_ws).await;
+    assert_eq!(joined["type"], "joined");
+    // The presence flags ride the roster, down and silent by default.
+    assert_eq!(joined["you"]["hand_raised"], false);
+    assert_eq!(joined["you"]["speaking"], false);
+    // A joiner is always handed the room's chat, even when it is empty, so a
+    // client knows it holds the whole of the history.
+    let history = next_json(&mut host_ws).await;
+    assert_eq!(history["type"], "chat_history");
+    assert_eq!(history["lines"].as_array().unwrap().len(), 0);
+
+    let guest = join_room(base, "lounge", "guestuser", "", None).await;
+    let mut guest_ws = connect_ws(&ws_url, &guest.token).await.unwrap();
+    assert_eq!(next_json(&mut guest_ws).await["you"]["role"], "guest");
+    let _ = next_json(&mut guest_ws).await; // chat_history (empty)
+    next_of_type(&mut host_ws, "peer_joined").await;
+
+    // Raise the hand: the room decides it is news and fans it out to everyone,
+    // the raiser included, so every window shows the same room.
+    guest_ws
+        .send(Message::text(
+            json!({ "type": "set_hand", "raised": true }).to_string(),
+        ))
+        .await
+        .unwrap();
+    let frame = next_of_type(&mut guest_ws, "hand_raised").await;
+    assert_eq!(frame["participant_id"], guest.participant_id);
+    assert_eq!(frame["raised"], true);
+    let frame = next_of_type(&mut host_ws, "hand_raised").await;
+    assert_eq!(frame["participant_id"], guest.participant_id);
+
+    // Repeating the same value is not news, so nothing is fanned out: the next
+    // frame back from the raiser is the pong, not a second hand_raised.
+    guest_ws
+        .send(Message::text(
+            json!({ "type": "set_hand", "raised": true }).to_string(),
+        ))
+        .await
+        .unwrap();
+    guest_ws
+        .send(Message::text(json!({ "type": "ping" }).to_string()))
+        .await
+        .unwrap();
+    assert_eq!(next_json(&mut guest_ws).await["type"], "pong");
+
+    // The active-speaker signal, on the same shape.
+    guest_ws
+        .send(Message::text(
+            json!({ "type": "speaking", "speaking": true }).to_string(),
+        ))
+        .await
+        .unwrap();
+    let frame = next_of_type(&mut guest_ws, "speaking").await;
+    assert_eq!(frame["participant_id"], guest.participant_id);
+    assert_eq!(frame["speaking"], true);
+    let frame = next_of_type(&mut host_ws, "speaking").await;
+    assert_eq!(frame["participant_id"], guest.participant_id);
+
+    // Chat: the server trims, assigns the id, the author (from the seat, never
+    // the frame) and the timestamp, and fans the line out.
+    guest_ws
+        .send(Message::text(
+            json!({ "type": "chat_send", "text": "  hello room  " }).to_string(),
+        ))
+        .await
+        .unwrap();
+    let frame = next_of_type(&mut guest_ws, "chat").await;
+    assert_eq!(frame["line"]["sender_id"], guest.participant_id);
+    assert_eq!(frame["line"]["sender_name"], "guestuser");
+    assert_eq!(frame["line"]["text"], "hello room", "the body is trimmed");
+    assert_eq!(frame["line"]["msg_id"], "m1");
+    assert!(frame["line"]["sent_at_ms"].as_u64().unwrap() > 0);
+    let frame = next_of_type(&mut host_ws, "chat").await;
+    assert_eq!(frame["line"]["sender_id"], guest.participant_id);
+    assert_eq!(frame["line"]["msg_id"], "m1");
+
+    // An all-whitespace body is refused and nothing is stored.
+    guest_ws
+        .send(Message::text(
+            json!({ "type": "chat_send", "text": "   " }).to_string(),
+        ))
+        .await
+        .unwrap();
+    let err = next_of_type(&mut guest_ws, "error").await;
+    assert_eq!(err["code"], "empty_message");
+
+    // A late joiner is handed the history it missed.
+    let late = join_room(base, "lounge", "latecomer", "", None).await;
+    let mut late_ws = connect_ws(&ws_url, &late.token).await.unwrap();
+    let _ = next_json(&mut late_ws).await; // joined
+    let history = next_of_type(&mut late_ws, "chat_history").await;
+    let lines = history["lines"].as_array().unwrap();
+    assert_eq!(lines.len(), 1);
+    assert_eq!(lines[0]["msg_id"], "m1");
+    assert_eq!(lines[0]["text"], "hello room");
+
+    // A host mute clears the speaking flag: a muted mic is never the active
+    // speaker, whatever the client last reported.
+    let muted = client()
+        .post(format!("{base}/api/rooms/lounge/mute"))
+        .header("authorization", host.auth())
+        .json(&json!({ "participant_id": guest.participant_id }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(muted.status(), 200);
+    let _ = next_of_type(&mut guest_ws, "media_state").await;
+    let _ = next_of_type(&mut host_ws, "media_state").await;
+
+    // The room's roster now shows the guest silent with its hand still up.
+    let roster: serde_json::Value = client()
+        .get(format!("{base}/api/rooms/lounge/roster"))
+        .header("authorization", host.auth())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let g = roster["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["participant_id"] == guest.participant_id)
+        .unwrap();
+    assert_eq!(g["speaking"], false, "a muted mic is never speaking");
+    assert_eq!(
+        g["hand_raised"], true,
+        "the hand is not the mute's business"
+    );
+
+    // A muted mic cannot talk its way back to speaking: the room refuses the
+    // claim, so the next frame back is the pong, not a speaking event.
+    guest_ws
+        .send(Message::text(
+            json!({ "type": "speaking", "speaking": true }).to_string(),
+        ))
+        .await
+        .unwrap();
+    guest_ws
+        .send(Message::text(json!({ "type": "ping" }).to_string()))
+        .await
+        .unwrap();
+    assert_eq!(next_json(&mut guest_ws).await["type"], "pong");
 
     server.shutdown.send(()).unwrap();
 }

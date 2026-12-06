@@ -165,6 +165,8 @@ mod tests {
                 mic_muted: false,
                 camera_off: true,
                 host_muted: false,
+                hand_raised: false,
+                speaking: false,
             },
             roster: vec![],
             mute_mode: "strict".into(),

@@ -167,8 +167,9 @@ leave confirm; the state matrix in §4.
 **Deliberately different:** the visuals, palette, iconography and copy (ours,
 per ADR-0013/0014); the launcher/plugin indirection (collapsed to sign-in);
 the phone/SIP and clips subsystems (out of scope); multi-account and
-enterprise administration; and — because the backend does not have them yet —
-chat, raise hand, reactions, host controls, screen share and whiteboard ship as
-**disabled shells labelled "not wired yet"**, not as faked behaviour. The
+enterprise administration; and — for the features the backend does not have yet —
+reactions, polls, host controls and whiteboard ship as **disabled shells labelled
+"not wired yet"**, not as faked behaviour, while in-meeting chat, raise hand, the
+participants panel and screen share are wired end to end. The
 rebuild also uses a single web shell where the app is native, so some native-only
 affordances (background effects, PiP window) are not modelled this pass.

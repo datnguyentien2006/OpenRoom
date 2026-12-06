@@ -41,7 +41,9 @@ use crate::lobby;
 use crate::media;
 use crate::net;
 use crate::probe::{Probe, Screen as ProbeScreen};
-use crate::screens::{Live, Meeting, Prejoin, Screen, Share, meeting, prejoin, share, welcome};
+use crate::screens::{
+    Live, Meeting, PanelTab, Prejoin, Screen, Share, meeting, prejoin, share, welcome,
+};
 use crate::theme;
 use crate::timer::Delay;
 use crate::{link, theme::Tokens};
@@ -217,6 +219,36 @@ pub struct App {
     /// The microphone's effective `sending` state when push-to-talk began, put
     /// back when it ends. `None` while push-to-talk is idle.
     ptt_restore: Option<bool>,
+    /// The room's live roster (participants, with hand and speaking flags), from
+    /// the media thread's `Event::Room`. Empty until the first snapshot, and
+    /// cleared when the meeting ends.
+    pub roster: Vec<zoom_proto::ws::RosterEntry>,
+    /// The room's recent chat, oldest first, from the media thread's
+    /// `Event::Room`. Bounded by the server's own ring; cleared on leave.
+    pub chat: Vec<zoom_proto::ws::ChatLine>,
+    /// This client's own hand. Optimistic on the dock control; the room's
+    /// `hand_raised` frame (through `Event::Room`) is the truth that follows.
+    pub hand_raised: bool,
+    /// The last hand value the *server* stated for this client. A `Room` event
+    /// arrives for a chat line or a peer's speech too, carrying the last hand
+    /// value rather than a fresh one; comparing against this means such a
+    /// snapshot cannot flip an optimistic press back down before its echo
+    /// catches up, while a real statement (a join, or a host lowering the hand)
+    /// still applies.
+    server_hand: bool,
+    /// Which face of the in-meeting side drawer is showing, or `None` when it is
+    /// closed. One panel at a time, so it is an `Option<PanelTab>` rather than two
+    /// flags that could both be set.
+    pub panel: Option<PanelTab>,
+    /// Chat lines that arrived from others while the Chat tab was closed. Cleared
+    /// when Chat opens, and on leave; it is what the dock's Chat control badges.
+    pub chat_unread: usize,
+    /// The chat composer's text, owned here so the input survives a redraw.
+    pub chat_input: String,
+    /// The id of the last chat line folded into `chat`, so the next snapshot can
+    /// tell which lines are new without the vector's length (which the ring
+    /// buffer can shrink) deciding it.
+    chat_seen: Option<String>,
 }
 
 impl App {
@@ -282,6 +314,14 @@ impl App {
             mic_level: 0.0,
             ptt_active: false,
             ptt_restore: None,
+            roster: Vec::new(),
+            chat: Vec::new(),
+            hand_raised: false,
+            server_hand: false,
+            panel: None,
+            chat_unread: 0,
+            chat_input: String::new(),
+            chat_seen: None,
         };
 
         app.probe = Probe::from_env(process_start, Instant::now());
@@ -292,6 +332,16 @@ impl App {
             handle.send(net::Command::Mode);
         }
         app
+    }
+
+    /// This client's own participant id, from the seat the join left behind.
+    /// `None` on a synthetic grid with no seat (a budget probe), where no roster
+    /// row is this client's own.
+    pub fn me(&self) -> Option<&str> {
+        match &self.phase {
+            JoinPhase::Seated(seated) => Some(seated.participant_id.as_str()),
+            _ => None,
+        }
     }
 
     /// The deployment's room-ID rules, or the defaults until it has answered.
@@ -385,6 +435,10 @@ impl App {
     /// handles are closed, bounded, before the media thread opens them, which is
     /// the one stop-before-start order in the build ([lobby::handoff]).
     fn enter_meeting(&mut self, name: &str, cam_on: bool, mic_on: bool) {
+        // The previous room's presence is over; the new one starts with an empty
+        // drawer, no hand up, and no unread.
+        clear_presence(self);
+        self.panel = None;
         let preview = self.lobby.take();
         let live = lobby::handoff(
             preview
@@ -494,6 +548,9 @@ impl App {
         self.ptt_active = false;
         self.ptt_restore = None;
         self.mic_level = 0.0;
+        // The room's presence belonged to the meeting just left.
+        clear_presence(self);
+        self.panel = None;
         // A Stage that took the window fullscreen must give it back, and the
         // window's capture exclusion goes with the share that set it.
         let capture = sync_capture_exclusion(self);
@@ -644,6 +701,19 @@ pub enum Message {
     /// Stage shows a static card instead of a live preview that would mirror
     /// the captured display into itself.
     CaptureExcluded(bool),
+    /// Open the in-meeting side drawer on a tab, or close it when that tab is
+    /// already showing (the dock toggle's own two-state press). Opening Chat
+    /// clears its unread count.
+    TogglePanel(PanelTab),
+    /// Close the side drawer.
+    ClosePanel,
+    /// The dock's raise/lower hand control. Optimistic: the flag flips here and
+    /// the room's `hand_raised` frame is the truth that follows.
+    ToggleHand,
+    /// The chat composer's text changed.
+    ChatInput(String),
+    /// Send the composer's text to the room, trimming first; empty is ignored.
+    ChatSubmit,
     /// The window asked to close. Handled here (rather than by iced's default
     /// immediate exit) so leaving — and the bounded camera shutdown on the way
     /// out — runs first; see `main.rs` and F8.
@@ -830,6 +900,21 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
         Message::ToggleMic => toggle_mic(app),
         Message::ToggleCam => toggle_cam(app),
         Message::RetryCam => retry_cam(app),
+        Message::TogglePanel(tab) => {
+            app.panel = if app.panel == Some(tab) {
+                None
+            } else {
+                Some(tab)
+            };
+            // Opening Chat is reading the messages: the unread count is spent.
+            if app.panel == Some(PanelTab::Chat) {
+                app.chat_unread = 0;
+            }
+        }
+        Message::ClosePanel => app.panel = None,
+        Message::ToggleHand => toggle_hand(app),
+        Message::ChatInput(value) => app.chat_input = value,
+        Message::ChatSubmit => submit_chat(app),
         Message::ToggleShare => toggle_share(app),
         Message::StartShare(target) => {
             // A chosen row only takes effect while the picker is open and the
@@ -1085,6 +1170,45 @@ fn retry_cam(app: &mut App) {
         return;
     }
     live.handle.send(media::Command::SetCamEnabled(true));
+}
+
+/// Raise or lower this participant's hand. Optimistic on the model — the dock
+/// control flips at once — and the room's `hand_raised` fan-out is the truth
+/// that follows through `Event::Room`. A meeting with no live thread has no
+/// socket to tell, so the press is a no-op there.
+fn toggle_hand(app: &mut App) {
+    let Some(meeting) = &app.meeting else { return };
+    let Some(live) = &meeting.live else { return };
+    let raised = !app.hand_raised;
+    live.handle.send(media::Command::SetHand(raised));
+    app.hand_raised = raised;
+}
+
+/// Send the chat composer's text to the room, trimming first. Empty or
+/// whitespace-only is a no-op: the server rejects it anyway, and a wasted
+/// round-trip would only bounce an error back. The composer clears on send; the
+/// transcript shows the server's own `chat` line when it fans back.
+fn submit_chat(app: &mut App) {
+    let text = app.chat_input.trim().to_string();
+    if text.is_empty() {
+        return;
+    }
+    let Some(meeting) = &app.meeting else { return };
+    let Some(live) = &meeting.live else { return };
+    live.handle.send(media::Command::SendChat(text));
+    app.chat_input.clear();
+}
+
+/// Forget the room's presence: the meeting it belonged to is over. The panel and
+/// its unread badge go with it, and the next meeting starts on a clean roster.
+fn clear_presence(app: &mut App) {
+    app.roster.clear();
+    app.chat.clear();
+    app.hand_raised = false;
+    app.server_hand = false;
+    app.chat_unread = 0;
+    app.chat_input.clear();
+    app.chat_seen = None;
 }
 
 /// The screen-share control: stop a live share at once, or - when idle -
@@ -1384,6 +1508,39 @@ fn on_media(app: &mut App, event: media::Event) -> Task<Message> {
                 restore = restore_windowed(app);
             }
         }
+        media::Event::Room(room) => {
+            // Lines that arrived from others while Chat was closed are unread.
+            // The anchor is the last line already folded in, not the vector
+            // length: the ring buffer can drop the head, which would make a
+            // length delta lie. A first snapshot (the join's history) is not
+            // unread, so a `None` anchor counts nothing.
+            let fresh: &[zoom_proto::ws::ChatLine] = match &app.chat_seen {
+                Some(id) => match room.chat.iter().position(|line| &line.msg_id == id) {
+                    Some(pos) => &room.chat[pos + 1..],
+                    // The anchor aged out of the ring: count nothing rather
+                    // than billing the whole tail as new.
+                    None => &[],
+                },
+                None => &[],
+            };
+            if app.panel != Some(PanelTab::Chat) {
+                let unread = fresh
+                    .iter()
+                    .filter(|line| line.sender_id != room.me)
+                    .count();
+                app.chat_unread = app.chat_unread.saturating_add(unread);
+            }
+            app.chat_seen = room.chat.last().map(|line| line.msg_id.clone());
+            app.roster = room.roster;
+            app.chat = room.chat;
+            // Apply the server's hand only when it *changed*: a snapshot that
+            // carried no fresh statement (a chat line, a peer's speech) must not
+            // flip an optimistic press back down before its echo arrives.
+            if room.my_hand != app.server_hand {
+                app.server_hand = room.my_hand;
+                app.hand_raised = room.my_hand;
+            }
+        }
         media::Event::Failed(message) => {
             if let Some(meeting) = &mut app.meeting {
                 meeting.live = None;
@@ -1402,6 +1559,10 @@ fn on_media(app: &mut App, event: media::Event) -> Task<Message> {
             // not linger over a dead meeting whose controls no longer read.
             app.devices_open = false;
             app.device_notice = None;
+            // The room's presence died with the thread; the drawer would show a
+            // stale roster over a meeting that is over.
+            clear_presence(app);
+            app.panel = None;
             app.notice = Some(Notice {
                 heading: i18n::t(app.lang, K::ErrMedia).to_string(),
                 detail: Some(message),
@@ -1420,6 +1581,9 @@ fn on_media(app: &mut App, event: media::Event) -> Task<Message> {
                 // The modal lived on that meeting; close it with the thread.
                 app.devices_open = false;
                 app.device_notice = None;
+                // The room's presence is over with the session.
+                clear_presence(app);
+                app.panel = None;
                 app.notice = Some(Notice {
                     heading: i18n::t(app.lang, K::ErrMedia).to_string(),
                     detail: Some(i18n::t(app.lang, K::ErrMediaEnded).to_string()),
@@ -1508,6 +1672,13 @@ fn on_ptt_press(app: &mut App) -> Task<Message> {
     if app.devices_open {
         return Task::none();
     }
+    // The chat composer is a text field on the chat face: Space there is a
+    // space, and must not unmute the microphone. (A focused field also consumes
+    // the key before the subscription sees it; this guard states the intent and
+    // holds however the key arrives.)
+    if app.panel == Some(PanelTab::Chat) {
+        return Task::none();
+    }
     let Some(meeting) = &app.meeting else {
         return Task::none();
     };
@@ -1560,6 +1731,12 @@ fn on_escape(app: &mut App) -> Task<Message> {
     if app.devices_open {
         app.devices_open = false;
         return Task::none();
+    }
+    // An open drawer takes Esc next, above the screen's own back step: the
+    // chat composer owns Space (see `on_ptt_press`), so Esc is the drawer's
+    // way out from the keyboard rather than a way to leave the call.
+    if app.panel.is_some() {
+        return update(app, Message::ClosePanel);
     }
     match app.screen {
         // The welcome screen is the root: there is nowhere to go back to.
@@ -1845,6 +2022,14 @@ pub(crate) fn test_model(screen: Screen) -> App {
         mic_level: 0.0,
         ptt_active: false,
         ptt_restore: None,
+        roster: Vec::new(),
+        chat: Vec::new(),
+        hand_raised: false,
+        server_hand: false,
+        panel: None,
+        chat_unread: 0,
+        chat_input: String::new(),
+        chat_seen: None,
     }
 }
 
@@ -1891,6 +2076,14 @@ mod tests {
             mic_level: 0.0,
             ptt_active: false,
             ptt_restore: None,
+            roster: Vec::new(),
+            chat: Vec::new(),
+            hand_raised: false,
+            server_hand: false,
+            panel: None,
+            chat_unread: 0,
+            chat_input: String::new(),
+            chat_seen: None,
         }
     }
 
@@ -2329,6 +2522,44 @@ mod tests {
     }
 
     #[test]
+    fn push_to_talk_is_refused_while_the_chat_composer_is_up() {
+        // The chat face owns the keyboard: Space must reach the composer as a
+        // space, not unmute the microphone. Closing the face gives Space back.
+        // Negative proof: remove the `PanelTab::Chat` guard in `on_ptt_press` and
+        // the first assertion below fails (the press talks).
+        use crate::media::MicReply;
+        let mut app = app_for_tests();
+        let mut meeting = meeting_for_tests();
+        meeting.live = Some(live_for_tests());
+        meeting.mic = Some(MicReply {
+            sending: false,
+            control_enabled: true,
+        });
+        app.meeting = Some(meeting);
+
+        // Chat open: Space is typing, not talking.
+        app.panel = Some(PanelTab::Chat);
+        let _ = on_ptt_press(&mut app);
+        assert!(
+            !app.ptt_active,
+            "Space talked while the chat composer was up"
+        );
+        assert!(
+            live_commands(&app).is_empty(),
+            "a refused push-to-talk sent a command"
+        );
+
+        // The face closed: Space talks again, exactly as it did before.
+        app.panel = None;
+        let _ = on_ptt_press(&mut app);
+        assert!(app.ptt_active, "Space stopped talking after chat closed");
+        assert!(
+            sent_mic(&app, false),
+            "the mic did not open after chat closed"
+        );
+    }
+
+    #[test]
     fn the_push_to_talk_key_is_the_space_bar() {
         assert!(is_space(&Key::Named(Named::Space)));
         assert!(is_space(&Key::Character(" ".into())));
@@ -2664,6 +2895,23 @@ mod tests {
         assert!(!app.devices_open, "Esc did not close the device modal");
         assert_eq!(app.screen, Screen::Meeting, "Esc left the meeting instead");
         assert!(app.window_fullscreen, "Esc gave up the fullscreen Stage");
+    }
+
+    #[test]
+    fn escape_closes_the_drawer_before_it_leaves_the_meeting() {
+        // The drawer is the nearest thing Esc can dismiss, above the screen's
+        // own back step: the meeting stays up and the panel closes. The device
+        // modal still outranks it.
+        let mut app = app_for_tests();
+        app.screen = Screen::Meeting;
+        let mut meeting = meeting_for_tests();
+        meeting.live = Some(live_for_tests());
+        app.meeting = Some(meeting);
+        app.panel = Some(PanelTab::Chat);
+
+        let _ = on_escape(&mut app);
+        assert!(app.panel.is_none(), "Esc left the drawer open");
+        assert_eq!(app.screen, Screen::Meeting, "Esc left the meeting too");
     }
 
     #[test]
@@ -3256,5 +3504,201 @@ mod tests {
             let fragment = arg.split_once('#').map(|(_, f)| f).unwrap_or(arg);
             assert_eq!(link::parse_fragment(fragment).map(|(room, _)| room), want);
         }
+    }
+
+    /// One roster row, for the presence tests. `hand_raised`/`speaking` default
+    /// to false; the room's flags are set per test.
+    fn roster_entry(id: &str, name: &str, role: &str) -> zoom_proto::ws::RosterEntry {
+        zoom_proto::ws::RosterEntry {
+            participant_id: id.into(),
+            name: name.into(),
+            role: role.into(),
+            mic_muted: false,
+            camera_off: false,
+            host_muted: false,
+            hand_raised: false,
+            speaking: false,
+        }
+    }
+
+    fn chat_line(id: &str, sender: &str, text: &str) -> zoom_proto::ws::ChatLine {
+        zoom_proto::ws::ChatLine {
+            msg_id: id.into(),
+            sender_id: sender.into(),
+            sender_name: sender.into(),
+            sent_at_ms: 0,
+            text: text.into(),
+        }
+    }
+
+    /// A meeting whose media thread exists (an unreachable base), so the collab
+    /// commands have a handle to reach and the dock's hand control is drawn.
+    fn seated_meeting_for_tests() -> Meeting {
+        let mut meeting = meeting_for_tests();
+        meeting.live = Some(live_for_tests());
+        meeting
+    }
+
+    #[test]
+    fn chat_lines_land_and_count_as_unread_until_chat_opens() {
+        let mut app = app_for_tests();
+        app.screen = Screen::Meeting;
+        app.meeting = Some(meeting_for_tests());
+
+        // The join's own history arrives with the panel closed: reading it is not
+        // news, so it is not unread.
+        let room = |chat: Vec<zoom_proto::ws::ChatLine>, my_hand: bool| media::RoomState {
+            me: "me".into(),
+            roster: vec![
+                roster_entry("me", "An", "host"),
+                roster_entry("bob", "Bob", "guest"),
+            ],
+            chat,
+            my_hand,
+        };
+        let _ = update(
+            &mut app,
+            Message::Media(media::Event::Room(room(
+                vec![chat_line("1", "bob", "hi"), chat_line("2", "me", "hello")],
+                false,
+            ))),
+        );
+        assert_eq!(app.roster.len(), 2, "the roster did not land");
+        assert_eq!(app.chat.len(), 2, "the history did not land");
+        assert_eq!(app.chat_unread, 0, "the join's own history read as unread");
+
+        // A peer's line while Chat is closed is unread; this client's own is not.
+        let _ = update(
+            &mut app,
+            Message::Media(media::Event::Room(room(
+                vec![
+                    chat_line("1", "bob", "hi"),
+                    chat_line("2", "me", "hello"),
+                    chat_line("3", "bob", "are you there?"),
+                    chat_line("4", "me", "yes"),
+                ],
+                true,
+            ))),
+        );
+        assert_eq!(app.chat_unread, 1, "only the peer's line is unread");
+        assert!(app.hand_raised, "the server's own hand did not land");
+
+        // Opening Chat spends the count and shows the transcript.
+        let _ = update(&mut app, Message::TogglePanel(PanelTab::Chat));
+        assert_eq!(app.panel, Some(PanelTab::Chat));
+        assert_eq!(app.chat_unread, 0, "opening Chat left a badge");
+        assert_eq!(app.chat.len(), 4);
+
+        // A line arriving while Chat is open is already read.
+        let _ = update(
+            &mut app,
+            Message::Media(media::Event::Room(room(
+                vec![
+                    chat_line("1", "bob", "hi"),
+                    chat_line("2", "me", "hello"),
+                    chat_line("3", "bob", "are you there?"),
+                    chat_line("4", "me", "yes"),
+                    chat_line("5", "bob", "ok"),
+                ],
+                true,
+            ))),
+        );
+        assert_eq!(app.chat_unread, 0, "an open Chat badged a new line");
+
+        // Closing Chat and a new peer line badges again.
+        let _ = update(&mut app, Message::TogglePanel(PanelTab::Chat));
+        assert_eq!(app.panel, None);
+        let _ = update(
+            &mut app,
+            Message::Media(media::Event::Room(room(
+                vec![
+                    chat_line("5", "bob", "ok"),
+                    chat_line("6", "bob", "one more"),
+                ],
+                true,
+            ))),
+        );
+        assert_eq!(app.chat_unread, 1, "a closed Chat did not badge a new line");
+    }
+
+    #[test]
+    fn the_hand_toggle_is_optimistic_and_reaches_the_room() {
+        let mut app = app_for_tests();
+        app.screen = Screen::Meeting;
+        app.meeting = Some(seated_meeting_for_tests());
+
+        let _ = update(&mut app, Message::ToggleHand);
+        assert!(app.hand_raised, "the hand did not go up on the press");
+        assert!(
+            live_commands(&app)
+                .iter()
+                .any(|c| matches!(c, crate::media::Command::SetHand(true))),
+            "the raise did not reach the room socket: {:?}",
+            live_commands(&app)
+        );
+
+        let _ = update(&mut app, Message::ToggleHand);
+        assert!(!app.hand_raised, "the hand did not come down");
+        assert!(
+            live_commands(&app)
+                .iter()
+                .any(|c| matches!(c, crate::media::Command::SetHand(false))),
+            "the lower did not reach the room socket"
+        );
+    }
+
+    #[test]
+    fn sending_chat_trims_and_clears_the_composer() {
+        let mut app = app_for_tests();
+        app.screen = Screen::Meeting;
+        app.meeting = Some(seated_meeting_for_tests());
+
+        // Whitespace-only is a no-op: the server rejects it anyway.
+        app.chat_input = "   ".into();
+        let _ = update(&mut app, Message::ChatSubmit);
+        assert!(
+            !live_commands(&app)
+                .iter()
+                .any(|c| matches!(c, crate::media::Command::SendChat(_))),
+            "a blank body reached the room"
+        );
+        assert_eq!(app.chat_input, "   ", "a blank body cleared the composer");
+
+        // A real body is sent trimmed and the composer clears.
+        app.chat_input = "  hello  ".into();
+        let _ = update(&mut app, Message::ChatSubmit);
+        assert!(app.chat_input.is_empty(), "the composer did not clear");
+        assert!(
+            live_commands(&app)
+                .iter()
+                .any(|c| matches!(c, crate::media::Command::SendChat(t) if t == "hello")),
+            "the trimmed body did not reach the room: {:?}",
+            live_commands(&app)
+        );
+    }
+
+    #[test]
+    fn leaving_a_meeting_forgets_the_room_presence() {
+        let mut app = app_for_tests();
+        app.screen = Screen::Meeting;
+        app.meeting = Some(seated_meeting_for_tests());
+        app.roster = vec![roster_entry("bob", "Bob", "guest")];
+        app.chat = vec![chat_line("1", "bob", "hi")];
+        app.hand_raised = true;
+        app.panel = Some(PanelTab::People);
+        app.chat_unread = 3;
+        app.chat_input = "a draft".into();
+
+        let _ = app.leave_meeting();
+
+        assert!(app.roster.is_empty(), "the roster outlived the meeting");
+        assert!(app.chat.is_empty(), "the transcript outlived the meeting");
+        assert!(!app.hand_raised, "the hand stayed up after leaving");
+        assert!(app.panel.is_none(), "the drawer outlived the meeting");
+        assert_eq!(app.chat_unread, 0, "the unread badge outlived the meeting");
+        assert!(
+            app.chat_input.is_empty(),
+            "the composer outlived the meeting"
+        );
     }
 }

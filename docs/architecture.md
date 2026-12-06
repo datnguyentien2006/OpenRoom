@@ -149,10 +149,10 @@ components) is a permissions model, and the product form of it is a plan: a
 participant cap, a live-room cap, an optional duration cap. Enforcement is in the
 app layer, so every entry point inherits it.
 
-**Phone, chat, notes, clips.** These were modelled in the Phase-0 workspace
-(`legacy/`) with full state machines. Phase 1 does not ship them: chat and host
-tools are visible in the UI as disabled, labelled "not wired yet" controls rather
-than as fake behaviour (section 7).
+**Phone, notes, clips.** These were modelled in the Phase-0 workspace (`legacy/`)
+with full state machines; Phase 1 does not ship them. Host tools are visible in
+the UI as a disabled, labelled "not wired yet" control rather than as fake
+behaviour (section 7); in-meeting chat and a raised hand are wired end to end.
 
 ## 6. The UI shell
 
@@ -192,9 +192,12 @@ yet honour are present, disabled, and labelled "not wired yet".
 
 These are scope decisions, not omissions by accident:
 
-- **Chat, reactions, polls, whiteboard, host controls, dial pad: not wired yet.**
-  The layout models where they go; the buttons are disabled and labelled. Nothing
-  is faked.
+- **Reactions, polls, whiteboard, host controls, dial pad: not wired yet.** The
+  layout models where they go; the buttons are disabled and labelled. Nothing is
+  faked. In-meeting **chat** and **raise hand** are wired end to end — a
+  `chat_send`/`chat`/`chat_history` and `set_hand`/`hand_raised` fan-out over the
+  room socket — with the participants panel showing the live roster (mic, camera,
+  hand, speaking) and an active-speaker ring on the tiles.
 - **Screen sharing: built end to end in the web client, and built in the
   desktop** — watching a share is verified live (SH11), and the desktop's
   *start* path has been run live end to end through a real server with the

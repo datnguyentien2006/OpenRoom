@@ -107,11 +107,25 @@ test.describe.serial("enabled room controls", () => {
 
   test("the people control opens and closes the roster panel", async () => {
     const alice = fixture.pair.alice;
+    // The two dock toggles each carry their own face: opening Chat then
+    // pressing Participants must switch the drawer's face, not merely toggle
+    // visibility, and each toggle's pressed state must follow its own face.
+    await alice.click("#b-chat");
+    await expect(alice.locator("#panel-chat-body")).toBeVisible();
+    await expect(alice.locator("#b-chat")).toHaveAttribute("aria-pressed", "true");
+    await expect(alice.locator("#b-people")).toHaveAttribute("aria-pressed", "false");
+
     await alice.click("#b-people");
     await expect(alice.locator("#panel-people")).toBeVisible();
+    await expect(alice.locator("#panel-people-body")).toBeVisible();
+    await expect(alice.locator("#panel-chat-body")).toBeHidden();
     await expect(alice.locator("#roster li")).toHaveCount(2);
+    await expect(alice.locator("#b-people")).toHaveAttribute("aria-pressed", "true");
+    await expect(alice.locator("#b-chat")).toHaveAttribute("aria-pressed", "false");
+
     await alice.click("#b-close-people");
     await expect(alice.locator("#panel-people")).toBeHidden();
+    await expect(alice.locator("#b-people")).toHaveAttribute("aria-pressed", "false");
   });
 
   test("the copy control puts the meeting link on the clipboard and says so", async () => {
@@ -139,7 +153,17 @@ test.describe.serial("enabled room controls", () => {
     // without a title has no hover affordance, and one without a focus ring
     // cannot be found by a keyboard. All three are asserted here, because the
     // design removed the visible labels that used to carry the name.
-    for (const id of ["b-mic", "b-cam", "b-screen", "b-share", "b-people", "b-more", "b-leave"]) {
+    for (const id of [
+      "b-mic",
+      "b-cam",
+      "b-screen",
+      "b-share",
+      "b-hand",
+      "b-chat",
+      "b-people",
+      "b-more",
+      "b-leave",
+    ]) {
       const el = alice.locator(`#${id}`);
       await expect(el).toBeVisible();
       const label = ((await el.getAttribute("aria-label")) ?? "").trim();
@@ -166,14 +190,14 @@ test.describe.serial("enabled room controls", () => {
     expect(Number.parseFloat(ring.width)).toBeGreaterThanOrEqual(2);
   });
 
-  test("the overflow lists what is not wired, disabled and labelled as such", async () => {
+  test("the overflow lists what is not wired, and the wired controls are enabled", async () => {
     const alice = fixture.pair.alice;
     await alice.click("#b-more");
     await expect(alice.locator("#dlg-more")).toBeVisible();
 
     const rows = alice.locator("#more-list .more-item");
     const count = await rows.count();
-    expect(count, "the seven controls the room does not implement").toBe(7);
+    expect(count, "the five controls the room does not implement").toBe(5);
     for (let i = 0; i < count; i += 1) {
       const row = rows.nth(i);
       // Inert in the DOM, not merely greyed: a disabled button cannot take focus
@@ -184,16 +208,29 @@ test.describe.serial("enabled room controls", () => {
       expect(((await row.getAttribute("title")) ?? "").trim()).not.toBe("");
     }
 
-    // The two this report names, by their visible words.
-    for (const label of ["Chat", "Reactions"]) {
-      const row = alice.locator("#more-list .more-item", { hasText: label });
-      await expect(row, `${label} is in the overflow`).toHaveCount(1);
-      expect(await row.isDisabled(), `${label} is disabled`).toBe(true);
+    // Chat and Raise hand graduated out of this list: each now has a real dock
+    // control, so neither is a "not wired" shell any more. Reactions still is.
+    for (const label of ["Chat", "Raise hand"]) {
+      await expect(
+        alice.locator("#more-list .more-item", { hasText: label }),
+        `${label} is no longer in the overflow`,
+      ).toHaveCount(0);
     }
+    await expect(alice.locator("#more-list .more-item", { hasText: "Reactions" })).toHaveCount(1);
 
     // The one row that does act is enabled, in the same list.
     await expect(alice.locator("#more-list .btn")).toBeEnabled();
     await alice.click("#b-more-close");
+
+    // The dock now carries the two wired controls, enabled and named.
+    for (const id of ["b-hand", "b-chat"]) {
+      const el = alice.locator(`#${id}`);
+      await expect(el).toBeVisible();
+      await expect(el).toBeEnabled();
+      expect(((await el.getAttribute("aria-label")) ?? "").trim()).not.toBe("");
+    }
+    await expect(alice.locator("#b-hand")).toHaveAttribute("aria-label", "Raise hand");
+    await expect(alice.locator("#b-chat")).toHaveAttribute("aria-label", "Chat");
   });
 
   test("leave asks, then returns both to the lobby", async () => {

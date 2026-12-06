@@ -19,7 +19,7 @@ import * as signal from "../signal";
 import { addTile, attachRemoteAudio, clearRemoteTiles, setTileFlags, setTileLabel } from "../components/tile";
 import { clearBanner, setBanner } from "../components/banner";
 import { closeDialog, openDialog } from "../components/dialog";
-import { setPanelOpen, togglePanel } from "../components/panel";
+import { isPanelOpen, setPanelOpen } from "../components/panel";
 import { button } from "../components/button";
 import { openSettings } from "./settings";
 import { inviteLink } from "./share";
@@ -56,6 +56,23 @@ let screenZoom: "fit" | "native" = "fit";
 let removeTarget: signal.RosterEntry | null = null;
 let bannerTimer: number | null = null;
 let clockTimer: number | null = null;
+/// Chat lines in the server's order: the ring buffer's history, then each
+/// `chat` frame. Rendered as text only, never markup.
+let chatLines: signal.ChatLine[] = [];
+/// The transcript cap, mirroring the server's ring buffer: a long meeting must
+/// not grow the list without bound. Older lines drop first.
+const CHAT_MAX_LINES = 500;
+/// Unread chat: `chat` lines from another participant that arrived while the
+/// Chat tab was not showing. Cleared when that tab is opened, and on leave.
+let chatUnread = 0;
+/// The panel's active tab.
+let panelTab: "people" | "chat" = "people";
+/// This participant has their hand up. Optimistic on click; the server's
+/// `hand_raised` frame is the truth that follows.
+let handRaised = false;
+/// This participant's microphone is producing speech, from the local analyser
+/// (media.ts). Drives this seat's own tile ring.
+let localSpeaking = false;
 
 export const getRoster = (): signal.RosterEntry[] => roster;
 
@@ -75,8 +92,17 @@ export function initRoom(): void {
     closeDialog(byId<HTMLDialogElement>("dlg-leave"));
     leaveRoom();
   });
-  byId("b-people").addEventListener("click", () => togglePanel());
-  byId("b-close-people").addEventListener("click", () => setPanelOpen(false));
+  byId("b-people").addEventListener("click", () => togglePeople());
+  byId("tab-people").addEventListener("click", () => setPanelTab("people"));
+  byId("tab-chat").addEventListener("click", () => setPanelTab("chat"));
+  byId("b-chat").addEventListener("click", () => toggleChat());
+  byId("b-hand").addEventListener("click", () => toggleHand());
+  byId("chat-form").addEventListener("submit", (event) => {
+    // A form submit is what the Enter key in the composer does: one path.
+    event.preventDefault();
+    submitChat();
+  });
+  byId("b-close-people").addEventListener("click", () => openDrawer(false));
   byId("b-lock").addEventListener("click", () => void toggleLock());
   byId("b-remove-cancel").addEventListener("click", () => closeDialog(byId<HTMLDialogElement>("dlg-remove")));
   byId("b-remove-confirm").addEventListener("click", () => {
@@ -153,11 +179,19 @@ export function initRoom(): void {
     // `paintStage` also repaints the layout and the stage tools.
     paintStage();
     paintFlags();
+    renderRoster();
+    paintHand();
+    renderChatBadge();
+    renderChat();
     renderSharePanel();
   });
   paintMicCam();
   paintShareControls();
   paintLayout();
+  paintHand();
+  renderChatBadge();
+  setPanelTab("people");
+  renderChat();
 }
 
 export async function enterRoom(id: string): Promise<void> {
@@ -179,6 +213,19 @@ export async function enterRoom(id: string): Promise<void> {
   setText("room-id", id);
   setConn("connecting");
   setPanelOpen(false);
+  // A fresh room starts with an empty, unread-free chat and the participants
+  // tab: joining again must never show the previous room's conversation.
+  chatLines = [];
+  chatUnread = 0;
+  panelTab = "people";
+  paintPanelButtons();
+  handRaised = false;
+  localSpeaking = false;
+  byId<HTMLInputElement>("chat-input").value = "";
+  renderChat();
+  renderChatBadge();
+  paintHand();
+  setPanelTab("people");
   byId("lock-badge").hidden = true;
   layout = "gallery";
   locked = false;
@@ -206,6 +253,10 @@ export async function enterRoom(id: string): Promise<void> {
       // `enterRoom` did, and a 403 there was silent — the person saw themselves
       // and nobody else ever saw them.
       void media.publish(id).catch((error) => setRoomError((error as Error).message));
+      // The local speaking derivation rides the seat: it can only be reported
+      // once the socket is open. Started here, never in `enterRoom`, so the
+      // first transition is not dropped before the socket attaches.
+      media.startSpeakingLoop(onLocalSpeaking);
     },
     onClose: () => {
       if (!room) return;
@@ -250,6 +301,7 @@ async function onServer(msg: signal.ServerMsg): Promise<void> {
       roster = msg.roster;
       muteMode = msg.mute_mode;
       hostMuted = msg.you.host_muted;
+      handRaised = msg.you.hand_raised === true;
       presenterId = msg.presenter_id ?? null;
       sharePolicy = msg.share_policy ?? "all";
       startClock(msg.started_at, msg.server_now, msg.ends_at);
@@ -262,6 +314,7 @@ async function onServer(msg: signal.ServerMsg): Promise<void> {
         micOn = false;
       }
       renderRoster();
+      paintHand();
       await syncSubscriber();
       sendLocalState();
       paintMicCam();
@@ -361,6 +414,9 @@ async function onServer(msg: signal.ServerMsg): Promise<void> {
       await syncSubscriber();
       paintShareControls();
       paintStage();
+      // The presenter badge lives on the roster row, so the list follows the
+      // server's slot.
+      renderRoster();
       renderSharePanel();
       break;
     }
@@ -369,6 +425,33 @@ async function onServer(msg: signal.ServerMsg): Promise<void> {
       paintShareControls();
       renderSharePanel();
       announce(t(sharePolicy === "all" ? "room.sharePolicyAll" : "room.sharePolicyHostOnly"));
+      break;
+    case "hand_raised": {
+      const entry = roster.find((p) => p.participant_id === msg.participant_id);
+      if (entry) entry.hand_raised = msg.raised;
+      // The frame for this seat is the server's verdict on the click that sent
+      // it; painting from it keeps the toggle honest if the two disagree.
+      if (msg.participant_id === getMe()?.participant_id) {
+        handRaised = msg.raised;
+        paintHand();
+      }
+      renderRoster();
+      break;
+    }
+    case "speaking": {
+      const entry = roster.find((p) => p.participant_id === msg.participant_id);
+      if (entry) entry.speaking = msg.speaking;
+      // The dot is on the roster row and the ring is on the tile; both read
+      // this entry, so the list is rebuilt (its own tail repaints the tiles).
+      renderRoster();
+      break;
+    }
+    case "chat":
+      appendChat(msg.line);
+      break;
+    case "chat_history":
+      chatLines = (msg.lines ?? []).slice(-CHAT_MAX_LINES);
+      renderChat();
       break;
     case "error":
       setRoomError(`${msg.code}: ${msg.message}`);
@@ -549,6 +632,10 @@ function paintFlags(): void {
     setTileLabel(wrap, name);
     setTileFlags(wrap, { micMuted: member.mic_muted, camOff: member.camera_off });
   }
+  // A tile can arrive after the roster that names it (a re-subscribe), so the
+  // presence decorations are repainted with the flags.
+  paintSpeaking();
+  paintHandBadges();
 }
 
 function paintLayout(): void {
@@ -776,7 +863,9 @@ async function endLocalShare(fromBrowser: boolean): Promise<void> {
 function renderSharePanel(): void {
   const box = byId("panel-share");
   box.replaceChildren();
-  if (!mayModerateRoom()) {
+  // The share block belongs to the participants tab: switching to Chat hides
+  // it without changing the moderator rule below.
+  if (!mayModerateRoom() || panelTab !== "people") {
     box.hidden = true;
     return;
   }
@@ -881,6 +970,17 @@ function renderRoster(): void {
     const flags = h("span", { class: "flags" });
     if (person.mic_muted) flags.append(icon("micOff", { title: t("room.muted") }));
     if (person.camera_off) flags.append(icon("cameraOff", { title: t("room.camOffFlag") }));
+    if (person.hand_raised) flags.append(icon("hand", { title: t("room.handRaised") }));
+    if (person.speaking === true && !person.mic_muted) {
+      flags.append(
+        h("span", {
+          class: "speaking-dot",
+          role: "img",
+          "aria-label": t("room.speaking"),
+          title: t("room.speaking"),
+        }),
+      );
+    }
     const roleLabels: Record<string, string> = {
       host: t("room.role.host"),
       cohost: t("room.role.cohost"),
@@ -892,8 +992,13 @@ function renderRoster(): void {
       icon("user"),
       h("span", { class: "who" }, person.name || person.participant_id, isMe ? ` (${t("room.you")})` : ""),
       h("span", { class: "badge", text: roleLabels[person.role] ?? person.role }),
-      flags,
     );
+    // The presenter is the one member whose screen is on the stage: the roster
+    // names it where the tiles already show it.
+    if (presenterId !== null && person.participant_id === presenterId) {
+      row.append(h("span", { class: "badge presenting", text: t("room.presenting") }));
+    }
+    row.append(flags);
     // Moderation actions live on the row they act on, and appear exactly when
     // this member may use them (the server enforces the same matrix; the UI
     // mirrors it so a guest sees an honest, quiet list).
@@ -904,6 +1009,10 @@ function renderRoster(): void {
   }
   paintLock();
   updateCount();
+  // The tiles carry the same presence state (the speaking ring, the hand
+  // badge), so a roster frame repaints them too.
+  paintSpeaking();
+  paintHandBadges();
 }
 
 /**
@@ -1035,6 +1144,213 @@ function updateCount(): void {
   byId("stage-empty").hidden = n !== 1;
 }
 
+/* -- chat, hand and presence ------------------------------------------------ */
+
+/** The panel's active tab: Participants or Chat. */
+function setPanelTab(tab: "people" | "chat"): void {
+  panelTab = tab;
+  const people = tab === "people";
+  byId("panel-people-body").hidden = !people;
+  byId("panel-chat-body").hidden = people;
+  byId("tab-people").setAttribute("aria-selected", String(people));
+  byId("tab-chat").setAttribute("aria-selected", String(!people));
+  renderSharePanel();
+  if (!people) {
+    // Opening Chat is reading the messages: the unread count is spent.
+    chatUnread = 0;
+    renderChatBadge();
+    scrollChat();
+  }
+  paintPanelButtons();
+}
+
+/** The dock's Chat control: open the panel on Chat, or close it if already there. */
+function toggleChat(): void {
+  if (isPanelOpen() && panelTab === "chat") {
+    openDrawer(false);
+    return;
+  }
+  openDrawer(true);
+  setPanelTab("chat");
+}
+
+/** The dock's Participants control: open on Participants, or close the drawer. */
+function togglePeople(): void {
+  if (isPanelOpen() && panelTab === "people") {
+    openDrawer(false);
+    return;
+  }
+  openDrawer(true);
+  setPanelTab("people");
+}
+
+/** Show or hide the drawer, then repaint the dock's two panel toggles. */
+function openDrawer(open: boolean): void {
+  setPanelOpen(open);
+  paintPanelButtons();
+}
+
+/** The dock's two panel toggles each read their own face, not the drawer's
+ *  mere open state: Participants is pressed only on the People face, Chat only
+ *  on the Chat face. */
+function paintPanelButtons(): void {
+  const open = isPanelOpen();
+  byId("b-people").setAttribute("aria-pressed", String(open && panelTab === "people"));
+  byId("b-chat").setAttribute("aria-pressed", String(open && panelTab === "chat"));
+}
+
+/** Raise or lower this participant's hand. Optimistic; the frame confirms it. */
+function toggleHand(): void {
+  if (!room) return;
+  handRaised = !handRaised;
+  paintHand();
+  signal.send({ type: "set_hand", raised: handRaised });
+}
+
+/** The hand toggle's own state: pressed, tinted, and named for what it does. */
+function paintHand(): void {
+  const btn = byId<HTMLButtonElement>("b-hand");
+  btn.setAttribute("aria-pressed", String(handRaised));
+  btn.classList.toggle("on", handRaised);
+  const label = t(handRaised ? "room.lowerHand" : "room.raiseHand");
+  btn.setAttribute("aria-label", label);
+  btn.title = label;
+}
+
+/** Send the composer's text, trimming first; empty or whitespace is ignored. */
+function submitChat(): void {
+  const input = byId<HTMLInputElement>("chat-input");
+  const text = input.value.trim();
+  if (!text) return;
+  signal.send({ type: "chat_send", text });
+  input.value = "";
+}
+
+/** Append one line and fold it into the unread count when Chat is not showing. */
+function appendChat(line: signal.ChatLine): void {
+  // The join prologue can hand the same line twice: once in the `ChatHistory`
+  // snapshot and once as a frame buffered before it. Ids are monotonic, so a
+  // line already held is dropped rather than rendered a second time.
+  if (chatLines.some((held) => held.msg_id === line.msg_id)) return;
+  chatLines.push(line);
+  // Append a single node rather than rebuild the list: it is a polite live
+  // region, and a full rebuild would re-announce every message on each arrival.
+  const list = byId("chat-list");
+  list.querySelector(".chat-empty")?.remove();
+  list.append(chatLineElement(line));
+  // Drop the oldest line once the cap is reached, in step with the array, so
+  // the DOM and `chatLines` stay the same length.
+  if (chatLines.length > CHAT_MAX_LINES) {
+    chatLines.shift();
+    list.firstElementChild?.remove();
+  }
+  scrollChat();
+  const me = getMe()?.participant_id;
+  const showing = isPanelOpen() && panelTab === "chat";
+  if (line.sender_id !== me && !showing) {
+    chatUnread += 1;
+    renderChatBadge();
+  }
+}
+
+/** One rendered transcript line: sender and body as text only, never markup. */
+function chatLineElement(line: signal.ChatLine): HTMLElement {
+  const me = getMe()?.participant_id;
+  const item = h("li", { class: line.sender_id === me ? "chat-line mine" : "chat-line" });
+  item.append(h("span", { class: "chat-sender", text: line.sender_name || line.sender_id }));
+  item.append(h("span", { class: "chat-text", text: line.text }));
+  return item;
+}
+
+/** Render the whole transcript: history, a rejoin, a leave, a language change. */
+function renderChat(): void {
+  const list = byId("chat-list");
+  clear(list);
+  if (chatLines.length === 0) {
+    list.append(h("li", { class: "chat-empty", text: t("room.chatEmpty") }));
+  } else {
+    for (const line of chatLines) list.append(chatLineElement(line));
+  }
+  scrollChat();
+}
+
+function scrollChat(): void {
+  const list = byId("chat-list");
+  list.scrollTop = list.scrollHeight;
+}
+
+/** The unread badge on the dock's Chat control. */
+function renderChatBadge(): void {
+  const badge = byId("chat-badge");
+  badge.hidden = chatUnread === 0;
+  badge.textContent = chatUnread > 9 ? "9+" : String(chatUnread);
+  const btn = byId<HTMLButtonElement>("b-chat");
+  const label = chatUnread > 0 ? t("room.chatUnread", { n: chatUnread }) : t("room.chat");
+  btn.setAttribute("aria-label", label);
+  btn.title = label;
+}
+
+/** This seat's own speaking state, from the local analyser in media.ts. */
+export function onLocalSpeaking(speaking: boolean): void {
+  localSpeaking = speaking;
+  if (room) signal.send({ type: "speaking", speaking });
+  const me = getMe()?.participant_id;
+  const entry = roster.find((p) => p.participant_id === me);
+  if (entry) entry.speaking = speaking;
+  // Both surfaces read the roster entry: the row's dot and this seat's own
+  // tile ring. Rebuilding the list repaints the tiles too.
+  renderRoster();
+}
+
+/** The tile that shows a participant: this seat's local tile, or their camera. */
+function tileFor(participantId: string): HTMLElement | null {
+  if (participantId === getMe()?.participant_id) return document.getElementById("tile-local");
+  for (const [key, slot] of tileIndex) {
+    if (slot.kind !== "camera") continue;
+    if (remotes[slot.index]?.participant_id === participantId) {
+      return document.getElementById(`tile-${key}`);
+    }
+  }
+  return null;
+}
+
+/**
+ * The active-speaker ring. This seat's own tile is derived from the local
+ * analyser (a muted mic never speaks); everyone else's is the server's
+ * `speaking` frame. The `.speaking` class and its ring are the existing CSS.
+ */
+function paintSpeaking(): void {
+  const me = getMe()?.participant_id;
+  for (const person of roster) {
+    const tile = tileFor(person.participant_id);
+    if (!tile) continue;
+    const speaks =
+      person.participant_id === me
+        ? localSpeaking && !person.mic_muted
+        : person.speaking === true && !person.mic_muted;
+    tile.classList.toggle("speaking", speaks);
+  }
+}
+
+/** A hand badge on every raised participant's tile, and none on the rest. */
+function paintHandBadges(): void {
+  for (const person of roster) {
+    const tile = tileFor(person.participant_id);
+    if (!tile) continue;
+    let badge = tile.querySelector<HTMLElement>(".tile-hand");
+    if (person.hand_raised) {
+      if (!badge) {
+        badge = h("div", { class: "tile-hand", title: t("room.handRaised") });
+        badge.append(icon("hand"));
+        tile.append(badge);
+      }
+      badge.hidden = false;
+    } else if (badge) {
+      badge.hidden = true;
+    }
+  }
+}
+
 function setConn(state: "connecting" | "connected" | "reconnecting" | "closed"): void {
   const el = byId("conn");
   el.className = state === "connected" ? "badge ok" : state === "closed" ? "badge danger" : "badge warn";
@@ -1083,9 +1399,7 @@ function buildMoreMenu(): void {
   // tool that does nothing never sits in the meeting's primary surface looking
   // available.
   const shells: Array<{ key: string; icon: IconName }> = [
-    { key: "room.raiseHand", icon: "hand" },
     { key: "room.reactions", icon: "reaction" },
-    { key: "room.chat", icon: "chat" },
     { key: "room.polls", icon: "poll" },
     { key: "room.whiteboard", icon: "whiteboard" },
     { key: "room.hostTools", icon: "shield" },
@@ -1135,6 +1449,13 @@ function leaveRoom(notice?: string): void {
   stoppingShare = false;
   screenZoom = "fit";
   removeTarget = null;
+  // No chat, no unread, no raised hand, no speaking. The speaking poll is
+  // stopped inside `media.teardown()` above, with the rest of the capture.
+  chatLines = [];
+  chatUnread = 0;
+  panelTab = "people";
+  handRaised = false;
+  localSpeaking = false;
   if (bannerTimer !== null) window.clearTimeout(bannerTimer);
   bannerTimer = null;
   clearBanner();
@@ -1145,6 +1466,12 @@ function leaveRoom(notice?: string): void {
   byId("stage-head").hidden = true;
   byId("panel-share").hidden = true;
   byId("panel-share").replaceChildren();
+  setPanelOpen(false);
+  setPanelTab("people");
+  byId<HTMLInputElement>("chat-input").value = "";
+  renderChat();
+  renderChatBadge();
+  paintHand();
   setText("p-count", "");
   setText("conn", "");
   // `reset`: the meeting is over, so "back" from settings must not reopen an

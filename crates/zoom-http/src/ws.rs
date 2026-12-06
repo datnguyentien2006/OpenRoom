@@ -11,6 +11,8 @@
 //! The token is never echoed back: the client already has it, and the ack
 //! frame names the participant by its *public* id only.
 
+use std::time::{Duration, SystemTime};
+
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
@@ -20,10 +22,23 @@ use tokio::sync::mpsc;
 use zoom_app::hub::{ClientMsg, ServerMsg};
 use zoom_app::rooms::{RoomEvent, RoomServiceError};
 use zoom_domain::participant::{ParticipantId, ParticipantToken};
-use zoom_domain::room::MediaState;
+use zoom_domain::room::{ChatLine as DomainChatLine, MediaState};
 
 use crate::AppShared;
 use crate::api::roster_entry;
+
+/// The most a single chat message may be. Longer is refused rather than
+/// truncated: silently dropping the end of what someone wrote is worse than
+/// telling them the line was too long.
+const CHAT_MAX_CHARS: usize = 2000;
+
+/// Chat's burst guard: at most this many messages per [`CHAT_BURST_WINDOW`],
+/// per socket. Chat is cheap to store but not free to fan out to a whole room,
+/// and a stuck client or a script should not be able to. Per connection on
+/// purpose — a burst is one client's behaviour, so the bound belongs to its own
+/// socket and needs no shared table.
+const CHAT_BURST_MAX: u32 = 20;
+const CHAT_BURST_WINDOW: Duration = Duration::from_secs(10);
 
 /// The subprotocol the socket is answered with, and the credential prefix the
 /// client offers with it. Defined in `zoom-proto` beside the messages, because
@@ -145,14 +160,11 @@ async fn member_loop(
         return;
     };
     let now = crate::clock::now();
-    let entry = roster_entry(me_id.as_str(), &me.name, me.role, me.media, me.host_muted);
+    let entry = roster_entry(&me);
     let joined = ServerMsg::Joined {
         room_id: room_id.clone(),
         you: entry.clone(),
-        roster: roster
-            .iter()
-            .map(|p| roster_entry(p.id.as_str(), &p.name, p.role, p.media, p.host_muted))
-            .collect(),
+        roster: roster.iter().map(roster_entry).collect(),
         mute_mode: mute_mode.as_str().to_string(),
         started_at: epoch_secs(started_at),
         server_now: epoch_secs(now),
@@ -161,8 +173,29 @@ async fn member_loop(
         presenter_id: presenter.map(|p| p.as_str().to_string()),
     };
 
+    // The socket's own chat burst guard: one window from here until it dies.
+    let mut chat = ChatBurst::new(now);
+
     let (mut sink, mut stream) = socket.split();
     if sink.send(to_ws(&joined)).await.is_err() {
+        app.hub.unregister(&room_id, me_id.as_str());
+        return;
+    }
+    // The recent conversation, so a late joiner catches up without a REST
+    // round-trip. Sent even when empty: the client then knows it holds the whole
+    // of the history rather than waiting for a frame that will not come.
+    let history: Vec<zoom_proto::ws::ChatLine> = app
+        .rooms
+        .chat_history(&room_id)
+        .unwrap_or_default()
+        .iter()
+        .map(chat_line)
+        .collect();
+    if sink
+        .send(to_ws(&ServerMsg::ChatHistory { lines: history }))
+        .await
+        .is_err()
+    {
         app.hub.unregister(&room_id, me_id.as_str());
         return;
     }
@@ -219,6 +252,74 @@ async fn member_loop(
                         Ok(ClientMsg::Ping) => {
                             if sink.send(Message::Text("{\"type\":\"pong\"}".into())).await.is_err() {
                                 break;
+                            }
+                        }
+                        Ok(ClientMsg::SetHand { raised }) => {
+                            // The room decides whether this is news; the
+                            // fan-out carries the room's answer, not the
+                            // frame's, so a repeated value changes nothing.
+                            if let Ok(Some(RoomEvent::HandRaised {
+                                participant,
+                                raised,
+                                ..
+                            })) = app.rooms.set_hand(&room_id, &me_id, raised)
+                            {
+                                app.hub.broadcast(
+                                    &room_id,
+                                    None,
+                                    ServerMsg::HandRaised {
+                                        participant_id: participant.as_str().to_string(),
+                                        raised,
+                                    },
+                                );
+                            }
+                        }
+                        Ok(ClientMsg::Speaking { speaking }) => {
+                            if let Ok(Some(RoomEvent::Speaking {
+                                participant,
+                                speaking,
+                                ..
+                            })) = app.rooms.set_speaking(&room_id, &me_id, speaking)
+                            {
+                                app.hub.broadcast(
+                                    &room_id,
+                                    None,
+                                    ServerMsg::Speaking {
+                                        participant_id: participant.as_str().to_string(),
+                                        speaking,
+                                    },
+                                );
+                            }
+                        }
+                        Ok(ClientMsg::ChatSend { text }) => {
+                            match accept_chat(&text, &mut chat, crate::clock::now()) {
+                                Err((code, message)) => {
+                                    let err = ServerMsg::Error {
+                                        code: code.to_string(),
+                                        message,
+                                    };
+                                    if sink.send(to_ws(&err)).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                Ok(cleaned) => {
+                                    // The room assigns the id, the author and
+                                    // the timestamp; the broadcast carries its
+                                    // line to everyone (the author included),
+                                    // so every window shows one ordering.
+                                    if let Ok(RoomEvent::Chat { line, .. }) = app
+                                        .rooms
+                                        .chat_send(&room_id, &me_id, cleaned, crate::clock::now())
+                                    {
+                                        app.hub.broadcast(
+                                            &room_id,
+                                            None,
+                                            ServerMsg::Chat {
+                                                line: chat_line(&line),
+                                            },
+                                        );
+                                    }
+                                }
                             }
                         }
                         Err(e) => {
@@ -298,6 +399,84 @@ fn to_ws(msg: &ServerMsg) -> Message {
     )
 }
 
+/// A fixed-window chat burst guard, one per socket. See [`CHAT_BURST_MAX`] for
+/// why the bound is the connection's rather than a shared table's.
+struct ChatBurst {
+    window_start: SystemTime,
+    count: u32,
+}
+
+impl ChatBurst {
+    fn new(now: SystemTime) -> Self {
+        Self {
+            window_start: now,
+            count: 0,
+        }
+    }
+
+    /// Admit one message at `now`, or refuse when this window is full. The
+    /// window rolls over on the first message after it elapses, so a socket
+    /// that went quiet is never permanently throttled by an old burst.
+    fn allow(&mut self, now: SystemTime) -> bool {
+        if now.duration_since(self.window_start).unwrap_or_default() >= CHAT_BURST_WINDOW {
+            self.window_start = now;
+            self.count = 0;
+        }
+        if self.count >= CHAT_BURST_MAX {
+            return false;
+        }
+        self.count += 1;
+        true
+    }
+}
+
+/// Check a chat frame against the room's rules and, when it passes, spend one
+/// burst slot. `Err((code, message))` is the refusal to send back to the
+/// author; `Ok(text)` is the trimmed body to store.
+///
+/// Trimming and rejecting an empty body happen here rather than in the room
+/// because they are wire concerns: an all-whitespace frame is a client bug, not
+/// a message, and the room should only ever see text worth storing.
+fn accept_chat(
+    text: &str,
+    burst: &mut ChatBurst,
+    now: SystemTime,
+) -> Result<String, (&'static str, String)> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err((
+            "empty_message",
+            "a chat message cannot be empty".to_string(),
+        ));
+    }
+    if trimmed.chars().count() > CHAT_MAX_CHARS {
+        return Err((
+            "message_too_long",
+            format!("a chat message is at most {CHAT_MAX_CHARS} characters"),
+        ));
+    }
+    if !burst.allow(now) {
+        return Err((
+            "rate_limited",
+            "sending chat messages too quickly".to_string(),
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// The domain's chat line as the wire sees it. The two types are deliberately
+/// separate (the domain stays transport-free); the adapter is the one place
+/// they meet.
+fn chat_line(l: &DomainChatLine) -> zoom_proto::ws::ChatLine {
+    zoom_proto::ws::ChatLine {
+        msg_id: l.msg_id.clone(),
+        sender_id: l.sender_id.as_str().to_string(),
+        sender_name: l.sender_name.as_str().to_string(),
+        sent_at_ms: l.sent_at_ms,
+        text: l.text.clone(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -345,5 +524,73 @@ mod tests {
                 .iter()
                 .all(|p| !p.starts_with(TOKEN_PROTOCOL_PREFIX))
         );
+    }
+
+    #[test]
+    fn a_chat_body_is_trimmed_and_bounded_and_a_burst_is_per_socket() {
+        let base = SystemTime::UNIX_EPOCH + Duration::from_secs(1000);
+        let mut burst = ChatBurst::new(base);
+
+        // Trimming happens before storage: the room only sees real text.
+        assert_eq!(accept_chat("  hi  ", &mut burst, base).unwrap(), "hi");
+        // An empty or all-whitespace body is refused, and the refusal does not
+        // spend a burst slot.
+        assert_eq!(
+            accept_chat("", &mut burst, base).unwrap_err().0,
+            "empty_message"
+        );
+        assert_eq!(
+            accept_chat("   \t\n", &mut burst, base).unwrap_err().0,
+            "empty_message"
+        );
+        // Over the cap is refused with its own code; exactly the cap is fine.
+        let too_long = "a".repeat(CHAT_MAX_CHARS + 1);
+        assert_eq!(
+            accept_chat(&too_long, &mut burst, base).unwrap_err().0,
+            "message_too_long"
+        );
+        let at_cap = "a".repeat(CHAT_MAX_CHARS);
+        assert!(accept_chat(&at_cap, &mut burst, base).is_ok());
+
+        // Two accepted so far ("hi", at_cap); fill the rest of the window.
+        for _ in 0..(CHAT_BURST_MAX - 2) {
+            assert!(accept_chat("x", &mut burst, base).is_ok());
+        }
+        assert_eq!(
+            accept_chat("x", &mut burst, base).unwrap_err().0,
+            "rate_limited",
+            "the window is full"
+        );
+        // The next window is a fresh budget, so a quiet socket recovers.
+        assert!(accept_chat("x", &mut burst, base + CHAT_BURST_WINDOW).is_ok());
+
+        // The guard is the socket's own: one client filling it does not throttle
+        // another.
+        let mut a = ChatBurst::new(base);
+        let mut b = ChatBurst::new(base);
+        for _ in 0..CHAT_BURST_MAX {
+            assert!(a.allow(base));
+        }
+        assert!(!a.allow(base));
+        assert!(b.allow(base), "another socket keeps its own budget");
+    }
+
+    #[test]
+    fn a_stored_line_becomes_the_wire_line_field_by_field() {
+        // The room decides the author; the adapter only copies the seat's line
+        // onto the wire, so no field may be dropped or reordered.
+        let line = DomainChatLine {
+            msg_id: "m7".to_string(),
+            sender_id: ParticipantId::new("pid-9"),
+            sender_name: zoom_domain::user::DisplayName::new("Ann").unwrap(),
+            sent_at_ms: 42,
+            text: "hi".to_string(),
+        };
+        let wire = chat_line(&line);
+        assert_eq!(wire.msg_id, "m7");
+        assert_eq!(wire.sender_id, "pid-9");
+        assert_eq!(wire.sender_name, "Ann");
+        assert_eq!(wire.sent_at_ms, 42);
+        assert_eq!(wire.text, "hi");
     }
 }

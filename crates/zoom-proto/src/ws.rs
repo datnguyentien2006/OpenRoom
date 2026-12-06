@@ -34,6 +34,30 @@ pub struct RosterEntry {
     /// chose it (ADR-0018). The client needs the distinction: in strict mode
     /// the mic control is not theirs until the host releases it.
     pub host_muted: bool,
+    /// The participant has raised their hand. Additive: a frame from a server
+    /// that predates the field parses, and reads as hand down.
+    #[serde(default)]
+    pub hand_raised: bool,
+    /// The participant's microphone is producing speech right now, as their
+    /// own client last reported it (smoothed, rate-limited). Always false while
+    /// `mic_muted`. Additive, same as `hand_raised`.
+    #[serde(default)]
+    pub speaking: bool,
+}
+
+/// One chat message as the room stores it: a server-assigned id, the author's
+/// public id and display name, a server timestamp, and the body.
+///
+/// The author fields are written by the server from the seat that sent it, never
+/// from the frame, so a client cannot post as someone else. `sent_at_ms` is
+/// milliseconds since the Unix epoch, from the server clock.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct ChatLine {
+    pub msg_id: String,
+    pub sender_id: String,
+    pub sender_name: String,
+    pub sent_at_ms: u64,
+    pub text: String,
 }
 
 /// Client → server.
@@ -44,6 +68,21 @@ pub enum ClientMsg {
     MediaState {
         mic_muted: bool,
         camera_off: bool,
+    },
+    /// This participant raised or lowered their hand.
+    SetHand {
+        raised: bool,
+    },
+    /// This participant's speech activity changed. Sent only on a transition
+    /// (the client applies hysteresis and rate-limits), so a room of quiet
+    /// people is silent on the wire.
+    Speaking {
+        speaking: bool,
+    },
+    /// Post a chat message. The server trims, rejects empty, caps the length and
+    /// rate-limits a burst; the author is the seat, not anything in this frame.
+    ChatSend {
+        text: String,
     },
     Ping,
 }
@@ -93,6 +132,26 @@ pub enum ServerMsg {
         /// alone cannot tell a self-mute from a host mute, and the two are
         /// opposite for the participant: one is a choice, the other a rule.
         host_muted: bool,
+    },
+    /// A participant raised or lowered their hand.
+    HandRaised {
+        participant_id: String,
+        raised: bool,
+    },
+    /// A participant's speech activity changed (the active-speaker signal).
+    Speaking {
+        participant_id: String,
+        speaking: bool,
+    },
+    /// A chat message was posted to the room. Fanned out to everyone, including
+    /// the author, so every window shows the server's own ordering and id.
+    Chat {
+        line: ChatLine,
+    },
+    /// The room's recent chat history, sent once to a participant right after
+    /// `Joined`. Bounded by the room's ring buffer.
+    ChatHistory {
+        lines: Vec<ChatLine>,
     },
     /// Host or co-host locked/unlocked the room.
     RoomLocked {

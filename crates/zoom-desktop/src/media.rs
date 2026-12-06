@@ -59,6 +59,7 @@ use zoom_client_media::send::{PacketSink, SendPath, VideoPacket};
 use zoom_client_media::session::{Signaller, Subscriber};
 use zoom_client_media::synthetic_send::{Paced, ToneCapture, WavReplay};
 use zoom_proto::api::VideoKind;
+use zoom_proto::ws::{ChatLine, RosterEntry};
 
 use crate::camera::{Camera, SHUTDOWN_BOUND};
 use crate::screen::{Floor, OpenSource, PreviewSlot, ScreenOffer, ScreenRuntime, ShareNotice};
@@ -359,6 +360,50 @@ const SNAPSHOT_EVERY: Duration = Duration::from_millis(500);
 /// late is still immediate to a person watching.
 const SHARE_POLL: Duration = Duration::from_millis(500);
 
+/// How often the seat's presence (roster, chat, hand) is read for the UI. Faster
+/// than the share poll because a hand going up and a chat line arriving are
+/// things people watch happen; a fifth of a second is under the threshold where
+/// that reads as lag.
+const PRESENCE_POLL: Duration = Duration::from_millis(200);
+
+/// How often this client's own microphone level is sampled for the active-speaker
+/// signal, and the smoothing around it. A level at or above the onset starts
+/// speech; it is held for the hold time after the last loud sample, so the flag
+/// does not flicker in the pauses between words. The threshold is on the meter's
+/// 0..=1 (dB) scale, not the browser's linear RMS, so it is the desktop's own
+/// number rather than a copy.
+const SPEAKING_POLL: Duration = Duration::from_millis(250);
+/// The meter level, on the same 0..=1 scale, at or above which this client is
+/// treated as speaking. Public because the meeting screen marks this client's own
+/// tile from the same meter (app.mic_level) before the server's echo arrives, so
+/// the two thresholds cannot drift apart.
+pub const SPEAKING_ONSET: f32 = 0.4;
+const SPEAKING_HOLD: Duration = Duration::from_millis(900);
+
+/// One poll of the active-speaker detector: the flag and the hold deadline a
+/// step later. A loud sample starts speaking and refreshes the hold; a quiet
+/// one keeps a running hold alive but never restarts it; a muted microphone
+/// (the user's own or a host's) drops it at once, so the hold can never
+/// outlive the mute. Kept pure so the timing is testable without a device or a
+/// clock.
+fn speaking_step(
+    was_speaking: bool,
+    loud: bool,
+    muted: bool,
+    now: Instant,
+    hold_until: Instant,
+) -> (bool, Instant) {
+    if muted {
+        return (false, now);
+    }
+    let hold_until = if loud {
+        now + SPEAKING_HOLD
+    } else {
+        hold_until
+    };
+    (loud || (was_speaking && now < hold_until), hold_until)
+}
+
 /// How long the loop blocks on the socket before checking its commands. Short
 /// enough that a leave is prompt, long enough that an idle meeting is not a
 /// spin. It is also the send path's pump cadence, so it bounds the capture ring
@@ -427,6 +472,28 @@ pub struct ShareState {
     pub presenter: Option<String>,
     /// "all" | "host_only", as the server stated it. Empty until `Joined`.
     pub policy: String,
+}
+
+/// The room's live presence, as the seat's socket last reported it: the roster
+/// (each participant's name, role, mic/camera flags, hand and speaking state),
+/// the recent chat transcript, and this client's own hand.
+///
+/// The media thread polls [`zoom_client_media::seat::PresenceSignals`] and hands
+/// the UI a whole snapshot on every change, rather than a per-field event: the
+/// roster and transcript are small and bounded, so one value is simpler to keep
+/// consistent than a delta stream that could arrive out of order.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RoomState {
+    /// This client's own participant id, so the UI can mark its own roster row
+    /// and not count its own messages as unread.
+    pub me: String,
+    /// The room's roster, in join order.
+    pub roster: Vec<RosterEntry>,
+    /// The recent chat, oldest first, bounded to the server's ring size.
+    pub chat: Vec<ChatLine>,
+    /// This client's own hand, as the server last stated it. The button is
+    /// optimistic; this is the truth that follows.
+    pub my_hand: bool,
 }
 
 /// The local screen share, as the send thread last reported it.
@@ -1770,6 +1837,14 @@ pub enum Command {
     /// The participant pressed the microphone control. Ignored when this client
     /// publishes nothing (a subscribe-only meeting has no microphone to mute).
     SetMicMuted(bool),
+    /// The participant raised or lowered their hand. Forwarded to the room
+    /// socket as `ClientMsg::SetHand`; the server's `hand_raised` fan-out is the
+    /// truth the UI follows, so this is not echoed back as an event.
+    SetHand(bool),
+    /// The participant posted a chat message. Forwarded to the room socket as
+    /// `ClientMsg::ChatSend`; the server assigns the author, id and timestamp and
+    /// fans the line back to everyone, including this client.
+    SendChat(String),
     /// The participant pressed the camera control: turn the meeting's camera on
     /// (opening a device) or off (releasing it).
     SetCamEnabled(bool),
@@ -1862,6 +1937,11 @@ pub enum Event {
     /// The room's presenter or share policy changed. Sent once at startup and on
     /// every change.
     Share(ShareState),
+    /// The room's live presence changed: the roster (with hand and speaking
+    /// flags), the chat transcript, or this client's own hand. A whole snapshot,
+    /// sent once at startup (after `Joined` and the chat history arrive) and on
+    /// every change.
+    Room(RoomState),
     /// This client's own screen share changed (a start, a stop, a loss). Sent
     /// once at startup and on every transition, like `Camera`.
     Screen(ScreenReply),
@@ -2224,6 +2304,12 @@ fn run_inner(
     let mic_signals = seat.mic();
     // The room's screen-share state, for the Stage and its present/absent banner.
     let share_signals = seat.share();
+    // The room's live presence (roster, chat, hand), polled below for the UI.
+    let presence_signals = seat.presence();
+    // The socket's write half, for reporting this client's own hand and chat.
+    // Cloned into the send path below for the microphone reports, so this copy is
+    // free to keep here and drive from the loop.
+    let outbox = seat.outbox();
 
     let roster = api
         .roster(&room, &token)
@@ -2383,7 +2469,7 @@ fn run_inner(
                 recorder: recorder.clone(),
                 events: events.clone(),
                 mic_signals: Arc::clone(&mic_signals),
-                outbox: seat.outbox(),
+                outbox: outbox.clone(),
                 video: video_offer,
                 me: me.clone(),
                 screen: screen_offer,
@@ -2476,12 +2562,29 @@ fn run_inner(
     let mut last_stage_slot: Option<usize> = None;
     let mut last_share_poll = Instant::now();
 
+    // The presence the UI was last told, the seat's version it was built from,
+    // and the poll clock. A whole snapshot is cloned and sent only when the
+    // version moved, so a quiet room costs nothing on the media thread.
+    let mut last_room: Option<RoomState> = None;
+    let mut last_room_version = 0u64;
+    let mut last_presence_poll = Instant::now();
+    // The active-speaker detector: this client's own microphone level, sampled
+    // and smoothed, reported to the room only when the derived flag changes.
+    let mut last_speaking_poll = Instant::now();
+    let mut speaking = false;
+    let mut speaking_until = Instant::now();
+    // The user's own mute choice, mirrored from the command the loop already
+    // applies to the publisher. The speaking detector needs it to drop the flag
+    // the instant the mic is muted rather than ride out the hold.
+    let mut self_muted = initial_mic_muted;
+
     loop {
         match commands.try_recv() {
             Ok(Command::Stop) | Err(mpsc::TryRecvError::Disconnected) => break,
             Ok(Command::Priority { slot, priority }) => pipeline.set_priority(slot, priority),
             Ok(Command::Gain { slot, gain }) => pipeline.set_gain(slot, gain),
             Ok(Command::SetMicMuted(muted)) => {
+                self_muted = muted;
                 if let Some(p) = &publisher {
                     // The send thread applies it to the policy, tells the room
                     // (so the server's own state, and under allow its SFU audio
@@ -2492,6 +2595,8 @@ fn run_inner(
                     p.self_muted(muted);
                 }
             }
+            Ok(Command::SetHand(raised)) => outbox.set_hand(raised),
+            Ok(Command::SendChat(text)) => outbox.send_chat(text),
             Ok(Command::SetCamEnabled(on)) => {
                 if let Some(c) = &camera {
                     c.set_enabled(on);
@@ -2898,6 +3003,49 @@ fn run_inner(
             }
         }
 
+        // The room's live presence, read off the seat's reader on its own poll.
+        // The version is checked first so an unchanged room costs no clone; when
+        // it moved, one whole snapshot goes to the UI.
+        if now.duration_since(last_presence_poll) >= PRESENCE_POLL {
+            last_presence_poll = now;
+            let version = presence_signals.version();
+            if version != last_room_version {
+                last_room_version = version;
+                let snapshot = presence_signals.snapshot();
+                let state = RoomState {
+                    me: me.clone(),
+                    roster: snapshot.roster,
+                    chat: snapshot.chat,
+                    my_hand: snapshot.my_hand,
+                };
+                if last_room.as_ref() != Some(&state) {
+                    last_room = Some(state.clone());
+                    let _ = events.unbounded_send(Event::Room(state));
+                }
+            }
+        }
+
+        // The active-speaker signal: this client's own microphone level, sampled
+        // and held. Only a publishing client can be speaking (a subscribe-only
+        // meeting has no microphone), and only a transition reaches the wire, so
+        // a room of quiet people is silent. The server folds the flag into the
+        // roster it fans back out, so this client and everyone else see the same
+        // answer.
+        if now.duration_since(last_speaking_poll) >= SPEAKING_POLL {
+            last_speaking_poll = now;
+            // A muted microphone is silent to the room whatever the meter
+            // holds, and the hold must not ride past the mute: the step drops
+            // it at once.
+            let muted = mic_signals.host_muted() || self_muted;
+            let loud =
+                publisher.is_some() && !muted && read_mic_level(&mic_level) >= SPEAKING_ONSET;
+            let (next, until) = speaking_step(speaking, loud, muted, now, speaking_until);
+            speaking_until = until;
+            if next != speaking {
+                speaking = next;
+                outbox.set_speaking(next);
+            }
+        }
         if now.duration_since(last_snapshot) >= SNAPSHOT_EVERY {
             last_snapshot = now;
             let stats = pipeline.stats();
@@ -3808,6 +3956,37 @@ mod tests {
         assert_eq!(read_mic_level(&slot), 0.0);
         store_mic_level(&slot, f32::NAN);
         assert_eq!(read_mic_level(&slot), 0.0);
+    }
+
+    #[test]
+    fn the_speaker_flag_starts_on_speech_holds_and_drops_on_silence_or_mute() {
+        // Onset: a loud sample starts speaking and arms the hold.
+        let t0 = Instant::now();
+        let (on, held) = speaking_step(false, true, false, t0, t0);
+        assert!(on, "speech above the onset did not start the flag");
+        assert_eq!(held, t0 + SPEAKING_HOLD, "the hold was not armed on onset");
+
+        // Hold: a quiet sample inside the window keeps the flag up and does not
+        // restart the window (the deadline is unchanged).
+        let within = t0 + SPEAKING_HOLD / 2;
+        let (still, held2) = speaking_step(true, false, false, within, held);
+        assert!(still, "the hold dropped a speaking flag early");
+        assert_eq!(held2, held, "a quiet sample restarted the hold window");
+
+        // Expiry: past the deadline with no loud sample, the flag drops.
+        let past = t0 + SPEAKING_HOLD + Duration::from_millis(1);
+        let (off, _) = speaking_step(true, false, false, past, held);
+        assert!(!off, "the flag outlived the hold");
+
+        // Mute: even a loud sample with the mic muted is not speaking, and a
+        // running hold is dropped at once rather than ridden out.
+        let (muted_loud, _) = speaking_step(false, true, true, t0, t0);
+        assert!(!muted_loud, "a muted microphone was reported speaking");
+        let (muted_hold, _) = speaking_step(true, false, true, within, held);
+        assert!(
+            !muted_hold,
+            "a mute rode out the hold instead of dropping at once"
+        );
     }
 
     #[test]
