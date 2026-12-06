@@ -2077,3 +2077,238 @@ fn the_raise_hand_control_is_drawn_and_toggles_its_label() {
         "a raised hand still offered to raise"
     );
 }
+
+/// A seated phase for the moderation tests: the identity `App::me` and
+/// `App::my_role` read. The token is never used on the view path.
+fn seated(
+    participant: &str,
+    role: zoom_client_core::join::Role,
+) -> zoom_client_core::join::JoinPhase {
+    zoom_client_core::join::JoinPhase::Seated(zoom_client_core::join::Seated {
+        room_id: "hop-1".into(),
+        participant_id: participant.into(),
+        display_name: "An".into(),
+        role,
+        token: zoom_client_core::secret::Secret::new("tok_test"),
+    })
+}
+
+/// A roster row with the flags at their defaults, so a test sets only what it
+/// reads.
+fn peer(id: &str, name: &str, role: &str, host_muted: bool) -> zoom_proto::ws::RosterEntry {
+    zoom_proto::ws::RosterEntry {
+        participant_id: id.into(),
+        name: name.into(),
+        role: role.into(),
+        mic_muted: false,
+        camera_off: false,
+        host_muted,
+        hand_raised: false,
+        speaking: false,
+    }
+}
+
+#[test]
+fn a_host_sees_the_moderation_controls_and_a_guest_does_not() {
+    use zoom_client_core::join::Role;
+
+    let mut app = app::test_model(Screen::Meeting);
+    app.meeting = Some(presenting_meeting());
+    app.phase = seated("me", Role::Host);
+    app.roster = vec![
+        peer("me", "An", "host", false),
+        peer("bob", "Bob", "guest", false),
+    ];
+    app.panel = Some(crate::screens::PanelTab::People);
+
+    let mut ui = iced_test::Simulator::with_size(
+        iced_test::core::Settings::default(),
+        (980.0_f32, 640.0_f32),
+        app::view(&app),
+    );
+    assert!(
+        ui.find(crate::screens::meeting::host_lock_id()).is_ok(),
+        "a host was not offered the lock control"
+    );
+    assert!(
+        ui.find(crate::screens::meeting::roster_action_id("bob-mic"))
+            .is_ok(),
+        "a host was not offered a per-peer action"
+    );
+    drop(ui);
+
+    // A guest sees neither the header switch nor a per-peer action.
+    app.phase = seated("me", Role::Guest);
+    app.roster = vec![
+        peer("me", "An", "guest", false),
+        peer("bob", "Bob", "host", false),
+    ];
+    let mut ui = iced_test::Simulator::with_size(
+        iced_test::core::Settings::default(),
+        (980.0_f32, 640.0_f32),
+        app::view(&app),
+    );
+    assert!(
+        ui.find(crate::screens::meeting::host_lock_id()).is_err(),
+        "a guest was offered the host lock control"
+    );
+    assert!(
+        ui.find(crate::screens::meeting::roster_action_id("bob-mic"))
+            .is_err(),
+        "a guest was offered a per-peer action"
+    );
+    drop(ui);
+
+    // The lock badge is room-wide: a locked room shows it to a guest, who still
+    // gets none of the moderator controls.
+    app.room_locked = true;
+    let mut ui = iced_test::Simulator::with_size(
+        iced_test::core::Settings::default(),
+        (980.0_f32, 640.0_f32),
+        app::view(&app),
+    );
+    assert!(
+        ui.find(crate::screens::meeting::room_lock_badge_id())
+            .is_ok(),
+        "a guest did not see the room-lock badge"
+    );
+    assert!(
+        ui.find(crate::screens::meeting::host_lock_id()).is_err(),
+        "a locked room offered a guest the host lock control"
+    );
+    drop(ui);
+    app.room_locked = false;
+
+    // A co-host may moderate guests only (the server's rule): the host row
+    // offers no per-peer action, a guest row does.
+    app.phase = seated("me", Role::CoHost);
+    app.roster = vec![
+        peer("me", "An", "cohost", false),
+        peer("boss", "Boss", "host", false),
+    ];
+    let mut ui = iced_test::Simulator::with_size(
+        iced_test::core::Settings::default(),
+        (980.0_f32, 640.0_f32),
+        app::view(&app),
+    );
+    assert!(
+        ui.find(crate::screens::meeting::roster_action_id("boss-mic"))
+            .is_err(),
+        "a co-host was offered a per-peer action on the host"
+    );
+    drop(ui);
+
+    app.roster = vec![
+        peer("me", "An", "cohost", false),
+        peer("bob", "Bob", "guest", false),
+    ];
+    let mut ui = iced_test::Simulator::with_size(
+        iced_test::core::Settings::default(),
+        (980.0_f32, 640.0_f32),
+        app::view(&app),
+    );
+    assert!(
+        ui.find(crate::screens::meeting::roster_action_id("bob-mic"))
+            .is_ok(),
+        "a co-host was not offered a per-peer action on a guest"
+    );
+}
+
+#[test]
+fn a_refused_moderation_is_shown_and_dismissible() {
+    let mut app = app::test_model(Screen::Meeting);
+    app.meeting = Some(presenting_meeting());
+
+    let _ = app::update(
+        &mut app,
+        app::Message::Net(crate::net::Event::Moderated(Err(
+            zoom_client_core::http::ApiError::Refused(
+                zoom_client_core::join::JoinFailure::Refused {
+                    server_says: "not permitted".into(),
+                },
+            ),
+        ))),
+    );
+    assert!(
+        app.moderation_notice
+            .as_deref()
+            .is_some_and(|sentence| sentence.contains("not permitted")),
+        "a refused moderation call was swallowed: {:?}",
+        app.moderation_notice
+    );
+
+    let mut ui = iced_test::Simulator::with_size(
+        iced_test::core::Settings::default(),
+        (980.0_f32, 640.0_f32),
+        app::view(&app),
+    );
+    assert!(
+        ui.find(crate::screens::meeting::moderation_notice_id())
+            .is_ok(),
+        "the refusal line was not drawn on the meeting screen"
+    );
+    ui.click(crate::screens::meeting::moderation_dismiss_id())
+        .expect("the refusal line's Dismiss was not clickable");
+    let messages: Vec<app::Message> = ui.into_messages().collect();
+    assert!(
+        matches!(messages.as_slice(), [app::Message::DismissModeration]),
+        "Dismiss must emit DismissModeration: {messages:?}"
+    );
+
+    let _ = app::update(&mut app, app::Message::DismissModeration);
+    assert!(
+        app.moderation_notice.is_none(),
+        "Dismiss did not clear the refusal line"
+    );
+}
+
+#[test]
+fn a_moderator_arms_and_confirms_a_removal() {
+    use zoom_client_core::join::Role;
+
+    let mut app = app::test_model(Screen::Meeting);
+    app.meeting = Some(presenting_meeting());
+    app.phase = seated("me", Role::Host);
+    app.roster = vec![
+        peer("me", "An", "host", false),
+        peer("bob", "Bob", "guest", false),
+    ];
+    app.panel = Some(crate::screens::PanelTab::People);
+
+    // The Remove action only arms the confirmation; it sends nothing yet.
+    let mut ui = iced_test::Simulator::with_size(
+        iced_test::core::Settings::default(),
+        (980.0_f32, 640.0_f32),
+        app::view(&app),
+    );
+    ui.click(crate::screens::meeting::roster_action_id("bob-remove"))
+        .expect("the Remove action was not clickable");
+    let messages: Vec<app::Message> = ui.into_messages().collect();
+    assert!(
+        matches!(messages.as_slice(), [app::Message::ArmRemove(id)] if id.as_str() == "bob"),
+        "Remove must arm the confirmation: {messages:?}"
+    );
+
+    // Armed: the confirmation draws and confirming emits the removal.
+    app.remove_pending = Some("bob".into());
+    let mut ui = iced_test::Simulator::with_size(
+        iced_test::core::Settings::default(),
+        (980.0_f32, 640.0_f32),
+        app::view(&app),
+    );
+    assert!(
+        ui.find(crate::screens::meeting::remove_confirm_id("bob"))
+            .is_ok(),
+        "the armed row drew no confirmation"
+    );
+    ui.click(crate::screens::meeting::remove_confirm_id("bob"))
+        .expect("the confirmation was not clickable");
+    let messages: Vec<app::Message> = ui.into_messages().collect();
+    assert!(
+        matches!(
+            messages.as_slice(),
+            [app::Message::Moderate(crate::net::ModAction::Remove(id))] if id.as_str() == "bob"
+        ),
+        "confirming must emit the removal: {messages:?}"
+    );
+}

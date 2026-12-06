@@ -249,6 +249,18 @@ pub struct App {
     /// tell which lines are new without the vector's length (which the ring
     /// buffer can shrink) deciding it.
     chat_seen: Option<String>,
+    /// Whether the room is locked, from the seat's `room_locked` frame through
+    /// [`media::Event::Room`]. Room-wide, so every participant shows the badge
+    /// and a moderator's control names the state the server confirmed.
+    pub room_locked: bool,
+    /// The participant a moderator has armed for removal, awaiting confirmation.
+    /// `None` when no confirmation is pending; one at a time, so this is an
+    /// `Option<String>` rather than a set that could arm several rows.
+    pub remove_pending: Option<String>,
+    /// The server's reason for the last refused moderation call, shown on the
+    /// meeting screen until dismissed or replaced by the next press. `None`
+    /// when nothing was refused this session.
+    pub moderation_notice: Option<String>,
 }
 
 impl App {
@@ -322,6 +334,9 @@ impl App {
             chat_unread: 0,
             chat_input: String::new(),
             chat_seen: None,
+            room_locked: false,
+            remove_pending: None,
+            moderation_notice: None,
         };
 
         app.probe = Probe::from_env(process_start, Instant::now());
@@ -340,6 +355,22 @@ impl App {
     pub fn me(&self) -> Option<&str> {
         match &self.phase {
             JoinPhase::Seated(seated) => Some(seated.participant_id.as_str()),
+            _ => None,
+        }
+    }
+
+    /// This client's own role, from the roster the server published (the truth),
+    /// falling back to the seat's role before the first roster arrives. `None`
+    /// on a synthetic grid with no seat, where nothing is this client's to
+    /// moderate.
+    pub fn my_role(&self) -> Option<Role> {
+        if let Some(me) = self.me()
+            && let Some(entry) = self.roster.iter().find(|e| e.participant_id == me)
+        {
+            return Role::parse(&entry.role);
+        }
+        match &self.phase {
+            JoinPhase::Seated(seated) => Some(seated.role),
             _ => None,
         }
     }
@@ -663,6 +694,9 @@ pub enum Message {
     /// The dock's dismissal of the share status line, the way a notice's
     /// close works: the sentence clears without waiting for the next report.
     DismissShareError,
+    /// Dismiss the meeting's moderation-refusal line: the sentence clears so a
+    /// later refusal is a fresh statement, not the same stale one.
+    DismissModeration,
     /// The dock's screen-share control: claim the room's presenter slot and
     /// start capturing, or give the slot back and stop. The media thread owns
     /// the claim, the capture and the frames; this only flips the switch. While
@@ -707,6 +741,15 @@ pub enum Message {
     TogglePanel(PanelTab),
     /// Close the side drawer.
     ClosePanel,
+    /// A host/co-host moderation action: a room-wide switch (lock, share
+    /// policy) or a per-participant one (mute, release, remove, host transfer,
+    /// co-host), or stopping another participant's share.
+    Moderate(net::ModAction),
+    /// A moderator armed a participant for removal; the roster row shows the
+    /// confirmation until it is confirmed or cancelled.
+    ArmRemove(String),
+    /// The removal confirmation was dismissed.
+    CancelRemove,
     /// The dock's raise/lower hand control. Optimistic: the flag flips here and
     /// the room's `hand_raised` frame is the truth that follows.
     ToggleHand,
@@ -912,6 +955,9 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
             }
         }
         Message::ClosePanel => app.panel = None,
+        Message::Moderate(action) => moderate(app, action),
+        Message::ArmRemove(id) => app.remove_pending = Some(id),
+        Message::CancelRemove => app.remove_pending = None,
         Message::ToggleHand => toggle_hand(app),
         Message::ChatInput(value) => app.chat_input = value,
         Message::ChatSubmit => submit_chat(app),
@@ -955,6 +1001,7 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
                 screen.target_closed = false;
             }
         }
+        Message::DismissModeration => app.moderation_notice = None,
         Message::AckHeadphones => app.headphones_ack = true,
         Message::CaptureExcluded(applied) => {
             // Only a refusal matters: a success is already the optimistic state
@@ -1111,6 +1158,15 @@ fn on_net(app: &mut App, event: net::Event) {
                 app.screen = Screen::Prejoin;
             }
         },
+        net::Event::Moderated(result) => {
+            // A refusal is shown to the moderator on the meeting screen, with the
+            // server's own reason; a success needs no UI here, because the room
+            // fans the resulting state change back out through the roster, the
+            // lock frame or the share state.
+            if let Err(error) = result {
+                app.moderation_notice = Some(moderation_refusal(app.lang, &error));
+            }
+        }
     }
 }
 
@@ -1209,6 +1265,9 @@ fn clear_presence(app: &mut App) {
     app.chat_unread = 0;
     app.chat_input.clear();
     app.chat_seen = None;
+    app.room_locked = false;
+    app.remove_pending = None;
+    app.moderation_notice = None;
 }
 
 /// The screen-share control: stop a live share at once, or - when idle -
@@ -1262,6 +1321,27 @@ fn media_handle(app: &App) -> Option<media::Handle> {
         .live
         .as_ref()
         .map(|live| live.handle.clone())
+}
+
+/// Send one host/co-host moderation call. As on the media-start path, the seat's
+/// credential is rewrapped in a [`Secret`] before it crosses to the worker, so
+/// it never travels as a bare string; a pending removal confirmation is
+/// dismissed first, because the press that sends an action is the one that
+/// answers it.
+fn moderate(app: &mut App, action: net::ModAction) {
+    app.remove_pending = None;
+    app.moderation_notice = None;
+    let JoinPhase::Seated(seat) = &app.phase else {
+        return;
+    };
+    let Some(net) = &app.net else {
+        return;
+    };
+    net.send(net::Command::Moderate {
+        room_id: seat.room_id.clone(),
+        token: Secret::new(seat.token.expose()),
+        action,
+    });
 }
 
 /// Whether a device modal can open: some thread is up to receive the picks. The
@@ -1533,6 +1613,7 @@ fn on_media(app: &mut App, event: media::Event) -> Task<Message> {
             app.chat_seen = room.chat.last().map(|line| line.msg_id.clone());
             app.roster = room.roster;
             app.chat = room.chat;
+            app.room_locked = room.locked;
             // Apply the server's hand only when it *changed*: a snapshot that
             // carried no fresh statement (a chat line, a peer's speech) must not
             // flip an optimistic press back down before its echo arrives.
@@ -1569,6 +1650,31 @@ fn on_media(app: &mut App, event: media::Event) -> Task<Message> {
                 retryable: false,
             });
             // The dropped session may have held the window fullscreen.
+            restore = restore_windowed(app);
+        }
+        media::Event::Removed => {
+            // A host removed this member: the session is over as a removal and
+            // re-entry is refused, so the screen names the cause and returns to
+            // the start, the same shape a join-time removal takes.
+            let was_live = app
+                .meeting
+                .as_mut()
+                .is_some_and(|meeting| meeting.live.take().is_some());
+            if was_live {
+                app.screen_share = None;
+                app.devices_open = false;
+                app.device_notice = None;
+                clear_presence(app);
+                app.panel = None;
+                app.meeting = None;
+                app.screen = Screen::Welcome;
+                app.phase = JoinPhase::Idle;
+                app.notice = Some(Notice {
+                    heading: i18n::t(app.lang, K::ErrJoinRemoved).to_string(),
+                    detail: None,
+                    retryable: false,
+                });
+            }
             restore = restore_windowed(app);
         }
         media::Event::Ended => {
@@ -1920,6 +2026,26 @@ fn room_notice(lang: Lang, error: RoomIdError, rules: &RoomIdRules) -> Notice {
     }
 }
 
+/// The one line a moderator sees when the server refuses a moderation call.
+/// The server's own sentence is preferred; a transport failure or a decode
+/// error has none, so its own text is the reason.
+fn moderation_refusal(lang: Lang, error: &ApiError) -> String {
+    let failure = net::describe(error);
+    let reason = match &failure {
+        JoinFailure::WrongRoomOrPassword { server_says }
+        | JoinFailure::Locked { server_says }
+        | JoinFailure::Full { server_says }
+        | JoinFailure::RateLimited { server_says }
+        | JoinFailure::AtCapacity { server_says }
+        | JoinFailure::InvalidInput { server_says }
+        | JoinFailure::Refused { server_says }
+        | JoinFailure::Server { server_says, .. } => server_says.clone(),
+        JoinFailure::Network(text) => text.clone(),
+        other => other.code().to_string(),
+    };
+    i18n::fill(i18n::t(lang, K::RoomActionRefused), &[("status", reason)])
+}
+
 /// The banner for a failed call: the recognised class as the heading, the
 /// server's own sentence (when it has one) as the detail.
 fn notice_for_api(lang: Lang, error: &ApiError) -> Notice {
@@ -2030,6 +2156,9 @@ pub(crate) fn test_model(screen: Screen) -> App {
         chat_unread: 0,
         chat_input: String::new(),
         chat_seen: None,
+        room_locked: false,
+        remove_pending: None,
+        moderation_notice: None,
     }
 }
 
@@ -2084,6 +2213,9 @@ mod tests {
             chat_unread: 0,
             chat_input: String::new(),
             chat_seen: None,
+            room_locked: false,
+            remove_pending: None,
+            moderation_notice: None,
         }
     }
 
@@ -3521,6 +3653,82 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_moderation_press_dismisses_a_pending_removal() {
+        let mut app = app_for_tests();
+        app.remove_pending = Some("bob".into());
+        // `app_for_tests` has no net worker and no seat, so the call stops after
+        // the confirmation is dismissed; the dismissal is the model effect here.
+        let _ = update(
+            &mut app,
+            Message::Moderate(crate::net::ModAction::Mute("bob".into())),
+        );
+        assert_eq!(
+            app.remove_pending, None,
+            "a moderation press left a stale confirmation"
+        );
+    }
+
+    #[test]
+    fn a_host_reads_its_role_from_the_roster_over_the_seat() {
+        let mut app = app_for_tests();
+        app.phase = JoinPhase::Seated(seat(
+            &Issued {
+                room_id: "hop-1".into(),
+                participant_id: "me".into(),
+                token: "tok_secret".into(),
+                has_passcode: false,
+            },
+            Role::Host,
+            "An",
+        ));
+        assert_eq!(app.my_role(), Some(Role::Host));
+        // The roster's own statement is the truth once it arrives.
+        app.roster = vec![roster_entry("me", "An", "cohost")];
+        assert_eq!(app.my_role(), Some(Role::CoHost));
+    }
+
+    #[test]
+    fn the_room_lock_lands_and_clears_with_the_meeting() {
+        let mut app = app_for_tests();
+        app.screen = Screen::Meeting;
+        // A seated meeting: the `Ended` teardown (and its `clear_presence`) only
+        // runs while a live session is present, so the clear needs one to drop.
+        app.meeting = Some(seated_meeting_for_tests());
+        let _ = update(
+            &mut app,
+            Message::Media(media::Event::Room(media::RoomState {
+                me: "me".into(),
+                roster: vec![roster_entry("me", "An", "host")],
+                chat: Vec::new(),
+                my_hand: false,
+                locked: true,
+            })),
+        );
+        assert!(app.room_locked, "the room lock did not land");
+        let _ = update(&mut app, Message::Media(media::Event::Ended));
+        assert!(!app.room_locked, "the lock survived the meeting");
+    }
+
+    #[test]
+    fn a_host_removal_returns_to_the_start_and_names_the_cause() {
+        let mut app = app_for_tests();
+        app.screen = Screen::Meeting;
+        app.meeting = Some(seated_meeting_for_tests());
+        let _ = update(&mut app, Message::Media(media::Event::Removed));
+        assert_eq!(
+            app.screen,
+            Screen::Welcome,
+            "a removal stayed on the meeting screen"
+        );
+        assert!(app.meeting.is_none(), "the meeting survived a removal");
+        assert_eq!(
+            app.notice.as_ref().map(|n| n.heading.as_str()),
+            Some(i18n::t(Lang::Vi, K::ErrJoinRemoved)),
+            "the removal did not name its cause"
+        );
+    }
+
     fn chat_line(id: &str, sender: &str, text: &str) -> zoom_proto::ws::ChatLine {
         zoom_proto::ws::ChatLine {
             msg_id: id.into(),
@@ -3555,6 +3763,7 @@ mod tests {
             ],
             chat,
             my_hand,
+            locked: false,
         };
         let _ = update(
             &mut app,
