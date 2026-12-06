@@ -32,6 +32,28 @@ use crate::camera::{Camera, SHUTDOWN_BOUND, Source};
 use crate::media::{self, MicLevel};
 use crate::video::{CameraPreviewSlot, clear_camera_preview, publish_camera_preview};
 
+/// Opens the preview's microphone. Production opens the host device through
+/// [`open_host_microphone`]; the thread-lifecycle unit test installs
+/// `no_microphone`, the identical start/inventory/bounded-stop path with no
+/// physical WASAPI device attached.
+type MicOpener = fn(&DeviceSelection) -> Result<Box<dyn AudioCapture>, String>;
+
+/// The production microphone opener: the real host device, or the feature-off
+/// error string. It is the meeting's own opener, so the lobby opens exactly the
+/// microphone the room will.
+fn open_host_microphone(sel: &DeviceSelection) -> Result<Box<dyn AudioCapture>, String> {
+    media::open_microphone_selected(sel)
+}
+
+/// The silent opener the lifecycle test uses: it never touches a host device,
+/// reporting the same error a build without `audio-device` would, so the
+/// preview thread opens no physical audio while keeping the full start/stop
+/// contract under test.
+#[cfg(test)]
+fn no_microphone(_sel: &DeviceSelection) -> Result<Box<dyn AudioCapture>, String> {
+    Err("the preview was started without a microphone".to_string())
+}
+
 /// How often the preview thread drains its commands and pulls a fresh frame.
 ///
 /// Fast enough that a toggle feels immediate and the 30 fps camera never queues
@@ -177,8 +199,25 @@ impl PreviewSession for Handle {
 impl Handle {
     /// Start the preview thread. `source` is the camera source to open; a build
     /// with no backend and no `ZR_CAMERA` override passes `Source::None`, and
-    /// the preview then shows the placeholder rather than failing.
+    /// the preview then shows the placeholder rather than failing. The
+    /// microphone is the real host device in an `audio-device` build; otherwise
+    /// the preview reports no audio device.
     pub fn start(config: Config, source: Source) -> Self {
+        Self::start_with(config, source, open_host_microphone)
+    }
+
+    /// Start the preview thread with no microphone: the identical thread, event
+    /// stream and bounded stop, but no host audio device. Test-only, so the
+    /// start -> inventory -> stop contract stays exercised on a machine whose
+    /// microphone `open_mic` would otherwise open under `audio-device`.
+    #[cfg(test)]
+    pub(crate) fn start_silent(config: Config, source: Source) -> Self {
+        Self::start_with(config, source, no_microphone)
+    }
+
+    /// The one start body both `start` and `start_silent` run, so the two differ
+    /// only in the microphone opener.
+    fn start_with(config: Config, source: Source, mic_opener: MicOpener) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let (command_tx, command_rx) = mpsc::channel::<Command>();
         let (event_tx, event_rx) = futures_mpsc::unbounded::<Event>();
@@ -198,6 +237,7 @@ impl Handle {
                 run(
                     config,
                     source,
+                    mic_opener,
                     thread_camera_preview,
                     thread_mic_level,
                     command_rx,
@@ -284,12 +324,13 @@ fn listen(handle: &Handle) -> impl Stream<Item = Event> + use<> {
 fn run(
     config: Config,
     source: Source,
+    mic_opener: MicOpener,
     camera_preview: CameraPreviewSlot,
     mic_level: MicLevel,
     commands: Receiver<Command>,
     events: futures_mpsc::UnboundedSender<Event>,
 ) {
-    let mut state = State::new(config, camera_preview, mic_level, source);
+    let mut state = State::new(config, camera_preview, mic_level, source, mic_opener);
     loop {
         loop {
             match commands.try_recv() {
@@ -329,6 +370,9 @@ struct State {
     scratch: Vec<f32>,
     camera_preview: CameraPreviewSlot,
     mic_level: MicLevel,
+    /// Opens the microphone: the host device in production, a silent opener in
+    /// the lifecycle test, so the thread never opens audio hardware on a bench.
+    mic_opener: MicOpener,
 }
 
 impl State {
@@ -337,6 +381,7 @@ impl State {
         camera_preview: CameraPreviewSlot,
         mic_level: MicLevel,
         source: Source,
+        mic_opener: MicOpener,
     ) -> Self {
         let mut state = Self {
             cam_on: config.cam,
@@ -350,6 +395,7 @@ impl State {
             scratch: Vec::new(),
             camera_preview,
             mic_level,
+            mic_opener,
         };
         if state.cam_on {
             state.open_camera();
@@ -378,7 +424,7 @@ impl State {
         if self.capture.is_some() {
             return;
         }
-        match media::open_microphone_selected(&self.mic_sel) {
+        match (self.mic_opener)(&self.mic_sel) {
             Ok(capture) => {
                 self.capture = Some(media::tapped_capture(capture, Arc::clone(&self.mic_level)));
                 tracing::info!(selection = ?self.mic_sel, "lobby preview microphone opened");
@@ -461,7 +507,7 @@ impl State {
     /// which microphone the room will hear.
     fn switch_mic(&mut self, sel: DeviceSelection, events: &futures_mpsc::UnboundedSender<Event>) {
         self.capture = None;
-        match media::open_microphone_selected(&sel) {
+        match (self.mic_opener)(&sel) {
             Ok(capture) => {
                 self.mic_sel = sel;
                 self.capture = Some(media::tapped_capture(capture, Arc::clone(&self.mic_level)));
@@ -469,7 +515,7 @@ impl State {
             Err(error) => {
                 tracing::warn!(%error, ?sel, "lobby microphone switch fell back");
                 self.mic_sel = DeviceSelection::Default;
-                if let Ok(capture) = media::open_microphone_selected(&DeviceSelection::Default) {
+                if let Ok(capture) = (self.mic_opener)(&DeviceSelection::Default) {
                     self.capture =
                         Some(media::tapped_capture(capture, Arc::clone(&self.mic_level)));
                 }
@@ -570,10 +616,12 @@ mod tests {
 
     #[test]
     fn a_started_preview_reports_the_inventory_then_stops_on_command() {
-        // `Source::None` is a build with no camera backend; the thread holds no
-        // device, so the bounded stop succeeds at once the way a headless
-        // launch's does.
-        let handle = Handle::start(Config::default(), Source::None);
+        // The silent start spawns the same preview thread as `Handle::start`
+        // (both go through `start_with`), but installs a no-device microphone
+        // opener, so the start -> inventory -> bounded-stop contract holds
+        // without opening the host WASAPI device `open_mic` would pick up under
+        // `audio-device`.
+        let handle = Handle::start_silent(Config::default(), Source::None);
         let mut events = handle.take_events().expect("first taker owns the stream");
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut first = None;
