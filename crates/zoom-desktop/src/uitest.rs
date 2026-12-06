@@ -2312,3 +2312,229 @@ fn a_moderator_arms_and_confirms_a_removal() {
         "confirming must emit the removal: {messages:?}"
     );
 }
+
+#[test]
+fn the_picker_offers_a_system_audio_checkbox_that_sets_the_preference() {
+    use crate::media::{ScreenReply, ShareAudioReply};
+    use zoom_client_media::screen_source::{CaptureTarget, TargetLabel};
+
+    let mut app = app::test_model(Screen::Meeting);
+    app.meeting = Some(plain_meeting());
+    app.screen_share = Some(ScreenReply {
+        sharing: false,
+        claiming: false,
+        control: true,
+        error: None,
+        target_closed: false,
+    });
+    app.share_targets = vec![(
+        CaptureTarget::Primary,
+        TargetLabel::Monitor {
+            number: 1,
+            size: Some((1920, 1080)),
+            primary: true,
+        },
+    )];
+    app.share_picker_open = true;
+    assert!(
+        !app.share_audio_enabled,
+        "the fixture must start with system audio off"
+    );
+
+    let window = iced::Rectangle {
+        x: 0.0,
+        y: 0.0,
+        width: 980.0,
+        height: 640.0,
+    };
+
+    // The thread reported a capture backend: the checkbox is offered enabled,
+    // and a press sets the preference. The capability comes from the reply, not
+    // from a build-wide global, so this fixture drives the enabled branch even
+    // on the test build with no `audio-device`.
+    app.share_audio = Some(ShareAudioReply {
+        available: true,
+        active: false,
+        error: None,
+    });
+    {
+        let mut ui = iced_test::Simulator::with_size(
+            iced_test::core::Settings::default(),
+            (980.0_f32, 640.0_f32),
+            app::view(&app),
+        );
+        let row = ui
+            .find(i18n::t(Lang::Vi, K::RoomShareSystemAudio))
+            .expect("the picker drew no system-audio row")
+            .bounds();
+        assert!(
+            row.is_within(&window),
+            "the system-audio row is outside the 980x640 window: {row:?}"
+        );
+        assert!(
+            ui.find(i18n::t(Lang::Vi, K::RoomShareSystemAudioUnavailable))
+                .is_err(),
+            "an available system-audio row still said it is unavailable"
+        );
+        ui.click(crate::screens::meeting::share_picker_audio_id())
+            .expect("the system-audio checkbox was not clickable");
+        let messages: Vec<app::Message> = ui.into_messages().collect();
+        assert!(
+            matches!(messages.as_slice(), [app::Message::SetShareAudio(true)]),
+            "the checkbox must emit SetShareAudio(true): {messages:?}"
+        );
+    }
+
+    // The message must actually flip the model, or the checkbox would draw off
+    // after every press; the enabled branch and the wire are asserted together.
+    let _ = app::update(&mut app, app::Message::SetShareAudio(true));
+    assert!(
+        app.share_audio_enabled,
+        "SetShareAudio(true) did not enable the preference"
+    );
+    app.share_audio_enabled = false;
+
+    // No capture backend: the checkbox is drawn disabled with the localized
+    // notice instead of a control that cannot be backed.
+    app.share_audio = Some(ShareAudioReply {
+        available: false,
+        active: false,
+        error: None,
+    });
+    let mut ui = iced_test::Simulator::with_size(
+        iced_test::core::Settings::default(),
+        (980.0_f32, 640.0_f32),
+        app::view(&app),
+    );
+    assert!(
+        ui.find(i18n::t(Lang::Vi, K::RoomShareSystemAudioUnavailable))
+            .is_ok(),
+        "a build without system audio did not say it is unavailable"
+    );
+    // The disabled checkbox carries no message: pressing it must dispatch
+    // nothing, not a preference no backend can honour.
+    let _ = ui.click(crate::screens::meeting::share_picker_audio_id());
+    let messages: Vec<app::Message> = ui.into_messages().collect();
+    assert!(
+        messages.is_empty(),
+        "an unavailable system-audio checkbox dispatched a message: {messages:?}"
+    );
+}
+
+#[test]
+fn a_live_share_draws_a_system_audio_cue_that_toggles_the_preference() {
+    use crate::media::{ScreenReply, ShareAudioReply};
+
+    let mut app = app::test_model(Screen::Meeting);
+    app.meeting = Some(plain_meeting());
+    app.screen_share = Some(ScreenReply {
+        sharing: true,
+        claiming: false,
+        control: true,
+        error: None,
+        target_closed: false,
+    });
+    app.share_audio = Some(ShareAudioReply {
+        available: true,
+        active: false,
+        error: None,
+    });
+
+    let window = iced::Rectangle {
+        x: 0.0,
+        y: 0.0,
+        width: 980.0,
+        height: 640.0,
+    };
+    let mut ui = iced_test::Simulator::with_size(
+        iced_test::core::Settings::default(),
+        (980.0_f32, 640.0_f32),
+        app::view(&app),
+    );
+    let cue = ui
+        .find(crate::screens::meeting::dock_share_audio_id())
+        .expect("a live share drew no system-audio cue")
+        .bounds();
+    assert!(
+        cue.is_within(&window),
+        "the system-audio cue is outside the 980x640 window: {cue:?}"
+    );
+    assert!(
+        ui.find(i18n::t(Lang::Vi, K::RoomShareSystemAudioOff))
+            .is_ok(),
+        "an inactive system-audio cue did not read as off"
+    );
+    ui.click(crate::screens::meeting::dock_share_audio_id())
+        .expect("the system-audio cue was not clickable");
+    let messages: Vec<app::Message> = ui.into_messages().collect();
+    assert!(
+        matches!(messages.as_slice(), [app::Message::ToggleShareAudio]),
+        "the cue must emit ToggleShareAudio: {messages:?}"
+    );
+
+    // No capture backend: a cue would be an enabled control that cannot work, so
+    // the dock draws the localized sentence the picker draws and no cue at all.
+    app.share_audio = Some(ShareAudioReply {
+        available: false,
+        active: false,
+        error: None,
+    });
+    let mut ui = iced_test::Simulator::with_size(
+        iced_test::core::Settings::default(),
+        (980.0_f32, 640.0_f32),
+        app::view(&app),
+    );
+    assert!(
+        ui.find(crate::screens::meeting::dock_share_audio_id())
+            .is_err(),
+        "an unavailable build drew a system-audio cue that cannot work"
+    );
+    assert!(
+        ui.find(i18n::t(Lang::Vi, K::RoomShareSystemAudioUnavailable))
+            .is_ok(),
+        "an unavailable live share did not say system audio is unavailable"
+    );
+}
+
+#[test]
+fn starting_a_share_tells_the_thread_the_system_audio_preference_first() {
+    use crate::media::{Command, ScreenReply};
+    use zoom_client_media::screen_source::CaptureTarget;
+
+    // The preference starts off; the model must say so.
+    let mut app = app::test_model(Screen::Meeting);
+    assert!(!app.share_audio_enabled, "system audio must start off");
+
+    // A live meeting whose handle records what it is sent, a share that can
+    // start, and the picker open, so the chosen row really dispatches.
+    app.meeting = Some(local_share_meeting());
+    app.screen_share = Some(ScreenReply {
+        sharing: false,
+        claiming: false,
+        control: true,
+        error: None,
+        target_closed: false,
+    });
+    app.share_picker_open = true;
+
+    let chosen = CaptureTarget::Window(0x4321);
+    let _ = app::update(&mut app, app::Message::StartShare(chosen));
+
+    let sent = app
+        .meeting
+        .as_ref()
+        .and_then(|meeting| meeting.live.as_ref())
+        .expect("the live meeting")
+        .handle
+        .sent_commands();
+    assert!(
+        matches!(
+            sent.as_slice(),
+            [
+                Command::SetShareAudio(false),
+                Command::SetScreen { on: true, target }
+            ] if *target == chosen
+        ),
+        "the start must send SetShareAudio(false) before the screen start: {sent:?}"
+    );
+}

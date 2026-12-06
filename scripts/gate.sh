@@ -37,6 +37,21 @@ case "$1" in
       echo "screen: x86_64-pc-windows-gnu + dlltool not installed; the Windows Graphics Capture adapter is not checked here"
     fi
     ;;
+  # The Windows system-audio backend (WASAPI process loopback, "share system
+  # audio") lives behind the non-default `audio-device` feature, so no other step
+  # compiles it. Like the camera/screen adapters it is compile-checked only,
+  # against the mingw target when the target and its binutils (`dlltool`) are
+  # installed; an absent target or `dlltool` classifies the step as skipped. The
+  # pure format classifier (`classify`/`SampleKind`/`pcm16_to_f32` in
+  # `src/loopback.rs`) is in the default build and covered by `test`; the device
+  # run is `docs/desktop-manual-checklist.md`.
+  audio-device)
+    if rustup target list --installed 2>/dev/null | grep -qx x86_64-pc-windows-gnu && command -v dlltool >/dev/null 2>&1; then
+      cargo clippy --target x86_64-pc-windows-gnu -p zoom-client-media --all-targets --features audio-device -- -D warnings
+    else
+      echo "audio-device: x86_64-pc-windows-gnu + dlltool not installed; the WASAPI process-loopback adapter is not checked here"
+    fi
+    ;;
   # The virtual-time audio-latency bound, alone, so its measured numbers show.
   audio-latency) bash scripts/audio-latency.sh ;;
   # The audible-dropout detector's own controls (NEGATIVE + POSITIVE).
@@ -59,6 +74,6 @@ case "$1" in
   build-zoomd)   cargo build -p zoomd ;;
   deny)   cargo deny --workspace check 2>&1 ;;
   audit)  cargo audit 2>&1 ;;
-  *) echo "usage: $0 fmt|fmtfix|clippy|camera|screen|audio-latency|audio-detector|doc-refs|build-zoomd|test|test-anon|test-accounts|deny|audit" >&2; exit 2 ;;
+  *) echo "usage: $0 fmt|fmtfix|clippy|camera|screen|audio-device|audio-latency|audio-detector|doc-refs|build-zoomd|test|test-anon|test-accounts|deny|audit" >&2; exit 2 ;;
 esac
 echo "RC=$?"

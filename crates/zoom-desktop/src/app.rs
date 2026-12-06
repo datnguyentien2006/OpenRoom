@@ -135,6 +135,13 @@ pub struct App {
     /// of hiding a capability; `None` only before the first reply, or when the
     /// media thread failed to start.
     pub screen_share: Option<media::ScreenReply>,
+    /// The system-audio side of this client's share, once the media thread
+    /// reports one. `None` before the first reply and after every teardown, so
+    /// the dock's cue never claims a state no thread backs.
+    pub share_audio: Option<media::ShareAudioReply>,
+    /// Whether the participant asked their share to carry system audio. A
+    /// preference only: the thread's reply says whether it is actually mixed in.
+    pub share_audio_enabled: bool,
     /// The displays and windows a share can capture, for the dock's picker.
     /// Enumerated at startup, re-read when the picker's Refresh is pressed and
     /// whenever Share is pressed, so a display attached mid-meeting is offered.
@@ -302,6 +309,8 @@ impl App {
             prejoin: Prejoin::default(),
             meeting: None,
             screen_share: None,
+            share_audio: None,
+            share_audio_enabled: false,
             share_targets: zoom_client_media::screen_source::ScreenSource::targets(),
             share_target: CaptureTarget::Primary,
             share_picker_open: false,
@@ -553,6 +562,8 @@ impl App {
         }
         self.meeting = None;
         self.screen_share = None;
+        self.share_audio = None;
+        self.share_audio_enabled = false;
         self.share_picker_open = false;
         self.devices_open = false;
         self.device_notice = None;
@@ -702,6 +713,12 @@ pub enum Message {
     /// the claim, the capture and the frames; this only flips the switch. While
     /// idle it opens the target picker rather than auto-starting a display.
     ToggleShare,
+    /// The Share Picker's system-audio checkbox: record the preference. It
+    /// reaches the media thread when a share starts, not here.
+    SetShareAudio(bool),
+    /// The active-share cue: flip the system-audio preference and tell the
+    /// running share at once.
+    ToggleShareAudio,
     /// The picker chose a target: select it, close the picker and start sharing
     /// it. Ignored when the picker is not open.
     StartShare(CaptureTarget),
@@ -962,6 +979,8 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
         Message::ChatInput(value) => app.chat_input = value,
         Message::ChatSubmit => submit_chat(app),
         Message::ToggleShare => toggle_share(app),
+        Message::SetShareAudio(on) => app.share_audio_enabled = on,
+        Message::ToggleShareAudio => return toggle_share_audio(app),
         Message::StartShare(target) => {
             // A chosen row only takes effect while the picker is open and the
             // meeting can back a share; a stale message lands harmlessly.
@@ -1313,6 +1332,17 @@ fn toggle_share(app: &mut App) {
     let _ = on_ptt_release(app);
 }
 
+/// The system-audio side of the dock's share cue: flip the preference and, with
+/// a live thread running, tell it at once. The thread's `Event::ShareAudio`
+/// reply is what the dock draws, so the press is optimistic only until it lands.
+fn toggle_share_audio(app: &mut App) -> Task<Message> {
+    app.share_audio_enabled = !app.share_audio_enabled;
+    if let Some(handle) = media_handle(app) {
+        handle.send(media::Command::SetShareAudio(app.share_audio_enabled));
+    }
+    Task::none()
+}
+
 /// The live meeting's media handle, cloned so a caller can send a command
 /// without holding a borrow of `app`.
 fn media_handle(app: &App) -> Option<media::Handle> {
@@ -1470,21 +1500,32 @@ fn share_start_command(app: &App) -> Option<media::Command> {
     })
 }
 
+/// The system-audio command a share start dispatches before the screen start,
+/// or `None` when there is no live handle to receive it. Split out as a value so
+/// what is dispatched is a thing a test can read, the same way
+/// [`share_start_command`] is.
+fn share_audio_command(app: &App) -> Option<media::Command> {
+    media_handle(app)?;
+    Some(media::Command::SetShareAudio(app.share_audio_enabled))
+}
+
 /// Start a share on the chosen target. The media thread owns the claim and the
 /// capture; this only sends the command, and is a no-op when a share is already
-/// starting or live so a stale choice cannot queue a second start.
+/// starting or live so a stale choice cannot queue a second start. The
+/// system-audio preference goes first, so the capture begins with the right
+/// audio side rather than being re-answered a moment later.
 fn start_share(app: &mut App) {
+    let Some(audio) = share_audio_command(app) else {
+        return;
+    };
     let Some(command) = share_start_command(app) else {
         return;
     };
-    let Some(live) = app
-        .meeting
-        .as_ref()
-        .and_then(|meeting| meeting.live.as_ref())
-    else {
+    let Some(handle) = media_handle(app) else {
         return;
     };
-    live.handle.send(command);
+    handle.send(audio);
+    handle.send(command);
 }
 
 /// The grid keeps drawing through all three outcomes. A snapshot is stored for
@@ -1541,6 +1582,12 @@ fn on_media(app: &mut App, event: media::Event) -> Task<Message> {
             if app.meeting.is_some() {
                 app.screen_share = Some(reply);
             }
+        }
+        media::Event::ShareAudio(reply) => {
+            // The system-audio side of this client's own share, reported the
+            // way the share itself is: the dock's cue follows this rather than
+            // its own optimistic press.
+            app.share_audio = Some(reply);
         }
         media::Event::Devices(inv) => {
             app.devices = inv;
@@ -1636,6 +1683,8 @@ fn on_media(app: &mut App, event: media::Event) -> Task<Message> {
             // The share lived on that thread too, so its control goes with the
             // thread rather than staying as a button nothing reads.
             app.screen_share = None;
+            app.share_audio = None;
+            app.share_audio_enabled = false;
             // The device modal lived on the same meeting; close it so it does
             // not linger over a dead meeting whose controls no longer read.
             app.devices_open = false;
@@ -1662,6 +1711,8 @@ fn on_media(app: &mut App, event: media::Event) -> Task<Message> {
                 .is_some_and(|meeting| meeting.live.take().is_some());
             if was_live {
                 app.screen_share = None;
+                app.share_audio = None;
+                app.share_audio_enabled = false;
                 app.devices_open = false;
                 app.device_notice = None;
                 clear_presence(app);
@@ -1684,6 +1735,8 @@ fn on_media(app: &mut App, event: media::Event) -> Task<Message> {
                 meeting.mic = None;
                 meeting.camera = None;
                 app.screen_share = None;
+                app.share_audio = None;
+                app.share_audio_enabled = false;
                 // The modal lived on that meeting; close it with the thread.
                 app.devices_open = false;
                 app.device_notice = None;
@@ -2124,6 +2177,8 @@ pub(crate) fn test_model(screen: Screen) -> App {
         prejoin: crate::screens::Prejoin::default(),
         meeting: None,
         screen_share: None,
+        share_audio: None,
+        share_audio_enabled: false,
         share_targets: Vec::new(),
         share_target: CaptureTarget::Primary,
         share_picker_open: false,
@@ -2181,6 +2236,8 @@ mod tests {
             prejoin: Prejoin::default(),
             meeting: None,
             screen_share: None,
+            share_audio: None,
+            share_audio_enabled: false,
             share_targets: Vec::new(),
             share_target: CaptureTarget::Primary,
             share_picker_open: false,

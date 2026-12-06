@@ -47,6 +47,7 @@ use zoom_client_media::device_select::{
 };
 use zoom_client_media::frame::YuvFrame;
 use zoom_client_media::jitter::JitterConfig;
+use zoom_client_media::loopback::Loopback;
 use zoom_client_media::mic::{MicMode, MicPolicy};
 use zoom_client_media::ns::{NoSuppressor, RnnoiseSuppressor, Suppressor};
 use zoom_client_media::pipeline::{Pipeline, Stats};
@@ -525,6 +526,22 @@ pub struct ScreenReply {
     pub target_closed: bool,
 }
 
+/// This client's own system-audio share, as the send thread last reported it.
+///
+/// `available` is a property of the build and OS (does a capture backend
+/// exist); `active` is whether the loopback is running and mixed into the
+/// outbound audio right now. The picker draws its checkbox from `available`;
+/// the live-share cue shows `active` and any `error`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShareAudioReply {
+    /// Whether this build and OS can capture system audio at all.
+    pub available: bool,
+    /// Whether the loopback capture is running and mixed into the send path.
+    pub active: bool,
+    /// The sentence from a capture that failed to start, if any.
+    pub error: Option<String>,
+}
+
 /// Everything the thread needs to start: the deployment, the room, who we are.
 pub struct Start {
     /// The deployment's base URL (`http://host:port`).
@@ -827,6 +844,9 @@ enum SendCmd {
         on: bool,
         target: CaptureTarget,
     },
+    /// The participant toggled "share system audio". The send thread starts or
+    /// stops the WASAPI process-loopback capture to match a live share.
+    ShareAudio(bool),
 }
 
 /// The far-end reference the loop hands the send thread: a block the speaker
@@ -966,6 +986,14 @@ impl AudioSend {
         }
     }
 
+    /// Ask the send thread to share (or stop sharing) system audio. A message,
+    /// not a call: the capture is opened on that thread, which owns the path.
+    fn set_share_audio(&self, on: bool) {
+        if let Some(tx) = &self.commands {
+            let _ = tx.send(SendCmd::ShareAudio(on));
+        }
+    }
+
     /// Ask the send thread to reopen the microphone on `sel`. The device is
     /// built on that thread (cpal streams are `!Send`), and the message carries
     /// only the choice, so a device that is slow to open never blocks the loop.
@@ -1024,6 +1052,25 @@ struct SendState {
     /// The pick a loss reopen was last attempted for, so an unmixable reopen is
     /// not retried every tick (see [`reopen_now`]).
     reopen_for: Option<DeviceSelection>,
+    /// Whether the participant wants system audio shared ("share system
+    /// audio"). The capture runs only while this is true AND a share is live
+    /// AND the room has not host-muted us.
+    share_audio: bool,
+    /// The WASAPI process-loopback capture, owned by the send thread. On a host
+    /// with no backend it is inert and `start` returns an error the UI reports.
+    loopback: Loopback,
+    /// The last system-audio reply sent, so a steady state emits no events.
+    loopback_reported: Option<ShareAudioReply>,
+    /// The last computed `want`, so the capture opens once per rising edge
+    /// rather than being re-attempted every pass.
+    loopback_want: bool,
+    /// A start failure's sentence, kept until the next rising edge clears it.
+    loopback_error: Option<String>,
+    /// When the capture was last asked to stop (the falling edge), or `None`
+    /// while it is wanted or already stopped. The mix gain only advances while
+    /// frames are pumped, so this wall-clock start is what stops a capture whose
+    /// send path has gone quiet; see [`loopback_stop_due`].
+    loopback_stop_since: Option<Instant>,
 }
 
 impl SendState {
@@ -1034,6 +1081,12 @@ impl SendState {
             last_log: Instant::now(),
             mic_sel: DeviceSelection::Default,
             reopen_for: None,
+            share_audio: false,
+            loopback: Loopback::new(),
+            loopback_reported: None,
+            loopback_want: false,
+            loopback_error: None,
+            loopback_stop_since: None,
         }
     }
 }
@@ -1124,6 +1177,7 @@ where
             switch_mic(path, &sel, output_delay, mic_level, events, false);
         }
         Ok(SendCmd::Share { on, target }) => apply_share(screen.as_deref_mut(), on, target, events),
+        Ok(SendCmd::ShareAudio(on)) => state.share_audio = on,
         Err(mpsc::RecvTimeoutError::Timeout) => {}
         Err(mpsc::RecvTimeoutError::Disconnected) => return SendStep::Closed,
     }
@@ -1136,6 +1190,7 @@ where
                 switch_mic(path, &sel, output_delay, mic_level, events, false);
             }
             SendCmd::Share { on, target } => apply_share(screen.as_deref_mut(), on, target, events),
+            SendCmd::ShareAudio(on) => state.share_audio = on,
         }
     }
     // A device the backend reported gone (an unplug, or its route moved) must
@@ -1188,6 +1243,24 @@ where
     // pre-connect startup burst that saturates the ring cannot mask a runtime
     // spike in the once-a-minute line.
     path.set_connected(session.connected());
+
+    // System audio: start or stop the WASAPI loopback capture to match a live
+    // share that opted in, then let the path mix it. `want` folds in the room's
+    // host mute, so a strict mute silences the share too.
+    let sharing = screen
+        .as_deref()
+        .is_some_and(|runtime| runtime.is_sharing());
+    let want_loopback = sharing && state.share_audio && Loopback::supported() && !host_muted;
+    service_loopback(
+        path,
+        &mut state.loopback,
+        want_loopback,
+        &mut state.loopback_want,
+        &mut state.loopback_error,
+        events,
+        &mut state.loopback_reported,
+        &mut state.loopback_stop_since,
+    );
 
     path.pump(session);
     // A muted microphone is silent to the room whatever the voice level is, and
@@ -1392,6 +1465,122 @@ fn report_screen(notice: &ShareNotice, events: &UnboundedSender<Event>) {
         },
     };
     let _ = events.unbounded_send(Event::Screen(reply));
+}
+
+/// How long a stopped system-audio capture is given to fade out before it is
+/// stopped regardless.
+///
+/// The mix gain only advances while frames are pumped (`LoopbackMix::mix_into`
+/// runs from the send path's per-frame `pump`), so a send path that stops
+/// producing frames — a dead microphone whose reopen also fails — would never
+/// drain the fade and could keep capturing this machine's speaker output for the
+/// rest of the meeting. 250 ms is comfortably past the fade, so the graceful
+/// drain is the common path and this is only the escape.
+const LOOPBACK_FADE_BOUND: Duration = Duration::from_millis(250);
+
+/// Whether a capture that has been asked to stop should be torn down now.
+///
+/// True once the mix has faded to silence, or once the wall-clock bound since
+/// the falling edge has passed — the escape for a send path that is no longer
+/// pumped and so can never advance the gain. A capture that is not running, or
+/// one whose stop began no time ago, is left alone. Pure, so both the fade and
+/// the bound are testable without a device or a send path.
+fn loopback_stop_due(running: bool, gain: f32, stop_since: Option<Instant>, now: Instant) -> bool {
+    if !running {
+        return false;
+    }
+    if gain <= 0.0 {
+        return true;
+    }
+    stop_since.is_some_and(|t| now.saturating_duration_since(t) >= LOOPBACK_FADE_BOUND)
+}
+
+/// Start, stop and report the system-audio capture for the send thread.
+///
+/// `want` is `true` only while a share is live, the participant opted in, the
+/// platform can capture, and the room has not host-muted us. The capture is
+/// opened once per rising edge (a failed open is reported, not retried in a
+/// tight loop); on a falling edge the mix is told to fade out and the capture is
+/// stopped only once it has drained (or the fade bound has passed), so a stop
+/// cannot click and cannot outlive the share.
+#[allow(clippy::too_many_arguments)]
+fn service_loopback(
+    path: &mut SendPath,
+    loopback: &mut Loopback,
+    want: bool,
+    want_prev: &mut bool,
+    error: &mut Option<String>,
+    events: &UnboundedSender<Event>,
+    reported: &mut Option<ShareAudioReply>,
+    stop_since: &mut Option<Instant>,
+) {
+    let now = Instant::now();
+    // Reap a capture thread that exited on its own (the backend could not open
+    // the device): drop the stale handle so a later rising edge can retry, and
+    // stop claiming it is active.
+    if loopback.is_running() && !loopback.is_alive() {
+        loopback.stop();
+        path.set_loopback(None);
+        *stop_since = None;
+        if error.is_none() {
+            *error = Some("system audio capture stopped unexpectedly".to_string());
+        }
+    }
+    if want && !*want_prev {
+        // A rapid off->on flip can land before the falling edge has stopped the
+        // capture (it waits for the fade). Starting again would return the
+        // backend's "already running" error and paint a failure the audio does
+        // not have, so a capture that is still up just keeps its mix — it fades
+        // back in — and the error stays clear.
+        if loopback.is_running() {
+            *error = None;
+        } else {
+            match loopback.start() {
+                Ok(mix) => {
+                    path.set_loopback(Some(mix));
+                    *error = None;
+                }
+                Err(e) => *error = Some(e),
+            }
+        }
+        *stop_since = None;
+    } else if !want && *want_prev {
+        // A falling edge: forget the last failure so a later share re-attempts,
+        // and remember when the fade began so a capture that is never pumped
+        // cannot outlive the share.
+        *error = None;
+        *stop_since = Some(now);
+    }
+    // Stop once the mix has faded to silence; until then it keeps draining the
+    // ring so no trailing audio leaks past the stop. The bound is the escape for
+    // a send path that has stopped producing frames, so the gain never moves.
+    if !want
+        && loopback_stop_due(
+            loopback.is_running(),
+            path.loopback_gain(),
+            *stop_since,
+            now,
+        )
+    {
+        loopback.stop();
+        path.set_loopback(None);
+        *stop_since = None;
+    }
+    if !loopback.is_running() {
+        *stop_since = None;
+    }
+    path.set_loopback_allowed(want && loopback.is_running());
+    *want_prev = want;
+
+    let reply = ShareAudioReply {
+        available: Loopback::supported(),
+        active: loopback.is_running(),
+        error: error.clone(),
+    };
+    if reported.as_ref() != Some(&reply) {
+        *reported = Some(reply.clone());
+        let _ = events.unbounded_send(Event::ShareAudio(reply));
+    }
 }
 
 /// The in-flight state a start is reported with: emitted the instant the start
@@ -1856,6 +2045,10 @@ pub enum Command {
     /// stop. Ignored when this meeting offered no screen m-line; the reply says
     /// so. `target` is ignored on a stop.
     SetScreen { on: bool, target: CaptureTarget },
+    /// The participant toggled "share system audio" in the share picker. The
+    /// preference reaches the send thread, which starts or stops the loopback
+    /// capture to match a live share.
+    SetShareAudio(bool),
     /// Re-enumerate the machine's microphones, speakers and cameras off the UI
     /// thread. Sent when the device modal opens and when its Refresh is pressed;
     /// answered with [`Event::Devices`].
@@ -1948,6 +2141,10 @@ pub enum Event {
     /// This client's own screen share changed (a start, a stop, a loss). Sent
     /// once at startup and on every transition, like `Camera`.
     Screen(ScreenReply),
+    /// This client's own system-audio share changed: the loopback capture
+    /// started, stopped or failed. Sent once at startup (so the picker knows
+    /// whether this build can share) and on every change.
+    ShareAudio(ShareAudioReply),
     /// The machine's device inventory, re-enumerated off the UI thread. Sent
     /// when the device modal opens and on its Refresh; the modal's rows are a
     /// snapshot, not a live view, so a hot-plug shows on the next Refresh.
@@ -2625,6 +2822,11 @@ fn run_inner(
             Ok(Command::SetScreen { on, target }) => {
                 if let Some(p) = &publisher {
                     p.set_screen(on, target);
+                }
+            }
+            Ok(Command::SetShareAudio(on)) => {
+                if let Some(p) = &publisher {
+                    p.set_share_audio(on);
                 }
             }
             Ok(Command::RefreshDevices) => {
@@ -5054,6 +5256,37 @@ mod tests {
         assert!(
             max_video > 0,
             "the video queue was never drained, so the bound proved nothing"
+        );
+    }
+
+    #[test]
+    fn a_stopped_capture_is_stopped_by_the_fade_bound_not_only_the_gain() {
+        // A live, audible mix that has just been asked to stop: nothing to do
+        // yet, so the graceful fade can drain.
+        let at_edge = Instant::now();
+        assert!(
+            !loopback_stop_due(true, 1.0, Some(at_edge), at_edge),
+            "a capture was torn down the instant the falling edge arrived"
+        );
+        // Past the bound the fade is abandoned even though the gain never moved:
+        // the escape for a send path that stopped producing frames.
+        assert!(
+            loopback_stop_due(true, 1.0, Some(at_edge), at_edge + LOOPBACK_FADE_BOUND),
+            "a capture outlived the share because the fade never advanced"
+        );
+        // A faded mix stops at once, well inside the bound.
+        assert!(
+            loopback_stop_due(true, 0.0, Some(at_edge), at_edge),
+            "a faded mix was not stopped"
+        );
+        // Nothing running, or nothing asked to stop: leave it alone.
+        assert!(
+            !loopback_stop_due(false, 1.0, Some(at_edge), at_edge),
+            "a capture that is not running was stopped"
+        );
+        assert!(
+            !loopback_stop_due(true, 1.0, None, at_edge + LOOPBACK_FADE_BOUND),
+            "a capture never asked to stop was torn down"
         );
     }
 }

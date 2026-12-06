@@ -198,6 +198,12 @@ keys! {
     RoomSharePickerCancel => "room.sharePickerCancel",
     RoomShareSharingTarget => "room.shareSharingTarget",
     RoomShareWindowClosed => "room.shareWindowClosed",
+    // The system-audio side of a share: the picker's preference checkbox and
+    // the dock cue's labels — on, off, and the failure the thread reports.
+    RoomShareSystemAudio => "room.shareSystemAudio",
+    RoomShareSystemAudioOn => "room.shareSystemAudioOn",
+    RoomShareSystemAudioOff => "room.shareSystemAudioOff",
+    RoomShareSystemAudioUnavailable => "room.shareSystemAudioUnavailable",
     // The device modal: the header button that opens it, the panel and its
     // three sections, the always-first "system default" row, and the one-line
     // notice a live switch or a hot-plug fallback raises over the panel.
@@ -475,6 +481,13 @@ const EN: &[(&str, &str)] = &[
     ("room.sharePickerCancel", "Cancel"),
     ("room.shareSharingTarget", "Sharing: {name}"),
     ("room.shareWindowClosed", "The shared window was closed"),
+    ("room.shareSystemAudio", "Share system audio"),
+    ("room.shareSystemAudioOn", "System audio: On"),
+    ("room.shareSystemAudioOff", "System audio: Off"),
+    (
+        "room.shareSystemAudioUnavailable",
+        "System audio sharing is unavailable on this system",
+    ),
     ("room.devices", "Devices"),
     ("room.devicesTitle", "Microphone, speaker and camera"),
     ("room.devicesMics", "Microphone"),
@@ -748,6 +761,13 @@ const VI: &[(&str, &str)] = &[
     ("room.sharePickerCancel", "Hủy"),
     ("room.shareSharingTarget", "Đang chia sẻ: {name}"),
     ("room.shareWindowClosed", "Cửa sổ được chia sẻ đã đóng"),
+    ("room.shareSystemAudio", "Chia sẻ âm thanh hệ thống"),
+    ("room.shareSystemAudioOn", "Âm thanh hệ thống: Bật"),
+    ("room.shareSystemAudioOff", "Âm thanh hệ thống: Tắt"),
+    (
+        "room.shareSystemAudioUnavailable",
+        "Không thể chia sẻ âm thanh hệ thống trên máy này",
+    ),
     ("room.devices", "Thiết bị"),
     ("room.devicesTitle", "Micrô, loa và camera"),
     ("room.devicesMics", "Micrô"),

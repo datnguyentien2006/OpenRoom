@@ -137,48 +137,52 @@ need cmake, a vendored OpenSSL, or `aws-lc`.
 
 ## 4. `unsafe` in our own code
 
-**119 occurrences, in fourteen files** - measured with the project's usual grep
+**146 occurrences, in sixteen files** - measured with the project's usual grep
 (`grep -o unsafe` counts the word, so a couple of prose uses in doc comments are
 included; those are noted below):
 
 ```
 $ grep -rl 'unsafe' crates --include='*.rs' | while read -r f; do
     echo "$(grep -o 'unsafe' "$f" | wc -l) $f"; done | sort -rn
+36 crates/zoom-client-media/src/camera_mf.rs
 33 crates/zoom-client-media/src/screen_wgc.rs
-33 crates/zoom-client-media/src/camera_mf.rs
+20 crates/zoom-client-media/src/loopback_win.rs
+12 crates/zoom-client-media/src/camera_v4l.rs
 11 crates/zoom-client-media/src/record.rs
- 9 crates/zoom-client-media/src/camera_v4l.rs
  8 crates/zoom-client-media/src/device.rs
  7 crates/zoom-client-media/tests/aec3_no_alloc.rs
  6 crates/zoom-desktop/src/win_timer.rs
  4 crates/zoom-client-media/src/ns.rs
  2 crates/zoom-client-media/tests/record_sigint.rs
  2 crates/zoom-client-media/examples/capture_diag.rs
+ 1 crates/zoom-desktop/src/gpu.rs
+ 1 crates/zoom-desktop/src/camera.rs
  1 crates/zoom-desktop/src/app.rs
  1 crates/zoom-desktop/src/affinity.rs
- 1 crates/zoom-desktop/src/camera.rs
  1 crates/zoom-client-media/src/camera_supervisor.rs
 ```
 
-Nothing else in the tree contains the keyword, and no crate declares
-`#![forbid(unsafe_code)]`, so the boundary is held by measurement, not by an
-attribute. Three of the one-hit files and `ns.rs` are prose (`unsafe impl Send`
-in a doc comment, a module doc that says the dependency, not this module,
-carries the `unsafe`, and one code comment in `app.rs`), not call sites;
-`affinity.rs`'s single hit is the `SetWindowDisplayAffinity` call the
-hall-of-mirrors guard makes. The real occurrences come in a small number of
-shapes, and each rests on one stated invariant:
+Every file in the tree that contains the keyword is listed above, and no crate
+declares `#![forbid(unsafe_code)]`, so the boundary is held by measurement, not
+by an attribute. Three of the one-hit files and `ns.rs` are prose (`camera.rs`'s
+`unsafe impl Send` in a doc comment, `camera_supervisor.rs`'s module doc saying
+the dependency and not this module carries the `unsafe`, and one code comment in
+`app.rs`), not call sites; `affinity.rs`'s single hit is the
+`SetWindowDisplayAffinity` call the hall-of-mirrors guard makes, and `gpu.rs`'s
+is the `std::env::set_var` the renderer pin makes. The real occurrences come in
+a small number of shapes, and each rests on one stated invariant:
 
 | File | # | What it is | The invariant it relies on |
 |---|---:|---|---|
-| `camera_v4l.rs` | 9 | the V4L2 UAPI calls: `open`, `close`, `ioctl`, `mmap`, `munmap`, a `zeroed` POD, the `m.offset` union read, and `from_raw_parts` over a mapped buffer | the `fd` is valid and balanced by `close`; every `ioctl` `arg` points at a `#[repr(C)]` struct whose size is **asserted** against `<linux/videodev2.h>`, so the request number encodes that same size; a mapped slice is used only while the buffer is mapped and the mapping is freed exactly once |
-| `camera_mf.rs` | 33 | the Media Foundation / COM surface: `CoInitializeEx`/`CoUninitialize`, `MFStartup`/`MFShutdown`, device enumeration, the asynchronous `ReadSample` request, and a sample's `Lock`ed bytes | the COM apartment and the MF session are balanced by RAII guards; device pointers from `MFEnumDeviceSources` are released with `CoTaskMemFree`; the `from_raw_parts` slice lives only between `Lock` and `Unlock`; attributes are typed before they are set |
+| `camera_v4l.rs` | 12 | the V4L2 UAPI calls: `open`, `close`, `ioctl`, `mmap`, `munmap`, a `zeroed` POD, the `m.offset` union read, and `from_raw_parts` over a mapped buffer | the `fd` is valid and balanced by `close`; every `ioctl` `arg` points at a `#[repr(C)]` struct whose size is **asserted** against `<linux/videodev2.h>`, so the request number encodes that same size; a mapped slice is used only while the buffer is mapped and the mapping is freed exactly once |
+| `camera_mf.rs` | 36 | the Media Foundation / COM surface: `CoInitializeEx`/`CoUninitialize`, `MFStartup`/`MFShutdown`, device enumeration, the asynchronous `ReadSample` request, and a sample's `Lock`ed bytes | the COM apartment and the MF session are balanced by RAII guards; device pointers from `MFEnumDeviceSources` are released with `CoTaskMemFree`; the `from_raw_parts` slice lives only between `Lock` and `Unlock`; attributes are typed before they are set |
 | `device.rs` | 8 | the lock-free SPSC `Ring` the audio callback shares (`UnsafeCell<f32>` slots, `unsafe impl Sync`), plus the Windows MMCSS realtime request: the hand-declared `avrt`/`kernel32` FFI (`AvSetMmThreadCharacteristicsW`, `AvRevertMmThreadCharacteristics`, `GetLastError`) and its two `unsafe` call blocks | one producer (the mixer thread) and one consumer (the device callback) own opposite ends; the head/tail indices are atomic, so a slot is never written and read at the same time; the MMCSS handle is stored only after a non-zero return and reverted on the thread that registered it |
 | `record.rs` | 11 | the same ring shape for the recording taps, plus the process-interruption guards: the unix self-pipe FFI (`pipe`/`read`/`write`/`signal`) and the Windows `SetConsoleCtrlHandler` | the identical SPSC argument, with `T: Send` bounding what may be shared; the self-pipe handler only writes one async-signal-safe byte and the console handler is an ordinary thread context |
 | `record_sigint.rs` | 2 | the unix SIGINT test's `extern "C"` `raise` declaration and call | it names only `raise`, and the test's own process is the sole signal target |
 | `capture_diag.rs` | 2 | the diagnostic example's Windows-only `winmm` `timeBeginPeriod` declaration and call, so the probe drains the ring on the same 1 ms timer the product uses | the call takes a millisecond period and no pointer, is idempotent at period 1, and the whole function is an empty no-op off Windows |
 | `win_timer.rs` | 6 | the `winmm` timer-resolution FFI (`timeBeginPeriod`/`timeEndPeriod`) and the `avrt` MMCSS FFI (`AvSetMmThreadCharacteristicsW`/`AvRevertMmThreadCharacteristics`), with their `unsafe` call sites | the timer pair is refcounted per process, so every `acquire` is matched by a `drop`; the MMCSS guard is reverted on the thread that registered it; the calls take no pointer the caller does not own (the `"Pro Audio"` task name is a static NUL-terminated UTF-16 array) |
 | `screen_wgc.rs` | 33 | the Windows Graphics Capture surface: COM MTA `CoInitializeEx`/`CoUninitialize`, the D3D11 device and the staging texture's `Map`/`Unmap`, the free-threaded WGC frame pool, the `IGraphicsCaptureItemInterop` cast (`CreateForMonitor` and `CreateForWindow`), the WinRT device wrap, the GDI monitor reads (`EnumDisplayMonitors` with its `extern "system"` callback and `LPARAM` deref, `GetMonitorInfoW`, `MonitorFromPoint`), and the window enumeration's reads (`EnumWindows` with the same callback shape, `GetWindowRect`, the DWM frame-bounds and cloaked attributes, `GetWindowLongPtrW` for the extended style, `GetWindow` for the owner, `GetWindowThreadProcessId`, `IsWindowVisible`, `IsIconic`, and `GetWindowTextLengthW`/`GetWindowTextW`) | the COM apartment is held by an RAII guard for as long as the capture lives; every mapped texture is unmapped on the same thread before its frame is closed, because an unclosed frame pins a pool buffer; each enumeration callback's `LPARAM` is the address of a live `Vec` the caller owns, which outlives the call and is not touched elsewhere meanwhile; every window fact is one read whose failure leaves the field at the value that keeps the window out of the picker, so an unmeasurable window is never offered |
+| `loopback_win.rs` | 20 | the WASAPI process-loopback surface: `CoInitializeEx`/`CoUninitialize`, the hand-built `VT_BLOB` `PROPVARIANT` in `ActivateAudioInterfaceAsync` and its `GetActivateResult`, `GetMixFormat` and the `WAVEFORMATEX`/`WAVEFORMATEXTENSIBLE` field reads, the `IAudioClient` `Initialize`/`GetService`/`Start`/`Stop`, and the `IAudioCaptureClient` `GetNextPacketSize`/`GetBuffer`/`ReleaseBuffer` loop | the COM apartment is balanced by an RAII guard on the same thread; the activation blob points at a stack `params` that outlives the call (the API copies it, and the `windows` `PROPVARIANT` has no `Drop`); the mix format is freed with `CoTaskMemFree` exactly once on every path; every `GetBuffer` is paired with one `ReleaseBuffer`; the two `from_raw_parts` slices live only between `GetBuffer` and `ReleaseBuffer` |
 | `aec3_no_alloc.rs` | 7 | the test's counting `GlobalAlloc` (`alloc`/`dealloc`/`realloc` and the `System` calls inside them), so the test can prove AEC3 allocates nothing on the audio path | each method forwards to `System` with the caller's own layout and pointer unchanged; `alloc` and `realloc` bump a counter and `dealloc` does not (frees are not counted), and the counters are `thread_local!` `Cell`s, so a test on another thread cannot interfere |
 | `ns.rs` | 4 | prose only: the module doc saying the dependency carries the `unsafe`, not this module | nothing to prove: there is no call site, the grep counts the word |
 
@@ -197,6 +201,9 @@ cloaked reads, the `GetWindowRect` fallback, the extended-style and owner reads,
 the title and process-id reads, and `CreateForWindow`); the file's remaining one
 is the item factory split across the monitor and window arms, which makes
 `CreateForMonitor` two call sites where it used to be one. That is 18 to 33.
+`loopback_win.rs` is the W2-L6 system-audio addition: its twenty sites are the
+WASAPI process-loopback surface - activation, the mix-format read and the
+capture loop. `gpu.rs`'s single hit is the `std::env::set_var` renderer pin.
 `aec3_no_alloc.rs` is the M3 AEC test's allocator; `ns.rs`'s four are prose.
 The `libc`, `ring`,
 `windows` and

@@ -1,0 +1,114 @@
+# Windows system-audio sharing (WASAPI process loopback) - W2-L6 - 2026-12-06
+
+Host: this Windows machine (MSVC toolchain 1.100.0-x86_64-pc-windows-msvc,
+under vcvars64 from the VS 2022 Build Tools) for the backend compile checks, and
+the WSL `Ubuntu-24.04` gate host (`CARGO_TARGET_DIR=$HOME/zoomrs-target`) for
+the gate and the Linux test runs.
+
+Tree: `0cbcad7` plus the uncommitted files this run is about
+(`crates/zoom-client-media/src/{loopback.rs,loopback_win.rs}` new;
+`crates/zoom-client-media/src/{lib.rs,send.rs}` and `Cargo.toml`;
+`crates/zoom-desktop/src/{app.rs,i18n.rs,media.rs,screen.rs,screens/meeting.rs,uitest.rs}`;
+`scripts/gate.{ps1,sh}`; and the `docs/` entries this receipt belongs to).
+This is a developer-run receipt, not a gate artifact: the gate has no Windows
+runner, and the `audio-device` step it gained is a mingw cross-check that skips
+on this host.
+
+## What was added
+
+- `src/loopback.rs` (every platform): a bounded lock-free SPSC ring
+  (`LoopbackRing`/`LoopbackProducer`/`LoopbackConsumer`, 16 384 frames =
+  341 ms at 48 kHz, drop-oldest), the gain-ramped mixer and its strictly
+  sub-full-scale `soft_limit`, `downmix_to_mono`, the `Loopback` handle
+  (start/stop/is_running/is_alive), the `SUPPORTED = cfg!(all(windows,
+  feature = "audio-device"))` capability, the `spawn_capture` seam (a real
+  backend on Windows+feature, an `Err` stub elsewhere), and the pure mix-format
+  classifier (`SampleKind`/`classify`/`pcm16_to_f32`) moved here from the
+  gated file so its tests run on the Linux gate.
+- `src/loopback_win.rs` (Windows + `audio-device` only): the WASAPI
+  process-loopback backend. MTA COM on a named thread,
+  `ActivateAudioInterfaceAsync` against `VAD\\Process_Loopback` with a
+  hand-built `VT_BLOB` `PROPVARIANT` carrying `AUDIOCLIENT_ACTIVATION_PARAMS`
+  (`PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE`, our own PID), shared-mode
+  loopback stream at the mix format's rate, a 10 ms `GetNextPacketSize` poll with
+  every `GetBuffer` paired to one `ReleaseBuffer`, downmix -> `Resampler` ->
+  ring push.
+- `src/send.rs`: `SendPath` gains `loopback: Option<LoopbackMix>` and
+  `loopback_allowed`; the pump now runs the microphone half (resume ramp + RNNoise)
+  only while `mic.sending()`, mixes the system audio after that and before the
+  Opus encode, and skips the frame only when neither half contributes.
+- `crates/zoom-desktop`: `Event::ShareAudio(ShareAudioReply{available,active,error})`,
+  `Command::SetShareAudio`, `service_loopback` (open once per rising edge,
+  fade-out-then-stop, reap a backend that died, 250 ms stop bound), the picker
+  checkbox and dock cue (gated on the reply's `available`), four i18n keys in
+  EN + VI, three UI tests.
+- `scripts/gate.{ps1,sh}`: one new `audio-device` compile step, mirroring
+  `camera`/`screen`.
+
+## Verification actually produced in this pass
+
+| Check | Command | Result |
+|---|---|---|
+| Whole gate | `scripts/gate.ps1` (receipt `docs/perf/gate-latest.txt`) | **verdict PASS**; fmt, clippy, camera, screen, audio-device, audio-latency, audio-detector, doc-refs, build-zoomd, deny, audit all **rc=0**; `test-anon` **950 passed**, `test-accounts` **950 passed** |
+| Media lib, feature on | `cargo test -p zoom-client-media --features audio-device --lib` | **347 passed, 0 failed** |
+| Send integration, feature on | `cargo test -p zoom-client-media --features audio-device --test send` | **2 passed, 0 failed** |
+| Desktop, feature on | `cargo test -p zoom-desktop --features audio-device` | **321 passed, 0 failed** |
+| Windows backend compile | `cargo clippy -p zoom-client-media --all-targets --features audio-device --target x86_64-pc-windows-msvc -- -D warnings` | **rc=0** |
+| Product feature set compile | `cargo clippy -p zoom-desktop --all-targets --features audio-device,camera-mf,screen-wgc --target x86_64-pc-windows-msvc -- -D warnings` | **rc=0** |
+| Doc references | `python3 scripts/claims-check.py` | 74 files, **768 paths** and **59 cited Rust items**, all exist |
+| Secrets / PII | `scripts/sensitive-scan.ps1` | **clean**, rc=0 |
+
+## The defect the Windows compiler caught, and that the Linux gate could not
+
+The first MSVC run of this tree failed `E0793` in `loopback_win.rs`: reading the
+`packed(1)` `WAVEFORMATEXTENSIBLE.SubFormat` formed a misaligned reference
+(undefined behaviour even if never dereferenced). It is now read through
+`std::ptr::addr_of!` + `read_unaligned` into an aligned local, and both MSVC
+checks above are rc=0. This is exactly the class of defect the gate's
+`audio-device` step would cover on a host with the mingw target and `dlltool`;
+on this host that step prints its skip line and the MSVC result is the
+authority.
+
+## The three desktop test failures seen on the way here - measured, not waived
+
+The first gate run of this tree (before the `E0793` fix, and with the MSVC build
+compiling concurrently) ended `test-accounts` at **318 passed / 3 failed**:
+`media::tests::a_hung_camera_pull_never_stalls_or_drops_the_audio_send`,
+`screen::tests::a_synthetic_share_publishes_frames` and
+`screen::tests::a_share_publishes_a_preview_frame_and_a_stop_clears_it`. All
+three are wall-clock-deadline tests. Measured afterwards:
+
+- each of the three, run alone five times: **5/5 passed** (15 of 15 runs);
+- the full desktop suite at default thread count: **321 passed, 0 failed**;
+- the same tests had passed in that same gate's `test-anon` leg 950/950,
+  i.e. one binary, one tree, two outcomes.
+
+The re-run recorded above then passed 950/950 in both auth modes. No assertion
+was changed or widened. `a_hung_camera_pull_never_stalls_or_drops_the_audio_send`
+is the already-recorded flake **F2** (`docs/status-ledger.md`, "Two pre-existing
+test flakes").
+
+## What this does NOT prove (honesty list)
+
+- **No live Windows run.** No browser or media player was actually played into a
+  share on this host. Nothing here is an acoustic result: whether the far end
+  hears the video, whether the room's own voices are truly excluded, and whether
+  the toggle is click-free are all unheard. Rows **27-29** of
+  `docs/desktop-manual-checklist.md` are **UNVERIFIED**.
+- **Compile-checked, not exercised.** `loopback_win.rs` is type-checked by MSVC
+  clippy; it has never opened a real loopback stream in this pass. The three
+  format-classification tests moved to the ungated `loopback.rs` and run in the
+  Linux gate, but `loopback_win.rs` itself has no automated test and no COM path
+  is executed here.
+- **Mono downmix quality unmeasured.** The N -> mono average and the resampler
+  are wired and unit-tested on synthetic input; no measurement of level, band or
+  stereo-image change on real playback was made.
+- **Ring latency and underrun behaviour unmeasured.** The 341 ms capacity and the
+  drop-oldest policy are properties of the code and its tests, not a measured
+  underrun rate on a real machine.
+- **Host-mute interaction is code-inspected only.** `want` includes
+  `!host_muted`, and `MicPolicy::sending()` is false under a strict host mute,
+  so the capture is asked to stop - but no live strict-mute round was run.
+- **The gate does not compile the Windows backend on this host.** The
+  `audio-device` step skips (no `x86_64-pc-windows-gnu` target, no `dlltool`);
+  the MSVC clippy above is a separate, manual command.
