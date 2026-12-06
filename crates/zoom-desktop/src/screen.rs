@@ -540,8 +540,9 @@ impl<F: Floor + Send + Sync + 'static> ScreenRuntime<F> {
         }
     }
 
-    /// Whether a share is currently held.
-    #[cfg(test)]
+    /// Whether a share is currently held. The send loop reads this to gate the
+    /// system-audio capture: it runs only while a share is actually up, not
+    /// while a claim is still in flight.
     pub fn is_sharing(&self) -> bool {
         matches!(self.phase, Phase::Sharing)
     }

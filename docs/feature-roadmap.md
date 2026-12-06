@@ -168,6 +168,24 @@ windows), local preview and pacing are unit-tested, and the start path has been 
 live server with the synthetic source
 ([receipt](perf/raw/screen-live-2026-12-02.txt)); the picker, self-preview and
 pacing postdate that run and are unit-tested only.
+
+**System audio on a share (W2-L6).** The Windows desktop client can carry the
+machine's own speaker output with a share. "Share system audio" in the dock
+picker starts a WASAPI **process-loopback** capture of this machine's playback
+- the client's own process tree is excluded, so the room's voices are never
+re-captured - downmixes and resamples it to mono 48 kHz, and sums it into the
+microphone frame **after** echo cancellation and noise suppression and
+**before** the Opus encode. Music therefore never passes AEC/RNNoise, a
+microphone mute silences the voice without muting the share, and a strict
+host mute silences both. The capture runs only while a share is actually up,
+the participant opted in and the platform has a backend; other builds draw the
+control disabled with a localized notice. The ring, the mixer, the limiter,
+the downmix and the format classifier are unit-tested on Linux, and the
+Windows backend is type-checked on the MSVC host
+(`cargo clippy -p zoom-client-media --features audio-device`, rc=0). **No live
+Windows run with a real browser playing audio has been made**, so the by-ear
+checks are on the manual checklist (rows 27-29) and stay UNVERIFIED.
+
 **Remaining:** a live run from a real display (WGC through the wire, a monitor and
 a top-level window, on Windows and Wayland), the Wayland PipeWire portal, and the
 by-eye sharpness check on a real desktop (the codec bar is measured on synthetic

@@ -34,6 +34,10 @@
 //!   it": an adaptive jitter buffer, clock-drift compensation on the same
 //!   phase-carrying resampler the mixer uses, and the RTCP lip-sync skew. Value
 //!   in, value out, so a three-hour run is exercised on a virtual clock.
+//! - [`loopback`] — "share system audio": the OS speaker output summed back
+//!   into the mic frame so a share carries a video's sound. The ring, the mixer
+//!   and the downmix are pure and tested anywhere; the device (WASAPI process
+//!   loopback) is `loopback_win`, behind `audio-device` on Windows.
 //! - [`report`] — what was decoded, split by the path the work took. M2's gate
 //!   is exactly this split, so the counters are a value that a snapshot can
 //!   carry rather than a side effect of the media thread.
@@ -149,6 +153,13 @@ pub mod fade;
 pub mod frame;
 pub mod governor;
 pub mod jitter;
+// Sharing system audio: the cross-platform half (a bounded SPSC ring, a
+// post-mic mixer, a soft limiter and a downmix) is ungated and tested anywhere;
+// the device end is the Windows WASAPI process-loopback backend, which needs the
+// same `audio-device` feature the microphone uses and is absent everywhere else.
+pub mod loopback;
+#[cfg(all(target_os = "windows", feature = "audio-device"))]
+pub(crate) mod loopback_win;
 pub mod mic;
 pub mod mixer;
 pub mod ns;

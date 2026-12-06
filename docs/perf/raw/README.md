@@ -665,3 +665,29 @@ compile check that skips when the mingw target or `dlltool` is absent.
 |---|---|
 | `screen-live-2026-12-02.txt` | The desktop's start-share path run live end to end through a real `zoomd`: the synthetic source claimed the presenter slot, a real Chrome decoded a `Screen`-tagged tile at 1920px, and a stop released the floor (inbound video frames 12 -> 0). Records what it does and does not prove (synthetic source, headless participant). |
 | `screen-wgc-2026-12-02.txt` | The first device run of WGC screen capture: the MSVC clippy result, the probe output (1920x1080, 29/30 frames, luma 16..235 / 219 values), the converter's 5 tests, and an explicit list of what it does and does not prove (written before the start-share wiring: no send path, one monitor, no timing claim). |
+
+## System audio on a share (2026-12-06): `w2-l6-system-audio-2026-12-06.txt`
+
+A Windows product build can carry the machine's own speaker output with a
+screen share. `crates/zoom-client-media/src/loopback_win.rs` (feature
+`audio-device`, Windows only) opens a WASAPI **process-loopback** stream with
+`PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE` on our own PID, so the
+voices the client itself renders are never re-captured and echoed back; the
+ungated `loopback.rs` holds the bounded lock-free SPSC ring, the gain-ramped
+mixer with its sub-full-scale limiter, the downmix and the rate conversion, and
+`send.rs` sums the result into the microphone frame after AEC3/RNNoise and
+before the Opus encode. The desktop wires it to the share picker and a dock cue,
+gated on `sharing && share_audio && supported && !host_muted`, with a 10 ms
+fade and a 250 ms stop bound. The receipt carries the gate **PASS** (950/950 in
+both auth modes), the `--features audio-device` test counts, and the MSVC
+clippy result that caught a real `E0793` misaligned read in the packed mix
+format. It also records, rather than waives, the three wall-clock desktop tests
+that failed 3/318 once under load and then passed 5/5 each and 321/321 as a
+suite. No live Windows run was made: rows 27-29 of
+[`../../desktop-manual-checklist.md`](../../desktop-manual-checklist.md) stay
+UNVERIFIED, and the gate's new `audio-device` step skips on this host (no
+mingw target, no `dlltool`), leaving MSVC as the compile authority.
+
+| File | What it is |
+|---|---|
+| `w2-l6-system-audio-2026-12-06.txt` | System audio on a share (WASAPI process loopback). The gate **PASS** receipt pointer (950/950 in both auth modes), the `--features audio-device` test counts (media lib **347**, send integration **2**, desktop **321**), the MSVC clippy results for both the backend and the product feature set (rc=0 each), and - recorded rather than waived - the three wall-clock desktop tests that failed 3/318 in the first `test-accounts` run and then passed 5/5 isolated each plus 321/321 as a suite. Names what it does not prove: **no live Windows run**, so manual rows 27-29 stay UNVERIFIED, and the gate's `audio-device` step skips on this host, leaving MSVC as the authority. |

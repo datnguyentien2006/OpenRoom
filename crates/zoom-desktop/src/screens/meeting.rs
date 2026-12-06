@@ -15,7 +15,9 @@
 //! with the camera tiles in a strip beneath it — the cameras keep their place, so
 //! a share never hides the people.
 
-use iced::widget::{Stack, button, column, container, row, scrollable, shader, text, text_input};
+use iced::widget::{
+    Stack, button, checkbox, column, container, row, scrollable, shader, text, text_input,
+};
 use iced::{Alignment, Element, Length, Task};
 
 use zoom_client_core::join::Role;
@@ -576,6 +578,7 @@ pub fn view<'a>(app: &'a App, tokens: Tokens) -> Element<'a, Message> {
             app.ptt_active,
             app.hand_raised,
             app.screen_share.as_ref(),
+            app.share_audio.as_ref(),
             &app.share_targets,
             app.share_target,
         )
@@ -597,6 +600,12 @@ pub fn view<'a>(app: &'a App, tokens: Tokens) -> Element<'a, Message> {
         None => main,
     };
 
+    // Whether the media thread reported a capture backend this build can use.
+    // Read from its own reply (`app.share_audio`) rather than a build-wide
+    // global, so the picker's checkbox and the dock's cue are driven by what the
+    // thread actually reported and either branch is drivable from a fixture.
+    let audio_available = app.share_audio.as_ref().is_some_and(|r| r.available);
+
     // The always-open picker is an overlay over the meeting while a choice is
     // pending: Share opened it and no share is live or starting. Over the body,
     // not instead of it, so the room stays visible behind the panel.
@@ -615,7 +624,13 @@ pub fn view<'a>(app: &'a App, tokens: Tokens) -> Element<'a, Message> {
             {
                 Stack::new()
                     .push(body)
-                    .push(share_picker(tokens, lang, &app.share_targets))
+                    .push(share_picker(
+                        tokens,
+                        lang,
+                        app.share_audio_enabled,
+                        audio_available,
+                        &app.share_targets,
+                    ))
                     .into()
             }
             _ => body,
@@ -1265,6 +1280,9 @@ fn dock<'a>(
     // This client's own hand, optimistic on the model (`app.hand_raised`).
     hand_raised: bool,
     screen: Option<&'a crate::media::ScreenReply>,
+    // The system-audio side of this client's own share, from the media thread
+    // (`app.share_audio`), drawn beside the name while the share is live.
+    share_audio: Option<&'a crate::media::ShareAudioReply>,
     share_targets: &'a [(CaptureTarget, TargetLabel)],
     share_target: CaptureTarget,
 ) -> Element<'a, Message> {
@@ -1504,19 +1522,56 @@ fn dock<'a>(
             None
         };
 
+    // The system-audio cue: a compact press drawn only while this client's own
+    // share is live *and* the media thread reported a capture backend. It reads
+    // the thread's last reply — the failure's own sentence when one failed
+    // (small, muted), "on" while the capture is mixed into the outbound audio,
+    // and "off" otherwise. With no backend a press would be a control that
+    // cannot work, so the dock draws the same localized sentence the picker
+    // does and no cue at all, exactly as the picker disables its checkbox.
+    let share_audio_cue: Option<Element<'a, Message>> = if screen.is_some_and(|s| s.sharing) {
+        if share_audio.is_some_and(|r| r.available) {
+            let (sentence, muted) = share_audio_cue_label(lang, share_audio);
+            let label = if muted {
+                text(sentence).size(11).color(color(tokens.text_muted))
+            } else {
+                text(sentence).size(11)
+            };
+            let cue = container(
+                button(label)
+                    .padding([size::S1, size::S2])
+                    .on_press(Message::ToggleShareAudio)
+                    .style(move |_, status| style::outlined(tokens, status)),
+            )
+            .id(dock_share_audio_id());
+            Some(cue.into())
+        } else {
+            Some(
+                text(i18n::t(lang, K::RoomShareSystemAudioUnavailable))
+                    .size(11)
+                    .color(color(tokens.text_muted))
+                    .into(),
+            )
+        }
+    } else {
+        None
+    };
+
     let controls = row![mic, cam, hand, share, leave]
         .spacing(size::S2)
         .align_y(Alignment::Center);
 
-    let bar = row![
-        text(&meeting.name).size(13),
-        echo_off,
-        iced::widget::Space::new().width(Length::Fill),
-        controls
-    ]
-    .spacing(size::S3)
-    .align_y(Alignment::Center)
-    .width(Length::Fill);
+    let mut bar = row![text(&meeting.name).size(13), echo_off]
+        .spacing(size::S3)
+        .align_y(Alignment::Center)
+        .width(Length::Fill);
+    // The cue sits beside the name, left of the controls strip the layout tests
+    // pin, so it never overlaps a control there.
+    if let Some(cue) = share_audio_cue {
+        bar = bar.push(cue);
+    }
+    bar = bar.push(iced::widget::Space::new().width(Length::Fill));
+    bar = bar.push(controls);
 
     // The share status is one line above the controls; with none, the dock is
     // the single row it always was, so the common case costs no height.
@@ -1901,6 +1956,33 @@ fn share_status_action(screen: Option<&crate::media::ScreenReply>) -> Option<(K,
     }
 }
 
+/// The dock's system-audio cue label, and whether it reads muted, from the
+/// media thread's last reply: the failure's own sentence when one failed, "on"
+/// while the capture is mixed into the outbound audio, and "off" otherwise. The
+/// sentence is folded to its first line so the one-row cue cannot grow.
+fn share_audio_cue_label(
+    lang: Lang,
+    reply: Option<&crate::media::ShareAudioReply>,
+) -> (String, bool) {
+    let Some(reply) = reply else {
+        return (i18n::t(lang, K::RoomShareSystemAudioOff).to_string(), false);
+    };
+    if let Some(error) = reply.error.as_deref() {
+        let sentence = error
+            .split(['\r', '\n'])
+            .next()
+            .unwrap_or_default()
+            .to_string();
+        return (sentence, true);
+    }
+    let key = if reply.active {
+        K::RoomShareSystemAudioOn
+    } else {
+        K::RoomShareSystemAudioOff
+    };
+    (i18n::t(lang, key).to_string(), false)
+}
+
 /// One line of share feedback: the sentence, and the direct action that
 /// resolves it. The action is a small outlined button when there is one (stop
 /// a live share, dismiss a failure) and nothing otherwise. It is a single row,
@@ -1946,6 +2028,11 @@ fn dock_status_line<'a>(
 fn share_picker<'a>(
     tokens: Tokens,
     lang: Lang,
+    share_audio_enabled: bool,
+    // Whether the media thread reported a capture backend this build can use,
+    // from its own reply rather than a build-wide global, so a fixture with no
+    // thread can drive the enabled and unavailable branches.
+    audio_available: bool,
     targets: &'a [(CaptureTarget, TargetLabel)],
 ) -> Element<'a, Message> {
     let header = row![
@@ -2014,9 +2101,31 @@ fn share_picker<'a>(
         );
     }
 
+    // The system-audio preference for the share about to start. A preference
+    // only: the dock's cue, from the thread's reply, is what says whether the
+    // capture is actually mixed in. A build that cannot capture system audio
+    // draws the checkbox disabled, with a localized notice, rather than offering
+    // a control nothing can back.
+    let mut audio_check = checkbox(share_audio_enabled)
+        .label(i18n::t(lang, K::RoomShareSystemAudio))
+        .style(move |_, status| style::toggle(tokens, status));
+    if audio_available {
+        audio_check = audio_check.on_toggle(Message::SetShareAudio);
+    }
+    let mut audio = column![].spacing(size::S1).width(Length::Fill);
+    audio = audio.push(container(audio_check).id(share_picker_audio_id()));
+    if !audio_available {
+        audio = audio.push(
+            text(i18n::t(lang, K::RoomShareSystemAudioUnavailable))
+                .size(11)
+                .color(color(tokens.text_muted)),
+        );
+    }
+
     let panel = container(
         column![
             header,
+            audio,
             scrollable(list)
                 .height(Length::Fixed(320.0))
                 .width(Length::Fill),
@@ -2080,6 +2189,12 @@ pub(crate) fn dock_control_id(name: &str) -> iced::widget::Id {
 /// The `widget::Id` of the dock's share status line.
 pub(crate) fn dock_status_id() -> iced::widget::Id {
     iced::widget::Id::from("meeting-dock-status")
+}
+
+/// The `widget::Id` of the dock's system-audio cue, so a test can prove it is
+/// drawn while a share is live and that a press toggles the preference.
+pub(crate) fn dock_share_audio_id() -> iced::widget::Id {
+    iced::widget::Id::from("meeting-dock-share-audio")
 }
 
 /// The `widget::Id` of the in-meeting side drawer, so a test can measure the
@@ -2170,6 +2285,12 @@ pub(crate) fn share_picker_refresh_id() -> iced::widget::Id {
 /// The `widget::Id` of the picker's Cancel action.
 pub(crate) fn share_picker_cancel_id() -> iced::widget::Id {
     iced::widget::Id::from("meeting-share-picker-cancel")
+}
+
+/// The `widget::Id` of the picker's system-audio checkbox, so a test can prove
+/// the preference is offered and that a press sets it.
+pub(crate) fn share_picker_audio_id() -> iced::widget::Id {
+    iced::widget::Id::from("meeting-share-picker-audio")
 }
 
 /// The `widget::Id` of the header's device control.

@@ -386,6 +386,15 @@ nothing there: the probe would print the empty count and exit non-zero. A flat
 luma range or a single luma value is the warning sign for a frozen or protected
 surface.
 
+**System audio (W2-L6).** A product build (`--features audio-device`, Windows)
+also offers "Share system audio" in the dock picker and a live cue beside the
+share status. Ticking it captures this machine's playback through WASAPI
+process loopback - the client's own process tree is excluded, so the room's
+voices are not captured - and mixes it into the microphone frame after
+AEC/RNNoise and before the encode. Rows 27-29 are the by-ear checks; they need
+a browser playing audio and, like rows 21-26, a person on a real Windows
+desktop.
+
 | # | Do | Expect | Status |
 |---|---|---|---|
 | 21 | Windows, two monitors attached: share one from the dock's picker, then stop and share the other | the far end sees the chosen monitor at a readable resolution, the local Stage shows the same capture, stop restores the camera tile, and the second share opens the monitor just chosen | UNVERIFIED |
@@ -394,6 +403,9 @@ surface.
 | 24 | Share while a second monitor is attached, then unplug it | the share survives or degrades to a documented fallback, not a black tile | UNVERIFIED |
 | 25 | Share a top-level window, then close it from its own title bar | the far end saw only that window (never the sharing client's own Stage), and the dock says `RoomShareWindowClosed` in neutral ink with one Dismiss - no error line | UNVERIFIED |
 | 26 | Press Share with two monitors and several windows open, then Refresh | the picker lists a Screens section and a Windows section every time, Refresh re-reads both, and Cancel closes it without starting a share | UNVERIFIED |
+| 27 | Windows product build (`audio-device`): share a monitor while Chrome plays a YouTube video, with "share system audio" ticked | the far end hears the video and the presenter's voice, but not an echo of the room's own participants | UNVERIFIED |
+| 28 | While sharing with system audio on, mute the microphone | the video's audio keeps playing to the far end; only the voice stops | UNVERIFIED |
+| 29 | Toggle "share system audio" off mid-share, then on again | the music fades out and back in without a click, and the dock shows no error line | UNVERIFIED |
 
 ## 6. What to report back
 

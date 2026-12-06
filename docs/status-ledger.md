@@ -115,7 +115,7 @@ shedding staying proven by the governor's own unit tests.
 
 ### Honesty lists, one line each
 
-- **Verified:** the Rust gate (542 tests per auth mode, receipt `docs/perf/gate-latest.txt`), the video encode/PLI/governor unit tests, the media wire-path suite, and the perf receipt `docs/perf/raw/send-latency-under-video-2026-11-25T04-37-04-837Z.txt` — each produced by a command run in this pass.
+- **Verified:** the Rust gate in both auth modes (the live counts are in the rolling receipt `docs/perf/gate-latest.txt`; this line deliberately does not pin a number that the next gate run renames), the video encode/PLI/governor unit tests, the media wire-path suite, and the perf receipt `docs/perf/raw/send-latency-under-video-2026-11-25T04-37-04-837Z.txt` — each produced by a command run in this pass.
 - **Unverified / Mock:** the video is a **synthetic camera counter** (`ZR_CAMERA=synthetic`), not a real webcam; the CPU/RSS is the **software** H.264 encode of both layers; the microphone → WSLg and Chrome → speaker legs of the latency sum are **UNMEASURED** (not reachable from inside WSL).
 - **Not done / Blocked:** no hardware encoder is built. **The Windows native port was carried out on 2026-11-26** — the MSVC toolchain that the previous pass installed and smoke-checked (`docs/system-changes.md` rows 15–19, receipt `docs/perf/raw/msvc-openh264-probe-2026-11-25.txt`) built and ran `zoom-desktop.exe`, the WASAPI `audio_device` example and the Media Foundation `camera_probe` on this host; receipt `docs/perf/raw/windows-native-2026-11-26.txt`. A joined meeting (rows 12–13 and 15–20; row 14 is verified for the device path only) and the hardware encoder remain unrun.
 
@@ -837,4 +837,44 @@ the by-eye sharpness check on a real desktop;
 the "crisp text + smooth motion" bar in
 [`feature-roadmap.md`](feature-roadmap.md) is measured on synthetic text (SH9),
 not judged by eye.
+
+## System audio on a share - W2-L6 (2026-12-06)
+
+A Windows product build can now carry the machine's own speaker output with a
+screen share. The dock picker gains a "share system audio" checkbox and a live
+cue; ticking it starts a WASAPI **process-loopback** capture
+(`crates/zoom-client-media/src/loopback_win.rs`, feature `audio-device` +
+Windows) with `PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE` on our own
+PID, so the room's own voices - rendered through this process' audio session -
+are never re-captured and echoed back. The capture is downmixed to mono,
+resampled to 48 kHz into a bounded lock-free SPSC ring (16 384 frames = 341 ms,
+drop-oldest), and the send thread sums it into the microphone frame **after**
+AEC3 and RNNoise and **before** the Opus encode. So music never passes through
+the speech DSP, a microphone mute silences the voice without muting the share,
+and a strict host mute silences both.
+
+The capture is opened on a rising edge and torn down on a falling edge after a
+10 ms fade; a 250 ms wall-clock bound (`loopback_stop_due`) stops it even if the
+send path has stopped being pumped, so it cannot outlive the share. It runs only
+while `sharing && share_audio && supported && !host_muted`. Capability is
+reported by the thread (`ShareAudioReply::available`), not read from a `cfg!`
+global, so a build without the backend draws the localized
+`RoomShareSystemAudioUnavailable` notice and no cue.
+
+Gate: **verdict PASS**, every step rc=0, `test-anon`/`test-accounts` **950
+passed** each. Receipt: [`perf/raw/w2-l6-system-audio-2026-12-06.txt`](perf/raw/w2-l6-system-audio-2026-12-06.txt).
+The gate's `audio-device` step is a mingw cross-check that **skips on this
+host** (no `x86_64-pc-windows-gnu` target or `dlltool`), so the authority for
+the Windows backend is the native MSVC clippy, which is rc=0 for
+`zoom-client-media --features audio-device` and for
+`zoom-desktop --features audio-device,camera-mf,screen-wgc`. That MSVC step
+caught a real defect the Linux gate could not: reading the `packed(1)`
+`WAVEFORMATEXTENSIBLE.SubFormat` as a reference (`E0793`, UB); it now reads
+unaligned into a local.
+
+**Unverified:** no live Windows run with a browser playing audio has been made,
+so nothing here is an acoustic result - rows 27-29 of
+[`desktop-manual-checklist.md`](desktop-manual-checklist.md) stay UNVERIFIED,
+and neither the far-end mix nor the exclusion of the room's own voices has been
+heard.
 

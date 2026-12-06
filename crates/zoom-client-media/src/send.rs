@@ -1,5 +1,6 @@
 //! The send path: microphone → fade-in → mute → echo cancellation → noise
-//! suppression → Opus → RTP.
+//! suppression → Opus → RTP, with the optional system-audio mix
+//! ([`crate::loopback`]) summed in just before the encode.
 //!
 //! This is the policy half of Step 3, and it has one job the transport and the
 //! codec do not: deciding *whether* and *in what shape* each 20 ms frame leaves
@@ -32,6 +33,12 @@
 //! - **Fade.** A [`crate::fade::StartupFade`] holds the first 250 ms silent and
 //!   ramps the next 250 ms in, so the device's opening transient never reaches
 //!   the wire; a short resume ramp after a mute removes the unmute edge.
+//! - **System audio.** "Share system audio" sums the OS speaker output
+//!   ([`crate::loopback`]) back into the frame **after** the mic's canceller and
+//!   suppressor and **before** the encoder, so a share carries a video's sound
+//!   without the music running through AEC/RNNoise or being silenced by a mic
+//!   mute. With no share opt-in the stage is skipped entirely and the mic path
+//!   is byte-identical.
 //!
 //! The pipeline never touches a socket: a [`PacketSink`] (the product's
 //! [`crate::publish::Sender`]) owns the RTP session, and [`SendPath::pump`] hands
@@ -45,6 +52,7 @@ use std::time::Instant;
 use crate::aec::{DelayEstimator, EchoCanceller};
 use crate::audio::{AudioEncoder, MAX_PACKET_BYTES, OPUS_RATE};
 use crate::fade::{RESUME_RAMP_SAMPLES, StartupFade, resume_gain};
+use crate::loopback::LoopbackMix;
 use crate::mic::MicPolicy;
 use crate::ns::{NoSuppressor, Suppressor};
 use crate::playback::AudioCapture;
@@ -265,6 +273,14 @@ pub struct SendPath {
     /// startup burst can saturate, or the connected-only one a runtime spike
     /// shows up in.
     connected: bool,
+    /// The system-audio (WASAPI process-loopback) mixer for a live share that
+    /// opted in. `None` otherwise, so the microphone path is byte-identical
+    /// when the feature is unused.
+    loopback: Option<LoopbackMix>,
+    /// Whether the loopback mix may contribute right now. `false` starts the
+    /// mix's fade-out; the caller stops the capture once
+    /// [`SendPath::loopback_gain`] has reached zero.
+    loopback_allowed: bool,
     stats: SendStats,
 }
 
@@ -322,6 +338,8 @@ impl SendPath {
             applied_delay: None,
             playback_resampler: Resampler::new(1),
             connected: false,
+            loopback: None,
+            loopback_allowed: false,
             stats: SendStats::default(),
         })
     }
@@ -331,6 +349,26 @@ impl SendPath {
     /// sampler that never calls it keeps the since-open behaviour.
     pub fn set_connected(&mut self, connected: bool) {
         self.connected = connected;
+    }
+
+    /// Install (or, with `None`, drop) the system-audio mixer for a live share.
+    /// The caller owns the capture - it starts it and hands the consumer end
+    /// here - so the path only ever sees the ring's reader side.
+    pub fn set_loopback(&mut self, mix: Option<LoopbackMix>) {
+        self.loopback = mix;
+    }
+
+    /// Allow or refuse the system-audio mix. Refusing starts the mix's fade-out
+    /// rather than cutting it, so a stop cannot click; frames keep contributing
+    /// (`mix_into` returns `true`) until the gain reaches zero.
+    pub fn set_loopback_allowed(&mut self, allowed: bool) {
+        self.loopback_allowed = allowed;
+    }
+
+    /// The system-audio mix gain, `0.0` when no mixer is installed. The caller
+    /// polls it to know a fade-out has drained and the capture can be stopped.
+    pub fn loopback_gain(&self) -> f32 {
+        self.loopback.as_ref().map_or(0.0, |mix| mix.gain())
     }
 
     /// Record the send path's pre-encode signal into `recorder`'s `tap.send.f32`.
@@ -643,25 +681,70 @@ impl SendPath {
             // the mute `continue`. AEC3 is a stateful paired render+capture
             // filter: skipping a muted frame would desync its reference (the
             // speaker kept playing) and make the first unmuted frame burst. The
-            // mute gate below still stops the suppressor, the encoder and the
-            // wire. For the sent signal the order stays capture → fade (applied
-            // as the capture drains) → canceller → NS → encode; only the short
-            // resume ramp, a transmit edge rather than part of the acoustic
-            // path, follows the canceller.
+            // mic gate below still skips the suppressor and, with no system-audio
+            // share, the encode and the wire. For the sent signal the order stays
+            // capture → fade (applied as the capture drains) → canceller → NS →
+            // encode; only the short resume ramp, a transmit edge rather than part
+            // of the acoustic path, follows the canceller.
             let aec_start = Instant::now();
             self.canceller
                 .process(&mut self.frame, &self.reference_frame);
             self.stats.aec_us_sum += aec_start.elapsed().as_micros() as u64;
             self.stats.aec_frames += 1;
 
-            if !self.mic.sending() {
+            // The microphone's own half. The resume ramp and the suppressor are
+            // mic stages, so they run only while the mic sends; the system-audio
+            // mix below is added *after* them, so music never passes through AEC
+            // or RNNoise and a mic mute silences the voice without muting the
+            // share.
+            let mic_sending = self.mic.sending();
+            if mic_sending {
+                // A resume after a mute ramps back up over a few samples, so the
+                // first unmuted frame does not start mid-waveform (a click).
+                // Armed once, on the first frame of the burst.
+                if !self.was_sending {
+                    self.resume_ramp = RESUME_RAMP_SAMPLES;
+                    self.was_sending = true;
+                }
+                let ramp = self.frame.len().min(self.resume_ramp);
+                let remaining = self.resume_ramp;
+                for (i, s) in self.frame.iter_mut().take(ramp).enumerate() {
+                    *s *= resume_gain(remaining, i);
+                }
+                self.resume_ramp -= ramp;
+
+                // Noise suppression after the canceller; the tap and the encoder
+                // both carry the post-AEC, post-NS signal.
+                let ns_start = Instant::now();
+                self.suppressor.process(&mut self.frame);
+                self.stats.ns_us_sum += ns_start.elapsed().as_micros() as u64;
+                self.stats.ns_frames += 1;
+            } else {
                 self.stats.muted += 1;
                 // A mute ends the current send burst, so the next unmuted frame
-                // is ramped up (see below).
+                // is ramped up (above).
                 self.was_sending = false;
                 self.resume_ramp = 0;
-                // The recording keeps the send path's timeline continuous: a
-                // muted frame is silence, exactly what the far end received.
+                // The mic half of a muted frame is silence. It is zeroed rather
+                // than skipped because a system-audio share still encodes this
+                // frame; with no share opt-in the `continue` below keeps the old
+                // "nothing on the wire while muted" behaviour.
+                for s in self.frame.iter_mut() {
+                    *s = 0.0;
+                }
+            }
+
+            // The system-audio mix, after the mic's own DSP (above) and before
+            // the encode (below). `contributed` stays `true` through a fade-out,
+            // so a stop drains the ring rather than cutting the tail.
+            let contributed = match self.loopback.as_mut() {
+                Some(mix) => mix.mix_into(&mut self.frame, self.loopback_allowed),
+                None => false,
+            };
+            if !mic_sending && !contributed {
+                // Nothing to send: no microphone and no system audio. The
+                // recording keeps the send path's timeline continuous, exactly
+                // as it did before system audio existed.
                 if let Some(r) = &self.recorder {
                     let silence = vec![0.0f32; self.frame_samples];
                     r.tap_send(&silence, OPUS_RATE, 1);
@@ -669,28 +752,8 @@ impl SendPath {
                 continue;
             }
 
-            // A resume after a mute ramps back up over a few samples, so the
-            // first unmuted frame does not start mid-waveform (a click). Armed
-            // once, on the first frame of the burst.
-            if !self.was_sending {
-                self.resume_ramp = RESUME_RAMP_SAMPLES;
-                self.was_sending = true;
-            }
-            let ramp = self.frame.len().min(self.resume_ramp);
-            let remaining = self.resume_ramp;
-            for (i, s) in self.frame.iter_mut().take(ramp).enumerate() {
-                *s *= resume_gain(remaining, i);
-            }
-            self.resume_ramp -= ramp;
-
-            // Noise suppression after the canceller, then the recorder tap: the
-            // tap and the encoder both carry the post-AEC, post-NS signal, which
-            // is what the far end hears.
-            let ns_start = Instant::now();
-            self.suppressor.process(&mut self.frame);
-            self.stats.ns_us_sum += ns_start.elapsed().as_micros() as u64;
-            self.stats.ns_frames += 1;
-
+            // The recorder tap carries the exact frame the far end hears: the
+            // microphone burst plus (while sharing) the system audio.
             if let Some(r) = &self.recorder {
                 r.tap_send(&self.frame, OPUS_RATE, 1);
             }
@@ -822,7 +885,10 @@ mod tests {
     use super::*;
     use crate::aec::NoCanceller;
     use crate::aec3::Aec3Canceller;
-    use crate::audio::{ENCODE_FRAME_SAMPLES, EncodeConfig, OpusPureEncoder};
+    use crate::audio::{
+        AudioDecoder, ENCODE_FRAME_SAMPLES, EncodeConfig, OpusPure, OpusPureEncoder, Pcm,
+    };
+    use crate::loopback::LoopbackRing;
     use crate::mic::MicMode;
     use crate::ns::{RnnoiseSuppressor, Suppressor};
     use crate::synthetic_send::ToneCapture;
@@ -861,12 +927,16 @@ mod tests {
     #[derive(Default)]
     struct Counter {
         packets: Vec<(usize, u64)>,
+        /// The full payload of each packet, so a test can decode what the far
+        /// end would hear rather than only count it.
+        payloads: Vec<Vec<u8>>,
         drop: bool,
     }
 
     impl PacketSink for Counter {
         fn write_audio(&mut self, packet: &[u8], rtp_ms: u64) -> bool {
             self.packets.push((packet.len(), rtp_ms));
+            self.payloads.push(packet.to_vec());
             !self.drop
         }
     }
@@ -1033,6 +1103,96 @@ mod tests {
         assert_eq!(p.stats().muted, 50);
         assert_eq!(p.stats().encoded, 0);
         assert_eq!(p.stats().frames, 50, "the clock still framed them");
+    }
+
+    /// The pump restructure W2-L6 introduced, pinned end to end. With system
+    /// audio shared, a self-muted microphone must still put packets on the wire,
+    /// because the loopback is summed *after* the mic's own DSP: a mic mute
+    /// silences the voice without muting the share. Withdrawing the share — the
+    /// mix disallowed at zero gain — must restore the old "nothing on the wire
+    /// while muted" behaviour, and the recorder's send timeline must still
+    /// advance so a recording does not develop a gap. A revert of the
+    /// restructure fails this test; nothing else pins it.
+    #[test]
+    fn a_muted_mic_sends_the_shared_loopback_and_nothing_without_it() {
+        let frame = ENCODE_FRAME_SAMPLES;
+
+        // A recorder, so "the timeline still advances" is observed rather than
+        // inferred from a counter.
+        let dir = std::env::temp_dir().join(format!(
+            "zr-send-loopback-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let recorder = Recorder::create(dir.clone(), 8 * 1024 * 1024).expect("recorder");
+
+        let mut mic = MicPolicy::new();
+        mic.set_self_muted(true);
+        let mut p =
+            pipeline(vec![0.0; frame * 2 + 2], 1, mic).with_recorder(Some(recorder.clone()));
+
+        // (i) Share allowed: seed the ring with known samples and install the
+        // mix. The muted mic sends nothing on its own, so two packets can only
+        // come from the loopback.
+        let (mut producer, consumer) = LoopbackRing::new(4096).split();
+        producer.push(&vec![0.25f32; frame * 2]);
+        p.set_loopback(Some(LoopbackMix::new(consumer)));
+        p.set_loopback_allowed(true);
+
+        let mut sink = Counter::default();
+        assert_eq!(p.pump(&mut sink), 2, "the muted mic sent the loopback");
+        assert_eq!(sink.packets.len(), 2);
+        assert_eq!(p.stats().sent, 2);
+        assert_eq!(p.stats().muted, 2, "both frames were muted");
+        assert!(sink.packets.iter().all(|(len, _)| *len > 0));
+
+        // The payloads carry real audio, not comfort noise: decode each and
+        // require energy, which is what "the payload carries the loopback" means
+        // on the wire.
+        let mut decoder = OpusPure::new(OPUS_RATE, 1).expect("decoder");
+        let mut pcm = Pcm::new(OPUS_RATE, 1);
+        for payload in &sink.payloads {
+            let frames = decoder.decode(payload, &mut pcm).expect("decode");
+            assert_eq!(frames, frame, "one 20 ms frame per packet");
+            let peak = pcm.samples.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+            assert!(peak > 0.05, "the packet is silent: peak {peak}");
+        }
+
+        // (ii) Share withdrawn at zero gain: a fresh mix starts silent and is
+        // never allowed, so it contributes nothing. The mic is still muted, so
+        // no packet may reach the wire — the pre-W2-L6 behaviour — and the
+        // recorder must still be fed so its timeline stays continuous.
+        let (_, consumer) = LoopbackRing::new(4096).split();
+        p.set_loopback(Some(LoopbackMix::new(consumer)));
+        p.set_loopback_allowed(false);
+        p.capture = Box::new(Burst {
+            samples: vec![0.0; frame * 2 + 2],
+            rate: OPUS_RATE,
+            channels: 1,
+        });
+
+        let mut quiet = Counter::default();
+        assert_eq!(p.pump(&mut quiet), 0, "nothing while muted and unshared");
+        assert!(quiet.packets.is_empty());
+        assert_eq!(p.stats().frames, 4, "the media clock still framed four");
+        assert_eq!(p.stats().muted, 4);
+
+        // The recorder saw all four frames — the two shared, then the two the
+        // muted, unshared path still feeds as silence — so its timeline did not
+        // stall when the wire went quiet.
+        let send = recorder
+            .finish()
+            .stages
+            .iter()
+            .find(|s| s.name == "send")
+            .map(|s| s.samples)
+            .expect("the send stage exists");
+        assert_eq!(send, (4 * frame) as u64, "the recorder timeline stalled");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

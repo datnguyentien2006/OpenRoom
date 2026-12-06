@@ -4,9 +4,9 @@
 
 .DESCRIPTION
     Runs fmt --check, clippy --workspace --all-targets -D warnings,
-    the camera and screen adapters' compile checks (camera-v4l here,
-    camera-mf/screen-wgc against the mingw target and `dlltool` when both are
-    installed), the
+    the camera, screen and audio-device adapters' compile checks (camera-v4l
+    here, camera-mf/screen-wgc/audio-device against the mingw target and
+    `dlltool` when both are installed), the
     audio-latency and audio-detector
     steps, the doc-reference check, a `zoomd` build (the desktop e2e test boots
     that binary), test --workspace twice (once per auth mode),
@@ -133,17 +133,27 @@ $envPrefix = 'export PATH="$HOME/.cargo/bin:/usr/local/bin:/usr/bin:/bin:/usr/sb
 $steps = @(
     @{ name = "fmt";           cmd = "cargo fmt --all -- --check";                      env = "" },
     @{ name = "clippy";        cmd = "cargo clippy --workspace --all-targets -- -D warnings"; env = "" },
-    # The camera and screen adapters are behind non-default features, so the
-    # plain clippy step never compiles them. The M3 plan promises the camera
-    # compile check (`camera-v4l` here on the host, `camera-mf` against the
-    # mingw target when the target and its `dlltool` are installed); the screen
-    # adapter is the SH12 check (`screen-wgc`, same condition). Each command
-    # matches `scripts/gate.sh camera` / `screen`.
+    # The camera, screen and audio-device adapters are behind non-default
+    # features, so the plain clippy step never compiles them. The M3 plan
+    # promises the camera compile check (`camera-v4l` here on the host,
+    # `camera-mf` against the mingw target when the target and its `dlltool`
+    # are installed); the screen adapter is the SH12 check (`screen-wgc`, same
+    # condition) and the system-audio adapter the W2-L6 check (`audio-device`,
+    # same condition). Each command matches `scripts/gate.sh camera` / `screen`
+    # / `audio-device`.
     # No `$` in these commands: gate.ps1 pastes them into double-quoted
     # PowerShell strings, which would interpolate a shell variable away. So each
     # is one `&&` chain, not a script with an `rc` accumulator.
     @{ name = "camera";        cmd = "cargo clippy -p zoom-client-media --all-targets --features camera-v4l -- -D warnings && if rustup target list --installed 2>/dev/null | grep -qx x86_64-pc-windows-gnu && command -v dlltool >/dev/null 2>&1; then cargo clippy --target x86_64-pc-windows-gnu -p zoom-client-media --features camera-mf -- -D warnings; else echo 'camera: x86_64-pc-windows-gnu + dlltool not installed; the Media Foundation adapter is not checked here'; fi"; env = "" },
     @{ name = "screen";        cmd = "if rustup target list --installed 2>/dev/null | grep -qx x86_64-pc-windows-gnu && command -v dlltool >/dev/null 2>&1; then cargo clippy --target x86_64-pc-windows-gnu -p zoom-client-media --all-targets --features screen-wgc -- -D warnings; else echo 'screen: x86_64-pc-windows-gnu + dlltool not installed; the Windows Graphics Capture adapter is not checked here'; fi"; env = "" },
+    # The Windows system-audio adapter (WASAPI process loopback, "share system
+    # audio") is behind the non-default `audio-device` feature, so the plain
+    # clippy step never compiles it. Same mingw target + `dlltool` condition as
+    # camera/screen; the command matches `scripts/gate.sh audio-device`. The pure
+    # format classifier (`classify`/`SampleKind`/`pcm16_to_f32` in
+    # `src/loopback.rs`) stays in the default build and is covered by `test`; the
+    # device run is `docs/desktop-manual-checklist.md`.
+    @{ name = "audio-device";  cmd = "if rustup target list --installed 2>/dev/null | grep -qx x86_64-pc-windows-gnu && command -v dlltool >/dev/null 2>&1; then cargo clippy --target x86_64-pc-windows-gnu -p zoom-client-media --all-targets --features audio-device -- -D warnings; else echo 'audio-device: x86_64-pc-windows-gnu + dlltool not installed; the WASAPI process-loopback adapter is not checked here'; fi"; env = "" },
     # The virtual-time latency bound, run alone so the receipt carries the
     # measured max/p95 lines rather than only a pass inside the test step.
     @{ name = "audio-latency"; cmd = "bash scripts/audio-latency.sh";                  env = "" },
@@ -215,7 +225,7 @@ if ($browserArgs.Count -gt 0) {
 
 if ($Only.Count -gt 0) {
     $steps = @($steps | Where-Object { $Only -contains $_.name })
-    if ($steps.Count -eq 0) { throw "-Only matched no step; names are: fmt, clippy, camera, screen, audio-latency, audio-detector, doc-refs, build-zoomd, test-anon, test-accounts, deny, audit, and (with -Full) build-release, build-native, binary-sha, e2e-*" }
+    if ($steps.Count -eq 0) { throw "-Only matched no step; names are: fmt, clippy, camera, screen, audio-device, audio-latency, audio-detector, doc-refs, build-zoomd, test-anon, test-accounts, deny, audit, and (with -Full) build-release, build-native, binary-sha, e2e-*" }
 }
 
 function ToWslPath([string]$p) {
