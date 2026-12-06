@@ -135,6 +135,42 @@ device the build cannot open.
 | 8d | Open **Devices** while holding `Space` | push-to-talk ends on open, and `Space` picks in the panel rather than talking | UNVERIFIED |
 | 8e | Pick a device another application holds open (WASAPI exclusive mode), or one just unplugged | the meeting continues on the System default and the panel shows the one-line fallback ("… couldn't be opened; using the system default") | UNVERIFIED |
 
+## 2b. The pre-join lobby (W2-L3)
+
+While the user sits on the pre-join screen the client runs a **real local preview**
+with the network taken out: the lobby's own thread ([`lobby.rs`](../crates/zoom-desktop/src/lobby.rs),
+the meeting's media loop minus the socket) opens the machine's camera and
+microphone, and the pre-join screen
+([`screens/prejoin.rs`](../crates/zoom-desktop/src/screens/prejoin.rs)) draws the
+camera's newest frame **mirrored** (the meeting's own self-view tile, `tile` with
+`with_mirror(true)`) in the preview well and the microphone's level on the bar
+under it — the same lock-free `LevelTap` slot the meeting's dock reads. Nothing
+here opens a socket or a room; the room only exists after **Join**.
+
+The microphone and camera toggles are the state the meeting starts in, and the
+three picks (microphone, speaker, camera) are remembered and handed to the
+meeting through `media::Start`'s initial-state fields (`initial_mic_muted`,
+`mic_device`, `speaker_device`, `camera_device`), so a muted-and-camera-off
+choice in the lobby boots the meeting exactly that way. **Test speaker** plays a
+quarter-second local tone on the picked speaker. The device modal is the
+meeting's own (`device_picker`), so the lobby and a running meeting enumerate,
+tick and fall back on one vocabulary.
+
+The handoff is stop-before-start and lives in one place, `lobby::handoff`: the
+preview's camera and microphone handles are closed (`shutdown`, bounded by
+`SHUTDOWN_BOUND`) **before** the meeting's media thread opens them, so Windows'
+exclusive camera is never asked for twice at once. Leaving with **Back**, or
+leaving a meeting, releases the preview the same way.
+
+| # | Do | Expect | Status |
+|---|---|---|---|
+| 8f | Reach the pre-join screen with a room id (the **Join** path) | the well shows a live, mirrored camera frame and the level bar follows your voice **before any room exists**; the devices are opened on this machine only, nothing is sent | UNVERIFIED |
+| 8g | Turn the camera **off**, then **on** | off clears the picture and releases the device (the camera light goes out and it shows free to another app); on opens a fresh device and the picture returns | UNVERIFIED |
+| 8h | Turn the microphone **off**, then **Join** | the level bar drops to zero and the meeting starts muted — no room audio leaks at the first block | UNVERIFIED |
+| 8i | Press **Test speaker** | a short tone plays on the picked speaker; a picked speaker that will not open shows the one-line "could not play a test tone on the selected speaker" note instead | UNVERIFIED |
+| 8j | Open **Devices** on the lobby, pick each kind, then **Join** | the meeting opens the exact devices picked, on the picked microphone and speaker; the camera is released then reopened by the meeting (its light goes out at the handoff and comes back on — never held twice) | UNVERIFIED |
+| 8k | Press **Back** from the pre-join screen | the preview's devices are released (the camera light goes out) and the welcome screen returns | UNVERIFIED |
+
 ## 3. Echo cancellation, by ear (M3 decision)
 
 The choice was made by *measurement*: the synthetic path picked the pure-Rust

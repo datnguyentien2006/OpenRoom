@@ -184,7 +184,7 @@ pub type CameraPreviewSlot = Arc<std::sync::Mutex<Option<crate::screen::PreviewF
 /// Returns whether the write landed, which is what the unit test pins. The
 /// frame is shared by reference — `Arc::clone` of the same allocation the
 /// encoder is about to consume — so the outbound picture is provably untouched.
-fn publish_camera_preview(
+pub(crate) fn publish_camera_preview(
     slot: &CameraPreviewSlot,
     generation: u64,
     frame: &Arc<zoom_client_media::frame::YuvFrame>,

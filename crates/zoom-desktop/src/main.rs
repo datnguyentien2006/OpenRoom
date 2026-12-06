@@ -43,6 +43,7 @@ mod gpu;
 mod grid;
 mod i18n;
 mod link;
+mod lobby;
 mod logging;
 mod media;
 mod net;

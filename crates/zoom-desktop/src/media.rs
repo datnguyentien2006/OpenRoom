@@ -467,6 +467,17 @@ pub struct Start {
     /// with this before its worker starts, so a meeting that begins camera-off
     /// never opens the device even for one pull.
     pub cam: bool,
+    /// Whether the meeting starts with its own microphone muted: the pre-join
+    /// lobby's answer, applied to the room's mic policy before the first block,
+    /// so choosing "mic off" there never leaks one frame of room audio.
+    pub initial_mic_muted: bool,
+    /// The devices the meeting opens on, as the lobby picked them. The speaker
+    /// and the camera are opened on the media thread; the microphone is opened
+    /// on the send thread, so the pick rides `SendSetup` there. `Default`
+    /// follows the OS default, re-resolved on every open.
+    pub mic_device: DeviceSelection,
+    pub speaker_device: DeviceSelection,
+    pub camera_device: DeviceSelection,
 }
 
 /// What a publisher sends, from `ZR_PUBLISH` or the product's own default.
@@ -793,6 +804,12 @@ struct SendSetup {
     /// tap the send thread builds: `LevelTap::read` writes the block's level, and
     /// `send_pass` zeroes it whenever the microphone is muted. `0.0` otherwise.
     mic_level: MicLevel,
+    /// The microphone the meeting opens on: the lobby's pick, honoured from the
+    /// first block. `Default` follows the OS default, re-resolved on every open.
+    mic_sel: DeviceSelection,
+    /// Whether the meeting starts with its own microphone muted (the lobby's
+    /// answer), applied to the room's mic policy before the first block.
+    initial_mic_muted: bool,
 }
 
 /// How many played blocks may wait for the send thread. Eight is 160 ms at the
@@ -1183,6 +1200,8 @@ fn send_worker(
         screen,
         preview,
         mic_level,
+        mic_sel,
+        initial_mic_muted,
     } = setup;
 
     let (mut path, mut sender, mut screen) = match build_publisher(
@@ -1197,6 +1216,9 @@ fn send_worker(
         screen,
         preview,
         &mic_level,
+        &mic_sel,
+        initial_mic_muted,
+        &events,
     ) {
         Ok(pair) => pair,
         Err(e) => {
@@ -1217,6 +1239,9 @@ fn send_worker(
     }
 
     let mut state = SendState::new();
+    // The lobby's pick, so a loss reopens the device the user chose rather than
+    // the system default the state starts on.
+    state.mic_sel = mic_sel;
     let mut tell = |muted: bool| outbox.set_mic_muted(muted);
 
     loop {
@@ -1590,6 +1615,16 @@ impl AudioCapture for LevelTap {
     }
 }
 
+/// Wrap a capture so it publishes each block's spoken level into `slot` — the
+/// same [`LevelTap`] the meeting's publisher applies, shared here so the pre-join
+/// lobby's meter and the meeting's dock read the identical signal.
+pub(crate) fn tapped_capture(
+    capture: Box<dyn AudioCapture>,
+    slot: MicLevel,
+) -> Box<dyn AudioCapture> {
+    Box::new(LevelTap::new(capture, slot))
+}
+
 /// Build the capture path and its RTP session. Runs on the send thread because
 /// the capture device must be created where it is read.
 #[allow(clippy::too_many_arguments)]
@@ -1605,6 +1640,9 @@ fn build_publisher(
     screen: Option<ScreenOffer>,
     preview: PreviewSlot,
     mic_level: &MicLevel,
+    mic_sel: &DeviceSelection,
+    initial_mic_muted: bool,
+    events: &UnboundedSender<Event>,
 ) -> Result<(SendPath, AudioSender, Option<ScreenRuntime<HttpFloor>>), String> {
     let capture: Box<dyn AudioCapture> = match mode {
         Publish::Tone => Box::new(Paced::new(ToneCapture::a440())),
@@ -1614,18 +1652,21 @@ fn build_publisher(
             Box::new(Paced::new(wav))
         }
         Publish::Mic => open_microphone()?,
-        // The interactive meeting opens the machine's microphone: this is the
-        // publisher the dock's Mute/PTT control acts on. A host with no capture
-        // device - or a build without `audio-device` - still runs the meeting as
-        // a screen-only publisher sending silence, so a share never fails for
-        // want of a microphone.
-        Publish::Product => match open_microphone() {
-            Ok(mic) => mic,
-            Err(e) => {
-                tracing::warn!(error = %e, "no microphone; the product publisher sends silence");
-                silent_capture()
+        // The interactive meeting opens the microphone the lobby picked (or the
+        // OS default for `DeviceSelection::Default`), falling back to the system
+        // default and then to silence, so a bad pick or a build without
+        // `audio-device` still joins as a screen-only publisher sending silence.
+        // A pick that fell back is reported the way a mid-meeting switch is.
+        Publish::Product => {
+            let (capture, notice) = build_switched_capture(mic_sel, false);
+            if let Some(reason) = notice {
+                let _ = events.unbounded_send(Event::DeviceNotice {
+                    kind: DeviceKind::Mic,
+                    reason,
+                });
             }
-        },
+            capture
+        }
     };
     // The dock's meter taps the capture before the send path owns it. `read`
     // publishes the block's level lock-free; the send loop zeroes it whenever
@@ -1638,7 +1679,7 @@ fn build_publisher(
     // `mouth_to_ear_ms`.
     let device_delay_frames =
         frames_for_us(capture.capture_delay_us_avg() + output_delay.load(Ordering::Relaxed));
-    let path = SendPath::new(
+    let mut path = SendPath::new(
         capture,
         Box::new(OpusPureEncoder::new(OPUS_RATE, 1, encode_config()).map_err(|e| e.to_string())?),
         canceller(device_delay_frames),
@@ -1647,6 +1688,13 @@ fn build_publisher(
     .with_device_delay(device_delay_frames)
     .with_recorder(recorder)
     .with_suppressor(suppressor());
+    // The lobby's microphone answer, applied before the first block so a "muted"
+    // choice never leaks a frame of room audio. A later `Joined` or host-mute
+    // message adjusts the room's *mode*, not this participant choice: a host
+    // release leaves the participant muted (ADR-0018).
+    if initial_mic_muted {
+        path.mic_mut().set_self_muted(true);
+    }
     let signaller = Http {
         api: Api::new(TcpTransport::parse(base).map_err(|e| e.to_string())?),
         room: room.to_string(),
@@ -2157,6 +2205,10 @@ fn run_inner(
         me,
         token,
         cam,
+        initial_mic_muted,
+        mic_device,
+        speaker_device,
+        camera_device,
     } = start;
 
     let transport = TcpTransport::parse(&base).map_err(|e| e.to_string())?;
@@ -2210,13 +2262,27 @@ fn run_inner(
     // the send path is aligned (F2) — and, as before, *before* the pipeline so
     // the mixer runs at the device's own rate and width instead of resampling
     // the sum downstream.
-    let mut playback = open_playback();
+    // The lobby's speaker pick is honoured from the first block: a specific
+    // device is opened on it (with the built-in fallback to the system default
+    // and then a null sink), while the default pick keeps the untouched
+    // `open_playback` path so no notice is raised for the common case.
+    let (mut playback, speaker_fallback) = if speaker_device.is_default() {
+        (open_playback(), None)
+    } else {
+        build_switched_playback(&speaker_device, false)
+    };
+    if let Some(reason) = speaker_fallback {
+        let _ = events.unbounded_send(Event::DeviceNotice {
+            kind: DeviceKind::Speaker,
+            reason,
+        });
+    }
     // Mutable: a live speaker switch reopens the device and retargets the mixer.
     let mut mix_rate = playback.sample_rate();
     let mut mix_channels = playback.channels();
     // The speaker pick in force, so a lost output device reopens the same one
     // (or the OS default) without a round-trip to the UI.
-    let mut speaker_sel = DeviceSelection::Default;
+    let mut speaker_sel = speaker_device.clone();
     // The pick a speaker-loss reopen was last attempted for, so an unmixable
     // reopen is not retried every pass (see [`reopen_now`]).
     let mut speaker_reopen_for: Option<DeviceSelection> = None;
@@ -2245,7 +2311,7 @@ fn run_inner(
     // the headless build's default — and then the dock shows no camera control,
     // the way a subscribe-only meeting shows no microphone.
     let camera_source = crate::camera::source_from_env();
-    let mut camera = Camera::start(camera_source, cam);
+    let mut camera = Camera::start_selected(camera_source, cam, &camera_device);
     if let Some(c) = &camera {
         // The first reply, so the dock shows its control immediately rather than
         // only after the first transition.
@@ -2323,6 +2389,8 @@ fn run_inner(
                 screen: screen_offer,
                 preview: Arc::clone(preview),
                 mic_level: Arc::clone(&mic_level),
+                mic_sel: mic_device.clone(),
+                initial_mic_muted,
             },
             video_rx,
         )?),
@@ -3150,7 +3218,7 @@ ns={} ns_us_avg={:.1} fadein_done={} fadein_remaining_ms={}",
 
 /// Enumerate the machine's microphones, speakers and cameras into one inventory,
 /// off the UI thread. Called when the device modal opens and on its Refresh.
-fn enumerate_devices() -> DeviceInventory {
+pub(crate) fn enumerate_devices() -> DeviceInventory {
     DeviceInventory {
         mics: device_select::sanitize_devices(enumerate_input()),
         speakers: device_select::sanitize_devices(enumerate_output()),
@@ -3182,7 +3250,9 @@ fn enumerate_output() -> Vec<(String, String, bool)> {
 /// [`DeviceSelection::Default`]. Split from [`open_microphone`] so a mid-meeting
 /// switch can name a device while the publisher path keeps its own error string.
 #[cfg(feature = "audio-device")]
-fn open_microphone_selected(sel: &DeviceSelection) -> Result<Box<dyn AudioCapture>, String> {
+pub(crate) fn open_microphone_selected(
+    sel: &DeviceSelection,
+) -> Result<Box<dyn AudioCapture>, String> {
     let mic = zoom_client_media::device::open_input(sel)
         .map_err(|e| format!("cannot open the microphone: {e}"))?;
     tracing::info!(
@@ -3195,7 +3265,9 @@ fn open_microphone_selected(sel: &DeviceSelection) -> Result<Box<dyn AudioCaptur
 }
 
 #[cfg(not(feature = "audio-device"))]
-fn open_microphone_selected(_sel: &DeviceSelection) -> Result<Box<dyn AudioCapture>, String> {
+pub(crate) fn open_microphone_selected(
+    _sel: &DeviceSelection,
+) -> Result<Box<dyn AudioCapture>, String> {
     Err("this build has no audio device (no `audio-device` feature)".to_string())
 }
 
@@ -3254,6 +3326,43 @@ fn open_playback() -> Box<dyn Playback> {
         }
     }
     Box::new(NullDevice::new(MIX_RATE, MIX_CHANNELS))
+}
+
+/// Play a short test tone on the speaker the lobby picked, so the user hears
+/// which device the meeting will use before joining.
+///
+/// The picked device is opened as picked — the test exists to prove *that*
+/// device makes a sound, so a pick that will not open is a named error the lobby
+/// turns into a notice rather than a silent fallback that would hide it. The
+/// default pick follows the OS default, with the same null-sink fallback the
+/// meeting uses on a machine with no output at all. A quarter-second 440 Hz tone
+/// at the device's own rate and width is written, then drained with a bound so a
+/// device that never reports progress cannot hang the lobby thread.
+pub(crate) fn play_test_tone(sel: &DeviceSelection) -> Result<(), String> {
+    let mut playback: Box<dyn Playback> = if sel.is_default() {
+        open_playback()
+    } else {
+        open_playback_selected(sel)?
+    };
+    let rate = playback.sample_rate().max(1);
+    let channels = playback.channels().max(1) as usize;
+    let frames = (rate / 4).max(1) as usize;
+    let fade = (rate / 200).max(1) as f32;
+    let mut buffer = Vec::with_capacity(frames * channels);
+    for n in 0..frames {
+        let t = n as f32 / rate as f32;
+        let envelope = (n as f32).min((frames - n) as f32) / fade;
+        let sample = (t * 440.0 * std::f32::consts::TAU).sin() * 0.2 * envelope.min(1.0);
+        for _ in 0..channels {
+            buffer.push(sample);
+        }
+    }
+    playback.write(&buffer);
+    let deadline = Instant::now() + Duration::from_millis(500);
+    while playback.queued_frames() > 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    Ok(())
 }
 
 /// The machine's microphone, for `ZR_PUBLISH=mic`.
@@ -3970,6 +4079,10 @@ mod tests {
                 // No camera for this thread's synthetic run: the supervisor, if
                 // the build has a source, starts off and opens no device.
                 cam: false,
+                initial_mic_muted: false,
+                mic_device: zoom_client_media::device_select::DeviceSelection::Default,
+                speaker_device: zoom_client_media::device_select::DeviceSelection::Default,
+                camera_device: zoom_client_media::device_select::DeviceSelection::Default,
             },
             0,
         );

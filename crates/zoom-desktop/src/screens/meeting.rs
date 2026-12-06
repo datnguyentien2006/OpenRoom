@@ -1537,7 +1537,7 @@ pub(crate) fn device_picker_row_id(kind: DeviceKind, slot: usize) -> iced::widge
 /// active one marked, and a one-line fallback notice when a switch landed
 /// elsewhere. The panel mirrors the share picker's shape so the two overlays
 /// read alike.
-fn device_picker<'a>(tokens: Tokens, lang: Lang, app: &'a App) -> Element<'a, Message> {
+pub(crate) fn device_picker<'a>(tokens: Tokens, lang: Lang, app: &'a App) -> Element<'a, Message> {
     let header = row![
         text(i18n::t(lang, K::RoomDevicesTitle)).size(14),
         iced::widget::Space::new().width(Length::Fill),
@@ -1743,6 +1743,10 @@ mod tests {
                 me: "me".to_string(),
                 token: zoom_client_core::secret::Secret::new("tok_test"),
                 cam: false,
+                initial_mic_muted: false,
+                mic_device: zoom_client_media::device_select::DeviceSelection::Default,
+                speaker_device: zoom_client_media::device_select::DeviceSelection::Default,
+                camera_device: zoom_client_media::device_select::DeviceSelection::Default,
             },
             0,
         );

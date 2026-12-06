@@ -128,7 +128,7 @@ fn real_available() -> bool {
 /// real backends be opened without an `unsafe impl Send`.
 pub fn open_device(source: Source) -> OpenDevice {
     match source {
-        // Never reached through `Camera::start` (which returns `None` for
+        // Never reached through `Camera::start_selected` (which returns `None` for
         // `Source::None`), and an honest refusal if a caller opens it directly.
         Source::None => Box::new(|| Err("the camera is disabled for this meeting".to_string())),
         Source::Synthetic => Box::new(|| {
@@ -147,7 +147,7 @@ pub fn open_device(source: Source) -> OpenDevice {
             })
         }
         // A direct caller gets a real camera on the OS default, but it is not
-        // switchable: the pick a switch stores into lives with [`Camera::start`],
+        // switchable: the pick a switch stores into lives with [`Camera::start_selected`],
         // the entry point that keeps a handle to it. [`Camera::switch`] then
         // reports `false`, surfaced as a notice — never a silent no-op.
         Source::Real => real_device(Arc::new(Mutex::new(DeviceSelection::Default))),
@@ -292,17 +292,20 @@ pub struct Camera {
 }
 
 impl Camera {
-    /// Start the camera for `source`, held per `enabled`.
+    /// Start the camera for `source`, held per `enabled`, on the pick `sel`
+    /// names — the pre-join lobby's entry, so a camera chosen there is the
+    /// device the supervisor opens on its first pull rather than a default it
+    /// then switches away from.
     ///
     /// `None` for [`Source::None`]: a meeting with no camera has no supervisor to
     /// keep, the same shape as a subscribe-only meeting's absent microphone. The
     /// `enabled` flag is set *before* the worker starts, so a camera that begins
     /// off never opens the device even for one pull.
-    pub fn start(source: Source, enabled: bool) -> Option<Self> {
+    pub fn start_selected(source: Source, enabled: bool, sel: &DeviceSelection) -> Option<Self> {
         match source {
             Source::None => None,
             Source::Real => {
-                let target = Arc::new(Mutex::new(DeviceSelection::Default));
+                let target = Arc::new(Mutex::new(sel.clone()));
                 Some(Self::build(
                     real_device(Arc::clone(&target)),
                     Params::default(),
@@ -324,7 +327,8 @@ impl Camera {
     /// exercise the same [`Camera`] the meeting does rather than the supervisor
     /// directly — the wiring inside `zoom-desktop` is what is under test. A
     /// camera built this way carries no pick target, so [`switch`](Self::switch)
-    /// reports `false`; [`start`](Self::start) is the entry that keeps it.
+    /// reports `false`; [`start_selected`](Self::start_selected) is the entry
+    /// that keeps it.
     pub fn with_factory(open: OpenDevice, params: Params, enabled: bool) -> Self {
         Self::build(open, params, enabled, None)
     }
@@ -488,7 +492,7 @@ mod tests {
     fn no_source_off_build_means_no_camera_supervisor() {
         // `Source::None` is "no camera", not "a camera that never opens": no
         // thread, no handle, and a `None` the meeting reads as "show no control".
-        assert!(Camera::start(Source::None, true).is_none());
+        assert!(Camera::start_selected(Source::None, true, &DeviceSelection::Default).is_none());
     }
 
     #[test]
