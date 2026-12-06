@@ -29,7 +29,7 @@ use zoom_app::hub::{RosterEntry, ServerMsg};
 use zoom_app::rooms::{NewRoom, RoomEvent, RoomServiceError};
 use zoom_domain::participant::{ParticipantId, ParticipantToken};
 use zoom_domain::room::{
-    EndReason, MediaState, MuteMode, Role, RoomId, RoomState, SharePolicy as DomainSharePolicy,
+    EndReason, MuteMode, Participant, Role, RoomId, RoomState, SharePolicy as DomainSharePolicy,
 };
 use zoom_domain::user::{DisplayName, UserId};
 
@@ -591,10 +591,7 @@ async fn room_roster(
         return json_error(StatusCode::NOT_FOUND, "no such room");
     }
     Json(serde_json::json!({
-        "members": members
-            .iter()
-            .map(|p| roster_entry(p.id.as_str(), &p.name, p.role, p.media, p.host_muted))
-            .collect::<Vec<_>>(),
+        "members": members.iter().map(roster_entry).collect::<Vec<_>>(),
     }))
     .into_response()
 }
@@ -1137,25 +1134,26 @@ async fn switch_layer(
     }
 }
 
-/// The roster line for one participant (shared with the WS handler).
-pub(crate) fn roster_entry(
-    participant_id: &str,
-    name: &DisplayName,
-    role: Role,
-    media: MediaState,
-    host_muted: bool,
-) -> RosterEntry {
+/// The roster line for one participant (shared with the WS handler). The
+/// participant is passed whole rather than field by field: the presence flags
+/// the roster shows (media, host mute, the raised hand, the live
+/// active-speaker signal) are all read off the same seat, and a signature that
+/// took them apart would be a long list of bools in an order a caller could
+/// silently swap.
+pub(crate) fn roster_entry(p: &Participant) -> RosterEntry {
     RosterEntry {
-        participant_id: participant_id.to_string(),
-        name: name.as_str().to_string(),
-        role: match role {
+        participant_id: p.id.as_str().to_string(),
+        name: p.name.as_str().to_string(),
+        role: match p.role {
             Role::Host => "host".to_string(),
             Role::CoHost => "cohost".to_string(),
             Role::Guest => "guest".to_string(),
         },
-        mic_muted: media.mic_muted,
-        camera_off: media.camera_off,
-        host_muted,
+        mic_muted: p.media.mic_muted,
+        camera_off: p.media.camera_off,
+        host_muted: p.host_muted,
+        hand_raised: p.hand_raised,
+        speaking: p.speaking,
     }
 }
 
@@ -1163,12 +1161,7 @@ pub(crate) fn roster_entry(
 /// and for the moderation responses. `None` only when the room is gone.
 fn roster_snapshot(app: &AppShared, room_id: &str) -> Option<Vec<RosterEntry>> {
     let (_state, members) = app.rooms.roster(room_id)?;
-    Some(
-        members
-            .iter()
-            .map(|p| roster_entry(p.id.as_str(), &p.name, p.role, p.media, p.host_muted))
-            .collect(),
-    )
+    Some(members.iter().map(roster_entry).collect())
 }
 
 #[cfg(test)]

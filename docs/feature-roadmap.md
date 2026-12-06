@@ -50,11 +50,15 @@ the idle timeout once it empties; wiring the button is Track 2.
 
 The meeting overflow menu builds one `disabled` row per unimplemented tool, each
 carrying the visible label and a `notWired` badge, so the control is inert in the
-DOM as well as on screen (`web/src/screens/room.ts`, `buildMoreMenu`). The
-operator's headline three are **Chat**, **Screen sharing** and **Reactions**; the
-same menu also holds Raise hand, Polls, Whiteboard, Host tools and Dialpad. (The
-overflow's `Host tools` row is inert, but the real host actions are reachable from
-the roster panel — see §1.)
+DOM as well as on screen (`web/src/screens/room.ts`, `buildMoreMenu`). It now
+holds **Reactions**, **Polls**, **Whiteboard**, **Host tools** and **Dialpad**.
+**Chat** and **Raise hand** are wired end to end and moved onto the control bar:
+public chat over the room socket (`chat_send`/`chat`/`chat_history`) with an unread
+badge, and a raise-hand toggle (`set_hand`/`hand_raised`) that badges the tile and
+the roster; the side drawer holds Participants and Chat faces and the tiles carry
+an active-speaker ring. **Screen sharing** was already wired. (The overflow's
+`Host tools` row is inert, but the real host actions are reachable from the roster
+panel — see §1.)
 
 ## 3. Planned roadmap — four tracks
 
@@ -127,6 +131,9 @@ fallback. Offline harnesses stay
 Reactions, a Waiting room, and Request to unmute (the host asks a participant to
 unmute). These fill §2's inert menu with real controls. Screen sharing is
 sequenced first and held to a crisp-text + smooth-motion bar.
+
+**Progress.** Screen sharing, in-meeting chat and Raise hand have landed (§2);
+private chat, Reactions, the Waiting room and Request to unmute are still open.
 
 **Screen-sharing progress (2026-11-28).** **Built end to end in the web client.**
 The server side is the control plane (single presenter + policy, HTTP and

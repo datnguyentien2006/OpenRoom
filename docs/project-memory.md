@@ -132,7 +132,7 @@ Bốn file HTML trong `docs/ui/prototype/` là **ĐẶC TẢ HÌNH ẢNH CHUẨN
      - Dữ liệu giả: Người tham gia ảo "Sarah Jenkins", đoạn chat mẫu, đồng hồ giả bắt đầu từ 14:32, nhãn "1080p 60fps", thanh đo mic nhảy ngẫu nhiên.
      - Hộp thoại quét QR giả lập bằng canvas trong trang (người dùng dùng camera điện thoại thật để quét).
      - Lưu trữ mật khẩu dạng plain text trong `localStorage`.
-   - Các tính năng chưa nối backend (Chat, Chia sẻ màn hình, Reactions): Hiển thị nút ở trạng thái **Disabled** và gắn nhãn rõ ràng *"Not wired yet"*.
+   - Các tính năng chưa nối backend (Reactions, Polls, Whiteboard, Host tools, Dialpad): Hiển thị nút ở trạng thái **Disabled** và gắn nhãn rõ ràng *"Not wired yet"*.
 4. **Cổng kiểm tra Độ đồng nhất (Parity Gate)**:
    - Sử dụng Playwright spec kiểm tra so sánh tự động giữa file HTML mẫu và giao diện sản phẩm tại 3 độ phân giải: `390×844`, `820×1180`, và `1440×900`.
    - Kiểm tra computed style, bounding box ($\pm 4\text{ px}$), và pixelmatch ảnh chụp giao diện. Báo cáo lưu tại `docs/ui/parity/` và `docs/ui/parity.md`.

@@ -39,8 +39,8 @@ use serde::{Deserialize, Serialize};
 use zoom_domain::entitle::Limits;
 use zoom_domain::participant::{ParticipantId, ParticipantToken, TokenHash};
 use zoom_domain::room::{
-    EndReason, HostSeat, MediaState, MuteMode, PasscodeVerified, Removal, Role, Room, RoomError,
-    RoomId, RoomSnapshot, RoomState, SharePolicy,
+    ChatLine, EndReason, HostSeat, MediaState, MuteMode, PasscodeVerified, Removal, Role, Room,
+    RoomError, RoomId, RoomSnapshot, RoomState, SharePolicy,
 };
 use zoom_domain::user::{DisplayName, PasswordHash, UserId};
 
@@ -187,6 +187,25 @@ pub enum RoomEvent {
     SharePolicyChanged {
         room_id: String,
         policy: SharePolicy,
+    },
+    /// A participant raised or lowered their hand.
+    HandRaised {
+        room_id: String,
+        participant: ParticipantId,
+        raised: bool,
+    },
+    /// A participant's speech activity changed (the active-speaker signal).
+    Speaking {
+        room_id: String,
+        participant: ParticipantId,
+        speaking: bool,
+    },
+    /// A chat message was posted. `line` is the server-assigned message: its
+    /// id, its author (taken from the seat, never the frame), its timestamp and
+    /// its body.
+    Chat {
+        room_id: String,
+        line: ChatLine,
     },
 }
 
@@ -354,6 +373,14 @@ struct WireRoom {
     /// pre-2a stores loadable.
     #[serde(default)]
     presenter: Option<String>,
+    /// The room's recent chat, oldest first. Default keeps pre-chat stores
+    /// loadable — a store without the field reads as no chat.
+    #[serde(default)]
+    chat: Vec<WireChatLine>,
+    /// The last chat id assigned. Default 0 continues the sequence from the
+    /// start, which is correct for a store that predates chat.
+    #[serde(default)]
+    chat_seq: u64,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -369,7 +396,28 @@ struct WireParticipant {
     /// A host forced the mic down; default keeps pre-2a stores loadable.
     #[serde(default)]
     host_muted: bool,
+    /// The participant raised their hand. Default keeps pre-chat stores
+    /// loadable (a store without the field reads as hand down).
+    #[serde(default)]
+    hand_raised: bool,
+    /// The participant's mic was producing speech. Default keeps pre-chat
+    /// stores loadable; a room that loads with a muted speaking seat is
+    /// normalised by `Room::restore`.
+    #[serde(default)]
+    speaking: bool,
     joined_at_ms: i64,
+}
+
+/// One stored chat line. Independent of the domain's [`ChatLine`] like the
+/// rest of this module: the store's shape is internal, and the domain stays
+/// transport-free.
+#[derive(Serialize, Deserialize)]
+struct WireChatLine {
+    msg_id: String,
+    sender_id: String,
+    sender_name: String,
+    sent_at_ms: u64,
+    text: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -409,6 +457,8 @@ impl WireRoom {
                     mic_muted: p.media.mic_muted,
                     camera_off: p.media.camera_off,
                     host_muted: p.host_muted,
+                    hand_raised: p.hand_raised,
+                    speaking: p.speaking,
                     joined_at_ms: to_ms(p.joined_at),
                 })
                 .collect(),
@@ -438,6 +488,18 @@ impl WireRoom {
             empty_since_ms: s.empty_since.map(to_ms),
             share_policy: s.share_policy.as_str().to_string(),
             presenter: s.presenter.as_ref().map(|p| p.as_str().to_string()),
+            chat: s
+                .chat
+                .iter()
+                .map(|l| WireChatLine {
+                    msg_id: l.msg_id.clone(),
+                    sender_id: l.sender_id.as_str().to_string(),
+                    sender_name: l.sender_name.as_str().to_string(),
+                    sent_at_ms: l.sent_at_ms,
+                    text: l.text.clone(),
+                })
+                .collect(),
+            chat_seq: s.chat_seq,
         }
     }
 
@@ -492,6 +554,8 @@ impl WireRoom {
                         camera_off: p.camera_off,
                     },
                     host_muted: p.host_muted,
+                    hand_raised: p.hand_raised,
+                    speaking: p.speaking,
                     joined_at: from_ms(p.joined_at_ms),
                 })
             })
@@ -563,6 +627,23 @@ impl WireRoom {
         {
             presenter = None;
         }
+        // A stored chat line names its author with the domain's own types, so
+        // the boundary re-validates the display name exactly as it does for a
+        // seat (a hand-edited store cannot smuggle in a bad name).
+        let chat = self
+            .chat
+            .into_iter()
+            .map(|l| {
+                Ok(ChatLine {
+                    msg_id: l.msg_id,
+                    sender_id: ParticipantId::new(l.sender_id),
+                    sender_name: DisplayName::new(l.sender_name)
+                        .map_err(|e| format!("chat sender name: {e}"))?,
+                    sent_at_ms: l.sent_at_ms,
+                    text: l.text,
+                })
+            })
+            .collect::<Result<Vec<_>, String>>()?;
 
         Ok(RoomSnapshot {
             id: RoomId::new(self.id),
@@ -582,6 +663,8 @@ impl WireRoom {
             empty_since: self.empty_since_ms.map(from_ms),
             share_policy,
             presenter,
+            chat: chat.into(),
+            chat_seq: self.chat_seq,
         })
     }
 }
@@ -981,6 +1064,89 @@ impl RoomService {
         })
     }
 
+    /// Raise or lower a member's hand. Returns the event to fan out, or `None`
+    /// when nothing changed — an unknown participant (a racing removal) or a
+    /// hand already where it was asked, which is not news.
+    pub fn set_hand(
+        &self,
+        room_id: &str,
+        participant: &ParticipantId,
+        raised: bool,
+    ) -> Result<Option<RoomEvent>, RoomServiceError> {
+        let mut rooms = self.rooms.lock().unwrap();
+        let Some(room) = rooms.get_mut(room_id) else {
+            return Err(RoomServiceError::NoSuchRoom);
+        };
+        if !room.set_hand(participant, raised) {
+            return Ok(None);
+        }
+        self.persist(&rooms)?;
+        Ok(Some(RoomEvent::HandRaised {
+            room_id: room_id.to_string(),
+            participant: participant.clone(),
+            raised,
+        }))
+    }
+
+    /// Report a member's speech activity. Same shape as
+    /// [`set_hand`](Self::set_hand): `None` when nothing changed, including
+    /// for an unknown participant or a muted mic (the domain refuses to mark a
+    /// muted mic as speaking).
+    pub fn set_speaking(
+        &self,
+        room_id: &str,
+        participant: &ParticipantId,
+        speaking: bool,
+    ) -> Result<Option<RoomEvent>, RoomServiceError> {
+        let mut rooms = self.rooms.lock().unwrap();
+        let Some(room) = rooms.get_mut(room_id) else {
+            return Err(RoomServiceError::NoSuchRoom);
+        };
+        if !room.set_speaking(participant, speaking) {
+            return Ok(None);
+        }
+        self.persist(&rooms)?;
+        Ok(Some(RoomEvent::Speaking {
+            room_id: room_id.to_string(),
+            participant: participant.clone(),
+            speaking,
+        }))
+    }
+
+    /// Store a chat message from a seated participant and return the line to
+    /// fan out. The text is expected already trimmed and length-checked by the
+    /// adapter (the socket); the room assigns the id, the author and the
+    /// timestamp. A sender with no seat (a racing removal) is refused: there is
+    /// nobody to post as.
+    pub fn chat_send(
+        &self,
+        room_id: &str,
+        from: &ParticipantId,
+        text: String,
+        now: SystemTime,
+    ) -> Result<RoomEvent, RoomServiceError> {
+        let mut rooms = self.rooms.lock().unwrap();
+        let Some(room) = rooms.get_mut(room_id) else {
+            return Err(RoomServiceError::NoSuchRoom);
+        };
+        if room.participant(from).is_none() {
+            return Err(RoomError::NotJoined.into());
+        }
+        let line = room.push_chat(from, text, now);
+        self.persist(&rooms)?;
+        Ok(RoomEvent::Chat {
+            room_id: room_id.to_string(),
+            line,
+        })
+    }
+
+    /// The room's recent chat (oldest first), for a joiner's `ChatHistory`.
+    /// `None` = room unknown.
+    pub fn chat_history(&self, room_id: &str) -> Option<Vec<ChatLine>> {
+        let rooms = self.rooms.lock().unwrap();
+        Some(rooms.get(room_id)?.chat_history())
+    }
+
     // -- moderation ----------------------------------------------------------
 
     pub fn set_locked(
@@ -1359,6 +1525,7 @@ fn mint_identity() -> (ParticipantId, ParticipantToken) {
 mod tests {
     use super::*;
     use zoom_domain::entitle::Limits;
+    use zoom_domain::room::CHAT_CAP;
 
     fn limits(participants: u32, rooms: u32) -> Limits {
         Limits {
@@ -2107,6 +2274,153 @@ mod tests {
         let (state, roster) = s.roster(id).unwrap();
         assert_eq!(state, RoomState::Active);
         assert!(roster[0].media.mic_muted);
+    }
+
+    // -- hand, speaking and chat --------------------------------------------
+
+    #[test]
+    fn hand_and_speaking_are_tracked_and_only_changes_are_events() {
+        let (s, room, guest, _guest_token) = room_with_party();
+        let id = room.room_id.as_str();
+
+        // A fresh seat: hand down, not speaking.
+        let g = s
+            .roster(id)
+            .unwrap()
+            .1
+            .into_iter()
+            .find(|p| p.id == guest)
+            .unwrap();
+        assert!(!g.hand_raised && !g.speaking);
+
+        assert_eq!(
+            s.set_hand(id, &guest, true).unwrap(),
+            Some(RoomEvent::HandRaised {
+                room_id: id.to_string(),
+                participant: guest.clone(),
+                raised: true,
+            })
+        );
+        // Repeating the value is not news.
+        assert_eq!(s.set_hand(id, &guest, true).unwrap(), None);
+        assert!(
+            s.roster(id)
+                .unwrap()
+                .1
+                .iter()
+                .find(|p| p.id == guest)
+                .unwrap()
+                .hand_raised
+        );
+
+        assert_eq!(
+            s.set_speaking(id, &guest, true).unwrap(),
+            Some(RoomEvent::Speaking {
+                room_id: id.to_string(),
+                participant: guest.clone(),
+                speaking: true,
+            })
+        );
+        assert_eq!(s.set_speaking(id, &guest, true).unwrap(), None);
+
+        // An unknown participant is a clean no-op, not an error.
+        let ghost = ParticipantId::new("ghost");
+        assert_eq!(s.set_hand(id, &ghost, true).unwrap(), None);
+        assert_eq!(s.set_speaking(id, &ghost, true).unwrap(), None);
+
+        // A host mute forces `speaking` down, and a later claim is refused.
+        s.mute(id, &room.token, &guest).unwrap();
+        let g = s
+            .roster(id)
+            .unwrap()
+            .1
+            .into_iter()
+            .find(|p| p.id == guest)
+            .unwrap();
+        assert!(g.media.mic_muted);
+        assert!(!g.speaking, "a muted mic is not speaking");
+        assert_eq!(s.set_speaking(id, &guest, true).unwrap(), None);
+    }
+
+    #[test]
+    fn chat_is_stored_and_ring_bounded() {
+        let (s, room, guest, _guest_token) = room_with_party();
+        let id = room.room_id.as_str();
+        assert!(s.chat_history(id).unwrap().is_empty());
+
+        match s.chat_send(id, &guest, "hello".to_string(), t(10)).unwrap() {
+            RoomEvent::Chat { line, .. } => {
+                assert_eq!(line.sender_id, guest);
+                assert_eq!(line.sender_name.as_str(), "guest");
+                assert_eq!(line.text, "hello");
+                assert_eq!(line.sent_at_ms, 1_700_000_010_000);
+                assert_eq!(line.msg_id, "m1");
+            }
+            other => panic!("wrong event: {other:?}"),
+        }
+        assert_eq!(s.chat_history(id).unwrap().len(), 1);
+
+        // A sender with no seat cannot post: there is nobody to post as.
+        let ghost = ParticipantId::new("ghost");
+        assert!(matches!(
+            s.chat_send(id, &ghost, "nope".to_string(), t(11)),
+            Err(RoomServiceError::Domain(RoomError::NotJoined))
+        ));
+        assert_eq!(s.chat_history(id).unwrap().len(), 1);
+
+        // The ring is bounded: the oldest lines fall off as newer ones land.
+        for i in 0..(CHAT_CAP + 5) {
+            s.chat_send(id, &guest, format!("m{i}"), t(100 + i as u64))
+                .unwrap();
+        }
+        let history = s.chat_history(id).unwrap();
+        assert_eq!(history.len(), CHAT_CAP);
+        assert_eq!(history.last().unwrap().text, format!("m{}", CHAT_CAP + 4));
+    }
+
+    #[test]
+    fn chat_and_participant_state_survive_a_restart() {
+        let (store, path) = temp_store("chat");
+        let svc1 = RoomService::with_store(Arc::new(store)).unwrap();
+        let room = create(
+            &svc1,
+            Some("host"),
+            None,
+            &limits(10, 10),
+            MuteMode::Strict,
+            0,
+        );
+        let id = room.room_id.as_str().to_string();
+        let (guest, _guest_token) = join(&svc1, &id, "guest", None, 1);
+        svc1.set_hand(&id, &guest, true).unwrap();
+        svc1.set_speaking(&id, &guest, true).unwrap();
+        svc1.chat_send(&id, &guest, "before".to_string(), t(2))
+            .unwrap();
+        drop(svc1);
+
+        let svc2 = RoomService::with_store(Arc::new(JsonRoomStore::new(&path))).unwrap();
+        let g = svc2
+            .roster(&id)
+            .unwrap()
+            .1
+            .into_iter()
+            .find(|p| p.id == guest)
+            .unwrap();
+        assert!(g.hand_raised && g.speaking);
+        let history = svc2.chat_history(&id).unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].text, "before");
+        assert_eq!(history[0].sender_id, guest);
+        // The next line continues the sequence rather than reusing m1.
+        let line = match svc2
+            .chat_send(&id, &guest, "after".to_string(), t(3))
+            .unwrap()
+        {
+            RoomEvent::Chat { line, .. } => line,
+            other => panic!("wrong event: {other:?}"),
+        };
+        assert_ne!(line.msg_id, "m1");
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]

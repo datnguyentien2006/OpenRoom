@@ -143,6 +143,37 @@ pub fn tile_absent(t: Tokens) -> container::Style {
     }
 }
 
+/// The active-speaker emphasis: the same slate card as [`gallery_card`], with its
+/// frame swapped for a bright, slightly heavier ring. It is deliberately a fixed
+/// light ink rather than the mode accent: the stage is black in both modes and the
+/// light mode's accent is black, so an accent ring would vanish on the very
+/// surface a tile sits on. The thicker border draws over the card's normal edge
+/// without changing the card's box, so a room does not reflow when someone speaks.
+pub fn speaking_card(t: Tokens) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(card_surface(t, [0.075, 0.075, 0.085]))),
+        text_color: Some(Color::WHITE),
+        border: Border {
+            color: Color::from_rgba(1.0, 1.0, 1.0, 0.95),
+            width: 2.5,
+            radius: Radius::from(14.0),
+        },
+        ..container::Style::default()
+    }
+}
+
+/// The in-meeting side drawer: the participants list and the chat transcript on
+/// a subtle surface with a hairline edge, so it reads as an attached panel rather
+/// than the black stage it sits beside. Sized by the caller.
+pub fn drawer(t: Tokens) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(color(t.surface_subtle))),
+        text_color: Some(color(t.text)),
+        border: hairline(t, size::RADIUS),
+        ..container::Style::default()
+    }
+}
+
 /// The slate a framed card sits on: the near-black tile background lifted by
 /// `lift`, so a card is a distinct panel on the black Stage rather than the same
 /// black as the canvas behind it.

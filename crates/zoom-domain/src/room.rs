@@ -22,6 +22,7 @@
 //!   always has exactly one host and the person who just handed over keeps the
 //!   controls they had a second ago.
 
+use std::collections::VecDeque;
 use std::time::{Duration, SystemTime};
 
 use unicode_normalization::UnicodeNormalization;
@@ -172,6 +173,30 @@ impl std::fmt::Display for InvalidRoomId {
 
 impl std::error::Error for InvalidRoomId {}
 
+/// How many chat lines a room keeps. Bounded on purpose: chat is fanned out to
+/// everyone and replayed to every joiner, so an unbounded history would be an
+/// unbounded broadcast and an unbounded store. 200 lines is enough that a late
+/// joiner sees the conversation they missed and small enough to send in one
+/// frame.
+pub const CHAT_CAP: usize = 200;
+
+/// One chat message as the room stores it: a server-assigned id, the author's
+/// public id and display name, a server timestamp, and the body.
+///
+/// The author fields are filled by the room from the seat that posted, never
+/// from anything in the frame, so a client cannot post as someone else.
+/// `sent_at_ms` is milliseconds since the Unix epoch, from the server clock.
+/// The wire shape lives in `zoom-proto`; the domain keeps its own so it stays
+/// transport-free.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChatLine {
+    pub msg_id: String,
+    pub sender_id: ParticipantId,
+    pub sender_name: DisplayName,
+    pub sent_at_ms: u64,
+    pub text: String,
+}
+
 /// A person inside a room.
 ///
 /// Membership is keyed by the *digest* of the credential the person holds
@@ -198,6 +223,14 @@ pub struct Participant {
     /// host releasing it ([`Room::release`]) resets it. What actually
     /// silences the audio is the media-plane gate this flag drives.
     pub host_muted: bool,
+    /// The participant raised their hand (a request to speak). Presence state,
+    /// like `media`: the server owns it and the roster shows it.
+    pub hand_raised: bool,
+    /// The participant's mic is producing speech right now, as their own client
+    /// last reported it. Never true while `media.mic_muted` — a muted mic is
+    /// silent, so [`Room::set_speaking`] forces it down and
+    /// [`Room::set_media_state`] / [`Room::mute`] clear it.
+    pub speaking: bool,
     pub joined_at: SystemTime,
 }
 
@@ -431,6 +464,14 @@ pub struct Room {
     /// The participant presenting their screen, if any. At most one:
     /// the SFU forwards one dedicated screen stream and the Stage shows one.
     presenter: Option<ParticipantId>,
+    /// The room's recent chat, oldest at the front and newest at the back,
+    /// capped at [`CHAT_CAP`] lines. A ring rather than a log: an hours-long
+    /// meeting has a bounded ceiling, and a late joiner is served the recent
+    /// conversation rather than everything ever said.
+    chat: VecDeque<ChatLine>,
+    /// The last chat id assigned in this room. Monotonic, so two lines never
+    /// share an id even as the ring drops the oldest.
+    chat_seq: u64,
 }
 
 /// Everything needed to rebuild a room after a restart. A plain domain value:
@@ -465,6 +506,13 @@ pub struct RoomSnapshot {
     pub share_policy: SharePolicy,
     /// The participant presenting their screen, if any.
     pub presenter: Option<ParticipantId>,
+    /// The room's recent chat, oldest first. Persisted so a restart does not
+    /// silently drop the conversation; a store written before the field reads
+    /// as no chat.
+    pub chat: VecDeque<ChatLine>,
+    /// The last chat id assigned, persisted with the history so a restart
+    /// continues the sequence instead of reusing ids.
+    pub chat_seq: u64,
 }
 
 /// The host's seat at creation: the public id, the credential digest and the
@@ -504,6 +552,8 @@ impl Room {
             role: Role::Host,
             media: MediaState::default(),
             host_muted: false,
+            hand_raised: false,
+            speaking: false,
             joined_at: now,
         };
         Self {
@@ -524,6 +574,8 @@ impl Room {
             empty_since: None,
             share_policy: SharePolicy::All,
             presenter: None,
+            chat: VecDeque::new(),
+            chat_seq: 0,
         }
     }
 
@@ -844,6 +896,8 @@ impl Room {
             role,
             media: MediaState::default(),
             host_muted: false,
+            hand_raised: false,
+            speaking: false,
             joined_at: now,
         });
         Ok(self.participants.last().expect("just pushed"))
@@ -895,10 +949,84 @@ impl Room {
                     }
                 }
                 p.media = media;
+                // A muted microphone is never speaking; clearing it here keeps
+                // the invariant "speaking implies an open mic" whatever the
+                // client last reported.
+                if p.media.mic_muted {
+                    p.speaking = false;
+                }
                 Ok(())
             }
             None => Err(RoomError::NotJoined),
         }
+    }
+
+    /// Raise or lower a participant's hand. Returns whether the state changed:
+    /// a repeated frame is not news, so the fan-out can stay silent, and an
+    /// unknown id is a clean no-op rather than an error (a socket can race its
+    /// own removal).
+    pub fn set_hand(&mut self, id: &ParticipantId, raised: bool) -> bool {
+        match self.participants.iter_mut().find(|p| &p.id == id) {
+            Some(p) if p.hand_raised != raised => {
+                p.hand_raised = raised;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Report a participant's speech activity. Returns whether it changed.
+    ///
+    /// A muted microphone is never speaking: the media gate is closed, so a
+    /// client that claims otherwise is forced down rather than trusted. An
+    /// unknown id is a clean no-op, like [`set_hand`](Self::set_hand).
+    pub fn set_speaking(&mut self, id: &ParticipantId, speaking: bool) -> bool {
+        match self.participants.iter_mut().find(|p| &p.id == id) {
+            Some(p) => {
+                let speaking = speaking && !p.media.mic_muted;
+                if p.speaking != speaking {
+                    p.speaking = speaking;
+                    true
+                } else {
+                    false
+                }
+            }
+            None => false,
+        }
+    }
+
+    /// Append one chat message from a seated participant, assign its id and
+    /// timestamp, and return the stored line.
+    ///
+    /// The author fields come from the seat ([Self::participant]), never from
+    /// anything a caller passed as text: the server decides who spoke, so a
+    /// client cannot post as someone else. The history is a ring — once
+    /// [`CHAT_CAP`] lines are held, the oldest is dropped as the new one lands
+    /// — so a long meeting has bounded memory and a late joiner still gets the
+    /// recent conversation.
+    pub fn push_chat(&mut self, sender: &ParticipantId, text: String, at: SystemTime) -> ChatLine {
+        let sender_name = self
+            .participant(sender)
+            .map(|p| p.name.clone())
+            .expect("the caller proved the sender is seated");
+        self.chat_seq += 1;
+        let line = ChatLine {
+            msg_id: format!("m{}", self.chat_seq),
+            sender_id: sender.clone(),
+            sender_name,
+            sent_at_ms: epoch_ms(at),
+            text,
+        };
+        if self.chat.len() >= CHAT_CAP {
+            self.chat.pop_front();
+        }
+        self.chat.push_back(line.clone());
+        line
+    }
+
+    /// The room's recent chat, oldest first, for a joiner's `ChatHistory`.
+    pub fn chat_history(&self) -> Vec<ChatLine> {
+        self.chat.iter().cloned().collect()
     }
 
     // -- moderation ----------------------------------------------------------
@@ -966,6 +1094,8 @@ impl Room {
             .expect("may_moderate proved the target exists");
         p.media.mic_muted = true;
         p.host_muted = true;
+        // A muted microphone is never speaking.
+        p.speaking = false;
         Ok(())
     }
 
@@ -1197,6 +1327,8 @@ impl Room {
             empty_since: self.empty_since,
             share_policy: self.share_policy,
             presenter: self.presenter.clone(),
+            chat: self.chat.clone(),
+            chat_seq: self.chat_seq,
         }
     }
 
@@ -1222,12 +1354,26 @@ impl Room {
             empty_since: s.empty_since,
             share_policy: s.share_policy,
             presenter: s.presenter,
+            chat: s.chat,
+            chat_seq: s.chat_seq,
         };
         // The single-presenter invariant is a *domain* rule, not a store detail:
         // a snapshot that names a presenter who is no longer seated (a hand-edited
         // store, or a crash between the seat removal and the next write) restores
         // as "nobody sharing" rather than carrying a phantom Stage.
         room.clear_presenter_if_gone();
+        // A stored `speaking` while the mic is down is not a state the room can
+        // hold (the live paths clear it), so a hand-edited store is normalised
+        // rather than carried as a contradiction; the ring is trimmed to its cap
+        // in case the file held more.
+        for p in &mut room.participants {
+            if p.media.mic_muted {
+                p.speaking = false;
+            }
+        }
+        while room.chat.len() > CHAT_CAP {
+            room.chat.pop_front();
+        }
         room
     }
 }
@@ -1236,6 +1382,15 @@ impl Room {
 /// and keeps `join` honest about having been given a verification result.
 fn ok_passcode_is_true(_ok: &PasscodeVerified) -> bool {
     true
+}
+
+/// Milliseconds since the Unix epoch, for the wire. A clock before the epoch is
+/// not a real clock for a server, so it folds to 0 rather than panicking in a
+/// handler.
+fn epoch_ms(t: SystemTime) -> u64 {
+    t.duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_millis().min(u64::MAX as u128) as u64)
+        .unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -2339,5 +2494,112 @@ mod tests {
         assert_eq!(restored.role_of(&hash("guest")), Some(Role::CoHost));
         assert!(restored.participant(&pid("guest")).unwrap().media.mic_muted);
         assert_eq!(restored.passcode_hash().unwrap().phc(), "$argon2id$fake");
+    }
+
+    // -- hand, speaking and chat --------------------------------------------
+
+    #[test]
+    fn hand_toggles_and_a_muted_mic_is_never_speaking() {
+        let mut r = seated();
+        // A fresh seat has its hand down and is not speaking.
+        assert!(!r.participant(&pid("guest")).unwrap().hand_raised);
+        assert!(!r.participant(&pid("guest")).unwrap().speaking);
+
+        assert!(r.set_hand(&pid("guest"), true), "a change is news");
+        assert!(r.participant(&pid("guest")).unwrap().hand_raised);
+        assert!(!r.set_hand(&pid("guest"), true), "already up is not news");
+        assert!(r.set_hand(&pid("guest"), false));
+
+        assert!(r.set_speaking(&pid("guest"), true));
+        assert!(r.participant(&pid("guest")).unwrap().speaking);
+
+        // A host mute forces the flag down and refuses the client's claim: the
+        // gate is closed, so the mic cannot be producing speech.
+        r.mute(&hash("host"), &pid("guest")).unwrap();
+        assert!(!r.participant(&pid("guest")).unwrap().speaking);
+        assert!(
+            !r.set_speaking(&pid("guest"), true),
+            "a muted mic cannot be speaking"
+        );
+
+        // A self-mute through media state clears it too, and a later unmute can
+        // speak again.
+        assert!(r.set_speaking(&pid("guest2"), true));
+        r.set_media_state(
+            &hash("guest2"),
+            MediaState {
+                mic_muted: true,
+                camera_off: false,
+            },
+        )
+        .unwrap();
+        assert!(!r.participant(&pid("guest2")).unwrap().speaking);
+        r.set_media_state(
+            &hash("guest2"),
+            MediaState {
+                mic_muted: false,
+                camera_off: false,
+            },
+        )
+        .unwrap();
+        assert!(r.set_speaking(&pid("guest2"), true));
+
+        // Unknown ids are a clean no-op, not an error.
+        assert!(!r.set_hand(&pid("ghost"), true));
+        assert!(!r.set_speaking(&pid("ghost"), true));
+    }
+
+    #[test]
+    fn chat_uses_the_seat_for_the_author_and_the_ring_is_bounded() {
+        let mut r = seated();
+        assert!(r.chat_history().is_empty());
+
+        let mut line = r.push_chat(&pid("guest"), "hello".to_string(), t(1000));
+        assert_eq!(line.sender_id, pid("guest"));
+        assert_eq!(line.sender_name.as_str(), "guest");
+        assert_eq!(line.text, "hello");
+        assert_eq!(line.sent_at_ms, 1_000_000, "t(1000) as ms");
+        assert_eq!(line.msg_id, "m1");
+
+        // Ids are monotonic even as the ring drops the oldest line.
+        for i in 0..(CHAT_CAP + 5) {
+            line = r.push_chat(&pid("guest"), format!("m{i}"), t(1001 + i as u64));
+        }
+        let history = r.chat_history();
+        assert_eq!(history.len(), CHAT_CAP, "the ring is capped");
+        assert_eq!(line.msg_id, "m206", "206 pushes, ids never reused");
+        assert_eq!(history.last().unwrap().msg_id, line.msg_id);
+        // 206 lines were pushed (hello + 205); the first six fell off, so the
+        // oldest kept is "m5" and the first line is gone for good.
+        assert_eq!(history.first().unwrap().text, "m5");
+        assert!(history.iter().all(|l| l.text != "hello"));
+        assert_eq!(history.last().unwrap().text, format!("m{}", CHAT_CAP + 4));
+    }
+
+    #[test]
+    fn chat_and_participant_state_survive_the_snapshot() {
+        let mut r = seated();
+        r.set_hand(&pid("guest"), true);
+        r.set_speaking(&pid("guest2"), true);
+        r.push_chat(&pid("guest"), "persist me".to_string(), t(5));
+
+        let restored = Room::restore(r.snapshot());
+        assert!(restored.participant(&pid("guest")).unwrap().hand_raised);
+        assert!(restored.participant(&pid("guest2")).unwrap().speaking);
+        let history = restored.chat_history();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].text, "persist me");
+
+        // A stored "speaking" while the mic is down is not a state the room can
+        // hold: the reload normalises it. Mute first, then confirm the reloaded
+        // room has cleared it.
+        let mut muted = restored;
+        muted.mute(&hash("host"), &pid("guest2")).unwrap();
+        assert!(!muted.participant(&pid("guest2")).unwrap().speaking);
+        let healed = Room::restore(muted.snapshot());
+        assert!(
+            !healed.participant(&pid("guest2")).unwrap().speaking,
+            "a muted seat cannot stay speaking across a reload"
+        );
     }
 }

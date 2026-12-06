@@ -7,20 +7,14 @@ import { byId } from "../dom";
 
 const PANEL = "panel-people";
 const BODY = "room-body";
-const TOGGLE = "b-people";
 
 export function isPanelOpen(): boolean {
   return !byId(PANEL).hidden;
 }
 
+// Visibility only: the dock's two panel toggles carry their own pressed state,
+// painted by the room from the drawer's active face (`paintPanelButtons`).
 export function setPanelOpen(open: boolean): void {
   byId(PANEL).hidden = !open;
   byId(BODY).classList.toggle("with-panel", open);
-  byId(TOGGLE).setAttribute("aria-pressed", String(open));
-}
-
-export function togglePanel(): boolean {
-  const next = !isPanelOpen();
-  setPanelOpen(next);
-  return next;
 }

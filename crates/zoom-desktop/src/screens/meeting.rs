@@ -15,7 +15,7 @@
 //! with the camera tiles in a strip beneath it — the cameras keep their place, so
 //! a share never hides the people.
 
-use iced::widget::{Stack, button, column, container, row, scrollable, shader, text};
+use iced::widget::{Stack, button, column, container, row, scrollable, shader, text, text_input};
 use iced::{Alignment, Element, Length, Task};
 
 use zoom_client_media::device_select::{DeviceInfo, DeviceKind, DeviceSelection, FallbackReason};
@@ -24,6 +24,7 @@ use zoom_client_media::screen_source::{CaptureTarget, TargetLabel};
 use crate::app::{App, Message};
 use crate::i18n::{self, K, Lang};
 use crate::screens::Meeting;
+use crate::screens::PanelTab;
 use crate::screens::STAGE_FIT;
 use crate::screens::frame;
 use crate::screens::presenter_label;
@@ -281,7 +282,7 @@ pub fn view<'a>(app: &'a App, tokens: Tokens) -> Element<'a, Message> {
         // fullscreen when the share ends (or before the first layout arrives)
         // draws the windowed layout rather than a bare grid with no control on
         // it. `media::Event::Share` restores the mode on the same edge.
-        return crate::screens::page(tokens, stage(tokens, lang, meeting, true, local));
+        return crate::screens::page(tokens, stage(tokens, lang, app, meeting, true, local));
     }
 
     // One line: what this screen is, and the opt-in for the numbers. The page's
@@ -320,6 +321,32 @@ pub fn view<'a>(app: &'a App, tokens: Tokens) -> Element<'a, Message> {
             .on_press(Message::ToggleStats)
             .style(move |_, status| style::segment(tokens, status, show_stats)),
     );
+    // The collab toggles: the participants list and the chat transcript. In the
+    // header rather than the dock, which is the fixed control strip the layout
+    // tests pin; opening a tab is a meeting-wide view choice, like the device
+    // modal beside it. The Chat control badges the unread count.
+    if live {
+        for (tab, key) in [
+            (PanelTab::People, K::RoomPeople),
+            (PanelTab::Chat, K::RoomChat),
+        ] {
+            let pressed = app.panel == Some(tab);
+            let label = if tab == PanelTab::Chat && app.chat_unread > 0 {
+                i18n::fill(
+                    i18n::t(lang, K::RoomChatUnread),
+                    &[("n", app.chat_unread.to_string())],
+                )
+            } else {
+                i18n::t(lang, key).to_string()
+            };
+            top = top.push(
+                button(text(label).size(11))
+                    .padding([size::S1, size::S3])
+                    .on_press(Message::TogglePanel(tab))
+                    .style(move |_, status| style::segment(tokens, status, pressed)),
+            );
+        }
+    }
 
     let mut head = column![top].spacing(size::S2).width(Length::Fill);
 
@@ -411,9 +438,9 @@ pub fn view<'a>(app: &'a App, tokens: Tokens) -> Element<'a, Message> {
         }
     }
 
-    let body: Element<'a, Message> = column![
+    let main: Element<'a, Message> = column![
         head,
-        stage(tokens, lang, meeting, false, local),
+        stage(tokens, lang, app, meeting, false, local),
         dock(
             tokens,
             lang,
@@ -421,6 +448,7 @@ pub fn view<'a>(app: &'a App, tokens: Tokens) -> Element<'a, Message> {
             app.headphones_ack,
             app.mic_level,
             app.ptt_active,
+            app.hand_raised,
             app.screen_share.as_ref(),
             &app.share_targets,
             app.share_target,
@@ -430,6 +458,18 @@ pub fn view<'a>(app: &'a App, tokens: Tokens) -> Element<'a, Message> {
     .width(Length::Fill)
     .height(Length::Fill)
     .into();
+
+    // The side drawer sits beside the meeting, not over it: the stage reflows to
+    // the left of it (the web client's `with-panel` rule), so a room never hides
+    // the video behind a panel.
+    let body: Element<'a, Message> = match app.panel {
+        Some(tab) => row![main, drawer(tokens, lang, app, tab)]
+            .spacing(size::S3)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into(),
+        None => main,
+    };
 
     // The always-open picker is an overlay over the meeting while a choice is
     // pending: Share opened it and no share is live or starting. Over the body,
@@ -499,6 +539,7 @@ fn stats(meeting: &Meeting) -> String {
 fn stage<'a>(
     tokens: Tokens,
     lang: Lang,
+    app: &'a App,
     meeting: &'a Meeting,
     fullscreen: bool,
     local: LocalShare,
@@ -515,9 +556,11 @@ fn stage<'a>(
     };
     let presenting = meeting.is_presenting();
     match stage_screen(presenting, picture.is_some()) {
-        StageScreen::Grid => grid_stage(tokens, meeting),
-        StageScreen::Waiting => share_stage(tokens, lang, meeting, None, fullscreen, local),
-        StageScreen::Presenting => share_stage(tokens, lang, meeting, picture, fullscreen, local),
+        StageScreen::Grid => grid_stage(tokens, app, meeting),
+        StageScreen::Waiting => share_stage(tokens, lang, app, meeting, None, fullscreen, local),
+        StageScreen::Presenting => {
+            share_stage(tokens, lang, app, meeting, picture, fullscreen, local)
+        }
     }
 }
 
@@ -531,12 +574,17 @@ fn stage<'a>(
 fn share_stage<'a>(
     tokens: Tokens,
     lang: Lang,
+    app: &'a App,
     meeting: &'a Meeting,
     picture: Option<Tile>,
     fullscreen: bool,
     local: LocalShare,
 ) -> Element<'a, Message> {
     let source = picture.as_ref().map(|tile| tile.source());
+    // The names the strip should mark as speaking. Computed before the closure
+    // and moved in, so the set is owned by the widget rather than by a view local
+    // that would drop before the element is drawn.
+    let speaking = speaking_names(app, meeting);
 
     iced::widget::Responsive::new(move |avail| {
         // Every sibling here is a fixed height, so the picture's box follows
@@ -589,12 +637,19 @@ fn share_stage<'a>(
                 .align_y(Alignment::Center)
                 .height(Length::Fixed(THUMB_H));
             for named in meeting.camera_tiles().into_iter().take(MAX_THUMBS) {
+                let is_speaking = speaking.contains(named.name.trim());
                 strip = strip.push(
                     container(labelled_tile(tokens, named))
                         .width(Length::Fixed(THUMB_W))
                         .height(Length::Fixed(THUMB_H))
                         .padding(CARD_INSET)
-                        .style(move |_| style::gallery_card(tokens)),
+                        .style(move |_| {
+                            if is_speaking {
+                                style::speaking_card(tokens)
+                            } else {
+                                style::gallery_card(tokens)
+                            }
+                        }),
                 );
             }
             body = body.push(
@@ -727,8 +782,12 @@ fn stage_bar<'a>(
 /// instead made a one-camera room a ~194x775 vertical band (iter-6
 /// `06-stopped-grid.png`) because the cell took 1/5 of the width and all of the
 /// height, and the shader then cropped the picture to that column.
-fn grid_stage<'a>(tokens: Tokens, meeting: &'a Meeting) -> Element<'a, Message> {
+fn grid_stage<'a>(tokens: Tokens, app: &'a App, meeting: &'a Meeting) -> Element<'a, Message> {
     let tiles = meeting.tiles();
+    // The names to ring as the active speaker, computed once and moved into the
+    // layout closure: a roster the media thread just published, plus this
+    // client's own optimistic flag from the meter.
+    let speaking = speaking_names(app, meeting);
     iced::widget::Responsive::new(move |avail| {
         // One column per card up to a full row: two people are two equal cards
         // side by side, not two tiles at the left of a five-wide row. Past a row
@@ -742,7 +801,14 @@ fn grid_stage<'a>(tokens: Tokens, meeting: &'a Meeting) -> Element<'a, Message> 
         for chunk in tiles.chunks(cols) {
             let mut line = row![].spacing(GRID_GUTTER);
             for tile in chunk {
-                line = line.push(grid_cell_widget(tokens, tile.clone(), cell, slot));
+                let is_speaking = speaking.contains(gallery_tile_name(tile));
+                line = line.push(grid_cell_widget(
+                    tokens,
+                    tile.clone(),
+                    cell,
+                    slot,
+                    is_speaking,
+                ));
                 slot += 1;
             }
             // A short last row is padded with empty space of the same width so
@@ -764,6 +830,39 @@ fn grid_stage<'a>(tokens: Tokens, meeting: &'a Meeting) -> Element<'a, Message> 
             .into()
     })
     .into()
+}
+
+/// The participant name a gallery cell carries, trimmed, so it can be matched
+/// against [`speaking_names`]. Empty for the synthetic budget grid, which has no
+/// participant to name.
+fn gallery_tile_name(tile: &crate::tile::GalleryTile) -> &str {
+    match tile {
+        crate::tile::GalleryTile::Picture(named) => named.name.trim(),
+        crate::tile::GalleryTile::Placeholder(card) => card.name.trim(),
+    }
+}
+
+/// The names the gallery and the camera strip should ring as the active speaker.
+///
+/// Every roster participant the server reports as speaking with an open mic is
+/// included, plus this client's own joined display name while its meter reads at
+/// or above [`crate::media::SPEAKING_ONSET`] — the same optimistic rule the media
+/// thread uses to report speaking, so the local tile lights up the instant the
+/// person talks rather than a round trip later. Matching by name (not
+/// participant id) is what the tiles carry: `participant_label` labels a card
+/// with the roster's display name, and the self-view is labelled with the joined
+/// name, so a name is the only key a drawn tile has.
+fn speaking_names(app: &App, meeting: &Meeting) -> std::collections::HashSet<String> {
+    let mut names: std::collections::HashSet<String> = app
+        .roster
+        .iter()
+        .filter(|entry| entry.speaking && !entry.mic_muted)
+        .map(|entry| entry.name.trim().to_string())
+        .collect();
+    if app.mic_level >= crate::media::SPEAKING_ONSET {
+        names.insert(meeting.name.trim().to_string());
+    }
+    names
 }
 
 /// The `widget::Id` of the gallery canvas. A test finds this to measure the box
@@ -824,6 +923,7 @@ fn grid_cell_widget<'a>(
     tile: GalleryTile,
     cell: iced::Size,
     slot: usize,
+    speaking: bool,
 ) -> Element<'a, Message> {
     let (content, absent): (Element<'a, Message>, bool) = match tile {
         GalleryTile::Picture(named) => (labelled_tile(tokens, named), false),
@@ -841,6 +941,11 @@ fn grid_cell_widget<'a>(
         .style(move |_| {
             if absent {
                 style::tile_absent(tokens)
+            } else if speaking {
+                // The active speaker's frame is swapped for a bright ring. The
+                // border width changes, not the box, so a room does not reflow
+                // when someone starts talking.
+                style::speaking_card(tokens)
             } else {
                 style::gallery_card(tokens)
             }
@@ -1031,6 +1136,8 @@ fn dock<'a>(
     // whether push-to-talk is held, so the cue reads "Talking" (`app.ptt_active`).
     mic_level: f32,
     ptt_active: bool,
+    // This client's own hand, optimistic on the model (`app.hand_raised`).
+    hand_raised: bool,
     screen: Option<&'a crate::media::ScreenReply>,
     share_targets: &'a [(CaptureTarget, TargetLabel)],
     share_target: CaptureTarget,
@@ -1105,6 +1212,24 @@ fn dock<'a>(
         .id(dock_control_id("cam"))
     });
 
+    // The raise/lower hand control. Present once a live room exists — there is a
+    // socket to tell — and absent on the synthetic grid the way the microphone
+    // and camera controls are. Its label is the action the press takes, and its
+    // pressed tint follows this client's own hand.
+    let hand = meeting.live.as_ref().map(|_| {
+        let label = if hand_raised {
+            K::RoomLowerHand
+        } else {
+            K::RoomRaiseHand
+        };
+        container(
+            button(text(i18n::t(lang, label)).size(14))
+                .padding([size::S2, size::S6])
+                .on_press(Message::ToggleHand)
+                .style(move |_, status| style::dock_button(tokens, status, hand_raised)),
+        )
+        .id(dock_control_id("hand"))
+    });
     // The screen-share control, the third of the dock's publisher switches.
     // Present whenever the media thread reports a share state: pressable when a
     // screen m-line was offered, and disabled when this deployment cannot back
@@ -1253,7 +1378,7 @@ fn dock<'a>(
             None
         };
 
-    let controls = row![mic, cam, share, leave]
+    let controls = row![mic, cam, hand, share, leave]
         .spacing(size::S2)
         .align_y(Alignment::Center);
 
@@ -1285,6 +1410,192 @@ fn dock<'a>(
         .style(move |_| style::dock(tokens))
         .id(dock_id())
         .into()
+}
+
+/// The drawer's fixed width, in logical pixels. The window is 980 wide, so the
+/// stage keeps roughly 660 beside it — wide enough for a three-up grid — without
+/// the panel crowding it. Fixed so the panel does not resize as messages arrive.
+const DRAWER_W: f32 = 296.0;
+
+/// The in-meeting side drawer: the participants list or the chat transcript,
+/// beside the stage rather than over it. Its tabs switch face (and the active
+/// tab's own press closes the drawer, like the dock toggles).
+fn drawer<'a>(tokens: Tokens, lang: Lang, app: &'a App, tab: PanelTab) -> Element<'a, Message> {
+    let tabs = row![
+        drawer_tab(tokens, lang, tab, PanelTab::People, "people", K::RoomPeople),
+        drawer_tab(tokens, lang, tab, PanelTab::Chat, "chat", K::RoomChat),
+    ]
+    .spacing(size::S1)
+    .width(Length::Fill);
+
+    let body: Element<'a, Message> = match tab {
+        PanelTab::People => people_body(tokens, lang, app),
+        PanelTab::Chat => chat_body(tokens, lang, app),
+    };
+
+    container(column![tabs, body].spacing(size::S2))
+        .width(Length::Fixed(DRAWER_W))
+        .height(Length::Fill)
+        .padding(size::S2)
+        .style(move |_| style::drawer(tokens))
+        .id(panel_id())
+        .into()
+}
+
+/// One drawer tab: a segment button, pressed when it is the face showing. The
+/// container carries the `widget::Id` so a test can press a tab by its own box.
+fn drawer_tab<'a>(
+    tokens: Tokens,
+    lang: Lang,
+    active: PanelTab,
+    tab: PanelTab,
+    name: &'static str,
+    key: K,
+) -> Element<'a, Message> {
+    container(
+        button(text(i18n::t(lang, key)).size(12))
+            .padding([size::S1, size::S3])
+            .on_press(Message::TogglePanel(tab))
+            .style(move |_, status| style::segment(tokens, status, active == tab)),
+    )
+    .id(panel_tab_id(name))
+    .into()
+}
+
+/// The Participants face: the room count and one row per participant, with the
+/// hand, speaking, muted and camera-off flags. The rows scroll; a large room does
+/// not push the composer off the foot.
+fn people_body<'a>(tokens: Tokens, lang: Lang, app: &'a App) -> Element<'a, Message> {
+    let count = if app.roster.len() == 1 {
+        i18n::t(lang, K::RoomCountOne).to_string()
+    } else {
+        i18n::fill(
+            i18n::t(lang, K::RoomCount),
+            &[("n", app.roster.len().to_string())],
+        )
+    };
+    let mut list = column![text(count).size(12).color(color(tokens.text_muted))]
+        .spacing(size::S2)
+        .width(Length::Fill);
+    for entry in &app.roster {
+        let is_me = Some(entry.participant_id.as_str()) == app.me();
+        list = list.push(roster_row(tokens, lang, entry, is_me));
+    }
+    scrollable(list).height(Length::Fill).into()
+}
+
+/// One roster row: the name (marked for this client), the role, and the
+/// participant's flags. A speaking row is tinted, so the active speaker is
+/// visible in the list as well as on the grid.
+fn roster_row<'a>(
+    tokens: Tokens,
+    lang: Lang,
+    entry: &'a zoom_proto::ws::RosterEntry,
+    is_me: bool,
+) -> Element<'a, Message> {
+    let role_key = match entry.role.as_str() {
+        "host" => K::RoomRoleHost,
+        "cohost" => K::RoomRoleCohost,
+        _ => K::RoomRoleGuest,
+    };
+    let name = if is_me {
+        format!("{} ({})", one_line(&entry.name), i18n::t(lang, K::RoomYou))
+    } else {
+        one_line(&entry.name)
+    };
+    let mut flags: Vec<&'static str> = Vec::new();
+    if entry.hand_raised {
+        flags.push(i18n::t(lang, K::RoomHandRaised));
+    }
+    if entry.speaking && !entry.mic_muted {
+        flags.push(i18n::t(lang, K::RoomSpeaking));
+    }
+    if entry.mic_muted {
+        flags.push(i18n::t(lang, K::RoomMuted));
+    }
+    if entry.camera_off {
+        flags.push(i18n::t(lang, K::RoomCamOffFlag));
+    }
+
+    let speaking = entry.speaking && !entry.mic_muted;
+    container(
+        row![
+            text(name).size(13),
+            text(i18n::t(lang, role_key))
+                .size(11)
+                .color(color(tokens.text_muted)),
+            iced::widget::Space::new().width(Length::Fill),
+            text(flags.join(" · "))
+                .size(11)
+                .color(color(tokens.text_muted)),
+        ]
+        .spacing(size::S1)
+        .align_y(Alignment::Center)
+        .width(Length::Fill),
+    )
+    .padding([size::S1, size::S2])
+    .width(Length::Fill)
+    .style(move |_| {
+        if speaking {
+            style::inset(tokens)
+        } else {
+            container::Style::default()
+        }
+    })
+    .into()
+}
+
+/// The Chat face: the transcript (scrolling) over a composer row. Empty until the
+/// first line; the placeholder says so rather than showing a blank panel.
+fn chat_body<'a>(tokens: Tokens, lang: Lang, app: &'a App) -> Element<'a, Message> {
+    let mut transcript = column![].spacing(size::S2).width(Length::Fill);
+    if app.chat.is_empty() {
+        transcript = transcript.push(
+            text(i18n::t(lang, K::RoomChatEmpty))
+                .size(12)
+                .color(color(tokens.text_muted)),
+        );
+    }
+    for line in &app.chat {
+        transcript = transcript.push(chat_line_row(tokens, line));
+    }
+    let list = scrollable(transcript).height(Length::Fill);
+
+    let composer = row![
+        text_input(i18n::t(lang, K::RoomChatPlaceholder), &app.chat_input)
+            .on_input(Message::ChatInput)
+            .on_submit(Message::ChatSubmit)
+            .padding([size::S1, size::S2])
+            .id(chat_input_id())
+            .width(Length::Fill),
+        button(text(i18n::t(lang, K::RoomChatSend)).size(12))
+            .padding([size::S1, size::S3])
+            .on_press(Message::ChatSubmit)
+            .style(move |_, status| style::outlined(tokens, status)),
+    ]
+    .spacing(size::S1)
+    .align_y(Alignment::Center)
+    .width(Length::Fill);
+
+    column![list, composer]
+        .spacing(size::S2)
+        .height(Length::Fill)
+        .width(Length::Fill)
+        .into()
+}
+
+/// One chat line: the sender's name (small, muted) over the message body. The
+/// body is drawn as text and never as markup — remote input is not a document.
+fn chat_line_row<'a>(tokens: Tokens, line: &'a zoom_proto::ws::ChatLine) -> Element<'a, Message> {
+    column![
+        text(one_line(&line.sender_name))
+            .size(11)
+            .color(color(tokens.text_muted)),
+        text(&line.text).size(13),
+    ]
+    .spacing(size::S1)
+    .width(Length::Fill)
+    .into()
 }
 
 /// The action a share-status sentence offers, from this client's own share
@@ -1483,6 +1794,25 @@ pub(crate) fn dock_control_id(name: &str) -> iced::widget::Id {
 /// The `widget::Id` of the dock's share status line.
 pub(crate) fn dock_status_id() -> iced::widget::Id {
     iced::widget::Id::from("meeting-dock-status")
+}
+
+/// The `widget::Id` of the in-meeting side drawer, so a test can measure the
+/// panel and prove it sits inside the window beside the stage rather than over
+/// it.
+pub(crate) fn panel_id() -> iced::widget::Id {
+    iced::widget::Id::from("meeting-panel")
+}
+
+/// The `widget::Id` of one drawer tab (`people`, `chat`), so a test can press a
+/// tab by its own rectangle.
+pub(crate) fn panel_tab_id(name: &str) -> iced::widget::Id {
+    iced::widget::Id::from(format!("meeting-panel-tab-{name}"))
+}
+
+/// The `widget::Id` of the chat composer's text input, so a test can type into
+/// it and prove the text reaches the model.
+pub(crate) fn chat_input_id() -> iced::widget::Id {
+    iced::widget::Id::from("meeting-chat-input")
 }
 
 /// The `widget::Id` of the always-open share picker panel.
@@ -1770,6 +2100,64 @@ mod tests {
             render: Default::default(),
         });
         app
+    }
+
+    fn speaking_entry(
+        id: &str,
+        name: &str,
+        speaking: bool,
+        mic_muted: bool,
+    ) -> zoom_proto::ws::RosterEntry {
+        zoom_proto::ws::RosterEntry {
+            participant_id: id.into(),
+            name: name.into(),
+            role: "guest".into(),
+            mic_muted,
+            camera_off: false,
+            host_muted: false,
+            hand_raised: false,
+            speaking,
+        }
+    }
+
+    #[test]
+    fn the_active_speaker_ring_is_the_open_mic_speakers_plus_this_client() {
+        // The ring follows a roster entry's speaking flag only while its mic is
+        // up, and the local meter rings this client's own name past the onset -
+        // the same optimistic rule the media thread reports with. A stale
+        // speaking flag on a muted mic must not ring, or a silenced participant
+        // would look like the active speaker.
+        let mut app = app_with_live_stage();
+        if let Some(meeting) = app.meeting.as_mut() {
+            meeting.name = "Me".into();
+        }
+        app.roster = vec![
+            speaking_entry("ann", "Ann", true, false),
+            speaking_entry("bob", "Bob", true, true),
+            speaking_entry("cy", "Cy", false, false),
+        ];
+        app.mic_level = 0.0;
+        let names = {
+            let meeting = app.meeting.as_ref().expect("the live Stage is the fixture");
+            speaking_names(&app, meeting)
+        };
+        assert!(names.contains("Ann"), "an open-mic speaker was not rung");
+        assert!(
+            !names.contains("Bob"),
+            "a muted speaker was rung: {names:?}"
+        );
+        assert!(!names.contains("Cy"), "a silent entry was rung: {names:?}");
+        assert!(!names.contains("Me"), "silence rang this client: {names:?}");
+
+        app.mic_level = crate::media::SPEAKING_ONSET;
+        let names = {
+            let meeting = app.meeting.as_ref().expect("the live Stage is the fixture");
+            speaking_names(&app, meeting)
+        };
+        assert!(
+            names.contains("Me"),
+            "the local meter did not ring this client"
+        );
     }
 
     fn stage_fit(app: &App) -> Fit {

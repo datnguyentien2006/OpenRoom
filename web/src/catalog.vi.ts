@@ -150,6 +150,13 @@ export const vi: Record<string, string> = {
   "room.muted": "micrô đang tắt",
   "room.camOffFlag": "camera đang tắt",
   "room.handRaised": "đã giơ tay",
+  "room.speaking": "đang nói",
+  "room.presenting": "đang chia sẻ",
+  "room.lowerHand": "Hạ tay",
+  "room.chatPlaceholder": "Tin nhắn…",
+  "room.send": "Gửi",
+  "room.chatEmpty": "Chưa có tin nhắn",
+  "room.chatUnread": "Trò chuyện, {n} chưa đọc",
 
   "room.shareScreenStart": "Chia sẻ màn hình",
   "room.shareScreenStop": "Dừng chia sẻ",

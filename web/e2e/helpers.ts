@@ -87,6 +87,7 @@ export type TierInfo = { tier: ScreenTierName; scale: number; running: boolean }
 export type Zr = {
   tiles: () => Tile[];
   roster: () => RosterEntry[];
+  speaking: (on: boolean) => void;
   share: () => { presenterId: string | null; sharePolicy: "all" | "host_only"; sharing: boolean };
   capture: () => { error: string | null; video: boolean; audio: boolean };
   screenSend: () => ScreenSend | null;

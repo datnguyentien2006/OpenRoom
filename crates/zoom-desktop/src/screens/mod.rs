@@ -33,6 +33,18 @@ pub enum Screen {
     Meeting,
 }
 
+/// Which face of the in-meeting side drawer is showing. One panel at a time, so
+/// the app carries an `Option<PanelTab>` rather than two independent flags that
+/// could both be set. The tabs are the meeting's two collab surfaces: the
+/// participants list and the chat transcript.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PanelTab {
+    /// The participants list (the room's roster).
+    People,
+    /// The chat transcript and its composer.
+    Chat,
+}
+
 /// What the share screen shows. Built once when a room is created or a share is
 /// opened; the QR is encoded once because encoding it is the expensive part.
 pub struct Share {

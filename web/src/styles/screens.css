@@ -405,6 +405,24 @@
   background: rgba(0, 0, 0, 0.75);
 }
 
+/* A raised hand is a badge on the tile's other shoulder, over the camera. */
+#tiles > .tile .tile-hand {
+  position: absolute;
+  left: 14px;
+  top: 14px;
+  display: flex;
+  color: #f4f4f5;
+}
+
+#tiles > .tile .tile-hand svg {
+  width: 22px;
+  height: 22px;
+  padding: 3px;
+  border: 1px solid rgba(255, 255, 255, 0.15);
+  border-radius: 4px;
+  background: rgba(0, 0, 0, 0.75);
+}
+
 /* Speaker view: the highlighted tile owns the stage, the rest form a strip. */
 #tiles[data-layout="speaker"] {
   grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
@@ -573,6 +591,104 @@
   font-size: 0.82rem;
 }
 
+/* The people panel's tabs: Participants and Chat, the mockups' two drawers in
+   one aside. */
+.panel-tabs {
+  display: flex;
+  flex: 1 1 auto;
+  gap: var(--sp-1);
+  min-width: 0;
+}
+
+.panel-tab {
+  padding: 6px var(--sp-3);
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--text-muted);
+  font: inherit;
+  font-weight: 650;
+  cursor: pointer;
+}
+
+.panel-tab[aria-selected="true"] {
+  background: var(--surface-2);
+  color: var(--text);
+}
+
+.panel-tab:hover:not([aria-selected="true"]) {
+  color: var(--text);
+}
+
+/* Chat: the transcript scrolls, the composer holds the bottom of the panel. */
+.chat-body {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: var(--sp-2);
+  min-height: 0;
+}
+
+.chat-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+}
+
+.chat-empty {
+  color: var(--text-muted);
+  font-size: 0.85rem;
+}
+
+.chat-line {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--surface-2);
+  overflow-wrap: anywhere;
+}
+
+.chat-line.mine {
+  background: var(--accent-soft);
+}
+
+.chat-sender {
+  font-size: 0.72rem;
+  font-weight: 700;
+  color: var(--text-muted);
+}
+
+.chat-text {
+  font-size: 0.88rem;
+  color: var(--text);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.chat-composer {
+  display: flex;
+  gap: var(--sp-2);
+  align-items: center;
+}
+
+.chat-composer input {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.chat-composer .btn {
+  min-height: 38px;
+  padding: 0 var(--sp-3);
+}
+
 .stage-empty {
   display: grid;
   place-content: center;
@@ -657,6 +773,7 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  position: relative;
   width: 44px;
   height: 44px;
   min-width: 44px;
@@ -666,6 +783,35 @@
   background: #18181b;
   color: #ffffff;
   cursor: pointer;
+}
+
+/* A raised hand is a live "on" state, like a share: an accent tint, not mute
+   red. The toggle is the only control whose pressed state is user-owned rather
+   than a room flag. */
+.controlbar .ctl.on {
+  color: #7dd3fc;
+  border-color: #7dd3fc;
+}
+
+/* The unread count sits on the Chat circle's shoulder. The dock is dark in
+   both themes and the palette keeps red for destruction, so the count is the
+   dock's own accent — a filled white pill with black ink, the same fill the
+   leave button uses — rather than a themed `--danger` that would be light red
+   on the dark dock. */
+.controlbar .ctl .chat-badge {
+  position: absolute;
+  top: 1px;
+  right: 1px;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: #ffffff;
+  color: #000000;
+  font-size: 0.68rem;
+  font-weight: 700;
+  line-height: 18px;
+  text-align: center;
 }
 
 .controlbar .ctl:hover:not(:disabled) {

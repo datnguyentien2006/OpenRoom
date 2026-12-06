@@ -318,7 +318,12 @@
 
       <aside id="panel-people" class="panel" hidden aria-labelledby="panel-people-title">
         <div class="panel-head">
-          <span id="panel-people-title" data-i18n="room.people"></span>
+          <div class="panel-tabs" id="panel-people-title" role="tablist" data-i18n-aria-label="room.people">
+            <button type="button" id="tab-people" class="panel-tab" role="tab" aria-selected="true"
+                    aria-controls="panel-people-body" data-i18n="room.people"></button>
+            <button type="button" id="tab-chat" class="panel-tab" role="tab" aria-selected="false"
+                    aria-controls="panel-chat-body" data-i18n="room.chat"></button>
+          </div>
           <button type="button" class="icon-btn" id="b-lock" hidden>
             <span data-icon="lock"></span>
           </button>
@@ -327,8 +332,17 @@
           </button>
         </div>
         <div id="panel-share" class="panel-share" hidden></div>
-        <div class="panel-body">
+        <div class="panel-body" id="panel-people-body" role="tabpanel" aria-labelledby="tab-people">
           <ul id="roster" class="plain-list"></ul>
+        </div>
+        <div class="panel-body chat-body" id="panel-chat-body" role="tabpanel" aria-labelledby="tab-chat" hidden>
+          <ul id="chat-list" class="chat-list" aria-live="polite"></ul>
+          <form id="chat-form" class="chat-composer">
+            <input id="chat-input" type="text" autocomplete="off"
+                   data-i18n-placeholder="room.chatPlaceholder"
+                   data-i18n-aria-label="room.chatPlaceholder">
+            <button type="submit" id="b-chat-send" class="btn btn-secondary" data-i18n="room.send"></button>
+          </form>
         </div>
       </aside>
     </div>
@@ -356,6 +370,15 @@
           <span data-icon="share"></span>
         </button>
         <span class="divider" aria-hidden="true"></span>
+        <button type="button" id="b-hand" class="ctl" aria-pressed="false"
+                data-i18n-aria-label="room.raiseHand" data-i18n-title="room.raiseHand">
+          <span data-icon="hand"></span>
+        </button>
+        <button type="button" id="b-chat" class="ctl" aria-pressed="false"
+                data-i18n-aria-label="room.chat" data-i18n-title="room.chat">
+          <span data-icon="chat"></span>
+          <span id="chat-badge" class="chat-badge" hidden></span>
+        </button>
         <button type="button" id="b-people" class="ctl" aria-pressed="false"
                 data-i18n-aria-label="room.people" data-i18n-title="room.people">
           <span data-icon="people"></span>

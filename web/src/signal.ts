@@ -21,6 +21,26 @@ export type RosterEntry = {
   camera_off: boolean;
   /** The mic is down because a host forced it, not because they chose it. */
   host_muted: boolean;
+  /**
+   * The participant has raised their hand. Additive on the wire: a frame from a
+   * server that predates the field omits it, so it reads as hand down.
+   */
+  hand_raised?: boolean;
+  /**
+   * The participant's microphone is producing speech right now, as their own
+   * client reported it. Additive, same as `hand_raised`.
+   */
+  speaking?: boolean;
+};
+
+/** One chat message: the server's id and timestamp, the author, and the body. */
+export type ChatLine = {
+  msg_id: string;
+  sender_id: string;
+  sender_name: string;
+  /** Milliseconds since the Unix epoch, from the server clock. */
+  sent_at_ms: number;
+  text: string;
 };
 
 export type MuteMode = "strict" | "allow";
@@ -54,6 +74,10 @@ export type ServerMsg =
   | { type: "room_ended" }
   | { type: "presenter_changed"; presenter_id: string | null }
   | { type: "share_policy_changed"; policy: SharePolicy }
+  | { type: "hand_raised"; participant_id: string; raised: boolean }
+  | { type: "speaking"; participant_id: string; speaking: boolean }
+  | { type: "chat"; line: ChatLine }
+  | { type: "chat_history"; lines: ChatLine[] }
   | { type: "error"; code: string; message: string }
   | { type: "pong" };
 

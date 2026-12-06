@@ -438,6 +438,16 @@ select {
   height: 16px;
 }
 
+/* A speaking participant gets a filled dot beside their flags, in the ink the
+   monochrome palette uses for "on". */
+.plain-list .speaking-dot {
+  width: 9px;
+  height: 9px;
+  align-self: center;
+  border-radius: 50%;
+  background: var(--text);
+}
+
 /* -- dialogs ---------------------------------------------------------------- */
 
 dialog.overlay {
