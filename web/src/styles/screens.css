@@ -362,6 +362,10 @@
   background: var(--tile-bg);
 }
 
+/* A camera-off peer keeps its layout and its name plate, but the last
+   decoded frame must not keep rendering as if it were live. */
+#tiles > .tile.cam-off video { visibility: hidden; }
+
 /* The speaker's frame goes white, which is the only "highlight" a monochrome
    palette has. */
 #tiles > .tile.speaking {

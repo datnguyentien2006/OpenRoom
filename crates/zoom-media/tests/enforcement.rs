@@ -14,7 +14,9 @@ use std::net::UdpSocket;
 use std::time::{Duration, Instant};
 
 use str0m::format::Codec;
-use str0m::media::{Direction, MediaKind, Mid, Rid, Simulcast, SimulcastLayer};
+use str0m::media::{
+    Direction, KeyframeRequestKind, MediaKind, Mid, Rid, Simulcast, SimulcastLayer,
+};
 use str0m::net::{Protocol, Receive};
 use str0m::{Candidate, Event, Input, Output, Rtc};
 use zoom_media::{Config, MediaHandle, Role};
@@ -402,6 +404,29 @@ fn wait_connected(peers: &mut [Peer], timeout: Duration) {
     for p in peers.iter() {
         assert!(p.connected, "peer {} never connected", p.label);
     }
+}
+
+/// Pump every peer while `sender` writes one camera delta frame on every rid plus
+/// one audio unit per pass, for `dur`. Never a keyframe, so the subscriber's
+/// camera route stays `waiting_kf` — the state the retry storm fires in. Returns
+/// how many video frames the publisher actually wrote, so a test can prove the
+/// camera stream was live instead of asserting a vacuous zero.
+fn pump_camera(peers: &mut [Peer], sender: usize, dur: Duration, started: Instant) -> u64 {
+    let until = Instant::now() + dur;
+    let mut seq = 0u64;
+    let mut video = 0u64;
+    while Instant::now() < until {
+        for p in peers.iter_mut() {
+            let _ = p.pump();
+        }
+        if peers[sender].write_video(seq, false, started) {
+            video += 1;
+        }
+        peers[sender].write_audio(seq, started);
+        seq += 1;
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    video
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1083,5 +1108,202 @@ async fn an_audio_flood_does_not_starve_another_publishers_video() {
     assert!(
         peers[1].written > 0,
         "the flooder never wrote anything, so nothing was exercised"
+    );
+}
+
+/// A publisher whose camera the room reports off keeps its transport alive and
+/// its camera stream producing deltas, so its rid looks live and the
+/// subscriber's route still waits for a keyframe. That is exactly the state
+/// `retry_keyframes` fires in; the off-camera gate must stop it, or the SFU PLIs
+/// a publisher that produces no keyframe to answer with, every 300 ms.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_video_disabled_publisher_is_never_asked_for_a_camera_keyframe() {
+    str0m::crypto::from_feature_flags().install_process_default();
+    let started = Instant::now();
+    let (handle, _port) = spawn_sfu();
+
+    // The room reports the camera off before the subscriber exists, as the WS
+    // join sync does.
+    handle.set_video_disabled("p1", true);
+
+    let mut peers = vec![
+        Peer::connect_with(&handle, "p1", Role::Pub, vec![], true, 1).await,
+        Peer::connect(&handle, "s1", Role::Sub, vec!["p1".into()]).await,
+    ];
+    wait_connected(&mut peers, Duration::from_secs(10));
+
+    // Two windows, each several 300 ms camera retry cadences long.
+    let first = pump_camera(&mut peers, 0, Duration::from_millis(1500), started);
+    let after_warmup = handle.stats().keyframe_requests;
+    let second = pump_camera(&mut peers, 0, Duration::from_millis(1500), started);
+
+    let stats = handle.stats();
+    assert!(
+        first > 0 && second > 0,
+        "the publisher never sent camera video, so the gate was not exercised"
+    );
+    assert_eq!(
+        stats.keyframe_requests, after_warmup,
+        "the SFU kept asking a camera-off publisher for keyframes \
+         ({after_warmup} -> {})",
+        stats.keyframe_requests
+    );
+    assert_eq!(
+        stats.keyframe_requests, 0,
+        "a camera-off publisher was asked for a keyframe at all"
+    );
+    assert!(
+        stats.per_pub.iter().all(|p| p.pli_sent == 0),
+        "a camera-off publisher had PLIs queued for it"
+    );
+}
+
+/// The other half of the gate, and the proof the test above is not vacuous:
+/// clearing `camera_off` lets the still-waiting route demand its keyframe again,
+/// and the PLI reaches the publisher, with no renegotiation and no new
+/// subscription.
+#[tokio::test(flavor = "multi_thread")]
+async fn releasing_the_video_gate_lets_a_camera_keyframe_request_through() {
+    str0m::crypto::from_feature_flags().install_process_default();
+    let started = Instant::now();
+    let (handle, _port) = spawn_sfu();
+    handle.set_video_disabled("p1", true);
+
+    let mut peers = vec![
+        Peer::connect_with(&handle, "p1", Role::Pub, vec![], true, 1).await,
+        Peer::connect(&handle, "s1", Role::Sub, vec!["p1".into()]).await,
+    ];
+    wait_connected(&mut peers, Duration::from_secs(10));
+
+    let gated = pump_camera(&mut peers, 0, Duration::from_millis(1000), started);
+    assert!(
+        gated > 0,
+        "the publisher never sent camera video, so the proof is not about the gate"
+    );
+    assert_eq!(
+        handle.stats().keyframe_requests,
+        0,
+        "the gate leaked a keyframe request before the release"
+    );
+
+    // The publisher turns the camera back on and the WS layer clears the gate.
+    handle.set_video_disabled("p1", false);
+    pump_camera(&mut peers, 0, Duration::from_millis(900), started);
+
+    assert!(
+        handle.stats().keyframe_requests > 0,
+        "the release did not resume keyframe requests"
+    );
+}
+
+/// The gate is not only reached by the retry arm: a subscriber's own camera PLI
+/// goes through the same `pli`. A camera the room reports off must swallow that
+/// request too, and clearing the gate must let the next one through — the camera
+/// sibling of `a_subscriber_pli_on_the_screen_mid_is_relayed`, which pins the
+/// gate itself rather than the retry guard that suppresses the job earlier.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_camera_pli_is_gated_while_the_room_reports_the_camera_off() {
+    str0m::crypto::from_feature_flags().install_process_default();
+    let started = Instant::now();
+    let (handle, _port) = spawn_sfu();
+
+    let mut peers = vec![
+        Peer::connect_with(&handle, "p1", Role::Pub, vec![], true, 1).await,
+        Peer::connect(&handle, "s1", Role::Sub, vec!["p1".into()]).await,
+    ];
+    wait_connected(&mut peers, Duration::from_secs(10));
+
+    // Warm up until a keyframe reaches the subscriber, so the route leaves
+    // `waiting_kf` and the 300 ms retry arm goes quiet. From here on a relayed
+    // camera PLI can only be the subscriber's own request.
+    let until = Instant::now() + Duration::from_millis(900);
+    let mut seq = 0u64;
+    while Instant::now() < until {
+        for p in peers.iter_mut() {
+            let _ = p.pump();
+        }
+        peers[0].write_video(seq, seq.is_multiple_of(10), started);
+        peers[0].write_audio(seq, started);
+        seq += 1;
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(
+        peers[1].video_frames_in > 0,
+        "the camera never flowed, so the route never left its keyframe wait"
+    );
+    // Past a 500 ms stats refresh, with no keyframe written, so the baseline
+    // sees the settled counters and the retry arm stays quiet.
+    let until = Instant::now() + Duration::from_millis(600);
+    while Instant::now() < until {
+        for p in peers.iter_mut() {
+            let _ = p.pump();
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+
+    let camera_mid = peers[1].video_mids[0];
+    let pli = |peers: &mut [Peer]| {
+        let mut w = peers[1]
+            .rtc
+            .writer(camera_mid)
+            .expect("the subscriber has a writer on its camera mid");
+        w.request_keyframe(None, KeyframeRequestKind::Pli)
+            .expect("the PLI was sent");
+    };
+
+    // The room reports the camera off. The subscriber's PLI reaches the SFU and
+    // is dropped at the one gate every camera PLI passes through.
+    handle.set_video_disabled("p1", true);
+    let before = handle.stats();
+    let before_relayed = before.keyframe_relayed;
+    let before_requests = before.keyframe_requests;
+    let before_pli: u64 = before.per_pub.iter().map(|p| p.pli_sent).sum();
+    pli(&mut peers);
+    let until = Instant::now() + Duration::from_millis(700);
+    while Instant::now() < until {
+        for p in peers.iter_mut() {
+            let _ = p.pump();
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let gated = handle.stats();
+    assert_eq!(
+        gated.keyframe_requests, before_requests,
+        "the gate let a camera-off publisher be asked for a keyframe"
+    );
+    assert_eq!(
+        gated.keyframe_relayed, before_relayed,
+        "the gate relayed a camera-off publisher's PLI"
+    );
+    assert_eq!(
+        gated.per_pub.iter().map(|p| p.pli_sent).sum::<u64>(),
+        before_pli,
+        "the gate queued a PLI for a camera-off publisher"
+    );
+
+    // The publisher turns the camera back on. The same PLI now relays and the
+    // camera counters move for the first time; the route is not waiting, so the
+    // retry arm stays quiet and this relay is the subscriber's request.
+    handle.set_video_disabled("p1", false);
+    pli(&mut peers);
+    let until = Instant::now() + Duration::from_millis(700);
+    while Instant::now() < until {
+        for p in peers.iter_mut() {
+            let _ = p.pump();
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let released = handle.stats();
+    assert!(
+        released.keyframe_relayed > before_relayed,
+        "the release did not relay the subscriber's camera PLI \
+         (relayed {before_relayed} -> {})",
+        released.keyframe_relayed
+    );
+    assert!(
+        released.keyframe_requests > before_requests,
+        "the release did not ask the publisher for a camera keyframe \
+         (requests {before_requests} -> {})",
+        released.keyframe_requests
     );
 }

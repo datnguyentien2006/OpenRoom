@@ -432,3 +432,75 @@ fn a_host_alone_in_its_own_room_enters_without_a_failure() {
     );
     assert!(saw_two, "the host never saw the two-member roster");
 }
+
+/// The desktop client is the only authority on its own camera, and the room's
+/// roster is where a remote viewer reads `camera_off`. A host with no camera to
+/// open reports the camera off at join, and the room's own snapshot must come
+/// back carrying it: without that report the roster keeps `camera_off` false, a
+/// remote tile keeps drawing its last decoded frame, and the SFU keeps PLI-ing a
+/// camera that produces nothing. This is the desktop half of FIX-L1.
+#[test]
+fn a_camera_less_host_reports_its_camera_off_to_the_room() {
+    let server = Server::start();
+
+    let host = Handle::spawn(&server.base).expect("the host's worker starts");
+    let mut host_net = host.take_events().expect("the host owns its stream");
+    host.send(Command::Create(CreateRoom {
+        room_id: "M1-E2E-camoff".to_string(),
+        display_name: "Host".to_string(),
+        passcode: String::new(),
+        mute_mode: None,
+    }));
+    let issued = match answer(&mut host_net, "the created room") {
+        Event::Created(Ok(issued)) => issued,
+        Event::Created(Err(error)) => panic!("POST /api/rooms failed: {error}"),
+        other => panic!("the worker answered the wrong call: {other:?}"),
+    };
+
+    // `cam: false` with the default device selection: a bench with no camera
+    // opens none, so the client reports the camera off.
+    let media = crate::media::Handle::start(
+        crate::media::Start {
+            base: server.base.clone(),
+            room: issued.room_id.clone(),
+            me: issued.participant_id.clone(),
+            token: zoom_client_core::secret::Secret::new(issued.token.clone()),
+            cam: false,
+            initial_mic_muted: false,
+            mic_device: zoom_client_media::device_select::DeviceSelection::Default,
+            speaker_device: zoom_client_media::device_select::DeviceSelection::Default,
+            camera_device: zoom_client_media::device_select::DeviceSelection::Default,
+        },
+        0,
+    );
+    let mut events = media.take_events().expect("the host owns the media stream");
+
+    // Wait for a snapshot that carries this client's own camera state. An early
+    // snapshot (taken before the report landed) may still say the camera is on;
+    // the loop keeps polling, so what proves the report is that a later one says
+    // off. Reverting the join report leaves it false and this hangs.
+    let deadline = Instant::now() + PATIENCE;
+    let mut saw_off = false;
+    while Instant::now() < deadline && !saw_off {
+        match events.try_recv() {
+            Ok(crate::media::Event::Failed(message)) => {
+                panic!("the media thread failed before it reported the camera: {message}")
+            }
+            Ok(crate::media::Event::Room(state)) => {
+                if state
+                    .roster
+                    .iter()
+                    .any(|entry| entry.participant_id == state.me && entry.camera_off)
+                {
+                    saw_off = true;
+                }
+            }
+            Ok(_) => {}
+            Err(_) => std::thread::sleep(Duration::from_millis(20)),
+        }
+    }
+    assert!(
+        saw_off,
+        "the room never recorded the host's camera as off: the client did not report it"
+    );
+}

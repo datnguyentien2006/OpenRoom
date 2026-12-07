@@ -36,6 +36,11 @@ export function setTileLabel(wrap: HTMLElement, label: string): void {
 }
 
 export function setTileFlags(wrap: HTMLElement, flags: TileFlags): void {
+  // Camera-off belongs to the wrapper, not to the icon box: the <video> is a
+  // sibling of .tile-flags, so a tile that never grew a flags box would keep
+  // its last decoded frame on screen as if it were live. The class is what
+  // hides that frame (screens.css); the icon below only says why.
+  wrap.classList.toggle("cam-off", flags.camOff);
   const box = wrap.querySelector<HTMLElement>(".tile-flags");
   if (!box) return;
   box.replaceChildren();

@@ -67,7 +67,7 @@ use zoom_proto::ws::{ChatLine, RosterEntry};
 use crate::camera::{Camera, SHUTDOWN_BOUND};
 use crate::screen::{Floor, OpenSource, PreviewSlot, ScreenOffer, ScreenRuntime, ShareNotice};
 use crate::video::{
-    CameraPreviewSlot, VIDEO_FPS, VIDEO_QUEUE_CAP, VideoSend, VideoSetup, clear_camera_preview,
+    CameraPreviewSlot, VIDEO_FPS, VIDEO_QUEUE_CAP, VideoSend, VideoSetup, retire_camera_preview,
 };
 
 /// The mixer's rate and width on a machine with no device: what every Opus
@@ -152,6 +152,85 @@ fn read_camera_control(path: &std::path::Path) -> Option<bool> {
         "off" => Some(false),
         "on" => Some(true),
         _ => None,
+    }
+}
+
+/// The one thing a camera report needs from the room socket.
+///
+/// A trait rather than the seat's `Outbox` so the state machine below is
+/// testable without a connection: the outbox is built inside the seat, which
+/// owns a real socket, and the unit test records the reports instead.
+trait CameraReports {
+    fn set_camera_off(&self, off: bool);
+}
+
+impl CameraReports for zoom_client_media::seat::Outbox {
+    fn set_camera_off(&self, off: bool) {
+        zoom_client_media::seat::Outbox::set_camera_off(self, off);
+    }
+}
+
+/// Apply the camera control the dock's button performs: ask the supervisor,
+/// tell the room, and drop the self-view on a release.
+///
+/// Every entry point that toggles the camera goes through here — the dock's
+/// [`Command::SetCamEnabled`] and the `ZR_CAMERA_CONTROL` measurement driver —
+/// so the state machine, the device release **and** the reported state are the
+/// product's. A path that only called `set_enabled` would leave the room's
+/// `camera_off` stale: a remote viewer would keep the last frame, and the SFU
+/// would keep asking a camera-off publisher for keyframes.
+///
+/// A build with no camera (or a meeting that chose `Source::None`) has nothing
+/// to turn on, so the report is `off` whatever `on` asks; the dock's own
+/// controls never reach here without a camera, but the measurement driver can.
+///
+/// `reported` is the value last sent, so the supervisor's own transitions
+/// ([`report_camera_state`]) do not repeat this one.
+fn apply_camera_control(
+    camera: Option<&Camera>,
+    on: bool,
+    outbox: &impl CameraReports,
+    preview: &SelfView,
+    reported: &mut Option<bool>,
+) {
+    if let Some(c) = camera {
+        c.set_enabled(on);
+    }
+    // No device means no picture: the report is then `off` whatever `on` asks,
+    // so the measurement driver cannot tell the room about a camera this build
+    // does not have. With a device it follows `on` and converges with the
+    // supervisor's own transition ([`report_camera_state`]).
+    let off = camera.is_none() || !on;
+    outbox.set_camera_off(off);
+    *reported = Some(off);
+    if !on {
+        retire_camera_preview(&preview.slot, &preview.epoch);
+    }
+}
+
+/// Report the state the camera supervisor reached, when the room has not
+/// heard it.
+///
+/// The dock's control is not the only way the camera changes: the device can
+/// be lost (unplugged, or claimed by another application) or come back on its
+/// own retry. Without this the room keeps drawing the last decoded frame and
+/// the SFU keeps asking a camera that produces nothing for keyframes — the
+/// FIX-L1 symptom through a second trigger. `Opening` is deliberately silent:
+/// it is a device coming up, not a statement about what the room should draw,
+/// and reporting it would flap `camera_off` on every retry.
+fn report_camera_state(
+    outbox: &impl CameraReports,
+    reported: &mut Option<bool>,
+    state: CameraState,
+) {
+    let off = match state {
+        CameraState::Running => false,
+        CameraState::Off | CameraState::Lost | CameraState::Retrying | CameraState::Paused => true,
+        CameraState::Opening | CameraState::Stopped => return,
+    };
+    if *reported != Some(off) {
+        outbox.set_camera_off(off);
+        *reported = Some(off);
     }
 }
 
@@ -2233,12 +2312,15 @@ impl Handle {
         let (event_tx, event_rx) = iced::futures::channel::mpsc::unbounded::<Event>();
         let frames: Frames = Arc::new(Mutex::new(vec![None; slots]));
         let preview: PreviewSlot = Arc::new(Mutex::new(None));
-        let camera_preview: CameraPreviewSlot = Arc::new(Mutex::new(None));
+        let camera_preview = SelfView {
+            slot: Arc::new(Mutex::new(None)),
+            epoch: Arc::new(AtomicU64::new(0)),
+        };
         let mic_level: MicLevel = Arc::new(AtomicU32::new(0));
 
         let thread_frames = Arc::clone(&frames);
         let thread_preview = Arc::clone(&preview);
-        let thread_camera_preview = Arc::clone(&camera_preview);
+        let thread_camera_preview = camera_preview.clone();
         let thread_mic_level = Arc::clone(&mic_level);
         let stopped = Arc::new(AtomicBool::new(false));
         let thread_stopped = Arc::clone(&stopped);
@@ -2266,7 +2348,7 @@ impl Handle {
             events: Arc::new(Mutex::new(Some(event_rx))),
             frames,
             preview,
-            camera_preview,
+            camera_preview: camera_preview.slot,
             mic_level,
             stopped,
             #[cfg(test)]
@@ -2453,6 +2535,34 @@ fn purge_screen_slots(frames: &mut [Option<(u64, Arc<YuvFrame>)>], cameras: usiz
     }
 }
 
+/// Drop the camera slot of every publisher the roster says has its camera off,
+/// leaving the rest of the buffer (and this client's own slot) alone. Called on
+/// every new presence snapshot: the picture still in a peer's camera slot is the
+/// last decode before they switched, and a tile that keeps drawing it looks
+/// live when it is not. Camera slots are `0..publishers.len()`, the same layout
+/// the subscriber built.
+fn purge_camera_slots(
+    frames: &mut [Option<(u64, Arc<YuvFrame>)>],
+    publishers: &[String],
+    roster: &[RosterEntry],
+    me: &str,
+) {
+    for (slot, publisher) in publishers.iter().enumerate() {
+        // This client's own camera is reported through its own state, and its
+        // self-view is not a decoded peer frame: never purge it here.
+        if publisher == me {
+            continue;
+        }
+        let off = roster
+            .iter()
+            .find(|entry| &entry.participant_id == publisher)
+            .is_some_and(|entry| entry.camera_off);
+        if off && let Some(cell) = frames.get_mut(slot) {
+            *cell = None;
+        }
+    }
+}
+
 /// Build the receive half: connect the subscriber to `publishers` (in roster
 /// order), wrap it in the pipeline and lay its slots out — rank the slots, size
 /// the frame buffer to the slot layout, and tell the UI the layout.
@@ -2518,13 +2628,22 @@ fn install_receive(
     Ok(pipeline)
 }
 
+/// The self-view state the media loop threads through: the slot the UI reads
+/// and the stop epoch the encode thread stamps its frames with. Kept as one
+/// value so the loop's already-wide signatures stay one argument shorter.
+#[derive(Clone)]
+struct SelfView {
+    slot: CameraPreviewSlot,
+    epoch: Arc<AtomicU64>,
+}
+
 fn run(
     start: Start,
     commands: Receiver<Command>,
     events: UnboundedSender<Event>,
     frames: Frames,
     preview: PreviewSlot,
-    camera_preview: CameraPreviewSlot,
+    camera_preview: SelfView,
     mic_level: MicLevel,
 ) {
     let removed = match run_inner(
@@ -2559,7 +2678,7 @@ fn run_inner(
     events: &UnboundedSender<Event>,
     frames: &Frames,
     preview: &PreviewSlot,
-    camera_preview: &CameraPreviewSlot,
+    camera_preview: &SelfView,
     mic_level: MicLevel,
 ) -> Result<bool, String> {
     // The token has exactly one owner: it moves into the signaller, which is the
@@ -2698,6 +2817,21 @@ fn run_inner(
         );
     }
 
+    // The room learns this client's camera state once, at the start: a meeting
+    // joined with the camera already off sends no `SetCamEnabled`, so without
+    // this the roster would keep `camera_off` false and remote viewers would
+    // keep their last frame. A camera that never opened (no source configured)
+    // is reported off for the same reason.
+    //
+    // The join report also carries a microphone flag, so seed the lobby's
+    // answer — but only if the room has not stated ours yet: `Joined` is the
+    // room's word and can carry a host mute, which a stale answer would spend.
+    mic_signals.seed_local_mic_muted(initial_mic_muted);
+    let camera_off_at_join = camera.as_ref().is_none_or(|c| !c.is_enabled());
+    outbox.set_camera_off(camera_off_at_join);
+    // What the room was told, so a supervisor transition only reports a change.
+    let mut camera_reported_off = Some(camera_off_at_join);
+
     // A measurement run can also publish, through the same SFU and the same
     // audio path the product will use. The publisher's offer needs its own
     // signaller — the subscriber's consumes the token — so the token is copied
@@ -2722,7 +2856,8 @@ fn run_inner(
                 honour_pli: pli_enabled(),
                 governed: governor_enabled(),
                 tx,
-                camera_preview: Arc::clone(camera_preview),
+                camera_preview: Arc::clone(&camera_preview.slot),
+                preview_epoch: Arc::clone(&camera_preview.epoch),
             }) {
                 Ok(v) => {
                     tracing::info!(fps = VIDEO_FPS, "video send thread started");
@@ -2887,14 +3022,17 @@ fn run_inner(
             Ok(Command::SetHand(raised)) => outbox.set_hand(raised),
             Ok(Command::SendChat(text)) => outbox.send_chat(text),
             Ok(Command::SetCamEnabled(on)) => {
-                if let Some(c) = &camera {
-                    c.set_enabled(on);
-                }
-                // A release drops the self-view at once: the picture must not
-                // outlive the press, before the supervisor's state lands.
-                if !on {
-                    clear_camera_preview(camera_preview);
-                }
+                // Tell the room too: the publisher is the only authority on its
+                // own camera, and the roster's `camera_off` is what stops a
+                // remote viewer drawing the last frame and what gates the SFU's
+                // keyframe requests.
+                apply_camera_control(
+                    camera.as_ref(),
+                    on,
+                    &outbox,
+                    camera_preview,
+                    &mut camera_reported_off,
+                );
             }
             Ok(Command::SetScreen { on, target }) => {
                 if let Some(p) = &publisher {
@@ -2976,7 +3114,7 @@ fn run_inner(
                     if c.switch(&sel) {
                         // The old device's last frame must not freeze on the tile
                         // while the new one opens.
-                        clear_camera_preview(camera_preview);
+                        retire_camera_preview(&camera_preview.slot, &camera_preview.epoch);
                     } else {
                         let _ = events.unbounded_send(Event::DeviceNotice {
                             kind: DeviceKind::Camera,
@@ -3060,10 +3198,14 @@ fn run_inner(
                 && Some(on) != camera_control_applied
             {
                 camera_control_applied = Some(on);
-                if let Some(c) = &camera {
-                    tracing::warn!(on, "camera toggled by ZR_CAMERA_CONTROL (measurement)");
-                    c.set_enabled(on);
-                }
+                tracing::warn!(on, "camera toggled by ZR_CAMERA_CONTROL (measurement)");
+                apply_camera_control(
+                    camera.as_ref(),
+                    on,
+                    &outbox,
+                    camera_preview,
+                    &mut camera_reported_off,
+                );
             }
         }
         if let Some(c) = &mut camera
@@ -3088,8 +3230,13 @@ fn run_inner(
             // self-view frame so a stopped camera shows the placeholder rather
             // than a frozen face.
             if !matches!(reply.state, CameraState::Running) {
-                clear_camera_preview(camera_preview);
+                retire_camera_preview(&camera_preview.slot, &camera_preview.epoch);
             }
+            // The device path is a report path too: a camera lost mid-meeting
+            // (or one that came back on its own retry) is a change the room
+            // must hear, or a remote viewer keeps the frozen frame the purge
+            // keys off the roster cannot clear.
+            report_camera_state(&outbox, &mut camera_reported_off, state);
             let _ = events.unbounded_send(Event::Camera(reply));
         }
 
@@ -3112,7 +3259,7 @@ fn run_inner(
         {
             tracing::warn!("the video send thread ended; no more video is sent");
             video_send = None;
-            clear_camera_preview(camera_preview);
+            retire_camera_preview(&camera_preview.slot, &camera_preview.epoch);
         }
 
         // The seat is the membership. If the server closed the room socket —
@@ -3415,6 +3562,13 @@ fn run_inner(
                 }
             }
             if let Some(snapshot) = snapshot {
+                // A peer whose camera just went off must stop showing its last
+                // decoded frame: the roster says so, and the picture in its
+                // camera slot predates the switch. Taken before the snapshot is
+                // moved into the room state below.
+                if let Ok(mut buffers) = frames.lock() {
+                    purge_camera_slots(&mut buffers, &publishers, &snapshot.roster, &me);
+                }
                 let state = RoomState {
                     me: me.clone(),
                     roster: snapshot.roster,
@@ -4048,6 +4202,124 @@ mod tests {
     // The deferred receive build waits for a roster change or its retry timer;
     // these pin the decision so a revert of either half fails a test.
 
+    /// Records the camera reports a state machine sends, standing in for the
+    /// room socket the real outbox writes to.
+    #[derive(Default)]
+    struct ReportLog(std::sync::Mutex<Vec<bool>>);
+
+    impl CameraReports for ReportLog {
+        fn set_camera_off(&self, off: bool) {
+            self.0.lock().expect("report log").push(off);
+        }
+    }
+
+    impl ReportLog {
+        fn reports(&self) -> Vec<bool> {
+            self.0.lock().expect("report log").clone()
+        }
+    }
+
+    fn a_self_view() -> SelfView {
+        SelfView {
+            slot: Arc::new(std::sync::Mutex::new(Some(crate::screen::PreviewFrame {
+                generation: 3,
+                frame: Arc::new(YuvFrame::black(64, 36)),
+            }))),
+            epoch: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    #[test]
+    fn a_camera_toggle_reports_the_flag_and_retires_the_self_view() {
+        // The dock's control and the measurement driver both reach the room
+        // through `apply_camera_control`; without its report a camera-off peer
+        // keeps its frozen tile and the SFU keeps asking it for keyframes.
+        let camera = Camera::start_selected(
+            crate::camera::Source::Synthetic,
+            false,
+            &DeviceSelection::Default,
+        )
+        .expect("a synthetic camera");
+        let log = ReportLog::default();
+        let view = a_self_view();
+        let mut reported = None;
+        apply_camera_control(Some(&camera), false, &log, &view, &mut reported);
+        assert_eq!(
+            log.reports(),
+            vec![true],
+            "a release was not reported to the room"
+        );
+        assert_eq!(reported, Some(true));
+        assert_eq!(
+            view.epoch.load(Ordering::Acquire),
+            1,
+            "the stop did not bump the self-view epoch"
+        );
+        assert!(
+            view.slot.lock().expect("the slot lock").is_none(),
+            "the pressed frame outlived the release"
+        );
+
+        apply_camera_control(Some(&camera), true, &log, &view, &mut reported);
+        assert_eq!(
+            log.reports(),
+            vec![true, false],
+            "the resume was not reported to the room"
+        );
+        assert_eq!(reported, Some(false));
+        assert_eq!(
+            view.epoch.load(Ordering::Acquire),
+            1,
+            "a resume must not retire the self-view"
+        );
+
+        // A build with no camera (the measurement driver's device-less case)
+        // has nothing to turn on: `on` must still report `off`, never a phantom
+        // camera the room would draw as video that cannot arrive.
+        let log = ReportLog::default();
+        apply_camera_control(None, true, &log, &view, &mut reported);
+        assert_eq!(
+            log.reports(),
+            vec![true],
+            "a device-less request reported a camera this client does not have"
+        );
+        assert_eq!(reported, Some(true));
+        assert_eq!(
+            view.epoch.load(Ordering::Acquire),
+            1,
+            "a device-less request retired the self-view"
+        );
+    }
+
+    #[test]
+    fn a_device_loss_and_recovery_reach_the_room_once_each() {
+        // The supervisor owns the device: an unplugged camera (Lost, Retrying,
+        // Paused) produces nothing, so the room must be told off, and only a
+        // change is news. `Opening` is a device coming up, not a statement
+        // about what the room should draw.
+        let log = ReportLog::default();
+        let mut reported = Some(false);
+        for state in [
+            CameraState::Opening,
+            CameraState::Running,
+            CameraState::Lost,
+            CameraState::Retrying,
+            CameraState::Lost,
+            CameraState::Opening,
+            CameraState::Running,
+            CameraState::Off,
+            CameraState::Stopped,
+        ] {
+            report_camera_state(&log, &mut reported, state);
+        }
+        assert_eq!(
+            log.reports(),
+            vec![true, false, true],
+            "a transition reported the wrong number of times"
+        );
+        assert_eq!(reported, Some(true));
+    }
+
     fn roster(ids: &[&str]) -> (Vec<String>, std::collections::BTreeMap<String, String>) {
         let pubs = ids.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         let names = ids
@@ -4133,7 +4405,7 @@ mod tests {
             generation: 1,
             frame: Arc::new(YuvFrame::black(320, 180)),
         })));
-        clear_camera_preview(&slot);
+        crate::video::clear_camera_preview(&slot);
         assert!(
             slot.lock().expect("the slot lock").is_none(),
             "clearing a stopped camera left its last frame behind"
@@ -4154,7 +4426,7 @@ mod tests {
             panic!("poison the slot");
         })
         .join();
-        clear_camera_preview(&slot);
+        crate::video::clear_camera_preview(&slot);
         let cleared = match slot.lock() {
             Ok(held) => held.is_none(),
             Err(poisoned) => poisoned.into_inner().is_none(),
@@ -4703,6 +4975,77 @@ mod tests {
         for (slot, cell) in frames.iter().enumerate().skip(2) {
             assert!(cell.is_none(), "slot {slot} must be cleared");
         }
+    }
+
+    #[test]
+    fn the_camera_purge_drops_only_a_peer_the_roster_reports_off() {
+        // The camera analogue of the screen purge: a peer that switched its
+        // camera off sends nothing more, but its last decoded frame is still in
+        // the slot, and a tile that keeps drawing it looks live. The roster's
+        // camera_off is the room's word and it clears the picture. This client's
+        // own slot is never purged (the self-view is not a decoded peer frame),
+        // a peer the roster does not mention is not treated as off, and the
+        // screen slots are left alone.
+        let peer = |id: &str, off: bool| RosterEntry {
+            participant_id: id.to_string(),
+            name: id.to_string(),
+            role: "guest".to_string(),
+            mic_muted: false,
+            camera_off: off,
+            host_muted: false,
+            hand_raised: false,
+            speaking: false,
+        };
+        let publishers = vec!["off".to_string(), "me".to_string()];
+        let mut frames: Vec<Option<(u64, Arc<YuvFrame>)>> = vec![
+            Some((1, Arc::new(YuvFrame::black(320, 180)))),
+            Some((2, Arc::new(YuvFrame::black(320, 180)))),
+            Some((3, Arc::new(YuvFrame::black(1280, 720)))),
+            Some((4, Arc::new(YuvFrame::black(1280, 720)))),
+        ];
+        purge_camera_slots(
+            &mut frames,
+            &publishers,
+            &[peer("off", true), peer("me", true)],
+            "me",
+        );
+        assert!(
+            frames[0].is_none(),
+            "a camera-off peer's last decoded frame must be dropped"
+        );
+        assert!(
+            frames[1].is_some(),
+            "this client's own camera slot must never be purged"
+        );
+        assert!(
+            frames[2].is_some() && frames[3].is_some(),
+            "screen slots must be left alone"
+        );
+
+        // The flag is the gate, not the peer: with the camera on the frame stays.
+        let mut frames: Vec<Option<(u64, Arc<YuvFrame>)>> = vec![
+            Some((1, Arc::new(YuvFrame::black(320, 180)))),
+            Some((2, Arc::new(YuvFrame::black(320, 180)))),
+        ];
+        purge_camera_slots(
+            &mut frames,
+            &publishers,
+            &[peer("off", false), peer("me", false)],
+            "me",
+        );
+        assert!(
+            frames[0].is_some(),
+            "a peer whose camera is on must keep its frame"
+        );
+
+        // A publisher the roster no longer names is not assumed off.
+        let mut frames: Vec<Option<(u64, Arc<YuvFrame>)>> =
+            vec![Some((1, Arc::new(YuvFrame::black(320, 180))))];
+        purge_camera_slots(&mut frames, &["gone".to_string()], &[], "me");
+        assert!(
+            frames[0].is_some(),
+            "an unrostered publisher must not be purged"
+        );
     }
 
     #[test]

@@ -137,6 +137,11 @@ async fn member_loop(
     // not open someone's microphone.
     app.media
         .set_audio_muted(me_id.as_str(), me.media.mic_muted);
+    // The camera gate follows the roster's `camera_off`: a participant whose
+    // camera is off is not asked for keyframes, so a subscriber cannot PLI-storm
+    // it until the camera comes back.
+    app.media
+        .set_video_disabled(me_id.as_str(), me.media.camera_off);
     let Some(mute_mode) = app.rooms.mute_mode(&room_id) else {
         app.hub.unregister(&room_id, me_id.as_str());
         return;
@@ -240,6 +245,12 @@ async fn member_loop(
                                     && let Some(p) = roster.iter().find(|p| p.id == me_id)
                                 {
                                     app.media.set_audio_muted(me_id.as_str(), p.media.mic_muted);
+                                    // The camera gate follows the same stored
+                                    // truth as the audio gate: a participant
+                                    // who turned the camera off is not asked
+                                    // for keyframes until it is back on.
+                                    app.media
+                                        .set_video_disabled(me_id.as_str(), p.media.camera_off);
                                     app.hub.broadcast(&room_id, None, ServerMsg::MediaState {
                                         participant_id: me_id.as_str().to_string(),
                                         mic_muted: p.media.mic_muted,

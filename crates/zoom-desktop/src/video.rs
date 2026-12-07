@@ -30,7 +30,10 @@
 //! when the generation advances, and not at all while the camera is `Off`,
 //! `Lost` or `Retrying` — so a camera toggle stops video packets (the SFU has
 //! nothing to forward) while audio continues on its own thread. On resume the
-//! first new frame is encoded fresh; nothing from before the gap is re-sent.
+//! first new frame is encoded fresh; nothing from before the gap is re-sent. A
+//! request that arrives while the camera is off is counted as ignored, and the
+//! return forces one IDR on every layer so a viewer locks on without a PLI
+//! round-trip.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -180,17 +183,27 @@ pub type CameraPreviewSlot = Arc<std::sync::Mutex<Option<crate::screen::PreviewF
 
 /// Publish `frame` as the newest self-view, without blocking.
 ///
+/// A frame whose stop epoch is stale is refused outright (see `preview_epoch`).
 /// `try_lock` only: a contended slot drops this write and the next frame wins.
 /// Returns whether the write landed, which is what the unit test pins. The
 /// frame is shared by reference — `Arc::clone` of the same allocation the
 /// encoder is about to consume — so the outbound picture is provably untouched.
 pub(crate) fn publish_camera_preview(
     slot: &CameraPreviewSlot,
+    epoch: &AtomicU64,
+    stamp: u64,
     generation: u64,
     frame: &Arc<zoom_client_media::frame::YuvFrame>,
 ) -> bool {
+    // Take the slot first, then compare the epoch while holding it. `retire`
+    // bumps the epoch and clears the slot under the same lock, so a frame that
+    // sampled the pre-stop stamp can never be written after the clear and
+    // freeze a face the press already released.
     match slot.try_lock() {
         Ok(mut held) => {
+            if epoch.load(Ordering::Acquire) != stamp {
+                return false;
+            }
             *held = Some(crate::screen::PreviewFrame {
                 generation,
                 frame: Arc::clone(frame),
@@ -206,15 +219,34 @@ pub(crate) fn publish_camera_preview(
 /// deliberate — a UI thread that panicked mid-clone must not leave a stale
 /// frame stuck on the grid for the rest of the meeting.
 ///
-/// Both the media loop and the encode thread call this. The media loop clears
-/// on the state *transition*; the encode thread clears on every interval it
-/// sees the camera not producing, which closes the race where a frame published
-/// just after the transition would otherwise stick. A blocking `lock` is fine:
-/// the UI holds the slot only for the instant it clones the `Arc`.
+/// The meeting paths go through [`retire_camera_preview`], which advances the
+/// stop epoch under the same lock; this bare clear is for the lobby preview,
+/// where one thread owns the camera and no encode thread can republish a frame.
+/// A blocking `lock` is fine: the UI holds the slot only for the instant it
+/// clones the `Arc`.
 pub fn clear_camera_preview(slot: &CameraPreviewSlot) {
     match slot.lock() {
         Ok(mut held) => *held = None,
         Err(poisoned) => *poisoned.into_inner() = None,
+    }
+}
+
+/// Retire the self-view: drop the last picture and advance the stop epoch, so a
+/// frame the encode thread took before this call cannot republish over the
+/// cleared slot. Every stop, camera release and device switch goes through here.
+pub(crate) fn retire_camera_preview(slot: &CameraPreviewSlot, epoch: &AtomicU64) {
+    // Bump and clear under the same lock `publish` holds, so the epoch it
+    // compares and the slot it writes cannot disagree. A blocking lock is fine:
+    // the UI holds the slot only for the instant it clones the `Arc`.
+    match slot.lock() {
+        Ok(mut held) => {
+            epoch.fetch_add(1, Ordering::Release);
+            *held = None;
+        }
+        Err(poisoned) => {
+            epoch.fetch_add(1, Ordering::Release);
+            *poisoned.into_inner() = None;
+        }
     }
 }
 
@@ -240,6 +272,11 @@ pub struct VideoSetup {
     /// The local self-view slot: the frame this thread is encoding, published
     /// for the UI before the encode so the person can see themselves.
     pub camera_preview: CameraPreviewSlot,
+    /// The self-view stop epoch, shared with the media loop. The loop bumps it
+    /// (and clears the slot) on every stop, switch and release; a frame this
+    /// thread took before the bump is refused at publish time, so a picture
+    /// that predates the stop can never republish over the cleared slot.
+    pub preview_epoch: Arc<AtomicU64>,
 }
 
 /// A handle to the video send thread.
@@ -306,6 +343,7 @@ fn run(setup: VideoSetup, stop: Arc<AtomicBool>, shared: Arc<Shared>) {
         governed,
         tx,
         camera_preview,
+        preview_epoch,
     } = setup;
 
     let mut simulcast = match if governed {
@@ -326,6 +364,10 @@ fn run(setup: VideoSetup, stop: Arc<AtomicBool>, shared: Arc<Shared>) {
     let mut last_generation = 0u64;
     let mut force = 0u64;
     let mut pending_pli: [Option<Instant>; 2] = [None, None];
+    // Whether the camera produced on the previous interval, so the first frame
+    // after a resume can be forced to an IDR, and whether that IDR is still owed.
+    let mut was_producing = false;
+    let mut resume_idr = false;
     let mut last_log = Instant::now();
 
     tracing::info!(
@@ -335,6 +377,13 @@ fn run(setup: VideoSetup, stop: Arc<AtomicBool>, shared: Arc<Shared>) {
     );
 
     while !stop.load(Ordering::Acquire) {
+        // Read the camera's state before the keyframe seam: whether the camera
+        // is producing decides how a request is accounted for, and a request
+        // that arrives while it is off must not be armed as if a frame could
+        // answer it.
+        let state = reader.state();
+        let producing = matches!(state, CameraState::Running | CameraState::Opening);
+
         // The keyframe request seam. `swap(0)` takes and clears it, so one
         // request produces at most one keyframe and never a storm. Every bit
         // that arrives is accounted exactly once — honoured by an IDR,
@@ -349,51 +398,48 @@ fn run(setup: VideoSetup, stop: Arc<AtomicBool>, shared: Arc<Shared>) {
                 shared
                     .pli_requests
                     .fetch_add(u64::from(want.count_ones()), Ordering::Relaxed);
-                // A bit already outstanding is not a second request: fold it
-                // into the suppressed count so the one IDR that follows is not
-                // counted against two arrivals.
-                let coalesced = want & force;
-                let fresh = want & !force;
-                let admitted = if fresh == 0 {
-                    0
-                } else {
-                    debounce.admit(fresh, now)
-                };
-                let suppressed_now = (coalesced | (fresh & !admitted)).count_ones();
-                if suppressed_now != 0 {
+                if !producing {
+                    // No frame this thread encodes can answer a request while the
+                    // camera is off. Counting it as ignored, never arming
+                    // `pending_pli`, keeps the off gap out of the request-to-IDR
+                    // latency and leaves nothing outstanding across the gap; the
+                    // receiver is served by the proactive IDR on resume instead.
                     shared
-                        .pli_suppressed
-                        .fetch_add(u64::from(suppressed_now), Ordering::Relaxed);
-                }
-                for layer in Layer::ALL {
-                    if admitted & layer.bit() != 0 {
-                        force |= layer.bit();
-                        pending_pli[layer.index()] = Some(now);
+                        .pli_ignored
+                        .fetch_add(u64::from(want.count_ones()), Ordering::Relaxed);
+                } else {
+                    // A bit already outstanding is not a second request: fold it
+                    // into the suppressed count so the one IDR that follows is not
+                    // counted against two arrivals.
+                    let coalesced = want & force;
+                    let fresh = want & !force;
+                    let admitted = if fresh == 0 {
+                        0
+                    } else {
+                        debounce.admit(fresh, now)
+                    };
+                    let suppressed_now = (coalesced | (fresh & !admitted)).count_ones();
+                    if suppressed_now != 0 {
+                        shared
+                            .pli_suppressed
+                            .fetch_add(u64::from(suppressed_now), Ordering::Relaxed);
                     }
+                    for layer in Layer::ALL {
+                        if admitted & layer.bit() != 0 {
+                            force |= layer.bit();
+                            pending_pli[layer.index()] = Some(now);
+                        }
+                    }
+                    shared
+                        .pli_pending
+                        .store(u64::from(force.count_ones()), Ordering::Relaxed);
                 }
-                shared
-                    .pli_pending
-                    .store(u64::from(force.count_ones()), Ordering::Relaxed);
             }
         } else {
             // The negative control still drains the mask, so it cannot queue up
             // and fire later; it just never becomes a forced keyframe.
             let _ = pli.swap(0, Ordering::AcqRel);
         }
-
-        // Off, Lost and Retrying produce no new picture. Mark the last
-        // generation as consumed so a frame published before the gap is not
-        // re-encoded when the camera returns.
-        //
-        // A keyframe request that arrives while the camera is off is *not*
-        // stale: the receiver that asked is still waiting for an IDR on that
-        // layer, and the SFU holds the route until one arrives, so dropping the
-        // request strands it until the 2 s intra period happens to cover the
-        // layer. The pending request is therefore kept across the gap and
-        // honoured by the first frame after the camera resumes; the
-        // request-to-IDR latency it reports then includes the off gap, which is
-        // the honest number.
-        let state = reader.state();
 
         // The stats line is written before the state branch so a camera that is
         // off for the whole interval still reports (with `camera=Off`), which is
@@ -403,21 +449,53 @@ fn run(setup: VideoSetup, stop: Arc<AtomicBool>, shared: Arc<Shared>) {
             log_send(&shared.snapshot(), state);
         }
 
-        if !matches!(state, CameraState::Running | CameraState::Opening) {
-            // The camera is not producing: drop the last self-view frame so a
-            // stopped camera shows its name card, never a frozen face. This runs
-            // every interval, so it also closes the race where the media loop
-            // cleared on the transition and this thread published once more
-            // before it observed the state change.
-            clear_camera_preview(&camera_preview);
+        if !producing {
+            // Off, Lost and Retrying produce no new picture. Drop the last
+            // self-view frame so a stopped camera shows its name card, never a
+            // frozen face, and mark the last generation consumed so a frame
+            // published before the gap is not re-encoded when the camera
+            // returns. The stop epoch guards the drop: a frame taken before it
+            // is refused at publish time.
+            retire_camera_preview(&camera_preview, &preview_epoch);
             if let Some((_, generation)) = reader.latest() {
                 last_generation = generation.max(last_generation);
             }
+            // A request that arrived across the gap was counted as ignored
+            // above. One that was armed while the camera still produced can no
+            // longer be answered either: count it as ignored before clearing, so
+            // `requests == keyframes + suppressed + ignored + pending` closes and
+            // no request disappears.
+            let outstanding = force.count_ones();
+            if outstanding != 0 {
+                shared
+                    .pli_ignored
+                    .fetch_add(u64::from(outstanding), Ordering::Relaxed);
+            }
+            force = 0;
+            pending_pli = [None, None];
+            resume_idr = false;
+            was_producing = false;
+            shared.pli_pending.store(0, Ordering::Relaxed);
             shared.camera_off_frames.fetch_add(1, Ordering::Relaxed);
             next = sleep_to(next, interval);
             continue;
         }
 
+        // The camera just came back. Force one IDR on every layer for the first
+        // frame that follows, so a viewer whose route is still held locks onto a
+        // picture with no PLI round-trip. It is not request-driven: it arms no
+        // `pending_pli`, so it never enters the request-to-IDR accounting. The
+        // `-Native` negative control keeps its old shape and forces nothing,
+        // because PLI is unhonoured there.
+        if !was_producing && honour_pli {
+            resume_idr = true;
+        }
+        was_producing = true;
+
+        // Sample the self-view stop epoch before the frame is taken: a release
+        // that lands in between bumps it, and the publish below then refuses
+        // this pre-stop frame rather than freezing a face the press let go.
+        let stamp = preview_epoch.load(Ordering::Acquire);
         if let Some((frame, generation)) = reader.latest()
             && generation != last_generation
         {
@@ -428,12 +506,21 @@ fn run(setup: VideoSetup, stop: Arc<AtomicBool>, shared: Arc<Shared>) {
             // frame wins, so the self-view can never add jitter to the wire
             // path. The `Arc` is cloned, not the pixels, so the frame OpenH264
             // reads below is the exact buffer it would have read without this.
-            let _ = publish_camera_preview(&camera_preview, generation, &frame);
+            let _ =
+                publish_camera_preview(&camera_preview, &preview_epoch, stamp, generation, &frame);
             // The layers *this* frame was asked to force, so a keyframe can be
             // attributed to the request that caused it and not to the periodic
-            // IDR that happens to share the frame.
-            let forced_now = force;
-            let encoded = simulcast.encode(&frame, force);
+            // IDR that happens to share the frame. The resume IDR is folded into
+            // what the encoder is asked for but not into `force`: it has no
+            // request behind it, so it must not be reported as one.
+            let mut forced_now = force;
+            if resume_idr {
+                for layer in Layer::ALL {
+                    forced_now |= layer.bit();
+                }
+                resume_idr = false;
+            }
+            let encoded = simulcast.encode(&frame, forced_now);
 
             // A request is consumed only when its layer actually produced a
             // keyframe. A layer the governor shed, or one whose picture came
@@ -608,10 +695,11 @@ mod tests {
         // arrived then must be skipped, never waited on: the self-view must not
         // add jitter to the 30 fps encode loop.
         let slot: CameraPreviewSlot = Arc::new(std::sync::Mutex::new(None));
+        let epoch = Arc::new(AtomicU64::new(0));
         let frame = a_preview_frame();
         let held = slot.lock().expect("the slot lock");
         assert!(
-            !publish_camera_preview(&slot, 1, &frame),
+            !publish_camera_preview(&slot, &epoch, 0, 1, &frame),
             "a held slot must skip the write, not block on it"
         );
         assert!(
@@ -620,7 +708,7 @@ mod tests {
         );
         drop(held);
         // Once the UI is done, the latest frame lands.
-        assert!(publish_camera_preview(&slot, 2, &frame));
+        assert!(publish_camera_preview(&slot, &epoch, 0, 2, &frame));
         let got = slot
             .lock()
             .expect("the slot lock")
@@ -630,13 +718,37 @@ mod tests {
     }
 
     #[test]
+    fn a_frame_the_camera_stop_retired_is_not_republished() {
+        // The media loop bumps the epoch and clears the slot on every stop. A
+        // frame the encode thread took before that bump must be refused, or it
+        // would freeze a face the press already released.
+        let slot: CameraPreviewSlot = Arc::new(std::sync::Mutex::new(None));
+        let epoch = Arc::new(AtomicU64::new(0));
+        let frame = a_preview_frame();
+        // A frame taken at stamp 0 is refused once the loop retired the slot.
+        retire_camera_preview(&slot, &epoch);
+        assert!(
+            !publish_camera_preview(&slot, &epoch, 0, 1, &frame),
+            "a pre-stop frame republished over the cleared slot"
+        );
+        assert!(
+            slot.lock().expect("the slot lock").is_none(),
+            "the refused frame still landed in the slot"
+        );
+        // A frame taken after the stop (the current stamp) lands normally.
+        let stamp = epoch.load(Ordering::Acquire);
+        assert!(publish_camera_preview(&slot, &epoch, stamp, 2, &frame));
+    }
+
+    #[test]
     fn the_self_view_shares_the_encoded_frame_without_copying_or_mutating_it() {
         // The bytes OpenH264 sends must be the exact buffer the self-view shows:
         // the slot clones the `Arc`, never the planes, and never writes into them.
         let slot: CameraPreviewSlot = Arc::new(std::sync::Mutex::new(None));
+        let epoch = Arc::new(AtomicU64::new(0));
         let frame = a_preview_frame();
         let before = (*frame).clone();
-        assert!(publish_camera_preview(&slot, 7, &frame));
+        assert!(publish_camera_preview(&slot, &epoch, 0, 7, &frame));
         let got = slot
             .lock()
             .expect("the slot lock")
@@ -696,6 +808,7 @@ mod tests {
             governed: false,
             tx,
             camera_preview: Arc::new(std::sync::Mutex::new(None)),
+            preview_epoch: Arc::new(AtomicU64::new(0)),
         })
         .expect("video thread");
 
@@ -739,6 +852,7 @@ mod tests {
             governed: false,
             tx,
             camera_preview: Arc::new(std::sync::Mutex::new(None)),
+            preview_epoch: Arc::new(AtomicU64::new(0)),
         })
         .expect("video thread");
 
@@ -795,6 +909,7 @@ mod tests {
             governed: false,
             tx,
             camera_preview: Arc::new(std::sync::Mutex::new(None)),
+            preview_epoch: Arc::new(AtomicU64::new(0)),
         })
         .expect("video thread");
 
@@ -872,6 +987,7 @@ mod tests {
             governed: false,
             tx,
             camera_preview: Arc::clone(&preview),
+            preview_epoch: Arc::new(AtomicU64::new(0)),
         })
         .expect("video thread");
 
@@ -942,13 +1058,14 @@ mod tests {
     }
 
     #[test]
-    fn a_keyframe_request_across_camera_off_is_honoured_on_resume() {
+    fn a_keyframe_request_across_camera_off_is_ignored_and_the_resume_sends_an_idr() {
         // The manual check's drop: a PLI arrived between `camera=Off` and the
         // resume (`pli_requests` 1 -> 2, `pli_suppressed=0`) yet `pli_keyframes`
-        // stayed put, because the off branch cleared the force mask. The
-        // receiver that asked is still waiting for an IDR, so the request has
-        // to survive the gap and be answered by the first picture after the
-        // camera resumes — and the four counters must close exactly.
+        // stayed put. Nothing this thread encodes while the camera is off can
+        // answer it, so it is counted as ignored — never armed pending — and the
+        // off gap never becomes a request-to-IDR latency. The receiver is served
+        // instead by the proactive IDR on the first frame after the camera
+        // returns, which has no request behind it and so is not billed either.
         let mut cam = synthetic_camera();
         let (tx, rx) = mpsc::sync_channel(VIDEO_QUEUE_CAP);
         let pli = Arc::new(AtomicU64::new(0));
@@ -959,6 +1076,7 @@ mod tests {
             governed: false,
             tx,
             camera_preview: Arc::new(std::sync::Mutex::new(None)),
+            preview_epoch: Arc::new(AtomicU64::new(0)),
         })
         .expect("video thread");
 
@@ -986,16 +1104,22 @@ mod tests {
                 == 1),
             "the off-window PLI was not recorded"
         );
-        // Nothing was encoded, so it can be neither answered nor suppressed.
+        // Nothing was encoded, so the request is ignored, not billed, and
+        // nothing is left outstanding across the gap.
         let off = video.stats();
-        assert_eq!(off.pli_keyframes, 0);
+        assert_eq!(off.pli_keyframes, 0, "the off PLI was billed a keyframe");
         assert_eq!(off.pli_suppressed, 0);
         assert_eq!(
-            off.pli_pending, 1,
-            "the request was not held pending: {off:?}"
+            off.pli_pending, 0,
+            "the off PLI was held pending across the gap: {off:?}"
+        );
+        assert_eq!(
+            off.pli_to_keyframe_ms_max, 0.0,
+            "the off gap became a request-to-IDR latency: {off:?}"
         );
 
-        // Camera on: the first `h` picture must be the IDR that was asked for.
+        // Camera on: the first `h` picture must be an IDR, forced by the resume
+        // with no request behind it.
         cam.set_enabled(true);
         let mut resumed = Vec::new();
         let mut forced = false;
@@ -1005,18 +1129,18 @@ mod tests {
             forced = resumed.iter().any(|p| p.layer == Layer::H && p.keyframe);
             thread::sleep(Duration::from_millis(3));
         }
-        assert!(
-            forced,
-            "the request held across camera-off never produced an `h` IDR"
-        );
+        assert!(forced, "the resume did not force an `h` IDR");
 
         let stats = video.stats();
-        assert_eq!(stats.pli_keyframes, 1);
+        assert_eq!(
+            stats.pli_keyframes, 0,
+            "the resume IDR was billed to a request: {stats:?}"
+        );
         assert_eq!(
             stats.pli_pending, 0,
             "the request was not consumed: {stats:?}"
         );
-        // The accounting closes exactly, with nothing silently dropped.
+        // The accounting closes exactly, with the off-window arrival ignored.
         assert_eq!(
             stats.pli_requests,
             stats.pli_keyframes + stats.pli_suppressed + stats.pli_ignored + stats.pli_pending,
@@ -1040,6 +1164,7 @@ mod tests {
             governed: false,
             tx,
             camera_preview: Arc::new(std::sync::Mutex::new(None)),
+            preview_epoch: Arc::new(AtomicU64::new(0)),
         })
         .expect("video thread");
 

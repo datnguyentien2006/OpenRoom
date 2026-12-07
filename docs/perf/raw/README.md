@@ -715,3 +715,33 @@ deferred subscriber is exercised without asserting a decoded frame.
 | File | What it is |
 |---|---|
 | `w2-a-fix1-empty-roster-2026-12-07.txt` | Room entry when the host is alone (W2-A-FIX1). The gate **PASS** receipt pointer (956/956 in both auth modes, all 13 steps rc=0), the new e2e regression test `a_host_alone_in_its_own_room_enters_without_a_failure`, the five new `media::tests` for the deferred retry decision, the six clippy findings the first run raised in the new code, and what it does not prove: **no live Windows run**, and no media flows through the deferred subscriber (the e2e has the guest join and open a seat so the subscriber comes up, but the guest publishes nothing). |
+
+## A camera-off peer froze on screen and PLI-stormed the SFU (2026-12-07): `fix-l1-camoff-pli-2026-12-07.txt`
+
+A camera turned off left the far tile frozen on its last decoded frame and the
+off publisher's counters climbing: +532 PLIs in 2.6 min while `camera=Off`, and
+one keyframe finally answering a request that had been pending across the whole
+gap (`pli_to_keyframe_ms_max=163006.4`). Four layers each kept it alive. The
+desktop publisher never reported its own `camera_off` - the only client-side
+`MediaState` echoed the room's last word - so `RosterEntry.camera_off` stayed
+false and both renderers kept drawing the last decode; the SFU's 300 ms
+`retry_keyframes` re-asks and its inactive-rid guard is bypassed exactly when a
+publisher looks fully idle, which a camera-off publisher always does; and the
+sender armed a `pending_pli` before its camera-state branch, so the off gap was
+billed as request-to-IDR latency. The fix makes the client the authority on its
+own camera (one `MediaState` carries both flags), adds a self-view stop epoch so
+a pre-stop frame cannot republish, purges a peer's camera slot when the roster
+says off, hides the web tile's `<video>` behind a `.cam-off` class, adds a
+camera gate at the SFU's single PLI choke point, and counts an off-window request
+as ignored while forcing one IDR on resume, and reports the supervisor's own
+device transitions so a camera lost mid-meeting or recovered reaches the room,
+and reports a camera-less build as off rather than a phantom on.
+The receipt carries the gate
+**PASS** (966/966 in both auth modes, all 13 steps rc=0) and the tests that pin each half, including
+a new e2e that proves the room records the desktop client's camera as off. No
+live Windows run was made, and the default gate is Rust-only, so the web tile
+spec was not executed in this round.
+
+| File | What it is |
+|---|---|
+| `fix-l1-camoff-pli-2026-12-07.txt` | Camera-off frozen frame + PLI storm + 163 s resume latency (FIX-L1). The gate **PASS** receipt pointer (966/966 in both auth modes, all 13 steps rc=0), the four fixed layers, the eleven review-round fixes (mic-neutral camera reports, one camera-control helper for both entry points, a join seed that yields to `Joined`, the supervisor's device transitions reported on the wire, preview lock ordering, closed PLI accounting, a relay count that cannot exceed the requests, the dead `camera_off` mirror removed, the relay-path gate test, and the `CameraReports` trait that gives the shared `apply_camera_control` a test, and a device-less report that keeps a camera-less build off `on`), the tests added or rewritten for this fix (`a_camera_less_host_reports_its_camera_off_to_the_room`, `a_frame_the_camera_stop_retired_is_not_republished`, `a_keyframe_request_across_camera_off_is_ignored_and_the_resume_sends_an_idr`, `the_camera_purge_drops_only_a_peer_the_roster_reports_off`, `the_outbox_reports_the_local_camera_state_with_the_mic`, `a_seed_cannot_override_the_mic_state_the_room_has_stated`, `a_camera_toggle_reports_the_flag_and_retires_the_self_view`, `a_device_loss_and_recovery_reach_the_room_once_each`, `an_off_camera_is_not_retried_for_a_keyframe_until_the_gate_is_cleared`, `a_camera_pli_is_gated_while_the_room_reports_the_camera_off` and the other two `enforcement.rs` cases), and the two vacuous tests caught and removed. Names what it does not prove: **no live Windows run**, so the frozen tile and the `163006.4` ms number stay pre-fix evidence. |
