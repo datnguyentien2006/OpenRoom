@@ -1,0 +1,292 @@
+# FIX-L1 - a camera-off peer froze on screen and PLI-stormed the SFU (2026-12-07)
+
+Head at the fix: `6653fb2` (parent `84c4625`), on `main`. The diagnosis, the
+operator's live log and the exact code anchors are in
+`.opencode/zr-cua-loop/fix-l1-camoff-pli/diag-camoff-pli.md` (a git-ignored
+working note).
+
+Tree: the gate ran on `6653fb2` plus this uncommitted working-tree change —
+fifteen modified paths (nine `crates/` files including the new e2e test, three
+`web/` files, two docs, and `Cargo.lock`) and the untracked receipt. The nine
+`crates/` files are exactly what the gate compiled and tested; the default tier
+runs **no browser tests**, so the three `web/` files were not compiled or run by
+this gate (their Playwright spec is listed as not run below). `Cargo.lock` moved
+`serde_json` 1.0.154 -> 1.0.157: the refreshed advisory DB flags
+RUSTSEC-2026-0649 and RUSTSEC-2026-0650 (both patched in 1.0.157) in the old
+one, so `deny`/`audit` failed until the bump; both pass after it with no ignore
+entry added. No code or doc prose changed after the gate started; only the
+elapsed time in the gate row below was copied from `docs/perf/gate-latest.txt`
+when it finished (the test counts were already 966 and did not move).
+`scripts/claims-check.py` and `scripts/sensitive-scan.ps1` were then re-run on
+this final text: rc=0 and clean.
+
+## Symptom (the operator's live run)
+
+Windows 11, a `-NativeServer` desktop run. Turning a camera off left the peer's
+tile frozen on its last decoded frame, and the off publisher's own counters show
+the SFU kept asking it for a keyframe:
+
+- `05:19:48.263Z camera state changed state=Off opens=3 drops=3 frames=2861`
+- `05:19:52.050Z pli_requests=37 pli_suppressed=5 pli_keyframes=31 pli_pending=1 camera=Off`
+- `05:22:32.416Z pli_requests=569 pli_suppressed=536 pli_keyframes=31 pli_pending=2` -
+  +532 PLIs in 2.6 min (~3.2/s) while `camera=Off`
+- `05:22:34.888Z camera state changed state=Running opens=4 frames=2862`
+- `05:22:42.450Z pli_to_keyframe_ms_max=163006.4` - the whole off-gap billed as a
+  request-to-IDR latency
+
+## Root cause
+
+Four separate layers, each able to keep a stale picture on screen or a PLI in
+flight on its own:
+
+1. **Local self-view freeze (`zoom-desktop`).** `video.rs` read the camera state
+   and then published the frame; a stop landing in between republished one frame
+   *after* the media loop's transition clear, so the tile could keep a face the
+   press had already released.
+2. **Remote viewer freeze (`web/` and remote `zoom-desktop`).** The desktop
+   publisher **never reported its own `camera_off`**: the only client-side
+   `ClientMsg::MediaState` was `Outbox::set_mic_muted`, and it sent an *echo* of
+   the room's last word rather than this client's own state. So the room's
+   `RosterEntry.camera_off` stayed `false` for a desktop peer, and both renderers
+   kept drawing the last decoded frame - the web tile painted the camera-off icon
+   but left the `<video>` running, and the remote desktop tile chose Picture over
+   Placeholder purely on `frames[slot].is_some()`.
+3. **SFU PLI storm (`zoomd`/`zoom-media`).** `retry_keyframes` re-asks every
+   300 ms while a route is `waiting_kf`, and the inactive-rid guard is bypassed
+   exactly when the publisher looks fully idle (`if !pub_live || live(target)`).
+   Camera off == fully idle, so nothing ever cleared the route: the retry was
+   unbounded in intent. The SFU gated audio and screen but had no camera gate,
+   and `camera_off` - known to the room - was never sent to the media plane.
+4. **Sender PLI state machine (`zoom-desktop`).** `video.rs` armed
+   `pending_pli[layer]` *before* the camera-state branch, then `continue`d while
+   off, so a request stayed outstanding across the whole gap and, on resume,
+   `now - at` spanned the off period - the `163006.4` ms above. No proactive
+   keyframe was emitted on `Off -> Running`, so subscribers waited a PLI
+   round-trip for a picture that could have been sent at once.
+
+## Fix
+
+- **Self-view epoch (`crates/zoom-desktop/src/video.rs`, `src/media.rs`,
+  `src/lobby.rs`).** The self-view state is one `SelfView { slot, epoch }`
+  value shared by the media loop and the encode thread. `retire_camera_preview`
+  drops the picture and bumps the epoch on every stop, release, device switch and
+  failed state; `publish_camera_preview` refuses a frame whose stamp is no longer
+  current, so a frame the encode thread took before the stop cannot republish over
+  the cleared slot. Both acts happen under the slot lock (`retire` bumps and
+  clears while holding it, `publish` takes it first and then compares the
+  stamp), so a stamp sampled between the bump and the clear cannot slip a frame
+  back in after the clear.
+- **The camera flag is this client's own truth
+  (`crates/zoom-client-media/src/seat.rs`).** `Outbox` keeps an `AtomicBool`
+  camera state instead of reading back the room's echo, and the microphone half
+  of every report is the truth that already stands: `MicSignals` grows a
+  `mic_muted` mirror fed by `Joined`/`MediaState`/`Roster`, our own mic report
+  writes it the instant it is sent, and `set_camera_off(off)` sends one
+  `MediaState` carrying that value. A camera toggle therefore cannot spend an
+  allow-mode host mute by claiming the mic is up, nor claim an open mic for a
+  client whose capture is down; `set_mic_muted(muted)` still carries the camera
+  truth just reported. `media.rs` seeds the lobby's answer at join (only while the
+room has not stated ours; see the second review round) and reports
+  (a meeting entered with the camera already off, or with no camera source at
+  all, now says so) and every camera toggle goes through one
+  `apply_camera_control`, which the dock's `Command::SetCamEnabled` and the
+  `ZR_CAMERA_CONTROL` driver both call, so the report, the supervisor and the
+  self-view release cannot diverge by entry point.
+- **The room's `camera_off` clears a peer's stale frame
+  (`crates/zoom-desktop/src/media.rs`).** `purge_camera_slots`, a mirror of
+  `purge_screen_slots`, drops the camera slot of every publisher the roster
+  reports off on each presence snapshot, skipping this client's own slot; the rest
+  of the buffer and the screen slots are left alone.
+- **The web tile hides the frame (`web/src/components/tile.ts`,
+  `web/src/styles/screens.css`).** Camera-off moves onto the tile wrapper as a
+  `.cam-off` class and hides the `<video>` (the name plate is the placeholder),
+  restoring when the flag clears.
+- **A camera gate at the media plane (`crates/zoom-media/src/sfu.rs`,
+  `crates/zoom-http/src/ws.rs`).** A `video_disabled` set beside `audio_gated`,
+  `Sfu::set_video_disabled`, a `MediaJob::VideoGate` + `MediaHandle::set_video_disabled`,
+  and a guard in `Sfu::pli` that drops a camera keyframe request to a room-declared-off
+  camera at the one choke point every PLI path shares (receiver relay, layer switch,
+  retry). `Sfu::pli` now returns whether a request actually reached the publisher,
+  so `keyframe_relayed` counts only relays that happened and can never exceed
+  `keyframe_requests`. `ws.rs` calls the gate at join and on every `MediaState`
+  with `p.media.camera_off`. Screen authorization is untouched.
+- **The off gap is not a latency (`crates/zoom-desktop/src/video.rs`).** The
+  camera state is read *before* the PLI seam. While not producing, every arrival
+  is counted `pli_ignored`, nothing is armed, and any outstanding `force`/
+  `pending_pli` is counted `pli_ignored` before it is cleared, so the strict
+  `requests == keyframes + suppressed + ignored + pending` invariant closes on
+  every path; on `not producing -> producing` a fresh IDR is forced
+  on all layers (`resume_idr`) so a viewer locks on with no PLI round-trip. The
+  resume IDR is folded into what the encoder is asked for but not into `force`, so
+  it never enters the request-to-IDR accounting.
+
+## Evidence
+
+| Check | Command | Result |
+|---|---|---|
+| New e2e (desktop report path) | `cargo test -p zoom-desktop --features audio-device -- e2e::` (WSL) | 3 passed, 0 failed. `a_camera_less_host_reports_its_camera_off_to_the_room` starts a real `zoomd`, creates a room, starts the real media thread for a host with no camera, and asserts a presence snapshot comes back with this client's own roster entry `camera_off == true`. Reverting the join report leaves it `false` and the assertion fails at the test's 20 s deadline. |
+| Self-view epoch + PLI state machine | `cargo test -p zoom-desktop --features audio-device -- video::` (WSL) | 9 passed, 0 failed. `a_frame_the_camera_stop_retired_is_not_republished` (a frame stamped before the retire is refused) and `a_keyframe_request_across_camera_off_is_ignored_and_the_resume_sends_an_idr` (the off PLI is ignored, never armed, `pli_to_keyframe_ms_max` stays `0.0`, and the resume forces an `h` IDR). |
+| Camera-slot purge | `cargo test -p zoom-desktop --features audio-device -- media::tests` (WSL) | 51 passed, 0 failed. `the_camera_purge_drops_only_a_peer_the_roster_reports_off` pins the flags, this client's own slot, the screen slots and an unrostered publisher. |
+| Camera report and device transitions | `cargo test -p zoom-desktop --features audio-device -- media::tests` (WSL) | `a_camera_toggle_reports_the_flag_and_retires_the_self_view` drives `apply_camera_control` (the entry point both camera paths share) against a recording outbox: a release sends exactly one `camera_off: true`, bumps the epoch and empties the self-view slot, and a resume sends `camera_off: false` without retiring it. `a_device_loss_and_recovery_reach_the_room_once_each` feeds the supervisor states through `report_camera_state` and pins `[true, false, true]` for `Opening, Running, Lost, Retrying, Lost, Opening, Running, Off, Stopped` — a loss is reported, a repeat is not, `Opening` says nothing. The same toggle test sends a device-less request (`apply_camera_control(None, true, …)`) and pins `camera_off: true`: a build with no camera must not report a phantom on (reverting the clamp fails it with `a device-less request reported a camera this client does not have`). |
+| Local camera truth on the wire | `cargo test -p zoom-client-media --lib seat::tests` (WSL) | 18 passed, 0 failed. `the_outbox_reports_the_local_camera_state_with_the_mic` pins that a mic report carries the camera truth and a camera report carries the standing mic truth without inventing one (the `mic_muted: true` a camera-off report used to claim is gone), and that the order of the two toggles cannot go stale; `a_host_mute_is_followed_only_when_it_names_this_client` and `a_roster_snapshot_updates_our_own_host_mute` now also pin the `mic_muted` mirror from `MediaState` and `Roster`; `a_seed_cannot_override_the_mic_state_the_room_has_stated` pins that the join report's lobby answer applies before `Joined` and is a no-op after it (reverting the guard makes it fail with `a stale seed spent the room's mic state`). |
+| SFU camera gate | `cargo test -p zoom-media --lib -- keyframe` (WSL) | 3 passed, 0 failed. `an_off_camera_is_not_retried_for_a_keyframe_until_the_gate_is_cleared` pins that a gated, still-waiting route is not asked, and is asked the moment the gate clears. |
+| SFU camera gate, over a live transport | `cargo test -p zoom-media --test enforcement` (WSL) | 11 passed, 0 failed. `a_video_disabled_publisher_is_never_asked_for_a_camera_keyframe` (3 s of live camera deltas, `keyframe_requests` unchanged), `releasing_the_video_gate_lets_a_camera_keyframe_request_through` (the release resumes them), and `a_camera_pli_is_gated_while_the_room_reports_the_camera_off`, which drives a subscriber's own PLI on the camera mid (not the retry arm) and pins that a gated camera moves neither `keyframe_requests`, `keyframe_relayed` nor `per_pub.pli_sent`, then relays after the release. Disabling the gate hunk alone makes it fail (`keyframe_requests` 0 -> 1), so it tests the gate rather than the retry guard. |
+| Web tile hide | `web` Playwright e2e: controls spec (not run in this round) | **Not run:** the default gate is Rust-only. The spec exists and `a camera-off peer hides its last frame until the flag clears` reads back the tile's computed `visibility`, so in a `-Full` run a missing CSS rule fails there rather than in review. |
+| clippy | `cargo clippy --workspace --all-targets -- -D warnings` | rc=0 on the frozen tree. The refactor of the self-view state into `SelfView` was forced by this step: the extra epoch argument had pushed `run`/`run_inner` to 8 arguments (`too_many_arguments`). |
+| Whole gate | `scripts/gate.ps1` (receipt `docs/perf/gate-latest.txt`) | verdict **PASS**, all 13 steps rc=0, `test-anon` **966** passed / 0 failed, `test-accounts` **966** passed / 0 failed, elapsed 616.4 s, on this exact tree. |
+
+Two vacuous tests were caught and removed during the round: the first
+`enforcement.rs` attempt asserted zeros on a subscriber whose publisher sent no
+camera video at all, so `pli()` returned before any counter could move. The
+external pair now writes real camera deltas and proves the publisher's stream was
+live (`first > 0 && second > 0`) before asserting the gate held.
+
+The gate's counts rise **ten** over W2-A-FIX1's `956`: the new epoch, purge,
+e2e, SFU-gate and all three `enforcement.rs` gate tests (the third of which is
+the subscriber-PLI gate), plus the camera-report
+and device-transition tests in `media::tests` and the seed test in
+`seat::tests`. The rewritten
+`a_keyframe_request_across_camera_off_is_ignored_and_the_resume_sends_an_idr`
+replaces the old `..._is_honoured_on_resume` (which pinned the carry-across the
+fix removes) and the rewritten outbox test replaces its predecessor, so neither
+moves the count.
+
+## Review round (zr-qa-code)
+
+The first review pass raised seven defects. Each is fixed and, where a test can
+pin it, covered:
+
+1. A camera report used the media loop's `self_muted` mirror as its microphone
+   flag. Under `MuteMode::Allow` the server treats a report that says the mic is
+   up as spending a host mute, so a camera toggle silently released one; after a
+   host release the stale mirror could also claim an open mic for a client whose
+   capture was still down. The outbox now carries `MicSignals::mic_muted` (fed by
+   `Joined`/`MediaState`/`Roster` and written by our own mic report the instant
+   it is sent), and `set_camera_off(off)` never invents a mic flag. The join
+   report seeds the lobby's answer only while `Joined` has not named us (a guard
+   the second review round added), so it cannot claim an open mic for a client
+   that joined muted and cannot overwrite a mic state the room has just stated.
+2. The `ZR_CAMERA_CONTROL` driver only called `Camera::set_enabled`, so a camera
+   driven off through the file left the room's `camera_off` false: no purge, no
+   SFU gate, the diagnosed retry storm intact. Both entry points now call one
+   `apply_camera_control` (supervisor, report and self-view release), so the
+   driver's doc claim that it applies the toggle "exactly as the dock's camera
+   control does" is true again.
+3. The `!producing` branch cleared an armed `force` bit without accounting it,
+   breaking `requests == keyframes + suppressed + ignored + pending` for a
+   request that arrived while the camera produced and outlived it. It is now
+   counted `pli_ignored` before the clear, like the thread-exit path.
+4. `publish_camera_preview` compared the stop epoch before taking the slot and
+   `retire_camera_preview` bumped it before taking the slot, so a stamp sampled
+   between the two could republish a frame after the clear. Both acts now happen
+   under the slot lock.
+5. `keyframe_relayed` was incremented after `pli` even when the gate dropped the
+   request, so it could exceed `keyframe_requests`. `pli` returns whether the
+   request reached the publisher and the relay counts only that.
+6. `MicSignals::camera_off` (field, accessor and three stores) was left dead by
+   the new outbox, with a doc still describing an echo that no longer happens. It
+   is replaced by `mic_muted`, which is exactly what a camera report carries.
+7. The `Sfu::pli` camera gate was untested through the relay path. The new
+   `a_camera_pli_is_gated_while_the_room_reports_the_camera_off` drives a
+   subscriber's own PLI on the camera mid and fails if the gate hunk alone is
+   reverted (`keyframe_requests` 0 -> 1).
+
+## Second review round (zr-qa-code, zr-qa-audit)
+
+The second pass raised three code defects and seven documentation defects. The
+gate run that was meant to close the round also failed on a pre-existing racy
+wait in `camera_supervisor.rs`, a file this change did not otherwise touch (the
+fix this round then changed that test's wait).
+
+1. The join seed could overwrite the room's own word. `Seat::open` attaches the
+   socket before the media loop's HTTP roster round trip, so `Joined` has almost
+   always arrived by the time the join report is built; seeding the lobby's
+   answer unconditionally replaced a mic state the room had just stated, and a
+   host mute applied in that window would have been spent with no user action.
+   `MicSignals::seed_local_mic_muted` now stores only while `Joined` has not
+   named us, under the same `me` lock the `Joined` arm holds across its store,
+   so the room's value is the last word in either order.
+2. The camera truth was only pushed on commands; the supervisor's own
+   transitions never reported. A camera lost mid-meeting (unplugged, or claimed
+   by another application) left the roster's `camera_off` false - the frozen
+   tile and the retry storm, through a second trigger - and a `SetCamEnabled`
+   retry that failed again left a stale "on". The media loop now calls
+   `report_camera_state` on every transition: `Running` reports on,
+   `Off`/`Lost`/`Retrying`/`Paused` report off, `Opening` and `Stopped` stay
+   silent (a device coming up is not a statement about what the room should
+   draw), and a value already reported is not sent again.
+3. `apply_camera_control` - the shared entry point fix 2 of the first round
+   introduced - had no test: deleting its report line left the suite green. The
+   report is now behind a small `CameraReports` trait, and two `media::tests`
+   drive the helper and the state mapping against a recorder (table above).
+4. The gate's first run on the frozen tree failed `test-anon` in
+   `camera_supervisor::tests::last_error_is_surfaced_while_failing_and_cleared_when_running`,
+   a test in a file this change did not otherwise touch, which passed in
+   `test-accounts` in the same run. The wait was genuinely racy: the worker bumps `lost` just
+   before it stores the reason and flips to `Lost`, so waiting on `lost >= 1`
+   alone could observe the *previous* open's `Running` and then read the reason
+   the worker had just stored. It now also requires `opens >= 2` (the post-loss
+   reopen), the monotonic pair its sibling test already uses.
+5. The seven documentation defects: a gate-PASS claim that outlived a later
+   edit to `video.rs` (this round's gate runs last and only the numbers are
+   copied afterwards); a `962` left in the README prose; "compiled and tested"
+   claimed for the `web/` files by a Rust-only gate; a "rise seven"
+   enumeration that listed eight items (the subscriber-PLI test was counted
+   twice); "the camera step skips" when its Linux `camera-v4l` half ran and
+   passed; a web-spec row with no command and no "not run" statement; and
+   "the test hangs" for a 20 s-bounded assertion.
+
+## Third review round (zr-qa-code)
+
+The third pass raised one code defect. `apply_camera_control` reported
+`camera_off = !on` even when the meeting had no camera at all, so the
+`ZR_CAMERA_CONTROL` measurement driver's `on` told the room a camera-less build
+was publishing video. The dock's own controls early-return when there is no
+camera, so only the driver could reach it, and it contradicted the join path's
+answer (`camera.as_ref().is_none_or(|c| !c.is_enabled())`, `media.rs:2830`,
+which reports off for exactly that case). The report is now `off` whenever
+`camera.is_none()`; the
+toggle test sends a device-less request and pins `off`, and reverting the clamp
+fails it with `a device-less request reported a camera this client does not
+have`. No test count moved (the assertion joined the existing toggle test).
+
+## Negative proofs
+
+Each half is pinned by a test whose assertion fails if that half is reverted:
+
+- the epoch guard -> `a_frame_the_camera_stop_retired_is_not_republished`;
+- the join/toggle report -> `the_outbox_reports_the_local_camera_state_with_the_mic`
+  and the new e2e;
+- the mic-neutral camera report -> the same outbox test (a camera-off report now
+  carries the standing mic truth, never a mute of its own);
+- the join seed's room-first guard ->
+  `a_seed_cannot_override_the_mic_state_the_room_has_stated`;
+- the shared camera entry point ->
+  `a_camera_toggle_reports_the_flag_and_retires_the_self_view`;
+- the device-less report -> the same test (a `None` request reports `off`,
+  never a phantom on);
+- the supervisor's transition report ->
+  `a_device_loss_and_recovery_reach_the_room_once_each`;
+- the remote slot purge -> `the_camera_purge_drops_only_a_peer_the_roster_reports_off`;
+- the web hide -> the controls-spec e2e;
+- the SFU camera gate -> `an_off_camera_is_not_retried_for_a_keyframe_until_the_gate_is_cleared`
+  and the three `enforcement.rs` gate tests;
+- the PLI ignore + resume IDR -> `a_keyframe_request_across_camera_off_is_ignored_and_the_resume_sends_an_idr`.
+
+## What this does not prove
+
+- **No live Windows run.** Every result above is an automated test on this host;
+  no fresh operator launch was made, so the frozen tile and the `163006.4` ms
+  number are the *pre-fix* evidence, not a post-fix measurement.
+- **The web tile spec was not run in this round.** The default gate is
+  Rust-only (`tier: default (Rust only; NO browser tests - use -Full)`), so the
+  `.cam-off` hide is pinned by the spec's assertions but not by an executed run
+  here; a `-Full` gate is the venue that runs it.
+- **No live transport is PLI-free end to end.** `enforcement.rs` drives real
+  UDP between in-process peers and proves the gate holds on a live publisher, but
+  it does not run the desktop client against the SFU with a browser viewer; the
+  web tile's behaviour is pinned by its own Playwright e2e, not by that pair.
+- **Only the Windows-target halves of `camera`, `screen` and `audio-device`
+  skip on this host** (no `x86_64-pc-windows-gnu` target, no `dlltool`), as they
+  did for W2-L6. The camera step's Linux `camera-v4l` clippy check did run and
+  passed; this change does not touch that path.

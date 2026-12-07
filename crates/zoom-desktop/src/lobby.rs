@@ -369,6 +369,10 @@ struct State {
     /// nothing.
     scratch: Vec<f32>,
     camera_preview: CameraPreviewSlot,
+    /// The self-view stop epoch, shared shape with the meeting's media loop. The
+    /// lobby preview runs on one thread, so nothing bumps it here; it exists so
+    /// the publish call is the same one the meeting's encode thread uses.
+    preview_epoch: Arc<AtomicU64>,
     mic_level: MicLevel,
     /// Opens the microphone: the host device in production, a silent opener in
     /// the lifecycle test, so the thread never opens audio hardware on a bench.
@@ -394,6 +398,7 @@ impl State {
             capture: None,
             scratch: Vec::new(),
             camera_preview,
+            preview_epoch: Arc::new(AtomicU64::new(0)),
             mic_level,
             mic_opener,
         };
@@ -534,7 +539,14 @@ impl State {
             && let Some(camera) = &self.camera
             && let Some((frame, generation)) = camera.reader().latest()
         {
-            publish_camera_preview(&self.camera_preview, generation, &frame);
+            let epoch = self.preview_epoch.load(Ordering::Acquire);
+            publish_camera_preview(
+                &self.camera_preview,
+                &self.preview_epoch,
+                epoch,
+                generation,
+                &frame,
+            );
         }
         if let Some(camera) = &mut self.camera
             && let Some(state) = camera.take_state_change()

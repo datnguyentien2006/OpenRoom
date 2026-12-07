@@ -882,6 +882,11 @@ pub struct Sfu {
     /// the mute message.
     audio_gated: HashSet<String>,
     muted_audio_drops: u64,
+    /// Publisher labels whose camera the room reports off. Their camera
+    /// keyframe requests are dropped at the SFU: a camera that is off cannot
+    /// answer one, so asking it every retry tick would be a PLI storm aimed at
+    /// an idle publisher. Screen authorization is separate (`screen_allowed`).
+    video_disabled: HashSet<String>,
     /// Publisher labels authorized to have their screen RTP leave the SFU. The
     /// room's current presenter is the only member ever added; nobody is
     /// authorized by default.
@@ -940,6 +945,7 @@ impl Sfu {
             dirty_map: true,
             audio_gated: HashSet::new(),
             muted_audio_drops: 0,
+            video_disabled: HashSet::new(),
             screen_allowed: HashSet::new(),
             screen_gated_drops: 0,
         }
@@ -1242,6 +1248,20 @@ impl Sfu {
         tracing::info!(label = %label, %muted, "audio gate");
     }
 
+    /// Camera gate at the media plane: when `disabled`, publisher `label`'s
+    /// camera keyframe requests are dropped instead of forwarded. A camera the
+    /// room reports off produces nothing to recover, so the retry loop must not
+    /// keep PLI-ing it; the gate is released when the camera comes back and the
+    /// pending demand is issued then. It never gates screen video.
+    pub fn set_video_disabled(&mut self, label: &str, disabled: bool) {
+        if disabled {
+            self.video_disabled.insert(label.to_string());
+        } else {
+            self.video_disabled.remove(label);
+        }
+        tracing::info!(label = %label, %disabled, "video gate");
+    }
+
     /// Authorize (or revoke) forwarding of publisher `label`'s screen video.
     /// Screen RTP is dropped on the media thread unless its publisher's label is
     /// in `screen_allowed`, so a publisher that is not the room's presenter
@@ -1315,24 +1335,39 @@ impl Sfu {
     /// publisher's own; `rid` names the camera layer it is forwarding and is
     /// `None` for the screen (a single stream has no rid). The request is queued
     /// inside the session; it only leaves on the next poll.
-    fn pli(&mut self, pub_id: u64, kind: VideoKind, rid: Option<Rid>) {
+    ///
+    /// Returns whether a request actually reached the publisher, so a caller that
+    /// counts relays never claims one the gate dropped.
+    fn pli(&mut self, pub_id: u64, kind: VideoKind, rid: Option<Rid>) -> bool {
         let Some(pi) = self.clients.iter().position(|c| c.id == pub_id) else {
-            return;
+            return false;
         };
+        // A camera the room reports off cannot answer, so the request is
+        // dropped here, before any counter moves and before it reaches the
+        // writer: this is the one gate every camera PLI path passes through
+        // (receiver relay, layer switch, retry).
+        if matches!(kind, VideoKind::Camera)
+            && self.video_disabled.contains(&self.clients[pi].label)
+        {
+            return false;
+        }
         let mid = match kind {
             VideoKind::Camera => self.clients[pi].pub_camera,
             VideoKind::Screen => self.clients[pi].pub_screen,
         };
         let Some(mid) = mid else {
-            return;
+            return false;
         };
         let Some(mut w) = self.clients[pi].rtc.writer(mid) else {
-            return;
+            return false;
         };
         if w.request_keyframe(rid, KeyframeRequestKind::Pli).is_ok() {
             self.keyframe_requests += 1;
             self.clients[pi].pli_sent += 1;
             self.clients[pi].dirty = true;
+            true
+        } else {
+            false
         }
     }
 
@@ -1436,7 +1471,15 @@ impl Sfu {
                         // Never ask a rid the publisher is not producing (when
                         // the publisher is alive at all): the request cannot be
                         // answered and retrying it is the storm this guards.
-                        if !pub_live || live(target) {
+                        //
+                        // A camera the room reports off cannot answer either, so
+                        // a gated publisher is not marked and not asked - the
+                        // flag stays set and the first demand goes out the
+                        // moment the gate opens, exactly as the screen arm below
+                        // holds its own request through its gate.
+                        if !self.video_disabled.contains(&r.pub_label)
+                            && (!pub_live || live(target))
+                        {
                             r.kf_requested_at = Some(now);
                             jobs.push((pub_id, VideoKind::Camera, Some(target.rid())));
                         }
@@ -1965,8 +2008,7 @@ impl Sfu {
         // camera or screen stream (never on a receiver mid, and never on a rid
         // nobody asked for).
         for (pub_id, kind, rid) in s.kf_relay.drain(..) {
-            if pub_id != 0 {
-                self.pli(pub_id, kind, rid);
+            if pub_id != 0 && self.pli(pub_id, kind, rid) {
                 self.keyframe_relayed += 1;
             }
         }
@@ -2722,6 +2764,9 @@ pub enum MediaJob {
     /// Host-mute enforcement at the media plane: drop (or release) the audio
     /// of publisher `label`, regardless of client cooperation.
     GateAudio { label: String, muted: bool },
+    /// Camera gate at the media plane: drop (or accept) publisher `label`'s
+    /// camera keyframe requests. A camera the room reports off is not asked.
+    VideoGate { label: String, disabled: bool },
     /// Screen authorization at the media plane: authorize (or revoke)
     /// forwarding of publisher `label`'s screen video. Nobody is authorized
     /// until the room says so.
@@ -2854,6 +2899,16 @@ impl MediaHandle {
         });
     }
 
+    /// Camera gate: drop (or accept) publisher `label`'s camera keyframe
+    /// requests at the media plane. Fire-and-forget, like
+    /// [`Self::set_audio_muted`].
+    pub fn set_video_disabled(&self, label: &str, disabled: bool) {
+        let _ = self.jobs.send(MediaJob::VideoGate {
+            label: label.to_string(),
+            disabled,
+        });
+    }
+
     /// Screen authorization: authorize (or revoke) forwarding of publisher
     /// `label`'s screen video at the media plane. Fire-and-forget, like
     /// [`Self::set_audio_muted`].
@@ -2980,6 +3035,9 @@ fn media_loop(
                 }
                 MediaJob::GateAudio { label, muted } => {
                     sfu.gate_audio(&label, muted);
+                }
+                MediaJob::VideoGate { label, disabled } => {
+                    sfu.set_video_disabled(&label, disabled);
                 }
                 MediaJob::ScreenGate { label, sharing } => {
                     sfu.set_screen_allowed(&label, sharing);
@@ -3448,6 +3506,61 @@ mod tests {
         assert!(
             sub.routes[0].kf_requested_at.is_some(),
             "a bound, waiting route was never asked for a keyframe"
+        );
+    }
+
+    /// A publisher whose camera the room reports off must not be retried for a
+    /// keyframe. The regression: the camera-off publisher looks idle, so
+    /// `retry_keyframes` cannot tell it from a publisher that has not started
+    /// encoding, and asks it every 300 ms — one PLI per tick, forever, because
+    /// nothing is produced to clear the subscriber's still-waiting route. The
+    /// gate holds the request and leaves the clock untouched, so the first
+    /// demand goes out the moment the gate is cleared.
+    #[test]
+    fn an_off_camera_is_not_retried_for_a_keyframe_until_the_gate_is_cleared() {
+        let mut sfu = new_sfu();
+        let p1 = accept_pub(&mut sfu, "p1");
+        sfu.accept_offer(
+            offer(1, 1, Direction::RecvOnly),
+            Role::Sub,
+            "s".to_string(),
+            vec!["p1".to_string()],
+        )
+        .expect("subscriber accepted");
+        sfu.refresh_pub_ids();
+        let asked = |sfu: &Sfu| {
+            sfu.clients
+                .iter()
+                .find(|c| c.label == "s")
+                .expect("sub")
+                .routes[0]
+                .kf_requested_at
+        };
+
+        // Gated: two ticks, the second well past the 300 ms re-ask cadence,
+        // must leave the retry clock untouched.
+        sfu.set_video_disabled("p1", true);
+        let t0 = Instant::now();
+        sfu.retry_keyframes(t0);
+        sfu.retry_keyframes(t0 + Duration::from_millis(700));
+        let sub = sfu.clients.iter().find(|c| c.label == "s").expect("sub");
+        assert_eq!(sub.routes[0].pub_id, p1, "the route never bound");
+        assert!(sub.routes[0].waiting_kf, "the route was not waiting");
+        assert_eq!(
+            asked(&sfu),
+            None,
+            "the retry clock was spent on a camera the room reports off"
+        );
+
+        // Cleared (the camera came back): the still-waiting route is asked at
+        // once. That the un-gated tick fires is what makes the assertion above
+        // the gate at work, not a route that never wanted a keyframe.
+        sfu.set_video_disabled("p1", false);
+        sfu.retry_keyframes(t0);
+        assert_eq!(
+            asked(&sfu),
+            Some(t0),
+            "clearing the gate did not resume the camera keyframe request"
         );
     }
 

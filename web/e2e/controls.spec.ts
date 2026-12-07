@@ -96,6 +96,44 @@ test.describe.serial("enabled room controls", () => {
     await alice.click("#b-cam");
   });
 
+  test("a camera-off peer hides its last frame until the flag clears", async () => {
+    const { alice, bob, bobName } = fixture.pair;
+    // Located by its name plate, not by a track id: a subscriber rebuild
+    // re-keys a remote tile as `tile-remote-<trackId>`, so an id read once goes
+    // stale, while the name the roster paints does not.
+    const tile = alice.locator("#tiles > .tile", { hasText: bobName });
+    await expect(tile).toHaveCount(1);
+    await expect(tile).not.toHaveClass(/cam-off/);
+    const video = tile.locator("video");
+
+    // Bob's own camera control speaks for him; the roster frame is the room's
+    // answer, and it is what Alice's tile must obey.
+    await bob.click("#b-cam");
+    await h.poll(
+      () => h.roster(alice),
+      (ros) => ros.find((r) => r.name === bobName)?.camera_off === true,
+      15_000,
+      "alice: bob's roster entry says camera off",
+    );
+    await expect(tile).toHaveClass(/cam-off/);
+    // The class is only worth anything if it stops the frame: a frozen last
+    // picture is exactly what a camera-off tile must not show. Read back the
+    // computed style, so a missing CSS rule fails here rather than in review.
+    expect(await video.evaluate((el) => getComputedStyle(el).visibility)).toBe("hidden");
+    // The tile keeps its place and its name: the placeholder is the tile.
+    await expect(tile.locator(".tile-name")).toBeVisible();
+
+    await bob.click("#b-cam");
+    await h.poll(
+      () => h.roster(alice),
+      (ros) => ros.find((r) => r.name === bobName)?.camera_off === false,
+      15_000,
+      "alice: bob's camera is live again",
+    );
+    await expect(tile).not.toHaveClass(/cam-off/);
+    expect(await video.evaluate((el) => getComputedStyle(el).visibility)).toBe("visible");
+  });
+
   test("the layout control switches gallery and speaker view", async () => {
     const alice = fixture.pair.alice;
     await alice.click("#b-layout");

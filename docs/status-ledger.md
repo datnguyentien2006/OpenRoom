@@ -908,3 +908,48 @@ SFU answers with `pub_id = 0` routes). The fix is proven by the e2e test
 `a_host_alone_in_its_own_room_enters_without_a_failure` (a real `zoomd`, a real
 media thread entering an empty room, then a guest joining and the deferred
 subscriber coming up) and by code reading.
+
+## A camera-off peer froze and PLI-stormed the SFU - FIX-L1 (2026-12-07)
+
+Turning a camera off left the peer's tile frozen on its last decoded frame and
+the off publisher PLI-stormed: the operator's log shows +532 PLIs in 2.6 min
+while `camera=Off`, and `pli_to_keyframe_ms_max=163006.4` when one keyframe
+finally answered a request that had been pending across the whole gap. Four
+layers each kept it alive. The desktop publisher never reported its own
+`camera_off` - the only client-side `MediaState` echoed the room's last word -
+so `RosterEntry.camera_off` stayed false for a desktop peer and both renderers
+kept drawing the last decode. The SFU's `retry_keyframes` re-asks every 300 ms
+and its inactive-rid guard is bypassed exactly when a publisher looks fully idle,
+which a camera-off publisher always does; the SFU gated audio and screen but not
+camera. And `video.rs` armed `pending_pli` before its camera-state branch, so
+the off gap was billed as request-to-IDR latency.
+
+The fix: `Outbox` keeps this client's own camera truth and sends it in one
+`MediaState` with the mic truth that already stands (`MicSignals::mic_muted`, so
+a camera report can neither spend an allow-mode host mute nor claim an open mic),
+and both camera entry points call one `apply_camera_control`, so the
+`ZR_CAMERA_CONTROL` driver reports exactly as the dock does; the join seed
+yields to `Joined` (a host mute already stated is never spent by a stale lobby
+answer), the supervisor's own transitions report too, so a camera lost
+mid-meeting (or one that came back) reaches the room, and a build with no camera
+reports off rather than a phantom on;
+`retire_camera_preview` bumps a self-view stop epoch and clears under the slot
+lock, so a frame taken before a stop cannot republish; `purge_camera_slots` drops
+a peer's camera slot when the roster says off; the web tile hides its `<video>`
+behind a `.cam-off` class; the SFU gains a `video_disabled` gate at its single
+PLI choke point, fed from `ws.rs`, with the relay count moved behind an actual
+request; and `video.rs` counts an off-window request (armed or arrived) as
+`pli_ignored`, arms nothing, and forces one IDR on all layers when the camera
+returns.
+
+Gate: **verdict PASS**, every step rc=0, `test-anon`/`test-accounts` **966 passed
+each** (ten over W2-A-FIX1's 956: the new epoch, purge, e2e, SFU-gate and the
+three `enforcement.rs` tests, plus the camera-report, device-transition and
+join-seed tests the review rounds added). Receipt:
+[`perf/raw/fix-l1-camoff-pli-2026-12-07.txt`](perf/raw/fix-l1-camoff-pli-2026-12-07.txt).
+
+**Unverified:** no live Windows run, so the frozen tile and the `163006.4` ms
+latency remain pre-fix evidence. The desktop report path is proven by a new e2e
+(a real `zoomd`, a real media thread, the room's own snapshot coming back with
+`camera_off`), and the camera gate by in-process UDP peers - not by the desktop
+client against the SFU with a live browser viewer.

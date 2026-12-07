@@ -16,8 +16,9 @@
 //! parses `ServerMsg` and publishes the room's `mute_mode` and this client's
 //! `host_muted`, without the media loop ever reading the socket.
 //!
-//! It writes one thing back: [`Outbox::set_mic_muted`] sends
-//! `ClientMsg::MediaState` when the participant changes their own microphone. That
+//! It writes this client's own media state back: [`Outbox::set_mic_muted`] and
+//! [`Outbox::set_camera_off`] send `ClientMsg::MediaState` when the participant
+//! changes their own microphone or camera. That
 //! is not presence cosmetics — under **allow** mode the server releases its SFU
 //! audio gate for a host-muted publisher only when the participant's own state
 //! arrives, so an unreported self-unmute would resume the capture while the far
@@ -114,9 +115,13 @@ pub struct MicSignals {
     /// 0 = unknown, 1 = allow, 2 = strict.
     mode: AtomicU8,
     host_muted: AtomicBool,
-    /// This client's `camera_off` as the server last stated it. Echoed back on a
-    /// microphone update so one report cannot claim the camera changed.
-    camera_off: AtomicBool,
+    /// This client's microphone state as the room states it (the last
+    /// `Joined`/`MediaState`/`Roster` that named us), or as our own mic report
+    /// last set it. A camera report carries this value rather than a fresh
+    /// claim: the server stores one `MediaState` per participant, so a camera
+    /// toggle that invented a mic flag would either spend an allow-mode host
+    /// mute or claim a microphone that is down is open.
+    mic_muted: AtomicBool,
 }
 
 impl MicSignals {
@@ -125,20 +130,26 @@ impl MicSignals {
     fn on_msg(&self, msg: &ServerMsg) {
         match msg {
             ServerMsg::Joined { you, mute_mode, .. } => {
-                *self.me.lock().expect("mic signals") = Some(you.participant_id.clone());
+                {
+                    let mut me = self.me.lock().expect("mic signals");
+                    *me = Some(you.participant_id.clone());
+                    // Stored inside the `me` lock as well: [`Self::seed_local_mic_muted`]
+                    // reads `me` under it, so a seed can never land after the room's
+                    // word and overwrite a host mute the room just applied.
+                    self.mic_muted.store(you.mic_muted, Ordering::Release);
+                }
                 self.mode.store(mode_code(mute_mode), Ordering::Release);
                 self.host_muted.store(you.host_muted, Ordering::Release);
-                self.camera_off.store(you.camera_off, Ordering::Release);
             }
             ServerMsg::MediaState {
                 participant_id,
-                camera_off,
+                mic_muted,
                 host_muted,
                 ..
             } => {
                 if self.is_me(participant_id) {
                     self.host_muted.store(*host_muted, Ordering::Release);
-                    self.camera_off.store(*camera_off, Ordering::Release);
+                    self.mic_muted.store(*mic_muted, Ordering::Release);
                 }
             }
             // A roster snapshot is the room's truth after a role change; find
@@ -150,6 +161,7 @@ impl MicSignals {
                     && let Some(entry) = roster.iter().find(|e| e.participant_id == id)
                 {
                     self.host_muted.store(entry.host_muted, Ordering::Release);
+                    self.mic_muted.store(entry.mic_muted, Ordering::Release);
                 }
             }
             _ => {}
@@ -176,9 +188,39 @@ impl MicSignals {
         self.host_muted.load(Ordering::Acquire)
     }
 
-    /// This client's `camera_off` as the room last stated it.
-    pub fn camera_off(&self) -> bool {
-        self.camera_off.load(Ordering::Acquire)
+    /// This client's microphone state as the room last stated it, or as our own
+    /// mic report last set it. A camera report carries this value: the server
+    /// stores one mic flag per participant, so the camera path must leave the
+    /// mic exactly as it found it.
+    pub fn mic_muted(&self) -> bool {
+        self.mic_muted.load(Ordering::Acquire)
+    }
+
+    /// Record this client's own microphone choice the instant it is reported, so
+    /// a camera report that follows in the same round-trip carries the choice
+    /// rather than the room's not-yet-updated echo (which would revert an
+    /// allow-mode unmute). The reader also writes this from the room's messages;
+    /// on one ordered socket the echo is the latest word, so neither writer can
+    /// leave it stale.
+    pub fn set_local_mic_muted(&self, muted: bool) {
+        self.mic_muted.store(muted, Ordering::Release);
+    }
+
+    /// Seed this client's microphone state before the room has stated it.
+    ///
+    /// The join report carries a mic flag because one `MediaState` holds both,
+    /// and it can be built before `Joined` is read (the media loop's roster
+    /// round trip runs first, so usually the room *has* spoken). When it has,
+    /// its word wins: a host mute applied between the join reply and this
+    /// report must not be spent by a stale lobby answer. The check and the
+    /// store share the `me` lock with [`Self::on_msg`], so `Joined` either
+    /// precedes the seed (which then does nothing) or follows it (and
+    /// overwrites it), and the room's value is the last word in both orders.
+    pub fn seed_local_mic_muted(&self, muted: bool) {
+        let me = self.me.lock().expect("mic signals");
+        if me.is_none() {
+            self.mic_muted.store(muted, Ordering::Release);
+        }
     }
 }
 
@@ -480,11 +522,25 @@ impl PresenceSignals {
 #[derive(Clone, Debug)]
 pub struct Outbox {
     tx: Sender<ClientMsg>,
+    /// This client's own camera state, as this client reports it. The
+    /// participant is the only authority on its own camera — the room has no
+    /// host camera control — so the outbox keeps the local truth instead of
+    /// echoing the room's last word back at it. A mic report that echoed a
+    /// stale `camera_off` could clear a flag the room had just been told to
+    /// set.
+    camera_off: Arc<AtomicBool>,
+    /// The microphone truth a camera report carries. One `MediaState` holds both
+    /// flags and the server stores it per participant, so a camera toggle that
+    /// invented a mic flag would either spend an allow-mode host mute (claiming
+    /// the mic was up) or claim an open mic for a client whose capture is down.
+    /// This is the room's last word about us, or our own mic report the instant
+    /// it is sent.
     mic: Arc<MicSignals>,
 }
 
 impl Outbox {
-    /// Report the participant's own microphone choice.
+    /// Report the participant's own microphone choice, carrying the camera
+    /// state this client last reported.
     ///
     /// The value is [`MicPolicy::self_muted`], the participant's choice, not
     /// `sending`: the server derives the effective flag (a strict room forces a
@@ -492,13 +548,34 @@ impl Outbox {
     ///
     /// [`MicPolicy::self_muted`]: crate::mic::MicPolicy::self_muted
     pub fn set_mic_muted(&self, muted: bool) {
-        let msg = ClientMsg::MediaState {
-            mic_muted: muted,
-            camera_off: self.mic.camera_off(),
-        };
-        // A closed channel means the reader is gone; the seat's `is_alive` and
-        // the meeting teardown own that condition, not this call.
-        let _ = self.tx.send(msg);
+        // Record the choice before it goes on the wire, so a camera report that
+        // follows in the same round-trip carries it rather than reverting to the
+        // room's not-yet-updated echo.
+        self.mic.set_local_mic_muted(muted);
+        self.report(muted, self.camera_off.load(Ordering::Relaxed));
+    }
+
+    /// Report the participant's own camera choice, carrying the microphone
+    /// state this client last stated or reported. The camera flag is the only
+    /// thing this report changes: one `MediaState` carries both flags, so the
+    /// mic half must be the truth that already stands, never a fresh claim.
+    ///
+    /// The room turns this into the roster's `camera_off`, which is what a
+    /// remote viewer uses to stop drawing the last decoded frame and what the
+    /// SFU uses to stop asking a camera-off publisher for keyframes.
+    pub fn set_camera_off(&self, off: bool) {
+        self.camera_off.store(off, Ordering::Relaxed);
+        self.report(self.mic.mic_muted(), off);
+    }
+
+    /// Put one `MediaState` on the socket's queue. A closed channel means the
+    /// reader is gone; the seat's `is_alive` and the meeting teardown own that
+    /// condition, not the caller.
+    fn report(&self, mic_muted: bool, camera_off: bool) {
+        let _ = self.tx.send(ClientMsg::MediaState {
+            mic_muted,
+            camera_off,
+        });
     }
 
     /// Raise or lower this participant's hand. The room decides whether it is
@@ -578,6 +655,7 @@ impl Seat {
         let stop = Arc::new(AtomicBool::new(false));
         let alive = Arc::new(AtomicBool::new(true));
         let mic = Arc::new(MicSignals::default());
+        let camera_off = Arc::new(AtomicBool::new(false));
         let share = Arc::new(ShareSignals::default());
         let presence = Arc::new(PresenceSignals::default());
         let (tx, rx) = std::sync::mpsc::channel();
@@ -603,7 +681,11 @@ impl Seat {
             mic: mic.clone(),
             share: Arc::clone(&share),
             presence: Arc::clone(&presence),
-            out: Outbox { tx, mic },
+            out: Outbox {
+                tx,
+                camera_off,
+                mic: Arc::clone(&mic),
+            },
         })
     }
 
@@ -950,6 +1032,7 @@ mod tests {
             host_muted: true,
         });
         assert!(mic.host_muted());
+        assert!(mic.mic_muted(), "the mic flag from the room was dropped");
         // And a release is followed too.
         mic.on_msg(&ServerMsg::MediaState {
             participant_id: "me".into(),
@@ -958,6 +1041,35 @@ mod tests {
             host_muted: false,
         });
         assert!(!mic.host_muted());
+        assert!(!mic.mic_muted(), "the release did not clear the mic flag");
+    }
+
+    #[test]
+    fn a_seed_cannot_override_the_mic_state_the_room_has_stated() {
+        // Before `Joined` the join report's lobby answer is the only truth.
+        let mic = MicSignals::default();
+        mic.seed_local_mic_muted(true);
+        assert!(
+            mic.mic_muted(),
+            "the seed did not apply before the room spoke"
+        );
+
+        // After it, the room's word stands: a host mute applied between the
+        // join reply and the join report must not be spent by a stale answer.
+        let mic = MicSignals::default();
+        mic.on_msg(&ServerMsg::Joined {
+            room_id: "r".into(),
+            you: entry("me", true),
+            roster: vec![],
+            mute_mode: "allow".into(),
+            started_at: 0,
+            server_now: 0,
+            ends_at: None,
+            share_policy: "all".into(),
+            presenter_id: None,
+        });
+        mic.seed_local_mic_muted(false);
+        assert!(mic.mic_muted(), "a stale seed spent the room's mic state");
     }
 
     #[test]
@@ -979,41 +1091,28 @@ mod tests {
             roster: vec![entry("other", false), entry("me", true)],
         });
         assert!(mic.host_muted(), "the roster snapshot did not reach us");
+        assert!(
+            mic.mic_muted(),
+            "the roster snapshot's mic flag did not reach us"
+        );
     }
 
     #[test]
-    fn the_outbox_reports_the_mic_and_echoes_the_cameras_state() {
-        // What the server's SFU gate keys on: the participant's own state after a
-        // self-unmute. A mic-only report must not claim the camera changed, and it
-        // must carry the room's own camera state, which arrives with `Joined`.
-        let mic = Arc::new(MicSignals::default());
+    fn the_outbox_reports_the_local_camera_state_with_the_mic() {
+        // Two independent truths travel on one message. The camera flag is this
+        // client's own (the room has no host camera control); the mic is the room's
+        // last word about us, or our own report. Each report must carry the other
+        // flag unchanged: a camera toggle that invented a mic flag would spend an
+        // allow-mode host mute, and a mic toggle that invented a camera flag would
+        // hide a camera that is still producing.
         let (tx, rx) = std::sync::mpsc::channel();
+        let mic = Arc::new(MicSignals::default());
         let out = Outbox {
             tx,
+            camera_off: Arc::new(AtomicBool::new(false)),
             mic: Arc::clone(&mic),
         };
-        let mut me = entry("me", false);
-        me.camera_off = true;
-        mic.on_msg(&ServerMsg::Joined {
-            room_id: "r".into(),
-            you: me,
-            roster: vec![],
-            mute_mode: "allow".into(),
-            started_at: 0,
-            server_now: 0,
-            ends_at: None,
-            share_policy: "all".into(),
-            presenter_id: None,
-        });
-        // A later state message is followed too, so a camera the host sees as off
-        // is what the next mic report echoes.
-        mic.on_msg(&ServerMsg::MediaState {
-            participant_id: "me".into(),
-            mic_muted: true,
-            camera_off: false,
-            host_muted: true,
-        });
-        assert!(!mic.camera_off());
+        // Before any camera report the client claims the camera is on.
         out.set_mic_muted(false);
         assert_eq!(
             rx.try_recv()
@@ -1023,9 +1122,33 @@ mod tests {
                 camera_off: false
             }
         );
+        // A camera-off report carries the mic truth that stands (up) and does not
+        // claim a mute of its own.
+        out.set_camera_off(true);
+        assert_eq!(
+            rx.try_recv()
+                .expect("the camera report reached the socket's queue"),
+            ClientMsg::MediaState {
+                mic_muted: false,
+                camera_off: true
+            }
+        );
+        // A later mic report carries the camera truth just reported, not a fresh
+        // default: the order of the two toggles must not matter.
         out.set_mic_muted(true);
         assert_eq!(
-            rx.try_recv().expect("the mute reached the socket's queue"),
+            rx.try_recv()
+                .expect("the later mute reached the socket's queue"),
+            ClientMsg::MediaState {
+                mic_muted: true,
+                camera_off: true
+            }
+        );
+        // And the camera-on report still carries the mic state the mic report set.
+        out.set_camera_off(false);
+        assert_eq!(
+            rx.try_recv()
+                .expect("the camera-on report reached the socket's queue"),
             ClientMsg::MediaState {
                 mic_muted: true,
                 camera_off: false
@@ -1225,9 +1348,12 @@ mod tests {
 
     #[test]
     fn the_outbox_sends_hand_chat_and_speaking() {
-        let mic = Arc::new(MicSignals::default());
         let (tx, rx) = std::sync::mpsc::channel();
-        let out = Outbox { tx, mic };
+        let out = Outbox {
+            tx,
+            camera_off: Arc::new(AtomicBool::new(false)),
+            mic: Arc::new(MicSignals::default()),
+        };
         out.set_hand(true);
         assert_eq!(
             rx.try_recv().expect("the hand reached the socket's queue"),

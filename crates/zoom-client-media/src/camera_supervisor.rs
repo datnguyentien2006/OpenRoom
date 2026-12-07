@@ -1231,9 +1231,20 @@ mod tests {
         // A device that comes back clears it once a frame flows again.
         let events = Arc::new(Events::default());
         let mut sup = CameraSupervisor::with_params(scripted(&events, Script::FailOnce), fast());
-        assert!(wait_until(Duration::from_millis(1000), || {
-            sup.counters().lost >= 1
-        }));
+        // `lost` is bumped just before the state flips to `Lost`, so waiting on
+        // it alone can observe the *previous* open's `Running` and then race the
+        // reason being recorded — the assertion below read that as a recovered
+        // camera that still reports an error. `opens >= 2` is the second open,
+        // which only happens after the loss, so a `Running` read after it is a
+        // genuine recovery. Both counters are monotonic.
+        assert!(
+            wait_until(Duration::from_millis(1000), || {
+                let c = sup.counters();
+                c.lost >= 1 && c.opens >= 2
+            }),
+            "the injected error never landed or was never reopened: {:?}",
+            sup.counters()
+        );
         assert!(
             wait_until(Duration::from_millis(1000), || sup.state()
                 == CameraState::Running),
