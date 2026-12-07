@@ -24,6 +24,7 @@
 use std::net::{TcpListener, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command as Process, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use zoom_proto::api::{CreateRoom, JoinRoom};
@@ -49,7 +50,12 @@ struct Server {
 
 impl Server {
     fn start() -> Self {
-        let dir = std::env::temp_dir().join(format!("zr-e2e-{}", std::process::id()));
+        // One temp directory per server: the tests run in parallel threads, and a
+        // shared directory would have two `zoomd.toml` files racing under one
+        // path and one `Drop` deleting the other test's files.
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("zr-e2e-{}-{n}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("a temp directory for the e2e server");
         // The static shell is not part of this flow, but zoomd checks the
         // directory at start; an empty one is a valid deployment with no web
@@ -294,4 +300,135 @@ fn a_host_creates_a_room_and_a_guest_joins_it() {
         Event::Joined(Err(_)) => {}
         other => panic!("a wrong passcode was answered with {other:?}"),
     }
+}
+
+/// A host that has just created a room is the only member of it. The media
+/// worker used to answer that with `Failed("nobody else is in the room yet")`
+/// and the meeting never opened; the receive half is now deferred until a guest
+/// appears, so entering your own empty room is an ordinary meeting. A guest then
+/// joining brings that deferred subscriber up (the `Layout` event).
+#[test]
+fn a_host_alone_in_its_own_room_enters_without_a_failure() {
+    let server = Server::start();
+
+    let host = Handle::spawn(&server.base).expect("the host's worker starts");
+    let mut host_net = host.take_events().expect("the host owns its stream");
+    host.send(Command::Create(CreateRoom {
+        room_id: "M1-E2E-solo".to_string(),
+        display_name: "Host".to_string(),
+        passcode: String::new(),
+        mute_mode: None,
+    }));
+    let issued = match answer(&mut host_net, "the created room") {
+        Event::Created(Ok(issued)) => issued,
+        Event::Created(Err(error)) => panic!("POST /api/rooms failed: {error}"),
+        other => panic!("the worker answered the wrong call: {other:?}"),
+    };
+
+    // The thread the "enter the room" press starts, for the host and nobody
+    // else. It opens the seat and polls presence; an empty roster is not a
+    // failure, so it must not refuse entry.
+    let media = crate::media::Handle::start(
+        crate::media::Start {
+            base: server.base.clone(),
+            room: issued.room_id.clone(),
+            me: issued.participant_id.clone(),
+            token: zoom_client_core::secret::Secret::new(issued.token.clone()),
+            cam: false,
+            initial_mic_muted: false,
+            mic_device: zoom_client_media::device_select::DeviceSelection::Default,
+            speaker_device: zoom_client_media::device_select::DeviceSelection::Default,
+            camera_device: zoom_client_media::device_select::DeviceSelection::Default,
+        },
+        0,
+    );
+    let mut events = media.take_events().expect("the host owns the media stream");
+
+    // 1. Entering alone: no `Failed`, and the roster is just this host. The
+    //    defect delivered a `Failed` and never a `Room`.
+    let deadline = Instant::now() + PATIENCE;
+    let mut saw_solo = false;
+    while Instant::now() < deadline && !saw_solo {
+        match events.try_recv() {
+            Ok(crate::media::Event::Failed(message)) => {
+                panic!("a host alone in its own room was refused entry: {message}")
+            }
+            Ok(crate::media::Event::Room(state)) => {
+                assert_eq!(
+                    state.me, issued.participant_id,
+                    "the seat named another participant as this client"
+                );
+                if state.roster.len() == 1 {
+                    saw_solo = true;
+                }
+            }
+            Ok(_) => {}
+            Err(_) => std::thread::sleep(Duration::from_millis(20)),
+        }
+    }
+    assert!(
+        saw_solo,
+        "the media thread never reported the room the host is alone in"
+    );
+
+    // 2. A guest joins. The subscriber the host could not offer while alone is
+    //    built on that roster change. `Layout` is the only event that carries the
+    //    subscriber's slot layout, so its arrival is the proof that the deferred
+    //    path ran: reverting that block leaves the host stuck at "alone" and this
+    //    assertion is what fails.
+    let guest = Handle::spawn(&server.base).expect("the guest's worker starts");
+    let mut guest_events = guest.take_events().expect("the guest owns its stream");
+    guest.send(Command::Join {
+        room_id: issued.room_id.clone(),
+        body: JoinRoom {
+            display_name: "Guest".to_string(),
+            passcode: String::new(),
+            token: None,
+        },
+    });
+    let joined = match answer(&mut guest_events, "the guest's join") {
+        Event::Joined(Ok(joined)) => joined,
+        Event::Joined(Err(error)) => panic!("the guest could not join the host's room: {error}"),
+        other => panic!("the guest's worker answered the wrong call: {other:?}"),
+    };
+    // `POST /join` mints the ticket; the seat is the socket that puts the guest in
+    // the room's presence. Without it the host's roster never changes and the
+    // deferred build is never asked for.
+    let _guest_seat = zoom_client_media::seat::Seat::open(
+        &server.base,
+        &issued.room_id,
+        &zoom_client_core::secret::Secret::new(joined.token.clone()),
+    )
+    .expect("the guest's seat opens");
+
+    let deadline = Instant::now() + PATIENCE;
+    let mut saw_layout = false;
+    let mut saw_two = false;
+    while Instant::now() < deadline && !(saw_layout && saw_two) {
+        match events.try_recv() {
+            Ok(crate::media::Event::Failed(message)) => {
+                panic!("the deferred receive half failed: {message}")
+            }
+            Ok(crate::media::Event::Layout(layout)) => {
+                assert_eq!(
+                    layout.publishers,
+                    vec![joined.participant_id.clone()],
+                    "the deferred subscriber was not offered for the guest"
+                );
+                saw_layout = true;
+            }
+            Ok(crate::media::Event::Room(state)) => {
+                if state.roster.len() == 2 {
+                    saw_two = true;
+                }
+            }
+            Ok(_) => {}
+            Err(_) => std::thread::sleep(Duration::from_millis(20)),
+        }
+    }
+    assert!(
+        saw_layout,
+        "a guest joining did not bring the deferred receive half up (no Layout)"
+    );
+    assert!(saw_two, "the host never saw the two-member roster");
 }

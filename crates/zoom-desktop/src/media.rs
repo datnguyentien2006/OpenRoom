@@ -13,9 +13,11 @@
 //!
 //! - **No async runtime.** The thread blocks on a socket with a timeout; the
 //!   only future in the app is the channel that wakes iced (ADR-0023).
-//! - **Failure is a value.** A room the client cannot subscribe to, a base URL
-//!   the transport refuses, an empty roster — each becomes [`Event::Failed`]
-//!   with a sentence, shown to the user, rather than a panic on a worker thread.
+//! - **Failure is a value.** A room the client cannot subscribe to or a base URL
+//!   the transport refuses becomes [`Event::Failed`] with a sentence, shown to
+//!   the user, rather than a panic on a worker thread. A roster that names nobody
+//!   but this client is not a failure: the receive half is deferred until someone
+//!   joins, so a host alone in a room it just created still enters.
 //! - **The thread exits when the meeting does.** Dropping the [`Handle`] closes
 //!   the command channel and the loop returns; there is no "stop" message to
 //!   forget, though [`Command::Stop`] exists so a leave is immediate rather than
@@ -412,6 +414,12 @@ fn speaking_step(
 /// before every read, and the send probe measured it (`capture_queue_ms_avg`).
 /// 5 ms holds the backlog near one device period without a busy loop.
 const PUMP_WAIT: Duration = Duration::from_millis(5);
+
+/// How long a failed deferred receive build waits before it retries. A roster
+/// change still triggers a build at once; this timer is for the failure that no
+/// later message would otherwise retry, so a host is never left with a guest it
+/// can see but cannot hear.
+const RECEIVE_RETRY: Duration = Duration::from_secs(2);
 
 /// How often the process's CPU is sampled for the governor.
 const LOAD_INTERVAL: Duration = Duration::from_millis(500);
@@ -2445,6 +2453,71 @@ fn purge_screen_slots(frames: &mut [Option<(u64, Arc<YuvFrame>)>], cameras: usiz
     }
 }
 
+/// Build the receive half: connect the subscriber to `publishers` (in roster
+/// order), wrap it in the pipeline and lay its slots out — rank the slots, size
+/// the frame buffer to the slot layout, and tell the UI the layout.
+///
+/// The signaller is taken by value and handed back on error, so a deferred build
+/// (see `run_inner`) can retry with the same token instead of losing it. Handing
+/// the whole `Http` back in the error is the point — the retry reuses it — so the
+/// error variant is deliberately not boxed.
+#[allow(clippy::too_many_arguments, clippy::result_large_err)]
+fn install_receive(
+    signaller: Http,
+    publishers: &[String],
+    names: &std::collections::BTreeMap<String, String>,
+    mix_rate: u32,
+    mix_channels: u16,
+    recorder: Option<zoom_client_media::record::Recorder>,
+    events: &UnboundedSender<Event>,
+    frames: &Frames,
+) -> Result<Pipeline, (String, Http)> {
+    let subscriber = match Subscriber::connect_with_screen(publishers, &signaller) {
+        Ok(subscriber) => subscriber,
+        Err(e) => return Err((e.to_string(), signaller)),
+    };
+    // The offer carries a `[Camera, Screen]` pair per publisher, so the slots
+    // are twice the publishers: cameras first, then one screen each. The frame
+    // buffer must match, or a screen's picture would land in a camera tile.
+    let slot_count = subscriber.slots().len();
+    let mut pipeline = match Pipeline::new(subscriber, mix_rate, mix_channels, budget_cores()) {
+        Ok(pipeline) => pipeline,
+        Err(e) => return Err((e.to_string(), signaller)),
+    }
+    .with_jitter(jitter_config())
+    .with_recorder(recorder);
+    if let Some(ms) = lead_override_ms() {
+        tracing::warn!(
+            lead_ms = ms,
+            "device-side lead pinned by ZR_AUDIO_LEAD_MS (measurement)"
+        );
+        pipeline = pipeline.with_lead_ms(ms);
+    }
+    if let Some(pressure) = governor_pin() {
+        tracing::warn!(pressure, "governor pinned by ZR_GOVERNOR_PIN (measurement)");
+        pipeline.pin_governor(pressure);
+    }
+    // The screen-share ranking: cameras are `Visible` and every screen is
+    // `Hidden` until the seat names a presenter, which promotes that screen to
+    // the Stage (`Focused`). Set before the first frame so a screen never decodes
+    // at full cost on speculation.
+    apply_priorities(&mut pipeline, publishers.len(), None);
+    // Tell the UI the slot layout once, so it can separate the camera grid from
+    // the Stage and map a presenter id to its screen slot.
+    let _ = events.unbounded_send(Event::Layout(Layout {
+        publishers: publishers.to_vec(),
+        names: names.clone(),
+    }));
+    // One slot per m-line, in offer order: the cameras, then the screens.
+    if let Ok(mut f) = frames.lock() {
+        f.clear();
+        f.resize(slot_count, None);
+    } else {
+        return Err(("the frame buffer was poisoned".to_string(), signaller));
+    }
+    Ok(pipeline)
+}
+
 fn run(
     start: Start,
     commands: Receiver<Command>,
@@ -2465,6 +2538,7 @@ fn run(
     ) {
         Ok(removed) => removed,
         Err(message) => {
+            tracing::error!(error = %message, "the media thread could not start or continue");
             let _ = events.unbounded_send(Event::Failed(message));
             false
         }
@@ -2537,9 +2611,11 @@ fn run_inner(
         publishers.push(member.participant_id.clone());
         names.insert(member.participant_id.clone(), member.name.clone());
     }
-    if publishers.is_empty() {
-        return Err("nobody else is in the room yet".to_string());
-    }
+    // An empty list is not an error: a host who has just created a room is the
+    // only member, and a subscriber cannot offer a session with no publishers
+    // (the SFU fixes a subscriber's routes at accept and this client does not
+    // renegotiate). The receive half is built below, deferred by the loop until
+    // the first guest appears.
 
     // "Record everything" (spec 2.3): off unless ZR_RECORD is set. When it is, the
     // taps write the receive stages, the send path's pre-encode signal, the
@@ -2696,56 +2772,49 @@ fn run_inner(
     // The dock's share control, from the first tick the way the camera's is.
     let _ = events.unbounded_send(Event::Screen(first_screen_reply));
 
-    let signaller = Http {
+    // The receive half: the signaller, the subscriber and the pipeline. It is
+    // built now when the roster already names a publisher, and deferred by the
+    // loop when this client is alone — a client that has just created a room is
+    // the only member, and an offer with no publishers is refused (`NoPublishers`,
+    // or `NoChanges`). Holding the signaller keeps the token alive so the loop can
+    // build the same session the moment a guest appears.
+    let mut sub_pending: Option<Http> = Some(Http {
         api,
         room,
         token,
         server: route(&base),
         kind: OfferKind::Sub,
-    };
-    let subscriber =
-        Subscriber::connect_with_screen(&publishers, &signaller).map_err(|e| e.to_string())?;
-    // The offer carries a `[Camera, Screen]` pair per publisher, so the slots
-    // are twice the publishers: cameras first, then one screen each. The frame
-    // buffer must match, or a screen's picture would land in a camera tile.
-    let slot_count = subscriber.slots().len();
-
-    let mut pipeline = Pipeline::new(subscriber, mix_rate, mix_channels, budget_cores())
-        .map_err(|e| e.to_string())?
-        .with_jitter(jitter_config())
-        .with_recorder(recorder.clone());
-    if let Some(ms) = lead_override_ms() {
-        tracing::warn!(
-            lead_ms = ms,
-            "device-side lead pinned by ZR_AUDIO_LEAD_MS (measurement)"
+    });
+    let mut pipeline: Option<Pipeline> = if publishers.is_empty() {
+        tracing::info!(
+            "only this client is in the room; the receive pipeline is deferred until a participant joins"
         );
-        pipeline = pipeline.with_lead_ms(ms);
-    }
-    if let Some(pressure) = governor_pin() {
-        tracing::warn!(pressure, "governor pinned by ZR_GOVERNOR_PIN (measurement)");
-        pipeline.pin_governor(pressure);
-    }
-
-    // The screen-share ranking: cameras are `Visible` and every screen is
-    // `Hidden` until the seat names a presenter, which promotes that screen to
-    // the Stage (`Focused`). Set before the first frame so a screen never decodes
-    // at full cost on speculation.
-    apply_priorities(&mut pipeline, publishers.len(), None);
-
-    // Tell the UI the slot layout once, so it can separate the camera grid from
-    // the Stage and map a presenter id to its screen slot.
-    let _ = events.unbounded_send(Event::Layout(Layout {
-        publishers: publishers.clone(),
-        names,
-    }));
-
-    // One slot per m-line, in offer order: the cameras, then the screens.
-    if let Ok(mut f) = frames.lock() {
-        f.clear();
-        f.resize(slot_count, None);
+        None
     } else {
-        return Err("the frame buffer was poisoned".to_string());
-    }
+        let signaller = sub_pending
+            .take()
+            .expect("the pending signaller is set just above");
+        match install_receive(
+            signaller,
+            &publishers,
+            &names,
+            mix_rate,
+            mix_channels,
+            recorder.clone(),
+            events,
+            frames,
+        ) {
+            Ok(receive) => Some(receive),
+            Err((message, _)) => return Err(message),
+        }
+    };
+    // The roster a deferred receive build last failed with, and when to retry it,
+    // so a transient failure is retried without waiting for another message.
+    let mut sub_retry: Option<(
+        Vec<String>,
+        std::collections::BTreeMap<String, String>,
+        Instant,
+    )> = None;
 
     let mut generation: u64 = 0;
     let mut last_snapshot = Instant::now();
@@ -2793,8 +2862,16 @@ fn run_inner(
     loop {
         match commands.try_recv() {
             Ok(Command::Stop) | Err(mpsc::TryRecvError::Disconnected) => break,
-            Ok(Command::Priority { slot, priority }) => pipeline.set_priority(slot, priority),
-            Ok(Command::Gain { slot, gain }) => pipeline.set_gain(slot, gain),
+            Ok(Command::Priority { slot, priority }) => {
+                if let Some(pipeline) = pipeline.as_mut() {
+                    pipeline.set_priority(slot, priority);
+                }
+            }
+            Ok(Command::Gain { slot, gain }) => {
+                if let Some(pipeline) = pipeline.as_mut() {
+                    pipeline.set_gain(slot, gain);
+                }
+            }
             Ok(Command::SetMicMuted(muted)) => {
                 self_muted = muted;
                 if let Some(p) = &publisher {
@@ -2857,7 +2934,14 @@ fn run_inner(
                 let (new_playback, notice) = build_switched_playback(&sel, false);
                 let new_rate = new_playback.sample_rate();
                 let new_channels = new_playback.channels();
-                if pipeline.retarget_output(new_rate, new_channels).is_ok() {
+                // With no receive half yet there is no mixer to retarget, so the
+                // switch is accepted outright; the pipeline, when it is built,
+                // opens at this rate.
+                let accepted = match pipeline.as_mut() {
+                    Some(pipeline) => pipeline.retarget_output(new_rate, new_channels).is_ok(),
+                    None => true,
+                };
+                if accepted {
                     playback = new_playback;
                     mix_rate = new_rate;
                     mix_channels = new_channels;
@@ -2922,7 +3006,11 @@ fn run_inner(
             let new_rate = new_playback.sample_rate();
             let new_channels = new_playback.channels();
             speaker_reopen_for = Some(speaker_sel.clone());
-            if pipeline.retarget_output(new_rate, new_channels).is_ok() {
+            let accepted = match pipeline.as_mut() {
+                Some(pipeline) => pipeline.retarget_output(new_rate, new_channels).is_ok(),
+                None => true,
+            };
+            if accepted {
                 playback = new_playback;
                 mix_rate = new_rate;
                 mix_channels = new_channels;
@@ -3042,37 +3130,9 @@ fn run_inner(
         // longer wait on `step`'s socket read or its video decodes, which is the
         // point of the split.
 
-        // While publishing, park in the socket for less than a frame period: a
-        // 20 ms frame boundary can pass inside a 5 ms wait, and the tail of the
-        // capture delay (`dev_delay_p95`) is spent waiting for the receive step
-        // to return. A shorter wait costs a few more empty polls per second and
-        // lets the send path drain capture sooner. Subscribe-only keeps the long
-        // wait — there is no microphone to keep up with.
-        let pump_wait = if publisher.is_some() {
-            Duration::from_millis(2)
-        } else {
-            PUMP_WAIT
-        };
-        let step = pipeline.step(pump_wait);
-
-        if !step.frames.is_empty()
-            && let Ok(mut f) = frames.lock()
-        {
-            for (slot, frame) in step.frames {
-                generation += 1;
-                if let Some(cell) = f.get_mut(slot) {
-                    *cell = Some((generation, frame));
-                }
-            }
-        }
-
-        // The audio clock. Producing a device block per loop pass is the M2
-        // defect: a loop that decodes on every datagram runs several times
-        // faster than real time, and everything it produces is delay. The pacer
-        // answers "how many blocks are due", with the speaker's own backlog as
-        // its ceiling; one `mix_block` pulls one block out of every
-        // participant's jitter buffer, so the jitter buffer is the only place
-        // audio waits and it waits a bounded time.
+        // The clock every poll below shares: taken before the receive step so the
+        // microphone and screen measurement drivers, and the presence poll, run
+        // even when this client has no receive half yet.
         let now = Instant::now();
 
         // The measurement-only mic driver: apply the file's verb as the
@@ -3114,53 +3174,98 @@ fn run_inner(
             }
         }
 
-        let due = pipeline.audio_due(now, playback.queued_frames());
-        // The speaker's own buffer delay, from its callbacks, for the send
-        // thread's `aec_dev_delay_ms` (capture delay + this). Cheap atomic store.
-        output_delay.store(playback.output_delay_us(), Ordering::Relaxed);
-        // The speaker's own health, alongside its backlog: device xruns (a
-        // callback that starved), backend recoveries, and ring frames the
-        // producer could not fit. Cheap atomic reads, so they are current for
-        // the per-minute line rather than only at the snapshot.
-        pipeline.observe_device(
-            playback.underruns(),
-            playback.errors(),
-            playback.recovered_xruns(),
-            playback.backend_stalls(),
-            playback.dropped_frames(),
-        );
-        for _ in 0..due {
-            // The device tap fires at the submission point: `rec` is a cheap
-            // clone so it does not borrow the pipeline across `mix_block`.
-            let rec = pipeline.recorder();
-            match pipeline.mix_block() {
-                Ok(block) => {
-                    // The same block goes to the speaker and back to the send
-                    // path as the far-end reference, so the echo canceller and
-                    // the delay estimator see exactly what was played. A copy
-                    // crosses the thread boundary; a full queue drops the block
-                    // rather than delaying this loop.
-                    if let Some(p) = &publisher {
-                        p.reference(block, mix_rate, mix_channels);
-                    }
-                    playback.write(block);
-                    if let Some(r) = &rec {
-                        r.tap_device(block, playback.sample_rate(), playback.channels());
+        // The receive half, when it exists. A client alone in a room it just
+        // created has no subscriber session yet (the build is deferred until a
+        // publisher appears, below), and every part that needs the pipeline is
+        // here; the seat, camera, microphone, presence and every dock command run
+        // with or without it.
+        if let Some(pipeline) = pipeline.as_mut() {
+            // While publishing, park in the socket for less than a frame period:
+            // a 20 ms frame boundary can pass inside a 5 ms wait, and the tail of
+            // the capture delay (`dev_delay_p95`) is spent waiting for the
+            // receive step to return. A shorter wait costs a few more empty polls
+            // per second and lets the send path drain capture sooner.
+            // Subscribe-only keeps the long wait — there is no microphone to keep
+            // up with.
+            let pump_wait = if publisher.is_some() {
+                Duration::from_millis(2)
+            } else {
+                PUMP_WAIT
+            };
+            let step = pipeline.step(pump_wait);
+
+            if !step.frames.is_empty()
+                && let Ok(mut f) = frames.lock()
+            {
+                for (slot, frame) in step.frames {
+                    generation += 1;
+                    if let Some(cell) = f.get_mut(slot) {
+                        *cell = Some((generation, frame));
                     }
                 }
-                Err(e) => tracing::warn!(error = %e, "the mixer rejected a block"),
             }
-        }
 
-        if !step.alive {
-            break;
-        }
+            // The audio clock. Producing a device block per loop pass is the M2
+            // defect: a loop that decodes on every datagram runs several times
+            // faster than real time, and everything it produces is delay. The
+            // pacer answers "how many blocks are due", with the speaker's own
+            // backlog as its ceiling; one `mix_block` pulls one block out of
+            // every participant's jitter buffer, so the jitter buffer is the only
+            // place audio waits and it waits a bounded time.
+            let due = pipeline.audio_due(now, playback.queued_frames());
+            // The speaker's own buffer delay, from its callbacks, for the send
+            // thread's `aec_dev_delay_ms` (capture delay + this). Cheap atomic
+            // store.
+            output_delay.store(playback.output_delay_us(), Ordering::Relaxed);
+            // The speaker's own health, alongside its backlog: device xruns (a
+            // callback that starved), backend recoveries, and ring frames the
+            // producer could not fit. Cheap atomic reads, so they are current for
+            // the per-minute line rather than only at the snapshot.
+            pipeline.observe_device(
+                playback.underruns(),
+                playback.errors(),
+                playback.recovered_xruns(),
+                playback.backend_stalls(),
+                playback.dropped_frames(),
+            );
+            for _ in 0..due {
+                // The device tap fires at the submission point: `rec` is a cheap
+                // clone so it does not borrow the pipeline across `mix_block`.
+                let rec = pipeline.recorder();
+                match pipeline.mix_block() {
+                    Ok(block) => {
+                        // The same block goes to the speaker and back to the send
+                        // path as the far-end reference, so the echo canceller and
+                        // the delay estimator see exactly what was played. A copy
+                        // crosses the thread boundary; a full queue drops the block
+                        // rather than delaying this loop.
+                        if let Some(p) = &publisher {
+                            p.reference(block, mix_rate, mix_channels);
+                        }
+                        playback.write(block);
+                        if let Some(r) = &rec {
+                            r.tap_device(block, playback.sample_rate(), playback.channels());
+                        }
+                    }
+                    Err(e) => tracing::warn!(error = %e, "the mixer rejected a block"),
+                }
+            }
 
-        if now.duration_since(last_audio_log) >= AUDIO_LOG_EVERY {
-            last_audio_log = now;
-            log_audio(&pipeline);
-        }
+            if !step.alive {
+                break;
+            }
 
+            if now.duration_since(last_audio_log) >= AUDIO_LOG_EVERY {
+                last_audio_log = now;
+                log_audio(pipeline);
+            }
+        } else {
+            // No receive half yet: `pipeline.step` is what parks this loop in the
+            // socket, so without it the loop would spin a core while a host waits
+            // alone. A poll-sized sleep keeps the solo case cheap and still picks
+            // a command up within a frame or two.
+            std::thread::sleep(Duration::from_millis(2));
+        }
         // The governor: this thread's own CPU, averaged over the interval, in
         // cores. Not the process's: the policy's budget is the *decode* budget
         // (ADR-0027), and on a host without a GPU the process's CPU is mostly
@@ -3176,7 +3281,9 @@ fn run_inner(
                     // USER_HZ is 100 on every Linux this runs on; the constant is
                     // stated rather than read with a libc call this crate avoids.
                     let cores = (ticks.saturating_sub(previous)) as f32 / 100.0 / dt.as_secs_f32();
-                    pipeline.observe_load(cores, dt);
+                    if let Some(pipeline) = pipeline.as_mut() {
+                        pipeline.observe_load(cores, dt);
+                    }
                 }
             }
             last_cpu = thread_ticks();
@@ -3199,14 +3306,17 @@ fn run_inner(
                     .map(|i| publishers.len() + i);
                 if stage_slot != last_stage_slot {
                     last_stage_slot = stage_slot;
-                    apply_priorities(&mut pipeline, publishers.len(), stage_slot);
-                    // A screen route the SFU is holding behind its first-keyframe
-                    // gate sends no frames and no sequence hole, so the decode
-                    // path never notices and never asks. Ask once when the Stage
-                    // resolves — which is also the late-join case, where the
-                    // presenter is already set when this client connects.
-                    if let Some(slot) = stage_slot {
-                        pipeline.request_keyframe(slot);
+                    if let Some(pipeline) = pipeline.as_mut() {
+                        apply_priorities(pipeline, publishers.len(), stage_slot);
+                        // A screen route the SFU is holding behind its
+                        // first-keyframe gate sends no frames and no sequence
+                        // hole, so the decode path never notices and never asks.
+                        // Ask once when the Stage resolves — which is also the
+                        // late-join case, where the presenter is already set when
+                        // this client connects.
+                        if let Some(slot) = stage_slot {
+                            pipeline.request_keyframe(slot);
+                        }
                     }
                 }
                 last_share = state.clone();
@@ -3227,9 +3337,84 @@ fn run_inner(
         if now.duration_since(last_presence_poll) >= PRESENCE_POLL {
             last_presence_poll = now;
             let version = presence_signals.version();
-            if version != last_room_version {
+            let version_changed = version != last_room_version;
+            let snapshot = if version_changed {
                 last_room_version = version;
-                let snapshot = presence_signals.snapshot();
+                Some(presence_signals.snapshot())
+            } else {
+                None
+            };
+            // The deferred receive half: while this client is alone there is no
+            // subscriber to offer (an offer with no publishers is refused), so it
+            // is built the first tick a second participant appears, and retried on
+            // a short timer if that build fails. A roster change uses the live
+            // roster; a timer retry reuses the roster the failed attempt offered,
+            // because nothing has changed since.
+            if pipeline.is_none()
+                && let Some(signaller) = sub_pending.take()
+            {
+                let fresh = snapshot.as_ref().map(|s| {
+                    let mut pubs = Vec::new();
+                    let mut names = std::collections::BTreeMap::new();
+                    for member in s.roster.iter().filter(|m| m.participant_id != me) {
+                        pubs.push(member.participant_id.clone());
+                        names.insert(member.participant_id.clone(), member.name.clone());
+                    }
+                    (pubs, names)
+                });
+                match deferred_decision(fresh, sub_retry.as_ref(), now) {
+                    Deferred::Build { pubs, names } => {
+                        match install_receive(
+                            signaller,
+                            &pubs,
+                            &names,
+                            mix_rate,
+                            mix_channels,
+                            recorder.clone(),
+                            events,
+                            frames,
+                        ) {
+                            Ok(receive) => {
+                                tracing::info!(
+                                    publishers = pubs.len(),
+                                    "a participant joined; the receive pipeline is up"
+                                );
+                                publishers = pubs;
+                                pipeline = Some(receive);
+                                // The Stage ranking and the share state are both
+                                // re-derived on the next share poll against the
+                                // new publisher list: that poll runs earlier in
+                                // the loop than this build, so a presenter who was
+                                // already sharing when the guest appeared would
+                                // otherwise stay behind the hidden-screen priority.
+                                last_stage_slot = None;
+                                share_seen = false;
+                                sub_retry = None;
+                            }
+                            Err((message, signaller)) => {
+                                tracing::warn!(
+                                    error = %message,
+                                    "could not build the receive pipeline; retrying on a timer"
+                                );
+                                sub_pending = Some(signaller);
+                                // Keep the roster that failed so the retry needs
+                                // no other message: a transient failure must not
+                                // strand a host with a guest it can see but cannot
+                                // hear.
+                                sub_retry = Some((pubs, names, now + RECEIVE_RETRY));
+                            }
+                        }
+                    }
+                    // Still alone, or the timer is not due: hold the signaller.
+                    Deferred::Hold { drop_retry } => {
+                        if drop_retry {
+                            sub_retry = None;
+                        }
+                        sub_pending = Some(signaller);
+                    }
+                }
+            }
+            if let Some(snapshot) = snapshot {
                 let state = RoomState {
                     me: me.clone(),
                     roster: snapshot.roster,
@@ -3265,7 +3450,9 @@ fn run_inner(
                 outbox.set_speaking(next);
             }
         }
-        if now.duration_since(last_snapshot) >= SNAPSHOT_EVERY {
+        if let Some(pipeline) = pipeline.as_mut()
+            && now.duration_since(last_snapshot) >= SNAPSHOT_EVERY
+        {
             last_snapshot = now;
             let stats = pipeline.stats();
             // The decoded dimensions each slot actually holds, read from the
@@ -3805,10 +3992,138 @@ pub fn live_id(slot: usize) -> u64 {
     LIVE_ID_BASE + slot as u64
 }
 
+/// What one presence tick should do about the deferred receive half.
+#[derive(Debug, PartialEq)]
+enum Deferred {
+    /// Build the subscriber now with this roster.
+    Build {
+        pubs: Vec<String>,
+        names: std::collections::BTreeMap<String, String>,
+    },
+    /// Hold the signaller and try again later. `drop_retry` is set when a roster
+    /// change left nothing to offer, so a retry for a participant who has gone
+    /// does not survive.
+    Hold { drop_retry: bool },
+}
+
+/// Decide what the deferred receive half does on this presence tick.
+///
+/// `fresh` is the roster read this tick, present only when the presence version
+/// moved. A roster that differs from the one that last failed supersedes it and
+/// is built at once; otherwise only the stored retry's timer may fire, so
+/// presence churn (a speaking or chat update bumps the version) cannot spin a
+/// fresh offer every poll. An empty fresh roster means this client is alone
+/// again and drops any stale retry.
+fn deferred_decision(
+    fresh: Option<(Vec<String>, std::collections::BTreeMap<String, String>)>,
+    retry: Option<&(
+        Vec<String>,
+        std::collections::BTreeMap<String, String>,
+        Instant,
+    )>,
+    now: Instant,
+) -> Deferred {
+    match fresh {
+        Some((pubs, names)) if retry.map(|(r, rn, _)| (r, rn)) != Some((&pubs, &names)) => {
+            if pubs.is_empty() {
+                Deferred::Hold { drop_retry: true }
+            } else {
+                Deferred::Build { pubs, names }
+            }
+        }
+        _ => match retry {
+            Some((pubs, names, at)) if now >= *at => Deferred::Build {
+                pubs: pubs.clone(),
+                names: names.clone(),
+            },
+            _ => Deferred::Hold { drop_retry: false },
+        },
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
     use zoom_client_media::device_select::DeviceId;
+
+    // The deferred receive build waits for a roster change or its retry timer;
+    // these pin the decision so a revert of either half fails a test.
+
+    fn roster(ids: &[&str]) -> (Vec<String>, std::collections::BTreeMap<String, String>) {
+        let pubs = ids.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let names = ids
+            .iter()
+            .map(|s| (s.to_string(), s.to_string()))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        (pubs, names)
+    }
+
+    #[test]
+    fn a_changed_roster_supersedes_the_retry_timer() {
+        let now = Instant::now();
+        let (a, an) = roster(&["a"]);
+        let failed = (a, an, now + Duration::from_secs(60));
+        assert_eq!(
+            deferred_decision(Some(roster(&["b"])), Some(&failed), now),
+            Deferred::Build {
+                pubs: vec!["b".to_string()],
+                names: roster(&["b"]).1,
+            },
+            "a changed roster must not wait for the retry timer"
+        );
+    }
+
+    #[test]
+    fn presence_churn_alone_does_not_spin_the_offer() {
+        let now = Instant::now();
+        let (a, an) = roster(&["a"]);
+        let failed = (a, an, now + Duration::from_secs(60));
+        // A fresh read of the identical roster - a speaking or chat frame bumped
+        // the version - must honour the timer, not re-offer every poll.
+        assert_eq!(
+            deferred_decision(Some(roster(&["a"])), Some(&failed), now),
+            Deferred::Hold { drop_retry: false },
+            "an unchanged roster must honour the retry timer"
+        );
+    }
+
+    #[test]
+    fn the_retry_timer_builds_once_it_is_due() {
+        let now = Instant::now();
+        let (a, an) = roster(&["a"]);
+        let failed = (a.clone(), an.clone(), now - Duration::from_secs(1));
+        assert_eq!(
+            deferred_decision(None, Some(&failed), now),
+            Deferred::Build { pubs: a, names: an },
+            "a due retry must rebuild without a new roster"
+        );
+    }
+
+    #[test]
+    fn an_empty_new_roster_drops_the_retry() {
+        let now = Instant::now();
+        let (a, an) = roster(&["a"]);
+        let failed = (a, an, now + Duration::from_secs(60));
+        // The last other participant left: the stored retry is for a gone id and
+        // must not survive to be offered.
+        assert_eq!(
+            deferred_decision(Some(roster(&[])), Some(&failed), now),
+            Deferred::Hold { drop_retry: true },
+            "a roster that emptied must drop the retry"
+        );
+    }
+
+    #[test]
+    fn alone_with_no_retry_holds_the_signaller() {
+        let now = Instant::now();
+        assert_eq!(
+            deferred_decision(Some(roster(&[])), None, now),
+            Deferred::Hold { drop_retry: true }
+        );
+        assert_eq!(
+            deferred_decision(None, None, now),
+            Deferred::Hold { drop_retry: false }
+        );
+    }
 
     #[test]
     fn a_stopped_camera_leaves_no_self_view_frame() {
