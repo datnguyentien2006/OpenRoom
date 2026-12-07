@@ -296,6 +296,20 @@ impl App {
             form.join_room = room;
             form.join_passcode = passcode;
         }
+        // Seed the form from the environment when nothing else has. An invitation
+        // link wins over it; these are for a scripted or two-machine bring-up,
+        // where `ZR_ROOM`/`ZR_NAME` used to be read only by the measurement probe
+        // and so did nothing for an interactive launch.
+        if form.join_room.is_empty()
+            && let Ok(room) = std::env::var("ZR_ROOM")
+        {
+            form.join_room = room;
+        }
+        if form.name.is_empty()
+            && let Ok(name) = std::env::var("ZR_NAME")
+        {
+            form.name = name;
+        }
 
         let mut app = Self {
             lang: Lang::Vi,
@@ -1670,6 +1684,7 @@ fn on_media(app: &mut App, event: media::Event) -> Task<Message> {
             }
         }
         media::Event::Failed(message) => {
+            tracing::warn!(error = %message, "the media session reported a failure");
             if let Some(meeting) = &mut app.meeting {
                 meeting.live = None;
                 // The publisher died with the media thread, so there is no
@@ -1702,6 +1717,7 @@ fn on_media(app: &mut App, event: media::Event) -> Task<Message> {
             restore = restore_windowed(app);
         }
         media::Event::Removed => {
+            tracing::warn!("this participant was removed from the room");
             // A host removed this member: the session is over as a removal and
             // re-entry is refused, so the screen names the cause and returns to
             // the start, the same shape a join-time removal takes.

@@ -1,0 +1,92 @@
+# W2-A-FIX1 - a host alone in a room it had just created could not enter (2026-12-07)
+
+Head at the fix: `84c4625` (parent `0cbcad7`), on `main`. The diagnosis, the exact
+code read and the operator's log are in
+`.opencode/zr-cua-loop/wave2-a-fix1/diag-join-bug.md` (a git-ignored working
+note).
+
+Tree: the gate ran on `84c4625` plus this uncommitted working-tree change (the
+four `crates/zoom-desktop` files and the three docs). Only the elapsed time and
+the test counts below were filled in from `docs/perf/gate-latest.txt` after it.
+
+## Symptom (the operator's run)
+
+Windows 11, MSVC release `zoomd.exe` + `zoom-desktop.exe`
+(`audio-device,camera-mf,screen-wgc`), launched with `ZR_SERVER`, `ZR_ROOM`,
+`ZR_NAME`. Creating a room created it on the server (a Chrome `WebViewer` could
+join that exact room), yet the host could not enter it, and nothing was logged
+after the `fontdb` warning. The env vars pre-filled nothing either.
+
+## Root cause
+
+`crates/zoom-desktop/src/media.rs`, in `run_inner`: the roster was read and the
+list of other participants built; when that list was empty the function returned
+`Err("nobody else is in the room yet")`. A host who has just created a room is its
+only member, so the media thread died before it opened the seat, the camera or the
+microphone. `Event::Failed` reached the model but neither the log (`run`'s `Err`
+had no `tracing` call, and `app.rs` had none on this path) nor a pixel
+(`crates/zoom-desktop/src/screens/meeting.rs` never drew `app.notice`). The guard
+was present since `6d22e661` (2026-11-20).
+
+The refused half is the subscriber: an offer with no publishers is refused
+(`SessionError::NoPublishers` in `crates/zoom-client-media/src/session.rs`; str0m's
+`apply()` yields `NoChanges`), and this client fixes a subscriber's publisher set
+at accept time and does not renegotiate. So the receive half must be built before
+any offer, and the offer must be able to name a publisher.
+
+## Fix
+
+- `crates/zoom-desktop/src/media.rs`: the empty-roster `Err` is removed. The
+  signaller, subscriber and pipeline now live in a new `install_receive`, called
+  either at startup (the roster already names a publisher) or deferred inside the
+  main loop the first time the presence poll reports a second participant. While
+  alone the loop runs the seat, camera, microphone, presence and every dock
+  command with no pipeline. The signaller is held in `sub_pending` and handed back
+  on a failed build, so the next roster change retries with the same token; a
+  failed deferred build is also retried every 2 s on a timer (`RECEIVE_RETRY`), so
+  a transient connect failure cannot leave a host with a guest it can see but
+  cannot hear. A fresh attempt is taken only when the roster differs from the one
+  that last failed, not merely when the presence version moves (a speaking or chat
+  frame bumps that version too), so churn cannot spin a fresh offer every poll;
+  that decision is the pure `deferred_decision`, unit-tested in `media.rs`. A 2 ms
+  per-pass sleep paces the loop while no pipeline exists (the socket wait that
+  paced it lived in `Pipeline::step`).
+- `crates/zoom-desktop/src/media.rs`: the deferred wait, the deferred build and
+  `run`'s `Err` now log.
+- `crates/zoom-desktop/src/app.rs`: `on_media` logs `Failed`/`Removed` at `warn`;
+  `App::new` seeds the welcome form from `ZR_ROOM`/`ZR_NAME` when nothing else has
+  (an invitation link still wins).
+- `crates/zoom-desktop/src/screens/meeting.rs`: the meeting draws `app.notice`, so
+  a media failure/removal/end is visible on the screen it arrives on.
+- `crates/zoom-desktop/src/e2e.rs`: the regression test and a per-server temp
+  directory (below).
+
+## Evidence
+
+| Check | Command | Result |
+|---|---|---|
+| New regression test | `cargo test -p zoom-desktop --features audio-device -- e2e::` (WSL) | 2 passed, 0 failed. `a_host_alone_in_its_own_room_enters_without_a_failure` starts a real `zoomd`, creates a room, starts the real media thread for the host alone, and asserts the thread reports the host's own 1-member roster and never an `Event::Failed`. It then has a guest join and open a seat, and asserts the host's deferred subscriber comes up: an `Event::Layout` naming the guest and a 2-member roster. Reverting the deferral block leaves no `Layout`, so this is what fails. |
+| Retry-decision unit tests | `cargo test -p zoom-desktop --features audio-device -- media::tests` (WSL) | 48 passed, 0 failed. The five new cases pin `deferred_decision`: `a_changed_roster_supersedes_the_retry_timer`, `presence_churn_alone_does_not_spin_the_offer`, `the_retry_timer_builds_once_it_is_due`, `an_empty_new_roster_drops_the_retry`, `alone_with_no_retry_holds_the_signaller`. |
+| clippy | `cargo clippy --workspace --all-targets -- -D warnings` | rc=0 on the frozen tree. Across the passes it flagged 7 findings in the new code: the first run raised four needless borrows of the already-borrowed `events`/`frames`, one collapsible `if`, and `result_large_err` on the deliberate `(String, Http)` error (allowed rather than boxed because handing the signaller back by value is the retry mechanism); moving the retry decision into `deferred_decision` left a dead `sub_retry = None` (clippy `unused_assignments`), now removed. |
+| Whole gate | `scripts/gate.ps1` (receipt `docs/perf/gate-latest.txt`) | verdict **PASS**, all 13 steps rc=0, `test-anon` **956** passed / 0 failed, `test-accounts` **956** passed / 0 failed, elapsed 580.6 s. |
+
+The regression test also gives each `Server::start` its own temp directory;
+both e2e tests now run in parallel threads, and a shared directory had them
+racing on one `zoomd.toml` path and one `Drop` deleting the other's files.
+
+The gate's `camera`, `screen` and `audio-device` steps skip on this host (no
+`x86_64-pc-windows-gnu` target, no `dlltool`), as they did for W2-L6; this change
+does not touch that path.
+
+## What this does not prove
+
+- **No live Windows interactive run.** The fix is proven by the automated e2e (a
+  real `zoomd` and a real media thread entering an empty room) and by reading the
+  code, not by a fresh manual launch. The operator's own create -> share -> enter
+  path should be re-run to confirm symptom 1 (`ZR_ROOM`/`ZR_NAME` now seed the
+  form) and symptom 2 end to end.
+- **The deferred build is exercised, but no media flows through it.** The e2e's
+  guest joins the roster and opens a seat, which makes the host build the
+  subscriber and emit `Layout`; the guest publishes nothing, so the SFU answers
+  with `pub_id = 0` routes and no decoded frame is asserted. A guest that actually
+  publishes is still covered only by the pre-existing send path.

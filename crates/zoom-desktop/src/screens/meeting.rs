@@ -32,6 +32,7 @@ use crate::screens::Meeting;
 use crate::screens::PanelTab;
 use crate::screens::STAGE_FIT;
 use crate::screens::frame;
+use crate::screens::notice;
 use crate::screens::presenter_label;
 use crate::style;
 use crate::theme::{Tokens, color, size};
@@ -587,6 +588,20 @@ pub fn view<'a>(app: &'a App, tokens: Tokens) -> Element<'a, Message> {
     .width(Length::Fill)
     .height(Length::Fill)
     .into();
+
+    // A notice the meeting owns — a media failure, a removal, a session that
+    // ended — is drawn at the top of the room. The welcome and pre-join screens
+    // already draw it; without this the failure that ends a meeting reached the
+    // model but never a pixel.
+    let main: Element<'a, Message> = if let Some(banner) = &app.notice {
+        column![notice(tokens, lang, banner), main]
+            .spacing(size::S4)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
+    } else {
+        main
+    };
 
     // The side drawer sits beside the meeting, not over it: the stage reflows to
     // the left of it (the web client's `with-panel` rule), so a room never hides

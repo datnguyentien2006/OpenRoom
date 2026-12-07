@@ -691,3 +691,27 @@ mingw target, no `dlltool`), leaving MSVC as the compile authority.
 | File | What it is |
 |---|---|
 | `w2-l6-system-audio-2026-12-06.txt` | System audio on a share (WASAPI process loopback). The gate **PASS** receipt pointer (950/950 in both auth modes), the `--features audio-device` test counts (media lib **347**, send integration **2**, desktop **321**), the MSVC clippy results for both the backend and the product feature set (rc=0 each), and - recorded rather than waived - the three wall-clock desktop tests that failed 3/318 in the first `test-accounts` run and then passed 5/5 isolated each plus 321/321 as a suite. Names what it does not prove: **no live Windows run**, so manual rows 27-29 stay UNVERIFIED, and the gate's `audio-device` step skips on this host, leaving MSVC as the authority. |
+
+## A host alone in a room it just created (2026-12-07): `w2-a-fix1-empty-roster-2026-12-07.txt`
+
+`zoom-desktop`'s media worker returned `Err("nobody else is in the room yet")` when
+the roster named only this client - always true for a host who had just created a
+room - so the host could not enter, and `Event::Failed` was neither logged nor
+drawn (`screens/meeting.rs` did not render `app.notice`). The subscriber's
+publisher set is fixed at accept and the client does not renegotiate, so the
+receive half is now deferred: the loop runs the seat, camera, microphone and dock
+commands while alone, and `install_receive` builds the subscriber/pipeline the
+moment a second participant appears; a failed build is retried on a 2 s timer,
+and an immediate retry is taken only when the roster differs from the last failed
+one (so presence churn cannot spin offers) - the decision is unit-tested in
+`media.rs`. `App::new` seeds the welcome form from
+`ZR_ROOM`/`ZR_NAME`, and the meeting draws `app.notice`. The receipt carries the
+gate **PASS** (956/956 in both auth modes, all 13 steps rc=0) and the new e2e
+regression test, whose second half has a guest join and open a seat so the host's
+deferred subscriber comes up (a `Layout`). No live Windows run was made, so
+nothing here is an operator result, and the guest publishes no media, so the
+deferred subscriber is exercised without asserting a decoded frame.
+
+| File | What it is |
+|---|---|
+| `w2-a-fix1-empty-roster-2026-12-07.txt` | Room entry when the host is alone (W2-A-FIX1). The gate **PASS** receipt pointer (956/956 in both auth modes, all 13 steps rc=0), the new e2e regression test `a_host_alone_in_its_own_room_enters_without_a_failure`, the five new `media::tests` for the deferred retry decision, the six clippy findings the first run raised in the new code, and what it does not prove: **no live Windows run**, and no media flows through the deferred subscriber (the e2e has the guest join and open a seat so the subscriber comes up, but the guest publishes nothing). |

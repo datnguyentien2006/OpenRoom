@@ -878,3 +878,33 @@ so nothing here is an acoustic result - rows 27-29 of
 and neither the far-end mix nor the exclusion of the room's own voices has been
 heard.
 
+## Room entry when the host is alone - W2-A-FIX1 (2026-12-07)
+
+`zoom-desktop` could not enter a room it had just created. `media::run_inner`
+built the publisher list from the roster and returned `Err("nobody else is in the
+room yet")` when it was empty - always true for a host who has just created a room
+- so the media thread died before opening the seat, and `Event::Failed` reached
+neither the log nor a pixel (`screens/meeting.rs` never drew `app.notice`). The
+subscriber's offer fixes its publisher set for the call and the client does not
+renegotiate, so the receive half is now deferred: while the roster names only this
+client the loop runs the seat, camera, microphone and every dock command, and the
+subscriber/pipeline is built by `install_receive` the moment a second participant
+appears. `App::new` also seeds the welcome form from `ZR_ROOM`/`ZR_NAME` (an
+invitation link still wins), and the meeting draws `app.notice`. A build that
+fails is retried on a 2 s timer, and an immediate retry is taken only when the
+roster differs from the last failed one, so presence churn (a speaking or chat
+frame) cannot spin offers; that decision is a pure `deferred_decision`,
+unit-tested in `media.rs`.
+
+Gate: **verdict PASS**, every step rc=0, `test-anon`/`test-accounts` **956 passed**
+each (six over W2-L6's 950: the five new `media::tests` for the retry decision and
+the new e2e test). Receipt:
+[`perf/raw/w2-a-fix1-empty-roster-2026-12-07.txt`](perf/raw/w2-a-fix1-empty-roster-2026-12-07.txt).
+
+**Unverified:** no fresh live Windows run, and no media flows through the deferred
+subscriber in the e2e (the guest joins and opens a seat, which makes the host
+build the subscriber and emit `Layout`, but the guest publishes nothing, so the
+SFU answers with `pub_id = 0` routes). The fix is proven by the e2e test
+`a_host_alone_in_its_own_room_enters_without_a_failure` (a real `zoomd`, a real
+media thread entering an empty room, then a guest joining and the deferred
+subscriber coming up) and by code reading.
