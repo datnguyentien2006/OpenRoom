@@ -778,3 +778,28 @@ phase pin what was learned.
 | File | What it is |
 |---|---|
 | `fix-l2-camframe-2026-12-07.txt` | Choppy self-view (FIX-L2), diagnosed and closed without a behaviour change. The disproved RTP fixed-step theory (5400/2970 ticks, elapsed time, not accumulation) and the disproved keyframe storm (`94 = 79 + 15 + 0 + 0` after FIX-L1's camera-off storm, one keyframe per ~6.8 s, below the natural 3.6 s IDR cadence; a forced IDR can never be skipped, so the skip flag cannot move that counter), the device cadence measured on the real hardware (31.14 fps cold at 640x360, 10.15 at 1280x720, settling to 16.67 after ~20 s, with an interleaved 3x10 s A/B showing a bounded retry recovers no extra frames once the device has settled), and the rejected camera `.skip_frames(false)`, measured across **all six** rate-control modes under the shipped config (3990/16127 kbps with the skip off against 253/918 with it on; `Quality` 3983/16093, `Timestamp` 3983/16097, `RC_OFF_MODE` 9543/38103, and the post-skip mode fails on the first picture while buffer mode fails after 11 - no mode does both). The gate ran four times - one red on the first draft (a load-sensitive `gap < 60 ms` assertion, recorded in the receipt) then three green: pre-review, after the round-1 fixes, and after the round-2 fixes. The one on disk is the final run at 581.6 s, 968/968 in both auth modes, all 13 steps rc=0 - two above FIX-L1's 966, exactly the two tests this task adds. Carries the two tests it ships (`the_video_clock_follows_the_wall_clock_not_the_frame_count` and `the_camera_profile_spends_pictures_to_keep_its_budget`) and the `camera_probe` cadence phase. Names what it does not prove: **why** the device settles at 16.67 fps (its own exposure/power behaviour or its USB pipeline - a camera setting, not a patch), and that the screen arm's pre-existing skip-off cost was not re-measured. |
+
+## The fullscreen Stage froze because the shared window was occluded, not because DX12 stalled (2026-12-08): `fix-l3-fullscreen-occlusion-2026-12-08.txt`
+
+A live Windows run froze the shared picture when the operator pressed the in-app
+**Fullscreen** button on a locally-shared screen while the sharing Chrome window
+kept playing; leaving fullscreen resumed it. It was reported as a possible
+DX12 / wgpu / iced presentation stall. A temporary `diag:`-instrumented build
+ruled that out. Through both long fullscreen holds the presenter kept drawing at the
+display rate - `view=prepare=render=presented=288` every 2 s, 288 ~= 144 fps -
+while the captured picture alone stopped advancing: `frames=0` with
+`last_frame_seq` pinned at `249` for 40 s (hold 1, 21 records) and at `592` for
+22 s (hold 2, 12 records). The instant the shared window was un-occluded the frames resumed
+**while still fullscreen**, `+46` frames in one 2 s interval (`249 -> 254 ->
+300`). On a single monitor entering fullscreen sizes `zoom-desktop` to the whole
+display and occludes the locally-shared Chrome window behind it; Chromium's
+Windows `NativeWindowOcclusionTracker` stops painting an occluded window, so
+Windows Graphics Capture delivers no new frames. The stall is upstream of the
+client; nothing behavioural ships. The instrumentation was reverted to clean
+`91730e9`, and the run's send counters also confirm the FIX-L1 camera-off
+behaviour: `pli_requests=0 pli_suppressed=0` with `camera=Off` across the whole
+run.
+
+| File | What it is |
+|---|---|
+| `fix-l3-fullscreen-occlusion-2026-12-08.txt` | Fullscreen Stage freeze (FIX-L3), diagnosed as capture-source occlusion and closed with **no behaviour change**. Read from the operator's live log (.opencode/zr-cua-loop/phase2a2-dx12/logs/rtx4050-diag.log), the instrument's `diag: 2s display pipeline` records split the three hypotheses in one run: our own `view/prepare/render/presented` counters never stopped (288 every 2 s = 144 fps through both long holds) so presentation/composition is healthy; only the captured `frames`/`last_frame_seq` stopped (249 pinned 40 s = 21 records, 592 pinned 22 s = 12 records) and resumed the moment the source window was un-occluded while still fullscreen (+46 frames at `23:07:17`). Verdict: on one monitor fullscreen occludes the locally-shared Chrome window, Chromium's `NativeWindowOcclusionTracker` pauses painting it, and WGC gets 0 new frames - upstream of the client. Corroboration: `pli_requests=0 pli_suppressed=0 camera=Off` throughout. Names what it does not prove: the mechanism is inferred from the correlation plus Chromium's documented occlusion behaviour (the log cannot see inside Chromium), the run had one monitor so the multi-monitor case is unexercised, and the instrumented build is not the shipped one. |

@@ -1,0 +1,74 @@
+# FIX-L3 - the fullscreen Stage froze because the shared window was occluded, not because DX12 stalled (2026-12-08)
+
+Head at the run: `91730e9` on `main`. Evidence: the operator's live log
+`.opencode/zr-cua-loop/phase2a2-dx12/logs/rtx4050-diag.log` (a git-ignored working
+file, 240 808 bytes, 2026-12-07T23:03:23Z..23:13:37Z) from the instrumented build
+`zoom-desktop.exe` sha256
+`E2C15A1FF77BD9C0C6CD1C3ADE019DDA2D2FF43C019A97B9CE9228F7CB665A1E` (built from
+`91730e9` plus a temporary `diag:` instrumentation patch, now reverted; the patch is
+preserved at `.opencode/zr-cua-loop/phase2a2-dx12/fsdiag.patch`).
+
+## Symptom
+
+Viewing a locally-shared screen (a Chrome publisher on the same monitor) in the Stage and
+pressing the in-app **Fullscreen** button froze the shared picture while Chrome kept
+playing; leaving fullscreen resumed it. It was reported as a possible DX12 / wgpu / iced
+presentation stall.
+
+## What the 2 s `diag:` lines show (read from the log, not summarised)
+
+The instrument printed one `diag: 2s display pipeline` record every two seconds carrying
+`fullscreen=`, `slot=`, `local=`, `last_frame_seq=`, `frame_dims=`, `media_msgs=`,
+`frames=`, `presented=`, `view=`, `prepare=` and `render=`.
+
+- **Our own pipeline never stalled.** Through both long fullscreen holds the counters
+  read `view=prepare=render=presented=288` every 2 s (281-289; 288 ~= 144 fps): the
+  renderer kept drawing and presenting at the display rate for the whole freeze.
+- **The Stage picture alone stopped advancing, and only while the window fully occluded.**
+  - Hold 1 (in-app fullscreen `23:06:30.446` -> leaving `23:07:18.494`): 21 consecutive
+    2 s records `23:06:33..23:07:13` (40 s) read `frames=0` with `last_frame_seq` pinned at
+    **249**.
+  - Hold 2 (fullscreen `23:07:38.976` -> leaving `23:08:07.382`): 12 consecutive 2 s
+    records `23:07:43..23:08:05` (22 s) read `frames=0` with `last_frame_seq` pinned at
+    **592**.
+  - (A third, brief toggle - fullscreen `23:07:30.742` -> leaving `23:07:33.244` - is left
+    out of the two holds above; it was too short to add a settled interval.)
+- **The instant the shared window was un-occluded the frames resumed - while still
+  fullscreen.** At `23:07:15` (still `fullscreen=true`) `frames=5`,
+  `last_frame_seq 249 -> 254`; at `23:07:17` `frames=46`, `last_frame_seq 254 -> 300`
+  (**+46 frames in one 2 s interval**). Hold 2 did the same at `23:08:07` (still
+  fullscreen): `frames=14`, `last_frame_seq 592 -> 606`.
+- Capture exclusion was in force the whole time (`diag: SetWindowDisplayAffinity
+  excluded=true` at `23:06:03`, cleared to `excluded=false` at `23:09:15`), so the record
+  read `slot=None local=true`: the Stage was drawing this client's own captured preview,
+  not a peer's decoded screen.
+
+## Verdict
+
+On a single monitor, entering fullscreen sizes `zoom-desktop` to the whole display, which
+occludes the locally-shared Chrome window behind it. Chromium's Windows
+`NativeWindowOcclusionTracker` stops painting an occluded window, so the Windows Graphics
+Capture source delivers no new frames and the shared picture freezes; un-occluding it
+resumes delivery at once, fullscreen or not. **DX12 / wgpu / iced presentation is healthy**
+(288 presented frames per 2 s across the entire freeze). The stall is upstream of the client
+and is not a defect in the DX12 path.
+
+Corroborating a healthy media plane: across the run the send counters read
+`pli_requests=0 pli_suppressed=0` with `camera=Off` (60 records), so the FIX-L1 camera-off
+behaviour holds (no PLI storm) with a peer connected.
+
+## What it does not prove
+
+The occlusion mechanism is read from the correlation above plus Chromium's documented
+occlusion behaviour; the log cannot see inside Chromium. The run had one monitor, so the
+multi-monitor case (where the shared window could stay un-occluded) was not exercised. The
+instrumented build is not the shipped one and its `diag:` counters no longer exist (the
+patch is reverted).
+
+## Consequence
+
+No product change comes from this receipt. The temporary `diag:` instrumentation was
+reverted to clean `91730e9`
+(`crates/zoom-desktop/{affinity.rs,app.rs,screens/meeting.rs,tile.rs}`) and is preserved as
+a patch. This turn's actual change is the Pre-Join lobby fix recorded in
+`docs/status-ledger.md`.

@@ -21,7 +21,9 @@
 
 use std::sync::Arc;
 
-use iced::widget::{Space, Stack, button, checkbox, column, container, row, shader, text};
+use iced::widget::{
+    Space, Stack, button, checkbox, column, container, row, scrollable, shader, text,
+};
 use iced::{Alignment, Element, Length};
 
 use zoom_client_media::camera_supervisor::CameraState;
@@ -47,9 +49,63 @@ const PREVIEW_ID: u64 = 1 << 43;
 /// leaves room for the controls under it on a laptop screen.
 const WELL_HEIGHT: f32 = 240.0;
 
+/// The `widget::Id` of the Pre-Join primary action. A test measures the box the
+/// button itself draws in, so "the Join control is on screen" is a claim about
+/// the control rather than about a label inside it.
+pub(crate) fn join_button_id() -> iced::widget::Id {
+    iced::widget::Id::from("prejoin-join")
+}
+
+/// The `widget::Id` of the Pre-Join back action.
+pub(crate) fn back_button_id() -> iced::widget::Id {
+    iced::widget::Id::from("prejoin-back")
+}
+
 pub fn view<'a>(app: &'a App, tokens: Tokens) -> Element<'a, Message> {
     let lang = app.lang;
-    let busy = app.phase.is_busy();
+
+    // The window opens at 980x640, but the lobby's own content — the hero, the
+    // room, the preview, the meter and the device card — is already taller than
+    // that before a device is picked or a banner is shown. The body therefore
+    // scrolls and the action bar is pinned under it, so the Join control can
+    // never be pushed off the bottom of a short window: the operator's first bug
+    // on this screen was having to resize the window before they could find it.
+    let page = frame(
+        tokens,
+        app,
+        container(
+            column![
+                scrollable(body(app, tokens)).height(Length::Fill),
+                actions(app, tokens),
+            ]
+            .spacing(size::S4)
+            .width(Length::Fill)
+            .height(Length::Fill),
+        )
+        .max_width(620.0)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .padding([size::S4, size::S6]),
+    );
+
+    // The device modal is shared with the meeting: the same inventory, rows and
+    // picks, drawn over this screen while it is open.
+    if app.devices_open {
+        Stack::new()
+            .push(page)
+            .push(meeting::device_picker(tokens, lang, app))
+            .into()
+    } else {
+        page
+    }
+}
+
+/// The lobby body: the room, the live preview, the meter and the device card, as
+/// one column the screen scrolls when the window is shorter than the content.
+/// The action bar is separate and pinned below it — see [`actions`] — so the two
+/// can never trade places and push Join off screen.
+pub(crate) fn body<'a>(app: &'a App, tokens: Tokens) -> Element<'a, Message> {
+    let lang = app.lang;
     let prejoin = &app.prejoin;
 
     let hero = column![
@@ -74,12 +130,6 @@ pub fn view<'a>(app: &'a App, tokens: Tokens) -> Element<'a, Message> {
     .padding(size::S3)
     .width(Length::Fill)
     .style(move |_| style::inset(tokens));
-
-    let join_label = if busy {
-        i18n::t(lang, K::PrejoinJoining)
-    } else {
-        i18n::t(lang, K::PrejoinJoin)
-    };
 
     let controls = card(
         tokens,
@@ -111,11 +161,6 @@ pub fn view<'a>(app: &'a App, tokens: Tokens) -> Element<'a, Message> {
             .spacing(size::S3)
             .align_y(Alignment::Center),
             speaker_status(app, tokens),
-            row![
-                secondary(tokens, i18n::t(lang, K::CommonBack), Message::PrejoinBack),
-                primary(tokens, join_label, Message::PrejoinJoin, !busy),
-            ]
-            .spacing(size::S3),
         ]
         .spacing(size::S3),
     );
@@ -128,25 +173,41 @@ pub fn view<'a>(app: &'a App, tokens: Tokens) -> Element<'a, Message> {
     body = body.push(preview_well(app, tokens));
     body = body.push(mic_meter(tokens, app.mic_level, lang, app.prejoin.mic));
     body = body.push(controls);
+    body.width(Length::Fill).into()
+}
 
-    let page = frame(
-        tokens,
-        app,
-        container(body)
-            .max_width(620.0)
-            .padding([size::S4, size::S6]),
-    );
-
-    // The device modal is shared with the meeting: the same inventory, rows and
-    // picks, drawn over this screen while it is open.
-    if app.devices_open {
-        Stack::new()
-            .push(page)
-            .push(meeting::device_picker(tokens, lang, app))
-            .into()
+/// The action bar, pinned under the scrollable body: Back always returns to the
+/// welcome screen and Join enters the room. The buttons keep `welcome`'s own
+/// styles; the containers that wrap them carry the test ids, so a test measures
+/// the exact box each control draws in.
+pub(crate) fn actions<'a>(app: &'a App, tokens: Tokens) -> Element<'a, Message> {
+    let lang = app.lang;
+    let busy = app.phase.is_busy();
+    let join_label = if busy {
+        i18n::t(lang, K::PrejoinJoining)
     } else {
-        page
-    }
+        i18n::t(lang, K::PrejoinJoin)
+    };
+
+    container(
+        row![
+            container(secondary(
+                tokens,
+                i18n::t(lang, K::CommonBack),
+                Message::PrejoinBack
+            ))
+            .id(back_button_id())
+            .width(Length::Fill),
+            container(primary(tokens, join_label, Message::PrejoinJoin, !busy))
+                .id(join_button_id())
+                .width(Length::Fill),
+        ]
+        .spacing(size::S3),
+    )
+    .width(Length::Fill)
+    .padding([size::S4, 0.0])
+    .style(move |_| style::bar(tokens))
+    .into()
 }
 
 /// The preview well: the heading, the camera's own last frame (mirrored, as the
