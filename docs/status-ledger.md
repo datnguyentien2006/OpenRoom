@@ -953,3 +953,62 @@ latency remain pre-fix evidence. The desktop report path is proven by a new e2e
 (a real `zoomd`, a real media thread, the room's own snapshot coming back with
 `camera_off`), and the camera gate by in-process UDP peers - not by the desktop
 client against the SFU with a live browser viewer.
+
+## The camera self-view is choppy and the device is the cap - FIX-L2 (2026-12-07)
+
+A live Windows run showed the operator's own camera as "delayed / very choppy" on
+loopback while the desktop sent 155 frames in the first 10 s (15.5 fps with the camera's
+warm-up, then 16.6-16.7) and
+`pli_keyframes` climbed 35 -> 114. Two of the three candidate explanations are
+disproven. The RTP clock cannot drift: `rtp_ms` is `Instant::elapsed` taken once
+per frame (`video.rs:547`), `publish.rs:346` turns it into `MediaTime`, and str0m
+rebases to 90 kHz, so the delta is 5400 ticks at this camera's 60 ms gap and 2970
+at 33 ms - never a nominal 3000. The keyframe count is not a storm: the only
+storm in the log is the camera-off one FIX-L1 fixed, and after the resume the
+publisher answers one keyframe per ~6.8 s, below its own 3.6 s IDR cadence, with
+its invariant exact at `94 = 79 + 15 + 0 + 0` and `pli_pending=0`; a forced IDR
+can never be skipped, so the frame-skip flag cannot move that counter either.
+
+What is left is the device, and it is measurable from the tree now:
+`camera_probe` gained a five-second cadence phase because its fixed-33 ms loop
+reads a 60 ms device as "50% pull success" rather than as 16.67 fps. On this
+host's camera it delivers **31.14 fps at 640x360** (the size the product asks for,
+`camera.rs:42-43`) and **10.15 fps at 1280x720**, then settles to **16.67 fps
+after ~20 s** - and an interleaved 3x10 s A/B showed that an 8 ms retry on a
+missed tick recovers no more than one frame once it has (44-52 retries, 167 hits
+against 185 then 166), so the
+pull loop tracks the device rather than capping it.
+
+The one candidate change, camera `.skip_frames(false)`, was implemented, tested
+and then **rejected on measurement**: OpenH264 warns that no bitrate can be
+controlled without the skip, and a full-motion 320x180 source spends **3990 kbps
+against a 180 kbps target** (640x360: 16127 against 600). All six modes were then
+measured under the same config and none does both - `Quality` 3983/16093,
+`Timestamp` 3983/16097, `RC_OFF_MODE` 9543/38103, `Bufferbased` errors after 11
+pictures, `BitrateModePostSkip` errors on the first - so "never drop a picture"
+means "ignore the budget", and the always-on `q` layer at 180 kbps would become a
+~4 Mbps one. Nothing behavioural ships.
+
+What does ship: `media_clock`, the one conversion all three writes make, and
+`the_video_clock_follows_the_wall_clock_not_the_frame_count`, which calls that
+function (not a restatement of it) and adds 1021 ms of irregular gaps summing to
+exactly `1021 * 90` ticks - the producer's `Instant::elapsed` stamp is another
+crate and not covered. Also `the_camera_profile_spends_pictures_to_keep_its_budget` (fewer
+than half the pictures come back **and** the layer stays inside 3x its budget;
+flipping the skip fails it with "gave up 120/120 pictures"), the measured trade
+recorded beside the code in `encode.rs`, and the `camera_probe` cadence phase plus
+its paragraph in `docs/desktop-manual-checklist.md`. Receipt:
+[`perf/raw/fix-l2-camframe-2026-12-07.txt`](perf/raw/fix-l2-camframe-2026-12-07.txt).
+
+Gate: **verdict PASS**, every step rc=0, `test-anon`/`test-accounts` **968 passed
+each** (two over FIX-L1's 966 - the two tests this task adds), elapsed 581.6 s. The gate ran
+four times: one red on the first draft on a load-sensitive `gap < 60 ms` assertion (recorded in
+the receipt, which also records that it passed 3/3 run alone), then three green - pre-review,
+after round-1 fixes, after round-2 fixes. Run 3 is the one `docs/perf/gate-latest.txt` holds.
+
+**Unverified:** why the device settles at 16.67 fps - its own exposure/power
+behaviour or its USB pipeline; the probe cannot separate them, and the
+operator-side next step is a camera setting (lock exposure, raise light, or a
+different device), not a patch. The screen arm's pre-existing
+`.skip_frames(false)` cost was not re-measured either (screen content is mostly
+static, so it is a separate question).
