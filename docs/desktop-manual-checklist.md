@@ -161,7 +161,11 @@ meeting through `media::Start`'s initial-state fields (`initial_mic_muted`,
 choice in the lobby boots the meeting exactly that way. **Test speaker** plays a
 quarter-second local tone on the picked speaker. The device modal is the
 meeting's own (`device_picker`), so the lobby and a running meeting enumerate,
-tick and fall back on one vocabulary.
+tick and fall back on one vocabulary. The screen is split so the two actions can
+never be pushed off a short window: the body — the hero, the room, the preview,
+the meter and the device card — scrolls, and the **Back**/**Join** action bar is
+pinned under it, so both controls are on screen without resizing at the shipped
+`980x640` and at shorter windows.
 
 The handoff is stop-before-start and lives in one place, `lobby::handoff`: the
 preview's camera and microphone handles are closed (`shutdown`, bounded by
@@ -177,6 +181,7 @@ leaving a meeting, releases the preview the same way.
 | 8i | Press **Test speaker** | a short tone plays on the picked speaker; a picked speaker that will not open shows the one-line "could not play a test tone on the selected speaker" note instead | UNVERIFIED |
 | 8j | Open **Devices** on the lobby, pick each kind, then **Join** | the meeting opens the exact devices picked, on the picked microphone and speaker; the camera is released then reopened by the meeting (its light goes out at the handoff and comes back on — never held twice) | UNVERIFIED |
 | 8k | Press **Back** from the pre-join screen | the preview's devices are released (the camera light goes out) and the welcome screen returns | UNVERIFIED |
+| 8l | Reach the pre-join screen at the default `980x640`, and again at a shorter `980x540` | the **Join** and **Back** actions are both visible without scrolling, pinned under the body; the body itself scrolls when it is taller than the window | UNVERIFIED |
 
 ## 3. Echo cancellation, by ear (M3 decision)
 

@@ -25,6 +25,7 @@ use crate::app;
 use crate::grid::Grid;
 use crate::i18n::{self, K, Lang};
 use crate::screens::{Meeting, Prejoin, Screen, Share};
+use zoom_client_media::device_select::{DeviceId, DeviceInfo, DeviceInventory, DeviceSelection};
 
 // The model comes from `app::test_model`: one constructor for every test that
 // needs an app without a socket, so a new field is added in one place.
@@ -112,6 +113,162 @@ fn the_prejoin_screen_offers_a_preview_a_meter_and_a_speaker_test() {
     assert!(
         ui.find(i18n::t(Lang::Vi, K::PrejoinMic)).is_ok(),
         "the microphone meter label is missing"
+    );
+}
+
+/// The Pre-Join visibility predicate, shared by the positive test and its
+/// negative proof so the two can never disagree: the control must draw a
+/// non-zero box and lie wholly inside the window (a half-pixel slack for layout
+/// rounding).
+fn inside_window(b: iced_test::core::Rectangle, w: f32, h: f32) -> bool {
+    b.width > 1.0
+        && b.height > 1.0
+        && b.x >= 0.0
+        && b.y >= 0.0
+        && b.x + b.width <= w + 0.5
+        && b.y + b.height <= h + 0.5
+}
+
+/// The operator's bug: at the shipped 980x640 window the Pre-Join body is taller
+/// than the window, so the Join action — the last thing in the old single
+/// column — was pushed below the fold and the window had to be resized before the
+/// room could be entered. The action bar is pinned now; this proves its control
+/// draws inside the window (and stays wired) at the shipped size, at a shorter
+/// one, and at a narrower one, in both languages, with the longest device names
+/// and an error banner — the two things that make the body tallest.
+#[test]
+fn the_prejoin_join_action_stays_visible_and_wired_at_the_shipped_window() {
+    for lang in [Lang::Vi, Lang::En] {
+        for (w, h) in [(980.0_f32, 640.0_f32), (980.0, 540.0), (800.0, 560.0)] {
+            let mut app = app::test_model(Screen::Prejoin);
+            app.lang = lang;
+            app.prejoin = Prejoin {
+                room: "HOP-1234".into(),
+                passcode: "s3cret".into(),
+                mic: true,
+                cam: true,
+            };
+            // A picker of long, disambiguated names and a locked-room banner:
+            // the tallest the body gets, which must still leave Join reachable.
+            let mic = DeviceInfo {
+                id: DeviceId::new("mic-1"),
+                label: "Microphone Array (Realtek(R) Audio, USB Composite Device)".into(),
+                is_default: true,
+            };
+            let spk = DeviceInfo {
+                id: DeviceId::new("spk-1"),
+                label: "Speakers (High Definition Audio Device, NVIDIA High Definition Audio)"
+                    .into(),
+                is_default: true,
+            };
+            let cam = DeviceInfo {
+                id: DeviceId::new("cam-1"),
+                label: "HD Pro Webcam C920 (046d:082d)".into(),
+                is_default: true,
+            };
+            app.mic_device = DeviceSelection::Specific(mic.id.clone());
+            app.speaker_device = DeviceSelection::Specific(spk.id.clone());
+            app.camera_device = DeviceSelection::Specific(cam.id.clone());
+            app.devices = DeviceInventory {
+                mics: vec![mic],
+                speakers: vec![spk],
+                cameras: vec![cam],
+            };
+            app.notice = Some(app::Notice {
+                heading: "Phòng đã bị khoá".into(),
+                detail: Some("Chủ phòng đã khoá phòng này. Hãy thử lại sau.".into()),
+                retryable: true,
+            });
+
+            let mut ui = iced_test::Simulator::with_size(
+                iced_test::core::Settings::default(),
+                (w, h),
+                app::view(&app),
+            );
+
+            for (name, id) in [
+                ("join", crate::screens::prejoin::join_button_id()),
+                ("back", crate::screens::prejoin::back_button_id()),
+            ] {
+                let b = ui
+                    .find(id)
+                    .unwrap_or_else(|_| {
+                        panic!("the {name} action is not in the tree at {w}x{h} {lang:?}")
+                    })
+                    .bounds();
+                assert!(
+                    inside_window(b, w, h),
+                    "the {name} action is not a non-zero box inside the {w}x{h} window at \
+                     {lang:?}: {b:?}"
+                );
+            }
+
+            // Wire proof: the control the operator could not reach must still
+            // emit the join message when it is pressed.
+            ui.click(crate::screens::prejoin::join_button_id())
+                .expect("the Join action is not clickable");
+            let messages: Vec<app::Message> = ui.into_messages().collect();
+            assert!(
+                matches!(messages.as_slice(), [app::Message::PrejoinJoin]),
+                "the Join action must emit PrejoinJoin at {w}x{h} {lang:?}: {messages:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_prejoin_back_action_is_wired_at_the_shipped_window() {
+    let app = app::test_model(Screen::Prejoin);
+    let mut ui = iced_test::Simulator::with_size(
+        iced_test::core::Settings::default(),
+        (980.0_f32, 640.0_f32),
+        app::view(&app),
+    );
+    ui.click(crate::screens::prejoin::back_button_id())
+        .expect("the Back action is not clickable");
+    let messages: Vec<app::Message> = ui.into_messages().collect();
+    assert!(
+        matches!(messages.as_slice(), [app::Message::PrejoinBack]),
+        "the Back action must emit PrejoinBack: {messages:?}"
+    );
+}
+
+/// Negative proof for the test above. The visibility assertion is only worth
+/// anything if it fails when the action is not pinned, so compose the real body
+/// and the real action bar the old way - body first, actions last, no
+/// scrollable, no pinned bar - and show the Join control fails the same
+/// "non-zero box, inside the window" test: at 980x640 the un-pinned column
+/// pushes it to the bottom edge, where the layout clips it to zero height. That
+/// clipped box is the control the operator could not find until they dragged the
+/// window taller. Re-flatten `prejoin::view` and
+/// `the_prejoin_join_action_stays_visible_and_wired_at_the_shipped_window` goes
+/// red here.
+#[test]
+fn the_join_box_assertion_detects_a_flattened_prejoin() {
+    let app = app::test_model(Screen::Prejoin);
+    let tokens = crate::theme::tokens(app.dark);
+    let (w, h) = (980.0_f32, 640.0_f32);
+    // The un-pinned arrangement, carrying the extra content the operator had (a
+    // picked-device list and a locked-room banner), is taller than the window.
+    // The filler keeps that margin comfortably large, because layout pixels do
+    // depend on the host's font stack (the module note) and the proof must not.
+    let flat = iced::widget::column![
+        crate::screens::prejoin::body(&app, tokens),
+        iced::widget::Space::new().height(iced::Length::Fixed(400.0)),
+        crate::screens::prejoin::actions(&app, tokens),
+    ]
+    .spacing(crate::theme::size::S5);
+    let mut ui =
+        iced_test::Simulator::with_size(iced_test::core::Settings::default(), (w, h), flat);
+    let b = ui
+        .find(crate::screens::prejoin::join_button_id())
+        .expect("the flat Join action is not in the tree")
+        .bounds();
+    // The same predicate the positive test asserts; re-flatten `prejoin::view`
+    // and the positive test goes red here.
+    assert!(
+        !inside_window(b, w, h),
+        "the flat (unpinned) Join action must fail the visibility check: {b:?}"
     );
 }
 

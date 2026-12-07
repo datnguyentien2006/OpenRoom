@@ -1012,3 +1012,67 @@ operator-side next step is a camera setting (lock exposure, raise light, or a
 different device), not a patch. The screen arm's pre-existing
 `.skip_frames(false)` cost was not re-measured either (screen content is mostly
 static, so it is a separate question).
+
+## The fullscreen Stage froze upstream of the client, and the Pre-Join Join button was pushed off the default window - FIX-L3 (2026-12-08)
+
+Three findings: the operator's fullscreen-freeze run, the real Pre-Join blocker it
+surfaced, and a read-only audit of the web client's screen share.
+
+**The fullscreen freeze is not in our code.** The operator pressed the in-app
+**Fullscreen** button while viewing a locally-shared screen (a Chrome window on
+the same monitor) and the shared picture froze while Chrome kept playing; leaving
+fullscreen resumed it. A temporary `diag:`-instrumented build answered the three
+candidate explanations in one run. It had not stalled: through both long fullscreen
+holds the presenter kept drawing and presenting at the display rate
+(`view=prepare=render=presented=288` every 2 s, 288 ~= 144 fps), while the
+captured picture alone stopped advancing - `frames=0` with `last_frame_seq`
+pinned at `249` for 40 s (hold 1, 23:06:33..23:07:13) and at `592` for 22 s
+(hold 2, 23:07:43..23:08:05). The instant the shared window was un-occluded the
+frames resumed **while still fullscreen** (`23:07:17`: `frames=46`,
+`last_frame_seq 249 -> 254 -> 300`). On a single monitor, entering fullscreen
+sizes `zoom-desktop` to the whole display and occludes the locally-shared Chrome
+window behind it; Chromium's Windows `NativeWindowOcclusionTracker` stops
+painting an occluded window, so Windows Graphics Capture delivers no new frames.
+The stall is upstream of the client. Nothing behavioural ships from it; the
+instrumentation was reverted to clean `91730e9`. The same run also holds the
+camera-off behaviour FIX-L1 fixed: `pli_requests=0 pli_suppressed=0` with
+`camera=Off` across the run, with a peer connected. Receipt:
+[`perf/raw/fix-l3-fullscreen-occlusion-2026-12-08.txt`](perf/raw/fix-l3-fullscreen-occlusion-2026-12-08.txt).
+
+**The real blocker: the Pre-Join lobby's Join control could be pushed off the
+window.** The operator joined an existing room at the shipped `980x640` window,
+landed on the Pre-Join lobby, and could not see any control to enter the room; the
+log shows the window at `980.0 x 640.0` and the operator having to drag it taller
+(to `980.0 x 784.8`) before the room could be entered. The lobby drew its body -
+the hero, the room, the `240` px preview well, the mic meter and the device card -
+and the Back/Join row as **one flat column**, so the row sat below the fold when
+the content was taller than the window. The screen now splits into a
+**scrollable body** and a **pinned action bar**: the `prejoin::body` column
+scrolls, and `prejoin::actions` (Back left, Join right) is fixed under it inside a
+bounded `620` px column, so Join can never be pushed off the bottom of a short
+window. Everything W2-L3 ships is intact - the mirrored camera preview, the live
+mic RMS meter, the Test-speaker tone, the Mic/Speaker/Camera selectors, the
+Mic/Camera toggles that carry into the meeting, and the error/locked-room notices.
+Pre-Join is reached only by the **join** path (`to_prejoin`); **Create room**
+lands on the Share/invite screen (`on_net`'s `Created` arm calls `open_share`,
+not the lobby), so the fix covers every entry that does reach the lobby.
+
+**The web client does implement screen share; the "no control" report is not a
+missing feature.** A read-only audit of `web/` (no edits) found `getDisplayMedia`
+in `acquireScreen` (`web/src/media.ts:148`) published by `publishScreen`
+(`web/src/media.ts:242`), a dock button in `web/index.html:364` wired at
+`web/src/screens/room.ts:118`, and a real transport (`POST /share`,
+`/stop-share`, `/share-policy` in `web/src/api.ts:201`), proven end to end by
+`web/e2e/screen.spec.ts`. The button is never hidden - only **disabled** when
+there is no camera stream or the role may not share
+(`web/src/screens/room.ts:722`), and a dock narrower than its content scrolls
+horizontally (`web/src/styles/screens.css:766`). So FIX-L4 is a state/affordance
+investigation (disabled button, scrolled dock), not a re-implementation; no
+`web/` file was touched.
+
+**Unverified:** the occlusion mechanism is inferred from the correlation above plus
+Chromium's documented occlusion behaviour - the instrumentation cannot see inside
+Chromium; the run had a single monitor, so the multi-monitor case (where the shared
+window could stay un-occluded) was not exercised; and the instrumented counters no
+longer exist (the patch is reverted), so the numbers cannot be re-derived from the
+shipped build.
