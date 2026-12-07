@@ -27,7 +27,7 @@ The lists that already exist, so nothing here is duplicated:
 
 | Need | Why it cannot be faked here |
 |---|---|
-| A camera worth trusting | WSL2 has no `/dev/video*`. The Windows host does have one — the 2026-11-26 probe opened it — but it is slow (~8 fps) and its picture is a near-flat gray, so it can prove the adapter *runs* (it did) but not that a moving, textured scene converts correctly. |
+| A camera worth trusting | WSL2 has no `/dev/video*`. The Windows host does have one — the 2026-11-26 probe opened it — but its pull rate is low (the ~8 fps inferred on 2026-11-26 is a pull-ratio artefact - the cadence line below measures the real interval) and its picture is a near-flat gray, so it can prove the adapter *runs* (it did) but not that a moving, textured scene converts correctly. |
 | A microphone other than the Windows default | WSLg's capture *is* the Windows default input through RDP; device selection, gain and mute are the OS's, not ours. |
 | A Windows machine that can run an unsigned local `.exe` | Resolved on 2026-11-26: a native MSVC venue (VS Build Tools + SDK, `vcvars64`) builds and runs the desktop binary and the media probes ([receipt](perf/raw/windows-native-2026-11-26.txt)). GitHub's `windows-latest` runner (`.github/workflows/windows.yml`) can build and test, but it has no camera, no sound card and no desktop to look at. |
 | Distance between speaker and microphone | Echo cancellation is judged on a real acoustic path. The synthetic path (50–200 ms delay, gain, noise) is the *gate*; the ear is the acceptance. |
@@ -59,10 +59,17 @@ It opens the first camera, asks for the size, pulls the frames, and prints
 A picture that never changes prints a warning, which is how a covered lens and a
 stalled device look the same — check the lens before filing it.
 
+It then spends five seconds polling for the device's own cadence and prints
+`cadence: N samples in S s, mean M ms/frame (F fps), gap p50 … min … max …`.
+That line is the camera's rate, which the fixed 33 ms loop cannot show: it reads a
+60 ms device as "50% pull success" rather than as 16.67 fps. A mean near 33 ms is
+30 fps, 60 ms is 16.67, 100 ms is 10, and a device that pushes frames in bursts
+shows a small `min` under a wide `max`.
+
 | # | Do | Expect | Status |
 |---|---|---|---|
 | 1 | `v4l2-ctl --list-devices`, then `v4l2-ctl -d /dev/video0 --list-formats-ext` (Linux) | the camera's formats and rates, so the adapter's `negotiated` line can be checked against reality rather than taken on trust | UNVERIFIED |
-| 2 | Run the probe above | `negotiated` is a size the camera really offers (row 1); `pulled 60/60`; `empty` is 0 or a small startup count, not most of them; the luma range **moves** | **RUN 2026-11-26 on this host — not a pass.** Windows/MF: the probe negotiated 640×480 but pulled only 12/60 and the picture was a near-flat gray. This host's camera is slow (~8 fps, device-limited — 43/150 at VGA, 10/60 at 720p — not a bug) and has nothing in front of it. The adapter ran; the camera did not meet the expectation. Receipt: [`perf/raw/windows-native-2026-11-26.txt`](perf/raw/windows-native-2026-11-26.txt) |
+| 2 | Run the probe above | `negotiated` is a size the camera really offers (row 1); `pulled 60/60`; `empty` is 0 or a small startup count, not most of them; the luma range **moves** | **RUN 2026-11-26 on this host — not a pass.** Windows/MF: the probe negotiated 640×480 but pulled only 12/60 and the picture was a near-flat gray. This host's camera is slow (43/150 pulled at VGA, 10/60 at 720p - not a bug; the old "~8 fps" is the 30 Hz loop's pull ratio (43/150, 29%, x 30 Hz = 8.6), an artefact - the cadence line above measures the device's real interval and read 31.14 fps at 640x360 on 2026-12-07; the settle to 16.67 fps after ~20 s came from a separate 3x10 s A/B run, not this 5 s phase) and has nothing in front of it. The adapter ran; the camera did not meet the expectation. Receipt: [`perf/raw/windows-native-2026-11-26.txt`](perf/raw/windows-native-2026-11-26.txt) |
 | 3 | Point the probe at a camera then unplug it (or `Ctrl-C` the device from another shell) | no panic, no hang: the adapter stops the stream and reports no frame, and the camera light goes out. Recovering needs a fresh `open` — the adapter closes a device that errors rather than retrying it, so a re-plug is a new process | UNVERIFIED |
 | 4 | Second camera / phone as USB webcam: `V4l2Camera::open("/dev/video2", w, h)` or `MfCamera::open(1, w, h)` | the named device opens and captures. **This row drives the adapter directly**; the meeting screen's device picker (§2a) reaches these adapters through `V4l2Camera::open_selected` (Linux) / `MfCamera::open_selected` (Windows) | UNVERIFIED |
 | 4b | Turn the camera **off**, then **on** (the camera button's seam) | off **releases** the device — the light goes out and the camera shows as free to another app (`v4l2-ctl --list-devices` on Linux, Settings on Windows); on opens a fresh device and frames resume. This is [`CameraSupervisor`](../crates/zoom-client-media/src/camera_supervisor.rs), which *drops* the device rather than [`Switchable`](../crates/zoom-client-media/src/capture.rs)'s pause-only toggle | UNVERIFIED |

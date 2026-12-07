@@ -86,6 +86,8 @@ pub trait VideoEncoder {
     /// frame-skip, which it uses to hold a bitrate target under heavy motion.
     /// That is not a failure: the layer simply sends nothing this frame, and the
     /// receiver's reference chain is unaffected because no delta was produced.
+    /// The camera profile relies on it (see [`OpenH264Encoder::new`]); the
+    /// screen profile does not.
     fn encode(
         &mut self,
         frame: &YuvFrame,
@@ -155,9 +157,20 @@ impl OpenH264Encoder {
     /// two-second floor plus PLI bound recovery without it, and the rate
     /// controller re-tunes within a few frames of a real scene cut.
     ///
-    /// The camera options are unchanged since M3 — the same OpenH264 settings
-    /// in a different assembly order — so the existing tests and receipts still
-    /// pin this constructor's behaviour.
+    /// The camera keeps OpenH264's frame skipping (**on**). That is now a
+    /// measured decision, not just the inherited default. In `RC_BITRATE_MODE`
+    /// OpenH264 can only hold a target by dropping a picture: with the skip
+    /// disabled, its own warning says the bitrate cannot be controlled, and a
+    /// full-motion 320x180 source runs at **3990 kbps** against a 180 kbps target
+    /// (640x360: 16127 against 600). Every rate-control mode was measured under
+    /// this exact config and none does both: `Quality` 3983/16093 and
+    /// `Timestamp` 3983/16097 with the skip off, `RC_OFF_MODE` 9543/38103,
+    /// `Bufferbased` errors out (`Native:3`) after 11 pictures having spent
+    /// 1120 kbps, and `RC_BITRATE_MODE_POST_SKIP` errors on the first picture
+    /// (`Native:1`). So the only alternative to a skipped picture is a layer
+    /// that ignores its budget. `q` is the always-on layer at 180 kbps because
+    /// that is what a subscriber's budget affords, so the budget wins and the
+    /// picture is what gets spent.
     pub fn new(width: u32, height: u32, fps: u32, bitrate_bps: u32) -> Result<Self, EncodeError> {
         Self::build(Content::Camera, width, height, fps, bitrate_bps)
     }
@@ -266,6 +279,10 @@ fn config(content: Content, width: u32, height: u32, fps: u32, bitrate_bps: u32)
             .usage_type(UsageType::CameraVideoRealTime)
             .complexity(Complexity::Low)
             .scene_change_detect(false)
+            // Frame skipping stays at OpenH264's default (on). `RC_BITRATE_MODE`
+            // has no other lever: with the skip disabled this same source runs at
+            // 3990 kbps against a 180 kbps target, because the encoder then
+            // ignores the target entirely. See `OpenH264Encoder::new`.
             .num_threads(1),
         Content::Screen => shared
             .usage_type(UsageType::ScreenContentRealTime)
@@ -481,6 +498,65 @@ mod tests {
             Err(e) => e,
         };
         assert!(matches!(err, EncodeError::Shape(_)), "{err}");
+    }
+
+    /// The camera holds its layer budget by dropping pictures, and that is the
+    /// decision rather than an inherited default.
+    ///
+    /// `RC_BITRATE_MODE` has no other lever. With `skip_frames(false)` this same
+    /// source runs at **3990 kbps** against a 180 kbps target (`Quality` 3983,
+    /// `Timestamp` 3983, `RC_OFF_MODE` 9543, and the two remaining modes fail —
+    /// post-skip on the first picture, buffer mode after 11), so "never drop a
+    /// picture" here means "ignore the
+    /// budget". `q` is the always-on layer at 180 kbps because that is what a
+    /// subscriber's budget affords, so the budget wins. Flipping the skip
+    /// therefore fails this test on the picture-count assertion (`encoded <
+    /// 60`), which is the point: it has to be a decision, not a default that
+    /// drifts.
+    #[test]
+    fn the_camera_profile_spends_pictures_to_keep_its_budget() {
+        // A field that changes everywhere every frame: the worst case for a
+        // residual coder, and the shape a fast pan or a busy scene has.
+        fn full_motion(width: u32, height: u32, index: u64) -> YuvFrame {
+            let mut f = YuvFrame::black(width, height);
+            let mut s = 0x9e37_79b9_7f4a_7c15u64 ^ index.wrapping_mul(0x2545_f491_4f6c_dd1d);
+            for b in f.y.iter_mut() {
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                *b = (s >> 32) as u8;
+            }
+            f.u.iter_mut().for_each(|b| *b = 120);
+            f.v.iter_mut().for_each(|b| *b = 130);
+            f
+        }
+
+        // The two camera layers `simulcast.rs` builds: `q` at 180 kbps and `h` at
+        // 600. Four seconds of source at 30 fps.
+        for (w, h, bps) in [(320u32, 180u32, 180_000u32), (640, 360, 600_000)] {
+            let mut enc = OpenH264Encoder::new(w, h, 30, bps).expect("camera encoder");
+            let (mut encoded, mut bytes) = (0u32, 0u64);
+            for i in 0..120u64 {
+                if let Some(out) = enc.encode(&full_motion(w, h, i), false).expect("encode") {
+                    encoded += 1;
+                    bytes += out.bytes.len() as u64;
+                }
+            }
+            let kbps = bytes as f64 * 8.0 / 4.0 / 1000.0;
+            // Reference measurement under this config (receipt
+            // `fix-l2-camframe-2026-12-07.txt`): 7/120 pictures at 253 kbps
+            // (`q`), 5/120 at 918 (`h`).
+            assert!(
+                encoded < 60,
+                "{w}x{h} at {bps} bps gave up {encoded}/120 pictures — the rate \
+                 controller is not bounding this source"
+            );
+            assert!(
+                kbps < 3.0 * f64::from(bps) / 1000.0,
+                "{w}x{h} at {bps} bps spent {kbps:.0} kbps — an unbounded layer, \
+                 which is what disabling frame skipping costs"
+            );
+        }
     }
 
     /// A shared desktop must not stutter mid-scroll because the rate controller

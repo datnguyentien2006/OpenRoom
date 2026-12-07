@@ -96,6 +96,17 @@ pub struct Pump {
     pub alive: bool,
 }
 
+/// The one conversion every write makes of the producer's millisecond stamp:
+/// elapsed milliseconds in, a `MediaTime` out, which str0m rebases to the
+/// payload's clock (90 kHz on video, 48 kHz on audio).
+///
+/// It is a function so the unit test calls the product's conversion rather than
+/// restating it — a test that re-implements these two steps keeps passing if the
+/// conversion changes.
+fn media_clock(rtp_ms: u64) -> MediaTime {
+    Duration::from_millis(rtp_ms).into()
+}
+
 /// A publisher session: one UDP socket, one str0m instance, one audio track and,
 /// when the meeting sends video, one simulcast video track.
 pub struct Sender {
@@ -279,7 +290,7 @@ impl Sender {
     /// writing for an arbitrary span: the timestamp must jump by the real gap,
     /// not by one 20 ms packet, or the receiver sees a discontinuity.
     pub fn write_audio(&mut self, packet: &[u8], rtp_ms: u64) -> bool {
-        let time: MediaTime = Duration::from_millis(rtp_ms).into();
+        let time = media_clock(rtp_ms);
 
         if !self.connected {
             self.stats.audio_dropped_preconnect += 1;
@@ -332,7 +343,7 @@ impl Sender {
             return false;
         };
         let mid = video.mid;
-        let time: MediaTime = Duration::from_millis(rtp_ms).into();
+        let time = media_clock(rtp_ms);
 
         if !self.connected {
             self.stats.video_dropped_preconnect += 1;
@@ -383,7 +394,7 @@ impl Sender {
             return false;
         };
         let mid = screen.mid;
-        let time: MediaTime = Duration::from_millis(rtp_ms).into();
+        let time = media_clock(rtp_ms);
 
         if !self.connected {
             self.stats.screen_dropped_preconnect += 1;
@@ -683,5 +694,52 @@ mod tests {
         assert_eq!(kinds, vec![VideoKind::Camera]);
         assert_eq!(sdp.matches("m=video ").count(), 1);
         assert_eq!(sdp.matches("a=simulcast:send q;h").count(), 1);
+    }
+
+    /// The video clock is elapsed time, not a count of frames.
+    ///
+    /// Every write builds its timestamp through [`media_clock`]
+    /// (`Duration::from_millis` into a `MediaTime`), which str0m rebases to the
+    /// payload's clock — 90 kHz for H.264. A frame therefore advances the clock
+    /// by the gap that actually passed: 5400 ticks at the ~60 ms this host's
+    /// camera delivers, 2970 at a 30 fps 33 ms, and never a nominal 3000.
+    ///
+    /// What this pins is the conversion each write makes, because it calls the
+    /// product's [`media_clock`] rather than restating it. The producer's half
+    /// of the contract — the `Instant::elapsed` stamp at
+    /// `zoom-desktop/src/video.rs:547` — is another crate and not covered here.
+    #[test]
+    fn the_video_clock_follows_the_wall_clock_not_the_frame_count() {
+        use str0m::media::Frequency;
+
+        // The product's conversion, then str0m's rebase: what the wire carries.
+        let ticks = |rtp_ms: u64| media_clock(rtp_ms).rebase(Frequency::NINETY_KHZ).numer();
+
+        // 16.67 fps: ~60 ms per frame, this host's measured camera cadence.
+        assert_eq!(ticks(60) - ticks(0), 5_400);
+        // 30 fps: the producer stamps whole milliseconds, so 33.33 arrives as 33.
+        // It is still the real interval, not a nominal 1/30 s.
+        assert_eq!(ticks(33) - ticks(0), 2_970);
+
+        // A fixed step is not another convention, it is another clock: at this
+        // camera's 60 ms cadence it runs 2400 ticks (26.7 ms) short of every
+        // frame, which is the 27 ms per frame the drift theory predicted.
+        assert_eq!(ticks(60) - ticks(0) - 3_000, 2_400);
+
+        // Seventeen real gaps sum to exactly the ticks their elapsed time spans:
+        // an elapsed-time stamp cannot accumulate drift the way a fixed step
+        // would (17 x 3000 = 51 000, against 91 890).
+        let gaps = [
+            60u64, 59, 61, 60, 62, 58, 60, 61, 60, 60, 59, 60, 61, 60, 60, 62, 58,
+        ];
+        let (mut at, mut span, mut prev) = (0u64, 0u64, ticks(0));
+        for gap in gaps {
+            at += gap;
+            let now = ticks(at);
+            span += now - prev;
+            prev = now;
+        }
+        assert_eq!(at, 1_021, "the gaps no longer sum to a second");
+        assert_eq!(span, at * 90, "the clock drifted from elapsed time");
     }
 }

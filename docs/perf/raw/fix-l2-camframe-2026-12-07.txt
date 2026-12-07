@@ -1,0 +1,296 @@
+# FIX-L2 - the camera self-view is choppy, and no software change is warranted (2026-12-07)
+
+Head at the diagnosis: `5b860a6` on `main`, clean tree. The full diagnosis, the probe output
+that was captured (the cadence runs) and the measurement tables for the six-mode sweep and the
+3x10 s A/B are in
+`.opencode/zr-cua-loop/fix-l2-cam-stutter/diag-cam-fps.md` (a git-ignored working note).
+
+Tree: three `crates/zoom-client-media` paths change and no behaviour does - the new tests
+and doc in `src/encode.rs` and `src/publish.rs`, a cadence phase in
+`examples/camera_probe.rs`, and one extraction: the `MediaTime` conversion the three write
+paths each spelled out is now the `media_clock` function they all call, so the clock test can
+call the product's conversion instead of restating it (test defect found in review). The
+extraction is byte-for-byte the same expression (`Duration::from_millis(rtp_ms).into()`) behind
+`media_clock`, called from the same three call sites. There is no product behaviour change: the camera still keeps
+OpenH264's frame skipping, the pull loop still ticks at 30 fps, the RTP clock is untouched.
+
+## Symptom
+
+A live Windows 11 `-NativeServer` run: the WebViewer showed the operator's own camera as
+"delayed / very choppy" on 127.0.0.1, with no loss on the path, while the desktop counters
+moved `pli_keyframes` 35 -> 114. The desktop's own log records the rate it was sending:
+
+- `05:17:01.817Z video send ... frames=155 ... skipped=0 encode_errors=0 queue_dropped=0`
+- `05:17:11.817Z video send ... frames=302 ...`
+
+The send thread starts at 05:16:51 (`video send thread started fps=30`) and its counter first
+prints ten seconds later, so 155 in that first interval is **15.5 fps including the camera's
+warm-up**. The second interval is 147 frames, and every one after it 166-168 (16.6-16.7 fps),
+which is the rate the desktop actually held.
+
+## What was measured
+
+Three hypotheses were on the table; two were disproven and the third turned out to be the
+host, not the software.
+
+1. **A fixed RTP step (`+3000` per frame, ~27 ms of media-clock drift per frame).**
+   **Disproven.** `video.rs:547` stamps `rtp_ms` from `Instant::elapsed`, once per frame and
+   shared by both layers; `publish.rs:346` (`write_video`) turns it into `MediaTime` through
+   `media_clock` (`:106-107`), and str0m rebases to
+   90 kHz, so the delta is `rtp_ms * 90`: 5400 ticks at this camera's 60 ms frame gap, 2970
+   at 33 ms. Elapsed-time stamps cannot accumulate drift. Only test harnesses step by a
+   fixed 33 ms.
+
+2. **A keyframe/PLI storm.** **Disproven at HEAD.** The on-disk session splits into the
+   FIX-L1 camera-off storm (already fixed by `5b860a6`: 37 -> 569 requests with keyframes
+   frozen at 31) and, after the resume, 94 requests / 79 keyframes over nine minutes -
+   one keyframe per ~6.8 s, below the encoder's own natural IDR cadence at this rate
+   (60 frames = 3.6 s) and far below the SFU's 300 ms retry arm. The publisher's invariant
+   closes exactly, `94 = 79 + 15 + 0 + 0`, with `pli_pending=0` and `demotions=0`.
+
+3. **The camera's delivery rate.** **This is it, and it is the device.** `camera_probe`
+   gained a cadence phase (its old fixed-33 ms loop reports a 60 ms device as "50% pull
+   success", not as 16.67 fps) and ran against the real device on Windows
+
+   ```
+   640x360 : cadence 156 samples in 4.98 s, mean 32.11 ms/frame (31.14 fps), p50 32.0 ms
+   1280x720: cadence  51 samples in 4.93 s, mean 98.54 ms/frame (10.15 fps), p50 96.1 ms
+   320x180 : refused by the device (0xC00D36B4)
+   ```
+
+   The product asks for 640x360 (`crates/zoom-desktop/src/camera.rs:42-43`), the size that
+   delivers ~31 fps, so 31 is what the device can do and the desktop's steady 16.6 is not its
+ceiling - at first. A throwaway
+   probe then ran the product's exact tick (absolute deadlines at 1/30 s, one `frame()` per
+   tick) interleaved with a variant that retries a miss for up to 8 ms, in 10 s blocks:
+
+   | round | one pull per tick | 8 ms retry on a miss |
+   |---|---|---|
+   | 0 | 284/299 = **28.40 fps**, longest miss run 15 (500 ms) | 299/299 = 29.90 fps, 0 retries |
+   | 1 | 185/299 = **18.50 fps** | 167/299 = 16.70 fps, 44 retries |
+   | 2 | 166/299 = **16.60 fps** | 167/299 = 16.70 fps, 52 retries |
+
+   The device starts near 30 fps and **settles to 16.67 fps after ~20 s of continuous
+   delivery**; once it has, the retry recovers no more than one frame (44-52 retries, 167 hits
+   against 185 then 166 without it). The pull loop tracks the device
+   rather than capping it, which is the steady 16.6-16.7 fps the desktop logged.
+
+## The change that was tried, measured, and rejected
+
+The candidate was `.skip_frames(false)` on the camera arm, on the theory that a skipped
+picture leaves the receiver rebuilding its reference chain. It was implemented, tested, and
+then measured against OpenH264's own warning:
+
+```
+Warning: bEnableFrameSkip = 0, bitrate can't be controlled for RC_QUALITY_MODE,
+         RC_BITRATE_MODE and RC_TIMESTAMP_MODE without enabling skip frame.
+```
+
+120 frames of a 30 fps source, at the two camera layer targets `simulcast.rs` builds:
+
+| source | target | skip on (ships) | skip off |
+|---|---|---|---|
+| counter 320x180 | 180 kbps | 120/120 pics, 170.1 kbps | 120/120, 170.1 |
+| counter 640x360 | 600 kbps | 120/120, 288.9 | 120/120, 288.9 |
+| **full motion 320x180** | 180 kbps | **7/120, 253.2 kbps** | **120/120, 3990.3 kbps** |
+| **full motion 640x360** | 600 kbps | **5/120, 918.1 kbps** | **120/120, 16127.1 kbps** |
+
+Every rate-control mode in the locked openh264 0.9.10 was then measured under **this exact
+config** (the product's `Camera` profile, only the mode and the skip varied), so the whole
+set below is one configuration and one source, in the same unit (kbps for 120 frames at 4 s):
+
+| mode (320x180 / 640x360) | skip on (ships) | skip off |
+|---|---|---|
+| **`Bitrate` (ships)** | **253.2 / 918.1 kbps (7, 5 pics)** | **3990.3 / 16127.1 (120, 120)** |
+| `Quality` | 245.6 / 888.1 (7, 5) | 3982.6 / 16093.1 (120, 120) |
+| `Timestamp` | 212.4 / 756.6 (6, 4) | 3982.6 / 16097.0 (120, 120) |
+| `Off` | 9543.2 / 38102.7 (120, 120) | 9543.2 / 38102.7 (120, 120) |
+| `BitrateModePostSkip` | errors on picture 1 (OpenH264 `Native:1`) | same |
+| `Bufferbased` | errors after 11 pics (`Native:3`), 1120.1 / 3508.9 | same |
+
+Six of six modes, not four: no mode does both. The `Off` rows are the two columns agreeing
+because the skip is what `Off` disables, and the post-skip mode errors on the first picture while
+the buffer mode errors after 11, so there is no configuration where "never drop a picture" is
+also "respect the budget".
+
+So "never drop a picture" costs an unbounded layer: `q` at a 180 kbps target spends ~4 Mbps
+under motion and `h` ~16 Mbps. `q` is the always-on layer precisely because 180 kbps is what
+a subscriber's budget affords, so the budget wins and the picture is what gets spent. The
+change was reverted in full; nothing about skipping changed in this task.
+
+## What shipped
+
+| path | what it is |
+|---|---|
+| `crates/zoom-client-media/src/publish.rs` | `media_clock`, the one conversion `write_audio`/`write_video`/`write_screen` all make (`Duration::from_millis` -> `MediaTime`), and `the_video_clock_follows_the_wall_clock_not_the_frame_count`, which calls **that function** and rebases it (60 ms -> 5400 ticks, 33 ms -> 2970), plus 1021 ms of irregular gaps summing to exactly `1021 * 90` ticks. It pins the product's conversion, not a restatement of it; the producer's `Instant::elapsed` stamp is another crate and not covered here |
+| `crates/zoom-client-media/src/encode.rs` | `the_camera_profile_spends_pictures_to_keep_its_budget`: on full-motion content at the product's two targets, fewer than half the pictures come back **and** the layer stays inside 3x its budget; flipping the skip fails it |
+| `crates/zoom-client-media/src/encode.rs` | the camera arm's comment and `OpenH264Encoder::new`'s doc now record the measured trade next to the code that makes it: 3990 kbps against a 180 kbps target with the skip off, plus the six modes; the test's own reference comment adds 253/918 kbps with the skip on |
+| `crates/zoom-client-media/examples/camera_probe.rs` | a five-second cadence phase printing ms/frame and fps, so the 30 -> 16.67 fps settling is measurable from the tree on the real device |
+
+## Negative proof
+
+The camera skip decision is pinned by a test that fails if it is reversed. Re-adding
+`.skip_frames(false)` to the camera arm and running the test:
+
+```
+thread 'encode::tests::the_camera_profile_spends_pictures_to_keep_its_budget' panicked at
+crates/zoom-client-media/src/encode.rs:549:13:
+320x180 at 180000 bps gave up 120/120 pictures - the rate controller is not bounding this source
+test result: FAILED. 0 passed; 1 failed; 0 ignored
+```
+
+The line was then removed and the camera arm left exactly as HEAD had it (`git diff` shows a
+comment and a test there, no configuration change).
+
+## Gate
+
+`scripts/gate.ps1`, default tier (Rust only). It ran four times: one red on the first draft (a
+load-sensitive `gap < 60 ms` assertion, recorded at the end of this section), then three green -
+once before the review, once after round 1 (which added `media_clock` and rewrote several docs),
+and once after round 2 (which corrected a comment and a checklist row). `docs/perf/gate-latest.txt`
+on disk is the **third of the green runs**:
+
+| run | code it covered | verdict | test-anon | test-accounts | elapsed |
+|---|---|---|---|---|---|
+| 1 | pre-review | **PASS** | 968 / 0, 32 binaries | 968 / 0, 32 binaries | receipt overwritten by run 2 |
+| 2 | after round-1 fixes | **PASS** | 968 / 0, 32 binaries | 968 / 0, 32 binaries | 846.6 s, overwritten by run 3 (not checkable from the tree) |
+| 3 (on disk) | **final** | **PASS** | 968 / 0, 32 binaries | 968 / 0, 32 binaries | **581.6 s** |
+
+Run 3's tree is the 7-path dirty one on disk (3 crates, 3 docs, this receipt); runs 1-2 are as
+those runs reported, and only their verdicts survive. Every other step - fmt,
+clippy, camera, screen, audio-device, audio-latency, audio-detector, doc-refs, build-zoomd,
+deny, audit - was rc=0 in all three. Only run 3's numbers can be re-derived from the tree
+today, which is why it is the one the table marks as on disk. 968 is two above FIX-L1's 966,
+which is exactly the two tests this task adds.
+
+This receipt and the two indexes were rewritten after run 3 (the Gate section, the review
+rounds, the corrected figures), so run 3's `doc-refs` step ran on an earlier revision of
+them. `scripts/claims-check.py` was re-run on this final text - 74 files, 772 paths, every
+named path and cited Rust item resolves, rc=0 - and `scripts/sensitive-scan.ps1` reported
+clean. No code changed after run 3.
+
+The gate's `camera` step records that the Media Foundation adapter is not checked in WSL
+(`x86_64-pc-windows-gnu` + `dlltool` absent), so the `camera_probe` change was compiled and run
+on Windows instead: `cargo +1.100.0-x86_64-pc-windows-msvc build -p zoom-client-media
+--features camera-mf --example camera_probe` finished clean in 58 s, and that binary produced
+every cadence number above.
+
+One earlier gate invocation - before those three, on the first draft - was red on a single
+timing assertion, and it is recorded rather than dropped:
+`media::tests::a_hung_camera_pull_never_stalls_or_drops_the_audio_send` failed at
+`crates/zoom-desktop/src/media.rs:5684` (`gap < 60 ms`, the send loop's longest tick) in both
+auth modes, in a run that had counted 799 tests across 15 binaries before it stopped. It passed
+3/3 run alone and 3/3 in whole-binary runs (where three `e2e::*` tests failed for want of the
+gate's `zoomd` environment), and in all three green gates. The assertion measures a 60 ms
+scheduler gap on a 20 ms paced loop, so it is load-sensitive, and nothing this task changes
+reaches that loop - the change is doc comments, two tests, one no-op extraction and an example.
+It is a pre-existing fragile assertion, flagged here rather than papered over.
+## Review round 1 (zr-qa-code, zr-qa-audit)
+
+Both reviewers returned FAIL, and every defect was real.
+
+`zr-qa-code`, five:
+
+1. **The clock test did not call the product.** It re-implemented
+   `Duration::from_millis(..).into()` in a local closure, so it would still pass if the write
+   paths changed, and its third block reduced to `assert!(91890 > 51000)`. Fixed by extracting
+   the conversion into `media_clock` and calling it from all three writes and from the test;
+   the redundant block now states the drift explicitly (`ticks(60) - ticks(0) - 3000 == 2400`)
+   and the doc says what is *not* covered (the `Instant::elapsed` stamp in `zoom-desktop`).
+2. **"Flipping the skip fails the bitrate assertion" was false** — it fails the picture-count
+   assertion first and the bitrate one never runs. Corrected in the code comment and here.
+3. **Two irreconcilable measurement sets.** The mode table came from a different probe
+   configuration than the shipped one, so `4057/16739` and `3990/16127` both described "skip
+   off in `RC_BITRATE_MODE`". Every mode was re-measured under the shipped config, and the
+   table, `encode.rs`, this receipt, the README and the ledger now carry one set.
+4. **"No mode in this build does both" named four of six modes.** `Timestamp` and
+   `BitrateModePostSkip` were unmeasured. Both were measured (table above); the claim is now
+   true of all six rather than an over-reach.
+5. **Trailing newlines lost** in two tracked docs. Restored.
+
+`zr-qa-audit`, three:
+
+1. The receipt said the doc comment records "4 Mbps vs 255 kbps"; it actually records 3990
+   against the *target*. Reworded to what the file says.
+2. The diag note's "answers in 5-38 ms" was outside the log's range; re-derived from the log it
+   is 4.4-72.1 ms. Corrected.
+3. The receipt title said "no software change fixes it" — a universal the note does not
+   measure (rate control is a software lever over what a subscriber receives). Retitled
+   "no software change is warranted", matching the body and the ledger heading.
+
+## Review round 2 (zr-qa-code, zr-qa-audit)
+
+Round 2 confirmed all five code fixes and all three doc fixes from round 1, and then found
+seven more - the first of which my own round-1 fix had caused.
+
+`zr-qa-audit`, four:
+
+1. **`publish.rs:335` was stale in four documents.** Extracting `media_clock` pushed the write
+   paths down eleven lines, so `publish.rs:335` - correct before the extraction - now lands on
+   a doc comment. Every citation now points at `publish.rs:346` (the `write_video` call) and
+   `:106-107` (the function body), and the diag note quotes the line that exists.
+2. **"253 kbps with it on" was attributed to `OpenH264Encoder::new`'s doc**, which does not
+   contain it. The receipt and the diag note now credit the test's reference comment for the
+   skip-on pair, which is where it lives.
+3. **The post-gate doc rewrite was not disclosed.** The Gate section now says which run is on
+   disk, that the receipts for the other two were overwritten, and that `claims-check` and
+   `sensitive-scan` were re-run on the final text.
+4. **The pre-review `757.9 s` had no surviving artifact.** The row now says the receipt was
+   overwritten by the later run instead of quoting a number a reader cannot check.
+
+`zr-qa-code`, three:
+
+1. **The checklist pointed the wrong way and over-claimed the cadence phase.** It said the
+   cadence line was *below* (it is above) and implied the five-second phase shows the settle to
+   16.67 fps - that came from a separate 3x10 s A/B run. Corrected to say exactly that.
+2. **"The two remaining modes error rather than encode" was false.** `Bufferbased` encodes 11
+   pictures (1120.1 kbps) before failing `Native:3`; only `BitrateModePostSkip` fails before
+   anything is encoded. Corrected in `encode.rs` and the README to "post-skip on the first
+   picture, buffer mode after 11".
+3. **The Gate section cited one receipt for two runs.** Replaced by the three-run table above,
+   which names which run is on disk.
+
+It also verified, independently of this note, that the clock test would fail if the conversion
+became a fixed step (`ticks(60)` would read 3000, not 5400), and that `encode.rs:549:13` is the
+line and column a re-run of the negative proof actually reports for a multi-line `assert!`.
+## Review round 3 (zr-qa-code, zr-qa-audit)
+
+`zr-qa-code` returned **PASS** - it re-checked its own eight defects (five in round 1, three in
+round 2), confirmed the gate's mtimes cover the final code, and independently re-ran
+`claims-check` (74 files, 772 paths, rc=0).
+
+`zr-qa-audit` returned five defects, all real, all prose:
+
+1. **This receipt still said "the two post-skip/buffer modes error out rather than encode"**
+   four lines under a table showing the buffer mode encoding 11 pictures first - the same claim
+   its own round-2 section records as fixed elsewhere. Corrected here too.
+2. **"15.5 fps" was quoted as the desktop's rate.** The 155 in the first log line counts from
+   the send thread's start, so it includes the camera's warm-up; the real steady rate is 166-168
+   frames per 10 s (16.6-16.7 fps), which is what the A/B's steady rounds reproduce. The receipt,
+   README, ledger and diag now say so.
+3. **The ledger said the gate ran three times, all PASS**, while the receipt also records an
+   earlier red invocation on a timing assertion. Four invocations, one red, three green - now
+   stated in the README row and the ledger line, and in this receipt's Gate section.
+4. **The diag note's title claimed "not a software defect on this host"**, which is broader than
+   what it measured (the sender's clock, the PLI counters, the device's cadence - not the
+   viewer's decode path). Retitled to "the device is the cap on this host".
+5. **The checklist's explanation of the old ~8 fps was arithmetically wrong** ("pull-count /
+   30 Hz" gives 1.4, not 8). It is the 30 Hz loop's pull ratio: 43/150 (29%) x 30 Hz = 8.6.
+
+Also corrected while there: the receipt claimed "every probe output" (two of the three
+measurement sets are tables, not captured console output), the pre-review row's elapsed figure
+is labelled as not checkable from the tree, and "recovers nothing" became "recovers no extra
+frames once the device has settled", which is what the 44-52 retries with the same 167 hits
+actually show.
+## What this does not prove
+
+- **Why** the device settles at 16.67 fps. Its own exposure/power behaviour (a dim scene
+  lengthening exposure past a frame interval) and its USB pipeline would both look like this to
+  the probe. The operator-side next step is a camera setting, not a patch, and the new cadence
+  phase is what verifies it.
+- Whether the ~79 keyframes were relayed receiver PLIs or SFU re-asks. That needs `GET /stats`
+  (`keyframe_requests - keyframe_relayed`, `switches_total`) during a camera=Running session.
+- The screen arm's pre-existing `.skip_frames(false)` cost: not re-measured here. Screen content
+  is mostly static, so it is a separate question and not a claim of this note.
+- Anything about a second camera or another host. Every number above is this one device
+  (`VID_5986`) on this one machine.

@@ -745,3 +745,36 @@ spec was not executed in this round.
 | File | What it is |
 |---|---|
 | `fix-l1-camoff-pli-2026-12-07.txt` | Camera-off frozen frame + PLI storm + 163 s resume latency (FIX-L1). The gate **PASS** receipt pointer (966/966 in both auth modes, all 13 steps rc=0), the four fixed layers, the eleven review-round fixes (mic-neutral camera reports, one camera-control helper for both entry points, a join seed that yields to `Joined`, the supervisor's device transitions reported on the wire, preview lock ordering, closed PLI accounting, a relay count that cannot exceed the requests, the dead `camera_off` mirror removed, the relay-path gate test, and the `CameraReports` trait that gives the shared `apply_camera_control` a test, and a device-less report that keeps a camera-less build off `on`), the tests added or rewritten for this fix (`a_camera_less_host_reports_its_camera_off_to_the_room`, `a_frame_the_camera_stop_retired_is_not_republished`, `a_keyframe_request_across_camera_off_is_ignored_and_the_resume_sends_an_idr`, `the_camera_purge_drops_only_a_peer_the_roster_reports_off`, `the_outbox_reports_the_local_camera_state_with_the_mic`, `a_seed_cannot_override_the_mic_state_the_room_has_stated`, `a_camera_toggle_reports_the_flag_and_retires_the_self_view`, `a_device_loss_and_recovery_reach_the_room_once_each`, `an_off_camera_is_not_retried_for_a_keyframe_until_the_gate_is_cleared`, `a_camera_pli_is_gated_while_the_room_reports_the_camera_off` and the other two `enforcement.rs` cases), and the two vacuous tests caught and removed. Names what it does not prove: **no live Windows run**, so the frozen tile and the `163006.4` ms number stay pre-fix evidence. |
+
+## The camera self-view is choppy and the device is the cap (2026-12-07): `fix-l2-camframe-2026-12-07.txt`
+
+A live Windows run showed the operator's own camera as "delayed / very choppy" on
+loopback, while the desktop was sending 155 frames in the first 10 s (15.5 fps with the
+camera's warm-up, then a steady 16.6-16.7) and the
+keyframe counter climbed 35 -> 114. Three explanations were tested. The RTP clock
+is elapsed-time (`video.rs:547` -> `publish.rs:346` -> str0m's 90 kHz rebase), so
+the fixed `+3000`-tick drift does not exist: the delta is 5400 at this camera's
+60 ms gap and 2970 at 33 ms. The keyframes are not a storm either - the only real
+one is the camera-off storm FIX-L1 already fixed, and after the resume the
+publisher answers one keyframe per ~6.8 s (below its own 3.6 s IDR cadence) with
+`94 = 79 + 15 + 0 + 0` closing exactly. What is left is the device, and it is
+measurable from the tree now: `camera_probe` gained a cadence phase because its
+fixed-33 ms loop reports a 60 ms device as "50% pull success" rather than as
+16.67 fps. On the real device the same camera delivers **31.14 fps at 640x360**
+(the size the product asks for) and **10.15 fps at 1280x720**, then settles to
+**16.67 fps after ~20 s** of continuous delivery - and an 8 ms retry on a missed
+tick recovers no extra frames once it has, so the pull loop is tracking the device rather
+than capping it. The one candidate change, camera frame-skip off, was implemented
+and then **rejected on measurement**: OpenH264 warns that a bitrate cannot be
+controlled without the skip, and a full-motion 320x180 source spends **3990 kbps
+against a 180 kbps target** (640x360: 16127 against 600); all six modes in the locked
+openh264 were measured under this exact config and none does both (`Quality`
+3983/16093, `Timestamp` 3983/16097, `RC_OFF_MODE` 9543/38103, and the post-skip mode
+fails on the first picture while buffer mode fails after 11), so "never drop a picture" means "ignore the
+budget" and the 180 kbps always-on layer would become a ~4 Mbps one. Nothing
+behavioural ships; the two tests, one production no-op extraction and one probe
+phase pin what was learned.
+
+| File | What it is |
+|---|---|
+| `fix-l2-camframe-2026-12-07.txt` | Choppy self-view (FIX-L2), diagnosed and closed without a behaviour change. The disproved RTP fixed-step theory (5400/2970 ticks, elapsed time, not accumulation) and the disproved keyframe storm (`94 = 79 + 15 + 0 + 0` after FIX-L1's camera-off storm, one keyframe per ~6.8 s, below the natural 3.6 s IDR cadence; a forced IDR can never be skipped, so the skip flag cannot move that counter), the device cadence measured on the real hardware (31.14 fps cold at 640x360, 10.15 at 1280x720, settling to 16.67 after ~20 s, with an interleaved 3x10 s A/B showing a bounded retry recovers no extra frames once the device has settled), and the rejected camera `.skip_frames(false)`, measured across **all six** rate-control modes under the shipped config (3990/16127 kbps with the skip off against 253/918 with it on; `Quality` 3983/16093, `Timestamp` 3983/16097, `RC_OFF_MODE` 9543/38103, and the post-skip mode fails on the first picture while buffer mode fails after 11 - no mode does both). The gate ran four times - one red on the first draft (a load-sensitive `gap < 60 ms` assertion, recorded in the receipt) then three green: pre-review, after the round-1 fixes, and after the round-2 fixes. The one on disk is the final run at 581.6 s, 968/968 in both auth modes, all 13 steps rc=0 - two above FIX-L1's 966, exactly the two tests this task adds. Carries the two tests it ships (`the_video_clock_follows_the_wall_clock_not_the_frame_count` and `the_camera_profile_spends_pictures_to_keep_its_budget`) and the `camera_probe` cadence phase. Names what it does not prove: **why** the device settles at 16.67 fps (its own exposure/power behaviour or its USB pipeline - a camera setting, not a patch), and that the screen arm's pre-existing skip-off cost was not re-measured. |
