@@ -137,6 +137,13 @@ audio-device = ["dep:cpal", "dep:libc", "dep:windows", "dep:windows-core"]
 # pre-flight). `libc` is shared with `audio-device` and adds nothing new.
 camera-v4l = ["dep:libc"]
 
+# The Linux camera backend's preferred half (`src/camera_pipewire.rs`, the
+# orchestrator itself in `src/camera_backend.rs`). Off by default and Linux-only,
+# and it implies `camera-v4l` — PipeWire is preferred, V4L2 the fallback. It adds
+# no crate and no system package: the client library is reached through `dlopen`
+# at run time, so a host without PipeWire still compiles and simply uses V4L2.
+camera-pipewire = ["camera-v4l"]
+
 # The Windows camera backend (`src/camera_mf.rs`). Windows-only, off by default.
 # It uses Media Foundation through the official `windows` crate, which is a
 # Rust projection of the SDK headers rather than a binding generator, so it

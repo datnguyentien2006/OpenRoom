@@ -154,6 +154,16 @@ YUV conversions live once in `camera.rs` (`planar_yuv420_to_i420`,
 `packed_yuyv_to_i420`, `nv12_to_i420`) and are tested with no device and no
 feature, which is the only part of a camera backend this machine can execute.
 
+*(W2-L7, 2026-12-08: a third adapter and an orchestrator join these two — the
+`dlopen`-bound PipeWire client (`crates/zoom-client-media/src/camera_pipewire.rs`,
+feature `camera-pipewire`, x86_64 Linux only and off by default) and
+`camera_backend.rs`, which prefers PipeWire and falls back to V4L2. Both are off
+by default, so the default build's graph is unchanged and neither appears in
+`ldd`. This machine still has no camera and no PipeWire daemon, so neither has
+opened a device; the PipeWire client's pure pod-builder/parser parts do execute
+here under unit test, so "the only part of a camera backend this machine can
+execute" above is now the YUV conversions **and** that pod code.)*
+
 **Compile-checked by a gate step, not by hope.** A feature-gated adapter that no
 gate enables is dead code with a long half-life, so `scripts/gate.sh camera`
 (and the matching `gate.ps1` step, in `gate-all`'s `all`) clippy-checks both —

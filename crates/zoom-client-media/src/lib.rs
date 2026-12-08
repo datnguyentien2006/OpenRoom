@@ -138,6 +138,33 @@ compile_error!(
 );
 #[cfg(all(not(target_os = "linux"), feature = "camera-v4l"))]
 compile_error!("the `camera-v4l` feature is Linux-only; enable it only on a Linux target.");
+// The Linux camera orchestrator: PipeWire preferred, V4L2 fallback. It rides the
+// same x86_64-linux gate as the V4L2 adapter it falls back to; its PipeWire half
+// additionally needs the `camera-pipewire` feature.
+#[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "camera-v4l"))]
+pub mod camera_backend;
+// The PipeWire client (`camera_pipewire.rs`), reached through `dlopen` so no
+// `libpipewire-0.3-dev` package is needed at compile time. It is measured only on
+// x86_64-linux, the same target as the V4L2 binding, and is refused by name
+// everywhere else rather than compiled against an unmeasured layout.
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    feature = "camera-pipewire"
+))]
+pub mod camera_pipewire;
+#[cfg(all(
+    target_os = "linux",
+    not(target_arch = "x86_64"),
+    feature = "camera-pipewire"
+))]
+compile_error!(
+    "the `camera-pipewire` feature is available only on x86_64-linux, the target \
+     whose camera backends this tree measures; widen the cfg in src/lib.rs once \
+     another target is measured."
+);
+#[cfg(all(not(target_os = "linux"), feature = "camera-pipewire"))]
+compile_error!("the `camera-pipewire` feature is Linux-only; enable it only on a Linux target.");
 pub mod camera_supervisor;
 pub mod capture;
 pub mod conceal;

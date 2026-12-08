@@ -80,6 +80,7 @@ const VIDIOC_QBUF: u64 = iowr(V, 15, size_of::<V4l2Buffer>() as u64);
 const VIDIOC_DQBUF: u64 = iowr(V, 17, size_of::<V4l2Buffer>() as u64);
 const VIDIOC_STREAMON: u64 = iow(V, 18, size_of::<libc::c_int>() as u64);
 const VIDIOC_STREAMOFF: u64 = iow(V, 19, size_of::<libc::c_int>() as u64);
+const VIDIOC_ENUM_FRAMESIZES: u64 = iowr(V, 74, size_of::<V4l2FrmSizeEnum>() as u64);
 
 // -- the UAPI structs ---------------------------------------------------------
 //
@@ -185,6 +186,46 @@ struct V4l2Buffer {
     reserved: u32,
 }
 
+/// `v4l2_frmsize_discrete` - one supported frame size.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct V4l2FrmSizeDiscrete {
+    width: u32,
+    height: u32,
+}
+
+/// `v4l2_frmsize_stepwise` - a range of supported frame sizes.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct V4l2FrmSizeStepwise {
+    min_width: u32,
+    max_width: u32,
+    step_width: u32,
+    min_height: u32,
+    max_height: u32,
+    step_height: u32,
+}
+
+/// The unnamed union of `v4l2_frmsizeenum`: a discrete size or a stepwise range.
+#[repr(C)]
+#[derive(Clone, Copy)]
+union V4l2FrmSize {
+    discrete: V4l2FrmSizeDiscrete,
+    stepwise: V4l2FrmSizeStepwise,
+}
+
+/// `v4l2_frmsizeenum` - 44 bytes: index, pixel format, size type, the union and
+/// two reserved words. Used to walk the sizes a format supports.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct V4l2FrmSizeEnum {
+    index: u32,
+    pixel_format: u32,
+    type_: u32,
+    u: V4l2FrmSize,
+    reserved: [u32; 2],
+}
+
 // The measured header, enforced. `docs/perf/raw/m3-v4l2-abi-2026-11-23.txt` is
 // the C program's output these numbers come from.
 const _: () = {
@@ -201,6 +242,12 @@ const _: () = {
     assert!(offset_of!(V4l2Buffer, m) == 64);
     assert!(offset_of!(V4l2Buffer, length) == 72);
     assert!(offset_of!(V4l2Buffer, reserved2) == 76);
+    assert!(size_of::<V4l2FrmSizeEnum>() == 44);
+    assert!(size_of::<V4l2FrmSizeDiscrete>() == 8);
+    assert!(size_of::<V4l2FrmSizeStepwise>() == 24);
+    assert!(offset_of!(V4l2FrmSizeEnum, type_) == 8);
+    assert!(offset_of!(V4l2FrmSizeEnum, u) == 12);
+    assert!(offset_of!(V4l2FrmSizeEnum, reserved) == 36);
     // And the request numbers the kernel's encoding produces from those sizes.
     assert!(VIDIOC_QUERYCAP == 0x8068_5600);
     assert!(VIDIOC_S_FMT == 0xc0d0_5605);
@@ -210,6 +257,11 @@ const _: () = {
     assert!(VIDIOC_DQBUF == 0xc058_5611);
     assert!(VIDIOC_STREAMON == 0x4004_5612);
     assert!(VIDIOC_STREAMOFF == 0x4004_5613);
+    assert!(VIDIOC_ENUM_FRAMESIZES == 0xc02c_564a);
+    // The capability bit `is_capture_node` rejects: linux/videodev2.h:475
+    // `#define V4L2_CAP_META_CAPTURE 0x00800000`, not the 0x00002000 that is
+    // `V4L2_CAP_VIDEO_OUTPUT_MPLANE` and must never refuse a capture node.
+    assert!(CAP_META_CAPTURE == 0x0080_0000);
 };
 
 // -- the enumerations and formats this adapter uses ---------------------------
@@ -220,19 +272,53 @@ const fn fourcc(a: u8, b: u8, c: u8, d: u8) -> u32 {
 }
 
 const PIX_FMT_YUV420: u32 = fourcc(b'Y', b'U', b'1', b'2');
+const PIX_FMT_NV12: u32 = fourcc(b'N', b'V', b'1', b'2');
 const PIX_FMT_YUYV: u32 = fourcc(b'Y', b'U', b'Y', b'V');
+
+/// The capture formats to try, best first: native planar I420 (no CPU work),
+/// then semi-planar NV12 (one de-interleave pass), then packed YUYV (a full
+/// conversion). `prepare` walks this in order with `S_FMT`.
+const PREFERRED_FORMATS: [u32; 3] = [PIX_FMT_YUV420, PIX_FMT_NV12, PIX_FMT_YUYV];
 
 const BUF_TYPE_VIDEO_CAPTURE: u32 = 1;
 const MEMORY_MMAP: u32 = 1;
 const FIELD_NONE: u32 = 1;
 const CAP_VIDEO_CAPTURE: u32 = 0x0000_0001;
+/// `V4L2_CAP_META_CAPTURE`: a metadata node, not a video node. A UVC camera
+/// exposes one alongside its capture node, and it must never be listed or
+/// opened as a camera.
+const CAP_META_CAPTURE: u32 = 0x0080_0000;
 const CAP_STREAMING: u32 = 0x0400_0000;
 const CAP_DEVICE_CAPS: u32 = 0x8000_0000;
+
+/// `V4L2_FRMSIZE_TYPE_DISCRETE`: one fixed size. (`_CONTINUOUS`=2 and
+/// `_STEPWISE`=3 are the other two; only discrete sizes are scored here.)
+const FRMSIZE_TYPE_DISCRETE: u32 = 1;
 
 /// How many mmap buffers to ask for. Four is the smallest count that keeps one
 /// buffer free for the driver while one is held by the caller and one is being
 /// filled — fewer and a pull that arrives during a fill sees nothing ready.
 const BUF_COUNT: u32 = 4;
+
+/// How many times a `DQBUF` interrupted by a signal is retried before the call
+/// is treated as an empty deque.
+const DQBUF_RETRIES: u32 = 3;
+
+// -- node classification ------------------------------------------------------
+
+/// True when `caps` is a node that can capture video and stream it, and does
+/// not advertise the metadata function. This is the one predicate both
+/// `enumerate` and `prepare` use, so a node that fails it is never treated as a
+/// camera.
+///
+/// A UVC camera exposes its metadata through a second node whose `device_caps`
+/// carry `META_CAPTURE` and not `VIDEO_CAPTURE`; rejecting `META_CAPTURE`
+/// outright (rather than only when `VIDEO_CAPTURE` is absent) also refuses the
+/// improbable node that advertises both, so a metadata function is never opened
+/// as a camera.
+pub fn is_capture_node(caps: u32) -> bool {
+    caps & CAP_VIDEO_CAPTURE != 0 && caps & CAP_STREAMING != 0 && caps & CAP_META_CAPTURE == 0
+}
 
 // -- errors -------------------------------------------------------------------
 
@@ -272,6 +358,88 @@ impl std::fmt::Display for CameraError {
 }
 
 impl std::error::Error for CameraError {}
+
+// -- mode negotiation ---------------------------------------------------------
+
+/// A capture mode: a size and a frame rate, as a camera advertises them.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Mode {
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+}
+
+/// Score `m` against a target size: lower is better.
+///
+/// The buckets, in order of preference, are the exact target size (0), any mode
+/// with the target's aspect ratio (1), then everything else (2). Within a
+/// bucket the pixel-area distance from the target decides, and among equal
+/// sizes the frame rate closest to 30 wins. Remaining ties score equal and are
+/// broken by the caller's stable selection, so the first candidate wins.
+pub fn score_mode(m: &Mode, target_w: u32, target_h: u32) -> i64 {
+    const AREA_WEIGHT: i64 = 1 << 20;
+    const BUCKET_WEIGHT: i64 = 1 << 60;
+    // Above any real camera's pixel count, so the buckets never collide.
+    const AREA_CAP: u64 = (1 << 40) - 1;
+
+    let exact = m.width == target_w && m.height == target_h;
+    let same_aspect = (m.width as u64) * (target_h as u64) == (m.height as u64) * (target_w as u64);
+    let bucket = if exact {
+        0
+    } else if same_aspect {
+        1
+    } else {
+        2
+    };
+
+    let area = m.width as u64 * m.height as u64;
+    let target_area = target_w as u64 * target_h as u64;
+    let area_dist = area.abs_diff(target_area).min(AREA_CAP) as i64;
+    let fps_dist = (m.fps as i64 - 30).abs();
+
+    bucket * BUCKET_WEIGHT + area_dist * AREA_WEIGHT + fps_dist
+}
+
+/// The index of the best mode in `modes` for the target size, or `None` if the
+/// list is empty. Stable: the first mode wins a tie.
+pub fn choose_mode(modes: &[Mode], target_w: u32, target_h: u32) -> Option<usize> {
+    modes
+        .iter()
+        .enumerate()
+        .min_by_key(|(_, m)| score_mode(m, target_w, target_h))
+        .map(|(index, _)| index)
+}
+
+// -- dequeue classification ---------------------------------------------------
+
+/// How a `DQBUF` failure should be handled.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Dequeue {
+    /// A frame was dequeued. `classify_dequeue` only classifies failures, so it
+    /// never returns this; the variant exists so a caller can match exhaustively.
+    Frame,
+    /// Nothing is ready yet.
+    Empty,
+    /// The call was interrupted; it is worth retrying.
+    Retry,
+    /// The device is gone; the source must be closed.
+    Lost,
+}
+
+/// Classify a `DQBUF` `errno`: `EAGAIN` is an empty deque, `EINTR` is a signal
+/// worth retrying, and `ENODEV`/`EIO`/`EBADF`/`EPIPE` mean the device is gone.
+/// Anything unrecognised is treated as lost — closing the source is the safe
+/// reading of an error we do not understand.
+pub fn classify_dequeue(errno: i32) -> Dequeue {
+    if errno == libc::EAGAIN {
+        Dequeue::Empty
+    } else if errno == libc::EINTR {
+        Dequeue::Retry
+    } else {
+        // ENODEV/EIO/EBADF/EPIPE, and anything unrecognised: the device is gone.
+        Dequeue::Lost
+    }
+}
 
 // -- the device ---------------------------------------------------------------
 
@@ -349,20 +517,31 @@ impl V4l2Camera {
         } else {
             cap.capabilities
         };
-        if caps & CAP_VIDEO_CAPTURE == 0 || caps & CAP_STREAMING == 0 {
+        if !is_capture_node(caps) {
             return Err(CameraError::NotACamera { capabilities: caps });
         }
 
-        // Format: try the native planar format first (no CPU conversion), then
-        // the packed one a great many UVC webcams prefer.
+        // Format: try each in preference order — native planar I420, then
+        // semi-planar NV12, then the packed YUYV a great many UVC webcams
+        // prefer — and take the first the driver accepts unchanged. For each
+        // format, score the sizes the driver publishes and ask for the one
+        // nearest the request (exact → same aspect ratio → nearest area), so the
+        // driver is asked for a size it supports rather than snapping a
+        // one-size request. A driver that will not enumerate falls back to the
+        // requested size.
         let mut chosen = None;
-        for fourcc in [PIX_FMT_YUV420, PIX_FMT_YUYV] {
+        for fourcc in PREFERRED_FORMATS {
+            let modes = enumerate_modes(fd, fourcc);
+            let (want_w, want_h) = match choose_mode(&modes, width, height) {
+                Some(best) => (modes[best].width, modes[best].height),
+                None => (width, height),
+            };
             let mut fmt = V4l2Format {
                 type_: BUF_TYPE_VIDEO_CAPTURE,
                 _pad: 0,
                 pix: V4l2PixFormat {
-                    width,
-                    height,
+                    width: want_w,
+                    height: want_h,
                     pixelformat: fourcc,
                     field: FIELD_NONE,
                     ..Default::default()
@@ -507,6 +686,9 @@ impl V4l2Camera {
         let bytes = self.buffer_bytes(buf.index)?;
         match self.fourcc {
             PIX_FMT_YUV420 => planar_yuv420_to_i420(bytes, self.width, self.height, self.stride),
+            PIX_FMT_NV12 => {
+                crate::camera::nv12_to_i420(bytes, self.width, self.height, self.stride)
+            }
             PIX_FMT_YUYV => packed_yuyv_to_i420(bytes, self.width, self.height),
             _ => None,
         }
@@ -546,7 +728,7 @@ pub fn enumerate() -> Vec<(String, String, bool)> {
         } else {
             cap.capabilities
         };
-        if caps & CAP_VIDEO_CAPTURE == 0 || caps & CAP_STREAMING == 0 {
+        if !is_capture_node(caps) {
             continue;
         }
         let label = card_label(&cap.card);
@@ -561,6 +743,45 @@ pub fn enumerate() -> Vec<(String, String, bool)> {
 fn card_label(card: &[u8; 32]) -> String {
     let end = card.iter().position(|&b| b == 0).unwrap_or(card.len());
     String::from_utf8_lossy(&card[..end]).into_owned()
+}
+
+/// The frame sizes the driver offers for `fourcc`, as [`Mode`]s at a neutral
+/// 30 fps. A driver that will not enumerate (returns `EINVAL`) yields an empty
+/// list, and the caller falls back to the requested size - the behaviour before
+/// scoring existed.
+///
+/// Only discrete sizes are listed: a stepwise range describes a continuum with
+/// no single size, and asking `S_FMT` for the requested size within it is what
+/// the driver handles anyway.
+fn enumerate_modes(fd: libc::c_int, fourcc: u32) -> Vec<Mode> {
+    let mut modes = Vec::new();
+    let mut index = 0u32;
+    loop {
+        let mut e: V4l2FrmSizeEnum = unsafe { std::mem::zeroed() };
+        e.index = index;
+        e.pixel_format = fourcc;
+        if ioctl(fd, VIDIOC_ENUM_FRAMESIZES, &mut e).is_err() {
+            break;
+        }
+        if e.type_ != FRMSIZE_TYPE_DISCRETE {
+            break;
+        }
+        let size = unsafe { e.u.discrete };
+        if size.width > 0 && size.height > 0 {
+            modes.push(Mode {
+                width: size.width,
+                height: size.height,
+                fps: 30,
+            });
+        }
+        index += 1;
+        if index >= 256 {
+            // A driver that never returns `EINVAL` would spin forever; the bound
+            // is far above any real camera's size count.
+            break;
+        }
+    }
+    modes
 }
 
 fn new_buffer(index: u32) -> V4l2Buffer {
@@ -617,16 +838,29 @@ impl Capture for V4l2Camera {
             return None;
         }
         let mut buf = new_buffer(0);
-        match ioctl(self.fd, VIDIOC_DQBUF, &mut buf) {
-            Ok(()) => {}
-            Err(e) if e.raw_os_error() == Some(libc::EAGAIN) => return None,
-            Err(_) => {
-                // A real error (the device went away) closes the source: a
-                // closed device that keeps reporting frames is the bug the
-                // trait warns about.
-                self.stop_streaming();
-                self.open = false;
-                return None;
+        let mut retries = 0;
+        loop {
+            match ioctl(self.fd, VIDIOC_DQBUF, &mut buf) {
+                Ok(()) => break,
+                Err(e) => match classify_dequeue(e.raw_os_error().unwrap_or(0)) {
+                    Dequeue::Empty => return None,
+                    // A signal interrupted the deque; retry it a bounded number
+                    // of times before treating it as no frame yet.
+                    Dequeue::Retry if retries < DQBUF_RETRIES => {
+                        retries += 1;
+                        continue;
+                    }
+                    Dequeue::Retry => return None,
+                    // `Lost` — or, defensively, any other classification — means
+                    // the device went away: stop and close the source. A closed
+                    // device that keeps reporting frames is the bug the trait
+                    // warns about.
+                    Dequeue::Lost | Dequeue::Frame => {
+                        self.stop_streaming();
+                        self.open = false;
+                        return None;
+                    }
+                },
             }
         }
         if self.last_seq == Some(buf.sequence) {
@@ -726,5 +960,95 @@ mod tests {
         card[..10].copy_from_slice(b"USB Webcam");
         assert_eq!(card_label(&card), "USB Webcam");
         assert_eq!(card_label(&[0u8; 32]), "");
+    }
+
+    #[test]
+    fn nv12_is_a_preferred_format_after_yuv420() {
+        assert_eq!(PIX_FMT_NV12, 0x3231_564e);
+        assert_eq!(
+            PREFERRED_FORMATS,
+            [PIX_FMT_YUV420, PIX_FMT_NV12, PIX_FMT_YUYV]
+        );
+    }
+
+    #[test]
+    fn a_metadata_node_is_never_a_camera() {
+        // A UVC metadata node: META_CAPTURE set, VIDEO_CAPTURE clear.
+        assert!(!is_capture_node(CAP_META_CAPTURE));
+        assert!(!is_capture_node(CAP_META_CAPTURE | CAP_STREAMING));
+        // A capture node: VIDEO_CAPTURE and STREAMING, no META_CAPTURE.
+        assert!(is_capture_node(CAP_VIDEO_CAPTURE | CAP_STREAMING));
+        // A node that advertises both is refused: a metadata function is not a
+        // camera even when a capture function shares the node.
+        assert!(!is_capture_node(
+            CAP_VIDEO_CAPTURE | CAP_STREAMING | CAP_META_CAPTURE
+        ));
+        // A node that cannot stream is not a capture node.
+        assert!(!is_capture_node(CAP_VIDEO_CAPTURE));
+    }
+
+    #[test]
+    fn choose_mode_prefers_the_exact_target_size() {
+        let modes = [
+            Mode {
+                width: 1280,
+                height: 720,
+                fps: 10,
+            },
+            Mode {
+                width: 640,
+                height: 480,
+                fps: 30,
+            },
+            Mode {
+                width: 640,
+                height: 360,
+                fps: 30,
+            },
+        ];
+        assert_eq!(choose_mode(&modes, 640, 360), Some(2));
+    }
+
+    #[test]
+    fn choose_mode_with_a_single_option_returns_it() {
+        let modes = [Mode {
+            width: 640,
+            height: 480,
+            fps: 15,
+        }];
+        assert_eq!(choose_mode(&modes, 640, 360), Some(0));
+    }
+
+    #[test]
+    fn choose_mode_on_an_empty_list_is_none() {
+        assert_eq!(choose_mode(&[], 640, 360), None);
+    }
+
+    #[test]
+    fn the_frame_rate_closest_to_thirty_wins_a_size_tie() {
+        let modes = [
+            Mode {
+                width: 640,
+                height: 360,
+                fps: 15,
+            },
+            Mode {
+                width: 640,
+                height: 360,
+                fps: 30,
+            },
+        ];
+        assert_eq!(choose_mode(&modes, 640, 360), Some(1));
+    }
+
+    #[test]
+    fn dequeue_errors_classify_by_errno() {
+        assert_eq!(classify_dequeue(libc::EAGAIN), Dequeue::Empty);
+        assert_eq!(classify_dequeue(libc::EINTR), Dequeue::Retry);
+        assert_eq!(classify_dequeue(libc::ENODEV), Dequeue::Lost);
+        assert_eq!(classify_dequeue(libc::EIO), Dequeue::Lost);
+        assert_eq!(classify_dequeue(libc::EBADF), Dequeue::Lost);
+        assert_eq!(classify_dequeue(libc::EPIPE), Dequeue::Lost);
+        assert_eq!(classify_dequeue(0), Dequeue::Lost);
     }
 }

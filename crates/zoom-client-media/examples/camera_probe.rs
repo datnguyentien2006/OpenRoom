@@ -8,6 +8,7 @@
 //!
 //! ```text
 //! cargo run -p zoom-client-media --features camera-v4l   --example camera_probe
+//! cargo run -p zoom-client-media --features camera-v4l,camera-pipewire --example camera_probe
 //! cargo run -p zoom-client-media --features camera-mf    --example camera_probe
 //! ```
 //!
@@ -29,12 +30,28 @@
 mod real {
     use std::time::Duration;
 
-    #[cfg(all(target_os = "windows", feature = "camera-mf"))]
-    use zoom_client_media::camera_mf::MfCamera as Backend;
-    #[cfg(all(target_os = "linux", feature = "camera-v4l"))]
-    use zoom_client_media::camera_v4l::V4l2Camera as Backend;
-
     use zoom_client_media::capture::Capture;
+    #[cfg(all(target_os = "linux", feature = "camera-v4l"))]
+    use zoom_client_media::device_select::DeviceSelection;
+
+    /// Open the default camera for this OS. On Linux that is the orchestrator, so
+    /// the probe measures the same PipeWire-preferred path the product uses.
+    fn open_default(width: u32, height: u32) -> Result<Box<dyn Capture>, String> {
+        #[cfg(all(target_os = "windows", feature = "camera-mf"))]
+        {
+            zoom_client_media::camera_mf::MfCamera::first(width, height)
+                .map(|c| Box::new(c) as Box<dyn Capture>)
+                .map_err(|e| e.to_string())
+        }
+        #[cfg(all(target_os = "linux", feature = "camera-v4l"))]
+        {
+            zoom_client_media::camera_backend::open_selected(
+                &DeviceSelection::Default,
+                width,
+                height,
+            )
+        }
+    }
 
     pub fn run() {
         let mut args = std::env::args().skip(1);
@@ -42,7 +59,7 @@ mod real {
         let height: u32 = args.next().and_then(|a| a.parse().ok()).unwrap_or(360);
         let frames: u32 = args.next().and_then(|a| a.parse().ok()).unwrap_or(60);
 
-        let mut camera = match Backend::first(width, height) {
+        let mut camera = match open_default(width, height) {
             Ok(c) => c,
             Err(e) => {
                 eprintln!("camera_probe: could not open a camera: {e}");

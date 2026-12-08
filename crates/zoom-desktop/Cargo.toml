@@ -37,6 +37,11 @@ audio-device = ["zoom-client-media/audio-device"]
 # on Windows — and each is compile-checked with `-p zoom-desktop --features ...`.
 camera-v4l = ["zoom-client-media/camera-v4l"]
 camera-mf = ["zoom-client-media/camera-mf"]
+# The Linux camera backend, PipeWire preferred with V4L2 fallback: the media
+# crate's orchestrator plus its PipeWire half. It implies `camera-v4l` here (the
+# fallback, and what the Linux arms below are gated on) and forwards to the media
+# crate. Off by default.
+camera-pipewire = ["camera-v4l", "zoom-client-media/camera-pipewire"]
 
 # The real display capture, forwarded to the media crate (SH13). Windows-only,
 # like the camera, and off by default: without it the dock's Share control is

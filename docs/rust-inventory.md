@@ -137,17 +137,18 @@ need cmake, a vendored OpenSSL, or `aws-lc`.
 
 ## 4. `unsafe` in our own code
 
-**146 occurrences, in sixteen files** - measured with the project's usual grep
-(`grep -o unsafe` counts the word, so a couple of prose uses in doc comments are
+**212 occurrences, in eighteen files** - measured with the project's usual grep
+(`grep -o unsafe` counts the word, so a few prose uses in doc comments are
 included; those are noted below):
 
 ```
 $ grep -rl 'unsafe' crates --include='*.rs' | while read -r f; do
     echo "$(grep -o 'unsafe' "$f" | wc -l) $f"; done | sort -rn
+63 crates/zoom-client-media/src/camera_pipewire.rs
 36 crates/zoom-client-media/src/camera_mf.rs
 33 crates/zoom-client-media/src/screen_wgc.rs
 20 crates/zoom-client-media/src/loopback_win.rs
-12 crates/zoom-client-media/src/camera_v4l.rs
+14 crates/zoom-client-media/src/camera_v4l.rs
 11 crates/zoom-client-media/src/record.rs
  8 crates/zoom-client-media/src/device.rs
  7 crates/zoom-client-media/tests/aec3_no_alloc.rs
@@ -160,21 +161,24 @@ $ grep -rl 'unsafe' crates --include='*.rs' | while read -r f; do
  1 crates/zoom-desktop/src/app.rs
  1 crates/zoom-desktop/src/affinity.rs
  1 crates/zoom-client-media/src/camera_supervisor.rs
+ 1 crates/zoom-client-media/src/camera_backend.rs
 ```
 
 Every file in the tree that contains the keyword is listed above, and no crate
 declares `#![forbid(unsafe_code)]`, so the boundary is held by measurement, not
-by an attribute. Three of the one-hit files and `ns.rs` are prose (`camera.rs`'s
+by an attribute. Four of the one-hit files and `ns.rs` are prose (`camera.rs`'s
 `unsafe impl Send` in a doc comment, `camera_supervisor.rs`'s module doc saying
-the dependency and not this module carries the `unsafe`, and one code comment in
-`app.rs`), not call sites; `affinity.rs`'s single hit is the
+the dependency and not this module carries the `unsafe`, one code comment in
+`app.rs`, and `camera_backend.rs`'s module doc stating the file holds no
+`unsafe`), not call sites; `affinity.rs`'s single hit is the
 `SetWindowDisplayAffinity` call the hall-of-mirrors guard makes, and `gpu.rs`'s
 is the `std::env::set_var` the renderer pin makes. The real occurrences come in
 a small number of shapes, and each rests on one stated invariant:
 
 | File | # | What it is | The invariant it relies on |
 |---|---:|---|---|
-| `camera_v4l.rs` | 12 | the V4L2 UAPI calls: `open`, `close`, `ioctl`, `mmap`, `munmap`, a `zeroed` POD, the `m.offset` union read, and `from_raw_parts` over a mapped buffer | the `fd` is valid and balanced by `close`; every `ioctl` `arg` points at a `#[repr(C)]` struct whose size is **asserted** against `<linux/videodev2.h>`, so the request number encodes that same size; a mapped slice is used only while the buffer is mapped and the mapping is freed exactly once |
+| `camera_v4l.rs` | 14 | the V4L2 UAPI calls: `open`, `close`, `ioctl`, `mmap`, `munmap`, three `zeroed` PODs (the capability twice and the frame-size entry), the `m.offset` and `v4l2_frmsizeenum` union reads, and `from_raw_parts` over a mapped buffer | the `fd` is valid and balanced by `close`; every `ioctl` `arg` points at a `#[repr(C)]` struct whose size is **asserted** against `<linux/videodev2.h>`, so the request number encodes that same size; a mapped slice is used only while the buffer is mapped and the mapping is freed exactly once |
+| `camera_pipewire.rs` | 63 | the PipeWire 0.3 client, bound at run time with `libc::dlopen`/`dlsym`: the `unsafe extern "C"` function-pointer types (the `pw_stream_events` callbacks and the loop lock/unlock), the per-symbol handle plus `transmute_copy` that turns a resolved name into its function pointer, the `pw_init`/`pw_thread_loop`/`pw_stream_new_simple` calls, and the `from_raw_parts` slices over a dequeued buffer and a `SPA_PARAM_Format` pod | the library handle is resolved once and held for the process lifetime with one deliberate `dlopen` refcount leak, so a callback can never resolve a library that was torn down; each `transmute_copy` names the exact `dlsym`ed symbol and casts it to that symbol's signature; every struct mirrors the published PipeWire 0.3 ABI and the events block is filled at `PW_VERSION_STREAM_EVENTS`; the stream is owned by the thread loop, so every app-thread call into it (`pw_stream_new_simple`/`pw_stream_connect` in `open_default`, `pw_stream_set_active`, and `Drop`'s `pw_stream_disconnect`/`pw_stream_destroy`) is made with the recursive loop lock held; `Drop` releases that lock and only then stops the loop (`pw_thread_loop_stop`, which joins), so no callback outlives the stream; a buffer slice lives only between the `process` event's dequeue and its `stream_queue`, and a pod slice only for the `param_changed` call |
 | `camera_mf.rs` | 36 | the Media Foundation / COM surface: `CoInitializeEx`/`CoUninitialize`, `MFStartup`/`MFShutdown`, device enumeration, the asynchronous `ReadSample` request, and a sample's `Lock`ed bytes | the COM apartment and the MF session are balanced by RAII guards; device pointers from `MFEnumDeviceSources` are released with `CoTaskMemFree`; the `from_raw_parts` slice lives only between `Lock` and `Unlock`; attributes are typed before they are set |
 | `device.rs` | 8 | the lock-free SPSC `Ring` the audio callback shares (`UnsafeCell<f32>` slots, `unsafe impl Sync`), plus the Windows MMCSS realtime request: the hand-declared `avrt`/`kernel32` FFI (`AvSetMmThreadCharacteristicsW`, `AvRevertMmThreadCharacteristics`, `GetLastError`) and its two `unsafe` call blocks | one producer (the mixer thread) and one consumer (the device callback) own opposite ends; the head/tail indices are atomic, so a slot is never written and read at the same time; the MMCSS handle is stored only after a non-zero return and reverted on the thread that registered it |
 | `record.rs` | 11 | the same ring shape for the recording taps, plus the process-interruption guards: the unix self-pipe FFI (`pipe`/`read`/`write`/`signal`) and the Windows `SetConsoleCtrlHandler` | the identical SPSC argument, with `T: Send` bounding what may be shared; the self-pipe handler only writes one async-signal-safe byte and the console handler is an ordinary thread context |
@@ -184,9 +188,12 @@ a small number of shapes, and each rests on one stated invariant:
 | `screen_wgc.rs` | 33 | the Windows Graphics Capture surface: COM MTA `CoInitializeEx`/`CoUninitialize`, the D3D11 device and the staging texture's `Map`/`Unmap`, the free-threaded WGC frame pool, the `IGraphicsCaptureItemInterop` cast (`CreateForMonitor` and `CreateForWindow`), the WinRT device wrap, the GDI monitor reads (`EnumDisplayMonitors` with its `extern "system"` callback and `LPARAM` deref, `GetMonitorInfoW`, `MonitorFromPoint`), and the window enumeration's reads (`EnumWindows` with the same callback shape, `GetWindowRect`, the DWM frame-bounds and cloaked attributes, `GetWindowLongPtrW` for the extended style, `GetWindow` for the owner, `GetWindowThreadProcessId`, `IsWindowVisible`, `IsIconic`, and `GetWindowTextLengthW`/`GetWindowTextW`) | the COM apartment is held by an RAII guard for as long as the capture lives; every mapped texture is unmapped on the same thread before its frame is closed, because an unclosed frame pins a pool buffer; each enumeration callback's `LPARAM` is the address of a live `Vec` the caller owns, which outlives the call and is not touched elsewhere meanwhile; every window fact is one read whose failure leaves the field at the value that keeps the window out of the picker, so an unmeasurable window is never offered |
 | `loopback_win.rs` | 20 | the WASAPI process-loopback surface: `CoInitializeEx`/`CoUninitialize`, the hand-built `VT_BLOB` `PROPVARIANT` in `ActivateAudioInterfaceAsync` and its `GetActivateResult`, `GetMixFormat` and the `WAVEFORMATEX`/`WAVEFORMATEXTENSIBLE` field reads, the `IAudioClient` `Initialize`/`GetService`/`Start`/`Stop`, and the `IAudioCaptureClient` `GetNextPacketSize`/`GetBuffer`/`ReleaseBuffer` loop | the COM apartment is balanced by an RAII guard on the same thread; the activation blob points at a stack `params` that outlives the call (the API copies it, and the `windows` `PROPVARIANT` has no `Drop`); the mix format is freed with `CoTaskMemFree` exactly once on every path; every `GetBuffer` is paired with one `ReleaseBuffer`; the two `from_raw_parts` slices live only between `GetBuffer` and `ReleaseBuffer` |
 | `aec3_no_alloc.rs` | 7 | the test's counting `GlobalAlloc` (`alloc`/`dealloc`/`realloc` and the `System` calls inside them), so the test can prove AEC3 allocates nothing on the audio path | each method forwards to `System` with the caller's own layout and pointer unchanged; `alloc` and `realloc` bump a counter and `dealloc` does not (frees are not counted), and the counters are `thread_local!` `Cell`s, so a test on another thread cannot interfere |
+| `camera_backend.rs` | 1 | prose only: the module doc stating this orchestrator file holds no `unsafe` (the two adapters it chooses between own the syscalls and the client-library calls) | nothing to prove: there is no call site, the grep counts the word |
 | `ns.rs` | 4 | prose only: the module doc saying the dependency carries the `unsafe`, not this module | nothing to prove: there is no call site, the grep counts the word |
 
-The two camera files are the Step-2 additions (`camera_v4l`, `camera_mf`);
+The camera files are the additions: `camera_v4l` and `camera_mf` from Step 2,
+plus the W2-L7 `camera_pipewire` (the PipeWire client) and `camera_backend` (the
+PipeWire-preferred orchestrator);
 `device.rs` and `record.rs` predate them (M2), with `record.rs`'s count grown by
 the crossing guards and `device.rs`'s and `win_timer.rs`'s by the Windows MMCSS
 request. `win_timer.rs` is the Windows-port addition: its FFI is Windows-only,
@@ -203,7 +210,13 @@ is the item factory split across the monitor and window arms, which makes
 `CreateForMonitor` two call sites where it used to be one. That is 18 to 33.
 `loopback_win.rs` is the W2-L6 system-audio addition: its twenty sites are the
 WASAPI process-loopback surface - activation, the mix-format read and the
-capture loop. `gpu.rs`'s single hit is the `std::env::set_var` renderer pin.
+capture loop. `camera_pipewire.rs` is the W2-L7 PipeWire addition: its sixty-three
+sites are the run-time binding - the callback and lock function-pointer types
+the client's symbols are cast to, the `dlsym` handle and `transmute_copy` per
+resolved symbol, the thread-loop and stream calls, and the buffer and pod reads
+in the callbacks.
+`camera_backend.rs`'s single hit is prose (its module doc stating the
+orchestrator holds no `unsafe`). `gpu.rs`'s single hit is the `std::env::set_var` renderer pin.
 `aec3_no_alloc.rs` is the M3 AEC test's allocator; `ns.rs`'s four are prose.
 The `libc`, `ring`,
 `windows` and

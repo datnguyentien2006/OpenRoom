@@ -129,8 +129,10 @@ probed: `cc`/`g++`/`make`/`pkg-config` present; `autoconf`, `automake`, `libtool
 Two candidates the directive names are unchanged by this: Opus stays `opus-pure`
 (no `libopus`, no `-dev`), and H.264 needs nothing installed. Of the two that
 would have dragged in a system package, **neither is taken**: the camera adapter no
-longer needs one — the Linux side is a hand-written UAPI binding and the Windows
-side is an OS component plus a header projection — and the echo canceller is the
+longer needs one — the Linux side is a hand-written UAPI binding plus, since
+W2-L7, a `dlopen` PipeWire client (`camera_pipewire.rs`, also no crate and no
+package), and the Windows side is an OS component plus a header projection — and
+the echo canceller is the
 pure-Rust `Nlms`, chosen by the Step 3 measurement
 ([ADR-0030](adr/0030-m3-codecs-and-send-path-budget.md)). **The send path therefore
 adds no non-Rust dependency and no system package**, so nothing is asked of the

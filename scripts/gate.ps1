@@ -135,16 +135,17 @@ $steps = @(
     @{ name = "clippy";        cmd = "cargo clippy --workspace --all-targets -- -D warnings"; env = "" },
     # The camera, screen and audio-device adapters are behind non-default
     # features, so the plain clippy step never compiles them. The M3 plan
-    # promises the camera compile check (`camera-v4l` here on the host,
-    # `camera-mf` against the mingw target when the target and its `dlltool`
-    # are installed); the screen adapter is the SH12 check (`screen-wgc`, same
+    # promises the camera compile check (`camera-v4l` and the `dlopen`-only
+    # `camera-pipewire` here on the host, `camera-mf` against the mingw target
+    # when the target and its `dlltool` are installed); the screen adapter is
+    # the SH12 check (`screen-wgc`, same
     # condition) and the system-audio adapter the W2-L6 check (`audio-device`,
     # same condition). Each command matches `scripts/gate.sh camera` / `screen`
     # / `audio-device`.
     # No `$` in these commands: gate.ps1 pastes them into double-quoted
     # PowerShell strings, which would interpolate a shell variable away. So each
     # is one `&&` chain, not a script with an `rc` accumulator.
-    @{ name = "camera";        cmd = "cargo clippy -p zoom-client-media --all-targets --features camera-v4l -- -D warnings && if rustup target list --installed 2>/dev/null | grep -qx x86_64-pc-windows-gnu && command -v dlltool >/dev/null 2>&1; then cargo clippy --target x86_64-pc-windows-gnu -p zoom-client-media --features camera-mf -- -D warnings; else echo 'camera: x86_64-pc-windows-gnu + dlltool not installed; the Media Foundation adapter is not checked here'; fi"; env = "" },
+    @{ name = "camera";        cmd = "cargo clippy -p zoom-client-media --all-targets --features camera-v4l,camera-pipewire -- -D warnings && if rustup target list --installed 2>/dev/null | grep -qx x86_64-pc-windows-gnu && command -v dlltool >/dev/null 2>&1; then cargo clippy --target x86_64-pc-windows-gnu -p zoom-client-media --features camera-mf -- -D warnings; else echo 'camera: x86_64-pc-windows-gnu + dlltool not installed; the Media Foundation adapter is not checked here'; fi"; env = "" },
     @{ name = "screen";        cmd = "if rustup target list --installed 2>/dev/null | grep -qx x86_64-pc-windows-gnu && command -v dlltool >/dev/null 2>&1; then cargo clippy --target x86_64-pc-windows-gnu -p zoom-client-media --all-targets --features screen-wgc -- -D warnings; else echo 'screen: x86_64-pc-windows-gnu + dlltool not installed; the Windows Graphics Capture adapter is not checked here'; fi"; env = "" },
     # The Windows system-audio adapter (WASAPI process loopback, "share system
     # audio") is behind the non-default `audio-device` feature, so the plain
