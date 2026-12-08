@@ -1,0 +1,60 @@
+W2-L7 - Native Linux camera (PipeWire preferred, V4L2 fallback)
+Measured 2026-12-08 on WSL Ubuntu-24.04 (x86_64), no sudo, no OS package installs.
+Tree: HEAD 7e42564 plus the W2-L7 working-tree changes (pre-commit). The commit
+that lands these changes carries this file.
+
+--- new / changed modules ---
+camera_backend.rs   orchestrator: PipeWire -> V4L2 -> Unavailable; no real unsafe.
+camera_pipewire.rs  PipeWire client via libc dlopen/dlsym (no dev package, no new crate).
+camera_v4l.rs       hardened: metadata-node exclusion, mode scoring, EINTR retry, NV12.
+
+--- unsafe inventory (grep -o unsafe over crates/) ---
+63 crates/zoom-client-media/src/camera_pipewire.rs
+36 crates/zoom-client-media/src/camera_mf.rs
+33 crates/zoom-client-media/src/screen_wgc.rs
+20 crates/zoom-client-media/src/loopback_win.rs
+14 crates/zoom-client-media/src/camera_v4l.rs
+11 crates/zoom-client-media/src/record.rs
+ 8 crates/zoom-client-media/src/device.rs
+ 7 crates/zoom-client-media/tests/aec3_no_alloc.rs
+ 6 crates/zoom-desktop/src/win_timer.rs
+ 4 crates/zoom-client-media/src/ns.rs
+ 2 crates/zoom-client-media/tests/record_sigint.rs
+ 2 crates/zoom-client-media/examples/capture_diag.rs
+ 1 crates/zoom-desktop/src/gpu.rs
+ 1 crates/zoom-desktop/src/camera.rs
+ 1 crates/zoom-desktop/src/app.rs
+ 1 crates/zoom-desktop/src/affinity.rs
+ 1 crates/zoom-client-media/src/camera_supervisor.rs
+ 1 crates/zoom-client-media/src/camera_backend.rs     (prose: "holds no `unsafe`")
+total: 212 occurrences in 18 files (was 146 in sixteen files before W2-L7)
+
+--- WSL gate (ZR camera features, exported PATH, CARGO_TARGET_DIR=$HOME/zoomrs-target) ---
+cargo fmt --all -- --check                                                                              rc=0
+cargo clippy -p zoom-client-media --all-targets --features camera-v4l,camera-pipewire -- -D warnings    rc=0
+cargo clippy -p zoom-desktop --features camera-pipewire -- -D warnings                                   rc=0
+cargo test  -p zoom-client-media --features camera-v4l,camera-pipewire                                   rc=0  (364 passed; 0 failed; 218.08s)
+cargo deny check                                                                                         rc=0  (advisories ok, bans ok, licenses ok, sources ok)
+cargo audit                                                                                              rc=0  (3 allowed warnings; no new ignore entries)
+
+--- Negative proofs (red-on-revert; each revert fails exactly its target test, then passes restored) ---
+run: cargo test -p zoom-client-media --features camera-v4l,camera-pipewire --lib <name>
+A. camera_backend::tests::choose_backend_falls_back_to_v4l2: with the
+   `else if av.v4l2_nodes > 0` arm of `choose_backend` removed, FAILED
+   (panic camera_backend.rs:220:9); restored, 1 passed / 0 failed.
+B. camera_v4l::tests::a_metadata_node_is_never_a_camera: with the
+   `CAP_META_CAPTURE == 0` clause of `is_capture_node` removed, FAILED
+   (panic camera_v4l.rs:983:9); restored, 1 passed / 0 failed.
+C. camera::tests::a_short_planar_buffer_is_no_frame_not_a_panic: with the
+   length guard in `planar_yuv420_to_i420` removed, FAILED
+   (panic camera.rs:45:33); restored, 1 passed / 0 failed.
+Each source file's sha256 is byte-identical before the revert and after the restore:
+   camera_backend.rs 3dbb0506fa77a1ff41cdcf5ccb08e14860f844acdcbc4542d7624ad75e5c5bb5
+   camera_v4l.rs     d95932f33750cf4e3ef1d4d38b33cc74f548511410d9c2a6f777ed56052db5a0
+   camera.rs         327012e343cd58aff98fe3f1671541a005838a2c910ae0f28452d8f77fc940ed
+
+--- UNVERIFIED ---
+The PipeWire capture path has never been executed: this venue has no camera and no
+PipeWire daemon. It is compile-checked and its pure pod builder/parser is unit-tested;
+a live run is docs/desktop-manual-checklist.md. Any failure falls back to V4L2, so the
+product still opens a camera.

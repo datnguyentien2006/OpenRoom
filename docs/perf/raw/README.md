@@ -292,9 +292,18 @@ a C prober compiled against the machine's own `<linux/videodev2.h>`, and
 reads and every ioctl request number it derives, at compile time — a drift is a
 build error.
 
+Since W2-L7 (2026-12-08) the Linux camera path has a second adapter beside this
+kernel-node one: the `dlopen`-bound PipeWire 0.3 client
+(`crates/zoom-client-media/src/camera_pipewire.rs`), which the orchestrator
+`crates/zoom-client-media/src/camera_backend.rs` prefers when the client library
+and the daemon socket are present and falls back from to this V4L2 adapter
+otherwise. It resolves `libpipewire-0.3.so.0` at run time, so it needs no `-dev`
+package and adds no crate either.
+
 | File | What it is |
 |---|---|
 | `m3-v4l2-abi-2026-11-23.txt` | WSL2 kernel 6.18.58.1, gcc 13, `videodev2.h` 100866 bytes. `v4l2_capability` 104, `v4l2_pix_format` 48, `v4l2_format` 208, `v4l2_requestbuffers` 20, `v4l2_buffer` 88 (align 8), `timeval` 16; `VIDIOC_QUERYCAP` `0x80685600` … `VIDIOC_STREAMOFF` `0x40045613`, with the `_IOC` encoding decomposed field by field so a computed request can be checked, not just matched as a hex literal. |
+| `w2-l7-linux-camera-2026-12-08.txt` | The W2-L7 Linux camera pass: the `dlopen` PipeWire client and the PipeWire-preferred orchestrator (`camera_pipewire.rs`, `camera_backend.rs`) beside the V4L2 adapter, and the V4L2 hardening (metadata-node exclusion, mode scoring, EINTR retry, NV12). Measured on WSL Ubuntu-24.04: unsafe inventory **212 in 18 files**; the camera-feature gate green (`fmt`, `clippy -D warnings`, `cargo test` 364 passed / 0 failed, `cargo deny`, `cargo audit`). The PipeWire capture path is **UNVERIFIED** — this venue has no camera and no daemon. |
 
 ## M3 echo-canceller measurement (2026-11-23): `m3-aec-2026-11-23.txt`
 

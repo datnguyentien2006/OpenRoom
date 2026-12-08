@@ -39,22 +39,31 @@ Windows) **opened this host's camera on 2026-11-26** through its asynchronous
 reader ([receipt](perf/raw/windows-native-2026-11-26.txt)): it negotiated `YUY2`
 at every size, pulled frames, and ran the packed-YUY2 converter on them. The
 v4l2 adapter (`crates/zoom-client-media/src/camera_v4l.rs`, Linux) is still
-**compile-checked only** — `WSL2` has no `/dev/video*`. These rows are the first
-*scored* run. The probe is in the tree:
+**compile-checked only** — `WSL2` has no `/dev/video*` — and so is the PipeWire
+client W2-L7 adds beside it (`crates/zoom-client-media/src/camera_pipewire.rs`,
+behind `camera-pipewire`), which the orchestrator
+(`crates/zoom-client-media/src/camera_backend.rs`) prefers when the PipeWire
+library and daemon are present and falls back from to V4L2 otherwise. These rows
+are the first *scored* run. The probe is in the tree:
 `crates/zoom-client-media/examples/camera_probe.rs`, reachable from neither
-default build because both adapters sit behind a feature. The v4l2 module is
+default build because every adapter sits behind a feature. The v4l2 module is
 gated to **x86_64** Linux — the only architecture whose V4L2 layouts are
 measured — so on any other target the `camera-v4l` feature is a `compile_error!`
-by name, not an unmeasured binding.
+by name, not an unmeasured binding; `camera-pipewire` is gated the same way
+(x86_64 Linux only, `compile_error!` on any other target).
 
 ```bash
-# Linux, on a machine with /dev/video0 (not WSL2)
+# Linux on a PipeWire desktop (camera-pipewire preferred; falls back to V4L2)
+cargo run -p zoom-client-media --features camera-v4l,camera-pipewire --example camera_probe -- 640 360 60
+# Linux, a plain V4L2 host with /dev/video0 (not WSL2)
 cargo run -p zoom-client-media --features camera-v4l --example camera_probe -- 640 360 60
 # Windows, in a normal shell on the machine with the camera
 cargo run -p zoom-client-media --features camera-mf  --example camera_probe -- 640 360 60
 ```
 
-It opens the first camera, asks for the size, pulls the frames, and prints
+It opens the default camera — through the orchestrator on Linux, so a PipeWire
+desktop is preferred and a plain V4L2 host falls back — asks for the size, pulls
+the frames, and prints
 `requested … negotiated …` then `pulled N/M frames (K empty), mean luma lo..hi`.
 A picture that never changes prints a warning, which is how a covered lens and a
 stalled device look the same — check the lens before filing it.
@@ -71,7 +80,7 @@ shows a small `min` under a wide `max`.
 | 1 | `v4l2-ctl --list-devices`, then `v4l2-ctl -d /dev/video0 --list-formats-ext` (Linux) | the camera's formats and rates, so the adapter's `negotiated` line can be checked against reality rather than taken on trust | UNVERIFIED |
 | 2 | Run the probe above | `negotiated` is a size the camera really offers (row 1); `pulled 60/60`; `empty` is 0 or a small startup count, not most of them; the luma range **moves** | **RUN 2026-11-26 on this host — not a pass.** Windows/MF: the probe negotiated 640×480 but pulled only 12/60 and the picture was a near-flat gray. This host's camera is slow (43/150 pulled at VGA, 10/60 at 720p - not a bug; the old "~8 fps" is the 30 Hz loop's pull ratio (43/150, 29%, x 30 Hz = 8.6), an artefact - the cadence line above measures the device's real interval and read 31.14 fps at 640x360 on 2026-12-07; the settle to 16.67 fps after ~20 s came from a separate 3x10 s A/B run, not this 5 s phase) and has nothing in front of it. The adapter ran; the camera did not meet the expectation. Receipt: [`perf/raw/windows-native-2026-11-26.txt`](perf/raw/windows-native-2026-11-26.txt) |
 | 3 | Point the probe at a camera then unplug it (or `Ctrl-C` the device from another shell) | no panic, no hang: the adapter stops the stream and reports no frame, and the camera light goes out. Recovering needs a fresh `open` — the adapter closes a device that errors rather than retrying it, so a re-plug is a new process | UNVERIFIED |
-| 4 | Second camera / phone as USB webcam: `V4l2Camera::open("/dev/video2", w, h)` or `MfCamera::open(1, w, h)` | the named device opens and captures. **This row drives the adapter directly**; the meeting screen's device picker (§2a) reaches these adapters through `V4l2Camera::open_selected` (Linux) / `MfCamera::open_selected` (Windows) | UNVERIFIED |
+| 4 | Second camera / phone as USB webcam: `V4l2Camera::open("/dev/video2", w, h)` or `MfCamera::open(1, w, h)` | the named device opens and captures. **This row drives the adapter directly**; the meeting screen's device picker (§2a) reaches these adapters through `camera_backend::open_selected` on Linux (PipeWire for the default camera, V4L2 for a named `/dev/videoN`) / `MfCamera::open_selected` on Windows | UNVERIFIED |
 | 4b | Turn the camera **off**, then **on** (the camera button's seam) | off **releases** the device — the light goes out and the camera shows as free to another app (`v4l2-ctl --list-devices` on Linux, Settings on Windows); on opens a fresh device and frames resume. This is [`CameraSupervisor`](../crates/zoom-client-media/src/camera_supervisor.rs), which *drops* the device rather than [`Switchable`](../crates/zoom-client-media/src/capture.rs)'s pause-only toggle | UNVERIFIED |
 | 4c | Cover/stall the camera or unplug it mid-preview, then replug | the tile shows **camera lost — retrying** and, if the device stays gone past the attempt budget (`Params::max_attempts`, default 5), parks at **camera unavailable — retry** with no further opens; a device that returns within the budget comes back to **camera on** by itself, otherwise pressing the camera control starts a fresh budget; the app never freezes while the device is gone | UNVERIFIED |
 

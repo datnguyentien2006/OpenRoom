@@ -7,15 +7,16 @@ case "$1" in
   fmt)    cargo fmt --all -- --check ;;
   fmtfix) cargo fmt --all ;;
   clippy) cargo clippy --workspace --all-targets -- -D warnings ;;
-  # The two camera adapters live behind non-default features (`camera-v4l`,
-  # `camera-mf`), so no other step compiles them and without this they rot. This
-  # is the "compile-checked only" the M3 plan promises: v4l2 against the host,
-  # Media Foundation against the mingw target when the target and its binutils
-  # (`dlltool`) are installed. Neither opens a device —
-  # `docs/desktop-manual-checklist.md` owns that.
+  # The camera backends live behind non-default features (`camera-v4l`,
+  # `camera-pipewire`, `camera-mf`), so no other step compiles them and without
+  # this they rot. This is the "compile-checked only" the M3 plan promises: v4l2
+  # and the PipeWire client against the host (the PipeWire client is reached
+  # through `dlopen`, so it needs no dev package), Media Foundation against the
+  # mingw target when the target and its binutils (`dlltool`) are installed.
+  # None opens a device — `docs/desktop-manual-checklist.md` owns that.
   camera)
     rc=0
-    cargo clippy -p zoom-client-media --all-targets --features camera-v4l -- -D warnings || rc=1
+    cargo clippy -p zoom-client-media --all-targets --features camera-v4l,camera-pipewire -- -D warnings || rc=1
     if rustup target list --installed 2>/dev/null | grep -qx x86_64-pc-windows-gnu && command -v dlltool >/dev/null 2>&1; then
       cargo clippy --target x86_64-pc-windows-gnu -p zoom-client-media --features camera-mf -- -D warnings || rc=1
     else

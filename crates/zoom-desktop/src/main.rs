@@ -87,6 +87,8 @@ fn main() -> iced::Result {
         };
         let camera = if cfg!(feature = "camera-mf") {
             "camera-mf"
+        } else if cfg!(feature = "camera-pipewire") {
+            "camera-pipewire"
         } else if cfg!(feature = "camera-v4l") {
             "camera-v4l"
         } else {

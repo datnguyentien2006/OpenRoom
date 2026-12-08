@@ -8,8 +8,8 @@
 //! `zoom_client_media::camera_supervisor`; this module only chooses *which*
 //! device the supervisor opens and holds the meeting's one handle to it:
 //!
-//! - **Real** — the machine's own camera, from the `camera-v4l`/`camera-mf`
-//!   backend when this build has one.
+//! - **Real** — the machine's own camera, from the `camera-pipewire` (preferred
+//!   on Linux) / `camera-v4l` / `camera-mf` backend when this build has one.
 //! - **Synthetic** — a frame counter with no device, so a headless host (this
 //!   WSL venue has no webcam) and the released gate exercise the same supervisor
 //!   the real camera would. `ZR_CAMERA=synthetic` is the manual-check switch.
@@ -162,7 +162,7 @@ pub fn open_device(source: Source) -> OpenDevice {
 /// physical camera.
 #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "camera-v4l"))]
 pub fn enumerate() -> Vec<(String, String, bool)> {
-    zoom_client_media::camera_v4l::enumerate()
+    zoom_client_media::camera_backend::enumerate()
 }
 
 #[cfg(all(target_os = "windows", feature = "camera-mf"))]
@@ -187,20 +187,12 @@ pub fn enumerate() -> Vec<(String, String, bool)> {
 /// with the same id binds that camera again.
 #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "camera-v4l"))]
 fn real_device(target: Arc<Mutex<DeviceSelection>>) -> OpenDevice {
-    use zoom_client_media::camera_v4l::V4l2Camera;
+    // The backend policy (PipeWire preferred, V4L2 fallback) and the specific-id
+    // fallback both live in `camera_backend`, so the desktop carries no OS-side
+    // choice here.
     Box::new(move || {
         let sel = target.lock().map(|t| t.clone()).unwrap_or_default();
-        let opened = match sel.id() {
-            Some(path) => V4l2Camera::open_selected(path, WIDTH, HEIGHT),
-            None => V4l2Camera::first(WIDTH, HEIGHT),
-        };
-        match opened {
-            Ok(c) => Ok(Box::new(c) as Box<dyn Capture>),
-            Err(e) => match sel.id().is_some().then(|| V4l2Camera::first(WIDTH, HEIGHT)) {
-                Some(Ok(c)) => Ok(Box::new(c) as Box<dyn Capture>),
-                _ => Err(format!("v4l2 camera: {e}")),
-            },
-        }
+        zoom_client_media::camera_backend::open_selected(&sel, WIDTH, HEIGHT)
     })
 }
 
