@@ -28,6 +28,41 @@ use crate::frame::{YuvFrame, clamp8};
 /// the row, or a buffer too short for the geometry it claims — a short read is a
 /// dropped frame, not a reason to panic.
 pub fn bgra_to_i420(src: &[u8], width: u32, height: u32, stride: u32) -> Option<YuvFrame> {
+    packed_to_i420(src, width, height, stride, PixelOrder::Bgr)
+}
+
+/// Which channel is first in a packed 4-byte-per-pixel image, as PipeWire's SPA
+/// formats spell it. The fourth byte (`x` or `A`) is ignored: a screen share has
+/// no alpha, and Windows Graphics Capture's BGRA reaches the converter the same
+/// way. A PipeWire screen stream may negotiate any of the four layouts, so the
+/// byte the blue channel sits in is a parameter rather than a fact.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PixelOrder {
+    /// Blue, green, red — the SPA `BGRx` (8) and `BGRA` (12) layouts.
+    Bgr,
+    /// Red, green, blue — the SPA `RGBx` (7) and `RGBA` (11) layouts.
+    Rgb,
+}
+
+/// Convert a packed 4-byte-per-pixel image to I420. [`bgra_to_i420`] is this
+/// with [`PixelOrder::Bgr`]; the colour mapping and the input contract are
+/// identical, and the only difference is which byte holds red and which holds
+/// blue. The screen path's Linux backend negotiates one of the four SPA orders,
+/// so the layout is a parameter rather than a fact.
+pub fn packed_to_i420(
+    src: &[u8],
+    width: u32,
+    height: u32,
+    stride: u32,
+    order: PixelOrder,
+) -> Option<YuvFrame> {
+    // The blue and red byte offsets inside one pixel; green is always the
+    // middle byte. Indexing by these instead of hardcoding 0/2 is what lets one
+    // converter speak both layouts without a second copy of the maths.
+    let (b_off, r_off) = match order {
+        PixelOrder::Bgr => (0usize, 2usize),
+        PixelOrder::Rgb => (2usize, 0usize),
+    };
     let (w, h) = (width as usize, height as usize);
     if w == 0 || h == 0 || w % 2 != 0 || h % 2 != 0 {
         return None;
@@ -50,9 +85,9 @@ pub fn bgra_to_i420(src: &[u8], width: u32, height: u32, stride: u32) -> Option<
         let yrow = row * w;
         for col in 0..w {
             let p = col * 4;
-            let b = i32::from(srow[p]);
+            let b = i32::from(srow[p + b_off]);
             let g = i32::from(srow[p + 1]);
-            let r = i32::from(srow[p + 2]);
+            let r = i32::from(srow[p + r_off]);
             y[yrow + col] = clamp8(((66 * r + 129 * g + 25 * b + 128) >> 8) + 16);
         }
     }
@@ -65,18 +100,20 @@ pub fn bgra_to_i420(src: &[u8], width: u32, height: u32, stride: u32) -> Option<
         for bx in 0..cw {
             let p = bx * 2 * 4;
             let q = p + 4;
-            let b =
-                (i32::from(row0[p]) + i32::from(row1[p]) + i32::from(row0[q]) + i32::from(row1[q]))
-                    / 4;
+            let b = (i32::from(row0[p + b_off])
+                + i32::from(row1[p + b_off])
+                + i32::from(row0[q + b_off])
+                + i32::from(row1[q + b_off]))
+                / 4;
             let g = (i32::from(row0[p + 1])
                 + i32::from(row1[p + 1])
                 + i32::from(row0[q + 1])
                 + i32::from(row1[q + 1]))
                 / 4;
-            let r = (i32::from(row0[p + 2])
-                + i32::from(row1[p + 2])
-                + i32::from(row0[q + 2])
-                + i32::from(row1[q + 2]))
+            let r = (i32::from(row0[p + r_off])
+                + i32::from(row1[p + r_off])
+                + i32::from(row0[q + r_off])
+                + i32::from(row1[q + r_off]))
                 / 4;
             u[by * cw + bx] = clamp8(((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128);
             v[by * cw + bx] = clamp8(((112 * r - 94 * g - 18 * b + 128) >> 8) + 128);
@@ -164,10 +201,30 @@ pub fn bgra_to_i420_fit(
     out_w: u32,
     out_h: u32,
 ) -> Option<YuvFrame> {
+    packed_to_i420_fit(src, width, height, stride, out_w, out_h, PixelOrder::Bgr)
+}
+
+/// Box-downscale a packed 4-byte-per-pixel image to `out_w`×`out_h`, then
+/// convert to I420. [`bgra_to_i420_fit`] is this with [`PixelOrder::Bgr`], so
+/// its doc and its input contract (an odd source size is accepted, the output
+/// must be even and no larger than the source, a short buffer returns `None`)
+/// describe both. The channel order is the only difference: the box average
+/// reads the blue and red bytes at the offsets `order` names, averages them, and
+/// writes the reduced frame back in the same order for the one converter to
+/// take.
+pub fn packed_to_i420_fit(
+    src: &[u8],
+    width: u32,
+    height: u32,
+    stride: u32,
+    out_w: u32,
+    out_h: u32,
+    order: PixelOrder,
+) -> Option<YuvFrame> {
     if out_w == width && out_h == height {
         // Nothing to reduce: hand the buffer straight to the plain converter so
         // the pass-through is literally the same code, not merely equal.
-        return bgra_to_i420(src, width, height, stride);
+        return packed_to_i420(src, width, height, stride, order);
     }
     if out_w == 0 || out_h == 0 || !out_w.is_multiple_of(2) || !out_h.is_multiple_of(2) {
         return None;
@@ -178,6 +235,10 @@ pub fn bgra_to_i420_fit(
         return None;
     }
 
+    let (b_off, r_off) = match order {
+        PixelOrder::Bgr => (0usize, 2usize),
+        PixelOrder::Rgb => (2usize, 0usize),
+    };
     let (w, h) = (width as usize, height as usize);
     let row_bytes = w.checked_mul(4)?;
     let stride = stride as usize;
@@ -201,21 +262,24 @@ pub fn bgra_to_i420_fit(
             for y in y0..y1 {
                 let row = &src[y * stride..y * stride + row_bytes];
                 for px in row[x0 * 4..x1 * 4].as_chunks::<4>().0 {
-                    sum_b += u64::from(px[0]);
+                    sum_b += u64::from(px[b_off]);
                     sum_g += u64::from(px[1]);
-                    sum_r += u64::from(px[2]);
+                    sum_r += u64::from(px[r_off]);
                     n += 1;
                 }
             }
+            // Write the averages back in the input's own order, so the one
+            // converter below reads the reduced frame the same way it read the
+            // source: a fixed BGR here would swap the channels of an RGB image.
             let out = &mut reduced[(oy * ow + ox) * 4..(oy * ow + ox) * 4 + 4];
-            out[0] = (sum_b / n) as u8;
+            out[b_off] = (sum_b / n) as u8;
             out[1] = (sum_g / n) as u8;
-            out[2] = (sum_r / n) as u8;
+            out[r_off] = (sum_r / n) as u8;
             out[3] = 255;
         }
     }
 
-    bgra_to_i420(&reduced, out_w, out_h, out_w * 4)
+    packed_to_i420(&reduced, out_w, out_h, out_w * 4, order)
 }
 
 #[cfg(test)]
@@ -443,5 +507,69 @@ mod tests {
         // as the plain converter.
         assert!(bgra_to_i420_fit(&src, 4, 4, 4, 2, 2).is_none());
         assert!(bgra_to_i420_fit(&[0u8; 32], 4, 4, 16, 4, 4).is_none());
+    }
+
+    #[test]
+    fn the_rgb_order_reads_red_and_blue_where_it_says() {
+        // A packed RGBx image of pure red: the bytes are R,G,B,x. Read as `Rgb`
+        // it must equal the Bgr converter on the equivalent BGRA bytes of red.
+        let mut rgb = Vec::new();
+        for _ in 0..4 {
+            rgb.extend_from_slice(&[255, 0, 0, 255]);
+        }
+        let as_rgb = packed_to_i420(&rgb, 2, 2, 8, PixelOrder::Rgb).expect("rgbx red");
+        let as_bgr = bgra_to_i420(&bgra(&[(0, 0, 255); 4]), 2, 2, 8).expect("bgra red");
+        assert_eq!(as_rgb, as_bgr, "an RGBx red did not convert as a red");
+
+        // And the order is not ignored: read as `Bgr`, the same red-first bytes
+        // name blue, which is the picture the equivalent blue-first bytes make.
+        let mislabeled = packed_to_i420(&rgb, 2, 2, 8, PixelOrder::Bgr).expect("mislabeled");
+        assert_ne!(mislabeled.u, as_rgb.u);
+        let as_bgr_blue = bgra_to_i420(&bgra(&[(255, 0, 0); 4]), 2, 2, 8).expect("bgra blue");
+        assert_eq!(
+            mislabeled, as_bgr_blue,
+            "the red-first bytes did not read as blue-first"
+        );
+    }
+
+    #[test]
+    fn the_rgb_fit_path_keeps_the_channel_order() {
+        // A red/blue split downscaled to half must land on the same two chroma
+        // blocks through the fit as the Bgr path does for the equivalent BGRA
+        // split, which only holds if the fit reads R and B at the offsets
+        // `order` names.
+        let mut rgb = Vec::with_capacity(64);
+        for _ in 0..4 {
+            for x in 0..4 {
+                if x < 2 {
+                    rgb.extend_from_slice(&[255, 0, 0, 255]); // red
+                } else {
+                    rgb.extend_from_slice(&[0, 0, 255, 255]); // blue
+                }
+            }
+        }
+        let fit = packed_to_i420_fit(&rgb, 4, 4, 16, 4, 2, PixelOrder::Rgb).expect("rgbx fit");
+        let mut bgr = Vec::with_capacity(64);
+        for _ in 0..4 {
+            for x in 0..4 {
+                if x < 2 {
+                    bgr.extend_from_slice(&[0, 0, 255, 255]); // red
+                } else {
+                    bgr.extend_from_slice(&[255, 0, 0, 255]); // blue
+                }
+            }
+        }
+        let expected = bgra_to_i420_fit(&bgr, 4, 4, 16, 4, 2).expect("bgra fit");
+        assert_eq!(fit, expected, "the rgb fit did not match the bgr fit");
+    }
+
+    #[test]
+    fn a_short_or_odd_buffer_is_refused_in_either_order() {
+        // The same bounds contract the Bgr path keeps, in the Rgb order: a short
+        // buffer, an odd width and a fit that cannot describe its block all
+        // return `None` rather than reading past the end.
+        assert!(packed_to_i420(&[0u8; 15], 2, 2, 8, PixelOrder::Rgb).is_none());
+        assert!(packed_to_i420(&[0u8; 32], 3, 2, 12, PixelOrder::Rgb).is_none());
+        assert!(packed_to_i420_fit(&[0u8; 32], 4, 4, 16, 2, 2, PixelOrder::Rgb).is_none());
     }
 }

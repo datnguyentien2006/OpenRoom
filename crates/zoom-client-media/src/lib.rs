@@ -75,6 +75,16 @@
 //!   to the send path (SH13): the desktop starts a share, and the dock's picker
 //!   chooses which monitor it opens. WGC capture through the wire has still not
 //!   been run.
+//! - `screen_portal` / `screen_pipewire` / `screen_dbus` / `screen_backend` —
+//!   the Linux display backend, cfg-gated and off by default (`screen-portal` on
+//!   x86_64 Linux): the XDG Desktop Portal `ScreenCast` interface over a
+//!   hand-rolled D-Bus client (`screen_dbus`), a PipeWire screen leaf reached
+//!   through `dlopen` (`screen_pipewire`), the session state machine
+//!   (`screen_portal`) and the chooser (`screen_backend`). All of it is
+//!   **UNVERIFIED against a live portal**: this venue has no portal service, no
+//!   PipeWire daemon and no compositor, so it is compile-checked and exercised
+//!   through its pure halves (the D-Bus codec's round-trips, the portal's
+//!   parsers). The device run is `docs/desktop-manual-checklist.md`.
 //! - [`camera_supervisor`] — the camera on its own thread. Camera-off *releases*
 //!   the device (honouring the hardware light), a hung pull cannot freeze the UI,
 //!   the encoder or shutdown, and a lost device is retried on a bounded backoff
@@ -208,6 +218,33 @@ compile_error!(
     "the `screen-wgc` feature is Windows-only: it binds Windows Graphics Capture and \
      D3D11. Enable it only on a Windows target."
 );
+// The Linux screen backend: the XDG Desktop Portal `ScreenCast` client
+// (`screen_dbus`, `screen_portal`), the PipeWire screen leaf (`screen_pipewire`,
+// reached through `dlopen` like the camera) and the chooser that ties them
+// together (`screen_backend`). Measured only on x86_64-linux, the same target as
+// the camera backends, and refused by name everywhere else rather than compiled
+// against an unmeasured layout.
+#[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "screen-portal"))]
+pub mod screen_backend;
+#[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "screen-portal"))]
+pub mod screen_dbus;
+#[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "screen-portal"))]
+pub mod screen_pipewire;
+#[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "screen-portal"))]
+pub mod screen_portal;
+#[cfg(all(
+    target_os = "linux",
+    not(target_arch = "x86_64"),
+    feature = "screen-portal"
+))]
+compile_error!(
+    "the `screen-portal` feature is measured only on x86_64-linux: its D-Bus wire \
+     shapes and the PipeWire/SPA ABI constants it reads are pinned against that \
+     target's published layouts. Measure them against this target and widen the \
+     cfg in src/lib.rs before enabling it here."
+);
+#[cfg(all(not(target_os = "linux"), feature = "screen-portal"))]
+compile_error!("the `screen-portal` feature is Linux-only; enable it only on a Linux target.");
 pub mod seat;
 pub mod send;
 pub mod session;

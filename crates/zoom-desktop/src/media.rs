@@ -1008,7 +1008,8 @@ struct SendSetup {
     me: String,
     /// The screen half of the offer, when this meeting has a screen source (an
     /// explicit `ZR_SCREEN`, or the real display on a build with the
-    /// `screen-wgc` feature): the keyframe mask and the capture factory. `Some` adds a
+    /// `screen-wgc` or `screen-portal` feature): the keyframe mask and the
+    /// capture factory. `Some` adds a
     /// single-stream `Screen`-tagged m-line beside the camera's.
     screen: Option<ScreenOffer>,
     /// The local Stage's preview slot, shared with the UI. The capture thread

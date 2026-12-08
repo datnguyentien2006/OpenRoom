@@ -1,0 +1,87 @@
+W2-L8 - Native Linux screen share (XDG Desktop Portal ScreenCast over PipeWire)
+Measured 2026-12-08 on WSL Ubuntu-24.04 (x86_64), no sudo, no OS package installs.
+Tree: HEAD ec92e73 plus the W2-L8 working-tree changes (pre-commit). The commit
+that lands these changes carries this file.
+
+--- new / changed modules ---
+screen_dbus.rs      hand-rolled session-bus D-Bus client: the wire codec, SASL
+                    EXTERNAL, Hello/AddMatch, a serial-matched blocking call, and
+                    recvmsg/SCM_RIGHTS. No crate. The 16/64-bit codes are the
+                    specification's (n=INT16, q=UINT16, x=INT64, t=UINT64) and
+                    pinned by their own test.
+screen_pipewire.rs  PipeWire screen leaf on the portal's FD via libc dlopen/dlsym
+                    (no dev package, no new crate); pw_context_connect_fd, the
+                    portal node, and the shared screen.rs converter.
+screen_portal.rs    the XDG portal ScreenCast session (open -> SelectSources ->
+                    Start -> OpenPipeWireRemote); the node id is decoded from the
+                    Start reply, the fd from the OpenPipeWireRemote reply. Owns
+                    the bus Connection for the share's life. Holds no unsafe.
+screen_backend.rs   pure chooser (Portal | Unavailable) + open(); holds no unsafe.
+screen.rs           packed RGB/BGR converter path the compositor's formats need;
+                    the fit_even downscale now writes its averages back in the
+                    source's own channel order (an RGBx image is not swapped).
+screen_source.rs    ScreenSource::Portal(Box<PortalScreen>) wired to Capture /
+                    Switchable, the ZR_SCREEN seam, and SCREEN_PORTAL.
+lib.rs              cfg gating for x86_64 Linux + screen-portal, with compile_error!
+                    by name on every other target.
+Cargo.toml (both)   the screen-portal feature (dep:libc), off by default; no new
+                    crate, so Cargo.lock is unchanged.
+desktop main.rs,    the --version stamp (screen: screen-portal), and source_from_env
+media.rs, screen.rs offering the Share control off SCREEN_PORTAL.
+gate.sh / gate.ps1  the screen step now clippy-checks and tests the portal client
+                    on the host; the screen-wgc cross-check is unchanged.
+
+--- unsafe inventory (grep -o unsafe over crates/) ---
+294 occurrences in 22 files (was 212 in 18 before W2-L8). The additions:
+71 crates/zoom-client-media/src/screen_pipewire.rs
+ 9 crates/zoom-client-media/src/screen_dbus.rs
+ 1 crates/zoom-client-media/src/screen_portal.rs     (prose: "holds no unsafe")
+ 1 crates/zoom-client-media/src/screen_backend.rs    (prose: "holds no unsafe")
+
+--- WSL gate (screen-portal feature, CARGO_TARGET_DIR=$HOME/zoomrs-target) ---
+cargo fmt --all -- --check                                                              rc=0
+cargo clippy --workspace --all-targets -- -D warnings                                   rc=0   (default features; the modified files still build)
+cargo clippy -p zoom-client-media --all-targets --features screen-portal -- -D warnings  rc=0
+cargo clippy -p zoom-desktop --features screen-portal -- -D warnings                     rc=0
+cargo test  -p zoom-client-media --features screen-portal                                rc=0   (lib 383 passed; 0 failed; 286.37s, plus the integration suites)
+cargo test  -p zoom-desktop --features screen-portal                                     rc=0   (338 passed; 0 failed; 7.90s)
+cargo deny check                                                                         rc=0   (advisories ok, bans ok, licenses ok, sources ok)
+cargo audit                                                                              rc=0   (3 allowed warnings; no new ignore entries)
+
+--- Negative proofs (red-on-revert; each revert fails exactly its target test, then passes restored) ---
+run: cargo test -p zoom-client-media --features screen-portal --lib <name>
+A. screen::tests::the_rgb_fit_path_keeps_the_channel_order: with the fit path
+   writing a fixed BGR order (out[0]/out[2]) instead of the source's b_off/r_off,
+   FAILED (panic screen.rs:563:9); restored, 1 passed / 0 failed.
+B. screen_pipewire::tests::the_format_choice_prefers_the_desktop_layouts_in_order:
+   with the BGRA and RGBx choice entries swapped, FAILED
+   (panic screen_pipewire.rs:1222:9); restored, 1 passed / 0 failed.
+C. screen_dbus::tests::the_name_checks_refuse_what_the_bus_would_refuse: with the
+   `!part.is_empty()` guard removed from is_object_path, FAILED with
+   `assertion failed: !is_object_path("/org//desktop")` at screen_dbus.rs:2138:9 in
+   the reverted source (removing the guard collapses that block by one line, the
+   `!part.is_empty()` test and its `&& part` becoming a bare `part`; the same
+   assertion is line 2139 in the committed file); restored, 1 passed / 0 failed.
+D. screen_dbus::tests::the_scalar_type_codes_are_the_specifications: this one pins
+   a defect the first QA round found - the 16/64-bit codes had been swapped
+   pairwise (U16 announced as n, I16 as q, U64 as x, I64 as t), which the
+   round-trip suite could not see because both ends agreed with each other. With
+   the two 16-bit arms of read_value swapped back (n -> U16, q -> I16), FAILED
+   (panic screen_dbus.rs:1840:9, the `unmarshal_body("n", [0xfe, 0xff])` assertion);
+   restored, 1 passed / 0 failed.
+Each source file's sha256 is byte-identical before the revert and after the restore:
+   screen.rs           a586ef396e0e7929198c5359c8dce44380bc6fcc5816ac9638a3766b37306988
+   screen_pipewire.rs  e8d624d91aeef8786ed0981cbfbeb53d888d4823c3a5dd9a2663bae04c14a324
+   screen_dbus.rs      1856b2a80d5d324c16ad0b7c40f977b301baa9748854b8d530a738d8d9d4e0da
+
+--- UNVERIFIED ---
+The portal handshake and the PipeWire stream have never been executed: this venue
+has no portal service, no session bus, no PipeWire daemon and no compositor. They
+are compile-checked against the published PipeWire 0.3.85 ABI and the
+xdg-desktop-portal ScreenCast v6 wire shapes, and exercised through their pure
+halves (the D-Bus codec round-trips and documented offsets, the portal response
+parsers, the PipeWire format pod and its parser, the format-to-pixel-order map).
+Two layout facts are stated unverified in the module docs because there is no
+header here to assert them: the FD-ownership semantics of pw_context_connect_fd
+and the spa_hook storage size. A live share is docs/desktop-manual-checklist.md
+§5 row 22.

@@ -405,6 +405,20 @@ cargo run -p zoom-client-media --features screen-wgc --example screen_probe -- 6
 cargo run -p zoom-client-media --features screen-wgc --example screen_probe -- 30 out.pgm
 ```
 
+**Linux (W2-L8).** The Linux display backend is the XDG Desktop Portal's
+`ScreenCast` session over PipeWire (`screen_portal`/`screen_pipewire`/
+`screen_dbus`/`screen_backend`, feature `screen-portal` on x86_64 Linux, forwarded
+by the desktop under the same name). No variable is needed: on a build with the
+feature the Share control is offered and opens the compositor's own picker; a
+build without it draws the control disabled with `RoomShareUnavailable`. The whole
+portal + PipeWire path is **UNVERIFIED** here (this venue has no portal, no
+compositor and no PipeWire daemon), so row 22 is where it is run:
+
+```powershell
+# Linux/Wayland, on a desktop with xdg-desktop-portal and a compositor
+cargo run -p zoom-desktop --features audio-device,camera-pipewire,screen-portal
+```
+
 A service session has no interactive desktop, and WGC is expected to deliver
 nothing there: the probe would print the empty count and exit non-zero. A flat
 luma range or a single luma value is the warning sign for a frozen or protected

@@ -100,11 +100,12 @@ pub struct ScreenOffer {
 /// An explicit `ZR_SCREEN` always picks the backend through
 /// [`ScreenSource::from_env`](zoom_client_media::screen_source::ScreenSource::from_env)
 /// (`synthetic`, `fault:open`, `fault:mid`, or `wgc` on a build that has it).
-/// Unset opens the real Windows display on a `screen-wgc` build - the product's
-/// default, so an interactive meeting can share without any variable - and no
-/// source on a build that cannot capture, where the dock draws the control
-/// disabled with `RoomShareUnavailable` rather than offering a test pattern as
-/// if it were the desktop.
+/// Unset opens the real display on a build that can capture - Windows Graphics
+/// Capture on `screen-wgc`, the XDG Desktop Portal on `screen-portal` - so an
+/// interactive meeting can share without any variable, and no source on a build
+/// that cannot capture, where the dock draws the control disabled with
+/// `RoomShareUnavailable` rather than offering a test pattern as if it were the
+/// desktop.
 pub fn source_from_env() -> Option<OpenSource> {
     open_source(std::env::var_os("ZR_SCREEN").is_some())
 }
@@ -112,7 +113,10 @@ pub fn source_from_env() -> Option<OpenSource> {
 /// The decision behind [`source_from_env`], pure so a test drives both arms
 /// without touching the process-global environment.
 fn open_source(screen_set: bool) -> Option<OpenSource> {
-    if screen_set || zoom_client_media::screen_source::SCREEN_WGC {
+    if screen_set
+        || zoom_client_media::screen_source::SCREEN_WGC
+        || zoom_client_media::screen_source::SCREEN_PORTAL
+    {
         // `from_target` honours an explicit `ZR_SCREEN` exactly as `from_env`
         // does, so the test and fault backends still ignore the chosen display.
         Some(Arc::new(ScreenSource::from_target))
@@ -756,12 +760,13 @@ mod tests {
             open_source(true).is_some(),
             "an explicit ZR_SCREEN must offer a source"
         );
-        // Unset: the real Windows display on a `screen-wgc` build and nothing
-        // elsewhere, so a build that cannot capture draws the control disabled
-        // instead of offering a picture it cannot produce.
+        // Unset: the real display on a `screen-wgc` or `screen-portal` build and
+        // nothing elsewhere, so a build that cannot capture draws the control
+        // disabled instead of offering a picture it cannot produce.
         assert_eq!(
             open_source(false).is_some(),
-            zoom_client_media::screen_source::SCREEN_WGC,
+            zoom_client_media::screen_source::SCREEN_WGC
+                || zoom_client_media::screen_source::SCREEN_PORTAL,
             "an unset ZR_SCREEN must open a source exactly when the build can capture"
         );
     }

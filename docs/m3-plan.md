@@ -164,6 +164,17 @@ opened a device; the PipeWire client's pure pod-builder/parser parts do execute
 here under unit test, so "the only part of a camera backend this machine can
 execute" above is now the YUV conversions **and** that pod code.)*
 
+*(W2-L8, 2026-12-08: the Linux **screen** share joins them in the same shape - a
+`dlopen`-bound PipeWire client (`crates/zoom-client-media/src/screen_pipewire.rs`)
+behind a default-off `screen-portal` feature, reached from the XDG Desktop Portal's
+`ScreenCast` session (`screen_portal.rs`) over a hand-rolled D-Bus client
+(`screen_dbus.rs`), with a pure chooser (`screen_backend.rs`). No crate, no
+dev package: the same no-sudo constraint drives the hand-written D-Bus and the
+`dlopen`. It is compile-checked and its pure halves are unit-tested here; this
+venue has no portal, no compositor and no PipeWire daemon, so the live handshake
+and a real share are UNVERIFIED and belong to
+`docs/desktop-manual-checklist.md` §5.)*
+
 **Compile-checked by a gate step, not by hope.** A feature-gated adapter that no
 gate enables is dead code with a long half-life, so `scripts/gate.sh camera`
 (and the matching `gate.ps1` step, in `gate-all`'s `all`) clippy-checks both —
