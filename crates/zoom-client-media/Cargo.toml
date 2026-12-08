@@ -158,6 +158,14 @@ camera-mf = ["dep:windows", "dep:windows-core"]
 # the capture/D3D11 surface.
 screen-wgc = ["dep:windows", "dep:windows-core"]
 
+# The Linux screen backend (`src/screen_portal.rs`, `src/screen_pipewire.rs`,
+# `src/screen_dbus.rs`, `src/screen_backend.rs`). Linux-only (x86_64), off by
+# default. It is reached with no system package and no new crate: the D-Bus
+# client is hand-rolled over a Unix socket and the PipeWire client is `dlopen`ed
+# at run time, so `libc` — already the crate's — is the only dependency. The
+# desktop forwards this under its own `screen-portal` name.
+screen-portal = ["dep:libc"]
+
 [[example]]
 # The M2 item 2 device drill. It is the only thing in the crate that needs the
 # feature, so it carries it here rather than a plain `cargo test` pulling cpal

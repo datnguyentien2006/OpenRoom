@@ -53,6 +53,16 @@ camera-pipewire = ["camera-v4l", "zoom-client-media/camera-pipewire"]
 #   cargo build --release -p zoom-desktop --features audio-device,camera-mf,screen-wgc --target x86_64-pc-windows-msvc
 screen-wgc = ["zoom-client-media/screen-wgc", "dep:windows-sys"]
 
+# The Linux display capture (XDG Desktop Portal `ScreenCast` over PipeWire),
+# forwarded to the media crate. Off by default and Linux-only (x86_64); enabling
+# it on a non-Linux target is the media crate's own compile error. Without it the
+# dock's Share control is drawn disabled with `RoomShareUnavailable`, exactly as
+# a Windows build without `screen-wgc`. Enable it on the Linux product build so
+# an interactive meeting can share the screen without any variable.
+#
+#   cargo build --release -p zoom-desktop --features audio-device,camera-pipewire,screen-portal
+screen-portal = ["zoom-client-media/screen-portal"]
+
 # The window's capture exclusion (Fix 3: the hall of mirrors).
 # `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` keeps this window out of
 # Windows Graphics Capture, so a monitor share cannot capture its own Stage and

@@ -18,7 +18,10 @@
 //! The Windows Graphics Capture backend is a `cfg`-gated leaf: this module names
 //! it only under `target_os = "windows"` **and** the `screen-wgc` feature, so
 //! every other build compiles and tests the same seam. Dropping the wrapped
-//! source releases the capture session (the WGC type's own `Drop`).
+//! source releases the capture session (the WGC type's own `Drop`). The Linux
+//! leaf, `screen_portal`, is gated the same way under `target_os = "linux"` and
+//! `screen-portal`; it carries its own `Drop`, which asks the portal session to
+//! close and leaves the PipeWire leaf to disconnect the stream.
 
 use std::time::Duration;
 
@@ -33,6 +36,19 @@ use crate::synthetic::SyntheticSource;
 /// under its own `screen-wgc` name and cannot `cfg!` another crate's feature.
 pub const SCREEN_WGC: bool = cfg!(all(target_os = "windows", feature = "screen-wgc"));
 
+/// Whether this build can capture a display through the XDG Desktop Portal.
+///
+/// The Linux twin of [`SCREEN_WGC`]: a compile-time fact of the crate that owns
+/// the `screen-portal` feature, exported so `zoom-desktop --version` can state
+/// it and so the desktop's `source_from_env` offers the Share control off it.
+/// The portal is the only Linux display backend (there is no in-tree grab), so
+/// on Linux this is "can this build share a screen at all".
+pub const SCREEN_PORTAL: bool = cfg!(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    feature = "screen-portal"
+));
+
 /// Which screen path a [`ScreenSource`] wraps. A name, for a log line or a
 /// test's assertion — the point of choosing a backend is to be able to say
 /// which one a run used.
@@ -44,6 +60,9 @@ pub enum ScreenBackend {
     Fault,
     /// The real Windows Graphics Capture display (whichever monitor was chosen).
     Wgc,
+    /// The real Linux display, shared through the XDG Desktop Portal over
+    /// PipeWire (whichever source the compositor's picker named).
+    Portal,
 }
 
 impl ScreenBackend {
@@ -53,6 +72,7 @@ impl ScreenBackend {
             Self::Synthetic => "synthetic",
             Self::Fault => "fault",
             Self::Wgc => "wgc",
+            Self::Portal => "portal",
         }
     }
 }
@@ -246,6 +266,9 @@ pub enum ScreenSource {
     /// The real Windows Graphics Capture display (whichever monitor was chosen).
     #[cfg(all(target_os = "windows", feature = "screen-wgc"))]
     Wgc(crate::screen_wgc::WgcScreen),
+    /// The real Linux display, over the XDG Desktop Portal's PipeWire remote.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "screen-portal"))]
+    Portal(Box<crate::screen_portal::PortalScreen>),
 }
 
 impl ScreenSource {
@@ -274,7 +297,18 @@ impl ScreenSource {
                     format!("opening {target} through Windows Graphics Capture failed: {e}")
                 })
         }
-        #[cfg(not(all(target_os = "windows", feature = "screen-wgc")))]
+        #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "screen-portal"))]
+        {
+            // The portal owns the choice — it raises the compositor's own picker
+            // during the handshake — so the target the dock passed (always
+            // `Primary`, its one row) does not select a source and is not used.
+            let _ = target;
+            portal()
+        }
+        #[cfg(not(any(
+            all(target_os = "windows", feature = "screen-wgc"),
+            all(target_os = "linux", target_arch = "x86_64", feature = "screen-portal")
+        )))]
         {
             let _ = target;
             default_source()
@@ -313,7 +347,12 @@ impl ScreenSource {
     /// source everywhere else. `synthetic` forces the picture; `fault:open` and
     /// `fault:mid` select the two fault doubles (the open that fails, and a
     /// share that dies after [`MID_SHARE_FRAMES`] frames); `wgc` asks for the
-    /// real display and is an error where it was not compiled in. Anything else
+    /// real Windows display and `portal` the Linux portal share, each an error
+    /// where it was not compiled in. The unset default stays the synthetic
+    /// picture on Linux even with `screen-portal`, because the portal is
+    /// interactive — it raises the compositor's picker — and so is opened only
+    /// through [`from_target`](Self::from_target), the product's path, never by
+    /// this environment seam. Anything else
     /// is an error rather than a silent fallback — a typo in a run's `ZR_SCREEN`
     /// should be visible, not quietly change which backend ran.
     fn parse(value: Option<&str>) -> Result<ScreenSource, String> {
@@ -325,9 +364,10 @@ impl ScreenSource {
                 MID_SHARE_FRAMES,
             ))),
             Some("wgc") => wgc(),
+            Some("portal") => portal(),
             Some(other) => Err(format!(
                 "ZR_SCREEN={other:?} is not a screen source; expected synthetic, \
-                 fault:open, fault:mid or wgc"
+                 fault:open, fault:mid, wgc or portal"
             )),
         }
     }
@@ -339,6 +379,8 @@ impl ScreenSource {
             ScreenSource::Fault(_) => ScreenBackend::Fault,
             #[cfg(all(target_os = "windows", feature = "screen-wgc"))]
             ScreenSource::Wgc(_) => ScreenBackend::Wgc,
+            #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "screen-portal"))]
+            ScreenSource::Portal(_) => ScreenBackend::Portal,
         }
     }
 
@@ -380,6 +422,21 @@ fn wgc() -> Result<ScreenSource, String> {
     Err("the `wgc` screen backend needs a Windows build with the `screen-wgc` feature".to_string())
 }
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "screen-portal"))]
+fn portal() -> Result<ScreenSource, String> {
+    crate::screen_backend::open()
+        .map(|p| ScreenSource::Portal(Box::new(p)))
+        .map_err(|e| format!("opening a screen share through the XDG Desktop Portal failed: {e}"))
+}
+
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64", feature = "screen-portal")))]
+fn portal() -> Result<ScreenSource, String> {
+    Err(
+        "the `portal` screen backend needs a Linux build with the `screen-portal` feature"
+            .to_string(),
+    )
+}
+
 impl Capture for ScreenSource {
     fn frame(&mut self, now: Duration) -> Option<YuvFrame> {
         match self {
@@ -387,6 +444,8 @@ impl Capture for ScreenSource {
             ScreenSource::Fault(f) => f.frame(now),
             #[cfg(all(target_os = "windows", feature = "screen-wgc"))]
             ScreenSource::Wgc(w) => w.frame(now),
+            #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "screen-portal"))]
+            ScreenSource::Portal(p) => p.frame(now),
         }
     }
 
@@ -396,6 +455,8 @@ impl Capture for ScreenSource {
             ScreenSource::Fault(f) => f.dimensions(),
             #[cfg(all(target_os = "windows", feature = "screen-wgc"))]
             ScreenSource::Wgc(w) => w.dimensions(),
+            #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "screen-portal"))]
+            ScreenSource::Portal(p) => p.dimensions(),
         }
     }
 
@@ -405,6 +466,8 @@ impl Capture for ScreenSource {
             ScreenSource::Fault(f) => f.is_open(),
             #[cfg(all(target_os = "windows", feature = "screen-wgc"))]
             ScreenSource::Wgc(w) => w.is_open(),
+            #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "screen-portal"))]
+            ScreenSource::Portal(p) => p.is_open(),
         }
     }
 
@@ -425,6 +488,10 @@ impl Capture for ScreenSource {
             // size, which is the path the whole call exists to reach.
             #[cfg(all(target_os = "windows", feature = "screen-wgc"))]
             ScreenSource::Wgc(w) => w.set_target_size(width, height),
+            // The portal leaf converts at this size, the same path the WGC leaf
+            // takes: the box average runs while the pixels are still packed.
+            #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "screen-portal"))]
+            ScreenSource::Portal(p) => p.set_target_size(width, height),
         }
     }
 }
@@ -440,6 +507,11 @@ impl Switchable for ScreenSource {
             // pretended to stop it would be a method that lies, so a share stop
             // drops the whole `ScreenSource` instead.
             ScreenSource::Wgc(_) => {}
+            // The portal share has the same shape: stopping means dropping it,
+            // which closes the portal session and disconnects the PipeWire
+            // stream. There is no pause to speak of here either.
+            #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "screen-portal"))]
+            ScreenSource::Portal(_) => {}
         }
     }
 }

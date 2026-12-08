@@ -137,19 +137,21 @@ need cmake, a vendored OpenSSL, or `aws-lc`.
 
 ## 4. `unsafe` in our own code
 
-**212 occurrences, in eighteen files** - measured with the project's usual grep
+**294 occurrences, in twenty-two files** - measured with the project's usual grep
 (`grep -o unsafe` counts the word, so a few prose uses in doc comments are
 included; those are noted below):
 
 ```
 $ grep -rl 'unsafe' crates --include='*.rs' | while read -r f; do
     echo "$(grep -o 'unsafe' "$f" | wc -l) $f"; done | sort -rn
+71 crates/zoom-client-media/src/screen_pipewire.rs
 63 crates/zoom-client-media/src/camera_pipewire.rs
 36 crates/zoom-client-media/src/camera_mf.rs
 33 crates/zoom-client-media/src/screen_wgc.rs
 20 crates/zoom-client-media/src/loopback_win.rs
 14 crates/zoom-client-media/src/camera_v4l.rs
 11 crates/zoom-client-media/src/record.rs
+ 9 crates/zoom-client-media/src/screen_dbus.rs
  8 crates/zoom-client-media/src/device.rs
  7 crates/zoom-client-media/tests/aec3_no_alloc.rs
  6 crates/zoom-desktop/src/win_timer.rs
@@ -160,17 +162,20 @@ $ grep -rl 'unsafe' crates --include='*.rs' | while read -r f; do
  1 crates/zoom-desktop/src/camera.rs
  1 crates/zoom-desktop/src/app.rs
  1 crates/zoom-desktop/src/affinity.rs
+ 1 crates/zoom-client-media/src/screen_portal.rs
+ 1 crates/zoom-client-media/src/screen_backend.rs
  1 crates/zoom-client-media/src/camera_supervisor.rs
  1 crates/zoom-client-media/src/camera_backend.rs
 ```
 
 Every file in the tree that contains the keyword is listed above, and no crate
 declares `#![forbid(unsafe_code)]`, so the boundary is held by measurement, not
-by an attribute. Four of the one-hit files and `ns.rs` are prose (`camera.rs`'s
+by an attribute. Six of the one-hit files and `ns.rs` are prose (`camera.rs`'s
 `unsafe impl Send` in a doc comment, `camera_supervisor.rs`'s module doc saying
 the dependency and not this module carries the `unsafe`, one code comment in
-`app.rs`, and `camera_backend.rs`'s module doc stating the file holds no
-`unsafe`), not call sites; `affinity.rs`'s single hit is the
+`app.rs`, and the module docs of `camera_backend.rs`, `screen_backend.rs` and
+`screen_portal.rs` each stating the file holds no `unsafe`), not call sites;
+`affinity.rs`'s single hit is the
 `SetWindowDisplayAffinity` call the hall-of-mirrors guard makes, and `gpu.rs`'s
 is the `std::env::set_var` the renderer pin makes. The real occurrences come in
 a small number of shapes, and each rests on one stated invariant:
@@ -186,9 +191,13 @@ a small number of shapes, and each rests on one stated invariant:
 | `capture_diag.rs` | 2 | the diagnostic example's Windows-only `winmm` `timeBeginPeriod` declaration and call, so the probe drains the ring on the same 1 ms timer the product uses | the call takes a millisecond period and no pointer, is idempotent at period 1, and the whole function is an empty no-op off Windows |
 | `win_timer.rs` | 6 | the `winmm` timer-resolution FFI (`timeBeginPeriod`/`timeEndPeriod`) and the `avrt` MMCSS FFI (`AvSetMmThreadCharacteristicsW`/`AvRevertMmThreadCharacteristics`), with their `unsafe` call sites | the timer pair is refcounted per process, so every `acquire` is matched by a `drop`; the MMCSS guard is reverted on the thread that registered it; the calls take no pointer the caller does not own (the `"Pro Audio"` task name is a static NUL-terminated UTF-16 array) |
 | `screen_wgc.rs` | 33 | the Windows Graphics Capture surface: COM MTA `CoInitializeEx`/`CoUninitialize`, the D3D11 device and the staging texture's `Map`/`Unmap`, the free-threaded WGC frame pool, the `IGraphicsCaptureItemInterop` cast (`CreateForMonitor` and `CreateForWindow`), the WinRT device wrap, the GDI monitor reads (`EnumDisplayMonitors` with its `extern "system"` callback and `LPARAM` deref, `GetMonitorInfoW`, `MonitorFromPoint`), and the window enumeration's reads (`EnumWindows` with the same callback shape, `GetWindowRect`, the DWM frame-bounds and cloaked attributes, `GetWindowLongPtrW` for the extended style, `GetWindow` for the owner, `GetWindowThreadProcessId`, `IsWindowVisible`, `IsIconic`, and `GetWindowTextLengthW`/`GetWindowTextW`) | the COM apartment is held by an RAII guard for as long as the capture lives; every mapped texture is unmapped on the same thread before its frame is closed, because an unclosed frame pins a pool buffer; each enumeration callback's `LPARAM` is the address of a live `Vec` the caller owns, which outlives the call and is not touched elsewhere meanwhile; every window fact is one read whose failure leaves the field at the value that keeps the window out of the picker, so an unmeasurable window is never offered |
+| `screen_pipewire.rs` | 71 | the Linux screen leaf on the portal's PipeWire fd, bound at run time with `libc::dlopen`/`dlsym`: the `unsafe extern "C"` callback and client-call function-pointer types, the `dlsym` handle and `transmute_copy` per resolved symbol, the `pw_thread_loop`/`pw_context`/`pw_stream` calls in `open_from_portal` and `release`, the `process` callback's dequeue/queue and its `spa_buffer`/`SpaData`/`SpaChunk` reads, and the `SPA_PARAM_Format` pod slice | the library handle is resolved once and held for the process lifetime with the same deliberate `dlopen` refcount leak the camera uses, so a callback can never resolve a library that was torn down; each `transmute_copy` names the exact `dlsym`ed symbol and casts it to that symbol's published signature; every struct mirrors the PipeWire 0.3.85 ABI and the pod offsets the parser reads are pinned by tests; `pw_stream_new`/`pw_stream_add_listener`/`pw_stream_connect` are made with the recursive loop lock held, and `Drop` releases that lock and only then stops the loop (`pw_thread_loop_stop`, which joins), so no callback outlives the stream; a buffer is dequeued and queued on the same thread with no callback between, so its slice cannot alias; the portal fd is handed to `pw_context_connect_fd` and owned by PipeWire from then on, so this file never closes it |
+| `screen_dbus.rs` | 9 | the session-bus socket and its `SCM_RIGHTS` half: the two `close` calls inside `Connection::close` (the received-fd queue and the pending messages' fds, reached from `Drop` including after a failed connect), `getuid` for the SASL `EXTERNAL` payload, `CMSG_SPACE`, a zeroed `msghdr`, `recvmsg`, and the control-message walk that copies received descriptors out | each `close` releases a descriptor this connection owns, once, and `close`/`Drop` also close every descriptor still queued in the connection; `getuid` takes no argument and cannot fail; the control buffer is sized by `CMSG_SPACE(MAX_FDS * sizeof(c_int))`, and every `cmsghdr` is bounds-checked against the length `recvmsg` reported before its payload is read; a descriptor is copied out into the connection's own queue and only the portal's PipeWire fd is ever handed to a caller, which the leaf gives to `pw_context_connect_fd` |
 | `loopback_win.rs` | 20 | the WASAPI process-loopback surface: `CoInitializeEx`/`CoUninitialize`, the hand-built `VT_BLOB` `PROPVARIANT` in `ActivateAudioInterfaceAsync` and its `GetActivateResult`, `GetMixFormat` and the `WAVEFORMATEX`/`WAVEFORMATEXTENSIBLE` field reads, the `IAudioClient` `Initialize`/`GetService`/`Start`/`Stop`, and the `IAudioCaptureClient` `GetNextPacketSize`/`GetBuffer`/`ReleaseBuffer` loop | the COM apartment is balanced by an RAII guard on the same thread; the activation blob points at a stack `params` that outlives the call (the API copies it, and the `windows` `PROPVARIANT` has no `Drop`); the mix format is freed with `CoTaskMemFree` exactly once on every path; every `GetBuffer` is paired with one `ReleaseBuffer`; the two `from_raw_parts` slices live only between `GetBuffer` and `ReleaseBuffer` |
 | `aec3_no_alloc.rs` | 7 | the test's counting `GlobalAlloc` (`alloc`/`dealloc`/`realloc` and the `System` calls inside them), so the test can prove AEC3 allocates nothing on the audio path | each method forwards to `System` with the caller's own layout and pointer unchanged; `alloc` and `realloc` bump a counter and `dealloc` does not (frees are not counted), and the counters are `thread_local!` `Cell`s, so a test on another thread cannot interfere |
 | `camera_backend.rs` | 1 | prose only: the module doc stating this orchestrator file holds no `unsafe` (the two adapters it chooses between own the syscalls and the client-library calls) | nothing to prove: there is no call site, the grep counts the word |
+| `screen_backend.rs` | 1 | prose only: the module doc stating this chooser file holds no `unsafe` (the leaf owns the client-library calls and `screen_portal` owns the wire) | nothing to prove: there is no call site, the grep counts the word |
+| `screen_portal.rs` | 1 | prose only: the module doc stating this file holds no `unsafe` (the socket and `SCM_RIGHTS` live in `screen_dbus`, the client-library calls in `screen_pipewire`) | nothing to prove: there is no call site, the grep counts the word |
 | `ns.rs` | 4 | prose only: the module doc saying the dependency carries the `unsafe`, not this module | nothing to prove: there is no call site, the grep counts the word |
 
 The camera files are the additions: `camera_v4l` and `camera_mf` from Step 2,
@@ -214,9 +223,17 @@ capture loop. `camera_pipewire.rs` is the W2-L7 PipeWire addition: its sixty-thr
 sites are the run-time binding - the callback and lock function-pointer types
 the client's symbols are cast to, the `dlsym` handle and `transmute_copy` per
 resolved symbol, the thread-loop and stream calls, and the buffer and pod reads
-in the callbacks.
-`camera_backend.rs`'s single hit is prose (its module doc stating the
-orchestrator holds no `unsafe`). `gpu.rs`'s single hit is the `std::env::set_var` renderer pin.
+in the callbacks. `screen_pipewire.rs` is the W2-L8 Linux-screen addition: its
+seventy-one sites are the same run-time binding shape, on the fd the portal
+hands over - the callback and client-call function-pointer types, the `dlsym`
+handle and `transmute_copy` per resolved symbol, the thread-loop, context and
+stream calls, the buffer read in the `process` callback, and the
+`SPA_PARAM_Format` pod slice; `screen_dbus.rs`'s nine are the socket half - two
+`close` calls, `getuid`, `CMSG_SPACE`, the zeroed `msghdr`, `recvmsg`, and the
+control-message walk that copies received descriptors out.
+`camera_backend.rs`, `screen_backend.rs` and `screen_portal.rs` each carry one
+prose hit: their module docs state the file holds no `unsafe`.
+`gpu.rs`'s single hit is the `std::env::set_var` renderer pin.
 `aec3_no_alloc.rs` is the M3 AEC test's allocator; `ns.rs`'s four are prose.
 The `libc`, `ring`,
 `windows` and

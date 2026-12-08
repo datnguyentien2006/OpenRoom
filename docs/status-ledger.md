@@ -831,7 +831,7 @@ display-capture backend is in the tree and opened this host's primary display
 end to end through a real server with the synthetic source
 ([receipt](perf/raw/screen-live-2026-12-02.txt)). Remaining: a live desktop share
 from a real display (WGC through the wire) with a person pressing the dock
-control - what the manual rows 21-26 need - the PipeWire portal on Wayland, a live look at the share picker (screens and windows), the local
+control - what the manual rows 21-26 need - a live look at the share picker (screens and windows), the local
 self-preview and the deadline pacing, and
 the by-eye sharpness check on a real desktop;
 the "crisp text + smooth motion" bar in
@@ -1228,3 +1228,60 @@ longer watches for a live OS default change while open and instead re-resolves o
 (this removes no behaviour the client acted on: cpal reports a live default change as
 `ErrorKind::StreamInvalidated`, which `note_backend` (`device.rs:862-863`) already did not latch
 as a loss).
+
+## Native Linux screen share over the XDG Desktop Portal - W2-L8 (2026-12-08)
+
+A Linux product build can now share a display. Wayland has no in-tree grab an
+unprivileged app may make, so the display comes from the compositor through the
+XDG Desktop Portal's `ScreenCast` interface, and the portal hands it back as a
+PipeWire remote: a Unix FD and a node id. The Windows WGC leaf is unchanged and
+still the only other screen backend, so the Linux choice is **Portal or
+Unavailable** - a machine with no portal service is told so in a sentence rather
+than offered a picture it cannot produce.
+
+Four modules, all behind the off-by-default `screen-portal` feature on x86_64
+Linux:
+
+- `crates/zoom-client-media/src/screen_dbus.rs` - the transport. A hand-rolled
+  session-bus D-Bus client over a Unix socket: the wire codec (`y b n q i u x t d
+  s o g h v`, arrays, `a{sv}`, structs), SASL `EXTERNAL` auth, `Hello`, `AddMatch`,
+  a serial-matched blocking call, and `recvmsg`/`SCM_RIGHTS` so the PipeWire FD
+  arrives as a descriptor. No crate: `zbus`/`ashpd` are deliberately absent (see
+  `docs/desktop-rust-inventory.md`) and `dbus`/`libdbus-sys` needs a `-dev`
+  package this workspace has no sudo for.
+- `crates/zoom-client-media/src/screen_pipewire.rs` - the PipeWire screen leaf on
+  the portal's FD, reached with `libc::dlopen`/`dlsym` (no `-dev` package, no
+  crate), the same shape as `camera_pipewire.rs`. It connects with
+  `pw_context_connect_fd` (the FD *is* the connection), consumes the portal's node,
+  and converts each packed-desktop buffer to I420 with the shared `screen.rs`
+  converter.
+- `crates/zoom-client-media/src/screen_portal.rs` - the `ScreenCast` session: open,
+  `SelectSources`, `Start`, then `OpenPipeWireRemote` for the descriptor - the node
+  id is decoded from the `Start` reply and the fd from the `OpenPipeWireRemote`
+  reply. Which of those two calls actually draws the picker is backend behaviour
+  this venue cannot observe, so no doc here asserts the timing. It holds the bus
+  connection for the life of the share, because the portal tears the session - and
+  the stream it publishes - down when that connection drops; `Drop` asks the
+  session to `Close` first.
+- `crates/zoom-client-media/src/screen_backend.rs` - the chooser: a pure
+  `choose_backend(probe())` (Portal or Unavailable) with its tests, plus `open()`.
+
+`screen.rs` gained the packed RGB/BGR converter path the compositor's formats need
+(the `fit_even` downscale now writes its averages back in the source's own channel
+order, so an RGBx image is not silently channel-swapped) with tests; `screen_source.rs`
+wires the `Portal` variant into `ScreenSource`, its `Capture`/`Switchable` impls and
+the `ZR_SCREEN` seam, and exports `SCREEN_PORTAL`; `zoom-desktop` forwards the
+feature, states it in `--version`, and its `source_from_env` offers the Share
+control off it (drawn disabled with `RoomShareUnavailable` when the build cannot
+capture).
+
+**UNVERIFIED at this venue.** There is no portal service, no session bus, no
+PipeWire daemon and no compositor here, so nothing in the portal or PipeWire path
+has been executed. It is compile-checked against the published PipeWire 0.3.85 ABI
+and the xdg-desktop-portal `ScreenCast` v6 wire shapes, and exercised through its
+pure halves (the D-Bus codec round-trips and documented offsets, the portal's
+response parsers, the PipeWire format pod and its parser, the format-to-pixel-order
+map). The live handshake and a real share are manual - `docs/desktop-manual-checklist.md`
+§5 row 22. The FD-ownership assumption of `pw_context_connect_fd` and the `spa_hook`
+storage size are stated as unverified in the module docs, because there is no
+header at this venue to assert them against.

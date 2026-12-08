@@ -24,19 +24,25 @@ case "$1" in
     fi
     test "$rc" -eq 0
     ;;
-  # The Windows screen adapter lives behind the non-default `screen-wgc`
-  # feature, so no other step compiles it. Compile-checked only, against the
-  # mingw target when it is installed; that needs mingw binutils (`dlltool`),
-  # not just the Rust std target, so an absent target or `dlltool` skips this
-  # check. The pure
-  # converter (`src/screen.rs`) is in the default build and covered by `test`;
+  # The screen adapters live behind non-default features (`screen-portal` on
+  # Linux, `screen-wgc` on Windows), so no other step compiles them. This is
+  # "compile-checked only" for the device halves: the Linux portal client
+  # (`screen_dbus`/`screen_portal`/`screen_pipewire`, PipeWire reached through
+  # `dlopen`) and its pure parsers are built and tested on the host, and the
+  # Windows Graphics Capture adapter is built against the mingw target when the
+  # target and its binutils (`dlltool`) are installed. Neither opens a display;
   # the device run is `docs/desktop-manual-checklist.md` §5.
   screen)
+    rc=0
+    cargo clippy -p zoom-client-media --all-targets --features screen-portal -- -D warnings || rc=1
+    cargo test -p zoom-client-media --features screen-portal || rc=1
+    cargo clippy -p zoom-desktop --features screen-portal -- -D warnings || rc=1
     if rustup target list --installed 2>/dev/null | grep -qx x86_64-pc-windows-gnu && command -v dlltool >/dev/null 2>&1; then
-      cargo clippy --target x86_64-pc-windows-gnu -p zoom-client-media --all-targets --features screen-wgc -- -D warnings
+      cargo clippy --target x86_64-pc-windows-gnu -p zoom-client-media --all-targets --features screen-wgc -- -D warnings || rc=1
     else
       echo "screen: x86_64-pc-windows-gnu + dlltool not installed; the Windows Graphics Capture adapter is not checked here"
     fi
+    test "$rc" -eq 0
     ;;
   # The Windows system-audio backend (WASAPI process loopback, "share system
   # audio") lives behind the non-default `audio-device` feature, so no other step

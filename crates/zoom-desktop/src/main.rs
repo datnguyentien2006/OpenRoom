@@ -94,11 +94,14 @@ fn main() -> iced::Result {
         } else {
             "none"
         };
-        // Windows Graphics Capture is a feature of zoom-client-media, which this
-        // crate forwards as its own `screen-wgc`; the media crate exports the
-        // compile-time fact so this binary can state it.
+        // The display backend is a feature of zoom-client-media, which this crate
+        // forwards as its own `screen-wgc`/`screen-portal`; the media crate exports
+        // the compile-time fact so this binary can state it. A build with neither
+        // captures no screen.
         let screen = if zoom_client_media::screen_source::SCREEN_WGC {
             "screen-wgc"
+        } else if zoom_client_media::screen_source::SCREEN_PORTAL {
+            "screen-portal"
         } else {
             "none"
         };
