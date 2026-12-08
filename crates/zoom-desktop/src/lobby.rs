@@ -96,10 +96,14 @@ pub enum Event {
     Devices(DeviceInventory),
     /// The camera's state changed (a toggle landing, a loss, a recovery).
     Camera(CameraState),
-    /// A pick fell back to the system default, or a device went away.
+    /// A pick fell back to the system default, or a device went away. When the
+    /// preview's switch carries a selection, it is the one now in force: the
+    /// screen commits it so the picker stops ticking a device the preview did
+    /// not open. `None` is a report with no correction.
     DeviceNotice {
         kind: DeviceKind,
         reason: FallbackReason,
+        selection: Option<DeviceSelection>,
     },
     /// The speaker test's result.
     SpeakerTest(SpeakerTest),
@@ -475,6 +479,7 @@ impl State {
                         let _ = events.unbounded_send(Event::DeviceNotice {
                             kind: DeviceKind::Camera,
                             reason: FallbackReason::NoDevices,
+                            selection: None,
                         });
                     }
                     None => self.open_camera(),
@@ -494,6 +499,7 @@ impl State {
                         let _ = events.unbounded_send(Event::DeviceNotice {
                             kind: DeviceKind::Speaker,
                             reason: FallbackReason::OpenFailed,
+                            selection: None,
                         });
                     }
                     let _ = events.unbounded_send(Event::SpeakerTest(if played {
@@ -524,9 +530,13 @@ impl State {
                     self.capture =
                         Some(media::tapped_capture(capture, Arc::clone(&self.mic_level)));
                 }
+                // The pick could not open, so the preview fell back to the
+                // system default and its record already says so: carry that as
+                // the selection in force so the screen's tick follows it.
                 let _ = events.unbounded_send(Event::DeviceNotice {
                     kind: DeviceKind::Mic,
                     reason: FallbackReason::Lost,
+                    selection: Some(DeviceSelection::Default),
                 });
             }
         }

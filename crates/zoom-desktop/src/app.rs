@@ -1431,7 +1431,23 @@ fn on_lobby(app: &mut App, event: lobby::Event) {
     match event {
         lobby::Event::Devices(inventory) => app.devices = inventory,
         lobby::Event::Camera(state) => app.lobby_camera = Some(state),
-        lobby::Event::DeviceNotice { kind, reason } => app.device_notice = Some((kind, reason)),
+        lobby::Event::DeviceNotice {
+            kind,
+            reason,
+            selection,
+        } => {
+            app.device_notice = Some((kind, reason));
+            // A notice that carries the selection now in force corrects the
+            // modal's tick: a switch that fell back must not leave the row
+            // showing a device that is not open. A camera notice carries none.
+            if let Some(sel) = selection {
+                match kind {
+                    DeviceKind::Mic => app.mic_device = sel,
+                    DeviceKind::Speaker => app.speaker_device = sel,
+                    DeviceKind::Camera => {}
+                }
+            }
+        }
         lobby::Event::SpeakerTest(result) => app.lobby_speaker = Some(result),
         lobby::Event::Stopped => {}
     }
@@ -1606,11 +1622,23 @@ fn on_media(app: &mut App, event: media::Event) -> Task<Message> {
         media::Event::Devices(inv) => {
             app.devices = inv;
         }
-        media::Event::DeviceNotice { kind, reason } => {
+        media::Event::DeviceNotice {
+            kind,
+            reason,
+            selection,
+        } => {
             // A switch that fell back, or an active device that went away: one
-            // line over the modal. The pick is kept — were the device to return,
-            // the same row would work again — so this is a report, not a reset.
+            // line over the modal. When the notice carries the selection now in
+            // force, the pick the modal ticks follows it — a fallback is the
+            // truth, not a report on a pick that is no longer open.
             app.device_notice = Some((kind, reason));
+            if let Some(sel) = selection {
+                match kind {
+                    DeviceKind::Mic => app.mic_device = sel,
+                    DeviceKind::Speaker => app.speaker_device = sel,
+                    DeviceKind::Camera => {}
+                }
+            }
         }
         media::Event::Layout(layout) => {
             if let Some(meeting) = &mut app.meeting
@@ -2386,6 +2414,7 @@ mod tests {
             lobby::Event::DeviceNotice {
                 kind: DeviceKind::Speaker,
                 reason: FallbackReason::OpenFailed,
+                selection: None,
             },
         );
         assert_eq!(
@@ -2394,6 +2423,46 @@ mod tests {
         );
         on_lobby(&mut app, lobby::Event::Devices(DeviceInventory::default()));
         on_lobby(&mut app, lobby::Event::Stopped);
+    }
+
+    #[test]
+    fn a_lobby_notice_commits_the_selection_in_force() {
+        // The lobby reports the same notice shape the media thread does, and its
+        // mic-switch fallback (`lobby::switch_mic`) carries `Some(Default)`; the
+        // pre-join screen must commit it, or its picker keeps ticking a device
+        // that did not open. Reverting either commit arm must fail here.
+        use zoom_client_media::device_select::DeviceId;
+        let mut app = app_for_tests();
+        app.mic_device = DeviceSelection::Specific(DeviceId::new("mic-gone"));
+        app.speaker_device = DeviceSelection::Specific(DeviceId::new("spk-gone"));
+
+        on_lobby(
+            &mut app,
+            lobby::Event::DeviceNotice {
+                kind: DeviceKind::Mic,
+                reason: FallbackReason::Lost,
+                selection: Some(DeviceSelection::Default),
+            },
+        );
+        assert_eq!(
+            app.mic_device,
+            DeviceSelection::Default,
+            "the lobby notice left the pre-join tick on a microphone that did not open"
+        );
+
+        on_lobby(
+            &mut app,
+            lobby::Event::DeviceNotice {
+                kind: DeviceKind::Speaker,
+                reason: FallbackReason::OpenFailed,
+                selection: Some(DeviceSelection::Default),
+            },
+        );
+        assert_eq!(
+            app.speaker_device,
+            DeviceSelection::Default,
+            "the lobby notice left the pre-join tick on a speaker that did not open"
+        );
     }
 
     #[test]
@@ -3029,6 +3098,7 @@ mod tests {
             media::Event::DeviceNotice {
                 kind: DeviceKind::Camera,
                 reason: FallbackReason::Lost,
+                selection: None,
             },
         );
         assert_eq!(
@@ -3038,6 +3108,64 @@ mod tests {
         assert_eq!(
             app.camera_device, sel,
             "the notice reset the pick it reported on"
+        );
+    }
+
+    #[test]
+    fn a_mic_fallback_notice_commits_the_selection_in_force() {
+        // The bug this fixes: the media thread logged and committed the pick it
+        // asked for even when the switch fell back, so the modal's tick kept
+        // showing a device that was not open. The notice now carries the
+        // selection in force, and the screen commits it.
+        use zoom_client_media::device_select::DeviceId;
+        let mut app = app_for_tests();
+        app.mic_device = DeviceSelection::Specific(DeviceId::new("mic-gone"));
+
+        let _ = on_media(
+            &mut app,
+            media::Event::DeviceNotice {
+                kind: DeviceKind::Mic,
+                reason: FallbackReason::OpenFailed,
+                selection: Some(DeviceSelection::Default),
+            },
+        );
+        assert_eq!(
+            app.device_notice,
+            Some((DeviceKind::Mic, FallbackReason::OpenFailed))
+        );
+        assert_eq!(
+            app.mic_device,
+            DeviceSelection::Default,
+            "the notice left the modal ticking a device that is not open"
+        );
+    }
+
+    #[test]
+    fn a_speaker_fallback_notice_commits_the_selection_in_force() {
+        // The speaker half of the same fix: the speaker arm of the notice handler
+        // must commit the selection in force too, or a speaker switch that fell
+        // back (or was refused) leaves the modal ticking a device that is not
+        // open. Reverting the `DeviceKind::Speaker` arm must fail here.
+        use zoom_client_media::device_select::DeviceId;
+        let mut app = app_for_tests();
+        app.speaker_device = DeviceSelection::Specific(DeviceId::new("spk-gone"));
+
+        let _ = on_media(
+            &mut app,
+            media::Event::DeviceNotice {
+                kind: DeviceKind::Speaker,
+                reason: FallbackReason::OpenFailed,
+                selection: Some(DeviceSelection::Default),
+            },
+        );
+        assert_eq!(
+            app.device_notice,
+            Some((DeviceKind::Speaker, FallbackReason::OpenFailed))
+        );
+        assert_eq!(
+            app.speaker_device,
+            DeviceSelection::Default,
+            "the notice left the modal ticking a speaker that is not open"
         );
     }
 

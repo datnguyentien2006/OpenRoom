@@ -126,9 +126,12 @@ the decode mixer to the new device's rate and channel count), the camera through
 [`device_select.rs`](../crates/zoom-client-media/src/device_select.rs); the
 fallback policy is applied by the switch engine where the device is opened, which
 decides by open success: `Default` is a live instruction to follow the OS default
-**re-resolved on every open**, so a headset plugged in mid-meeting becomes the
-microphone with no click; a specific pick that has gone away falls back to the OS
-default; a kind with nothing left degrades (silence, no camera) rather than
+**re-resolved on every open**, so a removed device is followed on the reopen after its
+loss (the capture does not watch for a live default change while it is open); a
+specific pick that has gone away falls back to the OS default, and the tick moves to
+the selection the media thread actually committed - the **System default** it opened
+on - not the pick that failed; a kind with nothing left degrades (silence, no camera)
+rather than
 failing the meeting, and a lost device is reported as *lost* even when the reopen
 lands back on the same pick. A build with no `audio-device` feature enumerates no
 audio endpoints, so the audio sections read *None found* rather than showing a
