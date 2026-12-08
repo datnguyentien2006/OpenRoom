@@ -1,6 +1,6 @@
 # Vietnamese catalog review
 
-Every user-visible string the shell can render, in Vietnamese: **195 keys**, the complete catalog and nothing else. Generated from `web/src/catalog.vi.ts` by `python scripts/gen-vi-review.py`; the English column is the same key from `catalog.en.ts` and is there only to say what the string is for, not to be reviewed.
+Every user-visible string the shell can render, in Vietnamese: **196 keys**, the complete catalog and nothing else. Generated from `web/src/catalog.vi.ts` by `python scripts/gen-vi-review.py`; the English column is the same key from `catalog.en.ts` and is there only to say what the string is for, not to be reviewed.
 
 `{n}`, `{name}` and similar braces are runtime substitutions and are replaced before the string reaches the screen. Review the Vietnamese around them.
 
@@ -72,7 +72,7 @@ Every user-visible string the shell can render, in Vietnamese: **195 keys**, the
 | `conn.reconnecting` | Đang kết nối lại |
 | `conn.closed` | Mất kết nối |
 
-## In the meeting (94)
+## In the meeting (95)
 
 | key | text |
 |---|---|
@@ -132,6 +132,7 @@ Every user-visible string the shell can render, in Vietnamese: **195 keys**, the
 | `room.chatUnread` | Trò chuyện, {n} chưa đọc |
 | `room.shareScreenStart` | Chia sẻ màn hình |
 | `room.shareScreenStop` | Dừng chia sẻ |
+| `room.shareUnsupported` | Trình duyệt này không hỗ trợ chia sẻ màn hình. |
 | `room.sharingName` | {name} đang chia sẻ màn hình |
 | `room.sharingYou` | Bạn đang chia sẻ màn hình |
 | `room.shareBusySomeone` | Ai đó đang chia sẻ màn hình |
@@ -248,6 +249,6 @@ Every user-visible string the shell can render, in Vietnamese: **195 keys**, the
 
 ## What is not in this table
 
-- Nothing. `en` and `vi` hold the same 195 keys, and every string the shell renders is one of them: the only other literals in `web/src` are internal (SVG path data in `icons.ts`, DOM selectors, CSS class names, thrown diagnostics).
+- Nothing. `en` and `vi` hold the same 196 keys, and every string the shell renders is one of them: the only other literals in `web/src` are internal (SVG path data in `icons.ts`, DOM selectors, CSS class names, thrown diagnostics).
 
 Regenerate with `python scripts/gen-vi-review.py`; `--check` exits non-zero if this file no longer matches the catalog.

@@ -160,6 +160,7 @@ export const vi: Record<string, string> = {
 
   "room.shareScreenStart": "Chia sẻ màn hình",
   "room.shareScreenStop": "Dừng chia sẻ",
+  "room.shareUnsupported": "Trình duyệt này không hỗ trợ chia sẻ màn hình.",
   "room.sharingName": "{name} đang chia sẻ màn hình",
   "room.sharingYou": "Bạn đang chia sẻ màn hình",
   "room.shareBusySomeone": "Ai đó đang chia sẻ màn hình",

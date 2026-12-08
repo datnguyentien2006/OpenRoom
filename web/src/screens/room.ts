@@ -703,14 +703,29 @@ function paintStage(): void {
   }
 }
 
-/** Whether the server would let this seat claim the stage right now. */
-function mayShare(): boolean {
+/**
+ * Why the share control is unavailable, or `null` when it can be pressed.
+ *
+ * The camera and the display are separate permissions: a seat whose
+ * `getUserMedia` was denied is still allowed to share its screen, so the local
+ * capture state is deliberately not a term here. The only honest disables are
+ * a browser with no screen-capture API, another seat holding the single
+ * presenter slot, and a guest in a host-only room.
+ */
+function shareBlockReason(): string | null {
+  // An insecure context (or an old engine) has no `mediaDevices` at all; a
+  // control that cannot capture should say so, not fail on click.
+  if (typeof navigator.mediaDevices?.getDisplayMedia !== "function") return t("room.shareUnsupported");
   const me = roster.find((p) => p.participant_id === getMe()?.participant_id);
-  if (!me) return false;
+  // Not in the roster yet (before `joined`, or after a removal): that is "not
+  // seated", not "not the host", so show the neutral start label rather than
+  // the host-only message, which the roster's arrival then replaces.
+  if (!me) return t("room.shareScreenStart");
   // One presenter at a time, and the stage is not preempted: a second claim is
   // refused with 409, so the control must not invite one.
-  if (presenterId !== null && presenterId !== me.participant_id) return false;
-  return me.role !== "guest" || sharePolicy === "all";
+  if (presenterId !== null && presenterId !== me.participant_id) return t("room.shareBusySomeone");
+  if (me.role === "guest" && sharePolicy !== "all") return t("room.shareNotPermitted");
+  return null;
 }
 
 function paintShareControls(): void {
@@ -719,12 +734,19 @@ function paintShareControls(): void {
   // A live share is not a "muted" state: it gets its own accent tint rather
   // than the red the mic uses for off.
   btn.classList.toggle("sharing", sharing);
-  btn.disabled = !sharing && (!mayShare() || media.getLocalStream() === null);
-  const label = t(sharing ? "room.shareScreenStop" : "room.shareScreenStart");
+  // A live share is always the seat's own to stop; otherwise the block reason
+  // (if any) is both the gate and the tooltip, so a disabled control explains
+  // itself on hover instead of failing silently on click.
+  const blocked = sharing ? null : shareBlockReason();
+  btn.disabled = blocked !== null;
+  const label = blocked ?? t(sharing ? "room.shareScreenStop" : "room.shareScreenStart");
   btn.setAttribute("aria-label", label);
   btn.title = label;
   const slot = btn.querySelector<HTMLElement>("[data-icon]");
-  if (slot) setIcon(slot, sharing ? "screenOff" : "monitor");
+  // The screen glyph stays put in both states: the accent tint and the
+  // aria-pressed flag carry "sharing", so the button never reads as "screen
+  // off" while it is the one thing the room is presenting.
+  if (slot) setIcon(slot, "share");
 }
 
 /**

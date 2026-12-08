@@ -1067,8 +1067,8 @@ in `acquireScreen` (`web/src/media.ts:148`) published by `publishScreen`
 there is no camera stream or the role may not share
 (`web/src/screens/room.ts:722`), and a dock narrower than its content scrolls
 horizontally (`web/src/styles/screens.css:766`). So FIX-L4 is a state/affordance
-investigation (disabled button, scrolled dock), not a re-implementation; no
-`web/` file was touched.
+investigation (a disabled button, a scrolled dock), not a re-implementation; this
+FIX-L3 audit made no `web/` edit (the fix is FIX-L4 below).
 
 **Unverified:** the occlusion mechanism is inferred from the correlation above plus
 Chromium's documented occlusion behaviour - the instrumentation cannot see inside
@@ -1076,3 +1076,76 @@ Chromium; the run had a single monitor, so the multi-monitor case (where the sha
 window could stay un-occluded) was not exercised; and the instrumented counters no
 longer exist (the patch is reverted), so the numbers cannot be re-derived from the
 shipped build.
+
+
+## A denied camera left the web Share screen control dead, and the dock's Invite glyph read as Share screen - FIX-L4 (2026-12-08)
+
+The state/affordance question FIX-L3 left open, answered. A live browser test at
+`http://localhost:8080` joined as view-only - the room banner read `No local capture
+(NotAllowedError: Permission denied) - you can still see and hear others.` - and the
+operator could not share a screen, reading the bright button as "Share screen" and
+the dimmed one as something else.
+
+**The defect was ours, in the shell.** The dock's Share screen control (`#b-screen`)
+was disabled whenever `media.getLocalStream() === null`
+(`web/src/screens/room.ts:722`), so a **denied camera** - a permission unrelated to
+`getDisplayMedia` - silently killed screen sharing, even though the browser could
+still have captured the display. The same audit found the **Invite** button
+(`#b-share`, `room.invite`) drew `ICONS.share` - a monitor rect with an up-arrow and
+a stand (`web/src/icons.ts:21`), a share-screen pictogram - while the real share
+button drew a plain monitor, so the two read backwards. (Invite Link's own control,
+the header `#b-copy`, already used the chain link.)
+
+The fix drops the camera term: `room.ts` replaces `mayShare()` with
+`shareBlockReason(): string | null`, which disables the control only when the
+browser has no `getDisplayMedia`, another seat holds the single presenter slot, or a
+guest is in a `host_only` room, and uses that reason as the control's `aria-label`
+and `title`. A seat not yet in the roster (the window between `enterRoom` and the
+`joined` frame) shows the neutral `room.shareScreenStart` label rather than the
+host-only string, which the roster's arrival then replaces. `web/src/media.ts` lets
+`publishScreen` run without a local stream and
+emits the SFU's camera+screen+audio shape with the **camera and audio m-lines
+carrying no track** when the capture did not produce one; read-only research against
+`crates/zoom-media/src/sfu.rs` shows the publisher path does no track/m-line
+validation and a silent camera mid is the ordinary "camera off" case, so **no Rust
+file changed**. The icons are disambiguated: `#b-screen` draws the share-screen glyph
+in both states (the accent tint carries "presenting", not a slashed monitor),
+`#b-share` draws the person glyph, the header `#b-copy` keeps the chain link, and
+the header icon buttons gained the `title` their `aria-label` already had. The control
+no longer swaps its glyph for state, so the now-unused `screenOff` glyph was removed
+from `web/src/icons.ts` (`monitor` stays - it is the system-theme glyph in
+`web/src/theme.ts:40`). One new catalog key, `room.shareUnsupported` (EN + VI), takes
+the catalogs to 196 = 196 and
+`docs/ui/vi-review.md` was regenerated.
+
+**Verified:** `npm run typecheck` (the `web/scripts/build.mjs` bundle step + `tsc --noEmit`) rc=0;
+`scripts/e2e.ps1 -NativeServer -Spec screen.spec.ts` against the native MSVC
+`zoomd.exe` stamped `22a5d45` on real headless Chrome -> **10 passed (1.0m)**, with the
+new case `web/e2e/screen.spec.ts:712` (a `NotAllowedError` window keeps `#b-screen`
+enabled, publishes the display, stops with exactly one `/stop-share` POST, and - at
+`screen.spec.ts:781` - leaves no publisher holding the now-ended screen, which is
+what the loosened `stopScreenPublish` guard closes). While the share is held, the
+other seat's control is disabled with the busy reason, asserted at
+`screen.spec.ts:756`. The host-only disable-reason tooltip is asserted at
+`screen.spec.ts:283`, and a second new case - `web/e2e/screen.spec.ts:816` under the
+`test.describe` at `:793` - stubs `getDisplayMedia` to `undefined` and asserts
+`#b-screen` is disabled with `room.shareUnsupported` as its `title` and `aria-label`.
+The negative proof ran for each new assertion: with the old clause restored, the
+camera-denied case fails at `expect(locator('#b-screen')).toBeEnabled()` (received
+`"disabled"`); with the `stopScreenPublish` guard back to
+`if (!pubpc || !localStream) return;`, it fails at `screen.spec.ts:781`
+(`toEqual([])` received a surviving screen publisher - `bytes: 55947, frames: 10`);
+with the busy branch disabled, the camera-denied test alone fails at
+`screen.spec.ts:756` (`toBeDisabled()` received `enabled`); with the
+`shareUnsupported` branch disabled and the `#b-copy` `data-i18n-title` removed, the
+suite is **2 failed** (the header tooltip received `""` at `screen.spec.ts:736`, and
+`toBeDisabled()` received `enabled`) then **10 passed** restored. Receipt:
+[`perf/raw/fix-l4-web-screen-2026-12-08.txt`](perf/raw/fix-l4-web-screen-2026-12-08.txt).
+
+**Unverified:** no live operator re-test was made this round (the evidence is the E2E
+suite above); the 96 tracked audit screenshots under `docs/ui/screenshots/` were not
+regenerated, so their meeting-state captures still show the pre-FIX-L4 dock glyphs
+(they are rewritten only by `scripts/e2e.ps1 -Audit -UpdateDocs`); and the dock
+narrower than its content still scrolls horizontally
+(`web/src/styles/screens.css:766`) - that is the prototype's own dock behaviour and
+was left unchanged, so FIX-L3's "scrolled dock" note stands as a non-defect.

@@ -293,6 +293,16 @@ test.describe.serial("screen share", () => {
       .poll(async () => (await h.shareState(pair.bob)).sharePolicy, { timeout: 20_000 })
       .toBe("host_only");
     await expect(pair.bob.locator("#b-screen")).toBeDisabled();
+    // A disabled control carries the reason as its tooltip, so a hover answers
+    // "why can I not press this?" instead of showing a dead "Share screen".
+    await expect(pair.bob.locator("#b-screen")).toHaveAttribute(
+      "title",
+      "Only the host can share their screen in this meeting.",
+    );
+    await expect(pair.bob.locator("#b-screen")).toHaveAttribute(
+      "aria-label",
+      "Only the host can share their screen in this meeting.",
+    );
     // Guests do not get the policy control at all.
     await expect(pair.bob.locator("#panel-share")).toHaveAttribute("hidden", "");
 
@@ -647,5 +657,167 @@ test.describe("late join and re-share keep the viewer's screen", () => {
     await expect.poll(() => screenTileCount(pair.bob), { timeout: 20_000 }).toBe(1);
     await expect.poll(() => stageScreenWidth(pair.bob), { timeout: 40_000 }).toBeGreaterThan(0);
     expect((await h.shareState(pair.bob)).presenterId).toBe(pair.aliceId);
+  });
+});
+
+// A browser whose camera and mic capture is denied (NotAllowedError) must still
+// be able to share its screen: `getUserMedia` and `getDisplayMedia` are
+// separate permissions, and the display is not the camera.
+//
+// Negative proof: the old disable rule was
+// `btn.disabled = !sharing && (!mayShare() || media.getLocalStream() === null)`,
+// so a denied camera left `#b-screen` disabled — the first assertion below is
+// red under it and the click that follows never happens. The room's own error
+// line ("No local capture …") proves the denial is real, and the SFU has no
+// Rust-side change: its `Role::Pub` path accepts a trackless camera m-line as
+// the ordinary "camera off" shape, so the wire proof is the viewer decoding the
+// screen tile.
+test.describe.serial("a camera-denied browser still shares its screen", () => {
+  let ctxA: BrowserContext;
+  let ctxB: BrowserContext;
+  let alice: Page;
+  let bob: Page;
+  let aliceName: string;
+  let aliceId: string;
+  let room: string;
+
+  test.beforeAll(async ({ browser }) => {
+    ctxA = await browser.newContext();
+    ctxB = await browser.newContext();
+    alice = await ctxA.newPage();
+    bob = await ctxB.newPage();
+    // The denied window: exactly what Chrome reports when the camera/mic
+    // permission is blocked. The picker is stubbed so the screen capture is a
+    // real track without needing a headless desktop to capture.
+    await alice.addInitScript(() => {
+      navigator.mediaDevices.getUserMedia = () =>
+        Promise.reject(new DOMException("Permission denied", "NotAllowedError"));
+    });
+    await h.installFakeDisplay(alice);
+    await h.installFakeDisplay(bob);
+
+    aliceName = h.accountId("e2esa");
+    await h.signIn(alice, aliceName);
+    room = await h.createRoom(alice);
+    await h.signIn(bob, h.accountId("e2esb"));
+    await h.joinRoom(bob, room);
+    aliceId = await h.pidOf(alice, aliceName);
+  });
+
+  test.afterAll(async () => {
+    await ctxA?.close();
+    await ctxB?.close();
+  });
+
+  test("the share is enabled without a camera, goes out, and stops cleanly", async () => {
+    // The denial is real: the room said so, and the camera/mic controls are
+    // honestly dead. The share control is the one that must stay live.
+    await expect(alice.locator("#room-error")).toContainText("No local capture");
+    await expect(alice.locator("#b-cam")).toBeDisabled();
+    await expect(alice.locator("#b-mic")).toBeDisabled();
+    await expect(alice.locator("#b-screen")).toBeEnabled();
+    await expect(alice.locator("#b-screen")).toHaveAttribute("aria-label", "Share screen");
+    await expect(alice.locator("#b-screen")).toHaveAttribute("title", "Share screen");
+    await expect(alice.locator("#b-screen")).not.toHaveAttribute("aria-pressed", "true");
+
+    // The dock names its own icons: the screen control is the share glyph, the
+    // Invite control is a person (never a monitor/share glyph), and the link is
+    // the chain — so "share screen" and "invite" can never be swapped.
+    await expect(alice.locator("#b-screen [data-icon]")).toHaveAttribute("data-icon", "share");
+    await expect(alice.locator("#b-share [data-icon]")).toHaveAttribute("data-icon", "invite");
+    await expect(alice.locator("#b-copy [data-icon]")).toHaveAttribute("data-icon", "link");
+
+    // The header copy-link control carries its label as a tooltip too: the
+    // `data-i18n-title` beside its `data-i18n-aria-label` is what makes the
+    // icon-only glyph self-explanatory on hover. (The layout control's tooltip
+    // is the room's own live label - "Gallery view" / "Speaker view", set by
+    // `paintLayout` - so only the static one is asserted here.)
+    await expect(alice.locator("#b-copy")).toHaveAttribute("aria-label", "Copy meeting link");
+    await expect(alice.locator("#b-copy")).toHaveAttribute("title", "Copy meeting link");
+
+    // Count the stop POSTs: the button must be the one that tells the room.
+    let stops = 0;
+    await alice.route("**/api/rooms/*/stop-share", (route) => {
+      stops += 1;
+      return route.continue();
+    });
+
+    // Clicking shares the display with no camera and no mic behind it.
+    await alice.click("#b-screen");
+    await expect(alice.locator("#b-screen")).toHaveAttribute("aria-pressed", "true");
+    await expect(alice.locator("#b-screen")).toHaveAttribute("aria-label", "Stop sharing");
+    await expect(alice.locator("#b-screen")).toHaveClass(/sharing/);
+    // The dock keeps the share glyph while sharing: the accent tint, not a
+    // slashed screen, carries the state.
+    await expect(alice.locator("#b-screen [data-icon]")).toHaveAttribute("data-icon", "share");
+    expect((await h.shareState(alice)).presenterId).toBe(aliceId);
+    // One presenter at a time: the other seat's control is disabled and names
+    // the busy reason, so it never invites a second claim (which 409s).
+    await expect(bob.locator("#b-screen")).toBeDisabled();
+    await expect(bob.locator("#b-screen")).toHaveAttribute("title", "Someone is already sharing screen");
+    await expect
+      .poll(() => tileWidth(alice, "tile-local-screen"), { timeout: 30_000 })
+      .toBeGreaterThan(0);
+
+    // The viewer decodes the screen through the SFU, which proves the publisher
+    // offer (two video m-lines with `video_kinds`, a trackless camera, an audio
+    // m-line with no track) was accepted and routed.
+    await expect
+      .poll(() => tileWidth(bob, "tile-remote-screen-"), { timeout: 40_000 })
+      .toBeGreaterThan(0);
+
+    // Stopping from the button tells the room exactly once and leaves no
+    // publisher holding a screen that is already gone.
+    await alice.click("#b-screen");
+    await expect(alice.locator("#b-screen")).toHaveAttribute("aria-pressed", "false");
+    await expect(alice.locator("#b-screen")).toBeEnabled();
+    await expect(alice.locator("#tile-local-screen")).toHaveCount(0);
+    await expect
+      .poll(async () => (await h.shareState(bob)).presenterId, { timeout: 20_000 })
+      .toBeNull();
+    expect(stops, "one stop POST from the button, no echo").toBe(1);
+    // No camera track exists here, so only the loosened guard closes the screen
+    // publisher: prove the publisher is gone, not merely the room state.
+    await expect.poll(() => h.pubStats(alice)).toEqual([]);
+  });
+});
+
+// A browser with no `getDisplayMedia` at all (an insecure context, or an engine
+// that never shipped it) must say so rather than hand the seat a control that
+// fails on click.
+//
+// Negative proof: with the `room.shareUnsupported` branch removed,
+// `shareBlockReason` returns `null`, `#b-screen` is enabled and labelled
+// "Share screen", so the disabled assertion and both reason assertions below
+// fail.
+test.describe("a browser with no screen-capture API", () => {
+  let ctx: BrowserContext;
+  let page: Page;
+
+  test.beforeAll(async ({ browser }) => {
+    ctx = await browser.newContext();
+    page = await ctx.newPage();
+    // `getDisplayMedia` lives on `MediaDevices.prototype`; an own `undefined`
+    // value shadows it, which is what an insecure context looks like.
+    await page.addInitScript(() => {
+      Object.defineProperty(navigator.mediaDevices, "getDisplayMedia", {
+        value: undefined,
+        configurable: true,
+      });
+    });
+    await h.signIn(page, h.accountId("e2euns"));
+    await h.createRoom(page);
+  });
+
+  test.afterAll(async () => {
+    await ctx?.close();
+  });
+
+  test("the share control is disabled and names the reason", async () => {
+    const reason = "Screen sharing is not available in this browser.";
+    await expect(page.locator("#b-screen")).toBeDisabled();
+    await expect(page.locator("#b-screen")).toHaveAttribute("title", reason);
+    await expect(page.locator("#b-screen")).toHaveAttribute("aria-label", reason);
+    await expect(page.locator("#b-screen")).not.toHaveAttribute("aria-pressed", "true");
   });
 });

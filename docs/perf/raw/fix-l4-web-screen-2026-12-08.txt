@@ -1,0 +1,138 @@
+# FIX-L4 - a denied camera left the web Share screen control dead, and the dock's Invite glyph read as Share screen (2026-12-08)
+
+Head at the run: `22a5d45` on `main`, tree clean before the edit. This is a
+`web/`-only change: no Rust file, no `crates/` path, no `zoomd` logic was touched,
+and the SFU needed no change (see "Why no Rust edit" below).
+
+## Symptom (the operator's live test at `http://localhost:8080` in Brave)
+
+The browser joined as view-only, the room banner reading
+`No local capture (NotAllowedError: Permission denied) - you can still see and hear others.`,
+and the operator could not share a screen. The bottom dock showed the Mic and
+Camera controls crossed out, the **monitor** icon dimmed, and a bright
+rounded-box-with-an-up-arrow button. The operator read the bright arrow button as
+"Share screen" and asked why the laptop-style icon was not it.
+
+## Audit (read-only, before any edit; `.opencode/zr-cua-loop/fix-l4-web-screen/diag-web-screen.md`)
+
+Every dock and header control was inventoried by `id`, glyph, `title`/`aria-label`,
+click handler and disabled condition:
+
+- `#b-screen` (Share screen) drew `ICONS.monitor` and was disabled by
+  `room.ts:722`: `!sharing && (!mayShare() || media.getLocalStream() === null)`.
+  With `getUserMedia` denied, `media.acquire` recorded the error and left
+  `localStream = null` (`web/src/media.ts:116-120`), so the third clause made the control
+  dead - even though `getDisplayMedia` is a **separate permission** that would have
+  succeeded.
+- `#b-share` (**the button the operator read as Share screen**) is **Invite**
+  (`room.invite`), and it drew `ICONS.share` - a monitor rect with an up-arrow and
+  a stand (`web/src/icons.ts:21`), i.e. visually a share-screen pictogram. The real
+  Share screen button therefore read as the dim one. Invite Link's own control, the
+  header `#b-copy`, already used the chain `ICONS.link`.
+- `zoomd` serves the shell **from disk at runtime** (`web_dir = "web/dist"`,
+  `crates/zoomd/src/main.rs:576,583`; every e2e/LAN/perf script sets the same), not
+  embedded, so a `web/src/` edit reaches `localhost:8080` only after
+  `npm run build` rewrites `web/dist` (`web/.gitignore:2`).
+
+## Fix
+
+- **Screen share decoupled from camera/mic capture.** `room.ts` replaced the
+  `mayShare()` boolean with `shareBlockReason(): string | null`: the control is
+  disabled only when the browser has no `getDisplayMedia`, another seat holds the
+  single presenter slot, or a guest is in a `host_only` room - and the reason
+  becomes the control's `aria-label` and `title`, so a disabled control explains
+  itself. A seat not yet in the roster (between `enterRoom` and the `joined` frame)
+  shows the neutral `room.shareScreenStart` label, not the host-only string.
+  `media.ts` `publishScreen` no longer requires `localStream`, and
+  `buildPublisher` emits the camera and audio m-lines with a track only when one
+  exists (`pc.addTransceiver` + `sender.replaceTrack` guarded), leaving a
+  screen-only publisher with the SFU's wire shape: two `m=video` sections tagged
+  `video_kinds: ["camera","screen"]` then one `m=audio`. `stopScreenPublish`'s
+  `localStream` term was dropped so a camera-less stop tears the publisher down.
+- **Icon disambiguation.** `#b-screen` now draws `ICONS.share` (the monitor with the
+  up-arrow - the unmistakable share-screen glyph) in both states, with the accent
+  tint (`.sharing`) carrying "presenting" rather than a slashed monitor;
+  `#b-share` (Invite) now draws `ICONS.invite` (person + plus), never a
+  screen/share glyph; the header `#b-copy` keeps the chain `ICONS.link`, and both
+  header icon buttons gained the `title` their `aria-label` already had. The control
+  no longer swaps a glyph to carry state, so the now-unreferenced `screenOff` glyph
+  was deleted from `web/src/icons.ts` (`monitor` stays - it is the system-theme glyph
+  in `web/src/theme.ts:40`).
+
+## Why no Rust edit
+
+Read-only research against `crates/zoom-media/src/sfu.rs` and `crates/zoom-http/src/api.rs`:
+the SFU's `Role::Pub` branch performs **no** track/m-line/`video_kinds`-length
+validation (every length check is inside `Role::Sub`, `sfu.rs:1043-1100`); the tag
+list only fills the `pub_kinds` map and defaults a missing entry to `Camera`
+(`sfu.rs:1147-1155`). str0m 0.15.0 accepts a `sendonly` video m-line with no SSRC
+(`check_consistent` requires only `a=mid`, one direction, a payload type and its
+`a=rtpmap`), and a silent camera mid is already the ordinary "camera off" state
+through routing and forwarding (`sfu.rs:2022-2031`). The shape the web client emits
+is therefore accepted and routed with no server change.
+
+## Verification (all commands run, output quoted)
+
+- **Web typecheck/build:** `npm run typecheck` (the `web/scripts/build.mjs`
+  bundle step + `tsc --noEmit`) -> rc=0.
+- **Web E2E, native venue:** `scripts/e2e.ps1 -NativeServer -Spec screen.spec.ts`
+  booting the MSVC `zoomd.exe` stamped `zoomd 0.1.0 (git 22a5d459d38617660eb36b904daf2eac8fffb315)`
+  on loopback, real headless Chrome -> **10 passed (1.0m)**, skip-classes PASS
+  (auth-mode=0 lan-only=0 env-gated=0 venue-missing=0). The new case - the
+  `test.describe.serial` "a camera-denied browser still shares its screen"
+  (`e2e/screen.spec.ts:675`) with its test at `:712` - proves `#b-screen` stays
+  enabled with `getUserMedia` rejecting
+  `NotAllowedError`, that its icon is `share`, that `#b-share` is `invite` and
+  `#b-copy` is `link`, that the header `#b-copy` carries its label as a tooltip
+  (`title` == `aria-label`), that a click publishes the display through the SFU (the
+  viewer decodes the screen tile with no camera behind the presenter), that the stop
+  sends exactly one `/stop-share` POST, that - at `e2e/screen.spec.ts:781` - the
+  stop leaves no publisher holding the now-ended screen (the camera-less seat has no
+  camera track, so only the loosened `stopScreenPublish` guard tears it down), and
+  that - at `e2e/screen.spec.ts:756` - the other seat's control is disabled with the
+  busy reason while the share is held. `e2e/screen.spec.ts:283` (host-only) gained
+  the disabled-reason tooltip assertions. A second new case - the `test.describe`
+  "a browser with no screen-capture API" (`e2e/screen.spec.ts:793`), its test at
+  `:816` - stubs `getDisplayMedia` to `undefined` and asserts `#b-screen` is disabled
+  with `room.shareUnsupported` as its `title` and `aria-label`.
+- **Negative proof (four reverts, each pinning an assertion):** (a) with the old
+  clause restored as
+  `btn.disabled = blocked !== null || (!sharing && media.getLocalStream() === null)`,
+  the camera-denied case fails at `expect(locator('#b-screen')).toBeEnabled()`
+  (received `"disabled"` at `screen.spec.ts:718`). (b) with the
+  `stopScreenPublish` guard back to `if (!pubpc || !localStream) return;`, the same
+  case fails at `screen.spec.ts:781` (`toEqual([])` received a surviving screen
+  publisher - `bytes: 55947, frames: 10`). (c) with the busy branch disabled
+  (`if (false && presenterId !== null && presenterId !== me.participant_id) ...`), the
+  camera-denied test alone (`-Spec screen.spec.ts:712`) fails at
+  `screen.spec.ts:756` (`toBeDisabled()` received `enabled`) then **1 passed**
+  restored. (d) with the `room.shareUnsupported` branch disabled and the `#b-copy`
+  `data-i18n-title` removed, the full suite is **2 failed** - the header tooltip
+  received `""` at `screen.spec.ts:736`, and the no-API case's `toBeDisabled()`
+  received `enabled` - then **10 passed (1.0m)** restored. Every new assertion is
+  load-bearing.
+- **Catalogs:** adding `room.shareUnsupported` (EN "Screen sharing is not available
+  in this browser.", VI "Trình duyệt này không hỗ trợ chia sẻ màn hình.") took the
+  catalog to **196 keys**; `python3 scripts/gen-vi-review.py` regenerated
+  `docs/ui/vi-review.md` (LF endings, 1 key added) and
+  `python3 scripts/gen-vi-review.py --check` -> "matches the catalog".
+
+Source and generated files changed (8): `web/index.html`, `web/src/screens/room.ts`,
+`web/src/media.ts`, `web/src/catalog.en.ts`, `web/src/catalog.vi.ts`,
+`web/src/icons.ts`, `web/e2e/screen.spec.ts`, `docs/ui/vi-review.md`. This round's
+tracking documents are changed too: `docs/status-ledger.md` and
+`docs/perf/raw/README.md`, plus this receipt.
+
+## What it does not prove
+
+- The dock narrower than its content still scrolls horizontally
+  (`web/src/styles/screens.css:766`); that is the prototype's own dock behaviour and
+  was left unchanged, so the FIX-L3 audit's "scrolled dock" note stands as a
+  non-defect rather than something this fix removed.
+- The dock **Invite** button now uses the person glyph (`ICONS.invite`); the chain
+  link remains the sole link glyph (header copy-link and the in-dialog copy). No live
+  operator re-test was made in this round - the evidence is the E2E suite above.
+- The 96 tracked audit screenshots under `docs/ui/screenshots/` were **not**
+  regenerated, so the meeting-state captures still show the pre-FIX-L4 dock glyphs
+  (`#b-screen` monitor, `#b-share` share). They are rewritten only by
+  `scripts/e2e.ps1 -Audit -UpdateDocs`, which this round did not run.

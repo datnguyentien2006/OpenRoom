@@ -246,7 +246,9 @@ export async function publishScreen(room: string): Promise<boolean> {
   // already stopped — the "share with nothing behind it" case this closes.
   return queueRebuild(async () => {
     const track = screenStream?.getVideoTracks()[0];
-    if (!track || track.readyState !== "live" || !localStream) return false;
+    // No `localStream` term: a seat whose camera/mic capture was denied still
+    // shares its display, and the display is a separate permission.
+    if (!track || track.readyState !== "live") return false;
     await buildPublisher(room, track);
     return true;
   });
@@ -258,7 +260,9 @@ export async function stopScreenPublish(room: string): Promise<void> {
   // ahead of this one owns `pubpc`, so reading it now would test a connection
   // that is about to be replaced.
   await queueRebuild(async () => {
-    if (!pubpc || !localStream) return;
+    // Only "is there a publisher?" matters here; with no camera the rebuild
+    // closes the screen publisher and leaves none, which is the point.
+    if (!pubpc) return;
     await buildPublisher(room, null);
   });
 }
@@ -273,7 +277,16 @@ async function buildPublisher(room: string, screen: MediaStreamTrack | null): Pr
   pubpc?.close();
   pubpc = null;
   screenSender = null;
-  if (!localStream) return;
+
+  // The camera and audio m-lines belong to the shape whenever anything is
+  // published, but each carries a track only when the capture produced one: a
+  // browser whose `getUserMedia` was denied still publishes a display, and a
+  // trackless camera/audio section is the ordinary "camera off / muted" state
+  // on the wire (the SFU accepts it and simply forwards no RTP). Nothing at
+  // all to send — no screen, no camera, no mic — leaves no publisher behind.
+  const vtrack = localStream?.getVideoTracks()[0] ?? null;
+  const atrack = localStream?.getAudioTracks()[0] ?? null;
+  if (!screen && !vtrack && !atrack) return;
 
   const pc = new RTCPeerConnection({ iceServers: [] });
   pubpc = pc;
@@ -284,14 +297,11 @@ async function buildPublisher(room: string, screen: MediaStreamTrack | null): Pr
     { rid: "q", maxBitrate: 250_000, scaleResolutionDownBy: 4, maxFramerate: 15, active: true },
     { rid: "h", maxBitrate: 700_000, scaleResolutionDownBy: 1, active: true },
   ];
-  const vtrack = localStream.getVideoTracks()[0];
-  const atrack = localStream.getAudioTracks()[0];
-  if (!vtrack || !atrack) throw new Error("capture produced no tracks");
 
   // m-line order is the contract with the SFU: camera, then screen, then audio.
   const video = pc.addTransceiver("video", { direction: "sendrecv", sendEncodings: encodings });
   preferH264(video);
-  await video.sender.replaceTrack(vtrack);
+  if (vtrack) await video.sender.replaceTrack(vtrack);
 
   let screenTx: RTCRtpTransceiver | null = null;
   if (screen) {
@@ -314,7 +324,7 @@ async function buildPublisher(room: string, screen: MediaStreamTrack | null): Pr
   }
 
   const audio = pc.addTransceiver("audio", { direction: "sendrecv" });
-  await audio.sender.replaceTrack(atrack);
+  if (atrack) await audio.sender.replaceTrack(atrack);
 
   // Only a screen share needs the tags; the camera-only shape omits the field.
   await exchange(pc, "pub", screen ? { videoKinds: ["camera", "screen"] } : {});
