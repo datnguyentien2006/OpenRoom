@@ -43,8 +43,6 @@ export const ICONS = {
   moon: '<path d="M20 14.6A8.5 8.5 0 019.4 4a8.5 8.5 0 1010.6 10.6z"/>',
   monitor:
     '<rect x="2.5" y="4" width="19" height="12.5" rx="2"/><path d="M9 20.5h6"/><path d="M12 16.5v4"/>',
-  screenOff:
-    '<rect x="2.5" y="4" width="19" height="12.5" rx="2"/><path d="M9 20.5h6"/><path d="M12 16.5v4"/><path d="M3 3l18 18"/>',
   hand:
     '<path d="M9 11.6V6.8a1.4 1.4 0 012.8 0v3.9"/><path d="M11.8 10.7V5.4a1.4 1.4 0 012.8 0v5.3"/><path d="M14.6 10.7V7.2a1.4 1.4 0 012.8 0v7c0 3.1-2.4 5.4-5.5 5.4a5 5 0 01-3.7-1.7l-3-3.3a1.5 1.5 0 012.2-2l1 1.1"/>',
   reaction:

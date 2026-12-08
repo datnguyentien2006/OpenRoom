@@ -157,6 +157,7 @@ export const en: Record<string, string> = {
 
   "room.shareScreenStart": "Share screen",
   "room.shareScreenStop": "Stop sharing",
+  "room.shareUnsupported": "Screen sharing is not available in this browser.",
   "room.sharingName": "{name} is sharing screen",
   "room.sharingYou": "You are sharing screen",
   "room.shareBusySomeone": "Someone is already sharing screen",

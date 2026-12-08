@@ -803,3 +803,27 @@ run.
 | File | What it is |
 |---|---|
 | `fix-l3-fullscreen-occlusion-2026-12-08.txt` | Fullscreen Stage freeze (FIX-L3), diagnosed as capture-source occlusion and closed with **no behaviour change**. Read from the operator's live log (.opencode/zr-cua-loop/phase2a2-dx12/logs/rtx4050-diag.log), the instrument's `diag: 2s display pipeline` records split the three hypotheses in one run: our own `view/prepare/render/presented` counters never stopped (288 every 2 s = 144 fps through both long holds) so presentation/composition is healthy; only the captured `frames`/`last_frame_seq` stopped (249 pinned 40 s = 21 records, 592 pinned 22 s = 12 records) and resumed the moment the source window was un-occluded while still fullscreen (+46 frames at `23:07:17`). Verdict: on one monitor fullscreen occludes the locally-shared Chrome window, Chromium's `NativeWindowOcclusionTracker` pauses painting it, and WGC gets 0 new frames - upstream of the client. Corroboration: `pli_requests=0 pli_suppressed=0 camera=Off` throughout. Names what it does not prove: the mechanism is inferred from the correlation plus Chromium's documented occlusion behaviour (the log cannot see inside Chromium), the run had one monitor so the multi-monitor case is unexercised, and the instrumented build is not the shipped one. |
+
+## A denied camera left the web Share screen control dead, and the dock's Invite glyph read as Share screen (2026-12-08): `fix-l4-web-screen-2026-12-08.txt`
+
+A live browser test at `http://localhost:8080` joined as view-only (the room said
+`No local capture (NotAllowedError: Permission denied)`) and could not share a
+screen. The audit found the cause in the shell: `#b-screen` was disabled whenever
+`media.getLocalStream() === null` (`web/src/screens/room.ts:722`), so a **denied
+camera** - a permission unrelated to `getDisplayMedia` - silently killed screen
+sharing. The same audit found the dock's **Invite** button (`#b-share`) drew the
+monitor-with-up-arrow glyph, so the button that shares a screen and the button that
+invites read backwards. The fix drops the camera term from the disable rule (keeping
+only the honest blocks - no `getDisplayMedia`, another presenter, a `host_only`
+guest - and using the reason as the tooltip), lets `publishScreen`/`buildPublisher`
+send the SFU's camera+screen+audio shape with the camera and audio m-lines carrying
+no track, and swaps the glyphs so `#b-screen` is the share-screen icon and
+`#b-share` is a person. No Rust file changed: the SFU's publisher path does no
+track/m-line validation, and a silent camera mid is the ordinary camera-off case.
+Proven by the native-venue web suite - 10 passed, real headless Chrome - with a
+negative proof for each new assertion (each revert fails exactly its target, then
+the suite passes restored).
+
+| File | What it is |
+|---|---|
+| `fix-l4-web-screen-2026-12-08.txt` | Denied-camera screen share + dock icon (FIX-L4). `web/`-only. Audit of every dock/header control with its disabled condition; root cause `web/src/screens/room.ts:722` (`getLocalStream() === null`) and `#b-share` drawing `ICONS.share`; fix decouples screen share from `getUserMedia`, emits a trackless camera/audio m-line (SFU research: no Rust change needed), and disambiguates the icons (removing the now-dead `screenOff` glyph), and shows a not-yet-seated seat the neutral start label. Evidence: `npm run typecheck` rc=0, `scripts/e2e.ps1 -NativeServer -Spec screen.spec.ts` **10 passed** (new `screen.spec.ts:712` and `:816`), negative proofs (each revert fails exactly its target): reverting the `stopScreenPublish` guard fails `screen.spec.ts:781` (a publisher survives), disabling the busy branch fails `screen.spec.ts:756` (`toBeDisabled()` received `enabled`), and disabling the `shareUnsupported` branch while removing the `#b-copy` `data-i18n-title` is **2 failed** (the header tooltip received `""` at `:736`, the no-API case `toBeDisabled()` received `enabled`), then **10 passed** restored, catalogs 196 keys. Names what it does not prove: no live operator re-test, and the dock's horizontal scroll is kept (prototype behaviour, a non-defect). |
