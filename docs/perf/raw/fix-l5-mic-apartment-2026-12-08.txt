@@ -1,0 +1,179 @@
+# FIX-L5 - the microphone stayed dead after a hot-unplug (WASAPI RPC_E_CHANGED_MODE), and a switch that fell back reported the device it asked for (2026-12-08)
+
+Baseline: HEAD `32c8ee6` on `main`, tree clean before the edit. The read-only audit
+that precedes this fix is `.opencode/zr-cua-loop/fix-l5-wasapi-com/diag-wasapi-com.md`
+(git-ignored, 6 937 B); the instrument patch
+`.opencode/zr-cua-loop/phase2a2-dx12/fsdiag.patch` (10 670 B, git-ignored) was left in
+place. Only `crates/zoom-client-media/src/device.rs`,
+`crates/zoom-desktop/src/{media,app,lobby}.rs` and docs changed - no `crates/zoom-media/`
+(SFU), no `web/`, no lockfile.
+
+## Symptom
+
+The live run at `32c8ee6` opened the microphone's **specific** device
+(`wasapi:{0.0.1.00000000}.{c9659a22-...}`) at meeting start. A hot-unplug of that device
+killed the microphone for the rest of the meeting: the automatic reopen on the **system
+default** failed with
+
+```
+default input config: Failed to get audio client: Cannot change thread mode after it is
+set. (os error -2147417850)
+```
+
+- `RPC_E_CHANGED_MODE` (`0x80010106`) - and the dock kept ticking the removed device,
+because the switch logged and committed its **requested** selection even when it had
+fallen back to the system default (or to silence).
+
+## Root cause 1 - cpal opens a `Default` device in an apartment-hostile way
+
+The audio backends are `cpal` 0.18.2 (WASAPI host). cpal opens a device two ways
+(`cpal/src/host/wasapi/device.rs:571-593`, in `ensure_future_audio_client`):
+
+- **Specific** `IMMDevice` -> `IMMDevice::Activate(CLSCTX_ALL)` (`:589`) - a plain COM
+  activation, apartment-agnostic.
+- **Default** virtual endpoint -> `activate_audio_interface_sync` calling
+  `ActivateAudioInterfaceAsync(DEVINTERFACE_AUDIO_CAPTURE/RENDER)` (`:573-583`,
+  resolver `:343-409`).
+
+cpal initialises COM on first use as **STA** (`cpal/src/host/com.rs:18`
+`CoInitializeEx(None, COINIT_APARTMENTTHREADED)`) and tolerates `RPC_E_CHANGED_MODE`
+(`:19`), keeping the thread in that apartment. cpal's WASAPI
+`DefaultDeviceMonitor` registers an endpoint-notification client
+(`cpal/src/host/wasapi/stream.rs`); its `OnDeviceStateChanged`/`OnDeviceRemoved`
+callbacks run on **Windows thread-pool** threads (`stream.rs:139-181`) and reach
+`get_current_default` -> `com_initialized()` there, turning a pool thread into an STA.
+Once the process also holds an **MTA**, the default activation is dispatched onto that
+now-STA pool thread and `ActivateAudioInterfaceAsync` returns `RPC_E_CHANGED_MODE`; a
+`Specific` device keeps working - exactly the `Specific-ok / Default-fails` asymmetry the
+log shows. This is upstream **`RustAudio/cpal#1402`** (open; cpal 0.18.2, Windows 11),
+and Microsoft's `ActivateAudioInterfaceAsync` docs corroborate that its completion runs
+on an MTA worker thread.
+
+Our process holds an MTA: the Media Foundation camera guard
+(`crates/zoom-client-media/src/camera_mf.rs:260`), the screen guard
+(`screen_wgc.rs:389`) and the WASAPI loopback guard (`loopback_win.rs:75`) each
+`CoInitializeEx(COINIT_MULTITHREADED)` on their own thread. The failing apartment is
+**not** the audio thread's (`zr-audio-send`, `crates/zoom-desktop/src/media.rs:1079`, the
+`.name("zr-audio-send".into())` on the send-thread builder) -
+it is a cpal pool thread - which is why the first default open can succeed and every
+later one fail with no restart.
+
+## Root cause 2 - `switch_with` dropped the effective selection
+
+`switch_with` (`crates/zoom-desktop/src/media.rs:321`) returned
+`(T, Option<FallbackReason>)` and discarded the selection the open actually landed on;
+`switch_mic` (`media.rs:380`) logged and the send loop committed the **requested** `sel`
+even when the pick had failed and the switch had fallen back to `Default` (or degraded to
+silence). `Event::DeviceNotice` (`media.rs:2340`) carried only `(kind, reason)`, so the
+app never corrected `app.mic_device`/`app.speaker_device` - the picker's tick kept showing
+a device that was not open. The speaker path was identical.
+
+## Fix
+
+- **Apartment-safe default (both directions).** `resolve_default`
+  (`crates/zoom-client-media/src/device.rs:361`) resolves a `Default` pick to the current
+  default's id and reopens it through `device_by_id`, i.e. a **specific** `IMMDevice`;
+  `input_device_for` (`:375`, `Default` arm `:378`) and `output_device_for` (`:394`,
+  `Default` arm `:397`) route their `Default` arm through it, and `CpalPlayback::describe`
+  (`:1054`) and `CpalCapture::describe` (`:1229`) follow. Every product open now goes
+  through it - `CpalPlayback::open` (`:1019`), `CpalCapture::open` (`:1175`),
+  `open_input` (`:413`) and `open_output` (`:420`) - so `ActivateAudioInterfaceAsync` is
+  never called and cpal registers no `DefaultDeviceMonitor` (the pool-thread poisoner).
+  `Default` is still re-resolved on **every open**, so it follows the OS default on the
+  next open (including a reopen after a loss).
+- **Truthful switch reporting.** `Switched<T>` (`media.rs:307`) carries
+  `device` + `effective` + `fallback`; `switch_with` (`:321`), `switch_mic` (`:380`),
+  `build_switched_capture` (`:361`), `build_switched_playback` (`:4129`) and
+  `build_publisher` (`:2066`, returning the named `BuiltPublisher` struct at `:2056`)
+  return and commit the **effective** selection; a genuine degrade logs a no-device
+  warning, never a false `switched` line. `Event::DeviceNotice` (`:2340`) gains
+  `selection: Option<DeviceSelection>`, and the app commits it - `app.rs` `on_lobby`
+  (`:1445-1446`) and `on_media` (`:1637-1638`) set `app.mic_device`/`app.speaker_device`
+  so the modal's tick follows the selection in force.
+- **A refused swap reports the device it kept.** A swap the send path **rejects** (an
+  unmixable capture) or the speaker mixer refuses keeps the **previous** device open, but
+  the notice used to carry `None`, which left the modal ticking the pick that failed while
+  the old device was still open. `switch_mic` now takes the selection in force
+  (`media.rs:380`) and its rejection notice carries it (`:423-428`); the speaker refusal
+  carries `speaker_sel` (`:3216-3224`). A camera notice still carries `None` (a camera has
+  no device id to correct the tick to), as does a mic switch with no capture open
+  (`media.rs:3171-3175`); the in-code field doc (`media.rs:2343-2346`) says so.
+
+## Verification (commands run, output quoted)
+
+- `cargo fmt --check -p zoom-client-media -p zoom-desktop` -> **rc=0**.
+- `cargo clippy -p zoom-client-media --all-targets --features audio-device,camera-mf,screen-wgc
+  --target x86_64-pc-windows-msvc -- -D warnings` -> **rc=0**.
+- `cargo clippy -p zoom-desktop --all-targets --features audio-device,camera-mf,screen-wgc
+  --target x86_64-pc-windows-msvc -- -D warnings` -> **rc=0**. Growing `build_publisher`'s
+  return from three to four elements first tripped `clippy::type_complexity`; the tuple is
+  now the named `BuiltPublisher` struct (`media.rs:2056`), which is what clears it.
+- **`zoom-client-media` `--lib` (MSVC):** `cargo test -p zoom-client-media --lib
+  --features audio-device,camera-mf,screen-wgc --target x86_64-pc-windows-msvc
+  a_default_pick` -> `2 passed; 0 failed; 0 ignored; 0 measured; 347 filtered out`.
+- **`zoom-desktop` (MSVC; a bin crate, so there is no `--lib` target):** `cargo test
+  -p zoom-desktop --features audio-device,camera-mf,screen-wgc --target
+  x86_64-pc-windows-msvc <name>` for each of `a_mic_fallback_notice_commits`,
+  `a_speaker_fallback_notice_commits` and `a_lobby_notice_commits` -> `1 passed; 0 failed;
+  0 ignored; 0 measured; 341 filtered out` each.
+- **Red-on-revert (five - each revert fails exactly its target, then passes restored).**
+  The committed-tree assertion line is given first; the panic `file:line` in parentheses
+  is from the reverted tree (only the device revert shifts a line, by the one it adds):
+  - `a_default_pick_opens_a_specific_device_not_cpal_async_default_handle`
+    (`device.rs:1866`): with the `Default` arm of `input_device_for` (`device.rs:378`)
+    restored to `host.default_input_device()`, the input `assert!` at `device.rs:1873`
+    fails (panic `device.rs:1874:9`) -
+    `input Default did not resolve to a specific IMMDevice: Device { device: DefaultInput,
+    ... }`.
+  - `a_lost_capture_is_reopened_and_reported_to_the_dock` (`media.rs:5428`): with the
+    send-pass commit (`media.rs:1354-1364`) removed, the `assert_eq!(state.mic_sel, ...)`
+    at `media.rs:5499` fails (panic `media.rs:5497:9`) -
+    `left: Specific(DeviceId("mic-gone")), right: Default`.
+  - `a_mic_fallback_notice_commits_the_selection_in_force` (`app.rs:3115`): with the
+    `on_media` `DeviceKind::Mic` arm (`app.rs:1637`) reverted, the mic `assert_eq!` at
+    `app.rs:3136` fires - `left: Specific(DeviceId("mic-gone")), right: Default`.
+  - `a_speaker_fallback_notice_commits_the_selection_in_force` (`app.rs:3144`): with the
+    `on_media` `DeviceKind::Speaker` arm (`app.rs:1638`) reverted, the speaker
+    `assert_eq!` at `app.rs:3165` fires - `left: Specific(DeviceId("spk-gone")), right:
+    Default`.
+  - `a_lobby_notice_commits_the_selection_in_force` (`app.rs:2429`): with the `on_lobby`
+    `DeviceKind::Mic` arm (`app.rs:1445`) reverted, the mic `assert_eq!` at `app.rs:2447`
+    fails (panic `app.rs:2447:9`, `left: Specific(DeviceId("mic-gone")), right: Default`);
+    with the `DeviceKind::Speaker` arm (`app.rs:1446`) reverted, the speaker `assert_eq!`
+    at `app.rs:2461` fails (panic `app.rs:2461:9`, `left: Specific(DeviceId("spk-gone")),
+    right: Default`).
+- **Whole-workspace gate:** `scripts/gate.ps1` re-runs both suites in both auth modes; its
+  rolling receipt is `docs/perf/gate-latest.txt` (git-ignored - the committed docs cite the
+  rolling file rather than pin a number that a later run would move).
+
+## What it does not prove
+
+- **No live hot-unplug run was made this round.** The evidence is the source mechanism
+  above, upstream cpal #1402, and the unit tests. The failing log that opened the task is
+  not in the repo.
+- **The apartment poisoning is not reproducible on this host in isolation.** It depends on
+  which pool thread the async activation lands on. An earlier version of the test spawned
+  an `MTA` thread and submitted pool callbacks that touch the default endpoint, then
+  asserted the raw cpal `Default` path returned `RPC_E_CHANGED_MODE`; probed here the raw
+  path never failed (`raw_rpc=false` on fresh STA, MTA and no-init threads), so that test
+  could not be a negative control. The shipped test asserts the deterministic invariant
+  instead - that a `Default` pick opens a **`Specific`** handle - which is exactly what
+  makes `ActivateAudioInterfaceAsync` unreachable. It fails (rather than passing silently)
+  when the host exposes no default endpoint.
+- **The root cause is upstream in cpal 0.18.2** (`RustAudio/cpal#1402`, open). The app-side
+  fix is a mitigation, not a cpal repair.
+- **A `Default` capture no longer watches for a live OS default change.** Removing cpal's
+  `DefaultDeviceMonitor` is part of the fix (it is the pool-thread poisoner), so a
+  `Default` stream no longer follows a default that changes to a still-present device
+  until the next open. This removes no behaviour the client acted on: cpal's WASAPI reports
+  a live default change as `ErrorKind::StreamInvalidated`, and `note_backend`
+  (`device.rs:862-863`) latches `lost` only for `DeviceNotAvailable`/`DeviceChanged`, so
+  the client already ignored it. `Default` still re-resolves on every open, so a device
+  removed (not merely superseded) is followed on the reopen after the resulting loss.
+- **`describe()` is a diagnostic surface**, not the product open path; it now shares the
+  same resolver, which is why it changed too.
+- **The refused-swap branch is not red-on-revert proven.** `swap_capture` only rejects an
+  unmixable capture (a channel count other than 1 or 2, or no sample rate) and the speaker
+  refusal needs a live receive pipeline, so no unit test reaches the `Some(current)`/
+  `Some(speaker_sel)` rejection notices (`media.rs:423-428`, `:3216-3224`); that change is
+  read-and-reasoned, not pinned by a failing-on-revert test.

@@ -300,6 +300,16 @@ fn reopen_now(lost: bool, reopen_for: Option<&DeviceSelection>, sel: &DeviceSele
     lost && reopen_for != Some(sel)
 }
 
+/// One switch's outcome: what opened, the selection now in force (to be
+/// committed by the caller), and why it is not the requested pick (`None` when
+/// it is). `Some(FallbackReason::NoDevices)` means nothing opened and the kind
+/// is degraded to silence.
+struct Switched<T> {
+    device: T,
+    effective: DeviceSelection,
+    fallback: Option<FallbackReason>,
+}
+
 /// The shape every device switch shares: open the pick, then the system default,
 /// then degrade (silence / a null sink) so a bad pick or a vanished device never
 /// kills the meeting. Pure over the opener and the degrade, so the three branches
@@ -314,25 +324,30 @@ fn switch_with<T>(
     on_loss: bool,
     mut open: impl FnMut(&DeviceSelection) -> Result<T, String>,
     degrade: impl FnOnce() -> T,
-) -> (T, Option<FallbackReason>) {
+) -> Switched<T> {
     match open(sel) {
-        Ok(device) => (
+        Ok(device) => Switched {
             device,
-            if on_loss {
-                Some(FallbackReason::Lost)
-            } else {
-                None
-            },
-        ),
+            effective: sel.clone(),
+            fallback: on_loss.then_some(FallbackReason::Lost),
+        },
         Err(e) => {
             tracing::warn!(error = %e, "{label} switch failed; falling back to the system default");
             match open(&DeviceSelection::Default) {
                 // A reopen after the backend reported the device gone says so;
                 // a pick that merely failed to open is an open error.
-                Ok(device) => (device, Some(switch_fallback_reason(on_loss))),
+                Ok(device) => Switched {
+                    device,
+                    effective: DeviceSelection::Default,
+                    fallback: Some(switch_fallback_reason(on_loss)),
+                },
                 Err(e2) => {
                     tracing::warn!(error = %e2, "no {label} after the switch; degrading");
-                    (degrade(), Some(FallbackReason::NoDevices))
+                    Switched {
+                        device: degrade(),
+                        effective: DeviceSelection::Default,
+                        fallback: Some(FallbackReason::NoDevices),
+                    }
                 }
             }
         }
@@ -341,11 +356,9 @@ fn switch_with<T>(
 
 /// Build a fresh microphone for a switch, falling back to the system default and
 /// then to silence, so a bad pick or a vanished device never kills the meeting.
-/// Returns the capture and, when it is not the device that was asked for, why.
-fn build_switched_capture(
-    sel: &DeviceSelection,
-    on_loss: bool,
-) -> (Box<dyn AudioCapture>, Option<FallbackReason>) {
+/// Returns the capture, the selection now in force, and, when it is not the
+/// device that was asked for, why.
+fn build_switched_capture(sel: &DeviceSelection, on_loss: bool) -> Switched<Box<dyn AudioCapture>> {
     switch_with(
         "microphone",
         sel,
@@ -360,34 +373,60 @@ fn build_switched_capture(
 /// path a fresh canceller aligned to the new device. The microphone policy lives
 /// inside the path and is untouched, so a muted participant stays muted across
 /// the switch and the room's host mute still holds.
+///
+/// `current` is the selection in force before the attempt: a swap the path
+/// rejects leaves that device open, so the notice reports it rather than the
+/// pick that failed (which would leave the modal ticking a device not open).
 fn switch_mic(
     path: &mut SendPath,
     sel: &DeviceSelection,
+    current: &DeviceSelection,
     output_delay: &AtomicU64,
     mic_level: &MicLevel,
     events: &UnboundedSender<Event>,
     on_loss: bool,
-) {
-    let (capture, notice) = build_switched_capture(sel, on_loss);
-    let capture: Box<dyn AudioCapture> = Box::new(LevelTap::new(capture, Arc::clone(mic_level)));
+) -> Option<DeviceSelection> {
+    let switched = build_switched_capture(sel, on_loss);
+    let capture: Box<dyn AudioCapture> =
+        Box::new(LevelTap::new(switched.device, Arc::clone(mic_level)));
     let device_delay =
         frames_for_us(capture.capture_delay_us_avg() + output_delay.load(Ordering::Relaxed));
     match path.swap_capture(capture, canceller(device_delay), device_delay) {
         Ok(()) => {
-            tracing::info!(selection = ?sel, "microphone switched");
-            if let Some(reason) = notice {
+            // Report the selection actually in force, not the one asked for: a
+            // pick that failed to open lands on the system default (or on
+            // silence), and the dock must hear that rather than the dead pick.
+            if switched.fallback == Some(FallbackReason::NoDevices) {
+                tracing::warn!(
+                    reason = ?FallbackReason::NoDevices,
+                    "no microphone device; the microphone is silent"
+                );
+            } else if switched.effective == *sel {
+                tracing::info!(selection = ?switched.effective, "microphone switched");
+            } else {
+                tracing::warn!(
+                    selection = ?switched.effective,
+                    reason = ?switched.fallback,
+                    "microphone switch fell back to the system default"
+                );
+            }
+            if let Some(reason) = switched.fallback {
                 let _ = events.unbounded_send(Event::DeviceNotice {
                     kind: DeviceKind::Mic,
                     reason,
+                    selection: Some(switched.effective.clone()),
                 });
             }
+            Some(switched.effective)
         }
         Err(e) => {
             tracing::warn!(error = %e, "microphone switch rejected; keeping the current device");
             let _ = events.unbounded_send(Event::DeviceNotice {
                 kind: DeviceKind::Mic,
                 reason: FallbackReason::OpenFailed,
+                selection: Some(current.clone()),
             });
+            None
         }
     }
 }
@@ -1260,8 +1299,20 @@ where
     match commands.recv_timeout(SEND_TICK) {
         Ok(SendCmd::SelfMuted(muted)) => set_self_mic(path, tell, events, muted),
         Ok(SendCmd::SwitchMic(sel)) => {
-            state.mic_sel = sel.clone();
-            switch_mic(path, &sel, output_delay, mic_level, events, false);
+            // Commit the selection the swap actually landed on, not the one the
+            // UI asked for: a fallback must not be recorded as the requested
+            // device (see `switch_mic`).
+            if let Some(effective) = switch_mic(
+                path,
+                &sel,
+                &state.mic_sel,
+                output_delay,
+                mic_level,
+                events,
+                false,
+            ) {
+                state.mic_sel = effective;
+            }
         }
         Ok(SendCmd::Share { on, target }) => apply_share(screen.as_deref_mut(), on, target, events),
         Ok(SendCmd::ShareAudio(on)) => state.share_audio = on,
@@ -1273,8 +1324,17 @@ where
         match command {
             SendCmd::SelfMuted(muted) => set_self_mic(path, tell, events, muted),
             SendCmd::SwitchMic(sel) => {
-                state.mic_sel = sel.clone();
-                switch_mic(path, &sel, output_delay, mic_level, events, false);
+                if let Some(effective) = switch_mic(
+                    path,
+                    &sel,
+                    &state.mic_sel,
+                    output_delay,
+                    mic_level,
+                    events,
+                    false,
+                ) {
+                    state.mic_sel = effective;
+                }
             }
             SendCmd::Share { on, target } => apply_share(screen.as_deref_mut(), on, target, events),
             SendCmd::ShareAudio(on) => state.share_audio = on,
@@ -1282,14 +1342,26 @@ where
     }
     // A device the backend reported gone (an unplug, or its route moved) must
     // not be drained forever: reopen the current pick — which falls back to the
-    // OS default — and tell the UI. The pick is kept, so a replug rebinds it.
-    // The attempt is latched (see [`reopen_now`]): a reopen the send path
-    // rejects leaves the old, still-lost handle in place, so an unguarded poll
-    // would reopen and warn every tick. The latch clears once the device stops
-    // reporting itself lost — a replug, or the silence fallback coming up.
+    // OS default — and tell the UI. A reopen that lands on the pick keeps it,
+    // so a replug rebinds it; one that falls back commits the default it opened
+    // on instead. The attempt is latched (see [`reopen_now`]): a reopen the
+    // send path rejects leaves the old, still-lost handle in place, so an
+    // unguarded poll would reopen and warn every tick. The latch clears once the
+    // device stops reporting itself lost — a replug, or the silence fallback
+    // coming up.
     let lost = path.capture_lost();
     if reopen_now(lost, state.reopen_for.as_ref(), &state.mic_sel) {
-        switch_mic(path, &state.mic_sel, output_delay, mic_level, events, true);
+        if let Some(effective) = switch_mic(
+            path,
+            &state.mic_sel,
+            &state.mic_sel,
+            output_delay,
+            mic_level,
+            events,
+            true,
+        ) {
+            state.mic_sel = effective;
+        }
         state.reopen_for = Some(state.mic_sel.clone());
     } else if !lost {
         state.reopen_for = None;
@@ -1434,7 +1506,12 @@ fn send_worker(
         initial_mic_muted,
     } = setup;
 
-    let (mut path, mut sender, mut screen) = match build_publisher(
+    let BuiltPublisher {
+        mut path,
+        mut sender,
+        mut screen,
+        mic_selection: mic_seed,
+    } = match build_publisher(
         &mode,
         &base,
         &room,
@@ -1450,7 +1527,7 @@ fn send_worker(
         initial_mic_muted,
         &events,
     ) {
-        Ok(pair) => pair,
+        Ok(built) => built,
         Err(e) => {
             let _ = ready.send(Err(e));
             return;
@@ -1469,9 +1546,10 @@ fn send_worker(
     }
 
     let mut state = SendState::new();
-    // The lobby's pick, so a loss reopens the device the user chose rather than
-    // the system default the state starts on.
-    state.mic_sel = mic_sel;
+    // The selection the microphone actually opened on — the lobby's pick, or the
+    // system default it fell back to — so a loss reopens what is in force rather
+    // than a pick that never opened.
+    state.mic_sel = mic_seed;
     let mut tell = |muted: bool| outbox.set_mic_muted(muted);
 
     loop {
@@ -1971,6 +2049,17 @@ pub(crate) fn tapped_capture(
     Box::new(LevelTap::new(capture, slot))
 }
 
+/// What [`build_publisher`] hands the send loop: the live send path, its audio
+/// sender, the optional screen runtime it attached, and the microphone
+/// selection that actually opened (the lobby's pick, or the system default it
+/// fell back to), so a later loss reopens what is in force.
+struct BuiltPublisher {
+    path: SendPath,
+    sender: AudioSender,
+    screen: Option<ScreenRuntime<HttpFloor>>,
+    mic_selection: DeviceSelection,
+}
+
 /// Build the capture path and its RTP session. Runs on the send thread because
 /// the capture device must be created where it is read.
 #[allow(clippy::too_many_arguments)]
@@ -1989,29 +2078,32 @@ fn build_publisher(
     mic_sel: &DeviceSelection,
     initial_mic_muted: bool,
     events: &UnboundedSender<Event>,
-) -> Result<(SendPath, AudioSender, Option<ScreenRuntime<HttpFloor>>), String> {
-    let capture: Box<dyn AudioCapture> = match mode {
-        Publish::Tone => Box::new(Paced::new(ToneCapture::a440())),
+) -> Result<BuiltPublisher, String> {
+    let (capture, mic_effective): (Box<dyn AudioCapture>, DeviceSelection) = match mode {
+        Publish::Tone => (Box::new(Paced::new(ToneCapture::a440())), mic_sel.clone()),
         Publish::Speech(path) => {
             let wav = WavReplay::looped(path)
                 .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
-            Box::new(Paced::new(wav))
+            (Box::new(Paced::new(wav)), mic_sel.clone())
         }
-        Publish::Mic => open_microphone()?,
+        Publish::Mic => (open_microphone()?, mic_sel.clone()),
         // The interactive meeting opens the microphone the lobby picked (or the
         // OS default for `DeviceSelection::Default`), falling back to the system
         // default and then to silence, so a bad pick or a build without
         // `audio-device` still joins as a screen-only publisher sending silence.
-        // A pick that fell back is reported the way a mid-meeting switch is.
+        // A pick that fell back is reported the way a mid-meeting switch is, and
+        // the selection it landed on is handed back so the send thread reopens
+        // what is really open, not the dead pick.
         Publish::Product => {
-            let (capture, notice) = build_switched_capture(mic_sel, false);
-            if let Some(reason) = notice {
+            let switched = build_switched_capture(mic_sel, false);
+            if let Some(reason) = switched.fallback {
                 let _ = events.unbounded_send(Event::DeviceNotice {
                     kind: DeviceKind::Mic,
                     reason,
+                    selection: Some(switched.effective.clone()),
                 });
             }
-            capture
+            (switched.device, switched.effective)
         }
     };
     // The dock's meter taps the capture before the send path owns it. `read`
@@ -2093,7 +2185,12 @@ fn build_publisher(
         screen = sender.has_screen(),
         "publishing into the room"
     );
-    Ok((path, sender, screen))
+    Ok(BuiltPublisher {
+        path,
+        sender,
+        screen,
+        mic_selection: mic_effective,
+    })
 }
 
 /// What the UI asks the media thread to do.
@@ -2243,6 +2340,11 @@ pub enum Event {
     DeviceNotice {
         kind: DeviceKind,
         reason: FallbackReason,
+        /// The selection now in force for `kind`, when a report carries one:
+        /// the screen commits it so the picker stops showing a device that is
+        /// not open. `None` is a report with no pick to correct - a camera
+        /// notice, or a mic switch with no capture open.
+        selection: Option<DeviceSelection>,
     },
     /// The meeting could not be joined to the media at all, or the session is
     /// over. Either way the sentence is for the user.
@@ -2759,23 +2861,27 @@ fn run_inner(
     // device is opened on it (with the built-in fallback to the system default
     // and then a null sink), while the default pick keeps the untouched
     // `open_playback` path so no notice is raised for the common case.
-    let (mut playback, speaker_fallback) = if speaker_device.is_default() {
-        (open_playback(), None)
+    let (mut playback, speaker_effective, speaker_fallback) = if speaker_device.is_default() {
+        (open_playback(), DeviceSelection::Default, None)
     } else {
-        build_switched_playback(&speaker_device, false)
+        let switched = build_switched_playback(&speaker_device, false);
+        (switched.device, switched.effective, switched.fallback)
     };
     if let Some(reason) = speaker_fallback {
         let _ = events.unbounded_send(Event::DeviceNotice {
             kind: DeviceKind::Speaker,
             reason,
+            selection: Some(speaker_effective.clone()),
         });
     }
     // Mutable: a live speaker switch reopens the device and retargets the mixer.
     let mut mix_rate = playback.sample_rate();
     let mut mix_channels = playback.channels();
     // The speaker pick in force, so a lost output device reopens the same one
-    // (or the OS default) without a round-trip to the UI.
-    let mut speaker_sel = speaker_device.clone();
+    // (or the OS default) without a round-trip to the UI. It is the selection
+    // that actually opened, not the one asked for: a pick that fell back to the
+    // system default must not be remembered as if it had landed.
+    let mut speaker_sel = speaker_effective;
     // The pick a speaker-loss reopen was last attempted for, so an unmixable
     // reopen is not retried every pass (see [`reopen_now`]).
     let mut speaker_reopen_for: Option<DeviceSelection> = None;
@@ -3062,14 +3168,17 @@ fn run_inner(
                 } else {
                     // A meeting with no publisher has no microphone to switch;
                     // say so rather than let the picker's tick imply it landed.
+                    // There is no selection to commit (no capture is open).
                     let _ = events.unbounded_send(Event::DeviceNotice {
                         kind: DeviceKind::Mic,
                         reason: FallbackReason::NoDevices,
+                        selection: None,
                     });
                 }
             }
             Ok(Command::SwitchSpeaker(sel)) => {
-                let (new_playback, notice) = build_switched_playback(&sel, false);
+                let switched = build_switched_playback(&sel, false);
+                let new_playback = switched.device;
                 let new_rate = new_playback.sample_rate();
                 let new_channels = new_playback.channels();
                 // With no receive half yet there is no mixer to retarget, so the
@@ -3083,18 +3192,21 @@ fn run_inner(
                     playback = new_playback;
                     mix_rate = new_rate;
                     mix_channels = new_channels;
-                    speaker_sel = sel.clone();
+                    // The pick in force is the one that actually opened: a
+                    // fallback to the system default is what is committed.
+                    speaker_sel = switched.effective.clone();
                     output_delay.store(playback.output_delay_us(), Ordering::Relaxed);
                     tracing::info!(
                         rate = new_rate,
                         channels = new_channels,
-                        selection = ?sel,
+                        selection = ?switched.effective,
                         "speaker switched"
                     );
-                    if let Some(reason) = notice {
+                    if let Some(reason) = switched.fallback {
                         let _ = events.unbounded_send(Event::DeviceNotice {
                             kind: DeviceKind::Speaker,
                             reason,
+                            selection: Some(switched.effective),
                         });
                     }
                 } else {
@@ -3103,9 +3215,12 @@ fn run_inner(
                         channels = new_channels,
                         "the mixer refused the new speaker's format; keeping the current device"
                     );
+                    // The old speaker is still the one open; report it, not the
+                    // pick the mixer refused, so the modal's tick is truthful.
                     let _ = events.unbounded_send(Event::DeviceNotice {
                         kind: DeviceKind::Speaker,
                         reason: FallbackReason::OpenFailed,
+                        selection: Some(speaker_sel.clone()),
                     });
                 }
             }
@@ -3119,6 +3234,7 @@ fn run_inner(
                         let _ = events.unbounded_send(Event::DeviceNotice {
                             kind: DeviceKind::Camera,
                             reason: FallbackReason::OpenFailed,
+                            selection: None,
                         });
                     }
                 } else {
@@ -3127,6 +3243,7 @@ fn run_inner(
                     let _ = events.unbounded_send(Event::DeviceNotice {
                         kind: DeviceKind::Camera,
                         reason: FallbackReason::NoDevices,
+                        selection: None,
                     });
                 }
             }
@@ -3140,10 +3257,10 @@ fn run_inner(
         // is not retried every pass; the latch clears once the device is back.
         let speaker_lost = playback.device_lost();
         if reopen_now(speaker_lost, speaker_reopen_for.as_ref(), &speaker_sel) {
-            let (new_playback, notice) = build_switched_playback(&speaker_sel, true);
+            let switched = build_switched_playback(&speaker_sel, true);
+            let new_playback = switched.device;
             let new_rate = new_playback.sample_rate();
             let new_channels = new_playback.channels();
-            speaker_reopen_for = Some(speaker_sel.clone());
             let accepted = match pipeline.as_mut() {
                 Some(pipeline) => pipeline.retarget_output(new_rate, new_channels).is_ok(),
                 None => true,
@@ -3152,17 +3269,21 @@ fn run_inner(
                 playback = new_playback;
                 mix_rate = new_rate;
                 mix_channels = new_channels;
+                // A reopen that fell back to the system default commits that,
+                // so the next pass does not retry the lost pick forever.
+                speaker_sel = switched.effective.clone();
                 output_delay.store(playback.output_delay_us(), Ordering::Relaxed);
                 tracing::warn!(
                     rate = new_rate,
                     channels = new_channels,
-                    selection = ?speaker_sel,
+                    selection = ?switched.effective,
                     "speaker lost; reopened on the current selection"
                 );
-                if let Some(reason) = notice {
+                if let Some(reason) = switched.fallback {
                     let _ = events.unbounded_send(Event::DeviceNotice {
                         kind: DeviceKind::Speaker,
                         reason,
+                        selection: Some(switched.effective),
                     });
                 }
             } else {
@@ -3175,9 +3296,13 @@ fn run_inner(
                 );
                 let _ = events.unbounded_send(Event::DeviceNotice {
                     kind: DeviceKind::Speaker,
-                    reason: notice.unwrap_or(FallbackReason::OpenFailed),
+                    reason: switched.fallback.unwrap_or(FallbackReason::OpenFailed),
+                    selection: None,
                 });
             }
+            // Latch the attempt for the pick now in force, so a fallback is not
+            // re-attempted every pass (see [`reopen_now`]).
+            speaker_reopen_for = Some(speaker_sel.clone());
         } else if !speaker_lost {
             speaker_reopen_for = None;
         }
@@ -4001,10 +4126,7 @@ fn open_playback_selected(_sel: &DeviceSelection) -> Result<Box<dyn Playback>, S
 
 /// Applied on the media loop: reopen the speaker on `sel`, falling back to the
 /// system default and then to a null sink, so a bad pick never kills the meeting.
-fn build_switched_playback(
-    sel: &DeviceSelection,
-    on_loss: bool,
-) -> (Box<dyn Playback>, Option<FallbackReason>) {
+fn build_switched_playback(sel: &DeviceSelection, on_loss: bool) -> Switched<Box<dyn Playback>> {
     switch_with("speaker", sel, on_loss, open_playback_selected, || {
         Box::new(NullDevice::new(MIX_RATE, MIX_CHANNELS))
     })
@@ -5306,8 +5428,11 @@ mod tests {
     fn a_lost_capture_is_reopened_and_reported_to_the_dock() {
         // An unplugged microphone must not be drained forever: on the pass that
         // sees the loss, the send thread reopens the pick in force and tells the
-        // UI. The pick is kept — a replug rebinds it — so the notice is a
-        // report, not a reset of the user's choice.
+        // UI. Here the pick itself cannot be reopened, so the reopen lands on
+        // the OS default (or on silence); the state the send thread keeps and
+        // the notice it emits must both carry that effective selection, never
+        // the dead pick. This is the negative proof for committing *before* the
+        // switch: the old code logged and stored the requested pick.
 
         let (_cmd_tx, cmd_rx) = mpsc::channel::<SendCmd>();
         let (_ref_tx, ref_rx) = mpsc::sync_channel::<Reference>(REFERENCE_QUEUE_CAP);
@@ -5348,30 +5473,42 @@ mod tests {
             &mut state,
         );
 
-        let noticed = std::iter::from_fn(|| ev_rx.try_recv().ok()).any(|event| {
-            matches!(
-                event,
-                Event::DeviceNotice {
-                    kind: DeviceKind::Mic,
-                    ..
-                }
-            )
-        });
-        assert!(
-            noticed,
-            "a capture reported lost did not reach the dock as a notice"
+        let mut selection = None;
+        for event in std::iter::from_fn(|| ev_rx.try_recv().ok()) {
+            if let Event::DeviceNotice {
+                kind: DeviceKind::Mic,
+                selection: sel,
+                ..
+            } = event
+            {
+                selection = Some(sel);
+            }
+        }
+        let selection =
+            selection.expect("a capture reported lost did not reach the dock as a notice");
+        assert_eq!(
+            selection,
+            Some(DeviceSelection::Default),
+            "the notice reported the dead pick instead of the selection now in force"
+        );
+        assert_ne!(
+            selection,
+            Some(pick.clone()),
+            "the notice still named the pick that could not open"
         );
         assert_eq!(
-            state.mic_sel, pick,
-            "the reopen reset the pick it reported on"
+            state.mic_sel,
+            DeviceSelection::Default,
+            "the send thread kept the pick that could not open instead of the default it fell back to"
         );
     }
 
     #[test]
     fn a_switch_pick_that_is_present_lands_on_it() {
         // The shipped engine behind every device switch: the pick opens, so an
-        // ordinary (non-loss) switch reports no fallback and raises no notice.
-        let (got, reason) = switch_with(
+        // ordinary (non-loss) switch commits the pick, reports no fallback and
+        // raises no notice.
+        let switched = switch_with(
             "mic",
             &DeviceSelection::Specific(DeviceId::new("a")),
             false,
@@ -5384,15 +5521,23 @@ mod tests {
             },
             || "SILENCE",
         );
-        assert_eq!(got, "A");
-        assert_eq!(reason, None, "an ordinary switch reported a fallback");
+        assert_eq!(switched.device, "A");
+        assert_eq!(
+            switched.effective,
+            DeviceSelection::Specific(DeviceId::new("a"))
+        );
+        assert_eq!(
+            switched.fallback, None,
+            "an ordinary switch reported a fallback"
+        );
     }
 
     #[test]
     fn a_switch_falls_back_to_the_default_when_the_pick_is_gone() {
         // A pick that will not open falls to the OS default: the chosen device
-        // is gone, but the meeting keeps a working one.
-        let (got, reason) = switch_with(
+        // is gone, but the meeting keeps a working one, and the selection now in
+        // force is the default — not the dead pick.
+        let switched = switch_with(
             "mic",
             &DeviceSelection::Specific(DeviceId::new("gone")),
             false,
@@ -5402,38 +5547,45 @@ mod tests {
             },
             || "SILENCE",
         );
-        assert_eq!(got, "DEFAULT");
-        assert_eq!(reason, Some(FallbackReason::OpenFailed));
+        assert_eq!(switched.device, "DEFAULT");
+        assert_eq!(switched.effective, DeviceSelection::Default);
+        assert_eq!(switched.fallback, Some(FallbackReason::OpenFailed));
     }
 
     #[test]
     fn a_switch_degrades_when_nothing_opens() {
         // Nothing opens at all: the meeting degrades to silence rather than
-        // dropping, and says there was no device.
-        let (got, reason) = switch_with(
+        // dropping, and says there was no device. The selection in force is the
+        // default the degraded capture stands in for.
+        let switched = switch_with(
             "mic",
             &DeviceSelection::Default,
             false,
             |_sel| Err::<&str, _>("nothing".to_string()),
             || "SILENCE",
         );
-        assert_eq!(got, "SILENCE");
-        assert_eq!(reason, Some(FallbackReason::NoDevices));
+        assert_eq!(switched.device, "SILENCE");
+        assert_eq!(switched.effective, DeviceSelection::Default);
+        assert_eq!(switched.fallback, Some(FallbackReason::NoDevices));
     }
 
     #[test]
     fn a_loss_switch_reports_lost_even_on_the_pick_itself() {
         // The backend said the device went away; the dock must hear *lost* even
-        // though the reopen landed back on the same pick.
-        let (got, reason) = switch_with(
+        // though the reopen landed back on the same pick, which stays in force.
+        let switched = switch_with(
             "mic",
             &DeviceSelection::Specific(DeviceId::new("a")),
             true,
             |_sel| Ok("A"),
             || "SILENCE",
         );
-        assert_eq!(got, "A");
-        assert_eq!(reason, Some(FallbackReason::Lost));
+        assert_eq!(switched.device, "A");
+        assert_eq!(
+            switched.effective,
+            DeviceSelection::Specific(DeviceId::new("a"))
+        );
+        assert_eq!(switched.fallback, Some(FallbackReason::Lost));
     }
 
     #[test]

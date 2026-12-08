@@ -827,3 +827,31 @@ the suite passes restored).
 | File | What it is |
 |---|---|
 | `fix-l4-web-screen-2026-12-08.txt` | Denied-camera screen share + dock icon (FIX-L4). `web/`-only. Audit of every dock/header control with its disabled condition; root cause `web/src/screens/room.ts:722` (`getLocalStream() === null`) and `#b-share` drawing `ICONS.share`; fix decouples screen share from `getUserMedia`, emits a trackless camera/audio m-line (SFU research: no Rust change needed), and disambiguates the icons (removing the now-dead `screenOff` glyph), and shows a not-yet-seated seat the neutral start label. Evidence: `npm run typecheck` rc=0, `scripts/e2e.ps1 -NativeServer -Spec screen.spec.ts` **10 passed** (new `screen.spec.ts:712` and `:816`), negative proofs (each revert fails exactly its target): reverting the `stopScreenPublish` guard fails `screen.spec.ts:781` (a publisher survives), disabling the busy branch fails `screen.spec.ts:756` (`toBeDisabled()` received `enabled`), and disabling the `shareUnsupported` branch while removing the `#b-copy` `data-i18n-title` is **2 failed** (the header tooltip received `""` at `:736`, the no-API case `toBeDisabled()` received `enabled`), then **10 passed** restored, catalogs 196 keys. Names what it does not prove: no live operator re-test, and the dock's horizontal scroll is kept (prototype behaviour, a non-defect). |
+
+## A hot-unplugged microphone stayed dead and a fallen-back switch ticked the wrong device (2026-12-08): `fix-l5-mic-apartment-2026-12-08.txt`
+
+The live run at `32c8ee6` opened the microphone's specific device at meeting start; a
+hot-unplug killed it for the rest of the meeting, because the reopen on the system default
+failed with `default input config: Failed to get audio client: Cannot change thread mode
+after it is set. (os error -2147417850)` (`RPC_E_CHANGED_MODE`, `0x80010106`) - and the
+dock kept ticking the removed device, because the switch committed the pick it asked for
+rather than the one it landed on.
+
+Two defects. **The apartment:** cpal 0.18.2 opens the OS-default endpoint through
+`ActivateAudioInterfaceAsync` (only the `Specific` arm uses `IMMDevice::Activate`), and
+its default-device notification callbacks make a Windows pool thread STA; once the process
+also holds an MTA (the camera/screen/loopback guards), that default activation returns
+`RPC_E_CHANGED_MODE` while a specific device keeps working - upstream `RustAudio/cpal#1402`.
+`device.rs` now resolves `DeviceSelection::Default` to the current default's id and reopens
+it through `device_by_id` (a specific `IMMDevice`) for input, output and both `describe()`s,
+so every product open avoids the async path and cpal's `DefaultDeviceMonitor` (the poisoner);
+`Default` is still re-resolved on every open. **The report:** `switch_with` now returns
+`Switched { device, effective, fallback }`, every caller commits `effective`, and
+`Event::DeviceNotice` carries the selection in force, which `app.rs` commits to
+`mic_device`/`speaker_device` (both `on_lobby` and `on_media`) so a fallback moves the modal's
+tick to the System default row - and a swap the send path (or the speaker mixer) **refuses**
+reports the previous device it kept open, not the pick that failed.
+
+| File | What it is |
+|---|---|
+| `fix-l5-mic-apartment-2026-12-08.txt` | Hot-unplugged mic + false fallback tick (FIX-L5). Rust (`zoom-client-media` + `zoom-desktop`). Root cause is upstream `RustAudio/cpal#1402`: cpal 0.18.2 opens the OS-default device via `ActivateAudioInterfaceAsync` (`cpal/src/host/wasapi/device.rs:571-593`) and its `DefaultDeviceMonitor` callbacks STA a Windows pool thread (`stream.rs:139-181`, `com.rs:18`), so with a process MTA (camera `camera_mf.rs:260`, screen `screen_wgc.rs:389`, loopback `loopback_win.rs:75`) the default activation returns `RPC_E_CHANGED_MODE` while a specific `IMMDevice::Activate` keeps working. Fix: `device.rs` `resolve_default` (`:361`) resolves `Default` -> current default id -> `device_by_id`, used by `input_device_for`/`output_device_for` (`:375`/`:394`, arms `:378`/`:397`) and both `describe()`s (`:1054`/`:1229`); `Default` is still re-resolved every open. Second defect: `switch_with` (`media.rs:321`) returns `Switched { device, effective, fallback }` (`:307`), callers commit `effective`, and `Event::DeviceNotice` (`:2340`) gains `selection` which `app.rs` (`on_lobby` `:1445-1446`, `on_media` `:1637-1638`) commits to `mic_device`/`speaker_device` so a fallback moves the tick, and a refused swap carries the previous device (`media.rs:423-428`, speaker `:3216-3224`). Evidence: `cargo fmt --check` rc=0; `cargo clippy --all-targets --features audio-device,camera-mf,screen-wgc --target x86_64-pc-windows-msvc -- -D warnings` rc=0 both crates (the four-element `build_publisher` return is now the named `BuiltPublisher` struct, `media.rs:2056`, clearing a `clippy::type_complexity`); MSVC tests pass with the exact commands and counts in the receipt (media `--lib` `a_default_pick`: 2 passed / 347 filtered; desktop `a_mic_fallback_notice_commits`, `a_speaker_fallback_notice_commits` and `a_lobby_notice_commits`: 1 passed / 341 filtered each - `zoom-desktop` is a bin crate, no `--lib`); five red-on-revert proofs (each fails exactly its target; committed assertion line, then the reverted-tree panic line): restoring `host.default_input_device()` fails the input `assert!` `device.rs:1873` (panic `:1874`), removing the send-pass commit fails `media.rs:5499` (panic `:5497`), the `on_media` mic/speaker arms fail `app.rs:3136`/`:3165`, and the two `on_lobby` arms fail `app.rs:2447` (`mic-gone`) and `app.rs:2461` (`spk-gone`), all with `left: Specific(DeviceId(...)), right: Default`. Names what it does not prove: no live hot-unplug run; the poisoning is not reproducible in isolation (the test asserts the handle-kind invariant, not the raw error, and fails rather than passing when no default endpoint exists); cpal #1402 is open, so this is a mitigation; the refused-swap `Some(current)`/`Some(speaker_sel)` notices are not unit-test reachable, so that branch is read-and-reasoned, not red-on-revert proven; and a `Default` capture no longer watches a live default change - it re-resolves on the next open (cpal reports that change as `StreamInvalidated`, which the client already did not latch). |
