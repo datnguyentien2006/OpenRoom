@@ -1346,7 +1346,9 @@ off rather than being rounded up. The per-vsync `frames()` subscription is now
 demand-driven: it is wanted only while the visible video is moving (`VideoFrameSet`
 of the gallery cells, the Stage slot and the two local preview slots) or the probe
 asks for it. The old fullscreen term fed the subscription its own next message
-and built the self-sustaining 144 Hz loop of FIX-L3; it is gone. The grid `Ticker`
+and built the self-sustaining 144 Hz loop of FIX-L3; it is gone (superseded by
+FIX-L6 below for fullscreen in a live meeting, which restores the term gated on
+`meeting.is_some()`; the windowed still-picture relaxation is unchanged). The grid `Ticker`
 still presents during a live meeting.
 
 **Evidence (native Windows MSVC, 1.100.0).** `cargo check --workspace
@@ -1384,7 +1386,7 @@ mouse-move/drag/resize as the only wakes — the operator's freeze/thaw. RC3: W2
 removed the `window_fullscreen` term, dropping the vsync pump that re-presents until
 a DX12 borderless-fullscreen present composes. Media ruled out as the 10 fps pacing
 cause (pool miss allocates, no pacing change in `0e5459d`); `h_encode_ms_avg` rise is
-PLI->IDR cost once spacing irregularizes. Three latent media defects fixed alongside:
+PLI->IDR cost once spacing irregularizes. Four latent media defects fixed alongside:
 pool hit zero-filled every plane, misses allocated under the pool lock, length-keyed
 release stranded truncated buffers, and pooled `Clone` panicked on mismatched planes.
 
@@ -1398,8 +1400,8 @@ shader path and the pool bounds are unchanged.
 **Evidence (native Windows MSVC 1.100.0).** `fmt --check` rc=0; `clippy
 -p zoom-client-media -p zoom-desktop --all-targets -- -D warnings` rc=0;
 `cargo test -p zoom-client-media --lib` **385 passed / 0 failed**; `cargo test
--p zoom-desktop -- --test-threads=1` **352 passed / 0 failed** (default threads also
-352/0 this run). Negative proofs run by reverting each fix with the new tests kept:
+-p zoom-desktop -- --test-threads=1` **353 passed / 0 failed** (default threads also
+353/0 this run). Negative proofs run by reverting each fix with the new tests kept:
 Tick/fullscreen desktop tests FAILED, truncated-release pool test FAILED and pooled
 clone panicked (`copy_from_slice` length 1 vs 8); files restored byte-identical.
 Receipt: [`perf/raw/fix-l6-smooth-playback-2026-12-09.txt`](perf/raw/fix-l6-smooth-playback-2026-12-09.txt).

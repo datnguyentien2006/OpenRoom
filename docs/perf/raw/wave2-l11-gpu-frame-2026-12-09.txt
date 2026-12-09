@@ -71,6 +71,9 @@ WHAT CHANGED
    gallery cells, the Stage slot, and the two local preview slots) or the probe
    wants it. The old window_fullscreen term only fed the pump its own next
    message and built the self-sustaining 144 Hz loop of FIX-L3; it is removed.
+   (Superseded by FIX-L6 for fullscreen in a live meeting, which restores the
+   term gated on a live meeting; see
+   docs/perf/raw/fix-l6-smooth-playback-2026-12-09.txt.)
    The grid Ticker still drives presentation during a live meeting, and the
    redraw every media message already forces catches a new picture.
 
@@ -189,8 +192,9 @@ HONESTY LIST
 - MSAA off is a configuration change, proven by unit test; no live visual A/B of
   a Stage with and without MSAA was captured here.
 - Redraw pacing is proven by unit tests over should_redraw_video; the live
-  effect (a still fullscreen Stage no longer repaints at the monitor rate) is a
-  manual row, docs/desktop-manual-checklist.md row 32.
+  effect (a still windowed Stage no longer repaints at the monitor rate; the
+  fullscreen half was superseded by FIX-L6) is a manual row,
+  docs/desktop-manual-checklist.md row 32.
 - The pool's steady-state numbers are unit-test counters, not a device
   measurement; no frame-time delta on a real camera is claimed.
 - The Linux gate (scripts/gate.ps1) ran post-commit against HEAD 0e5459d with a
