@@ -50,6 +50,7 @@ FIX (3 files; MSAA off, NV12/I420 shader path and pool bounds preserved)
 TESTS (negative proofs executed by reverting each fix with tests kept)
 
 New/changed: a_tick_does_not_mark_the_new_picture_presented,
+a_tick_seeds_the_presented_baseline_when_absent,
 fullscreen_without_a_meeting_asks_for_no_frame_events,
 a_fullscreen_meeting_with_an_unchanged_picture_asks_for_frame_events (flipped
 from the W2-L11 ..._no_frame_events assertion),
@@ -60,7 +61,8 @@ a_buried_buffer_still_serves_a_larger_acquire,
 concurrent_acquire_release_cycles_keep_the_counters_balanced,
 cloning_a_pooled_frame_with_mismatched_plane_lengths_does_not_panic.
 Reverts: restoring the Tick advance + removing the fullscreen term FAILED
-a_tick_does_not_mark_the_new_picture_presented and the fullscreen test;
+a_tick_does_not_mark_the_new_picture_presented, a_tick_seeds_the_presented_baseline_when_absent
+(seed deleted) and the fullscreen test;
 restoring exact-key clear() acquire + unguarded pooled Clone FAILED the
 truncated-release test (hits left 0, right 1) and panicked the clone test
 (copy_from_slice: source length 1, destination 8). Files restored
@@ -73,9 +75,9 @@ $ cargo +1.100.0-x86_64-pc-windows-msvc clippy -p zoom-client-media -p zoom-desk
 $ cargo +1.100.0-x86_64-pc-windows-msvc test -p zoom-client-media --lib --target x86_64-pc-windows-msvc
     test result: ok. 385 passed; 0 failed
 $ cargo +1.100.0-x86_64-pc-windows-msvc test -p zoom-desktop --target x86_64-pc-windows-msvc -- --test-threads=1
-    test result: ok. 352 passed; 0 failed
+    test result: ok. 353 passed; 0 failed
 $ cargo +1.100.0-x86_64-pc-windows-msvc test -p zoom-desktop --target x86_64-pc-windows-msvc   (default threads)
-    test result: ok. 352 passed; 0 failed (the recorded parallel flake trio did not trigger this run)
+    test result: ok. 353 passed; 0 failed (the recorded parallel flake trio did not trigger this run)
 $ python3 scripts/claims-check.py   rc=0
 $ powershell scripts/sensitive-scan.ps1   clean, rc=0
 

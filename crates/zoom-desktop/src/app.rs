@@ -4089,6 +4089,34 @@ mod tests {
         );
         assert!(wants_frame_events(&app), "the tick left the pump unarmed");
     }
+
+    #[test]
+    fn a_tick_seeds_the_presented_baseline_when_absent() {
+        // The seed half of RC1: with no baseline recorded, the first tick
+        // records the current picture as presented (so a still picture asks
+        // for no pump), and a later generation advance then reads as a
+        // change. Deleting the seed leaves the baseline `None` forever —
+        // `should_redraw_video` would stay false and the pump would never
+        // arm — and the last assertion fails.
+        let mut app = app_for_tests();
+        app.screen = Screen::Meeting;
+        app.meeting = Some(meeting_for_tests());
+        app.probe = None;
+        assert!(
+            app.video_presented.is_none(),
+            "the baseline started recorded"
+        );
+        let _ = update(&mut app, Message::Tick);
+        assert!(
+            !should_redraw_video(&app),
+            "the first tick did not seed the baseline"
+        );
+        app.meeting.as_mut().expect("meeting").grid.tick();
+        assert!(
+            should_redraw_video(&app),
+            "an advanced generation after seeding did not read as a change"
+        );
+    }
     #[test]
     fn the_fullscreen_action_is_a_no_op_without_a_live_session() {
         // The synthetic budget grid has no Stage for fullscreen to act on.

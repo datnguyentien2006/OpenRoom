@@ -74,8 +74,8 @@ pub fn packed_to_i420(
     }
 
     let (cw, ch) = (w / 2, h / 2);
-    // A pooled frame; the loops below fill every sample of every plane, so the
-    // zeroed planes it hands back are wholly overwritten and recycle.
+    // A pooled frame; the loops below write every sample of every plane, so
+    // whatever the recycled planes hold is wholly overwritten before publishing.
     let mut frame = YuvFrame::pooled(width, height);
     let y = &mut frame.y;
     let u = &mut frame.u;

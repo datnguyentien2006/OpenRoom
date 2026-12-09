@@ -338,8 +338,9 @@ picture's size or format changes. A bounded frame-buffer pool
 (`crates/zoom-client-media/src/pool.rs`, 8 free buffers per plane size,
 `ZR_FRAME_POOL_CAP` overrides) recycles plane `Vec`s across the camera, decoder,
 screen and scale paths. MSAA is off unless `ZR_MSAA=4`, and the per-vsync
-`frames()` subscription is now demand-driven, so a still Stage no longer pumps
-redraws at the monitor rate.
+`frames()` subscription is demand-driven, so a still windowed Stage no longer
+pumps redraws at the monitor rate (FIX-L6 supersedes the fullscreen half: in a
+live meeting fullscreen keeps the per-vsync pump).
 
 | File | What it is |
 |---|---|
@@ -358,7 +359,7 @@ under the pool lock, stranded truncated buffers, and a pooled-Clone panic.
 
 | File | What it is |
 |---|---|
-| `fix-l6-smooth-playback-2026-12-09.txt` | **The FIX-L6 smooth-playback pass.** Native Windows MSVC 1.100.0: `fmt --check` rc=0, `clippy -p zoom-client-media -p zoom-desktop --all-targets -D warnings` rc=0, `cargo test -p zoom-client-media --lib` **385 passed / 0 failed**, `cargo test -p zoom-desktop -- --test-threads=1` **352 passed / 0 failed** (default threads also 352/0 this run). Negative proofs executed: reverting the Tick/fullscreen fixes fails the two new desktop tests; reverting the pool/clone fixes fails the truncated-release test and panics the pooled-clone test. Live smoothness (fullscreen, mouse-move/drag, YouTube share, Chrome camera fps/PLI) is **UNVERIFIED** here — manual row 32 on the rebuilt binary. |
+| `fix-l6-smooth-playback-2026-12-09.txt` | **The FIX-L6 smooth-playback pass.** Native Windows MSVC 1.100.0: `fmt --check` rc=0, `clippy -p zoom-client-media -p zoom-desktop --all-targets -D warnings` rc=0, `cargo test -p zoom-client-media --lib` **385 passed / 0 failed**, `cargo test -p zoom-desktop -- --test-threads=1` **353 passed / 0 failed** (default threads also 353/0 this run). Negative proofs executed: reverting the Tick/fullscreen fixes fails the new desktop tests (tick-advance, deleted seed, removed fullscreen term); reverting the pool/clone fixes fails the truncated-release test and panics the pooled-clone test. Live smoothness (fullscreen, mouse-move/drag, YouTube share, Chrome camera fps/PLI) is **UNVERIFIED** here — manual row 32 on the rebuilt binary. |
 
 ## M3 echo-canceller measurement (2026-11-23): `m3-aec-2026-11-23.txt`
 

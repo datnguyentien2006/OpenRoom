@@ -34,8 +34,8 @@ pub fn scaled_to(src: &YuvFrame, width: u32, height: u32) -> YuvFrame {
         return src.clone();
     }
 
-    // Pooled: `scale_plane` writes every sample of every plane, so the zeroed
-    // buffers are wholly overwritten and recycle into the next resize.
+    // Pooled: `scale_plane` writes every sample of every plane, so whatever the
+    // recycled buffers hold is wholly overwritten before publishing.
     let mut out = YuvFrame::pooled(width, height);
 
     // Luma: one source column per destination column, chosen by the same
