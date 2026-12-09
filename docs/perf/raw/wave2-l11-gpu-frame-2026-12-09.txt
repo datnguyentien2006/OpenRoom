@@ -1,0 +1,190 @@
+W2-L11 - GPU frame shapes, a frame-buffer pool, MSAA off, and redraw pacing
+================================================================================
+Date: 2026-12-09
+Baseline HEAD: 98b8ca2 (W2-L10). The W2-L11 change is carried in the working tree.
+Host: native Windows 11, x86_64; toolchain 1.100.0-x86_64-pc-windows-msvc.
+Rootless: no admin, no registry, no installs. The authoritative Linux gate
+(scripts/gate.ps1, WSL2 Ubuntu-24.04) is run after the commit; the numbers below
+are the native MSVC pre-commit check of the change under review.
+
+WHY
+
+ADR-0024 already moved the grid from CPU YUV->RGBA to three GPU planes and a
+WGSL matrix, so the "drop the 2.5x upload" win was already in the tree. The
+read-only audit at .opencode/zr-cua-loop/wave2-l11-gpu-nv12/diag-gpu-nv12.md
+(HEAD 98b8ca2) scoped the remaining work: the renderer accepted only I420 and
+only Rec.601 limited range, every frame allocated three fresh Vecs, MSAA was on,
+and the per-vsync frames() subscription could spin at the monitor's rate over a
+still picture. W2-L11 closes those six items without a new crate or dependency.
+
+WHAT CHANGED
+
+1. NV12 semi-planar upload (crates/zoom-client-media/src/frame.rs,
+   crates/zoom-desktop/src/tile.rs). Nv12Frame holds luma plus one interleaved
+   UV pair per 2x2 block. The tile uploads it as an R8Unorm luma plane and one
+   Rg8Unorm chroma plane (bytes_per_row = the luma width), so an NV12-native
+   camera can skip the CPU de-interleave that nv12_to_i420 performs. No live
+   producer emits NV12 to the tile yet; the path is the renderer's declared
+   input, exercised by tests (the variant is allow(dead_code) for that reason).
+   A frame in any of the three shapes whose planes do not match its declared
+   size is refused by TilePipeline::upload (VideoFrame::is_valid) instead of
+   being handed to write_texture, which validates the extent against the data
+   and would panic mid-frame on a short or over-long plane.
+
+2. BT.709 / full-range matrix (frame.rs ColorMatrix; tile.rs uniform). The
+   shader's coefficients move out of WGSL literals into a uniform fed by
+   ColorMatrix::coefficients: Bt601Limited (the default), Bt601Full, Bt709Limited,
+   Bt709Full. The media crate owns and tests the integer matrix; the shader
+   applies whatever the uniform holds. The Bt709Limited arm carries its own
+   limited-range chroma weights (459/55/136/541, the 255/224 stretch), distinct
+   from the full-range 709 arm (403/48/120/475); the two were identical before
+   this pass. No live producer carries a non-default matrix yet.
+
+3. Packed RGBA/BGRA fallback (frame.rs PackedFrame; tile.rs). A packed picture
+   uploads as one Rgba8Unorm texture; BGRA is drawn via the shader's .bgr swap.
+   Again a declared input, exercised by tests, not constructed by a live
+   producer.
+
+4. Frame-buffer pool (new crates/zoom-client-media/src/pool.rs). A bounded,
+   thread-safe pool keyed by plane length, cap DEFAULT_CAP_PER_SIZE = 8 per size
+   (ZR_FRAME_POOL_CAP overrides). A release into a full bucket frees the buffer
+   instead of growing; live buffers are counted. YuvFrame::pooled fills a frame
+   from the process-wide pool; acquire returns a cleared Vec that keeps its
+   capacity, and the pooled frame returns its planes on drop. Wired into the
+   camera, decoder, screen and scale conversions; a pooled frame and an unpooled
+   frame compare equal when their bytes match (the pool is an ownership fact,
+   not part of the picture). Because YuvFrame now implements Drop, the two call
+   sites that used to move its y plane out (src/synthetic.rs,
+   examples/screen_probe.rs) take a clone instead; a field cannot be moved out of
+   a Drop type.
+
+5. MSAA off by default (crates/zoom-desktop/src/gpu.rs msaa, main.rs). iced 0.14
+   has only MSAAx4 or none; the window now asks for none unless ZR_MSAA is
+   exactly "4" (a stray "2"/"8"/"x4" reads as off rather than being rounded).
+   MSAAx4's colour+depth buffers and per-frame resolve buy no edge the operator
+   asked for and are exactly the rasteriser cost the render governor measures.
+
+6. Redraw pacing (crates/zoom-desktop/src/app.rs). wants_frame_events is now
+   demand-driven: the per-vsync frames() subscription is wanted only while the
+   visible video is moving (should_redraw_video diffs a VideoFrameSet of the
+   gallery cells, the Stage slot, and the two local preview slots) or the probe
+   wants it. The old window_fullscreen term only fed the pump its own next
+   message and built the self-sustaining 144 Hz loop of FIX-L3; it is removed.
+   The grid Ticker still drives presentation during a live meeting, and the
+   redraw every media message already forces catches a new picture.
+
+VERIFICATION ACTUALLY RUN (native Windows MSVC, 1.100.0)
+
+The toolchain is selected with `+1.100.0-x86_64-pc-windows-msvc`, whose host
+triple is `x86_64-pc-windows-msvc` (`cargo +1.100.0-x86_64-pc-windows-msvc -vV`);
+the bare `rustc -vV` on `PATH` is a different, gnu-host toolchain. Every command
+below was re-run against the final tree - after the pooled-frame `Clone` fix, the
+709-limited chroma correction and the malformed-frame refusal - so the counts
+describe the delivered source, not an earlier revision.
+
+$ cargo +1.100.0-x86_64-pc-windows-msvc check --workspace --all-targets --target x86_64-pc-windows-msvc
+    Finished dev profile ... rc=0
+
+$ cargo +1.100.0-x86_64-pc-windows-msvc fmt --all -- --check
+    rc=0 (after "cargo fmt --all" was applied to the changed files)
+
+$ cargo +1.100.0-x86_64-pc-windows-msvc clippy -p zoom-client-media -p zoom-desktop --all-targets --target x86_64-pc-windows-msvc -- -D warnings
+    Finished dev profile ... rc=0
+
+$ cargo +1.100.0-x86_64-pc-windows-msvc clippy -p zoom-client-media --features screen-wgc --all-targets --target x86_64-pc-windows-msvc -- -D warnings
+    rc=0 (this compiles examples/screen_probe.rs, which the feature-less run
+    above and the feature-less `check --workspace` cannot see)
+
+$ cargo +1.100.0-x86_64-pc-windows-msvc clippy -p zoom-client-media --features camera-mf --all-targets --target x86_64-pc-windows-msvc -- -D warnings
+    rc=0
+
+$ cargo +1.100.0-x86_64-pc-windows-msvc test -p zoom-client-media --lib --target x86_64-pc-windows-msvc
+    test result: ok. 381 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+    (977.64 s; the aec/jitter/pipeline suites dominate)
+
+$ cargo +1.100.0-x86_64-pc-windows-msvc test -p zoom-desktop --target x86_64-pc-windows-msvc -- --test-threads=1
+    running 350 tests
+    test result: ok. 350 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+    (112.18 s)
+
+$ cargo +1.100.0-x86_64-pc-windows-msvc test -p zoom-desktop --target x86_64-pc-windows-msvc   (default threads)
+    running 350 tests
+    test result: FAILED. 347 passed; 3 failed; ...
+      media::tests::a_hung_camera_pull_never_stalls_or_drops_the_audio_send  (media.rs:5837)
+      screen::tests::a_synthetic_share_publishes_frames  (screen.rs:1356)
+      screen::tests::a_share_publishes_a_preview_frame_and_a_stop_clears_it  (screen.rs:1571)
+
+  These three are the recorded Windows-only host flake, not a W2-L11
+  regression, and the evidence is the same in every direction:
+    - They live in files W2-L11 does not touch (crates/zoom-desktop/src/screen.rs
+      and media.rs are unmodified; git diff names neither).
+    - The synthetic screen tests cannot reach any W2-L11 code: at 1920x1080
+      fit_even(1920,1080,1920,1080) returns (1920,1080), so screen_worker never
+      calls scaled_to (the only pooled path), and SyntheticSource::frame_at
+      builds an unpooled YuvFrame::black. The pool is not on that path at all.
+    - Run exactly those three alone, --test-threads=1: 3 passed, rc=0.
+    - Run the whole suite --test-threads=1: 350 passed, rc=0 (above).
+  The same trio - F2's gap bound plus the two screen wall-clock deadlines - is
+  already recorded as a parallel-only Windows flake in
+  docs/perf/raw/w2-l6-system-audio-2026-12-06.txt and ledger row F2. The single
+  failing assertion in F2 here was gap = 88.8 ms (media.rs:5837, "the send loop
+  stalled for 88.8113ms") against the 60 ms bound, which is the F2 signature
+  (60.1-181.0 ms). No assertion was changed or widened. The
+  Linux gate runs the same suite after the commit.
+
+$ python3 scripts/claims-check.py
+    every named repository path and cited Rust item exists. rc=0
+
+$ powershell scripts/sensitive-scan.ps1
+    sensitive-scan: clean. rc=0
+
+NEW TESTS (the negative proof for each mechanism)
+
+media/lib (crates/zoom-client-media/src/frame.rs, pool.rs):
+  each_colour_matrix_puts_black_and_white_where_the_standard_does
+  the_709_and_601_matrices_disagree_on_a_coloured_pixel
+  a_full_range_matrix_does_not_stretch_or_clip_the_luma
+  nv12_and_i420_of_the_same_picture_agree
+  a_bgra_packed_frame_swaps_to_rgba
+  malformed_nv12_and_packed_frames_are_rejected
+  short_or_over_long_planes_are_invalid_for_every_format
+  odd_dimensions_are_refused_by_the_planar_constructors
+  a_pooled_frame_returns_its_planes_when_dropped
+  pooled_and_black_frames_compare_equal_when_the_pixels_match
+  a_released_buffer_is_reused_rather_than_reallocated
+  steady_state_cycles_stop_allocating_and_keep_live_constant
+  a_bucket_never_grows_past_the_cap
+  distinct_sizes_get_distinct_buckets
+  a_cloned_pooled_frame_keeps_the_pool_balanced
+  the_709_limited_matrix_uses_limited_range_chroma
+
+desktop (tile.rs, app.rs, gpu.rs):
+  the_shader_reads_its_coefficients_from_the_uniform
+  each_frame_shape_selects_the_matching_shader_path
+  a_packed_bgra_picture_draws_its_colour_not_a_swapped_one
+  msaa_is_off_unless_the_exact_value_four_asks_for_it
+  a_recorded_video_set_asks_for_no_redraw
+  an_advanced_tile_generation_asks_for_a_redraw
+  a_self_view_turning_off_asks_for_a_redraw
+  a_started_share_asks_for_a_redraw
+  an_advanced_camera_preview_asks_for_a_redraw_with_the_cells_unchanged
+  a_fullscreen_meeting_with_an_unchanged_picture_asks_for_no_frame_events
+  a_moving_picture_asks_for_a_frame_per_vsync_while_a_still_one_does_not
+  an_nv12_picture_draws_the_same_as_its_i420_twin
+
+HONESTY LIST
+
+- NV12 and packed RGBA/BGRA are the renderer's declared inputs, not live
+  producer paths: the camera and screen adapters still reduce to I420 before the
+  tile, so those two shader branches are proven by unit tests (a CPU mirror of
+  the shader and a real wgpu round-trip where the test can build a device), not
+  by a live capture on this host.
+- MSAA off is a configuration change, proven by unit test; no live visual A/B of
+  a Stage with and without MSAA was captured here.
+- Redraw pacing is proven by unit tests over should_redraw_video; the live
+  effect (a still fullscreen Stage no longer repaints at the monitor rate) is a
+  manual row, docs/desktop-manual-checklist.md row 32.
+- The pool's steady-state numbers are unit-test counters, not a device
+  measurement; no frame-time delta on a real camera is claimed.
+- The Linux gate (scripts/gate.ps1) has not been run against this tree yet; it
+  runs after the commit and its receipt is docs/perf/gate-latest.txt.

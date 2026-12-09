@@ -1,4 +1,4 @@
-//! The tile path: three I420 planes, three uploads, one shader.
+//! The tile path: planar planes uploaded as they are, one shader.
 //!
 //! This is ADR-0024's decision carried out. M1 measured the CPU conversion at
 //! 10.5–11.5 ms of a 16.7 ms frame — 88 % of the grid's cost — and 23 MB of
@@ -23,6 +23,14 @@
 //! once per primitive *type*, so it owns one slot per tile id and re-uploads
 //! into it; a slot is dropped when the screen that used it has been gone for
 //! [`KEEP_FRAMES`] frames.
+//!
+//! W2-L11 adds the other two shapes a producer can hand the renderer without a
+//! CPU conversion. `Nv12Frame` goes up as a luma plane plus one interleaved
+//! `Rg8Unorm` chroma plane, so an NV12-native camera skips the CPU de-interleave;
+//! a `PackedFrame` goes up as one RGBA texture. The Rec.601/709, limited/full
+//! matrix the shader applies is chosen per frame by [`ColorMatrix`] and uploaded
+//! as a uniform, so the coefficients live once, in the media crate. A slot is
+//! recreated when a picture's size or pixel format changes.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -31,12 +39,65 @@ use iced::Rectangle;
 use iced::mouse;
 use iced::wgpu;
 use iced::widget::shader::{self, Program, Viewport};
-use zoom_client_media::frame::YuvFrame;
+use zoom_client_media::frame::{ColorMatrix, Nv12Frame, PackedFrame, PackedOrder, YuvFrame};
 
 /// How long a tile's textures survive after the last frame that drew them.
 /// Long enough that a repaint storm does not churn textures, short enough that
 /// leaving a meeting returns the memory while the app is still running.
 const KEEP_FRAMES: u64 = 120;
+
+/// The picture a tile shows, in whichever shape its producer had it, held by
+/// `Arc` so the primitive is a pointer and the upload is the only copy.
+///
+/// The three variants are the shapes a producer can hand the renderer with no
+/// CPU format conversion: planar I420, semi-planar NV12, and an already-packed
+/// RGBA/BGRA picture.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VideoFrame {
+    /// Three sequential planes: Y, U, V.
+    I420(Arc<YuvFrame>),
+    /// Luma, then one interleaved UV pair per 2x2 block. No live producer
+    /// emits NV12 yet — the camera path still converts NV12 to I420 — so the
+    /// variant is the renderer's declared input, exercised by the tests, and
+    /// not yet constructed outside them.
+    #[allow(dead_code)]
+    Nv12(Arc<Nv12Frame>),
+    /// An already-packed RGBA/BGRA picture, likewise not produced live yet.
+    #[allow(dead_code)]
+    Packed(Arc<PackedFrame>),
+}
+
+impl VideoFrame {
+    /// The picture's width in pixels.
+    pub fn width(&self) -> u32 {
+        match self {
+            VideoFrame::I420(f) => f.width,
+            VideoFrame::Nv12(f) => f.width,
+            VideoFrame::Packed(f) => f.width,
+        }
+    }
+
+    /// The picture's height in pixels.
+    pub fn height(&self) -> u32 {
+        match self {
+            VideoFrame::I420(f) => f.height,
+            VideoFrame::Nv12(f) => f.height,
+            VideoFrame::Packed(f) => f.height,
+        }
+    }
+
+    /// Whether the picture's planes match its declared size. The renderer
+    /// refuses a malformed frame in [`TilePipeline::upload`] rather than handing
+    /// it to `write_texture`, which validates the extent against the data and
+    /// would panic mid-frame on a short or over-long plane.
+    pub fn is_valid(&self) -> bool {
+        match self {
+            VideoFrame::I420(f) => f.is_valid(),
+            VideoFrame::Nv12(f) => f.is_valid(),
+            VideoFrame::Packed(f) => f.is_valid(),
+        }
+    }
+}
 
 /// The fragment shader's arithmetic, in Rust: the CPU-side mirror the test
 /// compares the shader's constants and its output against. Test-only, because
@@ -44,49 +105,47 @@ const KEEP_FRAMES: u64 = 120;
 /// "the two agree" a claim a test can make.
 #[cfg(test)]
 mod reference {
-    /// Rec.601 limited-range, in the integers [`YuvFrame::to_rgba`] uses:
-    /// `R = (298·(Y−16) + 409·(V−128)) >> 8`, and so on. The fragment shader
-    /// spells the same numbers out — WGSL has no place to import a Rust `const`
-    /// from — and `the_shader_and_the_cpu_agree_on_the_coefficients` reads them
-    /// back out of the shader source so the two cannot drift quietly.
-    pub const Y: f32 = 298.0;
-    pub const RV: f32 = 409.0;
-    pub const GU: f32 = 100.0;
-    pub const GV: f32 = 208.0;
-    pub const BU: f32 = 516.0;
-    pub const SHIFT: f32 = 256.0;
+    use zoom_client_media::frame::ColorMatrix;
 
-    /// Every coefficient the shader must spell, in the order the test walks.
-    pub const ALL: [f32; 5] = [Y, RV, GU, GV, BU];
-
+    /// The fragment shader's arithmetic, in Rust: a float mirror of the shader's
+    /// `yuv_to_rgb`, driven by the same coefficients the renderer uploads as a
+    /// uniform (from [`ColorMatrix::coefficients`]). The matrix product lives in
+    /// the media crate and is tested there; this only proves the shader's family
+    /// of operations matches it, matrix by matrix.
+    ///
     /// Floats and no rounding bias, which is what the GPU does.
     /// [`YuvFrame::to_rgba`] rounds (`+128 >> 8`), so the two may differ by one
     /// least-significant bit — the test allows exactly that and no more.
-    pub fn shade(y: u8, u: u8, v: u8) -> [u8; 3] {
-        let yy = f32::from(y) - 16.0;
+    pub fn shade(y: u8, u: u8, v: u8, matrix: ColorMatrix) -> [u8; 3] {
+        let c = matrix.coefficients();
+        let yy = f32::from(y) - c.y_offset as f32;
         let uu = f32::from(u) - 128.0;
         let vv = f32::from(v) - 128.0;
+        let gain = c.y_gain as f32;
 
         let channel = |value: f32| value.clamp(0.0, 255.0) as u8;
 
         [
-            channel((Y * yy + RV * vv) / SHIFT),
-            channel((Y * yy - GU * uu - GV * vv) / SHIFT),
-            channel((Y * yy + BU * uu) / SHIFT),
+            channel((gain * yy + c.rv as f32 * vv) / 256.0),
+            channel((gain * yy - c.gu as f32 * uu - c.gv as f32 * vv) / 256.0),
+            channel((gain * yy + c.bu as f32 * uu) / 256.0),
         ]
     }
 }
 
-/// The fragment shader. Not a file: it is nine lines of arithmetic whose
-/// constants `the_shader_and_the_cpu_agree_on_the_coefficients` checks against
-/// the test-only `reference` mirror below.
+/// The fragment shader. The coefficients it applies arrive as a uniform, read
+/// from [`ColorMatrix::coefficients`]; the test-only `reference` mirror below is
+/// compared against its arithmetic.
 const SHADER_WGSL: &str = r#"
 struct Uniforms {
-    uv_scale: vec2<f32>,
-    uv_offset: vec2<f32>,
-    linearize: f32,
-    letterbox: f32,
-    _pad: vec2<f32>,
+    // uv_scale.x, uv_scale.y, uv_offset.x, uv_offset.y
+    uv: vec4<f32>,
+    // linearize, letterbox, format (0 I420, 1 NV12, 2 packed RGBA, 3 packed BGRA), spare
+    flags: vec4<f32>,
+    // y_gain, y_offset, rv, gu
+    luma: vec4<f32>,
+    // gv, bu, spare, spare
+    chroma: vec4<f32>,
 };
 
 @group(0) @binding(0) var y_plane: texture_2d<f32>;
@@ -125,41 +184,67 @@ fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
     return select(low, high, c > vec3<f32>(0.04045));
 }
 
+// The matrix product, for a luma byte and two chroma bytes in 0..255. The
+// coefficients arrive as a uniform, chosen from the frame's colour matrix on
+// the CPU side, so BT.601 and BT.709, limited and full range, share this one
+// instruction.
+fn yuv_to_rgb(y: f32, u: f32, v: f32) -> vec3<f32> {
+    let l = uniforms.luma;
+    let yy = y * 255.0 - l.y;
+    let uu = u * 255.0 - 128.0;
+    let vv = v * 255.0 - 128.0;
+    return clamp(
+        vec3<f32>(
+            (l.x * yy + l.z * vv),
+            (l.x * yy - l.w * uu - uniforms.chroma.x * vv),
+            (l.x * yy + uniforms.chroma.y * uu),
+        ) / 256.0 / 255.0,
+        vec3<f32>(0.0),
+        vec3<f32>(1.0),
+    );
+}
+
 @fragment
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     // The fit's transform about the cell's centre, plus the 1:1 pan offset.
-    let uv_raw = (in.uv - vec2<f32>(0.5)) * uniforms.uv_scale
+    let uv_raw = (in.uv - vec2<f32>(0.5)) * uniforms.uv.xy
         + vec2<f32>(0.5)
-        + uniforms.uv_offset;
+        + uniforms.uv.zw;
     // A letterboxed fit samples outside the picture on the bars; those fragments
     // are painted black rather than smeared from the edge.
     let outside = uv_raw.x < 0.0 || uv_raw.x > 1.0 || uv_raw.y < 0.0 || uv_raw.y > 1.0;
     let uv = clamp(uv_raw, vec2<f32>(0.0), vec2<f32>(1.0));
 
-    let y = textureSample(y_plane, plane_sampler, uv).r;
-    let u = textureSample(u_plane, plane_sampler, uv).r;
-    let v = textureSample(v_plane, plane_sampler, uv).r;
+    let format = uniforms.flags.z;
+    var shaded: vec3<f32>;
+    if format < 0.5 {
+        // I420: three sequential planes.
+        let y = textureSample(y_plane, plane_sampler, uv).r;
+        let u = textureSample(u_plane, plane_sampler, uv).r;
+        let v = textureSample(v_plane, plane_sampler, uv).r;
+        shaded = yuv_to_rgb(y, u, v);
+    } else if format < 1.5 {
+        // NV12: luma, then one interleaved UV pair per 2x2 block.
+        let y = textureSample(y_plane, plane_sampler, uv).r;
+        let c = textureSample(u_plane, plane_sampler, uv).rg;
+        shaded = yuv_to_rgb(y, c.r, c.g);
+    } else if format < 2.5 {
+        // Packed RGBA: already colour.
+        shaded = textureSample(y_plane, plane_sampler, uv).rgb;
+    } else {
+        // Packed BGRA: swap red and blue.
+        shaded = textureSample(y_plane, plane_sampler, uv).bgr;
+    }
 
-    let yy = y * 255.0 - 16.0;
-    let uu = u * 255.0 - 128.0;
-    let vv = v * 255.0 - 128.0;
-
-    let rgb = clamp(
-        vec3<f32>(
-            (298.0 * yy + 409.0 * vv) / 256.0,
-            (298.0 * yy - 100.0 * uu - 208.0 * vv) / 256.0,
-            (298.0 * yy + 516.0 * uu) / 256.0,
-        ) / 255.0,
-        vec3<f32>(0.0),
-        vec3<f32>(1.0),
-    );
-    let barred = outside && uniforms.letterbox > 0.5;
-    let shaded = select(rgb, vec3<f32>(0.0), barred);
+    let barred = outside && uniforms.flags.y > 0.5;
+    shaded = select(shaded, vec3<f32>(0.0), barred);
 
     // An sRGB target applies its transfer function when the shader writes, so
     // the shader owes it light-linear values; a plain target takes the bytes as
-    // they are. `linearize` is decided once, from the target format.
-    let out = mix(shaded, srgb_to_linear(shaded), uniforms.linearize);
+    // they are. `linearize` is decided once, from the target format, and is the
+    // same step for a YUV picture (gamma-encoded by the matrix) and a packed one
+    // (gamma-encoded already).
+    let out = mix(shaded, srgb_to_linear(shaded), uniforms.flags.x);
     return vec4<f32>(out, 1.0);
 }
 "#;
@@ -200,7 +285,11 @@ impl Fit {
 pub struct Tile {
     id: u64,
     generation: u64,
-    frame: Arc<YuvFrame>,
+    frame: VideoFrame,
+    /// The colour matrix the shader converts this picture with. Decoders emit
+    /// Rec.601 limited range, which is the default; a caller that knows its
+    /// source is BT.709 or full range sets it with [`Tile::with_matrix`].
+    matrix: ColorMatrix,
     /// How the picture is fitted into its cell. A grid tile is [`Fit::Cover`];
     /// the Stage sets the room's chosen mode.
     fit: Fit,
@@ -214,15 +303,35 @@ pub struct Tile {
 }
 
 impl Tile {
+    /// A tile showing a planar I420 picture — the shape every current producer
+    /// hands the renderer.
     pub fn new(id: u64, generation: u64, frame: Arc<YuvFrame>) -> Self {
+        Self::from_video(id, generation, VideoFrame::I420(frame))
+    }
+
+    /// A tile showing a picture in any of the three shapes a producer can hand
+    /// the renderer without a CPU format conversion: I420, NV12, or packed.
+    pub fn from_video(id: u64, generation: u64, frame: VideoFrame) -> Self {
         Self {
             id,
             generation,
             frame,
+            matrix: ColorMatrix::default(),
             fit: Fit::Cover,
             pan: [0.0, 0.0],
             mirror: false,
         }
+    }
+
+    /// Set the colour matrix the shader converts this picture with. The default
+    /// is Rec.601 limited range, what a decoder produces; this exists so a known
+    /// BT.709 or full-range source is not shown through the wrong matrix. No
+    /// live producer carries a non-default matrix yet, so only the tests read
+    /// it.
+    #[allow(dead_code)]
+    pub fn with_matrix(mut self, matrix: ColorMatrix) -> Self {
+        self.matrix = matrix;
+        self
     }
 
     /// Set how the picture is fitted, and — for [`Fit::Native1to1`] — the pan
@@ -260,13 +369,13 @@ impl Tile {
     /// The source picture's pixel size, which is what a 1:1 fit counts device
     /// pixels against and what decides whether the pan controls can move it.
     pub fn source(&self) -> (u32, u32) {
-        (self.frame.width, self.frame.height)
+        (self.frame.width(), self.frame.height())
     }
 
     /// The frame this tile is showing. A test accessor: the renderer reads the
     /// field directly, so this exists for the tests that assert on pixels.
     #[cfg(test)]
-    pub fn frame(&self) -> &YuvFrame {
+    pub fn frame(&self) -> &VideoFrame {
         &self.frame
     }
 
@@ -292,6 +401,7 @@ impl<Message> Program<Message> for Tile {
             id: self.id(),
             generation: self.generation(),
             frame: self.frame.clone(),
+            matrix: self.matrix,
             fit: self.fit,
             pan: self.pan,
             mirror: self.mirror,
@@ -305,7 +415,8 @@ impl<Message> Program<Message> for Tile {
 pub struct TilePrimitive {
     id: u64,
     generation: u64,
-    frame: Arc<YuvFrame>,
+    frame: VideoFrame,
+    matrix: ColorMatrix,
     fit: Fit,
     pan: [f32; 2],
     mirror: bool,
@@ -328,8 +439,8 @@ impl shader::Primitive for TilePrimitive {
         let mut transform = fit_transform(
             self.fit,
             self.pan,
-            self.frame.width,
-            self.frame.height,
+            self.frame.width(),
+            self.frame.height(),
             bounds.width,
             bounds.height,
             viewport.scale_factor(),
@@ -337,14 +448,7 @@ impl shader::Primitive for TilePrimitive {
         if self.mirror {
             transform = transform.mirrored();
         }
-        pipeline.upload(
-            device,
-            queue,
-            self.id,
-            self.generation,
-            &self.frame,
-            transform,
-        );
+        pipeline.upload(device, queue, self, transform);
     }
 
     fn draw(&self, pipeline: &Self::Pipeline, render_pass: &mut wgpu::RenderPass<'_>) -> bool {
@@ -715,44 +819,101 @@ impl shader::Pipeline for TilePipeline {
 }
 
 impl TilePipeline {
-    /// Put this frame's planes on the GPU, creating the slot on first sight and
-    /// whenever the picture's size changes. The upload is skipped when the
-    /// generation has not moved: a repaint of an unchanged frame must not cost
-    /// 8.6 MB of bus traffic.
+    /// Put this picture's planes on the GPU, creating the slot on first sight
+    /// and whenever the picture's size or pixel format changes. The upload is
+    /// skipped when the generation has not moved: a repaint of an unchanged
+    /// frame must not cost 8.6 MB of bus traffic.
     fn upload(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        id: u64,
-        generation: u64,
-        frame: &YuvFrame,
+        primitive: &TilePrimitive,
         transform: FitTransform,
     ) {
-        let size = (frame.width, frame.height);
-        let stale = self.slots.get(&id).is_none_or(|slot| slot.size != size);
+        // A malformed frame is refused rather than uploaded: `write_texture`
+        // validates the extent against the data, so a short or over-long plane
+        // would panic mid-frame. Dropping the slot draws nothing for it (see
+        // `TilePrimitive::draw`), which beats tearing the frame down.
+        if !primitive.frame.is_valid() {
+            self.slots.remove(&primitive.id);
+            return;
+        }
+        let size = (primitive.frame.width(), primitive.frame.height());
+        let format = PlaneFormat::of(&primitive.frame);
+        // A change of size or of plane layout needs fresh textures; a change of
+        // generation alone is an upload into the ones already there.
+        let stale = self
+            .slots
+            .get(&primitive.id)
+            .is_none_or(|slot| slot.size != size || slot.format != format);
 
         if stale {
-            let slot = Slot::new(device, &self.layout, &self.sampler, size);
-            self.slots.insert(id, slot);
+            let slot = Slot::new(device, &self.layout, &self.sampler, size, format);
+            self.slots.insert(primitive.id, slot);
         }
 
-        let Some(slot) = self.slots.get_mut(&id) else {
+        let Some(slot) = self.slots.get_mut(&primitive.id) else {
             return;
         };
 
         slot.used_at = self.clock;
-        if slot.generation != Some(generation) {
-            slot.upload(queue, frame);
-            slot.generation = Some(generation);
+        if slot.generation != Some(primitive.generation) {
+            slot.upload(queue, &primitive.frame);
+            slot.generation = Some(primitive.generation);
         }
-        slot.write_uniform(queue, transform, self.linearize);
+        slot.write_uniform(queue, transform, self.linearize, primitive.matrix, format);
+    }
+}
+
+/// The plane layout a slot's textures hold, and the tag the fragment shader
+/// reads from `flags.z` to pick the matching branch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PlaneFormat {
+    /// Three `R8Unorm` planes: Y, U, V.
+    I420,
+    /// One `R8Unorm` luma plane and one interleaved `Rg8Unorm` chroma plane.
+    Nv12,
+    /// One `Rgba8Unorm` plane, already colour (red, green, blue, alpha).
+    PackedRgba,
+    /// One `Rgba8Unorm` plane holding blue, green, red, alpha.
+    PackedBgra,
+}
+
+impl PlaneFormat {
+    /// The plane layout a picture needs.
+    fn of(frame: &VideoFrame) -> Self {
+        match frame {
+            VideoFrame::I420(_) => PlaneFormat::I420,
+            VideoFrame::Nv12(_) => PlaneFormat::Nv12,
+            VideoFrame::Packed(f) => match f.order {
+                PackedOrder::Rgba => PlaneFormat::PackedRgba,
+                PackedOrder::Bgra => PlaneFormat::PackedBgra,
+            },
+        }
+    }
+
+    /// The tag the fragment shader compares against in `fs_main`.
+    fn tag(self) -> f32 {
+        match self {
+            PlaneFormat::I420 => 0.0,
+            PlaneFormat::Nv12 => 1.0,
+            PlaneFormat::PackedRgba => 2.0,
+            PlaneFormat::PackedBgra => 3.0,
+        }
     }
 }
 
 /// One tile's textures and the bind group that names them.
 struct Slot {
     size: (u32, u32),
-    textures: [wgpu::Texture; 3],
+    /// The layout the three `planes` were created for. A picture that changes
+    /// shape at the same size (an I420 slot that starts receiving NV12) needs
+    /// fresh textures, not a re-upload into the old ones.
+    format: PlaneFormat,
+    /// The three sampled planes. Unused planes are one-pixel stand-ins: the
+    /// bind group always names three, and only the shader's branch reads the
+    /// real ones.
+    planes: [wgpu::Texture; 3],
     uniform: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
     /// The frame generation currently in the textures; `None` until the first
@@ -767,19 +928,56 @@ impl Slot {
         layout: &wgpu::BindGroupLayout,
         sampler: &wgpu::Sampler,
         (width, height): (u32, u32),
+        format: PlaneFormat,
     ) -> Self {
-        let textures = [
-            plane(device, "y", width, height),
-            plane(device, "u", width / 2, height / 2),
-            plane(device, "v", width / 2, height / 2),
-        ];
-        let views = textures
+        let planes = match format {
+            PlaneFormat::I420 => [
+                plane(device, "y", width, height, wgpu::TextureFormat::R8Unorm),
+                plane(
+                    device,
+                    "u",
+                    width / 2,
+                    height / 2,
+                    wgpu::TextureFormat::R8Unorm,
+                ),
+                plane(
+                    device,
+                    "v",
+                    width / 2,
+                    height / 2,
+                    wgpu::TextureFormat::R8Unorm,
+                ),
+            ],
+            PlaneFormat::Nv12 => [
+                plane(device, "y", width, height, wgpu::TextureFormat::R8Unorm),
+                plane(
+                    device,
+                    "uv",
+                    width / 2,
+                    height / 2,
+                    wgpu::TextureFormat::Rg8Unorm,
+                ),
+                dummy(device),
+            ],
+            PlaneFormat::PackedRgba | PlaneFormat::PackedBgra => [
+                plane(
+                    device,
+                    "rgba",
+                    width,
+                    height,
+                    wgpu::TextureFormat::Rgba8Unorm,
+                ),
+                dummy(device),
+                dummy(device),
+            ],
+        };
+        let views = planes
             .each_ref()
             .map(|t| t.create_view(&Default::default()));
 
         let uniform = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("tile-uniform"),
-            size: 32,
+            size: 64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -813,7 +1011,8 @@ impl Slot {
 
         Self {
             size: (width, height),
-            textures,
+            format,
+            planes,
             uniform,
             bind_group,
             generation: None,
@@ -821,15 +1020,17 @@ impl Slot {
         }
     }
 
-    fn upload(&self, queue: &wgpu::Queue, frame: &YuvFrame) {
+    fn upload(&self, queue: &wgpu::Queue, frame: &VideoFrame) {
         let (width, height) = self.size;
-        let planes = [
-            (&frame.y, width, height),
-            (&frame.u, width / 2, height / 2),
-            (&frame.v, width / 2, height / 2),
-        ];
-
-        for (texture, (data, plane_width, plane_height)) in self.textures.iter().zip(planes) {
+        // Each plane is row-tight: `write_texture` has no 256-byte alignment
+        // rule (that is for buffer copies), so a plane goes up with no padding
+        // pass. `bytes_per_row` is the plane's own stride, which for Rg8 chroma
+        // is the full luma width (the pair per 2x2 block).
+        let write = |texture: &wgpu::Texture,
+                     data: &[u8],
+                     plane_width: u32,
+                     plane_height: u32,
+                     bytes_per_row: u32| {
             queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
                     texture,
@@ -840,10 +1041,7 @@ impl Slot {
                 data,
                 wgpu::TexelCopyBufferLayout {
                     offset: 0,
-                    // An R8Unorm plane is already row-tight: `write_texture`
-                    // has no 256-byte alignment rule (that is for buffer
-                    // copies), so the frame goes up with no padding pass.
-                    bytes_per_row: Some(plane_width),
+                    bytes_per_row: Some(bytes_per_row),
                     rows_per_image: Some(plane_height),
                 },
                 wgpu::Extent3d {
@@ -852,23 +1050,67 @@ impl Slot {
                     depth_or_array_layers: 1,
                 },
             );
+        };
+
+        match frame {
+            VideoFrame::I420(f) => {
+                write(&self.planes[0], &f.y, width, height, width);
+                write(&self.planes[1], &f.u, width / 2, height / 2, width / 2);
+                write(&self.planes[2], &f.v, width / 2, height / 2, width / 2);
+            }
+            VideoFrame::Nv12(f) => {
+                write(&self.planes[0], &f.y, width, height, width);
+                // One interleaved `U, V` pair per 2x2 block: `width` bytes a
+                // row of `width / 2` Rg8 texels.
+                write(&self.planes[1], &f.uv, width / 2, height / 2, width);
+            }
+            VideoFrame::Packed(f) => {
+                write(&self.planes[0], &f.pixels, width, height, width * 4);
+            }
         }
     }
 
-    fn write_uniform(&self, queue: &wgpu::Queue, transform: FitTransform, linearize: f32) {
-        let mut bytes = [0u8; 32];
+    fn write_uniform(
+        &self,
+        queue: &wgpu::Queue,
+        transform: FitTransform,
+        linearize: f32,
+        matrix: ColorMatrix,
+        format: PlaneFormat,
+    ) {
+        let c = matrix.coefficients();
+        // The shader's `Uniforms` is four vec4s, in this order: uv, flags,
+        // luma, chroma.
+        let mut bytes = [0u8; 64];
         bytes[0..4].copy_from_slice(&transform.uv_scale[0].to_le_bytes());
         bytes[4..8].copy_from_slice(&transform.uv_scale[1].to_le_bytes());
         bytes[8..12].copy_from_slice(&transform.uv_offset[0].to_le_bytes());
         bytes[12..16].copy_from_slice(&transform.uv_offset[1].to_le_bytes());
+
         bytes[16..20].copy_from_slice(&linearize.to_le_bytes());
         let letterbox = if transform.letterbox { 1.0f32 } else { 0.0 };
         bytes[20..24].copy_from_slice(&letterbox.to_le_bytes());
+        bytes[24..28].copy_from_slice(&format.tag().to_le_bytes());
+
+        bytes[32..36].copy_from_slice(&(c.y_gain as f32).to_le_bytes());
+        bytes[36..40].copy_from_slice(&(c.y_offset as f32).to_le_bytes());
+        bytes[40..44].copy_from_slice(&(c.rv as f32).to_le_bytes());
+        bytes[44..48].copy_from_slice(&(c.gu as f32).to_le_bytes());
+
+        bytes[48..52].copy_from_slice(&(c.gv as f32).to_le_bytes());
+        bytes[52..56].copy_from_slice(&(c.bu as f32).to_le_bytes());
+
         queue.write_buffer(&self.uniform, 0, &bytes);
     }
 }
 
-fn plane(device: &wgpu::Device, name: &str, width: u32, height: u32) -> wgpu::Texture {
+fn plane(
+    device: &wgpu::Device,
+    name: &str,
+    width: u32,
+    height: u32,
+    format: wgpu::TextureFormat,
+) -> wgpu::Texture {
     device.create_texture(&wgpu::TextureDescriptor {
         label: Some(name),
         size: wgpu::Extent3d {
@@ -879,17 +1121,24 @@ fn plane(device: &wgpu::Device, name: &str, width: u32, height: u32) -> wgpu::Te
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        // Not `R8UnormSrgb`: a luma sample is not a colour, and letting the
-        // hardware decode it would put the matrix in the wrong domain.
-        format: wgpu::TextureFormat::R8Unorm,
+        // A luma plane is `R8Unorm`, not `R8UnormSrgb`: a luma sample is not a
+        // colour, and letting the hardware decode it would put the matrix in
+        // the wrong domain. Chroma and packed planes carry their own formats.
+        format,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
     })
 }
 
+/// A one-pixel plane for the textures a format does not use, so every bind
+/// group still names three.
+fn dummy(device: &wgpu::Device) -> wgpu::Texture {
+    plane(device, "tile-dummy", 1, 1, wgpu::TextureFormat::R8Unorm)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::reference::{self, shade};
+    use super::reference::shade;
     use super::*;
 
     fn cell(width: f32, height: f32) -> Rectangle {
@@ -1131,17 +1380,25 @@ mod tests {
     }
 
     #[test]
-    fn the_shader_and_the_cpu_agree_on_the_coefficients() {
-        // The shader spells its constants out because WGSL cannot read a Rust
-        // `const`. This is the seam: change one and the other is still here.
-        for value in reference::ALL {
-            let spelled = format!("{value:.1}");
+    fn the_shader_reads_its_coefficients_from_the_uniform() {
+        // The coefficients live once, in `ColorMatrix::coefficients`, and reach
+        // the GPU as a uniform. A shader that spelled one out would be free to
+        // drift from the CPU reference and the media crate's tests.
+        assert!(
+            SHADER_WGSL.contains("uniforms.luma"),
+            "the shader stopped reading the luma matrix"
+        );
+        assert!(
+            SHADER_WGSL.contains("uniforms.chroma"),
+            "the shader stopped reading the chroma matrix"
+        );
+        // The 601 constants are exactly what must not be baked in.
+        for baked in ["298.0", "409.0", "516.0"] {
             assert!(
-                SHADER_WGSL.contains(&spelled),
-                "the shader does not use {spelled}"
+                !SHADER_WGSL.contains(baked),
+                "the shader spells the 601 coefficient {baked}"
             );
         }
-        assert!(SHADER_WGSL.contains("256.0"), "the shader's shift moved");
     }
 
     #[test]
@@ -1170,7 +1427,12 @@ mod tests {
                 // the shader's bilinear upscale is a deliberate difference and
                 // not part of this comparison.
                 let c = (row / 2) * (stride / 2) + col / 2;
-                let got = shade(frame.y[i], frame.u[c], frame.v[c]);
+                let got = shade(
+                    frame.y[i],
+                    frame.u[c],
+                    frame.v[c],
+                    ColorMatrix::Bt601Limited,
+                );
                 let want = &cpu[i * 4..i * 4 + 3];
 
                 for channel in 0..3 {
@@ -1192,8 +1454,8 @@ mod tests {
 
     #[test]
     fn black_and_white_land_where_the_standard_puts_them() {
-        assert_eq!(shade(16, 128, 128), [0, 0, 0]);
-        let white = shade(235, 128, 128);
+        assert_eq!(shade(16, 128, 128, ColorMatrix::Bt601Limited), [0, 0, 0]);
+        let white = shade(235, 128, 128, ColorMatrix::Bt601Limited);
         assert!(white.iter().all(|c| *c >= 254), "{white:?}");
     }
 
@@ -1203,11 +1465,14 @@ mod tests {
         let tile = Tile::new(7, 3, frame.clone());
         assert_eq!(tile.id(), 7);
         assert_eq!(tile.generation(), 3);
-        assert_eq!(tile.frame().width, 4);
+        assert_eq!(tile.frame().width(), 4);
         // The primitive points at the same bytes: uploading is the only copy.
         let drawn =
             <Tile as Program<()>>::draw(&tile, &(), mouse::Cursor::Unavailable, cell(4.0, 2.0));
-        assert!(Arc::ptr_eq(&drawn.frame, &frame));
+        match &drawn.frame {
+            VideoFrame::I420(held) => assert!(Arc::ptr_eq(held, &frame)),
+            other => panic!("a Tile::new picture is not I420: {other:?}"),
+        }
     }
 
     #[test]
@@ -1250,10 +1515,10 @@ mod tests {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         format: wgpu::TextureFormat,
-        frame: &YuvFrame,
+        frame: &VideoFrame,
     ) -> Vec<u8> {
-        let (width, height) = (frame.width, frame.height);
-        let tile = Tile::new(1, 1, Arc::new(frame.clone()));
+        let (width, height) = (frame.width(), frame.height());
+        let tile = Tile::from_video(1, 1, frame.clone());
         let primitive = <Tile as Program<()>>::draw(
             &tile,
             &(),
@@ -1387,7 +1652,12 @@ mod tests {
             wgpu::TextureFormat::Rgba8Unorm,
             wgpu::TextureFormat::Rgba8UnormSrgb,
         ] {
-            let pixels = render(&device, &queue, format, &warm);
+            let pixels = render(
+                &device,
+                &queue,
+                format,
+                &VideoFrame::I420(Arc::new(warm.clone())),
+            );
             assert_eq!(pixels.len(), cpu.len(), "{format:?}");
             for (i, (got, want)) in pixels
                 .as_chunks::<4>()
@@ -1425,7 +1695,12 @@ mod tests {
             *y = if row < height as usize / 2 { 235 } else { 16 };
         }
 
-        let pixels = render(&device, &queue, wgpu::TextureFormat::Rgba8UnormSrgb, &frame);
+        let pixels = render(
+            &device,
+            &queue,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            &VideoFrame::I420(Arc::new(frame)),
+        );
         let at = |col: u32, row: u32| {
             let i = ((row * width + col) * 4) as usize;
             [pixels[i], pixels[i + 1], pixels[i + 2]]
@@ -1439,5 +1714,99 @@ mod tests {
             bottom.iter().all(|c| *c <= 5),
             "bottom is not black: {bottom:?}"
         );
+    }
+
+    #[test]
+    fn each_frame_shape_selects_the_matching_shader_path() {
+        let i420 = Arc::new(YuvFrame::black(4, 2));
+        assert_eq!(PlaneFormat::of(&VideoFrame::I420(i420)), PlaneFormat::I420);
+        let nv12 = Arc::new(Nv12Frame::black(4, 2));
+        assert_eq!(PlaneFormat::of(&VideoFrame::Nv12(nv12)), PlaneFormat::Nv12);
+        let rgba = Arc::new(PackedFrame::black(4, 2, PackedOrder::Rgba));
+        assert_eq!(
+            PlaneFormat::of(&VideoFrame::Packed(rgba)),
+            PlaneFormat::PackedRgba
+        );
+        let bgra = Arc::new(PackedFrame::black(4, 2, PackedOrder::Bgra));
+        assert_eq!(
+            PlaneFormat::of(&VideoFrame::Packed(bgra)),
+            PlaneFormat::PackedBgra
+        );
+        // The tags are the four distinct values `fs_main` branches on, in the
+        // order its `if`/`else` chain expects.
+        assert_eq!(PlaneFormat::I420.tag(), 0.0);
+        assert_eq!(PlaneFormat::Nv12.tag(), 1.0);
+        assert_eq!(PlaneFormat::PackedRgba.tag(), 2.0);
+        assert_eq!(PlaneFormat::PackedBgra.tag(), 3.0);
+    }
+
+    #[test]
+    fn an_nv12_picture_draws_the_same_as_its_i420_twin() {
+        let Some((device, queue)) = gpu() else {
+            eprintln!("no wgpu adapter: the NV12 path is unchecked on this machine");
+            return;
+        };
+        // The same flat picture in both planar shapes: identical luma, and the
+        // chroma as two planes (I420) and as interleaved pairs (NV12). Flat
+        // chroma makes bilinear and nearest sampling agree, so any gap is the
+        // upload path, not the sampler.
+        let (width, height) = (32u32, 16u32);
+        let mut i420 = YuvFrame::black(width, height);
+        i420.y.fill(100);
+        i420.u.fill(90);
+        i420.v.fill(200);
+        let mut nv12 = Nv12Frame::black(width, height);
+        nv12.y.fill(100);
+        for pair in nv12.uv.as_chunks_mut::<2>().0 {
+            pair[0] = 90;
+            pair[1] = 200;
+        }
+
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let from_i420 = render(&device, &queue, format, &VideoFrame::I420(Arc::new(i420)));
+        let from_nv12 = render(&device, &queue, format, &VideoFrame::Nv12(Arc::new(nv12)));
+        assert_eq!(from_i420.len(), from_nv12.len());
+        for (i, (a, b)) in from_i420
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(from_nv12.as_chunks::<4>().0)
+            .enumerate()
+        {
+            for channel in 0..3 {
+                let delta = i32::from(a[channel]) - i32::from(b[channel]);
+                assert!(
+                    delta.abs() <= 1,
+                    "pixel {i} channel {channel}: I420 {a:?} vs NV12 {b:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_packed_bgra_picture_draws_its_colour_not_a_swapped_one() {
+        let Some((device, queue)) = gpu() else {
+            eprintln!("no wgpu adapter: the packed path is unchecked on this machine");
+            return;
+        };
+        // A flat pure red in BGRA byte order: `B=0, G=0, R=255, A=255`. The
+        // shader's `.bgr` swap is what turns it back into red rather than blue.
+        let (width, height) = (8u32, 4u32);
+        let mut bgra = PackedFrame::black(width, height, PackedOrder::Bgra);
+        for px in bgra.pixels.as_chunks_mut::<4>().0 {
+            px.copy_from_slice(&[0, 0, 255, 255]);
+        }
+        let pixels = render(
+            &device,
+            &queue,
+            wgpu::TextureFormat::Rgba8Unorm,
+            &VideoFrame::Packed(Arc::new(bgra)),
+        );
+        for (i, px) in pixels.as_chunks::<4>().0.iter().enumerate() {
+            assert!(
+                px[0] >= 250 && px[1] <= 5 && px[2] <= 5,
+                "packed BGRA red drew {px:?} at pixel {i}"
+            );
+        }
     }
 }

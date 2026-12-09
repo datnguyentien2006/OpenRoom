@@ -1316,3 +1316,57 @@ preserved for `scripts/binary-sha.sh`). Four freedesktop assets join
 live install, the application-menu/icon/`StartupWMClass` integration and any
 AppImage remain unrun. `docs/desktop-manual-checklist.md` row 31 is where they
 are checked.
+
+## GPU frame shapes, a frame-buffer pool, MSAA off and redraw pacing - W2-L11 (2026-12-09)
+
+The renderer now takes a picture in whichever of the three shapes a producer holds
+it, without a CPU format conversion first. `Nv12Frame` uploads as one `R8Unorm`
+luma plane and one interleaved `Rg8Unorm` chroma plane (`Rg8` chroma at the luma
+width), so an NV12-native camera can skip the de-interleave; `PackedFrame`
+uploads as one `Rgba8Unorm` texture and BGRA is drawn with the shader's channel
+swap. The Rec.601/709, limited/full matrix moved out of the WGSL literals into a
+per-frame uniform fed by `ColorMatrix::coefficients` in the media crate, so the
+integer coefficients live once and are tested once. A tile's slot is recreated
+when its size *or* its pixel format changes, not only on size. NV12 and packed
+are the renderer's declared inputs - no live producer emits either to the tile
+yet - so those two branches are proven by tests, not by a live capture.
+
+A new bounded, thread-safe frame-buffer pool (`crates/zoom-client-media/src/pool.rs`)
+recycles the three plane `Vec`s: a frame built with `YuvFrame::pooled` hands its
+planes back on drop and the next same-size frame takes them instead of asking the
+heap. Each size bucket keeps at most 8 free buffers (`ZR_FRAME_POOL_CAP`
+overrides), so a slow consumer cannot grow the pool without bound; a release into
+a full bucket frees the buffer. It is wired into the camera, decoder, screen and
+scale conversions, and a pooled frame compares equal to an unpooled one with the
+same bytes.
+
+MSAA is off by default: the window asks iced for no antialiasing unless `ZR_MSAA`
+is exactly `4` (the only mode iced 0.14 has), so a stray `2`/`8`/`x4` reads as
+off rather than being rounded up. The per-vsync `frames()` subscription is now
+demand-driven: it is wanted only while the visible video is moving (`VideoFrameSet`
+of the gallery cells, the Stage slot and the two local preview slots) or the probe
+asks for it. The old fullscreen term fed the subscription its own next message
+and built the self-sustaining 144 Hz loop of FIX-L3; it is gone. The grid `Ticker`
+still presents during a live meeting.
+
+**Evidence (native Windows MSVC, 1.100.0).** `cargo check --workspace
+--all-targets --target x86_64-pc-windows-msvc` rc=0; `cargo fmt --all -- --check`
+rc=0; `cargo clippy -p zoom-client-media -p zoom-desktop --all-targets --target
+x86_64-pc-windows-msvc -- -D warnings` rc=0; `cargo clippy -p zoom-client-media
+--features screen-wgc --all-targets --target x86_64-pc-windows-msvc -- -D
+warnings` rc=0 (the feature-less run cannot see `examples/screen_probe.rs`) and
+`--features camera-mf --all-targets` rc=0; `cargo test -p zoom-client-media
+--lib --target x86_64-pc-windows-msvc` 381 passed / 0 failed; `cargo test -p zoom-desktop
+--target x86_64-pc-windows-msvc -- --test-threads=1` 350 passed / 0 failed. The
+default-thread desktop run ends 347 passed / 3 failed on the recorded Windows-only
+parallel flake (ledger row F2 plus the two screen wall-clock deadlines): all three
+pass alone and the whole suite passes single-threaded, and none is in a file this
+pass touches - the full analysis is in the receipt. `claims-check` rc=0 and
+`sensitive-scan` clean. Receipt: [`perf/raw/wave2-l11-gpu-frame-2026-12-09.txt`](perf/raw/wave2-l11-gpu-frame-2026-12-09.txt).
+
+**UNVERIFIED.** No live producer emits NV12 or packed RGBA/BGRA to the tile, so
+those shader branches are exercised only by the tests (a CPU mirror and, where a
+device can be built, a real wgpu round-trip). MSAA-off was not A/B'd on a live
+Stage, and the redraw-pacing effect (a still fullscreen Stage stops repainting at
+the monitor rate) is manual row 32 of `docs/desktop-manual-checklist.md`. The
+Linux `scripts/gate.ps1` run for this tree happens after the commit.

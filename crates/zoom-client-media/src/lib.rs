@@ -237,6 +237,7 @@ pub mod pacing;
 pub mod pipeline;
 pub mod playback;
 pub mod policy;
+pub mod pool;
 pub mod publish;
 pub mod record;
 pub mod report;

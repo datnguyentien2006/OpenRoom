@@ -451,6 +451,15 @@ install check on a native Ubuntu/Debian desktop; the optional runtime packages
 are `libpipewire-0.3-0` and `xdg-desktop-portal`, both `Recommends`, both
 reached through `dlopen`.
 
+**GPU frame path (W2-L11).** The tile now uploads NV12 (luma + interleaved
+`Rg8` chroma) and packed RGBA/BGRA as well as I420, applies a per-frame
+Rec.601/709 matrix, recycles plane buffers through a bounded pool, ships with
+MSAA off unless `ZR_MSAA=4`, and asks for the per-vsync frame clock only while
+the picture moves. The two new shader shapes have no live producer yet (the
+camera and screen adapters still reduce to I420), so rows 32-33 are where a live
+Stage checks the redraw pacing and the MSAA default; the frame-shape branches
+themselves are covered by the unit tests and not by a live capture here.
+
 | # | Do | Expect | Status |
 |---|---|---|---|
 | 21 | Windows, two monitors attached: share one from the dock's picker, then stop and share the other | the far end sees the chosen monitor at a readable resolution, the local Stage shows the same capture, stop restores the camera tile, and the second share opens the monitor just chosen | UNVERIFIED |
@@ -464,6 +473,8 @@ reached through `dlopen`.
 | 29 | Toggle "share system audio" off mid-share, then on again | the music fades out and back in without a click, and the dock shows no error line | UNVERIFIED |
 | 30 | Linux/PipeWire build (`audio-pipewire`): share a monitor while a player plays audio, with "share system audio" ticked, then toggle it off and back on | the far end hears the machine's playback mixed with the presenter's voice, and the toggle produces no click; the far end is *allowed* to hear this client's own playback echoed (the sink mix has no per-process exclusion), which the docs state rather than prevent | UNVERIFIED |
 | 31 | Linux, native Ubuntu or Debian: `sudo apt install ./zoom-desktop_0.1.0_amd64.deb`, launch from the application menu and run `zoom-desktop --version`; then `sudo apt remove zoom-desktop` | the app appears in the menu with its icon (grouped under a single launcher by `StartupWMClass`), launches, and `--version` matches the package's commit and feature set; `apt remove` leaves nothing behind | UNVERIFIED |
+| 32 | Fullscreen a Stage whose picture is still (pause the far-end video, or share a static window) for ~30 s, watching the app process's CPU (Task Manager; on Linux the budget probe's `cpu_pct` via `scripts/desktop-budget-run.sh`), then let a new frame arrive | while nothing moves the app stops repainting at the monitor rate, so its CPU falls back to the grid cadence instead of the self-sustaining ~144 Hz frame-clock loop of FIX-L3, and the first new frame repaints within one media tick rather than waiting for a window event | UNVERIFIED |
+| 33 | Launch the default build on a Stage with rounded panel edges and a 1:1 share, then relaunch with `ZR_MSAA=4` for comparison | the default build is not silently multisampled (edges are the same, the 4x colour/depth resolve is absent from its GPU time), and only `ZR_MSAA=4` turns MSAA on | UNVERIFIED |
 
 ## 6. What to report back
 

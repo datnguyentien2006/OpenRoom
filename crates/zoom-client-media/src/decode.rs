@@ -144,13 +144,13 @@ fn frame_from(yuv: &impl YUVSource) -> Result<YuvFrame, DecodeError> {
     let cwidth = width / 2;
     let cheight = height / 2;
 
-    let mut frame = YuvFrame {
-        width: width as u32,
-        height: height as u32,
-        y: Vec::with_capacity(width * height),
-        u: Vec::with_capacity(cwidth * cheight),
-        v: Vec::with_capacity(cwidth * cheight),
-    };
+    // A pooled frame: `copy_rows` appends, so each plane is cleared first to
+    // reuse the buffer it came with rather than grow a fresh allocation every
+    // decoded frame.
+    let mut frame = YuvFrame::pooled(width as u32, height as u32);
+    frame.y.clear();
+    frame.u.clear();
+    frame.v.clear();
 
     copy_rows(yuv.y(), stride_y, width, height, &mut frame.y)?;
     copy_rows(yuv.u(), stride_c, cwidth, cheight, &mut frame.u)?;

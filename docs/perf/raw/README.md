@@ -326,6 +326,26 @@ two runs over one binary are byte-identical. Built and verified in WSL2
 |---|---|
 | `wave2-l10-linux-packaging-2026-12-09.txt` | **The W2-L10 Linux packaging pass.** `zoom-desktop --release` with `audio-device,audio-pipewire,camera-v4l,camera-pipewire,screen-portal` packs into `zoom-desktop_0.1.0_amd64.deb` (7.6 MB), `zoom-desktop-0.1.0-linux-x86_64.tar.gz` (9.7 MB) and a `zoom-desktop.AppDir`; `Depends: libc6, libssl3, libasound2, libstdc++6, libgcc-s1`, `Recommends: libpipewire-0.3-0, xdg-desktop-portal`; the packaged `--version` stamps the clean HEAD and all five feature tags, and `readelf -d` shows no hard `libpipewire`/`libdbus`. Four deterministic negative proofs (a one-byte .deb corruption, a stripped `Exec=`, a synthetic `libpipewire` DT_NEEDED, a `.deb` whose `Depends` omits a hard-linked library) each fail the verifier, and two packaging runs over one binary are byte-identical. The live `apt install`/launcher integration is **UNVERIFIED** - this venue has no native desktop. |
 
+## GPU frame shapes, a frame-buffer pool, MSAA off and redraw pacing (W2-L11): `wave2-l11-gpu-frame-2026-12-09.txt`
+
+The renderer accepts a picture as planar I420, semi-planar NV12, or an
+already-packed RGBA/BGRA frame, uploading each as its own plane layout
+(`R8Unorm` luma + `Rg8Unorm` interleaved chroma for NV12; one `Rgba8Unorm`
+texture for packed) so a producer that already holds one of those shapes skips a
+CPU conversion. The Rec.601/709, limited/full colour matrix is a per-frame
+uniform fed from the media crate's `ColorMatrix`, and a slot is rebuilt when a
+picture's size or format changes. A bounded frame-buffer pool
+(`crates/zoom-client-media/src/pool.rs`, 8 free buffers per plane size,
+`ZR_FRAME_POOL_CAP` overrides) recycles plane `Vec`s across the camera, decoder,
+screen and scale paths. MSAA is off unless `ZR_MSAA=4`, and the per-vsync
+`frames()` subscription is now demand-driven, so a still Stage no longer pumps
+redraws at the monitor rate.
+
+| File | What it is |
+|---|---|
+| `wave2-l11-gpu-frame-2026-12-09.txt` | **The W2-L11 GPU frame pass.** Native Windows MSVC 1.100.0: `cargo check --workspace --all-targets --target x86_64-pc-windows-msvc` rc=0, `fmt --check` rc=0, `clippy -p zoom-client-media -p zoom-desktop --all-targets -D warnings` rc=0 (and the feature-gated `--features screen-wgc`/`camera-mf` clippy rc=0), `cargo test -p zoom-client-media --lib` **381 passed / 0 failed**, `cargo test -p zoom-desktop -- --test-threads=1` **350 passed / 0 failed**. The default-thread desktop run ends 347/3 on the recorded Windows-only parallel flake (ledger F2 + two screen wall-clock deadlines), which pass alone and pass as a whole suite single-threaded and are not in a file this pass touches. The NV12 and packed shader branches are **UNVERIFIED live** - no producer emits those shapes to the tile yet - so they are proven by tests; MSAA-off and redraw pacing are manual rows 32-33 of `docs/desktop-manual-checklist.md`. |
+
+
 ## M3 echo-canceller measurement (2026-11-23): `m3-aec-2026-11-23.txt`
 
 The directive chooses echo cancellation **by measurement** on a synthetic echo path

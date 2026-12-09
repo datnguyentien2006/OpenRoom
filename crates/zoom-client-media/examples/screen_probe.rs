@@ -111,7 +111,7 @@ mod real {
                         phi = phi.max(b);
                         hist[b as usize] += 1;
                     }
-                    last = Some((frame.width, frame.height, frame.y));
+                    last = Some((frame.width, frame.height, frame.y.clone()));
                 }
                 None => empty += 1,
             }

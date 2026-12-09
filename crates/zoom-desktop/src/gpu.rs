@@ -14,6 +14,10 @@
 //! operator: a driver that misbehaves under one backend has to stay reachable
 //! under another, and a `gl`/`vulkan` run is how a renderer defect is compared
 //! against a working one.
+//!
+//! `WGPU_POWER_PREF` is left to wgpu for the same reason: on a machine with
+//! more than one adapter it is the operator's lever over which adapter is
+//! picked, and nothing here writes it.
 
 /// The backend Windows renders through when `WGPU_BACKEND` names none.
 #[cfg(windows)]
@@ -61,6 +65,22 @@ pub fn apply_default_backend() {
     );
 }
 
+/// Whether iced should turn on its antialiasing (MSAAx4) for this window.
+///
+/// iced 0.14 has exactly two antialiasing modes — `Antialiasing::MSAAx4` when
+/// enabled, none when disabled (iced_wgpu's settings default) — so this is a
+/// boolean, not a sample count. MSAAx4 quadruples the colour and depth buffers
+/// and their per-frame clear and resolve cost, and this window's content is a
+/// handful of full-window video quads and some rounded rectangles: the 4x
+/// buffers buy no visible edge the operator asked for, while the render
+/// governor measures exactly that rasteriser cost. It is off by default, and
+/// only the exact value `4` turns it on, so a stray `ZR_MSAA=2` (no MSAAx2
+/// exists to select) or `ZR_MSAA=8` reads as "off" instead of being silently
+/// rounded to the one mode there is.
+pub fn msaa(env: Option<&str>) -> bool {
+    matches!(env.map(str::trim), Some("4"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -99,6 +119,33 @@ mod tests {
             "an empty WGPU_BACKEND must count as unset, not as an empty backend list"
         );
         assert_eq!(backend_env(Some("   ")), unset_default());
+    }
+
+    #[test]
+    fn msaa_is_off_unless_the_exact_value_four_asks_for_it() {
+        // The default is off, and only `4` — the sole sample count iced can
+        // select — turns it on. Every other value is "off", never a rounded-up
+        // request. With the default flipped to `true` the first three
+        // assertions fail, which is the negative proof for the off-by-default
+        // arm.
+        assert!(!msaa(None), "an absent ZR_MSAA enabled MSAA");
+        assert!(!msaa(Some("")), "a blank ZR_MSAA enabled MSAA");
+        assert!(!msaa(Some("   ")), "a whitespace ZR_MSAA enabled MSAA");
+        assert!(msaa(Some("4")), "ZR_MSAA=4 did not enable MSAAx4");
+        assert!(
+            msaa(Some(" 4 ")),
+            "a padded ZR_MSAA=4 did not enable MSAAx4"
+        );
+        assert!(
+            !msaa(Some("2")),
+            "ZR_MSAA=2 requested an MSAA mode that does not exist"
+        );
+        assert!(
+            !msaa(Some("8")),
+            "ZR_MSAA=8 requested an MSAA mode that does not exist"
+        );
+        assert!(!msaa(Some("x4")), "ZR_MSAA=x4 enabled MSAA");
+        assert!(!msaa(Some("4x")), "ZR_MSAA=4x enabled MSAA");
     }
 
     #[test]

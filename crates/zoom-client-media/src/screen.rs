@@ -74,9 +74,12 @@ pub fn packed_to_i420(
     }
 
     let (cw, ch) = (w / 2, h / 2);
-    let mut y = vec![0u8; w * h];
-    let mut u = vec![0u8; cw * ch];
-    let mut v = vec![0u8; cw * ch];
+    // A pooled frame; the loops below fill every sample of every plane, so the
+    // zeroed planes it hands back are wholly overwritten and recycle.
+    let mut frame = YuvFrame::pooled(width, height);
+    let y = &mut frame.y;
+    let u = &mut frame.u;
+    let v = &mut frame.v;
 
     // Luma is per pixel: Y = 16 + (66 R + 129 G + 25 B) / 256, the BT.601
     // limited-range luma, with the `+ 128` doing the rounding before the shift.
@@ -120,13 +123,7 @@ pub fn packed_to_i420(
         }
     }
 
-    Some(YuvFrame {
-        width,
-        height,
-        y,
-        u,
-        v,
-    })
+    Some(frame)
 }
 
 /// Fit `(width, height)` into a `max_width`×`max_height` box without upscaling,
