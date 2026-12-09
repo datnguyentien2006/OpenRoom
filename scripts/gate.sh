@@ -44,20 +44,34 @@ case "$1" in
     fi
     test "$rc" -eq 0
     ;;
-  # The Windows system-audio backend (WASAPI process loopback, "share system
-  # audio") lives behind the non-default `audio-device` feature, so no other step
-  # compiles it. Like the camera/screen adapters it is compile-checked only,
-  # against the mingw target when the target and its binutils (`dlltool`) are
-  # installed; an absent target or `dlltool` classifies the step as skipped. The
-  # pure format classifier (`classify`/`SampleKind`/`pcm16_to_f32` in
-  # `src/loopback.rs`) is in the default build and covered by `test`; the device
-  # run is `docs/desktop-manual-checklist.md`.
+  # The audio backends live behind non-default features, so no other step
+  # compiles them. The Linux system-audio loopback (`audio-pipewire`) reaches
+  # PipeWire through `dlopen`, so it needs no dev package: it is compile-checked
+  # and its probe tests run on the host. The Linux cpal backend
+  # (`audio-device`) additionally needs ALSA dev headers, so that half is
+  # compile-checked only when `pkg-config alsa` is present and skipped with an
+  # honest line otherwise. The pure parts (the device filter in `audio_linux`,
+  # the SPA pod build/parse and PCM decode in `spa_audio`, and the classifier in
+  # `loopback`) are in the default build and covered by `test`. The Windows
+  # WASAPI process-loopback adapter is compile-checked against the mingw target
+  # when the target and its binutils (`dlltool`) are installed. No step opens a
+  # device; the device run is `docs/desktop-manual-checklist.md`.
   audio-device)
+    rc=0
+    cargo clippy -p zoom-client-media --all-targets --features audio-pipewire -- -D warnings || rc=1
+    cargo test -p zoom-client-media --features audio-pipewire || rc=1
+    if pkg-config --exists alsa; then
+      cargo clippy -p zoom-client-media --all-targets --features audio-device,audio-pipewire -- -D warnings || rc=1
+      cargo clippy -p zoom-desktop --features audio-device,audio-pipewire -- -D warnings || rc=1
+    else
+      echo "audio-device: ALSA dev headers (pkg-config alsa) not installed; the Linux cpal backend is not checked here"
+    fi
     if rustup target list --installed 2>/dev/null | grep -qx x86_64-pc-windows-gnu && command -v dlltool >/dev/null 2>&1; then
-      cargo clippy --target x86_64-pc-windows-gnu -p zoom-client-media --all-targets --features audio-device -- -D warnings
+      cargo clippy --target x86_64-pc-windows-gnu -p zoom-client-media --all-targets --features audio-device -- -D warnings || rc=1
     else
       echo "audio-device: x86_64-pc-windows-gnu + dlltool not installed; the WASAPI process-loopback adapter is not checked here"
     fi
+    test "$rc" -eq 0
     ;;
   # The virtual-time audio-latency bound, alone, so its measured numbers show.
   audio-latency) bash scripts/audio-latency.sh ;;

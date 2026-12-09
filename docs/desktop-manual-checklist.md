@@ -433,6 +433,16 @@ AEC/RNNoise and before the encode. Rows 27-29 are the by-ear checks; they need
 a browser playing audio and, like rows 21-26, a person on a real Windows
 desktop.
 
+**System audio (W2-L9).** The same "Share system audio" control is offered on
+x86_64 Linux behind `audio-pipewire` (forwarded by `zoom-desktop`): the backend
+`crates/zoom-client-media/src/loopback_pipewire.rs` opens the default sink's
+monitor through PipeWire and feeds the same mono-48-kHz mixer. This venue
+(WSL2: no PipeWire daemon, no audio device) executes none of it, so row 30 is
+where it is run. The simple-stream API captures the sink mix *including* this
+client's own playback and exposes no per-process exclusion, so a share that
+plays the meeting's own audio back is expected to echo; that caveat is
+documented, not prevented.
+
 | # | Do | Expect | Status |
 |---|---|---|---|
 | 21 | Windows, two monitors attached: share one from the dock's picker, then stop and share the other | the far end sees the chosen monitor at a readable resolution, the local Stage shows the same capture, stop restores the camera tile, and the second share opens the monitor just chosen | UNVERIFIED |
@@ -444,6 +454,7 @@ desktop.
 | 27 | Windows product build (`audio-device`): share a monitor while Chrome plays a YouTube video, with "share system audio" ticked | the far end hears the video and the presenter's voice, but not an echo of the room's own participants | UNVERIFIED |
 | 28 | While sharing with system audio on, mute the microphone | the video's audio keeps playing to the far end; only the voice stops | UNVERIFIED |
 | 29 | Toggle "share system audio" off mid-share, then on again | the music fades out and back in without a click, and the dock shows no error line | UNVERIFIED |
+| 30 | Linux/PipeWire build (`audio-pipewire`): share a monitor while a player plays audio, with "share system audio" ticked, then toggle it off and back on | the far end hears the machine's playback mixed with the presenter's voice, and the toggle produces no click; the far end is *allowed* to hear this client's own playback echoed (the sink mix has no per-process exclusion), which the docs state rather than prevent | UNVERIFIED |
 
 ## 6. What to report back
 

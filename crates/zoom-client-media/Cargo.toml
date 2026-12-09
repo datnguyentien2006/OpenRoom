@@ -129,6 +129,13 @@ windows-sys = { workspace = true, features = [
 # are inert on Linux, so this stays one feature for "the audio device backend".
 audio-device = ["dep:cpal", "dep:libc", "dep:windows", "dep:windows-core"]
 
+# The Linux system-audio loopback (`src/loopback_pipewire.rs`). Linux-only
+# (x86_64), off by default. It captures the desktop's playback through PipeWire
+# to feed the "share system audio" mixer, reached through `dlopen` at run time so
+# it needs no `libpipewire-0.3-dev` package and no new crate — `libc` is the only
+# dependency. The desktop forwards this under its own `audio-pipewire` name.
+audio-pipewire = ["dep:libc"]
+
 # The Linux camera backend (`src/camera_v4l.rs`). Off by default and Linux-only.
 # It speaks the V4L2 kernel UAPI through `libc` (open/ioctl/mmap) rather than a
 # binding crate, so it needs no `libclang`/`libclang-dev` and no system package

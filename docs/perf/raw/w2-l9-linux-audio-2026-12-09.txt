@@ -1,0 +1,136 @@
+W2-L9 — native Linux audio parity: a PipeWire system-audio loopback, an SPA
+audio pod builder/parser + PCM decoder, and an ALSA device filter
+============================================================================
+Baseline HEAD 5914312 (W2-L8), working tree carrying the W2-L9 change.
+Host, Linux side : WSL2 Ubuntu-24.04, target x86_64-unknown-linux-gnu,
+                   toolchain 1.100.0 (cargo 1.100.0, clippy 0.1.100).
+Host, Windows side: native MSVC, 1.100.0-x86_64-pc-windows-msvc, VS 2022
+                   Build Tools (vcvars64), target x86_64-pc-windows-msvc.
+Date: 2026-12-09.
+
+WHAT SHIPPED
+------------
+The W2-L6 "share system audio" mixer (the bounded SPSC ring, its post-mic mix
+and soft limiter in crates/zoom-client-media/src/loopback.rs) and the desktop's
+start/stop flow were already platform-agnostic; they were gated only on
+Loopback::supported(), which was false off Windows. W2-L9 adds the Linux device
+end so the same mixer runs on a PipeWire desktop, plus the Linux ALSA device
+filter that keeps plugin/virtual names out of the picker.
+
+New, off-by-default feature `audio-pipewire` (media = ["dep:libc"], desktop
+forwards). No new crate is added, so cargo deny / cargo audit are unchanged.
+
+* crates/zoom-client-media/src/loopback_pipewire.rs (new, x86_64-linux +
+  feature). dlopen of libpipewire-0.3.so.0, a pw_thread_loop owned by the
+  backend, pw_stream_new_simple + pw_stream_connect under the recursive loop
+  lock, a process callback that dequeues one buffer, decodes it to mono 48 kHz
+  and pushes it into the LoopbackProducer. spawn_capture is the same one-function
+  seam the Windows backend fills; with no library it returns Err (the graceful
+  "unavailable" path) rather than panicking.
+* crates/zoom-client-media/src/spa_audio.rs (new, pure, ungated). The SPA audio
+  constants (PipeWire 0.3.85), enum_format_pod() / parse_format() and a
+  streaming AudioDecoder (decode -> downmix -> resample to mono 48 kHz, reusing
+  its buffers). Tested on both hosts.
+* SPA property stride (spa_audio.rs, and the same shape in camera_pipewire.rs).
+  A property record is padded to the 8-byte boundary spa_pod_prop_next steps by
+  - SPA_ROUND_UP_N(SPA_POD_PROP_SIZE, 8), spa/pod/iter.h - so a 4-byte Id value
+  makes the record 24 bytes, not 20. prop() now pads and parse_format() rounds
+  its advance up; without it every property after the first is read at the wrong
+  offset, a real server pod parsed to None, and the request pod was malformed. A
+  hard-coded real 136-byte server pod (properties at offsets 16/40/64/88/112)
+  pins the audio side. The identical defect pre-existed in
+  crates/zoom-client-media/src/camera_pipewire.rs (W2-L7's prop()/parse_format,
+  whose mediaType Id desyncs the first property); the same fix and a hard-coded
+  112-byte NV12 1280x720 pod are applied there too. Neither edit adds `unsafe`.
+* crates/zoom-client-media/src/audio_linux.rs (new, pure, ungated). is_usable_
+  input/output and filter_inputs/filter_outputs: drops the ALSA plugin/virtual
+  tokens (null, lavrate, samplerate, speexrate, upmix, vdownmix, jack, oss) in
+  both directions, and, for inputs only, surround*, iec958, hdmi and .monitor
+  sources; keeps default/pipewire/pulse/hw:*/plughw:*/front:*/sysdefault:*/dmix:*/
+  dsnoop:*/CARD=*.
+* crates/zoom-client-media/src/device.rs: enumerate_input/enumerate_output route
+  their Linux list through the new filter, order preserved; every other host's
+  list is untouched. (This file also had a pre-existing clippy
+  items_after_test_module shape - a #[cfg(test)] helper and a Windows test after
+  the tests module - that no earlier gate step compiled on Linux; the two items
+  were moved above `mod tests`, text unchanged, so the new host clippy step
+  passes. No behaviour change.)
+* crates/zoom-client-media/src/loopback.rs: SUPPORTED gains the x86_64-linux +
+  audio-pipewire arm, the Linux re-export of spawn_capture is added, and the
+  no-backend stub's cfg is narrowed to exclude it. The Windows expression is
+  unchanged (the added term is Linux-only), so Windows behaviour is bit-identical.
+* crates/zoom-client-media/src/lib.rs + both Cargo.tomls: the module
+  declarations (audio_linux and spa_audio ungated; loopback_pipewire behind
+  all(target_os = "linux", target_arch = "x86_64", feature = "audio-pipewire")
+  with compile_error! arms for the other targets) and the feature.
+* scripts/gate.sh + scripts/gate.ps1: the audio-device step now compile-checks
+  and tests audio-pipewire on the host (unconditional, no dev package), checks
+  audio-device,audio-pipewire on the host when `pkg-config alsa` is present, and
+  keeps the Windows mingw check. Both scripts re-verified (`bash -n`, the PS
+  parser).
+
+VERIFICATION (all run, all counted)
+-----------------------------------
+WSL2 Ubuntu-24.04, CARGO_TARGET_DIR=$HOME/zoomrs-target:
+  cargo fmt --all -- --check                                             rc 0
+  cargo clippy --workspace --all-targets -- -D warnings                  rc 0
+  cargo clippy -p zoom-client-media --all-targets
+      --features audio-pipewire -- -D warnings                           rc 0
+  cargo test  -p zoom-client-media --features audio-pipewire             rc 0
+  cargo clippy -p zoom-client-media --all-targets
+      --features camera-pipewire -- -D warnings                          rc 0
+  cargo test  -p zoom-client-media --features camera-pipewire            rc 0
+  cargo clippy -p zoom-client-media --all-targets
+      --features camera-v4l,camera-pipewire -- -D warnings               rc 0
+  cargo clippy -p zoom-client-media --all-targets
+      --features audio-device,audio-pipewire -- -D warnings              rc 0
+  cargo clippy -p zoom-desktop --features audio-device,audio-pipewire
+      -- -D warnings                                                     rc 0
+  bash scripts/gate.sh audio-device                                       rc 0
+
+Native Windows MSVC (vcvars64, +1.100.0-x86_64-pc-windows-msvc):
+  cargo clippy -p zoom-client-media --all-targets --target
+      x86_64-pc-windows-msvc -- -D warnings                              rc 0
+  cargo test  -p zoom-client-media --lib --target x86_64-pc-windows-msvc
+      365 passed / 0 failed
+  cargo clippy -p zoom-client-media -p zoom-desktop --features
+      audio-device,camera-mf,screen-wgc --target x86_64-pc-windows-msvc
+      --tests -- -D warnings                                             rc 0
+  cargo test  -p zoom-client-media --lib --features
+      audio-device,camera-mf,screen-wgc --target x86_64-pc-windows-msvc
+      373 passed / 0 failed
+
+The Windows runs are what prove the Linux-only modules do not disturb the
+Windows build: spa_audio.rs and audio_linux.rs are ungated, so their unit tests
+run on MSVC too, and the arm SUPPORTED gained is Linux-only, so its Windows
+value is unchanged.
+
+Red-on-revert (the two new pod tests catch the alignment defect, and nothing
+else does): with the parser's advance reverted to the flat `16 + value.size`,
+both `parse_format_reads_a_real_server_pod` tests FAIL (spa_audio.rs and
+camera_pipewire.rs); restored to `next_multiple_of(8)` both pass. The
+hard-coded server bytes are not built by the module's own helpers, so the
+existing round-trip test, which shares the builder, cannot mask the defect.
+
+UNSAFE INVENTORY
+----------------
+348 occurrences in 23 files (was 294 in 22 at W2-L8). The one new file is
+loopback_pipewire.rs at 54 sites (the dlopen/dlsym binding, the C-ABI mirror
+types, the stream calls, the process/param_changed reads). spa_audio.rs and
+audio_linux.rs add no `unsafe`. docs/rust-inventory.md §4 is updated to match.
+
+HONEST NON-CLAIMS
+-----------------
+* This venue has no PipeWire daemon, no ALSA card and no hardware mic/speaker,
+  so the capture path, the enumeration and the device switch are compile-checked
+  and pure-unit-tested only. Opening a real sink monitor and the live "share
+  system audio" flow remain UNVERIFIED; the manual step is
+  docs/desktop-manual-checklist.md row 30.
+* stream.capture.sink=true captures the sink mix INCLUDING this client's own
+  playback, and the simple stream API exposes no per-process exclusion, so echo
+  safety on a screen share that plays the meeting's audio back is documented,
+  not enforced. This is the closest the exported ABI allows to the Windows
+  process-loopback's EXCLUDE_TARGET_PROCESS_TREE.
+* device.rs's filter drops names by pattern; a card whose real device name
+  happens to match a plugin token would be dropped. The token set is the ALSA
+  plugin namespace, which real cards do not occupy.

@@ -137,7 +137,7 @@ need cmake, a vendored OpenSSL, or `aws-lc`.
 
 ## 4. `unsafe` in our own code
 
-**294 occurrences, in twenty-two files** - measured with the project's usual grep
+**348 occurrences, in twenty-three files** - measured with the project's usual grep
 (`grep -o unsafe` counts the word, so a few prose uses in doc comments are
 included; those are noted below):
 
@@ -146,6 +146,7 @@ $ grep -rl 'unsafe' crates --include='*.rs' | while read -r f; do
     echo "$(grep -o 'unsafe' "$f" | wc -l) $f"; done | sort -rn
 71 crates/zoom-client-media/src/screen_pipewire.rs
 63 crates/zoom-client-media/src/camera_pipewire.rs
+54 crates/zoom-client-media/src/loopback_pipewire.rs
 36 crates/zoom-client-media/src/camera_mf.rs
 33 crates/zoom-client-media/src/screen_wgc.rs
 20 crates/zoom-client-media/src/loopback_win.rs
@@ -194,6 +195,7 @@ a small number of shapes, and each rests on one stated invariant:
 | `screen_pipewire.rs` | 71 | the Linux screen leaf on the portal's PipeWire fd, bound at run time with `libc::dlopen`/`dlsym`: the `unsafe extern "C"` callback and client-call function-pointer types, the `dlsym` handle and `transmute_copy` per resolved symbol, the `pw_thread_loop`/`pw_context`/`pw_stream` calls in `open_from_portal` and `release`, the `process` callback's dequeue/queue and its `spa_buffer`/`SpaData`/`SpaChunk` reads, and the `SPA_PARAM_Format` pod slice | the library handle is resolved once and held for the process lifetime with the same deliberate `dlopen` refcount leak the camera uses, so a callback can never resolve a library that was torn down; each `transmute_copy` names the exact `dlsym`ed symbol and casts it to that symbol's published signature; every struct mirrors the PipeWire 0.3.85 ABI and the pod offsets the parser reads are pinned by tests; `pw_stream_new`/`pw_stream_add_listener`/`pw_stream_connect` are made with the recursive loop lock held, and `Drop` releases that lock and only then stops the loop (`pw_thread_loop_stop`, which joins), so no callback outlives the stream; a buffer is dequeued and queued on the same thread with no callback between, so its slice cannot alias; the portal fd is handed to `pw_context_connect_fd` and owned by PipeWire from then on, so this file never closes it |
 | `screen_dbus.rs` | 9 | the session-bus socket and its `SCM_RIGHTS` half: the two `close` calls inside `Connection::close` (the received-fd queue and the pending messages' fds, reached from `Drop` including after a failed connect), `getuid` for the SASL `EXTERNAL` payload, `CMSG_SPACE`, a zeroed `msghdr`, `recvmsg`, and the control-message walk that copies received descriptors out | each `close` releases a descriptor this connection owns, once, and `close`/`Drop` also close every descriptor still queued in the connection; `getuid` takes no argument and cannot fail; the control buffer is sized by `CMSG_SPACE(MAX_FDS * sizeof(c_int))`, and every `cmsghdr` is bounds-checked against the length `recvmsg` reported before its payload is read; a descriptor is copied out into the connection's own queue and only the portal's PipeWire fd is ever handed to a caller, which the leaf gives to `pw_context_connect_fd` |
 | `loopback_win.rs` | 20 | the WASAPI process-loopback surface: `CoInitializeEx`/`CoUninitialize`, the hand-built `VT_BLOB` `PROPVARIANT` in `ActivateAudioInterfaceAsync` and its `GetActivateResult`, `GetMixFormat` and the `WAVEFORMATEX`/`WAVEFORMATEXTENSIBLE` field reads, the `IAudioClient` `Initialize`/`GetService`/`Start`/`Stop`, and the `IAudioCaptureClient` `GetNextPacketSize`/`GetBuffer`/`ReleaseBuffer` loop | the COM apartment is balanced by an RAII guard on the same thread; the activation blob points at a stack `params` that outlives the call (the API copies it, and the `windows` `PROPVARIANT` has no `Drop`); the mix format is freed with `CoTaskMemFree` exactly once on every path; every `GetBuffer` is paired with one `ReleaseBuffer`; the two `from_raw_parts` slices live only between `GetBuffer` and `ReleaseBuffer` |
+| `loopback_pipewire.rs` | 54 | the Linux system-audio leaf, bound at run time with `libc::dlopen`/`dlsym` on the same shape `camera_pipewire.rs` uses: the `unsafe extern "C"` callback and function-pointer types, the `dlsym` handle and `transmute_copy` per resolved symbol, the `pw_init`/`pw_thread_loop`/`pw_stream_new_simple`/`pw_stream_connect` calls, the `param_changed` `SPA_PARAM_Format` pod slice, and the `process` callback's dequeue/queue and `spa_buffer`/`SpaData`/`SpaChunk` reads | the library handle is resolved once and held for the process lifetime with the same deliberate `dlopen` refcount leak the camera and screen leaves use, so a callback can never resolve a torn-down library; each `transmute_copy` names the exact `dlsym`ed symbol and casts it to that symbol's published signature; every struct mirrors the PipeWire 0.3 ABI and the pod shapes the builder/parser use are pinned by tests in the ungated `spa_audio.rs`; the stream is opened without `PW_STREAM_FLAG_RT_PROCESS`, so `param_changed`, `state_changed` and `process` all dispatch on the one loop thread and the three non-atomic `UnsafeCell` members are never touched from two threads; `pw_stream_new_simple`/`pw_stream_connect` are made with the recursive loop lock held, and teardown releases that lock and only then stops the loop (`pw_thread_loop_stop`, which joins), so no callback outlives the stream; a buffer is dequeued and queued on the same thread and its slice is clamped to the buffer's `maxsize` |
 | `aec3_no_alloc.rs` | 7 | the test's counting `GlobalAlloc` (`alloc`/`dealloc`/`realloc` and the `System` calls inside them), so the test can prove AEC3 allocates nothing on the audio path | each method forwards to `System` with the caller's own layout and pointer unchanged; `alloc` and `realloc` bump a counter and `dealloc` does not (frees are not counted), and the counters are `thread_local!` `Cell`s, so a test on another thread cannot interfere |
 | `camera_backend.rs` | 1 | prose only: the module doc stating this orchestrator file holds no `unsafe` (the two adapters it chooses between own the syscalls and the client-library calls) | nothing to prove: there is no call site, the grep counts the word |
 | `screen_backend.rs` | 1 | prose only: the module doc stating this chooser file holds no `unsafe` (the leaf owns the client-library calls and `screen_portal` owns the wire) | nothing to prove: there is no call site, the grep counts the word |
@@ -219,7 +221,14 @@ is the item factory split across the monitor and window arms, which makes
 `CreateForMonitor` two call sites where it used to be one. That is 18 to 33.
 `loopback_win.rs` is the W2-L6 system-audio addition: its twenty sites are the
 WASAPI process-loopback surface - activation, the mix-format read and the
-capture loop. `camera_pipewire.rs` is the W2-L7 PipeWire addition: its sixty-three
+capture loop. `loopback_pipewire.rs` is the W2-L9 Linux system-audio
+addition: its fifty-four sites are the same run-time binding shape, on the
+default sink's monitor - the callback and function-pointer types, the `dlsym`
+handle and `transmute_copy` per resolved symbol, the thread-loop and stream
+calls, the `SPA_PARAM_Format` pod slice, and the buffer read in the `process`
+callback. Its companions `spa_audio.rs` (the SPA pod builder/parser and the PCM
+decoder) and `audio_linux.rs` (the ALSA device filter) add **no `unsafe`** - both
+are pure arithmetic over bytes and names. `camera_pipewire.rs` is the W2-L7 PipeWire addition: its sixty-three
 sites are the run-time binding - the callback and lock function-pointer types
 the client's symbols are cast to, the `dlsym` handle and `transmute_copy` per
 resolved symbol, the thread-loop and stream calls, and the buffer and pod reads

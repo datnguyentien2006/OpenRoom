@@ -433,12 +433,22 @@ fn choice_pod(choice_type: u32, value_type: u32, value_body: Vec<u8>, rest: &[Ve
     pod(SPA_TYPE_Choice, &body)
 }
 
-/// A property record: key, flags (always 0 here), then the value pod.
+/// A property record: key, flags (always 0 here), then the value pod, padded to
+/// the 8-byte boundary the SPA iterator steps by.
+///
+/// `spa_pod_prop_next` advances `SPA_ROUND_UP_N(SPA_POD_PROP_SIZE, 8)`
+/// (`spa/pod/iter.h`), where `SPA_POD_PROP_SIZE` is this 8-byte key/flags prefix
+/// plus the value pod's 8-byte header and its body - so a 4-byte `Id` value makes
+/// the record 20 bytes and it must be padded to 24, or the next property starts
+/// unaligned and every key after the first is read from the wrong offset.
 fn prop(key: u32, value: Vec<u8>) -> Vec<u8> {
     let mut out = Vec::with_capacity(8 + value.len());
     out.extend_from_slice(&key.to_le_bytes());
     out.extend_from_slice(&0u32.to_le_bytes());
     out.extend_from_slice(&value);
+    while !out.len().is_multiple_of(8) {
+        out.push(0);
+    }
     out
 }
 
@@ -555,7 +565,7 @@ fn value_rect(bytes: &[u8]) -> Option<(u32, u32)> {
 
 /// Parse a `SPA_TYPE_OBJECT_Format` param into its video size and format.
 ///
-/// Walks the property list by each property's own size, so an unknown property
+/// Walks the property list by each property's own 8-byte-aligned size, so an unknown property
 /// (`modifier`, `colorMatrix`, …) is skipped rather than misread.
 #[allow(non_upper_case_globals)] // the match arms are the C-spelled SPA_FORMAT_VIDEO_* constants
 fn parse_format(bytes: &[u8]) -> Option<Negotiated> {
@@ -582,7 +592,13 @@ fn parse_format(bytes: &[u8]) -> Option<Negotiated> {
             SPA_FORMAT_VIDEO_format => format = value_id(value),
             _ => {}
         }
-        off = off.checked_add(16 + value_size)?;
+        // `spa_pod_prop_next` steps `SPA_ROUND_UP_N(16 + value.size, 8)`
+        // (spa/pod/iter.h): an unaligned `Id` value makes the record 20 bytes
+        // and the next key would otherwise land mid-property.
+        off = off
+            .checked_add(16)?
+            .checked_add(value_size)?
+            .next_multiple_of(8);
     }
     Some(Negotiated {
         width: width?,
@@ -958,6 +974,38 @@ mod tests {
         body.extend_from_slice(&prop(SPA_FORMAT_VIDEO_size, rect_pod(1280, 720)));
         let pod = pod(SPA_TYPE_Object, &body);
         let got = parse_format(&pod).expect("a configured format parses");
+        assert_eq!(
+            (got.width, got.height, got.format),
+            (1280, 720, SPA_VIDEO_FORMAT_NV12)
+        );
+    }
+
+    /// A real server `SPA_PARAM_Format` for raw `NV12` at 1280x720, hard-coded
+    /// from the 8-byte-aligned layout `spa_pod_builder` produces (properties at
+    /// offsets 16, 40, 64 and 88). It comes from no builder in this file, so a
+    /// walk that does not round a property up to 8 reads no size or pixel
+    /// format - the desync the naive stride hides.
+    #[rustfmt::skip]
+    const REAL_SERVER_FORMAT: [u8; 112] = [
+        0x68, 0x00, 0x00, 0x00, 0x0f, 0x00, 0x00, 0x00,
+        0x03, 0x00, 0x04, 0x00, 0x04, 0x00, 0x00, 0x00,
+        0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x04, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00,
+        0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x04, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00,
+        0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x01, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x04, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00,
+        0x17, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x03, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x08, 0x00, 0x00, 0x00, 0x0a, 0x00, 0x00, 0x00,
+        0x00, 0x05, 0x00, 0x00, 0xd0, 0x02, 0x00, 0x00,
+    ];
+
+    #[test]
+    fn parse_format_reads_a_real_server_pod() {
+        let got = parse_format(&REAL_SERVER_FORMAT).expect("a real format parses");
         assert_eq!(
             (got.width, got.height, got.format),
             (1280, 720, SPA_VIDEO_FORMAT_NV12)

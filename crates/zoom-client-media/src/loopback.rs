@@ -50,9 +50,17 @@ pub const SOFT_KNEE: f32 = 0.8;
 /// The largest `f32` below 1.0, so no limited sample can ever reach the rail.
 const BELOW_ONE: f32 = f32::from_bits(0x3F7F_FFFF);
 
-/// Whether this build and OS can capture system audio: only Windows with the
-/// `audio-device` feature, the one configuration that links a backend.
-pub const SUPPORTED: bool = cfg!(all(windows, feature = "audio-device"));
+/// Whether this build and OS can capture system audio: Windows with the
+/// `audio-device` feature, or x86_64 Linux with the `audio-pipewire` feature —
+/// the configurations that link a backend.
+pub const SUPPORTED: bool = cfg!(any(
+    all(windows, feature = "audio-device"),
+    all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        feature = "audio-pipewire"
+    ),
+));
 
 /// A transparent-below-the-knee soft limiter: identity for `|x| <= SOFT_KNEE`,
 /// a smooth curve asymptoting to 1.0 above it, so the result is always in
@@ -407,9 +415,25 @@ impl Drop for Loopback {
 #[cfg(all(windows, feature = "audio-device"))]
 pub(crate) use crate::loopback_win::spawn_capture;
 
+/// The Linux PipeWire system-audio backend, when built on x86_64 Linux with the
+/// `audio-pipewire` feature.
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    feature = "audio-pipewire"
+))]
+pub(crate) use crate::loopback_pipewire::spawn_capture;
+
 /// The fallback on every host with no system-audio backend: there is nothing to
 /// capture with, so starting is a plain error rather than a panic.
-#[cfg(not(all(windows, feature = "audio-device")))]
+#[cfg(not(any(
+    all(windows, feature = "audio-device"),
+    all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        feature = "audio-pipewire"
+    )
+)))]
 pub(crate) fn spawn_capture(
     _producer: LoopbackProducer,
     _stop: Arc<AtomicBool>,
@@ -663,12 +687,29 @@ mod tests {
 
     #[test]
     fn supported_matches_the_platform() {
-        let expected = cfg!(all(windows, feature = "audio-device"));
+        let expected = cfg!(any(
+            all(windows, feature = "audio-device"),
+            all(
+                target_os = "linux",
+                target_arch = "x86_64",
+                feature = "audio-pipewire"
+            ),
+        ));
         assert_eq!(Loopback::supported(), expected);
         assert_eq!(SUPPORTED, expected);
     }
 
-    #[cfg(not(all(windows, feature = "audio-device")))]
+    // Only where no backend is linked: on Windows+`audio-device` the WASAPI
+    // capture is the backend, and on x86_64 Linux+`audio-pipewire` the PipeWire
+    // one is, so neither may assert that `start` fails.
+    #[cfg(not(any(
+        all(windows, feature = "audio-device"),
+        all(
+            target_os = "linux",
+            target_arch = "x86_64",
+            feature = "audio-pipewire"
+        )
+    )))]
     #[test]
     fn start_is_unavailable_without_a_backend() {
         let mut loopback = Loopback::new();
