@@ -84,7 +84,10 @@ fn main() -> iced::Result {
         // every compiled audio backend is listed - a packaging checker asserts
         // the loopback is present, and the first entry stays `audio-device` so
         // the gate's `[audio: audio-device,` match is unchanged.
-        let audio = match (cfg!(feature = "audio-device"), cfg!(feature = "audio-pipewire")) {
+        let audio = match (
+            cfg!(feature = "audio-device"),
+            cfg!(feature = "audio-pipewire"),
+        ) {
             (true, true) => "audio-device,audio-pipewire",
             (true, false) => "audio-device",
             (false, true) => "audio-pipewire",
