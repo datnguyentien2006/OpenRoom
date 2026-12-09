@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <title>Zoom Rust</title>
+  <defs>
+    <linearGradient id="zr-bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#3b82f6"/>
+      <stop offset="1" stop-color="#1e3a8a"/>
+    </linearGradient>
+  </defs>
+  <rect x="8" y="8" width="112" height="112" rx="26" ry="26" fill="url(#zr-bg)"/>
+  <circle cx="64" cy="38" r="11" fill="#ffffff"/>
+  <circle cx="64" cy="38" r="5" fill="#1e3a8a"/>
+  <path d="M38 56 H90 V66 L50 94 H90 V104 H38 V94 L78 66 H38 Z" fill="#ffffff"/>
+</svg>

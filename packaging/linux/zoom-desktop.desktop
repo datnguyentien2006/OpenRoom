@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Version=1.5
+Name=Zoom Rust
+Comment=Join video meetings on your local network
+Comment[vi]=Tham gia cuộc họp video trên mạng nội bộ
+Exec=zoom-desktop
+Icon=zoom-desktop
+Terminal=false
+Categories=Network;AudioVideo;VideoConference;
+StartupWMClass=zoom-desktop
