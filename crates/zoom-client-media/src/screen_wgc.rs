@@ -772,10 +772,7 @@ impl Capture for WgcScreen {
         // converting. The drain stops at the first Err (mapped to None); the
         // intermediates are dropped, and dropping a WGC frame closes it,
         // returning its buffer to the pool.
-        let frame = match drain_to_latest(|| self.pool.TryGetNextFrame().ok()) {
-            Some(frame) => frame,
-            None => return None,
-        };
+        let frame = drain_to_latest(|| self.pool.TryGetNextFrame().ok())?;
 
         // A window (or a display whose mode changed) can change size mid-share.
         // The pool was created for the old size, so a frame of another size is
