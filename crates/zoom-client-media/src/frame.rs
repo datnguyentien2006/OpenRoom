@@ -151,9 +151,10 @@ impl YuvFrame {
     }
 
     /// An empty frame sized for `width`x`height`, with its three planes taken
-    /// from the process-wide buffer pool. The planes come back zeroed and at
-    /// full length; a producer overwrites them and the pool takes the buffers
-    /// back when this frame is dropped.
+    /// from the process-wide buffer pool. The planes come back at full length; a
+    /// recycled plane may still hold the previous frame's bytes, so a producer
+    /// overwrites every sample, and the pool takes the buffers back when this
+    /// frame is dropped.
     ///
     /// This is the allocation path the camera, screen and decoder conversions
     /// use, so steady-state streaming reuses plane buffers instead of allocating
@@ -331,17 +332,23 @@ impl Clone for YuvFrame {
     /// checks buffers out (and returns them on drop) exactly like any other
     /// pooled frame — a plain `Vec` copy would hand buffers back that the pool
     /// never lent, which would drive the `live` counter negative. An unpooled
-    /// frame copies plainly.
+    /// frame copies plainly, and so does a pooled frame whose plane lengths no
+    /// longer match its declared size (a truncated plane): the pooled copy's
+    /// `copy_from_slice` would panic on the mismatch.
     fn clone(&self) -> Self {
         match &self.pool {
-            Some(pool) => {
+            Some(pool)
+                if self.y.len() == self.luma_len()
+                    && self.u.len() == self.chroma_len()
+                    && self.v.len() == self.chroma_len() =>
+            {
                 let mut copy = Self::pooled_with(Arc::clone(pool), self.width, self.height);
                 copy.y.copy_from_slice(&self.y);
                 copy.u.copy_from_slice(&self.u);
                 copy.v.copy_from_slice(&self.v);
                 copy
             }
-            None => Self::from_planes(
+            _ => Self::from_planes(
                 self.width,
                 self.height,
                 self.y.clone(),
@@ -725,6 +732,19 @@ mod tests {
         assert_eq!(pool.stats().live, live, "the clone returned its three");
         drop(frame);
         assert_eq!(pool.stats().live, 0, "everything is back");
+    }
+
+    #[test]
+    fn cloning_a_pooled_frame_with_mismatched_plane_lengths_does_not_panic() {
+        // A pooled frame whose luma plane was truncated to a length the declared
+        // size no longer matches: the pooled clone's `copy_from_slice` would
+        // panic, so the clone falls back to a plain copy.
+        let pool = Arc::new(FrameBufferPool::new(8));
+        let mut frame = YuvFrame::pooled_with(Arc::clone(&pool), 4, 2);
+        frame.y.truncate(1);
+        let clone = frame.clone();
+        assert_eq!(clone.y, frame.y, "the short plane is copied as-is");
+        assert_eq!(clone.width, 4);
     }
 
     #[test]

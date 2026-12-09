@@ -1,0 +1,91 @@
+FIX-L6 - smooth playback restored after W2-L11 (fullscreen/mouse-move freezes,
+choppy screen share, 10 fps DesktopHost camera)
+================================================================================
+Date: 2026-12-09
+Baseline: fe24216 (W2-L11). Full audit:
+.opencode/zr-cua-loop/fix-l6-smooth-playback/diag-fix-l6.md
+
+Operator evidence on fe24216 (fine on 98b8ca2): fullscreen entry freezes the
+display and mouse-move/window-drag stalls it; a YouTube screen share drops many
+frames; the DesktopHost camera on Chrome runs at exactly 10.0 fps (+100 frames
+per 10.0 s), h_encode_ms_avg 3.86 ms -> ~10 ms, 33 PLI requests.
+
+ROOT CAUSES
+
+RC1 (desktop, high confidence) crates/zoom-desktop/src/app.rs: the Tick arm
+advanced the presented-video baseline (video_presented) unconditionally on
+every grid tick, before iced re-evaluated subscription(app). should_redraw_video
+therefore read false at the subscription pass and the per-vsync frames() pump
+was (re)armed only in the <=16 ms window after a non-Tick message. Background
+FrameSlot writes send no message, so the Tick was the only re-evaluation point
+and it neutralized itself; input/resize/drag were the remaining wakes, which is
+why mouse movement thawed a frozen picture. The per-Tick gather also held the
+frames lock every tick (RC5).
+RC3 (desktop, medium confidence) app.rs wants_frame_events lost its
+window_fullscreen term in W2-L11. On DX12 borderless fullscreen a single
+Resized redraw's present may not compose (prior forensic in the phase2a2-dx12
+diag); the 98b pump re-presented per vsync until it did.
+Media: the pool never blocks, starves or drops frames (miss allocates) and the
+commit added no pacing change anywhere, so the exact 100 ms cadence is not in
+crates/zoom-client-media. Three real media defects landed alongside: M1 the
+pool hit path clear()ed buffers so pooled_with zero-filled every plane on every
+hit, and misses allocated under the pool lock; M2 release keyed buckets by
+length so a buffer released shorter than its capacity stranded forever; M3 a
+pooled Clone panicked on mismatched plane lengths. h_encode_ms_avg is timed
+inside encode() only, so its rise is PLI->IDR cost (amplifier), consistent with
+irregular spacing from RC1.
+
+FIX (3 files; MSAA off, NV12/I420 shader path and pool bounds preserved)
+
+- crates/zoom-desktop/src/app.rs: Tick arm seeds video_presented only when it
+  is None; Message::Presented is the single advance point. wants_frame_events
+  gains (window_fullscreen && meeting.is_some()) — the lobby never pumps.
+- crates/zoom-client-media/src/pool.rs: hit returns the buffer uncleared
+  (callers resize; exact hits skip the memset), miss allocates after dropping
+  the guard, and a capacity-sufficient fallback bucket serves buffers released
+  shorter than their capacity.
+- crates/zoom-client-media/src/frame.rs: pooled Clone falls back to a plain
+  from_planes copy when plane lengths no longer match the declared size.
+
+TESTS (negative proofs executed by reverting each fix with tests kept)
+
+New/changed: a_tick_does_not_mark_the_new_picture_presented,
+fullscreen_without_a_meeting_asks_for_no_frame_events,
+a_fullscreen_meeting_with_an_unchanged_picture_asks_for_frame_events (flipped
+from the W2-L11 ..._no_frame_events assertion),
+a_moving_picture_asks_for_a_frame_per_vsync_while_a_still_one_does_not
+(reworked to the windowed demand path),
+a_buffer_released_shorter_than_its_capacity_still_serves_a_larger_acquire,
+a_buried_buffer_still_serves_a_larger_acquire,
+concurrent_acquire_release_cycles_keep_the_counters_balanced,
+cloning_a_pooled_frame_with_mismatched_plane_lengths_does_not_panic.
+Reverts: restoring the Tick advance + removing the fullscreen term FAILED
+a_tick_does_not_mark_the_new_picture_presented and the fullscreen test;
+restoring exact-key clear() acquire + unguarded pooled Clone FAILED the
+truncated-release test (hits left 0, right 1) and panicked the clone test
+(copy_from_slice: source length 1, destination 8). Files restored
+byte-identical afterwards (hash-verified).
+
+VERIFICATION ACTUALLY RUN (native Windows MSVC 1.100.0, pre-commit)
+
+$ cargo +1.100.0-x86_64-pc-windows-msvc fmt --all -- --check   rc=0
+$ cargo +1.100.0-x86_64-pc-windows-msvc clippy -p zoom-client-media -p zoom-desktop --all-targets --target x86_64-pc-windows-msvc -- -D warnings   rc=0
+$ cargo +1.100.0-x86_64-pc-windows-msvc test -p zoom-client-media --lib --target x86_64-pc-windows-msvc
+    test result: ok. 385 passed; 0 failed
+$ cargo +1.100.0-x86_64-pc-windows-msvc test -p zoom-desktop --target x86_64-pc-windows-msvc -- --test-threads=1
+    test result: ok. 352 passed; 0 failed
+$ cargo +1.100.0-x86_64-pc-windows-msvc test -p zoom-desktop --target x86_64-pc-windows-msvc   (default threads)
+    test result: ok. 352 passed; 0 failed (the recorded parallel flake trio did not trigger this run)
+$ python3 scripts/claims-check.py   rc=0
+$ powershell scripts/sensitive-scan.ps1   clean, rc=0
+
+HONESTY LIST
+
+- Live smoothness (fullscreen entry/exit, mouse-move/drag, YouTube screen-share
+  frame drops, Chrome camera fps and PLI count) is an operator re-check on the
+  rebuilt binary; it is not proven by these unit tests. RC3 stays medium
+  confidence: the DWM composition layer is unattributable from source.
+- The camera 10 fps synthesis (RC1/RC5 in-process gathers + PLI->IDR
+  amplifier) is reasoned from the audit, not measured on a live Chrome call.
+- The Linux gate (scripts/gate.ps1) runs after the commit; its receipt is
+  docs/perf/gate-latest.txt.
