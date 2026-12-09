@@ -44,8 +44,13 @@
 //!   default, which is what a shared screen wants.
 //!
 //! Size changes mid-share are handled, not left to a reopen: a frame whose
-//! `ContentSize` differs from the pool's is dropped, the pool is `Recreate`d at
-//! the new size, and the next frame is converted there. A window's `Closed`
+//! `ContentSize` differs from the pool's is dropped, and once the same new
+//! size is seen twice in a row the pool is `Recreate`d at it and the next
+//! frame is converted there — a lone sighting is a resize in flight, not a
+//! settled size, and recreating on it would churn the pool through every
+//! intermediate size of a drag. Three consecutive failed recreates close
+//! the share (`open = false`) instead of retrying forever on a frozen
+//! picture. A window's `Closed`
 //! event flips an atomic that `is_open` folds in, so a window the user closes
 //! ends the share on the capture thread's next pull instead of hanging.
 //!
@@ -102,7 +107,7 @@ use windows::core::{BOOL, HRESULT, HSTRING, IInspectable, Interface, Result as W
 
 use crate::capture::Capture;
 use crate::frame::YuvFrame;
-use crate::screen::{bgra_to_i420, bgra_to_i420_fit};
+use crate::screen::{bgra_to_i420, bgra_to_i420_fit, drain_to_latest};
 use crate::screen_source::{CaptureTarget, TargetLabel};
 use crate::window_list::{TITLE_MAX, WindowFacts, clean_title, is_shareable_window};
 
@@ -438,6 +443,15 @@ pub struct WgcScreen {
     /// The frame size the pool currently delivers. A frame of another size is
     /// the signal to `Recreate` the pool before converting.
     pool_size: (i32, i32),
+    /// A mismatched size seen once and not yet acted on: the resize
+    /// coalescing half of `frame`'s resize handling. A second consecutive
+    /// frame at this size is the settled size worth recreating the pool for;
+    /// a frame back at `pool_size` clears it.
+    pending_size: Option<(u32, u32)>,
+    /// Consecutive failed pool recreates for a settled new size. Reset by a
+    /// successful recreate; at three the share closes (`open = false`) rather
+    /// than retrying a recreation the compositor keeps refusing.
+    recreate_failures: u32,
     session: GraphicsCaptureSession,
     staging: Option<Staging>,
     width: u32,
@@ -578,6 +592,8 @@ impl WgcScreen {
             closed_token,
             closed,
             pool_size: (size.Width, size.Height),
+            pending_size: None,
+            recreate_failures: 0,
             session,
             staging: None,
             width: size.Width as u32,
@@ -750,9 +766,15 @@ impl Capture for WgcScreen {
         }
         // TryGetNextFrame is the non-blocking pull: Err here is "nothing new
         // this tick", which the trait defines as None, not a device failure.
-        let frame = match self.pool.TryGetNextFrame() {
-            Ok(frame) => frame,
-            Err(_) => return None,
+        // Drain to the newest queued frame before converting anything: while
+        // this thread was busy with the previous frame's readback, newer
+        // frames queued behind it in the pool, and only the newest is worth
+        // converting. The drain stops at the first Err (mapped to None); the
+        // intermediates are dropped, and dropping a WGC frame closes it,
+        // returning its buffer to the pool.
+        let frame = match drain_to_latest(|| self.pool.TryGetNextFrame().ok()) {
+            Some(frame) => frame,
+            None => return None,
         };
 
         // A window (or a display whose mode changed) can change size mid-share.
@@ -773,28 +795,54 @@ impl Capture for WgcScreen {
         }
         if (width, height) != self.pool_size {
             let _ = frame.Close();
-            if self
-                .pool
-                .Recreate(
-                    &self.winrt_device,
-                    DirectXPixelFormat::B8G8R8A8UIntNormalized,
-                    2,
-                    windows::Graphics::SizeInt32 {
-                        Width: width,
-                        Height: height,
-                    },
-                )
-                .is_ok()
-            {
-                self.pool_size = (width, height);
-                // Report the new size to a caller that never set an explicit
-                // target, so `dimensions` describes the frames actually
-                // delivered rather than the window's size at open.
-                self.width = width as u32;
-                self.height = height as u32;
+            let size = (width as u32, height as u32);
+            if self.pending_size == Some(size) {
+                // Second sighting of the same new size: it has settled, so
+                // recreate the pool for it. A lone sighting only arms
+                // `pending_size` below — recreating on every intermediate
+                // size of a resize drag would churn the pool and drop every
+                // frame the drag produces.
+                if self
+                    .pool
+                    .Recreate(
+                        &self.winrt_device,
+                        DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                        2,
+                        windows::Graphics::SizeInt32 {
+                            Width: width,
+                            Height: height,
+                        },
+                    )
+                    .is_ok()
+                {
+                    self.pool_size = (width, height);
+                    // Report the new size to a caller that never set an explicit
+                    // target, so `dimensions` describes the frames actually
+                    // delivered rather than the window's size at open.
+                    self.width = width as u32;
+                    self.height = height as u32;
+                    self.pending_size = None;
+                    self.recreate_failures = 0;
+                } else {
+                    // Require a fresh pair of sightings for the next attempt,
+                    // and give up after three failures in a row: closing the
+                    // share (`open = false`) ends it as lost on the caller's
+                    // next check instead of freezing on a stale picture while
+                    // the pool refuses every recreate.
+                    self.recreate_failures += 1;
+                    self.pending_size = None;
+                    if self.recreate_failures >= 3 {
+                        self.open = false;
+                    }
+                }
+            } else {
+                self.pending_size = Some(size);
             }
             return None;
         }
+
+        // Back at the pool's own size: any half-seen resize is settled away.
+        self.pending_size = None;
 
         let converted = self.readback(&frame);
         // Release the frame whether or not the readback worked. WGC will not

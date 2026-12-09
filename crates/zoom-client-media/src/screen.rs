@@ -186,8 +186,10 @@ fn even_min2(v: u32) -> u32 {
 /// checks — a stride narrower than a row, a buffer too short for the geometry
 /// it claims — match [`bgra_to_i420`] and return `None` rather than panic.
 ///
-/// The pixels take the same BT.601 mapping as [`bgra_to_i420`]: the reduced
-/// image is built first and converted by the one converter, so a pass-through
+/// The pixels take the same BT.601 mapping as [`bgra_to_i420`], applied in
+/// one pass over the source straight into the I420 planes (see
+/// [`packed_to_i420_fit`]): the result is byte-identical to reducing first
+/// and converting the reduced image, and a pass-through
 /// (`out_w == width && out_h == height`) is byte-identical to calling
 /// [`bgra_to_i420`] directly.
 pub fn bgra_to_i420_fit(
@@ -206,9 +208,8 @@ pub fn bgra_to_i420_fit(
 /// its doc and its input contract (an odd source size is accepted, the output
 /// must be even and no larger than the source, a short buffer returns `None`)
 /// describe both. The channel order is the only difference: the box average
-/// reads the blue and red bytes at the offsets `order` names, averages them, and
-/// writes the reduced frame back in the same order for the one converter to
-/// take.
+/// reads the blue and red bytes at the offsets `order` names — a fixed BGR
+/// here would swap the channels of an RGB image.
 pub fn packed_to_i420_fit(
     src: &[u8],
     width: u32,
@@ -244,39 +245,89 @@ pub fn packed_to_i420_fit(
     }
 
     let (ow, oh) = (out_w as usize, out_h as usize);
-    let mut reduced = vec![0u8; ow * oh * 4];
-    for oy in 0..oh {
-        // Integer block edges, so the same caller-independent mapping is used
-        // for every row and no division sits in the pixel loop. A non-integer
-        // ratio (1921 source columns into 1920) leaves one block a pixel
-        // wider, which is the average doing its job rather than an error.
-        let y0 = oy * h / oh;
-        let y1 = ((oy + 1) * h / oh).clamp(y0 + 1, h);
-        for ox in 0..ow {
-            let x0 = ox * w / ow;
-            let x1 = ((ox + 1) * w / ow).clamp(x0 + 1, w);
-            let (mut sum_b, mut sum_g, mut sum_r, mut n) = (0u64, 0u64, 0u64, 0u64);
-            for y in y0..y1 {
-                let row = &src[y * stride..y * stride + row_bytes];
-                for px in row[x0 * 4..x1 * 4].as_chunks::<4>().0 {
-                    sum_b += u64::from(px[b_off]);
-                    sum_g += u64::from(px[1]);
-                    sum_r += u64::from(px[r_off]);
-                    n += 1;
+    let (cw, ch) = (ow / 2, oh / 2);
+    // A pooled frame; the loops below write every sample of every plane, so
+    // whatever the recycled planes hold is wholly overwritten before return.
+    let mut frame = YuvFrame::pooled(out_w, out_h);
+
+    // One pass over the source, straight into the planes. Each output pixel's
+    // block is averaged exactly as the two-pass version averaged it into its
+    // scratch image — per-channel sums over the block count, truncating —
+    // and luma is that truncated average through the same BT.601 formula
+    // [`packed_to_i420`] uses. Chroma then averages the four truncated block
+    // averages of a 2x2 output group (the `/ 4` below), which is exactly what
+    // [`packed_to_i420`] did to the reduced image: replicating both
+    // truncations is what keeps this byte-identical to the two-pass output,
+    // where one division over the whole 2x2 footprint could differ by one.
+    // The 2x2 groups tile the output — and so the source — without overlap,
+    // so every source pixel is read once and no scratch image is allocated.
+    for by in 0..ch {
+        for bx in 0..cw {
+            let (mut sum_b, mut sum_g, mut sum_r) = (0i32, 0i32, 0i32);
+            for dy in 0..2 {
+                // Integer block edges, so the same caller-independent mapping
+                // is used for every row and no division sits in the pixel
+                // loop. A non-integer ratio (1921 source columns into 1920)
+                // leaves one block a pixel wider, which is the average doing
+                // its job rather than an error.
+                let oy = by * 2 + dy;
+                let y0 = oy * h / oh;
+                let y1 = ((oy + 1) * h / oh).clamp(y0 + 1, h);
+                for dx in 0..2 {
+                    let ox = bx * 2 + dx;
+                    let x0 = ox * w / ow;
+                    let x1 = ((ox + 1) * w / ow).clamp(x0 + 1, w);
+                    let (mut block_b, mut block_g, mut block_r, mut n) = (0u64, 0u64, 0u64, 0u64);
+                    for y in y0..y1 {
+                        let row = &src[y * stride..y * stride + row_bytes];
+                        for px in row[x0 * 4..x1 * 4].as_chunks::<4>().0 {
+                            block_b += u64::from(px[b_off]);
+                            block_g += u64::from(px[1]);
+                            block_r += u64::from(px[r_off]);
+                            n += 1;
+                        }
+                    }
+                    let b = (block_b / n) as i32;
+                    let g = (block_g / n) as i32;
+                    let r = (block_r / n) as i32;
+                    frame.y[oy * ow + ox] = clamp8(((66 * r + 129 * g + 25 * b + 128) >> 8) + 16);
+                    sum_b += b;
+                    sum_g += g;
+                    sum_r += r;
                 }
             }
-            // Write the averages back in the input's own order, so the one
-            // converter below reads the reduced frame the same way it read the
-            // source: a fixed BGR here would swap the channels of an RGB image.
-            let out = &mut reduced[(oy * ow + ox) * 4..(oy * ow + ox) * 4 + 4];
-            out[b_off] = (sum_b / n) as u8;
-            out[1] = (sum_g / n) as u8;
-            out[r_off] = (sum_r / n) as u8;
-            out[3] = 255;
+            let b = sum_b / 4;
+            let g = sum_g / 4;
+            let r = sum_r / 4;
+            frame.u[by * cw + bx] = clamp8(((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128);
+            frame.v[by * cw + bx] = clamp8(((112 * r - 94 * g - 18 * b + 128) >> 8) + 128);
         }
     }
 
-    packed_to_i420(&reduced, out_w, out_h, out_w * 4, order)
+    Some(frame)
+}
+
+/// Drain a frame producer to its newest item, dropping every intermediate
+/// on the floor.
+///
+/// `next` yields `Some` items while there is something to take and `None`
+/// when it is exhausted (or, for a non-blocking pull, when nothing new has
+/// arrived): the first `None` stops the drain and whatever has been taken
+/// so far is the answer. Each item taken after the first overwrites the
+/// previous one, dropping it — for a WGC capture frame that drop is what
+/// closes it and returns its buffer to the pool, so draining to the latest
+/// frame costs no pool buffers. An empty producer drains to `None`.
+///
+/// This is the send path's answer to a producer that outran its consumer:
+/// while the capture thread was busy converting and encoding, newer frames
+/// queued behind the one it is converting, and only the newest is worth
+/// converting at all.
+pub fn drain_to_latest<T>(mut next: impl FnMut() -> Option<T>) -> Option<T> {
+    let mut latest = next()?;
+    while let Some(frame) = next() {
+        latest = frame;
+    }
+    Some(latest)
 }
 
 #[cfg(test)]
@@ -568,5 +619,155 @@ mod tests {
         assert!(packed_to_i420(&[0u8; 15], 2, 2, 8, PixelOrder::Rgb).is_none());
         assert!(packed_to_i420(&[0u8; 32], 3, 2, 12, PixelOrder::Rgb).is_none());
         assert!(packed_to_i420_fit(&[0u8; 32], 4, 4, 16, 2, 2, PixelOrder::Rgb).is_none());
+    }
+
+    /// The one-pass fit is byte-identical to the two-pass one it replaced: a
+    /// box average into a scratch image, then [`packed_to_i420`] over it.
+    ///
+    /// The reference below is that two-pass implementation, kept in the test
+    /// so the equivalence is proven rather than assumed — in particular the
+    /// double truncation (per-output-pixel average, then the 2x2 chroma
+    /// average over the truncated averages) that a naive one-pass average
+    /// over the whole chroma footprint would not replicate.
+    #[test]
+    fn the_one_pass_fit_matches_the_two_pass_reference() {
+        // The old two-pass implementation: box-average every channel to a
+        // scratch image in the input's own order, then run the plain
+        // converter over the scratch.
+        fn reference_two_pass(
+            src: &[u8],
+            width: u32,
+            height: u32,
+            stride: u32,
+            out_w: u32,
+            out_h: u32,
+            order: PixelOrder,
+        ) -> Option<YuvFrame> {
+            let (b_off, r_off) = match order {
+                PixelOrder::Bgr => (0usize, 2usize),
+                PixelOrder::Rgb => (2usize, 0usize),
+            };
+            let (w, h) = (width as usize, height as usize);
+            let row_bytes = w * 4;
+            let stride = stride as usize;
+            let (ow, oh) = (out_w as usize, out_h as usize);
+            let mut reduced = vec![0u8; ow * oh * 4];
+            for oy in 0..oh {
+                let y0 = oy * h / oh;
+                let y1 = ((oy + 1) * h / oh).clamp(y0 + 1, h);
+                for ox in 0..ow {
+                    let x0 = ox * w / ow;
+                    let x1 = ((ox + 1) * w / ow).clamp(x0 + 1, w);
+                    let (mut sum_b, mut sum_g, mut sum_r, mut n) = (0u64, 0u64, 0u64, 0u64);
+                    for y in y0..y1 {
+                        let row = &src[y * stride..y * stride + row_bytes];
+                        for px in row[x0 * 4..x1 * 4].as_chunks::<4>().0 {
+                            sum_b += u64::from(px[b_off]);
+                            sum_g += u64::from(px[1]);
+                            sum_r += u64::from(px[r_off]);
+                            n += 1;
+                        }
+                    }
+                    let out = &mut reduced[(oy * ow + ox) * 4..(oy * ow + ox) * 4 + 4];
+                    out[b_off] = (sum_b / n) as u8;
+                    out[1] = (sum_g / n) as u8;
+                    out[r_off] = (sum_r / n) as u8;
+                    out[3] = 255;
+                }
+            }
+            packed_to_i420(&reduced, out_w, out_h, out_w * 4, order)
+        }
+
+        fn solid(width: u32, height: u32) -> Vec<u8> {
+            let mut out = Vec::with_capacity((width * height * 4) as usize);
+            for _ in 0..width * height {
+                out.extend_from_slice(&[30, 180, 120, 255]);
+            }
+            out
+        }
+
+        fn gradient(width: u32, height: u32) -> Vec<u8> {
+            let mut out = Vec::with_capacity((width * height * 4) as usize);
+            for y in 0..height {
+                for x in 0..width {
+                    out.extend_from_slice(&[
+                        ((x * 37 + y * 11) % 256) as u8,
+                        ((x * 17 + y * 53) % 256) as u8,
+                        ((x * 91 + y * 7) % 256) as u8,
+                        255,
+                    ]);
+                }
+            }
+            out
+        }
+
+        fn pseudo_random(width: u32, height: u32) -> Vec<u8> {
+            let mut out = Vec::with_capacity((width * height * 4) as usize);
+            let mut s = 0x9e37_79b9_7f4a_7c15u64;
+            for _ in 0..width * height {
+                let mut px = [255u8; 4];
+                for slot in px.iter_mut().take(3) {
+                    s ^= s << 13;
+                    s ^= s >> 7;
+                    s ^= s << 17;
+                    *slot = (s >> 32) as u8;
+                }
+                out.extend_from_slice(&px);
+            }
+            out
+        }
+
+        // Solid, gradient and pseudo-random sources at an even downscale, an
+        // odd source the fit exists to absorb, and a larger block average.
+        for (w, h, ow, oh) in [(6u32, 4u32, 4u32, 2u32), (5, 3, 4, 2), (8, 8, 4, 4)] {
+            for src in [solid(w, h), gradient(w, h), pseudo_random(w, h)] {
+                let fit = packed_to_i420_fit(&src, w, h, w * 4, ow, oh, PixelOrder::Bgr)
+                    .expect("the one-pass fit");
+                let expected = reference_two_pass(&src, w, h, w * 4, ow, oh, PixelOrder::Bgr)
+                    .expect("the two-pass reference");
+                assert_eq!(fit, expected, "{w}x{h} -> {ow}x{oh} diverged");
+            }
+        }
+
+        // The channel order goes through the same one pass: the same bytes
+        // read as RGBx must match the reference read in the same order.
+        let src = pseudo_random(8, 8);
+        let fit = packed_to_i420_fit(&src, 8, 8, 32, 4, 4, PixelOrder::Rgb).expect("rgb fit");
+        let expected =
+            reference_two_pass(&src, 8, 8, 32, 4, 4, PixelOrder::Rgb).expect("rgb reference");
+        assert_eq!(fit, expected, "the rgb one-pass fit diverged");
+    }
+
+    #[test]
+    fn drain_to_latest_keeps_only_the_newest() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        struct Counted {
+            id: u32,
+            drops: Rc<Cell<usize>>,
+        }
+
+        impl Drop for Counted {
+            fn drop(&mut self) {
+                self.drops.set(self.drops.get() + 1);
+            }
+        }
+
+        let drops = Rc::new(Cell::new(0usize));
+        let mut ids = [1u32, 2, 3].into_iter();
+        let newest = drain_to_latest(|| {
+            ids.next().map(|id| Counted {
+                id,
+                drops: Rc::clone(&drops),
+            })
+        })
+        .expect("a newest frame");
+
+        assert_eq!(newest.id, 3, "the drain did not return the last frame");
+        assert_eq!(drops.get(), 2, "the intermediates were not dropped");
+
+        let none: Option<Counted> = drain_to_latest(|| None);
+        assert!(none.is_none(), "an empty producer is not an empty drain");
     }
 }

@@ -171,9 +171,9 @@ fn main() -> iced::Result {
         .subscription(app::subscription)
         .window_size((980.0, 640.0))
         .centered()
-        // MSAAx4 is on by default (the 98b behaviour FIX-L7 restored after
-        // fullscreen DX12 present composition regressed with it off); only an
-        // explicit `ZR_MSAA=0`/`off`/`none` disables it (see `gpu::msaa`).
+        // MSAAx4 is off by default (the live A/B/C proof at 789f327 showed
+        // smooth playback and fullscreen with it both on and off); only an
+        // explicit `ZR_MSAA=4`/`1`/`on`/`true` enables it (see `gpu::msaa`).
         .antialiasing(gpu::msaa(std::env::var("ZR_MSAA").ok().as_deref()))
         // The app handles the close request itself (`Message::CloseRequested`)
         // so leaving — and the bounded camera shutdown that goes with it — runs

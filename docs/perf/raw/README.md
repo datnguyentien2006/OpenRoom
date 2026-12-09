@@ -337,15 +337,15 @@ uniform fed from the media crate's `ColorMatrix`, and a slot is rebuilt when a
 picture's size or format changes. A bounded frame-buffer pool
 (`crates/zoom-client-media/src/pool.rs`, 8 free buffers per plane size,
 `ZR_FRAME_POOL_CAP` overrides) recycles plane `Vec`s across the camera, decoder,
-screen and scale paths. MSAA is on by default since FIX-L7 (W2-L11 turned it
-off; `ZR_MSAA=0`/`off`/`none` opts out), and the per-vsync `frames()`
+screen and scale paths. MSAA is off by default (`ZR_MSAA=4` opts in; FIX-L7's
+default-on was reversed by FIX-L8 on live A/B/C proof), and the per-vsync `frames()`
 subscription is demand-driven for a still windowed Stage, continuous while a
 live meeting has publishers/presenter (FIX-L6 supersedes the fullscreen half:
 in a live meeting fullscreen keeps the per-vsync pump).
 
 | File | What it is |
 |---|---|
-| `wave2-l11-gpu-frame-2026-12-09.txt` | **The W2-L11 GPU frame pass.** Native Windows MSVC 1.100.0: `cargo check --workspace --all-targets --target x86_64-pc-windows-msvc` rc=0, `fmt --check` rc=0, `clippy -p zoom-client-media -p zoom-desktop --all-targets -D warnings` rc=0 (and the feature-gated `--features screen-wgc`/`camera-mf` clippy rc=0), `cargo test -p zoom-client-media --lib` **381 passed / 0 failed**, `cargo test -p zoom-desktop -- --test-threads=1` **350 passed / 0 failed**. The default-thread desktop run ends 347/3 on the recorded Windows-only parallel flake (ledger F2 + two screen wall-clock deadlines), which pass alone and pass as a whole suite single-threaded and are not in a file this pass touches. The NV12 and packed shader branches are **UNVERIFIED live** - no producer emits those shapes to the tile yet - so they are proven by tests; the MSAA default (on since FIX-L7) and redraw pacing are manual rows 32-33 of `docs/desktop-manual-checklist.md`. |
+| `wave2-l11-gpu-frame-2026-12-09.txt` | **The W2-L11 GPU frame pass.** Native Windows MSVC 1.100.0: `cargo check --workspace --all-targets --target x86_64-pc-windows-msvc` rc=0, `fmt --check` rc=0, `clippy -p zoom-client-media -p zoom-desktop --all-targets -D warnings` rc=0 (and the feature-gated `--features screen-wgc`/`camera-mf` clippy rc=0), `cargo test -p zoom-client-media --lib` **381 passed / 0 failed**, `cargo test -p zoom-desktop -- --test-threads=1` **350 passed / 0 failed**. The default-thread desktop run ends 347/3 on the recorded Windows-only parallel flake (ledger F2 + two screen wall-clock deadlines), which pass alone and pass as a whole suite single-threaded and are not in a file this pass touches. The NV12 and packed shader branches are **UNVERIFIED live** - no producer emits those shapes to the tile yet - so they are proven by tests; the MSAA default (off; FIX-L7's on reversed by FIX-L8) and redraw pacing are manual rows 32-33 of `docs/desktop-manual-checklist.md`. |
 
 ## Smooth playback restored after W2-L11 (FIX-L6): `fix-l6-smooth-playback-2026-12-09.txt`
 
@@ -370,13 +370,30 @@ paid a duplicate present), and Fullscreen still froze because W2-L11's
 MSAA-off default changed the DX12 surface composition path — the only
 surface-affecting delta since smooth-at-98b. FIX-L7 keeps the pump armed
 continuously while a live meeting has publishers/presenter (quiet when idle,
-alone, synthetic or in the lobby) and restores MSAAx4 on by default
-(`ZR_MSAA=0`/`off`/`none` opts out). zoom-desktop display loop only; the
+alone, synthetic or in the lobby) and restored MSAAx4 on by default at that
+time (reversed by FIX-L8 on live proof). zoom-desktop display loop only; the
 media crate is untouched (FIX-L8).
 
 | File | What it is |
 |---|---|
 | `fix-l7-display-smooth-2026-12-09.txt` | **The FIX-L7 display-smoothness pass.** Native Windows MSVC 1.100.0: `fmt --check` rc=0, `clippy -p zoom-client-media -p zoom-desktop --all-targets -D warnings` rc=0, `cargo test -p zoom-desktop -- --test-threads=1` **356 passed / 0 failed**. Negative proofs executed: removing the continuity term fails the presenting/thirty-frame tests; restoring off-by-default MSAA fails `msaa_is_on_unless_explicitly_disabled`. Live windowed drops and fullscreen composition are **UNVERIFIED** here — manual rows 32-33 on the rebuilt binary. |
+
+## Screen-share send smoothness + MSAA None default (FIX-L8): `fix-l8-screen-send-2026-12-10.txt`
+
+The screen encoder ran RC_BITRATE_MODE with frame skipping off, so OpenH264
+ignored its bitrate target entirely (82478 kbps measured at 720p against a
+1750 kbps tier) and a YouTube window flooded the shared socket, PLI-storming
+every viewer. FIX-L8 turns skip on for the screen profile (bounded-bytes test
+replaces the old never-drops pin), caps the send box at 720p30 with tier
+bitrates, recreates the encoder on fitted-size changes, debounces screen PLIs
+(300 ms), drains WGC to the latest frame, coalesces pool recreates with a
+3-strike failure cap, makes the BGRA fit one-pass, and adds a 10 s
+`screen send` telemetry line. MSAA defaults to None again on live A/B/C proof
+(display paths from FIX-L7 are permanently locked and untouched).
+
+| File | What it is |
+|---|---|
+| `fix-l8-screen-send-2026-12-10.txt` | **The FIX-L8 screen-send pass.** Native Windows MSVC 1.100.0: `fmt --check` rc=0, `clippy -p zoom-client-media -p zoom-desktop --all-targets -D warnings` rc=0, `cargo test -p zoom-client-media --lib` **387 passed / 0 failed**, `cargo test -p zoom-desktop -- --test-threads=1` **359 passed / 0 failed**. Negative proofs: skip-off spent 82478 kbps at 720p; recreate-off failed decoded segment size (1280x720 vs 960x720); default-on MSAA failed its test. Live send smoothness is **UNVERIFIED** here — manual rows 21-27/32-33 on the rebuilt binary. |
 
 ## M3 echo-canceller measurement (2026-11-23): `m3-aec-2026-11-23.txt`
 

@@ -454,8 +454,8 @@ reached through `dlopen`.
 **GPU frame path (W2-L11).** The tile now uploads NV12 (luma + interleaved
 `Rg8` chroma) and packed RGBA/BGRA as well as I420, applies a per-frame
 Rec.601/709 matrix, recycles plane buffers through a bounded pool, ships with
-MSAAx4 on by default (FIX-L7 restored the 98b default after fullscreen DX12
-present composition regressed with it off; `ZR_MSAA=0`/`off`/`none` opts out),
+MSAA off by default (FIX-L8: live A/B/C proof showed fullscreen/display smooth
+on both settings, so None is the safe default; `ZR_MSAA=4`/`1`/`on`/`true` opts in),
 and asks for the per-vsync frame clock while the picture moves, continuously
 while a live meeting has publishers/presenter, and in a live meeting while
 fullscreen (FIX-L6: the Tick no longer marks a new picture presented before the
@@ -480,7 +480,7 @@ themselves are covered by the unit tests and not by a live capture here.
 | 30 | Linux/PipeWire build (`audio-pipewire`): share a monitor while a player plays audio, with "share system audio" ticked, then toggle it off and back on | the far end hears the machine's playback mixed with the presenter's voice, and the toggle produces no click; the far end is *allowed* to hear this client's own playback echoed (the sink mix has no per-process exclusion), which the docs state rather than prevent | UNVERIFIED |
 | 31 | Linux, native Ubuntu or Debian: `sudo apt install ./zoom-desktop_0.1.0_amd64.deb`, launch from the application menu and run `zoom-desktop --version`; then `sudo apt remove zoom-desktop` | the app appears in the menu with its icon (grouped under a single launcher by `StartupWMClass`), launches, and `--version` matches the package's commit and feature set; `apt remove` leaves nothing behind | UNVERIFIED |
 | 32 | Fullscreen a Stage (moving YouTube share, then a still picture), move the mouse and drag the window while fullscreen and windowed, then let a new frame arrive on a still picture | entering/exiting fullscreen never freezes on a stale or blank surface (in a meeting the per-vsync pump keeps presenting while fullscreen, FIX-L6, so app CPU at the present cadence while fullscreen is expected); mouse-move/drag/resize never stalls playback; windowed playback presents every arriving frame at full cadence with no mouse input (FIX-L7 continuity pump while publishers/a presenter are live, at the present cadence); with no publishers/presenter (alone, lobby, synthetic) and a still picture the app stops repainting at the monitor rate | UNVERIFIED |
-| 33 | Launch the default build on a Stage with rounded panel edges and a 1:1 share, enter Fullscreen, then relaunch with `ZR_MSAA=0` for comparison | the default build runs MSAAx4 (the 98b behaviour FIX-L7 restored after fullscreen DX12 present composition regressed with it off) and Fullscreen entry does not freeze; only `ZR_MSAA=0`/`off`/`none` turns MSAA off | UNVERIFIED |
+| 33 | Launch the default build on a Stage with rounded panel edges and a 1:1 share, enter Fullscreen, then relaunch with `ZR_MSAA=4` for comparison | the default build runs with MSAA off (live A/B/C proof at FIX-L8: display and Fullscreen smooth on both settings, so None is the safe default) and Fullscreen entry does not freeze; only `ZR_MSAA=4`/`1`/`on`/`true` turns MSAAx4 on | UNVERIFIED |
 
 ## 6. What to report back
 

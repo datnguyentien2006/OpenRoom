@@ -29,19 +29,37 @@ use zoom_client_media::screen::fit_even;
 use zoom_client_media::screen_source::{CaptureTarget, ScreenSource};
 use zoom_client_media::send::{PacketSink, ScreenPacket};
 
-/// The 1080p screen tier: the box every capture is fitted into, from the
-/// encoder's own tier constant.
-pub const SCREEN_WIDTH: u32 = zoom_client_media::encode::SCREEN_1080P.0;
+/// The 720p screen tier: the box every capture is fitted into, from the
+/// encoder's own tier constant. A 1080p (or larger) display is sent at 720p:
+/// at the share's frame rate the 720p encode fits its frame budget where the
+/// 1080p encode did not, and both tiers sit inside the SFU's per-share egress
+/// budget (zoom_media::sfu::Config::screen_bps), which is the relay's number
+/// and not this encoder's to spend.
+pub const SCREEN_WIDTH: u32 = zoom_client_media::encode::SCREEN_720P.0;
 /// See SCREEN_WIDTH.
-pub const SCREEN_HEIGHT: u32 = zoom_client_media::encode::SCREEN_1080P.1;
-/// The share's frame rate: the screen tier's own default, not the camera's.
-pub const SCREEN_FPS: u32 = zoom_client_media::encode::SCREEN_FPS_DEFAULT;
-/// The screen encoder's target, in bits per second: the 1080p tier's target
-/// from the encoder's own constants, so the two cannot drift apart. It sits
-/// well inside the SFU's per-share egress budget
-/// (zoom_media::sfu::Config::screen_bps), which is the relay's number and not
-/// this encoder's to spend.
-pub const SCREEN_BPS: u32 = zoom_client_media::encode::SCREEN_1080P_BPS;
+pub const SCREEN_HEIGHT: u32 = zoom_client_media::encode::SCREEN_720P.1;
+/// The share's frame rate: 30 fps, a literal here rather than the media
+/// crate's screen default. At the 720p box the encode fits the 33 ms frame
+/// this rate allows; 24 fps left the share visibly choppy on full-motion
+/// content. The pacing interval derives from this constant.
+pub const SCREEN_FPS: u32 = 30;
+
+/// The encode size and bitrate tier for a source of `src_w`×`src_h`:
+/// the source fitted into the 720p box (never upscaled), with the 720p
+/// tier's bitrate at or below 720p's pixel count and the 1080p tier's above
+/// it. Pure, so the tier choice is pinned by a test rather than by a live
+/// share. The bitrates are the encoder's own tier constants, so the two
+/// cannot drift apart.
+fn encode_box(src_w: u32, src_h: u32) -> (u32, u32, u32) {
+    let (w, h) = fit_even(src_w, src_h, SCREEN_WIDTH, SCREEN_HEIGHT);
+    let bps = if u64::from(w) * u64::from(h) <= 1280 * 720 {
+        zoom_client_media::encode::SCREEN_720P_BPS
+    } else {
+        zoom_client_media::encode::SCREEN_1080P_BPS
+    };
+    (w, h, bps)
+}
+
 /// How many encoded screen access units may wait for the send thread. Bounded:
 /// a screen access unit is large, and the sender drains it within a millisecond,
 /// so a queue longer than this is the sender falling behind, not a burst.
@@ -211,7 +229,7 @@ fn closed_end(target: CaptureTarget, display_reason: &str) -> ScreenEnd {
     }
 }
 
-/// The screen thread: open the source, fit every frame into the 1080p box, and
+/// The screen thread: open the source, fit every frame into the 720p box, and
 /// encode at the share's rate.
 ///
 /// Opening and encoding happen here, and the frames cross a bounded channel.
@@ -233,13 +251,60 @@ fn screen_worker(setup: ScreenSetup, stop: Arc<AtomicBool>) {
         tx,
         preview,
     } = setup;
-    let mut source = match open(target) {
+    let source = match open(target) {
         Ok(source) => source,
         Err(e) => {
             let _ = tx.send(ScreenMsg::End(ScreenEnd::Lost(e)));
             return;
         }
     };
+    screen_send_loop(
+        source,
+        SendLoop {
+            target,
+            pli: &pli,
+            honour_pli,
+            base_ms,
+            tx: &tx,
+            preview: &preview,
+            stop: &stop,
+        },
+    );
+}
+
+/// The borrowed pieces of a share the send loop reads and writes: the
+/// keyframe-request bit, the send channel, the preview slot and the stop
+/// flag, plus the values that stamp its packets. Bundled so the loop's own
+/// signature carries only the source it owns.
+struct SendLoop<'a> {
+    target: CaptureTarget,
+    pli: &'a AtomicU64,
+    honour_pli: bool,
+    base_ms: u64,
+    tx: &'a SyncSender<ScreenMsg>,
+    preview: &'a PreviewSlot,
+    stop: &'a AtomicBool,
+}
+
+/// The capture-and-encode loop on the thread that opened `source`: fit every
+/// frame into the 720p box, encode it, and pace the pull at the share rate.
+///
+/// Generic over the capture source so a test double can drive the same loop
+/// (per-frame sizes, then a close) that production drives with a
+/// `ScreenSource`; the source itself never leaves this thread either way.
+/// A source born closed ends here exactly as it did inline: the caller has
+/// already reported an open *failure*, this reports a share whose target
+/// died in the instant after opening.
+fn screen_send_loop<S: Capture>(mut source: S, loop_args: SendLoop<'_>) {
+    let SendLoop {
+        target,
+        pli,
+        honour_pli,
+        base_ms,
+        tx,
+        preview,
+        stop,
+    } = loop_args;
     if !source.is_open() {
         // Opened and already closed: a window the user destroyed in that
         // instant is the same event as one closed mid-share, not a failure to
@@ -251,15 +316,17 @@ fn screen_worker(setup: ScreenSetup, stop: Arc<AtomicBool>) {
         return;
     }
 
-    // The encode size is the source's own, fitted into the 1080p box: a 4K or
-    // QHD display is sent at 1080p, a 720p one at its own size (never upscaled).
-    // The target is given to the source as well, so a capture backend that can
-    // convert while the pixels are still BGRA averages the downscale instead of
-    // dropping pixels; a source that ignores it is scaled below.
+    // The encode size is the source's own, fitted into the 720p box: a 4K,
+    // QHD or 1080p display is sent at 720p, a smaller one at its own size
+    // (never upscaled), with the bitrate tier following the fitted size (see
+    // `encode_box`). The target is given to the source as well, so a capture
+    // backend that can convert while the pixels are still BGRA averages the
+    // downscale instead of dropping pixels; a source that ignores it is
+    // scaled below.
     let (src_w, src_h) = source.dimensions();
-    let (w, h) = fit_even(src_w, src_h, SCREEN_WIDTH, SCREEN_HEIGHT);
+    let (mut w, mut h, mut bps) = encode_box(src_w, src_h);
     source.set_target_size(w, h);
-    let mut encoder = match OpenH264Encoder::screen_encoder(w, h, SCREEN_FPS, SCREEN_BPS) {
+    let mut encoder = match OpenH264Encoder::screen_encoder(w, h, SCREEN_FPS, bps) {
         Ok(encoder) => encoder,
         Err(e) => {
             let _ = tx.send(ScreenMsg::End(ScreenEnd::Lost(format!(
@@ -273,20 +340,91 @@ fn screen_worker(setup: ScreenSetup, stop: Arc<AtomicBool>) {
     let started = Instant::now();
     let mut next = Instant::now();
     let mut index: u64 = 0;
+    // PLI debounce state: when the last forced keyframe went out, and whether
+    // a request arrived inside the debounce window and is still owed one.
+    let mut last_forced: Option<Instant> = None;
+    let mut pending_force = false;
+    // The previous frame's own (unfitted) size: a change in it forces an IDR
+    // on the transition frame even when the fitted box is unchanged.
+    let mut prev_raw_size: Option<(u32, u32)> = None;
+    // Whether the current run of encode errors has already been logged, so a
+    // failing encoder warns once per run instead of once per frame.
+    let mut encode_error_warned = false;
+    let mut last_log = Instant::now();
+    // Window counters for the 10 s telemetry line. All of them reset when the
+    // line is emitted; the one that is not a counter (encode_ms_last) also
+    // resets, so a quiet window reports 0.00 rather than the last value of a
+    // busier one.
+    let mut wgc_frames: u64 = 0;
+    let mut wgc_none: u64 = 0;
+    let mut encoded_frames: u64 = 0;
+    let mut queue_full_drops: u64 = 0;
+    let mut encode_skipped_rc: u64 = 0;
+    let mut encode_errors: u64 = 0;
+    let mut encode_calls: u64 = 0;
+    let mut encode_ms_total = Duration::ZERO;
+    let mut encode_ms_last: f64 = 0.0;
+    let mut window_bytes: u64 = 0;
+    let mut scaled: u64 = 0;
+    let mut recreates: u64 = 0;
+    let mut pli_wanted: u64 = 0;
+    let mut pli_suppressed: u64 = 0;
+    let mut pli_keyframes: u64 = 0;
     while !stop.load(Ordering::Acquire) {
         match source.frame(started.elapsed()) {
             Some(frame) => {
+                wgc_frames += 1;
                 // The capture clock is read the moment the picture arrives, not
                 // when the encoder is done: an access unit is timed by when it
                 // was captured, so a slow encode reports the gap it actually
                 // had instead of re-dating every frame to its own encode time.
                 let captured = started.elapsed();
+                let raw_size = (frame.width, frame.height);
+                let raw_changed = prev_raw_size.is_some_and(|prev| prev != raw_size);
+                prev_raw_size = Some(raw_size);
+                // A frame whose fitted size no longer matches the encoder's
+                // recreates it: a resized window or display must not be encoded
+                // into the old box (distorted) or upscaled into it. The new
+                // encoder's first encode is an IDR on its own, so no force bit
+                // is needed for this frame, and that IDR also satisfies any
+                // pending PLI — hence the debounce stamp and the cleared
+                // pending flag. `bps` is a function of the fitted size, so
+                // comparing the tuple is comparing the dims, with the tier
+                // kept alongside them. On failure the old encoder and size
+                // stay in force and this frame is encoded at the old size.
+                let (nw, nh, nbps) = encode_box(frame.width, frame.height);
+                if (nw, nh, nbps) != (w, h, bps) {
+                    match OpenH264Encoder::screen_encoder(nw, nh, SCREEN_FPS, nbps) {
+                        Ok(new_encoder) => {
+                            encoder = new_encoder;
+                            source.set_target_size(nw, nh);
+                            w = nw;
+                            h = nh;
+                            bps = nbps;
+                            recreates += 1;
+                            encode_error_warned = false;
+                            last_forced = Some(Instant::now());
+                            pending_force = false;
+                        }
+                        Err(e) => {
+                            encode_errors += 1;
+                            if !encode_error_warned {
+                                tracing::warn!(
+                                    error = %e,
+                                    "screen encoder recreation failed; keeping the previous size"
+                                );
+                                encode_error_warned = true;
+                            }
+                        }
+                    }
+                }
                 // A source that honoured the target (WGC) hands back the box
                 // size already; one that did not (the synthetic doubles) is
                 // rescaled here.
                 let frame = if (frame.width, frame.height) == (w, h) {
                     frame
                 } else {
+                    scaled += 1;
                     scaled_to(&frame, w, h)
                 };
                 // Publish the frame for the local Stage before encoding it. The
@@ -302,30 +440,85 @@ fn screen_worker(setup: ScreenSetup, stop: Arc<AtomicBool>) {
                     });
                 }
                 // A keyframe request is a bit, not a call: read and clear it, so
-                // one PLI produces one IDR and a storm cannot stack them.
-                let force = take_keyframe_request(&pli, honour_pli);
-                if let Ok(Some(encoded)) = encoder.encode(&frame, force) {
-                    let packet = ScreenPacket {
-                        bytes: encoded.bytes,
-                        // The access unit's time is when it was captured, not
-                        // the index times the intended interval and not the
-                        // moment its encode finished.
-                        rtp_ms: base_ms + captured.as_millis() as u64,
-                        keyframe: encoded.keyframe,
-                    };
-                    match tx.try_send(ScreenMsg::Packet(packet)) {
-                        Ok(()) => {}
-                        // The send thread dropped the queue: the share is over,
-                        // so this thread ends and releases the capture.
-                        Err(TrySendError::Disconnected(_)) => return,
-                        // Drop the newest rather than block the capture on a
-                        // sender that is behind; the next frame repairs it.
-                        Err(TrySendError::Full(_)) => {}
+                // one PLI produces one IDR and a storm cannot stack them. The
+                // debounce admits at most one PLI-forced IDR per interval; a
+                // request inside the window stays pending (and counts as
+                // suppressed for this frame) instead of being lost, so a
+                // genuine recovery still lands once the window opens.
+                let now = Instant::now();
+                let fresh = take_keyframe_request(pli, honour_pli);
+                if fresh {
+                    pli_wanted += 1;
+                }
+                let wanted = fresh || pending_force;
+                let force = if wanted && admit_screen_keyframe(last_forced, now) {
+                    last_forced = Some(now);
+                    pending_force = false;
+                    pli_keyframes += 1;
+                    true
+                } else {
+                    if fresh {
+                        pli_suppressed += 1;
+                    }
+                    pending_force = wanted;
+                    false
+                };
+                // A change in the source's own size forces an IDR on this
+                // frame even when the fitted box is unchanged (a 1080p source
+                // into the 720p box): receivers get a fresh reference at the
+                // resolution switch instead of a P-frame chain across it. When
+                // the box did change, the recreated encoder's first encode is
+                // that IDR already and this changes nothing.
+                let force = force || raw_changed;
+                let enc_started = Instant::now();
+                let enc_result = encoder.encode(&frame, force);
+                let enc_ms = enc_started.elapsed();
+                encode_ms_total += enc_ms;
+                encode_calls += 1;
+                encode_ms_last = enc_ms.as_secs_f64() * 1000.0;
+                match enc_result {
+                    Ok(Some(encoded)) => {
+                        encode_error_warned = false;
+                        encoded_frames += 1;
+                        window_bytes += encoded.bytes.len() as u64;
+                        let packet = ScreenPacket {
+                            bytes: encoded.bytes,
+                            // The access unit's time is when it was captured, not
+                            // the index times the intended interval and not the
+                            // moment its encode finished.
+                            rtp_ms: base_ms + captured.as_millis() as u64,
+                            keyframe: encoded.keyframe,
+                        };
+                        match tx.try_send(ScreenMsg::Packet(packet)) {
+                            Ok(()) => {}
+                            // The send thread dropped the queue: the share is over,
+                            // so this thread ends and releases the capture.
+                            Err(TrySendError::Disconnected(_)) => return,
+                            // Drop the newest rather than block the capture on a
+                            // sender that is behind; the next frame repairs it.
+                            Err(TrySendError::Full(_)) => {
+                                queue_full_drops += 1;
+                            }
+                        }
+                    }
+                    Ok(None) => {
+                        // The rate controller skipped this picture: no access
+                        // unit goes on the wire for it.
+                        encode_error_warned = false;
+                        encode_skipped_rc += 1;
+                    }
+                    Err(e) => {
+                        encode_errors += 1;
+                        if !encode_error_warned {
+                            tracing::warn!(error = %e, "screen encode failed; dropping the frame");
+                            encode_error_warned = true;
+                        }
                     }
                 }
                 index += 1;
             }
             None => {
+                wgc_none += 1;
                 // A source that reports itself closed has ended the share: the
                 // Media Foundation reader's shape on a lost display. Send the
                 // end and stop; the send thread releases the floor. A window
@@ -345,9 +538,75 @@ fn screen_worker(setup: ScreenSetup, stop: Arc<AtomicBool>) {
         // catch-up frames.
         let (deadline, wait) = pace(next, Instant::now(), interval);
         next = deadline;
+        // Ten-second telemetry, emitted after the pacing decision and before
+        // the sleep so even a quiet (open but frameless) source reports. Every
+        // counter in the line is a window counter and resets here; `dropped`
+        // is the wire-ward loss in the window — queue-full drops plus
+        // rate-control skips — and `kbps_avg` is the window's bytes over its
+        // actual elapsed seconds.
+        if last_log.elapsed() >= Duration::from_secs(10) {
+            let window_secs = last_log.elapsed().as_secs_f64();
+            let dropped = queue_full_drops + encode_skipped_rc;
+            let kbps_avg = (window_bytes as f64 * 8.0 / (window_secs * 1000.0)) as u64;
+            let encode_ms_avg = if encode_calls > 0 {
+                encode_ms_total.as_secs_f64() * 1000.0 / encode_calls as f64
+            } else {
+                0.0
+            };
+            tracing::info!(
+                "screen send wgc_frames={} wgc_none={} encoded_frames={} dropped={} encode_ms_avg={:.2} encode_ms_last={:.2} kbps_avg={} w={} h={} scaled={} recreates={} pli_keyframes={} pli_wanted={} pli_suppressed={} encode_errors={}",
+                wgc_frames,
+                wgc_none,
+                encoded_frames,
+                dropped,
+                encode_ms_avg,
+                encode_ms_last,
+                kbps_avg,
+                w,
+                h,
+                scaled,
+                recreates,
+                pli_keyframes,
+                pli_wanted,
+                pli_suppressed,
+                encode_errors
+            );
+            wgc_frames = 0;
+            wgc_none = 0;
+            encoded_frames = 0;
+            queue_full_drops = 0;
+            encode_skipped_rc = 0;
+            encode_errors = 0;
+            encode_calls = 0;
+            encode_ms_total = Duration::ZERO;
+            encode_ms_last = 0.0;
+            window_bytes = 0;
+            scaled = 0;
+            recreates = 0;
+            pli_wanted = 0;
+            pli_suppressed = 0;
+            pli_keyframes = 0;
+            last_log = Instant::now();
+        }
         if let Some(wait) = wait {
             thread::sleep(wait);
         }
+    }
+}
+
+/// Whether a PLI-forced screen keyframe is admitted at `now`: always when
+/// none has been forced yet, otherwise only once the media crate's minimum
+/// keyframe interval has passed since the last forced one. A request inside
+/// the window is not dropped by the caller — it stays pending and is admitted
+/// by a later frame — so a PLI storm costs at most one IDR per interval
+/// instead of one per frame. Pure arithmetic on instants, beside `pace`, so
+/// the window is unit-tested without a clock.
+fn admit_screen_keyframe(last_forced: Option<Instant>, now: Instant) -> bool {
+    match last_forced {
+        None => true,
+        Some(last) => now
+            .checked_duration_since(last)
+            .is_some_and(|elapsed| elapsed >= zoom_client_media::simulcast::KEYFRAME_MIN_INTERVAL),
     }
 }
 
@@ -1631,6 +1890,245 @@ mod tests {
         let (deadline, wait) = pace(next, now, interval);
         assert_eq!(deadline, now, "a whole interval behind must resync to now");
         assert_eq!(wait, None, "the resync ticks immediately");
+    }
+
+    #[test]
+    fn encode_box_fits_the_source_into_the_720p_box_by_tier() {
+        use zoom_client_media::encode::{SCREEN_720P_BPS, SCREEN_1080P_BPS};
+        // A 1080p source is sent at 720p on the 720p tier, and so is a larger
+        // 16:9 source: the box is the ceiling, never the source's own size.
+        assert_eq!(encode_box(1920, 1080), (1280, 720, SCREEN_720P_BPS));
+        assert_eq!(encode_box(2560, 1440), (1280, 720, SCREEN_720P_BPS));
+        // Inside the box the size is the source's own (never upscaled).
+        assert_eq!(encode_box(1280, 720), (1280, 720, SCREEN_720P_BPS));
+        assert_eq!(encode_box(640, 360), (640, 360, SCREEN_720P_BPS));
+        // Odd source dimensions come out even and inside the box, exactly as
+        // fit_even decides, on the tier their fitted pixel count falls in.
+        let (w, h, bps) = encode_box(1365, 767);
+        assert_eq!((w, h), fit_even(1365, 767, SCREEN_WIDTH, SCREEN_HEIGHT));
+        assert!(
+            w % 2 == 0 && h % 2 == 0 && w <= SCREEN_WIDTH && h <= SCREEN_HEIGHT,
+            "the odd fit escaped the box or an axis: {w}x{h}"
+        );
+        let tier = if u64::from(w) * u64::from(h) <= 1280 * 720 {
+            SCREEN_720P_BPS
+        } else {
+            SCREEN_1080P_BPS
+        };
+        assert_eq!(bps, tier, "the odd fit took the wrong bitrate tier");
+    }
+
+    #[test]
+    fn admit_screen_keyframe_enforces_the_debounce_window() {
+        // The first request always goes out. Inside the 300 ms window a
+        // request is refused (the caller keeps it pending); at the window's
+        // edge it is admitted again. This is the arithmetic that stops a PLI
+        // storm from becoming an IDR-per-frame storm.
+        let now = Instant::now();
+        assert!(
+            admit_screen_keyframe(None, now),
+            "a first keyframe request was refused"
+        );
+        let last = now;
+        assert!(
+            !admit_screen_keyframe(Some(last), last + Duration::from_millis(100)),
+            "a keyframe 100 ms after the last was admitted"
+        );
+        assert!(
+            admit_screen_keyframe(Some(last), last + Duration::from_millis(300)),
+            "a keyframe 300 ms after the last was refused"
+        );
+    }
+
+    /// A capture double that yields a scripted run of frame sizes, one size
+    /// per frame, then closes. It deliberately does not override
+    /// set_target_size: its frames carry their native scripted size (as the
+    /// synthetic source's do), so the worker's rescale and encoder-recreate
+    /// branch sees every transition. Frames are built with from_planes
+    /// because a scripted size may be odd, which YuvFrame::black refuses.
+    struct ScriptedSizes {
+        script: Vec<(u32, u32)>,
+        next: usize,
+        serial: u64,
+        open: bool,
+    }
+
+    impl ScriptedSizes {
+        fn new(script: Vec<(u32, u32)>) -> Self {
+            Self {
+                script,
+                next: 0,
+                serial: 0,
+                open: true,
+            }
+        }
+
+        fn frame_at(serial: u64, width: u32, height: u32) -> YuvFrame {
+            // A different fill per frame, so no two pictures in the run are
+            // the same to the encoder; the size is the script's, odd included.
+            let fill = 16 + ((serial * 29) % 200) as u8;
+            let chroma = ((width / 2) * (height / 2)) as usize;
+            YuvFrame::from_planes(
+                width,
+                height,
+                vec![fill; (width * height) as usize],
+                vec![128; chroma],
+                vec![128; chroma],
+            )
+        }
+    }
+
+    impl Capture for ScriptedSizes {
+        fn frame(&mut self, _now: Duration) -> Option<YuvFrame> {
+            let Some(&(width, height)) = self.script.get(self.next) else {
+                // The script is spent: this pull is the close, the same shape
+                // a real source takes when its session ends.
+                self.open = false;
+                return None;
+            };
+            self.next += 1;
+            let serial = self.serial;
+            self.serial += 1;
+            Some(Self::frame_at(serial, width, height))
+        }
+
+        fn dimensions(&self) -> (u32, u32) {
+            // The size of the next scripted frame: what the worker fits its
+            // opening encoder to, before any frame has been pulled.
+            self.script
+                .get(self.next)
+                .or_else(|| self.script.last())
+                .copied()
+                .unwrap_or((1280, 720))
+        }
+
+        fn is_open(&self) -> bool {
+            self.open
+        }
+    }
+
+    #[test]
+    fn a_resized_source_recreates_the_encoder_and_keys_each_transition() {
+        // The resize sequence: a 720p source, then 1080p, then a 4:3 panel,
+        // then an odd-sized window. Three frames per size, then the source
+        // closes so the worker exits on its own. The 1920x1080 step fits to
+        // the same 720p box, so it keys via the raw-size change rather than
+        // a recreation; the other two steps change the fitted size and
+        // recreate the encoder, whose first encode is the keyframe.
+        let frames_per_size = 3;
+        let script: Vec<(u32, u32)> = vec![
+            (1280, 720),
+            (1280, 720),
+            (1280, 720),
+            (1920, 1080),
+            (1920, 1080),
+            (1920, 1080),
+            (1024, 768),
+            (1024, 768),
+            (1024, 768),
+            (1365, 767),
+            (1365, 767),
+            (1365, 767),
+        ];
+        let (tx, rx) = mpsc::sync_channel::<ScreenMsg>(SCREEN_QUEUE_CAP);
+        let pli = Arc::new(AtomicU64::new(0));
+        let slot = preview();
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_stop = Arc::clone(&stop);
+        let worker = thread::spawn(move || {
+            screen_send_loop(
+                ScriptedSizes::new(script),
+                SendLoop {
+                    target: CaptureTarget::Primary,
+                    pli: &pli,
+                    honour_pli: true,
+                    base_ms: 0,
+                    tx: &tx,
+                    preview: &slot,
+                    stop: &thread_stop,
+                },
+            );
+        });
+        // Drain on this thread while the loop runs on its own, until the
+        // source's close ends the share or the deadline passes.
+        let mut packets = Vec::new();
+        let mut saw_end = false;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !saw_end && Instant::now() < deadline {
+            match rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(ScreenMsg::Packet(packet)) => packets.push(packet),
+                Ok(ScreenMsg::End(_)) => saw_end = true,
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => saw_end = true,
+            }
+        }
+        if !saw_end {
+            stop.store(true, Ordering::SeqCst);
+        }
+        let joined = worker.join();
+        assert!(
+            saw_end,
+            "the scripted share did not end when its source closed ({} packets)",
+            packets.len()
+        );
+        assert!(joined.is_ok(), "the screen send loop panicked");
+        assert_eq!(
+            packets.len(),
+            12,
+            "the scripted share published {} access units, wanted one per frame",
+            packets.len()
+        );
+        // Packets after every transition: each size segment is fully present.
+        for (segment, chunk) in packets.chunks(frames_per_size).enumerate() {
+            assert_eq!(
+                chunk.len(),
+                frames_per_size,
+                "size segment {segment} produced {} access units",
+                chunk.len()
+            );
+        }
+        // And the first packet of every segment is a keyframe: the opening
+        // IDR, the raw-size-change IDR at 1080p, and the recreated encoders'
+        // first encodes at 1024x768 and at the odd fit.
+        assert!(packets[0].keyframe, "the opening packet is not a keyframe");
+        assert!(
+            packets[3].keyframe,
+            "the first packet after the 1920x1080 transition is not a keyframe"
+        );
+        assert!(
+            packets[6].keyframe,
+            "the first packet after the 1024x768 transition is not a keyframe"
+        );
+        assert!(
+            packets[9].keyframe,
+            "the first packet after the 1365x767 transition is not a keyframe"
+        );
+        // The recreated encoders really encode at the new fitted sizes: each
+        // segment's opening keyframe decodes at that segment's fit_even box.
+        // Without the recreate branch the 1024x768 and odd segments would
+        // still decode at the opening 1280x720 (rescaled into the stale box),
+        // which is what this pins. (The keyframe asserts above alone would
+        // pass on scene-change IDRs from the changing fills.)
+        use zoom_client_media::decode::{OpenH264, VideoDecoder};
+        let expected: [(u32, u32); 4] = [
+            zoom_client_media::screen::fit_even(1280, 720, SCREEN_WIDTH, SCREEN_HEIGHT),
+            zoom_client_media::screen::fit_even(1920, 1080, SCREEN_WIDTH, SCREEN_HEIGHT),
+            zoom_client_media::screen::fit_even(1024, 768, SCREEN_WIDTH, SCREEN_HEIGHT),
+            zoom_client_media::screen::fit_even(1365, 767, SCREEN_WIDTH, SCREEN_HEIGHT),
+        ];
+        for (segment, want) in expected.iter().enumerate() {
+            let mut decoder = OpenH264::new().expect("decoder");
+            let first = &packets[segment * frames_per_size];
+            let picture = decoder
+                .decode(&first.bytes)
+                .expect("decode segment opening packet")
+                .expect("segment opening packet decodes to one picture");
+            assert_eq!(
+                (picture.width, picture.height),
+                *want,
+                "segment {segment} decoded at the wrong size (encoder not recreated?)"
+            );
+        }
     }
 
     #[test]

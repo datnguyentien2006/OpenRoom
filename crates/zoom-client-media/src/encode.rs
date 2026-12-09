@@ -86,8 +86,8 @@ pub trait VideoEncoder {
     /// frame-skip, which it uses to hold a bitrate target under heavy motion.
     /// That is not a failure: the layer simply sends nothing this frame, and the
     /// receiver's reference chain is unaffected because no delta was produced.
-    /// The camera profile relies on it (see [`OpenH264Encoder::new`]); the
-    /// screen profile does not.
+    /// Both profiles rely on it (see [`OpenH264Encoder::new`]): in
+    /// `RC_BITRATE_MODE` it is the only lever that holds a bitrate target.
     fn encode(
         &mut self,
         frame: &YuvFrame,
@@ -193,10 +193,16 @@ impl OpenH264Encoder {
     /// - `num_threads` is the machine's parallelism (2..=6): a 1080p screen
     ///   frame is worth splitting, but a share should not take the whole machine
     ///   from the call it is in.
-    /// - frame skipping is **off** (`.skip_frames(false)`): the rate controller
-    ///   must not drop a picture to hold its target, because a skipped frame on a
-    ///   shared desktop is a visible stall, not the invisible smoothing it is on
-    ///   a moving camera.
+    /// - frame skipping is **on** (`.skip_frames(true)`), a measured decision
+    ///   inherited from the camera profile (see [`OpenH264Encoder::new`]): in
+    ///   `RC_BITRATE_MODE` with the skip off OpenH264 ignores the target bitrate
+    ///   entirely — the camera measurement in this file runs a full-motion
+    ///   source at 3990 kbps against a 180 kbps target. A dropped picture is a
+    ///   brief stall, but an unbounded stream stalls everyone: it congests the
+    ///   shared socket and the SFU, and the resulting loss costs far more
+    ///   pictures than the skip ever drops. Bounded bitrate wins, for screen
+    ///   motion content exactly as for a camera: the budget is spent on
+    ///   pictures the encoder can afford, and the rest are skipped.
     /// - scene-cut detection stays **on** (the camera turns it off): a window
     ///   switch on a shared screen is a real scene cut whose IDR is worth
     ///   sending, which is what OpenH264 recommends for screen content.
@@ -293,12 +299,15 @@ fn config(content: Content, width: u32, height: u32, fps: u32, bitrate_bps: u32)
             // the intent is in the config and the decoder's stderr stays clean.
             .adaptive_quantization(false)
             .background_detection(false)
-            // Never drop a picture. The screen bench measured the encoder
-            // skipping 34% (1080p) and 28% (720p) of a scrolling-text field to
-            // hold its bitrate target — a visible stall every few frames on a
-            // shared desktop, where a skipped frame is not the invisible
-            // smoothing it is on a moving camera.
-            .skip_frames(false)
+            // Frame skipping is on, as on the camera arm above. In
+            // `RC_BITRATE_MODE` with the skip off OpenH264 ignores the target
+            // bitrate entirely (the camera measurement in
+            // `OpenH264Encoder::new`: 3990 kbps against a 180 kbps target), so
+            // a full-motion screen — a video window, a scrolling page — would
+            // stream at many multiples of its tier on the shared socket. A
+            // skipped picture is a brief stall; an unbounded stream stalls
+            // everyone downstream of it. The bounded bitrate wins.
+            .skip_frames(true)
             .num_threads(screen_threads()),
     }
 }
@@ -559,28 +568,66 @@ mod tests {
         }
     }
 
-    /// A shared desktop must not stutter mid-scroll because the rate controller
-    /// decided to drop a frame, so the screen profile never gives a picture up.
-    /// Run at a deliberately starved bitrate, where an encoder allowed to skip
-    /// would, and require every requested picture to come back.
+    /// The screen profile holds its tier bitrate on full-motion content by
+    /// dropping pictures, exactly as the camera profile does.
+    ///
+    /// `RC_BITRATE_MODE` has no other lever: with `.skip_frames(false)` the
+    /// encoder ignores the target entirely (the camera measurement above:
+    /// 3990 kbps against a 180 kbps target), so a video window or a scrolling
+    /// page would stream at many multiples of the tier on the shared socket.
+    /// A dropped picture is a brief stall; an unbounded stream stalls
+    /// everyone downstream of it. So the budget wins and this asserts the
+    /// aggregate bytes stay bounded — flipping the skip back off fails it by
+    /// an order of magnitude, which is the point: it has to be a decision,
+    /// not a default that drifts.
     #[test]
-    fn the_screen_profile_never_drops_a_picture() {
-        use crate::synthetic_send::CounterSource;
-        // 720p at 24 fps on 150 kbps is thinner than any real screen share.
-        let src = CounterSource::new(1280, 720, 24, 0x5c7e);
-        let mut enc =
-            OpenH264Encoder::screen_encoder(1280, 720, 24, 150_000).expect("screen encoder");
-        let mut encoded = 0u32;
-        for i in 0..90u64 {
-            if enc
-                .encode(&src.frame_at(i), false)
-                .expect("encode")
-                .is_some()
-            {
-                encoded += 1;
+    fn the_screen_profile_bounds_its_bitrate_on_full_motion() {
+        // A field that changes everywhere every frame: the worst case for a
+        // residual coder, and the shape a video window on a shared screen has.
+        fn full_motion(width: u32, height: u32, index: u64) -> YuvFrame {
+            let mut f = YuvFrame::black(width, height);
+            let mut s = 0x9e37_79b9_7f4a_7c15u64 ^ index.wrapping_mul(0x2545_f491_4f6c_dd1d);
+            for b in f.y.iter_mut() {
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                *b = (s >> 32) as u8;
             }
+            f.u.iter_mut().for_each(|b| *b = 120);
+            f.v.iter_mut().for_each(|b| *b = 130);
+            f
         }
-        assert_eq!(encoded, 90, "the screen profile dropped a picture");
+
+        // The two screen tiers at their target bitrates, at the 24 fps the
+        // other screen tests encode at: 120 frames is five seconds of source.
+        for (w, h, bps) in [
+            (1280u32, 720u32, SCREEN_720P_BPS),
+            (1920, 1080, SCREEN_1080P_BPS),
+        ] {
+            let mut enc = OpenH264Encoder::screen_encoder(w, h, 24, bps).expect("screen encoder");
+            let (mut encoded, mut bytes) = (0u32, 0u64);
+            for i in 0..120u64 {
+                if let Some(out) = enc.encode(&full_motion(w, h, i), false).expect("encode") {
+                    encoded += 1;
+                    bytes += out.bytes.len() as u64;
+                }
+            }
+            let kbps = bytes as f64 * 8.0 / 5.0 / 1000.0;
+            assert!(
+                encoded > 0,
+                "{w}x{h} at {bps} bps encoded no picture at all"
+            );
+            // 3x headroom over target: incompressible noise plus periodic
+            // and scene-change IDRs overshoot transiently even with the skip
+            // on (measured 2924 kbps against a 1750 kbps tier at 720p and
+            // 6422 kbps against 3000 kbps at 1080p). With the skip off this
+            // same 720p source spends 82478 kbps — the bound discriminates
+            // by an order of magnitude, not by a tuning margin.
+            assert!(
+                kbps <= 3.0 * f64::from(bps) / 1000.0,
+                "{w}x{h} at {bps} bps spent {kbps:.0} kbps: unbounded, as with skip off"
+            );
+        }
     }
 
     /// 720p is the cutoff: at or below it the thorough search still clears real

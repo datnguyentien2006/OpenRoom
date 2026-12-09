@@ -1,0 +1,104 @@
+FIX-L8 - screen-share send pipeline smooth + MSAA None default restored
+================================================================================
+Date: 2026-12-10
+Baseline: 789f327 (FIX-L7). Full audit:
+.opencode/zr-cua-loop/fix-l8-screen-send/diag-fix-l8.md
+Scope locks honoured: app.rs/tile.rs/grid.rs DIFF_LINES=0 (permanently locked
+after FIX-L7 live PASS), media crate camera/device/loopback/portal untouched.
+
+Operator evidence on 789f327: display/playback A1/A2/A3+B1/B2/B3 PASS on MSAAx4
+AND ZR_MSAA=0 (proves MSAA-off safe). Send side FAILED: sharing a YouTube Chrome
+window from zoom-desktop is very choppy with heavy drops on all viewers;
+OpenH264 prints the bEnableFrameSkip=0 warning at share start; pli_requests
+jump 14 -> 44 in 60 s after sharing starts. Camera send before sharing is clean.
+
+ROOT CAUSES
+
+RC1 (primary, HIGH) crates/zoom-client-media/src/encode.rs:268+301: screen profile
+is RC_BITRATE_MODE with skip_frames(false) and no max-bitrate lever exists in
+openh264 0.9.10, so the target is ignored: measured on this tree's worst-case
+full-motion source, 720p spends 82478 kbps against a 1750 kbps tier with skip
+off. A YouTube window is exactly that content. The unbounded stream congests the
+shared socket/SFU egress (6 Mbps reservation), receivers PLI (SFU gates all
+forwarding on screen keyframes), and camera PLIs rise indirectly (separate PLI
+masks; shared Sender + CPU contention + SFU retries).
+RC2 screen send loop (desktop screen.rs): 1080p Medium encode (~29 ms) + WGC Map
++ two-pass fit on one sequential thread per 41.7 ms at 24 fps; overload silently
+resyncs. try_send Full drops the newest AU breaking the reference chain until
+next IDR; encode Err/Ok(None) swallowed by if-let-Ok(Some); screen PLI has no
+300 ms debounce (camera path does), so loss becomes an IDR storm.
+RC3 capture (screen_wgc.rs): one TryGetNextFrame per tick, no drain-to-latest,
+SystemRelativeTime unread; packed_to_i420_fit two-pass with 8.3 MB scratch per
+frame at 1080p; resize = silent infinite Recreate-failure loop, resize-storm
+drops, frozen encoder geometry (distortion/upscale). Occlusion boundary: zoom
+fullscreen covering Chrome on one monitor stops Chromium painting upstream;
+with occlusion disabled the pipeline bugs above remain and explain Test C.
+
+FIX
+
+- crates/zoom-client-media/src/encode.rs: screen arm .skip_frames(true); rationale
+  rewritten to the camera measurement. Test the_screen_profile_never_drops_a_picture
+  replaced by the_screen_profile_bounds_its_bitrate_on_full_motion (720p@1.75M +
+  1080p@3M, 120 full-motion frames, aggregate <= 3x target; measured skip-on
+  2924/6422 kbps vs skip-off 82478 kbps at 720p).
+- crates/zoom-client-media/src/screen.rs: packed_to_i420_fit one-pass
+  box-average directly into I420 (byte-equivalent, incl. both truncations;
+  equivalence test vs in-test two-pass reference); new drain_to_latest helper
+  (keeps only newest, intermediates drop) + drop-counting test.
+- crates/zoom-client-media/src/screen_wgc.rs: frame() drains to latest via
+  drain_to_latest; resize requires the same new size twice before Recreate;
+  3 consecutive Recreate failures set open=false (share ends Lost, no freeze).
+- crates/zoom-desktop/src/screen.rs: SCREEN_FPS 24->30; encode_box() caps the
+  box at 1280x720 with tier bps (720p 1.75M); encoder recreated on fitted-size
+  mismatch (raw-size change forces IDR); PLI debounce admit_screen_keyframe
+  (300 ms, pending retained); encode timing/counters (encoded/skipped/errors/
+  queue_full); 10 s telemetry line: screen send wgc_frames=.. wgc_none=..
+  encoded_frames=.. dropped=.. encode_ms_avg=.. encode_ms_last=.. kbps_avg=..
+  w=.. h=.. scaled=.. recreates=.. pli_keyframes=.. pli_wanted=..
+  pli_suppressed=.. encode_errors=..
+- crates/zoom-desktop/src/gpu.rs + main.rs: msaa() default OFF (None), opt-in
+  ZR_MSAA=4/1/on/true; test msaa_is_off_unless_explicitly_enabled. Supersedes
+  the FIX-L7 default-on claims at every live site.
+
+TESTS (negative proofs executed by reverting each fix with tests kept)
+
+Media: the_screen_profile_bounds_its_bitrate_on_full_motion (skip-off probe:
+82478 kbps + the exact operator warning reproduced),
+the_one_pass_fit_matches_the_two_pass_reference,
+drain_to_latest_keeps_only_the_newest.
+Desktop: encode_box_fits_the_source_into_the_720p_box_by_tier,
+admit_screen_keyframe_enforces_the_debounce_window,
+a_resized_source_recreates_the_encoder_and_keys_each_transition (segment
+keyframe asserts PLUS decoded-dimension asserts per segment; recreate-off probe
+FAILED segment 2 at 1280x720 vs expected 960x720), msaa_is_off_unless_explicitly_enabled
+(default-on probe FAILED at the absent-env assertion). Files restored
+byte-identical after each probe (hash-verified, timestamps touched).
+
+VERIFICATION ACTUALLY RUN (native Windows MSVC 1.100.0, pre-commit)
+
+$ cargo +1.100.0-x86_64-pc-windows-msvc fmt --all -- --check   rc=0
+$ cargo +1.100.0-x86_64-pc-windows-msvc clippy -p zoom-client-media -p zoom-desktop --all-targets --target x86_64-pc-windows-msvc -- -D warnings   rc=0
+$ cargo +1.100.0-x86_64-pc-windows-msvc test -p zoom-client-media --lib --target x86_64-pc-windows-msvc
+    test result: ok. 387 passed; 0 failed
+$ cargo +1.100.0-x86_64-pc-windows-msvc test -p zoom-desktop --target x86_64-pc-windows-msvc -- --test-threads=1
+    test result: ok. 359 passed; 0 failed
+$ python3 scripts/claims-check.py   rc=0
+$ powershell scripts/sensitive-scan.ps1   clean, rc=0
+
+HONESTY LIST
+
+- Live send smoothness (YouTube share fps/drops on viewers, PLI counts,
+  fullscreen transitions while sharing) is an operator re-check on the rebuilt
+  binary — manual rows 21-27/32 of docs/desktop-manual-checklist.md. The
+  skip-on bound is proven on synthetic full-motion frames (<=3x tier incl. IDR
+  bursts), not on a live YouTube capture.
+- WGC drain/drain-to-latest and Recreate behavior are proven at the pure seams
+  (drain_to_latest, fit equivalence, scripted-size worker test); no live WGC
+  capture was run in this pass. Zoom-fullscreen-covering-Chrome occlusion on one
+  monitor remains upstream Chromium/DWM behavior (FIX-L3 receipt), mitigated
+  only by --disable-features=CalculateNativeWinOcclusion on the Chrome side.
+- A media.rs frame-publish notify channel (the cleanest wakeup for display) is
+  locked out of this turn by the permanent display locks; FIX-L8 touches only
+  the send pipeline and the MSAA default, per spec.
+- The Linux gate (scripts/gate.ps1) runs after the commit; its receipt is
+  docs/perf/gate-latest.txt.

@@ -44,7 +44,8 @@ FIX (3 files)
 - crates/zoom-desktop/src/gpu.rs: msaa() defaults ON (the 98b behaviour);
   only explicit ZR_MSAA=0/off/none (trimmed, case-insensitive) disables.
   This supersedes the W2-L11/FIX-L6 "MSAA off by default" claims. The
-  main.rs call-site comment was rewritten to match.
+  main.rs call-site comment was rewritten to match. (Default reversed by
+  FIX-L8 on live A/B/C proof that MSAA-off is smooth in fullscreen too.)
 
 TESTS (negative proofs executed by reverting each fix with tests kept)
 

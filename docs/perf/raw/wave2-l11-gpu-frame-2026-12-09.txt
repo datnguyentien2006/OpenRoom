@@ -65,8 +65,10 @@ WHAT CHANGED
    MSAAx4's colour+depth buffers and per-frame resolve buy no edge the operator
    asked for and are exactly the rasteriser cost the render governor measures.
    (Superseded by FIX-L7: MSAAx4 is on by default again, because fullscreen DX12
-   present composition regressed with it off; see
-   docs/perf/raw/fix-l7-display-smooth-2026-12-09.txt.)
+   present composition regressed with it off; reversed again by FIX-L8 after live
+   A/B/C proof at 789f327 showed display+fullscreen smooth on both settings, so
+   off-by-default stands. See docs/perf/raw/fix-l7-display-smooth-2026-12-09.txt
+   and docs/perf/raw/fix-l8-screen-send-2026-12-10.txt.)
 
 6. Redraw pacing (crates/zoom-desktop/src/app.rs). wants_frame_events is now
    demand-driven: the per-vsync frames() subscription is wanted only while the
@@ -194,7 +196,8 @@ HONESTY LIST
   by a live capture on this host.
 - MSAA off is a configuration change, proven by unit test; no live visual A/B of
   a Stage with and without MSAA was captured here. (That default was reversed by
-  FIX-L7 after fullscreen DX12 composition regressed with it off.)
+  FIX-L7 after fullscreen DX12 composition regressed with it off, then restored
+  off by FIX-L8 on live A/B/C proof.)
 - Redraw pacing is proven by unit tests over should_redraw_video; the live
   effect (a still windowed Stage no longer repaints at the monitor rate; the
   fullscreen half was superseded by FIX-L6) is a manual row,
