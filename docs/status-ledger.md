@@ -1369,4 +1369,6 @@ those shader branches are exercised only by the tests (a CPU mirror and, where a
 device can be built, a real wgpu round-trip). MSAA-off was not A/B'd on a live
 Stage, and the redraw-pacing effect (a still fullscreen Stage stops repainting at
 the monitor rate) is manual row 32 of `docs/desktop-manual-checklist.md`. The
-Linux `scripts/gate.ps1` run for this tree happens after the commit.
+Linux `scripts/gate.ps1` run for this tree is post-commit: against HEAD `0e5459d`
+(clean tree) it returned verdict PASS, all 13 steps rc=0, `test-anon` and
+`test-accounts` each 1023 passed / 0 failed (receipt `docs/perf/gate-latest.txt`).

@@ -4,8 +4,9 @@ Date: 2026-12-09
 Baseline HEAD: 98b8ca2 (W2-L10). The W2-L11 change is carried in the working tree.
 Host: native Windows 11, x86_64; toolchain 1.100.0-x86_64-pc-windows-msvc.
 Rootless: no admin, no registry, no installs. The authoritative Linux gate
-(scripts/gate.ps1, WSL2 Ubuntu-24.04) is run after the commit; the numbers below
-are the native MSVC pre-commit check of the change under review.
+(scripts/gate.ps1, WSL2 Ubuntu-24.04) is run after the commit; the MSVC numbers
+below are the native pre-commit check of the change under review, and the
+post-commit gate result is recorded at the end of the verification section.
 
 WHY
 
@@ -138,6 +139,12 @@ $ python3 scripts/claims-check.py
 $ powershell scripts/sensitive-scan.ps1
     sensitive-scan: clean. rc=0
 
+$ scripts/gate.ps1   (WSL2 Ubuntu-24.04; post-commit receipt docs/perf/gate-latest.txt)
+    verdict PASS, all 13 steps rc=0 (fmt, clippy, camera, screen, audio-device,
+    audio-latency, audio-detector, doc-refs, build-zoomd, test-anon,
+    test-accounts, deny, audit); test-anon 1023 passed / 0 failed, test-accounts
+    1023 passed / 0 failed; elapsed 1,083.8 s; run on HEAD 0e5459d, clean tree.
+
 NEW TESTS (the negative proof for each mechanism)
 
 media/lib (crates/zoom-client-media/src/frame.rs, pool.rs):
@@ -186,5 +193,6 @@ HONESTY LIST
   manual row, docs/desktop-manual-checklist.md row 32.
 - The pool's steady-state numbers are unit-test counters, not a device
   measurement; no frame-time delta on a real camera is claimed.
-- The Linux gate (scripts/gate.ps1) has not been run against this tree yet; it
-  runs after the commit and its receipt is docs/perf/gate-latest.txt.
+- The Linux gate (scripts/gate.ps1) ran post-commit against HEAD 0e5459d with a
+  clean tree: verdict PASS, all 13 steps rc=0, test-anon and test-accounts each
+  1023 passed / 0 failed (receipt docs/perf/gate-latest.txt).
