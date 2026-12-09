@@ -443,6 +443,14 @@ client's own playback and exposes no per-process exclusion, so a share that
 plays the meeting's own audio back is expected to echo; that caveat is
 documented, not prevented.
 
+**Packaging and install (W2-L10).** `scripts/package-linux.sh` produces the
+`.deb`, the portable `.tar.gz` and the `AppDir` (plus `SHA256SUMS`);
+none of them was installed here, because the WSL2 venue is not a desktoped
+package target and the packaging run only builds and extracts. Row 31 is the
+install check on a native Ubuntu/Debian desktop; the optional runtime packages
+are `libpipewire-0.3-0` and `xdg-desktop-portal`, both `Recommends`, both
+reached through `dlopen`.
+
 | # | Do | Expect | Status |
 |---|---|---|---|
 | 21 | Windows, two monitors attached: share one from the dock's picker, then stop and share the other | the far end sees the chosen monitor at a readable resolution, the local Stage shows the same capture, stop restores the camera tile, and the second share opens the monitor just chosen | UNVERIFIED |
@@ -455,6 +463,7 @@ documented, not prevented.
 | 28 | While sharing with system audio on, mute the microphone | the video's audio keeps playing to the far end; only the voice stops | UNVERIFIED |
 | 29 | Toggle "share system audio" off mid-share, then on again | the music fades out and back in without a click, and the dock shows no error line | UNVERIFIED |
 | 30 | Linux/PipeWire build (`audio-pipewire`): share a monitor while a player plays audio, with "share system audio" ticked, then toggle it off and back on | the far end hears the machine's playback mixed with the presenter's voice, and the toggle produces no click; the far end is *allowed* to hear this client's own playback echoed (the sink mix has no per-process exclusion), which the docs state rather than prevent | UNVERIFIED |
+| 31 | Linux, native Ubuntu or Debian: `sudo apt install ./zoom-desktop_0.1.0_amd64.deb`, launch from the application menu and run `zoom-desktop --version`; then `sudo apt remove zoom-desktop` | the app appears in the menu with its icon (grouped under a single launcher by `StartupWMClass`), launches, and `--version` matches the package's commit and feature set; `apt remove` leaves nothing behind | UNVERIFIED |
 
 ## 6. What to report back
 

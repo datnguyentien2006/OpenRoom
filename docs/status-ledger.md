@@ -1285,3 +1285,34 @@ map). The live handshake and a real share are manual - `docs/desktop-manual-chec
 §5 row 22. The FD-ownership assumption of `pw_context_connect_fd` and the `spa_hook`
 storage size are stated as unverified in the module docs, because there is no
 header at this venue to assert them against.
+
+## Native Linux packaging & distribution artifacts - W2-L10 (2026-12-09)
+
+A Linux product build can now be packaged reproducibly and verified without a
+native desktop. `scripts/package-linux.sh` builds `zoom-desktop --release`
+with the full Linux feature set and assembles, in the gitignored
+`target/linux-pkg`, a real installable `.deb` (`dpkg-deb --build
+--root-owner-group`, deterministic 0755/0644, `Installed-Size`), a portable
+`.tar.gz` under a single top-level directory, an `AppDir`, an optional
+AppImage (only when `appimagetool` is already on `PATH`; nothing is
+downloaded) and a `SHA256SUMS` manifest. The `.deb` `Depends` is read off
+the binary's own `readelf -d` DT_NEEDED, so the optional `dlopen` runtimes
+(`libpipewire-0.3-0`, `xdg-desktop-portal`) are `Recommends`, never hard
+dependencies. `scripts/verify-linux-package.sh` re-extracts the artifacts, runs
+the packaged `--version`, and asserts the clean commit, all five Linux feature
+tags, the deb metadata and the absence of a hard `libpipewire`/`libdbus`
+link; four negative proofs (a one-byte `.deb` corruption, a stripped
+`Exec=`, a synthetic `libpipewire` DT_NEEDED, and a `.deb` whose `Depends`
+omits a hard-linked library) each fail it. `SOURCE_DATE_EPOCH` is pinned to
+the commit time, so two runs over the same binary are byte-identical. `--version` now
+names every compiled audio backend and both Linux camera halves (the audit showed
+the banner omitted `audio-pipewire` and the second camera half; `main.rs` is
+the allowed feature-banner exception, and the leading `audio-device` token is
+preserved for `scripts/binary-sha.sh`). Four freedesktop assets join
+`packaging/linux/`, and `docs/linux-packaging.md` documents the pipeline.
+
+**UNVERIFIED.** Nothing here ran on a native desktop: the WSL2 venue has no
+`apt`-installable target, no compositor launcher and no `appimagetool`, so the
+live install, the application-menu/icon/`StartupWMClass` integration and any
+AppImage remain unrun. `docs/desktop-manual-checklist.md` row 31 is where they
+are checked.

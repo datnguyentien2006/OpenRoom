@@ -1,0 +1,139 @@
+W2-L10 — native Linux packaging & reproducible distribution pipeline (2026-12-09)
+
+Baseline HEAD e54d8bd (W2-L9). The W2-L10 change is carried in the working tree
+and built/verified in WSL2 Ubuntu-24.04, x86_64 (rustc/cargo 1.100.0). Rootless:
+no sudo, no network, no OS package installs. Every number below is a real
+command's output. The artifact hashes below are from this pre-commit tree. The
+post-commit re-run rebuilds from the new HEAD, and because build.rs stamps that
+new commit id the artifacts and their hashes differ from these; the pre-commit
+numbers are kept as the record of the change under review.
+
+WHY
+
+The Linux client could be built but not shipped: no desktop entry, no icon, no
+installable package, and no way to prove a produced package holds the right
+binary. This pass adds a freedesktop asset set, a reproducible rootless packager
+and an automated verifier - no new crate, no new dependency.
+
+WHAT
+
+scripts/package-linux.sh (Linux-only; set -euo pipefail; PATH like the other repo
+scripts):
+  - builds `zoom-desktop --release` with
+    audio-device,audio-pipewire,camera-v4l,camera-pipewire,screen-portal,
+    CARGO_TARGET_DIR=<out>/build, ZR_GIT_SHA unset (build.rs stamps HEAD);
+  - pins SOURCE_DATE_EPOCH to the HEAD commit time (a caller-set value wins),
+    so dpkg-deb writes the same member mtimes on every run (the tarball is
+    pinned to epoch 0 independently);
+  - .deb via `dpkg-deb --build --root-owner-group`: 0755 binary, 0644 launcher
+    and icon, Installed-Size from `du -sk usr`, Version/Architecture from
+    Cargo.toml / `uname -m`, Depends derived from the ELF's `readelf -d`
+    DT_NEEDED, Recommends: libpipewire-0.3-0, xdg-desktop-portal;
+  - portable .tar.gz under one top-level dir (owner/mtime normalised, gzip -n);
+  - AppDir (AppRun + .desktop + .svg + usr/bin/zoom-desktop);
+  - optional --appimage (skipped with a notice when appimagetool is absent);
+  - SHA256SUMS over the file artifacts (basenames, so `sha256sum -c` works).
+  - A missing `readelf`, or any DT_NEEDED soname absent from the mapping table,
+    is a hard error: the script will not emit a .deb whose Depends is a guess.
+  - A dirty working tree prints a warning. The binary stamps `git rev-parse
+    HEAD`, not the working tree, so a dirty build still reports a clean SHA;
+    the warning says the artifact may carry uncommitted source.
+
+  Correction against the first draft: a `# DT_NEEDED:` comment line inside
+  DEBIAN/control is rejected by dpkg-deb ("field name '#' must be followed by
+  colon"), so the audit trail is printed to stdout, not embedded in the control.
+  The Depends mapping was also extended for the two OpenSSL sonames the ELF
+  actually needs (libssl.so.3 / libcrypto.so.3 -> libssl3) and the loader is
+  ignored (it ships in libc6).
+
+scripts/verify-linux-package.sh - `--dir DIR` (full) plus guard-only modes
+`--desktop-file F` and `--dt-needed-file F`. Full mode checks: SHA256SUMS;
+control metadata (Package/Version/Architecture/Depends/Recommends); deb
+contents/ownership/permissions; extracts the .deb and .tar.gz and runs the
+packaged `--version` (git SHA == HEAD, all five feature tags); a `readelf -d`
+no-hard-libpipewire/libdbus guard; a Depends-coverage check (every hard-linked
+soname maps to a package that must appear in Depends); an rpath allow-list
+(empty, or only /usr, /lib, /lib64); .desktop required keys; SVG well-formed
+XML; and the AppDir layout. The expected architecture comes from `uname -m`, so
+an arm64 package verifies on an arm64 host instead of being rejected.
+
+packaging/linux/{zoom-desktop.desktop, zoom-desktop.svg (616 B), AppRun,
+README-linux.txt} and docs/linux-packaging.md.
+
+crates/zoom-desktop/src/main.rs - `--version` now lists every compiled audio
+backend (audio-device,audio-pipewire) and both Linux camera halves
+(camera-v4l,camera-pipewire). The audit proved the banner omitted audio-pipewire
+and the second camera half, and the packaging verifier asserts all five tags, so
+main.rs is exactly the allowed "missing feature-banner tag" exception. The first
+audio entry stays `audio-device`, so scripts/binary-sha.sh and scripts/e2e.ps1
+keep matching `[audio: audio-device,`.
+
+BUILT AND VERIFIED (this pre-commit tree)
+
+Full-feature Linux build, `--version`:
+  zoom-desktop 0.1.0 (git e54d8bd8ead75f5e89c7ab3e3f00e09c954429c4) [audio:
+  audio-device,audio-pipewire, camera: camera-v4l,camera-pipewire, screen:
+  screen-portal]
+
+readelf -d DT_NEEDED of the packaged binary:
+  libssl.so.3 libcrypto.so.3 libasound.so.2 libstdc++.so.6 libgcc_s.so.1
+  libm.so.6 libc.so.6 ld-linux-x86-64.so.2
+  -> no libpipewire, no libdbus: the dlopen fallback invariant holds.
+
+.deb control (dpkg-deb -f):
+  Package: zoom-desktop   Version: 0.1.0   Architecture: amd64
+  Installed-Size: 25480
+  Depends: libc6, libssl3, libasound2, libstdc++6, libgcc-s1
+  Recommends: libpipewire-0.3-0, xdg-desktop-portal
+  Section: net   Priority: optional
+
+Artifacts (pre-commit):
+  zoom-desktop_0.1.0_amd64.deb             7,607,124 B
+    sha256 563f952525beb0dd1ca1cb0b53c899177aa2b341442572075c1b28b03bb823fe
+  zoom-desktop-0.1.0-linux-x86_64.tar.gz   9,713,805 B
+    sha256 a06554ec441a0519277f5ab388c0f8077e817453bd29cd13dce9cbaf5b63b5bf
+  zoom-desktop.AppDir/  (AppRun 0755, usr/bin/zoom-desktop 0755)
+  binary (unstripped) 26,048,680 B
+
+REPRODUCIBILITY
+
+Two consecutive `package-linux.sh --skip-build` runs over the same binary with
+SOURCE_DATE_EPOCH pinned to the HEAD commit time (1796783157) produced identical
+bytes: the .deb kept sha256 563f9525…823fe at 7,607,124 B and the tarball kept
+a06554ec…63b5bf at 9,713,805 B. Control without the pin: two dpkg-deb builds of
+one tree differed (d2ad4bdf… vs 2242068b…), because dpkg-deb embeds build
+mtimes; with SOURCE_DATE_EPOCH=1700000000 they agreed (692d4523… twice). So the
+pin is what makes the output reproducible, and the check is the "two runs, one
+hash" comparison above.
+
+verify-linux-package.sh --dir target/linux-pkg -> PASS:
+  SHA256SUMS PASS (2 artifacts); control Package/Version/Architecture ok;
+  deb contents/ownership/permissions PASS; .deb binary --version git + all 5
+  feature tags PASS; tarball binary --version git + all 5 feature tags PASS;
+  DT_NEEDED guard PASS (no libpipewire/libdbus hard link); Depends covers every
+  hard DT_NEEDED PASS; rpath none; desktop key checks PASS; svg PASS; AppDir
+  layout PASS.
+  Note: desktop-file-validate is not installed in this venue, so the .desktop is
+  checked against the required keys only.
+
+NEGATIVE PROOFS (temporary dir, cleaned up) - each target FAILS, each control PASS
+  1. one byte of the .deb flipped -> "sha256sum -c SHA256SUMS failed" (rc 1).
+  2. `Exec=` removed from a temp .desktop -> "missing required key 'Exec='" (rc 1);
+     the real .desktop -> PASS.
+  3. synthetic DT_NEEDED naming libpipewire-0.3.so.0 + libdbus-1.so.3 -> "a
+     dlopen-only runtime is a hard DT_NEEDED link" (rc 1); the real DT_NEEDED ->
+     PASS.
+  4. the real .deb repacked with `Depends: libc6` only -> "Depends does not cover
+     the binary's hard DT_NEEDED: libssl.so.3 -> libssl3 (absent from Depends) …"
+     (rc 1). This is the proof the earlier verifier lacked: it would have passed
+     that deb, which installs and then fails to start.
+
+UNVERIFIED (honest)
+
+Everything above ran in WSL2. Installing the .deb with `apt install ./...`, the
+application-menu entry, the icon and the StartupWMClass grouping on a native
+Ubuntu/Debian desktop with a compositor have NOT been exercised here. A tarball
+or AppDir launch and any AppImage build (appimagetool is absent) are likewise
+unrun. Reproducibility is proven across two runs on one machine and one dpkg-deb
+version; cross-machine/cross-version reproduction is not claimed. The manual step
+is docs/desktop-manual-checklist.md row 31, marked UNVERIFIED.

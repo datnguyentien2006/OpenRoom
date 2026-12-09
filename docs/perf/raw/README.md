@@ -307,6 +307,25 @@ package and adds no crate either.
 | `w2-l8-linux-screen-2026-12-08.txt` | The W2-L8 Linux screen pass: the XDG Desktop Portal `ScreenCast` client over a hand-rolled D-Bus socket (`screen_dbus.rs`, `screen_portal.rs`) and a `dlopen`-bound PipeWire screen leaf (`screen_pipewire.rs`) with a pure chooser (`screen_backend.rs`), behind the off-by-default `screen-portal` feature. Measured on WSL Ubuntu-24.04: unsafe inventory **294 in 22 files**; the screen-feature gate green (`fmt`, `clippy --workspace -D warnings`, `clippy -p zoom-client-media --features screen-portal -D warnings`, `cargo test -p zoom-client-media --features screen-portal` 383 passed / 0 failed, `cargo test -p zoom-desktop --features screen-portal` 338 passed, `cargo deny`, `cargo audit`). The portal handshake and the PipeWire stream are **UNVERIFIED** - this venue has no portal, no compositor and no daemon. |
 | `w2-l7-linux-camera-2026-12-08.txt` | The W2-L7 Linux camera pass: the `dlopen` PipeWire client and the PipeWire-preferred orchestrator (`camera_pipewire.rs`, `camera_backend.rs`) beside the V4L2 adapter, and the V4L2 hardening (metadata-node exclusion, mode scoring, EINTR retry, NV12). Measured on WSL Ubuntu-24.04: unsafe inventory **212 in 18 files**; the camera-feature gate green (`fmt`, `clippy -D warnings`, `cargo test` 364 passed / 0 failed, `cargo deny`, `cargo audit`). The PipeWire capture path is **UNVERIFIED** — this venue has no camera and no daemon. |
 
+## Native Linux packaging (W2-L10): `wave2-l10-linux-packaging-2026-12-09.txt`
+
+`scripts/package-linux.sh` builds the Linux distribution artifacts (`.deb`,
+portable `.tar.gz`, `AppDir`, an optional AppImage, and `SHA256SUMS`) for a
+full-feature Linux `zoom-desktop`, and `scripts/verify-linux-package.sh`
+extracts and checks them. The `.deb`'s `Depends` is derived from the binary's
+own `readelf -d` DT_NEEDED - so PipeWire and the portal stay in `Recommends`
+because they are `dlopen`ed (D-Bus is likewise `dlopen`ed and appears in
+neither field) - and the verifier asserts no hard
+`DT_NEEDED` on `libpipewire`/`libdbus`, that every hard-linked soname is
+covered by `Depends`, the exact commit and all five Linux feature tags from the
+extracted `--version`. `SOURCE_DATE_EPOCH` is pinned to the commit time, so
+two runs over one binary are byte-identical. Built and verified in WSL2
+(Ubuntu-24.04); installing via `apt install` on a native desktop is UNVERIFIED.
+
+| File | What it is |
+|---|---|
+| `wave2-l10-linux-packaging-2026-12-09.txt` | **The W2-L10 Linux packaging pass.** `zoom-desktop --release` with `audio-device,audio-pipewire,camera-v4l,camera-pipewire,screen-portal` packs into `zoom-desktop_0.1.0_amd64.deb` (7.6 MB), `zoom-desktop-0.1.0-linux-x86_64.tar.gz` (9.7 MB) and a `zoom-desktop.AppDir`; `Depends: libc6, libssl3, libasound2, libstdc++6, libgcc-s1`, `Recommends: libpipewire-0.3-0, xdg-desktop-portal`; the packaged `--version` stamps the clean HEAD and all five feature tags, and `readelf -d` shows no hard `libpipewire`/`libdbus`. Four deterministic negative proofs (a one-byte .deb corruption, a stripped `Exec=`, a synthetic `libpipewire` DT_NEEDED, a `.deb` whose `Depends` omits a hard-linked library) each fail the verifier, and two packaging runs over one binary are byte-identical. The live `apt install`/launcher integration is **UNVERIFIED** - this venue has no native desktop. |
+
 ## M3 echo-canceller measurement (2026-11-23): `m3-aec-2026-11-23.txt`
 
 The directive chooses echo cancellation **by measurement** on a synthetic echo path

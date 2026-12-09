@@ -79,14 +79,25 @@ fn main() -> iced::Result {
     let args: Vec<String> = std::env::args().collect();
     if matches!(args.get(1).map(String::as_str), Some("--version" | "-V")) {
         // A compile-time fact of *this* binary: `cfg!` reads the `audio-device`
-        // feature Cargo.toml forwards to `zoom-client-media`.
-        let audio = if cfg!(feature = "audio-device") {
-            "audio-device"
-        } else {
-            "none"
+        // feature Cargo.toml forwards to `zoom-client-media`. The Linux full
+        // build also carries `audio-pipewire` (the system-audio loopback), so
+        // every compiled audio backend is listed - a packaging checker asserts
+        // the loopback is present, and the first entry stays `audio-device` so
+        // the gate's `[audio: audio-device,` match is unchanged.
+        let audio = match (cfg!(feature = "audio-device"), cfg!(feature = "audio-pipewire")) {
+            (true, true) => "audio-device,audio-pipewire",
+            (true, false) => "audio-device",
+            (false, true) => "audio-pipewire",
+            (false, false) => "none",
         };
+        // `camera-pipewire` implies `camera-v4l` (the V4L2 fallback), so a Linux
+        // full build compiles both; list every compiled half so a checker can
+        // see the fallback is present. Windows has the single Media Foundation
+        // backend, and a partial Linux build still names just what it has.
         let camera = if cfg!(feature = "camera-mf") {
             "camera-mf"
+        } else if cfg!(feature = "camera-v4l") && cfg!(feature = "camera-pipewire") {
+            "camera-v4l,camera-pipewire"
         } else if cfg!(feature = "camera-pipewire") {
             "camera-pipewire"
         } else if cfg!(feature = "camera-v4l") {
