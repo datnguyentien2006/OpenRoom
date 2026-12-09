@@ -920,7 +920,8 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
             }
             // A presented frame is the newest baseline, so the next
             // subscription pass drops the per-vsync `frames()` clock once the
-            // visible video is still again.
+            // visible video is still again — unless a live meeting has
+            // publishers/a presenter, whose continuity term keeps it armed.
             app.video_presented = Some(video_frame_set(app));
         }
         Message::Key(event) => return on_key(app, event),
@@ -1188,6 +1189,15 @@ fn should_redraw_video(app: &App) -> bool {
     }
 }
 
+/// Whether a live meeting has video worth a continuous per-vsync pump: a
+/// publisher sending, or a presenter on the Stage.
+fn meeting_has_active_video(app: &App) -> bool {
+    app.meeting
+        .as_ref()
+        .and_then(|m| m.live.as_ref())
+        .is_some_and(|live| live.share.presenter.is_some() || !live.layout.publishers.is_empty())
+}
+
 /// Whether the app asks iced for an event after every presented frame.
 ///
 /// iced redraws a window for the message a subscription emits —
@@ -1203,11 +1213,20 @@ fn should_redraw_video(app: &App) -> bool {
 /// pump re-presents per vsync until it does; it is gated on `meeting.is_some()`
 /// so the lobby never pumps. Outside a meeting, fullscreen never asks for frame
 /// events.
+///
+/// While a live meeting has publishers or a presenter the per-vsync pump stays
+/// armed continuously ([`meeting_has_active_video`]): no
+/// disarm-after-`Presented`/re-arm churn, and no waiting for the next `Tick`
+/// to notice a new frame. `Presented` remains the sole advance of the
+/// presented baseline ([`App::video_presented`]). The lobby (no meeting), the
+/// synthetic grid (no live session) and a live-but-alone meeting (no
+/// publishers, no presenter) stay quiet at `Tick` cadence.
 pub fn wants_frame_events(app: &App) -> bool {
     app.probe
         .as_ref()
         .is_some_and(|probe| probe.wants_frame_events())
         || (app.window_fullscreen && app.meeting.is_some())
+        || meeting_has_active_video(app)
         || should_redraw_video(app)
 }
 
@@ -4062,6 +4081,130 @@ mod tests {
         assert!(
             !wants_frame_events(&app),
             "a meetingless fullscreen window pumped frame events"
+        );
+    }
+
+    /// An app in a presenting live meeting: `bob` publishes and presents, and
+    /// the frame buffer is built by hand (the live thread never publishes
+    /// here), with the screen in slot 1 — one publisher means one camera and
+    /// one screen. Windowed, with no probe: only the continuity term in
+    /// `wants_frame_events` can arm the pump once the baseline is recorded.
+    fn presenting_app_for_tests() -> App {
+        let mut app = app_for_tests();
+        let mut meeting = meeting_for_tests();
+        let mut live = live_for_tests();
+        live.layout.publishers = vec!["bob".to_string()];
+        live.share.presenter = Some("bob".to_string());
+        assert_eq!(
+            live.layout.screen_slot_for("bob"),
+            Some(1),
+            "bob's screen must be slot 1"
+        );
+        live.frames = std::sync::Arc::new(std::sync::Mutex::new(vec![None; 2]));
+        meeting.live = Some(live);
+        app.screen = Screen::Meeting;
+        app.meeting = Some(meeting);
+        app.probe = None;
+        app.window_fullscreen = false;
+        app
+    }
+
+    /// Write one remote screen generation into slot 1, the way the media
+    /// thread publishes it.
+    fn write_presenter_frame(
+        app: &App,
+        generation: u64,
+        frame: std::sync::Arc<zoom_client_media::frame::YuvFrame>,
+    ) {
+        app.meeting
+            .as_ref()
+            .expect("meeting")
+            .live
+            .as_ref()
+            .expect("live")
+            .frames
+            .lock()
+            .expect("frames")[1] = Some((generation, frame));
+    }
+
+    #[test]
+    fn a_presenting_meeting_asks_for_frame_events_even_when_still() {
+        // FIX-L7 continuity: the baseline is recorded after the frame, so the
+        // picture is still and `should_redraw_video` is false; windowed with
+        // no probe, only a live presenter/publisher can arm the pump.
+        // Removing the `meeting_has_active_video` term from
+        // `wants_frame_events` makes this fail.
+        let mut app = presenting_app_for_tests();
+        write_presenter_frame(
+            &app,
+            7,
+            std::sync::Arc::new(zoom_client_media::frame::YuvFrame::black(2, 2)),
+        );
+        app.video_presented = Some(video_frame_set(&app));
+        assert!(
+            !should_redraw_video(&app),
+            "the recorded picture read as a change"
+        );
+        assert!(
+            wants_frame_events(&app),
+            "a presenting meeting asked for no frame events"
+        );
+    }
+
+    #[test]
+    fn thirty_background_frames_need_no_tick_to_keep_the_pump_armed() {
+        // FIX-L7: thirty remote screen generations land with no `Tick` and no
+        // input between them; each is recorded as presented (the `Presented`
+        // advance) and the pump must stay armed throughout, across a
+        // fullscreen toggle no frame depends on. Removing the continuity
+        // term fails the first `wants_frame_events` assertion.
+        let mut app = presenting_app_for_tests();
+        let frame = std::sync::Arc::new(zoom_client_media::frame::YuvFrame::black(2, 2));
+        write_presenter_frame(&app, 1, frame.clone());
+        app.video_presented = Some(video_frame_set(&app));
+        assert!(
+            wants_frame_events(&app),
+            "generation 1 did not keep the pump armed"
+        );
+        for generation in 2..=30u64 {
+            if generation == 15 {
+                app.window_fullscreen = true;
+            }
+            if generation == 25 {
+                app.window_fullscreen = false;
+            }
+            write_presenter_frame(&app, generation, frame.clone());
+            assert!(
+                should_redraw_video(&app),
+                "generation {generation} did not read as a change"
+            );
+            // Simulated `Presented`: the sole baseline advance.
+            app.video_presented = Some(video_frame_set(&app));
+            assert!(
+                wants_frame_events(&app),
+                "generation {generation} disarmed the pump after Presented"
+            );
+        }
+    }
+
+    #[test]
+    fn a_live_meeting_without_publishers_stays_quiet_when_still() {
+        // The idle pin for the continuity term: live but alone — the default
+        // layout and share, no publishers and no presenter — stays quiet at
+        // `Tick` cadence once the baseline is recorded. Passes with and
+        // without the continuity term; it guards against arming on `live`
+        // alone.
+        let mut app = app_for_tests();
+        app.screen = Screen::Meeting;
+        let mut meeting = meeting_for_tests();
+        meeting.live = Some(live_for_tests());
+        app.meeting = Some(meeting);
+        app.probe = None;
+        app.window_fullscreen = false;
+        app.video_presented = Some(video_frame_set(&app));
+        assert!(
+            !wants_frame_events(&app),
+            "a live meeting without publishers pumped frame events"
         );
     }
 

@@ -1,0 +1,84 @@
+FIX-L7 - display smoothness after W2-L11/FIX-L6 (windowed YouTube drops,
+fullscreen freeze), zoom-desktop only
+================================================================================
+Date: 2026-12-09
+Baseline: 580ee82 (FIX-L6). Full audit:
+.opencode/zr-cua-loop/fix-l7-display-smooth/diag-fix-l7.md
+Scope lock honoured: crates/zoom-client-media/ and zoom-desktop
+media.rs/screen.rs/lobby.rs/screens/prejoin.rs/logging.rs untouched.
+
+Operator evidence on 580ee82: mouse-move/drag freeze fixed by FIX-L6, but a
+Chrome-shared YouTube tab is still very choppy with dropped frames at zero
+mouse input, and entering Fullscreen still freezes. Both were smooth at 98b8ca2.
+
+ROOT CAUSES
+
+Windowed: the provable cycle is Presented advances the baseline
+(crates/zoom-desktop/src/app.rs) -> should_redraw_video false ->
+window::frames() disarms after exactly one presented frame; the next frame
+then waits for the 60 Hz grid Tick to notice it, and every new frame pays a
+Presented-forced duplicate present plus two video_frame_set gathers. No slow
+Tick cap exists (fixed-rate 60 Hz ticker, cheap handler) and remote screen
+generations are tracked live (media.rs publish -> screen_generation ->
+VideoFrameSet.stage); tile upload and present mode are exonerated. At 98b
+windowed, frames() was never armed and none of this machinery ran.
+Fullscreen: window_fullscreen tracking has no desync path and tile slot
+handling is structurally unchanged on resize. FIX-L3 (22a5d45) changed no
+presentation code; its receipt proved the older freeze was same-monitor
+occlusion of the shared Chrome window, pre-dating 98b. The only
+surface-affecting delta since smooth-at-98b is main.rs antialiasing:
+.antialiasing(true) -> MSAAx4 off by default (gpu.rs msaa, W2-L11). FIX-L6
+restored the fullscreen pump yet the freeze persists live, leaving the DX12
+surface sample-count/composition path as the remaining cause (proof by
+elimination; medium confidence, discriminator ZR_MSAA=4 on the 580ee82
+binary, ZR_MSAA=0 opt-out after this fix).
+
+FIX (3 files)
+
+- crates/zoom-desktop/src/app.rs: wants_frame_events gains a continuity
+  term — meeting_has_active_video (live meeting with publishers or a
+  presenter, lock-free field reads) keeps frames() armed continuously, so
+  no disarm/re-arm churn and no waiting for the next Tick. Lobby, synthetic
+  grid (no live) and live-but-alone (no publishers, no presenter) stay
+  quiet at Tick cadence. Presented remains the sole baseline advance.
+- crates/zoom-desktop/src/gpu.rs: msaa() defaults ON (the 98b behaviour);
+  only explicit ZR_MSAA=0/off/none (trimmed, case-insensitive) disables.
+  This supersedes the W2-L11/FIX-L6 "MSAA off by default" claims. The
+  main.rs call-site comment was rewritten to match.
+
+TESTS (negative proofs executed by reverting each fix with tests kept)
+
+New: a_presenting_meeting_asks_for_frame_events_even_when_still,
+thirty_background_frames_need_no_tick_to_keep_the_pump_armed (30 remote
+screen generations, baseline reset each iteration, fullscreen toggled
+mid-loop, zero Tick/input calls),
+a_live_meeting_without_publishers_stays_quiet_when_still (idle pin, passes
+both ways). Rewritten: msaa_is_on_unless_explicitly_disabled.
+Reverts: removing the continuity term FAILED the presenting + thirty-frame
+tests; restoring off-by-default msaa FAILED msaa_is_on_unless_explicitly_disabled.
+Files restored byte-identical afterwards (hash-verified, timestamps touched).
+
+VERIFICATION ACTUALLY RUN (native Windows MSVC 1.100.0, pre-commit)
+
+$ cargo +1.100.0-x86_64-pc-windows-msvc fmt --all -- --check   rc=0
+$ cargo +1.100.0-x86_64-pc-windows-msvc clippy -p zoom-client-media -p zoom-desktop --all-targets --target x86_64-pc-windows-msvc -- -D warnings   rc=0
+$ cargo +1.100.0-x86_64-pc-windows-msvc test -p zoom-desktop --target x86_64-pc-windows-msvc -- --test-threads=1
+    test result: ok. 356 passed; 0 failed
+$ python3 scripts/claims-check.py   rc=0
+$ powershell scripts/sensitive-scan.ps1   clean, rc=0
+
+HONESTY LIST
+
+- Live smoothness (windowed YouTube frame drops at zero input, fullscreen
+  entry/exit on DX12) is an operator re-check on the rebuilt binary —
+  manual row 32 of docs/desktop-manual-checklist.md. The continuity term
+  removes the provable disarm cycle; whether the duplicate-present cost
+  was the whole windowed story needs the probe's frame/presented gaps live.
+- The MSAA-default reversal is proof by elimination (only surface delta;
+  pump restoration alone did not unfreeze fullscreen live), medium
+  confidence. ZR_MSAA=0/off/none restores the W2-L11 behaviour instantly.
+- A media.rs frame-publish notify channel would be the cleaner wakeup but
+  media.rs is locked this turn (FIX-L8 territory); the continuity arm is
+  the best app.rs-only equivalent and matches the 98b fullscreen config.
+- The Linux gate (scripts/gate.ps1) runs after the commit; its receipt is
+  docs/perf/gate-latest.txt.

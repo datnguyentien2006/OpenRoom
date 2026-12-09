@@ -35,7 +35,7 @@ pooled Clone panicked on mismatched plane lengths. h_encode_ms_avg is timed
 inside encode() only, so its rise is PLI->IDR cost (amplifier), consistent with
 irregular spacing from RC1.
 
-FIX (3 files; MSAA off, NV12/I420 shader path and pool bounds preserved)
+FIX (3 files; MSAA off at that time (reversed by FIX-L7), NV12/I420 shader path and pool bounds preserved)
 
 - crates/zoom-desktop/src/app.rs: Tick arm seeds video_presented only when it
   is None; Message::Presented is the single advance point. wants_frame_events
