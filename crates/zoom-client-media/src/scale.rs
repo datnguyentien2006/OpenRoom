@@ -34,13 +34,9 @@ pub fn scaled_to(src: &YuvFrame, width: u32, height: u32) -> YuvFrame {
         return src.clone();
     }
 
-    let mut out = YuvFrame {
-        width,
-        height,
-        y: vec![0; (width * height) as usize],
-        u: vec![0; ((width / 2) * (height / 2)) as usize],
-        v: vec![0; ((width / 2) * (height / 2)) as usize],
-    };
+    // Pooled: `scale_plane` writes every sample of every plane, so the zeroed
+    // buffers are wholly overwritten and recycle into the next resize.
+    let mut out = YuvFrame::pooled(width, height);
 
     // Luma: one source column per destination column, chosen by the same
     // integer ratio the chroma planes use.

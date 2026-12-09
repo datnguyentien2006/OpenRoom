@@ -612,7 +612,7 @@ mod tests {
         let tiles = grid.tiles();
         assert_eq!(tiles.len(), 1, "only the speaker is drawn");
         assert_eq!(
-            (tiles[0].frame().width, tiles[0].frame().height),
+            (tiles[0].frame().width(), tiles[0].frame().height()),
             (TILE_W / 2, TILE_H / 2),
             "the drawn resolution did not fall"
         );

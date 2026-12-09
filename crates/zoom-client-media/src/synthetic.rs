@@ -213,7 +213,7 @@ mod tests {
         let mut seen = Vec::new();
         for n in 0..30u64 {
             let t = frame_interval(30) * n as u32 + frame_interval(30) / 2;
-            seen.push(src.frame(t).expect("one frame per interval").y);
+            seen.push(src.frame(t).expect("one frame per interval").y.clone());
         }
         let mut unique = seen.clone();
         unique.sort_unstable();

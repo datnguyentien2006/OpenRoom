@@ -177,6 +177,12 @@ pub struct App {
     /// back rather than leaving the next Stage reading `false` over a
     /// still-fullscreen window.
     pub window_fullscreen: bool,
+    /// The visible video pictures the last presented frame drew, or `None`
+    /// before one has been recorded. [`wants_frame_events`] diffs it against
+    /// the meeting's current pictures to decide whether the per-vsync
+    /// `frames()` subscription is worth paying for (see
+    /// [`should_redraw_video`]). Written on every present and every grid tick.
+    video_presented: Option<VideoFrameSet>,
     /// Whether this client's own window is currently excluded from desktop
     /// capture ([`crate::affinity`]). Set while a local share runs, so the
     /// captured display cannot contain the Stage mirroring itself, and cleared
@@ -335,6 +341,7 @@ impl App {
             headphones_ack: false,
             show_stats: false,
             window_fullscreen: false,
+            video_presented: None,
             capture_excluded: false,
             capture_exclusion_attempted: Some(false),
             devices: DeviceInventory::default(),
@@ -896,11 +903,20 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
             if let Some(probe) = &app.probe {
                 probe.frame_seen(stage_picture(app.meeting.as_ref()));
             }
+            // Advance the presented-video baseline on the grid clock too: this
+            // tick presents the picture just gathered, so the next
+            // `wants_frame_events` compares against it, not against the frame
+            // before it (see `should_redraw_video`).
+            app.video_presented = Some(video_frame_set(app));
         }
         Message::Presented(at) => {
             if let Some(probe) = &app.probe {
                 probe.presented(at);
             }
+            // A presented frame is the newest baseline, so the next
+            // subscription pass drops the per-vsync `frames()` clock once the
+            // visible video is still again.
+            app.video_presented = Some(video_frame_set(app));
         }
         Message::Key(event) => return on_key(app, event),
         Message::WindowFocused(focused) => {
@@ -1072,23 +1088,120 @@ pub fn view(app: &App) -> Element<'_, Message> {
     }
 }
 
+/// One drawn gallery cell, by the identity that distinguishes it across
+/// redraws.
+///
+/// A picture is its texture id and the generation of the frame in it — exactly
+/// the pair the renderer compares to decide whether to upload again. A card is
+/// a separate variant because it is a cell with no picture at all; the label is
+/// what tells one card from another, so a camera turning off (a picture
+/// becoming a card) and a card being swapped for another both read as a change.
+#[derive(Clone, PartialEq, Eq, Debug)]
+enum VideoCell {
+    Picture(u64, u64),
+    Card(String),
+}
+
+/// The visible video pictures as one comparable value.
+///
+/// This is what [`should_redraw_video`] diffs to decide whether the per-vsync
+/// `frames()` subscription is wanted: everything the meeting paints from a
+/// picture buffer — every gallery cell ([`Meeting::tiles`], each by its
+/// [`crate::tile::Tile::id`] and [`crate::tile::Tile::generation`]), the two
+/// local preview slots (the camera self-view and a local share's Stage), and
+/// the Stage's slot and generation ([`screen_generation`]). The camera preview
+/// slot is carried on its own because the media loop empties it the instant the
+/// camera stops — the `FIX-L1` camera-off — and that emptied slot has to read
+/// as a change on the very next tick, before any tile leaves the layout. The
+/// derived equality is the whole comparison; a still meeting compares equal.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+struct VideoFrameSet {
+    /// One entry per gallery cell, in draw order.
+    cells: Vec<VideoCell>,
+    /// The Stage's slot and picture generation, when a presenter is on it.
+    stage: Option<(usize, u64)>,
+    /// The local self-view camera's newest generation, when it has one.
+    camera_preview: Option<u64>,
+    /// The local share's preview generation, when this client presents.
+    screen_preview: Option<u64>,
+}
+
+/// Gather the meeting's visible video pictures into a value a redraw can be
+/// decided on. Pure over the model, so a test can drive it without a window.
+///
+/// Every frame guard is taken and dropped one at a time, in the order the tile
+/// path establishes (`frames`, then the self-view slot): the camera preview and
+/// the decoded-frame buffer are different mutexes, and holding one while taking
+/// the other is the ordering [`Meeting::camera_tiles`] warns against.
+fn video_frame_set(app: &App) -> VideoFrameSet {
+    let Some(meeting) = &app.meeting else {
+        return VideoFrameSet::default();
+    };
+    let cells = meeting
+        .tiles()
+        .into_iter()
+        .map(|cell| match cell {
+            crate::tile::GalleryTile::Picture(named) => {
+                VideoCell::Picture(named.tile.id(), named.tile.generation())
+            }
+            crate::tile::GalleryTile::Placeholder(card) => VideoCell::Card(card.name),
+        })
+        .collect();
+    // Read the two preview slots after `tiles` has released the frame buffer.
+    let camera_preview = meeting.live.as_ref().and_then(|live| {
+        live.camera_preview
+            .lock()
+            .ok()
+            .and_then(|slot| slot.as_ref().map(|frame| frame.generation))
+    });
+    let screen_preview = meeting.live.as_ref().and_then(|live| {
+        live.preview
+            .lock()
+            .ok()
+            .and_then(|slot| slot.as_ref().map(|frame| frame.generation))
+    });
+    VideoFrameSet {
+        cells,
+        stage: screen_generation(meeting),
+        camera_preview,
+        screen_preview,
+    }
+}
+
+/// Whether the meeting's visible video has moved since the last presented
+/// frame.
+///
+/// The baseline is [`App::video_presented`], written on every present and on
+/// every grid tick; a meeting whose pictures have not changed compares equal
+/// and wants no redraw. `None` — nothing recorded yet — reads as "no change":
+/// there is nothing to diff against, and chasing a redraw on every message
+/// would be exactly the pump this predicate exists to stop.
+fn should_redraw_video(app: &App) -> bool {
+    match &app.video_presented {
+        None => false,
+        Some(presented) => *presented != video_frame_set(app),
+    }
+}
+
 /// Whether the app asks iced for an event after every presented frame.
 ///
-/// The probe wants them to time a frame. A fullscreen Stage wants them for a
-/// different reason: under DX12 a presented frame could otherwise sit unchanged
-/// while the window stayed responsive and the media threads kept their 10 s
-/// heartbeats, yet the picture did not move until fullscreen was left (see
-/// `.opencode/zr-cua-loop/phase2a2-dx12/diag-dx12.md`). A `frames()`
-/// subscription makes iced request, lay out and present a frame on every vsync,
-/// so the Stage's tile is prepared and the swapchain exercised even in a lull
-/// between media messages. The cost is one repaint per vsync, and only while a
-/// Stage owns the window.
+/// iced redraws a window for the message a subscription emits —
+/// `iced_winit` calls `request_redraw` after every non-empty message batch — so
+/// `frames()`, which emits one message per presented frame, is a redraw pump
+/// that keeps itself alive: each `Presented` forces the redraw that presents
+/// the next. The probe wants that stream to time a frame. The app wants it only
+/// while the visible video is moving ([`should_redraw_video`]); a still picture
+/// costs no repaints. The window mode is deliberately not a term: the
+/// subscription cannot ask for a redraw on its own, so the old fullscreen term
+/// only fed the pump its own next message and built the self-sustaining 144 Hz
+/// loop of FIX-L3 (`.opencode/zr-cua-loop/phase2a2-dx12/diag-fullscreen-freeze.md`).
+/// The grid `Ticker` still drives presentation during a live meeting, and the
+/// redraw every media message already forces is what catches a new picture.
 pub fn wants_frame_events(app: &App) -> bool {
-    app.window_fullscreen
-        || app
-            .probe
-            .as_ref()
-            .is_some_and(|probe| probe.wants_frame_events())
+    app.probe
+        .as_ref()
+        .is_some_and(|probe| probe.wants_frame_events())
+        || should_redraw_video(app)
 }
 
 /// Whether the pre-join lobby's preview needs the per-vsync frame clock.
@@ -2233,6 +2346,7 @@ pub(crate) fn test_model(screen: Screen) -> App {
         headphones_ack: false,
         show_stats: false,
         window_fullscreen: false,
+        video_presented: None,
         capture_excluded: false,
         capture_exclusion_attempted: Some(false),
         devices: DeviceInventory::default(),
@@ -2292,6 +2406,7 @@ mod tests {
             headphones_ack: false,
             show_stats: false,
             window_fullscreen: false,
+            video_presented: None,
             capture_excluded: false,
             capture_exclusion_attempted: Some(false),
             devices: DeviceInventory::default(),
@@ -3717,39 +3832,213 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_fullscreen_stage_asks_for_a_frame_every_vsync() {
-        // The DX12 freeze left the picture still while the window answered: no
-        // media message was pending, so nothing asked iced to present. The
-        // fullscreen Stage has to keep asking, or the last frame it drew stays
-        // on screen until fullscreen is left.
-        let mut app = app_for_tests();
-        app.screen = Screen::Meeting;
-        app.meeting = Some(meeting_for_tests());
-        app.probe = None;
-        app.window_fullscreen = false;
-        assert!(
-            !wants_frame_events(&app),
-            "a windowed meeting with no probe asked for frame events"
-        );
+    /// A meeting whose self-view camera is `Running`: `meeting_for_tests` plus a
+    /// live session and a camera reply, the shape a one-person room has the
+    /// instant they join.
+    fn live_self_view_for_tests() -> Meeting {
+        let mut meeting = meeting_for_tests();
+        meeting.live = Some(live_for_tests());
+        meeting.camera = Some(crate::media::CameraReply {
+            state: CameraState::Running,
+            counters: zoom_client_media::camera_supervisor::Counters::default(),
+            last_error: None,
+        });
+        meeting
+    }
 
-        app.window_fullscreen = true;
+    /// A `PreviewFrame` carrying a blank picture, for the preview slots.
+    fn preview_frame(generation: u64) -> crate::screen::PreviewFrame {
+        crate::screen::PreviewFrame {
+            generation,
+            frame: std::sync::Arc::new(zoom_client_media::frame::YuvFrame::black(2, 2)),
+        }
+    }
+
+    #[test]
+    fn a_recorded_video_set_asks_for_no_redraw() {
+        // The comparison is against what was last presented: record the current
+        // picture and nothing is different, so nothing is redrawn.
+        let mut app = app_for_tests();
+        app.meeting = Some(meeting_for_tests());
+        app.video_presented = Some(video_frame_set(&app));
         assert!(
-            wants_frame_events(&app),
-            "a fullscreen Stage did not ask for a frame per vsync"
+            !should_redraw_video(&app),
+            "an unchanged picture asked for a redraw"
         );
     }
 
     #[test]
-    fn leaving_fullscreen_stops_the_frame_requests() {
-        // The subscription must relax when the Stage gives the window back, or
-        // every later windowed screen repaints at the monitor's rate for no
-        // reason.
+    fn an_advanced_tile_generation_asks_for_a_redraw() {
+        // The synthetic grid's picture counter advances with its clock; the
+        // moment one drawn picture changes, the set differs.
         let mut app = app_for_tests();
+        app.meeting = Some(meeting_for_tests());
+        app.video_presented = Some(video_frame_set(&app));
+        assert!(!should_redraw_video(&app), "nothing moved yet");
+        app.meeting.as_mut().expect("meeting").grid.tick();
+        assert!(
+            should_redraw_video(&app),
+            "an advanced generation did not read as a change"
+        );
+    }
+
+    #[test]
+    fn a_self_view_turning_off_asks_for_a_redraw() {
+        // FIX-L1: turning the camera off empties the preview slot, so the
+        // self-view becomes a name card. That is the picture vanishing, and it
+        // must read as a change on the next comparison rather than waiting for a
+        // media message.
+        let mut app = app_for_tests();
+        app.meeting = Some(live_self_view_for_tests());
+        {
+            let live = app
+                .meeting
+                .as_ref()
+                .expect("meeting")
+                .live
+                .as_ref()
+                .expect("live");
+            *live.camera_preview.lock().expect("camera preview") = Some(preview_frame(1));
+        }
+        app.video_presented = Some(video_frame_set(&app));
+        assert!(!should_redraw_video(&app), "the picture has not moved yet");
+
+        // What the media loop does on Off: empty the slot.
+        {
+            let live = app
+                .meeting
+                .as_ref()
+                .expect("meeting")
+                .live
+                .as_ref()
+                .expect("live");
+            *live.camera_preview.lock().expect("camera preview") = None;
+        }
+        assert!(
+            should_redraw_video(&app),
+            "the camera turning off did not read as a change"
+        );
+    }
+
+    #[test]
+    fn a_started_share_asks_for_a_redraw() {
+        // The local share's preview is the Stage; its first encoded frame must
+        // repaint even though no gallery cell changed.
+        let mut app = app_for_tests();
+        app.meeting = Some(live_self_view_for_tests());
+        app.video_presented = Some(video_frame_set(&app));
+        assert!(!should_redraw_video(&app), "nothing shared yet");
+        let live = app
+            .meeting
+            .as_ref()
+            .expect("meeting")
+            .live
+            .as_ref()
+            .expect("live");
+        *live.preview.lock().expect("preview") = Some(preview_frame(1));
+        assert!(
+            should_redraw_video(&app),
+            "a started share did not read as a change"
+        );
+    }
+
+    #[test]
+    fn an_advanced_camera_preview_asks_for_a_redraw_with_the_cells_unchanged() {
+        // The preview slot is carried separately from the gallery cells, so a
+        // camera advancing before its tile draws the new picture still reads as
+        // motion. The cells are the synthetic grid and, with no tick, do not
+        // move: only the preview slot changed.
+        let mut app = app_for_tests();
+        let mut meeting = meeting_for_tests();
+        meeting.live = Some(live_for_tests());
+        app.meeting = Some(meeting);
+        {
+            let live = app
+                .meeting
+                .as_ref()
+                .expect("meeting")
+                .live
+                .as_ref()
+                .expect("live");
+            *live.camera_preview.lock().expect("camera preview") = Some(preview_frame(1));
+        }
+        let before = video_frame_set(&app);
+        app.video_presented = Some(before.clone());
+        {
+            let live = app
+                .meeting
+                .as_ref()
+                .expect("meeting")
+                .live
+                .as_ref()
+                .expect("live");
+            *live.camera_preview.lock().expect("camera preview") = Some(preview_frame(2));
+        }
+        let after = video_frame_set(&app);
+        assert_eq!(before.cells, after.cells, "a gallery cell changed");
+        assert_eq!(before.stage, after.stage, "the Stage changed");
+        assert_eq!(
+            before.screen_preview, after.screen_preview,
+            "the share changed"
+        );
+        assert_eq!(
+            before.camera_preview,
+            Some(1),
+            "the baseline slot was not 1"
+        );
+        assert_eq!(after.camera_preview, Some(2), "the advanced slot was not 2");
+        assert!(
+            should_redraw_video(&app),
+            "an advanced camera preview did not read as a change"
+        );
+    }
+
+    #[test]
+    fn a_fullscreen_meeting_with_an_unchanged_picture_asks_for_no_frame_events() {
+        // The per-vsync `frames()` subscription cannot ask iced to redraw on
+        // its own: `iced_winit` redraws for the message the subscription emits,
+        // so a `window_fullscreen` term only fed the pump its own next message
+        // and built the self-sustaining 144 Hz loop of FIX-L3. With the picture
+        // unchanged and no probe, the subscription is not wanted. Restoring the
+        // `window_fullscreen` term in `wants_frame_events` makes this fail.
+        let mut app = app_for_tests();
+        app.screen = Screen::Meeting;
+        app.meeting = Some(meeting_for_tests());
+        app.probe = None;
+        app.video_presented = Some(video_frame_set(&app));
         app.window_fullscreen = true;
-        assert!(wants_frame_events(&app));
-        app.window_fullscreen = false;
-        assert!(!wants_frame_events(&app));
+        assert!(
+            !wants_frame_events(&app),
+            "a fullscreen meeting with an unchanged picture still pumped frame events"
+        );
+    }
+
+    #[test]
+    fn a_moving_picture_asks_for_a_frame_per_vsync_while_a_still_one_does_not() {
+        // The demand-driven half of `wants_frame_events`: the grid clock hands
+        // the renderer each picture, and while the picture moves the app asks
+        // for the per-vsync clock too. Once it is still, the subscription
+        // relaxes. The window mode is deliberately irrelevant here.
+        let mut app = app_for_tests();
+        app.screen = Screen::Meeting;
+        app.meeting = Some(meeting_for_tests());
+        app.probe = None;
+        app.video_presented = Some(video_frame_set(&app));
+        app.window_fullscreen = true;
+        assert!(
+            !wants_frame_events(&app),
+            "a still meeting asked for a frame per vsync"
+        );
+        app.meeting.as_mut().expect("meeting").grid.tick();
+        assert!(
+            wants_frame_events(&app),
+            "a moving picture asked for no frame events"
+        );
+        app.video_presented = Some(video_frame_set(&app));
+        assert!(
+            !wants_frame_events(&app),
+            "the subscription did not relax once the picture was recorded"
+        );
     }
     #[test]
     fn the_fullscreen_action_is_a_no_op_without_a_live_session() {

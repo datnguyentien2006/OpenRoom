@@ -35,25 +35,20 @@ pub fn planar_yuv420_to_i420(src: &[u8], width: u32, height: u32, stride: u32) -
     if src.len() < y_len + 2 * c_len {
         return None;
     }
-    let mut y = Vec::with_capacity(w * h);
+    // The planes come from the recycle pool and are filled in place, so a
+    // steady-state camera stream reuses its buffers instead of allocating three
+    // `Vec`s every frame.
+    let mut frame = YuvFrame::pooled(width, height);
     for row in 0..h {
-        y.extend_from_slice(&src[row * stride..row * stride + w]);
+        frame.y[row * w..(row + 1) * w].copy_from_slice(&src[row * stride..row * stride + w]);
     }
-    let mut u = Vec::with_capacity(cw * ch);
-    let mut v = Vec::with_capacity(cw * ch);
     for row in 0..ch {
         let off = y_len + row * cstride;
-        u.extend_from_slice(&src[off..off + cw]);
+        frame.u[row * cw..(row + 1) * cw].copy_from_slice(&src[off..off + cw]);
         let voff = y_len + c_len + row * cstride;
-        v.extend_from_slice(&src[voff..voff + cw]);
+        frame.v[row * cw..(row + 1) * cw].copy_from_slice(&src[voff..voff + cw]);
     }
-    Some(YuvFrame {
-        width,
-        height,
-        y,
-        u,
-        v,
-    })
+    Some(frame)
 }
 
 /// Convert a packed `YUYV` (`YUY2`) image to I420.
@@ -70,33 +65,26 @@ pub fn packed_yuyv_to_i420(src: &[u8], width: u32, height: u32) -> Option<YuvFra
     if w % 2 != 0 || h % 2 != 0 || w == 0 || h == 0 {
         return None;
     }
-    let (cw, ch) = (w / 2, h / 2);
+    let cw = w / 2;
     let row_len = w * 2;
     if src.len() < row_len * h {
         return None;
     }
-    let mut y = vec![0u8; w * h];
-    let mut u = vec![0u8; cw * ch];
-    let mut v = vec![0u8; cw * ch];
+    // Pooled planes, written in place: see `planar_yuv420_to_i420`.
+    let mut frame = YuvFrame::pooled(width, height);
     for row in 0..h {
         let srow = &src[row * row_len..row * row_len + row_len];
         let yrow = row * w;
         for pair in 0..cw {
             let s = pair * 4;
-            y[yrow + pair * 2] = srow[s];
-            y[yrow + pair * 2 + 1] = srow[s + 2];
+            frame.y[yrow + pair * 2] = srow[s];
+            frame.y[yrow + pair * 2 + 1] = srow[s + 2];
             let crow = (row / 2) * cw + pair;
-            u[crow] = srow[s + 1];
-            v[crow] = srow[s + 3];
+            frame.u[crow] = srow[s + 1];
+            frame.v[crow] = srow[s + 3];
         }
     }
-    Some(YuvFrame {
-        width,
-        height,
-        y,
-        u,
-        v,
-    })
+    Some(frame)
 }
 
 /// Convert a semi-planar `NV12` image (a luma plane, then interleaved `UV`) to
@@ -114,26 +102,19 @@ pub fn nv12_to_i420(src: &[u8], width: u32, height: u32, stride: u32) -> Option<
     if src.len() < y_len + stride * ch {
         return None;
     }
-    let mut y = Vec::with_capacity(w * h);
+    // Pooled planes, written in place: see `planar_yuv420_to_i420`.
+    let mut frame = YuvFrame::pooled(width, height);
     for row in 0..h {
-        y.extend_from_slice(&src[row * stride..row * stride + w]);
+        frame.y[row * w..(row + 1) * w].copy_from_slice(&src[row * stride..row * stride + w]);
     }
-    let mut u = Vec::with_capacity(cw * ch);
-    let mut v = Vec::with_capacity(cw * ch);
     for row in 0..ch {
         let off = y_len + row * stride;
         for pair in 0..cw {
-            u.push(src[off + pair * 2]);
-            v.push(src[off + pair * 2 + 1]);
+            frame.u[row * cw + pair] = src[off + pair * 2];
+            frame.v[row * cw + pair] = src[off + pair * 2 + 1];
         }
     }
-    Some(YuvFrame {
-        width,
-        height,
-        y,
-        u,
-        v,
-    })
+    Some(frame)
 }
 
 #[cfg(test)]
