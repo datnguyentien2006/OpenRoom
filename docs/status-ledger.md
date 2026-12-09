@@ -1342,7 +1342,8 @@ same bytes.
 
 MSAA is off by default: the window asks iced for no antialiasing unless `ZR_MSAA`
 is exactly `4` (the only mode iced 0.14 has), so a stray `2`/`8`/`x4` reads as
-off rather than being rounded up. The per-vsync `frames()` subscription is now
+off rather than being rounded up (superseded by FIX-L7 below: on by default,
+`ZR_MSAA=0`/`off`/`none` opts out). The per-vsync `frames()` subscription is now
 demand-driven: it is wanted only while the visible video is moving (`VideoFrameSet`
 of the gallery cells, the Stage slot and the two local preview slots) or the probe
 asks for it. The old fullscreen term fed the subscription its own next message
@@ -1368,8 +1369,8 @@ pass touches - the full analysis is in the receipt. `claims-check` rc=0 and
 
 **UNVERIFIED.** No live producer emits NV12 or packed RGBA/BGRA to the tile, so
 those shader branches are exercised only by the tests (a CPU mirror and, where a
-device can be built, a real wgpu round-trip). MSAA-off was not A/B'd on a live
-Stage, and the redraw-pacing effect (superseded by FIX-L6 below: a windowed still
+device can be built, a real wgpu round-trip). MSAA-off was not A/B'd on a live Stage
+(that default was reversed by FIX-L7 below), and the redraw-pacing effect (superseded by FIX-L6 below: a windowed still
 picture stops repainting at the monitor rate, while fullscreen in a meeting keeps
 the per-vsync pump) is manual row 32 of `docs/desktop-manual-checklist.md`. The
 Linux `scripts/gate.ps1` run for this tree is post-commit: against HEAD `0e5459d`
@@ -1394,8 +1395,8 @@ release stranded truncated buffers, and pooled `Clone` panicked on mismatched pl
 advance point. `wants_frame_events` gains `(window_fullscreen && meeting.is_some())`;
 the lobby never pumps. Pool hits return uncleared buffers, misses allocate outside
 the lock, a capacity-sufficient fallback bucket serves stranded buffers, and pooled
-`Clone` falls back to a plain copy on mismatched lengths. MSAA off, the NV12/I420
-shader path and the pool bounds are unchanged.
+`Clone` falls back to a plain copy on mismatched lengths. MSAA off at that time
+(reversed by FIX-L7 below), the NV12/I420 shader path and the pool bounds are unchanged.
 
 **Evidence (native Windows MSVC 1.100.0).** `fmt --check` rc=0; `clippy
 -p zoom-client-media -p zoom-desktop --all-targets -- -D warnings` rc=0;
@@ -1411,3 +1412,35 @@ share drops, Chrome camera fps/PLI) is an operator re-check on the rebuilt binar
 manual row 32 of `docs/desktop-manual-checklist.md`. RC3 is medium confidence (the
 DWM composition layer is unattributable from source). The Linux `scripts/gate.ps1`
 run for this tree happens after the commit.
+
+## Windowed YouTube still choppy and Fullscreen still freezing after FIX-L6 - FIX-L7 (2026-12-09)
+
+**Root causes** (full audit `.opencode/zr-cua-loop/fix-l7-display-smooth/diag-fix-l7.md`;
+zoom-desktop display loop only). Windowed: `Presented` advances the baseline and
+`should_redraw_video` immediately reads false, so `window::frames()` disarmed after
+exactly one presented frame — every new frame then waited for the next 60 Hz Tick and
+paid a Presented-forced duplicate present plus two gathers. No slow-Tick cap and no
+missing remote-screen generation exist (both refuted); tile upload and present mode
+exonerated. Fullscreen: `window_fullscreen` tracking has no desync path and FIX-L3
+changed no presentation code (its freeze was same-monitor occlusion, pre-dating 98b);
+the only surface-affecting delta since smooth-at-98b is antialiasing default-on ->
+MSAAx4 off (W2-L11), and the FIX-L6 pump restoration alone did not unfreeze it live.
+
+**Fix.** `wants_frame_events` gains a continuity term: a live meeting with publishers
+or a presenter keeps `frames()` armed continuously (lock-free reads; lobby, synthetic
+grid and live-but-alone stay quiet at Tick cadence). `gpu::msaa` defaults ON (the 98b
+behaviour), with explicit `ZR_MSAA=0`/`off`/`none` opt-out — this supersedes the
+W2-L11/FIX-L6 "MSAA off by default" claims above. Media crate untouched (FIX-L8).
+
+**Evidence (native Windows MSVC 1.100.0).** `fmt --check` rc=0; `clippy
+-p zoom-client-media -p zoom-desktop --all-targets -- -D warnings` rc=0;
+`cargo test -p zoom-desktop -- --test-threads=1` **356 passed / 0 failed**.
+Negative proofs: removing the continuity term FAILED the presenting + thirty-frame
+tests; restoring off-by-default MSAA FAILED `msaa_is_on_unless_explicitly_disabled`;
+files restored byte-identical. Receipt:
+[`perf/raw/fix-l7-display-smooth-2026-12-09.txt`](perf/raw/fix-l7-display-smooth-2026-12-09.txt).
+
+**UNVERIFIED.** Live windowed frame drops at zero input and fullscreen entry/exit on
+DX12 are an operator re-check on the rebuilt binary (manual row 32). The MSAA
+reversal is medium confidence by elimination; `ZR_MSAA=0` restores the prior
+behaviour immediately. The Linux `scripts/gate.ps1` run happens after the commit.

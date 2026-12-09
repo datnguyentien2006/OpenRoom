@@ -69,16 +69,19 @@ pub fn apply_default_backend() {
 ///
 /// iced 0.14 has exactly two antialiasing modes — `Antialiasing::MSAAx4` when
 /// enabled, none when disabled (iced_wgpu's settings default) — so this is a
-/// boolean, not a sample count. MSAAx4 quadruples the colour and depth buffers
-/// and their per-frame clear and resolve cost, and this window's content is a
-/// handful of full-window video quads and some rounded rectangles: the 4x
-/// buffers buy no visible edge the operator asked for, while the render
-/// governor measures exactly that rasteriser cost. It is off by default, and
-/// only the exact value `4` turns it on, so a stray `ZR_MSAA=2` (no MSAAx2
-/// exists to select) or `ZR_MSAA=8` reads as "off" instead of being silently
-/// rounded to the one mode there is.
+/// boolean, not a sample count. It is on by default — the 98b behaviour.
+/// W2-L11 flipped it off by default, and fullscreen DX12 present composition
+/// regressed while every other surface input stayed identical
+/// (`.opencode/zr-cua-loop/fix-l7-display-smooth/diag-fix-l7.md` RC-A). An
+/// explicit `ZR_MSAA=0`/`off`/`none` opts out (trimmed, case-insensitive);
+/// any other value, `4` included, leaves it on.
 pub fn msaa(env: Option<&str>) -> bool {
-    matches!(env.map(str::trim), Some("4"))
+    let disabled = env.map(str::trim).is_some_and(|value| {
+        value.eq_ignore_ascii_case("0")
+            || value.eq_ignore_ascii_case("off")
+            || value.eq_ignore_ascii_case("none")
+    });
+    !disabled
 }
 
 #[cfg(test)]
@@ -122,30 +125,17 @@ mod tests {
     }
 
     #[test]
-    fn msaa_is_off_unless_the_exact_value_four_asks_for_it() {
-        // The default is off, and only `4` — the sole sample count iced can
-        // select — turns it on. Every other value is "off", never a rounded-up
-        // request. With the default flipped to `true` the first three
-        // assertions fail, which is the negative proof for the off-by-default
-        // arm.
-        assert!(!msaa(None), "an absent ZR_MSAA enabled MSAA");
-        assert!(!msaa(Some("")), "a blank ZR_MSAA enabled MSAA");
-        assert!(!msaa(Some("   ")), "a whitespace ZR_MSAA enabled MSAA");
-        assert!(msaa(Some("4")), "ZR_MSAA=4 did not enable MSAAx4");
-        assert!(
-            msaa(Some(" 4 ")),
-            "a padded ZR_MSAA=4 did not enable MSAAx4"
-        );
-        assert!(
-            !msaa(Some("2")),
-            "ZR_MSAA=2 requested an MSAA mode that does not exist"
-        );
-        assert!(
-            !msaa(Some("8")),
-            "ZR_MSAA=8 requested an MSAA mode that does not exist"
-        );
-        assert!(!msaa(Some("x4")), "ZR_MSAA=x4 enabled MSAA");
-        assert!(!msaa(Some("4x")), "ZR_MSAA=4x enabled MSAA");
+    fn msaa_is_on_unless_explicitly_disabled() {
+        // On by default (98b); only an explicit `0`/`off`/`none` turns it
+        // off. With the default flipped back to off, the `true` assertions
+        // fail — the negative proof.
+        assert!(msaa(None), "an absent ZR_MSAA disabled MSAA");
+        assert!(msaa(Some("")), "a blank ZR_MSAA disabled MSAA");
+        assert!(msaa(Some("  ")), "a whitespace ZR_MSAA disabled MSAA");
+        assert!(msaa(Some("4")), "ZR_MSAA=4 disabled MSAAx4");
+        assert!(!msaa(Some("0")), "ZR_MSAA=0 did not disable MSAA");
+        assert!(!msaa(Some("off")), "ZR_MSAA=off did not disable MSAA");
+        assert!(!msaa(Some("none")), "ZR_MSAA=none did not disable MSAA");
     }
 
     #[test]
