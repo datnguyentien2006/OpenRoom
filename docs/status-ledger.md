@@ -1342,8 +1342,8 @@ same bytes.
 
 MSAA is off by default: the window asks iced for no antialiasing unless `ZR_MSAA`
 is exactly `4` (the only mode iced 0.14 has), so a stray `2`/`8`/`x4` reads as
-off rather than being rounded up (superseded by FIX-L7 below: on by default,
-`ZR_MSAA=0`/`off`/`none` opts out). The per-vsync `frames()` subscription is now
+off rather than being rounded up (on by default under FIX-L7, then reversed by
+FIX-L8 below after live A/B/C proof: off is the safe default again). The per-vsync `frames()` subscription is now
 demand-driven: it is wanted only while the visible video is moving (`VideoFrameSet`
 of the gallery cells, the Stage slot and the two local preview slots) or the probe
 asks for it. The old fullscreen term fed the subscription its own next message
@@ -1428,9 +1428,9 @@ MSAAx4 off (W2-L11), and the FIX-L6 pump restoration alone did not unfreeze it l
 
 **Fix.** `wants_frame_events` gains a continuity term: a live meeting with publishers
 or a presenter keeps `frames()` armed continuously (lock-free reads; lobby, synthetic
-grid and live-but-alone stay quiet at Tick cadence). `gpu::msaa` defaults ON (the 98b
-behaviour), with explicit `ZR_MSAA=0`/`off`/`none` opt-out — this supersedes the
-W2-L11/FIX-L6 "MSAA off by default" claims above. Media crate untouched (FIX-L8).
+grid and live-but-alone stay quiet at Tick cadence). `gpu::msaa` defaults ON at that
+time (reversed by FIX-L8 below on live A/B/C proof), with explicit
+`ZR_MSAA=0`/`off`/`none` opt-out. Media crate untouched by FIX-L7 (FIX-L8).
 
 **Evidence (native Windows MSVC 1.100.0).** `fmt --check` rc=0; `clippy
 -p zoom-client-media -p zoom-desktop --all-targets -- -D warnings` rc=0;
@@ -1442,5 +1442,44 @@ files restored byte-identical. Receipt:
 
 **UNVERIFIED.** Live windowed frame drops at zero input and fullscreen entry/exit on
 DX12 are an operator re-check on the rebuilt binary (manual row 32). The MSAA
-reversal is medium confidence by elimination; `ZR_MSAA=0` restores the prior
-behaviour immediately. The Linux `scripts/gate.ps1` run happens after the commit.
+reversal was medium confidence by elimination and was itself reversed by FIX-L8
+below on live proof. The Linux `scripts/gate.ps1` run happens after the commit.
+
+## Choppy screen-share send and the MSAA default - FIX-L8 (2026-12-10)
+
+**Root causes** (full audit `.opencode/zr-cua-loop/fix-l8-screen-send/diag-fix-l8.md`).
+RC1: the screen encoder was RC_BITRATE_MODE with skip_frames(false) (encode.rs) —
+OpenH264 then ignores the bitrate target (measured here: 82478 kbps at 720p against
+a 1750 kbps tier with skip off), so a YouTube window floods the shared socket/SFU
+egress and receivers PLI everything; the camera profile keeps skip on, which is why
+camera send was clean before sharing. Send loop: 1080p Medium encode + WGC Map +
+two-pass fit serialized per 41.7 ms tick at 24 fps, silent AU drops on a full queue
+breaking the prediction chain, swallowed encode errors, PLI with no debounce.
+Capture: one TryGetNextFrame per tick (no drain-to-latest), an 8.3 MB scratch
+two-pass fit, silent infinite Recreate-failure loops and frozen encoder geometry
+across resizes. Display paths (app.rs/tile.rs/grid.rs) are permanently locked after
+FIX-L7's live PASS and are untouched here.
+
+**Fix.** Screen encoder .skip_frames(true) (bounded-bytes test replaces the old
+never-drops pin). One-pass packed_to_i420_fit (byte-equivalent, equivalence-tested);
+drain_to_latest in WGC with size-change coalescing (same size twice) and 3-strike
+Recreate failure -> open=false. Desktop send: 30 fps into a 1280x720 box with tier
+bps (encode_box), encoder recreate on fitted-size change, 300 ms PLI debounce with
+pending retention, encode timing/counters and a 10 s `screen send` telemetry line.
+gpu::msaa defaults OFF again (opt-in 4/1/on/true) on the A1/A2/A3+B1/B2/B3 live proof.
+
+**Evidence (native Windows MSVC 1.100.0).** `fmt --check` rc=0; `clippy
+-p zoom-client-media -p zoom-desktop --all-targets -- -D warnings` rc=0;
+`cargo test -p zoom-client-media --lib` **387 passed / 0 failed**;
+`cargo test -p zoom-desktop -- --test-threads=1` **359 passed / 0 failed**.
+Negative proofs executed: skip-off probe spent 82478 kbps at 720p (and reproduced
+the operator warning verbatim); recreate-off probe FAILED the resize test on decoded
+segment size (1280x720 stale vs 960x720); default-on MSAA probe FAILED
+`msaa_is_off_unless_explicitly_enabled`; files restored byte-identical. Receipt:
+[`perf/raw/fix-l8-screen-send-2026-12-10.txt`](perf/raw/fix-l8-screen-send-2026-12-10.txt).
+
+**UNVERIFIED.** Live send smoothness (YouTube share fps/drops on viewers, PLI counts,
+fullscreen transitions while sharing) is an operator re-check on the rebuilt binary
+(manual rows 21-27/32). Zoom-fullscreen-covering-Chrome occlusion on one monitor
+remains upstream Chromium/DWM behaviour. The Linux `scripts/gate.ps1` run happens
+after the commit.
