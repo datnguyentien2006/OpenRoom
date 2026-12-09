@@ -72,23 +72,62 @@ impl FrameBufferPool {
 
     /// Take a buffer to be filled to `len` bytes.
     ///
-    /// A recycled buffer comes back with its length cleared but its capacity
-    /// kept, so a caller that `resize`s or `extend`s reuses the allocation. The
-    /// caller must fill it to exactly `len` before releasing it, because the
-    /// pool keys free buffers by the length they held at release.
+    /// A recycled buffer comes back with the length and capacity it held when it
+    /// was released, and its previous contents are left in place: the caller
+    /// `resize`s or `extend`s it before writing. Returning it uncleared lets an
+    /// exact-size request skip the zero-fill a `clear` would force on every
+    /// frame of a steady-state stream. The caller must fill it to exactly `len`
+    /// before releasing it, because the pool keys free buffers by the length
+    /// they held at release.
     pub fn acquire(&self, len: usize) -> Vec<u8> {
         let mut inner = self.lock();
         inner.live += 1;
-        if let Some(bucket) = inner.free.get_mut(&len)
-            && let Some(mut buf) = bucket.pop()
-        {
+        if let Some(buf) = Self::take_free(&mut inner, len) {
             debug_assert!(buf.capacity() >= len, "a pooled buffer cannot shrink");
-            buf.clear();
             inner.hits += 1;
             return buf;
         }
         inner.misses += 1;
+        // Allocate after dropping the guard so the pool is not held across a
+        // heap allocation.
+        drop(inner);
         Vec::with_capacity(len)
+    }
+
+    /// Take a free buffer able to hold `len` bytes, preferring the exact bucket.
+    ///
+    /// A buffer released shorter than its capacity (a truncated or error path)
+    /// parks in the bucket of its release length, so an exact-key lookup would
+    /// miss it forever. When no exact bucket has a buffer, fall back to the
+    /// buffer with the smallest capacity that still holds `len`, breaking ties
+    /// by the smallest key, so the tightest fit is spent first.
+    fn take_free(inner: &mut Inner, len: usize) -> Option<Vec<u8>> {
+        if let Some(bucket) = inner.free.get_mut(&len)
+            && let Some(buf) = bucket.pop()
+        {
+            return Some(buf);
+        }
+        // Scan every buffer, not just each bucket's last: a sufficient buffer
+        // can be buried under a smaller one released after it.
+        let mut best: Option<(usize, usize, usize)> = None;
+        for (&key, bucket) in &inner.free {
+            for (index, buf) in bucket.iter().enumerate() {
+                let capacity = buf.capacity();
+                if capacity >= len {
+                    let candidate = (capacity, key, index);
+                    if best.is_none_or(|current| candidate < current) {
+                        best = Some(candidate);
+                    }
+                }
+            }
+        }
+        best.map(|(_, key, index)| {
+            inner
+                .free
+                .get_mut(&key)
+                .expect("the bucket was just scanned")
+                .swap_remove(index)
+        })
     }
 
     /// Return a buffer. It is kept for reuse while its size bucket is under the
@@ -172,13 +211,108 @@ mod tests {
 
         let before = pool.stats();
         let mut second = pool.acquire(len);
-        assert_eq!(second.len(), 0, "a reused buffer comes back cleared");
+        assert_eq!(
+            second.len(),
+            len,
+            "a reused buffer keeps the length it was released at"
+        );
+        assert_eq!(second[0], 7, "and its previous contents are left in place");
         second.resize(len, 9);
         pool.release(second);
         let after = pool.stats();
         assert_eq!(after.hits, before.hits + 1, "the second acquire reused");
         assert_eq!(after.misses, before.misses, "and did not allocate");
         assert_eq!(after.live, 0, "nothing is checked out");
+    }
+
+    #[test]
+    fn a_buffer_released_shorter_than_its_capacity_still_serves_a_larger_acquire() {
+        let pool = FrameBufferPool::new(4);
+        // Released at 256 bytes while still holding a 512-byte allocation (a
+        // truncated or error path): it parks in the 256 bucket, so an exact-key
+        // lookup of 512 would miss it forever.
+        let mut buf = pool.acquire(512);
+        buf.resize(512, 1);
+        buf.truncate(256);
+        pool.release(buf);
+
+        let before = pool.stats();
+        let served = pool.acquire(512);
+        let after = pool.stats();
+        assert_eq!(
+            after.hits,
+            before.hits + 1,
+            "the stranded buffer served the larger acquire"
+        );
+        assert_eq!(after.misses, before.misses, "and no allocation happened");
+        assert!(
+            served.capacity() >= 512,
+            "its capacity was sufficient for 512"
+        );
+        pool.release(served);
+    }
+
+    #[test]
+    fn a_buried_buffer_still_serves_a_larger_acquire() {
+        let pool = FrameBufferPool::new(8);
+        // Both buffers checked out first, then released into the same 256
+        // bucket: the 512-capacity one first, the 256-capacity one on top of
+        // it. An acquire of 512 must find the buried buffer, not just the top.
+        let mut big = pool.acquire(512);
+        big.resize(512, 1);
+        let mut small = pool.acquire(256);
+        small.resize(256, 2);
+        big.truncate(256);
+        pool.release(big);
+        pool.release(small);
+
+        let before = pool.stats();
+        let served = pool.acquire(512);
+        let after = pool.stats();
+        assert_eq!(
+            after.hits,
+            before.hits + 1,
+            "the buried buffer served the larger acquire"
+        );
+        assert_eq!(after.misses, before.misses, "and no allocation happened");
+        assert!(
+            served.capacity() >= 512,
+            "its capacity was sufficient for 512"
+        );
+        pool.release(served);
+    }
+
+    #[test]
+    fn concurrent_acquire_release_cycles_keep_the_counters_balanced() {
+        let pool = Arc::new(FrameBufferPool::new(4));
+        let threads: Vec<_> = (0..4)
+            .map(|t| {
+                let pool = Arc::clone(&pool);
+                std::thread::spawn(move || {
+                    for i in 0..200 {
+                        let len = if (i + t) % 2 == 0 { 256 } else { 512 };
+                        let mut buf = pool.acquire(len);
+                        buf.resize(len, 0);
+                        pool.release(buf);
+                    }
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        let stats = pool.stats();
+        assert_eq!(stats.live, 0, "every buffer was returned");
+        assert_eq!(
+            stats.hits + stats.misses,
+            800,
+            "every acquire was counted once"
+        );
+        assert_eq!(
+            stats.recycled + stats.dropped,
+            800,
+            "every release was counted once"
+        );
     }
 
     #[test]

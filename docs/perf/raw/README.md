@@ -345,6 +345,20 @@ redraws at the monitor rate.
 |---|---|
 | `wave2-l11-gpu-frame-2026-12-09.txt` | **The W2-L11 GPU frame pass.** Native Windows MSVC 1.100.0: `cargo check --workspace --all-targets --target x86_64-pc-windows-msvc` rc=0, `fmt --check` rc=0, `clippy -p zoom-client-media -p zoom-desktop --all-targets -D warnings` rc=0 (and the feature-gated `--features screen-wgc`/`camera-mf` clippy rc=0), `cargo test -p zoom-client-media --lib` **381 passed / 0 failed**, `cargo test -p zoom-desktop -- --test-threads=1` **350 passed / 0 failed**. The default-thread desktop run ends 347/3 on the recorded Windows-only parallel flake (ledger F2 + two screen wall-clock deadlines), which pass alone and pass as a whole suite single-threaded and are not in a file this pass touches. The NV12 and packed shader branches are **UNVERIFIED live** - no producer emits those shapes to the tile yet - so they are proven by tests; MSAA-off and redraw pacing are manual rows 32-33 of `docs/desktop-manual-checklist.md`. |
 
+## Smooth playback restored after W2-L11 (FIX-L6): `fix-l6-smooth-playback-2026-12-09.txt`
+
+The W2-L11 demand-driven redraw marked a new picture presented on the grid tick,
+before iced re-evaluated the subscription, so the per-vsync `frames()` pump was
+starved and only mouse-move/drag/resize woke it; removing the fullscreen term also
+dropped the pump that re-presents until a DX12 fullscreen present composes. FIX-L6
+seeds the baseline on the first tick only, advances it on `Presented`, and restores
+the fullscreen pump gated on a live meeting. The pool audit ruled out pacing change
+in the media crate and instead fixed a per-hit plane zero-fill, miss allocation
+under the pool lock, stranded truncated buffers, and a pooled-Clone panic.
+
+| File | What it is |
+|---|---|
+| `fix-l6-smooth-playback-2026-12-09.txt` | **The FIX-L6 smooth-playback pass.** Native Windows MSVC 1.100.0: `fmt --check` rc=0, `clippy -p zoom-client-media -p zoom-desktop --all-targets -D warnings` rc=0, `cargo test -p zoom-client-media --lib` **385 passed / 0 failed**, `cargo test -p zoom-desktop -- --test-threads=1` **352 passed / 0 failed** (default threads also 352/0 this run). Negative proofs executed: reverting the Tick/fullscreen fixes fails the two new desktop tests; reverting the pool/clone fixes fails the truncated-release test and panics the pooled-clone test. Live smoothness (fullscreen, mouse-move/drag, YouTube share, Chrome camera fps/PLI) is **UNVERIFIED** here — manual row 32 on the rebuilt binary. |
 
 ## M3 echo-canceller measurement (2026-11-23): `m3-aec-2026-11-23.txt`
 

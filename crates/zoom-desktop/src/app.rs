@@ -181,7 +181,8 @@ pub struct App {
     /// before one has been recorded. [`wants_frame_events`] diffs it against
     /// the meeting's current pictures to decide whether the per-vsync
     /// `frames()` subscription is worth paying for (see
-    /// [`should_redraw_video`]). Written on every present and every grid tick.
+    /// [`should_redraw_video`]). Seeded on the first grid tick and written on
+    /// every present.
     video_presented: Option<VideoFrameSet>,
     /// Whether this client's own window is currently excluded from desktop
     /// capture ([`crate::affinity`]). Set while a local share runs, so the
@@ -903,11 +904,15 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
             if let Some(probe) = &app.probe {
                 probe.frame_seen(stage_picture(app.meeting.as_ref()));
             }
-            // Advance the presented-video baseline on the grid clock too: this
-            // tick presents the picture just gathered, so the next
-            // `wants_frame_events` compares against it, not against the frame
-            // before it (see `should_redraw_video`).
-            app.video_presented = Some(video_frame_set(app));
+            // Seed the presented-video baseline on the first tick only, and
+            // never advance it here. The baseline is advanced by
+            // `Message::Presented` alone: iced re-evaluates `subscription(app)`
+            // after this message batch, so advancing it on the tick would make
+            // `should_redraw_video` false at the subscription pass that follows,
+            // leaving `frames()` unarmed and starving the pump (RC1).
+            if app.video_presented.is_none() {
+                app.video_presented = Some(video_frame_set(app));
+            }
         }
         Message::Presented(at) => {
             if let Some(probe) = &app.probe {
@@ -1171,11 +1176,11 @@ fn video_frame_set(app: &App) -> VideoFrameSet {
 /// Whether the meeting's visible video has moved since the last presented
 /// frame.
 ///
-/// The baseline is [`App::video_presented`], written on every present and on
-/// every grid tick; a meeting whose pictures have not changed compares equal
-/// and wants no redraw. `None` — nothing recorded yet — reads as "no change":
-/// there is nothing to diff against, and chasing a redraw on every message
-/// would be exactly the pump this predicate exists to stop.
+/// The baseline is [`App::video_presented`], seeded on the first grid tick and
+/// written on every present; a meeting whose pictures have not changed compares
+/// equal and wants no redraw. `None` — nothing recorded yet — reads as "no
+/// change": there is nothing to diff against, and chasing a redraw on every
+/// message would be exactly the pump this predicate exists to stop.
 fn should_redraw_video(app: &App) -> bool {
     match &app.video_presented {
         None => false,
@@ -1189,18 +1194,20 @@ fn should_redraw_video(app: &App) -> bool {
 /// `iced_winit` calls `request_redraw` after every non-empty message batch — so
 /// `frames()`, which emits one message per presented frame, is a redraw pump
 /// that keeps itself alive: each `Presented` forces the redraw that presents
-/// the next. The probe wants that stream to time a frame. The app wants it only
-/// while the visible video is moving ([`should_redraw_video`]); a still picture
-/// costs no repaints. The window mode is deliberately not a term: the
-/// subscription cannot ask for a redraw on its own, so the old fullscreen term
-/// only fed the pump its own next message and built the self-sustaining 144 Hz
-/// loop of FIX-L3 (`.opencode/zr-cua-loop/phase2a2-dx12/diag-fullscreen-freeze.md`).
-/// The grid `Ticker` still drives presentation during a live meeting, and the
-/// redraw every media message already forces is what catches a new picture.
+/// the next. The probe wants that stream to time a frame. The app wants it
+/// while the visible video is moving ([`should_redraw_video`]) and, in a live
+/// meeting, while the window is fullscreen. The fullscreen term keeps the
+/// per-vsync pump 98b had: a single `Resized` redraw's present may not compose
+/// on DX12 borderless fullscreen
+/// (`.opencode/zr-cua-loop/phase2a2-dx12/diag-fullscreen-freeze.md`), so the
+/// pump re-presents per vsync until it does; it is gated on `meeting.is_some()`
+/// so the lobby never pumps. Outside a meeting, fullscreen never asks for frame
+/// events.
 pub fn wants_frame_events(app: &App) -> bool {
     app.probe
         .as_ref()
         .is_some_and(|probe| probe.wants_frame_events())
+        || (app.window_fullscreen && app.meeting.is_some())
         || should_redraw_video(app)
 }
 
@@ -3994,13 +4001,14 @@ mod tests {
     }
 
     #[test]
-    fn a_fullscreen_meeting_with_an_unchanged_picture_asks_for_no_frame_events() {
-        // The per-vsync `frames()` subscription cannot ask iced to redraw on
-        // its own: `iced_winit` redraws for the message the subscription emits,
-        // so a `window_fullscreen` term only fed the pump its own next message
-        // and built the self-sustaining 144 Hz loop of FIX-L3. With the picture
-        // unchanged and no probe, the subscription is not wanted. Restoring the
-        // `window_fullscreen` term in `wants_frame_events` makes this fail.
+    fn a_fullscreen_meeting_with_an_unchanged_picture_asks_for_frame_events() {
+        // Fullscreen in a live meeting keeps the per-vsync pump: a single
+        // `Resized` redraw's present may not compose on DX12 borderless
+        // fullscreen, so the pump re-presents every vsync while fullscreen
+        // (`.opencode/zr-cua-loop/phase2a2-dx12/diag-fullscreen-freeze.md`).
+        // With the picture unchanged and no probe, the fullscreen-meeting term
+        // is what asks. Removing that term and restoring the
+        // `!wants_frame_events` assertion makes this fail — the negative proof.
         let mut app = app_for_tests();
         app.screen = Screen::Meeting;
         app.meeting = Some(meeting_for_tests());
@@ -4008,8 +4016,8 @@ mod tests {
         app.video_presented = Some(video_frame_set(&app));
         app.window_fullscreen = true;
         assert!(
-            !wants_frame_events(&app),
-            "a fullscreen meeting with an unchanged picture still pumped frame events"
+            wants_frame_events(&app),
+            "a fullscreen meeting with an unchanged picture asked for no frame events"
         );
     }
 
@@ -4018,13 +4026,14 @@ mod tests {
         // The demand-driven half of `wants_frame_events`: the grid clock hands
         // the renderer each picture, and while the picture moves the app asks
         // for the per-vsync clock too. Once it is still, the subscription
-        // relaxes. The window mode is deliberately irrelevant here.
+        // relaxes. This pins the windowed demand path; the fullscreen pump is
+        // pinned by the neighbouring test.
         let mut app = app_for_tests();
         app.screen = Screen::Meeting;
         app.meeting = Some(meeting_for_tests());
         app.probe = None;
         app.video_presented = Some(video_frame_set(&app));
-        app.window_fullscreen = true;
+        app.window_fullscreen = false;
         assert!(
             !wants_frame_events(&app),
             "a still meeting asked for a frame per vsync"
@@ -4039,6 +4048,46 @@ mod tests {
             !wants_frame_events(&app),
             "the subscription did not relax once the picture was recorded"
         );
+    }
+
+    #[test]
+    fn fullscreen_without_a_meeting_asks_for_no_frame_events() {
+        // The fullscreen pump is gated on a live meeting: the lobby/pre-join
+        // never pumps, so a meetingless fullscreen window asks for nothing even
+        // with no probe and no recorded picture.
+        let mut app = app_for_tests();
+        app.meeting = None;
+        app.probe = None;
+        app.window_fullscreen = true;
+        assert!(
+            !wants_frame_events(&app),
+            "a meetingless fullscreen window pumped frame events"
+        );
+    }
+
+    #[test]
+    fn a_tick_does_not_mark_the_new_picture_presented() {
+        // RC1: the tick must not advance the presented baseline. If it did,
+        // iced's subscription pass after the batch would find the baseline equal
+        // to the current picture and drop `frames()`, starving the pump. Seed
+        // the baseline, advance a generation, and let the tick run: the picture
+        // must still read as a change and still want frame events.
+        let mut app = app_for_tests();
+        app.screen = Screen::Meeting;
+        app.meeting = Some(meeting_for_tests());
+        app.probe = None;
+        app.video_presented = Some(video_frame_set(&app));
+        assert!(
+            !should_redraw_video(&app),
+            "the baseline did not start equal to the picture"
+        );
+        app.meeting.as_mut().expect("meeting").grid.tick();
+        let _ = update(&mut app, Message::Tick);
+        assert!(
+            should_redraw_video(&app),
+            "the tick advanced the presented baseline (RC1)"
+        );
+        assert!(wants_frame_events(&app), "the tick left the pump unarmed");
     }
     #[test]
     fn the_fullscreen_action_is_a_no_op_without_a_live_session() {

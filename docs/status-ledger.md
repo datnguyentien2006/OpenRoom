@@ -1367,8 +1367,45 @@ pass touches - the full analysis is in the receipt. `claims-check` rc=0 and
 **UNVERIFIED.** No live producer emits NV12 or packed RGBA/BGRA to the tile, so
 those shader branches are exercised only by the tests (a CPU mirror and, where a
 device can be built, a real wgpu round-trip). MSAA-off was not A/B'd on a live
-Stage, and the redraw-pacing effect (a still fullscreen Stage stops repainting at
-the monitor rate) is manual row 32 of `docs/desktop-manual-checklist.md`. The
+Stage, and the redraw-pacing effect (superseded by FIX-L6 below: a windowed still
+picture stops repainting at the monitor rate, while fullscreen in a meeting keeps
+the per-vsync pump) is manual row 32 of `docs/desktop-manual-checklist.md`. The
 Linux `scripts/gate.ps1` run for this tree is post-commit: against HEAD `0e5459d`
 (clean tree) it returned verdict PASS, all 13 steps rc=0, `test-anon` and
 `test-accounts` each 1023 passed / 0 failed (receipt `docs/perf/gate-latest.txt`).
+
+## Fullscreen/mouse-move freezes, choppy screen share and a 10 fps camera after W2-L11 - FIX-L6 (2026-12-09)
+
+**Root causes** (full audit `.opencode/zr-cua-loop/fix-l6-smooth-playback/diag-fix-l6.md`).
+RC1: `app.rs` Tick arm advanced `video_presented` on every grid tick, before iced
+re-evaluated the subscription, so `should_redraw_video` read false at the pass that
+decides the `frames()` pump; background `FrameSlot` writes send no message, leaving
+mouse-move/drag/resize as the only wakes — the operator's freeze/thaw. RC3: W2-L11
+removed the `window_fullscreen` term, dropping the vsync pump that re-presents until
+a DX12 borderless-fullscreen present composes. Media ruled out as the 10 fps pacing
+cause (pool miss allocates, no pacing change in `0e5459d`); `h_encode_ms_avg` rise is
+PLI->IDR cost once spacing irregularizes. Three latent media defects fixed alongside:
+pool hit zero-filled every plane, misses allocated under the pool lock, length-keyed
+release stranded truncated buffers, and pooled `Clone` panicked on mismatched planes.
+
+**Fix.** Tick seeds the baseline only when absent; `Message::Presented` is the single
+advance point. `wants_frame_events` gains `(window_fullscreen && meeting.is_some())`;
+the lobby never pumps. Pool hits return uncleared buffers, misses allocate outside
+the lock, a capacity-sufficient fallback bucket serves stranded buffers, and pooled
+`Clone` falls back to a plain copy on mismatched lengths. MSAA off, the NV12/I420
+shader path and the pool bounds are unchanged.
+
+**Evidence (native Windows MSVC 1.100.0).** `fmt --check` rc=0; `clippy
+-p zoom-client-media -p zoom-desktop --all-targets -- -D warnings` rc=0;
+`cargo test -p zoom-client-media --lib` **385 passed / 0 failed**; `cargo test
+-p zoom-desktop -- --test-threads=1` **352 passed / 0 failed** (default threads also
+352/0 this run). Negative proofs run by reverting each fix with the new tests kept:
+Tick/fullscreen desktop tests FAILED, truncated-release pool test FAILED and pooled
+clone panicked (`copy_from_slice` length 1 vs 8); files restored byte-identical.
+Receipt: [`perf/raw/fix-l6-smooth-playback-2026-12-09.txt`](perf/raw/fix-l6-smooth-playback-2026-12-09.txt).
+
+**UNVERIFIED.** Live smoothness (fullscreen entry/exit, mouse-move/drag, YouTube
+share drops, Chrome camera fps/PLI) is an operator re-check on the rebuilt binary —
+manual row 32 of `docs/desktop-manual-checklist.md`. RC3 is medium confidence (the
+DWM composition layer is unattributable from source). The Linux `scripts/gate.ps1`
+run for this tree happens after the commit.
