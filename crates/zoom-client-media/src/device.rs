@@ -306,13 +306,18 @@ impl std::error::Error for DeviceError {}
 /// skipped rather than shown as an unopenable row; a device whose friendly name
 /// cannot be read is kept with a blank label, which
 /// [`crate::device_select::sanitize_devices`] then names by its id.
+///
+/// On Linux the ALSA host also lists plugin and loopback-monitor names, which
+/// `crate::audio_linux::filter_inputs` drops from the returned list, preserving
+/// the host's order; every other host's list is the enumeration exactly as the
+/// OS gave it.
 pub fn enumerate_input() -> Vec<(String, String, bool)> {
     let host = cpal::default_host();
     let default_id = host.default_input_device().and_then(|d| d.id().ok());
     let Ok(devices) = host.input_devices() else {
         return Vec::new();
     };
-    devices
+    let rows: Vec<(String, String, bool)> = devices
         .filter_map(|device| {
             let id = device.id().ok()?;
             let label = device
@@ -322,18 +327,29 @@ pub fn enumerate_input() -> Vec<(String, String, bool)> {
             let is_default = default_id.as_ref() == Some(&id);
             Some((id.to_string(), label, is_default))
         })
-        .collect()
+        .collect();
+    // The ALSA host lists plugin and loopback-monitor names beside the real
+    // cards, and a picker must not offer `null` or a monitor of our own speaker
+    // as a mic. Every other host enumerates only real devices, so its list is
+    // returned exactly as the OS gave it.
+    #[cfg(target_os = "linux")]
+    let rows = crate::audio_linux::filter_inputs(rows);
+    rows
 }
 
 /// Enumerate the machine's output (playback) devices as `(id, label, is_default)`.
 /// The mirror of [`enumerate_input`] for the speaker side, with the same rules.
+///
+/// On Linux the ALSA plugin names are dropped from the returned list by
+/// `crate::audio_linux::filter_outputs`, order preserved; every other host's
+/// list is the enumeration exactly as the OS gave it.
 pub fn enumerate_output() -> Vec<(String, String, bool)> {
     let host = cpal::default_host();
     let default_id = host.default_output_device().and_then(|d| d.id().ok());
     let Ok(devices) = host.output_devices() else {
         return Vec::new();
     };
-    devices
+    let rows: Vec<(String, String, bool)> = devices
         .filter_map(|device| {
             let id = device.id().ok()?;
             let label = device
@@ -343,7 +359,14 @@ pub fn enumerate_output() -> Vec<(String, String, bool)> {
             let is_default = default_id.as_ref() == Some(&id);
             Some((id.to_string(), label, is_default))
         })
-        .collect()
+        .collect();
+    // The ALSA host lists the `null` sink and the rate-converting and mixing
+    // plugins beside the real cards, and none of them is a speaker. Every other
+    // host enumerates only real devices, so its list is returned exactly as the
+    // OS gave it.
+    #[cfg(target_os = "linux")]
+    let rows = crate::audio_linux::filter_outputs(rows);
+    rows
 }
 
 /// Resolve a [`DeviceSelection::Default`] pick to a concrete, specific device.
@@ -1574,6 +1597,77 @@ where
         .map_err(|e| DeviceError(format!("build input stream: {e}")))
 }
 
+// -- the WASAPI default-device apartment regression (Windows) -----------------
+
+/// The fix's load-bearing property, checked on the real call site: a
+/// [`DeviceSelection::Default`] pick opens a **specific** `IMMDevice` (resolved
+/// through `device_by_id`), never cpal's virtual `Default` handle.
+///
+/// cpal's `Default` handle is activated through `ActivateAudioInterfaceAsync`,
+/// which fails with `RPC_E_CHANGED_MODE` (0x80010106) once the process is an MTA
+/// and cpal's endpoint-notification callbacks have turned Windows thread-pool
+/// threads into an STA (RustAudio/cpal#1402); the specific `IMMDevice::Activate`
+/// path is apartment-agnostic. The poisoning is not reproducible on every host -
+/// it depends on which pool thread the async activation lands on - so this test
+/// asserts the deterministic invariant the fix guarantees, the handle kind,
+/// which is exactly what makes the error unreachable. (The pool-thread
+/// reproduction was probed on this host and does not reproduce in isolation.)
+///
+/// Red-on-revert: restoring `host.default_input_device()` as the `Default` arm
+/// makes the debug form carry `DefaultInput` instead of `Specific`, and fails.
+/// A host with no default endpoint in either direction fails the test too, so a
+/// revert cannot silently no-op by skipping every check.
+#[cfg(all(windows, feature = "audio-device"))]
+#[test]
+fn a_default_pick_opens_a_specific_device_not_cpal_async_default_handle() {
+    // cpal's WASAPI `Device` debug form prints its `DeviceHandle`:
+    // `Specific(IMMDevice(..))`, `DefaultInput`, or `DefaultOutput`.
+    let mut checked = false;
+    if let Ok(device) = input_device_for(&DeviceSelection::Default) {
+        checked = true;
+        let dbg = format!("{device:?}");
+        assert!(
+            dbg.contains("Specific"),
+            "input Default did not resolve to a specific IMMDevice: {dbg}"
+        );
+        assert!(
+            !dbg.contains("DefaultInput"),
+            "input Default took cpal's async Default handle: {dbg}"
+        );
+    }
+    if let Ok(device) = output_device_for(&DeviceSelection::Default) {
+        checked = true;
+        let dbg = format!("{device:?}");
+        assert!(
+            dbg.contains("Specific"),
+            "output Default did not resolve to a specific IMMDevice: {dbg}"
+        );
+        assert!(
+            !dbg.contains("DefaultOutput"),
+            "output Default took cpal's async Default handle: {dbg}"
+        );
+    }
+    // The invariant is only vouched for when a default endpoint actually opened;
+    // otherwise every assertion above was skipped and the test must not pass.
+    assert!(
+        checked,
+        "no default audio endpoint on this host; the apartment invariant was not \
+         exercised, so this test cannot vouch for the fix"
+    );
+}
+
+/// `true` when an error string is the COM apartment bug: cpal renders it as
+/// `RPC_E_CHANGED_MODE` and/or `Cannot change thread mode after it is set.
+/// (os error -2147417850)`, so match the name, the hex and signed forms, and
+/// the phrase. Used by the apartment regression tests.
+#[cfg(test)]
+fn is_rpc(e: &str) -> bool {
+    e.contains("RPC_E_CHANGED_MODE")
+        || e.contains("80010106")
+        || e.contains("-2147417850")
+        || e.to_ascii_lowercase().contains("thread mode")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1839,75 +1933,4 @@ mod tests {
             assert!(!is_rpc(&e.0), "a default open hit the apartment bug: {e}");
         }
     }
-}
-
-// -- the WASAPI default-device apartment regression (Windows) -----------------
-
-/// The fix's load-bearing property, checked on the real call site: a
-/// [`DeviceSelection::Default`] pick opens a **specific** `IMMDevice` (resolved
-/// through `device_by_id`), never cpal's virtual `Default` handle.
-///
-/// cpal's `Default` handle is activated through `ActivateAudioInterfaceAsync`,
-/// which fails with `RPC_E_CHANGED_MODE` (0x80010106) once the process is an MTA
-/// and cpal's endpoint-notification callbacks have turned Windows thread-pool
-/// threads into an STA (RustAudio/cpal#1402); the specific `IMMDevice::Activate`
-/// path is apartment-agnostic. The poisoning is not reproducible on every host -
-/// it depends on which pool thread the async activation lands on - so this test
-/// asserts the deterministic invariant the fix guarantees, the handle kind,
-/// which is exactly what makes the error unreachable. (The pool-thread
-/// reproduction was probed on this host and does not reproduce in isolation.)
-///
-/// Red-on-revert: restoring `host.default_input_device()` as the `Default` arm
-/// makes the debug form carry `DefaultInput` instead of `Specific`, and fails.
-/// A host with no default endpoint in either direction fails the test too, so a
-/// revert cannot silently no-op by skipping every check.
-#[cfg(all(windows, feature = "audio-device"))]
-#[test]
-fn a_default_pick_opens_a_specific_device_not_cpal_async_default_handle() {
-    // cpal's WASAPI `Device` debug form prints its `DeviceHandle`:
-    // `Specific(IMMDevice(..))`, `DefaultInput`, or `DefaultOutput`.
-    let mut checked = false;
-    if let Ok(device) = input_device_for(&DeviceSelection::Default) {
-        checked = true;
-        let dbg = format!("{device:?}");
-        assert!(
-            dbg.contains("Specific"),
-            "input Default did not resolve to a specific IMMDevice: {dbg}"
-        );
-        assert!(
-            !dbg.contains("DefaultInput"),
-            "input Default took cpal's async Default handle: {dbg}"
-        );
-    }
-    if let Ok(device) = output_device_for(&DeviceSelection::Default) {
-        checked = true;
-        let dbg = format!("{device:?}");
-        assert!(
-            dbg.contains("Specific"),
-            "output Default did not resolve to a specific IMMDevice: {dbg}"
-        );
-        assert!(
-            !dbg.contains("DefaultOutput"),
-            "output Default took cpal's async Default handle: {dbg}"
-        );
-    }
-    // The invariant is only vouched for when a default endpoint actually opened;
-    // otherwise every assertion above was skipped and the test must not pass.
-    assert!(
-        checked,
-        "no default audio endpoint on this host; the apartment invariant was not \
-         exercised, so this test cannot vouch for the fix"
-    );
-}
-
-/// `true` when an error string is the COM apartment bug: cpal renders it as
-/// `RPC_E_CHANGED_MODE` and/or `Cannot change thread mode after it is set.
-/// (os error -2147417850)`, so match the name, the hex and signed forms, and
-/// the phrase. Used by the apartment regression tests.
-#[cfg(test)]
-fn is_rpc(e: &str) -> bool {
-    e.contains("RPC_E_CHANGED_MODE")
-        || e.contains("80010106")
-        || e.contains("-2147417850")
-        || e.to_ascii_lowercase().contains("thread mode")
 }

@@ -30,6 +30,13 @@ serde_json = { workspace = true }
 # sink. See docs/adr/0026 and docs/audio-listening-checklist.md.
 audio-device = ["zoom-client-media/audio-device"]
 
+# The Linux system-audio loopback (PipeWire), forwarded to the media crate. Off
+# by default and Linux-only (x86_64). Off, the in-meeting "share system audio"
+# toggle is drawn disabled (`RoomShareSystemAudioUnavailable`); on, it starts a
+# PipeWire capture of the desktop's playback. Enable it on the Linux product
+# build beside `audio-device`. See the media crate's `audio-pipewire`.
+audio-pipewire = ["zoom-client-media/audio-pipewire"]
+
 # The real camera backend, forwarded to the media crate (M3 F7/F8/F9). Off by
 # default: without it the meeting's camera is the synthetic counter (or none),
 # which is what a headless host and the gate build use. The two backends are

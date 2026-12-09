@@ -122,6 +122,10 @@
 pub mod aec;
 pub mod aec3;
 pub mod audio;
+// The Linux audio-device filter (mic/speaker). Pure and ungated: it enumerates
+// nothing and opens nothing, so the gate (Linux) and the product (Windows) test
+// the same rules; `device.rs` applies it under `cfg(target_os = "linux")`.
+pub mod audio_linux;
 pub mod callback;
 pub mod camera;
 #[cfg(all(target_os = "windows", feature = "camera-mf"))]
@@ -191,12 +195,41 @@ pub mod frame;
 pub mod governor;
 pub mod jitter;
 // Sharing system audio: the cross-platform half (a bounded SPSC ring, a
-// post-mic mixer, a soft limiter and a downmix) is ungated and tested anywhere;
-// the device end is the Windows WASAPI process-loopback backend, which needs the
-// same `audio-device` feature the microphone uses and is absent everywhere else.
+// post-mic mixer, a soft limiter and a downmix) is ungated and tested anywhere.
+// The device end is per-OS: the Windows WASAPI process-loopback backend behind
+// `audio-device`, and the Linux PipeWire capture backend behind
+// `audio-pipewire` (below). Both hand the same mono 48 kHz ring to the mixer.
 pub mod loopback;
 #[cfg(all(target_os = "windows", feature = "audio-device"))]
 pub(crate) mod loopback_win;
+// The SPA audio pod builder/parser and PCM decoder the Linux system-audio
+// backend drives. Pure and ungated, so its round-trips and bounds checks are
+// tested on any host.
+pub mod spa_audio;
+// The Linux system-audio loopback (`loopback_pipewire.rs`), reached through
+// `dlopen` like the camera so no `libpipewire-0.3-dev` package is needed at
+// compile time. Measured only on x86_64-linux, the target the other Linux
+// backends are measured on, and refused by name everywhere else rather than
+// compiled against an unmeasured ABI.
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    feature = "audio-pipewire"
+))]
+pub mod loopback_pipewire;
+#[cfg(all(
+    target_os = "linux",
+    not(target_arch = "x86_64"),
+    feature = "audio-pipewire"
+))]
+compile_error!(
+    "the `audio-pipewire` feature is measured only on x86_64-linux: its SPA \
+     audio ABI layouts and the pod shapes derived from them are pinned against \
+     that target's published layout. Measure them against this target and widen \
+     the cfg in src/lib.rs before enabling it here."
+);
+#[cfg(all(not(target_os = "linux"), feature = "audio-pipewire"))]
+compile_error!("the `audio-pipewire` feature is Linux-only; enable it only on a Linux target.");
 pub mod mic;
 pub mod mixer;
 pub mod ns;

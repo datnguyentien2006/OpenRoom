@@ -147,14 +147,16 @@ $steps = @(
     # is one `&&` chain, not a script with an `rc` accumulator.
     @{ name = "camera";        cmd = "cargo clippy -p zoom-client-media --all-targets --features camera-v4l,camera-pipewire -- -D warnings && if rustup target list --installed 2>/dev/null | grep -qx x86_64-pc-windows-gnu && command -v dlltool >/dev/null 2>&1; then cargo clippy --target x86_64-pc-windows-gnu -p zoom-client-media --features camera-mf -- -D warnings; else echo 'camera: x86_64-pc-windows-gnu + dlltool not installed; the Media Foundation adapter is not checked here'; fi"; env = "" },
     @{ name = "screen";        cmd = "cargo clippy -p zoom-client-media --all-targets --features screen-portal -- -D warnings && cargo test -p zoom-client-media --features screen-portal && cargo clippy -p zoom-desktop --features screen-portal -- -D warnings && if rustup target list --installed 2>/dev/null | grep -qx x86_64-pc-windows-gnu && command -v dlltool >/dev/null 2>&1; then cargo clippy --target x86_64-pc-windows-gnu -p zoom-client-media --all-targets --features screen-wgc -- -D warnings; else echo 'screen: x86_64-pc-windows-gnu + dlltool not installed; the Windows Graphics Capture adapter is not checked here'; fi"; env = "" },
-    # The Windows system-audio adapter (WASAPI process loopback, "share system
-    # audio") is behind the non-default `audio-device` feature, so the plain
-    # clippy step never compiles it. Same mingw target + `dlltool` condition as
-    # camera/screen; the command matches `scripts/gate.sh audio-device`. The pure
-    # format classifier (`classify`/`SampleKind`/`pcm16_to_f32` in
-    # `src/loopback.rs`) stays in the default build and is covered by `test`; the
-    # device run is `docs/desktop-manual-checklist.md`.
-    @{ name = "audio-device";  cmd = "if rustup target list --installed 2>/dev/null | grep -qx x86_64-pc-windows-gnu && command -v dlltool >/dev/null 2>&1; then cargo clippy --target x86_64-pc-windows-gnu -p zoom-client-media --all-targets --features audio-device -- -D warnings; else echo 'audio-device: x86_64-pc-windows-gnu + dlltool not installed; the WASAPI process-loopback adapter is not checked here'; fi"; env = "" },
+    # The audio backends are behind non-default features, so the plain clippy step
+    # never compiles them. The Linux system-audio loopback (`audio-pipewire`,
+    # `dlopen`, no dev package) is compile-checked and its probe tests run on the
+    # host; the Linux cpal backend (`audio-device`) needs ALSA dev headers, so
+    # that half is checked only when `pkg-config alsa` is present. The pure parts
+    # (`audio_linux`, `spa_audio`, the `loopback` classifier) are in the default
+    # build and covered by `test`. Same mingw target + `dlltool` condition as
+    # camera/screen for the Windows WASAPI adapter; the command matches
+    # `scripts/gate.sh audio-device`.
+    @{ name = "audio-device";  cmd = "cargo clippy -p zoom-client-media --all-targets --features audio-pipewire -- -D warnings && cargo test -p zoom-client-media --features audio-pipewire && ( if pkg-config --exists alsa; then cargo clippy -p zoom-client-media --all-targets --features audio-device,audio-pipewire -- -D warnings && cargo clippy -p zoom-desktop --features audio-device,audio-pipewire -- -D warnings; else echo 'audio-device: ALSA dev headers not installed; the Linux cpal backend is not checked here'; fi ) && ( if rustup target list --installed 2>/dev/null | grep -qx x86_64-pc-windows-gnu && command -v dlltool >/dev/null 2>&1; then cargo clippy --target x86_64-pc-windows-gnu -p zoom-client-media --all-targets --features audio-device -- -D warnings; else echo 'audio-device: x86_64-pc-windows-gnu + dlltool not installed; the WASAPI process-loopback adapter is not checked here'; fi )"; env = "" },
     # The virtual-time latency bound, run alone so the receipt carries the
     # measured max/p95 lines rather than only a pass inside the test step.
     @{ name = "audio-latency"; cmd = "bash scripts/audio-latency.sh";                  env = "" },
