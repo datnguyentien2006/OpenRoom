@@ -47,8 +47,8 @@ FIX
   MfH264Decoder (HW-first enumeration, stream-change geometry refresh,
   stride-stripped row-tight NV12 out, input queue so AUs are never dropped
   on backpressure). COM/MF lifetime by RAII guards in camera_mf style;
-  most unsafe blocks carry SAFETY comments (72 SAFETY comments over 94
-  unsafe occurrences in codec_mf.rs; inventory updated: 461 on recount).
+  most unsafe blocks carry SAFETY comments (73 SAFETY comments over 95
+  unsafe occurrences in codec_mf.rs; inventory updated: 462 on recount).
 - crates/zoom-client-media/src/hw_codec.rs (new): HwPolicy from ZR_HW_VIDEO
   (Auto default; 0/off/false/sw/software -> SoftwareOnly; hw/force ->
   HardwareOnly), ZR_HW_DECODE opt-in, AutoH264Encoder/AutoH264Decoder over the

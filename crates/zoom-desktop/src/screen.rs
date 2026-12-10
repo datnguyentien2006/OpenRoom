@@ -22,7 +22,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use zoom_client_media::capture::Capture;
-use zoom_client_media::encode::VideoEncoder;
+use zoom_client_media::encode::{OpenH264Encoder, VideoEncoder};
 use zoom_client_media::frame::YuvFrame;
 use zoom_client_media::hw_codec::AutoH264Encoder;
 use zoom_client_media::scale::scaled_to;
@@ -163,6 +163,10 @@ pub struct ScreenSetup {
     /// Where the captured frame is published for the local Stage. Cleared by the
     /// runtime when the share ends, so a stale picture cannot outlive it.
     pub preview: PreviewSlot,
+    /// Force the software encoder instead of the Auto policy path. Only
+    /// test builds set this (see ScreenRuntime::new); production shares
+    /// leave it false so ZR_HW_VIDEO governs.
+    pub software_encoder: bool,
 }
 
 /// A handle to the screen thread. Dropping it stops the thread and joins it,
@@ -251,6 +255,7 @@ fn screen_worker(setup: ScreenSetup, stop: Arc<AtomicBool>) {
         base_ms,
         tx,
         preview,
+        software_encoder,
     } = setup;
     let source = match open(target) {
         Ok(source) => source,
@@ -269,6 +274,7 @@ fn screen_worker(setup: ScreenSetup, stop: Arc<AtomicBool>) {
             tx: &tx,
             preview: &preview,
             stop: &stop,
+            software_encoder,
         },
     );
 }
@@ -285,6 +291,34 @@ struct SendLoop<'a> {
     tx: &'a SyncSender<ScreenMsg>,
     preview: &'a PreviewSlot,
     stop: &'a AtomicBool,
+    software_encoder: bool,
+}
+
+/// Build the screen encoder for one fitted box: the Auto policy path in
+/// production, or plain OpenH264 when the software flag is set. Test builds
+/// set that flag (see ScreenRuntime::new): the runtime tests drive fake
+/// sources and assert runtime logic, and depending on the host GPU encode
+/// driver there made the whole desktop suite crash in unrelated later
+/// tests after enough hardware MFT create/destroy cycles in one process.
+/// The hardware path itself is covered end-to-end in the media crate.
+/// Returns the encoder boxed behind the trait plus the backend name for
+/// the telemetry line: the Auto wrapper's resolved name on the policy
+/// path, or the fixed software name on the flag path.
+fn build_screen_encoder(
+    software: bool,
+    width: u32,
+    height: u32,
+    fps: u32,
+    bitrate_bps: u32,
+) -> Result<(Box<dyn VideoEncoder>, &'static str), zoom_client_media::encode::EncodeError> {
+    if software {
+        let encoder = OpenH264Encoder::screen_encoder(width, height, fps, bitrate_bps)?;
+        Ok((Box::new(encoder), "openh264"))
+    } else {
+        let encoder = AutoH264Encoder::screen_encoder(width, height, fps, bitrate_bps)?;
+        let backend = encoder.backend();
+        Ok((Box::new(encoder), backend))
+    }
 }
 
 /// The capture-and-encode loop on the thread that opened `source`: fit every
@@ -305,6 +339,7 @@ fn screen_send_loop<S: Capture>(mut source: S, loop_args: SendLoop<'_>) {
         tx,
         preview,
         stop,
+        software_encoder,
     } = loop_args;
     if !source.is_open() {
         // Opened and already closed: a window the user destroyed in that
@@ -327,8 +362,9 @@ fn screen_send_loop<S: Capture>(mut source: S, loop_args: SendLoop<'_>) {
     let (src_w, src_h) = source.dimensions();
     let (mut w, mut h, mut bps) = encode_box(src_w, src_h);
     source.set_target_size(w, h);
-    let mut encoder = match AutoH264Encoder::screen_encoder(w, h, SCREEN_FPS, bps) {
-        Ok(encoder) => encoder,
+    let (mut encoder, backend) = match build_screen_encoder(software_encoder, w, h, SCREEN_FPS, bps)
+    {
+        Ok(pair) => pair,
         Err(e) => {
             let _ = tx.send(ScreenMsg::End(ScreenEnd::Lost(format!(
                 "the screen encoder would not build: {e}"
@@ -336,7 +372,6 @@ fn screen_send_loop<S: Capture>(mut source: S, loop_args: SendLoop<'_>) {
             return;
         }
     };
-    let backend = encoder.backend();
     tracing::info!(backend = %backend, "screen encode backend selected");
 
     let interval = Duration::from_secs_f64(1.0 / f64::from(SCREEN_FPS));
@@ -397,8 +432,8 @@ fn screen_send_loop<S: Capture>(mut source: S, loop_args: SendLoop<'_>) {
                 // stay in force and this frame is encoded at the old size.
                 let (nw, nh, nbps) = encode_box(frame.width, frame.height);
                 if (nw, nh, nbps) != (w, h, bps) {
-                    match AutoH264Encoder::screen_encoder(nw, nh, SCREEN_FPS, nbps) {
-                        Ok(new_encoder) => {
+                    match build_screen_encoder(software_encoder, nw, nh, SCREEN_FPS, nbps) {
+                        Ok((new_encoder, _)) => {
                             encoder = new_encoder;
                             source.set_target_size(nw, nh);
                             w = nw;
@@ -766,6 +801,9 @@ pub struct ScreenRuntime<F: Floor> {
     send: Option<ScreenSend>,
     rx: Option<Receiver<ScreenMsg>>,
     published: u64,
+    /// Test builds encode in software (see build_screen_encoder); false
+    /// in production so the Auto policy governs every share.
+    software_encoder: bool,
 }
 
 impl<F: Floor + Send + Sync + 'static> ScreenRuntime<F> {
@@ -787,6 +825,10 @@ impl<F: Floor + Send + Sync + 'static> ScreenRuntime<F> {
         let _ = thread::Builder::new()
             .name("zr-screen-floor".into())
             .spawn(move || floor_worker(floor, floor_rx));
+        #[cfg(test)]
+        let software_encoder = true;
+        #[cfg(not(test))]
+        let software_encoder = false;
         Self {
             #[cfg(test)]
             floor: test_floor,
@@ -804,6 +846,7 @@ impl<F: Floor + Send + Sync + 'static> ScreenRuntime<F> {
             send: None,
             rx: None,
             published: 0,
+            software_encoder,
         }
     }
 
@@ -897,6 +940,7 @@ impl<F: Floor + Send + Sync + 'static> ScreenRuntime<F> {
             base_ms: self.started.elapsed().as_millis() as u64,
             tx,
             preview: Arc::clone(&self.preview),
+            software_encoder: self.software_encoder,
         };
         match ScreenSend::start(setup) {
             Ok(send) => {
@@ -1332,8 +1376,8 @@ mod tests {
         );
         // The negative control for the frame flow: frames the double
         // promised were published before the death. At least one must land;
-        // the MF async encoder legitimately lags one frame, so the second AU
-        // can still be in flight when the source closes.
+        // an AU can still be in flight on the worker thread when the source
+        // closes, so the second one may not land.
         assert!(
             sink.written >= 1,
             "the fault double published {written} frames",
@@ -2020,8 +2064,8 @@ mod tests {
         // the same 720p box (raw-size keyframe, no recreation); the other two
         // steps change the fitted size and recreate the encoder. Asserts
         // below pin the decoded size runs (the recreate contract) plus a
-        // keyframe floor, since the MF async encoder legitimately lags one
-        // frame and the raw-size IDR can merge with the next frame's AU.
+        // keyframe floor (the opening IDR plus the recreation IDRs; a
+        // raw-size-change IDR need not survive as a separate AU).
         let script: Vec<(u32, u32)> = vec![
             (1280, 720),
             (1280, 720),
@@ -2035,9 +2079,8 @@ mod tests {
             (1365, 767),
             (1365, 767),
             (1365, 767),
-            // Flush frames: the MF async encoder legitimately lags one frame,
-            // so the script carries three extra tail frames for its last AUs
-            // to drain before the source closes.
+            // Flush frames: three extra tail frames so the last AUs drain
+            // through the final recreation before the source closes.
             (1365, 767),
             (1365, 767),
             (1365, 767),
@@ -2058,6 +2101,7 @@ mod tests {
                     tx: &tx,
                     preview: &slot,
                     stop: &thread_stop,
+                    software_encoder: true,
                 },
             );
         });
@@ -2092,10 +2136,9 @@ mod tests {
         assert!(packets[0].keyframe, "the opening packet is not a keyframe");
         // A keyframe at the opening and at every transition: the raw-size
         // change at 1080p, and each recreated encoder's first encode.
-        // Opening IDR plus a keyframe at (nearly) every transition; under the
-        // MF async encoder the raw-size-change IDR can merge with the next
-        // frame's AU, so the floor is 3 here and the decoded-dims runs below
-        // carry the recreate pin.
+        // Opening IDR plus a keyframe at (nearly) every transition, so the
+        // floor is 3 here and the decoded-dims runs below carry the
+        // recreate pin.
         let keyframes = packets.iter().filter(|p| p.keyframe).count();
         assert!(
             keyframes >= 3,
@@ -2106,9 +2149,10 @@ mod tests {
         // in transition order (consecutive duplicates collapsed). Without
         // the recreate branch the 1024x768 and odd segments would still
         // decode at the opening 1280x720 (rescaled into the stale box),
-        // which is what this pins. Packet indices shift by one under the MF
-        // async encoder's legit one-frame delay, so the decoded run sequence
-        // — not packet positions — is the invariant asserted here.
+        // which is what this pins. Packet indices need not line up
+        // one-to-one with script frames (recreations and the tail flush),
+        // so the decoded run sequence — not packet positions — is the
+        // invariant asserted here.
         use zoom_client_media::decode::{OpenH264, VideoDecoder};
         let mut decoder = OpenH264::new().expect("decoder");
         let mut runs: Vec<(u32, u32)> = Vec::new();
