@@ -411,6 +411,28 @@ turn). Display paths are permanently locked and untouched.
 |---|---|
 | `wave2-l12-hw-codec-2026-12-10.txt` | **The W2-L12 hardware codec pass.** Live on this host (RTX 4050 + Intel UHD): Intel QSV encoder activated, mf_hw encode_ms_avg=41.0 ms (incl. pump waits, debug profile) vs openh264 431.5 ms over the same 720p30 frames, OpenH264 cross-decode PASS within <=2-per-segment slack (dims asserted), MF decode blocked-timeout (opt-in only). Native Windows MSVC 1.100.0: `fmt --check` rc=0, full-feature clippy rc=0, `cargo test -p zoom-client-media --lib` **400 passed / 0 failed**, `cargo test -p zoom-desktop -- --test-threads=1` **359 passed / 0 failed**. Live share smoothness is **UNVERIFIED** here — manual rows 21-27 on the rebuilt binary (watch `backend=`). |
 
+## FIX-L12 remote-share receive (T1) & WGC resize framing (T3): `fix-l12-2026-12-11.txt`
+
+Live manual testing on W2-L12 (`d355fde`) found zoom-desktop rendering zero
+frames for a Chrome WebRTC screen share (T1) and a WGC window share pinned at
+676x720 after shrink/minimize/restore/expand (T3), while mf-hw encode itself
+was clean (3.49-5.37 ms, dropped=0). T1: no default-path diff line silences
+frames (receive diff is the AutoH264Decoder swap; unset `ZR_HW_DECODE` is plain
+OpenH264) — the silencer is the new MF decode path when selected: unbounded
+blocking/`Ok(None)`-forever with no log, plus a policy-Skip/SFU-gate branch with
+only a one-shot keyframe ask. T3: a latent target latch in `screen_wgc.rs` —
+readback fits to the stored target and `dimensions()` hides native size, so
+after a pool recreate at a larger size frames keep arriving at the stale
+target and the encoder never recreates. Fixes: bounded MF-decode watchdog
+worker with logged OpenH264 fallback, decoder drain/stream-change retry,
+policy-refused resync, presenter no-picture re-ask + warn, one-line target
+clear at pool settle, and a target re-assert in the desktop loop. The MF
+encoder and all 19 locked paths are untouched.
+
+| File | What it is |
+|---|---|
+| `fix-l12-2026-12-11.txt` | **The FIX-L12 regression pass.** Native Windows MSVC 1.100.0 pre-commit: `fmt --check` rc=0, full-feature clippy rc=0, T1 watchdog test PASS (negative: 5 s wait -> "decode blocked for 5.0116551s" FAIL), T3 minimize-gap regression PASS (negative: clear-off -> runs stuck at shrink size FAIL), `hw_codec::`+`pipeline::` subsets rc=0, `screen::tests::` 25/25. Test totals by --list: media --lib **401**, desktop **360** (full-feature 410/361). Gate + full suites run post-commit on the stamped HEAD (`gate-latest.txt`). Live T1/T3 re-test is **UNVERIFIED** — checklist rows 34-35 on the rebuilt binary. |
+
 ## M3 echo-canceller measurement (2026-11-23): `m3-aec-2026-11-23.txt`
 
 The directive chooses echo cancellation **by measurement** on a synthetic echo path

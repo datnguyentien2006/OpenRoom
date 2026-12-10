@@ -1,0 +1,89 @@
+FIX-L12 - Remote share receive regression (T1) & WGC resize framing (T3)
+Date: 2026-12-11. Base: d355fde (W2-L12). Audit: .opencode/zr-cua-loop/fix-l12/diag-fix-l12.md
+
+Live failures on d355fde (operator manual run, w2l12-test.log):
+- T1: Chrome WebGuest shares a YouTube tab; zoom-desktop shows the presenter
+  banner but renders zero frames for 4+ minutes, no decode WARN/ERROR.
+  Other web peers render normally. T1 worked at 4c98cd5.
+- T3: desktop WGC share of a Chrome window pinned at w=676 h=720 after
+  shrink -> minimize/restore -> expand/Maximize/Fullscreen, frames flowing
+  (dropped=0) but wrong framing; stop/restart restored 1280x680. T2 mf-hw
+  encode (3.49-5.37 ms, dropped=0) and T4 restart cycles were clean and are
+  preserved by this fix (encoder frozen, see Locks).
+
+Root causes (exact):
+- T1: no default-path diff line silences frames: the whole receive diff is
+  OpenH264 -> AutoH264Decoder (pipeline.rs:983), which under unset
+  ZR_HW_DECODE constructs plain OpenH264 (hw_codec.rs:745-767). The silencer
+  is the new MF decode path when selected: a blocking/never-producing MF
+  decoder returns Ok(None) forever (codec_mf.rs pump_sync drained once per
+  AU; STREAM_CHANGE consumed the call; sync MFT documented blocking in
+  ProcessOutput, codec_mf.rs live-test comment) with no bound, so the
+  receive thread stalls silently. A second, older branch can produce the
+  same symptom: policy-Skip-pinned presenter slot / SFU first-keyframe gate
+  with only a one-shot keyframe ask (pipeline.rs:961-972, media.rs promoter).
+- T3: target latch in screen_wgc.rs (latent, no diff in range). readback
+  fits frames to the stored target whenever it fits inside native
+  (screen_wgc.rs readback fit); dimensions() returns the target, hiding
+  native size even after a pool Recreate at the larger size. Frames keep
+  arriving at the stale 676x720 target, so the desktop loop's fitted-box
+  comparison never fires an encoder recreate. Stop/restart re-derives the
+  box with no target set, which is why it appeared to heal.
+
+Fixes:
+- hw_codec.rs: MF decode runs on a dedicated worker thread constructed
+  inside that thread (COM handles never cross); caller waits max 250 ms
+  (MF_DECODE_TIMEOUT) then falls back to prebuilt OpenH264 (Auto) or a
+  bounded Unavailable (HardwareOnly). MF selection/fallback/timeout log
+  once via eprintln (crate convention). Opt-in default behavior unchanged.
+- codec_mf.rs DECODER SECTION ONLY: pump_sync drains until no picture;
+  drain_one retries ProcessOutput exactly once after STREAM_CHANGE.
+  MfH264Encoder untouched (all hunks in impl MfH264Decoder region).
+- pipeline.rs: policy-refused unit sets resync_wanted[slot] so a Skip-pinned
+  slot keeps PLI-ing through the existing resync sweep.
+- media.rs: while a promoted presenter's slot still has no picture,
+  re-ask request_keyframe about 1/s and warn once after 10 s
+  (PRESENTER_KEYFRAME_RETRY / PRESENTER_NO_PICTURE_WARN).
+- screen_wgc.rs: pool Recreate-success branch clears self.target (one line
+  plus comment at the settle site); nothing else in the file changed.
+- screen.rs: re-assert source.set_target_size(w,h) after the rescale branch
+  so the BGRA fit path resumes after a target clear (no-op for other sources).
+
+Regression tests + negative proofs (run pre-commit, MSVC 1.100.0):
+- T1 hw_codec::tests::a_blocking_mf_decode_worker_times_out_and_falls_back_to_openh264
+  PASS (0.26 s): gated blocking fake decoder behind Auto policy; first decode
+  returns Ok(None) <1 s, backend swaps to OpenH264, second AU decodes Some.
+  NEGATIVE: MF_DECODE_TIMEOUT temporarily 5_000 ms -> FAIL "decode blocked
+  for 5.0116551s" (rc=101); restored 250 ms -> PASS.
+- T3 screen::tests::a_minimize_gap_then_expand_recreates_the_encoder_back_to_full_size
+  PASS: script 1280x680 -> 676x720 -> (0,0) gap -> 1920x1080 -> 1280x680 on a
+  target-honouring WGC-semantics double; decoded runs track every fitted box.
+  NEGATIVE: clear_target_on_settle=false (d355fde semantics) -> FAIL, runs
+  [(1280,680),(676,720),(1280,680)] missing the (1280,720) expand run; restored.
+- fmt --check rc=0; full-feature clippy (both crates, -D warnings) rc=0;
+  hw_codec::+pipeline:: subsets rc=0; screen::tests:: subset 25/25 rc=0.
+  Test totals by --list (default commands): media --lib 401, desktop 360
+  (full-feature: 410 / 361). Unsafe recount unchanged: 462 occurrences / 25
+  files (codec_mf 95, screen_wgc 33); no new unsafe lines.
+- Post-commit (stamped HEAD): scripts/gate.ps1 and full-feature MSVC suites
+  (media --lib incl. 60 s-bounded live MF test, desktop --test-threads=1)
+  run in the exact Step B-D order; docs/perf/gate-latest.txt is the gate
+  receipt of record for the committed HEAD.
+
+Locks: all 19 locked paths DIFF_LINES=0 vs d355fde by construction (verified
+again in Step D); codec_mf.rs encoder frozen (decoder hunks only);
+screen_wgc.rs single target-clear line at the Recreate settle site;
+fsdiag.patch untouched (10670 B).
+
+Honesty:
+- Verified: watchdog timeout/fallback and HardwareOnly error propagation by
+  unit test; T3 latch mechanism and fix by double-modelled regression test
+  with negative proof; policy-refused resync wiring by code + subset tests.
+- Unverified-or-mock: T3 double models WGC target semantics in-process; no
+  live WGC capture runs in the gate. MF decode producing pictures on this
+  host remains unproven (documented sync block); the watchdog guarantees
+  bounded, logged fallback instead of silence.
+- Not-done-or-blocked: live T1/T3 operator re-test on the rebuilt binary
+  (checklist rows 34-35, UNVERIFIED until run). The old live log was not in
+  the workspace, so the H>0/H==0 discriminator could not be applied; both
+  branches are covered by the fixes above regardless.

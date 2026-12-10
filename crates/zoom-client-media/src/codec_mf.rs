@@ -1986,41 +1986,48 @@ impl MfH264Decoder {
     }
 
     /// Drain one picture into `pending`. Returns whether a frame was
-    /// produced. A stream change refreshes the output geometry and stops
-    /// draining for this call; the next fed access unit produces output in
-    /// the new format.
+    /// produced. A stream change refreshes the output geometry and retries
+    /// `ProcessOutput` exactly once within this call; a second stream
+    /// change stops draining here.
     fn drain_one(&mut self) -> Result<bool, DecodeError> {
-        match process_output_once(
-            &self.transform,
-            self.provides_samples,
-            self.out_cb_size,
-            self.min_output_size(),
-        ) {
-            Ok(Some(bytes)) if !bytes.is_empty() => {
-                if self.out_width == 0 {
-                    self.refresh_output()?;
+        let mut retried_stream_change = false;
+        loop {
+            match process_output_once(
+                &self.transform,
+                self.provides_samples,
+                self.out_cb_size,
+                self.min_output_size(),
+            ) {
+                Ok(Some(bytes)) if !bytes.is_empty() => {
+                    if self.out_width == 0 {
+                        self.refresh_output()?;
+                    }
+                    let frame = bytes_to_nv12(
+                        &bytes,
+                        self.out_width,
+                        self.out_height,
+                        self.out_stride,
+                        self.out_bottom_up,
+                    )?;
+                    self.pending.push_back(frame);
+                    return Ok(true);
                 }
-                let frame = bytes_to_nv12(
-                    &bytes,
-                    self.out_width,
-                    self.out_height,
-                    self.out_stride,
-                    self.out_bottom_up,
-                )?;
-                self.pending.push_back(frame);
-                Ok(true)
+                Ok(_) => return Ok(false),
+                Err(e)
+                    if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT
+                        || e.code() == MF_E_NOTACCEPTING =>
+                {
+                    return Ok(false);
+                }
+                Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
+                    self.refresh_output()?;
+                    if retried_stream_change {
+                        return Ok(false);
+                    }
+                    retried_stream_change = true;
+                }
+                Err(e) => return Err(dec_unavailable(&e)),
             }
-            Ok(_) => Ok(false),
-            Err(e)
-                if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT || e.code() == MF_E_NOTACCEPTING =>
-            {
-                Ok(false)
-            }
-            Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
-                self.refresh_output()?;
-                Ok(false)
-            }
-            Err(e) => Err(dec_unavailable(&e)),
         }
     }
 
@@ -2051,7 +2058,13 @@ impl MfH264Decoder {
                 break;
             }
         }
-        self.drain_one()?;
+        // Drain every picture this feed produced (bounded by the frames
+        // produced); stop on no picture or error.
+        loop {
+            if !self.drain_one()? {
+                break;
+            }
+        }
         Ok(self.pending.pop_front())
     }
 

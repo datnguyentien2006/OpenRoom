@@ -967,6 +967,9 @@ impl Pipeline {
                 // rather than a smaller one.
                 self.counters[slot].skipped_gops += 1;
             }
+            // A policy-refused unit leaves the slot with no picture (Skip pins
+            // it there); keep PLI-ing via the existing resync sweep.
+            self.resync_wanted[slot] = true;
             return true;
         }
         let before = frames.len();

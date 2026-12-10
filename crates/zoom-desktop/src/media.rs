@@ -481,6 +481,15 @@ const SNAPSHOT_EVERY: Duration = Duration::from_millis(500);
 /// late is still immediate to a person watching.
 const SHARE_POLL: Duration = Duration::from_millis(500);
 
+/// How often a promoted presenter screen with no decoded picture yet is
+/// re-asked for a keyframe: the promotion ask is once, so a screen held
+/// behind the SFU first-keyframe gate needs the retry to start at all.
+const PRESENTER_KEYFRAME_RETRY: Duration = Duration::from_secs(1);
+/// How long a promoted presenter may go without a decoded picture before
+/// the once-per-episode warning: long enough for a slow start, short
+/// enough that a black Stage is named in the log within seconds.
+const PRESENTER_NO_PICTURE_WARN: Duration = Duration::from_secs(10);
+
 /// How often the seat's presence (roster, chat, hand) is read for the UI. Faster
 /// than the share poll because a hand going up and a chat line arriving are
 /// things people watch happen; a fifth of a second is under the threshold where
@@ -3084,6 +3093,13 @@ fn run_inner(
     let mut share_seen = false;
     let mut last_stage_slot: Option<usize> = None;
     let mut last_share_poll = Instant::now();
+    // The current presenter episode's no-picture recovery state: when the
+    // promoted slot was first seen empty, when its keyframe was last asked
+    // for, and whether the ten-second warning already fired. All three reset
+    // when the Stage slot changes and when a picture lands in the slot.
+    let mut presenter_since: Option<Instant> = None;
+    let mut last_presenter_keyframe_ask: Option<Instant> = None;
+    let mut presenter_no_picture_warned = false;
 
     // The presence the UI was last told, the seat's version it was built from,
     // and the poll clock. A whole snapshot is cloned and sent only when the
@@ -3579,6 +3595,9 @@ fn run_inner(
                     .map(|i| publishers.len() + i);
                 if stage_slot != last_stage_slot {
                     last_stage_slot = stage_slot;
+                    presenter_since = None;
+                    last_presenter_keyframe_ask = None;
+                    presenter_no_picture_warned = false;
                     if let Some(pipeline) = pipeline.as_mut() {
                         apply_priorities(pipeline, publishers.len(), stage_slot);
                         // A screen route the SFU is holding behind its
@@ -3589,6 +3608,7 @@ fn run_inner(
                         // this client connects.
                         if let Some(slot) = stage_slot {
                             pipeline.request_keyframe(slot);
+                            last_presenter_keyframe_ask = Some(now);
                         }
                     }
                 }
@@ -3601,6 +3621,43 @@ fn run_inner(
                     purge_screen_slots(&mut f, publishers.len());
                 }
                 let _ = events.unbounded_send(Event::Share(state));
+            }
+            // Presenter no-picture recovery: the promotion ask above is
+            // once per Stage change, so a screen the SFU gate keeps held
+            // would stay black. While the promoted slot is still empty,
+            // re-ask about once a second and warn once after ten seconds.
+            let no_picture_slot = match last_stage_slot {
+                Some(slot) => match frames.lock() {
+                    Ok(f) if f.get(slot).is_some_and(|cell| cell.is_none()) => Some(slot),
+                    _ => None,
+                },
+                None => None,
+            };
+            match no_picture_slot {
+                Some(slot) => {
+                    let since = *presenter_since.get_or_insert(now);
+                    let due = last_presenter_keyframe_ask
+                        .is_none_or(|last| now.duration_since(last) >= PRESENTER_KEYFRAME_RETRY);
+                    if due && let Some(pipeline) = pipeline.as_mut() {
+                        pipeline.request_keyframe(slot);
+                        last_presenter_keyframe_ask = Some(now);
+                    }
+                    if !presenter_no_picture_warned
+                        && now.duration_since(since) > PRESENTER_NO_PICTURE_WARN
+                    {
+                        tracing::warn!(
+                            presenter = ?last_share.presenter,
+                            slot,
+                            "presenter screen still has no decoded picture after promotion"
+                        );
+                        presenter_no_picture_warned = true;
+                    }
+                }
+                None => {
+                    presenter_since = None;
+                    last_presenter_keyframe_ask = None;
+                    presenter_no_picture_warned = false;
+                }
             }
         }
 
