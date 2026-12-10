@@ -13,15 +13,15 @@
 //!
 //! COM apartment and MF session are RAII guards copied in spirit from
 //! `camera_mf` (adapted, not imported: this file must compile without
-//! `camera-mf`), shared per thread as one `Arc<SessionInner>` cloned into
-//! every codec created on that thread: per-instance guards broke teardown
-//! order across instances (simulcast drops q before h while h's transform
-//! is still alive), and a refcounted session shuts MF/COM down only at the
-//! last drop. In both codec structs the COM interface fields are declared
-//! FIRST, then plain state, then the shared session LAST. Rust drops fields
+//! `camera-mf`), shared process-wide as one leaked `Arc<SessionInner>`
+//! (MFStartup only; COM apartments stay per-instance): per-instance guards
+//! broke teardown order across instances and threads. In both codec structs
+//! the COM interface fields are declared FIRST, then plain state, then the
+//! shared session, then the per-instance COM guard LAST. Rust drops fields
 //! in declaration order, so the transform (and its cached refs) release
-//! before `MFShutdown`, which runs before the balancing `CoUninitialize` —
-//! the only order the MF SDK allows. A failed construction releases partial
+//! first, the shared session Arc merely decrements (MFShutdown never runs
+//! in-process by design), and the per-instance `CoUninitialize` runs last —
+//! the only teardown order the MF SDK allows. A failed construction releases partial
 //! candidates and guards in the same relative order on every error path,
 //! and the async sink's reference cycle is severed on every error exit
 //! after the sink is created (see `sever_sink`).
@@ -160,9 +160,9 @@ impl Drop for ComApartment {
 
 /// A Media Foundation session: `MFStartup` on construction, `MFShutdown` on drop.
 ///
-/// Lives inside the per-thread shared `SessionInner` (declared before the
-/// COM guard there), so shutdown order is always transform -> MF -> COM
-/// at the very last codec drop on the thread.
+/// Lives inside the process-wide shared `SessionInner`; MFShutdown is
+/// unreachable in-process by design (the session is leaked for the process
+/// lifetime, see `shared_session`).
 struct MfSession;
 
 impl MfSession {
@@ -185,33 +185,37 @@ impl Drop for MfSession {
     }
 }
 
-/// The per-thread shared MF session: MFStartup/CoInitializeEx are refcounted,
-/// but per-instance guards broke cross-instance teardown order (simulcast drops
-/// its q encoder before h while h's transform is still alive). One
-/// Arc<SessionInner> per thread, cloned into every codec created on it, so
-/// shutdown happens only at the very last drop.
+/// The process-wide shared MF session (see `shared_session`): MFStartup is
+/// process-refcounted, but per-instance guards broke cross-thread teardown
+/// order (one codec's drop could MFShutdown while another's async MFT was
+/// still active). One leaked Arc<SessionInner> for the process lifetime;
+/// COM apartments remain per-instance on each codec's owning thread.
 struct SessionInner {
     _mf: MfSession,
-    _com: ComApartment,
 }
 
-thread_local! {
-    static MF_SESSION: std::cell::RefCell<Option<Arc<SessionInner>>> =
-        const { std::cell::RefCell::new(None) };
-}
+/// The process-wide MF session, intentionally never shut down in-process:
+/// MFStartup/MFShutdown are process-refcounted, and a per-thread session
+/// dropping (MFShutdown) while another thread's codec is still active raced
+/// the driver (access violation observed in the desktop suite). One leaked
+/// reference for the process lifetime is the safe shape; COM apartments stay
+/// per-instance (each codec inits/uninits on its owning thread).
+static MF_SESSION: std::sync::OnceLock<Arc<SessionInner>> = std::sync::OnceLock::new();
+static MF_SESSION_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn shared_session() -> WinResult<Arc<SessionInner>> {
-    MF_SESSION.with(|cell| {
-        let mut slot = cell.borrow_mut();
-        if slot.is_none() {
-            // COM first (MFStartup requires it), then MF; SessionInner field
-            // order still drops MF before COM.
-            let com = ComApartment::init()?;
-            let mf = MfSession::start()?;
-            *slot = Some(Arc::new(SessionInner { _mf: mf, _com: com }));
-        }
-        Ok(Arc::clone(slot.as_ref().expect("session just initialized")))
-    })
+    if let Some(session) = MF_SESSION.get() {
+        return Ok(Arc::clone(session));
+    }
+    let _guard = MF_SESSION_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(session) = MF_SESSION.get() {
+        return Ok(Arc::clone(session));
+    }
+    let session = Arc::new(SessionInner {
+        _mf: MfSession::start()?,
+    });
+    let _ = MF_SESSION.set(Arc::clone(&session));
+    Ok(session)
 }
 
 /// Run one fallible MF/COM step, labelling the error with the call's name.
@@ -1177,7 +1181,7 @@ fn configure_encoder_attempt(
 /// A hardware H.264 encoder: an MF transform fed NV12, producing Annex-B H.264.
 ///
 /// Field order is load-bearing (see the module note): COM fields first, plain
-/// state next, the shared thread session last.
+/// state next, the shared session Arc, then the per-instance COM guard last.
 pub struct MfH264Encoder {
     transform: IMFTransform,
     event_gen: Option<IMFMediaEventGenerator>,
@@ -1203,6 +1207,7 @@ pub struct MfH264Encoder {
     sps: Vec<u8>,
     pps: Vec<u8>,
     _session: Arc<SessionInner>,
+    _com: ComApartment,
 }
 
 impl MfH264Encoder {
@@ -1236,8 +1241,11 @@ impl MfH264Encoder {
         }
 
         // Guards and candidates are declared in drop-safe order: on every
-        // return path the candidates drop before _mf, which drops before _com
-        // (locals drop in reverse declaration order, fields in declaration order).
+        // return path the candidates drop before the session Arc decrements
+        // (never MFShutdown in-process) and before _com (locals drop in
+        // reverse declaration order, fields in declaration order).
+        let com = ComApartment::init()
+            .map_err(|e| EncodeError::Unavailable(format!("mf: CoInitializeEx: {e}")))?;
         let session = shared_session()
             .map_err(|e| EncodeError::Unavailable(format!("mf: session start: {e}")))?;
         let candidates = enumerate_mfts(
@@ -1295,6 +1303,7 @@ impl MfH264Encoder {
             sps: Vec::new(),
             pps: Vec::new(),
             _session: session,
+            _com: com,
         })
     }
 
@@ -1691,7 +1700,7 @@ fn bytes_to_nv12(
 /// A hardware H.264 decoder: an MF transform fed Annex-B H.264, producing NV12.
 ///
 /// Field order is the same load-bearing contract as the encoder (COM fields
-/// first, shared thread session last).
+/// first, shared session, then the per-instance COM guard last).
 pub struct MfH264Decoder {
     transform: IMFTransform,
     event_gen: Option<IMFMediaEventGenerator>,
@@ -1712,6 +1721,7 @@ pub struct MfH264Decoder {
     pending: VecDeque<Nv12Frame>,
     input_queue: VecDeque<IMFSample>,
     _session: Arc<SessionInner>,
+    _com: ComApartment,
 }
 
 impl MfH264Decoder {
@@ -1721,6 +1731,8 @@ impl MfH264Decoder {
     /// `Err(DecodeError::Unavailable)` when COM/MF will not start, no decoder
     /// MFT exists, or every candidate refuses the configuration.
     pub fn new() -> Result<Self, DecodeError> {
+        let com = ComApartment::init()
+            .map_err(|e| DecodeError::Unavailable(format!("mf: CoInitializeEx: {e}")))?;
         let session = shared_session()
             .map_err(|e| DecodeError::Unavailable(format!("mf: session start: {e}")))?;
 
@@ -1798,6 +1810,7 @@ impl MfH264Decoder {
             pending: VecDeque::new(),
             input_queue: VecDeque::new(),
             _session: session,
+            _com: com,
         };
         // Best-effort initial geometry: the probed output type may already
         // carry a full size, but before the first input many decoders report

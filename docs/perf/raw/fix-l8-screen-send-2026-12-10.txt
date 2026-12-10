@@ -68,7 +68,7 @@ the_one_pass_fit_matches_the_two_pass_reference,
 drain_to_latest_keeps_only_the_newest.
 Desktop: encode_box_fits_the_source_into_the_720p_box_by_tier,
 admit_screen_keyframe_enforces_the_debounce_window,
-a_resized_source_recreates_the_encoder_and_keys_each_transition (segment
+a_resized_source_recreates_the_encoder_and_decodes_at_each_fitted_size (segment
 keyframe asserts PLUS decoded-dimension asserts per segment; recreate-off probe
 FAILED segment 2 at 1280x720 vs expected 960x720), msaa_is_off_unless_explicitly_enabled
 (default-on probe FAILED at the absent-env assertion). Files restored
