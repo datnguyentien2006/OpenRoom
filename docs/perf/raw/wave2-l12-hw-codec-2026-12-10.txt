@@ -1,0 +1,128 @@
+W2-L12 - hardware H.264 encode/decode (Windows MF HW MFT first, OpenH264
+fallback; Linux VA-API dlopen probe) + MSAA-None default already at FIX-L8
+================================================================================
+Date: 2026-12-10
+Baseline: 4c98cd5 (FIX-L8). Full audit:
+.opencode/zr-cua-loop/wave2-l12-hw-codec/diag-hw-codec.md
+Locks honoured: app.rs/tile.rs/grid.rs/gpu.rs and the other 13 locked paths
+DIFF_LINES=0 vs 4c98cd5 (verified); media crate camera/device/loopback/portal
+and screen_wgc.rs untouched.
+
+Live motivation (FIX-L8 telemetry, fixl8-test.log): CPU OpenH264 screen encode
+at 1280x720 full-motion measured encode_ms_avg 54-89 ms (spikes 196-326 ms),
+2-3x over the 33.3 ms 30 fps budget, capping share throughput at 9-15 fps.
+
+ROOT CAUSES / MECHANISMS FOUND LIVE ON THIS HOST (RTX 4050 + Intel UHD)
+
+1. Async hardware MFTs (Intel QSV) reject input and raise no events until the
+   full handshake is driven: MF_TRANSFORM_ASYNC_UNLOCK on BOTH the activate
+   and the transform attribute store, BeginGetEvent armed with a callback that
+   EndGetEvents and re-arms, BEGIN_STREAMING + START_OF_STREAM messages.
+   Polling GetEvent alone yields nothing (observed); ProcessInput before
+   NeedInput answers MF_E_NOTACCEPTING.
+2. QSV refuses a fully-specified input type before an output type exists
+   (MF_E_TRANSFORM_TYPE_NOT_SET); negotiation tries output-first then
+   input-first (partial), each on a freshly activated transform.
+3. ProcessOutput right after HaveOutput answers MF_E_TRANSFORM_STREAM_CHANGE
+   first; renegotiate (enumerate output types, enrich, SetOutputType) and let
+   the NEXT fed frame produce output — an immediate retry answers E_FAIL.
+4. Hardware output samples are GPU-backed: ConvertToContiguousBuffer fails
+   E_FAIL; CopyToBuffer into a memory buffer works. Output buffer must be at
+   least one frame: the previous 1 MiB fallback could never hold 720p NV12.
+5. The sync decoder MFT on this host blocks inside ProcessOutput after ~10 AUs
+   without producing a frame (bounded-timeout proof in the live test), so the
+   MF decoder stays strictly opt-in (ZR_HW_DECODE=1); OpenH264 remains the
+   default decoder and T1 display has zero regression risk.
+6. NVIDIA H.264 Encoder MFT rejects ActivateObject with MF_E_INVALIDREQUEST
+   (0xC00D36B2) on this host/driver; Intel QSV activates and encodes. The
+   candidate loop tries every enumerated HW MFT regardless.
+
+FIX
+
+- crates/zoom-client-media/src/codec_mf.rs (new): MfH264Encoder (HW enumerate,
+  async-unlock both stores, output/input-first negotiation attempts, CodecAPI
+  low-latency/CBR/no-B set BEFORE output type, isolated D3D11+DXGI manager
+  association, callback-flag async pump with 1-in-1-out pending semantics,
+  SPS/PPS-cache Annex-B normalization, reused NV12 scratch) and
+  MfH264Decoder (HW-first enumeration, stream-change geometry refresh,
+  stride-stripped row-tight NV12 out, input queue so AUs are never dropped
+  on backpressure). COM/MF lifetime by RAII guards in camera_mf style;
+  most unsafe blocks carry SAFETY comments (72 SAFETY comments over 94
+  unsafe occurrences in codec_mf.rs; inventory updated: 461 on recount).
+- crates/zoom-client-media/src/hw_codec.rs (new): HwPolicy from ZR_HW_VIDEO
+  (Auto default; 0/off/false/sw/software -> SoftwareOnly; hw/force ->
+  HardwareOnly), ZR_HW_DECODE opt-in, AutoH264Encoder/AutoH264Decoder over the
+  existing VideoEncoder/VideoDecoder traits with warn-once runtime fallback
+  to OpenH264 (frame re-encoded as keyframe; HardwareOnly disables both
+  construction and runtime fallback for encoder and decoder, and the decoder
+  stays OpenH264 unless ZR_HW_DECODE=1 regardless of ZR_HW_VIDEO), AnnexBJoin
+  pure normalizer,
+  i420_to_nv12_into packing. VideoEncoder::backend() added (default openh264).
+- crates/zoom-client-media/src/codec_vaapi.rs (new, Linux): query-only dlopen
+  probe of libva/libva-drm (render nodes scan, vaInitialize, profile/entrypoint
+  query, terminate) following the camera_pipewire pattern; never panics;
+  zero hard DT_NEEDED (runtime dlopen only, no link attributes). Encode via
+  VA-API is NOT claimed: Auto stays on OpenH264 on Linux in this turn, with
+  the probe available for the follow-up; WSL2 has no render node/libva.
+- Wiring: simulcast camera layers and desktop screen share now construct via
+  AutoH264Encoder; pipeline decoders via AutoH264Decoder (OpenH264 unless
+  ZR_HW_DECODE=1). backend=mf-hw|openh264 printed at screen/video send start
+  and in both 10 s telemetry lines (screen send adds backend=).
+- crates/zoom-client-media/Cargo.toml: Win32_System_Ole feature added for
+  ICodecAPI values (no new crates; windows 0.62.2 already in the lock).
+  codec_mf compiles only under windows + camera-mf/screen-wgc/audio-device.
+
+REAL MEASURED LIVE PROOF (this host, RTX 4050 + Intel UHD, debug test profile)
+
+mf_hw_roundtrip_proves_encoder_and_both_decoders (60f 1280x720@30 incl. forced
+keyframe + 30f 960x720 recreated encoder, <=1 frame delay asserted per call):
+  Intel Quick Sync Video H.264 Encoder MFT activated (NVIDIA candidate rejected
+  at ActivateObject MF_E_INVALIDREQUEST on this driver, honestly logged).
+  open_enc 2.01s, seg1_done 6.59s, resize_done 8.21s, seg2_done 10.24s,
+  dec_sw_done 12.04s. mf_hw encode_ms_avg=41.006 ms over 90 calls vs
+  openh264 encode_ms_avg=431.532 ms over 60 calls (same frames, debug profile;
+  MF figure includes pump waits for the 1-frame-delay queue).
+  OpenH264 cross-decode of the emitted AUs PASS within the test's <=2-per-segment
+  slack (dims asserted per segment; 90 is the encode-call count, not a decoded count).
+  MF decode: blocked-timeout on both segments (sync decoder ProcessOutput
+  block, see root cause 5) — reported honestly, decoder remains opt-in.
+Run under a 60 s external job timeout from the built test binary; finished
+57.0 s wall (16 s of it the two bounded 8 s MF-decode timeouts).
+
+TESTS (negative proofs executed by reverting each fix with tests kept)
+
+hw_codec: a_failing_hardware_encoder_falls_back_to_openh264_once (revert probe:
+Unavailable propagated instead of fallback picture),
+an_idr_without_parameter_sets_gets_the_cached_ones_prepended + truncation sweep
+(prepend-off probe: output lacked SPS/PPS), hw_policy_parsing... ("0"-arm probe:
+parsed Auto instead of SoftwareOnly). Plus policy/select matrices, i420 packing,
+decoder fallback swap, VA-API probe-never-panics (Linux), bounded screen
+bitrate from FIX-L8 unchanged. Media lib and desktop suites below.
+
+VERIFICATION ACTUALLY RUN (native Windows MSVC 1.100.0, pre-commit)
+
+$ cargo +1.100.0-x86_64-pc-windows-msvc fmt --all -- --check   rc=0
+$ cargo +1.100.0-x86_64-pc-windows-msvc clippy -p zoom-client-media -p zoom-desktop --features audio-device,camera-mf,screen-wgc --target x86_64-pc-windows-msvc --all-targets -- -D warnings   rc=0
+$ cargo +1.100.0-x86_64-pc-windows-msvc test -p zoom-client-media --lib --target x86_64-pc-windows-msvc
+    test result: ok. 398 passed; 0 failed
+$ cargo +1.100.0-x86_64-pc-windows-msvc test -p zoom-desktop --target x86_64-pc-windows-msvc -- --test-threads=1
+    test result: ok. 359 passed; 0 failed
+$ python3 scripts/claims-check.py   rc=0
+$ powershell scripts/sensitive-scan.ps1   clean, rc=0
+
+HONESTY LIST
+
+- Live MF encode is proven on this host (Intel QSV). NVIDIA NVENC activation
+  fails on this driver (MF_E_INVALIDREQUEST at ActivateObject); the candidate
+  loop continues past it. Release-profile encode_ms will differ from the debug
+  test-profile figures above (MF 41.0 ms includes pump waits; OpenH264 431.5 ms
+  is unoptimized code). Operator live share is the final smoothness proof.
+- MF decode is opt-in only (ZR_HW_DECODE=1): on this host the sync decoder
+  MFT blocks in ProcessOutput without producing a frame (bounded-timeout proof
+  in the live test). Default decode stays OpenH264; T1 display cannot regress.
+- Linux VA-API: probe-only in this turn (dlopen query, no encode path claimed);
+  WSL2 cannot exercise it (faux_driver, no libva). Zero hard DT_NEEDED on libva.
+- FIX-L7's MSAA-default-on claim was superseded by FIX-L8's live proof and is
+  marked reversed at every live site; gpu.rs/main.rs are untouched here.
+- The Linux gate (scripts/gate.ps1) runs after the commit; its receipt is
+  docs/perf/gate-latest.txt.

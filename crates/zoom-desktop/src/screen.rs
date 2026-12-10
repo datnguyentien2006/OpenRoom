@@ -22,8 +22,9 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use zoom_client_media::capture::Capture;
-use zoom_client_media::encode::{OpenH264Encoder, VideoEncoder};
+use zoom_client_media::encode::VideoEncoder;
 use zoom_client_media::frame::YuvFrame;
+use zoom_client_media::hw_codec::AutoH264Encoder;
 use zoom_client_media::scale::scaled_to;
 use zoom_client_media::screen::fit_even;
 use zoom_client_media::screen_source::{CaptureTarget, ScreenSource};
@@ -326,7 +327,7 @@ fn screen_send_loop<S: Capture>(mut source: S, loop_args: SendLoop<'_>) {
     let (src_w, src_h) = source.dimensions();
     let (mut w, mut h, mut bps) = encode_box(src_w, src_h);
     source.set_target_size(w, h);
-    let mut encoder = match OpenH264Encoder::screen_encoder(w, h, SCREEN_FPS, bps) {
+    let mut encoder = match AutoH264Encoder::screen_encoder(w, h, SCREEN_FPS, bps) {
         Ok(encoder) => encoder,
         Err(e) => {
             let _ = tx.send(ScreenMsg::End(ScreenEnd::Lost(format!(
@@ -335,6 +336,8 @@ fn screen_send_loop<S: Capture>(mut source: S, loop_args: SendLoop<'_>) {
             return;
         }
     };
+    let backend = encoder.backend();
+    tracing::info!(backend = %backend, "screen encode backend selected");
 
     let interval = Duration::from_secs_f64(1.0 / f64::from(SCREEN_FPS));
     let started = Instant::now();
@@ -394,7 +397,7 @@ fn screen_send_loop<S: Capture>(mut source: S, loop_args: SendLoop<'_>) {
                 // stay in force and this frame is encoded at the old size.
                 let (nw, nh, nbps) = encode_box(frame.width, frame.height);
                 if (nw, nh, nbps) != (w, h, bps) {
-                    match OpenH264Encoder::screen_encoder(nw, nh, SCREEN_FPS, nbps) {
+                    match AutoH264Encoder::screen_encoder(nw, nh, SCREEN_FPS, nbps) {
                         Ok(new_encoder) => {
                             encoder = new_encoder;
                             source.set_target_size(nw, nh);
@@ -554,7 +557,7 @@ fn screen_send_loop<S: Capture>(mut source: S, loop_args: SendLoop<'_>) {
                 0.0
             };
             tracing::info!(
-                "screen send wgc_frames={} wgc_none={} encoded_frames={} dropped={} encode_ms_avg={:.2} encode_ms_last={:.2} kbps_avg={} w={} h={} scaled={} recreates={} pli_keyframes={} pli_wanted={} pli_suppressed={} encode_errors={}",
+                "screen send wgc_frames={} wgc_none={} encoded_frames={} dropped={} encode_ms_avg={:.2} encode_ms_last={:.2} kbps_avg={} w={} h={} scaled={} recreates={} pli_keyframes={} pli_wanted={} pli_suppressed={} encode_errors={} backend={}",
                 wgc_frames,
                 wgc_none,
                 encoded_frames,
@@ -569,7 +572,8 @@ fn screen_send_loop<S: Capture>(mut source: S, loop_args: SendLoop<'_>) {
                 pli_keyframes,
                 pli_wanted,
                 pli_suppressed,
-                encode_errors
+                encode_errors,
+                encoder.backend()
             );
             wgc_frames = 0;
             wgc_none = 0;

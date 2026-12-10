@@ -371,7 +371,8 @@ with readable text. The pure converter in the same crate
 tested on Linux, so the pixel mapping is checked without a display. The adapter
 is now wired to the send path (SH13): the dock's share control claims the
 room's presenter slot, the offer carries a `Screen`-tagged m-line, and the capture
-thread opens the display and runs `OpenH264Encoder::screen_encoder`. The feature
+thread opens the display and runs `AutoH264Encoder::screen_encoder` (MF hardware
+under Auto, OpenH264 fallback). The feature
 is off in the default build, so a Windows product build enables it (the desktop
 forwards it under its own name):
 
@@ -461,7 +462,13 @@ while a live meeting has publishers/presenter, and in a live meeting while
 fullscreen (FIX-L6: the Tick no longer marks a new picture presented before the
 subscription pass, and fullscreen keeps the pump so a DX12 present that does
 not compose on the `Resized` redraw is re-presented per vsync; the lobby never
-pumps). The two new shader shapes have no live producer yet (the
+pumps). Encoding is hardware-accelerated where available (W2-L12: Windows
+Media Foundation H.264 MFT under Auto, transparent OpenH264 fallback;
+ZR_HW_VIDEO=0 forces software; the MF decoder stays opt-in via
+ZR_HW_DECODE=1 because this host's sync decoder MFT blocks in ProcessOutput;
+Linux VA-API is probe-only in this turn). The start log and the 10 s
+`screen send` / `video send` lines print `backend=mf-hw|openh264` so the
+active path is visible live. The two new shader shapes have no live producer yet (the
 camera and screen adapters still reduce to I420), so rows 32-33 are where a live
 Stage checks the redraw pacing and the MSAA default; the frame-shape branches
 themselves are covered by the unit tests and not by a live capture here.

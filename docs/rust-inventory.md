@@ -137,19 +137,21 @@ need cmake, a vendored OpenSSL, or `aws-lc`.
 
 ## 4. `unsafe` in our own code
 
-**348 occurrences, in twenty-three files** - measured with the project's usual grep
+**461 occurrences, in twenty-five files** - measured with the project's usual grep
 (`grep -o unsafe` counts the word, so a few prose uses in doc comments are
 included; those are noted below):
 
 ```
 $ grep -rl 'unsafe' crates --include='*.rs' | while read -r f; do
     echo "$(grep -o 'unsafe' "$f" | wc -l) $f"; done | sort -rn
+94 crates/zoom-client-media/src/codec_mf.rs
 71 crates/zoom-client-media/src/screen_pipewire.rs
 63 crates/zoom-client-media/src/camera_pipewire.rs
 54 crates/zoom-client-media/src/loopback_pipewire.rs
 36 crates/zoom-client-media/src/camera_mf.rs
 33 crates/zoom-client-media/src/screen_wgc.rs
 20 crates/zoom-client-media/src/loopback_win.rs
+19 crates/zoom-client-media/src/codec_vaapi.rs
 14 crates/zoom-client-media/src/camera_v4l.rs
 11 crates/zoom-client-media/src/record.rs
  9 crates/zoom-client-media/src/screen_dbus.rs
@@ -186,6 +188,8 @@ a small number of shapes, and each rests on one stated invariant:
 | `camera_v4l.rs` | 14 | the V4L2 UAPI calls: `open`, `close`, `ioctl`, `mmap`, `munmap`, three `zeroed` PODs (the capability twice and the frame-size entry), the `m.offset` and `v4l2_frmsizeenum` union reads, and `from_raw_parts` over a mapped buffer | the `fd` is valid and balanced by `close`; every `ioctl` `arg` points at a `#[repr(C)]` struct whose size is **asserted** against `<linux/videodev2.h>`, so the request number encodes that same size; a mapped slice is used only while the buffer is mapped and the mapping is freed exactly once |
 | `camera_pipewire.rs` | 63 | the PipeWire 0.3 client, bound at run time with `libc::dlopen`/`dlsym`: the `unsafe extern "C"` function-pointer types (the `pw_stream_events` callbacks and the loop lock/unlock), the per-symbol handle plus `transmute_copy` that turns a resolved name into its function pointer, the `pw_init`/`pw_thread_loop`/`pw_stream_new_simple` calls, and the `from_raw_parts` slices over a dequeued buffer and a `SPA_PARAM_Format` pod | the library handle is resolved once and held for the process lifetime with one deliberate `dlopen` refcount leak, so a callback can never resolve a library that was torn down; each `transmute_copy` names the exact `dlsym`ed symbol and casts it to that symbol's signature; every struct mirrors the published PipeWire 0.3 ABI and the events block is filled at `PW_VERSION_STREAM_EVENTS`; the stream is owned by the thread loop, so every app-thread call into it (`pw_stream_new_simple`/`pw_stream_connect` in `open_default`, `pw_stream_set_active`, and `Drop`'s `pw_stream_disconnect`/`pw_stream_destroy`) is made with the recursive loop lock held; `Drop` releases that lock and only then stops the loop (`pw_thread_loop_stop`, which joins), so no callback outlives the stream; a buffer slice lives only between the `process` event's dequeue and its `stream_queue`, and a pod slice only for the `param_changed` call |
 | `camera_mf.rs` | 36 | the Media Foundation / COM surface: `CoInitializeEx`/`CoUninitialize`, `MFStartup`/`MFShutdown`, device enumeration, the asynchronous `ReadSample` request, and a sample's `Lock`ed bytes | the COM apartment and the MF session are balanced by RAII guards; device pointers from `MFEnumDeviceSources` are released with `CoTaskMemFree`; the `from_raw_parts` slice lives only between `Lock` and `Unlock`; attributes are typed before they are set |
+| `codec_mf.rs` | 94 | the Windows Media Foundation H.264 transform surface: MFTEnumEx activation (async-unlock on the activate and on the transform), media-type negotiation (partial/output-first orders, stream-change renegotiation), IMFSample memory buffers (Lock/CopyToBuffer in and out), the IMFAsyncCallback event sink (EndGetEvent + re-arm), and an isolated D3D11 device + DXGI manager association | the COM apartment and MF session are balanced by RAII guards declared so the transform releases before MFShutdown; sample bytes are copied out under the buffer lock before Unlock, and the sink callback only completes the async request, sets atomic flags and re-arms — it never calls Process* reentrantly; the D3D11 device is created solely for the manager association and is never shared with iced_wgpu |
+| `codec_vaapi.rs` | 19 | the query-only libva/libva-drm dlopen probe: the `unsafe extern "C"` VA function-pointer types, the per-symbol handle plus `transmute_copy` resolution, and the drm display/init/query calls | the library handles are resolved once into a OnceLock and never dlclosed on the success path, so no resolved symbol can outlive its library; every transmute_copy names the exact dlsymed symbol; the probe only queries profiles/entrypoints and keeps no VA state |
 | `device.rs` | 8 | the lock-free SPSC `Ring` the audio callback shares (`UnsafeCell<f32>` slots, `unsafe impl Sync`), plus the Windows MMCSS realtime request: the hand-declared `avrt`/`kernel32` FFI (`AvSetMmThreadCharacteristicsW`, `AvRevertMmThreadCharacteristics`, `GetLastError`) and its two `unsafe` call blocks | one producer (the mixer thread) and one consumer (the device callback) own opposite ends; the head/tail indices are atomic, so a slot is never written and read at the same time; the MMCSS handle is stored only after a non-zero return and reverted on the thread that registered it |
 | `record.rs` | 11 | the same ring shape for the recording taps, plus the process-interruption guards: the unix self-pipe FFI (`pipe`/`read`/`write`/`signal`) and the Windows `SetConsoleCtrlHandler` | the identical SPSC argument, with `T: Send` bounding what may be shared; the self-pipe handler only writes one async-signal-safe byte and the console handler is an ordinary thread context |
 | `record_sigint.rs` | 2 | the unix SIGINT test's `extern "C"` `raise` declaration and call | it names only `raise`, and the test's own process is the sole signal target |
