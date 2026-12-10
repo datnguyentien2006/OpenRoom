@@ -373,6 +373,7 @@ fn run(setup: VideoSetup, stop: Arc<AtomicBool>, shared: Arc<Shared>) {
     tracing::info!(
         fps = VIDEO_FPS,
         honour_pli,
+        backend = %simulcast.backend(),
         "video send started: H.264 q(320x180) + h(640x360)"
     );
 
@@ -446,7 +447,7 @@ fn run(setup: VideoSetup, stop: Arc<AtomicBool>, shared: Arc<Shared>) {
         // exactly the evidence a camera-off check looks for.
         if last_log.elapsed() >= LOG_EVERY {
             last_log = Instant::now();
-            log_send(&shared.snapshot(), state);
+            log_send(&shared.snapshot(), state, simulcast.backend());
         }
 
         if !producing {
@@ -600,7 +601,7 @@ fn run(setup: VideoSetup, stop: Arc<AtomicBool>, shared: Arc<Shared>) {
 
         if last_log.elapsed() >= LOG_EVERY {
             last_log = Instant::now();
-            log_send(&shared.snapshot(), state);
+            log_send(&shared.snapshot(), state, simulcast.backend());
         }
 
         next = sleep_to(next, interval);
@@ -636,13 +637,13 @@ fn sleep_to(next: Instant, interval: Duration) -> Instant {
 
 /// One line per ten seconds: the encode cost of each layer against the frame
 /// budget, what the governor allowed, and the PLI round-trip it honoured.
-fn log_send(s: &VideoStats, state: CameraState) {
+fn log_send(s: &VideoStats, state: CameraState, backend: &str) {
     tracing::info!(
         "video send q_encode_ms_avg={:.2} q_encode_ms_last={:.2} h_encode_ms_avg={:.2} \
 h_encode_ms_last={:.2} budget_ms={:.2} governor={} ema_ms={:.2} demotions={} promotions={} \
 frames={} skipped={} encode_errors={} queue_dropped={} pli_requests={} pli_suppressed={} \
 pli_keyframes={} pli_ignored={} pli_pending={} pli_to_keyframe_ms_last={:.1} \
-pli_to_keyframe_ms_max={:.1} camera={:?}",
+pli_to_keyframe_ms_max={:.1} camera={:?} backend={}",
         s.q_encode_ms_avg,
         s.q_encode_ms_last,
         s.h_encode_ms_avg,
@@ -664,6 +665,7 @@ pli_to_keyframe_ms_max={:.1} camera={:?}",
         s.pli_to_keyframe_ms_last,
         s.pli_to_keyframe_ms_max,
         state,
+        backend,
     );
 }
 

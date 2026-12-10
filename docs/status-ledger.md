@@ -1483,3 +1483,45 @@ fullscreen transitions while sharing) is an operator re-check on the rebuilt bin
 (manual rows 21-27/32). Zoom-fullscreen-covering-Chrome occlusion on one monitor
 remains upstream Chromium/DWM behaviour. The Linux `scripts/gate.ps1` run happens
 after the commit.
+
+## Hardware H.264 encode (MF/QSV) with OpenH264 fallback; Linux VA-API probe - W2-L12 (2026-12-10)
+
+**Why.** FIX-L8 telemetry measured CPU OpenH264 screen encode at 54-89 ms avg
+(spikes to 326 ms) at 720p30 full-motion — 2-3x over the frame budget.
+
+**Fix.** New `hw_codec` orchestrator in zoom-client-media: HwPolicy from
+`ZR_HW_VIDEO` (Auto default; 0/off/false/sw/software forces OpenH264; hw/force is
+hardware-only), AutoH264Encoder/AutoH264Decoder over the existing traits with
+warn-once runtime fallback to OpenH264 (frame re-encoded as keyframe;
+HardwareOnly disables construction and runtime fallback for encoder and
+decoder, and the decoder stays OpenH264 unless `ZR_HW_DECODE=1`), pure
+AnnexBJoin SPS/PPS normalization, and I420->NV12 packing. New `codec_mf`:
+Windows MF hardware H.264 encoder (MFTEnumEx HARDWARE, async unlock on activate
+and transform, output-first then input-first negotiation, CodecAPI low-latency/
+CBR/B=0 set before output type, ISOLATED D3D11+DXGI manager, callback-flag async
+pump now proven the only way the events flow, START_OF_STREAM required,
+stream-change renegotiation by enumeration, CopyToBuffer sample reads) and MF
+decoder (opt-in only). New `codec_vaapi`: dlopen-only query probe (no hard
+DT_NEEDED); Linux encode stays OpenH264 this turn. Camera simulcast and screen
+share construct via Auto; `backend=mf-hw|openh264` prints at send start and in
+both 10 s telemetry lines. Unsafe inventory updated (461 occurrences on recount, +codec_mf
+94/+codec_vaapi 19). Display paths app.rs/tile.rs/grid.rs/gpu.rs untouched.
+
+**Evidence (native Windows MSVC 1.100.0).** `fmt --check` rc=0; full-feature
+`clippy --all-targets -D warnings` rc=0 both crates; `cargo test
+-p zoom-client-media --lib` **398 passed / 0 failed**; `cargo test -p zoom-desktop
+-- --test-threads=1` **359 passed / 0 failed**. Live MF round-trip on this host
+(RTX 4050 + Intel UHD): Intel QSV encoder activated; mf_hw encode_ms_avg=41.0 ms
+vs openh264 431.5 ms (debug profile, same frames; MF figure includes pump waits);
+OpenH264 cross-decode of the emitted AUs PASS within the test's <=2-per-segment slack (dims asserted); MF decode blocked-timeout on both
+segments (sync ProcessOutput block) so it stays opt-in via ZR_HW_DECODE=1;
+NVIDIA candidate rejected at ActivateObject on this driver (logged).
+Negative proofs: fallback-arm, SPS/PPS-prepend and ZR_HW_VIDEO=0 reverts each
+FAIL their tests. Receipt:
+[`perf/raw/wave2-l12-hw-codec-2026-12-10.txt`](perf/raw/wave2-l12-hw-codec-2026-12-10.txt).
+
+**UNVERIFIED.** Live share smoothness and release-profile encode latency are an
+operator re-check on the rebuilt binary (manual rows 21-27; watch backend= and
+encode_ms_avg in the 10 s lines; ZR_HW_VIDEO=0 forces the software path for A/B).
+Linux VA-API execution is probe-only (WSL2 has no render node/libva). The Linux
+`scripts/gate.ps1` run happens after the commit.

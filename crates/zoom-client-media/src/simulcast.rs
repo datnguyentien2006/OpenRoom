@@ -30,9 +30,10 @@
 
 use std::time::{Duration, Instant};
 
-use crate::encode::{EncodeError, EncodedFrame, OpenH264Encoder, VideoEncoder};
+use crate::encode::{EncodeError, EncodedFrame, VideoEncoder};
 use crate::frame::YuvFrame;
 use crate::governor::{Allowance, EncodeGovernor, Stage};
+use crate::hw_codec::AutoH264Encoder;
 use crate::scale::scaled_to;
 
 /// The `q` layer: 180p, the layer that must stay alive (ADR-0009).
@@ -196,8 +197,8 @@ impl Simulcast {
         let fps = fps.max(1);
         let (qw, qh) = Layer::Q.dimensions();
         let (hw, hh) = Layer::H.dimensions();
-        let q = OpenH264Encoder::new(qw, qh, fps, config.q_bitrate_bps)?;
-        let h = OpenH264Encoder::new(hw, hh, fps, config.h_bitrate_bps)?;
+        let q = AutoH264Encoder::new(qw, qh, fps, config.q_bitrate_bps)?;
+        let h = AutoH264Encoder::new(hw, hh, fps, config.h_bitrate_bps)?;
         Ok(Self {
             encoders: [Box::new(q), Box::new(h)],
             governor,
@@ -205,6 +206,13 @@ impl Simulcast {
             errors: [0; 2],
             skipped: 0,
         })
+    }
+
+    /// Which backend the `h` layer resolved to (`"mf-hw"` or `"openh264"`),
+    /// for a stats line. The `h` layer is the one whose cost the governor
+    /// sheds under load, so it is the layer a receipt names.
+    pub fn backend(&self) -> &'static str {
+        self.encoders[Layer::H.index()].backend()
     }
 
     /// Encode one camera frame into the layers to send this frame.

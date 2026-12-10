@@ -193,6 +193,23 @@ pub mod encode;
 pub mod fade;
 pub mod frame;
 pub mod governor;
+// The hardware-codec orchestrator (`hw_codec`): the `ZR_HW_VIDEO` /
+// `ZR_HW_DECODE` policy in front of the encoders/decoders above, the Annex-B
+// SPS/PPS normalization MF output needs, and the I420->NV12 repack MF input
+// needs. Pure logic plus cfg-gated calls into `codec_mf`; the VA-API side
+// (`codec_vaapi`) is a probe only in this turn and selects no encode backend.
+#[cfg(all(
+    target_os = "windows",
+    any(
+        feature = "camera-mf",
+        feature = "screen-wgc",
+        feature = "audio-device"
+    )
+))]
+pub mod codec_mf;
+#[cfg(target_os = "linux")]
+pub mod codec_vaapi;
+pub mod hw_codec;
 pub mod jitter;
 // Sharing system audio: the cross-platform half (a bounded SPSC ring, a
 // post-mic mixer, a soft limiter and a downmix) is ungated and tested anywhere.

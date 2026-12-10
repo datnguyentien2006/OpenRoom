@@ -29,8 +29,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::audio::{AudioDecoder, OPUS_RATE, OpusPure, Pcm};
-use crate::decode::{OpenH264, VideoDecoder};
+use crate::decode::VideoDecoder;
 use crate::frame::YuvFrame;
+use crate::hw_codec::AutoH264Decoder;
 use crate::jitter::{JitterBuffer, JitterConfig, JitterStats, RATE};
 use crate::mixer::{MixError, MixStats, Mixer};
 use crate::pacing::{AudioPacer, PaceConfig, PaceStats};
@@ -412,7 +413,7 @@ pub struct SlotView {
 /// socket, this owns everything downstream of it.
 pub struct Pipeline {
     subscriber: Subscriber,
-    video: Vec<Option<OpenH264>>,
+    video: Vec<Option<AutoH264Decoder>>,
     audio: Vec<Option<AudioStream>>,
     mixer: Mixer,
     report: DecodeReport,
@@ -979,7 +980,7 @@ impl Pipeline {
 
     fn decode_video(&mut self, slot: usize, m: &Media, frames: &mut Vec<(usize, Arc<YuvFrame>)>) {
         if self.video[slot].is_none() {
-            match OpenH264::new() {
+            match AutoH264Decoder::new() {
                 Ok(dec) => self.video[slot] = Some(dec),
                 Err(_) => {
                     // A decoder that cannot be built is a fault, not a bad

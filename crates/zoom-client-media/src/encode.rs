@@ -96,6 +96,14 @@ pub trait VideoEncoder {
 
     /// The picture size this encoder is built for.
     fn dimensions(&self) -> (u32, u32);
+
+    /// Which backend is producing this stream, for logs and receipts:
+    /// `"openh264"` for the software encoder, `"mf-hw"` for a hardware
+    /// Media Foundation encoder. The default keeps every existing backend
+    /// reporting the software name without opting in.
+    fn backend(&self) -> &'static str {
+        "openh264"
+    }
 }
 
 /// The two screen-share tiers, as `(width, height)` in pixels.

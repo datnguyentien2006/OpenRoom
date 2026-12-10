@@ -395,6 +395,22 @@ bitrates, recreates the encoder on fitted-size changes, debounces screen PLIs
 |---|---|
 | `fix-l8-screen-send-2026-12-10.txt` | **The FIX-L8 screen-send pass.** Native Windows MSVC 1.100.0: `fmt --check` rc=0, `clippy -p zoom-client-media -p zoom-desktop --all-targets -D warnings` rc=0, `cargo test -p zoom-client-media --lib` **387 passed / 0 failed**, `cargo test -p zoom-desktop -- --test-threads=1` **359 passed / 0 failed**. Negative proofs: skip-off spent 82478 kbps at 720p; recreate-off failed decoded segment size (1280x720 vs 960x720); default-on MSAA failed its test. Live send smoothness is **UNVERIFIED** here — manual rows 21-27/32-33 on the rebuilt binary. |
 
+## Hardware H.264 encode/decode (W2-L12): `wave2-l12-hw-codec-2026-12-10.txt`
+
+CPU OpenH264 screen encode cost 54-89 ms/frame at 720p30 full-motion. W2-L12 adds
+an Auto orchestrator (`ZR_HW_VIDEO` policy) over a Windows Media Foundation
+hardware encoder (NVENC/QSV/AMF via MFTEnumEx, async-unlock + callback-event pump,
+isolated D3D11 device manager, SPS/PPS-on-IDR Annex-B normalization, zero
+B-frames, low-latency CBR) with transparent OpenH264 fallback, an opt-in MF
+decoder (the sync decoder MFT blocks in ProcessOutput on this host, proven by a
+bounded-timeout live test, so decode stays OpenH264 by default), and a Linux
+VA-API dlopen probe with zero hard DT_NEEDED (encode stays OpenH264 there this
+turn). Display paths are permanently locked and untouched.
+
+| File | What it is |
+|---|---|
+| `wave2-l12-hw-codec-2026-12-10.txt` | **The W2-L12 hardware codec pass.** Live on this host (RTX 4050 + Intel UHD): Intel QSV encoder activated, mf_hw encode_ms_avg=41.0 ms (incl. pump waits, debug profile) vs openh264 431.5 ms over the same 720p30 frames, OpenH264 cross-decode PASS within <=2-per-segment slack (dims asserted), MF decode blocked-timeout (opt-in only). Native Windows MSVC 1.100.0: `fmt --check` rc=0, full-feature clippy rc=0, `cargo test -p zoom-client-media --lib` **398 passed / 0 failed**, `cargo test -p zoom-desktop -- --test-threads=1` **359 passed / 0 failed**. Live share smoothness is **UNVERIFIED** here — manual rows 21-27 on the rebuilt binary (watch `backend=`). |
+
 ## M3 echo-canceller measurement (2026-11-23): `m3-aec-2026-11-23.txt`
 
 The directive chooses echo cancellation **by measurement** on a synthetic echo path
