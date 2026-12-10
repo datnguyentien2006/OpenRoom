@@ -704,7 +704,23 @@ const MF_DECODE_TIMEOUT: Duration = Duration::from_millis(250);
 
 /// One decode request to the MF worker thread. The decoder itself is built
 /// and owned inside that thread (COM handles never cross threads); the
-/// caller only ever holds this channel end.
+/// caller only ever holds this channel end. The fields are read only
+/// inside the worker, which is compiled out of non-MF/non-test builds
+/// (where the channel is always empty), hence the allow there.
+#[cfg_attr(
+    not(all(any(
+        all(
+            target_os = "windows",
+            any(
+                feature = "camera-mf",
+                feature = "screen-wgc",
+                feature = "audio-device"
+            )
+        ),
+        test
+    ))),
+    allow(dead_code)
+)]
 struct MfDecodeRequest {
     au: Vec<u8>,
     reply: Sender<Result<Option<YuvFrame>, DecodeError>>,
