@@ -1150,6 +1150,7 @@ mod tests {
         assert!(matches!(err, DecodeError::Bitstream(_)), "{err}");
         assert_eq!(decoder.resolved_backend(), CodecBackend::MfHardware);
     }
+    #[cfg(not(target_os = "linux"))]
     #[test]
     fn vaapi_probe_result_is_none_off_linux() {
         assert!(vaapi_probe_result().is_none());
