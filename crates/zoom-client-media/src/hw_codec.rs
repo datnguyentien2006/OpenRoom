@@ -50,6 +50,9 @@
 //! `eprintln!` lines, in the crate's existing convention — printed once per
 //! encoder/decoder instance, never per frame.
 
+use std::sync::mpsc::{self, Sender};
+use std::time::Duration;
+
 use crate::decode::{DecodeError, OpenH264 as OpenH264Decoder, VideoDecoder};
 use crate::encode::{Content, EncodeError, EncodedFrame, OpenH264Encoder, VideoEncoder};
 use crate::frame::YuvFrame;
@@ -694,7 +697,71 @@ impl VideoDecoder for MfDecoderShim {
     }
 }
 
-/// Try to build the Media Foundation decoder. `Unavailable` where the module
+/// How long the caller waits for the MF decode worker before treating it
+/// as wedged. A healthy hardware decode of one access unit is well inside
+/// this; a blocking MFT must never hold the pipeline thread indefinitely.
+const MF_DECODE_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// One decode request to the MF worker thread. The decoder itself is built
+/// and owned inside that thread (COM handles never cross threads); the
+/// caller only ever holds this channel end.
+struct MfDecodeRequest {
+    au: Vec<u8>,
+    reply: Sender<Result<Option<YuvFrame>, DecodeError>>,
+}
+
+/// Spawn the MF decode worker, constructing the decoder inside the worker
+/// thread via `make` and handing the construction result back through a
+/// handshake channel. The caller keeps the request sender; dropping it (or
+/// abandoning the slot after a timeout) lets the worker exit once any
+/// in-flight decode returns.
+#[cfg(any(
+    all(
+        target_os = "windows",
+        any(
+            feature = "camera-mf",
+            feature = "screen-wgc",
+            feature = "audio-device"
+        )
+    ),
+    test
+))]
+fn spawn_mf_decode_worker_with<D>(
+    make: impl FnOnce() -> Result<D, DecodeError> + Send + 'static,
+) -> Result<Sender<MfDecodeRequest>, DecodeError>
+where
+    D: VideoDecoder + 'static,
+{
+    let (request_tx, request_rx) = mpsc::channel::<MfDecodeRequest>();
+    let (init_tx, init_rx) = mpsc::channel::<Result<(), DecodeError>>();
+    std::thread::Builder::new()
+        .name("hw-mf-decode".to_string())
+        .spawn(move || {
+            let mut decoder = match make() {
+                Ok(decoder) => decoder,
+                Err(e) => {
+                    let _ = init_tx.send(Err(e));
+                    return;
+                }
+            };
+            if init_tx.send(Ok(())).is_err() {
+                return;
+            }
+            while let Ok(request) = request_rx.recv() {
+                let result = decoder.decode(&request.au);
+                let _ = request.reply.send(result);
+            }
+        })
+        .map_err(|e| DecodeError::Unavailable(format!("mf-hw decode worker spawn failed: {e}")))?;
+    match init_rx.recv() {
+        Ok(result) => result.map(|()| request_tx),
+        Err(_) => Err(DecodeError::Unavailable(
+            "mf-hw decode worker exited during construction".to_string(),
+        )),
+    }
+}
+
+/// Spawn the Media Foundation decode worker. `Unavailable` where the module
 /// is not compiled in; the caller falls back to OpenH264.
 #[cfg(all(
     target_os = "windows",
@@ -704,9 +771,12 @@ impl VideoDecoder for MfDecoderShim {
         feature = "audio-device"
     )
 ))]
-fn try_mf_decoder() -> Result<Box<dyn VideoDecoder>, DecodeError> {
-    let decoder = crate::codec_mf::MfH264Decoder::new()?;
-    Ok(Box::new(MfDecoderShim { inner: decoder }))
+fn spawn_mf_decode_worker() -> Result<Sender<MfDecodeRequest>, DecodeError> {
+    spawn_mf_decode_worker_with(|| {
+        Ok::<MfDecoderShim, DecodeError>(MfDecoderShim {
+            inner: crate::codec_mf::MfH264Decoder::new()?,
+        })
+    })
 }
 
 /// See the Windows variant: without `codec_mf` compiled in there is no
@@ -719,7 +789,7 @@ fn try_mf_decoder() -> Result<Box<dyn VideoDecoder>, DecodeError> {
         feature = "audio-device"
     )
 )))]
-fn try_mf_decoder() -> Result<Box<dyn VideoDecoder>, DecodeError> {
+fn spawn_mf_decode_worker() -> Result<Sender<MfDecodeRequest>, DecodeError> {
     Err(DecodeError::Unavailable(
         "the Media Foundation decoder is not compiled into this build".to_string(),
     ))
@@ -735,6 +805,8 @@ pub struct AutoH264Decoder {
     backend: CodecBackend,
     policy: HwPolicy,
     warned: bool,
+    mf_tx: Option<Sender<MfDecodeRequest>>,
+    mf_dead: bool,
 }
 
 impl AutoH264Decoder {
@@ -745,9 +817,21 @@ impl AutoH264Decoder {
     pub fn new() -> Result<Self, DecodeError> {
         let policy = hw_policy_from_env();
         if hw_decode_enabled_env() {
-            match try_mf_decoder() {
-                Ok(inner) => {
-                    return Ok(Self::from_box(inner, CodecBackend::MfHardware, policy));
+            match spawn_mf_decode_worker() {
+                Ok(mf_tx) => {
+                    // The MF decoder lives in its worker thread; `inner` is
+                    // the prebuilt OpenH264 fallback the slot swaps to if the
+                    // worker errors, times out, or disconnects.
+                    let inner = OpenH264Decoder::new()?;
+                    eprintln!("hw_codec: mf-hw decoder selected (ZR_HW_DECODE opt-in)");
+                    return Ok(Self {
+                        inner: Box::new(inner),
+                        backend: CodecBackend::MfHardware,
+                        policy,
+                        warned: false,
+                        mf_tx: Some(mf_tx),
+                        mf_dead: false,
+                    });
                 }
                 Err(e) => {
                     if policy == HwPolicy::HardwareOnly {
@@ -776,6 +860,8 @@ impl AutoH264Decoder {
             backend,
             policy,
             warned: false,
+            mf_tx: None,
+            mf_dead: false,
         }
     }
 
@@ -788,10 +874,70 @@ impl AutoH264Decoder {
 
 impl VideoDecoder for AutoH264Decoder {
     fn path(&self) -> crate::decode::DecodePath {
-        self.inner.path()
+        if self.mf_tx.is_some() {
+            crate::decode::DecodePath::Hardware
+        } else {
+            self.inner.path()
+        }
     }
 
     fn decode(&mut self, access_unit: &[u8]) -> Result<Option<YuvFrame>, DecodeError> {
+        if self.mf_dead
+            && self.backend == CodecBackend::MfHardware
+            && self.policy == HwPolicy::HardwareOnly
+        {
+            return Err(DecodeError::Unavailable(
+                "mf-hw decoder timed out; hardware decode is forced".to_string(),
+            ));
+        }
+        if let Some(mf_tx) = self.mf_tx.clone() {
+            let (reply_tx, reply_rx) = mpsc::channel();
+            let timed_out = match mf_tx.send(MfDecodeRequest {
+                au: access_unit.to_vec(),
+                reply: reply_tx,
+            }) {
+                Ok(()) => match reply_rx.recv_timeout(MF_DECODE_TIMEOUT) {
+                    Ok(Ok(picture)) => return Ok(picture),
+                    Ok(Err(e)) => {
+                        if self.policy == HwPolicy::HardwareOnly {
+                            return Err(e);
+                        }
+                        if !self.warned {
+                            eprintln!(
+                                "hw_codec: mf-hw decoder failed ({e}); falling back to OpenH264"
+                            );
+                            self.warned = true;
+                        }
+                        self.mf_tx = None;
+                        self.backend = CodecBackend::OpenH264;
+                        return Ok(None);
+                    }
+                    Err(_) => true,
+                },
+                Err(_) => true,
+            };
+            if timed_out {
+                if !self.warned {
+                    if self.policy == HwPolicy::HardwareOnly {
+                        eprintln!(
+                            "hw_codec: mf-hw decoder timed out; no fallback (hardware forced)"
+                        );
+                    } else {
+                        eprintln!("hw_codec: mf-hw decoder timed out; falling back to OpenH264");
+                    }
+                    self.warned = true;
+                }
+                self.mf_tx = None;
+                self.mf_dead = true;
+                if self.policy == HwPolicy::HardwareOnly {
+                    return Err(DecodeError::Unavailable(
+                        "mf-hw decoder timed out".to_string(),
+                    ));
+                }
+                self.backend = CodecBackend::OpenH264;
+                return Ok(None);
+            }
+        }
         match self.inner.decode(access_unit) {
             Ok(result) => Ok(result),
             Err(e)
@@ -821,6 +967,8 @@ impl VideoDecoder for AutoH264Decoder {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Arc, Condvar, Mutex};
+
     use super::*;
     use crate::decode::DecodePath;
 
@@ -1150,6 +1298,87 @@ mod tests {
         assert!(matches!(err, DecodeError::Bitstream(_)), "{err}");
         assert_eq!(decoder.resolved_backend(), CodecBackend::MfHardware);
     }
+
+    /// A hardware decoder that blocks until the test releases its gate, the
+    /// way a wedged MF transform blocks inside `ProcessOutput`.
+    struct BlockingDecoder {
+        gate: Arc<(Mutex<bool>, Condvar)>,
+    }
+
+    impl VideoDecoder for BlockingDecoder {
+        fn path(&self) -> DecodePath {
+            DecodePath::Hardware
+        }
+
+        fn decode(&mut self, _access_unit: &[u8]) -> Result<Option<YuvFrame>, DecodeError> {
+            let (lock, released) = &*self.gate;
+            let mut open = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while !*open {
+                open = released.wait(open).unwrap_or_else(|e| e.into_inner());
+            }
+            Ok(None)
+        }
+    }
+
+    #[test]
+    fn a_blocking_mf_decode_worker_times_out_and_falls_back_to_openh264() {
+        let mut encoder = OpenH264Encoder::new(64, 36, 30, 200_000).expect("encoder");
+        let au = encoder
+            .encode(&picture(64, 36), true)
+            .expect("encode")
+            .expect("a picture")
+            .bytes;
+        let au2 = encoder
+            .encode(&picture(64, 36), true)
+            .expect("encode")
+            .expect("a picture")
+            .bytes;
+
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let worker_gate = Arc::clone(&gate);
+        let mf_tx = spawn_mf_decode_worker_with(move || {
+            Ok::<BlockingDecoder, DecodeError>(BlockingDecoder { gate: worker_gate })
+        })
+        .expect("decode worker");
+        let mut decoder = AutoH264Decoder {
+            inner: Box::new(OpenH264Decoder::new().expect("openh264 fallback")),
+            backend: CodecBackend::MfHardware,
+            policy: HwPolicy::Auto,
+            warned: false,
+            mf_tx: Some(mf_tx),
+            mf_dead: false,
+        };
+        assert_eq!(decoder.path(), DecodePath::Hardware);
+
+        let started = std::time::Instant::now();
+        let out = decoder
+            .decode(&au)
+            .expect("timeout swaps to OpenH264, not an error");
+        let elapsed = started.elapsed();
+        assert!(out.is_none(), "the timed-out AU reports no picture");
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "decode blocked for {elapsed:?}"
+        );
+        assert_eq!(decoder.resolved_backend(), CodecBackend::OpenH264);
+        assert_eq!(decoder.path(), DecodePath::Software);
+
+        let frame = decoder
+            .decode(&au2)
+            .expect("openh264 decode")
+            .expect("a picture via OpenH264");
+        assert_eq!((frame.width, frame.height), (64, 36));
+
+        // Release the gate, then drop the slot so the worker's request
+        // channel closes and the thread can exit.
+        {
+            let (lock, released) = &*gate;
+            *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            released.notify_all();
+        }
+        drop(decoder);
+    }
+
     #[cfg(not(target_os = "linux"))]
     #[test]
     fn vaapi_probe_result_is_none_off_linux() {

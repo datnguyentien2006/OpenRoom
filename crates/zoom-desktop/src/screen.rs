@@ -458,13 +458,17 @@ fn screen_send_loop<S: Capture>(mut source: S, loop_args: SendLoop<'_>) {
                 }
                 // A source that honoured the target (WGC) hands back the box
                 // size already; one that did not (the synthetic doubles) is
-                // rescaled here.
+                // rescaled here. Re-assert the target afterwards: a pool
+                // recreate may have cleared it while the fitted box stayed
+                // the same, and this resumes the BGRA fit path (a no-op for
+                // target-ignoring sources).
                 let frame = if (frame.width, frame.height) == (w, h) {
                     frame
                 } else {
                     scaled += 1;
                     scaled_to(&frame, w, h)
                 };
+                source.set_target_size(w, h);
                 // Publish the frame for the local Stage before encoding it. The
                 // encoder reads a borrow and the preview wants the same picture,
                 // so one Arc is shared rather than a second copy of the planes;
@@ -2178,6 +2182,194 @@ mod tests {
         assert_eq!(
             runs, expected,
             "decoded size runs do not match the fitted boxes (encoder not recreated?)"
+        );
+    }
+
+    /// A target-honouring capture double modelling WGC semantics (see
+    /// screen_wgc.rs in the media crate): frames come back at the stored
+    /// target when it fits inside the current native size, and at the native
+    /// size otherwise. A (0, 0) script entry is a minimize gap: frame
+    /// returns None once for it without closing, exactly as a zero content
+    /// size is skipped while the share stays open. When
+    /// clear_target_on_settle is set, the first frame at a new native size
+    /// clears the stored target first — the pool-recreate clear — so the
+    /// worker sees the native size and recreates/re-asserts from it; with
+    /// it unset the stale target fits inside a larger native size and the
+    /// frames stay pinned at it (the pre-fix latch).
+    struct TargetHonouringSizes {
+        script: Vec<(u32, u32)>,
+        next: usize,
+        serial: u64,
+        open: bool,
+        prev_entry: Option<(u32, u32)>,
+        target: Option<(u32, u32)>,
+        clear_target_on_settle: bool,
+    }
+
+    impl TargetHonouringSizes {
+        fn new(script: Vec<(u32, u32)>, clear_target_on_settle: bool) -> Self {
+            Self {
+                script,
+                next: 0,
+                serial: 0,
+                open: true,
+                prev_entry: None,
+                target: None,
+                clear_target_on_settle,
+            }
+        }
+    }
+
+    impl Capture for TargetHonouringSizes {
+        fn frame(&mut self, _now: Duration) -> Option<YuvFrame> {
+            let Some(&entry) = self.script.get(self.next) else {
+                // The script is spent: this pull is the close.
+                self.open = false;
+                return None;
+            };
+            self.next += 1;
+            if entry == (0, 0) {
+                // Minimize gap: no frame this pull, and the share stays
+                // open — the previous native size is unchanged by it.
+                return None;
+            }
+            let changed = self.prev_entry.is_some_and(|prev| prev != entry);
+            self.prev_entry = Some(entry);
+            if changed && self.clear_target_on_settle {
+                self.target = None;
+            }
+            let serial = self.serial;
+            self.serial += 1;
+            match self.target {
+                Some((tw, th)) if tw <= entry.0 && th <= entry.1 => {
+                    Some(ScriptedSizes::frame_at(serial, tw, th))
+                }
+                _ => Some(ScriptedSizes::frame_at(serial, entry.0, entry.1)),
+            }
+        }
+
+        fn dimensions(&self) -> (u32, u32) {
+            // The target, once one is set, hides the native size — WGC's
+            // dimensions shape, and the reason a stale target latches.
+            self.target.unwrap_or_else(|| {
+                self.script
+                    .get(self.next)
+                    .or_else(|| self.script.last())
+                    .copied()
+                    .unwrap_or((1280, 720))
+            })
+        }
+
+        fn is_open(&self) -> bool {
+            self.open
+        }
+
+        fn set_target_size(&mut self, width: u32, height: u32) {
+            self.target = Some((width, height));
+        }
+    }
+
+    #[test]
+    fn a_minimize_gap_then_expand_recreates_the_encoder_back_to_full_size() {
+        // Shrink to 676x720, minimize (the gap yields no frames but does not
+        // close the share), expand to 1920x1080, then back to 1280x680. The
+        // pool recreate on the expand clears the stale 676x720 target
+        // (clear_target_on_settle), so the worker encodes the native expand
+        // and recreates back to the full fitted box instead of staying
+        // pinned at the shrink size. With the clear disabled this fails:
+        // the 1920 segment stays at 676x720 and its fitted run never appears.
+        let script: Vec<(u32, u32)> = vec![
+            (1280, 680),
+            (1280, 680),
+            (1280, 680),
+            (676, 720),
+            (676, 720),
+            (676, 720),
+            (0, 0),
+            (0, 0),
+            (1920, 1080),
+            (1920, 1080),
+            (1920, 1080),
+            (1280, 680),
+            (1280, 680),
+            (1280, 680),
+            // Tail frames at the final size, so the last AUs drain through
+            // the final recreation before the source closes.
+            (1280, 680),
+            (1280, 680),
+            (1280, 680),
+        ];
+        let (tx, rx) = mpsc::sync_channel::<ScreenMsg>(SCREEN_QUEUE_CAP);
+        let pli = Arc::new(AtomicU64::new(0));
+        let slot = preview();
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_stop = Arc::clone(&stop);
+        let worker = thread::spawn(move || {
+            screen_send_loop(
+                TargetHonouringSizes::new(script, true),
+                SendLoop {
+                    target: CaptureTarget::Primary,
+                    pli: &pli,
+                    honour_pli: true,
+                    base_ms: 0,
+                    tx: &tx,
+                    preview: &slot,
+                    stop: &thread_stop,
+                    software_encoder: true,
+                },
+            );
+        });
+        let mut packets = Vec::new();
+        let mut saw_end = false;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !saw_end && Instant::now() < deadline {
+            match rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(ScreenMsg::Packet(packet)) => packets.push(packet),
+                Ok(ScreenMsg::End(_)) => saw_end = true,
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => saw_end = true,
+            }
+        }
+        if !saw_end {
+            stop.store(true, Ordering::SeqCst);
+        }
+        let joined = worker.join();
+        assert!(
+            saw_end,
+            "the scripted share did not end when its source closed ({} packets)",
+            packets.len()
+        );
+        assert!(joined.is_ok(), "the screen send loop panicked");
+        assert!(
+            !packets.is_empty(),
+            "the scripted share published no access units"
+        );
+        assert!(packets[0].keyframe, "the opening packet is not a keyframe");
+        use zoom_client_media::decode::{OpenH264, VideoDecoder};
+        let mut decoder = OpenH264::new().expect("decoder");
+        let mut runs: Vec<(u32, u32)> = Vec::new();
+        for packet in &packets {
+            if let Some(picture) = decoder.decode(&packet.bytes).expect("decode packet") {
+                let dims = (picture.width, picture.height);
+                if runs.last() != Some(&dims) {
+                    runs.push(dims);
+                }
+            }
+        }
+        let mut expected: Vec<(u32, u32)> = Vec::new();
+        for dims in [
+            zoom_client_media::screen::fit_even(1280, 680, SCREEN_WIDTH, SCREEN_HEIGHT),
+            zoom_client_media::screen::fit_even(676, 720, SCREEN_WIDTH, SCREEN_HEIGHT),
+            zoom_client_media::screen::fit_even(1920, 1080, SCREEN_WIDTH, SCREEN_HEIGHT),
+            zoom_client_media::screen::fit_even(1280, 680, SCREEN_WIDTH, SCREEN_HEIGHT),
+        ] {
+            if expected.last() != Some(&dims) {
+                expected.push(dims);
+            }
+        }
+        assert_eq!(
+            runs, expected,
+            "decoded size runs do not match the fitted boxes (stuck at the shrink size?)"
         );
     }
 

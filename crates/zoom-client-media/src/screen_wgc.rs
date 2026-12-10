@@ -819,6 +819,11 @@ impl Capture for WgcScreen {
                     self.width = width as u32;
                     self.height = height as u32;
                     self.pending_size = None;
+                    // The stored target was fitted from the old native size and
+                    // is stale once the pool settles at a new native size;
+                    // clearing it lets the next frame come back native so the
+                    // desktop loop's recreate branch can fire.
+                    self.target = None;
                     self.recreate_failures = 0;
                 } else {
                     // Require a fresh pair of sightings for the next attempt,

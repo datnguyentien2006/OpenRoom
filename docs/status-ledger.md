@@ -1527,3 +1527,64 @@ operator re-check on the rebuilt binary (manual rows 21-27; watch backend= and
 encode_ms_avg in the 10 s lines; ZR_HW_VIDEO=0 forces the software path for A/B).
 Linux VA-API execution is probe-only (WSL2 has no render node/libva). The Linux
 `scripts/gate.ps1` run happens after the commit.
+
+## FIX-L12 - T1 remote receive silence & T3 WGC resize pin (2026-12-11)
+
+**Live failures on `d355fde`.** T1: Chrome shares a YouTube tab; zoom-desktop
+shows the presenter banner but renders zero frames for 4+ minutes with no
+decode WARN/ERROR (other web peers render fine; T1 worked at `4c98cd5`). T3:
+a WGC window share stays pinned at `w=676 h=720` after shrink ->
+minimize/restore -> expand/Maximize/Fullscreen with frames flowing and
+`dropped=0`; stop/restart restores 1280x680. T2 mf-hw encode
+(3.49-5.37 ms, `dropped=0`, `encode_errors=0`) and T4 restart cycles were
+clean and are preserved here (encoder frozen). Audit in
+`.opencode/zr-cua-loop/fix-l12/diag-fix-l12.md`.
+
+**T1 root cause.** No default-path diff line silences frames: receive diff is
+only `OpenH264` -> `AutoH264Decoder` (`pipeline.rs:983`), and unset
+`ZR_HW_DECODE` constructs plain OpenH264 (`hw_codec.rs:745-767`). The silencer
+is the new MF decode path when selected: sync decoder documented blocking in
+`ProcessOutput` (bounded-timeout live proof at W2-L12), `pump_sync` drained
+once per AU and STREAM_CHANGE consumed the call, so a blocking/never-producing
+MFT yields `Ok(None)` forever — counted as neither frame nor error, logged
+nowhere. A second older branch (policy-Skip pin / SFU first-keyframe gate with
+a one-shot ask) produces the same black Stage.
+
+**T1 fix.** MF decode moves to a dedicated worker thread (decoder built and
+owned inside it; COM handles never cross); the caller waits at most 250 ms
+then falls back to prebuilt OpenH264 with a once-only log (HardwareOnly gets a
+bounded `Unavailable` instead). `pump_sync` now drains until no picture and
+`drain_one` retries once after STREAM_CHANGE (decoder section of
+`codec_mf.rs` only). Policy-refused units set `resync_wanted` so Skip-pinned
+slots keep PLI-ing, and the desktop presenter poll re-asks `request_keyframe`
+~1/s while the promoted slot has no picture, warning once after 10 s.
+
+**T3 root cause.** Latent target latch in `screen_wgc.rs` (no diff in range):
+readback fits frames to the stored target whenever it fits inside native, and
+`dimensions()` returns the target, hiding native size even after the pool
+recreates larger. Frames therefore keep arriving at the stale 676x720 target;
+the fitted-box comparison in the desktop loop never fires a recreate.
+Stop/restart healed it only because a fresh runtime has no target yet.
+
+**T3 fix.** The pool Recreate-success branch clears `self.target` (the target
+was fitted from the old native size and is stale by definition at settle), and
+the desktop send loop re-asserts `set_target_size(w,h)` after rescaling so the
+fit path resumes. Pool coalescing, minimize skip, and 3-strike close intact.
+
+**Tests.** New T1 watchdog test (gated blocking fake decoder): PASS <1 s with
+fallback to OpenH264; negative proof with the wait temporarily 5 s FAILs
+("decode blocked for 5.0116551s"). New T3 regression (target-honouring double,
+1280x680 -> 676x720 -> minimize gap -> 1920x1080 -> 1280x680): PASS; negative
+proof with the settle-clear disabled FAILs with runs stuck at the shrink size.
+`fmt --check` rc=0, full-feature clippy rc=0, `hw_codec::`+`pipeline::` subsets
+rc=0, `screen::tests::` 25/25. Totals by --list (default commands): media
+401, desktop 360 (full-feature 410/361). Unsafe recount unchanged at 462/25
+(codec_mf 95). Receipt: [`perf/raw/fix-l12-2026-12-11.txt`](perf/raw/fix-l12-2026-12-11.txt).
+Gate + full suites run post-commit on the stamped HEAD.
+
+**UNVERIFIED.** Live T1/T3 re-test on the rebuilt binary (checklist rows
+34-35): Chrome share -> desktop renders; resize/minimize/maximize/fullscreen
+tracking with `backend=mf-hw` recreates. MF decode producing pictures on this
+host remains unproven; the watchdog bounds and logs the fallback instead of
+hanging silently. The pre-fix live log was not in the workspace, so the
+H>0/H==0 discriminator could not be applied; both branches are covered.
