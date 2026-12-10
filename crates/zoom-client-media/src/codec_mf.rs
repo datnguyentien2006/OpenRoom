@@ -5,9 +5,10 @@
 //! NV12 <-> H.264, and pumped either synchronously (`ProcessInput` /
 //! `ProcessOutput`) or, for async-locked MFTs (the usual NVENC/QSV shape),
 //! through `IMFMediaEventGenerator` events after the async unlock.
-//! Samples are CPU memory buffers (`MFCreateMemoryBuffer`); an isolated
-//! D3D11 device + DXGI manager is created solely for the SET_D3D_MANAGER
-//! association some hardware MFTs require, never shared with iced_wgpu.
+//! Samples are CPU memory buffers (`MFCreateMemoryBuffer`); one isolated
+//! process-wide D3D11 device + DXGI manager is created solely for the
+//! SET_D3D_MANAGER association some hardware MFTs require, never shared
+//! with iced_wgpu.
 //!
 //! # Lifetime discipline (the part reviewers should read first)
 //!
@@ -15,7 +16,11 @@
 //! `camera_mf` (adapted, not imported: this file must compile without
 //! `camera-mf`), shared process-wide as one leaked `Arc<SessionInner>`
 //! (MFStartup only; COM apartments stay per-instance): per-instance guards
-//! broke teardown order across instances and threads. In both codec structs
+//! broke teardown order across instances and threads. The DXGI pair is
+//! likewise created once per process and cached: releasing a device under
+//! a still-draining async MFT raced the driver in the desktop suite, so
+//! the master pair is intentionally never released in-process (codecs hold
+//! AddRef clones). In both codec structs
 //! the COM interface fields are declared FIRST, then plain state, then the
 //! shared session, then the per-instance COM guard LAST. Rust drops fields
 //! in declaration order, so the transform (and its cached refs) release
@@ -510,12 +515,105 @@ impl IMFAsyncCallback_Impl for EventSink_Impl {
     }
 }
 
+/// Process-wide master DXGI pair: created once, never released in-process.
+/// Clones (AddRef) are handed to every codec; a codec dropping its clone or
+/// a rejected candidate dropping its locals therefore cannot destroy the
+/// device under a still-draining async MFT (the failure-path drop order
+/// released the per-candidate device before the transform, which raced the
+/// driver and surfaced as an access violation in an unrelated later test).
+struct DxgiMaster(Option<(ID3D11Device, IMFDXGIDeviceManager)>);
+
+// SAFETY: the master pair is only cloned (IUnknown::AddRef) while the cache
+// lock is held, and each clone is then owned by a codec on its creating
+// thread exactly as the per-candidate pair was before. The D3D11 device and
+// the MF DXGI device manager are free-threaded COM objects, so publishing
+// the master pair between threads is sound; no method is invoked on the
+// master pair after publication besides AddRef.
+unsafe impl Send for DxgiMaster {}
+
+static DXGI_MANAGER_CACHE: Mutex<DxgiMaster> = Mutex::new(DxgiMaster(None));
+
+fn shared_dxgi_manager() -> WinResult<(ID3D11Device, IMFDXGIDeviceManager)> {
+    let mut cache = DXGI_MANAGER_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some((device, manager)) = cache.0.as_ref() {
+        return Ok((device.clone(), manager.clone()));
+    }
+    // One-time creation under the lock: concurrent first callers serialize
+    // here instead of racing to create (and then leaking) duplicate pairs.
+    let (device, manager) = create_dxgi_manager()?;
+    let pair = (device.clone(), manager.clone());
+    cache.0 = Some((device, manager));
+    Ok(pair)
+}
+
+/// Process-wide encoder candidate outcomes, keyed by (friendly name, width,
+/// height, fps): candidates that activated and configured are tried first on
+/// later constructions and candidates that were rejected are tried last.
+/// Some hosts enumerate an encoder MFT whose activation always fails
+/// (observed: the NVIDIA candidate returns an invalid-state error on every
+/// attempt); retrying it on every construction - every screen resize
+/// recreates the encoder - is wasteful and, after enough attempts in one
+/// process, destabilized the driver in the desktop test suite. Geometry is
+/// part of the key because a candidate can legitimately refuse one size and
+/// accept another. An empty friendly name is never cached (it cannot
+/// distinguish candidates).
+struct EncoderCandidateCache {
+    good: Vec<(String, u32, u32, u32)>,
+    rejected: Vec<(String, u32, u32, u32)>,
+}
+
+static ENCODER_CANDIDATES: Mutex<EncoderCandidateCache> = Mutex::new(EncoderCandidateCache {
+    good: Vec::new(),
+    rejected: Vec::new(),
+});
+
+fn encoder_candidate_rank(name: &str, width: u32, height: u32, fps: u32) -> u8 {
+    if name.is_empty() {
+        return 1;
+    }
+    let key = (name.to_string(), width, height, fps);
+    let cache = ENCODER_CANDIDATES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if cache.good.contains(&key) {
+        0
+    } else if cache.rejected.contains(&key) {
+        2
+    } else {
+        1
+    }
+}
+
+fn record_encoder_candidate(name: &str, width: u32, height: u32, fps: u32, good: bool) {
+    if name.is_empty() {
+        return;
+    }
+    let key = (name.to_string(), width, height, fps);
+    let mut cache = ENCODER_CANDIDATES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if good {
+        if !cache.good.contains(&key) {
+            cache.good.push(key.clone());
+        }
+        cache.rejected.retain(|known| *known != key);
+    } else {
+        if !cache.rejected.contains(&key) {
+            cache.rejected.push(key.clone());
+        }
+        cache.good.retain(|known| *known != key);
+    }
+}
+
 /// An isolated D3D11 device + DXGI device manager for hardware MFTs that
 /// require one before they will process anything (Intel QSV observed live:
 /// without SET_D3D_MANAGER it accepts no input and raises no events). The
 /// device is its own (never iced_wgpu's), CPU-memory samples still flow
-/// through it, and the manager/device are kept alive by the codec structs.
-fn make_dxgi_manager() -> WinResult<(ID3D11Device, IMFDXGIDeviceManager)> {
+/// through it. Called only by `shared_dxgi_manager` on a cache miss; the
+/// returned pair becomes the process-wide master's clones.
+fn create_dxgi_manager() -> WinResult<(ID3D11Device, IMFDXGIDeviceManager)> {
     let mut device: Option<ID3D11Device> = None;
     // SAFETY: null adapter selects the default renderer; out-params are live
     // locals that outlive the call.
@@ -558,8 +656,9 @@ fn make_dxgi_manager() -> WinResult<(ID3D11Device, IMFDXGIDeviceManager)> {
 }
 
 /// Associate the DXGI manager with a freshly activated transform.
-/// SAFETY (caller): the manager is owned by TransformSetup and outlives the
-/// transform; ulParam carries its interface pointer per MF docs.
+/// SAFETY (caller): the process-wide DXGI cache keeps the manager alive for
+/// the process lifetime (each codec also holds a clone in its setup);
+/// ulParam carries its interface pointer per MF docs.
 fn attach_dxgi_manager(transform: &IMFTransform, manager: &IMFDXGIDeviceManager) -> WinResult<()> {
     step("ProcessMessage(SET_D3D_MANAGER)", unsafe {
         transform.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, manager.as_raw() as usize)
@@ -1068,7 +1167,7 @@ fn configure_encoder_attempt(
         state: sink_state.clone(),
         armed: sink_state.is_some(),
     };
-    let (d3d_device, dxgi_manager) = make_dxgi_manager()?;
+    let (d3d_device, dxgi_manager) = shared_dxgi_manager()?;
     attach_dxgi_manager(&transform, &dxgi_manager)?;
     // CodecAPI tuning BEFORE type negotiation: QSV reads rate-control /
     // low-latency settings when the output type is set, so setting them
@@ -1261,16 +1360,28 @@ impl MfH264Encoder {
             ));
         }
 
+        let names: Vec<String> = candidates
+            .iter()
+            .map(|activate| {
+                read_attr_string(activate, &MFT_FRIENDLY_NAME_Attribute).unwrap_or_default()
+            })
+            .collect();
+        // Known-good candidates first, known-rejected last (stable sort keeps
+        // enumeration order within a rank); see EncoderCandidateCache.
+        let mut order: Vec<usize> = (0..candidates.len()).collect();
+        order.sort_by_key(|&index| encoder_candidate_rank(&names[index], width, height, fps));
         let mut chosen: Option<TransformSetup> = None;
         let mut last_err = String::from("no hardware H.264 encoder MFT accepted the configuration");
-        for activate in &candidates {
-            let name = read_attr_string(activate, &MFT_FRIENDLY_NAME_Attribute).unwrap_or_default();
-            match configure_encoder(activate, width, height, fps, bitrate_bps) {
+        for &index in &order {
+            let name = &names[index];
+            match configure_encoder(&candidates[index], width, height, fps, bitrate_bps) {
                 Ok(setup) => {
+                    record_encoder_candidate(name, width, height, fps, true);
                     chosen = Some(setup);
                     break;
                 }
                 Err(e) => {
+                    record_encoder_candidate(name, width, height, fps, false);
                     last_err = format!("{name}: {e}");
                     eprintln!("codec_mf: encoder candidate {name:?} rejected: {e}");
                 }
@@ -1559,7 +1670,7 @@ fn configure_decoder(activate: &IMFActivate) -> WinResult<TransformSetup> {
         state: sink_state.clone(),
         armed: sink_state.is_some(),
     };
-    let (d3d_device, dxgi_manager) = make_dxgi_manager()?;
+    let (d3d_device, dxgi_manager) = shared_dxgi_manager()?;
     attach_dxgi_manager(&transform, &dxgi_manager)?;
 
     let in_type = make_media_type(&MFMediaType_Video, &MFVideoFormat_H264)?;

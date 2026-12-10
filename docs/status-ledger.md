@@ -1506,8 +1506,8 @@ DT_NEEDED); Linux encode stays OpenH264 this turn. Desktop screen share
 constructs via Auto (camera simulcast stays OpenH264: the MF async delay broke
 its synchronous layer contract at 180p/360p in three tests, and camera encode
 there is negligible); `backend=mf-hw|openh264` prints at send start and in
-both 10 s telemetry lines. Unsafe inventory updated (461 occurrences on recount, +codec_mf
-94/+codec_vaapi 19). Display paths app.rs/tile.rs/grid.rs/gpu.rs untouched.
+both 10 s telemetry lines. Unsafe inventory updated (462 occurrences on recount, +codec_mf
+95/+codec_vaapi 19). Display paths app.rs/tile.rs/grid.rs/gpu.rs untouched.
 
 **Evidence (native Windows MSVC 1.100.0).** `fmt --check` rc=0; full-feature
 `clippy --all-targets -D warnings` rc=0 both crates; `cargo test
