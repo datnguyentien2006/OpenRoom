@@ -64,10 +64,14 @@ FIX
   zero hard DT_NEEDED (runtime dlopen only, no link attributes). Encode via
   VA-API is NOT claimed: Auto stays on OpenH264 on Linux in this turn, with
   the probe available for the follow-up; WSL2 has no render node/libva.
-- Wiring: simulcast camera layers and desktop screen share now construct via
-  AutoH264Encoder; pipeline decoders via AutoH264Decoder (OpenH264 unless
-  ZR_HW_DECODE=1). backend=mf-hw|openh264 printed at screen/video send start
-  and in both 10 s telemetry lines (screen send adds backend=).
+- Wiring: desktop screen share constructs via AutoH264Encoder; simulcast
+  camera layers stay on OpenH264Encoder (the MF async encoder's one-frame
+  delay plus first-frame stream-change consumption broke simulcast's
+  synchronous layer contract at 180p/360p in three tests, and camera encode
+  at those tiers/180k-600k targets is already negligible); pipeline decoders
+  via AutoH264Decoder (OpenH264 unless ZR_HW_DECODE=1). backend=mf-hw|openh264
+  printed at screen/video send start and in both 10 s telemetry lines
+  (screen send adds backend=).
 - crates/zoom-client-media/Cargo.toml: Win32_System_Ole feature added for
   ICodecAPI values (no new crates; windows 0.62.2 already in the lock).
   codec_mf compiles only under windows + camera-mf/screen-wgc/audio-device.
@@ -104,7 +108,7 @@ VERIFICATION ACTUALLY RUN (native Windows MSVC 1.100.0, pre-commit)
 $ cargo +1.100.0-x86_64-pc-windows-msvc fmt --all -- --check   rc=0
 $ cargo +1.100.0-x86_64-pc-windows-msvc clippy -p zoom-client-media -p zoom-desktop --features audio-device,camera-mf,screen-wgc --target x86_64-pc-windows-msvc --all-targets -- -D warnings   rc=0
 $ cargo +1.100.0-x86_64-pc-windows-msvc test -p zoom-client-media --lib --target x86_64-pc-windows-msvc
-    test result: ok. 398 passed; 0 failed
+    test result: ok. 400 passed; 0 failed
 $ cargo +1.100.0-x86_64-pc-windows-msvc test -p zoom-desktop --target x86_64-pc-windows-msvc -- --test-threads=1
     test result: ok. 359 passed; 0 failed
 $ python3 scripts/claims-check.py   rc=0
