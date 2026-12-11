@@ -56,7 +56,7 @@ const THUMB_W: f32 = 199.0;
 /// How many cameras the strip shows. A room larger than this keeps the Stage and
 /// its first cameras rather than shrinking every thumbnail to nothing; the
 /// participant count is in the header.
-const MAX_THUMBS: usize = 12;
+pub(crate) const MAX_THUMBS: usize = 12;
 
 /// One press of a pan control, in source pixels.
 const PAN_STEP: f32 = 120.0;
@@ -219,6 +219,27 @@ pub fn on_stage(app: &mut App, msg: StageMsg) -> Task<Message> {
         // Handled above.
         StageMsg::SetFullscreen(_) => {}
     }
+    Task::none()
+}
+
+/// Turn the gallery page by `delta` pages and push the new visibility to the
+/// media thread. The stored page is clamped into the pages the room actually
+/// has, so a press past either end is a no-op rather than a blank grid; the
+/// priority sync then sends only the cameras whose visibility flipped.
+pub fn on_gallery_page(app: &mut App, delta: i32) -> Task<Message> {
+    let Some(meeting) = app.meeting.as_mut() else {
+        return Task::none();
+    };
+    if let Some(live) = meeting.live.as_mut() {
+        let total = live.layout.publishers.len();
+        let pages = crate::screens::gallery_total_pages(total, live.gallery_page_size);
+        let current =
+            crate::screens::gallery_clamped_page(live.gallery_page, live.gallery_page_size, total);
+        let next = (i64::try_from(current).unwrap_or(0) + i64::from(delta))
+            .clamp(0, i64::try_from(pages).unwrap_or(1) - 1);
+        live.gallery_page = usize::try_from(next).unwrap_or(0);
+    }
+    meeting.sync_gallery_priorities();
     Task::none()
 }
 
@@ -940,6 +961,25 @@ fn stage_bar<'a>(
 /// height, and the shader then cropped the picture to that column.
 fn grid_stage<'a>(tokens: Tokens, app: &'a App, meeting: &'a Meeting) -> Element<'a, Message> {
     let tiles = meeting.tiles();
+    // The pager under the canvas, only when the room takes more than one
+    // page: at one page the grid below is exactly the element it was before
+    // paging existed, byte for byte. The page shown is the clamped one, so
+    // the label can never name a page the room no longer has.
+    let pager_dims: Option<(usize, usize)> = meeting.live.as_ref().and_then(|live| {
+        let total = live.layout.publishers.len();
+        let pages = crate::screens::gallery_total_pages(total, live.gallery_page_size);
+        (pages > 1).then(|| {
+            (
+                crate::screens::gallery_clamped_page(
+                    live.gallery_page,
+                    live.gallery_page_size,
+                    total,
+                ),
+                pages,
+            )
+        })
+    });
+    let lang = app.lang;
     // The names to ring as the active speaker, computed once and moved into the
     // layout closure: a roster the media thread just published, plus this
     // client's own optimistic flag from the meter.
@@ -975,7 +1015,7 @@ fn grid_stage<'a>(tokens: Tokens, app: &'a App, meeting: &'a Meeting) -> Element
             rows = rows.push(line);
         }
 
-        container(rows)
+        let canvas: Element<'a, Message> = container(rows)
             .width(Length::Fill)
             .height(Length::Fill)
             .padding(GRID_PAD)
@@ -983,7 +1023,16 @@ fn grid_stage<'a>(tokens: Tokens, app: &'a App, meeting: &'a Meeting) -> Element
             .center_y(Length::Fill)
             .id(gallery_canvas_id())
             .style(move |_| style::stage(tokens))
-            .into()
+            .into();
+
+        match pager_dims {
+            Some((page, pages)) => column![canvas, gallery_pager(tokens, lang, page, pages)]
+                .spacing(size::S2)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into(),
+            None => canvas,
+        }
     })
     .into()
 }
@@ -1034,6 +1083,58 @@ pub(crate) fn gallery_canvas_id() -> iced::widget::Id {
 /// text happened to land.
 pub(crate) fn gallery_cell_id(slot: usize) -> iced::widget::Id {
     iced::widget::Id::from(format!("meeting-gallery-cell-{slot}"))
+}
+
+/// The `widget::Id` of the gallery pager's Previous control, so a UI test can
+/// find the button that turns the page back.
+pub(crate) fn gallery_prev_id() -> iced::widget::Id {
+    iced::widget::Id::from("gallery_prev")
+}
+
+/// The `widget::Id` of the gallery pager's Next control, so a UI test can find
+/// the button that turns the page forward.
+pub(crate) fn gallery_next_id() -> iced::widget::Id {
+    iced::widget::Id::from("gallery_next")
+}
+
+/// The gallery pager bar: Previous, the page counter, Next, centred under the
+/// canvas. Drawn only when the room takes more than one page (see
+/// [`grid_stage`]); both buttons dispatch `Message::GalleryPageDelta`, and the
+/// clamp at the ends lives in [`on_gallery_page`], so a press past the last
+/// page changes nothing rather than needing a disabled state to say so.
+fn gallery_pager<'a>(
+    tokens: Tokens,
+    lang: Lang,
+    page: usize,
+    pages: usize,
+) -> Element<'a, Message> {
+    let label = i18n::fill(
+        i18n::t(lang, K::GalleryPageOf),
+        &[
+            ("page", (page + 1).to_string()),
+            ("total", pages.to_string()),
+        ],
+    );
+    let prev = button(text(i18n::t(lang, K::GalleryPrev)).size(12))
+        .padding([size::S1, size::S3])
+        .on_press(Message::GalleryPageDelta(-1))
+        .style(move |_, status| style::dock_button(tokens, status, true));
+    let next = button(text(i18n::t(lang, K::GalleryNext)).size(12))
+        .padding([size::S1, size::S3])
+        .on_press(Message::GalleryPageDelta(1))
+        .style(move |_, status| style::dock_button(tokens, status, true));
+    container(
+        row![
+            container(prev).id(gallery_prev_id()),
+            text(label).size(12),
+            container(next).id(gallery_next_id()),
+        ]
+        .spacing(size::S2)
+        .align_y(Alignment::Center),
+    )
+    .width(Length::Fill)
+    .center_x(Length::Fill)
+    .into()
 }
 
 /// The columns a gallery of `count` cards is laid out in.

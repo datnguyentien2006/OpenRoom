@@ -268,6 +268,29 @@ impl Publisher {
             .write(pt, Instant::now(), time, bitstream.to_vec());
     }
 
+    /// Like send_picture but without forcing an intra frame: a delta chain
+    /// the receiving decoder can only resume from after a fresh IDR.
+    fn send_picture_delta(&mut self, source: &YuvFrame) {
+        let Some(writer) = self.rtc.writer(self.video) else {
+            return;
+        };
+        let Some(pt) = writer
+            .payload_params()
+            .find(|p| p.spec().codec == Codec::H264)
+            .map(|p| p.pt())
+        else {
+            return;
+        };
+        let Ok(bitstream) = self.encoder.encode(source) else {
+            return;
+        };
+        let time: MediaTime = Duration::from_millis(self.seq * 33).into();
+        self.seq += 1;
+        let _ = writer
+            .rid(Rid::from(RID_Q))
+            .write(pt, Instant::now(), time, bitstream.to_vec());
+    }
+
     /// Encode and send one Opus packet: `frames` samples per channel of mono
     /// `f32`. A real codec, so the audio test proves the SFU's audio relay and
     /// the client's decoder agree, not only that bytes moved.
@@ -804,11 +827,162 @@ fn the_pipeline_turns_one_session_into_pictures_a_mix_and_a_policy_decision() {
         after.slots[0].skipped,
         after.slots[0].offered
     );
+    // W2-L13: a Hidden slot is skipped by design, so it is counted as
+    // hidden_decode_skipped instead of frozen -- its held picture is the
+    // pagination demotion, not a decode fault.
     assert!(
-        after.slots[0].frozen_frames > 0,
-        "a tile that decoded nothing was not counted as frozen"
+        after.slots[0].hidden_decode_skipped > 0,
+        "hidden skips were not counted as hidden_decode_skipped"
     );
     assert_eq!(after.pressure, 4, "the policy did not reach full pressure");
+}
+
+/// W2-L13: gallery pagination demotion over the loopback SFU. 25 publishers
+/// register camera routes and the subscriber takes the camera-only shape
+/// (25 slots, one per publisher; the loopback SFU refuses the 50-m-line
+/// screen shape at this count). Cameras 9..25 go Hidden. Only publisher 0
+/// drives traffic: a hidden slot 0 must stay undecoded with no new keyframe
+/// requests, and unhiding it must resume decoding behind a rising
+/// keyframe-request count. The Stage exemption (a presenter screen slot is
+/// Focused, never Hidden) is covered by the policy/media ranking tests.
+#[test]
+fn hidden_slots_skip_without_keyframe_requests_until_unhidden() {
+    let (handle, _addr) = spawn_sfu();
+    let signaller = Direct {
+        handle: handle.clone(),
+        label: "gallery25".to_string(),
+    };
+    const N: usize = 25;
+    let wanted: Vec<String> = (0..N).map(|i| format!("cam{i}")).collect();
+    // All 25 publishers register routes; only publisher 0 pumps traffic below,
+    // so the subscription shape is the real 25-publisher one.
+    let mut publishers: Vec<Publisher> = wanted
+        .iter()
+        .map(|label| Publisher::connect(&handle, label))
+        .collect();
+
+    // Camera-only subscription: the loopback SFU answers exactly one video
+    // m-line per participant (the screen shape's 50-m-line offer is refused
+    // positionally at this participant count). Stage exemption is proven by
+    // policy::stage_priorities (stage slot Focused/Full) and the media
+    // overlay, not here; slots are cameras 0..25 in publisher order.
+    let subscriber = Subscriber::connect(&wanted, &signaller).expect("session up");
+    assert_eq!(
+        subscriber.slots().len(),
+        25,
+        "the SFU did not accept 25 camera subscriptions"
+    );
+    let mut pipeline = Pipeline::new(subscriber, 48_000, 1, 1.0).expect("pipeline");
+
+    // Pagination page 1: cameras 9..25 hidden, cameras 0..9 visible.
+    for i in 9..N {
+        pipeline.set_priority(i, Priority::Hidden);
+    }
+
+    let stats = pipeline.stats();
+    assert_eq!(stats.slots.len(), 25);
+    assert_eq!(pipeline.hidden_slots(), 16, "cameras 9..25 paginated away");
+    for (i, slot) in stats.slots.iter().enumerate() {
+        let want = if i < 9 {
+            Priority::Visible
+        } else {
+            Priority::Hidden
+        };
+        assert_eq!(slot.priority, want, "slot {i} priority");
+        let want_action = if want == Priority::Hidden {
+            DecodeAction::Skip
+        } else {
+            DecodeAction::Full
+        };
+        assert_eq!(slot.action, want_action, "slot {i} action at pressure 0");
+    }
+
+    let source = SyntheticSource::new(96, 64, 30, 0x13);
+    let picture = source.frame_at(0);
+    let until = Instant::now() + Duration::from_secs(10);
+    let mut connected = false;
+    while Instant::now() < until && !(publishers[0].connected && connected) {
+        publishers[0].pump();
+        connected = pipeline.step(Duration::from_millis(2)).connected;
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(connected, "the pipeline never connected");
+
+    // Phase 1: slot 0 Visible decodes.
+    let until = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < until && pipeline.stats().slots[0].pictures == 0 {
+        publishers[0].send_picture(&picture);
+        publishers[0].pump();
+        let _ = pipeline.step(Duration::from_millis(2));
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(
+        pipeline.stats().slots[0].pictures > 0,
+        "slot 0 never decoded while Visible"
+    );
+
+    // Phase 2: hide slot 0 for ~2 s. Offered units must be skipped as hidden,
+    // no new picture may appear, and -- the W2-L13 point -- the keyframe
+    // request total must not grow: a hidden tile must not PLI its publisher.
+    let before = pipeline.stats();
+    let pictures_before = before.slots[0].pictures;
+    let requests_before = before.report.keyframe_requests;
+    pipeline.set_priority(0, Priority::Hidden);
+    let until = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < until {
+        publishers[0].send_picture(&picture);
+        publishers[0].pump();
+        let step = pipeline.step(Duration::from_millis(2));
+        assert!(step.frames.is_empty(), "a hidden slot decoded a picture");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let hidden = pipeline.stats();
+    assert_eq!(
+        hidden.slots[0].pictures, pictures_before,
+        "a hidden slot produced a picture"
+    );
+    assert!(
+        hidden.slots[0].hidden_decode_skipped > 0,
+        "hidden skips were not counted: offered={} skipped={}",
+        hidden.slots[0].offered,
+        hidden.slots[0].skipped
+    );
+    assert_eq!(
+        hidden.report.keyframe_requests, requests_before,
+        "keyframe requests grew from a hidden slot ({requests_before} -> {})",
+        hidden.report.keyframe_requests
+    );
+
+    // Phase 3: unhide and send deltas only. The transition arms a resync;
+    // with no IDR arriving to clear it, the sweep must PLI (the always-IDR
+    // send_picture would mask this by clearing the want before the sweep).
+    let requests_at_unhide = pipeline.stats().report.keyframe_requests;
+    pipeline.set_priority(0, Priority::Visible);
+    let until = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < until && pipeline.stats().report.keyframe_requests == requests_at_unhide
+    {
+        publishers[0].send_picture_delta(&picture);
+        publishers[0].pump();
+        let _ = pipeline.step(Duration::from_millis(2));
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let resumed = pipeline.stats();
+    assert!(
+        resumed.report.keyframe_requests > requests_at_unhide,
+        "unhiding did not request a keyframe ({requests_at_unhide} -> {})",
+        resumed.report.keyframe_requests
+    );
+    let until = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < until && pipeline.stats().slots[0].pictures == pictures_before {
+        publishers[0].send_picture(&picture);
+        publishers[0].pump();
+        let _ = pipeline.step(Duration::from_millis(2));
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(
+        pipeline.stats().slots[0].pictures > pictures_before,
+        "the unhidden slot never resumed decoding"
+    );
 }
 
 /// A speaker switch re-targets the mixer while the meeting runs: the next block

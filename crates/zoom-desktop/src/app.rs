@@ -767,6 +767,9 @@ pub enum Message {
     AckHeadphones,
     /// The Stage's own controls: the fit, the 1:1 pan, and fullscreen.
     Stage(meeting::StageMsg),
+    /// The gallery pager turned by this many pages: the Prev/Next buttons
+    /// under the camera grid, and PageUp/PageDown in the grid.
+    GalleryPageDelta(i32),
     /// The meeting header's opt-in for the measurement lines.
     ToggleStats,
     /// The result of applying (or clearing) this window's capture exclusion
@@ -1070,6 +1073,7 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
             }
         }
         Message::Stage(message) => return meeting::on_stage(app, message),
+        Message::GalleryPageDelta(delta) => return meeting::on_gallery_page(app, delta),
         Message::ToggleStats => app.show_stats = !app.show_stats,
         // Leaving runs the same path the Leave button does; `stop_meeting` then
         // waits, bounded, for the media thread to close its camera before iced
@@ -1795,6 +1799,12 @@ fn on_media(app: &mut App, event: media::Event) -> Task<Message> {
             if !still_presenting {
                 restore = restore_windowed(app);
             }
+            // The publisher list just changed, so which cameras the current
+            // gallery page shows may have changed with it. The sync is
+            // write-only-on-change: only a real flip reaches the thread.
+            if let Some(meeting) = app.meeting.as_mut() {
+                meeting.sync_gallery_priorities();
+            }
         }
         media::Event::Share(share) => {
             // A share that ends takes the fullscreen with it: the Stage is what
@@ -1814,6 +1824,12 @@ fn on_media(app: &mut App, event: media::Event) -> Task<Message> {
                 .is_some_and(|meeting| meeting.is_presenting());
             if !still_presenting {
                 restore = restore_windowed(app);
+            }
+            // Presenting just changed (or not): the strip-vs-page rule flips
+            // with it, so re-derive the cameras' priorities. Unchanged
+            // rooms send nothing.
+            if let Some(meeting) = app.meeting.as_mut() {
+                meeting.sync_gallery_priorities();
             }
         }
         media::Event::Room(room) => {
@@ -1967,7 +1983,8 @@ fn on_key(app: &mut App, event: keyboard::Event) -> Task<Message> {
     }
 }
 
-/// The key-down half of [`on_key`]: Tab moves focus, Esc goes back, Space talks.
+/// The key-down half of [`on_key`]: Tab moves focus, Esc goes back,
+/// PageUp/PageDown turn the gallery page, Space talks.
 /// Split out so the modifier-sensitive branches sit in one place.
 fn on_key_pressed(app: &mut App, key: Key, modifiers: keyboard::Modifiers) -> Task<Message> {
     if key == Key::Named(Named::Tab) {
@@ -1980,10 +1997,40 @@ fn on_key_pressed(app: &mut App, key: Key, modifiers: keyboard::Modifiers) -> Ta
     if key == Key::Named(Named::Escape) {
         return on_escape(app);
     }
+    // The gallery pager, before Space: in the grid these keys turn the page
+    // of cameras. Guarded to the plain gallery (see on_gallery_page_key); a
+    // focused text field never reaches here at all, because the subscription
+    // only sees keys no widget consumed (see subscription).
+    if key == Key::Named(Named::PageDown) {
+        return on_gallery_page_key(app, 1);
+    }
+    if key == Key::Named(Named::PageUp) {
+        return on_gallery_page_key(app, -1);
+    }
     if is_space(&key) {
         return on_ptt_press(app);
     }
     Task::none()
+}
+
+/// PageUp/PageDown in the plain gallery: turn the page by `delta`.
+///
+/// The guards mirror on_ptt_press: the device modal and the side drawer own
+/// the keyboard while they are up, and while a screen presents the Stage
+/// strip owns the cameras, so the pager keys do nothing in any of those
+/// states. (A focused text field also consumes the key before the
+/// subscription sees it; these guards state the intent regardless.)
+fn on_gallery_page_key(app: &mut App, delta: i32) -> Task<Message> {
+    if app.devices_open || app.panel.is_some() {
+        return Task::none();
+    }
+    let Some(meeting) = &app.meeting else {
+        return Task::none();
+    };
+    if meeting.is_presenting() {
+        return Task::none();
+    }
+    meeting::on_gallery_page(app, delta)
 }
 
 /// Whether a key is the space bar, which is the push-to-talk key. Windows and
@@ -2980,6 +3027,128 @@ mod tests {
         assert!(is_space(&Key::Character(" ".into())));
         assert!(!is_space(&Key::Named(Named::Tab)));
         assert!(!is_space(&Key::Character("a".into())));
+    }
+
+    #[test]
+    fn page_keys_turn_the_gallery_page_and_sync_priorities() {
+        use zoom_client_media::policy::Priority;
+        let mut app = app_for_tests();
+        let mut meeting = meeting_for_tests();
+        let mut live = live_for_tests();
+        live.layout.publishers = (0..25).map(|i| format!("p{i}")).collect();
+        live.gallery_page_size = 9;
+        meeting.live = Some(live);
+        app.meeting = Some(meeting);
+
+        let gallery_page = |app: &App| {
+            app.meeting
+                .as_ref()
+                .expect("meeting")
+                .live
+                .as_ref()
+                .expect("live")
+                .gallery_page
+        };
+        let sent_priorities = |app: &App| -> Vec<(usize, Priority)> {
+            live_commands(app)
+                .into_iter()
+                .filter_map(|command| match command {
+                    crate::media::Command::Priority { slot, priority } => Some((slot, priority)),
+                    _ => None,
+                })
+                .collect()
+        };
+        let no_modifiers = keyboard::Modifiers::default();
+
+        // The first turn lands on page 1 and the first sync sends that
+        // page's whole set: its nine Visible, everyone else Hidden.
+        let _ = on_key_pressed(&mut app, Key::Named(Named::PageDown), no_modifiers);
+        assert_eq!(gallery_page(&app), 1, "PageDown did not turn the page");
+        let sent = sent_priorities(&app);
+        assert_eq!(sent.len(), 25, "the first sync did not send every slot");
+        assert!(sent.iter().all(|(slot, priority)| {
+            (*slot >= 9 && *slot < 18 && *priority == Priority::Visible)
+                || ((*slot < 9 || *slot >= 18) && *priority == Priority::Hidden)
+        }));
+
+        // The next turn sends only the slots that flipped: page 1's nine go
+        // Hidden and the last page's seven become Visible.
+        let _ = on_key_pressed(&mut app, Key::Named(Named::PageDown), no_modifiers);
+        assert_eq!(gallery_page(&app), 2);
+        assert_eq!(sent_priorities(&app).len(), 25 + 16);
+
+        // PageUp turns back, and turning past the first page clamps at 0.
+        let _ = on_key_pressed(&mut app, Key::Named(Named::PageUp), no_modifiers);
+        assert_eq!(gallery_page(&app), 1);
+        let _ = on_key_pressed(&mut app, Key::Named(Named::PageUp), no_modifiers);
+        let _ = on_key_pressed(&mut app, Key::Named(Named::PageUp), no_modifiers);
+        assert_eq!(gallery_page(&app), 0, "PageUp turned past the first page");
+
+        // The pager's own message takes the same route, clamped at the end.
+        let _ = update(&mut app, Message::GalleryPageDelta(99));
+        assert_eq!(
+            gallery_page(&app),
+            2,
+            "the delta did not clamp to the last page"
+        );
+    }
+
+    #[test]
+    fn page_keys_are_refused_over_a_panel_a_modal_or_the_stage() {
+        let mut app = app_for_tests();
+        let mut meeting = meeting_for_tests();
+        let mut live = live_for_tests();
+        live.layout.publishers = (0..25).map(|i| format!("p{i}")).collect();
+        live.gallery_page_size = 9;
+        meeting.live = Some(live);
+        app.meeting = Some(meeting);
+        let gallery_page = |app: &App| {
+            app.meeting
+                .as_ref()
+                .expect("meeting")
+                .live
+                .as_ref()
+                .expect("live")
+                .gallery_page
+        };
+        let no_modifiers = keyboard::Modifiers::default();
+
+        // The device modal owns the keyboard while it is up.
+        app.devices_open = true;
+        let _ = on_key_pressed(&mut app, Key::Named(Named::PageDown), no_modifiers);
+        assert_eq!(
+            gallery_page(&app),
+            0,
+            "PageDown turned under the device modal"
+        );
+        app.devices_open = false;
+
+        // So does the side drawer, on either of its faces.
+        app.panel = Some(PanelTab::Chat);
+        let _ = on_key_pressed(&mut app, Key::Named(Named::PageDown), no_modifiers);
+        assert_eq!(
+            gallery_page(&app),
+            0,
+            "PageDown turned under the side drawer"
+        );
+        app.panel = None;
+
+        // And while a screen presents, the strip owns the cameras.
+        app.meeting
+            .as_mut()
+            .expect("meeting")
+            .live
+            .as_mut()
+            .expect("live")
+            .share
+            .presenter = Some("p0".to_string());
+        let _ = on_key_pressed(&mut app, Key::Named(Named::PageDown), no_modifiers);
+        assert_eq!(gallery_page(&app), 0, "PageDown turned while presenting");
+
+        assert!(
+            live_commands(&app).is_empty(),
+            "a refused page key sent a command"
+        );
     }
 
     #[test]

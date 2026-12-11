@@ -135,6 +135,21 @@ impl Meeting {
         // layout arrives, and empty when this client is alone. The self-view
         // below is separate because a client is never one of its own
         // subscribers.
+        // The remote segment is cut to the current gallery page before the
+        // self-view is prepended, so the local tile is always first and never
+        // counts against the page. While a screen presents there is no page:
+        // the Stage and its strip own the layout. The stored page is clamped
+        // by the window function rather than written back here (tiles takes
+        // &self); a shrunken room lands on its last page instead of past it.
+        let window = if self.is_presenting() {
+            None
+        } else {
+            Some(gallery_page_window(
+                live.gallery_page,
+                live.gallery_page_size,
+                live.layout.publishers.len(),
+            ))
+        };
         let remote: Vec<crate::tile::GalleryTile> = if live.layout.publishers.is_empty() {
             Vec::new()
         } else {
@@ -147,7 +162,7 @@ impl Meeting {
                     // black.
                     Err(_) => &[],
                 };
-            gallery_tiles_for(frames, &live.layout, &self.grid)
+            gallery_tiles_for(frames, &live.layout, &self.grid, window)
         };
         // The local camera leads the grid, so a one-person room shows that
         // person rather than the synthetic baseline, and a larger room shows the
@@ -274,6 +289,60 @@ impl Meeting {
         self.tiles().len()
     }
 
+    /// Push the gallery's camera visibility to the media thread: the cameras
+    /// on the current page are Visible, every other camera is Hidden, and a
+    /// command goes out only for a slot whose priority actually changed.
+    ///
+    /// While a screen is presenting the strip takes the first MAX_THUMBS
+    /// cameras instead, so the same rule covers it. Focused is never set
+    /// here: the Stage's own ranking in the media loop owns the presenter's
+    /// screen, and this sync only ever demotes or restores cameras. The
+    /// shadow on Live records what was last sent, so re-syncing an unchanged
+    /// room sends nothing.
+    pub fn sync_gallery_priorities(&mut self) {
+        use zoom_client_media::policy::Priority;
+        let Some(live) = self.live.as_ref() else {
+            return;
+        };
+        let total = live.layout.publishers.len();
+        let presenting = self.is_presenting();
+        let (page, size) = (live.gallery_page, live.gallery_page_size);
+        let desired: Vec<Priority> = if presenting {
+            (0..total)
+                .map(|slot| {
+                    if slot < meeting::MAX_THUMBS {
+                        Priority::Visible
+                    } else {
+                        Priority::Hidden
+                    }
+                })
+                .collect()
+        } else {
+            let (start, end) = gallery_page_window(page, size, total);
+            (0..total)
+                .map(|slot| {
+                    if (start..end).contains(&slot) {
+                        Priority::Visible
+                    } else {
+                        Priority::Hidden
+                    }
+                })
+                .collect()
+        };
+        let Some(live) = self.live.as_mut() else {
+            return;
+        };
+        for (slot, priority) in desired.iter().enumerate() {
+            if live.gallery_priority_shadow.get(slot) != Some(priority) {
+                live.handle.send(crate::media::Command::Priority {
+                    slot,
+                    priority: *priority,
+                });
+            }
+        }
+        live.gallery_priority_shadow = desired;
+    }
+
     /// Whether a screen is on the Stage: a share this client subscribes to, or
     /// this client's own share (which it cannot subscribe to). The camera grid
     /// is the whole screen when neither is true.
@@ -376,8 +445,16 @@ fn gallery_tiles_for(
     frames: &[Option<(u64, std::sync::Arc<zoom_client_media::frame::YuvFrame>)>],
     layout: &crate::media::Layout,
     grid: &crate::grid::Grid,
+    window: Option<(usize, usize)>,
 ) -> Vec<crate::tile::GalleryTile> {
-    (0..layout.publishers.len())
+    // The page window cuts by camera slot, not by position in the returned
+    // vec: the governor filter below can drop a slot, and slicing after it
+    // would shift every later slot onto the wrong page.
+    let slots = match window {
+        Some((start, end)) => start..end.min(layout.publishers.len()),
+        None => 0..layout.publishers.len(),
+    };
+    slots
         .filter(|slot| grid.render_action(*slot).draw)
         .map(
             |slot| match frames.get(slot).and_then(|cell| cell.as_ref()) {
@@ -441,6 +518,17 @@ pub struct Live {
     pub fit: crate::tile::Fit,
     /// The 1:1 pan offset, in source pixels; positive reveals the right/bottom.
     pub pan: [f32; 2],
+    /// The gallery page the remote cameras are cut into. Zero-based; clamped
+    /// into range wherever it is read (see gallery_page_window), so a room
+    /// that shrinks under a later page cannot blank the grid.
+    pub gallery_page: usize,
+    /// How many remote cameras one gallery page draws, resolved once from
+    /// ZR_GALLERY_PAGE_SIZE (see gallery_page_size) when the session is built.
+    pub gallery_page_size: usize,
+    /// The last priority sent per camera slot by Meeting::sync_gallery_priorities,
+    /// indexed by camera slot and empty until the first sync. The diff against
+    /// this is what keeps a sync that changes nothing from sending anything.
+    pub gallery_priority_shadow: Vec<zoom_client_media::policy::Priority>,
 }
 
 /// A share opens whole, not cropped: the Stage's first fit is `Contain`, the
@@ -478,6 +566,9 @@ impl Live {
             share: crate::media::ShareState::default(),
             fit: STAGE_FIT,
             pan: [0.0, 0.0],
+            gallery_page: 0,
+            gallery_page_size: gallery_page_size_from_env(),
+            gallery_priority_shadow: Vec::new(),
         }
     }
 
@@ -500,6 +591,57 @@ pub fn pan_by(pan: [f32; 2], dx: f32, dy: f32) -> [f32; 2] {
         (pan[0] + dx).clamp(-PAN_BOUND, PAN_BOUND),
         (pan[1] + dy).clamp(-PAN_BOUND, PAN_BOUND),
     ]
+}
+
+/// How many remote cameras one gallery page draws. Nine is a 3x3 wall: large
+/// enough that page turns are rare in an ordinary room, small enough that the
+/// cards past the first page are the ones a squeeze would demote anyway.
+pub const DEFAULT_GALLERY_PAGE_SIZE: usize = 9;
+
+/// The gallery page size from an env value: trimmed and parsed as a count,
+/// clamped to 4..=25, with an absent, blank or unparsable value falling back
+/// to DEFAULT_GALLERY_PAGE_SIZE. Pure over the string so the matrix is
+/// testable without a session (the same shape as gpu::msaa).
+pub fn gallery_page_size(value: Option<&str>) -> usize {
+    value
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .map(|size| size.clamp(4, 25))
+        .unwrap_or(DEFAULT_GALLERY_PAGE_SIZE)
+}
+
+/// The gallery page size for this process, read once from ZR_GALLERY_PAGE_SIZE
+/// at Live construction and stored on the session, so a page turn can never
+/// re-read the environment mid-meeting.
+fn gallery_page_size_from_env() -> usize {
+    gallery_page_size(std::env::var("ZR_GALLERY_PAGE_SIZE").ok().as_deref())
+}
+
+/// How many pages total cameras take at size a page. Always at least one,
+/// so an empty room still has a page 0 to sit on and the pager can compare
+/// against it instead of special-casing zero.
+pub fn gallery_total_pages(total: usize, size: usize) -> usize {
+    total.div_ceil(size.max(1)).max(1)
+}
+
+/// The stored page clamped into the pages total actually has, so a page
+/// chosen for a larger room lands on the last page of a room that shrank
+/// under it rather than past its end.
+pub fn gallery_clamped_page(page: usize, size: usize, total: usize) -> usize {
+    page.min(gallery_total_pages(total, size) - 1)
+}
+
+/// The half-open camera-slot range [start, end) the page draws: the page
+/// clamped to the last page that exists, then cut from total. An empty room
+/// draws nothing. Pure, so the shrink arithmetic is pinned by a test rather
+/// than by a meeting that loses people mid-call.
+pub fn gallery_page_window(page: usize, size: usize, total: usize) -> (usize, usize) {
+    if total == 0 {
+        return (0, 0);
+    }
+    let size = size.max(1);
+    let start = (gallery_clamped_page(page, size, total) * size).min(total);
+    let end = (start + size).min(total);
+    (start, end)
 }
 
 /// The Stage bar's "who is sharing" name: the roster's display name for the
@@ -1058,5 +1200,222 @@ mod tests {
         }
         assert!(pan.iter().all(|v| v.is_finite()), "{pan:?}");
         assert_eq!(pan, [4096.0, -4096.0]);
+    }
+
+    #[test]
+    fn gallery_page_size_parses_and_clamps() {
+        // Absent, blank and unparsable values are the default page; a number
+        // is clamped into 4..=25 so a tiny or huge env value cannot make a
+        // page of one card or a wall of fifty.
+        assert_eq!(gallery_page_size(None), 9);
+        assert_eq!(gallery_page_size(Some("")), 9);
+        assert_eq!(gallery_page_size(Some("abc")), 9);
+        assert_eq!(gallery_page_size(Some("4")), 4);
+        assert_eq!(gallery_page_size(Some("25")), 25);
+        assert_eq!(gallery_page_size(Some("26")), 25);
+        assert_eq!(gallery_page_size(Some("2")), 4);
+        assert_eq!(gallery_page_size(Some(" 12 ")), 12);
+        assert_eq!(gallery_page_size(Some("0")), 4);
+    }
+
+    #[test]
+    fn gallery_pages_and_windows_clamp_to_the_last_page() {
+        // Page counts at size 9: an empty room still has one page to sit on.
+        assert_eq!(gallery_total_pages(0, 9), 1);
+        assert_eq!(gallery_total_pages(1, 9), 1);
+        assert_eq!(gallery_total_pages(2, 9), 1);
+        assert_eq!(gallery_total_pages(9, 9), 1);
+        assert_eq!(gallery_total_pages(10, 9), 2);
+        assert_eq!(gallery_total_pages(25, 9), 3);
+        assert_eq!(gallery_total_pages(100, 9), 12);
+        // Windows: interior pages cut by size, the last page by what is left,
+        // and a page past the end clamps onto the last page that exists.
+        assert_eq!(gallery_page_window(0, 9, 0), (0, 0));
+        assert_eq!(gallery_page_window(3, 9, 0), (0, 0));
+        assert_eq!(gallery_page_window(0, 9, 1), (0, 1));
+        assert_eq!(gallery_page_window(7, 9, 1), (0, 1));
+        assert_eq!(gallery_page_window(0, 9, 2), (0, 2));
+        assert_eq!(gallery_page_window(0, 9, 9), (0, 9));
+        assert_eq!(gallery_page_window(1, 9, 9), (0, 9));
+        assert_eq!(gallery_page_window(0, 9, 10), (0, 9));
+        assert_eq!(gallery_page_window(1, 9, 10), (9, 10));
+        assert_eq!(gallery_page_window(2, 9, 10), (9, 10));
+        assert_eq!(gallery_page_window(0, 9, 25), (0, 9));
+        assert_eq!(gallery_page_window(1, 9, 25), (9, 18));
+        assert_eq!(gallery_page_window(2, 9, 25), (18, 25));
+        assert_eq!(gallery_page_window(9, 9, 25), (18, 25));
+        assert_eq!(gallery_page_window(0, 9, 100), (0, 9));
+        assert_eq!(gallery_page_window(11, 9, 100), (99, 100));
+        assert_eq!(gallery_page_window(12, 9, 100), (99, 100));
+        // A room that shrinks under a later page: the stored page clamps to
+        // the last page of what is left instead of drawing an empty page.
+        assert_eq!(gallery_clamped_page(2, 9, 3), 0);
+        assert_eq!(gallery_page_window(2, 9, 3), (0, 3));
+        assert_eq!(gallery_clamped_page(2, 9, 10), 1);
+        assert_eq!(gallery_page_window(2, 9, 10), (9, 10));
+    }
+
+    /// A live meeting with `count` named publishers (p0.. with roster names
+    /// P0..), page size pinned to 9 so the env cannot move the matrix, and an
+    /// optional running camera for the self-view.
+    fn gallery_meeting(count: usize, camera: bool) -> Meeting {
+        let handle = crate::media::Handle::start(
+            crate::media::Start {
+                base: "https://meet.example".to_string(),
+                room: "hop-1".to_string(),
+                me: "me".to_string(),
+                token: zoom_client_core::secret::Secret::new("tok_test"),
+                cam: false,
+                initial_mic_muted: false,
+                mic_device: zoom_client_media::device_select::DeviceSelection::Default,
+                speaker_device: zoom_client_media::device_select::DeviceSelection::Default,
+                camera_device: zoom_client_media::device_select::DeviceSelection::Default,
+            },
+            0,
+        );
+        let frames = handle.frames();
+        let mut live = Live::new(handle, frames);
+        live.gallery_page_size = 9;
+        live.layout.publishers = (0..count).map(|i| format!("p{i}")).collect();
+        for i in 0..count {
+            live.layout.names.insert(format!("p{i}"), format!("P{i}"));
+        }
+        Meeting {
+            grid: crate::grid::Grid::new(30),
+            fps: 30,
+            name: "Me".into(),
+            live: Some(live),
+            mic: None,
+            camera: camera.then_some(crate::media::CameraReply {
+                state: zoom_client_media::camera_supervisor::CameraState::Running,
+                counters: zoom_client_media::camera_supervisor::Counters::default(),
+                last_error: None,
+            }),
+            stats: None,
+            aec: Default::default(),
+            render: Default::default(),
+        }
+    }
+
+    fn gallery_tile_names(meeting: &Meeting) -> Vec<String> {
+        meeting
+            .tiles()
+            .iter()
+            .map(|tile| match tile {
+                crate::tile::GalleryTile::Placeholder(card) => card.name.clone(),
+                crate::tile::GalleryTile::Picture(named) => named.name.clone(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_gallery_pages_the_remote_segment_and_keeps_self_first() {
+        // 25 publishers at 9 a page plus the self-view: each page is the
+        // self-view and its nine remotes, in roster order.
+        let mut meeting = gallery_meeting(25, true);
+        let page0: Vec<String> = std::iter::once("Me".to_string())
+            .chain((0..9).map(|i| format!("P{i}")))
+            .collect();
+        assert_eq!(gallery_tile_names(&meeting), page0);
+        meeting.live.as_mut().expect("live").gallery_page = 1;
+        let page1: Vec<String> = std::iter::once("Me".to_string())
+            .chain((9..18).map(|i| format!("P{i}")))
+            .collect();
+        assert_eq!(gallery_tile_names(&meeting), page1);
+        meeting.live.as_mut().expect("live").gallery_page = 2;
+        let page2: Vec<String> = std::iter::once("Me".to_string())
+            .chain((18..25).map(|i| format!("P{i}")))
+            .collect();
+        assert_eq!(gallery_tile_names(&meeting), page2);
+    }
+
+    #[test]
+    fn a_room_within_one_page_draws_exactly_as_before() {
+        // At or under the page size the window is the whole roster, so the
+        // gallery is the self-view plus every publisher in order - no
+        // slicing effect at all.
+        let meeting = gallery_meeting(9, true);
+        let all: Vec<String> = std::iter::once("Me".to_string())
+            .chain((0..9).map(|i| format!("P{i}")))
+            .collect();
+        assert_eq!(gallery_tile_names(&meeting), all);
+        let small = gallery_meeting(2, false);
+        assert_eq!(gallery_tile_names(&small), vec!["P0", "P1"]);
+    }
+
+    #[test]
+    fn a_shrunken_room_clamps_the_stored_page_in_tiles() {
+        // Page 2 of 25, then the room shrinks to 3: the tiles clamp onto the
+        // only page that remains rather than drawing an empty page.
+        let mut meeting = gallery_meeting(25, true);
+        meeting.live.as_mut().expect("live").gallery_page = 2;
+        let live = meeting.live.as_mut().expect("live");
+        live.layout.publishers.truncate(3);
+        assert_eq!(gallery_tile_names(&meeting), vec!["Me", "P0", "P1", "P2"]);
+    }
+
+    fn sent_priorities(meeting: &Meeting) -> Vec<(usize, zoom_client_media::policy::Priority)> {
+        meeting
+            .live
+            .as_ref()
+            .expect("live")
+            .handle
+            .sent_commands()
+            .into_iter()
+            .filter_map(|command| match command {
+                crate::media::Command::Priority { slot, priority } => Some((slot, priority)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn sync_sends_each_priority_once_and_then_nothing() {
+        use zoom_client_media::policy::Priority;
+        let mut meeting = gallery_meeting(25, false);
+        // First sync on page 0: the nine on the page Visible, the rest Hidden.
+        meeting.sync_gallery_priorities();
+        let expected: Vec<(usize, Priority)> = (0..25)
+            .map(|slot| {
+                (
+                    slot,
+                    if slot < 9 {
+                        Priority::Visible
+                    } else {
+                        Priority::Hidden
+                    },
+                )
+            })
+            .collect();
+        assert_eq!(sent_priorities(&meeting), expected);
+        // A second sync of an unchanged room sends nothing at all.
+        meeting.sync_gallery_priorities();
+        assert_eq!(sent_priorities(&meeting), expected);
+        // Turning the page sends exactly the slots whose visibility flipped:
+        // page 0's nine go Hidden, page 1's nine become Visible, the rest
+        // were already Hidden and send nothing.
+        meeting.live.as_mut().expect("live").gallery_page = 1;
+        meeting.sync_gallery_priorities();
+        let mut turned = expected.clone();
+        turned.extend((0..9).map(|slot| (slot, Priority::Hidden)));
+        turned.extend((9..18).map(|slot| (slot, Priority::Visible)));
+        assert_eq!(sent_priorities(&meeting), turned);
+        meeting.sync_gallery_priorities();
+        assert_eq!(sent_priorities(&meeting), turned);
+    }
+
+    #[test]
+    fn sync_while_presenting_restores_only_the_strip_cameras() {
+        use zoom_client_media::policy::Priority;
+        let mut meeting = gallery_meeting(25, false);
+        meeting.live.as_mut().expect("live").share.presenter = Some("p0".to_string());
+        assert!(meeting.is_presenting());
+        meeting.sync_gallery_priorities();
+        let sent = sent_priorities(&meeting);
+        assert_eq!(sent.len(), 25);
+        assert!(sent.iter().all(|(slot, priority)| {
+            (*slot < meeting::MAX_THUMBS && *priority == Priority::Visible)
+                || (*slot >= meeting::MAX_THUMBS && *priority == Priority::Hidden)
+        }));
     }
 }
