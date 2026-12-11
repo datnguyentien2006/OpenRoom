@@ -790,7 +790,13 @@ headroom that does not clear the bar at the M2 target of 20 participants:
 | **Parallel decode** | **not done** — `Pipeline::step` decodes the slots in one loop on the media thread | would move 0.22–0.51 cores (worst case) off the single thread | the 30–40 participant range S6 found the SFU's own ceiling in, and any host with fewer than ~2 fast cores |
 
 The first is not a task — it is the shipped behaviour, and the reason a hidden
-tile costs nothing. The other two are real levers that the measurements say are
+tile costs nothing. **As of W2-L14 it is also a hard gate**: `docs/perf/kpi-thresholds.json`
++ `scripts/kpi_gate.py` enforce the deterministic rows above (pagination decode
+counts/ratio, bitrate cap, pool reuse, policy invariants, MSAA/pagination
+defaults) in every fast-tier gate, with binary ceilings and MF latency
+gated on the windows-msvc release tier (`--check-binaries`). Live idle RSS/CPU, cold start, GPU frame p95
+and 25-peer smoothness remain operator-only rows in the manifest — measured
+by hand, never faked into a PASS. The other two are real levers that the measurements say are
 **not needed at 20 participants**: decode is 0.26–0.29 cores against a 1-core
 budget, so parallelising removes a term that is not the bottleneck, and the layer
 saving is 0.1 cores against a budget with 0.7 to spare. Spending either now would

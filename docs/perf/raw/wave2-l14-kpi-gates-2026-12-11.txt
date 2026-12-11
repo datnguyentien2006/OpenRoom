@@ -1,0 +1,64 @@
+W2-L14 - Hard KPI gates (Group C performance closure)
+Date: 2026-12-11. Base: 5ebed41 (W2-L13). Audit: .opencode/zr-cua-loop/wave2-l14/diag-w2-l14-kpi-gates.md
+
+Objective: turn the Group C budgets into enforceable deterministic gates
+wired into scripts/gate.ps1/gate.sh so future turns cannot silently regress
+binary footprint, frame-pool reuse, screen bitrate bounds, paginated decode
+savings, HW-codec policy/latency invariants, or MSAA/pagination defaults.
+Zero production runtime code changed (29 locked paths DIFF_LINES=0).
+
+Deliverables:
+- docs/perf/kpi-thresholds.json: single source of truth. 18 rules
+  (structural/ratio strict in both profiles; wall-times split debug/release;
+  windows-msvc-only MF rules; binary rules only under --check-binaries)
+  plus 5 operator-only rows listed, never evaluated or faked.
+- crates/zoom-client-media/tests/kpi_gate.rs: public-API probes emitting
+  KPI_METRIC lines (pagination 25-slot counts+wall, screen bitrate ratio,
+  frame-pool reuse/allocs, nv12 pack ms, hw policy matrix, windows MF live
+  encode avg + buffered frames). Self-skips unless ZR_KPI=1 so workspace
+  test steps neither double-run nor flake on timing probes.
+- crates/zoom-desktop/src/kpi_tests.rs (+ main.rs cfg(test) mod line):
+  MSAA-default-off and pagination invariant probes (bool1 metrics).
+- scripts/kpi_gate.py: stdlib runner (--profile/--platform/--check-binaries/
+  --input-json/--receipt-out); exits 1 on any missing/invalid/breaching
+  required KPI; prints ledger with margins; writes JSON receipt.
+  scripts/kpi-gate.ps1: vcvars wrapper for the windows-msvc release tier.
+- Gate wiring: gate.sh `kpi` case + gate.ps1 `kpi` step after test-accounts
+  (14 fast-tier steps; WSL debug measured 27 s incremental).
+
+Measured (pre-commit):
+- Windows MSVC debug probes: pagination decoded 64.0% exactly (540/1500),
+  wall 67.8%, hidden skipped 960, errors 0, hidden PLI growth 0; screen
+  bitrate ratio 2.265; pool reuse 100% / 0 allocs; nv12 pack 2.74 ms debug;
+  hw policy ok; MF encode debug avg 14.86 ms, max buffered 0 (backend=mf-hw).
+- WSL runner PASS (13 rules, 27.0 s): wall 62.8% on that run (threshold
+  >=45%), bitrate 2.265, nv12 3.78 ms debug. Release-tier MF ceiling
+  (<=15 ms) is evaluated in Step D on the rebuilt binaries.
+- Negative proofs (all executed, rc=1 naming the KPI, then restored rc=0):
+  (a) wall 20.0% + decoded 0.0% -> FAIL both pagination rules;
+  (b) strict 1.0 MB desktop ceiling vs actual 19.61 MB -> FAIL binary rule
+      (stamp rule still PASS at 5ebed41);
+  (c) bitrate ratio 47.0 + dropped reuse metric -> FAIL + MISSING.
+  Restored config: runner PASS rc=0.
+- Totals by --list: media --lib 405 default / 414 full-feature (kpi_gate
+  is a separate integration binary, +6 tests); desktop 372 default / 373
+  full-feature (+3 kpi_tests). Unsafe recount unchanged 462/25 at this
+  base (additive tests/scripts only, zero new unsafe sites).
+- Post-commit: gate.ps1 (now 14 steps incl. kpi) and MSVC Step D with
+  windows-msvc release KPI run (60 s-bounded MF probe inside the runner's
+  cargo timeout; binary ceilings + stamp vs new HEAD).
+
+Locks: all 29 production paths DIFF_LINES=0 vs 5ebed41 by construction
+(verified again in Step D); only additive tests, scripts, manifest and
+docs changed. fsdiag.patch untouched (10670 B).
+
+Honesty:
+- Verified: runner evaluate/fail paths, all probe metrics on MSVC debug
+  and WSL debug, three negative proofs, gate wiring compiles the probes
+  as no-ops when ZR_KPI is unset (workspace steps unaffected).
+- Unverified-or-mock: MF release avg <=15 ms is evaluated only in the
+  post-commit Step D windows-msvc run (debug measured 14.86 ms here);
+  nv12 release threshold (<=5 ms) calibrated from debug 2.74 ms here.
+- Not-done-or-blocked: live operator rows stay operator-only by design
+  (idle RSS/CPU, cold start, GPU frame p95, 25-peer smoothness) — listed
+  in the manifest, never faked into PASS. Checklist row 37.

@@ -10,7 +10,9 @@
     audio-latency and audio-detector
     steps, the doc-reference check, a `zoomd` build (the desktop e2e test boots
     that binary), test --workspace twice (once per auth mode),
-    deny and audit inside WSL, and writes docs/perf/gate-latest.txt containing:
+    deny and audit inside WSL, plus the hard KPI gate step (W2-L14:
+    scripts/kpi_gate.py against docs/perf/kpi-thresholds.json), and
+    writes docs/perf/gate-latest.txt containing:
 
       - the git HEAD (sha + subject) and branch, and whether the tree was
         clean or dirty (with the dirty paths)
@@ -175,6 +177,7 @@ $steps = @(
     @{ name = "build-zoomd";   cmd = "cargo build -p zoomd";                             env = "" },
     @{ name = "test-anon";     cmd = "cargo test --workspace";                          env = "ZR_AUTH_MODE=anonymous" },
     @{ name = "test-accounts"; cmd = "cargo test --workspace";                          env = "ZR_AUTH_MODE=accounts" },
+    @{ name = "kpi";           cmd = "python3 scripts/kpi_gate.py --profile debug --platform wsl"; env = "" },
     @{ name = "deny";          cmd = "cargo deny --workspace check";                    env = "" },
     @{ name = "audit";         cmd = "cargo audit";                                     env = "" }
 )
@@ -228,7 +231,7 @@ if ($browserArgs.Count -gt 0) {
 
 if ($Only.Count -gt 0) {
     $steps = @($steps | Where-Object { $Only -contains $_.name })
-    if ($steps.Count -eq 0) { throw "-Only matched no step; names are: fmt, clippy, camera, screen, audio-device, audio-latency, audio-detector, doc-refs, build-zoomd, test-anon, test-accounts, deny, audit, and (with -Full) build-release, build-native, binary-sha, e2e-*" }
+    if ($steps.Count -eq 0) { throw "-Only matched no step; names are: fmt, clippy, camera, screen, audio-device, audio-latency, audio-detector, doc-refs, build-zoomd, test-anon, test-accounts, kpi, deny, audit, and (with -Full) build-release, build-native, binary-sha, e2e-*" }
 }
 
 function ToWslPath([string]$p) {

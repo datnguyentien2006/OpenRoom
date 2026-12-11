@@ -1,0 +1,227 @@
+{
+  "version": 1,
+  "description": "Hard KPI gates for Group C ultra-lightweight performance (doc/perf/desktop-budgets.md). Structural/ratio KPIs are strict in both profiles; wall-time rules are split by profile so debug builds never false-fail on optimization differences. Operator-only rows are listed for honesty and are NOT evaluated.",
+  "rules": [
+    {
+      "id": "pagination_25slot_decoded_reduction_pct",
+      "description": "25-slot decode count reduction, paginated (9 visible) vs all-visible, over 25 slots x 60 frames",
+      "unit": "percent",
+      "comparator": "==",
+      "threshold": 64,
+      "platform": "all",
+      "profile": "all",
+      "provenance": "W2-L13: 540 vs 1500 decoded frames"
+    },
+    {
+      "id": "pagination_25slot_wall_reduction_pct",
+      "description": "25-slot decode wall-time reduction, paginated vs all-visible",
+      "unit": "percent",
+      "comparator": ">=",
+      "threshold": 45,
+      "platform": "all",
+      "profile": "all",
+      "provenance": "W2-L13 measured 66.8% MSVC / 71.4% WSL"
+    },
+    {
+      "id": "pagination_25slot_hidden_decode_skipped",
+      "description": "Access units gated before the decoder on the 16 hidden slots (16 x 60)",
+      "unit": "frames",
+      "comparator": "==",
+      "threshold": 960,
+      "platform": "all",
+      "profile": "all",
+      "provenance": "W2-L13 benchmark harness count"
+    },
+    {
+      "id": "pagination_25slot_decode_errors",
+      "description": "Decoder errors across both benchmark arms",
+      "unit": "count",
+      "comparator": "==",
+      "threshold": 0,
+      "platform": "all",
+      "profile": "all",
+      "provenance": "W2-L13 loopback + benchmark"
+    },
+    {
+      "id": "pagination_25slot_hidden_pli_growth",
+      "description": "Decoder invocations on hidden slots (PLI growth is zero by construction: skipped units never reach the decoder; pipeline sweep behavior pinned by receive loopback test)",
+      "unit": "count",
+      "comparator": "==",
+      "threshold": 0,
+      "platform": "all",
+      "profile": "all",
+      "provenance": "W2-L13 pipeline Hidden branch"
+    },
+    {
+      "id": "screen_720p_bitrate_cap_ratio",
+      "description": "Full-motion 720p30 screen encode avg bitrate as a multiple of the 1_750_000 bps tier, skip_frames on",
+      "unit": "ratio",
+      "comparator": "<=",
+      "threshold": 3,
+      "platform": "all",
+      "profile": "all",
+      "provenance": "FIX-L8: skip-on 2924 kbps vs skip-off 82478 kbps (82 Mbps regression)"
+    },
+    {
+      "id": "frame_pool_steady_state_reuse_pct",
+      "description": "FrameBufferPool hits as percent of acquires after warmup (own pool, cap 8/size)",
+      "unit": "percent",
+      "comparator": ">=",
+      "threshold": 99,
+      "platform": "all",
+      "profile": "all",
+      "provenance": "W2-L11 zero-alloc pool; pool.rs steady-state test misses==1 hits==299"
+    },
+    {
+      "id": "frame_pool_steady_state_allocs",
+      "description": "Heap allocations (pool misses) after warmup over 1000 steady-state cycles",
+      "unit": "count",
+      "comparator": "==",
+      "threshold": 0,
+      "platform": "all",
+      "profile": "all",
+      "provenance": "W2-L11 FramePool reuse invariant"
+    },
+    {
+      "id": "nv12_pack_720p_ms",
+      "description": "i420->NV12 pack of one 1280x720 frame, mean over 200 iterations",
+      "unit": "ms",
+      "comparator": "<=",
+      "thresholds": {
+        "debug": 20,
+        "release": 5
+      },
+      "platform": "all",
+      "profile": "all",
+      "provenance": "W2-L11 NV12 upload path (hw_codec::i420_to_nv12_into); timing thresholds calibrated at introduction, debug bound is loose by design"
+    },
+    {
+      "id": "hw_codec_policy_fallback_ok",
+      "description": "HW codec pure policy matrix + AnnexBJoin SPS/PPS invariant + Auto construction without error",
+      "unit": "bool1",
+      "comparator": "==",
+      "threshold": 1,
+      "platform": "all",
+      "profile": "all",
+      "provenance": "W2-L12 hw_codec policy (Auto fallback, SoftwareOnly override, SPS/PPS-before-IDR)"
+    },
+    {
+      "id": "desktop_msaa_default_off",
+      "description": "zoom-desktop MSAA default (no env) does not select 4x sampling",
+      "unit": "bool1",
+      "comparator": "==",
+      "threshold": 1,
+      "platform": "all",
+      "profile": "all",
+      "provenance": "FIX-L8 MSAA=None default on gpu.rs::msaa; live A/B smoothness proof"
+    },
+    {
+      "id": "desktop_pagination_le9_single_page",
+      "description": "Rooms of <=9 tiles stay on one page (no pagination chrome, identical layout)",
+      "unit": "bool1",
+      "comparator": "==",
+      "threshold": 1,
+      "platform": "all",
+      "profile": "all",
+      "provenance": "W2-L13 pagination: total_pages<=9 tiles == 1"
+    },
+    {
+      "id": "desktop_pagination_25_pages",
+      "description": "25 tiles at page size 9: 3 pages, last window (18,25), clamp on shrink",
+      "unit": "bool1",
+      "comparator": "==",
+      "threshold": 1,
+      "platform": "all",
+      "profile": "all",
+      "provenance": "W2-L13 pagination controller"
+    },
+    {
+      "id": "windows_mf_hw_720p_encode_ms_avg",
+      "description": "Live MF hardware encode mean per 720p30 frame (debug includes pump waits; repo debug actual 41.006 ms at W2-L12, operator live release 4.74-5.14 ms)",
+      "unit": "ms",
+      "comparator": "<=",
+      "thresholds": {
+        "debug": 100,
+        "release": 15
+      },
+      "platform": "windows-msvc",
+      "profile": "all",
+      "provenance": "W2-L12 live MF proof; release ceiling well under the 33.3 ms frame budget"
+    },
+    {
+      "id": "windows_mf_hw_max_buffered_frames",
+      "description": "Max fed-but-not-returned frames across the MF encoder 1-in-1-out pending contract",
+      "unit": "frames",
+      "comparator": "<=",
+      "threshold": 1,
+      "platform": "windows-msvc",
+      "profile": "all",
+      "provenance": "W2-L12 pending-first encoder contract"
+    },
+    {
+      "id": "binary_size_zoom_desktop_mb",
+      "description": "Release zoom-desktop.exe size (decimal MB), only with --check-binaries",
+      "unit": "MB",
+      "comparator": "<=",
+      "threshold": 25,
+      "platform": "all",
+      "profile": "all",
+      "binaries": true,
+      "provenance": "5ebed41 actual 19.61 MB; budgets installer ceiling 30 MiB"
+    },
+    {
+      "id": "binary_size_zoomd_mb",
+      "description": "Release zoomd.exe size (decimal MB), only with --check-binaries",
+      "unit": "MB",
+      "comparator": "<=",
+      "threshold": 15,
+      "platform": "all",
+      "profile": "all",
+      "binaries": true,
+      "provenance": "5ebed41 actual 10.64 MB"
+    },
+    {
+      "id": "binary_stamp_clean",
+      "description": "Both release binaries --version stamp the current git HEAD (no -dirty), only with --check-binaries",
+      "unit": "bool1",
+      "comparator": "==",
+      "threshold": 1,
+      "platform": "all",
+      "profile": "all",
+      "binaries": true,
+      "provenance": "build-native-zoomd.ps1 / vcvars release builds stamp clean HEAD"
+    }
+  ],
+  "operator_only": [
+    {
+      "id": "idle_rss_mb",
+      "description": "Idle desktop working set (target 120 MiB, hard 200 MiB; measured 127-130 MiB at budgets audit)",
+      "unit": "MB",
+      "note": "Live window, driver and OS floor dominate; never gated in CI."
+    },
+    {
+      "id": "idle_cpu_pct",
+      "description": "Idle CPU percent of one core (target <=0.5%)",
+      "unit": "percent",
+      "note": "Live process scheduling; Task Manager class measurement."
+    },
+    {
+      "id": "cold_start_ms",
+      "description": "Cold start to interactive (target <=1000 ms, hard 2000 ms)",
+      "unit": "ms",
+      "note": "Host SSD/driver dependent."
+    },
+    {
+      "id": "frame_p95_ms",
+      "description": "25-tile frame p95 (target <=16.7 ms)",
+      "unit": "ms",
+      "note": "Live GPU present path."
+    },
+    {
+      "id": "live_25peer_smoothness",
+      "description": "Human visual smoothness in a live 25-peer call",
+      "unit": "qualitative",
+      "note": "Operator judgment; deterministic decode counts are gated instead."
+    }
+  ]
+}

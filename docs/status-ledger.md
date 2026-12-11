@@ -1623,3 +1623,39 @@ Gate + full suites post-commit on the stamped HEAD.
 **UNVERIFIED.** Live 25-peer operator check (checklist row 36): page flips
 paint promptly, snapshot shows `hidden_slots > 0` with audio uninterrupted,
 Stage share never demoted. No live meeting was run for this receipt.
+
+## W2-L14 - Hard KPI gates & Group C closure (2026-12-11)
+
+**Gap.** Group C performance lived only as prose budgets and one-off
+receipts; nothing stopped a future turn silently regressing binary size,
+pool reuse, screen bitrate, paginated decode savings, HW policy invariants
+or MSAA/pagination defaults. Audit:
+`.opencode/zr-cua-loop/wave2-l14/diag-w2-l14-kpi-gates.md`.
+
+**Fix (additive only, zero production code changed).**
+`docs/perf/kpi-thresholds.json` (18 rules: pagination decoded ==64.0%,
+wall >=45%, hidden skipped ==960, errors/PLI ==0, bitrate ratio <=3.0,
+pool reuse >=99% + allocs ==0, nv12 pack profile-split, hw policy ==1,
+MSAA/pagination invariants ==1, MF encode release <=15 ms / debug
+<=100 ms + buffered <=1 on windows-msvc, binary ceilings 25/15 MB +
+clean stamp under `--check-binaries`; 5 operator-only rows listed, never
+evaluated). Deterministic Rust probes (`tests/kpi_gate.rs`, desktop
+`kpi_tests`) emit `KPI_METRIC` lines and self-skip unless `ZR_KPI=1`.
+`scripts/kpi_gate.py` evaluates missing/invalid/breach as hard FAIL
+(rc=1) with a margin ledger + JSON receipt; wired as the `kpi` step
+after test-accounts in both gates (14 fast-tier steps, ~27 s WSL).
+
+**Measured.** MSVC debug probes: pagination 64.0% decoded / 67.8% wall,
+bitrate ratio 2.265, pool 100%/0, nv12 2.74 ms, MF debug avg 14.86 ms
+buffered 0. WSL runner PASS (13 rules): wall 62.8% that run. Negative
+proofs rc=1: pagination breach (20%/0%), 1.0 MB binary ceiling vs
+19.61 MB actual, bitrate 47.0 + missing reuse metric; restored rc=0.
+Totals: media 405/414, desktop 372/373 by --list. Unsafe recount
+unchanged 462/25. Receipt:
+[`perf/raw/wave2-l14-kpi-gates-2026-12-11.txt`](perf/raw/wave2-l14-kpi-gates-2026-12-11.txt).
+Gate + windows-msvc release KPI run post-commit on the stamped HEAD.
+
+**UNVERIFIED.** Operator-only rows stay manual by design (idle RSS/CPU,
+cold start, GPU frame p95, live 25-peer smoothness — checklist row 37
+runs the built gate end-to-end). MF release latency <=15 ms is proven
+only by the post-commit Step D windows-msvc run.

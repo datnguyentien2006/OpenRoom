@@ -42,6 +42,8 @@ mod e2e;
 mod gpu;
 mod grid;
 mod i18n;
+#[cfg(test)]
+mod kpi_tests;
 mod link;
 mod lobby;
 mod logging;
