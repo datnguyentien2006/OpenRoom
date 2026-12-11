@@ -87,6 +87,10 @@ case "$1" in
   # by-hand equivalent. The desktop e2e test boots the `zoomd` beside the test
   # binary and `cargo test --workspace` does not build it, so each mode builds
   # it first (same as gate.ps1's `build-zoomd` step).
+  # Hard KPI gates (W2-L14): deterministic probes + thresholds manifest.
+  # Debug profile here (WSL gate); the release/windows-msvc tier runs
+  # via scripts/kpi-gate.ps1. ZR_KPI=1 is set by the runner itself.
+  kpi)      python3 scripts/kpi_gate.py --profile debug --platform wsl ;;
   test)   cargo build -p zoomd &&
           ZR_AUTH_MODE=anonymous cargo test --workspace &&
           ZR_AUTH_MODE=accounts  cargo test --workspace ;;
@@ -95,6 +99,6 @@ case "$1" in
   build-zoomd)   cargo build -p zoomd ;;
   deny)   cargo deny --workspace check 2>&1 ;;
   audit)  cargo audit 2>&1 ;;
-  *) echo "usage: $0 fmt|fmtfix|clippy|camera|screen|audio-device|audio-latency|audio-detector|doc-refs|build-zoomd|test|test-anon|test-accounts|deny|audit" >&2; exit 2 ;;
+  *) echo "usage: $0 fmt|fmtfix|clippy|camera|screen|audio-device|audio-latency|audio-detector|doc-refs|build-zoomd|test|test-anon|test-accounts|kpi|deny|audit" >&2; exit 2 ;;
 esac
 echo "RC=$?"

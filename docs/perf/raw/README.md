@@ -452,6 +452,22 @@ untouched. Measured 25-slot decode benchmark: 58.4 ms → 19.4 ms paginated
 |---|---|
 | `wave2-l13-gallery-pagination-2026-12-11.txt` | **The W2-L13 pagination pass.** Pre-commit MSVC: `fmt --check` rc=0, full-feature clippy rc=0; policy/transition/benchmark tests PASS (bench above); loopback receive test PASS (hidden skips, zero PLI growth while hidden, unhide resumes); desktop gallery/sync/key tests PASS; `screen::tests::` 25/25. Negatives: hidden-branch off -> PLI-storm assert FAIL; transition Arm off -> FAIL; clamp off -> FAIL. Totals by --list: media --lib **405** default / 414 full-feature (+1 receive integration), desktop **369** / 370. Unsafe recount unchanged 462/25. Gate + full suites post-commit on stamped HEAD. Live 25-peer check **UNVERIFIED** — checklist row 36. |
 
+## W2-L14 hard KPI gates (Group C closure): `wave2-l14-kpi-gates-2026-12-11.txt`
+
+Group C budgets become enforceable: `docs/perf/kpi-thresholds.json` is the
+single source of truth (18 rules + 5 operator-only rows never faked),
+Rust probes in `crates/zoom-client-media/tests/kpi_gate.rs` and
+`crates/zoom-desktop/src/kpi_tests.rs` emit `KPI_METRIC` lines, and
+`scripts/kpi_gate.py` (stdlib only, wired as the `kpi` step in gate.sh/
+gate.ps1 after test-accounts) exits non-zero on any missing/invalid/
+breaching KPI. Structural/ratio rules are strict in both profiles;
+wall-time rules are profile-split so debug never false-fails. Zero
+production runtime code changed (29 locked paths untouched).
+
+| File | What it is |
+|---|---|
+| `wave2-l14-kpi-gates-2026-12-11.txt` | **The W2-L14 KPI-gate pass.** Pre-commit: WSL runner PASS (13 rules, 27.0 s, wall -62.8% that run); MSVC debug probes PASS (pagination 64.0% decoded / 67.8% wall, bitrate ratio 2.265, pool 100%/0 allocs, nv12 2.74 ms debug, MF debug avg 14.86 ms buffered 0); 3 negative proofs rc=1 (pagination breach, 1.0 MB binary ceiling, bitrate 47.0 + missing metric) -> restored rc=0. Totals by --list: media --lib **405**/414, desktop **372**/373 (+6 media integration tests, +3 desktop kpi_tests). Post-commit gate (14 steps) + windows-msvc release KPI run on stamped HEAD. Operator-only rows stay UNVERIFIED (checklist row 37). |
+
 ## M3 echo-canceller measurement (2026-11-23): `m3-aec-2026-11-23.txt`
 
 The directive chooses echo cancellation **by measurement** on a synthetic echo path
