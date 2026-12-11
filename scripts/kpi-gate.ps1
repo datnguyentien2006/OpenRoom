@@ -6,7 +6,7 @@
     debug mode; this wrapper is the release windows-msvc tier:
       .\scripts\kpi-gate.ps1                      # release + binaries
       .\scripts\kpi-gate.ps1 -NoBinaries          # probes only
-# >
+#>
 [CmdletBinding()]
 param(
     [ValidateSet('debug', 'release')][string]$Profile = 'release',
