@@ -953,11 +953,27 @@ fn hidden_slots_skip_without_keyframe_requests_until_unhidden() {
         hidden.report.keyframe_requests
     );
 
-    // Phase 3: unhide and send deltas only. The transition arms a resync;
-    // with no IDR arriving to clear it, the sweep must PLI (the always-IDR
-    // send_picture would mask this by clearing the want before the sweep).
+    // Drain whatever phase 2 left in flight (sent while hidden, still
+    // arriving): an overdue IDR processed after the unhide would clear the
+    // armed want before the sweep runs -- recovery, but not the PLI this
+    // phase pins. Half a second of send-free stepping settles the queue.
+    let settle_until = Instant::now() + Duration::from_millis(500);
+    while Instant::now() < settle_until {
+        publishers[0].pump();
+        let _ = pipeline.step(Duration::from_millis(2));
+        std::thread::sleep(Duration::from_millis(2));
+    }
+
+    // Phase 3: unhide. The transition arms a resync due immediately, so
+    // the very next step's sweep must PLI before any new media is sent
+    // (sending first could let an arriving IDR clear the want ahead of the
+    // sweep, which is encoder-dependent and masked the PLI on Linux). Step
+    // once with publishers pumping so nothing is queued ahead of it.
     let requests_at_unhide = pipeline.stats().report.keyframe_requests;
     pipeline.set_priority(0, Priority::Visible);
+    publishers[0].pump();
+    let _ = pipeline.step(Duration::from_millis(2));
+    publishers[0].pump();
     let until = Instant::now() + Duration::from_secs(6);
     while Instant::now() < until && pipeline.stats().report.keyframe_requests == requests_at_unhide
     {
