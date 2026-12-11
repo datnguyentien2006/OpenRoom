@@ -1,0 +1,84 @@
+W2-L13 - Desktop gallery pagination & off-page Priority::Hidden decode demotion
+Date: 2026-12-11. Base: 0d5b147 (FIX-L12). Audit: .opencode/zr-cua-loop/wave2-l13/diag-w2-l13-gallery.md
+
+Motivation (docs/perf/desktop-budgets.md:788): Priority::Hidden existed and
+demoted first, but with every tile visible (up to 25) the fold never fired.
+Goal: paginate the gallery so only on-page tiles decode/upload, audio stays
+live, Stage never demotes, and 1-9 participant rooms render identically to
+0d5b147 (no pagination chrome at <=1 page).
+
+Root causes found in audit:
+- Hidden did not mean skip: policy table pressure0 Hidden=Full, p1=Throttle,
+  only p>=2 Skip (policy.rs:340-362) — wiring UI alone changes nothing idle.
+- Skipped slots PLI-stormed: refused units set resync_wanted (pipeline.rs:
+  970-974), sweep PLIs every 300ms, cleared only by a decoded keyframe —
+  unreachable while skipping (~3.3/s/slot forever).
+- Hidden->Visible had no recovery: set_priority was a bare write
+  (pipeline.rs:613-617); after Skip the chain is broken until next IDR.
+- Presenter re-rank reset all cameras Visible (policy.rs:99), silently
+  un-hiding off-page cameras; Command::Priority seam existed unused.
+
+Fixes:
+- policy.rs: Hidden => Skip at every pressure (table rows 0-1); pinned
+  tests updated + hidden_skips_at_every_pressure_level.
+- pipeline.rs: Hidden refusals count hidden_decode_skipped (new Counter +
+  SlotView field) and do NOT arm resync; frozen sweep skips Hidden slots;
+  set_priority arms resync on Hidden->Visible/Focused and clears it on
+  ->Hidden (pure priority_transition helper, throttled by existing sweep);
+  Pipeline::hidden_slots() for telemetry. Stage slot is Focused via
+  stage_priorities and never Hidden — no screen special-case needed.
+- media.rs: loop-local hidden_cameras overlay in apply_priorities
+  (survives presenter re-ranks), Command::Priority recorded + reapplied,
+  snapshot line gains hidden_slots + hidden_decode_skipped.
+- Desktop UI: Live.gallery_page/size (ZR_GALLERY_PAGE_SIZE parse clamp
+  4..=25 default 9, read once), pure page/window/clamp helpers, tiles()
+  slices the remote segment (self always first), Presenting mode shows
+  Stage + first MAX_THUMBS filmstrip cameras; Prev/Page X-Y/Next bar only
+  when total_pages>1 (byte-identical layout otherwise); PageUp/PageDown
+  keys guarded (meeting, not presenting, no panel/modal); priority sync
+  is shadow-diffed write-only-on-change. FIX-L7 frames() logic untouched.
+- i18n: gallery.prev/next/pageOf EN+VI. probe.rs: 1-line SlotView init.
+
+Measured 25-slot decode benchmark (25 decoders x 60 frames, 64x36):
+- Windows MSVC: all-visible 58.4 ms / 1500 decoded vs paginated
+  (9 visible + 16 hidden) 19.4 ms / 540 decoded = -66.8% wall time.
+- WSL (Linux): all-visible 59.7 ms vs paginated 17.1 ms = -71.4%.
+Hidden-side decoders are never invoked (Skip gate before decode), so the
+saving is the eliminated decode work itself, per-slot rate unchanged.
+
+Tests + negative proofs (pre-commit, MSVC 1.100.0 unless noted):
+- policy hidden_skips_at_every_pressure_level PASS; pipeline
+  priority_transitions_arm_and_clear_resyncs PASS; benchmark PASS (above).
+- receive.rs hidden_slots_skip_without_keyframe_requests_until_unhidden
+  PASS (loopback SFU, camera-only shape: 25 slots, 16 hidden): hidden slot
+  skips counted, keyframe_requests flat while hidden, unhide (delta-only
+  publisher) raises PLI then resumes on IDR. NEGATIVE: hidden branch
+  disabled -> FAIL at the no-PLI-growth assert (storm returns).
+- NEGATIVE: priority_transition Arm removed -> transition test FAIL.
+  NEGATIVE: gallery_clamped_page clamp removed -> clamp test FAIL.
+- Desktop: page-size matrix, pages/windows matrix (0/1/2/9/10/25/100 +
+  shrink clamp), tiles paging (25+self, <=9 identical), sync
+  write-only-on-change (page0->1 sends exactly the changed set, resync
+  sends nothing), presenting strip sync, PageUp/PageDown guards — PASS.
+- screen::tests:: 25/25 still PASS (FIX-L7/tile paths untouched).
+  fmt --check rc=0; full-feature clippy rc=0. Totals by --list: media
+  --lib 405 default / 414 full-feature (+1 receive integration test);
+  desktop 369 default / 370 full-feature. Unsafe recount unchanged
+  462/25 unchanged (no new unsafe). Post-commit gate + suites on stamped HEAD.
+
+Locks: 21 locked paths DIFF_LINES=0 vs 0d5b147 (incl. tile/gpu/screen/
+video/screen_wgc/codec_mf/hw_codec); app.rs FIX-L7 lines untouched;
+fsdiag.patch untouched (10670 B).
+
+Honesty:
+- Verified: policy Skip table, transition PLI arm/clear, hidden skip with
+  zero PLI growth + unhide recovery (loopback), pagination math/clamp,
+  sync-on-change, key guards, decode-time benchmark on both OSes.
+- Unverified-or-mock: no live 25-participant meeting was run (loopback SFU
+  + synthetic publishers stand in); pagination bar visuals are unit-
+  covered only (no simulator uitest added — ids gallery_prev/next exist);
+  Stage-mode strip demotion beyond 12 cameras follows the brief's
+  filmstrip definition, exercised by sync unit test only.
+- Not-done-or-blocked: live operator check (checklist row 36): 25-peer
+  room, page flips paint promptly, snapshot shows hidden_slots>0 with
+  audio uninterrupted. W2-L14 KPI gates remain separate.

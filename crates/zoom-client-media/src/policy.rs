@@ -340,12 +340,11 @@ impl LayerPolicy {
     pub fn action(&self, priority: Priority) -> DecodeAction {
         // Rows are pressure 0..=4; columns are Hidden, Visible, Focused.
         const TABLE: [[DecodeAction; 3]; 5] = [
-            [DecodeAction::Full, DecodeAction::Full, DecodeAction::Full],
-            [
-                DecodeAction::Throttle,
-                DecodeAction::Full,
-                DecodeAction::Full,
-            ],
+            // Hidden is never decoded, at any pressure: a tile nobody can see
+            // is demoted by the layout (gallery pagination), not by load, so
+            // the governor's idle level must not spend a decoder on it.
+            [DecodeAction::Skip, DecodeAction::Full, DecodeAction::Full],
+            [DecodeAction::Skip, DecodeAction::Full, DecodeAction::Full],
             [
                 DecodeAction::Skip,
                 DecodeAction::Throttle,
@@ -552,11 +551,30 @@ mod tests {
     }
 
     #[test]
-    fn an_idle_policy_decodes_everything() {
+    fn an_idle_policy_skips_hidden_and_decodes_everything_else() {
+        // Hidden is skipped even at zero pressure (W2-L13): pagination demotes
+        // off-screen tiles by layout, so no decoder time is spent on them
+        // however idle the governor is. Visible and Focused still decode.
         let p = LayerPolicy::default();
         assert_eq!(p.pressure(), 0);
-        for class in [Priority::Hidden, Priority::Visible, Priority::Focused] {
-            assert_eq!(p.action(class), DecodeAction::Full);
+        assert_eq!(p.action(Priority::Hidden), DecodeAction::Skip);
+        assert_eq!(p.action(Priority::Visible), DecodeAction::Full);
+        assert_eq!(p.action(Priority::Focused), DecodeAction::Full);
+    }
+
+    #[test]
+    fn hidden_skips_at_every_pressure_level() {
+        // The W2-L13 contract, driven to each level with the same pin the
+        // measurement harness uses: Hidden is Skip at 0, 1, 2, 3 and 4.
+        for level in 0..=MAX_PRESSURE {
+            let mut p = LayerPolicy::new(1.0);
+            p.pin(level);
+            assert_eq!(p.pressure(), level);
+            assert_eq!(
+                p.action(Priority::Hidden),
+                DecodeAction::Skip,
+                "Hidden decoded at pressure {level}"
+            );
         }
     }
 
@@ -622,7 +640,7 @@ mod tests {
         // Sustained over budget: one step per HOLD once it is over.
         assert!(tick(&mut p, 2.0, 1_500));
         assert_eq!(p.pressure(), 1);
-        assert_eq!(p.action(Priority::Hidden), DecodeAction::Throttle);
+        assert_eq!(p.action(Priority::Hidden), DecodeAction::Skip);
         assert_eq!(p.action(Priority::Focused), DecodeAction::Full);
     }
 
@@ -644,11 +662,7 @@ mod tests {
         let (h, v, f) = order[0];
         assert_eq!(
             (h, v, f),
-            (
-                DecodeAction::Throttle,
-                DecodeAction::Full,
-                DecodeAction::Full
-            )
+            (DecodeAction::Skip, DecodeAction::Full, DecodeAction::Full)
         );
         let (h, v, f) = order[1];
         assert_eq!(

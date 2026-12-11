@@ -2205,17 +2205,17 @@ fn build_publisher(
 
 /// What the UI asks the media thread to do.
 ///
-/// `Priority` and `Gain` are not constructed yet: the screen controls that would
-/// send them — a focused tile for the speaker, a per-participant volume — arrive
-/// with the speaker view and the device half (M3). They are handled in the loop
-/// below and the governor and mixer already act on them, so the seam exists and
-/// is exercised by the media crate's own tests.
+/// `Gain` is not constructed yet: the per-participant volume control arrives
+/// with the device half (M3); it is handled in the loop below, so the seam
+/// exists. `Priority` is constructed by the gallery pager: a camera the
+/// current page does not show is sent Hidden, and the loop remembers it (see
+/// the `Command::Priority` arm) so a presenter re-rank cannot resurrect it.
 #[derive(Clone, Debug)]
 pub enum Command {
     /// Leave now rather than at the next pump.
     Stop,
-    /// This tile's stream is (or is no longer) the one the user is looking at.
-    #[allow(dead_code)]
+    /// This camera slot is (or is no longer) on the gallery page the user is
+    /// looking at; the loop applies it over the Stage ranking for cameras.
     Priority { slot: usize, priority: Priority },
     /// This participant's level, `0.0` for mute.
     #[allow(dead_code)]
@@ -2627,9 +2627,23 @@ impl Signaller for Http {
 /// `Hidden` except the presenter's, which is `Focused`. Called once at start and
 /// whenever the presenter changes, so a decode squeeze demotes the cameras and
 /// untouched screens before the Stage.
-fn apply_priorities(pipeline: &mut Pipeline, cameras: usize, stage: Option<usize>) {
+fn apply_priorities(
+    pipeline: &mut Pipeline,
+    cameras: usize,
+    stage: Option<usize>,
+    hidden: &[bool],
+) {
     let slots = pipeline.slots().len();
-    let prios = stage_priorities(cameras, slots.saturating_sub(cameras), stage);
+    let mut prios = stage_priorities(cameras, slots.saturating_sub(cameras), stage);
+    // The gallery page's demotion, overlaid last: a camera the page does not
+    // show is Hidden whatever the Stage ranking said, so a presenter change
+    // re-ranking the slots cannot bring an off-page camera back. The Stage is
+    // a screen slot, past the cameras, so its Focused is untouched.
+    for (slot, priority) in prios.iter_mut().enumerate() {
+        if slot < cameras && hidden.get(slot).copied().unwrap_or(false) {
+            *priority = Priority::Hidden;
+        }
+    }
     for (slot, priority) in prios.into_iter().enumerate() {
         pipeline.set_priority(slot, priority);
     }
@@ -2723,7 +2737,9 @@ fn install_receive(
     // `Hidden` until the seat names a presenter, which promotes that screen to
     // the Stage (`Focused`). Set before the first frame so a screen never decodes
     // at full cost on speculation.
-    apply_priorities(&mut pipeline, publishers.len(), None);
+    // No camera is page-hidden at install: the UI syncs its first page when
+    // the Layout event below lands.
+    apply_priorities(&mut pipeline, publishers.len(), None, &[]);
     // Tell the UI the slot layout once, so it can separate the camera grid from
     // the Stage and map a presenter id to its screen slot.
     let _ = events.unbounded_send(Event::Layout(Layout {
@@ -3092,6 +3108,11 @@ fn run_inner(
     let mut last_share = ShareState::default();
     let mut share_seen = false;
     let mut last_stage_slot: Option<usize> = None;
+    // The gallery page's hidden cameras, by camera slot: what the UI last
+    // asked for via Command::Priority, kept in the loop so a presenter
+    // re-rank overlays it instead of resurrecting off-page cameras. Rebuilt
+    // wherever the publisher list is rebuilt.
+    let mut hidden_cameras: Vec<bool> = vec![false; publishers.len()];
     let mut last_share_poll = Instant::now();
     // The current presenter episode's no-picture recovery state: when the
     // promoted slot was first seen empty, when its keyframe was last asked
@@ -3122,7 +3143,22 @@ fn run_inner(
             Ok(Command::Stop) | Err(mpsc::TryRecvError::Disconnected) => break,
             Ok(Command::Priority { slot, priority }) => {
                 if let Some(pipeline) = pipeline.as_mut() {
-                    pipeline.set_priority(slot, priority);
+                    // A camera priority is the gallery page speaking:
+                    // record the demotion, then re-apply the whole ranking
+                    // with it overlaid, so the hidden set survives the next
+                    // presenter re-rank. A slot past the cameras keeps the
+                    // bare write it always had.
+                    if slot < hidden_cameras.len() {
+                        hidden_cameras[slot] = priority == Priority::Hidden;
+                        apply_priorities(
+                            pipeline,
+                            publishers.len(),
+                            last_stage_slot,
+                            &hidden_cameras,
+                        );
+                    } else {
+                        pipeline.set_priority(slot, priority);
+                    }
                 }
             }
             Ok(Command::Gain { slot, gain }) => {
@@ -3599,7 +3635,7 @@ fn run_inner(
                     last_presenter_keyframe_ask = None;
                     presenter_no_picture_warned = false;
                     if let Some(pipeline) = pipeline.as_mut() {
-                        apply_priorities(pipeline, publishers.len(), stage_slot);
+                        apply_priorities(pipeline, publishers.len(), stage_slot, &hidden_cameras);
                         // A screen route the SFU is holding behind its
                         // first-keyframe gate sends no frames and no sequence
                         // hole, so the decode path never notices and never asks.
@@ -3710,6 +3746,7 @@ fn run_inner(
                                     "a participant joined; the receive pipeline is up"
                                 );
                                 publishers = pubs;
+                                hidden_cameras = vec![false; publishers.len()];
                                 pipeline = Some(receive);
                                 // The Stage ranking and the share state are both
                                 // re-derived on the next share poll against the
@@ -3808,7 +3845,17 @@ fn run_inner(
                     .join(","),
                 Err(_) => "absent".to_string(),
             };
-            tracing::debug!(report = %stats.report, pressure = stats.pressure, dims = %dims, "media snapshot");
+            let hidden_slots = stats
+                .slots
+                .iter()
+                .filter(|slot| slot.priority == Priority::Hidden)
+                .count();
+            let hidden_decode_skipped: u64 = stats
+                .slots
+                .iter()
+                .map(|slot| slot.hidden_decode_skipped)
+                .sum();
+            tracing::debug!(report = %stats.report, pressure = stats.pressure, dims = %dims, hidden_slots = hidden_slots, hidden_decode_skipped = hidden_decode_skipped, "media snapshot");
             if events
                 .unbounded_send(Event::Snapshot(Box::new(stats)))
                 .is_err()

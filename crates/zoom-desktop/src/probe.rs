@@ -1240,6 +1240,7 @@ mod tests {
                 skipped: 3,
                 skipped_gops: 1,
                 frozen_frames: 2,
+                hidden_decode_skipped: 0,
                 audio: None,
             }],
         };

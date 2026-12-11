@@ -1588,3 +1588,38 @@ tracking with `backend=mf-hw` recreates. MF decode producing pictures on this
 host remains unproven; the watchdog bounds and logs the fallback instead of
 hanging silently. The pre-fix live log was not in the workspace, so the
 H>0/H==0 discriminator could not be applied; both branches are covered.
+
+## W2-L13 - Desktop gallery pagination & off-page Priority::Hidden demotion (2026-12-11)
+
+**Gap.** `Priority::Hidden` existed and demoted first, but the policy table
+only skipped it at pressure >= 2 (pressure 0 = Full) and every tile stayed
+visible, so large rooms decoded all 25 tiles; skipped slots also PLI-stormed
+at ~3.3/s and unhiding had no explicit recovery. Audit:
+`.opencode/zr-cua-loop/wave2-l13/diag-w2-l13-gallery.md`.
+
+**Fix.** Pagination controller in the desktop shell: page size from
+`ZR_GALLERY_PAGE_SIZE` (clamp 4..=25, default 9), `PageUp`/`PageDown` keys,
+Prev/`Page X / Y`/Next bar rendered only when `total_pages > 1` (rooms of
+<=9 tiles are byte-identical to `0d5b147`), auto-clamp on shrink, self always
+first. The visible set syncs UI -> media -> pipeline write-only-on-change
+(`Command::Priority`, recorded loop-side so presenter re-ranks keep it).
+In the pipeline, `Hidden` now skips decode at every pressure level, counts
+`hidden_decode_skipped`, never PLIs while hidden, is exempt from frozen
+accounting, and arms a throttled PLI on `Hidden -> Visible`. The Stage slot
+arrives `Focused` and is never hidden; audio decoding is untouched.
+
+**Measured.** Deterministic 25-slot x 60-frame decode benchmark: Windows
+MSVC all-visible 58.4 ms/1500 decoded vs paginated (9+16) 19.4 ms/540
+(-66.8%); WSL 59.7 ms -> 17.1 ms (-71.4%). Loopback receive test (25
+publishers): hidden slot produces no frames and zero keyframe-request
+growth while hidden, unhide resumes via PLI+IDR. Negatives: hidden branch
+off -> PLI-storm assert FAIL; transition Arm off -> FAIL; page clamp off ->
+FAIL. `fmt --check` rc=0, full-feature clippy rc=0, `screen::tests::` 25/25.
+Totals by --list: media 405 default / 414 full-feature (+1 receive
+integration), desktop 369 / 370. Unsafe recount unchanged 462/25. Receipt:
+[`perf/raw/wave2-l13-gallery-pagination-2026-12-11.txt`](perf/raw/wave2-l13-gallery-pagination-2026-12-11.txt).
+Gate + full suites post-commit on the stamped HEAD.
+
+**UNVERIFIED.** Live 25-peer operator check (checklist row 36): page flips
+paint promptly, snapshot shows `hidden_slots > 0` with audio uninterrupted,
+Stage share never demoted. No live meeting was run for this receipt.

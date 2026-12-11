@@ -225,6 +225,43 @@ fn due_resyncs(wanted: &[bool], due: &mut [Option<Instant>], now: Instant) -> Ve
     out
 }
 
+/// What a priority change means for the slot's pending keyframe resync.
+///
+/// A slot that was Hidden was not decoded, so its decoder chain is broken by
+/// construction: unhiding it must arm a resync (the sweep PLIs, respecting the
+/// usual RESYNC_INTERVAL cooldown, and the slot resumes on the answering
+/// keyframe). The reverse -- demoting to Hidden -- clears any pending resync:
+/// asking a publisher for keyframes for a tile nobody is looking at is the
+/// PLI storm this demotion exists to stop. Visible <-> Focused changes
+/// nothing about the chain, so it leaves the resync state alone. Pure, like
+/// due_resyncs, so the transition table is pinned without a live session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PriorityResync {
+    /// Unhide: ask for a keyframe now (due immediately, then throttled).
+    Arm,
+    /// Demote to Hidden: forget any pending keyframe request.
+    Clears,
+    /// No resync change (same class, or Visible <-> Focused).
+    Unchanged,
+}
+
+fn priority_transition(old: Priority, new: Priority) -> PriorityResync {
+    match (old, new) {
+        (Priority::Hidden, Priority::Hidden) => PriorityResync::Unchanged,
+        (Priority::Hidden, _) => PriorityResync::Arm,
+        (_, Priority::Hidden) => PriorityResync::Clears,
+        _ => PriorityResync::Unchanged,
+    }
+}
+
+/// Whether a backlog-overflow flush arms a keyframe resync for a slot. A
+/// Hidden slot's chain break is by design (it is not being decoded), so its
+/// flush must not PLI its publisher: the unhide transition in set_priority
+/// is the one place that re-arms. Pure, pinned by unit test.
+fn backlog_flush_arms_resync(priority: Priority) -> bool {
+    priority != Priority::Hidden
+}
+
 /// A packet waiting for an earlier one. Encoded, with its own arrival instant so
 /// the jitter and drift estimates still measure the wire rather than the hold.
 struct Pending {
@@ -340,6 +377,11 @@ struct Counter {
     /// Steps where video was offered, none of it produced a picture, and there
     /// was a picture to keep: the tile was frozen for that step's worth of time.
     frozen_frames: u64,
+    /// Units the policy refused because the slot is Hidden. Counted beside
+    /// skipped (which it is a subset of) so the demotion's effect is visible
+    /// apart from load-driven skips -- and so a hidden slot that starts
+    /// decoding again is obvious in the snapshot.
+    hidden_decode_skipped: u64,
 }
 
 /// What one pump produced. `frames` are the pictures decoded this step; the UI
@@ -405,6 +447,9 @@ pub struct SlotView {
     /// of a decoder that stopped. One per step, not per frame, so it does not
     /// depend on the publisher's frame rate.
     pub frozen_frames: u64,
+    /// Of skipped, the units refused because this slot is Hidden: the
+    /// pagination demotion's count, kept apart from load-driven skips.
+    pub hidden_decode_skipped: u64,
     /// The participant's audio path, `None` until its first packet arrives.
     pub audio: Option<AudioView>,
 }
@@ -610,10 +655,39 @@ impl Pipeline {
         Ok(())
     }
     /// How this stream ranks, for the governor's table.
+    ///
+    /// The transition also maintains the slot's keyframe resync (see
+    /// priority_transition): unhiding arms it so the slot resumes on a
+    /// fresh keyframe instead of waiting for the publisher's next IDR, and
+    /// demoting to Hidden clears it so a paginated-away tile never PLIs.
     pub fn set_priority(&mut self, slot: usize, priority: Priority) {
-        if let Some(p) = self.priorities.get_mut(slot) {
-            *p = priority;
+        let Some(p) = self.priorities.get_mut(slot) else {
+            return;
+        };
+        let transition = priority_transition(*p, priority);
+        *p = priority;
+        match transition {
+            PriorityResync::Arm => {
+                self.resync_wanted[slot] = true;
+                self.resync_due[slot] = None;
+            }
+            PriorityResync::Clears => {
+                self.resync_wanted[slot] = false;
+                self.resync_due[slot] = None;
+            }
+            PriorityResync::Unchanged => {}
         }
+    }
+
+    /// How many slots are currently Hidden -- paginated away, or screens
+    /// nobody is watching. The stats snapshot carries the class per slot in
+    /// SlotView::priority; this is the total, for callers that only want
+    /// the demotion's size.
+    pub fn hidden_slots(&self) -> usize {
+        self.priorities
+            .iter()
+            .filter(|p| **p == Priority::Hidden)
+            .count()
     }
 
     /// Ask the publisher of `slot` for a keyframe now.
@@ -702,8 +776,15 @@ impl Pipeline {
         // none of it, and already had a picture to keep was frozen for this
         // step. Counting steps rather than frames keeps it independent of the
         // publisher's frame rate.
-        for c in &mut self.counters {
-            if c.offered_tick > 0 && c.decoded_tick == 0 && c.pictures > 0 {
+        for (i, c) in self.counters.iter_mut().enumerate() {
+            // A Hidden slot holds its last picture by design, not by fault:
+            // counting it frozen would report the pagination demotion as a
+            // decode failure. Its ticks still reset.
+            if self.priorities[i] != Priority::Hidden
+                && c.offered_tick > 0
+                && c.decoded_tick == 0
+                && c.pictures > 0
+            {
                 c.frozen_frames += 1;
             }
             c.offered_tick = 0;
@@ -846,6 +927,7 @@ impl Pipeline {
                     skipped: self.counters[i].skipped,
                     skipped_gops: self.counters[i].skipped_gops,
                     frozen_frames: self.counters[i].frozen_frames,
+                    hidden_decode_skipped: self.counters[i].hidden_decode_skipped,
                     audio,
                 }
             })
@@ -942,6 +1024,7 @@ impl Pipeline {
             if m.keyframe {
                 self.counters[slot].skipped_gops += 1;
             }
+            let flushed = 1 + self.video_backlog[slot].len();
             for queued in self.video_backlog[slot].drain(..) {
                 self.counters[slot].skipped += 1;
                 if queued.keyframe {
@@ -949,7 +1032,15 @@ impl Pipeline {
                 }
             }
             self.states[slot].break_chain();
-            self.resync_wanted[slot] = true;
+            if backlog_flush_arms_resync(self.priorities[slot]) {
+                self.resync_wanted[slot] = true;
+            } else {
+                // A Hidden slot flushed by overflow: its units were skipped
+                // by the same demotion that skips its decode, so count them
+                // there and arm nothing (see backlog_flush_arms_resync).
+                self.counters[slot].hidden_decode_skipped +=
+                    u64::try_from(flushed).unwrap_or(u64::MAX);
+            }
             return true;
         }
         // The decision carries per-stream GOP/chain state: `Throttle` drops
@@ -967,9 +1058,23 @@ impl Pipeline {
                 // rather than a smaller one.
                 self.counters[slot].skipped_gops += 1;
             }
-            // A policy-refused unit leaves the slot with no picture (Skip pins
-            // it there); keep PLI-ing via the existing resync sweep.
-            self.resync_wanted[slot] = true;
+            if priority == Priority::Hidden {
+                // A hidden slot is skipped by design (pagination), not by a
+                // broken chain: arming a resync here would PLI the publisher
+                // forever for a tile nobody can see (~3.3/s per slot at the
+                // 300 ms sweep). The unhide transition in set_priority arms
+                // the resync when the tile comes back. No screen-slot special
+                // case is needed: the Stage arrives Focused via
+                // stage_priorities and is never Hidden, so a Hidden screen
+                // is by construction not the Stage.
+                self.counters[slot].hidden_decode_skipped += 1;
+            } else {
+                // A policy-refused unit leaves the slot with no picture (Skip
+                // pins it there); keep PLI-ing via the existing resync sweep.
+                // Throttle refusals and pressure-driven Skip for Visible or
+                // Focused keep this behaviour exactly.
+                self.resync_wanted[slot] = true;
+            }
             return true;
         }
         let before = frames.len();
@@ -1431,6 +1536,182 @@ mod tests {
         assert_eq!(p.action(Priority::Focused), DecodeAction::Skip);
         // ...which is the whole squeeze the policy can apply.
         assert_eq!(p.action(Priority::Hidden), DecodeAction::Skip);
+    }
+
+    #[test]
+    fn priority_transitions_arm_and_clear_resyncs() {
+        // Unhiding arms: the skip broke the chain, so the slot resumes on a
+        // fresh keyframe rather than on an orphaned P-frame.
+        assert_eq!(
+            priority_transition(Priority::Hidden, Priority::Visible),
+            PriorityResync::Arm
+        );
+        assert_eq!(
+            priority_transition(Priority::Hidden, Priority::Focused),
+            PriorityResync::Arm
+        );
+        // Demoting clears: a hidden tile must never PLI (W2-L13 diag verdict 2).
+        assert_eq!(
+            priority_transition(Priority::Visible, Priority::Hidden),
+            PriorityResync::Clears
+        );
+        assert_eq!(
+            priority_transition(Priority::Focused, Priority::Hidden),
+            PriorityResync::Clears
+        );
+        // Visible <-> Focused never touches the chain.
+        assert_eq!(
+            priority_transition(Priority::Visible, Priority::Focused),
+            PriorityResync::Unchanged
+        );
+        assert_eq!(
+            priority_transition(Priority::Focused, Priority::Visible),
+            PriorityResync::Unchanged
+        );
+        // Same to same: nothing, Hidden included.
+        for p in [Priority::Hidden, Priority::Visible, Priority::Focused] {
+            assert_eq!(priority_transition(p, p), PriorityResync::Unchanged);
+        }
+    }
+
+    /// W2-L13 benchmark, deterministic in counts and loose in time: the
+    /// paginated shape (9 visible + 16 hidden of 25 slots) must do strictly
+    /// less decode work than all-visible, because a Hidden slot's units are
+    /// gated by the policy action *before* the decoder call -- exactly the
+    /// pipeline's refused branch. One IDR+P chain is encoded once (64x36) and
+    /// fed to 25 fresh decoders, one per slot, mirroring how the pipeline
+    /// holds one decoder per slot. Decoder creation and encoding happen
+    /// outside the timed region; the only timing assert is (b) under 70% of
+    /// (a), and both millisecond readings are printed for capture.
+    #[test]
+    fn backlog_flush_never_arms_a_resync_for_hidden_slots() {
+        // The overflow-flush arm, pinned: Hidden slots never PLI from a
+        // flush (their unhide transition arms instead); Visible and
+        // Focused keep the recovery a trimmed backlog has always needed.
+        assert!(!backlog_flush_arms_resync(Priority::Hidden));
+        assert!(backlog_flush_arms_resync(Priority::Visible));
+        assert!(backlog_flush_arms_resync(Priority::Focused));
+    }
+
+    #[test]
+    fn hidden_slots_never_reach_the_decoder_benchmark() {
+        use crate::decode::OpenH264;
+        use openh264::OpenH264API;
+        use openh264::encoder::{Encoder, EncoderConfig, IntraFramePeriod, RateControlMode};
+
+        const W: u32 = 64;
+        const H: u32 = 36;
+        const FRAMES: usize = 60;
+        const SLOTS: usize = 25;
+        const VISIBLE: usize = 9;
+
+        fn carries_idr(au: &[u8]) -> bool {
+            // An Annex-B start code (3 or 4 bytes) before a NAL type 5 header.
+            for i in 0..au.len().saturating_sub(3) {
+                if au[i] == 0 && au[i + 1] == 0 && au[i + 2] == 1 && (au[i + 3] & 0x1f) == 5 {
+                    return true;
+                }
+                if i + 4 < au.len()
+                    && au[i] == 0
+                    && au[i + 1] == 0
+                    && au[i + 2] == 0
+                    && au[i + 3] == 1
+                    && (au[i + 4] & 0x1f) == 5
+                {
+                    return true;
+                }
+            }
+            false
+        }
+
+        let config = EncoderConfig::new()
+            .skip_frames(false)
+            .scene_change_detect(false)
+            .rate_control_mode(RateControlMode::Off)
+            .intra_frame_period(IntraFramePeriod::from_num_frames(FRAMES as u32));
+        let mut enc =
+            Encoder::with_api_config(OpenH264API::from_source(), config).expect("encoder");
+        let mut clip: Vec<(Vec<u8>, bool)> = Vec::with_capacity(FRAMES);
+        for t in 0..FRAMES {
+            let mut f = YuvFrame::black(W, H);
+            let w = W as usize;
+            for row in 0..H as usize {
+                for col in 0..w {
+                    f.y[row * w + col] = ((col + t * 3 + row) % 200 + 16) as u8;
+                }
+            }
+            let au = enc.encode(&f).expect("encode").to_vec();
+            let key = carries_idr(&au);
+            clip.push((au, key));
+        }
+        assert!(clip[0].1, "the first access unit must be an IDR");
+        assert_eq!(clip.len(), FRAMES);
+
+        // Gate each unit through the policy action first, as video_unit does:
+        // a refused unit never reaches the decoder.
+        let run = |priorities: &[Priority]| -> (Duration, Vec<u64>) {
+            let policy = LayerPolicy::default();
+            let mut decoders: Vec<OpenH264> = priorities
+                .iter()
+                .map(|_| OpenH264::new().expect("decoder"))
+                .collect();
+            let mut states = vec![DecodeState::default(); priorities.len()];
+            let mut counts = vec![0u64; priorities.len()];
+            let started = Instant::now();
+            for (au, key) in &clip {
+                for s in 0..priorities.len() {
+                    let action = policy.action(priorities[s]);
+                    if !action.decode(*key, &mut states[s]) {
+                        continue;
+                    }
+                    match decoders[s].decode(au) {
+                        Ok(Some(_)) => counts[s] += 1,
+                        Ok(None) => {}
+                        Err(_) => panic!("decoder {s} refused a kept unit"),
+                    }
+                }
+            }
+            (started.elapsed(), counts)
+        };
+
+        let all_visible = vec![Priority::Visible; SLOTS];
+        let (a_ms, counts_a) = run(&all_visible);
+        let mut paginated = vec![Priority::Hidden; SLOTS];
+        for p in &mut paginated[..VISIBLE] {
+            *p = Priority::Visible;
+        }
+        let (b_ms, counts_b) = run(&paginated);
+
+        eprintln!(
+            "W2-L13-BENCH all-visible slots={SLOTS} frames_per_slot={FRAMES} decoded={} elapsed_ms={:.1}",
+            counts_a.iter().sum::<u64>(),
+            a_ms.as_secs_f64() * 1000.0
+        );
+        eprintln!(
+            "W2-L13-BENCH paginated visible={VISIBLE} hidden={} decoded={} elapsed_ms={:.1}",
+            SLOTS - VISIBLE,
+            counts_b.iter().sum::<u64>(),
+            b_ms.as_secs_f64() * 1000.0
+        );
+
+        assert!(
+            counts_a.iter().all(|c| *c == FRAMES as u64),
+            "all-visible decoded {counts_a:?} per slot, want {FRAMES} each"
+        );
+        assert!(
+            counts_b[..VISIBLE].iter().all(|c| *c == FRAMES as u64),
+            "visible slots decoded {:?}, want {FRAMES} each",
+            &counts_b[..VISIBLE]
+        );
+        assert!(
+            counts_b[VISIBLE..].iter().all(|c| *c == 0),
+            "a hidden slot reached its decoder: {:?}",
+            &counts_b[VISIBLE..]
+        );
+        assert!(
+            b_ms < a_ms.mul_f64(0.7),
+            "paginated decode ({b_ms:?}) is not under 70% of all-visible ({a_ms:?})"
+        );
     }
 
     #[test]

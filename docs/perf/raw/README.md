@@ -433,6 +433,25 @@ encoder and all 19 locked paths are untouched.
 |---|---|
 | `fix-l12-2026-12-11.txt` | **The FIX-L12 regression pass.** Native Windows MSVC 1.100.0 pre-commit: `fmt --check` rc=0, full-feature clippy rc=0, T1 watchdog test PASS (negative: 5 s wait -> "decode blocked for 5.0116551s" FAIL), T3 minimize-gap regression PASS (negative: clear-off -> runs stuck at shrink size FAIL), `hw_codec::`+`pipeline::` subsets rc=0, `screen::tests::` 25/25. Test totals by --list: media --lib **401**, desktop **360** (full-feature 410/361). Gate + full suites run post-commit on the stamped HEAD (`gate-latest.txt`). Live T1/T3 re-test is **UNVERIFIED** — checklist rows 34-35 on the rebuilt binary. |
 
+## W2-L13 gallery pagination + Priority::Hidden decode demotion: `wave2-l13-gallery-pagination-2026-12-11.txt`
+
+Large rooms decoded every tile because `Priority::Hidden` only skipped
+under governor pressure (pressure 0 = Full) and the UI never hid anyone:
+every tile stayed visible. W2-L13 paginates the desktop gallery (default
+9/page, `ZR_GALLERY_PAGE_SIZE` clamped 4..=25, Prev/Next + Page X/Y only
+when >1 page, PageUp/PageDown, auto-clamp on shrink), syncs the visible set
+to the pipeline write-only-on-change, makes `Hidden` skip decode at every
+pressure without PLI-storming (counted as `hidden_decode_skipped`, exempt
+from frozen accounting), and arms a throttled PLI on `Hidden -> Visible`.
+Audio is never demoted; the Stage slot stays `Focused`. Rooms of <=9 tiles
+render byte-identically (no pager chrome) and FIX-L7 frame demand is
+untouched. Measured 25-slot decode benchmark: 58.4 ms → 19.4 ms paginated
+(MSVC, -66.8%), 59.7 → 17.1 ms on WSL (-71.4%).
+
+| File | What it is |
+|---|---|
+| `wave2-l13-gallery-pagination-2026-12-11.txt` | **The W2-L13 pagination pass.** Pre-commit MSVC: `fmt --check` rc=0, full-feature clippy rc=0; policy/transition/benchmark tests PASS (bench above); loopback receive test PASS (hidden skips, zero PLI growth while hidden, unhide resumes); desktop gallery/sync/key tests PASS; `screen::tests::` 25/25. Negatives: hidden-branch off -> PLI-storm assert FAIL; transition Arm off -> FAIL; clamp off -> FAIL. Totals by --list: media --lib **405** default / 414 full-feature (+1 receive integration), desktop **369** / 370. Unsafe recount unchanged 462/25. Gate + full suites post-commit on stamped HEAD. Live 25-peer check **UNVERIFIED** — checklist row 36. |
+
 ## M3 echo-canceller measurement (2026-11-23): `m3-aec-2026-11-23.txt`
 
 The directive chooses echo cancellation **by measurement** on a synthetic echo path

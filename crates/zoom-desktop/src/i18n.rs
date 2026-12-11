@@ -309,6 +309,12 @@ keys! {
     // The header's opt-in for the measurement lines. Off by default: the raw
     // counters were eating the Stage's height on every launch.
     StatsToggle => "stage.stats",
+    // The gallery pager under a room too large for one page of camera cards:
+    // the two ways off the current page, and the page counter between them.
+    // `{page}` and `{total}` are filled by `i18n::fill`.
+    GalleryPrev => "gallery.prev",
+    GalleryNext => "gallery.next",
+    GalleryPageOf => "gallery.pageOf",
 
     CommonBack => "common.back",
     CommonClose => "common.close",
@@ -593,6 +599,9 @@ const EN: &[(&str, &str)] = &[
     ("stage.fullscreen", "Fullscreen"),
     ("stage.windowed", "Exit fullscreen"),
     ("stage.stats", "Stats"),
+    ("gallery.prev", "Previous"),
+    ("gallery.next", "Next"),
+    ("gallery.pageOf", "Page {page} / {total}"),
     ("common.back", "Back"),
     ("common.close", "Close"),
     ("common.on", "On"),
@@ -873,6 +882,9 @@ const VI: &[(&str, &str)] = &[
     ("stage.fullscreen", "Toàn màn hình"),
     ("stage.windowed", "Thoát toàn màn hình"),
     ("stage.stats", "Thông số"),
+    ("gallery.prev", "Trang trước"),
+    ("gallery.next", "Trang sau"),
+    ("gallery.pageOf", "Trang {page} / {total}"),
     ("common.back", "Quay lại"),
     ("common.close", "Đóng"),
     ("common.on", "Bật"),
