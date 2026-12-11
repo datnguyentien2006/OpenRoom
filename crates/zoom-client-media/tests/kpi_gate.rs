@@ -22,7 +22,7 @@
 //! fixed-seed deterministic function of the frame index.
 
 use std::io::Write as _;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use zoom_client_media::decode::{OpenH264, VideoDecoder};
 use zoom_client_media::encode::{EncodeError, OpenH264Encoder, SCREEN_720P_BPS, VideoEncoder};
@@ -513,6 +513,8 @@ fn kpi_windows_mf_hw_720p_encode() {
         )
     ))]
     {
+        use std::time::Duration;
+
         use zoom_client_media::codec_mf::MfH264Encoder;
 
         const WIDTH: u32 = 1280;
