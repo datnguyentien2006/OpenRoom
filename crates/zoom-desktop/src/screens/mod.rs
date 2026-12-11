@@ -12,6 +12,7 @@
 
 pub mod meeting;
 pub mod prejoin;
+pub mod settings;
 pub mod share;
 pub mod welcome;
 

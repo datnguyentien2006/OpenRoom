@@ -66,6 +66,7 @@ use zoom_proto::ws::{ChatLine, RosterEntry};
 
 use crate::camera::{Camera, SHUTDOWN_BOUND};
 use crate::screen::{Floor, OpenSource, PreviewSlot, ScreenOffer, ScreenRuntime, ShareNotice};
+use crate::settings::{HwEncodeChoice, HwPolicyAtomic};
 use crate::video::{
     CameraPreviewSlot, VIDEO_FPS, VIDEO_QUEUE_CAP, VideoSend, VideoSetup, retire_camera_preview,
 };
@@ -377,12 +378,14 @@ fn build_switched_capture(sel: &DeviceSelection, on_loss: bool) -> Switched<Box<
 /// `current` is the selection in force before the attempt: a swap the path
 /// rejects leaves that device open, so the notice reports it rather than the
 /// pick that failed (which would leave the modal ticking a device not open).
+#[allow(clippy::too_many_arguments)] // one arg per piece of the swap under test
 fn switch_mic(
     path: &mut SendPath,
     sel: &DeviceSelection,
     current: &DeviceSelection,
     output_delay: &AtomicU64,
     mic_level: &MicLevel,
+    aec_enabled: &Arc<AtomicBool>,
     events: &UnboundedSender<Event>,
     on_loss: bool,
 ) -> Option<DeviceSelection> {
@@ -391,7 +394,19 @@ fn switch_mic(
         Box::new(LevelTap::new(switched.device, Arc::clone(mic_level)));
     let device_delay =
         frames_for_us(capture.capture_delay_us_avg() + output_delay.load(Ordering::Relaxed));
-    match path.swap_capture(capture, canceller(device_delay), device_delay) {
+    // The fresh canceller carries the same settings toggle as the publisher
+    // build's, around the same environment-selected choice: a switch must not
+    // silently re-enable cancellation the user turned off (or drop the
+    // canceller they turned on). The suppressor inside the path is untouched
+    // by the swap and keeps its own wrapper and flag across it.
+    let choice = aec_choice(std::env::var("ZR_AEC").ok().as_deref());
+    let canceller = Box::new(ToggleCanceller::new(
+        canceller(device_delay),
+        choice,
+        Arc::clone(aec_enabled),
+        device_delay,
+    ));
+    match path.swap_capture(capture, canceller, device_delay) {
         Ok(()) => {
             // Report the selection actually in force, not the one asked for: a
             // pick that failed to open lands on the system default (or on
@@ -911,7 +926,16 @@ fn canceller(device_delay_frames: usize) -> Box<dyn EchoCanceller> {
 /// `aec3` names select real cancellers, aligned to the device delay they were
 /// handed.
 fn canceller_for(opt_in: Option<&str>, device_delay_frames: usize) -> Box<dyn EchoCanceller> {
-    match aec_choice(opt_in) {
+    canceller_for_choice(aec_choice(opt_in), device_delay_frames)
+}
+
+/// Build a fresh canceller for an already-resolved AecChoice. The pure
+/// half canceller_for and the settings toggle's rebuild both construct
+/// through here, so the two paths cannot disagree about what a choice
+/// means: Nlms aligned to the device delay, Aec3 (the shipped default), or
+/// the un-cancelled NoCanceller for the explicit opt-out.
+fn canceller_for_choice(choice: AecChoice, device_delay_frames: usize) -> Box<dyn EchoCanceller> {
+    match choice {
         AecChoice::Nlms => Box::new(Nlms::new(device_delay_frames, 32)),
         AecChoice::Aec3 => Box::new(Aec3Canceller::new(device_delay_frames)),
         AecChoice::HeadsetOnly => Box::new(NoCanceller),
@@ -943,6 +967,193 @@ fn suppressor_for(sel: Option<&str>) -> Box<dyn Suppressor> {
             Box::new(RnnoiseSuppressor::new())
         }
         Some(_) | None => Box::new(RnnoiseSuppressor::new()),
+    }
+}
+
+/// Whether echo cancellation is on for this meeting: the environment wins
+/// when it is present and non-empty (`ZR_AEC=off`/`headset-only` is off,
+/// everything else — `nlms`, `aec3`, and any typo, exactly as
+/// [`aec_choice`] reads it — is on), and the persisted settings choice is
+/// the answer otherwise. Pure over the two inputs so the precedence is
+/// pinned by a test rather than by the process environment.
+///
+/// Negative control for the primary: deleting the env arm (always returning
+/// `file`) makes a `ZR_AEC=off` launch cancel again, which the resolver
+/// tests below then fail on.
+pub fn resolve_aec_enabled(env: Option<&str>, file: bool) -> bool {
+    match env {
+        Some(value) if !value.trim().is_empty() => aec_choice(env).cancels_echo(),
+        _ => file,
+    }
+}
+
+/// Whether noise suppression is on for this meeting, with the same
+/// precedence as [`resolve_aec_enabled`]. The env reading mirrors
+/// [`suppressor_for`] exactly: `off`/`none` is off, and every other present
+/// value — `rnnoise`, and any typo — is on, because a typo must not turn
+/// suppression off behind the operator's back. A blank value counts as
+/// absent and falls through to the persisted choice.
+pub fn resolve_ns_enabled(env: Option<&str>, file: bool) -> bool {
+    match env {
+        Some("off") | Some("none") => false,
+        Some(value) if !value.trim().is_empty() => true,
+        _ => file,
+    }
+}
+
+/// The settings screen's echo-cancellation toggle, as a canceller wrapper.
+///
+/// The send path has no post-build setter and AEC3 has no reset, so a flip
+/// cannot reconfigure the live object: while the shared flag is off this
+/// wrapper skips `process` entirely (the inner object, and its filter
+/// state, is dropped), and on the false-to-true edge the next `process`
+/// builds a fresh canceller for the recorded choice at the last delay the
+/// path set. Installed at both build sites (the publisher build and a
+/// microphone switch's capture swap), always around the same [`AecChoice`]
+/// the environment selected, so the toggle changes only whether
+/// cancellation runs, never which canceller it is.
+///
+/// Negative control: deleting the bypass (always forwarding to the inner)
+/// leaves a disabled toggle cancelling, which the wrapper tests fail on.
+struct ToggleCanceller {
+    inner: Option<Box<dyn EchoCanceller>>,
+    choice: AecChoice,
+    enabled: Arc<AtomicBool>,
+    last_delay: usize,
+    rebuild: Arc<dyn Fn(AecChoice, usize) -> Box<dyn EchoCanceller> + Send + Sync>,
+}
+
+impl ToggleCanceller {
+    fn new(
+        inner: Box<dyn EchoCanceller>,
+        choice: AecChoice,
+        enabled: Arc<AtomicBool>,
+        device_delay_frames: usize,
+    ) -> Self {
+        Self {
+            inner: Some(inner),
+            choice,
+            enabled,
+            last_delay: device_delay_frames,
+            rebuild: Arc::new(canceller_for_choice),
+        }
+    }
+
+    /// Test construction with a counting rebuild seam, so a test can prove
+    /// the re-enable edge builds fresh without building a real AEC3.
+    #[cfg(test)]
+    fn for_test(
+        inner: Box<dyn EchoCanceller>,
+        choice: AecChoice,
+        enabled: Arc<AtomicBool>,
+        device_delay_frames: usize,
+        rebuild: Arc<dyn Fn(AecChoice, usize) -> Box<dyn EchoCanceller> + Send + Sync>,
+    ) -> Self {
+        Self {
+            inner: Some(inner),
+            choice,
+            enabled,
+            last_delay: device_delay_frames,
+            rebuild,
+        }
+    }
+}
+
+impl EchoCanceller for ToggleCanceller {
+    fn name(&self) -> &'static str {
+        match &self.inner {
+            Some(inner) => inner.name(),
+            None => match self.choice {
+                AecChoice::Aec3 => "aec3",
+                AecChoice::Nlms => "nlms",
+                AecChoice::HeadsetOnly => "headset-only",
+            },
+        }
+    }
+
+    fn delay_frames(&self) -> usize {
+        self.inner
+            .as_ref()
+            .map_or(self.last_delay, |inner| inner.delay_frames())
+    }
+
+    fn process(&mut self, mic: &mut [f32], reference: &[f32]) {
+        if !self.enabled.load(Ordering::Relaxed) {
+            // Bypass: the inner canceller is dropped, not merely skipped, so
+            // the re-enable edge below cannot resurrect stale filter state.
+            self.inner = None;
+            return;
+        }
+        if self.inner.is_none() {
+            self.inner = Some((self.rebuild)(self.choice, self.last_delay));
+        }
+        if let Some(inner) = &mut self.inner {
+            inner.process(mic, reference);
+        }
+    }
+
+    fn set_delay(&mut self, frames: usize) {
+        self.last_delay = frames;
+        if let Some(inner) = &mut self.inner {
+            inner.set_delay(frames);
+        }
+    }
+
+    fn estimated_delay_ms(&self) -> Option<f64> {
+        if !self.enabled.load(Ordering::Relaxed) {
+            return None;
+        }
+        self.inner
+            .as_ref()
+            .and_then(|inner| inner.estimated_delay_ms())
+    }
+}
+
+/// The settings screen's noise-suppression toggle, as a suppressor wrapper:
+/// while the shared flag is off, `process` is skipped entirely, and on the
+/// false-to-true edge the inner suppressor is reset first, so RNNoise does
+/// not resume from the state it carried when it was switched off. The
+/// wrapper object itself persists for the meeting (a microphone switch swaps
+/// the capture and canceller, and the send path resets this suppressor on
+/// that swap — forwarded here), so only the flag crosses threads.
+///
+/// Negative control: deleting the bypass leaves a disabled toggle still
+/// suppressing, which the wrapper tests fail on.
+struct ToggleSuppressor {
+    inner: Box<dyn Suppressor>,
+    enabled: Arc<AtomicBool>,
+    was_enabled: bool,
+}
+
+impl ToggleSuppressor {
+    fn new(inner: Box<dyn Suppressor>, enabled: Arc<AtomicBool>) -> Self {
+        let was_enabled = enabled.load(Ordering::Relaxed);
+        Self {
+            inner,
+            enabled,
+            was_enabled,
+        }
+    }
+}
+
+impl Suppressor for ToggleSuppressor {
+    fn name(&self) -> &'static str {
+        self.inner.name()
+    }
+
+    fn process(&mut self, frame: &mut [f32]) {
+        let on = self.enabled.load(Ordering::Relaxed);
+        if on && !self.was_enabled {
+            self.inner.reset();
+        }
+        self.was_enabled = on;
+        if on {
+            self.inner.process(frame);
+        }
+    }
+
+    fn reset(&mut self) {
+        self.inner.reset();
     }
 }
 
@@ -1036,6 +1247,16 @@ struct SendSetup {
     /// Whether the meeting starts with its own microphone muted (the lobby's
     /// answer), applied to the room's mic policy before the first block.
     initial_mic_muted: bool,
+    /// The settings screen's AEC toggle flag, shared with the UI thread: the
+    /// handle owns it and the toggle wrapper reads it per audio frame, so a
+    /// flip needs no message to this thread.
+    aec_enabled: Arc<AtomicBool>,
+    /// The settings screen's NS toggle flag, shared the same way.
+    ns_enabled: Arc<AtomicBool>,
+    /// The screen encoder's hardware policy, shared with the UI thread: the
+    /// screen send loop reads it per frame and recreates its encoder when the
+    /// choice changes.
+    hw_policy: HwPolicyAtomic,
 }
 
 /// How many played blocks may wait for the send thread. Eight is 160 ms at the
@@ -1207,6 +1428,11 @@ struct SendState {
     /// frames are pumped, so this wall-clock start is what stops a capture whose
     /// send path has gone quiet; see [`loopback_stop_due`].
     loopback_stop_since: Option<Instant>,
+    /// The settings screen's AEC toggle flag, carried here so a microphone
+    /// switch's fresh canceller is wrapped with the same flag the publisher
+    /// build used. The send worker replaces the enabled default with the
+    /// handle's shared flag; tests that never set it run with AEC on.
+    aec_enabled: Arc<AtomicBool>,
 }
 
 impl SendState {
@@ -1223,6 +1449,7 @@ impl SendState {
             loopback_want: false,
             loopback_error: None,
             loopback_stop_since: None,
+            aec_enabled: Arc::new(AtomicBool::new(true)),
         }
     }
 }
@@ -1318,6 +1545,7 @@ where
                 &state.mic_sel,
                 output_delay,
                 mic_level,
+                &state.aec_enabled,
                 events,
                 false,
             ) {
@@ -1340,6 +1568,7 @@ where
                     &state.mic_sel,
                     output_delay,
                     mic_level,
+                    &state.aec_enabled,
                     events,
                     false,
                 ) {
@@ -1367,6 +1596,7 @@ where
             &state.mic_sel,
             output_delay,
             mic_level,
+            &state.aec_enabled,
             events,
             true,
         ) {
@@ -1514,6 +1744,9 @@ fn send_worker(
         mic_level,
         mic_sel,
         initial_mic_muted,
+        aec_enabled,
+        ns_enabled,
+        hw_policy,
     } = setup;
 
     let BuiltPublisher {
@@ -1535,6 +1768,9 @@ fn send_worker(
         &mic_level,
         &mic_sel,
         initial_mic_muted,
+        &aec_enabled,
+        &ns_enabled,
+        &hw_policy,
         &events,
     ) {
         Ok(built) => built,
@@ -1556,6 +1792,10 @@ fn send_worker(
     }
 
     let mut state = SendState::new();
+    // The handle's shared AEC flag: a microphone switch's fresh canceller is
+    // wrapped with this same flag (see switch_mic), so the UI toggle governs
+    // every canceller this thread installs.
+    state.aec_enabled = Arc::clone(&aec_enabled);
     // The selection the microphone actually opened on — the lobby's pick, or the
     // system default it fell back to — so a loss reopens what is in force rather
     // than a pick that never opened.
@@ -2087,6 +2327,9 @@ fn build_publisher(
     mic_level: &MicLevel,
     mic_sel: &DeviceSelection,
     initial_mic_muted: bool,
+    aec_enabled: &Arc<AtomicBool>,
+    ns_enabled: &Arc<AtomicBool>,
+    hw_policy: &HwPolicyAtomic,
     events: &UnboundedSender<Event>,
 ) -> Result<BuiltPublisher, String> {
     let (capture, mic_effective): (Box<dyn AudioCapture>, DeviceSelection) = match mode {
@@ -2127,15 +2370,27 @@ fn build_publisher(
     // `mouth_to_ear_ms`.
     let device_delay_frames =
         frames_for_us(capture.capture_delay_us_avg() + output_delay.load(Ordering::Relaxed));
+    // Both DSP objects carry the settings screen's toggles: the same shared
+    // flags the UI writes, around the environment-selected objects. A flip is
+    // then a flag store on the UI thread, never a rebuild of this path.
+    let choice = aec_choice(std::env::var("ZR_AEC").ok().as_deref());
     let mut path = SendPath::new(
         capture,
         Box::new(OpusPureEncoder::new(OPUS_RATE, 1, encode_config()).map_err(|e| e.to_string())?),
-        canceller(device_delay_frames),
+        Box::new(ToggleCanceller::new(
+            canceller(device_delay_frames),
+            choice,
+            Arc::clone(aec_enabled),
+            device_delay_frames,
+        )),
         MicPolicy::new(),
     )?
     .with_device_delay(device_delay_frames)
     .with_recorder(recorder)
-    .with_suppressor(suppressor());
+    .with_suppressor(Box::new(ToggleSuppressor::new(
+        suppressor(),
+        Arc::clone(ns_enabled),
+    )));
     // The lobby's microphone answer, applied before the first block so a "muted"
     // choice never leaks a frame of room audio. A later `Joined` or host-mute
     // message adjusts the room's *mode*, not this participant choice: a host
@@ -2184,6 +2439,7 @@ fn build_publisher(
             sender.has_screen(),
             offer.open,
             preview,
+            Arc::clone(hw_policy),
         )),
         None => None,
     };
@@ -2387,6 +2643,17 @@ pub struct Handle {
     /// send thread builds. The UI clones this and reads it lock-free; the send
     /// thread is the only writer.
     mic_level: MicLevel,
+    /// The settings screen's AEC toggle flag, created here beside the meter
+    /// slot and shared with the send thread's toggle wrapper. The UI thread
+    /// is the writer (a settings flip is a plain store); the send thread only
+    /// reads it, once per audio frame.
+    aec_enabled: Arc<AtomicBool>,
+    /// The settings screen's NS toggle flag, shared the same way.
+    ns_enabled: Arc<AtomicBool>,
+    /// The screen encoder's hardware-policy code (see crate::settings),
+    /// created here and shared with the screen send loop, which recreates
+    /// its encoder when the code changes. The UI thread is the writer.
+    hw_policy: HwPolicyAtomic,
     /// Set by the media thread as its last act, after the camera's bounded
     /// shutdown. The exit paths wait on it (F8) so a leave can be sure the device
     /// is closed without ever blocking past the camera's own bound.
@@ -2418,7 +2685,38 @@ impl Handle {
     /// [`Event::Failed`] and exits, and the meeting screen shows the sentence
     /// while the grid stays synthetic. A spawn failure is the only thing that
     /// panics, and it means the OS could not give us a thread at all.
+    // Test/measurement entry point (e2e/uitest): the interactive app uses
+    // start_with_policies, so this delegating form is unused in bin builds.
+    #[allow(dead_code)]
     pub fn start(start: Start, slots: usize) -> Self {
+        // The delegating entry point for the measurement and test callers
+        // (e2e/uitest): the interactive app starts through
+        // start_with_policies with its settings-resolved values, and this
+        // resolves the same pure functions against the environment with the
+        // shipped defaults (AEC and NS on, hardware policy Auto), so the two
+        // entries cannot drift into different policies.
+        let aec = resolve_aec_enabled(std::env::var("ZR_AEC").ok().as_deref(), true);
+        let ns = resolve_ns_enabled(std::env::var("ZR_NS").ok().as_deref(), true);
+        let hw = crate::settings::hw_policy_atomic(crate::settings::resolve_hw_choice(
+            std::env::var("ZR_HW_VIDEO").ok().as_deref(),
+            HwEncodeChoice::Auto,
+        ));
+        Self::start_with_policies(start, slots, aec, ns, hw)
+    }
+
+    /// Start the media thread with the settings screen's initial toggle
+    /// state: whether AEC and noise suppression run, and the screen
+    /// encoder's hardware policy. The three values seed the shared atomics
+    /// this handle owns; the settings screen then writes those atomics
+    /// directly, so its flips reach the send and screen threads with no
+    /// message round trip.
+    pub fn start_with_policies(
+        start: Start,
+        slots: usize,
+        aec_enabled: bool,
+        ns_enabled: bool,
+        hw_policy: HwPolicyAtomic,
+    ) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let (command_tx, command_rx) = mpsc::channel::<Command>();
         let (event_tx, event_rx) = iced::futures::channel::mpsc::unbounded::<Event>();
@@ -2429,11 +2727,16 @@ impl Handle {
             epoch: Arc::new(AtomicU64::new(0)),
         };
         let mic_level: MicLevel = Arc::new(AtomicU32::new(0));
+        let aec_enabled = Arc::new(AtomicBool::new(aec_enabled));
+        let ns_enabled = Arc::new(AtomicBool::new(ns_enabled));
 
         let thread_frames = Arc::clone(&frames);
         let thread_preview = Arc::clone(&preview);
         let thread_camera_preview = camera_preview.clone();
         let thread_mic_level = Arc::clone(&mic_level);
+        let thread_aec_enabled = Arc::clone(&aec_enabled);
+        let thread_ns_enabled = Arc::clone(&ns_enabled);
+        let thread_hw_policy = Arc::clone(&hw_policy);
         let stopped = Arc::new(AtomicBool::new(false));
         let thread_stopped = Arc::clone(&stopped);
         std::thread::Builder::new()
@@ -2450,6 +2753,9 @@ impl Handle {
                     thread_preview,
                     thread_camera_preview,
                     thread_mic_level,
+                    thread_aec_enabled,
+                    thread_ns_enabled,
+                    thread_hw_policy,
                 );
                 thread_stopped.store(true, Ordering::Release);
             })
@@ -2462,6 +2768,9 @@ impl Handle {
             preview,
             camera_preview: camera_preview.slot,
             mic_level,
+            aec_enabled,
+            ns_enabled,
+            hw_policy,
             stopped,
             #[cfg(test)]
             sent: Arc::new(Mutex::new(Vec::new())),
@@ -2496,6 +2805,44 @@ impl Handle {
     /// gate), and a reader takes no lock.
     pub fn mic_level(&self) -> MicLevel {
         Arc::clone(&self.mic_level)
+    }
+
+    /// The settings screen's AEC toggle flag. The UI clones this to read the
+    /// live state; a flip stores through set_aec_enabled.
+    pub fn aec_enabled(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.aec_enabled)
+    }
+
+    /// Flip the settings screen's AEC toggle. A relaxed store on the UI
+    /// thread: the send thread's wrapper polls the flag per audio frame, so
+    /// the flip takes effect on the next frame with no channel round trip.
+    pub fn set_aec_enabled(&self, on: bool) {
+        self.aec_enabled.store(on, Ordering::Relaxed);
+    }
+
+    /// The settings screen's NS toggle flag, shared like the AEC flag.
+    pub fn ns_enabled(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.ns_enabled)
+    }
+
+    /// Flip the settings screen's NS toggle (see set_aec_enabled).
+    pub fn set_ns_enabled(&self, on: bool) {
+        self.ns_enabled.store(on, Ordering::Relaxed);
+    }
+
+    /// The screen encoder's hardware-policy code, shared with the screen
+    /// send loop. The settings screen reads the live choice back out of it
+    /// with the settings module's choice_from_atomic.
+    pub fn hw_policy(&self) -> HwPolicyAtomic {
+        Arc::clone(&self.hw_policy)
+    }
+
+    /// Set the screen encoder's hardware policy. The code for the choice
+    /// comes from a throwaway atomic the settings module builds, so this
+    /// file never restates the code mapping.
+    pub fn set_hw_encode(&self, choice: HwEncodeChoice) {
+        let code = crate::settings::hw_policy_atomic(choice).load(Ordering::Relaxed);
+        self.hw_policy.store(code, Ordering::Relaxed);
     }
 
     /// Ask the media thread to re-enumerate the machine's devices and answer
@@ -2765,6 +3112,7 @@ struct SelfView {
     epoch: Arc<AtomicU64>,
 }
 
+#[allow(clippy::too_many_arguments)] // thread-lifetime bundle, mirrors run_inner
 fn run(
     start: Start,
     commands: Receiver<Command>,
@@ -2773,6 +3121,9 @@ fn run(
     preview: PreviewSlot,
     camera_preview: SelfView,
     mic_level: MicLevel,
+    aec_enabled: Arc<AtomicBool>,
+    ns_enabled: Arc<AtomicBool>,
+    hw_policy: HwPolicyAtomic,
 ) {
     let removed = match run_inner(
         start,
@@ -2782,6 +3133,9 @@ fn run(
         &preview,
         &camera_preview,
         mic_level,
+        aec_enabled,
+        ns_enabled,
+        hw_policy,
     ) {
         Ok(removed) => removed,
         Err(message) => {
@@ -2800,6 +3154,7 @@ fn run(
     }
 }
 
+#[allow(clippy::too_many_arguments)] // thread-lifetime bundle, mirrors run
 fn run_inner(
     start: Start,
     commands: &Receiver<Command>,
@@ -2808,6 +3163,9 @@ fn run_inner(
     preview: &PreviewSlot,
     camera_preview: &SelfView,
     mic_level: MicLevel,
+    aec_enabled: Arc<AtomicBool>,
+    ns_enabled: Arc<AtomicBool>,
+    hw_policy: HwPolicyAtomic,
 ) -> Result<bool, String> {
     // The token has exactly one owner: it moves into the signaller, which is the
     // only thing that puts it on the wire. A copy would be a second place to leak
@@ -3032,6 +3390,9 @@ fn run_inner(
                 mic_level: Arc::clone(&mic_level),
                 mic_sel: mic_device.clone(),
                 initial_mic_muted,
+                aec_enabled: Arc::clone(&aec_enabled),
+                ns_enabled: Arc::clone(&ns_enabled),
+                hw_policy: Arc::clone(&hw_policy),
             },
             video_rx,
         )?),
@@ -4275,7 +4636,25 @@ fn open_playback() -> Box<dyn Playback> {
 /// meeting uses on a machine with no output at all. A quarter-second 440 Hz tone
 /// at the device's own rate and width is written, then drained with a bound so a
 /// device that never reports progress cannot hang the lobby thread.
+/// One tone at a time across the whole process: rapid Test-Speaker presses
+/// (lobby or in-meeting Settings) must not stack overlapping chimes.
+static TEST_TONE_PLAYING: AtomicBool = AtomicBool::new(false);
+
+struct TestToneGuard;
+
+impl Drop for TestToneGuard {
+    fn drop(&mut self) {
+        TEST_TONE_PLAYING.store(false, Ordering::Release);
+    }
+}
+
 pub(crate) fn play_test_tone(sel: &DeviceSelection) -> Result<(), String> {
+    // Debounce: a press while a tone is already playing is a silent no-op
+    // success (the user already hears it), never a stacked second chime.
+    if TEST_TONE_PLAYING.swap(true, Ordering::AcqRel) {
+        return Ok(());
+    }
+    let _guard = TestToneGuard;
     let mut playback: Box<dyn Playback> = if sel.is_default() {
         open_playback()
     } else {
@@ -4773,6 +5152,7 @@ mod tests {
             false,
             open,
             Arc::new(Mutex::new(None)),
+            crate::settings::hw_policy_atomic(crate::settings::HwEncodeChoice::Software),
         );
         let (tx, mut rx) = iced::futures::channel::mpsc::unbounded::<Event>();
         apply_share(Some(&mut runtime), true, CaptureTarget::Primary, &tx);
@@ -5340,6 +5720,183 @@ mod tests {
         // A typo must not turn suppression off: an unrecognised value is treated
         // as the default (and warned about), which the built name proves.
         assert_eq!(suppressor_for(Some("bogus")).name(), "rnnoise");
+    }
+    /// A counting canceller double: every process call and every set_delay
+    /// lands in shared counters the test reads after the wrapper drops it.
+    struct FakeCanceller {
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+        delay: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl EchoCanceller for FakeCanceller {
+        fn name(&self) -> &'static str {
+            "fake"
+        }
+        fn delay_frames(&self) -> usize {
+            self.delay.load(Ordering::SeqCst)
+        }
+        fn process(&mut self, _mic: &mut [f32], _reference: &[f32]) {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+        }
+        fn set_delay(&mut self, frames: usize) {
+            self.delay.store(frames, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn a_disabled_toggle_canceller_never_processes_and_rebuilds_on_reenable() {
+        // The bypass is the whole point of the wrapper: while the shared flag
+        // is off the inner canceller must see zero frames. On the re-enable
+        // edge a fresh inner is built (the counting rebuild proves it, at the
+        // delay set_delay last recorded) and processing resumes on it.
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let builds = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let built_delay = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let enabled = Arc::new(AtomicBool::new(false));
+        let rebuild_calls = Arc::clone(&calls);
+        let rebuild_builds = Arc::clone(&builds);
+        let rebuild_delay = Arc::clone(&built_delay);
+        let mut canceller = ToggleCanceller::for_test(
+            Box::new(FakeCanceller {
+                calls: Arc::clone(&calls),
+                delay: Arc::new(std::sync::atomic::AtomicUsize::new(960)),
+            }),
+            AecChoice::Aec3,
+            Arc::clone(&enabled),
+            960,
+            Arc::new(move |_choice, delay| {
+                rebuild_builds.fetch_add(1, Ordering::SeqCst);
+                rebuild_delay.store(delay, Ordering::SeqCst);
+                Box::new(FakeCanceller {
+                    calls: Arc::clone(&rebuild_calls),
+                    delay: Arc::new(std::sync::atomic::AtomicUsize::new(delay)),
+                }) as Box<dyn EchoCanceller>
+            }),
+        );
+        let mut mic = [0.0f32; 4];
+        let reference = [0.0f32; 4];
+        canceller.process(&mut mic, &reference);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "a disabled toggle-canceller processed a frame"
+        );
+        // set_delay while disabled is recorded, not forwarded to a dropped
+        // inner, and becomes the rebuild's alignment.
+        canceller.set_delay(480);
+        enabled.store(true, Ordering::SeqCst);
+        canceller.process(&mut mic, &reference);
+        canceller.process(&mut mic, &reference);
+        assert_eq!(
+            builds.load(Ordering::SeqCst),
+            1,
+            "re-enable did not rebuild exactly once"
+        );
+        assert_eq!(
+            built_delay.load(Ordering::SeqCst),
+            480,
+            "the rebuild missed the recorded delay"
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "the rebuilt canceller did not process"
+        );
+        // set_delay forwards to the live inner as well as recording.
+        canceller.set_delay(240);
+        assert_eq!(canceller.delay_frames(), 240);
+        enabled.store(false, Ordering::SeqCst);
+        canceller.process(&mut mic, &reference);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "disabling did not stop processing"
+        );
+    }
+
+    /// A counting suppressor double: process calls and resets in shared
+    /// counters.
+    struct FakeSuppressor {
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+        resets: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl Suppressor for FakeSuppressor {
+        fn name(&self) -> &'static str {
+            "fake"
+        }
+        fn process(&mut self, _frame: &mut [f32]) {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+        }
+        fn reset(&mut self) {
+            self.resets.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn a_disabled_toggle_suppressor_never_processes_and_resets_on_reenable() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let resets = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let enabled = Arc::new(AtomicBool::new(false));
+        let mut suppressor = ToggleSuppressor::new(
+            Box::new(FakeSuppressor {
+                calls: Arc::clone(&calls),
+                resets: Arc::clone(&resets),
+            }),
+            Arc::clone(&enabled),
+        );
+        let mut frame = [0.0f32; 4];
+        suppressor.process(&mut frame);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "a disabled toggle-suppressor processed a frame"
+        );
+        enabled.store(true, Ordering::SeqCst);
+        suppressor.process(&mut frame);
+        suppressor.process(&mut frame);
+        assert_eq!(
+            resets.load(Ordering::SeqCst),
+            1,
+            "the re-enable edge did not reset exactly once"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        enabled.store(false, Ordering::SeqCst);
+        suppressor.process(&mut frame);
+        enabled.store(true, Ordering::SeqCst);
+        suppressor.process(&mut frame);
+        assert_eq!(
+            resets.load(Ordering::SeqCst),
+            2,
+            "a second re-enable did not reset again"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn the_aec_and_ns_resolvers_put_the_environment_over_the_file() {
+        // AEC: a present non-empty env decides (off/headset-only off, every
+        // other value on — the aec_choice reading); blank or absent falls
+        // through to the persisted choice.
+        assert!(!resolve_aec_enabled(Some("off"), true));
+        assert!(!resolve_aec_enabled(Some("headset-only"), true));
+        assert!(resolve_aec_enabled(Some("nlms"), false));
+        assert!(resolve_aec_enabled(Some("aec3"), false));
+        assert!(resolve_aec_enabled(Some("bogus"), false));
+        assert!(resolve_aec_enabled(Some(""), true));
+        assert!(!resolve_aec_enabled(Some(""), false));
+        assert!(resolve_aec_enabled(None, true));
+        assert!(!resolve_aec_enabled(None, false));
+        // NS: the suppressor_for reading — off/none off, every other present
+        // value (rnnoise and typos alike) on; blank or absent is the file's.
+        assert!(!resolve_ns_enabled(Some("off"), true));
+        assert!(!resolve_ns_enabled(Some("none"), true));
+        assert!(resolve_ns_enabled(Some("rnnoise"), false));
+        assert!(resolve_ns_enabled(Some("bogus"), false));
+        assert!(resolve_ns_enabled(Some("  "), true));
+        assert!(!resolve_ns_enabled(Some("  "), false));
+        assert!(resolve_ns_enabled(None, true));
+        assert!(!resolve_ns_enabled(None, false));
     }
 
     #[test]

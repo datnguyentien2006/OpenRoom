@@ -468,6 +468,28 @@ production runtime code changed (29 locked paths untouched).
 |---|---|
 | `wave2-l14-kpi-gates-2026-12-11.txt` | **The W2-L14 KPI-gate pass.** Pre-commit: WSL runner PASS (13 rules, 27.0 s, wall -62.8% that run); MSVC debug probes PASS (pagination 64.0% decoded / 67.8% wall, bitrate ratio 2.265, pool 100%/0 allocs, nv12 2.74 ms debug, MF debug avg 14.86 ms buffered 0); 3 negative proofs rc=1 (pagination breach, 1.0 MB binary ceiling, bitrate 47.0 + missing metric) -> restored rc=0. Totals by --list: media --lib **405**/414, desktop **372**/373 (+6 media integration tests, +3 desktop kpi_tests). Post-commit gate (14 steps) + windows-msvc release KPI run on stamped HEAD. Operator-only rows stay UNVERIFIED (checklist row 37). |
 
+## W2-L15 in-app settings UI + persistent config + live hot-swap: `wave2-l15-settings-ui-2026-12-12.txt`
+
+Environment-variable-only tuning becomes a Settings panel reachable from
+both Lobby and Meeting: camera/mic/speaker selectors with refresh, live
+mic meter (existing atomic tap), Test Speaker tone, RNNoise + AEC3
+toggles, and an Auto/GPU/CPU hardware-video selector with env-override
+badging. Preferences persist atomically to the per-user config dir
+(`ZR_SETTINGS_PATH` override for tests) with env > file > default
+precedence resolved once at startup. Hot-swap is crash-free by design:
+DSP toggles are desktop wrappers checked per audio frame (AEC rebuilt
+fresh on re-enable, suppressor reset), device switches reuse the existing
+lobby/meeting seams, and a screen-encode policy flip recreates the
+encoder at the current size with a forced IDR. Camera simulcast stays
+OpenH264 (W2-L12 decision, labelled in UI); decode stays env-only at
+pipeline build — the settings choice reaches only the screen encoder this
+turn (no camera/decode hot-swap claimed). Esc closes Settings before
+fullscreen (FIX-L7 lines untouched).
+
+| File | What it is |
+|---|---|
+| `wave2-l15-settings-ui-2026-12-12.txt` | **The W2-L15 settings pass.** Pre-commit MSVC: `fmt --check` rc=0, full-feature clippy rc=0; settings persistence/precedence, DSP wrapper, policy-flip IDR, Esc/guard tests PASS; negatives FAIL→PASS restored (env precedence off, Esc arm off, swap block off). Totals by --list: media --lib **405**/414, desktop **391**/392. Unsafe recount unchanged 462/25. HW codec carries only the audit-proven explicit-policy accessor; 25 locked paths untouched. Gate + windows KPI run post-commit on stamped HEAD. Live operator rows **UNVERIFIED** — checklist row 38. |
+
 ## M3 echo-canceller measurement (2026-11-23): `m3-aec-2026-11-23.txt`
 
 The directive chooses echo cancellation **by measurement** on a synthetic echo path

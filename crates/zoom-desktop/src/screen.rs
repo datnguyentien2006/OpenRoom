@@ -24,7 +24,9 @@ use std::time::{Duration, Instant};
 use zoom_client_media::capture::Capture;
 use zoom_client_media::encode::{OpenH264Encoder, VideoEncoder};
 use zoom_client_media::frame::YuvFrame;
-use zoom_client_media::hw_codec::AutoH264Encoder;
+use zoom_client_media::hw_codec::{AutoH264Encoder, HwPolicy};
+
+use crate::settings::{HwEncodeChoice, HwPolicyAtomic, choice_from_atomic};
 use zoom_client_media::scale::scaled_to;
 use zoom_client_media::screen::fit_even;
 use zoom_client_media::screen_source::{CaptureTarget, ScreenSource};
@@ -163,10 +165,11 @@ pub struct ScreenSetup {
     /// Where the captured frame is published for the local Stage. Cleared by the
     /// runtime when the share ends, so a stale picture cannot outlive it.
     pub preview: PreviewSlot,
-    /// Force the software encoder instead of the Auto policy path. Only
-    /// test builds set this (see ScreenRuntime::new); production shares
-    /// leave it false so ZR_HW_VIDEO governs.
-    pub software_encoder: bool,
+    /// The screen encoder's hardware policy, shared with the UI thread
+    /// through the settings screen: the send loop resolves the choice from
+    /// this atomic at encoder-build time and recreates the encoder when it
+    /// changes mid-share.
+    pub hw_policy: HwPolicyAtomic,
 }
 
 /// A handle to the screen thread. Dropping it stops the thread and joins it,
@@ -255,7 +258,7 @@ fn screen_worker(setup: ScreenSetup, stop: Arc<AtomicBool>) {
         base_ms,
         tx,
         preview,
-        software_encoder,
+        hw_policy,
     } = setup;
     let source = match open(target) {
         Ok(source) => source,
@@ -274,7 +277,7 @@ fn screen_worker(setup: ScreenSetup, stop: Arc<AtomicBool>) {
             tx: &tx,
             preview: &preview,
             stop: &stop,
-            software_encoder,
+            hw_policy: &hw_policy,
         },
     );
 }
@@ -291,33 +294,55 @@ struct SendLoop<'a> {
     tx: &'a SyncSender<ScreenMsg>,
     preview: &'a PreviewSlot,
     stop: &'a AtomicBool,
-    software_encoder: bool,
+    hw_policy: &'a HwPolicyAtomic,
 }
 
-/// Build the screen encoder for one fitted box: the Auto policy path in
-/// production, or plain OpenH264 when the software flag is set. Test builds
-/// set that flag (see ScreenRuntime::new): the runtime tests drive fake
-/// sources and assert runtime logic, and depending on the host GPU encode
-/// driver there made the whole desktop suite crash in unrelated later
-/// tests after enough hardware MFT create/destroy cycles in one process.
-/// The hardware path itself is covered end-to-end in the media crate.
-/// Returns the encoder boxed behind the trait plus the backend name for
-/// the telemetry line: the Auto wrapper's resolved name on the policy
-/// path, or the fixed software name on the flag path.
+/// Map the settings screen's encode choice onto the media crate's hardware
+/// policy. The settings module owns the wire codes; this is the one place
+/// the desktop app reads them as a policy.
+fn hw_policy_for(choice: HwEncodeChoice) -> HwPolicy {
+    match choice {
+        HwEncodeChoice::Auto => HwPolicy::Auto,
+        HwEncodeChoice::Hardware => HwPolicy::HardwareOnly,
+        HwEncodeChoice::Software => HwPolicy::SoftwareOnly,
+    }
+}
+
+/// Build the screen encoder for one fitted box under a resolved policy:
+/// plain OpenH264 for the software choice, the Auto wrapper (which
+/// resolves its own backend under Auto, and refuses to fall back under
+/// HardwareOnly) otherwise. Test builds pass the Software choice (see the
+/// ScreenRuntime test callers): the runtime tests drive fake sources and
+/// assert runtime logic, and depending on the host GPU encode driver
+/// there made the whole desktop suite crash in unrelated later tests
+/// after enough hardware MFT create/destroy cycles in one process. The
+/// hardware path itself is covered end-to-end in the media crate. Returns
+/// the encoder boxed behind the trait plus the backend name for the
+/// telemetry line: the Auto wrapper's resolved name on the policy path,
+/// or the fixed software name on the software path.
 fn build_screen_encoder(
-    software: bool,
+    policy: HwPolicy,
     width: u32,
     height: u32,
     fps: u32,
     bitrate_bps: u32,
 ) -> Result<(Box<dyn VideoEncoder>, &'static str), zoom_client_media::encode::EncodeError> {
-    if software {
-        let encoder = OpenH264Encoder::screen_encoder(width, height, fps, bitrate_bps)?;
-        Ok((Box::new(encoder), "openh264"))
-    } else {
-        let encoder = AutoH264Encoder::screen_encoder(width, height, fps, bitrate_bps)?;
-        let backend = encoder.backend();
-        Ok((Box::new(encoder), backend))
+    match policy {
+        HwPolicy::SoftwareOnly => {
+            let encoder = OpenH264Encoder::screen_encoder(width, height, fps, bitrate_bps)?;
+            Ok((Box::new(encoder), "openh264"))
+        }
+        HwPolicy::Auto | HwPolicy::HardwareOnly => {
+            let encoder = AutoH264Encoder::screen_encoder_with_policy(
+                policy,
+                width,
+                height,
+                fps,
+                bitrate_bps,
+            )?;
+            let backend = encoder.backend();
+            Ok((Box::new(encoder), backend))
+        }
     }
 }
 
@@ -339,7 +364,7 @@ fn screen_send_loop<S: Capture>(mut source: S, loop_args: SendLoop<'_>) {
         tx,
         preview,
         stop,
-        software_encoder,
+        hw_policy,
     } = loop_args;
     if !source.is_open() {
         // Opened and already closed: a window the user destroyed in that
@@ -362,16 +387,20 @@ fn screen_send_loop<S: Capture>(mut source: S, loop_args: SendLoop<'_>) {
     let (src_w, src_h) = source.dimensions();
     let (mut w, mut h, mut bps) = encode_box(src_w, src_h);
     source.set_target_size(w, h);
-    let (mut encoder, backend) = match build_screen_encoder(software_encoder, w, h, SCREEN_FPS, bps)
-    {
-        Ok(pair) => pair,
-        Err(e) => {
-            let _ = tx.send(ScreenMsg::End(ScreenEnd::Lost(format!(
-                "the screen encoder would not build: {e}"
-            ))));
-            return;
-        }
-    };
+    // The choice the opening encoder was built under, resolved from the
+    // shared atomic now: the per-frame policy check below compares against
+    // it, so a flip is noticed exactly when it is first observed.
+    let mut encoder_choice = choice_from_atomic(hw_policy);
+    let (mut encoder, backend) =
+        match build_screen_encoder(hw_policy_for(encoder_choice), w, h, SCREEN_FPS, bps) {
+            Ok(pair) => pair,
+            Err(e) => {
+                let _ = tx.send(ScreenMsg::End(ScreenEnd::Lost(format!(
+                    "the screen encoder would not build: {e}"
+                ))));
+                return;
+            }
+        };
     tracing::info!(backend = %backend, "screen encode backend selected");
 
     let interval = Duration::from_secs_f64(1.0 / f64::from(SCREEN_FPS));
@@ -388,6 +417,10 @@ fn screen_send_loop<S: Capture>(mut source: S, loop_args: SendLoop<'_>) {
     // Whether the current run of encode errors has already been logged, so a
     // failing encoder warns once per run instead of once per frame.
     let mut encode_error_warned = false;
+    // The policy choice a failed rebuild was last warned about, so a choice
+    // the host cannot build warns once while the loop keeps retrying it per
+    // frame behind the scenes.
+    let mut policy_warned_for: Option<HwEncodeChoice> = None;
     let mut last_log = Instant::now();
     // Window counters for the 10 s telemetry line. All of them reset when the
     // line is emitted; the one that is not a counter (encode_ms_last) also
@@ -432,9 +465,17 @@ fn screen_send_loop<S: Capture>(mut source: S, loop_args: SendLoop<'_>) {
                 // stay in force and this frame is encoded at the old size.
                 let (nw, nh, nbps) = encode_box(frame.width, frame.height);
                 if (nw, nh, nbps) != (w, h, bps) {
-                    match build_screen_encoder(software_encoder, nw, nh, SCREEN_FPS, nbps) {
+                    let resized_choice = choice_from_atomic(hw_policy);
+                    match build_screen_encoder(
+                        hw_policy_for(resized_choice),
+                        nw,
+                        nh,
+                        SCREEN_FPS,
+                        nbps,
+                    ) {
                         Ok((new_encoder, _)) => {
                             encoder = new_encoder;
+                            encoder_choice = resized_choice;
                             source.set_target_size(nw, nh);
                             w = nw;
                             h = nh;
@@ -452,6 +493,48 @@ fn screen_send_loop<S: Capture>(mut source: S, loop_args: SendLoop<'_>) {
                                     "screen encoder recreation failed; keeping the previous size"
                                 );
                                 encode_error_warned = true;
+                            }
+                        }
+                    }
+                }
+                // A settings policy flip recreates the encoder at the
+                // current fitted size, exactly as a resize does: the new
+                // encoder's first encode is an IDR, and the forced stamp
+                // plus pending flag keep the debounce honest for the PLIs
+                // that follow. On failure the old encoder and its choice
+                // stay in force and the atomic is polled again next frame
+                // (warned once per choice, not once per frame).
+                //
+                // Negative control for the primary: deleting this block
+                // leaves the opening encoder running for the whole share,
+                // which the policy-swap test below then fails on (no
+                // post-flip keyframe).
+                let want_choice = choice_from_atomic(hw_policy);
+                if want_choice != encoder_choice {
+                    match build_screen_encoder(hw_policy_for(want_choice), w, h, SCREEN_FPS, bps) {
+                        Ok((new_encoder, new_backend)) => {
+                            encoder = new_encoder;
+                            encoder_choice = want_choice;
+                            policy_warned_for = None;
+                            encode_error_warned = false;
+                            recreates += 1;
+                            last_forced = Some(Instant::now());
+                            pending_force = true;
+                            tracing::info!(
+                                backend = %new_backend,
+                                policy = ?want_choice,
+                                "screen encoder rebuilt for a hardware policy change"
+                            );
+                        }
+                        Err(e) => {
+                            encode_errors += 1;
+                            if policy_warned_for != Some(want_choice) {
+                                tracing::warn!(
+                                    error = %e,
+                                    policy = ?want_choice,
+                                    "screen encoder policy rebuild failed; keeping the current encoder"
+                                );
+                                policy_warned_for = Some(want_choice);
                             }
                         }
                     }
@@ -805,9 +888,11 @@ pub struct ScreenRuntime<F: Floor> {
     send: Option<ScreenSend>,
     rx: Option<Receiver<ScreenMsg>>,
     published: u64,
-    /// Test builds encode in software (see build_screen_encoder); false
-    /// in production so the Auto policy governs every share.
-    software_encoder: bool,
+    /// The screen encoder's hardware policy, shared with the settings
+    /// screen through the media handle. Test builds pass a Software atomic
+    /// (see build_screen_encoder), so the runtime tests never depend on
+    /// the host GPU driver.
+    hw_policy: HwPolicyAtomic,
 }
 
 impl<F: Floor + Send + Sync + 'static> ScreenRuntime<F> {
@@ -818,6 +903,7 @@ impl<F: Floor + Send + Sync + 'static> ScreenRuntime<F> {
         allow: bool,
         open: OpenSource,
         preview: PreviewSlot,
+        hw_policy: HwPolicyAtomic,
     ) -> Self {
         let floor = Arc::new(floor);
         #[cfg(test)]
@@ -829,10 +915,6 @@ impl<F: Floor + Send + Sync + 'static> ScreenRuntime<F> {
         let _ = thread::Builder::new()
             .name("zr-screen-floor".into())
             .spawn(move || floor_worker(floor, floor_rx));
-        #[cfg(test)]
-        let software_encoder = true;
-        #[cfg(not(test))]
-        let software_encoder = false;
         Self {
             #[cfg(test)]
             floor: test_floor,
@@ -850,7 +932,7 @@ impl<F: Floor + Send + Sync + 'static> ScreenRuntime<F> {
             send: None,
             rx: None,
             published: 0,
-            software_encoder,
+            hw_policy,
         }
     }
 
@@ -944,7 +1026,7 @@ impl<F: Floor + Send + Sync + 'static> ScreenRuntime<F> {
             base_ms: self.started.elapsed().as_millis() as u64,
             tx,
             preview: Arc::clone(&self.preview),
-            software_encoder: self.software_encoder,
+            hw_policy: Arc::clone(&self.hw_policy),
         };
         match ScreenSend::start(setup) {
             Ok(send) => {
@@ -1308,6 +1390,7 @@ mod tests {
             true,
             synthetic(),
             preview(),
+            crate::settings::hw_policy_atomic(crate::settings::HwEncodeChoice::Software),
         );
         let mut notices = Vec::new();
         start_now(&mut runtime, &mut notices);
@@ -1335,6 +1418,7 @@ mod tests {
             false,
             synthetic(),
             preview(),
+            crate::settings::hw_policy_atomic(crate::settings::HwEncodeChoice::Software),
         );
         let mut notices = Vec::new();
         runtime.start(CaptureTarget::Primary, &mut |n| notices.push(n));
@@ -1356,6 +1440,7 @@ mod tests {
             true,
             fault(2),
             preview(),
+            crate::settings::hw_policy_atomic(crate::settings::HwEncodeChoice::Software),
         );
         let mut ignored = Vec::new();
         start_now(&mut runtime, &mut ignored);
@@ -1405,6 +1490,7 @@ mod tests {
             true,
             fault(2),
             Arc::clone(&slot),
+            crate::settings::hw_policy_atomic(crate::settings::HwEncodeChoice::Software),
         );
         let mut ignored = Vec::new();
         // The window target is what makes the end a closure rather than a loss.
@@ -1453,6 +1539,7 @@ mod tests {
             true,
             open_failure(),
             preview(),
+            crate::settings::hw_policy_atomic(crate::settings::HwEncodeChoice::Software),
         );
         let mut ignored = Vec::new();
         runtime.start(CaptureTarget::Window(7), &mut |n| ignored.push(n));
@@ -1478,6 +1565,7 @@ mod tests {
             true,
             open_failure(),
             preview(),
+            crate::settings::hw_policy_atomic(crate::settings::HwEncodeChoice::Software),
         );
         let mut ignored = Vec::new();
         runtime.start(CaptureTarget::Primary, &mut |n| ignored.push(n));
@@ -1507,6 +1595,7 @@ mod tests {
             true,
             synthetic(),
             preview(),
+            crate::settings::hw_policy_atomic(crate::settings::HwEncodeChoice::Software),
         );
         let mut notices = Vec::new();
         let began = Instant::now();
@@ -1557,6 +1646,7 @@ mod tests {
             true,
             synthetic(),
             preview(),
+            crate::settings::hw_policy_atomic(crate::settings::HwEncodeChoice::Software),
         );
         // The runtime owns the floor; keep a handle so the counters are still
         // readable after the runtime is dropped.
@@ -1595,6 +1685,7 @@ mod tests {
             true,
             synthetic(),
             preview(),
+            crate::settings::hw_policy_atomic(crate::settings::HwEncodeChoice::Software),
         );
         let floor = Arc::clone(&runtime.floor);
         let mut notices = Vec::new();
@@ -1628,6 +1719,7 @@ mod tests {
             true,
             synthetic(),
             preview(),
+            crate::settings::hw_policy_atomic(crate::settings::HwEncodeChoice::Software),
         );
         let mut notices = Vec::new();
         start_now(&mut runtime, &mut notices);
@@ -1649,6 +1741,7 @@ mod tests {
             true,
             synthetic(),
             preview(),
+            crate::settings::hw_policy_atomic(crate::settings::HwEncodeChoice::Software),
         );
         let mut notices = Vec::new();
         start_now(&mut runtime, &mut notices);
@@ -1682,6 +1775,7 @@ mod tests {
             true,
             synthetic(),
             preview(),
+            crate::settings::hw_policy_atomic(crate::settings::HwEncodeChoice::Software),
         );
         let mut ignored = Vec::new();
         start_now(&mut runtime, &mut ignored);
@@ -1792,6 +1886,7 @@ mod tests {
                 true,
                 open,
                 preview(),
+                crate::settings::hw_policy_atomic(crate::settings::HwEncodeChoice::Software),
             );
             let mut notices = Vec::new();
             runtime.start(target, &mut |n| notices.push(n));
@@ -1835,6 +1930,7 @@ mod tests {
             true,
             open,
             preview(),
+            crate::settings::hw_policy_atomic(crate::settings::HwEncodeChoice::Software),
         );
         let mut notices = Vec::new();
         for target in [CaptureTarget::Primary, CaptureTarget::Monitor(1)] {
@@ -1867,6 +1963,7 @@ mod tests {
             true,
             synthetic(),
             Arc::clone(&slot),
+            crate::settings::hw_policy_atomic(crate::settings::HwEncodeChoice::Software),
         );
         let mut notices = Vec::new();
         start_now(&mut runtime, &mut notices);
@@ -2094,6 +2191,8 @@ mod tests {
         let slot = preview();
         let stop = Arc::new(AtomicBool::new(false));
         let thread_stop = Arc::clone(&stop);
+        let hw_policy =
+            crate::settings::hw_policy_atomic(crate::settings::HwEncodeChoice::Software);
         let worker = thread::spawn(move || {
             screen_send_loop(
                 ScriptedSizes::new(script),
@@ -2105,7 +2204,7 @@ mod tests {
                     tx: &tx,
                     preview: &slot,
                     stop: &thread_stop,
-                    software_encoder: true,
+                    hw_policy: &hw_policy,
                 },
             );
         });
@@ -2304,6 +2403,8 @@ mod tests {
         let slot = preview();
         let stop = Arc::new(AtomicBool::new(false));
         let thread_stop = Arc::clone(&stop);
+        let hw_policy =
+            crate::settings::hw_policy_atomic(crate::settings::HwEncodeChoice::Software);
         let worker = thread::spawn(move || {
             screen_send_loop(
                 TargetHonouringSizes::new(script, true),
@@ -2315,7 +2416,7 @@ mod tests {
                     tx: &tx,
                     preview: &slot,
                     stop: &thread_stop,
-                    software_encoder: true,
+                    hw_policy: &hw_policy,
                 },
             );
         });
@@ -2389,6 +2490,7 @@ mod tests {
             true,
             fault(u32::MAX),
             preview(),
+            crate::settings::hw_policy_atomic(crate::settings::HwEncodeChoice::Software),
         );
         let mut notices = Vec::new();
         let began = Instant::now();
@@ -2418,6 +2520,124 @@ mod tests {
             sink.rtp[0] <= wall,
             "rtp_ms {} claims a capture in the future (wall {wall})",
             sink.rtp[0]
+        );
+    }
+    /// A constant-picture source for the policy-flip test: every frame is
+    /// byte-identical, so the screen encoder's scene-cut detector and its
+    /// two-second IDR floor stay silent inside the test window — the only
+    /// post-flip IDR that can appear is the policy swap's forced one
+    /// (ScriptedSizes changes fill per frame, which trips scene-cut IDRs
+    /// and would mask a missing swap).
+    struct ConstFillSizes {
+        frames_left: usize,
+        width: u32,
+        height: u32,
+    }
+
+    impl Capture for ConstFillSizes {
+        fn frame(&mut self, _now: Duration) -> Option<YuvFrame> {
+            if self.frames_left == 0 {
+                return None;
+            }
+            self.frames_left -= 1;
+            let mut frame = YuvFrame::black(self.width, self.height);
+            frame.y.iter_mut().for_each(|b| *b = 128);
+            Some(frame)
+        }
+
+        fn dimensions(&self) -> (u32, u32) {
+            (self.width, self.height)
+        }
+
+        fn is_open(&self) -> bool {
+            self.frames_left > 0
+        }
+    }
+
+    #[test]
+    fn a_policy_flip_mid_share_recreates_the_encoder_and_forces_a_keyframe() {
+        // The settings screen's hardware-policy flip lands on the shared
+        // atomic while a share is running: the send loop must notice on a
+        // later frame, recreate the encoder at the current fitted size, and
+        // put a keyframe on the wire after the flip. The opening choice is
+        // Software (the test-host property every runtime test above relies
+        // on); the flip goes to Auto, which resolves to whatever this host
+        // offers (hardware MF or OpenH264) — so the assertion is only the
+        // recreate's keyframe, never a backend name.
+        //
+        // Negative control: deleting the per-frame policy check in
+        // screen_send_loop leaves the opening encoder running, no packet
+        // after the flip is a keyframe, and this test fails.
+        let frames_total = 45;
+        let (tx, rx) = mpsc::sync_channel::<ScreenMsg>(SCREEN_QUEUE_CAP);
+        let pli = Arc::new(AtomicU64::new(0));
+        let slot = preview();
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_stop = Arc::clone(&stop);
+        let hw_policy =
+            crate::settings::hw_policy_atomic(crate::settings::HwEncodeChoice::Software);
+        let flipper = Arc::clone(&hw_policy);
+        let worker = thread::spawn(move || {
+            screen_send_loop(
+                ConstFillSizes {
+                    frames_left: frames_total,
+                    width: 1280,
+                    height: 720,
+                },
+                SendLoop {
+                    target: CaptureTarget::Primary,
+                    pli: &pli,
+                    honour_pli: true,
+                    base_ms: 0,
+                    tx: &tx,
+                    preview: &slot,
+                    stop: &thread_stop,
+                    hw_policy: &hw_policy,
+                },
+            );
+        });
+        let auto_code = crate::settings::hw_policy_atomic(crate::settings::HwEncodeChoice::Auto)
+            .load(Ordering::Relaxed);
+        let mut packets = Vec::new();
+        let mut flip_index: Option<usize> = None;
+        let mut saw_end = false;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !saw_end && Instant::now() < deadline {
+            match rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(ScreenMsg::Packet(packet)) => {
+                    packets.push(packet);
+                    if flip_index.is_none() && packets.len() >= 3 {
+                        flipper.store(auto_code, Ordering::Relaxed);
+                        flip_index = Some(packets.len());
+                    }
+                }
+                Ok(ScreenMsg::End(_)) => saw_end = true,
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => saw_end = true,
+            }
+        }
+        if !saw_end {
+            stop.store(true, Ordering::SeqCst);
+        }
+        let joined = worker.join();
+        assert!(joined.is_ok(), "the screen send loop panicked");
+        let flip_index = flip_index.expect("the policy flip never landed");
+        assert!(
+            packets.len() > flip_index + 4,
+            "the share ended too soon after the flip ({} packets)",
+            packets.len()
+        );
+        assert!(packets[0].keyframe, "the opening packet is not a keyframe");
+        // The recreate fires on the first frame processed after the flip,
+        // so an IDR lands within the first two packets after it (one packet
+        // of slack for the flip landing between the worker's read of the
+        // atomic and its encode). A natural GOP IDR tens of frames later
+        // must NOT satisfy this: that is what pins the swap itself.
+        assert!(
+            packets[flip_index..flip_index + 2]
+                .iter()
+                .any(|packet| packet.keyframe),
+            "no keyframe followed the mid-share policy flip"
         );
     }
 }

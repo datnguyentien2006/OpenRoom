@@ -1659,3 +1659,42 @@ Gate + windows-msvc release KPI run post-commit on the stamped HEAD.
 cold start, GPU frame p95, live 25-peer smoothness — checklist row 37
 runs the built gate end-to-end). MF release latency <=15 ms is proven
 only by the post-commit Step D windows-msvc run.
+
+## W2-L15 - In-app Settings UI, persistent config & live hot-swap (2026-12-12)
+
+**Gap.** All media tuning was env-var-only (ZR_HW_VIDEO/ZR_AEC/ZR_NS read
+at construction), with no persistence and no runtime controls, even though
+device enumeration, lobby/meeting device switches, a speaker test tone and
+an atomic mic meter already existed. Audit:
+`.opencode/zr-cua-loop/wave2-l15/diag-w2-l15-settings.md`.
+
+**Fix.** `settings.rs` persists device picks + RNNoise/AEC3 toggles + HW
+encode choice to the per-user config dir (atomic tmp+rename; missing
+file -> defaults silently, corrupt/non-object/wrong-version/unreadable
+-> defaults + one WARN; manual serde_json mapping, zero new deps); env
+non-blank wins over file at startup (pure resolvers, UI badges
+the override). The Settings overlay (Lobby controls card + meeting header,
+Esc-first, PageUp/PageDown + PTT refused while open, FIX-L7 untouched)
+reuses existing pick/test-tone paths. DSP toggles are desktop wrappers
+around the real canceller/suppressor checked per audio frame (AEC rebuilt
+fresh on re-enable); screen HW policy flips recreate the encoder at the
+current size with a forced IDR via a new explicit-policy accessor in
+hw_codec.rs (env-only constructors made any explicit HardwareOnly choice
+unreachable — audit-proven; set_var approach rejected as UB). Camera stays
+OpenH264 simulcast (W2-L12); decode stays env-only at pipeline
+ build — the settings choice reaches only the screen encoder this turn
+ (pipeline locked, no decode hot-swap claimed).
+
+**Tests.** Settings round-trip/corruption/atomic-save/precedence,
+DSP wrapper counting-fake tests, Esc-in-fullscreen and key-guard tests,
+constant-fill policy-flip IDR test — PASS. Negatives FAIL->restored:
+env precedence off, Esc arm off, swap block off (no post-flip IDR).
+Totals by --list: media 405/414, desktop 391/392. Unsafe recount
+unchanged 462/25. `fmt --check` rc=0, full-feature clippy rc=0. Receipt:
+[`perf/raw/wave2-l15-settings-ui-2026-12-12.txt`](perf/raw/wave2-l15-settings-ui-2026-12-12.txt).
+Gate + windows KPI run post-commit on the stamped HEAD.
+
+**UNVERIFIED.** Live operator rows (checklist row 38): mid-call DSP
+toggles, HW flip during screen share (Chrome recovers within a frame),
+saved-device unplug fallback, speaker test audibility. AEC re-engage
+reconverges over ~1 s by design.

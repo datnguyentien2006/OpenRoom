@@ -1,0 +1,91 @@
+W2-L15 - In-App Settings UI: devices, audio DSP, GPU/CPU codec mode & persistence
+Date: 2026-12-12. Base: 2f4388e (W2-L14). Audit: .opencode/zr-cua-loop/wave2-l15/diag-w2-l15-settings.md
+
+Objective: replace env-var-only media tuning with an in-app Settings UI
+reachable from Lobby and Meeting, backed by persistent local config and
+crash-free live hot-swap, with zero regression to T1/T2/T4 or FIX-L7.
+
+What was already there (audit): device enumeration/pickers, lobby+meeting
+SwitchMic/Speaker/Camera commands, speaker test tone, atomic mic meter.
+What was missing: any settings persistence, any UI surface for DSP/codec
+choice, runtime DSP toggles, and any explicit-policy encoder entry point.
+
+Fixes:
+- settings.rs (new): UserSettings (versioned, manual serde_json mapping,
+  zero new deps) persisted atomically (tmp+rename) to ZR_SETTINGS_PATH or
+  the OS config dir (APPDATA/XDG_CONFIG_HOME/HOME/.config zoom-rust).
+  Missing file -> defaults silently; corrupt/non-object/wrong-version/
+  unreadable JSON -> defaults + one WARN, never panic.
+  Env precedence (trimmed non-empty env > file > default) resolved once
+  at startup via pure fns; presence of ZR_HW_VIDEO is badged in UI.
+- media.rs: ToggleCanceller/ToggleSuppressor desktop wrappers around the
+  real AEC3/NLMS/RNNoise objects, gated by shared Arc<AtomicBool>s checked
+  per audio frame (no capture reopen, no RTP drop): AEC rebuilds fresh on
+  re-enable (no reset exists), suppressor resets on re-enable. Handle
+  accessors set_aec_enabled/set_ns_enabled; reconciled initial values from
+  env>file resolution. Mid-meeting toggles also re-seed Meeting.aec so the
+  headphones warning stays truthful.
+- hw_codec.rs (minimal accessor, audit-proven strictly required):
+  AutoH264Encoder::{new,screen_encoder} now delegate to a parameterized
+  build_with_policy; new pub *_with_policy constructors (encoder + decoder).
+  Existing env behavior byte-identical. set_var runtime approach rejected
+  (edition 2024 unsafe fn + concurrent env readers = UB).
+- screen.rs: software_encoder bool replaced by shared HwPolicyAtomic;
+  per-frame check recreates the screen encoder at the current fitted size
+  on a settings flip (pending_force=true => first post-flip packet is IDR,
+  SPS/PPS via normalizer), failure keeps the old encoder with warn-once.
+  Camera simulcast stays OpenH264 by the W2-L12 decision (documented in UI);
+  decode policy stays env-only at pipeline build — the settings
+  choice does not reach the decoder this turn (pipeline.rs locked,
+  AutoH264Decoder::new_with_policy has no pipeline caller), and no
+  camera/decode hot-swap is claimed.
+- UI: screens/settings.rs overlay (mirrors devices modal) + Settings
+  buttons in prejoin controls card and meeting header (dock untouched);
+  camera/mic/speaker selectors reusing existing pick messages, mic level
+  bar from the existing atomic meter, Test Speaker via existing
+  play_test_tone path, AEC3/RNNoise toggles, HW selector Auto/GPU/CPU with
+  env-override note. Esc closes Settings FIRST (before devices/panel/
+  fullscreen/leave); PageUp/PageDown and PTT refuse while Settings is open.
+  FIX-L7 frames() lines byte-identical. 12 new i18n keys EN+VI.
+
+Tests + negative proofs (pre-commit, MSVC 1.100.0):
+- settings.rs: round-trip (incl. Specific ids), missing/corrupt/non-object/
+  wrong-version/per-field fallback, atomic overwrite leaves no .tmp,
+  selection conversion, hw mapping/resolve precedence table — PASS.
+- media.rs: counting-fake wrapper tests (disabled => inner never called;
+  re-enable rebuilds canceller fresh / resets suppressor) — PASS.
+- app.rs: Esc closes Settings before fullscreen (second Esc then exits
+  fullscreen), gallery keys + PTT refused while open, SetAec updates
+  atomic + meeting seed + persisted file — PASS.
+- screen.rs: constant-fill policy-flip test (Software->Auto mid-share:
+  keyframe within 2 packets of flip) — PASS. NEGATIVE (swap disabled):
+  FAIL "no keyframe followed the mid-share policy flip" -> restored.
+- NEGATIVE env precedence disabled (resolve_hw_choice ignores env):
+  FAIL -> restored. NEGATIVE Esc settings arm disabled: FAIL
+  (fullscreen restored instead) -> restored.
+- fmt --check rc=0; full-feature clippy rc=0. Totals by --list: media
+  --lib 405 default / 414 full-feature (accessor adds no lib tests);
+  desktop 391 default / 392 full-feature (measured by --list; +19 over the
+  372/373 W2-L14 totals). Unsafe recount unchanged 462/25 (zero new unsafe
+  sites; additive files reworded to keep the count honest).
+- Post-commit: gate.ps1 (14 steps incl. kpi) + windows-msvc release KPI
+  run on stamped HEAD evaluate Group C invariants unchanged.
+
+Locks: 25 locked paths DIFF_LINES=0 vs 2f4388e (verified in Step D);
+hw_codec.rs carries ONLY the explicit-policy accessor (audit-proven
+strictly impossible otherwise); app.rs FIX-L7 lines untouched;
+fsdiag.patch untouched (10670 B).
+
+Honesty:
+- Verified: persistence round-trip/corruption recovery, env precedence,
+  DSP wrapper bypass/rebuild semantics, screen encoder flip -> IDR,
+  Esc priority + key guards, speaker-test path exists (lobby tone).
+- Unverified-or-mock: no live device hardware was exercised (fake
+  counting cancellers/suppressors, scripted sources, temp settings
+  files); camera codec remains OpenH264 by design (UI says so);
+  decode policy remains env-only (pipeline locked/unwired).
+- Not-done-or-blocked: live operator rows (checklist row 38): toggle
+  AEC/RNNoise mid-call, flip HW mode mid-share (Chrome viewer must
+  recover within a frame), unplug saved mic/camera (fallback to
+  Default), Test Speaker audibility. AEC re-engage reconverges over
+  ~1s of frames by design (fresh AEC3 state).

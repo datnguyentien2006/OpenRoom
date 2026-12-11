@@ -456,7 +456,27 @@ impl AutoH264Encoder {
     /// (see the module note). Mirrors [`OpenH264Encoder::new`]'s signature so
     /// call sites swap by name only.
     pub fn new(width: u32, height: u32, fps: u32, bitrate_bps: u32) -> Result<Self, EncodeError> {
-        Self::build(Content::Camera, width, height, fps, bitrate_bps)
+        Self::build_with_policy(
+            hw_policy_from_env(),
+            Content::Camera,
+            width,
+            height,
+            fps,
+            bitrate_bps,
+        )
+    }
+
+    /// Build a **camera** encoder under an explicit [`HwPolicy`], bypassing
+    /// `ZR_HW_VIDEO`. The env-reading [`Self::new`] above is this with the
+    /// env policy, unchanged.
+    pub fn new_with_policy(
+        policy: HwPolicy,
+        width: u32,
+        height: u32,
+        fps: u32,
+        bitrate_bps: u32,
+    ) -> Result<Self, EncodeError> {
+        Self::build_with_policy(policy, Content::Camera, width, height, fps, bitrate_bps)
     }
 
     /// Build a **screen-share** encoder. Mirrors
@@ -467,17 +487,37 @@ impl AutoH264Encoder {
         fps: u32,
         bitrate_bps: u32,
     ) -> Result<Self, EncodeError> {
-        Self::build(Content::Screen, width, height, fps, bitrate_bps)
+        Self::build_with_policy(
+            hw_policy_from_env(),
+            Content::Screen,
+            width,
+            height,
+            fps,
+            bitrate_bps,
+        )
     }
 
-    fn build(
+    /// Build a **screen-share** encoder under an explicit [`HwPolicy`],
+    /// bypassing `ZR_HW_VIDEO`. The env-reading [`Self::screen_encoder`]
+    /// above is this with the env policy, unchanged.
+    pub fn screen_encoder_with_policy(
+        policy: HwPolicy,
+        width: u32,
+        height: u32,
+        fps: u32,
+        bitrate_bps: u32,
+    ) -> Result<Self, EncodeError> {
+        Self::build_with_policy(policy, Content::Screen, width, height, fps, bitrate_bps)
+    }
+
+    fn build_with_policy(
+        policy: HwPolicy,
         content: Content,
         width: u32,
         height: u32,
         fps: u32,
         bitrate_bps: u32,
     ) -> Result<Self, EncodeError> {
-        let policy = hw_policy_from_env();
         // The availability bit is "the MF module is compiled in", not "an MF
         // encoder will build": construction can still fail (no hardware
         // device), and Auto absorbs that below while HardwareOnly surfaces
@@ -831,8 +871,18 @@ impl AutoH264Decoder {
     /// only a broken OpenH264 install makes this fail, and that failure is
     /// reported rather than hidden.
     pub fn new() -> Result<Self, DecodeError> {
+        Self::new_with_policy(hw_decode_enabled_env())
+    }
+
+    /// Build a decoder slot with an explicit hardware-decode decision,
+    /// bypassing `ZR_HW_DECODE`. The fallback semantics still follow the
+    /// `ZR_HW_VIDEO` policy read from the environment (`HardwareOnly`
+    /// propagates hardware failures instead of swapping to OpenH264), and
+    /// `hw_decode = false` is exactly the OpenH264 path [`Self::new`] takes
+    /// today.
+    pub fn new_with_policy(hw_decode: bool) -> Result<Self, DecodeError> {
         let policy = hw_policy_from_env();
-        if hw_decode_enabled_env() {
+        if hw_decode {
             match spawn_mf_decode_worker() {
                 Ok(mf_tx) => {
                     // The MF decoder lives in its worker thread; `inner` is

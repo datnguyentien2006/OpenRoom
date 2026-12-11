@@ -442,6 +442,18 @@ pub fn view<'a>(app: &'a App, tokens: Tokens) -> Element<'a, Message> {
             )
             .id(devices_button_id()),
         );
+        // The settings control lives beside the device control, for the
+        // same reason: a meeting-wide choice, not a dock toggle. Shown
+        // whenever the meeting is live (the dock stays untouched).
+        top = top.push(
+            container(
+                button(text(i18n::t(lang, K::SettingsButton)).size(11))
+                    .padding([size::S1, size::S3])
+                    .on_press(Message::ToggleSettings)
+                    .style(move |_, status| style::segment(tokens, status, app.settings_open)),
+            )
+            .id(settings_button_id()),
+        );
     }
     top = top.push(
         button(text(i18n::t(lang, K::StatsToggle)).size(11))
@@ -645,7 +657,15 @@ pub fn view<'a>(app: &'a App, tokens: Tokens) -> Element<'a, Message> {
     // The always-open picker is an overlay over the meeting while a choice is
     // pending: Share opened it and no share is live or starting. Over the body,
     // not instead of it, so the room stays visible behind the panel.
-    let body: Element<'a, Message> = if app.devices_open {
+    let body: Element<'a, Message> = if app.settings_open {
+        // The settings overlay, over the room on the same Stack pattern as
+        // the device modal below it (the two are never up together: opening
+        // either closes the other in the app).
+        Stack::new()
+            .push(body)
+            .push(crate::screens::settings::view(app, tokens))
+            .into()
+    } else if app.devices_open {
         Stack::new()
             .push(body)
             .push(device_picker(tokens, lang, app))
@@ -2407,6 +2427,11 @@ pub(crate) fn share_picker_cancel_id() -> iced::widget::Id {
 /// the preference is offered and that a press sets it.
 pub(crate) fn share_picker_audio_id() -> iced::widget::Id {
     iced::widget::Id::from("meeting-share-picker-audio")
+}
+
+/// The `widget::Id` of the header's settings control.
+pub(crate) fn settings_button_id() -> iced::widget::Id {
+    iced::widget::Id::from("meeting-settings-button")
 }
 
 /// The `widget::Id` of the header's device control.
