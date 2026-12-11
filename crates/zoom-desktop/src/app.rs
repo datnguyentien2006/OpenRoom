@@ -17,6 +17,7 @@
 //!   the screen it is measuring, so `scripts/desktop-budget.ps1` measures the
 //!   real screen without a script driving the UI.
 
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use iced::keyboard::{self, Key, key::Named};
@@ -30,7 +31,7 @@ use zoom_client_core::roomid::{self, RoomIdError};
 use zoom_client_core::secret::Secret;
 use zoom_client_media::camera_supervisor::CameraState;
 use zoom_client_media::device_select::{
-    DeviceInventory, DeviceKind, DeviceSelection, FallbackReason,
+    DeviceId, DeviceInventory, DeviceKind, DeviceSelection, FallbackReason,
 };
 use zoom_client_media::screen_source::{CaptureTarget, TargetLabel};
 use zoom_proto::api::{CreateRoom, Issued, JoinRoom, Mode, RoomIdRules};
@@ -44,6 +45,7 @@ use crate::probe::{Probe, Screen as ProbeScreen};
 use crate::screens::{
     Live, Meeting, PanelTab, Prejoin, Screen, Share, meeting, prejoin, share, welcome,
 };
+use crate::settings::{HwEncodeChoice, UserSettings};
 use crate::theme;
 use crate::timer::Delay;
 use crate::{link, theme::Tokens};
@@ -201,6 +203,20 @@ pub struct App {
     /// Whether the device modal is open. Only one overlay is up at a time:
     /// opening this closes the share picker, and opening the picker closes this.
     pub devices_open: bool,
+    /// The persisted user settings (W2-L15): the device picks and the AEC /
+    /// NS / hardware-encode toggles the settings overlay edits. Loaded once
+    /// in App::new and written back on every settings change; the live
+    /// atomics on the media handle are what a meeting actually runs, seeded
+    /// from the environment-resolved values of these at meeting start.
+    pub settings: UserSettings,
+    /// Where the settings file lives. Resolved once in App::new (see
+    /// crate::settings::resolve_settings_path) and kept so every persist
+    /// writes the same file the load read.
+    pub settings_path: PathBuf,
+    /// Whether the settings overlay is open. Only one overlay is up at a
+    /// time, like devices_open: opening either closes the other (and the
+    /// share picker), and Esc closes this one first of all (see on_escape).
+    pub settings_open: bool,
     /// The microphone, speaker and camera the participant picked, remembered so
     /// the modal can mark the active row. `Default` follows the OS default.
     pub mic_device: DeviceSelection,
@@ -347,6 +363,9 @@ impl App {
             capture_exclusion_attempted: Some(false),
             devices: DeviceInventory::default(),
             devices_open: false,
+            settings: UserSettings::default(),
+            settings_path: PathBuf::new(),
+            settings_open: false,
             mic_device: DeviceSelection::Default,
             speaker_device: DeviceSelection::Default,
             camera_device: DeviceSelection::Default,
@@ -370,6 +389,15 @@ impl App {
             moderation_notice: None,
         };
 
+        // The persisted settings seed the device picks the lobby and the
+        // meeting open on (the environment has no say over devices): a
+        // stored id that is gone or blank reads as the OS default, through
+        // the same DeviceSelection the modal writes.
+        app.settings_path = crate::settings::resolve_settings_path();
+        app.settings = crate::settings::load(&app.settings_path);
+        app.mic_device = selection_from_stored(app.settings.microphone.as_deref());
+        app.speaker_device = selection_from_stored(app.settings.speaker.as_deref());
+        app.camera_device = selection_from_stored(app.settings.camera.as_deref());
         app.probe = Probe::from_env(process_start, Instant::now());
         if let Some(probe) = &app.probe {
             app.present_for_probe(probe.screen());
@@ -404,6 +432,49 @@ impl App {
             JoinPhase::Seated(seated) => Some(seated.role),
             _ => None,
         }
+    }
+
+    /// Whether echo cancellation is on right now: the live meeting's shared
+    /// flag when a meeting is up (so an in-session toggle shows at once),
+    /// else the environment-resolved persisted choice the next meeting
+    /// would seed from.
+    pub fn aec_enabled(&self) -> bool {
+        if let Some(handle) = media_handle(self) {
+            return handle
+                .aec_enabled()
+                .load(std::sync::atomic::Ordering::Relaxed);
+        }
+        media::resolve_aec_enabled(
+            std::env::var("ZR_AEC").ok().as_deref(),
+            self.settings.aec3_enabled,
+        )
+    }
+
+    /// Whether noise suppression is on right now (see aec_enabled).
+    pub fn ns_enabled(&self) -> bool {
+        if let Some(handle) = media_handle(self) {
+            return handle
+                .ns_enabled()
+                .load(std::sync::atomic::Ordering::Relaxed);
+        }
+        media::resolve_ns_enabled(
+            std::env::var("ZR_NS").ok().as_deref(),
+            self.settings.rnnoise_enabled,
+        )
+    }
+
+    /// The screen encoder's hardware choice right now: the live atomic's
+    /// choice in a meeting, else the environment-resolved persisted choice.
+    /// (The camera is never on this policy: it stays on its software
+    /// simulcast encoder by the W2-L12 decision.)
+    pub fn hw_encode(&self) -> HwEncodeChoice {
+        if let Some(handle) = media_handle(self) {
+            return crate::settings::choice_from_atomic(&handle.hw_policy());
+        }
+        crate::settings::resolve_hw_choice(
+            std::env::var("ZR_HW_VIDEO").ok().as_deref(),
+            self.settings.hw_video_policy,
+        )
     }
 
     /// The deployment's room-ID rules, or the defaults until it has answered.
@@ -521,6 +592,25 @@ impl App {
         if live.is_none() {
             grid.pin_render_off();
         }
+        // The echo warning's seed is the resolved toggle, not the raw
+        // environment: an in-session settings flip (persisted, and applied to
+        // the live flag) is what this meeting runs, and a settings choice
+        // with no environment present is what the next launch runs. When AEC
+        // is on, the environment's own canceller choice is kept (nlms stays
+        // nlms); when it is off the meeting reads as the headset-only opt-out
+        // the warning exists for.
+        let aec_env = std::env::var("ZR_AEC").ok();
+        let aec_seed = if media::resolve_aec_enabled(aec_env.as_deref(), self.settings.aec3_enabled)
+        {
+            let choice = media::aec_choice(aec_env.as_deref());
+            if choice.cancels_echo() {
+                choice
+            } else {
+                media::AecChoice::Aec3
+            }
+        } else {
+            media::AecChoice::HeadsetOnly
+        };
         self.meeting = Some(Meeting {
             grid,
             fps,
@@ -529,7 +619,7 @@ impl App {
             mic: None,
             camera: None,
             stats: None,
-            aec: crate::media::aec_choice(std::env::var("ZR_AEC").ok().as_deref()),
+            aec: aec_seed,
             render: Default::default(),
         });
         self.screen = Screen::Meeting;
@@ -548,7 +638,23 @@ impl App {
         let JoinPhase::Seated(seat) = &self.phase else {
             return None;
         };
-        let handle = media::Handle::start(
+        // The settings toggles seed the handle's shared atomics at their
+        // resolved values (environment over persisted choice, per key): the
+        // wrappers and the screen encoder read those atomics from here on,
+        // and the settings overlay writes them in session.
+        let aec = media::resolve_aec_enabled(
+            std::env::var("ZR_AEC").ok().as_deref(),
+            self.settings.aec3_enabled,
+        );
+        let ns = media::resolve_ns_enabled(
+            std::env::var("ZR_NS").ok().as_deref(),
+            self.settings.rnnoise_enabled,
+        );
+        let hw = crate::settings::hw_policy_atomic(crate::settings::resolve_hw_choice(
+            std::env::var("ZR_HW_VIDEO").ok().as_deref(),
+            self.settings.hw_video_policy,
+        ));
+        let handle = media::Handle::start_with_policies(
             media::Start {
                 base: self.server.clone(),
                 room: seat.room_id.clone(),
@@ -564,6 +670,9 @@ impl App {
                 camera_device: self.camera_device.clone(),
             },
             0,
+            aec,
+            ns,
+            hw,
         );
         let frames = handle.frames();
         // Let an abrupt exit (Ctrl-C) stop this thread and wait, bounded, for the
@@ -588,6 +697,7 @@ impl App {
         self.share_audio_enabled = false;
         self.share_picker_open = false;
         self.devices_open = false;
+        self.settings_open = false;
         self.device_notice = None;
         // A lobby preview could only still be up if the screen changed without a
         // stop; release its devices before the next meeting reaches for them.
@@ -627,6 +737,17 @@ impl App {
             self.mode = ModeState::Loading;
             handle.send(net::Command::Mode);
         }
+    }
+}
+
+/// The device selection a stored settings id names: a present, non-empty
+/// id is that device; anything else (no pick saved, or a blank one) follows
+/// the OS default. The folder of the app's device fields, so the settings
+/// file's ids and the modal's picks are the same DeviceSelection values.
+fn selection_from_stored(id: Option<&str>) -> DeviceSelection {
+    match id {
+        Some(id) if !id.is_empty() => DeviceSelection::Specific(DeviceId::new(id.to_string())),
+        _ => DeviceSelection::Default,
     }
 }
 
@@ -761,6 +882,22 @@ pub enum Message {
     PickMic(DeviceSelection),
     PickSpeaker(DeviceSelection),
     PickCamera(DeviceSelection),
+    /// The settings overlay's control (pre-join card and meeting header):
+    /// open it, or close it when it is already up. One overlay at a time,
+    /// like the device modal beside it.
+    ToggleSettings,
+    /// The settings overlay's Close.
+    CloseSettings,
+    /// The settings overlay's AEC checkbox: apply the toggle to the live
+    /// send path at once (when a meeting is up), remember it in the
+    /// persisted settings, and re-seed the meeting's echo warning.
+    SetAec(bool),
+    /// The settings overlay's NS checkbox, applied the same way.
+    SetNs(bool),
+    /// The settings overlay's hardware-encode radio (Auto / GPU / CPU):
+    /// applied to the live screen encoder through the shared policy atomic
+    /// and persisted for the next launch, where the environment re-wins.
+    SetHwEncode(HwEncodeChoice),
     /// The participant confirmed they are on headphones, hiding the echo warning
     /// for the rest of this meeting (ADR-0030's echo-off arm, made visible rather
     /// than assumed; it stands only under the `ZR_AEC=off` opt-out).
@@ -992,6 +1129,15 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
             app.lobby_speaker = None;
             if let Some(lobby) = &app.lobby {
                 lobby.send(lobby::Command::TestSpeaker);
+            } else if app.meeting.is_some() {
+                // In a meeting there is no lobby preview thread to play it:
+                // play on the picked speaker from a detached thread, exactly
+                // as the lobby does off its loop. play_test_tone debounces
+                // concurrent presses internally.
+                let sel = app.speaker_device.clone();
+                std::thread::spawn(move || {
+                    let _ = crate::media::play_test_tone(&sel);
+                });
             }
         }
 
@@ -1053,6 +1199,11 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
         Message::PickMic(sel) => pick_device(app, DeviceKind::Mic, sel),
         Message::PickSpeaker(sel) => pick_device(app, DeviceKind::Speaker, sel),
         Message::PickCamera(sel) => pick_device(app, DeviceKind::Camera, sel),
+        Message::ToggleSettings => toggle_settings(app),
+        Message::CloseSettings => app.settings_open = false,
+        Message::SetAec(on) => set_aec(app, on),
+        Message::SetNs(on) => set_ns(app, on),
+        Message::SetHwEncode(choice) => set_hw_encode(app, choice),
         Message::DismissShareError => {
             if let Some(screen) = app.screen_share.as_mut() {
                 screen.error = None;
@@ -1486,6 +1637,7 @@ fn toggle_share(app: &mut App) {
     app.share_picker_open = true;
     // Only one overlay is up at a time.
     app.devices_open = false;
+    app.settings_open = false;
     let _ = on_ptt_release(app);
 }
 
@@ -1609,12 +1761,91 @@ fn toggle_devices(app: &mut App) {
         return;
     }
     app.share_picker_open = false;
+    // The settings overlay is the other modal: opening this one closes it,
+    // exactly as opening it closes this one (see toggle_settings).
+    app.settings_open = false;
     let _ = on_ptt_release(app);
     app.device_notice = None;
     app.devices_open = true;
     refresh_devices(app);
 }
 
+/// The settings overlay's control: open the overlay or close it. Mirrors
+/// toggle_devices: opening it ends any push-to-talk and closes the other
+/// overlays (the device modal and the share picker), so only one is ever
+/// up; a second press closes it. Reachable only where a device target is
+/// up (the lobby preview or a live meeting), the same rule the modal uses.
+fn toggle_settings(app: &mut App) {
+    if app.settings_open {
+        app.settings_open = false;
+        return;
+    }
+    if !has_device_target(app) {
+        return;
+    }
+    app.devices_open = false;
+    app.share_picker_open = false;
+    let _ = on_ptt_release(app);
+    app.settings_open = true;
+}
+
+/// Write the settings file. A failed write keeps the in-memory choice (the
+/// toggle has already applied it) and warns once per attempt, rather than
+/// rolling the user's press back over a filesystem problem.
+fn persist_settings(app: &App) {
+    if let Err(e) = crate::settings::save(&app.settings_path, &app.settings) {
+        tracing::warn!(
+            error = %e,
+            path = %app.settings_path.display(),
+            "settings save failed; the choice is kept in memory only"
+        );
+    }
+}
+
+/// The settings overlay's AEC checkbox. The flag store reaches the send
+/// thread's wrapper on its next frame; persisted here so the next launch
+/// seeds from it (where an environment setting still re-wins). The
+/// meeting's echo warning follows the same press: off reads as the
+/// headset-only opt-out, on restores a cancelling choice (keeping nlms
+/// when that is what this meeting opened with).
+fn set_aec(app: &mut App, on: bool) {
+    app.settings.aec3_enabled = on;
+    persist_settings(app);
+    if let Some(handle) = media_handle(app) {
+        handle.set_aec_enabled(on);
+    }
+    if let Some(meeting) = &mut app.meeting {
+        meeting.aec = if on {
+            if meeting.aec.cancels_echo() {
+                meeting.aec
+            } else {
+                media::AecChoice::Aec3
+            }
+        } else {
+            media::AecChoice::HeadsetOnly
+        };
+    }
+}
+
+/// The settings overlay's NS checkbox, applied like the AEC one.
+fn set_ns(app: &mut App, on: bool) {
+    app.settings.rnnoise_enabled = on;
+    persist_settings(app);
+    if let Some(handle) = media_handle(app) {
+        handle.set_ns_enabled(on);
+    }
+}
+
+/// The settings overlay's hardware-encode radio. The stored code reaches
+/// the screen send loop on its next frame (it recreates the encoder then);
+/// persisted here for the next launch, where ZR_HW_VIDEO re-wins if set.
+fn set_hw_encode(app: &mut App, choice: HwEncodeChoice) {
+    app.settings.hw_video_policy = choice;
+    persist_settings(app);
+    if let Some(handle) = media_handle(app) {
+        handle.set_hw_encode(choice);
+    }
+}
 /// Ask the active thread to re-enumerate the machine's devices: the meeting's
 /// media thread, or the pre-join lobby's preview. A no-op when neither is up.
 fn refresh_devices(app: &mut App) {
@@ -1651,6 +1882,17 @@ fn pick_device(app: &mut App, kind: DeviceKind, sel: DeviceSelection) {
         DeviceKind::Speaker => app.speaker_device = sel,
         DeviceKind::Camera => app.camera_device = sel,
     }
+    // The pick is also the persisted one: remember its id (None for the OS
+    // default) so the next launch opens on it. Written after the field
+    // assignment above, from the field, so a pick that fell back at open
+    // still records what the user chose — the modal's own tick is corrected
+    // by the switch's notice, as before.
+    match kind {
+        DeviceKind::Mic => app.settings.microphone = app.mic_device.id().map(str::to_string),
+        DeviceKind::Speaker => app.settings.speaker = app.speaker_device.id().map(str::to_string),
+        DeviceKind::Camera => app.settings.camera = app.camera_device.id().map(str::to_string),
+    }
+    persist_settings(app);
     app.device_notice = None;
 }
 
@@ -2021,7 +2263,7 @@ fn on_key_pressed(app: &mut App, key: Key, modifiers: keyboard::Modifiers) -> Ta
 /// states. (A focused text field also consumes the key before the
 /// subscription sees it; these guards state the intent regardless.)
 fn on_gallery_page_key(app: &mut App, delta: i32) -> Task<Message> {
-    if app.devices_open || app.panel.is_some() {
+    if app.settings_open || app.devices_open || app.panel.is_some() {
         return Task::none();
     }
     let Some(meeting) = &app.meeting else {
@@ -2059,6 +2301,11 @@ fn on_ptt_press(app: &mut App) -> Task<Message> {
     }
     // While the device modal is up, Space picks in the panel rather than talks.
     if app.devices_open {
+        return Task::none();
+    }
+    // While the settings overlay is up, Space works its controls rather than
+    // talks, for the same reason.
+    if app.settings_open {
         return Task::none();
     }
     // The chat composer is a text field on the chat face: Space there is a
@@ -2115,7 +2362,16 @@ fn on_ptt_release(app: &mut App) -> Task<Message> {
 /// back first, and only a windowed screen goes back one step. Split from
 /// [`on_key`] so the fullscreen branch is testable without building a key event.
 fn on_escape(app: &mut App) -> Task<Message> {
-    // An open device modal takes Esc first: it closes the panel rather than
+    // An open settings overlay takes Esc before everything else, the device
+    // modal included: it is the newest panel, so Esc closes it and nothing
+    // else — a second Esc then belongs to whatever is underneath (the device
+    // modal, fullscreen, leaving). Reordering this arm below the device
+    // modal makes the settings-Esc test fail on the fullscreen app.
+    if app.settings_open {
+        app.settings_open = false;
+        return Task::none();
+    }
+    // An open device modal takes Esc next: it closes the panel rather than
     // leaving the call or giving back a fullscreen Stage.
     if app.devices_open {
         app.devices_open = false;
@@ -2424,6 +2680,9 @@ pub(crate) fn test_model(screen: Screen) -> App {
         capture_exclusion_attempted: Some(false),
         devices: DeviceInventory::default(),
         devices_open: false,
+        settings: UserSettings::default(),
+        settings_path: PathBuf::new(),
+        settings_open: false,
         mic_device: DeviceSelection::Default,
         speaker_device: DeviceSelection::Default,
         camera_device: DeviceSelection::Default,
@@ -2484,6 +2743,9 @@ mod tests {
             capture_exclusion_attempted: Some(false),
             devices: DeviceInventory::default(),
             devices_open: false,
+            settings: UserSettings::default(),
+            settings_path: PathBuf::new(),
+            settings_open: false,
             mic_device: DeviceSelection::Default,
             speaker_device: DeviceSelection::Default,
             camera_device: DeviceSelection::Default,
@@ -4025,6 +4287,161 @@ mod tests {
             Screen::Meeting,
             "a windowed Esc no longer leaves the meeting"
         );
+    }
+    #[test]
+    fn escape_closes_settings_before_fullscreen_or_leaving() {
+        // The settings overlay is the newest panel, so Esc closes it and
+        // nothing else: not the fullscreen it sits over, and not the call.
+        // A second Esc then gives the window back, as it always has.
+        let mut app = app_for_tests();
+        app.screen = Screen::Meeting;
+        let mut meeting = meeting_for_tests();
+        meeting.live = Some(live_for_tests());
+        app.meeting = Some(meeting);
+        app.window_fullscreen = true;
+        app.settings_open = true;
+
+        let _ = on_escape(&mut app);
+        assert!(!app.settings_open, "Esc did not close the settings overlay");
+        assert!(
+            app.window_fullscreen,
+            "Esc gave back fullscreen under settings"
+        );
+        assert_eq!(
+            app.screen,
+            Screen::Meeting,
+            "Esc left the call under settings"
+        );
+
+        let _ = on_escape(&mut app);
+        assert!(
+            !app.window_fullscreen,
+            "the second Esc no longer leaves fullscreen"
+        );
+        assert_eq!(app.screen, Screen::Meeting);
+    }
+
+    #[test]
+    fn the_gallery_keys_are_refused_while_settings_is_open() {
+        let mut app = app_for_tests();
+        let mut meeting = meeting_for_tests();
+        let mut live = live_for_tests();
+        live.layout.publishers = (0..25).map(|i| format!("p{i}")).collect();
+        live.gallery_page_size = 9;
+        meeting.live = Some(live);
+        app.meeting = Some(meeting);
+        app.settings_open = true;
+
+        let _ = on_gallery_page_key(&mut app, 1);
+        let _ = on_gallery_page_key(&mut app, -1);
+        let page = app
+            .meeting
+            .as_ref()
+            .expect("meeting")
+            .live
+            .as_ref()
+            .expect("live")
+            .gallery_page;
+        assert_eq!(page, 0, "a page key turned the gallery under settings");
+    }
+
+    #[test]
+    fn push_to_talk_is_refused_while_settings_is_open() {
+        use crate::media::MicReply;
+        let mut app = app_for_tests();
+        let mut meeting = meeting_for_tests();
+        meeting.live = Some(live_for_tests());
+        meeting.mic = Some(MicReply {
+            sending: false,
+            control_enabled: true,
+        });
+        app.meeting = Some(meeting);
+        app.settings_open = true;
+
+        let _ = on_ptt_press(&mut app);
+        assert!(!app.ptt_active, "Space talked while settings was up");
+        assert!(
+            live_commands(&app).is_empty(),
+            "a refused press sent a command"
+        );
+    }
+
+    #[test]
+    fn set_aec_updates_the_atomic_the_meeting_seed_and_the_file() {
+        // The settings flip has three effects that must land together: the
+        // live flag the send thread polls, the meeting's echo-warning seed,
+        // and the persisted file the next launch loads. The hardware radio
+        // rides the same path (atomic code + file).
+        let mut app = app_for_tests();
+        let mut meeting = meeting_for_tests();
+        meeting.live = Some(live_for_tests());
+        app.meeting = Some(meeting);
+        let path = std::env::temp_dir().join(format!(
+            "zr-settings-test-{}-{}.json",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_file(&path);
+        app.settings_path = path.clone();
+
+        let _ = update(&mut app, Message::SetAec(false));
+        // Cloned: the assertions below read the handle across further
+        // update calls, which a borrow of app would not survive.
+        let handle = app
+            .meeting
+            .as_ref()
+            .expect("meeting")
+            .live
+            .as_ref()
+            .expect("live")
+            .handle
+            .clone();
+        assert!(
+            !handle
+                .aec_enabled()
+                .load(std::sync::atomic::Ordering::Relaxed),
+            "SetAec(false) did not clear the live flag"
+        );
+        assert_eq!(
+            app.meeting.as_ref().expect("meeting").aec,
+            crate::media::AecChoice::HeadsetOnly,
+            "SetAec(false) did not re-seed the echo warning"
+        );
+        assert!(
+            !crate::settings::load(&path).aec3_enabled,
+            "SetAec(false) was not persisted"
+        );
+
+        let _ = update(&mut app, Message::SetAec(true));
+        assert!(
+            handle
+                .aec_enabled()
+                .load(std::sync::atomic::Ordering::Relaxed),
+            "SetAec(true) did not set the live flag"
+        );
+        assert!(
+            app.meeting.as_ref().expect("meeting").aec.cancels_echo(),
+            "SetAec(true) did not restore a cancelling seed"
+        );
+
+        let _ = update(
+            &mut app,
+            Message::SetHwEncode(crate::settings::HwEncodeChoice::Software),
+        );
+        assert_eq!(
+            crate::settings::choice_from_atomic(&handle.hw_policy()),
+            crate::settings::HwEncodeChoice::Software,
+            "SetHwEncode did not store the choice code"
+        );
+        assert_eq!(
+            crate::settings::load(&path).hw_video_policy,
+            crate::settings::HwEncodeChoice::Software,
+            "SetHwEncode was not persisted"
+        );
+        let _ = std::fs::remove_file(&path);
     }
 
     /// A meeting whose self-view camera is `Running`: `meeting_for_tests` plus a

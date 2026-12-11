@@ -219,6 +219,21 @@ keys! {
     RoomDevicesReasonLost => "room.devicesReasonLost",
     RoomDevicesReasonFailed => "room.devicesReasonFailed",
     RoomDevicesReasonNone => "room.devicesReasonNone",
+    // The settings overlay (W2-L15): the title and header button, the AEC and
+    // NS toggles, the screen-encode policy radios and their resolved-status
+    // line, the speaker test, the env-override note, and the camera note.
+    SettingsTitle => "settings.title",
+    SettingsButton => "settings.button",
+    SettingsAec => "settings.aec",
+    SettingsNs => "settings.ns",
+    SettingsHwEncode => "settings.hwEncode",
+    SettingsAuto => "settings.auto",
+    SettingsGpu => "settings.gpu",
+    SettingsCpu => "settings.cpu",
+    SettingsTestSpeaker => "settings.testSpeaker",
+    SettingsEnvOverride => "settings.envOverride",
+    SettingsCameraNote => "settings.cameraNote",
+    SettingsHwStatus => "settings.hwStatus",
     // The supervisor's own reason when it cannot open the camera or has lost it
     // (another application holding the device, a backend error), shown while the
     // camera is recovering so a blocked toggle is not a silent one. `{reason}` is
@@ -610,6 +625,24 @@ const EN: &[(&str, &str)] = &[
     ("common.dismiss", "Dismiss"),
     ("nav.language", "Language"),
     ("nav.theme", "Switch between the light and dark theme"),
+    ("settings.title", "Settings"),
+    ("settings.button", "Settings"),
+    ("settings.aec", "Echo cancellation (AEC)"),
+    ("settings.ns", "Noise suppression (NS)"),
+    ("settings.hwEncode", "Screen encode (GPU/CPU)"),
+    ("settings.auto", "Auto"),
+    ("settings.gpu", "GPU"),
+    ("settings.cpu", "CPU"),
+    ("settings.testSpeaker", "Test speaker"),
+    (
+        "settings.envOverride",
+        "ZR_HW_VIDEO is set and overrides this choice on the next launch.",
+    ),
+    (
+        "settings.cameraNote",
+        "Camera stays on software encoding (simulcast).",
+    ),
+    ("settings.hwStatus", "Screen encode: {choice}"),
     ("common.server", "Server"),
 ];
 
@@ -893,6 +926,24 @@ const VI: &[(&str, &str)] = &[
     ("common.dismiss", "Bỏ qua"),
     ("nav.language", "Ngôn ngữ"),
     ("nav.theme", "Chuyển giao diện sáng hoặc tối"),
+    ("settings.title", "Cài đặt"),
+    ("settings.button", "Cài đặt"),
+    ("settings.aec", "Khử tiếng vọng (AEC)"),
+    ("settings.ns", "Giảm ồn (NS)"),
+    ("settings.hwEncode", "Mã hóa màn hình (GPU/CPU)"),
+    ("settings.auto", "Tự động"),
+    ("settings.gpu", "GPU"),
+    ("settings.cpu", "CPU"),
+    ("settings.testSpeaker", "Thử loa"),
+    (
+        "settings.envOverride",
+        "ZR_HW_VIDEO đang được đặt và sẽ ghi đè lựa chọn này ở lần khởi động sau.",
+    ),
+    (
+        "settings.cameraNote",
+        "Camera vẫn dùng mã hóa phần mềm (simulcast).",
+    ),
+    ("settings.hwStatus", "Mã hóa màn hình: {choice}"),
     ("common.server", "Máy chủ"),
 ];
 

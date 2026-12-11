@@ -33,6 +33,7 @@ use crate::app::{App, Message};
 use crate::i18n::{self, K, Lang};
 use crate::lobby;
 use crate::screens::meeting;
+use crate::screens::settings;
 use crate::screens::welcome::{card, primary, secondary};
 use crate::screens::{frame, notice};
 use crate::style;
@@ -95,6 +96,14 @@ pub fn view<'a>(app: &'a App, tokens: Tokens) -> Element<'a, Message> {
             .push(page)
             .push(meeting::device_picker(tokens, lang, app))
             .into()
+    } else if app.settings_open {
+        // The settings overlay shares the Stack pattern: drawn over this
+        // screen while it is open, and mutually exclusive with the device
+        // modal above (opening either closes the other in the app).
+        Stack::new()
+            .push(page)
+            .push(settings::view(app, tokens))
+            .into()
     } else {
         page
     }
@@ -155,6 +164,11 @@ pub(crate) fn body<'a>(app: &'a App, tokens: Tokens) -> Element<'a, Message> {
                     tokens,
                     i18n::t(lang, K::RoomDevicesButton),
                     Message::ToggleDevices
+                ),
+                secondary(
+                    tokens,
+                    i18n::t(lang, K::SettingsButton),
+                    Message::ToggleSettings
                 ),
                 test_speaker_button(tokens, lang),
             ]
@@ -336,7 +350,7 @@ fn picks<'a>(app: &'a App, tokens: Tokens) -> Element<'a, Message> {
     .into()
 }
 
-fn pick_row<'a>(
+pub(crate) fn pick_row<'a>(
     tokens: Tokens,
     lang: Lang,
     heading: K,

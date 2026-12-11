@@ -53,6 +53,7 @@ mod probe;
 mod procstat;
 mod screen;
 mod screens;
+mod settings;
 mod signal;
 mod stream_once;
 mod style;
