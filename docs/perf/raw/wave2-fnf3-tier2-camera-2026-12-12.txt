@@ -1,0 +1,53 @@
+W2-FnF-3 - Tier-2 camera publisher reattach: retained receiver slot and PLI re-offer
+Date: 2026-12-12. Audit: .opencode/zr-cua-loop/wave2-fnf3/diag-wave2-fnf3.md
+
+Objective: after a Tier-2 rebuild (RebuildAll: seat reopen + subscriber rebuild + publisher restart), the camera must resume publishing without the operator toggling the camera off and on, and without reopening the capture device. No supervisor restart, no encoder restart.
+
+Premise correction (audit; load-bearing for the fix; line numbers re-verified by grep on the final tree):
+- There is NO supervisor-to-publisher channel. The camera supervisor is pull/latest-slot: its worker fn run is at crates/zoom-client-media/src/camera_supervisor.rs:498 (the audit cited :501 at its baseline; corrected here for the final tree). It owns the device and publishes the latest frame into a slot a reader clones from; nothing is pushed to a publisher.
+- The VideoSend encoder thread (crates/zoom-desktop/src/video.rs, struct :283, start :295) pulls that slot, encodes both layers, and try_sends encoded packets (try_send :556) into ONE sync_channel cap 8 (VIDEO_QUEUE_CAP = 8, video.rs:52) created in the media loop at media.rs:3524.
+- The receiver was moved into the first publisher generation and destroyed on publisher death: the death path at media.rs:4043 (publisher = None;) joins the send thread and drops the receiver BEFORE the Tier-2 block runs, so the encoder sender then sees Disconnected (video.rs:564) and the encoder thread exits. The supervisor and its MF device are untouched throughout (its opens counter does not move on a reconnect).
+
+Fix (crates/zoom-desktop/src/media.rs ONLY, 434+/27- primary-measured; final-tree lines):
+1. Retained receiver slot owned by the media loop: type VideoRxSlot = Arc<Mutex<Option<Receiver<VideoPacket>>>> at media.rs:1327; declared beside video_send at media.rs:3518; stored at media.rs:3537 (video_rx_slot = Some(Arc::new(Mutex::new(Some(rx))))).
+2. Thread signatures take slot clones/refs (all media.rs): AudioSend::start fn media.rs:1342 (videos: Option<VideoRxSlot>), send_worker fn media.rs:1781 (param media.rs:1786; calls send_pass at media.rs:1875 with videos.as_ref() at media.rs:1880), send_pass fn media.rs:1580 (param media.rs:1585). The production drain site is the drain_video_slot helper at media.rs:1547 (generic over a PacketSink): it lock-borrows the receiver and try_recvs only around the bounded drain (call site inside send_pass at media.rs:1754, drain call media.rs:1755), poison-recovering; it never takes ownership.
+3. Join-before-attach is preserved by the untouched publisher = None; lines: death path media.rs:4043 and Tier-2 media.rs:4648. The old send worker is joined before any new consumer attaches, so no two consumers drain concurrently; the receiver itself survives in the media-loop slot.
+4. PLI Arc retained: let video_offer_retained = video_offer.clone(); at media.rs:3563 (before the first setup moves video_offer at media.rs:3586; the first start passes video_rx_slot.clone() at media.rs:3597). Tier-2 re-offers Some(pli) (video: video_offer_retained.clone() at media.rs:4658) even when the camera is OFF: OFF itself is preserved by the supervisor/encoder, and the m-line persists so a later toggle-on can publish.
+5. On a successful Tier-2 start with video offered (AudioSend::start at media.rs:4672, Ok arm media.rs:4673, gated on video_rx_slot.is_some() at media.rs:4675): cam_on is read at media.rs:4676 (camera enabled check); only if cam_on, both Q|H bits are fetch_or-ed AFTER start (media.rs:4677, fetch_or media.rs:4680) for a fresh IDR on both layers; and exactly one INFO line is logged per successful Tier-2 with video offered: "tier2 reconnect camera publisher reattached enabled=<bool>" (log call media.rs:4682, message media.rs:4683). No such line when there is no camera/video at join (the is_some gate).
+6. Repeated Tier-2 clones the same slot and pli Arc each generation; a start failure releases only the Arc clone (the slot still holds the receiver in the media loop, so an SM retry re-clones the same slot). video.rs, reconnect.rs and app.rs untouched; locks DIFF_LINES=0 (primary verified).
+
+Tier-1 untouched: the Tier-1 loopback is in the LOCKED media crate (gate-proven; its drop-and-rejoin test is at crates/zoom-client-media/tests/receive.rs:1150), and the Tier-1 execution block (media.rs:4732, subscriber rebuild call media.rs:4739) references neither the publisher nor the slot. Tier-1 camera survival was already correct because the encoder/publisher pair never dies on that path.
+
+Tests (primary-measured, pre-commit; no cargo run by this docs pass):
+- NEW a_reattached_video_receiver_survives_a_publisher_stop_and_start (fn media.rs:7570), over the real bridge helpers (RecordingSink media.rs:7422, synthetic_video_bridge media.rs:7462, spawn_video_consumer media.rs:7500, stop_consumer media.rs:7520, wait_for_both_layer_keyframes media.rs:7543): real synthetic Camera + real VideoSend + slot; consumer 1 stop/join with frozen count, pli bits set, consumer 2 receives keyframes on both layers, a SECOND rebind (consumer 3) likewise, camera opens counter unchanged across rebinds (assert media.rs:7661), video_send still alive after consumer 1 stops (assert media.rs:7603).
+- NEW camera_off_at_rebind_attaches_but_sends_nothing_until_on (fn media.rs:7673): OFF state via the supervisor (slot still Some, pli bits == 0, 0 packets drained over a 300 ms window); on toggle-on, resumed keyframes on both layers and opens +1 exactly on the OFF-to-ON reopen only (assert media.rs:7744).
+- UPDATED existing send_pass ordering tests (slot wrap only, assertions unchanged): a_video_backlog_is_never_written_ahead_of_the_microphone (fn media.rs:7224, slot media.rs:7238) and a_video_burst_cannot_lengthen_an_audio_pass (fn media.rs:7333, slot media.rs:7346).
+- Evidence (primary-measured): MSVC targeted 4/4; regressions escap 12 + dsp 3 + set_aec/set_ns + meeting_speaker + guards 2 = 20/20; WSL targeted bridge 2 + escap 12 = 14/14. MSVC --list desktop 423 default / 424 full-feature (+2 new vs FnF-2 421/422); WSL default list 420. fmt rc=0, full-feature clippy rc=0; unsafe recount 462/25 identical.
+
+Flake disclosure (precise; do NOT read this pass as a clean pre-commit full run): the first full MSVC desktop full-feature run pre-commit was 421 passed, 3 failed - a_hung_camera_pull_never_stalls_or_drops_the_audio_send (fn media.rs:7031; 60 ms wall-clock gap bound, measured 69-91 ms; the test passes videos as None at media.rs:7101 so the slot lock is never taken - an untouched path; isolated reruns PASS then FAIL back-to-back, i.e. intermittent, the documented hung-camera flake also seen in W2-L16) plus 2 screen MF tests (NVIDIA MFT ActivateObject 0xC00D36B2; PASS isolated). The post-commit Step D rerun is the final count in the turn report; this receipt records the pre-commit full run with these flakes and their isolated results, and does not claim 424/424 pre-commit.
+
+Negative proof (verbatim from the toggle run; ONLY change: drain_video_slot borrow-to-take single-owner semantics - held.as_ref() at media.rs:1552 becomes held.take(), consumer 1's held take drops the receiver at helper return; final-tree grep: the assert! sits at media.rs:7594 with its message at media.rs:7599, so the toggle-run panic line 7594 coincides with the final-tree assert - no line shift to annotate, unlike FnF-1/FnF-2):
+a_reattached_video_receiver_survives_a_publisher_stop_and_start panicked at crates\zoom-desktop\src\media.rs:7594:9 `consumer 1 never received both layers` NEG_RC=101.
+Restored -> same test PASS rc=0, fmt --check 0.
+
+Locks: source diff = media.rs only (434+/27- primary-measured); video.rs, reconnect.rs, app.rs and all locked paths DIFF_LINES=0 (primary verified); Tier-1 block references neither publisher nor slot.
+
+Honesty lists:
+Verified:
+- Bridge mechanism with a real VideoSend and a real synthetic camera on both OSes: stop/join/frozen-count, rebind twice, both-layer IDR after the pli bits, OFF attach with no send then resume on toggle-on, opens counter unchanged across rebinds and exactly +1 on the OFF-to-ON reopen only.
+- Updated send_pass ordering tests (audio-before-video, burst bound) pass with the slot wrap and unchanged assertions.
+- Regression sets above, negative proof executed and restored, fmt/clippy rc=0.
+
+Unverified-or-mock:
+- The full Tier-2 sequence inside run_inner is NOT unit-driven (seat reopen + subscriber rebuild + publisher restart live in one thread fn): bridge-level proof plus code inspection only.
+- The pli-bit IDR landing on a REAL rebuilt RTP leg (debounce and ZR_PLI=off caveats in diag section 4; the SFU PLI backstop is external).
+- Live Windows 11 physical webcam across a real Tier-2 outage with a Chrome viewer - checklist row 42.
+- Repeated Tier-2 on a live network.
+
+Not-done-or-blocked:
+- FnF-4..FnF-7 untouched.
+- video.rs and reconnect.rs unchanged (no unlock needed); app.rs untouched.
+- K3 deferred (recorded in the FnF-2 ledger operator update and checklist row 41 as a brief-supplied note; no K3 token was found in docs/ when searched for this pass).
+- The encoder-restart alternative was rejected in the audit (fallback only if the live gate shows the IDR missing); not implemented.
+
+Post-commit: gate.ps1 + windows-msvc KPI run on the stamped HEAD prove workspace totals. The post-commit Step D rerun is the final desktop count in the turn report.
