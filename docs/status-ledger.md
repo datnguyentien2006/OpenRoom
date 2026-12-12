@@ -1741,3 +1741,42 @@ Wi-Fi<->4G handoff recover in place, long outage + Leave during
 Reconnecting exits cleanly with no ghost roster entry, loss spikes move
 the badge Good->Weak only when sustained. No live network impairment
 was run for this receipt.
+## W2-FnF-1 - Escape never leaves a (fullscreen) meeting; 3-tier Esc cascade (2026-12-12)
+
+**Gap.** The sole Esc path (`app.rs:1464->1098->2285->2310->on_escape`)
+called `leave_meeting()` unconditionally in the windowed Meeting arm
+-> `Screen::Welcome`, with no leave confirmation existing: a second Esc
+in a fullscreen-then-windowed meeting destroyed the call. `share_picker_open`
+was absent from the old ladder entirely.
+Audit: `.opencode/zr-cua-loop/wave2-fnf1/diag-wave2-fnf1.md`.
+
+**Fix.** Pure `escape_action` helper (enum `EscapeAction` `app.rs:2441`,
+fn `app.rs:2452`) with precedence settings > devices > share_picker >
+remove_pending > panel > Meeting(fullscreen ? ExitFullscreen : NoOp) /
+Prejoin|Share -> GoBack / Welcome -> NoOp; `on_escape` `app.rs:2496`
+executes it. The Meeting `leave_meeting()` fallback is DELETED
+(`leave_meeting` unchanged; dock Leave still uses it) — Esc never
+leaves a meeting. `crates/zoom-desktop/src/app.rs` only; FIX-L7 untouched.
+
+**Tests.** escap filter 12/12 PASS on both MSVC (full-feature) and WSL
+Linux (default). Legacy test renamed+inverted to
+`escape_from_fullscreen_then_windowed_meeting_is_noop` `app.rs:4405`;
+6 new tests (settings-before-fullscreen `app.rs:4471`, share-picker
+`app.rs:4493`, remove-disarm `app.rs:4510`, cascade `app.rs:4536`,
+lobby settings `app.rs:4567`, precedence table `app.rs:4580`);
+`#[test]` attrs 87->93 vs HEAD. Kept Esc tests PASS unchanged; W2-L15
+guards PASS 2/2. Negative proof executed (Tier-3 executor reverted ->
+`left: Welcome / right: Meeting`, NEG_RC=101) -> restored PASS.
+Totals by --list: desktop 418 default / 419 full-feature (WSL default
+415); full-feature suite 419/419 rc=0 pre-commit. Unsafe recount
+unchanged 462/25; fmt rc=0, full-feature clippy rc=0. Receipt:
+[`perf/raw/wave2-fnf1-esc-3tier-2026-12-12.txt`](perf/raw/wave2-fnf1-esc-3tier-2026-12-12.txt).
+Gate + windows KPI run post-commit on the stamped HEAD.
+
+**UNVERIFIED.** Live manual double/triple-Esc on Windows 11 (fullscreen
+meeting Esc x3 stays in meeting; Settings-open Esc closes Settings
+first then fullscreen; windowed Esc no-op) — checklist row 40. Tests
+call `on_escape(&mut app)` directly (no synthetic key events, no live
+window/fullscreen OS integration). FnF-2..FnF-7 untouched; one-line
+banners (`notice`/`moderation_notice`) have no Esc arm by design
+(button-dismissed).

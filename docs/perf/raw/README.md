@@ -510,6 +510,24 @@ Pipeline passthrough) and documented as such. FIX-L7 untouched.
 |---|---|
 | `wave2-l16-reconnect-quality-2026-12-12.txt` | **The W2-L16 resilience pass.** Pre-commit MSVC+WSL: SM/estimator unit suites PASS (backoff cap/jitter bounds, hysteresis, cancel stickiness, budget exhaustion), loopback drop-and-rejoin PASS on both OSes (media resumes, subscribers==1 no ghosts), app chip/retry tests PASS, screen::tests:: 26/26. Negatives executed: cap-off/streak-1/cancel-off toggles FAIL→restored. clippy/fmt rc=0. Totals by --list: media --lib **405**/414 (+1 receive integration), desktop **411**/412. Unsafe recount unchanged 462/25. Gate + windows KPI run post-commit on stamped HEAD. Live network rows **UNVERIFIED** — checklist row 39. |
 
+## W2-FnF-1 Escape never leaves a (fullscreen) meeting; 3-tier Esc cascade: `wave2-fnf1-esc-3tier-2026-12-12.txt`
+
+Esc in a meeting used to be destructive: the sole Esc path
+(`app.rs:1464->1098->2285->2310->on_escape`) called `leave_meeting()`
+unconditionally in the windowed Meeting arm, and `share_picker_open` was
+missing from the ladder entirely. W2-FnF-1 adds a pure `escape_action`
+helper (enum `EscapeAction` `app.rs:2441`, fn `app.rs:2452`;
+`on_escape` `app.rs:2496` executes it) with precedence
+settings > devices > share_picker > remove_pending > panel >
+Meeting(fullscreen ? ExitFullscreen : NoOp) / Prejoin|Share -> GoBack /
+Welcome -> NoOp. The Meeting `leave_meeting()` fallback is deleted
+(`leave_meeting` unchanged; dock Leave still uses it) — Esc never leaves
+a meeting. `crates/zoom-desktop/src/app.rs` only. FIX-L7 untouched.
+
+| File | What it is |
+|---|---|
+| `wave2-fnf1-esc-3tier-2026-12-12.txt` | **The W2-FnF-1 Esc pass.** Pre-commit MSVC+WSL: escap filter 12/12 PASS on both OSes; renamed/inverted legacy test now asserts windowed Esc is a no-op; 6 new tests (settings/share-picker/remove-disarm/cascade/lobby-precedence). Negative proof executed (Tier-3 executor reverted -> `left: Welcome / right: Meeting`, NEG_RC=101) and restored PASS. fmt/clippy rc=0. Totals by --list: desktop **418** default / **419** full-feature (WSL default 415, platform-gated); full-feature suite 419/419 rc=0 pre-commit. Unsafe recount unchanged 462/25. Live Windows 11 double-Esc rows **UNVERIFIED** — checklist row 40. |
+
 ## M3 echo-canceller measurement (2026-11-23): `m3-aec-2026-11-23.txt`
 
 The directive chooses echo cancellation **by measurement** on a synthetic echo path
