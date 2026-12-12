@@ -57,11 +57,11 @@ use zoom_client_media::playback::{AudioCapture, NullDevice, Playback};
 use zoom_client_media::policy::{Priority, stage_priorities};
 use zoom_client_media::publish::Sender as AudioSender;
 use zoom_client_media::screen_source::CaptureTarget;
-use zoom_client_media::seat::Seat;
+use zoom_client_media::seat::{Seat, SeatError};
 use zoom_client_media::send::{PacketSink, SendPath, VideoPacket};
 use zoom_client_media::session::{Signaller, Subscriber};
 use zoom_client_media::synthetic_send::{Paced, ToneCapture, WavReplay};
-use zoom_proto::api::VideoKind;
+use zoom_proto::api::{JoinRoom, VideoKind};
 use zoom_proto::ws::{ChatLine, RosterEntry};
 
 use crate::camera::{Camera, SHUTDOWN_BOUND};
@@ -706,6 +706,11 @@ pub struct Start {
     /// This client's own participant id, so it does not subscribe to itself.
     pub me: String,
     pub token: Secret,
+    /// This client's display name and the room passcode, retained for the
+    /// meeting's life so a Tier-2 rebuild can re-join presenting the
+    /// credential it already holds. Never logged.
+    pub display_name: String,
+    pub passcode: String,
     /// Whether the meeting starts with its camera on. The supervisor is built
     /// with this before its worker starts, so a meeting that begins camera-off
     /// never opens the device even for one pull.
@@ -721,6 +726,14 @@ pub struct Start {
     pub mic_device: DeviceSelection,
     pub speaker_device: DeviceSelection,
     pub camera_device: DeviceSelection,
+    /// Test seam: when set, replaces the environment's camera source. The
+    /// app passes None, so a shipped meeting reads the environment
+    /// exactly as before.
+    pub camera_source_override: Option<crate::camera::Source>,
+    /// Test seam: when set, replaces the environment's publish mode. The
+    /// app passes None, so a shipped meeting reads the environment
+    /// exactly as before.
+    pub publish_override: Option<Publish>,
 }
 
 /// What a publisher sends, from `ZR_PUBLISH` or the product's own default.
@@ -814,6 +827,24 @@ fn publish_for(zr_publish: Option<Publish>, has_screen: bool) -> Option<Publish>
 fn video_enabled() -> bool {
     !matches!(
         std::env::var("ZR_VIDEO").ok().as_deref().map(str::trim),
+        Some("off" | "none" | "0")
+    )
+}
+
+/// Whether a stale seat credential may be refreshed by re-joining, from
+/// `ZR_STALE_REJOIN`.
+///
+/// On by default: a seat the server has forgotten after a drop is refreshed
+/// by one re-join presenting the old credential, so a removal stays a
+/// removal and a drop does not end the meeting. `off`/`none`/`0` is the
+/// negative control: the stale credential runs the ordinary Tier-2 failure
+/// path instead.
+fn stale_rejoin_enabled() -> bool {
+    !matches!(
+        std::env::var("ZR_STALE_REJOIN")
+            .ok()
+            .as_deref()
+            .map(str::trim),
         Some("off" | "none" | "0")
     )
 }
@@ -2707,6 +2738,15 @@ pub enum Event {
     /// screen stays up with Retry (the loop keeps running with its pipes
     /// down rather than tearing the session down).
     ReconnectFailed { attempts: u32 },
+    /// Tier-2 minted a fresh credential after the old seat was evicted:
+    /// this client's own participant id and credential changed under the
+    /// same meeting. The app rewrites its seated identity from this; the
+    /// token rides here only as the join answers already carry it, and it
+    /// is never logged on this side either.
+    Reseated {
+        participant_id: String,
+        token: String,
+    },
 }
 
 /// A cheap, shareable handle to the media thread, in the shape of
@@ -3273,6 +3313,115 @@ fn rebuild_subscriber(
     Ok(pipeline)
 }
 
+/// Why a Tier-2 seat reopen stopped, kept apart so the caller can tell a
+/// removal (never retry) from a stale credential the gate forbids
+/// refreshing and from an ordinary failure the reconnect budget may retry.
+#[derive(Debug)]
+pub(crate) enum ReopenError {
+    /// The credential is unknown to the server and re-joining is disabled.
+    StaleCredential401,
+    /// The server states this credential was removed by the host.
+    TerminalRemoved,
+    /// The server refused in a way retrying the same attempt cannot fix.
+    Terminal(String),
+    /// Nothing was decided, or the server failed: the budget may retry.
+    Retryable(String),
+}
+
+/// The server's sentence for a classified join refusal.
+fn join_failure_sentence(failure: &JoinFailure) -> String {
+    match failure {
+        JoinFailure::WrongRoomOrPassword { server_says }
+        | JoinFailure::Locked { server_says }
+        | JoinFailure::Full { server_says }
+        | JoinFailure::RateLimited { server_says }
+        | JoinFailure::AtCapacity { server_says }
+        | JoinFailure::InvalidInput { server_says }
+        | JoinFailure::Refused { server_says } => server_says.clone(),
+        JoinFailure::Server {
+            status,
+            server_says,
+        } => format!("HTTP {status}: {server_says}"),
+        JoinFailure::Ended => "the room has ended".to_string(),
+        JoinFailure::Removed => "removed from this room by the host".to_string(),
+        JoinFailure::Disconnected => {
+            "the socket closed after the credential was redeemed".to_string()
+        }
+        JoinFailure::Network(sentence) => sentence.clone(),
+    }
+}
+
+/// Reopen the seat, refreshing a stale credential by re-joining when the
+/// server has forgotten the old one.
+///
+/// A plain reopen goes first, so a half-open socket whose seat survives
+/// keeps its identity: the returned id is then `old_id`, the caller's own
+/// word for it, because a `Seat` exposes no accessor for the `Joined` id
+/// it learns asynchronously. Only the stale-credential refusal (HTTP 401
+/// naming an unknown credential) may spend a re-join, presenting the old
+/// token so a removal stays a removal instead of becoming a stranger. A
+/// removal stated on the first socket or at the join is `TerminalRemoved`
+/// and is never retried; every refusal on the fresh seat is terminal for
+/// this attempt, and transport failures stay retryable. Neither the token
+/// nor the passcode is ever logged here.
+#[allow(clippy::too_many_arguments)] // one value per wire input, mirrors rebuild_subscriber
+pub(crate) fn reopen_seat_with_rejoin(
+    base: &str,
+    room: &str,
+    display_name: &str,
+    passcode: &str,
+    old_id: &str,
+    old_token: &str,
+    allow_rejoin: bool,
+) -> Result<(String, String, Seat), ReopenError> {
+    match Seat::open(base, room, &Secret::new(old_token.to_string())) {
+        Ok(seat) => return Ok((old_id.to_string(), old_token.to_string(), seat)),
+        Err(SeatError::Refused {
+            status: 403,
+            reason,
+        }) if reason.contains("removed from this room by the host") => {
+            return Err(ReopenError::TerminalRemoved);
+        }
+        Err(SeatError::Refused {
+            status: 401,
+            reason,
+        }) if reason.contains("unknown participant credential") => {
+            if !allow_rejoin {
+                return Err(ReopenError::StaleCredential401);
+            }
+        }
+        Err(SeatError::Refused { status, reason }) => {
+            return Err(ReopenError::Terminal(format!("HTTP {status}: {reason}")));
+        }
+        Err(error) => return Err(ReopenError::Retryable(error.to_string())),
+    }
+    let transport = TcpTransport::parse(base).map_err(|e| ReopenError::Retryable(e.to_string()))?;
+    let issued = Api::new(transport)
+        .join(
+            room,
+            &JoinRoom {
+                display_name: display_name.to_string(),
+                passcode: passcode.to_string(),
+                token: Some(old_token.to_string()),
+            },
+        )
+        .map_err(|error| match error {
+            ApiError::Refused(JoinFailure::Removed) => ReopenError::TerminalRemoved,
+            ApiError::Refused(failure) if failure.is_retryable() => {
+                ReopenError::Retryable(join_failure_sentence(&failure))
+            }
+            ApiError::Refused(failure) => ReopenError::Terminal(join_failure_sentence(&failure)),
+            other => ReopenError::Retryable(other.to_string()),
+        })?;
+    match Seat::open(base, room, &Secret::new(issued.token.clone())) {
+        Ok(seat) => Ok((issued.participant_id.clone(), issued.token.clone(), seat)),
+        Err(SeatError::Refused { status, reason }) => {
+            Err(ReopenError::Terminal(format!("HTTP {status}: {reason}")))
+        }
+        Err(error) => Err(ReopenError::Retryable(error.to_string())),
+    }
+}
+
 /// The self-view state the media loop threads through: the slot the UI reads
 /// and the stop epoch the encode thread stamps its frames with. Kept as one
 /// value so the loop's already-wide signatures stay one argument shorter.
@@ -3343,13 +3492,17 @@ fn run_inner(
     let Start {
         base,
         room,
-        me,
+        mut me,
         token,
+        display_name,
+        passcode,
         cam,
         initial_mic_muted,
         mic_device,
         speaker_device,
         camera_device,
+        camera_source_override,
+        publish_override,
     } = start;
 
     // W2-L16 rebuild inputs, retained before anything consumes the token,
@@ -3357,9 +3510,13 @@ fn run_inner(
     // signaller, the seat and the publisher from these copies (the token
     // copy follows the existing expose-and-rewrap pattern; Secret itself
     // still has exactly one wire owner at a time).
-    let token_plain = token.expose().to_string();
+    let mut token_plain = token.expose().to_string();
     let base_retained = base.clone();
     let room_retained = room.clone();
+    // Beside the token: a Tier-2 re-join after an eviction is built from
+    // these, and like the token copy they are never logged.
+    let display_name_retained = display_name;
+    let passcode_retained = passcode;
 
     let transport = TcpTransport::parse(&base).map_err(|e| e.to_string())?;
     let api = Api::new(transport);
@@ -3467,14 +3624,20 @@ fn run_inner(
     // which is what tags the Screen m-line the control then backs. The camera
     // and the video thread are only started when there is a session to send
     // into.
-    let (publish, screen_offer, first_screen_reply) = meeting_offer(publish_mode()?, screen_source);
+    // The Start seam replaces the environment only when a caller set it;
+    // the app never does, so a shipped meeting reads it exactly as before.
+    let env_publish = match publish_override {
+        Some(mode) => Some(mode),
+        None => publish_mode()?,
+    };
+    let (publish, screen_offer, first_screen_reply) = meeting_offer(env_publish, screen_source);
 
     // The camera: one supervisor on its own thread, built with the meeting's
     // initial on/off state *before* its worker starts, so a meeting that begins
     // camera-off never opens the device. `None` when no source is configured —
     // the headless build's default — and then the dock shows no camera control,
     // the way a subscribe-only meeting shows no microphone.
-    let camera_source = crate::camera::source_from_env();
+    let camera_source = camera_source_override.unwrap_or_else(crate::camera::source_from_env);
     let mut camera = Camera::start_selected(camera_source, cam, &camera_device);
     if let Some(c) = &camera {
         // The first reply, so the dock shows its control immediately rather than
@@ -3731,6 +3894,9 @@ fn run_inner(
     let mut last_attempt_sent: u32 = sm.attempt();
     let mut reconnect_failed_emitted = false;
     let mut pending_tier2 = false;
+    // Set when Tier-2 learns this credential was removed: the loop ends as a
+    // removal instead of reporting a plain end.
+    let mut removed_terminal = false;
     let mut tier1_now = false;
     let mut manual_retry_now = false;
     let mut seat_dead_seen = false;
@@ -4585,15 +4751,119 @@ fn run_inner(
             }
             if run_tier2 {
                 let mut tier2_error: Option<String> = None;
+                // The presenter this client was before any identity change
+                // below, so step (4) can re-offer its share after `me` moves.
+                let mut was_self_presenter: Option<bool> = None;
                 // (1) Reopen the seat if it is dead; a live seat and its
-                // signal arcs are kept.
+                // signal arcs are kept. A credential the server has
+                // forgotten is refreshed by re-joining with the old token
+                // presented, so a removal stays a removal; a gated-off
+                // stale credential and every other refusal keep the
+                // ordinary failure path below.
                 if tier2_error.is_none() && !seat.is_alive() {
-                    match Seat::open(
+                    match reopen_seat_with_rejoin(
                         &base_retained,
                         &room_retained,
-                        &Secret::new(token_plain.clone()),
+                        &display_name_retained,
+                        &passcode_retained,
+                        &me,
+                        &token_plain,
+                        stale_rejoin_enabled(),
                     ) {
-                        Ok(new_seat) => {
+                        Ok((new_id, new_token, new_seat)) if new_id != me => {
+                            // Read the roster before committing anything: a
+                            // failed read leaves the old state untouched (the
+                            // fresh seat is dropped with this arm) and the
+                            // failure path retries the whole reopen.
+                            let roster = TcpTransport::parse(&base_retained)
+                                .map_err(|e| e.to_string())
+                                .and_then(|transport| {
+                                    Api::new(transport)
+                                        .roster(&room_retained, &Secret::new(new_token.clone()))
+                                        .map_err(|e| e.to_string())
+                                });
+                            match roster {
+                                Err(error) => {
+                                    tier2_error = Some(format!(
+                                        "cannot read the room roster after reseating: {error}"
+                                    ));
+                                }
+                                Ok(roster) => {
+                                    let was_pres =
+                                        last_share.presenter.as_deref() == Some(me.as_str());
+                                    let old_id = me.clone();
+                                    // The deferred signaller, built before the
+                                    // commit for the same reason as the roster.
+                                    let pending = if sub_pending.is_some() {
+                                        match TcpTransport::parse(&base_retained) {
+                                            Ok(transport) => Some(Http {
+                                                api: Api::new(transport),
+                                                room: room_retained.clone(),
+                                                token: Secret::new(new_token.clone()),
+                                                server: route(&base_retained),
+                                                kind: OfferKind::Sub,
+                                            }),
+                                            Err(error) => {
+                                                tier2_error = Some(error.to_string());
+                                                None
+                                            }
+                                        }
+                                    } else {
+                                        None
+                                    };
+                                    if tier2_error.is_none() {
+                                        was_self_presenter = Some(was_pres);
+                                        seat = new_seat;
+                                        mic_signals = seat.mic();
+                                        share_signals = seat.share();
+                                        presence_signals = seat.presence();
+                                        outbox = seat.outbox();
+                                        mic_signals.seed_local_mic_muted(self_muted);
+                                        if let Some(off) = camera_reported_off {
+                                            outbox.set_camera_off(off);
+                                        }
+                                        seat_dead_seen = false;
+                                        share_seen = false;
+                                        last_room = None;
+                                        last_room_version = 0;
+                                        me = new_id.clone();
+                                        token_plain = new_token.clone();
+                                        publishers.clear();
+                                        names.clear();
+                                        for member in
+                                            roster.members.iter().filter(|m| m.participant_id != me)
+                                        {
+                                            publishers.push(member.participant_id.clone());
+                                            names.insert(
+                                                member.participant_id.clone(),
+                                                member.name.clone(),
+                                            );
+                                        }
+                                        hidden_cameras.resize(publishers.len(), false);
+                                        last_stage_slot = None;
+                                        sub_rebuild = Some((
+                                            new_token.clone(),
+                                            publishers.clone(),
+                                            room_retained.clone(),
+                                            base_retained.clone(),
+                                        ));
+                                        if sub_pending.is_some() {
+                                            sub_pending = pending;
+                                        }
+                                        tracing::info!(
+                                            "tier2 reconnect minted fresh credential after HTTP 401 old_id={} new_id={}",
+                                            old_id,
+                                            new_id
+                                        );
+                                        let _ = events.unbounded_send(Event::Reseated {
+                                            participant_id: new_id,
+                                            token: new_token,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                        Ok((_same_id, _same_token, new_seat)) => {
                             seat = new_seat;
                             mic_signals = seat.mic();
                             share_signals = seat.share();
@@ -4608,7 +4878,18 @@ fn run_inner(
                             last_room = None;
                             last_room_version = 0;
                         }
-                        Err(e) => tier2_error = Some(e.to_string()),
+                        Err(ReopenError::TerminalRemoved) => {
+                            removed_terminal = true;
+                            break;
+                        }
+                        Err(ReopenError::StaleCredential401) => {
+                            tier2_error = Some(
+                                "the room refused the seat (HTTP 401): unknown participant credential and stale rejoin is disabled"
+                                    .to_string(),
+                            );
+                        }
+                        Err(ReopenError::Terminal(sentence)) => tier2_error = Some(sentence),
+                        Err(ReopenError::Retryable(sentence)) => tier2_error = Some(sentence),
                     }
                 }
                 // (2) Rebuild the subscriber from the retained inputs. A
@@ -4691,8 +4972,10 @@ fn run_inner(
                 // (4) Re-offer a share this client was presenting: the
                 // restarted publisher's screen runtime is fresh, so the
                 // SetScreen path re-claims and re-captures it.
+                let was_self_presenter_now = was_self_presenter
+                    .unwrap_or_else(|| last_share.presenter.as_deref() == Some(me.as_str()));
                 if tier2_error.is_none()
-                    && last_share.presenter.as_deref() == Some(me.as_str())
+                    && was_self_presenter_now
                     && screen_offer_retained.is_some()
                     && let Some(p) = &publisher
                 {
@@ -4874,7 +5157,7 @@ fn run_inner(
     }
     // Whether the session ended *as a removal* rather than a plain end, so the
     // caller can report the cause it was told.
-    Ok(presence_signals.removed())
+    Ok(removed_terminal || presence_signals.removed())
 }
 
 /// Write the record-mode taps and the offline reference before the measurement
@@ -6608,6 +6891,10 @@ mod tests {
                 mic_device: zoom_client_media::device_select::DeviceSelection::Default,
                 speaker_device: zoom_client_media::device_select::DeviceSelection::Default,
                 camera_device: zoom_client_media::device_select::DeviceSelection::Default,
+                display_name: String::new(),
+                passcode: String::new(),
+                camera_source_override: None,
+                publish_override: None,
             },
             0,
         );

@@ -1958,3 +1958,128 @@ across a real Tier-2 outage plus a Chrome viewer — checklist row
 untouched; K3 deferred (see the FnF-2 operator update above); the
 encoder-restart alternative was rejected in the audit (fallback
 only if the live gate shows the IDR missing).
+## W2-FnF-3b - Tier-2 seat rejoin after a stale credential (2026-12-12)
+
+**Gap.** A network drop kills the WS seat; the server evicts the seat
+with no grace and consumes the ticket, so the retained credential
+becomes unknown. Every Tier-2 reopen then fails with HTTP 401
+"unknown participant credential" forever (the old Tier-2 block
+flattened SeatError::Refused{status,reason} via to_string at old
+media.rs:4611) until the reconnect budget ends in
+reconnect_failed, even though the meeting and the FnF-3 camera
+machinery are intact. Audit:
+.opencode/zr-cua-loop/wave2-fnf3b/diag-wave2-fnf3b.md (note: the
+W2-FnF-3 audit was diag-wave2-fnf3; this pass's audit is
+wave2-fnf3b). Receipt:
+[perf/raw/wave2-fnf3b-tier2-rejoin-2026-12-12.txt](perf/raw/wave2-fnf3b-tier2-rejoin-2026-12-12.txt).
+
+**Fix.** Client-only; ALL server crates and the media crate
+DIFF_LINES=0 vs 1baf6fc (primary verified). media::Start gains
+display_name+passcode (media.rs:712-713; retained beside
+token_plain at media.rs:3518-3519, never logged; prod fill
+app.rs:687-691 role-matched: Host form.passcode, Guest/CoHost
+prejoin.passcode) and camera_source_override/publish_override
+seams (media.rs:732/736; None in prod at app.rs:700-701, env
+behaviour unchanged; seams exist so E2E needs no env/unsafe).
+Helper reopen_seat_with_rejoin (media.rs:3368, beside
+rebuild_subscriber; gate stale_rejoin_enabled media.rs:842,
+ZR_STALE_REJOIN=off/none/0 disables, default on): plain Seat::open
+first (unchanged-id fast path, media.rs:3377), and only
+Refused{401, "unknown participant credential"} spends one
+Api::join with JoinRoom{display_name, passcode, token:
+Some(OLD)} (media.rs:3401-3410). Presenting the OLD token is
+load-bearing for ADR-0017: the server tombstone is
+per-credential-digest, so a removed credential presented at join
+fires 403 Removed -> TerminalRemoved; discarding the token would
+mint a new person and bypass a kick. Tier-2 integration
+(media.rs:4753-4893): unchanged-id is today's swap/seeds
+byte-for-byte; new-id reads the roster BEFORE commit (fail ->
+tier2_error, old state intact), then assigns me/token_plain,
+swaps+seeds signals, recomputes publishers/names excl. new me,
+resizes hidden_cameras, clears last_stage_slot, rewrites
+sub_rebuild, rebuilds a pending Http subscriber with the new
+token, captures was_self_presenter pre-swap for the share
+re-offer, logs exactly one INFO line (media.rs:4854, ids only,
+never tokens) and sends Event::Reseated{participant_id, token}
+(variant media.rs:2746); the app.rs:2070 arm rewrites Seated as
+Guest with the fresh token, fixing App self-row/presenter/
+moderation staleness. TerminalRemoved breaks with
+removed_terminal=true (media.rs:4881-4884), the loop returns
+Ok(true) (media.rs:5160) -> Event::Removed; no on_rebuild_failed,
+no retry. The FnF-3 camera attach/PLI bits/log are unchanged and
+now reachable live.
+
+**Kick matrix (ADR-0017).** Kick = WS ServerMsg::Removed + socket
+drop (client loop-breaks pre-Tier-2 today) and/or 403 removed at
+the WS/HTTP steps; the helper presents the old token so the
+tombstone check fires 403 Removed -> TerminalRemoved, and
+fresh-credential minting NEVER happens for a kicked client. 401
+unknown -> rejoin (gate on) or StaleCredential401 (gate off);
+403 removed -> terminal-never; 403 locked/wrong-pass -> Terminal
+via the Tier-2 budget (room may unlock within the window; Manual
+Retry re-enters, D2); 410 ended / 409 full -> Terminal; 404 WS
+no-room -> Terminal. Error map in the helper: JoinFailure::Removed
+-> TerminalRemoved; retryable (Network/Disconnected/Server/
+RateLimited via is_retryable(), transport/decode-class) ->
+Retryable (SM budget); Locked/WrongRoomOrPassword/Ended/Full/
+InvalidInput -> Terminal(sentence); fresh-seat Refused ->
+Terminal(HTTP status: reason); first-open 403 removed ->
+TerminalRemoved (mid-race kick).
+
+**Decisions.** D1 (accepted, server-locked): a creator (host) who
+drops rejoins as GUEST (host keyed to the original token hash;
+ticket carries no host flag; creator+locked fails at WS attach
+Locked) — display name retained so the roster shows the same name
+as a single entry. D2: locked rejoin goes Terminal through the
+budget, not immediate terminal. D3: the passcode is retained as a
+plain String for the meeting lifetime (same class as token_plain)
+and never logged.
+
+**Tests.** Real zoomd subprocess via the existing e2e.rs harness
+(no tests/ dir, no zoom-http dep): T1
+tier2_rejoin_helper_mints_fresh_credential_after_eviction
+(e2e.rs:1018; drop->poll401->helper->new id, roster exactly
+{host,new}; repeat->3rd id, roster still 2); T5
+tier2_rejoin_disabled_gate_returns_stale_401 (e2e.rs:1090);
+T4a tier2_rejoin_helper_kick_returns_terminal_removed
+(e2e.rs:1132); T2 tier2_rejoin_resumes_camera_end_to_end
+(e2e.rs:1191; synthetic cam via severing TCP proxy e2e.rs:888-1013,
+baseline observer decodes BEFORE sever, pause->host-roster-gone
+poll->resume x2 cycles: Reseated + Room.me==new, roster single
+desktop entry, fresh observer Layout contains new/excludes stale,
+slot pictures grow); T3 tier2_rejoin_preserves_camera_off
+(e2e.rs:1334; camera_off entry, observer 0 pictures 2 s); T4b
+tier2_rejoin_kicked_thread_level_never_reseats (e2e.rs:1421;
+Event::Removed, no Reseated 2 s, roster never regains 3 s).
+Evidence (primary-measured): 6/6 PASS MSVC (28.85 s) + 6/6 WSL
+(13.54 s); regressions escap12+bridge2+dsp3+guards2+reseat-restore
+20/20 MSVC; counts MSVC --list 429 default/430 full-feature, WSL
+default 426 (+6 vs FnF-3); fmt/clippy full-feature rc=0; unsafe
+recount 462/25 identical (no unsafe added — seams avoid set_var).
+Skipped-assert honesty: opens==1 skipped in T2 (CameraReply
+counters fire at startup only; FnF-3 bridge test pins opens);
+queue_dropped skipped (VideoSend stats not in Snapshot); observer
+Layout asserted contains-new/excludes-stale (host id legitimately
+present), slot found by label. Negative proof (verbatim in
+receipt): ZR_STALE_REJOIN=0 -> T2 panicked at e2e.rs:759 "no reseat
+within 20 s" NEG_RC=101 (24.15 s); restored PASS rc=0. Locks:
+source diff media.rs, app.rs, e2e.rs, screens/mod.rs,
+screens/meeting.rs, uitest.rs (Start literals mechanical only);
+reconnect.rs/net.rs/video.rs/camera.rs diff 0; protected
+FnF-1/FIX-L7/W2-L15/FnF-2/FnF-3 ranges disjoint.
+
+**UNVERIFIED.** Live Windows 11 via the Relay (127.0.0.1:18080 ->
+8080) + Chrome + physical webcam retest — checklist row 42
+(updated by this pass, stays UNVERIFIED); creator-as-host rejoin
+demoted to Guest (D1); locked-creator attach failure (code-read);
+opens==1/queue_dropped not asserted in T2 (bridge-pinned/control-
+flow); was_self_presenter share re-offer after reseat not
+E2E-covered (code-read, media.rs:4792-4793 capture, re-offer gate
+media.rs:4975-4978); peer-churn roster refresh during an outage
+covered only via T2 roster asserts. FnF-4..FnF-7 untouched;
+server-side host-flag-on-ticket (D1 remedy) NOT done (locked); no
+reconnect.rs SM changes (TerminalRemoved handled in the media
+loop). Dual QA (zr-qa-code + zr-qa-audit) runs post-freeze before
+commit per qa-loop.md and both must PASS with 0 defects; verdicts
+are in the turn report, not claimed here.
+

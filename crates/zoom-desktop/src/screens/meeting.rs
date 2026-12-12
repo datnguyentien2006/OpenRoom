@@ -2770,6 +2770,10 @@ mod tests {
                 mic_device: zoom_client_media::device_select::DeviceSelection::Default,
                 speaker_device: zoom_client_media::device_select::DeviceSelection::Default,
                 camera_device: zoom_client_media::device_select::DeviceSelection::Default,
+                display_name: String::new(),
+                passcode: String::new(),
+                camera_source_override: None,
+                publish_override: None,
             },
             0,
         );
