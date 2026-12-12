@@ -125,6 +125,20 @@ pub fn view<'a>(app: &'a App, tokens: Tokens) -> Element<'a, Message> {
                 .color(color(tokens.danger)),
         );
     }
+    if crate::media::aec_env_override_active() {
+        body = body.push(
+            text(i18n::t(lang, K::SettingsAecEnvOverride))
+                .size(11)
+                .color(color(tokens.danger)),
+        );
+    }
+    if crate::media::ns_env_override_active() {
+        body = body.push(
+            text(i18n::t(lang, K::SettingsNsEnvOverride))
+                .size(11)
+                .color(color(tokens.danger)),
+        );
+    }
     body = body.push(
         text(i18n::t(lang, K::SettingsCameraNote))
             .size(11)

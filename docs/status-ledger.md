@@ -1780,3 +1780,83 @@ call `on_escape(&mut app)` directly (no synthetic key events, no live
 window/fullscreen OS integration). FnF-2..FnF-7 untouched; one-line
 banners (`notice`/`moderation_notice`) have no Esc arm by design
 (button-dismissed).
+
+**Operator-verified update (FnF-2 docs pass).** Checklist row 40 is
+PASS (Operator Verified on `cb681fd`), superseding the row-40
+UNVERIFIED above. K5 note: the label `K5` and its meaning came from
+the FnF-2 task brief ("Prejoin 2nd Esc returning to Welcome accepted
+as minor/deferred"); no standalone `K5` definition was found in
+`docs/status-ledger.md`, `docs/desktop-manual-checklist.md` or
+`docs/perf/raw/README.md`, and `git log` has no `K5` subject, when
+searched for this pass — so that wording is recorded as
+brief-supplied, not as a docs-verified definition.
+## W2-FnF-2 - AEC3/RNNoise hot-swap telemetry truthful; device-switch logs; Test Speaker liveness; env badges (2026-12-12)
+
+**Gap.** In-meeting AEC3/RNNoise toggles really bypassed the DSP (per-frame
+atomic loads in the desktop wrappers), but `ToggleCanceller::name`
+(`media.rs:1088`) and `ToggleSuppressor::name` (`media.rs:1168`) returned
+the frozen choice labels (aec3/rnnoise) enabled or disabled, so the periodic
+`audio send` log printed `canceller=aec3 ns=rnnoise` regardless — telemetry
+lying while the DSP was off. Accepted in-meeting mic/speaker switches and
+the in-meeting Test Speaker logged nothing (an in-meeting Test Speaker
+failure was swallowed), and `ZR_AEC`/`ZR_NS` set the startup value with no
+Settings badge. Audit verdict (b), with the seed caveat that a pre-meeting
+toggle under a non-empty env re-wins the env at the next seed (env > file).
+Audit: `.opencode/zr-cua-loop/wave2-fnf2/diag-wave2-fnf2.md`. Echo/noise
+audit found NO genuine DSP defect: the AEC3 far-end is the meeting mix only
+(`media.rs:4163` mix_block -> `media.rs:4171` p.reference), so Chrome on
+open speakers is an external unfed loop; f32[-1,1] AEC3 / RNNoise x32768
+inverse scaling, AEC -> RNNoise order and stereo (L+R)*0.5 downmix all
+verified correct. The estimator-delay-on-AEC3 note is suspect-only and
+unmeasured — not claimed fixed.
+
+**Fix.** Both `name()`s return "off" when the atomic is disabled
+(`media.rs:1089-1091` / `media.rs:1169-1171`), fixing the `audio send` log
+(`media.rs:5039`/:5045` via send.rs delegation) and the startup log
+(`media.rs:2479`-2480`) with no send-path change; pump frame counters still
+count wrapper calls (`crates/zoom-client-media/src/send.rs:693`/:721`), so
+off-stage averages fall to ~0. `set_aec` (`app.rs:1856`) / `set_ns`
+(`app.rs:1885`) emit one INFO `audio dsp toggled aec3=<bool>
+rnnoise=<bool>` per flip when a live handle is set (`app.rs:1862` /
+`app.rs:1891`); the persist-only lobby path logs nothing. Test Speaker:
+INFO started/finished (`media.rs:5191`/:5215`) in `play_test_tone`
+(`media.rs:5183`); in-meeting Err now WARN `speaker test failed`
+(`app.rs:1171`) instead of swallowed; second-stream WASAPI behaviour
+unchanged (shared mode usually mixes, unproven on this host). INFO
+`audio mic switched` (`media.rs:425`) / `audio speaker switched`
+(`media.rs:3821`) on accepted switches; fallback WARN/DeviceNotice
+unchanged. Env badges for non-blank `ZR_AEC`/`ZR_NS`
+(`media.rs:1014`/:1022` helpers, `screens/settings.rs:128-141`, i18n keys
+`i18n.rs:235`-236`, EN `i18n.rs:655`/:659`, VI `i18n.rs:973`/:977`): the
+env sets the startup value and wins again on the next launch; in-meeting
+the atomic wins live until relaunch. Device switch was already live
+in-meeting at `cb681fd`; FnF-2 adds logs only there.
+`crates/zoom-desktop/src/media.rs`, `app.rs`, `screens/settings.rs`,
+`i18n.rs` only; FIX-L7 untouched.
+
+**Tests.** MSVC targeted 6/6 (2 extended toggle tests `media.rs:6282` /
+`media.rs:6387`, independence `media.rs:6442`, `set_ns_and_set_aec_each`
+`app.rs:4730`, existing `set_aec` test, meeting speaker routing
+`app.rs:2973`); regressions escap 12 + guards 2 + catalog 2 = 16/16 MSVC;
+WSL targeted 17/17 (dsp 3 + set_ns + meeting_speaker + escap 12). Desktop
+full-feature full run 422/422 rc=0 pre-commit; MSVC --list 421 default /
+422 full-feature; WSL default list 418; delta vs FnF-1 = +3 new test fns
+(independence, set_ns_and_set_aec_each, a_meeting_speaker_test) + 2
+extended. Negative proof executed (reverting only the two name() guards ->
+3 FAILs, `left:"fake" right:"off"`, NEG_RC=101; toggle-run panic lines
+6307/6393/6463 sit 6 lines above the final-tree asserts
+media.rs:6313/:6399/:6469) -> restored PASS rc=0, fmt --check 0. Unsafe
+recount unchanged 462/25; fmt rc=0, full-feature clippy rc=0. Media crate
+untouched (414 floor). Receipt:
+[`perf/raw/wave2-fnf2-audio-hotswap-2026-12-12.txt`](perf/raw/wave2-fnf2-audio-hotswap-2026-12-12.txt).
+Gate + windows KPI run post-commit on the stamped HEAD.
+
+**UNVERIFIED.** Live in-meeting hot-swap audibility + log line on Windows
+11 hardware; Test Speaker tone audibility in-meeting (detached thread, no
+hardware-free completion seam — routing test only, outcome via the WARN
+log); physical mic/speaker switch on real devices; real-ear echo/loudness
+(operator 1-PC Chrome loop external to the reference; headset check is an
+operator row); second-stream WASAPI mixing on the operator host —
+checklist row 41. FnF-3..FnF-7 untouched; no DSP math/scaling changes
+(none proven defective); AEC3 delay-estimator suspect note unmeasured
+(would need ERLE measurement before any unlock).
