@@ -2429,57 +2429,119 @@ fn on_ptt_release(app: &mut App) -> Task<Message> {
     Task::none()
 }
 
-/// What Escape means on the current screen: a fullscreen Stage gives the window
-/// back first, and only a windowed screen goes back one step. Split from
-/// [`on_key`] so the fullscreen branch is testable without building a key event.
-fn on_escape(app: &mut App) -> Task<Message> {
-    // An open settings overlay takes Esc before everything else, the device
-    // modal included: it is the newest panel, so Esc closes it and nothing
-    // else — a second Esc then belongs to whatever is underneath (the device
-    // modal, fullscreen, leaving). Reordering this arm below the device
-    // modal makes the settings-Esc test fail on the fullscreen app.
-    if app.settings_open {
-        app.settings_open = false;
-        return Task::none();
+/// What Escape should do, decided without touching the app.
+///
+/// Pure mapping from the screen plus which overlays are up, so the whole
+/// precedence ladder is table-testable: settings first, then the device
+/// modal, the share picker, a pending remove confirmation, and the side
+/// drawer; only then the screen itself. Esc never leaves a meeting —
+/// leaving is the dock's Leave button alone. A windowed meeting with no
+/// overlay up is a no-op; a fullscreen one gives the window back instead.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum EscapeAction {
+    CloseSettings,
+    CloseDevices,
+    CloseSharePicker,
+    DisarmRemove,
+    ClosePanel,
+    ExitFullscreen,
+    GoBack,
+    NoOp,
+}
+
+fn escape_action(
+    screen: Screen,
+    settings_open: bool,
+    devices_open: bool,
+    share_picker_open: bool,
+    panel_open: bool,
+    remove_pending: bool,
+    fullscreen: bool,
+) -> EscapeAction {
+    if settings_open {
+        return EscapeAction::CloseSettings;
     }
-    // An open device modal takes Esc next: it closes the panel rather than
-    // leaving the call or giving back a fullscreen Stage.
-    if app.devices_open {
-        app.devices_open = false;
-        return Task::none();
+    if devices_open {
+        return EscapeAction::CloseDevices;
     }
-    // An open drawer takes Esc next, above the screen's own back step: the
-    // chat composer owns Space (see `on_ptt_press`), so Esc is the drawer's
-    // way out from the keyboard rather than a way to leave the call.
-    if app.panel.is_some() {
-        return update(app, Message::ClosePanel);
+    if share_picker_open {
+        return EscapeAction::CloseSharePicker;
     }
-    match app.screen {
-        // The welcome screen is the root: there is nowhere to go back to.
-        Screen::Welcome => {}
-        Screen::Share => {
-            app.share = None;
-            app.screen = Screen::Welcome;
-            app.phase = JoinPhase::Idle;
-        }
-        Screen::Prejoin => {
-            stop_lobby(app);
-            app.screen = Screen::Welcome;
-            app.notice = None;
-            app.phase = JoinPhase::Idle;
-        }
+    if remove_pending {
+        return EscapeAction::DisarmRemove;
+    }
+    if panel_open {
+        return EscapeAction::ClosePanel;
+    }
+    match screen {
         Screen::Meeting => {
-            // A fullscreen Stage has its own way out, so Esc inside it gives the
-            // window back rather than dropping the call. The bar's button does
-            // the same thing, and `restore_windowed` is the one place that
-            // clears the flag and asks iced for the mode.
-            if app.window_fullscreen {
-                return restore_windowed(app);
+            if fullscreen {
+                EscapeAction::ExitFullscreen
+            } else {
+                EscapeAction::NoOp
             }
-            return app.leave_meeting();
         }
+        Screen::Prejoin | Screen::Share => EscapeAction::GoBack,
+        Screen::Welcome => EscapeAction::NoOp,
     }
-    Task::none()
+}
+
+/// Handle Escape: close one thing, or go back one screen — in that order.
+///
+/// Split from [`on_key`] so the behaviour is testable without building a key
+/// event. Esc never leaves a meeting: closing overlays and giving back a
+/// fullscreen window are its strongest acts there, and stepping out of the
+/// call is the dock's Leave button alone. The decision itself is
+/// [`escape_action`]'s; this only carries it out.
+fn on_escape(app: &mut App) -> Task<Message> {
+    match escape_action(
+        app.screen,
+        app.settings_open,
+        app.devices_open,
+        app.share_picker_open,
+        app.panel.is_some(),
+        app.remove_pending.is_some(),
+        app.window_fullscreen,
+    ) {
+        EscapeAction::CloseSettings => {
+            app.settings_open = false;
+            Task::none()
+        }
+        EscapeAction::CloseDevices => {
+            app.devices_open = false;
+            Task::none()
+        }
+        EscapeAction::CloseSharePicker => {
+            app.share_picker_open = false;
+            Task::none()
+        }
+        EscapeAction::DisarmRemove => {
+            app.remove_pending = None;
+            Task::none()
+        }
+        EscapeAction::ClosePanel => update(app, Message::ClosePanel),
+        EscapeAction::ExitFullscreen => restore_windowed(app),
+        EscapeAction::GoBack => {
+            // The Share and Prejoin arms exactly as before: both step back
+            // to the welcome screen, Prejoin also releasing its lobby.
+            match app.screen {
+                Screen::Share => {
+                    app.share = None;
+                    app.screen = Screen::Welcome;
+                    app.phase = JoinPhase::Idle;
+                }
+                Screen::Prejoin => {
+                    stop_lobby(app);
+                    app.screen = Screen::Welcome;
+                    app.notice = None;
+                    app.phase = JoinPhase::Idle;
+                }
+                Screen::Meeting | Screen::Welcome => {}
+            }
+            Task::none()
+        }
+        EscapeAction::NoOp => Task::none(),
+    }
 }
 
 /// The welcome screen's create button: validate, then ask the worker.
@@ -4340,11 +4402,11 @@ mod tests {
     }
 
     #[test]
-    fn escape_leaves_fullscreen_before_it_leaves_the_meeting() {
+    fn escape_from_fullscreen_then_windowed_meeting_is_noop() {
         // Esc used to drop the call from a fullscreen Stage: the one key a person
         // presses to get out of fullscreen left the meeting instead. It must give
-        // the window back and stay in the room; a second Esc, now windowed, is
-        // the one that leaves.
+        // the window back and stay in the room; a second Esc, now windowed, does
+        // nothing — Esc never leaves a meeting, only the Leave button does.
         let mut app = app_for_tests();
         app.screen = Screen::Meeting;
         let mut meeting = meeting_for_tests();
@@ -4361,11 +4423,16 @@ mod tests {
         );
 
         let _ = on_escape(&mut app);
-        assert_ne!(
+        assert_eq!(
             app.screen,
             Screen::Meeting,
-            "a windowed Esc no longer leaves the meeting"
+            "a windowed Esc left the meeting"
         );
+        assert!(
+            !app.window_fullscreen,
+            "a windowed Esc brought fullscreen back"
+        );
+        assert!(app.meeting.is_some(), "a windowed Esc ended the meeting");
     }
     #[test]
     fn escape_closes_settings_before_fullscreen_or_leaving() {
@@ -4398,6 +4465,177 @@ mod tests {
             "the second Esc no longer leaves fullscreen"
         );
         assert_eq!(app.screen, Screen::Meeting);
+    }
+
+    #[test]
+    fn escape_closes_settings_before_exiting_fullscreen() {
+        // Settings over a fullscreen Stage: Esc closes the overlay only and
+        // leaves both the fullscreen window and the meeting untouched.
+        let mut app = app_for_tests();
+        app.screen = Screen::Meeting;
+        let mut meeting = meeting_for_tests();
+        meeting.live = Some(live_for_tests());
+        app.meeting = Some(meeting);
+        app.window_fullscreen = true;
+        app.settings_open = true;
+
+        let _ = on_escape(&mut app);
+        assert!(!app.settings_open, "Esc did not close the settings overlay");
+        assert!(
+            app.window_fullscreen,
+            "Esc gave back fullscreen under settings"
+        );
+        assert_eq!(app.screen, Screen::Meeting, "Esc left the meeting");
+        assert!(app.meeting.is_some(), "Esc ended the meeting");
+    }
+
+    #[test]
+    fn escape_closes_the_share_picker_before_the_meeting() {
+        // The share picker used to be invisible to Esc: in a windowed meeting
+        // Esc went straight past it and left the call. It now closes first.
+        let mut app = app_for_tests();
+        app.screen = Screen::Meeting;
+        let mut meeting = meeting_for_tests();
+        meeting.live = Some(live_for_tests());
+        app.meeting = Some(meeting);
+        app.share_picker_open = true;
+
+        let _ = on_escape(&mut app);
+        assert!(!app.share_picker_open, "Esc did not close the share picker");
+        assert_eq!(app.screen, Screen::Meeting, "Esc left the meeting");
+        assert!(app.meeting.is_some(), "Esc ended the meeting");
+    }
+
+    #[test]
+    fn escape_disarms_remove_confirmation_before_closing_the_drawer() {
+        // A pending remove confirmation inside the drawer is disarmed by Esc
+        // alone: the drawer itself stays open for the next Esc.
+        let mut app = app_for_tests();
+        app.screen = Screen::Meeting;
+        let mut meeting = meeting_for_tests();
+        meeting.live = Some(live_for_tests());
+        app.meeting = Some(meeting);
+        app.panel = Some(PanelTab::People);
+        app.remove_pending = Some("peer-to-remove".to_string());
+
+        let _ = on_escape(&mut app);
+        assert!(
+            app.remove_pending.is_none(),
+            "Esc did not disarm the remove confirmation"
+        );
+        assert_eq!(
+            app.panel,
+            Some(PanelTab::People),
+            "Esc closed the drawer instead of disarming"
+        );
+        assert_eq!(app.screen, Screen::Meeting, "Esc left the meeting");
+        assert!(app.meeting.is_some(), "Esc ended the meeting");
+    }
+
+    #[test]
+    fn escape_cascade_overlay_then_fullscreen_then_noop() {
+        // The full ladder in one meeting: settings, then fullscreen, then
+        // nothing — Esc has no third act that ends the call.
+        let mut app = app_for_tests();
+        app.screen = Screen::Meeting;
+        let mut meeting = meeting_for_tests();
+        meeting.live = Some(live_for_tests());
+        app.meeting = Some(meeting);
+        app.window_fullscreen = true;
+        app.settings_open = true;
+
+        let _ = on_escape(&mut app);
+        assert!(
+            !app.settings_open && app.window_fullscreen,
+            "Esc#1 did not close only the settings overlay"
+        );
+        assert_eq!(app.screen, Screen::Meeting);
+
+        let _ = on_escape(&mut app);
+        assert!(!app.window_fullscreen, "Esc#2 did not leave fullscreen");
+        assert_eq!(app.screen, Screen::Meeting);
+
+        let _ = on_escape(&mut app);
+        assert_eq!(app.screen, Screen::Meeting, "Esc#3 left the meeting");
+        assert!(
+            !app.window_fullscreen && app.meeting.is_some(),
+            "Esc#3 changed the meeting at all"
+        );
+    }
+
+    #[test]
+    fn escape_closes_settings_in_the_lobby_before_going_back() {
+        // On the pre-join screen the settings overlay still outranks the
+        // screen's own back step: Esc#1 closes it and stays in the lobby.
+        let mut app = to_prejoin_for_test();
+        app.settings_open = true;
+
+        let _ = on_escape(&mut app);
+        assert!(!app.settings_open, "Esc did not close the settings overlay");
+        assert_eq!(app.screen, Screen::Prejoin, "Esc left the lobby early");
+        assert!(app.lobby.is_some(), "Esc released the preview early");
+    }
+
+    #[test]
+    fn escape_action_precedence_table() {
+        // The whole ladder, no app needed: each overlay tier wins over
+        // everything below it, fullscreen included, and a windowed meeting
+        // with nothing open maps to NoOp — never to leaving.
+        use EscapeAction::*;
+        let act = |screen, settings, devices, picker, panel, remove, fs| {
+            escape_action(screen, settings, devices, picker, panel, remove, fs)
+        };
+        // Overlay tiers, top to bottom, each over a fullscreen meeting.
+        assert_eq!(
+            act(Screen::Meeting, true, true, true, true, true, true),
+            CloseSettings
+        );
+        assert_eq!(
+            act(Screen::Meeting, false, true, true, true, true, true),
+            CloseDevices
+        );
+        assert_eq!(
+            act(Screen::Meeting, false, false, true, true, true, true),
+            CloseSharePicker
+        );
+        assert_eq!(
+            act(Screen::Meeting, false, false, false, true, true, true),
+            DisarmRemove
+        );
+        assert_eq!(
+            act(Screen::Meeting, false, false, false, true, false, true),
+            ClosePanel
+        );
+        // The screen's own step, with no overlay up.
+        assert_eq!(
+            act(Screen::Meeting, false, false, false, false, false, true),
+            ExitFullscreen
+        );
+        assert_eq!(
+            act(Screen::Meeting, false, false, false, false, false, false),
+            NoOp
+        );
+        assert_eq!(
+            act(Screen::Welcome, false, false, false, false, false, false),
+            NoOp
+        );
+        assert_eq!(
+            act(Screen::Prejoin, false, false, false, false, false, false),
+            GoBack
+        );
+        assert_eq!(
+            act(Screen::Share, false, false, false, false, false, false),
+            GoBack
+        );
+        // Overlays also outrank the back step on the lobby screens.
+        assert_eq!(
+            act(Screen::Prejoin, true, false, false, false, false, false),
+            CloseSettings
+        );
+        assert_eq!(
+            act(Screen::Share, false, true, false, false, false, false),
+            CloseDevices
+        );
     }
 
     #[test]

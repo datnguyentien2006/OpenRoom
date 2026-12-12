@@ -1,0 +1,93 @@
+W2-FnF-1 - Escape never leaves a (fullscreen) meeting; 3-tier Esc cascade
+Date: 2026-12-12. Audit: .opencode/zr-cua-loop/wave2-fnf1/diag-wave2-fnf1.md
+
+Objective: pressing Esc in a (fullscreen) meeting must never leave the
+meeting. Esc closes transient overlays one tier at a time and is a no-op
+once nothing transient is open; only the dock Leave button leaves.
+
+Root cause (audit, verified by grep before writing):
+- Sole Esc path: app.rs:1464 (keyboard subscription) -> 1098
+  (Message::Key) -> 2285 (on_key) -> 2310 (on_key_pressed) -> on_escape.
+- Old on_escape Meeting windowed arm called leave_meeting()
+  unconditionally -> Screen::Welcome. No leave confirmation exists, so a
+  second Esc in a windowed meeting destroyed the call.
+- share_picker_open was absent from the old ladder: Esc with only the
+  share picker open in a windowed meeting fell straight through to
+  leave_meeting().
+
+Fix (crates/zoom-desktop/src/app.rs only; line numbers re-verified by
+grep on the final tree):
+- Pure helper: enum EscapeAction app.rs:2441, fn escape_action
+  app.rs:2452. Precedence: settings > devices > share_picker >
+  remove_pending > panel > Meeting(fullscreen ? ExitFullscreen : NoOp) /
+  Prejoin|Share -> GoBack / Welcome -> NoOp.
+- fn on_escape app.rs:2496 executes the helper's action.
+- The Meeting leave_meeting() fallback is DELETED. leave_meeting itself
+  is unchanged and the dock Leave button still uses it. Esc never leaves
+  a meeting.
+
+Tests (primary-measured, pre-commit):
+- escap filter 12/12 PASS on both MSVC (full-feature) and WSL Linux
+  (default).
+- Renamed + inverted legacy test escape_leaves_fullscreen_before_it_
+  leaves_the_meeting -> escape_from_fullscreen_then_windowed_meeting_
+  is_noop app.rs:4405 (a windowed Esc is now a no-op, staying in Meeting).
+- 6 new #[test] fns: escape_closes_settings_before_exiting_fullscreen
+  app.rs:4471, escape_closes_the_share_picker_before_the_meeting
+  app.rs:4493, escape_disarms_remove_confirmation_before_closing_the_
+  drawer app.rs:4510, escape_cascade_overlay_then_fullscreen_then_noop
+  app.rs:4536, escape_closes_settings_in_the_lobby_before_going_back
+  app.rs:4567, escape_action_precedence_table app.rs:4580.
+  (#[test] attrs in app.rs: 87 -> 93 vs HEAD.)
+- Kept tests PASS unchanged: escaping_the_pre_join_screen_releases_the_
+  lobby, escape_closes_the_device_modal_before_the_meeting,
+  escape_closes_the_drawer_before_it_leaves_the_meeting,
+  escape_closes_settings_before_fullscreen_or_leaving.
+- W2-L15 guards PASS (2/2): the_gallery_keys_are_refused_while_settings_
+  is_open, push_to_talk_is_refused_while_settings_is_open.
+- FIX-L7 untouched.
+- Counts by MSVC --list: desktop 418 default / 419 full-feature. WSL
+  default list 415 (platform-gated tests differ). Desktop full-feature
+  full run 419/419 rc=0 pre-commit (--test-threads=1). Media crate
+  untouched (405/414 floor; workspace totals proven by post-commit gate).
+- Unsafe recount 462/25 identical. fmt rc=0, full-feature clippy rc=0.
+
+Negative proof (verbatim; Tier-3 executor reverted so the NoOp arm in
+Meeting called app.leave_meeting() again, the pre-fix behaviour; the
+temporary toggle adds 7 lines above the test, so the toggle-run panic
+line is 4433 where the final-tree assert sits at app.rs:4426:9):
+test panicked at crates\zoom-desktop\src\app.rs:4433:9: assertion
+`left == right` failed: a windowed Esc left the meeting / left: Welcome /
+right: Meeting / test result: FAILED. 0 passed; 1 failed; NEG_RC=101.
+Restored -> same test ok PASS rc=0, fmt --check rc=0.
+
+Locks: only app.rs changed in source (git diff --stat: 1 file). The
+26-path lock set + FnF locked trees DIFF_LINES=0 (primary verified
+pre-commit). fsdiag 10670B untouched.
+
+Honesty lists:
+Verified:
+- Helper precedence table (settings > devices > share_picker >
+  remove_pending > panel > Meeting fullscreen/NoOp, Prejoin|Share
+  GoBack, Welcome NoOp), unit-tested.
+- Double/triple-Esc cascades unit-level on both MSVC and WSL Linux.
+- Share-picker gap fixed (share picker now closes before any meeting
+  action).
+- W2-L15 settings guards + FIX-L7 preserved.
+- Negative proof executed and restored (above).
+- clippy/fmt/full desktop suite (419/419 full-feature, --test-threads=1).
+
+Unverified-or-mock:
+- Tests call on_escape(&mut app) directly: no synthetic key events, no
+  live window/fullscreen OS integration.
+- Live manual double-Esc on Windows 11 (fullscreen meeting, Esc x2/x3,
+  Settings-open variant) remains UNVERIFIED - checklist row 40.
+
+Not-done-or-blocked:
+- FnF-2..FnF-7 untouched.
+- One-line banners (notice/moderation_notice) have no Esc arm by design
+  (button-dismissed, diag section 3).
+- Tier-2 camera FnF-3 etc not claimed.
+
+Post-commit: gate.ps1 + windows-msvc KPI run on the stamped HEAD prove
+workspace totals.
