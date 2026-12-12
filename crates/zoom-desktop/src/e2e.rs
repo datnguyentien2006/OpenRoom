@@ -21,13 +21,16 @@
 //! it). If it is missing, this test fails and says how to build it: an e2e that
 //! silently skips is worse than no e2e.
 
+use std::io;
 use std::net::{TcpListener, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command as Process, Stdio};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use zoom_proto::api::{CreateRoom, JoinRoom};
+use zoom_client_core::http::{Api, TcpTransport};
+use zoom_proto::api::{CreateRoom, Issued, JoinRoom};
 
 use crate::app::{self, Message};
 use crate::net::{Command, Event, Handle};
@@ -339,6 +342,10 @@ fn a_host_alone_in_its_own_room_enters_without_a_failure() {
             mic_device: zoom_client_media::device_select::DeviceSelection::Default,
             speaker_device: zoom_client_media::device_select::DeviceSelection::Default,
             camera_device: zoom_client_media::device_select::DeviceSelection::Default,
+            display_name: String::new(),
+            passcode: String::new(),
+            camera_source_override: None,
+            publish_override: None,
         },
         0,
     );
@@ -470,6 +477,10 @@ fn a_camera_less_host_reports_its_camera_off_to_the_room() {
             mic_device: zoom_client_media::device_select::DeviceSelection::Default,
             speaker_device: zoom_client_media::device_select::DeviceSelection::Default,
             camera_device: zoom_client_media::device_select::DeviceSelection::Default,
+            display_name: String::new(),
+            passcode: String::new(),
+            camera_source_override: None,
+            publish_override: None,
         },
         0,
     );
@@ -503,4 +514,957 @@ fn a_camera_less_host_reports_its_camera_off_to_the_room() {
         saw_off,
         "the room never recorded the host's camera as off: the client did not report it"
     );
+}
+
+// --- FnF-3b: Tier-2 seat rejoin after a stale credential -------------------
+//
+// The server-forgotten-seat failure (HTTP 401 on reopen) is exercised at two
+// levels: the reopen helper directly (drop a seat, poll for the 401, call the
+// helper), and the whole media thread behind a severing TCP proxy (the seat
+// socket dies, the server evicts, Tier-2 must mint a fresh credential and
+// resume). The kick cases pin the other side of the discriminator: a removed
+// credential is terminal and never re-joined.
+
+type MediaEventRx = iced::futures::channel::mpsc::UnboundedReceiver<crate::media::Event>;
+
+fn direct_api(base: &str) -> Api<TcpTransport> {
+    Api::new(TcpTransport::parse(base).expect("the test base parses"))
+}
+
+fn create_room(base: &str, room: &str, name: &str) -> Issued {
+    direct_api(base)
+        .create(&CreateRoom {
+            room_id: room.to_string(),
+            display_name: name.to_string(),
+            passcode: String::new(),
+            mute_mode: None,
+        })
+        .unwrap_or_else(|error| panic!("create {room} failed: {error}"))
+}
+
+fn join_room(base: &str, room: &str, name: &str) -> Issued {
+    direct_api(base)
+        .join(
+            room,
+            &JoinRoom {
+                display_name: name.to_string(),
+                passcode: String::new(),
+                token: None,
+            },
+        )
+        .unwrap_or_else(|error| panic!("join {room} failed: {error}"))
+}
+
+/// Roster ids right now, or `None` while the read itself is failing: a poll
+/// treats that as not-yet, never as an empty room.
+fn roster_ids(base: &str, room: &str, token: &str) -> Option<Vec<String>> {
+    direct_api(base)
+        .roster(
+            room,
+            &zoom_client_core::secret::Secret::new(token.to_string()),
+        )
+        .ok()
+        .map(|roster| {
+            roster
+                .members
+                .iter()
+                .map(|member| member.participant_id.clone())
+                .collect()
+        })
+}
+
+fn poll_roster_ids(base: &str, room: &str, token: &str) -> Vec<String> {
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        if let Some(ids) = roster_ids(base, room, token) {
+            return ids;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the roster never answered within {} s",
+            PATIENCE.as_secs()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn wait_roster_absent(base: &str, room: &str, token: &str, gone: &str) {
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        if let Some(ids) = roster_ids(base, room, token)
+            && !ids.iter().any(|id| id == gone)
+        {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{gone} never left the roster within {} s",
+            PATIENCE.as_secs()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Poll seat opens with `old_token` until the server refuses it as stale:
+/// HTTP 401 naming an unknown credential. A probe that still opens is
+/// dropped at once, which re-evicts it and lets the next probe decide.
+fn wait_stale_401(base: &str, room: &str, old_token: &str) {
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        match zoom_client_media::seat::Seat::open(
+            base,
+            room,
+            &zoom_client_core::secret::Secret::new(old_token.to_string()),
+        ) {
+            Err(zoom_client_media::seat::SeatError::Refused {
+                status: 401,
+                reason,
+            }) if reason.contains("unknown participant credential") => return,
+            Ok(seat) => drop(seat),
+            Err(_) => {}
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the evicted credential never read as stale (401) within {} s",
+            PATIENCE.as_secs()
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Poll seat opens with `old_token` until the server refuses it as removed:
+/// HTTP 403 naming the host removal.
+fn wait_removed_403(base: &str, room: &str, old_token: &str) {
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        match zoom_client_media::seat::Seat::open(
+            base,
+            room,
+            &zoom_client_core::secret::Secret::new(old_token.to_string()),
+        ) {
+            Err(zoom_client_media::seat::SeatError::Refused {
+                status: 403,
+                reason,
+            }) if reason.contains("removed from this room by the host") => return,
+            Ok(seat) => drop(seat),
+            Err(_) => {}
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the removed credential never read as removed (403) within {} s",
+            PATIENCE.as_secs()
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn start_media_handle(
+    base: &str,
+    room: &str,
+    issued: &Issued,
+    name: &str,
+    cam: bool,
+    camera_source_override: Option<crate::camera::Source>,
+    publish_override: Option<crate::media::Publish>,
+) -> (crate::media::Handle, MediaEventRx) {
+    let handle = crate::media::Handle::start(
+        crate::media::Start {
+            base: base.to_string(),
+            room: room.to_string(),
+            me: issued.participant_id.clone(),
+            token: zoom_client_core::secret::Secret::new(issued.token.clone()),
+            display_name: name.to_string(),
+            passcode: String::new(),
+            cam,
+            initial_mic_muted: false,
+            mic_device: zoom_client_media::device_select::DeviceSelection::Default,
+            speaker_device: zoom_client_media::device_select::DeviceSelection::Default,
+            camera_device: zoom_client_media::device_select::DeviceSelection::Default,
+            camera_source_override,
+            publish_override,
+        },
+        0,
+    );
+    let events = handle.take_events().expect("the owner takes the stream");
+    (handle, events)
+}
+
+/// Drop a media handle (its thread leaves the room) and wait until the direct
+/// roster agrees the seat is gone.
+fn drop_and_wait_gone(
+    handle: crate::media::Handle,
+    base: &str,
+    room: &str,
+    token: &str,
+    gone: &str,
+) {
+    drop(handle);
+    wait_roster_absent(base, room, token, gone);
+}
+
+fn wait_room(
+    rx: &mut MediaEventRx,
+    what: &str,
+    pred: impl Fn(&crate::media::RoomState) -> bool,
+) -> crate::media::RoomState {
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        match rx.try_recv() {
+            Ok(crate::media::Event::Room(state)) => {
+                if pred(&state) {
+                    return state;
+                }
+            }
+            Ok(crate::media::Event::Failed(message)) => {
+                panic!("{what}: the media thread failed: {message}")
+            }
+            Ok(_) => {}
+            Err(_) => {}
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no room report for {what} within {} s",
+            PATIENCE.as_secs()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Wait for a Tier-2 reseat: the `Reseated` event and the first `Room` report
+/// naming the new id as this client, in whichever order they are drained.
+fn wait_reseated_and_room(rx: &mut MediaEventRx) -> (String, String, crate::media::RoomState) {
+    let deadline = Instant::now() + PATIENCE;
+    let mut reseated: Option<(String, String)> = None;
+    loop {
+        match rx.try_recv() {
+            Ok(crate::media::Event::Reseated {
+                participant_id,
+                token,
+            }) => reseated = Some((participant_id, token)),
+            Ok(crate::media::Event::Room(state)) => {
+                let done = reseated
+                    .as_ref()
+                    .is_some_and(|(id, _token)| state.me == *id);
+                if done {
+                    let (id, token) = reseated.take().expect("checked above");
+                    return (id, token, state);
+                }
+            }
+            Ok(crate::media::Event::Failed(message)) => {
+                panic!("the media thread failed instead of reseating: {message}")
+            }
+            Ok(_) => {}
+            Err(_) => {}
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no reseat within {} s",
+            PATIENCE.as_secs()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn wait_observer_layout(rx: &mut MediaEventRx, publisher: &str) -> Vec<String> {
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        match rx.try_recv() {
+            Ok(crate::media::Event::Layout(layout)) => {
+                if layout.publishers.iter().any(|id| id == publisher) {
+                    return layout.publishers;
+                }
+            }
+            Ok(crate::media::Event::Failed(message)) => {
+                panic!("the observer failed: {message}")
+            }
+            Ok(_) => {}
+            Err(_) => {}
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the observer layout never named {publisher} within {} s",
+            PATIENCE.as_secs()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Wait until the observer's slot for `publisher` decodes pictures and then
+/// decodes more: the publisher is sending video again, not merely joined.
+fn wait_observer_frames(rx: &mut MediaEventRx, publisher: &str) -> (Vec<String>, u64) {
+    let layout = wait_observer_layout(rx, publisher);
+    let deadline = Instant::now() + PATIENCE;
+    let mut first: Option<u64> = None;
+    loop {
+        match rx.try_recv() {
+            Ok(crate::media::Event::Snapshot(stats)) => {
+                if let Some(slot) = stats.slots.iter().find(|slot| slot.label == publisher) {
+                    match first {
+                        None if slot.pictures > 0 => first = Some(slot.pictures),
+                        Some(prev) if slot.pictures > prev => {
+                            return (layout, slot.pictures);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Ok(crate::media::Event::Failed(message)) => {
+                panic!("the observer failed: {message}")
+            }
+            Ok(_) => {}
+            Err(_) => {}
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no growing pictures for {publisher} within {} s",
+            PATIENCE.as_secs()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Assert the observer's slot for `publisher` stays at zero pictures for a
+/// whole bounded window (and that snapshots did report the slot at all).
+fn assert_no_pictures_for(rx: &mut MediaEventRx, publisher: &str, window: Duration) {
+    let deadline = Instant::now() + window;
+    let mut saw = false;
+    while Instant::now() < deadline {
+        match rx.try_recv() {
+            Ok(crate::media::Event::Snapshot(stats)) => {
+                if let Some(slot) = stats.slots.iter().find(|slot| slot.label == publisher) {
+                    saw = true;
+                    assert_eq!(slot.pictures, 0, "a camera-off publisher produced pictures");
+                }
+            }
+            Ok(crate::media::Event::Failed(message)) => {
+                panic!("the observer failed: {message}")
+            }
+            Ok(_) => {}
+            Err(_) => std::thread::sleep(Duration::from_millis(10)),
+        }
+    }
+    assert!(saw, "the observer never reported a slot for {publisher}");
+}
+
+fn wait_removed(rx: &mut MediaEventRx) {
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        match rx.try_recv() {
+            Ok(crate::media::Event::Removed) => return,
+            Ok(crate::media::Event::Failed(message)) => {
+                panic!("the media thread failed instead of reporting removal: {message}")
+            }
+            Ok(_) => {}
+            Err(_) => {}
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no Removed report within {} s",
+            PATIENCE.as_secs()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn assert_no_reseated_for(rx: &mut MediaEventRx, window: Duration) {
+    let deadline = Instant::now() + window;
+    while Instant::now() < deadline {
+        match rx.try_recv() {
+            Ok(crate::media::Event::Reseated { .. }) => {
+                panic!("the client reseated after being removed")
+            }
+            Ok(_) => {}
+            Err(_) => std::thread::sleep(Duration::from_millis(10)),
+        }
+    }
+}
+
+/// A severing TCP proxy between the desktop under test and `zoomd`.
+/// Accepts run on a non-blocking loop gated by a flow flag the listener
+/// keeps while paused (backlog connects wait, then flow on resume), and
+/// `pause` shuts every tracked client socket so the server sees the seat
+/// close at once. Signalling rides the proxy; media is UDP direct to the
+/// advertised port, which is exactly the live drop.
+struct Proxy {
+    base: String,
+    flow: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+    streams: Arc<Mutex<Vec<TcpStream>>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Proxy {
+    fn start(upstream_base: &str) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("proxy listener binds");
+        listener
+            .set_nonblocking(true)
+            .expect("proxy listener is non-blocking");
+        let port = listener.local_addr().expect("proxy port").port();
+        let upstream = upstream_base
+            .strip_prefix("http://")
+            .unwrap_or(upstream_base)
+            .to_string();
+        let flow = Arc::new(AtomicBool::new(true));
+        let stop = Arc::new(AtomicBool::new(false));
+        let streams: Arc<Mutex<Vec<TcpStream>>> = Arc::new(Mutex::new(Vec::new()));
+        let thread = {
+            let flow = Arc::clone(&flow);
+            let stop = Arc::clone(&stop);
+            let streams = Arc::clone(&streams);
+            std::thread::spawn(move || proxy_accept_loop(listener, upstream, flow, stop, streams))
+        };
+        Self {
+            base: format!("http://127.0.0.1:{port}"),
+            flow,
+            stop,
+            streams,
+            thread: Some(thread),
+        }
+    }
+
+    fn pause(&self) {
+        self.flow.store(false, Ordering::Relaxed);
+        let mut tracked = self.streams.lock().expect("proxy streams lock");
+        for stream in tracked.drain(..) {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        }
+    }
+
+    fn resume(&self) {
+        self.flow.store(true, Ordering::Relaxed);
+    }
+}
+
+impl Drop for Proxy {
+    fn drop(&mut self) {
+        self.flow.store(false, Ordering::Relaxed);
+        self.stop.store(true, Ordering::Relaxed);
+        if let Ok(mut tracked) = self.streams.lock() {
+            for stream in tracked.drain(..) {
+                let _ = stream.shutdown(std::net::Shutdown::Both);
+            }
+        }
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn proxy_accept_loop(
+    listener: TcpListener,
+    upstream: String,
+    flow: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+    streams: Arc<Mutex<Vec<TcpStream>>>,
+) {
+    while !stop.load(Ordering::Relaxed) {
+        if !flow.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(10));
+            continue;
+        }
+        match listener.accept() {
+            Ok((client, _peer)) => {
+                // The copy threads block on this socket whatever the
+                // listener mode was inherited as.
+                let _ = client.set_nonblocking(false);
+                let Ok(upstream_stream) = TcpStream::connect(upstream.as_str()) else {
+                    continue;
+                };
+                if let Ok(tracked) = client.try_clone() {
+                    streams.lock().expect("proxy streams lock").push(tracked);
+                }
+                let flow = Arc::clone(&flow);
+                std::thread::spawn(move || proxy_conn(client, upstream_stream, flow));
+            }
+            Err(_) => std::thread::sleep(Duration::from_millis(5)),
+        }
+    }
+}
+
+fn proxy_conn(client: TcpStream, upstream: TcpStream, flow: Arc<AtomicBool>) {
+    if !flow.load(Ordering::Relaxed) {
+        let _ = client.shutdown(std::net::Shutdown::Both);
+        let _ = upstream.shutdown(std::net::Shutdown::Both);
+        return;
+    }
+    let Ok(mut client_read) = client.try_clone() else {
+        return;
+    };
+    let Ok(mut upstream_write) = upstream.try_clone() else {
+        return;
+    };
+    let Ok(mut upstream_read) = upstream.try_clone() else {
+        return;
+    };
+    let Ok(mut client_write) = client.try_clone() else {
+        return;
+    };
+    let peer = std::thread::spawn(move || {
+        let _ = io::copy(&mut client_read, &mut upstream_write);
+        let _ = upstream_write.shutdown(std::net::Shutdown::Both);
+        let _ = client_read.shutdown(std::net::Shutdown::Both);
+    });
+    let _ = io::copy(&mut upstream_read, &mut client_write);
+    let _ = upstream_read.shutdown(std::net::Shutdown::Both);
+    let _ = client.shutdown(std::net::Shutdown::Both);
+    let _ = upstream.shutdown(std::net::Shutdown::Both);
+    let _ = peer.join();
+}
+
+/// T1 (helper core): an evicted credential is refreshed by re-joining with
+/// the old token presented, twice in a row, each time landing on a new
+/// participant id that is the only desktop entry in the roster.
+#[test]
+fn tier2_rejoin_helper_mints_fresh_credential_after_eviction() {
+    let server = Server::start();
+    let room = "M1-E2E-fnf3b-t1";
+    let host = create_room(&server.base, room, "Host");
+    let guest = join_room(&server.base, room, "Guest");
+    let old_id = guest.participant_id.clone();
+    let old_token = guest.token.clone();
+
+    let seat = zoom_client_media::seat::Seat::open(
+        &server.base,
+        room,
+        &zoom_client_core::secret::Secret::new(old_token.clone()),
+    )
+    .expect("the guest seat opens");
+    drop(seat);
+    wait_stale_401(&server.base, room, &old_token);
+
+    let (new_id, new_token, seat2) = match crate::media::reopen_seat_with_rejoin(
+        &server.base,
+        room,
+        "Guest",
+        "",
+        &old_id,
+        &old_token,
+        true,
+    ) {
+        Ok(opened) => opened,
+        Err(error) => panic!("the helper failed after eviction: {error:?}"),
+    };
+    assert_ne!(new_id, old_id, "the refreshed credential kept the old id");
+    assert_ne!(
+        new_token, old_token,
+        "the refreshed credential kept the token"
+    );
+    assert!(seat2.is_alive(), "the refreshed seat is not alive");
+    let ids = poll_roster_ids(&server.base, room, &new_token);
+    assert_eq!(ids.len(), 2, "roster after the first rejoin: {ids:?}");
+    assert!(ids.contains(&host.participant_id), "host lost: {ids:?}");
+    assert!(ids.contains(&new_id), "new seat lost: {ids:?}");
+    assert!(!ids.contains(&old_id), "evicted id still rostered: {ids:?}");
+
+    drop(seat2);
+    wait_stale_401(&server.base, room, &new_token);
+    let (third_id, third_token, seat3) = match crate::media::reopen_seat_with_rejoin(
+        &server.base,
+        room,
+        "Guest",
+        "",
+        &new_id,
+        &new_token,
+        true,
+    ) {
+        Ok(opened) => opened,
+        Err(error) => panic!("the helper failed after the second eviction: {error:?}"),
+    };
+    assert_ne!(third_id, new_id);
+    assert_ne!(third_id, old_id);
+    assert!(seat3.is_alive(), "the second refreshed seat is not alive");
+    let ids = poll_roster_ids(&server.base, room, &third_token);
+    assert_eq!(ids.len(), 2, "roster after the second rejoin: {ids:?}");
+    assert!(ids.contains(&host.participant_id), "host lost: {ids:?}");
+    assert!(ids.contains(&third_id), "third seat lost: {ids:?}");
+    assert!(
+        !ids.contains(&old_id) && !ids.contains(&new_id),
+        "a stale id is still rostered: {ids:?}"
+    );
+    drop(seat3);
+}
+
+/// T5 (gate): with re-joining disabled, a stale credential reports the gate
+/// and no join is issued: the roster keeps the host alone.
+#[test]
+fn tier2_rejoin_disabled_gate_returns_stale_401() {
+    let server = Server::start();
+    let room = "M1-E2E-fnf3b-t5";
+    let host = create_room(&server.base, room, "Host");
+    let guest = join_room(&server.base, room, "Guest");
+    let old_id = guest.participant_id.clone();
+    let old_token = guest.token.clone();
+
+    let seat = zoom_client_media::seat::Seat::open(
+        &server.base,
+        room,
+        &zoom_client_core::secret::Secret::new(old_token.clone()),
+    )
+    .expect("the guest seat opens");
+    drop(seat);
+    wait_stale_401(&server.base, room, &old_token);
+
+    match crate::media::reopen_seat_with_rejoin(
+        &server.base,
+        room,
+        "Guest",
+        "",
+        &old_id,
+        &old_token,
+        false,
+    ) {
+        Err(crate::media::ReopenError::StaleCredential401) => {}
+        Err(error) => panic!("the gated helper reported the wrong error: {error:?}"),
+        Ok(_) => panic!("the gated helper re-joined anyway"),
+    }
+    let ids = poll_roster_ids(&server.base, room, &host.token);
+    assert_eq!(
+        ids,
+        vec![host.participant_id.clone()],
+        "a gated rejoin minted a seat"
+    );
+}
+
+/// T4a (helper kick): a credential the host removed is terminal. The helper
+/// reads the removal on its first open, never reaches the join, and the
+/// roster keeps exactly the members it had.
+#[test]
+fn tier2_rejoin_helper_kick_returns_terminal_removed() {
+    let server = Server::start();
+    let room = "M1-E2E-fnf3b-t4a";
+    let host = create_room(&server.base, room, "Host");
+    let keeper = join_room(&server.base, room, "Keeper");
+    let _keeper_seat = zoom_client_media::seat::Seat::open(
+        &server.base,
+        room,
+        &zoom_client_core::secret::Secret::new(keeper.token.clone()),
+    )
+    .expect("the keeper seat opens");
+    let victim = join_room(&server.base, room, "Victim");
+    let victim_id = victim.participant_id.clone();
+    let victim_token = victim.token.clone();
+    let victim_seat = zoom_client_media::seat::Seat::open(
+        &server.base,
+        room,
+        &zoom_client_core::secret::Secret::new(victim_token.clone()),
+    )
+    .expect("the victim seat opens");
+
+    direct_api(&server.base)
+        .remove(
+            room,
+            &zoom_client_core::secret::Secret::new(host.token.clone()),
+            &victim_id,
+        )
+        .expect("the host removes the victim");
+    drop(victim_seat);
+    wait_removed_403(&server.base, room, &victim_token);
+
+    match crate::media::reopen_seat_with_rejoin(
+        &server.base,
+        room,
+        "Victim",
+        "",
+        &victim_id,
+        &victim_token,
+        true,
+    ) {
+        Err(crate::media::ReopenError::TerminalRemoved) => {}
+        Err(error) => panic!("the kicked helper reported the wrong error: {error:?}"),
+        Ok(_) => panic!("the kicked helper minted a seat"),
+    }
+    let ids = poll_roster_ids(&server.base, room, &host.token);
+    assert_eq!(ids.len(), 2, "roster after the kick: {ids:?}");
+    assert!(ids.contains(&host.participant_id), "host lost: {ids:?}");
+    assert!(ids.contains(&keeper.participant_id), "keeper lost: {ids:?}");
+    assert!(
+        !ids.contains(&victim_id),
+        "the victim regained a seat: {ids:?}"
+    );
+}
+/// T2 (thread level): a desktop publishing synthetic camera frames through
+/// the severing proxy loses its seat, is evicted server-side, re-joins with
+/// the old token presented, and resumes on a fresh participant id: the
+/// roster shows a single desktop entry and a fresh observer receives its
+/// camera again. Two sever cycles, because one reseat could be luck.
+#[test]
+fn tier2_rejoin_resumes_camera_end_to_end() {
+    let server = Server::start();
+    let room = "M1-E2E-fnf3b-t2";
+    let host = create_room(&server.base, room, "Host");
+    let desktop_issued = join_room(&server.base, room, "Desktop");
+    let old_id = desktop_issued.participant_id.clone();
+    let proxy = Proxy::start(&server.base);
+    let (desktop, mut events) = start_media_handle(
+        &proxy.base,
+        room,
+        &desktop_issued,
+        "Desktop",
+        true,
+        Some(crate::camera::Source::Synthetic),
+        Some(crate::media::Publish::Tone),
+    );
+
+    // Seated under the old id, and publishing before anything is severed: the
+    // first observer decodes its camera, which is the baseline the reseat
+    // must restore.
+    let seated = wait_room(&mut events, "the desktop seated", |state| {
+        state.me == old_id && state.roster.iter().any(|e| e.participant_id == old_id)
+    });
+    assert_eq!(seated.me, old_id);
+    let obs0 = join_room(&server.base, room, "Observer");
+    let (obs0_handle, mut obs0_events) =
+        start_media_handle(&server.base, room, &obs0, "Observer", false, None, None);
+    let (layout0, _pictures0) = wait_observer_frames(&mut obs0_events, &old_id);
+    assert!(layout0.contains(&old_id), "baseline layout: {layout0:?}");
+    assert!(
+        !layout0.contains(&obs0.participant_id),
+        "an observer subscribes to itself: {layout0:?}"
+    );
+    drop_and_wait_gone(
+        obs0_handle,
+        &server.base,
+        room,
+        &host.token,
+        &obs0.participant_id,
+    );
+    drop(obs0_events);
+
+    // Sever cycle one: the proxy dies, the server evicts the old seat, and
+    // Tier-2 mints a fresh credential on resume.
+    proxy.pause();
+    wait_roster_absent(&server.base, room, &host.token, &old_id);
+    proxy.resume();
+    let (new_id, _new_token, room2) = wait_reseated_and_room(&mut events);
+    assert_ne!(new_id, old_id);
+    assert_eq!(room2.me, new_id);
+    assert_eq!(
+        room2.roster.len(),
+        2,
+        "host plus the reseated desktop only: {:?}",
+        room2
+            .roster
+            .iter()
+            .map(|entry| entry.participant_id.clone())
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        room2
+            .roster
+            .iter()
+            .any(|entry| entry.participant_id == new_id),
+        "the reseated desktop is missing from its own room report"
+    );
+    assert!(
+        !room2
+            .roster
+            .iter()
+            .any(|entry| entry.participant_id == old_id),
+        "the evicted id is still in the room report"
+    );
+    let ids = poll_roster_ids(&server.base, room, &host.token);
+    assert_eq!(ids.len(), 2, "direct roster after the reseat: {ids:?}");
+    assert!(ids.contains(&new_id), "new id missing server-side: {ids:?}");
+    assert!(
+        !ids.contains(&old_id),
+        "old id still seated server-side: {ids:?}"
+    );
+
+    // A fresh observer names only live publishers and receives the camera.
+    let obs1 = join_room(&server.base, room, "Observer");
+    let (obs1_handle, mut obs1_events) =
+        start_media_handle(&server.base, room, &obs1, "Observer", false, None, None);
+    let (layout1, _pictures1) = wait_observer_frames(&mut obs1_events, &new_id);
+    assert!(layout1.contains(&new_id), "reseated layout: {layout1:?}");
+    assert!(
+        !layout1.contains(&old_id),
+        "the evicted id is still a publisher: {layout1:?}"
+    );
+    assert!(
+        !layout1.contains(&obs1.participant_id),
+        "an observer subscribes to itself: {layout1:?}"
+    );
+    drop_and_wait_gone(
+        obs1_handle,
+        &server.base,
+        room,
+        &host.token,
+        &obs1.participant_id,
+    );
+    drop(obs1_events);
+
+    // Sever cycle two: the same again from the reseated identity.
+    proxy.pause();
+    wait_roster_absent(&server.base, room, &host.token, &new_id);
+    proxy.resume();
+    let (new2_id, _new2_token, room3) = wait_reseated_and_room(&mut events);
+    assert_ne!(new2_id, new_id);
+    assert_ne!(new2_id, old_id);
+    assert_eq!(room3.me, new2_id);
+    assert!(
+        !room3
+            .roster
+            .iter()
+            .any(|entry| entry.participant_id == old_id || entry.participant_id == new_id),
+        "a stale desktop id is still in the room report"
+    );
+
+    let obs2 = join_room(&server.base, room, "Observer");
+    let (obs2_handle, mut obs2_events) =
+        start_media_handle(&server.base, room, &obs2, "Observer", false, None, None);
+    let (layout2, _pictures2) = wait_observer_frames(&mut obs2_events, &new2_id);
+    assert!(
+        layout2.contains(&new2_id),
+        "second reseat layout: {layout2:?}"
+    );
+    assert!(
+        !layout2.contains(&old_id) && !layout2.contains(&new_id),
+        "a stale id is still a publisher: {layout2:?}"
+    );
+    drop(obs2_handle);
+    drop(obs2_events);
+    drop(desktop);
+    drop(events);
+}
+
+/// T3 (camera off): a desktop that joined camera-off reseats onto a fresh id
+/// whose roster entry still reports the camera off, and a fresh observer
+/// receives no pictures from it.
+#[test]
+fn tier2_rejoin_preserves_camera_off() {
+    let server = Server::start();
+    let room = "M1-E2E-fnf3b-t3";
+    let host = create_room(&server.base, room, "Host");
+    let desktop_issued = join_room(&server.base, room, "Desktop");
+    let old_id = desktop_issued.participant_id.clone();
+    let proxy = Proxy::start(&server.base);
+    let (desktop, mut events) = start_media_handle(
+        &proxy.base,
+        room,
+        &desktop_issued,
+        "Desktop",
+        false,
+        Some(crate::camera::Source::Synthetic),
+        Some(crate::media::Publish::Tone),
+    );
+    let _seated = wait_room(&mut events, "the desktop seated", |state| {
+        state.me == old_id
+    });
+
+    proxy.pause();
+    wait_roster_absent(&server.base, room, &host.token, &old_id);
+    proxy.resume();
+    let (new_id, _new_token, room2) = wait_reseated_and_room(&mut events);
+    assert_ne!(new_id, old_id);
+    assert_eq!(room2.me, new_id);
+    assert!(
+        room2
+            .roster
+            .iter()
+            .any(|entry| entry.participant_id == new_id),
+        "the reseated desktop is missing from its own room report"
+    );
+    // The seed report lands after the join snapshot, so the first report may
+    // still say the camera is on: wait for the later report that says off,
+    // the same race the camera-off-at-join test waits out.
+    let _off_report = wait_room(&mut events, "the reseated camera-off report", |state| {
+        state.me == new_id
+            && state
+                .roster
+                .iter()
+                .any(|entry| entry.participant_id == new_id && entry.camera_off)
+    });
+
+    // The server-side entry agrees (the seed report on the fresh seat), and
+    // an observer decodes nothing from the reseated desktop.
+    let deadline = Instant::now() + PATIENCE;
+    let mut off = false;
+    while Instant::now() < deadline && !off {
+        if let Ok(roster) = direct_api(&server.base).roster(
+            room,
+            &zoom_client_core::secret::Secret::new(host.token.clone()),
+        ) && let Some(entry) = roster
+            .members
+            .iter()
+            .find(|entry| entry.participant_id == new_id)
+        {
+            off = entry.camera_off;
+        }
+        if !off {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    assert!(
+        off,
+        "the server roster never recorded the reseated camera as off"
+    );
+
+    let obs = join_room(&server.base, room, "Observer");
+    let (obs_handle, mut obs_events) =
+        start_media_handle(&server.base, room, &obs, "Observer", false, None, None);
+    let layout = wait_observer_layout(&mut obs_events, &new_id);
+    assert!(layout.contains(&new_id), "camera-off layout: {layout:?}");
+    assert!(
+        !layout.contains(&old_id),
+        "the evicted id is still a publisher: {layout:?}"
+    );
+    assert_no_pictures_for(&mut obs_events, &new_id, Duration::from_secs(2));
+    drop(obs_handle);
+    drop(obs_events);
+    drop(desktop);
+    drop(events);
+}
+
+/// T4b (thread-level kick): a seated desktop the host removes ends as
+/// `Removed` and never reseats; the roster never regains its entry.
+#[test]
+fn tier2_rejoin_kicked_thread_level_never_reseats() {
+    let server = Server::start();
+    let room = "M1-E2E-fnf3b-t4b";
+    let host = create_room(&server.base, room, "Host");
+    let desktop_issued = join_room(&server.base, room, "Desktop");
+    let old_id = desktop_issued.participant_id.clone();
+    let (desktop, mut events) = start_media_handle(
+        &server.base,
+        room,
+        &desktop_issued,
+        "Desktop",
+        false,
+        None,
+        None,
+    );
+    let _seated = wait_room(&mut events, "the desktop seated", |state| {
+        state.me == old_id
+    });
+
+    direct_api(&server.base)
+        .remove(
+            room,
+            &zoom_client_core::secret::Secret::new(host.token.clone()),
+            &old_id,
+        )
+        .expect("the host removes the desktop");
+    wait_removed(&mut events);
+    assert_no_reseated_for(&mut events, Duration::from_secs(2));
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut checked = false;
+    while Instant::now() < deadline {
+        if let Some(ids) = roster_ids(&server.base, room, &host.token) {
+            checked = true;
+            assert!(
+                !ids.contains(&old_id),
+                "the removed desktop regained the roster: {ids:?}"
+            );
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(
+        checked,
+        "the roster never answered during the absence window"
+    );
+    let ids = poll_roster_ids(&server.base, room, &host.token);
+    assert_eq!(ids, vec![host.participant_id.clone()]);
+    drop(desktop);
+    drop(events);
 }

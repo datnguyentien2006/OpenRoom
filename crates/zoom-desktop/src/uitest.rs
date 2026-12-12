@@ -367,6 +367,10 @@ fn presenting_meeting() -> Meeting {
             mic_device: zoom_client_media::device_select::DeviceSelection::Default,
             speaker_device: zoom_client_media::device_select::DeviceSelection::Default,
             camera_device: zoom_client_media::device_select::DeviceSelection::Default,
+            display_name: String::new(),
+            passcode: String::new(),
+            camera_source_override: None,
+            publish_override: None,
         },
         0,
     );
@@ -415,6 +419,10 @@ fn the_self_view_draws_a_gallery_cell_at_the_shipped_window_size() {
             mic_device: zoom_client_media::device_select::DeviceSelection::Default,
             speaker_device: zoom_client_media::device_select::DeviceSelection::Default,
             camera_device: zoom_client_media::device_select::DeviceSelection::Default,
+            display_name: String::new(),
+            passcode: String::new(),
+            camera_source_override: None,
+            publish_override: None,
         },
         0,
     );
@@ -1021,6 +1029,10 @@ fn a_stopped_share_lays_out_a_grid_of_named_cards() {
                 mic_device: zoom_client_media::device_select::DeviceSelection::Default,
                 speaker_device: zoom_client_media::device_select::DeviceSelection::Default,
                 camera_device: zoom_client_media::device_select::DeviceSelection::Default,
+                display_name: String::new(),
+                passcode: String::new(),
+                camera_source_override: None,
+                publish_override: None,
             },
             0,
         );
@@ -2054,6 +2066,10 @@ fn local_share_meeting() -> Meeting {
             mic_device: zoom_client_media::device_select::DeviceSelection::Default,
             speaker_device: zoom_client_media::device_select::DeviceSelection::Default,
             camera_device: zoom_client_media::device_select::DeviceSelection::Default,
+            display_name: String::new(),
+            passcode: String::new(),
+            camera_source_override: None,
+            publish_override: None,
         },
         0,
     );

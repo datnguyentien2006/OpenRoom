@@ -681,6 +681,14 @@ impl App {
                 room: seat.room_id.clone(),
                 me: seat.participant_id.clone(),
                 token: Secret::new(seat.token.expose()),
+                // The name and passcode ride along so a Tier-2 rebuild can
+                // re-join after the server forgets this seat; the passcode
+                // source follows the role that minted the credential.
+                display_name: seat.display_name.clone(),
+                passcode: match seat.role {
+                    Role::Host => self.form.passcode.clone(),
+                    Role::CoHost | Role::Guest => self.prejoin.passcode.clone(),
+                },
                 cam: cam_on,
                 // The lobby's answers, carried in: the meeting opens the devices
                 // the user picked there and starts muted if they chose so, so the
@@ -689,6 +697,8 @@ impl App {
                 mic_device: self.mic_device.clone(),
                 speaker_device: self.speaker_device.clone(),
                 camera_device: self.camera_device.clone(),
+                camera_source_override: None,
+                publish_override: None,
             },
             0,
             aec,
@@ -2056,6 +2066,19 @@ fn on_media(app: &mut App, event: media::Event) -> Task<Message> {
         media::Event::ReconnectFailed { attempts } => {
             app.reconnect_attempt = Some(attempts);
             app.reconnect_failed = true;
+        }
+        media::Event::Reseated {
+            participant_id,
+            token,
+        } => {
+            // Tier-2 minted a fresh credential: follow it, or every later
+            // self-row, presenter check and moderation call keeps the stale
+            // seat. A re-join is a guest seat, the join path's own word.
+            if let JoinPhase::Seated(seat) = &mut app.phase {
+                seat.participant_id = participant_id;
+                seat.token = Secret::new(token);
+                seat.role = Role::Guest;
+            }
         }
         media::Event::Mic(mic) => {
             if let Some(meeting) = &mut app.meeting {
@@ -4080,6 +4103,10 @@ mod tests {
                 mic_device: zoom_client_media::device_select::DeviceSelection::Default,
                 speaker_device: zoom_client_media::device_select::DeviceSelection::Default,
                 camera_device: zoom_client_media::device_select::DeviceSelection::Default,
+                display_name: String::new(),
+                passcode: String::new(),
+                camera_source_override: None,
+                publish_override: None,
             },
             0,
         );
