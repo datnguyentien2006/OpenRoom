@@ -1698,3 +1698,46 @@ Gate + windows KPI run post-commit on the stamped HEAD.
 toggles, HW flip during screen share (Chrome recovers within a frame),
 saved-device unplug fallback, speaker test audibility. AEC re-engage
 reconverges over ~1 s by design.
+
+## W2-L16 - Network resilience: ICE restart / auto-reconnect & network quality (2026-12-12)
+
+**Gap.** Every mid-meeting failure was terminal: pipeline death broke the
+media loop, publisher death was never rebuilt, seat death broke the loop,
+and the SFU minted a fresh client per offer with no eviction of the old
+leg (ghost peers until ICE expiry). No quality signal existed in the UI.
+Audit: `.opencode/zr-cua-loop/wave2-l16/diag-w2-l16-reconnect.md`.
+
+**Fix.** A pure `ReconnectSm` in `reconnect.rs` (Connected ->
+IceRestarting -> Reconnecting -> Connected | Failed | Cancelled; backoff
+1s->2s->4s->8s->15s cap, +-20% seeded jitter, ~75s budget, 2.5s ICE
+debounce, sticky cancel on Leave) driven timestamp-based from the media
+loop. Tier 1 rebuilds only the subscriber on a fresh offer (publisher and
+capture threads untouched); Tier 2 reopens the seat, rebuilds subscriber
+and publisher, and re-offers an active screen share — all without leaving
+the meeting screen (camera publishing does not resume on Tier 2: the
+rebuilt publisher carries no video feed, its single-owner receiver was
+consumed by the first publisher; Tier 1 is unaffected). Budget exhaustion lands on a terminal banner with
+Retry/Leave, never an auto-kick to Lobby. `net_quality.rs` estimates
+Good/Weak with 3-sample hysteresis from existing pipeline counters at
+~1 Hz (Reconnecting/Disconnected override immediately); RTT/loss stay
+deferred (str0m stats need a locked-pipeline passthrough). Server side:
+`drop_role` calls (Pub + Sub) in zoom-http's offer handler evict the
+ghost leg before accept; zoomd/zoom-media untouched.
+
+**Tests.** SM tables (backoff progression/cap/jitter bounds, Tier1->Tier2
+escalation, budget exhaustion, manual retry, seat-dead immediacy, sticky
+cancel) and estimator hysteresis/override suites PASS; loopback
+drop-and-rejoin PASS on MSVC + WSL (media resumes, exactly one subscriber
+leg, publisher untouched); app chip/retry tests PASS. Negatives executed FAIL -> restored: backoff cap deleted
+(progression FAILs at 16000 vs 15000), STREAK_TO_FLIP 3->1 (single-spike
+FAILs Weak), cancel() no-op (sticky-cancel FAILs). `fmt --check` rc=0,
+full-feature clippy rc=0. Totals by --list: media 405/414 (+1 receive
+integration), desktop 411/412. Unsafe recount unchanged 462/25. Receipt:
+[`perf/raw/wave2-l16-reconnect-quality-2026-12-12.txt`](perf/raw/wave2-l16-reconnect-quality-2026-12-12.txt).
+Gate + windows KPI run post-commit on the stamped HEAD.
+
+**UNVERIFIED.** Live operator rows (checklist row 39): Wi-Fi toggle and
+Wi-Fi<->4G handoff recover in place, long outage + Leave during
+Reconnecting exits cleanly with no ghost roster entry, loss spikes move
+the badge Good->Weak only when sustained. No live network impairment
+was run for this receipt.

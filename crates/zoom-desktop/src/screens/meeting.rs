@@ -28,6 +28,7 @@ use zoom_proto::api::SharePolicy;
 use crate::app::{App, Message};
 use crate::i18n::{self, K, Lang};
 use crate::net;
+use crate::net_quality::NetQuality;
 use crate::screens::Meeting;
 use crate::screens::PanelTab;
 use crate::screens::STAGE_FIT;
@@ -377,6 +378,37 @@ fn host_strip<'a>(
     Some(bar.into())
 }
 
+/// The header network chip's label and dot colour (W2-L16): a terminal
+/// failure outranks the estimator's word, reconnecting carries its attempt,
+/// and anything that is not Good, Reconnecting or Disconnected is the weak
+/// state (named Bad or Weak by the estimator).
+fn net_chip_label(app: &App, lang: Lang, tokens: Tokens) -> (String, [u8; 3]) {
+    if app.reconnect_failed {
+        return (i18n::t(lang, K::NetDisconnected).to_string(), tokens.danger);
+    }
+    match app.net_quality {
+        NetQuality::Good => (i18n::t(lang, K::NetGood).to_string(), tokens.text),
+        NetQuality::Reconnecting => (
+            i18n::fill(
+                i18n::t(lang, K::NetReconnecting),
+                &[("attempt", app.reconnect_attempt.unwrap_or(0).to_string())],
+            ),
+            tokens.danger,
+        ),
+        NetQuality::Disconnected => (i18n::t(lang, K::NetDisconnected).to_string(), tokens.danger),
+        _ => (i18n::t(lang, K::NetWeak).to_string(), tokens.text_muted),
+    }
+}
+
+/// Whether the estimator's word is the weak state, for the detail line.
+fn net_is_weak(app: &App) -> bool {
+    !app.reconnect_failed
+        && !matches!(
+            app.net_quality,
+            NetQuality::Good | NetQuality::Reconnecting | NetQuality::Disconnected
+        )
+}
+
 pub fn view<'a>(app: &'a App, tokens: Tokens) -> Element<'a, Message> {
     let lang = app.lang;
 
@@ -454,6 +486,23 @@ pub fn view<'a>(app: &'a App, tokens: Tokens) -> Element<'a, Message> {
             )
             .id(settings_button_id()),
         );
+        // The network chip lives beside Settings (W2-L16): a coloured dot
+        // and the quality/reconnect label from the App-level fields the
+        // media events maintain. Live-gated like its neighbours; the dock
+        // stays untouched.
+        let (net_label, net_dot) = net_chip_label(app, lang, tokens);
+        top = top.push(
+            container(
+                row![
+                    text("\u{25CF}").size(11).color(color(net_dot)),
+                    text(net_label).size(11),
+                ]
+                .spacing(size::S1)
+                .align_y(Alignment::Center),
+            )
+            .padding([size::S1, size::S3])
+            .id(net_chip_id()),
+        );
     }
     top = top.push(
         button(text(i18n::t(lang, K::StatsToggle)).size(11))
@@ -510,6 +559,37 @@ pub fn view<'a>(app: &'a App, tokens: Tokens) -> Element<'a, Message> {
         .spacing(size::S2)
         .align_y(Alignment::Center);
         head = head.push(container(line).id(moderation_notice_id()));
+    }
+
+    // W2-L16: the weak connection's detail line (jitter from the last
+    // snapshot) and the terminal reconnect-failure banner with its Retry.
+    // The dock's Leave button stays the way out; untouched.
+    if live && net_is_weak(app) {
+        head = head.push(
+            text(i18n::fill(
+                i18n::t(lang, K::NetWeakDetail),
+                &[("jitter", format!("{:.0}", app.net_jitter_p95_ms))],
+            ))
+            .size(11)
+            .color(color(tokens.text_muted)),
+        );
+    }
+    if live && app.reconnect_failed {
+        let line = row![
+            text(i18n::t(lang, K::NetDisconnected))
+                .size(11)
+                .color(color(tokens.danger)),
+            container(
+                button(text(i18n::t(lang, K::NetRetry)).size(11))
+                    .padding([size::S1, size::S2])
+                    .on_press(Message::RetryReconnect)
+                    .style(move |_, status| style::outlined(tokens, status)),
+            )
+            .id(net_retry_button_id()),
+        ]
+        .spacing(size::S2)
+        .align_y(Alignment::Center);
+        head = head.push(container(line).id(net_failed_banner_id()));
     }
 
     // The camera's own state, and its loss/retry counters while it is
@@ -2432,6 +2512,21 @@ pub(crate) fn share_picker_audio_id() -> iced::widget::Id {
 /// The `widget::Id` of the header's settings control.
 pub(crate) fn settings_button_id() -> iced::widget::Id {
     iced::widget::Id::from("meeting-settings-button")
+}
+
+/// The `widget::Id` of the header's network-quality chip (W2-L16).
+pub(crate) fn net_chip_id() -> iced::widget::Id {
+    iced::widget::Id::from("meeting-net-chip")
+}
+
+/// The `widget::Id` of the failed-reconnect banner's Retry (W2-L16).
+pub(crate) fn net_retry_button_id() -> iced::widget::Id {
+    iced::widget::Id::from("meeting-net-retry")
+}
+
+/// The `widget::Id` of the failed-reconnect banner row (W2-L16).
+pub(crate) fn net_failed_banner_id() -> iced::widget::Id {
+    iced::widget::Id::from("meeting-net-failed")
 }
 
 /// The `widget::Id` of the header's device control.

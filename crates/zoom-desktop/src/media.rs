@@ -65,6 +65,8 @@ use zoom_proto::api::VideoKind;
 use zoom_proto::ws::{ChatLine, RosterEntry};
 
 use crate::camera::{Camera, SHUTDOWN_BOUND};
+use crate::net_quality::{Estimator, NetQuality, NetSample};
+use crate::reconnect::{ReconnectAction, ReconnectPolicy, ReconnectSm, ReconnectState};
 use crate::screen::{Floor, OpenSource, PreviewSlot, ScreenOffer, ScreenRuntime, ShareNotice};
 use crate::settings::{HwEncodeChoice, HwPolicyAtomic};
 use crate::video::{
@@ -2510,6 +2512,11 @@ pub enum Command {
     SwitchSpeaker(DeviceSelection),
     /// Switch the camera to `sel`, falling back to the system default.
     SwitchCamera(DeviceSelection),
+    /// W2-L16: retry a failed or stalled reconnect now (the meeting
+    /// screen's Retry button after a terminal reconnect failure). The
+    /// loop asks the reconnect state machine for a manual retry and acts
+    /// on the returned action in the same iteration.
+    RetryReconnect,
 }
 
 /// The microphone state the UI shows, read from the send path's one policy.
@@ -2621,6 +2628,18 @@ pub enum Event {
     Removed,
     /// The session ended cleanly (a leave, or the SFU dropped us).
     Ended,
+    /// W2-L16: the estimator's network quality changed. Emitted on
+    /// transitions only, from the 500ms snapshot cadence.
+    NetQuality(NetQuality),
+    /// W2-L16: a reconnect attempt is in flight (or a new one was
+    /// scheduled). Emitted when the attempt number changes.
+    Reconnecting { attempt: u32 },
+    /// W2-L16: a reconnect succeeded and media is flowing again.
+    Reconnected,
+    /// W2-L16: the reconnect budget ran out. Emitted once; the meeting
+    /// screen stays up with Retry (the loop keeps running with its pipes
+    /// down rather than tearing the session down).
+    ReconnectFailed { attempts: u32 },
 }
 
 /// A cheap, shareable handle to the media thread, in the shape of
@@ -3103,6 +3122,90 @@ fn install_receive(
     Ok(pipeline)
 }
 
+/// One estimator sample from two snapshots (W2-L16): the decode gaps and
+/// errors accrued since the previous snapshot, and the worst audio jitter
+/// p95 across slots now. Pure, so the delta arithmetic is unit-testable
+/// without a pipeline; the loop keeps the previous Stats and calls this
+/// every second snapshot.
+fn quality_sample(prev: &Stats, cur: &Stats, connected: bool) -> NetSample {
+    let jitter_p95_ms = cur
+        .slots
+        .iter()
+        .filter_map(|slot| slot.audio.as_ref())
+        .map(|audio| audio.jitter.jitter_p95_ms)
+        .fold(0.0_f64, f64::max) as f32;
+    NetSample {
+        connected,
+        gaps_delta: cur.report.gaps.saturating_sub(prev.report.gaps),
+        errors_delta: (cur.report.video_errors() + cur.report.audio_errors())
+            .saturating_sub(prev.report.video_errors() + prev.report.audio_errors()),
+        jitter_p95_ms,
+    }
+}
+
+/// A small code for a reconnect state, for transition detection in the loop
+/// (W2-L16): the loop compares codes rather than naming every arm inline.
+fn reconnect_state_code(state: ReconnectState) -> u8 {
+    match state {
+        ReconnectState::Connected => 0,
+        ReconnectState::IceRestarting { .. } => 1,
+        ReconnectState::Reconnecting { .. } => 2,
+        ReconnectState::Failed { .. } => 3,
+        ReconnectState::Cancelled => 4,
+    }
+}
+
+/// Tier1 subscriber rebuild (W2-L16): a fresh-offer subscriber from the
+/// inputs retained before the first signaller was consumed (token copy,
+/// publisher list, room and base), ranked with the Stage/gallery state the
+/// loop currently holds. The publisher and seat are untouched.
+#[allow(clippy::too_many_arguments)]
+fn rebuild_subscriber(
+    sub_rebuild: &(String, Vec<String>, String, String),
+    names: &std::collections::BTreeMap<String, String>,
+    mix_rate: u32,
+    mix_channels: u16,
+    recorder: Option<zoom_client_media::record::Recorder>,
+    events: &UnboundedSender<Event>,
+    frames: &Frames,
+    last_stage_slot: Option<usize>,
+    hidden_cameras: &[bool],
+) -> Result<Pipeline, String> {
+    let (token_plain, publishers, room, base) = sub_rebuild;
+    if publishers.is_empty() {
+        return Err("no publishers to subscribe to".to_string());
+    }
+    let transport = TcpTransport::parse(base).map_err(|e| e.to_string())?;
+    let signaller = Http {
+        api: Api::new(transport),
+        room: room.clone(),
+        token: Secret::new(token_plain.clone()),
+        server: route(base),
+        kind: OfferKind::Sub,
+    };
+    let mut pipeline = install_receive(
+        signaller,
+        publishers,
+        names,
+        mix_rate,
+        mix_channels,
+        recorder,
+        events,
+        frames,
+    )
+    .map_err(|(message, _signaller)| message)?;
+    apply_priorities(
+        &mut pipeline,
+        publishers.len(),
+        last_stage_slot,
+        hidden_cameras,
+    );
+    if let Some(slot) = last_stage_slot {
+        pipeline.request_keyframe(slot);
+    }
+    Ok(pipeline)
+}
+
 /// The self-view state the media loop threads through: the slot the UI reads
 /// and the stop epoch the encode thread stamps its frames with. Kept as one
 /// value so the loop's already-wide signatures stay one argument shorter.
@@ -3182,25 +3285,36 @@ fn run_inner(
         camera_device,
     } = start;
 
+    // W2-L16 rebuild inputs, retained before anything consumes the token,
+    // the room or the base: a Tier1/Tier2 rebuild re-derives the subscriber
+    // signaller, the seat and the publisher from these copies (the token
+    // copy follows the existing expose-and-rewrap pattern; Secret itself
+    // still has exactly one wire owner at a time).
+    let token_plain = token.expose().to_string();
+    let base_retained = base.clone();
+    let room_retained = room.clone();
+
     let transport = TcpTransport::parse(&base).map_err(|e| e.to_string())?;
     let api = Api::new(transport);
 
     // The room socket is the seat: `POST /join` only minted a ticket, and until
     // this socket attaches the roster and every offer are refused with 403.
     // Held for the life of the meeting; dropping it leaves the room.
-    let seat = Seat::open(&base, &room, &token).map_err(|e| e.to_string())?;
+    // Mutable (W2-L16): a Tier2 rebuild reopens a dead seat and swaps the
+    // signal arcs below for the fresh session's.
+    let mut seat = Seat::open(&base, &room, &token).map_err(|e| e.to_string())?;
     // The room's microphone rules, read off the seat's socket by its reader.
     // The send path follows them (host-mute compliance, both mute modes), so a
     // host mute reaches the capture, not only the server's gate.
-    let mic_signals = seat.mic();
+    let mut mic_signals = seat.mic();
     // The room's screen-share state, for the Stage and its present/absent banner.
-    let share_signals = seat.share();
+    let mut share_signals = seat.share();
     // The room's live presence (roster, chat, hand), polled below for the UI.
-    let presence_signals = seat.presence();
+    let mut presence_signals = seat.presence();
     // The socket's write half, for reporting this client's own hand and chat.
     // Cloned into the send path below for the microphone reports, so this copy is
     // free to keep here and drive from the loop.
-    let outbox = seat.outbox();
+    let mut outbox = seat.outbox();
 
     let roster = api
         .roster(&room, &token)
@@ -3366,6 +3480,18 @@ fn run_inner(
         _ => None,
     };
 
+    // W2-L16: the publisher rebuild inputs retained before the first start
+    // consumes them. The mode clones cheaply; the screen offer's parts are
+    // both Arcs (the PLI mask and the open factory), so a rebuild re-offers
+    // the same screen m-line from fresh clones. The video packet receiver
+    // cannot be retained (an mpsc receiver is single-owner), so a rebuilt
+    // publisher starts without a video feed rather than with a stale one.
+    let publish_retained = publish.clone();
+    let screen_offer_retained = screen_offer.as_ref().map(|offer| ScreenOffer {
+        pli: Arc::clone(&offer.pli),
+        open: Arc::clone(&offer.open),
+    });
+
     // The audio send path on its own thread (Step 4 safety): the device and the
     // offer come up on that thread, and `start` waits for both so a failure is
     // still this meeting's to report. `None` when the meeting has no publisher
@@ -3377,7 +3503,7 @@ fn run_inner(
             SendSetup {
                 base: base.clone(),
                 room: room.clone(),
-                token: Secret::new(token.expose().to_string()),
+                token: Secret::new(token_plain.clone()),
                 output_delay: Arc::clone(&output_delay),
                 recorder: recorder.clone(),
                 events: events.clone(),
@@ -3406,6 +3532,16 @@ fn run_inner(
     // the only member, and an offer with no publishers is refused (`NoPublishers`,
     // or `NoChanges`). Holding the signaller keeps the token alive so the loop can
     // build the same session the moment a guest appears.
+    // W2-L16: the subscriber rebuild inputs (token copy, publishers, room,
+    // base), retained before install_receive consumes the signaller below
+    // and kept in step whenever the publisher list is rebuilt (the deferred
+    // build). Tier1/Tier2 rebuilds construct a fresh Http from these.
+    let mut sub_rebuild: Option<(String, Vec<String>, String, String)> = Some((
+        token_plain.clone(),
+        publishers.clone(),
+        room_retained.clone(),
+        base_retained.clone(),
+    ));
     let mut sub_pending: Option<Http> = Some(Http {
         api,
         room,
@@ -3498,10 +3634,45 @@ fn run_inner(
     // applies to the publisher. The speaking detector needs it to drop the flag
     // the instant the mic is muted rather than ride out the hold.
     let mut self_muted = initial_mic_muted;
+    // The microphone pick in force, mirrored from SwitchMic so a Tier2
+    // publisher rebuild opens the device the participant last chose.
+    let mut mic_sel_current = mic_device.clone();
+    // The display the live share captures, mirrored from SetScreen so a
+    // Tier2 rebuild can re-offer a share this client was presenting.
+    let mut last_share_target = CaptureTarget::Primary;
+
+    // W2-L16 reconnect state machine and network-quality estimator. The SM
+    // is tick-driven from the loop (timestamp-based, never a sleep across a
+    // backoff); the estimator is fed from the snapshot cadence below.
+    let loop_start = Instant::now();
+    let mut sm = ReconnectSm::new(
+        ReconnectPolicy::default(),
+        (publishers.len() as u64) ^ 0x9E37_79B9_7F4A_7C15,
+    );
+    let mut estimator = Estimator::new();
+    let mut prev_stats: Option<Stats> = None;
+    let mut snapshot_count: u64 = 0;
+    let mut last_sent_quality: Option<NetQuality> = None;
+    let mut last_state_code: u8 = reconnect_state_code(sm.state());
+    let mut last_attempt_sent: u32 = sm.attempt();
+    let mut reconnect_failed_emitted = false;
+    let mut pending_tier2 = false;
+    let mut tier1_now = false;
+    let mut manual_retry_now = false;
+    let mut seat_dead_seen = false;
+    let mut prev_step_connected = false;
+    let mut last_step_connected = false;
 
     loop {
         match commands.try_recv() {
-            Ok(Command::Stop) | Err(mpsc::TryRecvError::Disconnected) => break,
+            Ok(Command::Stop) | Err(mpsc::TryRecvError::Disconnected) => {
+                // W2-L16: cancel the reconnect state machine before the
+                // loop exits, so its state is pure for any later inspection
+                // (and a pending backoff can never fire into a dead loop).
+                sm.cancel();
+                tracing::info!("reconnect_cancelled on stop");
+                break;
+            }
             Ok(Command::Priority { slot, priority }) => {
                 if let Some(pipeline) = pipeline.as_mut() {
                     // A camera priority is the gallery page speaking:
@@ -3555,6 +3726,9 @@ fn run_inner(
                 );
             }
             Ok(Command::SetScreen { on, target }) => {
+                if on {
+                    last_share_target = target;
+                }
                 if let Some(p) = &publisher {
                     p.set_screen(on, target);
                 }
@@ -3575,6 +3749,7 @@ fn run_inner(
                 });
             }
             Ok(Command::SwitchMic(sel)) => {
+                mic_sel_current = sel.clone();
                 // The send thread owns the capture device (cpal streams are
                 // `!Send`), so the switch is a message to it, not a call here.
                 if let Some(p) = &publisher {
@@ -3637,6 +3812,11 @@ fn run_inner(
                         selection: Some(speaker_sel.clone()),
                     });
                 }
+            }
+            Ok(Command::RetryReconnect) => {
+                // Acted on at the rebuild point at the end of this
+                // iteration: manual_retry on the SM, then its action now.
+                manual_retry_now = true;
             }
             Ok(Command::SwitchCamera(sel)) => {
                 if let Some(c) = &camera {
@@ -3785,8 +3965,17 @@ fn run_inner(
         if let Some(p) = &publisher
             && !p.is_alive()
         {
-            tracing::warn!("the audio send thread ended; nothing more is sent");
+            tracing::warn!("the audio send thread ended; scheduling a rebuild");
             publisher = None;
+            // W2-L16: a dead publisher is a rebuild-all trigger (the seat
+            // trigger's semantics: reopen what is dead, rebuild the
+            // subscriber, restart the publisher), scheduled through the SM
+            // rather than forgotten.
+            match sm.on_seat_dead(loop_start.elapsed().as_millis() as u64) {
+                ReconnectAction::RebuildAll => pending_tier2 = true,
+                ReconnectAction::IceRestart => tier1_now = true,
+                _ => {}
+            }
         }
 
         // A video thread that has stopped (its encoder could not be built, or
@@ -3807,7 +3996,20 @@ fn run_inner(
         // meeting is over; the caller names the cause it was told (a removal
         // or a plain end).
         if !seat.is_alive() {
-            break;
+            // A host removal still ends the session at once (the caller
+            // names it from the presence flag); any other seat death is a
+            // Tier2 rebuild trigger now instead of a terminal break.
+            if presence_signals.removed() {
+                break;
+            }
+            if !seat_dead_seen {
+                seat_dead_seen = true;
+                match sm.on_seat_dead(loop_start.elapsed().as_millis() as u64) {
+                    ReconnectAction::RebuildAll => pending_tier2 = true,
+                    ReconnectAction::IceRestart => tier1_now = true,
+                    _ => {}
+                }
+            }
         }
 
         // The audio send path runs on its own thread now: the loop's job here is
@@ -3865,6 +4067,7 @@ fn run_inner(
         // publisher appears, below), and every part that needs the pipeline is
         // here; the seat, camera, microphone, presence and every dock command run
         // with or without it.
+        let mut pipeline_died = false;
         if let Some(pipeline) = pipeline.as_mut() {
             // While publishing, park in the socket for less than a frame period:
             // a 20 ms frame boundary can pass inside a 5 ms wait, and the tail of
@@ -3879,6 +4082,16 @@ fn run_inner(
                 PUMP_WAIT
             };
             let step = pipeline.step(pump_wait);
+
+            // W2-L16: ICE connect/disconnect edges feed the SM's debounce;
+            // the last step's connected flag is the tick's media input.
+            last_step_connected = step.connected;
+            if step.connected && !prev_step_connected {
+                sm.on_ice_connected(loop_start.elapsed().as_millis() as u64);
+            } else if !step.connected && prev_step_connected {
+                sm.on_ice_disconnected(loop_start.elapsed().as_millis() as u64);
+            }
+            prev_step_connected = step.connected;
 
             if !step.frames.is_empty()
                 && let Ok(mut f) = frames.lock()
@@ -3938,10 +4151,13 @@ fn run_inner(
             }
 
             if !step.alive {
-                break;
+                // W2-L16: a dead pipeline is an ICE failure for the SM,
+                // handled below once the borrow ends (Tier1 now, or a
+                // scheduled Tier2) instead of breaking the loop.
+                pipeline_died = true;
             }
 
-            if now.duration_since(last_audio_log) >= AUDIO_LOG_EVERY {
+            if !pipeline_died && now.duration_since(last_audio_log) >= AUDIO_LOG_EVERY {
                 last_audio_log = now;
                 log_audio(pipeline);
             }
@@ -3952,6 +4168,17 @@ fn run_inner(
             // a command up within a frame or two.
             std::thread::sleep(Duration::from_millis(2));
         }
+        if pipeline_died {
+            pipeline = None;
+            last_step_connected = false;
+            prev_step_connected = false;
+            match sm.on_ice_failed(loop_start.elapsed().as_millis() as u64) {
+                ReconnectAction::IceRestart => tier1_now = true,
+                ReconnectAction::RebuildAll => pending_tier2 = true,
+                _ => {}
+            }
+        }
+
         // The governor: this thread's own CPU, averaged over the interval, in
         // cores. Not the process's: the policy's budget is the *decode* budget
         // (ADR-0027), and on a host without a GPU the process's CPU is mostly
@@ -4108,6 +4335,12 @@ fn run_inner(
                                 );
                                 publishers = pubs;
                                 hidden_cameras = vec![false; publishers.len()];
+                                sub_rebuild = Some((
+                                    token_plain.clone(),
+                                    publishers.clone(),
+                                    room_retained.clone(),
+                                    base_retained.clone(),
+                                ));
                                 pipeline = Some(receive);
                                 // The Stage ranking and the share state are both
                                 // re-derived on the next share poll against the
@@ -4190,6 +4423,23 @@ fn run_inner(
         {
             last_snapshot = now;
             let stats = pipeline.stats();
+            // W2-L16 estimator feed: every second snapshot, the deltas
+            // against the previous one (plain counters only) drive the
+            // quality word; a change is emitted once as NetQuality.
+            snapshot_count += 1;
+            if snapshot_count.is_multiple_of(2)
+                && let Some(prev) = &prev_stats
+            {
+                let sample = quality_sample(prev, &stats, last_step_connected);
+                let reconnecting = !matches!(sm.state(), ReconnectState::Connected);
+                let quality = estimator.sample(sample, reconnecting);
+                if last_sent_quality != Some(quality) {
+                    last_sent_quality = Some(quality);
+                    tracing::info!(quality = ?quality, "network_quality_changed");
+                    let _ = events.unbounded_send(Event::NetQuality(quality));
+                }
+            }
+            prev_stats = Some(stats.clone());
             // The decoded dimensions each slot actually holds, read from the
             // frame itself rather than any window geometry: `0:640x360,1:170x106`.
             // A poisoned lock is reported as `absent` rather than panicking the
@@ -4223,6 +4473,259 @@ fn run_inner(
             {
                 break;
             }
+        }
+        // W2-L16 reconnect tick and rebuild point (end of iteration, so a
+        // failure detected anywhere above this pass is acted on here):
+        // the SM is ticked with cheap timestamp inputs, a manual retry is
+        // spent at once, and the tier the returned action calls for runs.
+        // Tier1 replaces only the subscriber pipeline; Tier2 reopens a dead
+        // seat, rebuilds the subscriber, restarts the publisher and
+        // re-offers a share this client was presenting. A GiveUp leaves the
+        // loop alive with its pipes down (the detector below emits the
+        // terminal event once) so the meeting screen can offer Retry.
+        {
+            let now_ms = loop_start.elapsed().as_millis() as u64;
+            let media_connected = pipeline.is_some() && last_step_connected;
+            let tick_action = sm.tick(now_ms, media_connected, seat.is_alive());
+            let mut run_tier1 = tier1_now;
+            tier1_now = false;
+            let mut run_tier2 = false;
+            if manual_retry_now {
+                manual_retry_now = false;
+                match sm.manual_retry(now_ms) {
+                    ReconnectAction::IceRestart => run_tier1 = true,
+                    ReconnectAction::RebuildAll => run_tier2 = true,
+                    _ => {}
+                }
+            }
+            match tick_action {
+                ReconnectAction::IceRestart => run_tier1 = true,
+                ReconnectAction::RebuildAll => {
+                    if pending_tier2 {
+                        tracing::info!("reconnect_scheduled tier2 rebuild due");
+                    }
+                    pending_tier2 = false;
+                    run_tier2 = true;
+                }
+                _ => {}
+            }
+            if run_tier2 {
+                let mut tier2_error: Option<String> = None;
+                // (1) Reopen the seat if it is dead; a live seat and its
+                // signal arcs are kept.
+                if tier2_error.is_none() && !seat.is_alive() {
+                    match Seat::open(
+                        &base_retained,
+                        &room_retained,
+                        &Secret::new(token_plain.clone()),
+                    ) {
+                        Ok(new_seat) => {
+                            seat = new_seat;
+                            mic_signals = seat.mic();
+                            share_signals = seat.share();
+                            presence_signals = seat.presence();
+                            outbox = seat.outbox();
+                            mic_signals.seed_local_mic_muted(self_muted);
+                            if let Some(off) = camera_reported_off {
+                                outbox.set_camera_off(off);
+                            }
+                            seat_dead_seen = false;
+                            share_seen = false;
+                            last_room = None;
+                            last_room_version = 0;
+                        }
+                        Err(e) => tier2_error = Some(e.to_string()),
+                    }
+                }
+                // (2) Rebuild the subscriber from the retained inputs. A
+                // solo host (no publishers yet) has nothing to offer; the
+                // deferred build above owns that case.
+                if tier2_error.is_none()
+                    && sub_rebuild.as_ref().is_some_and(|sub| !sub.1.is_empty())
+                {
+                    let sub = sub_rebuild.as_ref().expect("checked above");
+                    match rebuild_subscriber(
+                        sub,
+                        &names,
+                        mix_rate,
+                        mix_channels,
+                        recorder.clone(),
+                        events,
+                        frames,
+                        last_stage_slot,
+                        &hidden_cameras,
+                    ) {
+                        Ok(rebuilt) => pipeline = Some(rebuilt),
+                        Err(e) => tier2_error = Some(e),
+                    }
+                }
+                // (3) Restart the publisher from the retained setup parts:
+                // the mode, the requested mic selection and the current
+                // mute choice, the fresh seat's signals, and the shared
+                // atomics. The video packet receiver was consumed by the
+                // first publisher, so a rebuilt publisher carries no video
+                // feed (the screen m-line below is still offered).
+                if tier2_error.is_none()
+                    && let Some(mode) = publish_retained.clone()
+                {
+                    publisher = None;
+                    let setup = SendSetup {
+                        base: base_retained.clone(),
+                        room: room_retained.clone(),
+                        token: Secret::new(token_plain.clone()),
+                        output_delay: Arc::clone(&output_delay),
+                        recorder: recorder.clone(),
+                        events: events.clone(),
+                        mic_signals: Arc::clone(&mic_signals),
+                        outbox: outbox.clone(),
+                        video: None,
+                        me: me.clone(),
+                        screen: screen_offer_retained.as_ref().map(|offer| ScreenOffer {
+                            pli: Arc::clone(&offer.pli),
+                            open: Arc::clone(&offer.open),
+                        }),
+                        preview: Arc::clone(preview),
+                        mic_level: Arc::clone(&mic_level),
+                        mic_sel: mic_sel_current.clone(),
+                        initial_mic_muted: self_muted,
+                        aec_enabled: Arc::clone(&aec_enabled),
+                        ns_enabled: Arc::clone(&ns_enabled),
+                        hw_policy: Arc::clone(&hw_policy),
+                    };
+                    match AudioSend::start(mode, setup, None) {
+                        Ok(p) => publisher = Some(p),
+                        Err(e) => tier2_error = Some(e),
+                    }
+                }
+                // (4) Re-offer a share this client was presenting: the
+                // restarted publisher's screen runtime is fresh, so the
+                // SetScreen path re-claims and re-captures it.
+                if tier2_error.is_none()
+                    && last_share.presenter.as_deref() == Some(me.as_str())
+                    && screen_offer_retained.is_some()
+                    && let Some(p) = &publisher
+                {
+                    p.set_screen(true, last_share_target);
+                }
+                match tier2_error {
+                    None => {
+                        // A same-iteration recovery (state entered and left
+                        // reconnecting within this pass) never reached the
+                        // detector below, so announce it here; a recovery
+                        // spanning passes is emitted by the detector.
+                        if last_state_code == 0 && reconnect_state_code(sm.state()) != 0 {
+                            tracing::info!("reconnect_succeeded");
+                            let _ = events.unbounded_send(Event::Reconnected);
+                        }
+                        sm.on_connected(now_ms);
+                        prev_stats = None;
+                        snapshot_count = 0;
+                        // The fresh pipeline starts disconnected until its
+                        // Connected event: reset the ICE edge detector with
+                        // the stats baselines or the first connected=false
+                        // stamp reads as a new disconnect (see the
+                        // pipeline-death path, which resets both flags).
+                        prev_step_connected = false;
+                        last_step_connected = false;
+                    }
+                    Some(error) => {
+                        tracing::warn!(error = %error, "tier2 rebuild failed");
+                        match sm.on_rebuild_failed(now_ms) {
+                            ReconnectAction::IceRestart => run_tier1 = true,
+                            ReconnectAction::RebuildAll => pending_tier2 = true,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            if run_tier1 {
+                tracing::info!("ice_restart_triggered tier1 subscriber rebuild");
+                // Bounded: the SM itself escalates IceRestart to
+                // RebuildAll (or GiveUp) after its ICE attempt budget, so
+                // this loop cannot spin on a dead subscriber leg.
+                for _ in 0..3 {
+                    let result = match &sub_rebuild {
+                        Some(sub) if !sub.1.is_empty() => rebuild_subscriber(
+                            sub,
+                            &names,
+                            mix_rate,
+                            mix_channels,
+                            recorder.clone(),
+                            events,
+                            frames,
+                            last_stage_slot,
+                            &hidden_cameras,
+                        ),
+                        _ => Err("no retained subscriber inputs".to_string()),
+                    };
+                    match result {
+                        Ok(rebuilt) => {
+                            pipeline = Some(rebuilt);
+                            if last_state_code == 0 && reconnect_state_code(sm.state()) != 0 {
+                                tracing::info!("reconnect_succeeded");
+                                let _ = events.unbounded_send(Event::Reconnected);
+                            }
+                            sm.on_connected(now_ms);
+                            prev_stats = None;
+                            snapshot_count = 0;
+                            prev_step_connected = false;
+                            last_step_connected = false;
+                            break;
+                        }
+                        Err(error) => {
+                            tracing::warn!(error = %error, "tier1 subscriber rebuild failed");
+                            match sm.on_rebuild_failed(now_ms) {
+                                ReconnectAction::IceRestart => continue,
+                                ReconnectAction::RebuildAll => {
+                                    pending_tier2 = true;
+                                    break;
+                                }
+                                _ => break,
+                            }
+                        }
+                    }
+                }
+            }
+            // Transition events, once per state/attempt change: the final
+            // state this iteration is compared with what the UI was last
+            // told. A terminal failure is emitted exactly once (the latch
+            // re-arms when the state leaves Failed, e.g. on a manual retry).
+            let code = reconnect_state_code(sm.state());
+            let attempt = sm.attempt();
+            let entered = code != last_state_code;
+            if code != 3 {
+                reconnect_failed_emitted = false;
+            }
+            if entered {
+                match code {
+                    0 => {
+                        if last_state_code != 0 {
+                            tracing::info!(attempt, "reconnect_succeeded");
+                            let _ = events.unbounded_send(Event::Reconnected);
+                        }
+                    }
+                    1 => tracing::info!(attempt, "reconnect_started"),
+                    2 => tracing::info!(attempt, "reconnect_started"),
+                    3 => {
+                        tracing::warn!(attempts = attempt, "reconnect_failed");
+                        if !reconnect_failed_emitted {
+                            reconnect_failed_emitted = true;
+                            let _ =
+                                events.unbounded_send(Event::ReconnectFailed { attempts: attempt });
+                        }
+                    }
+                    4 => tracing::info!(attempt, "reconnect_cancelled"),
+                    _ => {}
+                }
+                last_state_code = code;
+            }
+            if (code == 1 || code == 2) && (entered || attempt != last_attempt_sent) {
+                if !entered {
+                    tracing::info!(attempt, "reconnect_attempt_scheduled");
+                }
+                let _ = events.unbounded_send(Event::Reconnecting { attempt });
+            }
+            last_attempt_sent = attempt;
         }
     }
 
@@ -6760,5 +7263,84 @@ mod tests {
             !loopback_stop_due(true, 1.0, None, at_edge + LOOPBACK_FADE_BOUND),
             "a capture never asked to stop was torn down"
         );
+    }
+
+    #[test]
+    fn quality_sample_deltas_gaps_errors_and_jitter() {
+        // W2-L16: the estimator feed is the delta since the previous
+        // snapshot, so a counter that merely stays high (cumulative) must
+        // not read as fresh damage, and a fresh gap/error burst must.
+        fn stats_with(
+            gaps: u64,
+            video_errors: u64,
+            audio_errors: u64,
+            jitter_p95_ms: f64,
+        ) -> Stats {
+            let mut report = zoom_client_media::report::DecodeReport {
+                gaps,
+                ..Default::default()
+            };
+            report.video[0].errors = video_errors;
+            report.audio[0].errors = audio_errors;
+            let jitter = zoom_client_media::jitter::JitterStats {
+                jitter_p95_ms,
+                ..Default::default()
+            };
+            let audio = zoom_client_media::pipeline::AudioView {
+                jitter,
+                ..Default::default()
+            };
+            Stats {
+                report,
+                mix: Default::default(),
+                pacer: Default::default(),
+                device_queued_frames: 0,
+                device_underruns: 0,
+                device_errors: 0,
+                device_recoveries: 0,
+                device_stalls: 0,
+                device_dropped_frames: 0,
+                budget_cores: 0.0,
+                load_cores: 0.0,
+                pressure: 0,
+                connected: true,
+                slots: vec![zoom_client_media::pipeline::SlotView {
+                    label: "peer".to_string(),
+                    priority: Priority::Visible,
+                    action: zoom_client_media::policy::DecodeAction::Full,
+                    offered: 0,
+                    pictures: 0,
+                    skipped: 0,
+                    skipped_gops: 0,
+                    frozen_frames: 0,
+                    hidden_decode_skipped: 0,
+                    audio: Some(audio),
+                }],
+            }
+        }
+
+        let prev = stats_with(5, 1, 2, 10.0);
+        let cur = stats_with(7, 4, 2, 42.5);
+        let sample = quality_sample(&prev, &cur, true);
+        assert!(sample.connected, "the connected flag did not carry over");
+        assert_eq!(sample.gaps_delta, 2, "gaps did not delta");
+        assert_eq!(
+            sample.errors_delta, 3,
+            "video+audio errors did not delta together"
+        );
+        assert_eq!(
+            sample.jitter_p95_ms, 42.5,
+            "the cur jitter p95 did not carry"
+        );
+
+        // Identical snapshots delta to zero, and a counter reset (a rebuilt
+        // pipeline restarting its report) saturates instead of wrapping.
+        let steady = quality_sample(&cur, &cur, false);
+        assert_eq!(steady.gaps_delta, 0);
+        assert_eq!(steady.errors_delta, 0);
+        assert!(!steady.connected);
+        let reset = quality_sample(&cur, &prev, true);
+        assert_eq!(reset.gaps_delta, 0, "a counter reset wrapped");
+        assert_eq!(reset.errors_delta, 0, "a counter reset wrapped");
     }
 }

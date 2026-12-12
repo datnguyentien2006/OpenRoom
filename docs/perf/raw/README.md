@@ -490,6 +490,26 @@ fullscreen (FIX-L7 lines untouched).
 |---|---|
 | `wave2-l15-settings-ui-2026-12-12.txt` | **The W2-L15 settings pass.** Pre-commit MSVC: `fmt --check` rc=0, full-feature clippy rc=0; settings persistence/precedence, DSP wrapper, policy-flip IDR, Esc/guard tests PASS; negatives FAIL→PASS restored (env precedence off, Esc arm off, swap block off). Totals by --list: media --lib **405**/414, desktop **391**/392. Unsafe recount unchanged 462/25. HW codec carries only the audit-proven explicit-policy accessor; 25 locked paths untouched. Gate + windows KPI run post-commit on stamped HEAD. Live operator rows **UNVERIFIED** — checklist row 38. |
 
+## W2-L16 network resilience: ICE restart / auto-reconnect & quality indicator: `wave2-l16-reconnect-quality-2026-12-12.txt`
+
+Every mid-meeting failure used to be terminal (pipeline/publisher/seat
+death broke the loop straight to Failed/Lobby). W2-L16 adds a pure
+reconnect state machine (Tier-1 fresh-offer subscriber rebuild on ICE
+disconnect debounce, Tier-2 full seat+subscriber+publisher rebuild (camera video feed does
+not resume on Tier 2 — rebuilt publisher carries none; Tier 1 unaffected)
+under 1s->15s exponential backoff with ±20% jitter and a ~75s budget, sticky
+cancel on Leave, terminal Failed stays on the meeting screen with
+Retry/Leave), a hysteresis network-quality estimator sampled at ~1 Hz
+from existing pipeline counters, and a header quality chip. The single
+server change is a 2-line `drop_role` eviction in zoom-http's offer
+handler so rejoins leave no ghost peers; zoomd/zoom-media untouched.
+In-place str0m ICE restart and RTT/loss stats are deferred (locked
+Pipeline passthrough) and documented as such. FIX-L7 untouched.
+
+| File | What it is |
+|---|---|
+| `wave2-l16-reconnect-quality-2026-12-12.txt` | **The W2-L16 resilience pass.** Pre-commit MSVC+WSL: SM/estimator unit suites PASS (backoff cap/jitter bounds, hysteresis, cancel stickiness, budget exhaustion), loopback drop-and-rejoin PASS on both OSes (media resumes, subscribers==1 no ghosts), app chip/retry tests PASS, screen::tests:: 26/26. Negatives executed: cap-off/streak-1/cancel-off toggles FAIL→restored. clippy/fmt rc=0. Totals by --list: media --lib **405**/414 (+1 receive integration), desktop **411**/412. Unsafe recount unchanged 462/25. Gate + windows KPI run post-commit on stamped HEAD. Live network rows **UNVERIFIED** — checklist row 39. |
+
 ## M3 echo-canceller measurement (2026-11-23): `m3-aec-2026-11-23.txt`
 
 The directive chooses echo cancellation **by measurement** on a synthetic echo path

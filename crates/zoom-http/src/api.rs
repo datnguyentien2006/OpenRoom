@@ -981,14 +981,21 @@ async fn offer(
     // RTCSessionDescriptionInit, so the browser passes it straight into
     // setRemoteDescription. No wrapper around it.
     match body.kind.as_str() {
-        "pub" => match app
-            .media
-            .accept_kinds(offer, MediaRole::Pub, label, vec![], video_kinds)
-            .await
-        {
-            Ok(answer) => Json(answer).into_response(),
-            Err(e) => json_error(StatusCode::BAD_REQUEST, e),
-        },
+        "pub" => {
+            // W2-L16: evict any ghost leg this label/role left from a previous
+            // session before accepting the fresh offer, so a rejoin or a
+            // Tier1/Tier2 re-offer binds cleanly instead of racing the stale
+            // route (ghost legs otherwise expire only after 15s/30s).
+            app.media.drop_role(&label, MediaRole::Pub);
+            match app
+                .media
+                .accept_kinds(offer, MediaRole::Pub, label, vec![], video_kinds)
+                .await
+            {
+                Ok(answer) => Json(answer).into_response(),
+                Err(e) => json_error(StatusCode::BAD_REQUEST, e),
+            }
+        }
         "sub" => {
             // The subscriber says which participants it built m-lines for, in
             // order. The server checks that list against the roster and against
@@ -1038,6 +1045,9 @@ async fn offer(
                     ),
                 );
             }
+            // W2-L16: evict any ghost subscriber leg for this label before
+            // accepting (see the pub arm above).
+            app.media.drop_role(&label, MediaRole::Sub);
             match app
                 .media
                 .accept_kinds(offer, MediaRole::Sub, label, wanted, video_kinds)

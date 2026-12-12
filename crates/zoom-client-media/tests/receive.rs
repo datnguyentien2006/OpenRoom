@@ -1139,3 +1139,107 @@ fn the_step_budget_defers_a_queued_burst_without_dropping_it() {
         "draining the deferred backlog skipped a unit"
     );
 }
+
+/// W2-L16: a dropped subscriber transport rejoins over loopback and the SFU
+/// ends with exactly one subscriber leg for the label. The signaller here
+/// mirrors the product HTTP hook (zoom-http api.rs): drop_role(label, Sub)
+/// before accepting the fresh offer, so the ghost leg is evicted instead of
+/// lingering until ICE expiry. Without that eviction the stats poll below
+/// would report 2 subscribers until expiry reaps the dead one.
+#[test]
+fn a_dropped_subscriber_rejoins_without_ghost_peers() {
+    struct EvictingDirect {
+        handle: MediaHandle,
+        label: String,
+    }
+
+    impl Signaller for EvictingDirect {
+        fn offer(
+            &self,
+            sdp: serde_json::Value,
+            wanted: &[String],
+            _video_kinds: &[VideoKind],
+        ) -> Result<serde_json::Value, String> {
+            self.handle.drop_role(&self.label, Role::Sub);
+            let offer: SdpOffer = serde_json::from_value(sdp).map_err(|e| e.to_string())?;
+            let answer = self.handle.accept_blocking(
+                offer,
+                Role::Sub,
+                self.label.clone(),
+                wanted.to_vec(),
+            )?;
+            serde_json::to_value(answer).map_err(|e| e.to_string())
+        }
+    }
+
+    let (handle, _addr) = spawn_sfu();
+    let mut publisher = Publisher::connect(&handle, "cam0");
+    let signaller = EvictingDirect {
+        handle: handle.clone(),
+        label: "sub0".to_string(),
+    };
+    let wanted = vec!["cam0".to_string()];
+    let subscriber = Subscriber::connect(&wanted, &signaller).expect("session up");
+    let mut pipeline = Pipeline::new(subscriber, 48_000, 1, 1.0).expect("pipeline");
+    let source = SyntheticSource::new(96, 64, 30, 0x13);
+    let picture = source.frame_at(0);
+
+    let drive_until_pictures = |pipeline: &mut Pipeline,
+                                publisher: &mut Publisher,
+                                target: u64,
+                                budget: Duration|
+     -> u64 {
+        let until = Instant::now() + budget;
+        while Instant::now() < until {
+            publisher.send_picture(&picture);
+            publisher.pump();
+            let _ = pipeline.step(Duration::from_millis(2));
+            let pics = pipeline.stats().slots[0].pictures;
+            if pics >= target {
+                return pics;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        pipeline.stats().slots[0].pictures
+    };
+
+    // First session: media flows.
+    let first = drive_until_pictures(&mut pipeline, &mut publisher, 3, Duration::from_secs(10));
+    assert!(first >= 3, "the first session never decoded (got {first})");
+    // The stats snapshot is refreshed by the media thread; poll briefly
+    // instead of asserting the instant accept returns.
+    let until = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < until && handle.stats().subscribers != 1 {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(handle.stats().subscribers, 1, "one subscriber leg expected");
+
+    // Drop the transport (the Tier-2 trigger in production: pipeline dead).
+    drop(pipeline);
+
+    // Rejoin with the same label through the evicting signaller.
+    let subscriber2 = Subscriber::connect(&wanted, &signaller).expect("rejoin session up");
+    let mut pipeline2 = Pipeline::new(subscriber2, 48_000, 1, 1.0).expect("pipeline2");
+    let second = drive_until_pictures(&mut pipeline2, &mut publisher, 3, Duration::from_secs(10));
+    assert!(
+        second >= 3,
+        "media never resumed after rejoin (got {second} pictures)"
+    );
+
+    // No ghost leg: exactly one subscriber session for the label survives.
+    let until = Instant::now() + Duration::from_secs(5);
+    let mut subs = handle.stats().subscribers;
+    while Instant::now() < until && subs != 1 {
+        std::thread::sleep(Duration::from_millis(20));
+        subs = handle.stats().subscribers;
+    }
+    assert_eq!(
+        subs, 1,
+        "ghost subscriber legs linger after rejoin (stats.subscribers={subs})"
+    );
+    assert_eq!(
+        handle.stats().publishers,
+        1,
+        "the publisher leg must be untouched by the subscriber rejoin"
+    );
+}

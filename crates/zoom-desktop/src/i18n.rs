@@ -331,6 +331,16 @@ keys! {
     GalleryNext => "gallery.next",
     GalleryPageOf => "gallery.pageOf",
 
+    // Network quality and reconnect (W2-L16): the header chip's words, the
+    // weak-connection detail line and the failed-reconnect banner's retry.
+    // "{attempt}" and "{jitter}" are filled by i18n::fill.
+    NetGood => "net.quality.good",
+    NetWeak => "net.quality.weak",
+    NetReconnecting => "net.quality.reconnecting",
+    NetDisconnected => "net.quality.disconnected",
+    NetRetry => "net.retry",
+    NetWeakDetail => "net.quality.weakDetail",
+
     CommonBack => "common.back",
     CommonClose => "common.close",
     CommonOn => "common.on",
@@ -643,6 +653,15 @@ const EN: &[(&str, &str)] = &[
         "Camera stays on software encoding (simulcast).",
     ),
     ("settings.hwStatus", "Screen encode: {choice}"),
+    ("net.quality.good", "Good connection"),
+    ("net.quality.weak", "Weak connection"),
+    (
+        "net.quality.reconnecting",
+        "Reconnecting… (attempt {attempt})",
+    ),
+    ("net.quality.disconnected", "Disconnected"),
+    ("net.retry", "Retry connection"),
+    ("net.quality.weakDetail", "Network jitter {jitter} ms"),
     ("common.server", "Server"),
 ];
 
@@ -944,6 +963,15 @@ const VI: &[(&str, &str)] = &[
         "Camera vẫn dùng mã hóa phần mềm (simulcast).",
     ),
     ("settings.hwStatus", "Mã hóa màn hình: {choice}"),
+    ("net.quality.good", "Kết nối tốt"),
+    ("net.quality.weak", "Kết nối yếu"),
+    (
+        "net.quality.reconnecting",
+        "Đang kết nối lại… (lần {attempt})",
+    ),
+    ("net.quality.disconnected", "Đã ngắt kết nối"),
+    ("net.retry", "Thử kết nối lại"),
+    ("net.quality.weakDetail", "Độ rung mạng {jitter} ms"),
     ("common.server", "Máy chủ"),
 ];
 

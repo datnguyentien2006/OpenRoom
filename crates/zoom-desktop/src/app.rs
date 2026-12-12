@@ -41,6 +41,7 @@ use crate::i18n::{self, K, Lang};
 use crate::lobby;
 use crate::media;
 use crate::net;
+use crate::net_quality::NetQuality;
 use crate::probe::{Probe, Screen as ProbeScreen};
 use crate::screens::{
     Live, Meeting, PanelTab, Prejoin, Screen, Share, meeting, prejoin, share, welcome,
@@ -179,6 +180,22 @@ pub struct App {
     /// back rather than leaving the next Stage reading `false` over a
     /// still-fullscreen window.
     pub window_fullscreen: bool,
+    /// The network quality the media thread's estimator last reported
+    /// (W2-L16), for the meeting header's chip. App-level rather than on
+    /// the Live session (screens/mod.rs is outside this change's file
+    /// list), so a quality event still lands while the meeting's live
+    /// handle is mid-rebuild.
+    pub net_quality: NetQuality,
+    /// The reconnect attempt currently in flight (Some while the media
+    /// thread is reconnecting), for the chip's attempt count.
+    pub reconnect_attempt: Option<u32>,
+    /// Whether the reconnect budget ran out: the header shows its terminal
+    /// banner with Retry, and the meeting stays up (the media thread keeps
+    /// the screen; only the pipes are down).
+    pub reconnect_failed: bool,
+    /// The worst audio jitter p95 (ms) in the last snapshot, for the weak
+    /// chip's detail line.
+    pub net_jitter_p95_ms: f32,
     /// The visible video pictures the last presented frame drew, or `None`
     /// before one has been recorded. [`wants_frame_events`] diffs it against
     /// the meeting's current pictures to decide whether the per-vsync
@@ -358,6 +375,10 @@ impl App {
             headphones_ack: false,
             show_stats: false,
             window_fullscreen: false,
+            net_quality: NetQuality::Good,
+            reconnect_attempt: None,
+            reconnect_failed: false,
+            net_jitter_p95_ms: 0.0,
             video_presented: None,
             capture_excluded: false,
             capture_exclusion_attempted: Some(false),
@@ -722,6 +743,12 @@ impl App {
         self.ptt_active = false;
         self.ptt_restore = None;
         self.mic_level = 0.0;
+        // The reconnect chip belonged to the meeting just left; the next
+        // meeting starts on a good-connection assumption.
+        self.net_quality = NetQuality::Good;
+        self.reconnect_attempt = None;
+        self.reconnect_failed = false;
+        self.net_jitter_p95_ms = 0.0;
         // The room's presence belonged to the meeting just left.
         clear_presence(self);
         self.panel = None;
@@ -845,6 +872,10 @@ pub enum Message {
     /// `is_on()`, so the toggle would compute `false` and release the device
     /// instead of retrying it.
     RetryCam,
+    /// The failed-reconnect banner's Retry (W2-L16): ask the media thread
+    /// to spend a fresh reconnect attempt now. The meeting stays up either
+    /// way; a press with no live handle is a no-op.
+    RetryReconnect,
     /// The dock's dismissal of the share status line, the way a notice's
     /// close works: the sentence clears without waiting for the next report.
     DismissShareError,
@@ -1145,6 +1176,7 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
         Message::ToggleMic => toggle_mic(app),
         Message::ToggleCam => toggle_cam(app),
         Message::RetryCam => retry_cam(app),
+        Message::RetryReconnect => retry_reconnect(app),
         Message::TogglePanel(tab) => {
             app.panel = if app.panel == Some(tab) {
                 None
@@ -1555,6 +1587,17 @@ fn retry_cam(app: &mut App) {
     live.handle.send(media::Command::SetCamEnabled(true));
 }
 
+/// The failed-reconnect banner's Retry (W2-L16): tell the media thread to
+/// retry now and clear the terminal latch, so the banner gives way to the
+/// chip's reconnecting state. A meeting with no live handle has no thread
+/// to ask, and the press is a no-op there.
+fn retry_reconnect(app: &mut App) {
+    let Some(meeting) = &app.meeting else { return };
+    let Some(live) = &meeting.live else { return };
+    live.handle.send(media::Command::RetryReconnect);
+    app.reconnect_failed = false;
+}
+
 /// Raise or lower this participant's hand. Optimistic on the model — the dock
 /// control flips at once — and the room's `hand_raised` fan-out is the truth
 /// that follows through `Event::Room`. A meeting with no live thread has no
@@ -1962,9 +2005,37 @@ fn on_media(app: &mut App, event: media::Event) -> Task<Message> {
             if let Some(probe) = &app.probe {
                 probe.media_live(&stats);
             }
+            // The worst audio jitter p95 in the snapshot, for the header
+            // chip's weak-connection detail line (W2-L16).
+            app.net_jitter_p95_ms = stats
+                .slots
+                .iter()
+                .filter_map(|slot| slot.audio.as_ref())
+                .map(|audio| audio.jitter.jitter_p95_ms)
+                .fold(0.0_f64, f64::max) as f32;
             if let Some(meeting) = &mut app.meeting {
                 meeting.stats = Some(stats);
             }
+        }
+        // W2-L16: network quality and reconnect state are chip state only.
+        // Unlike Failed/Ended, none of these tears the meeting down: a
+        // failed reconnect keeps the meeting screen (with Retry) while the
+        // media thread holds its pipes down.
+        media::Event::NetQuality(quality) => {
+            app.net_quality = quality;
+        }
+        media::Event::Reconnecting { attempt } => {
+            app.reconnect_attempt = Some(attempt);
+            app.reconnect_failed = false;
+        }
+        media::Event::Reconnected => {
+            app.reconnect_attempt = None;
+            app.reconnect_failed = false;
+            app.net_quality = NetQuality::Good;
+        }
+        media::Event::ReconnectFailed { attempts } => {
+            app.reconnect_attempt = Some(attempts);
+            app.reconnect_failed = true;
         }
         media::Event::Mic(mic) => {
             if let Some(meeting) = &mut app.meeting {
@@ -2675,6 +2746,10 @@ pub(crate) fn test_model(screen: Screen) -> App {
         headphones_ack: false,
         show_stats: false,
         window_fullscreen: false,
+        net_quality: NetQuality::Good,
+        reconnect_attempt: None,
+        reconnect_failed: false,
+        net_jitter_p95_ms: 0.0,
         video_presented: None,
         capture_excluded: false,
         capture_exclusion_attempted: Some(false),
@@ -2738,6 +2813,10 @@ mod tests {
             headphones_ack: false,
             show_stats: false,
             window_fullscreen: false,
+            net_quality: NetQuality::Good,
+            reconnect_attempt: None,
+            reconnect_failed: false,
+            net_jitter_p95_ms: 0.0,
             video_presented: None,
             capture_excluded: false,
             capture_exclusion_attempted: Some(false),
@@ -5205,5 +5284,59 @@ mod tests {
             app.chat_input.is_empty(),
             "the composer outlived the meeting"
         );
+    }
+
+    #[test]
+    fn net_quality_and_reconnect_failure_update_the_chip_and_keep_the_meeting() {
+        // W2-L16: quality and reconnect events are App-level chip state, not
+        // a teardown: the meeting (and its live handle) survives a failure
+        // so the banner's Retry can reach the media thread.
+        let mut app = app_for_tests();
+        app.screen = Screen::Meeting;
+        let mut meeting = meeting_for_tests();
+        meeting.live = Some(live_for_tests());
+        app.meeting = Some(meeting);
+
+        let _ = on_media(&mut app, media::Event::NetQuality(NetQuality::Disconnected));
+        assert_eq!(app.net_quality, NetQuality::Disconnected);
+        assert!(app.meeting.is_some(), "a quality event left the meeting");
+
+        let _ = on_media(&mut app, media::Event::Reconnecting { attempt: 2 });
+        assert_eq!(app.reconnect_attempt, Some(2));
+        assert!(!app.reconnect_failed);
+
+        let _ = on_media(&mut app, media::Event::ReconnectFailed { attempts: 8 });
+        assert!(app.reconnect_failed, "the failure was not latched");
+        assert_eq!(app.reconnect_attempt, Some(8));
+        assert!(app.meeting.is_some(), "a failed reconnect left the meeting");
+        assert!(
+            app.meeting.as_ref().expect("meeting").live.is_some(),
+            "the live handle was dropped on reconnect failure"
+        );
+
+        let _ = update(&mut app, Message::RetryReconnect);
+        assert!(
+            !app.reconnect_failed,
+            "retry did not clear the failure latch"
+        );
+        assert!(
+            live_commands(&app)
+                .iter()
+                .any(|c| matches!(c, crate::media::Command::RetryReconnect)),
+            "retry sent no RetryReconnect command: {:?}",
+            live_commands(&app)
+        );
+    }
+
+    #[test]
+    fn a_reconnected_event_clears_the_chip_state() {
+        let mut app = app_for_tests();
+        app.reconnect_attempt = Some(3);
+        app.reconnect_failed = true;
+        app.net_quality = NetQuality::Disconnected;
+        let _ = on_media(&mut app, media::Event::Reconnected);
+        assert_eq!(app.reconnect_attempt, None);
+        assert!(!app.reconnect_failed);
+        assert_eq!(app.net_quality, NetQuality::Good);
     }
 }
