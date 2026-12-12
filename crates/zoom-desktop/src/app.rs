@@ -1167,7 +1167,9 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
                 // concurrent presses internally.
                 let sel = app.speaker_device.clone();
                 std::thread::spawn(move || {
-                    let _ = crate::media::play_test_tone(&sel);
+                    if let Err(error) = crate::media::play_test_tone(&sel) {
+                        tracing::warn!(device = ?sel, error = %error, "speaker test failed");
+                    }
                 });
             }
         }
@@ -1856,6 +1858,15 @@ fn set_aec(app: &mut App, on: bool) {
     persist_settings(app);
     if let Some(handle) = media_handle(app) {
         handle.set_aec_enabled(on);
+        tracing::info!(
+            "audio dsp toggled aec3={} rnnoise={}",
+            handle
+                .aec_enabled()
+                .load(std::sync::atomic::Ordering::Relaxed),
+            handle
+                .ns_enabled()
+                .load(std::sync::atomic::Ordering::Relaxed)
+        );
     }
     if let Some(meeting) = &mut app.meeting {
         meeting.aec = if on {
@@ -1876,6 +1887,15 @@ fn set_ns(app: &mut App, on: bool) {
     persist_settings(app);
     if let Some(handle) = media_handle(app) {
         handle.set_ns_enabled(on);
+        tracing::info!(
+            "audio dsp toggled aec3={} rnnoise={}",
+            handle
+                .aec_enabled()
+                .load(std::sync::atomic::Ordering::Relaxed),
+            handle
+                .ns_enabled()
+                .load(std::sync::atomic::Ordering::Relaxed)
+        );
     }
 }
 
@@ -2947,6 +2967,29 @@ mod tests {
             "the microphone toggle sent no command: {sent:?}"
         );
         assert!(!app.prejoin.cam && !app.prejoin.mic);
+    }
+
+    #[test]
+    fn a_meeting_speaker_test_does_not_reach_the_lobby_and_keeps_the_meeting() {
+        // The in-meeting branch plays from a detached thread, which has no
+        // hardware-free seam to observe; a bogus specific pick makes that
+        // attempt fail fast without a tone. The routing observable here is
+        // state: no lobby is involved, the meeting stands, the old answer
+        // is cleared.
+        use zoom_client_media::device_select::DeviceId;
+        let mut app = app_for_tests();
+        app.screen = Screen::Meeting;
+        app.meeting = Some(meeting_for_tests());
+        app.speaker_device = DeviceSelection::Specific(DeviceId::new("no-such-speaker-for-test"));
+        app.lobby_speaker = Some(lobby::SpeakerTest::Played);
+        let _ = update(&mut app, Message::TestSpeaker);
+        assert!(app.lobby.is_none(), "the meeting test reached for a lobby");
+        assert!(
+            app.lobby_speaker.is_none(),
+            "the old answer was not cleared"
+        );
+        assert_eq!(app.screen, Screen::Meeting);
+        assert!(app.meeting.is_some(), "the speaker test left the meeting");
     }
 
     #[test]
@@ -4681,6 +4724,98 @@ mod tests {
             live_commands(&app).is_empty(),
             "a refused press sent a command"
         );
+    }
+
+    #[test]
+    fn set_ns_and_set_aec_each_flip_only_their_own_atomic_and_file() {
+        // The NS counterpart of the AEC test below, plus independence: each
+        // flip must move only its own live flag and its own persisted field.
+        let mut app = app_for_tests();
+        let mut meeting = meeting_for_tests();
+        meeting.live = Some(live_for_tests());
+        app.meeting = Some(meeting);
+        let path = std::env::temp_dir().join(format!(
+            "zr-settings-test-{}-{}.json",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_file(&path);
+        app.settings_path = path.clone();
+        let handle = app
+            .meeting
+            .as_ref()
+            .expect("meeting")
+            .live
+            .as_ref()
+            .expect("live")
+            .handle
+            .clone();
+        let aec_before = handle
+            .aec_enabled()
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let aec_file_before = crate::settings::load(&path).aec3_enabled;
+        let _ = update(&mut app, Message::SetNs(false));
+        assert!(
+            !handle
+                .ns_enabled()
+                .load(std::sync::atomic::Ordering::Relaxed),
+            "SetNs(false) did not clear the live NS flag"
+        );
+        assert_eq!(
+            handle
+                .aec_enabled()
+                .load(std::sync::atomic::Ordering::Relaxed),
+            aec_before,
+            "SetNs changed the AEC flag"
+        );
+        assert!(
+            !crate::settings::load(&path).rnnoise_enabled,
+            "SetNs(false) was not persisted"
+        );
+        assert_eq!(
+            crate::settings::load(&path).aec3_enabled,
+            aec_file_before,
+            "SetNs changed the persisted AEC choice"
+        );
+        let _ = update(&mut app, Message::SetNs(true));
+        assert!(
+            handle
+                .ns_enabled()
+                .load(std::sync::atomic::Ordering::Relaxed),
+            "SetNs(true) did not set the live NS flag"
+        );
+        assert_eq!(
+            handle
+                .aec_enabled()
+                .load(std::sync::atomic::Ordering::Relaxed),
+            aec_before,
+            "SetNs(true) changed the AEC flag"
+        );
+        let _ = update(&mut app, Message::SetAec(false));
+        assert!(
+            !handle
+                .aec_enabled()
+                .load(std::sync::atomic::Ordering::Relaxed),
+            "SetAec(false) did not clear the live AEC flag"
+        );
+        assert!(
+            handle
+                .ns_enabled()
+                .load(std::sync::atomic::Ordering::Relaxed),
+            "SetAec changed the NS flag"
+        );
+        assert!(
+            !crate::settings::load(&path).aec3_enabled,
+            "SetAec(false) was not persisted"
+        );
+        assert!(
+            crate::settings::load(&path).rnnoise_enabled,
+            "SetAec changed the persisted NS choice"
+        );
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

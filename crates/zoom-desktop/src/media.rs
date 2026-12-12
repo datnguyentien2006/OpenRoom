@@ -419,7 +419,11 @@ fn switch_mic(
                     "no microphone device; the microphone is silent"
                 );
             } else if switched.effective == *sel {
-                tracing::info!(selection = ?switched.effective, "microphone switched");
+                if on_loss {
+                    tracing::info!(selection = ?switched.effective, "microphone switched");
+                } else {
+                    tracing::info!(selection = ?switched.effective, "audio mic switched");
+                }
             } else {
                 tracing::warn!(
                     selection = ?switched.effective,
@@ -1003,6 +1007,25 @@ pub fn resolve_ns_enabled(env: Option<&str>, file: bool) -> bool {
     }
 }
 
+/// Whether ZR_AEC is set (non-blank) right now, i.e. whether the env half
+/// of resolve_aec_enabled would seed the startup value. The settings UI
+/// uses this to badge the AEC row "set by env at startup": in a meeting the
+/// live toggle still wins until the next launch, which re-seeds from env.
+pub fn aec_env_override_active() -> bool {
+    std::env::var("ZR_AEC")
+        .ok()
+        .as_deref()
+        .is_some_and(|value| !value.trim().is_empty())
+}
+
+/// Whether ZR_NS is set (non-blank) right now (see aec_env_override_active).
+pub fn ns_env_override_active() -> bool {
+    std::env::var("ZR_NS")
+        .ok()
+        .as_deref()
+        .is_some_and(|value| !value.trim().is_empty())
+}
+
 /// The settings screen's echo-cancellation toggle, as a canceller wrapper.
 ///
 /// The send path has no post-build setter and AEC3 has no reset, so a flip
@@ -1063,6 +1086,9 @@ impl ToggleCanceller {
 
 impl EchoCanceller for ToggleCanceller {
     fn name(&self) -> &'static str {
+        if !self.enabled.load(Ordering::Relaxed) {
+            return "off";
+        }
         match &self.inner {
             Some(inner) => inner.name(),
             None => match self.choice {
@@ -1140,6 +1166,9 @@ impl ToggleSuppressor {
 
 impl Suppressor for ToggleSuppressor {
     fn name(&self) -> &'static str {
+        if !self.enabled.load(Ordering::Relaxed) {
+            return "off";
+        }
         self.inner.name()
     }
 
@@ -3789,7 +3818,7 @@ fn run_inner(
                         rate = new_rate,
                         channels = new_channels,
                         selection = ?switched.effective,
-                        "speaker switched"
+                        "audio speaker switched"
                     );
                     if let Some(reason) = switched.fallback {
                         let _ = events.unbounded_send(Event::DeviceNotice {
@@ -5158,6 +5187,8 @@ pub(crate) fn play_test_tone(sel: &DeviceSelection) -> Result<(), String> {
         return Ok(());
     }
     let _guard = TestToneGuard;
+    let device = sel.id().unwrap_or("default");
+    tracing::info!("speaker test started device={}", device);
     let mut playback: Box<dyn Playback> = if sel.is_default() {
         open_playback()
     } else {
@@ -5181,6 +5212,7 @@ pub(crate) fn play_test_tone(sel: &DeviceSelection) -> Result<(), String> {
     while playback.queued_frames() > 0 && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(5));
     }
+    tracing::info!("speaker test finished device={}", device);
     Ok(())
 }
 
@@ -6278,6 +6310,11 @@ mod tests {
         );
         let mut mic = [0.0f32; 4];
         let reference = [0.0f32; 4];
+        assert_eq!(
+            canceller.name(),
+            "off",
+            "a disabled toggle-canceller did not report off before any process"
+        );
         canceller.process(&mut mic, &reference);
         assert_eq!(
             calls.load(Ordering::SeqCst),
@@ -6290,6 +6327,11 @@ mod tests {
         enabled.store(true, Ordering::SeqCst);
         canceller.process(&mut mic, &reference);
         canceller.process(&mut mic, &reference);
+        assert_eq!(
+            canceller.name(),
+            "fake",
+            "an enabled toggle-canceller did not report its inner name"
+        );
         assert_eq!(
             builds.load(Ordering::SeqCst),
             1,
@@ -6309,6 +6351,11 @@ mod tests {
         canceller.set_delay(240);
         assert_eq!(canceller.delay_frames(), 240);
         enabled.store(false, Ordering::SeqCst);
+        assert_eq!(
+            canceller.name(),
+            "off",
+            "a re-disabled toggle-canceller did not report off"
+        );
         canceller.process(&mut mic, &reference);
         assert_eq!(
             calls.load(Ordering::SeqCst),
@@ -6349,6 +6396,11 @@ mod tests {
             Arc::clone(&enabled),
         );
         let mut frame = [0.0f32; 4];
+        assert_eq!(
+            suppressor.name(),
+            "off",
+            "a disabled toggle-suppressor did not report off before any process"
+        );
         suppressor.process(&mut frame);
         assert_eq!(
             calls.load(Ordering::SeqCst),
@@ -6359,12 +6411,22 @@ mod tests {
         suppressor.process(&mut frame);
         suppressor.process(&mut frame);
         assert_eq!(
+            suppressor.name(),
+            "fake",
+            "an enabled toggle-suppressor did not report its inner name"
+        );
+        assert_eq!(
             resets.load(Ordering::SeqCst),
             1,
             "the re-enable edge did not reset exactly once"
         );
         assert_eq!(calls.load(Ordering::SeqCst), 2);
         enabled.store(false, Ordering::SeqCst);
+        assert_eq!(
+            suppressor.name(),
+            "off",
+            "a re-disabled toggle-suppressor did not report off"
+        );
         suppressor.process(&mut frame);
         enabled.store(true, Ordering::SeqCst);
         suppressor.process(&mut frame);
@@ -6374,6 +6436,62 @@ mod tests {
             "a second re-enable did not reset again"
         );
         assert_eq!(calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn dsp_toggles_are_independent_in_name_and_processing() {
+        // The AEC and NS flags are separate atomics: flipping one must not
+        // change the other's reported name or whether it processes.
+        let canceller_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let suppressor_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let suppressor_resets = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let aec_on = Arc::new(AtomicBool::new(true));
+        let ns_on = Arc::new(AtomicBool::new(false));
+        let mut canceller = ToggleCanceller::new(
+            Box::new(FakeCanceller {
+                calls: Arc::clone(&canceller_calls),
+                delay: Arc::new(std::sync::atomic::AtomicUsize::new(960)),
+            }),
+            AecChoice::Aec3,
+            Arc::clone(&aec_on),
+            960,
+        );
+        let mut suppressor = ToggleSuppressor::new(
+            Box::new(FakeSuppressor {
+                calls: Arc::clone(&suppressor_calls),
+                resets: Arc::clone(&suppressor_resets),
+            }),
+            Arc::clone(&ns_on),
+        );
+        let mut frame = [0.0f32; 4];
+        let reference = [0.0f32; 4];
+        assert_eq!(canceller.name(), "fake");
+        assert_eq!(suppressor.name(), "off");
+        canceller.process(&mut frame, &reference);
+        suppressor.process(&mut frame);
+        assert_eq!(canceller_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(suppressor_calls.load(Ordering::SeqCst), 0);
+        ns_on.store(true, Ordering::SeqCst);
+        assert_eq!(
+            canceller.name(),
+            "fake",
+            "flipping NS changed the canceller name"
+        );
+        assert_eq!(suppressor.name(), "fake");
+        suppressor.process(&mut frame);
+        assert_eq!(canceller_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(suppressor_calls.load(Ordering::SeqCst), 1);
+        aec_on.store(false, Ordering::SeqCst);
+        assert_eq!(canceller.name(), "off");
+        assert_eq!(
+            suppressor.name(),
+            "fake",
+            "flipping AEC changed the suppressor name"
+        );
+        canceller.process(&mut frame, &reference);
+        suppressor.process(&mut frame);
+        assert_eq!(canceller_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(suppressor_calls.load(Ordering::SeqCst), 2);
     }
 
     #[test]

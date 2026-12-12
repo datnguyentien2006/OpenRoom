@@ -232,6 +232,8 @@ keys! {
     SettingsCpu => "settings.cpu",
     SettingsTestSpeaker => "settings.testSpeaker",
     SettingsEnvOverride => "settings.envOverride",
+    SettingsAecEnvOverride => "settings.aecEnvOverride",
+    SettingsNsEnvOverride => "settings.nsEnvOverride",
     SettingsCameraNote => "settings.cameraNote",
     SettingsHwStatus => "settings.hwStatus",
     // The supervisor's own reason when it cannot open the camera or has lost it
@@ -649,6 +651,14 @@ const EN: &[(&str, &str)] = &[
         "ZR_HW_VIDEO is set and overrides this choice on the next launch.",
     ),
     (
+        "settings.aecEnvOverride",
+        "ZR_AEC is set and sets the startup value (env override at startup); it wins again on the next launch.",
+    ),
+    (
+        "settings.nsEnvOverride",
+        "ZR_NS is set and sets the startup value (env override at startup); it wins again on the next launch.",
+    ),
+    (
         "settings.cameraNote",
         "Camera stays on software encoding (simulcast).",
     ),
@@ -957,6 +967,14 @@ const VI: &[(&str, &str)] = &[
     (
         "settings.envOverride",
         "ZR_HW_VIDEO đang được đặt và sẽ ghi đè lựa chọn này ở lần khởi động sau.",
+    ),
+    (
+        "settings.aecEnvOverride",
+        "ZR_AEC đang được đặt và đặt giá trị khởi động (ghi đè từ env lúc khởi động); nó sẽ thắng lại ở lần khởi động sau.",
+    ),
+    (
+        "settings.nsEnvOverride",
+        "ZR_NS đang được đặt và đặt giá trị khởi động (ghi đè từ env lúc khởi động); nó sẽ thắng lại ở lần khởi động sau.",
     ),
     (
         "settings.cameraNote",

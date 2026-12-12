@@ -1,0 +1,48 @@
+W2-FnF-2 - AEC3/RNNoise hot-swap telemetry truthful; device-switch logs; Test Speaker liveness; ZR_AEC/ZR_NS env badges
+Date: 2026-12-12. Audit: .opencode/zr-cua-loop/wave2-fnf2/diag-wave2-fnf2.md
+
+Objective: in-meeting AEC3/RNNoise toggles must show truthfully in the log (the DSP bypass already worked; the labels lied), accepted mic/speaker switches and the in-meeting Test Speaker must log, and ZR_AEC/ZR_NS must badge in Settings. No DSP math changes: none was proven defective.
+
+Root cause (audit verdict (b); line numbers re-verified by grep on the final tree):
+- The per-frame atomic bypass already worked: the desktop canceller/suppressor wrappers load their shared AtomicBool every frame and skip the inner DSP while off (diag section 1). What lied was telemetry: ToggleCanceller::name and ToggleSuppressor::name returned the frozen choice labels (aec3 / rnnoise) whether enabled or disabled, so the periodic audio send log printed canceller=aec3 ns=rnnoise regardless of the toggle. The S4 log was telemetry lying; the DSP was actually bypassed.
+- Seed caveat (documented, not in-meeting): a pre-meeting toggle under a non-empty ZR_AEC/ZR_NS re-wins the env at the next seed (env > file), so the file can read false while the log shows on. In-meeting, the atomic wins live until relaunch.
+
+Echo/noise verdict: NO genuine DSP defect. The AEC3 far-end reference is the meeting mix only: the producer writes the same mix_block block to the send-path reference and to the speaker (media.rs:4163 mix_block, media.rs:4171 p.reference, media.rs:4173 playback.write; the diag cited ~4141 at cb681fd, corrected here for the final tree). Chrome played by another app is NOT in that render reference, so severe echo on a 1-PC open-speaker setup is expected/external, not a wiring defect. The audit also verified correct: the f32[-1,1] AEC3 / RNNoise x32768 inverse scaling pair, stage order AEC -> RNNoise, and the stereo (L+R)*0.5 downmix (diag section 2). The estimator-delay-on-AEC3 note is suspect-only/unmeasured and is NOT claimed fixed.
+
+Fix (crates/zoom-desktop/src/media.rs, app.rs, screens/settings.rs, i18n.rs only; final-tree lines):
+1. name()s return "off" when the atomic is disabled: ToggleCanceller::name media.rs:1088 (guard media.rs:1089-1091), ToggleSuppressor::name media.rs:1168 (guard media.rs:1169-1171). This fixes the periodic audio send log (media.rs:5039/:5045 via `crates/zoom-client-media/src/send.rs:529`/:542 delegation) and the startup log (media.rs:2479-2480) with no send-path change. Counters caveat, stated honestly: the pump still increments its frame counters around the wrapper call (crates/zoom-client-media/src/send.rs:693 aec_frames, crates/zoom-client-media/src/send.rs:721 ns_frames), so when a stage is off its averages fall to ~0; the labels are now truthful, the counters still count wrapper calls.
+2. app.rs set_aec (fn app.rs:1856) and set_ns (fn app.rs:1885) emit one INFO line per flip when a live meeting handle is set: "audio dsp toggled aec3=<bool> rnnoise=<bool>" (app.rs:1862 and app.rs:1891). The persist-only lobby path sets no live handle and logs nothing.
+3. Test Speaker liveness: play_test_tone (media.rs:5183) logs INFO "speaker test started device={}" (media.rs:5191) and "speaker test finished device={}" (media.rs:5215); an in-meeting failure now WARNs "speaker test failed" (app.rs:1171) instead of being swallowed. Second-stream WASAPI behaviour is unchanged: shared mode usually mixes concurrent streams, unproven on this host.
+4. Accepted device switches log INFO tokens: "audio mic switched" (media.rs:425) and "audio speaker switched" (media.rs:3821). Fallback WARN/DeviceNotice paths are unchanged.
+5. Env badges: aec_env_override_active media.rs:1014 and ns_env_override_active media.rs:1022 (helpers); Settings badges screens/settings.rs:128-141; i18n keys i18n.rs:235-236, EN text i18n.rs:655/:659 (keyed at :654/:658), VI text i18n.rs:973/:977 (keyed at :972/:976). Wording: the env sets the startup value and wins again on the next launch; in-meeting the atomic toggle wins live until relaunch.
+Device switch itself was already live in-meeting at cb681fd (mic reopen + speaker retarget; diag section 3); FnF-2 adds logs only there. The existing device-switch dispatch test was already Meeting-based.
+
+Tests (primary-measured, pre-commit; no cargo run by this docs pass):
+- MSVC targeted 6/6: the 2 extended toggle tests (media.rs:6282 canceller, media.rs:6387 suppressor), the new independence test (media.rs:6442), set_ns_and_set_aec_each (app.rs:4730; the brief's 4731 corrected to the fn line), the existing set_aec test, and meeting speaker routing (app.rs:2973).
+- Regressions: escap 12 + guards 2 + catalog 2 = 16/16 MSVC. WSL targeted 17/17 (dsp 3 + set_ns + meeting_speaker + escap 12).
+- Desktop full-feature full run 422/422 rc=0 pre-commit. MSVC --list desktop 421 default / 422 full-feature; WSL default list 418. Delta vs FnF-1: +3 new test fns (independence, set_ns_and_set_aec_each, a_meeting_speaker_test) + 2 extended. Unsafe recount 462/25 identical. fmt rc=0, full-feature clippy rc=0. Media crate untouched (414 floor; gate post-commit proves workspace totals).
+
+Negative proof (verbatim from the toggle run; reverting ONLY the two name() "off" guards; the toggle removed 6 lines above the tests, so each toggle-run panic line sits 6 lines above its final-tree assert: canceller media.rs:6313, suppressor media.rs:6399, independence media.rs:6469):
+a_disabled_toggle_canceller... panicked media.rs:6307:9 "a disabled toggle-canceller did not report off before any process" left:"fake" right:"off"; suppressor :6393:9 same shape; dsp_toggles_are_independent :6463:9 left:"fake" right:"off"; NEG_RC=101.
+Restored -> 3 PASS rc=0, fmt --check 0.
+
+Locks: source diff = media.rs, app.rs, screens/settings.rs, i18n.rs only; zoom-client-media/ + all FnF-2 locked paths DIFF_LINES=0 (primary verified); conditional unlock NOT used (no audio*.rs/device.rs edits); FnF-1/FIX-L7/W2-L15 ranges disjoint (primary/QA verify).
+
+Honesty lists:
+Verified:
+- name()/telemetry truthfulness unit-level on both OSes, bypass+rebuild counts (pre-existing tests), independence, atomic/file flip tests, meeting TestSpeaker routing (no lobby, state kept), catalog completeness, negative proof, full desktop suite.
+
+Unverified-or-mock:
+- Live in-meeting hot-swap audibility + log line on Windows 11 hardware.
+- Test Speaker tone audibility in-meeting (the detached thread has no hardware-free completion seam - routing test only, thread outcome via the WARN log).
+- Physical mic/speaker switch on real devices.
+- Real-ear echo/loudness (the operator 1-PC Chrome loop is external to the reference; the headset check is an operator row).
+- Second-stream WASAPI mixing on the operator host.
+
+Not-done-or-blocked:
+- FnF-3..FnF-7 untouched.
+- No DSP math/scaling changes (none proven defective).
+- AEC3 delay-estimator suspect note unmeasured (would need ERLE measurement before any unlock).
+- Live rows: checklist row 41.
+
+Post-commit: gate.ps1 + windows-msvc KPI run on the stamped HEAD prove workspace totals.
