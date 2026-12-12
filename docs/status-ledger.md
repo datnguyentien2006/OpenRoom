@@ -1860,3 +1860,101 @@ operator row); second-stream WASAPI mixing on the operator host —
 checklist row 41. FnF-3..FnF-7 untouched; no DSP math/scaling changes
 (none proven defective); AEC3 delay-estimator suspect note unmeasured
 (would need ERLE measurement before any unlock).
+
+**Operator-verified update (FnF-3 docs pass).** Checklist row 41 is
+PASS (Operator Verified on `3bcb4ff`), superseding the row-41
+UNVERIFIED above. K3 note: the label `K3` and its meaning came from
+the FnF-3 task brief ("K3 speaker switch did not refresh selected
+speaker in Settings (`audio speaker switched` absent in `3bcb4ff`
+log) — accepted/deferred for future follow-up if needed"); no
+standalone `K3` token was found in `docs/` when searched for this
+pass (the primary likewise found none) — so that wording is recorded
+as brief-supplied, not as a docs-verified definition.
+## W2-FnF-3 - Tier-2 camera publisher reattach: retained receiver slot and PLI re-offer (2026-12-12)
+
+**Gap.** After a Tier-2 rebuild the camera never came back. Premise
+correction (audit): there is NO supervisor-to-publisher channel. The
+camera supervisor is pull/latest-slot (worker fn
+`crates/zoom-client-media/src/camera_supervisor.rs:498`); the
+VideoSend encoder pulls, encodes and try_sends into ONE
+sync_channel cap 8 created at `media.rs:3524` (`VIDEO_QUEUE_CAP`
+`crates/zoom-desktop/src/video.rs:52`). The receiver was moved into
+the first publisher generation and destroyed on publisher death —
+the death path (`media.rs:4043`) drops the publisher BEFORE the
+Tier-2 block — disconnecting the encoder sender
+(`crates/zoom-desktop/src/video.rs:564`) and killing the encoder
+thread, while the supervisor/MF device kept running untouched (its
+opens counter does not move). Tier-2 then rebuilt the publisher
+with no camera m-line and no receiver. Audit:
+`.opencode/zr-cua-loop/wave2-fnf3/diag-wave2-fnf3.md`.
+
+**Fix.** `crates/zoom-desktop/src/media.rs` ONLY (434+/27-
+primary-measured): the receiver lives in a media-loop slot
+(`VideoRxSlot` `media.rs:1327`, declared `media.rs:3518`, stored
+`media.rs:3537`) owned outside any publisher generation.
+`AudioSend::start` (`media.rs:1342`), `send_worker` (`media.rs:1781`)
+and `send_pass` (`media.rs:1580`) take slot clones, and
+`drain_video_slot` (`media.rs:1547`, call `media.rs:1755`)
+lock-borrows the receiver (try_recv) only around the bounded drain,
+poison-recovering. Join-before-attach is preserved by the untouched
+`publisher = None;` lines (death path `media.rs:4043`, Tier-2
+`media.rs:4648`). The PLI Arc is retained (`media.rs:3563`); Tier-2
+re-offers it (`media.rs:4658`) even when the camera is OFF (OFF is
+preserved by the supervisor/encoder; the m-line persists for a later
+toggle-on), and on Ok with the slot present (`media.rs:4675`) it
+reads cam_on (`media.rs:4676`), sets both Q|H bits after start only
+when enabled (`media.rs:4680`) for a fresh both-layer IDR, and logs
+`tier2 reconnect camera publisher reattached enabled=<bool>`
+exactly once per successful Tier-2 with video offered
+(message `media.rs:4683`; no line when no camera/video at join).
+Repeated Tier-2 clones the same slot each generation; a
+start-failure releases only the Arc clone (the slot survives for SM
+retry). `video.rs`, `reconnect.rs` and `app.rs` untouched; locks
+DIFF_LINES=0 (primary verified). Tier-1 untouched: its loopback is
+in the LOCKED media crate (gate-proven) and the Tier-1 block
+(`media.rs:4732`) references neither publisher nor slot.
+
+**Tests.** NEW `a_reattached_video_receiver_survives_a_publisher_stop_and_start`
+(fn `media.rs:7570`; real synthetic Camera + real VideoSend + slot:
+consumer 1 stop/join/frozen-count, pli bits, consumer 2 both-layer
+keyframe, SECOND rebind consumer 3, opens unchanged, video_send
+alive) and NEW `camera_off_at_rebind_attaches_but_sends_nothing_until_on`
+(fn `media.rs:7673`; OFF: slot Some, pli == 0, 0 drained 300 ms,
+supervisor Off; ON: resume keyframes, opens +1 exact on the
+OFF-to-ON reopen only). UPDATED `a_video_backlog_is_never_written_ahead_of_the_microphone`
+(fn `media.rs:7224`) and `a_video_burst_cannot_lengthen_an_audio_pass`
+(fn `media.rs:7333`) (slot wrap, assertions unchanged). Evidence
+(primary-measured, pre-commit): MSVC targeted 4/4; regressions
+escap 12 + dsp 3 + set_aec/set_ns + meeting_speaker + guards 2 =
+20/20; WSL targeted bridge 2 + escap 12 = 14/14; MSVC --list
+desktop 423 default / 424 full-feature (+2 new vs FnF-2 421/422),
+WSL default list 420; fmt rc=0, full-feature clippy rc=0; unsafe
+recount 462/25 identical. Flake disclosure: the first full MSVC
+desktop full-feature run pre-commit was 421 passed, 3 failed —
+`a_hung_camera_pull_never_stalls_or_drops_the_audio_send` (60 ms
+wall-clock gap bound; measured 69-91 ms; the test passes videos
+None so the slot lock is never taken — untouched path; isolated
+reruns PASS then FAIL back-to-back = intermittent, the documented
+hung-camera flake also seen in W2-L16) plus 2 screen MF tests
+(NVIDIA MFT ActivateObject 0xC00D36B2; PASS isolated). No clean
+424/424 pre-commit is claimed; the post-commit Step D rerun is the
+final count in the turn report. Negative proof executed (only the
+drain borrow-to-take toggle: consumer 1's take drops the receiver;
+panicked at `media.rs:7594` `consumer 1 never received both layers`
+NEG_RC=101 — the toggle-run line coincides with the final-tree
+assert at `media.rs:7594`, message at `media.rs:7599`, so no shift)
+-> restored PASS rc=0, fmt --check 0. Receipt:
+[`perf/raw/wave2-fnf3-tier2-camera-2026-12-12.txt`](perf/raw/wave2-fnf3-tier2-camera-2026-12-12.txt).
+Gate + windows KPI run post-commit on the stamped HEAD.
+
+**UNVERIFIED.** The full Tier-2 sequence inside run_inner is NOT
+unit-driven (seat reopen + subscriber + publisher in one thread fn)
+— bridge-level proof plus code inspection; the pli-bit IDR landing
+on a REAL rebuilt RTP leg (debounce/ZR_PLI=off caveats in diag
+section 4, SFU PLI backstop); live Windows 11 physical webcam
+across a real Tier-2 outage plus a Chrome viewer — checklist row
+42; repeated Tier-2 on a live network. FnF-4..FnF-7 untouched;
+`video.rs`/`reconnect.rs` unchanged (no unlock needed), `app.rs`
+untouched; K3 deferred (see the FnF-2 operator update above); the
+encoder-restart alternative was rejected in the audit (fallback
+only if the live gate shows the IDR missing).

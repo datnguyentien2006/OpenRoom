@@ -1316,6 +1316,16 @@ const SEND_TICK: Duration = Duration::from_millis(1);
 /// waits for the next pass, a millisecond away.
 const VIDEO_AUS_PER_PASS: usize = 2;
 
+/// The encoded-video receiver retained by the media loop, outside any one
+/// publisher generation.
+///
+/// The receiver itself is single-consumer (try_recv takes &self), so the
+/// exclusion is the mutex plus join-before-attach ordering: successive send
+/// workers clone this slot, and the previous worker is joined before the next
+/// is spawned, so exactly one consumer drains at a time and the receiver
+/// survives every publisher stop/start (see the drain_video_slot helper).
+type VideoRxSlot = Arc<Mutex<Option<Receiver<VideoPacket>>>>;
+
 /// A handle to the send thread.
 struct AudioSend {
     /// Dropping these is the stop signal: the thread's `recv_timeout` returns
@@ -1329,11 +1339,7 @@ impl AudioSend {
     /// Start the send thread for `mode`, waiting until it has opened the device
     /// and finished its offer so a failure is the caller's to report, exactly as
     /// when the path was built inline.
-    fn start(
-        mode: Publish,
-        setup: SendSetup,
-        videos: Option<Receiver<VideoPacket>>,
-    ) -> Result<Self, String> {
+    fn start(mode: Publish, setup: SendSetup, videos: Option<VideoRxSlot>) -> Result<Self, String> {
         let (command_tx, command_rx) = mpsc::channel::<SendCmd>();
         let (reference_tx, reference_rx) = mpsc::sync_channel::<Reference>(REFERENCE_QUEUE_CAP);
         let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(), String>>(1);
@@ -1524,6 +1530,41 @@ impl SendSession for AudioSender {
     }
 }
 
+/// Drain up to one pass's bound of encoded video access units from the slot
+/// into the session, returning how many were handed to it.
+///
+/// This borrow-drain is the rebind mechanism: the receiver stays in the
+/// media-loop slot for the whole meeting and each send generation locks it
+/// only around this bounded drain, so stopping a publisher releases only its
+/// slot clone and the receiver — with the encoder's sender still connected —
+/// survives for the next generation. The lock is taken here and nowhere else,
+/// never across the pass's receive wait, and a poisoned lock is recovered the
+/// way the preview slot's is (retire_camera_preview in video.rs): the slot's
+/// contents are still the receiver, so they stay usable rather than stranding
+/// the camera for the rest of the meeting. Reverting this helper to take()
+/// single-owner semantics (as_ref borrow below becomes a take) is the FnF-3
+/// negative-proof toggle: a second consumer then goes silent.
+fn drain_video_slot<S: PacketSink + ?Sized>(slot: &VideoRxSlot, session: &mut S) -> u64 {
+    let held = match slot.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    let Some(rx) = held.as_ref() else {
+        return 0;
+    };
+    let mut written = 0;
+    for _ in 0..VIDEO_AUS_PER_PASS {
+        match rx.try_recv() {
+            Ok(packet) => {
+                let _ = session.write_video(&packet);
+                written += 1;
+            }
+            Err(mpsc::TryRecvError::Empty | mpsc::TryRecvError::Disconnected) => break,
+        }
+    }
+    written
+}
+
 /// The send thread's cadence, one pass: take commands and the far-end
 /// reference, fold in the room's microphone rules, emit whatever the capture
 /// clock has produced, and give the session its slice.
@@ -1541,7 +1582,7 @@ fn send_pass<Se, T>(
     session: &mut Se,
     commands: &Receiver<SendCmd>,
     references: &Receiver<Reference>,
-    videos: Option<&Receiver<VideoPacket>>,
+    videos: Option<&VideoRxSlot>,
     mut screen: Option<&mut ScreenRuntime<HttpFloor>>,
     output_delay: &AtomicU64,
     mic_signals: &zoom_client_media::seat::MicSignals,
@@ -1711,10 +1752,7 @@ where
     // bounded and read with `try_recv`, so neither a full queue nor a burst
     // costs an audio frame.
     if let Some(videos) = videos {
-        for _ in 0..VIDEO_AUS_PER_PASS {
-            let Ok(packet) = videos.try_recv() else { break };
-            let _ = session.write_video(&packet);
-        }
+        let _ = drain_video_slot(videos, session);
     }
     // The screen share is drained after the camera for the same reason, and
     // bounded the same way: a share must not lengthen the pass past an audio
@@ -1745,7 +1783,7 @@ fn send_worker(
     setup: SendSetup,
     commands: Receiver<SendCmd>,
     references: Receiver<Reference>,
-    videos: Option<Receiver<VideoPacket>>,
+    videos: Option<VideoRxSlot>,
     ready: mpsc::SyncSender<Result<(), String>>,
 ) {
     // Register this thread in MMCSS's "Pro Audio" class for the loop's life — the
@@ -3473,10 +3511,11 @@ fn run_inner(
     // The video send path (Step 4) is a second thread beside the audio one: the
     // camera's frames are encoded here, the encoded access units cross a bounded
     // queue, and only the audio thread touches the RTP session. Declared before
-    // the publisher so it is dropped *after* it: the audio thread drops the
-    // queue's receiver first, which lets the encoder thread notice and stop.
+    // the publisher so it is dropped *after* it: the publisher's stop joins the
+    // audio thread and releases its slot clone first, and the receiver inside
+    // the slot is dropped only when this local goes.
     let mut video_send: Option<VideoSend> = None;
-    let mut video_rx: Option<Receiver<VideoPacket>> = None;
+    let mut video_rx_slot: Option<VideoRxSlot> = None;
     let video_offer: Option<Arc<AtomicU64>> = match (&publish, &camera) {
         (Some(_), Some(c)) if video_enabled() => {
             // The keyframe mask is shared with the publisher *before* its offer,
@@ -3495,7 +3534,7 @@ fn run_inner(
                 Ok(v) => {
                     tracing::info!(fps = VIDEO_FPS, "video send thread started");
                     video_send = Some(v);
-                    video_rx = Some(rx);
+                    video_rx_slot = Some(Arc::new(Mutex::new(Some(rx))));
                     Some(pli)
                 }
                 // Video is best-effort: an encoder that cannot be built on this
@@ -3512,10 +3551,16 @@ fn run_inner(
     // W2-L16: the publisher rebuild inputs retained before the first start
     // consumes them. The mode clones cheaply; the screen offer's parts are
     // both Arcs (the PLI mask and the open factory), so a rebuild re-offers
-    // the same screen m-line from fresh clones. The video packet receiver
-    // cannot be retained (an mpsc receiver is single-owner), so a rebuilt
-    // publisher starts without a video feed rather than with a stale one.
+    // the same screen m-line from fresh clones. The video packet receiver is
+    // retained in the media-loop slot (video_rx_slot), so a rebuilt
+    // publisher re-binds the same receiver from a fresh clone; it stays
+    // single-consumer because the mutex serialises the bounded drain and a
+    // generation is joined before the next attaches. The camera PLI mask is
+    // retained the same way (video_offer cloned before it moves into the
+    // first setup below), so a rebuild re-offers the identical camera m-line
+    // with the mask the still-running encoder thread reads.
     let publish_retained = publish.clone();
+    let video_offer_retained = video_offer.clone();
     let screen_offer_retained = screen_offer.as_ref().map(|offer| ScreenOffer {
         pli: Arc::clone(&offer.pli),
         open: Arc::clone(&offer.open),
@@ -3549,7 +3594,7 @@ fn run_inner(
                 ns_enabled: Arc::clone(&ns_enabled),
                 hw_policy: Arc::clone(&hw_policy),
             },
-            video_rx,
+            video_rx_slot.clone(),
         )?),
     };
     // The dock's share control, from the first tick the way the camera's is.
@@ -4591,9 +4636,12 @@ fn run_inner(
                 // (3) Restart the publisher from the retained setup parts:
                 // the mode, the requested mic selection and the current
                 // mute choice, the fresh seat's signals, and the shared
-                // atomics. The video packet receiver was consumed by the
-                // first publisher, so a rebuilt publisher carries no video
-                // feed (the screen m-line below is still offered).
+                // atomics. The video receiver lives in the retained
+                // media-loop slot and the camera PLI mask in
+                // video_offer_retained, so the rebuilt publisher re-binds
+                // both — even when the camera is off right now, because the
+                // m-line must persist for a later toggle-on (off itself is
+                // preserved by the supervisor and encoder threads).
                 if tier2_error.is_none()
                     && let Some(mode) = publish_retained.clone()
                 {
@@ -4607,7 +4655,7 @@ fn run_inner(
                         events: events.clone(),
                         mic_signals: Arc::clone(&mic_signals),
                         outbox: outbox.clone(),
-                        video: None,
+                        video: video_offer_retained.clone(),
                         me: me.clone(),
                         screen: screen_offer_retained.as_ref().map(|offer| ScreenOffer {
                             pli: Arc::clone(&offer.pli),
@@ -4621,8 +4669,22 @@ fn run_inner(
                         ns_enabled: Arc::clone(&ns_enabled),
                         hw_policy: Arc::clone(&hw_policy),
                     };
-                    match AudioSend::start(mode, setup, None) {
-                        Ok(p) => publisher = Some(p),
+                    match AudioSend::start(mode, setup, video_rx_slot.clone()) {
+                        Ok(p) => {
+                            publisher = Some(p);
+                            if video_rx_slot.is_some() {
+                                let cam_on = camera.as_ref().is_some_and(|c| c.is_enabled());
+                                if cam_on && let Some(pli) = &video_offer_retained {
+                                    let bits = zoom_client_media::simulcast::Layer::Q.bit()
+                                        | zoom_client_media::simulcast::Layer::H.bit();
+                                    pli.fetch_or(bits, Ordering::AcqRel);
+                                }
+                                tracing::info!(
+                                    "tier2 reconnect camera publisher reattached enabled={}",
+                                    cam_on
+                                );
+                            }
+                        }
                         Err(e) => tier2_error = Some(e),
                     }
                 }
@@ -7173,6 +7235,7 @@ mod tests {
         let output_delay = AtomicU64::new(0);
         let mic_level: MicLevel = Arc::new(AtomicU32::new(0));
         let (vid_tx, vid_rx) = mpsc::channel::<VideoPacket>();
+        let vid_slot: VideoRxSlot = Arc::new(Mutex::new(Some(vid_rx)));
         // Far more than one pass can drain, so the queue is never empty when the
         // audio write happens.
         for i in 0..600u64 {
@@ -7208,7 +7271,7 @@ mod tests {
                 &mut session,
                 &cmd_rx,
                 &ref_rx,
-                Some(&vid_rx),
+                Some(&vid_slot),
                 None,
                 &output_delay,
                 &mic,
@@ -7280,6 +7343,7 @@ mod tests {
         let output_delay = AtomicU64::new(0);
         let mic_level: MicLevel = Arc::new(AtomicU32::new(0));
         let (vid_tx, vid_rx) = mpsc::channel::<VideoPacket>();
+        let vid_slot: VideoRxSlot = Arc::new(Mutex::new(Some(vid_rx)));
         for i in 0..600u64 {
             vid_tx
                 .send(VideoPacket {
@@ -7313,7 +7377,7 @@ mod tests {
                 &mut session,
                 &cmd_rx,
                 &ref_rx,
-                Some(&vid_rx),
+                Some(&vid_slot),
                 None,
                 &output_delay,
                 &mic,
@@ -7350,6 +7414,349 @@ mod tests {
             max_video > 0,
             "the video queue was never drained, so the bound proved nothing"
         );
+    }
+
+    /// Records every video packet a slot drain writes, in arrival order, so a
+    /// rebind test can say which consumer generation saw what.
+    #[derive(Default)]
+    struct RecordingSink {
+        packets: Arc<Mutex<Vec<VideoPacket>>>,
+    }
+
+    impl PacketSink for RecordingSink {
+        fn write_audio(&mut self, _packet: &[u8], _rtp_ms: u64) -> bool {
+            true
+        }
+
+        fn write_video(&mut self, packet: &VideoPacket) -> bool {
+            self.packets
+                .lock()
+                .expect("recorded packets")
+                .push(packet.clone());
+            true
+        }
+    }
+
+    /// Spin until f holds, or fail after limit — the video.rs shape.
+    fn wait_until(limit: Duration, mut f: impl FnMut() -> bool) -> bool {
+        let deadline = Instant::now() + limit;
+        while Instant::now() < deadline {
+            if f() {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        f()
+    }
+
+    fn both_layers_keyframed(packets: &[VideoPacket]) -> bool {
+        use zoom_client_media::simulcast::Layer;
+        packets.iter().any(|p| p.layer == Layer::Q && p.keyframe)
+            && packets.iter().any(|p| p.layer == Layer::H && p.keyframe)
+    }
+
+    /// The rebind bridge: a real synthetic camera (the unit the meeting
+    /// runs), a real VideoSend encoder over its reader, and the media-loop
+    /// slot holding the receiver the encoder's sender feeds — the three
+    /// pieces FnF-3 re-binds, with no device and no session.
+    fn synthetic_video_bridge() -> (Camera, VideoSend, VideoRxSlot, Arc<AtomicU64>) {
+        let camera = Camera::with_factory(
+            crate::camera::open_device(crate::camera::Source::Synthetic),
+            zoom_client_media::camera_supervisor::Params {
+                poll: Duration::from_millis(1),
+                backoff_base: Duration::from_millis(5),
+                backoff_max: Duration::from_millis(20),
+                max_attempts: 5,
+                shutdown_timeout: Duration::from_millis(200),
+            },
+            true,
+        );
+        assert!(
+            wait_until(Duration::from_secs(5), || camera.state()
+                == CameraState::Running),
+            "the synthetic camera never reached Running: {:?}",
+            camera.state()
+        );
+        let (tx, rx) = mpsc::sync_channel::<VideoPacket>(VIDEO_QUEUE_CAP);
+        let pli = Arc::new(AtomicU64::new(0));
+        let video_send = VideoSend::start(VideoSetup {
+            reader: camera.reader(),
+            pli: Arc::clone(&pli),
+            honour_pli: true,
+            governed: false,
+            tx,
+            camera_preview: Arc::new(Mutex::new(None)),
+            preview_epoch: Arc::new(AtomicU64::new(0)),
+        })
+        .expect("the video send thread");
+        let slot: VideoRxSlot = Arc::new(Mutex::new(Some(rx)));
+        (camera, video_send, slot, pli)
+    }
+
+    /// One send-worker generation for the rebind tests: drain the slot into
+    /// packets until stop is set, then mark joined on the way out so a test
+    /// can prove the thread really ended before the next generation
+    /// attaches (the join-before-attach ordering the fix relies on).
+    fn spawn_video_consumer(
+        slot: VideoRxSlot,
+        packets: Arc<Mutex<Vec<VideoPacket>>>,
+        stop: Arc<AtomicBool>,
+        joined: Arc<AtomicBool>,
+    ) -> thread::JoinHandle<()> {
+        thread::spawn(move || {
+            let mut sink = RecordingSink { packets };
+            while !stop.load(Ordering::Acquire) {
+                let _ = drain_video_slot(&slot, &mut sink);
+                thread::sleep(Duration::from_millis(1));
+            }
+            joined.store(true, Ordering::Release);
+        })
+    }
+
+    /// Stop a consumer generation and prove its packet count is frozen: the
+    /// join has happened, and a settle window passes with nothing arriving —
+    /// a still-living consumer (or a second drainer) would move the count.
+    /// Returns the frozen count.
+    fn stop_consumer(
+        consumer: thread::JoinHandle<()>,
+        stop: &AtomicBool,
+        joined: &AtomicBool,
+        packets: &Arc<Mutex<Vec<VideoPacket>>>,
+    ) -> usize {
+        stop.store(true, Ordering::Release);
+        consumer.join().expect("the consumer thread");
+        assert!(joined.load(Ordering::Acquire), "the consumer never exited");
+        let frozen = packets.lock().expect("recorded packets").len();
+        thread::sleep(Duration::from_millis(100));
+        assert_eq!(
+            packets.lock().expect("recorded packets").len(),
+            frozen,
+            "packets kept arriving after the consumer joined"
+        );
+        frozen
+    }
+
+    /// Wait until packets carries a keyframe on both layers, re-asserting
+    /// the PLI bits periodically — the shape of the far side's PLI backstop
+    /// after a rebind, and the guard against the encoder's 300 ms debounce
+    /// suppressing the single bit-set a rebuild performs.
+    fn wait_for_both_layer_keyframes(
+        packets: &Arc<Mutex<Vec<VideoPacket>>>,
+        pli: &AtomicU64,
+    ) -> bool {
+        use zoom_client_media::simulcast::Layer;
+        let bits = Layer::Q.bit() | Layer::H.bit();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut last_kick = Instant::now();
+        loop {
+            {
+                let held = packets.lock().expect("recorded packets");
+                if both_layers_keyframed(&held) {
+                    return true;
+                }
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            if last_kick.elapsed() >= Duration::from_millis(400) {
+                pli.fetch_or(bits, Ordering::AcqRel);
+                last_kick = Instant::now();
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn a_reattached_video_receiver_survives_a_publisher_stop_and_start() {
+        // FnF-3: the receiver lives in the media-loop slot, outside any one
+        // publisher generation. Stopping consumer 1 (the old publisher's
+        // send worker, joined) must not disconnect the encoder or strand
+        // the receiver: consumer 2 — and consumer 3, a second rebind —
+        // attach the same slot and receive, with a fresh IDR per layer
+        // after the retained pli bits are set, exactly as a Tier-2 rebuild
+        // re-binds after publisher = None.
+        use zoom_client_media::simulcast::Layer;
+        let (mut camera, mut video_send, slot, pli) = synthetic_video_bridge();
+        let opens_before = camera.counters().opens;
+        assert!(opens_before >= 1, "the synthetic camera never opened");
+        let bits = Layer::Q.bit() | Layer::H.bit();
+
+        // Generation 1: the first publisher.
+        let packets1 = Arc::new(Mutex::new(Vec::new()));
+        let stop1 = Arc::new(AtomicBool::new(false));
+        let joined1 = Arc::new(AtomicBool::new(false));
+        let consumer1 = spawn_video_consumer(
+            Arc::clone(&slot),
+            Arc::clone(&packets1),
+            Arc::clone(&stop1),
+            Arc::clone(&joined1),
+        );
+        assert!(
+            wait_until(Duration::from_secs(5), || {
+                let held = packets1.lock().expect("recorded packets");
+                held.iter().any(|p| p.layer == Layer::Q) && held.iter().any(|p| p.layer == Layer::H)
+            }),
+            "consumer 1 never received both layers"
+        );
+        let frozen1 = stop_consumer(consumer1, &stop1, &joined1, &packets1);
+        assert!(frozen1 > 0, "consumer 1 received nothing to freeze");
+        assert!(
+            video_send.is_alive(),
+            "the encoder died when consumer 1 stopped: its tx was disconnected"
+        );
+
+        // Generation 2: the rebind. Same slot, pli bits set after attach.
+        pli.fetch_or(bits, Ordering::AcqRel);
+        let packets2 = Arc::new(Mutex::new(Vec::new()));
+        let stop2 = Arc::new(AtomicBool::new(false));
+        let joined2 = Arc::new(AtomicBool::new(false));
+        let consumer2 = spawn_video_consumer(
+            Arc::clone(&slot),
+            Arc::clone(&packets2),
+            Arc::clone(&stop2),
+            Arc::clone(&joined2),
+        );
+        assert!(
+            wait_for_both_layer_keyframes(&packets2, &pli),
+            "consumer 2 got no keyframe on both layers after the rebind"
+        );
+        let frozen2 = stop_consumer(consumer2, &stop2, &joined2, &packets2);
+        assert!(frozen2 > 0, "consumer 2 received nothing to freeze");
+        assert_eq!(
+            packets1.lock().expect("recorded packets").len(),
+            frozen1,
+            "consumer 1 moved after its join"
+        );
+        assert!(
+            video_send.is_alive(),
+            "the encoder died at the first rebind"
+        );
+
+        // Generation 3: a second rebind is the same operation.
+        pli.fetch_or(bits, Ordering::AcqRel);
+        let packets3 = Arc::new(Mutex::new(Vec::new()));
+        let stop3 = Arc::new(AtomicBool::new(false));
+        let joined3 = Arc::new(AtomicBool::new(false));
+        let consumer3 = spawn_video_consumer(
+            Arc::clone(&slot),
+            Arc::clone(&packets3),
+            Arc::clone(&stop3),
+            Arc::clone(&joined3),
+        );
+        assert!(
+            wait_for_both_layer_keyframes(&packets3, &pli),
+            "consumer 3 got no keyframe on both layers after the second rebind"
+        );
+        stop_consumer(consumer3, &stop3, &joined3, &packets3);
+        assert_eq!(
+            packets1.lock().expect("recorded packets").len(),
+            frozen1,
+            "consumer 1 moved after the second rebind"
+        );
+        assert_eq!(
+            packets2.lock().expect("recorded packets").len(),
+            frozen2,
+            "consumer 2 moved after its join"
+        );
+        assert_eq!(
+            camera.counters().opens,
+            opens_before,
+            "a rebind reopened the camera device"
+        );
+        assert!(video_send.is_alive());
+
+        video_send.stop();
+        let _ = camera.shutdown(SHUTDOWN_BOUND);
+    }
+
+    #[test]
+    fn camera_off_at_rebind_attaches_but_sends_nothing_until_on() {
+        // FnF-3's off case: a rebuild while the camera is off still attaches
+        // the slot and re-offers the pli (the m-line must persist), but the
+        // fix sets no pli bits and the encoder encodes nothing while off —
+        // so a later toggle-on is what resumes video, on the existing
+        // resume-IDR path, with exactly one device reopen.
+        let (mut camera, mut video_send, slot, pli) = synthetic_video_bridge();
+
+        camera.set_enabled(false);
+        assert!(
+            wait_until(Duration::from_secs(5), || camera.state()
+                == CameraState::Off),
+            "the camera never reached Off: {:?}",
+            camera.state()
+        );
+        assert!(
+            wait_until(Duration::from_secs(5), || {
+                video_send.stats().camera_off_frames > 0
+            }),
+            "the encoder never entered its camera-off branch"
+        );
+        // The slot still holds the receiver: off detaches nothing.
+        {
+            let held = slot.lock().expect("the video slot");
+            assert!(held.is_some(), "camera-off dropped the retained receiver");
+        }
+        assert_eq!(
+            pli.load(Ordering::Acquire),
+            0,
+            "the off rebind set pli bits"
+        );
+
+        // Clear whatever the encoder queued before it saw the off state —
+        // the encoder's off branch queues nothing new, so this terminates —
+        // then a drain window against the still-attached slot: no packets.
+        let packets = Arc::new(Mutex::new(Vec::new()));
+        let mut sink = RecordingSink {
+            packets: Arc::clone(&packets),
+        };
+        assert!(
+            wait_until(Duration::from_secs(5), || {
+                drain_video_slot(&slot, &mut sink) == 0
+            }),
+            "the pre-off backlog never drained"
+        );
+        packets.lock().expect("recorded packets").clear();
+        let window = Instant::now();
+        let mut drained_off = 0u64;
+        while window.elapsed() < Duration::from_millis(300) {
+            drained_off += drain_video_slot(&slot, &mut sink);
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(drained_off, 0, "packets drained while the camera was off");
+        assert!(
+            packets.lock().expect("recorded packets").is_empty(),
+            "packets arrived while the camera was off"
+        );
+
+        // Toggle on: the resume-IDR path sends a keyframe on both layers,
+        // and the supervisor reopens the device exactly once.
+        let opens_before_on = camera.counters().opens;
+        camera.set_enabled(true);
+        assert!(
+            wait_until(Duration::from_secs(5), || {
+                let _ = drain_video_slot(&slot, &mut sink);
+                let held = packets.lock().expect("recorded packets");
+                both_layers_keyframed(&held)
+            }),
+            "no resumed keyframe on both layers after toggle-on"
+        );
+        assert_eq!(
+            camera.counters().opens,
+            opens_before_on + 1,
+            "toggle-on did not reopen the device exactly once"
+        );
+        assert_eq!(
+            pli.load(Ordering::Acquire),
+            0,
+            "pli bits appeared with no rebind-side set"
+        );
+        {
+            let held = slot.lock().expect("the video slot");
+            assert!(held.is_some(), "toggle-on lost the retained receiver");
+        }
+
+        video_send.stop();
+        let _ = camera.shutdown(SHUTDOWN_BOUND);
     }
 
     #[test]
