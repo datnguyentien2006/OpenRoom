@@ -1,0 +1,96 @@
+W2-L16 - Network resilience: ICE restart / auto-reconnect & network quality
+Date: 2026-12-12. Base: 31ea227 (W2-L15). Audit: .opencode/zr-cua-loop/wave2-l16/diag-w2-l16-reconnect.md
+
+Objective: transient drops (packet loss, brief outage, Wi-Fi<->4G handoff)
+recover automatically without freezing the app or kicking the user to the
+Lobby, with a real-time quality badge in the meeting header.
+
+Root causes at base (audit): every mid-meeting failure was terminal —
+pipeline death broke the media loop, publisher death was never rebuilt,
+seat death broke the loop; no ICE state handling beyond ICE_GRACE expiry,
+no retry anywhere except the deferred first-join build. On the server,
+every re-offer minted a fresh SFU client with no eviction of the old leg
+(ghost peers until 15-30s ICE expiry), despite drop_role existing.
+
+Fixes:
+- reconnect.rs (new, pure): ReconnectSm Connected -> IceRestarting{attempt}
+  -> Reconnecting{attempt,next_at} -> Connected | Failed{attempts} |
+  Cancelled (sticky). Backoff 1s->2s->4s->8s->15s cap, +-20% seeded LCG
+  jitter, 75s total budget, 8 attempts, ICE debounce 2.5s, 2 Tier-1 tries.
+  Timestamp-based ticks (no sleeps), Leave cancels at any point.
+- net_quality.rs (new, pure): Estimator Good/Weak with 3-sample hysteresis
+  (bad: gaps>=2 or errors>0 or jitter p95>=80ms; good: zero gaps/errors
+  and jitter<40ms; mid samples reset streaks), Reconnecting/Disconnected
+  overrides apply immediately. v1 inputs are existing pipeline counters
+  (RTT/loss omitted from NetSample in v1 per its module doc, deferred
+  with the pipeline lock).
+- media.rs wiring: terminal breaks replaced by SM-driven recovery.
+  Tier 1 (ICE disconnected past debounce or media dead, signaling alive):
+  fresh-offer subscriber rebuild only — publisher, capture threads and
+  screen share untouched. Tier 2 (seat dead, publisher dead, Tier-1
+  failure): seat reopen + subscriber rebuild + publisher restart with
+  retained token/selections/self_muted, screen re-offer when sharing.
+  The rebuilt publisher carries no camera video feed (its single-owner
+  receiver was consumed by the first publisher, media.rs video: None on
+  rebuild) — camera publishing resumes only on a fresh join; Tier 1
+  (subscriber-only) is unaffected.
+  GiveUp stays on the meeting screen (terminal banner), never Lobby.
+  Structured transition logs only (reconnect_started /
+  reconnect_attempt_scheduled / ice_restart_triggered /
+  reconnect_succeeded / reconnect_failed / reconnect_cancelled /
+  network_quality_changed), sampled at 1 Hz from the 500ms snapshot
+  stream (every second snapshot).
+- zoom-http/src/api.rs (only server change, audit-proven): drop_role(label,
+  role) before accept_kinds for Pub and Sub, so a rejoin evicts the ghost
+  leg deterministically. zoomd/ and zoom-media/ untouched.
+- UI: header quality chip (Good/Weak/Reconnecting... (attempt N)) beside
+  Settings, weak-detail line, terminal Failed banner with Retry (manual
+  retry restarts the SM at attempt 1) — dock untouched, FIX-L7 untouched.
+
+Tests + negative proofs (pre-commit, MSVC + WSL where noted):
+- reconnect.rs: backoff progression + cap, jitter bounds incl. at-cap
+  [12000,15000], Tier1 debounce->restart->restart->Tier2 escalation,
+  budget exhaustion -> Failed exactly once, manual_retry, sticky cancel
+  (far-future tick inert), seat-dead immediate Tier2 — PASS.
+- net_quality.rs: single-spike no-flicker, 3-bad->Weak, 3-good->Good,
+  mid resets streaks, Reconnecting/Disconnected immediate overrides — PASS.
+- receive.rs loopback: a_dropped_subscriber_rejoins_without_ghost_peers
+  PASS both OSes (MSVC 1.39s; WSL 3/3 after poll-based stats asserts):
+  media resumes after disconnect+rejoin, subscribers==1 (no ghost),
+  publishers==1 untouched. The test signaller mirrors the api.rs hook.
+- app.rs: quality/reconnect events move only chip state (meeting+live
+  survive), Reconnected clears, Retry sends Command::RetryReconnect — PASS.
+- screen.rs unchanged this turn; screen::tests:: subset 26/26 PASS on
+  the final tree.
+- NEGATIVES (executed in-session, FAIL -> restored PASS): (a) backoff
+  cap deleted (nominal.min(cap) removed) ->
+  backoff_progression_caps_at_15s FAIL left
+  [1000,2000,4000,8000,16000,16000] right [1000,2000,4000,8000,15000,15000];
+  (b) STREAK_TO_FLIP 3->1 -> single_bad_sample_does_not_flicker FAIL
+  left Weak right Good; (c) cancel() no-op -> cancel_is_sticky_and_never_revives
+  FAIL left Reconnecting{attempt:1,next_at_ms:5000} right Cancelled.
+  All three restored and re-verified PASS.
+- fmt rc=0; full-feature clippy rc=0. Totals by --list: media --lib 405
+  default / 414 full-feature (+1 receive integration test); desktop 411
+  default / 412 full-feature (+20). Unsafe recount unchanged 462/25.
+- Post-commit: gate.ps1 (14 steps incl. kpi) + windows-msvc KPI run on
+  stamped HEAD prove zero Group C regression from the 1 Hz estimator.
+
+Locks: 26 paths DIFF_LINES=0 vs 31ea227 — zoomd/ and zoom-media/
+byte-identical; the single server change is the 2-line drop_role hook in
+zoom-http/src/api.rs (not in the locked set; audit-proven ghost gap).
+fsdiag.patch untouched (10670 B). FIX-L7 frames() lines untouched.
+
+Honesty:
+- Verified: SM/estimator tables, loopback drop+rejoin with ghost
+  assertion on both OSes, cancel stickiness, chip state machine.
+- Unverified-or-mock: synthetic loss/jitter only (no live network
+  impairment rig); Tier-1 is a fresh-offer subscriber rebuild, not
+  in-place str0m ICE restart (blocked by locked Pipeline passthrough —
+  user-visible recovery semantics identical, documented here and in
+  the audit). RTT/loss fields are not yet fed
+  (str0m stats deferred with the pipeline lock).
+- Not-done-or-blocked: camera video feed after a Tier-2 rebuild (above);
+  live operator rows (checklist row 39): Wi-Fi
+  toggle, Wi-Fi<->4G handoff, long outage + Leave during Reconnecting,
+  loss-spike quality badge. W2-FnF items explicitly untouched.
