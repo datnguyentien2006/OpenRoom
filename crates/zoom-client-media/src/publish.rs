@@ -26,9 +26,10 @@
 //!   the video encoder thread reads and clears. The transport never reaches into
 //!   a codec, and a PLI storm cannot block the pump.
 
+use std::collections::HashMap;
 use std::net::{SocketAddr, UdpSocket};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use str0m::format::Codec;
@@ -36,7 +37,10 @@ use str0m::media::{Direction, MediaKind, MediaTime, Mid, Rid, Simulcast, Simulca
 use str0m::net::{Protocol, Receive};
 use str0m::{Candidate, Event as RtcEvent, Input, Output, Rtc};
 
-use crate::session::{SessionError, Signaller, accept_answer, bind_socket, local_ip_for};
+use crate::session::{
+    SessionError, Signaller, TransportStats, accept_answer, bind_socket, local_ip_for,
+    sanitize_fraction, sanitize_rtt_ms,
+};
 use crate::simulcast::Layer;
 use zoom_proto::api::VideoKind;
 
@@ -107,6 +111,9 @@ fn media_clock(rtp_ms: u64) -> MediaTime {
     Duration::from_millis(rtp_ms).into()
 }
 
+/// Latest per-(mid, rid) egress figures: (sanitised loss, packets, RTT ms).
+type EgressMediaMap = HashMap<(Mid, Option<String>), (Option<f32>, u64, Option<f32>)>;
+
 /// A publisher session: one UDP socket, one str0m instance, one audio track and,
 /// when the meeting sends video, one simulcast video track.
 pub struct Sender {
@@ -127,6 +134,19 @@ pub struct Sender {
     /// `pump`.
     pending: Vec<Event>,
     stats: SendStats,
+    /// The shared transport-stats cache (see
+    /// [`crate::session::TransportStats`]). Written only on stats events
+    /// (~1/s); the desktop may swap in its own handle before pumping.
+    transport: Arc<Mutex<TransportStats>>,
+    /// Latest peer-level egress loss fraction and RTT, kept so the cached
+    /// values can fall back to the per-mid figures when the peer figures
+    /// are absent.
+    peer_egress_loss: Option<f32>,
+    peer_rtt_ms: Option<f32>,
+    /// Latest per-(mid, rid) egress figures: sanitised loss fraction,
+    /// cumulative packets, sanitised RTT ms. Aggregation state for the
+    /// shared cache, not part of it.
+    egress_media: EgressMediaMap,
 }
 
 /// The video m-line and the shared keyframe mask.
@@ -197,7 +217,9 @@ impl Sender {
         let bound = socket.local_addr().map_err(SessionError::Socket)?;
         let advertise = SocketAddr::new(local_ip_for(signaller.server())?, bound.port());
 
-        let mut rtc = Rtc::builder().build();
+        let mut rtc = Rtc::builder()
+            .set_stats_interval(Some(Duration::from_secs(1)))
+            .build();
         let candidate = Candidate::host(advertise, "udp")
             .map_err(|e| SessionError::Candidate(format!("{e:?}")))?;
         rtc.add_local_candidate(candidate);
@@ -259,6 +281,10 @@ impl Sender {
             disconnected_at: None,
             pending: Vec::new(),
             stats: SendStats::default(),
+            transport: Arc::new(Mutex::new(TransportStats::default())),
+            peer_egress_loss: None,
+            peer_rtt_ms: None,
+            egress_media: HashMap::new(),
         })
     }
 
@@ -273,6 +299,19 @@ impl Sender {
 
     pub fn stats(&self) -> SendStats {
         self.stats
+    }
+
+    /// A handle to the shared transport-stats cache.
+    pub fn transport_stats_handle(&self) -> Arc<Mutex<TransportStats>> {
+        Arc::clone(&self.transport)
+    }
+
+    /// Swap in a caller-owned transport-stats handle, e.g. one the desktop
+    /// media loop created before this session existed on its thread. The
+    /// previous cache is dropped with its handle; stats events then write
+    /// into the new one from the next event on.
+    pub fn set_transport_stats_handle(&mut self, handle: Arc<Mutex<TransportStats>>) {
+        self.transport = handle;
     }
 
     /// Send one Opus packet on the audio track. Returns whether it reached the
@@ -588,6 +627,66 @@ impl Sender {
                     // whatever the receiver named.
                     screen.pli.fetch_or(1, Ordering::AcqRel);
                     self.stats.screen_keyframe_requests += 1;
+                }
+                true
+            }
+            // Stats events (~1/s): fold the figures into the shared cache
+            // and hand nothing to the caller. Peer figures are preferred;
+            // per-mid maxima are the fallback. A poisoned cache lock skips
+            // the write rather than ending the session.
+            RtcEvent::PeerStats(stats) => {
+                self.peer_egress_loss = sanitize_fraction(stats.egress_loss_fraction);
+                self.peer_rtt_ms = stats.rtt.and_then(sanitize_rtt_ms);
+                let media_loss_max = self
+                    .egress_media
+                    .values()
+                    .filter_map(|(loss, _, _)| *loss)
+                    .reduce(f32::max);
+                let media_rtt_max = self
+                    .egress_media
+                    .values()
+                    .filter_map(|(_, _, rtt)| *rtt)
+                    .reduce(f32::max);
+                if let Ok(mut cache) = self.transport.lock() {
+                    cache.rtt_ms = self.peer_rtt_ms.or(media_rtt_max);
+                    cache.egress_loss_fraction = self.peer_egress_loss.or(media_loss_max);
+                    cache.updated_at = Some(Instant::now());
+                }
+                true
+            }
+            RtcEvent::MediaEgressStats(stats) => {
+                let rid_key = stats.rid.as_ref().map(|rid| {
+                    let text: &str = rid;
+                    text.to_string()
+                });
+                self.egress_media.insert(
+                    (stats.mid, rid_key),
+                    (
+                        sanitize_fraction(stats.loss),
+                        stats.packets,
+                        stats.rtt.and_then(sanitize_rtt_ms),
+                    ),
+                );
+                let media_loss_max = self
+                    .egress_media
+                    .values()
+                    .filter_map(|(loss, _, _)| *loss)
+                    .reduce(f32::max);
+                let media_rtt_max = self
+                    .egress_media
+                    .values()
+                    .filter_map(|(_, _, rtt)| *rtt)
+                    .reduce(f32::max);
+                let packets_sent: u64 = self
+                    .egress_media
+                    .values()
+                    .map(|(_, packets, _)| *packets)
+                    .sum();
+                if let Ok(mut cache) = self.transport.lock() {
+                    cache.rtt_ms = self.peer_rtt_ms.or(media_rtt_max);
+                    cache.egress_loss_fraction = self.peer_egress_loss.or(media_loss_max);
+                    cache.packets_sent = packets_sent;
+                    cache.updated_at = Some(Instant::now());
                 }
                 true
             }

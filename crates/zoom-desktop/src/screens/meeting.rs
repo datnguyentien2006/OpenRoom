@@ -28,7 +28,7 @@ use zoom_proto::api::SharePolicy;
 use crate::app::{App, Message};
 use crate::i18n::{self, K, Lang};
 use crate::net;
-use crate::net_quality::NetQuality;
+use crate::net_quality::{NetQuality, metrics_suffix};
 use crate::screens::Meeting;
 use crate::screens::PanelTab;
 use crate::screens::STAGE_FIT;
@@ -380,14 +380,26 @@ fn host_strip<'a>(
 
 /// The header network chip's label and dot colour (W2-L16): a terminal
 /// failure outranks the estimator's word, reconnecting carries its attempt,
-/// and anything that is not Good, Reconnecting or Disconnected is the weak
-/// state (named Bad or Weak by the estimator).
+/// Good/Fair/Poor carry the numeric metrics suffix; Reconnecting and
+/// Disconnected stay plain (metrics are not trustworthy mid-reconnect).
 fn net_chip_label(app: &App, lang: Lang, tokens: Tokens) -> (String, [u8; 3]) {
     if app.reconnect_failed {
         return (i18n::t(lang, K::NetDisconnected).to_string(), tokens.danger);
     }
+    let suffix = metrics_suffix(app.net_rtt_ms, app.net_loss_pct);
     match app.net_quality {
-        NetQuality::Good => (i18n::t(lang, K::NetGood).to_string(), tokens.text),
+        NetQuality::Good => (
+            format!("{}{suffix}", i18n::t(lang, K::NetGood)),
+            tokens.text,
+        ),
+        NetQuality::Fair => (
+            format!("{}{suffix}", i18n::t(lang, K::NetFair)),
+            tokens.text_muted,
+        ),
+        NetQuality::Poor => (
+            format!("{}{suffix}", i18n::t(lang, K::NetPoor)),
+            tokens.text_muted,
+        ),
         NetQuality::Reconnecting => (
             i18n::fill(
                 i18n::t(lang, K::NetReconnecting),
@@ -396,7 +408,6 @@ fn net_chip_label(app: &App, lang: Lang, tokens: Tokens) -> (String, [u8; 3]) {
             tokens.danger,
         ),
         NetQuality::Disconnected => (i18n::t(lang, K::NetDisconnected).to_string(), tokens.danger),
-        _ => (i18n::t(lang, K::NetWeak).to_string(), tokens.text_muted),
     }
 }
 

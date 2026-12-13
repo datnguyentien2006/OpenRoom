@@ -1468,3 +1468,68 @@ fn tier2_rejoin_kicked_thread_level_never_reseats() {
     drop(desktop);
     drop(events);
 }
+
+/// FnF-4: on a clean loopback call the feeder must produce a REAL RTT
+/// sample within PATIENCE (publisher-leg TWCC/RR stats from the live
+/// SFU session) and the classifier must stay Good. This is also the
+/// empirical proof that the SFU negotiates TWCC stamps and answers
+/// RTCP receiver reports for the publisher leg: with no telemetry the
+/// sample stays None forever and the gate-off negative proof
+/// (ZR_NET_STATS=off) fails this same assertion.
+#[test]
+fn network_quality_loopback_reports_real_rtt() {
+    let server = Server::start();
+    let room = "M1-E2E-fnf4-rtt";
+    let host = create_room(&server.base, room, "Host");
+    let (desktop, mut events) = start_media_handle(
+        &server.base,
+        room,
+        &host,
+        "Host",
+        true,
+        Some(crate::camera::Source::Synthetic),
+        Some(crate::media::Publish::Tone),
+    );
+    // A raw guest seat so the host's deferred subscriber build runs and
+    // the snapshot feeder has a pipeline to sample.
+    let guest = join_room(&server.base, room, "Guest");
+    let _guest_seat = zoom_client_media::seat::Seat::open(
+        &server.base,
+        room,
+        &zoom_client_core::secret::Secret::new(guest.token.clone()),
+    )
+    .expect("the guest seat opens");
+
+    let deadline = Instant::now() + PATIENCE;
+    let mut saw_event = false;
+    let mut rtt_seen: Option<f32> = None;
+    while Instant::now() < deadline && rtt_seen.is_none() {
+        match events.try_recv() {
+            Ok(crate::media::Event::NetQuality {
+                quality,
+                rtt_ms,
+                loss_pct,
+            }) => {
+                saw_event = true;
+                if let Some(loss) = loss_pct {
+                    assert!(loss < 2.0, "clean loopback loss is not Good-grade: {loss}%");
+                }
+                if rtt_ms.is_some() {
+                    assert_eq!(
+                        quality,
+                        crate::net_quality::NetQuality::Good,
+                        "clean loopback with a real RTT must stay Good                          (rtt={rtt_ms:?} loss={loss_pct:?})"
+                    );
+                    rtt_seen = rtt_ms;
+                }
+            }
+            Ok(_) => {}
+            Err(_) => std::thread::sleep(Duration::from_millis(20)),
+        }
+    }
+    assert!(saw_event, "no NetQuality event within PATIENCE");
+    let rtt = rtt_seen.expect("no real RTT sample within PATIENCE");
+    assert!(rtt < 150.0, "loopback RTT {rtt} ms must be Good (<150 ms)");
+    drop(desktop);
+    drop(events);
+}

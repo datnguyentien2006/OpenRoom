@@ -186,6 +186,12 @@ pub struct App {
     /// list), so a quality event still lands while the meeting's live
     /// handle is mid-rebuild.
     pub net_quality: NetQuality,
+    /// Latest RTT to the SFU (ms) from the media thread's transport
+    /// stats, for the chip's metrics suffix. `None` until feedback lands.
+    pub net_rtt_ms: Option<f32>,
+    /// Latest windowed loss (percent) from the transport stats, for the
+    /// chip's metrics suffix. `None` until feedback lands.
+    pub net_loss_pct: Option<f32>,
     /// The reconnect attempt currently in flight (Some while the media
     /// thread is reconnecting), for the chip's attempt count.
     pub reconnect_attempt: Option<u32>,
@@ -376,6 +382,8 @@ impl App {
             show_stats: false,
             window_fullscreen: false,
             net_quality: NetQuality::Good,
+            net_rtt_ms: None,
+            net_loss_pct: None,
             reconnect_attempt: None,
             reconnect_failed: false,
             net_jitter_p95_ms: 0.0,
@@ -756,6 +764,8 @@ impl App {
         // The reconnect chip belonged to the meeting just left; the next
         // meeting starts on a good-connection assumption.
         self.net_quality = NetQuality::Good;
+        self.net_rtt_ms = None;
+        self.net_loss_pct = None;
         self.reconnect_attempt = None;
         self.reconnect_failed = false;
         self.net_jitter_p95_ms = 0.0;
@@ -2051,8 +2061,14 @@ fn on_media(app: &mut App, event: media::Event) -> Task<Message> {
         // Unlike Failed/Ended, none of these tears the meeting down: a
         // failed reconnect keeps the meeting screen (with Retry) while the
         // media thread holds its pipes down.
-        media::Event::NetQuality(quality) => {
+        media::Event::NetQuality {
+            quality,
+            rtt_ms,
+            loss_pct,
+        } => {
             app.net_quality = quality;
+            app.net_rtt_ms = rtt_ms;
+            app.net_loss_pct = loss_pct;
         }
         media::Event::Reconnecting { attempt } => {
             app.reconnect_attempt = Some(attempt);
@@ -2062,6 +2078,9 @@ fn on_media(app: &mut App, event: media::Event) -> Task<Message> {
             app.reconnect_attempt = None;
             app.reconnect_failed = false;
             app.net_quality = NetQuality::Good;
+            // Metrics are stale across a reconnect until the next tick.
+            app.net_rtt_ms = None;
+            app.net_loss_pct = None;
         }
         media::Event::ReconnectFailed { attempts } => {
             app.reconnect_attempt = Some(attempts);
@@ -2852,6 +2871,8 @@ pub(crate) fn test_model(screen: Screen) -> App {
         show_stats: false,
         window_fullscreen: false,
         net_quality: NetQuality::Good,
+        net_rtt_ms: None,
+        net_loss_pct: None,
         reconnect_attempt: None,
         reconnect_failed: false,
         net_jitter_p95_ms: 0.0,
@@ -2919,6 +2940,8 @@ mod tests {
             show_stats: false,
             window_fullscreen: false,
             net_quality: NetQuality::Good,
+            net_rtt_ms: None,
+            net_loss_pct: None,
             reconnect_attempt: None,
             reconnect_failed: false,
             net_jitter_p95_ms: 0.0,
@@ -5697,7 +5720,27 @@ mod tests {
         meeting.live = Some(live_for_tests());
         app.meeting = Some(meeting);
 
-        let _ = on_media(&mut app, media::Event::NetQuality(NetQuality::Disconnected));
+        // FnF-4: the metrics ride the same event and land on the App.
+        let _ = on_media(
+            &mut app,
+            media::Event::NetQuality {
+                quality: NetQuality::Poor,
+                rtt_ms: Some(420.0),
+                loss_pct: Some(7.5),
+            },
+        );
+        assert_eq!(app.net_quality, NetQuality::Poor);
+        assert_eq!(app.net_rtt_ms, Some(420.0));
+        assert_eq!(app.net_loss_pct, Some(7.5));
+
+        let _ = on_media(
+            &mut app,
+            media::Event::NetQuality {
+                quality: NetQuality::Disconnected,
+                rtt_ms: None,
+                loss_pct: None,
+            },
+        );
         assert_eq!(app.net_quality, NetQuality::Disconnected);
         assert!(app.meeting.is_some(), "a quality event left the meeting");
 
@@ -5734,9 +5777,14 @@ mod tests {
         app.reconnect_attempt = Some(3);
         app.reconnect_failed = true;
         app.net_quality = NetQuality::Disconnected;
+        app.net_rtt_ms = Some(420.0);
+        app.net_loss_pct = Some(7.5);
         let _ = on_media(&mut app, media::Event::Reconnected);
         assert_eq!(app.reconnect_attempt, None);
         assert!(!app.reconnect_failed);
         assert_eq!(app.net_quality, NetQuality::Good);
+        // Stale metrics do not survive a reconnect.
+        assert_eq!(app.net_rtt_ms, None);
+        assert_eq!(app.net_loss_pct, None);
     }
 }
