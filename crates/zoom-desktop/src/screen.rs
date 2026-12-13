@@ -317,20 +317,27 @@ fn hw_policy_for(choice: HwEncodeChoice) -> HwPolicy {
 /// there made the whole desktop suite crash in unrelated later tests
 /// after enough hardware MFT create/destroy cycles in one process. The
 /// hardware path itself is covered end-to-end in the media crate. Returns
-/// the encoder boxed behind the trait plus the backend name for the
-/// telemetry line: the Auto wrapper's resolved name on the policy path,
-/// or the fixed software name on the software path.
+/// the encoder boxed behind the trait plus the backend name and the MF
+/// friendly name (when in force) for the telemetry line: the Auto
+/// wrapper's resolved name on the policy path, or the fixed software
+/// name on the software path.
+/// A built screen encoder with its backend tag and MF friendly name.
+type BuiltScreenEncoder = Result<
+    (Box<dyn VideoEncoder>, &'static str, Option<String>),
+    zoom_client_media::encode::EncodeError,
+>;
+
 fn build_screen_encoder(
     policy: HwPolicy,
     width: u32,
     height: u32,
     fps: u32,
     bitrate_bps: u32,
-) -> Result<(Box<dyn VideoEncoder>, &'static str), zoom_client_media::encode::EncodeError> {
+) -> BuiltScreenEncoder {
     match policy {
         HwPolicy::SoftwareOnly => {
             let encoder = OpenH264Encoder::screen_encoder(width, height, fps, bitrate_bps)?;
-            Ok((Box::new(encoder), "openh264"))
+            Ok((Box::new(encoder), "openh264", None))
         }
         HwPolicy::Auto | HwPolicy::HardwareOnly => {
             let encoder = AutoH264Encoder::screen_encoder_with_policy(
@@ -341,7 +348,8 @@ fn build_screen_encoder(
                 bitrate_bps,
             )?;
             let backend = encoder.backend();
-            Ok((Box::new(encoder), backend))
+            let mft_name = encoder.selected_mft_name().map(str::to_string);
+            Ok((Box::new(encoder), backend, mft_name))
         }
     }
 }
@@ -391,7 +399,7 @@ fn screen_send_loop<S: Capture>(mut source: S, loop_args: SendLoop<'_>) {
     // shared atomic now: the per-frame policy check below compares against
     // it, so a flip is noticed exactly when it is first observed.
     let mut encoder_choice = choice_from_atomic(hw_policy);
-    let (mut encoder, backend) =
+    let (mut encoder, backend, mft_name) =
         match build_screen_encoder(hw_policy_for(encoder_choice), w, h, SCREEN_FPS, bps) {
             Ok(pair) => pair,
             Err(e) => {
@@ -401,7 +409,7 @@ fn screen_send_loop<S: Capture>(mut source: S, loop_args: SendLoop<'_>) {
                 return;
             }
         };
-    tracing::info!(backend = %backend, "screen encode backend selected");
+    tracing::info!(backend = %backend, mft = %mft_name.as_deref().unwrap_or("-"), "screen encode backend selected");
 
     let interval = Duration::from_secs_f64(1.0 / f64::from(SCREEN_FPS));
     let started = Instant::now();
@@ -473,7 +481,7 @@ fn screen_send_loop<S: Capture>(mut source: S, loop_args: SendLoop<'_>) {
                         SCREEN_FPS,
                         nbps,
                     ) {
-                        Ok((new_encoder, _)) => {
+                        Ok((new_encoder, _, _)) => {
                             encoder = new_encoder;
                             encoder_choice = resized_choice;
                             source.set_target_size(nw, nh);
@@ -512,7 +520,7 @@ fn screen_send_loop<S: Capture>(mut source: S, loop_args: SendLoop<'_>) {
                 let want_choice = choice_from_atomic(hw_policy);
                 if want_choice != encoder_choice {
                     match build_screen_encoder(hw_policy_for(want_choice), w, h, SCREEN_FPS, bps) {
-                        Ok((new_encoder, new_backend)) => {
+                        Ok((new_encoder, new_backend, _)) => {
                             encoder = new_encoder;
                             encoder_choice = want_choice;
                             policy_warned_for = None;

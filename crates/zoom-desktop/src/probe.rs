@@ -1241,6 +1241,13 @@ mod tests {
                 skipped_gops: 1,
                 frozen_frames: 2,
                 hidden_decode_skipped: 0,
+                decode_ms_avg: 0.0,
+                decode_ms_max: 0.0,
+                errors: 0,
+                backlog: 0,
+                backlog_max: 0,
+                backend: "none",
+                mft_name: None,
                 audio: None,
             }],
         };

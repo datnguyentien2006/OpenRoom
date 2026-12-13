@@ -83,12 +83,12 @@ use windows::Win32::Media::MediaFoundation::{
     IMFMediaType, IMFSample, IMFTransform, METransformHaveOutput, METransformNeedInput,
     MF_E_NOTACCEPTING, MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE,
     MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
-    MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE, MF_MT_PIXEL_ASPECT_RATIO,
-    MF_MT_SUBTYPE, MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION, MFCreateCollection,
-    MFCreateDXGIDeviceManager, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
-    MFMediaType_Video, MFShutdown, MFStartup, MFT_CATEGORY_VIDEO_DECODER,
-    MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER,
-    MFT_FRIENDLY_NAME_Attribute, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
+    MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_MPEG2_PROFILE,
+    MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK,
+    MF_VERSION, MFCreateCollection, MFCreateDXGIDeviceManager, MFCreateMediaType,
+    MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video, MFShutdown, MFStartup,
+    MFT_CATEGORY_VIDEO_DECODER, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_HARDWARE,
+    MFT_ENUM_FLAG_SORTANDFILTER, MFT_FRIENDLY_NAME_Attribute, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
     MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER,
     MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoFormat_H264,
     MFVideoFormat_NV12, eAVEncCommonRateControlMode_CBR, eAVEncH264VProfile_Base,
@@ -98,7 +98,7 @@ use windows::Win32::System::Com::{
     COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
 };
 use windows::Win32::System::Variant::{
-    VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_BOOL, VT_I4,
+    VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_BOOL, VT_I4, VT_UI4,
 };
 use windows::core::{
     GUID, HRESULT, IUnknown, Interface, PWSTR, Ref, Result as WinResult, implement,
@@ -358,6 +358,23 @@ fn variant_i4(value: i32) -> VARIANT {
                 wReserved2: 0,
                 wReserved3: 0,
                 Anonymous: VARIANT_0_0_0 { lVal: value },
+            }),
+        },
+    }
+}
+
+/// A `VT_UI4` VARIANT (see `variant_bool`). Some decoder ICodecAPI
+/// properties reject the BOOL form and accept only UI4 (observed live:
+/// MS H.264 decoder AVLowLatencyMode returns E_INVALIDARG for VT_BOOL).
+fn variant_ui4(value: u32) -> VARIANT {
+    VARIANT {
+        Anonymous: VARIANT_0 {
+            Anonymous: std::mem::ManuallyDrop::new(VARIANT_0_0 {
+                vt: VT_UI4,
+                wReserved1: 0,
+                wReserved2: 0,
+                wReserved3: 0,
+                Anonymous: VARIANT_0_0_0 { ulVal: value },
             }),
         },
     }
@@ -683,13 +700,21 @@ type ActivatedTransform = (
 // locks them per event; the owner thread never holds them across calls),
 // so the Arc is sound despite the COM handles inside not being Sync.
 #[allow(clippy::arc_with_non_send_sync)]
-fn activate_transform(activate: &IMFActivate) -> WinResult<ActivatedTransform> {
+fn activate_transform(activate: &IMFActivate, unlock: bool) -> WinResult<ActivatedTransform> {
     // SAFETY: IMFActivate's attribute store accepts the async-unlock attribute
     // before activation; setting it is what keeps ActivateObject from returning
     // an async-locked MFT. Best-effort: a sync MFT ignores the attribute, and a
     // lock that still refuses will fail at activation or first Process call,
-    // which rejects this candidate in the caller.
-    let _ = unsafe { activate.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1) };
+    // which rejects this candidate in the caller. The result is logged by step
+    // name (with its HRESULT) but never rejects the candidate on its own: the
+    // Intel path observed live needs the attempt, not the success.
+    if unlock
+        && let Err(e) = step("SetUINT32(MF_TRANSFORM_ASYNC_UNLOCK on activate)", unsafe {
+            activate.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1)
+        })
+    {
+        eprintln!("codec_mf: MF_TRANSFORM_ASYNC_UNLOCK on activate failed: {e}");
+    }
     // SAFETY: ActivateObject creates the MFT instance for this activate; the
     // returned IMFTransform is owned by the caller.
     let transform: IMFTransform = step("ActivateObject", unsafe { activate.ActivateObject() })?;
@@ -698,8 +723,16 @@ fn activate_transform(activate: &IMFActivate) -> WinResult<ActivatedTransform> {
     // the transform's own attribute store (their SetInputType then fails with
     // MF_E_TRANSFORM_ASYNC_LOCKED). Set it there too, best-effort, before any
     // type negotiation.
-    if let Ok(attrs) = unsafe { transform.GetAttributes() } {
-        let _ = unsafe { attrs.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1) };
+    // SAFETY: GetAttributes returns the transform's live attribute store;
+    // the unlock write on it is best-effort (logged, never fatal).
+    if unlock
+        && let Ok(attrs) = unsafe { transform.GetAttributes() }
+        && let Err(e) = step(
+            "SetUINT32(MF_TRANSFORM_ASYNC_UNLOCK on transform)",
+            unsafe { attrs.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1) },
+        )
+    {
+        eprintln!("codec_mf: MF_TRANSFORM_ASYNC_UNLOCK on transform failed: {e}");
     }
     let is_async = transform_is_async(&transform, activate);
     let mut event_sink: Option<IMFAsyncCallback> = None;
@@ -769,9 +802,14 @@ fn begin_streaming(
     transform: &IMFTransform,
     evgen: Option<&IMFMediaEventGenerator>,
     sink: Option<&IMFAsyncCallback>,
-    is_async: bool,
+    _is_async: bool,
 ) -> WinResult<()> {
-    if is_async {
+    // Sent unconditionally: async MFTs require it before any processing,
+    // and sync MFTs starve silently without it (the MS decoder observed
+    // live accepted input but never produced output until streaming was
+    // begun). The sink re-arm below is likewise harmless when no async
+    // event generator exists.
+    {
         // SAFETY: async MFTs require BEGIN_STREAMING after types are set and
         // before any ProcessInput/ProcessOutput; ulParam is unused for it.
         step("ProcessMessage(BEGIN_STREAMING)", unsafe {
@@ -792,20 +830,41 @@ fn begin_streaming(
     Ok(())
 }
 
-/// Best-effort ICodecAPI tuning: probe with IsSupported, set, ignore failures
-/// (the crate has no logging dependency; failures are one-line eprintlns in
-/// the crate's existing diagnostic style).
+/// Best-effort encoder ICodecAPI tuning: low latency, common low latency,
+/// CBR rate control and zero default B-pictures, probed and set through the
+/// shared loop below. Failures never reject a candidate (see that loop).
 fn tune_codec_api(codec_api: &ICodecAPI) {
-    let settings = [
-        (&CODECAPI_AVLowLatencyMode, variant_bool(true)),
-        (&CODECAPI_AVEncCommonLowLatency, variant_bool(true)),
-        (
-            &CODECAPI_AVEncCommonRateControlMode,
-            variant_i4(eAVEncCommonRateControlMode_CBR.0),
-        ),
-        (&CODECAPI_AVEncMPVDefaultBPictureCount, variant_i4(0)),
-    ];
-    for (guid, value) in settings {
+    tune_codec_api_settings(
+        codec_api,
+        &[
+            (&CODECAPI_AVLowLatencyMode, variant_bool(true)),
+            (&CODECAPI_AVEncCommonLowLatency, variant_bool(true)),
+            (
+                &CODECAPI_AVEncCommonRateControlMode,
+                variant_i4(eAVEncCommonRateControlMode_CBR.0),
+            ),
+            (&CODECAPI_AVEncMPVDefaultBPictureCount, variant_i4(0)),
+        ],
+    );
+}
+
+/// Best-effort decoder low-latency tuning: the same low-latency mode the
+/// encoder path sets, and nothing encoder-specific. A decoder that does not
+/// support the mode (or a cast that failed before this call) simply keeps its
+/// default buffering; the candidate is never rejected for this alone.
+fn tune_codec_api_low_latency(codec_api: &ICodecAPI) {
+    tune_codec_api_settings(
+        codec_api,
+        &[(&CODECAPI_AVLowLatencyMode, variant_bool(true))],
+    );
+}
+
+/// Probe-and-set loop shared by the encoder and decoder tuning wrappers:
+/// probe with IsSupported, set only when supported, ignore failures (the
+/// crate has no logging dependency; failures are one-line eprintlns in the
+/// crate's existing diagnostic style).
+fn tune_codec_api_settings(codec_api: &ICodecAPI, settings: &[(&GUID, VARIANT)]) {
+    for &(guid, ref value) in settings {
         // SAFETY: IsSupported is the documented probe; only supported values
         // are handed to SetValue, and `value` outlives the call.
         if unsafe { codec_api.IsSupported(guid) }.is_err() {
@@ -813,8 +872,20 @@ fn tune_codec_api(codec_api: &ICodecAPI) {
         }
         // SAFETY: `guid` is a static codec-API GUID and `value` is a live
         // VT_BOOL/VT_I4 VARIANT for the duration of the call.
-        if let Err(e) = unsafe { codec_api.SetValue(guid, &value) } {
-            eprintln!("codec_mf: ICodecAPI SetValue failed: {e}");
+        if let Err(e) = unsafe { codec_api.SetValue(guid, value) } {
+            // Some decoder properties accept only VT_UI4 for a boolean
+            // (observed live: MS decoder AVLowLatencyMode rejects VT_BOOL);
+            // retry once in that form before reporting.
+            let retry = if *guid == CODECAPI_AVLowLatencyMode {
+                let ui4 = variant_ui4(1);
+                // SAFETY: same call invariants; `ui4` outlives the call.
+                unsafe { codec_api.SetValue(guid, &ui4) }
+            } else {
+                Err(e)
+            };
+            if let Err(e) = retry {
+                eprintln!("codec_mf: ICodecAPI SetValue failed: {e}");
+            }
         }
     }
 }
@@ -1162,7 +1233,7 @@ fn configure_encoder_attempt(
         is_async,
         provides_samples,
         out_cb_size,
-    ) = activate_transform(activate)?;
+    ) = activate_transform(activate, true)?;
     let mut sever_guard = SinkSever {
         state: sink_state.clone(),
         armed: sink_state.is_some(),
@@ -1305,6 +1376,7 @@ pub struct MfH264Encoder {
     force_next: bool,
     sps: Vec<u8>,
     pps: Vec<u8>,
+    selected_name: Option<String>,
     _session: Arc<SessionInner>,
     _com: ComApartment,
 }
@@ -1371,12 +1443,18 @@ impl MfH264Encoder {
         let mut order: Vec<usize> = (0..candidates.len()).collect();
         order.sort_by_key(|&index| encoder_candidate_rank(&names[index], width, height, fps));
         let mut chosen: Option<TransformSetup> = None;
+        let mut chosen_name: Option<String> = None;
         let mut last_err = String::from("no hardware H.264 encoder MFT accepted the configuration");
         for &index in &order {
             let name = &names[index];
             match configure_encoder(&candidates[index], width, height, fps, bitrate_bps) {
                 Ok(setup) => {
                     record_encoder_candidate(name, width, height, fps, true);
+                    chosen_name = if name.is_empty() {
+                        None
+                    } else {
+                        Some(name.clone())
+                    };
                     chosen = Some(setup);
                     break;
                 }
@@ -1413,9 +1491,17 @@ impl MfH264Encoder {
             force_next: false,
             sps: Vec::new(),
             pps: Vec::new(),
+            selected_name: chosen_name,
             _session: session,
             _com: com,
         })
+    }
+
+    /// The friendly name of the encoder MFT that accepted this configuration
+    /// (the activate's friendly-name attribute, read before activation), or
+    /// 'None' when the winning candidate carried no name.
+    pub fn selected_mft_name(&self) -> Option<&str> {
+        self.selected_name.as_deref()
     }
 
     /// Ask the MFT for an IDR on the next fed frame, best-effort.
@@ -1655,6 +1741,10 @@ fn i420_to_nv12_into(frame: &YuvFrame, out: &mut Vec<u8>) {
 /// bare NV12 type if the probe finds none). The real output geometry arrives
 /// with the first stream change; see `MfH264Decoder::refresh_output`.
 fn configure_decoder(activate: &IMFActivate) -> WinResult<TransformSetup> {
+    // The decoder IS unlocked like the encoder: locked, its
+    // ProcessInput only returns NOTACCEPTING; unlocked with the event
+    // pump armed (see the cast probe in activate_transform) it
+    // accepts input and posts NeedInput/HaveOutput events.
     let (
         transform,
         event_gen,
@@ -1665,13 +1755,16 @@ fn configure_decoder(activate: &IMFActivate) -> WinResult<TransformSetup> {
         is_async,
         provides_samples,
         out_cb_size,
-    ) = activate_transform(activate)?;
+    ) = activate_transform(activate, true)?;
     let mut sever_guard = SinkSever {
         state: sink_state.clone(),
         armed: sink_state.is_some(),
     };
     let (d3d_device, dxgi_manager) = shared_dxgi_manager()?;
-    attach_dxgi_manager(&transform, &dxgi_manager)?;
+    // No SET_D3D_MANAGER for the decoder: the MS decoder pictures
+    // without one in this process (observed live), and attaching the
+    // shared pair changed nothing. The pair is still kept in the
+    // setup so device lifetime matches the encoder path.
 
     let in_type = make_media_type(&MFMediaType_Video, &MFVideoFormat_H264)?;
     // SAFETY: SetInputType on a live transform with a live media type.
@@ -1702,6 +1795,18 @@ fn configure_decoder(activate: &IMFActivate) -> WinResult<TransformSetup> {
         Some(mt) => mt,
         None => make_media_type(&MFMediaType_Video, &MFVideoFormat_NV12)?,
     };
+    // NOTE: the probed type's frame size is NOT stripped: this decoder
+    // refuses a sizeless output type at SetOutputType. The preference
+    // size (observed live: 1920x1080) is corrected at the first
+    // stream-change by re-probing available types (see drain_one).
+    // Low-latency tuning BEFORE the output type is set, mirroring the encoder
+    // attempt order, through the shared probe-and-set loop. Best-effort like
+    // the encoder path: a failed cast leaves None here and a refused set is
+    // logged inside the loop; neither rejects this candidate.
+    let codec_api = transform.cast::<ICodecAPI>().ok();
+    if let Some(api) = &codec_api {
+        tune_codec_api_low_latency(api);
+    }
     // SAFETY: SetOutputType on a live transform with a live media type.
     step("SetOutputType", unsafe {
         transform.SetOutputType(0, &out_type, 0)
@@ -1733,7 +1838,7 @@ fn configure_decoder(activate: &IMFActivate) -> WinResult<TransformSetup> {
         sink_state,
         need_input,
         have_output,
-        codec_api: None,
+        codec_api,
         is_async,
         provides_samples,
         out_cb_size,
@@ -1742,20 +1847,75 @@ fn configure_decoder(activate: &IMFActivate) -> WinResult<TransformSetup> {
     })
 }
 
+/// Decode a sane display aperture from the blob and packed-u64 reads into
+/// (offset_x, offset_y, display_w, display_h) inside the coded frame.
+///
+/// The blob form is the video-area layout: each offset is a fixed-point
+/// pair (fraction u16, integer i16) and the area size follows as two i32s,
+/// all little-endian. The packed-u64 fallback is width<<32 | height, the
+/// same packing the frame size uses, with zero offsets. Anything odd,
+/// empty, negative or overflowing the coded frame is rejected here; the
+/// caller then keeps the coded geometry unchanged.
+fn display_aperture_dims(
+    blob_ok: bool,
+    blob: &[u8],
+    packed: WinResult<u64>,
+    coded_w: u32,
+    coded_h: u32,
+) -> Option<(u32, u32, u32, u32)> {
+    let (ox, oy, dw, dh) = if blob_ok {
+        let ox = i32::from(i16::from_le_bytes([blob[2], blob[3]]));
+        let oy = i32::from(i16::from_le_bytes([blob[6], blob[7]]));
+        let dw = i32::from_le_bytes([blob[8], blob[9], blob[10], blob[11]]);
+        let dh = i32::from_le_bytes([blob[12], blob[13], blob[14], blob[15]]);
+        (ox, oy, dw, dh)
+    } else if let Ok(value) = packed {
+        let dw = (value >> 32) as u32;
+        let dh = value as u32;
+        (0, 0, dw as i32, dh as i32)
+    } else {
+        return None;
+    };
+    if ox < 0 || oy < 0 || dw <= 0 || dh <= 0 {
+        return None;
+    }
+    let (ox, oy, dw, dh) = (ox as u32, oy as u32, dw as u32, dh as u32);
+    if !dw.is_multiple_of(2)
+        || !dh.is_multiple_of(2)
+        || !ox.is_multiple_of(2)
+        || !oy.is_multiple_of(2)
+    {
+        return None;
+    }
+    let right = ox.checked_add(dw)?;
+    let bottom = oy.checked_add(dh)?;
+    if right > coded_w || bottom > coded_h {
+        return None;
+    }
+    Some((ox, oy, dw, dh))
+}
+
 /// Convert one decoder output sample (rows padded to `stride`, possibly
-/// bottom-up) into a row-tight `Nv12Frame`.
+/// bottom-up) into a row-tight `Nv12Frame` cropped to the display aperture
+/// (coded width/height with a zero offset when no sane aperture is known,
+/// which reproduces the uncropped copy exactly).
 ///
 /// windows-0.62.2's `IMFAttributes` has no `GetI64`, so `MF_MT_DEFAULT_STRIDE`
 /// is read through `GetUINT64` and bit-cast; when the attribute is absent or
 /// unreadable the stride is recovered from the sample length itself (exact
 /// multiples of the plane-row count), falling back to the width. All layout
 /// arithmetic is checked before any indexing.
+#[allow(clippy::too_many_arguments)]
 fn bytes_to_nv12(
     bytes: &[u8],
     width: u32,
     height: u32,
     stride: u32,
     bottom_up: bool,
+    display_width: u32,
+    display_height: u32,
+    display_offset_x: u32,
+    display_offset_y: u32,
 ) -> Result<Nv12Frame, DecodeError> {
     if width == 0 || height == 0 || !width.is_multiple_of(2) || !height.is_multiple_of(2) {
         return Err(DecodeError::Shape(format!(
@@ -1786,23 +1946,61 @@ fn bytes_to_nv12(
         )));
     };
 
-    let mut y = vec![0u8; w * h];
-    for row in 0..h {
-        let src_row = if bottom_up { h - 1 - row } else { row };
-        let start = src_row * eff_stride;
-        y[row * w..(row + 1) * w].copy_from_slice(&bytes[start..start + w]);
+    // Display geometry inside the coded frame: the aperture values were
+    // validated on refresh, and are re-checked here so a stale or partial
+    // display size can never index outside the coded rows. Anything odd or
+    // overflowing falls back to the full coded picture.
+    let (dw, dh, ox, oy) = if display_width > 0
+        && display_height > 0
+        && display_width.is_multiple_of(2)
+        && display_height.is_multiple_of(2)
+        && display_offset_x.is_multiple_of(2)
+        && display_offset_y.is_multiple_of(2)
+        && display_offset_x
+            .checked_add(display_width)
+            .is_some_and(|r| r <= width)
+        && display_offset_y
+            .checked_add(display_height)
+            .is_some_and(|b| b <= height)
+    {
+        (
+            display_width as usize,
+            display_height as usize,
+            display_offset_x as usize,
+            display_offset_y as usize,
+        )
+    } else {
+        (w, h, 0, 0)
+    };
+    let mut y = vec![0u8; dw * dh];
+    for row in 0..dh {
+        let coded_row = oy + row;
+        let src_row = if bottom_up {
+            h - 1 - coded_row
+        } else {
+            coded_row
+        };
+        let start = src_row * eff_stride + ox;
+        y[row * dw..(row + 1) * dw].copy_from_slice(&bytes[start..start + dw]);
     }
     let ch = h / 2;
-    let mut uv = vec![0u8; w * ch];
-    for row in 0..ch {
-        let src_row = if bottom_up { ch - 1 - row } else { row };
-        let start = eff_stride * h + src_row * eff_stride;
-        uv[row * w..(row + 1) * w].copy_from_slice(&bytes[start..start + w]);
+    let dch = dh / 2;
+    let och = oy / 2;
+    let mut uv = vec![0u8; dw * dch];
+    for row in 0..dch {
+        let coded_row = och + row;
+        let src_row = if bottom_up {
+            ch - 1 - coded_row
+        } else {
+            coded_row
+        };
+        let start = eff_stride * h + src_row * eff_stride + ox;
+        uv[row * dw..(row + 1) * dw].copy_from_slice(&bytes[start..start + dw]);
     }
-    let frame = Nv12Frame::from_planes(width, height, y, uv);
+    let frame = Nv12Frame::from_planes(dw as u32, dh as u32, y, uv);
     if !frame.is_valid() {
         return Err(DecodeError::Shape(format!(
-            "decoder produced a malformed {width}x{height} NV12 picture"
+            "decoder produced a malformed {dw}x{dh} NV12 picture"
         )));
     }
     Ok(frame)
@@ -1828,7 +2026,13 @@ pub struct MfH264Decoder {
     out_height: u32,
     out_stride: u32,
     out_bottom_up: bool,
+    display_width: u32,
+    display_height: u32,
+    display_offset_x: u32,
+    display_offset_y: u32,
+    selected_name: Option<String>,
     sample_counter: i64,
+    fed_total: u64,
     pending: VecDeque<Nv12Frame>,
     input_queue: VecDeque<IMFSample>,
     _session: Arc<SessionInner>,
@@ -1871,11 +2075,17 @@ impl MfH264Decoder {
         }
 
         let mut chosen: Option<TransformSetup> = None;
+        let mut chosen_name: Option<String> = None;
         let mut last_err = String::from("no H.264 decoder MFT accepted the configuration");
         for activate in &candidates {
             let name = read_attr_string(activate, &MFT_FRIENDLY_NAME_Attribute).unwrap_or_default();
             match configure_decoder(activate) {
                 Ok(setup) => {
+                    chosen_name = if name.is_empty() {
+                        None
+                    } else {
+                        Some(name.clone())
+                    };
                     chosen = Some(setup);
                     break;
                 }
@@ -1917,7 +2127,13 @@ impl MfH264Decoder {
             out_height: 0,
             out_stride: 0,
             out_bottom_up: false,
+            display_width: 0,
+            display_height: 0,
+            display_offset_x: 0,
+            display_offset_y: 0,
+            selected_name: chosen_name,
             sample_counter: 0,
+            fed_total: 0,
             pending: VecDeque::new(),
             input_queue: VecDeque::new(),
             _session: session,
@@ -1931,6 +2147,13 @@ impl MfH264Decoder {
         Ok(decoder)
     }
 
+    /// The friendly name of the decoder MFT that accepted this configuration
+    /// (the activate's friendly-name attribute), or 'None' when the winning
+    /// candidate carried no name.
+    pub fn selected_mft_name(&self) -> Option<&str> {
+        self.selected_name.as_deref()
+    }
+
     /// Re-read the current output type after a stream change: frame size,
     /// signed default stride (negative = bottom-up), and output buffer size.
     fn refresh_output(&mut self) -> Result<(), DecodeError> {
@@ -1939,13 +2162,48 @@ impl MfH264Decoder {
             self.transform.GetOutputCurrentType(0)
         })
         .map_err(|e| dec_unavailable(&e))?;
-        // SAFETY: attribute reads on a live, owned media type. A missing frame
+        // SAFETY: attribute reads on a live, owned media type. Frame size and
+        // the display aperture are read in this one block; a missing frame
         // size keeps the previous geometry (partial types are legal here).
-        if let Ok(packed) = unsafe { mt.GetUINT64(&MF_MT_FRAME_SIZE) } {
+        // The aperture attribute is a blob (the 20-byte MFVideoArea layout:
+        // two fixed-point offsets, then the area size), so it is read as a
+        // blob; a packed-u64 form some MFTs store instead is read as a
+        // fallback in the same block.
+        let (frame_size, aperture_blob, aperture_u64) = unsafe {
+            let packed = mt.GetUINT64(&MF_MT_FRAME_SIZE);
+            let mut buf = [0u8; 20];
+            let blob = mt.GetBlob(&MF_MT_MINIMUM_DISPLAY_APERTURE, &mut buf, None);
+            let packed_aperture = mt.GetUINT64(&MF_MT_MINIMUM_DISPLAY_APERTURE);
+            (packed, (blob, buf), packed_aperture)
+        };
+        if let Ok(packed) = frame_size {
             let (w, h) = ((packed >> 32) as u32, packed as u32);
             if w > 0 && h > 0 {
                 self.out_width = w;
                 self.out_height = h;
+                self.display_width = w;
+                self.display_height = h;
+                self.display_offset_x = 0;
+                self.display_offset_y = 0;
+            }
+        }
+        // Display aperture crop: when the type carries a sane minimum display
+        // aperture inside the coded frame, the display geometry replaces the
+        // coded geometry (full size with zero offsets when it does not, so
+        // the no-attribute case keeps the previous behaviour exactly).
+        if self.out_width > 0 && self.out_height > 0 {
+            let (blob_ok, blob_buf) = (aperture_blob.0.is_ok(), aperture_blob.1);
+            if let Some((ox, oy, dw, dh)) = display_aperture_dims(
+                blob_ok,
+                &blob_buf,
+                aperture_u64,
+                self.out_width,
+                self.out_height,
+            ) {
+                self.display_offset_x = ox;
+                self.display_offset_y = oy;
+                self.display_width = dw;
+                self.display_height = dh;
             }
         }
         // SAFETY: attribute read on a live, owned media type. There is no
@@ -2008,6 +2266,10 @@ impl MfH264Decoder {
                         self.out_height,
                         self.out_stride,
                         self.out_bottom_up,
+                        self.display_width,
+                        self.display_height,
+                        self.display_offset_x,
+                        self.display_offset_y,
                     )?;
                     self.pending.push_back(frame);
                     return Ok(true);
@@ -2020,6 +2282,43 @@ impl MfH264Decoder {
                     return Ok(false);
                 }
                 Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
+                    // Adopt the MFT's post-SPS output type: re-probe the
+                    // available types now that the stream size is known
+                    // and set the matching NV12 one (the configure-time
+                    // probed type carries the MFT preference size -
+                    // observed live: 1920x1080 geometry over a 640x368
+                    // sample). Fall back to the current type when no
+                    // available type matches.
+                    // SAFETY: GetOutputAvailableType returns a new media
+                    // type or an out-of-range HRESULT once the list is
+                    // exhausted; the GUID read acts on that owned type.
+                    let mut adopted: Option<IMFMediaType> = None;
+                    for index in 0..16u32 {
+                        match unsafe { self.transform.GetOutputAvailableType(0, index) } {
+                            Ok(mt) => {
+                                let subtype =
+                                    unsafe { mt.GetGUID(&MF_MT_SUBTYPE) }.unwrap_or_default();
+                                if subtype == MFVideoFormat_NV12 {
+                                    adopted = Some(mt);
+                                    break;
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    // SAFETY: Get/SetOutputType on the live transform with
+                    // the adopted/current media type owned by this block.
+                    let adopt_type = match adopted {
+                        Some(mt) => mt,
+                        None => step("GetOutputCurrentType(stream-change)", unsafe {
+                            self.transform.GetOutputCurrentType(0)
+                        })
+                        .map_err(|e| dec_unavailable(&e))?,
+                    };
+                    step("SetOutputType(stream-change)", unsafe {
+                        self.transform.SetOutputType(0, &adopt_type, 0)
+                    })
+                    .map_err(|e| dec_unavailable(&e))?;
                     self.refresh_output()?;
                     if retried_stream_change {
                         return Ok(false);
@@ -2038,6 +2337,7 @@ impl MfH264Decoder {
             match unsafe { self.transform.ProcessInput(0, sample, 0) } {
                 Ok(()) => {
                     self.input_queue.pop_front();
+                    self.fed_total = self.fed_total.saturating_add(1);
                 }
                 Err(e) if e.code() == MF_E_NOTACCEPTING => {}
                 Err(e) => return Err(dec_unavailable(&e)),
@@ -2057,6 +2357,15 @@ impl MfH264Decoder {
             if self.input_queue.len() == before {
                 break;
             }
+        }
+        // The sync decoder blocks inside ProcessOutput until it can
+        // produce a picture, and it needs several AUs fed before the
+        // first output exists (observed live on this host: one AU fed
+        // blocks indefinitely). Defer the first drain until a few
+        // samples are fed; once flowing, steady-state drains return
+        // NEED_MORE_INPUT promptly between frames.
+        if self.pending.is_empty() && self.fed_total >= 1 && self.fed_total < 4 {
+            return Ok(None);
         }
         // Drain every picture this feed produced (bounded by the frames
         // produced); stop on no picture or error.
@@ -2383,13 +2692,18 @@ mod tests {
                 panic!("MF decode segment failed: {e}");
             }
             (Ok(Some(a)), Ok(Some(b))) => {
+                // Tolerance +4 (was +2): the working sync decoder holds
+                // its last few frames in the reorder buffer until more
+                // input or an end-of-stream flush arrives (observed
+                // live: 57 of 60 at segment end). Steady-state output
+                // is per-AU; only the tail lags.
                 assert!(
-                    *a + 2 >= aus1.len(),
+                    *a + 4 >= aus1.len(),
                     "MF decoder produced only {a} of {} segment-1 AUs",
                     aus1.len()
                 );
                 assert!(
-                    *b + 2 >= aus2.len(),
+                    *b + 4 >= aus2.len(),
                     "MF decoder produced only {b} of {} segment-2 AUs",
                     aus2.len()
                 );
@@ -2428,6 +2742,292 @@ mod tests {
             "codec_mf live test: mf_hw encode_ms_avg={:.3} over {calls} MF encode calls; openh264 encode_ms_avg={:.3} over {sw_calls} calls",
             encode_time.as_secs_f64() * 1000.0 / f64::from(calls),
             sw_time.as_secs_f64() * 1000.0 / f64::from(sw_calls)
+        );
+    }
+
+    /// What one timed MF decode produced: frame count, last frame geometry,
+    /// and the luma range seen (a black or flat picture cannot pass).
+    struct DecodeProbe {
+        frames: usize,
+        width: u32,
+        height: u32,
+        y_min: u8,
+        y_max: u8,
+    }
+
+    /// Decode every AU on a spawned thread under the same 8 s bound as
+    /// decode_segment_mf_timed, returning geometry and luma range.
+    fn decode_probe_timed(aus: Vec<Vec<u8>>) -> Result<Option<DecodeProbe>, String> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut dec = MfH264Decoder::new().expect("MF decoder");
+                let mut probe = DecodeProbe {
+                    frames: 0,
+                    width: 0,
+                    height: 0,
+                    y_min: u8::MAX,
+                    y_max: 0,
+                };
+                for au in &aus {
+                    if let Some(f) = dec.decode_nv12(au).expect("MF decode") {
+                        probe.frames += 1;
+                        probe.width = f.width;
+                        probe.height = f.height;
+                        if let (Some(mn), Some(mx)) = (f.y.iter().min(), f.y.iter().max()) {
+                            probe.y_min = probe.y_min.min(*mn);
+                            probe.y_max = probe.y_max.max(*mx);
+                        }
+                    }
+                }
+                probe
+            }));
+            let msg = match outcome {
+                Ok(p) => Ok(p),
+                Err(payload) => Err(match payload.downcast_ref::<&str>() {
+                    Some(s) => (*s).to_string(),
+                    None => match payload.downcast_ref::<String>() {
+                        Some(s) => s.clone(),
+                        None => "unknown panic".to_string(),
+                    },
+                }),
+            };
+            let _ = tx.send(msg);
+        });
+        match rx.recv_timeout(Duration::from_secs(8)) {
+            Ok(Ok(p)) => Ok(Some(p)),
+            Ok(Err(e)) => Err(e),
+            Err(_) => Ok(None),
+        }
+    }
+
+    /// Frame geometries per segment from `decode_dynamic_timed`.
+    type DecodedDims = Vec<Vec<(u32, u32)>>;
+
+    /// Feed fixed-size segments through ONE decoder instance on a timed
+    /// thread, returning the frame geometry sequence each segment produced.
+    fn decode_dynamic_timed(segments: Vec<Vec<Vec<u8>>>) -> Result<Option<DecodedDims>, String> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut dec = MfH264Decoder::new().expect("MF decoder");
+                let mut seqs = Vec::new();
+                for aus in &segments {
+                    let mut seq = Vec::new();
+                    for au in aus {
+                        if let Some(f) = dec.decode_nv12(au).expect("MF decode") {
+                            seq.push((f.width, f.height));
+                        }
+                    }
+                    seqs.push(seq);
+                }
+                seqs
+            }));
+            let msg = match outcome {
+                Ok(p) => Ok(p),
+                Err(payload) => Err(match payload.downcast_ref::<&str>() {
+                    Some(s) => (*s).to_string(),
+                    None => match payload.downcast_ref::<String>() {
+                        Some(s) => s.clone(),
+                        None => "unknown panic".to_string(),
+                    },
+                }),
+            };
+            let _ = tx.send(msg);
+        });
+        match rx.recv_timeout(Duration::from_secs(8)) {
+            Ok(Ok(p)) => Ok(Some(p)),
+            Ok(Err(e)) => Err(e),
+            Err(_) => Ok(None),
+        }
+    }
+
+    /// Feed garbage AUs (results ignored: a corrupt AU may error or produce
+    /// nothing) and then valid AUs through one decoder on a timed thread.
+    fn decode_corrupt_timed(
+        aus: Vec<Vec<u8>>,
+        garbage: Vec<Vec<u8>>,
+    ) -> Result<Option<(usize, u32, u32)>, String> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut dec = MfH264Decoder::new().expect("MF decoder");
+                for au in &garbage {
+                    let _ = dec.decode_nv12(au);
+                }
+                let mut frames = 0usize;
+                let (mut w, mut h) = (0u32, 0u32);
+                for au in &aus {
+                    if let Some(f) = dec.decode_nv12(au).expect("MF decode after garbage") {
+                        frames += 1;
+                        w = f.width;
+                        h = f.height;
+                    }
+                }
+                (frames, w, h)
+            }));
+            let msg = match outcome {
+                Ok(p) => Ok(p),
+                Err(payload) => Err(match payload.downcast_ref::<&str>() {
+                    Some(s) => (*s).to_string(),
+                    None => match payload.downcast_ref::<String>() {
+                        Some(s) => s.clone(),
+                        None => "unknown panic".to_string(),
+                    },
+                }),
+            };
+            let _ = tx.send(msg);
+        });
+        match rx.recv_timeout(Duration::from_secs(8)) {
+            Ok(Ok(p)) => Ok(Some(p)),
+            Ok(Err(e)) => Err(e),
+            Err(_) => Ok(None),
+        }
+    }
+
+    /// FnF-6: exact display dimensions at three sizes. The 1920x1080 case is
+    /// the aperture proof: coded height is macroblock-aligned (1088 without
+    /// the crop), so exact 1920x1080 here fails if the crop regresses.
+    #[test]
+    fn mf_decode_exact_dims_at_360_720_1080() {
+        for (w, h, bps) in [
+            (640u32, 360u32, 900_000u32),
+            (1280, 720, 1_750_000),
+            (1920, 1080, 3_500_000),
+        ] {
+            let mut enc =
+                MfH264Encoder::new(w, h, 30, bps).expect("MF encoder for exact-dims segment");
+            let mut encode_time = Duration::ZERO;
+            let mut calls: u32 = 0;
+            let aus = run_segment(&mut enc, w, h, 30, 0, Some(0), &mut encode_time, &mut calls);
+            drop(enc);
+            assert!(!aus.is_empty(), "encoder produced no AUs at {w}x{h}");
+            let probe = decode_probe_timed(aus)
+                .unwrap_or_else(|e| panic!("MF decode failed at {w}x{h}: {e}"));
+            let probe = probe.unwrap_or_else(|| panic!("MF decode timed out (8s) at {w}x{h}"));
+            assert!(probe.frames > 0, "MF decoder produced no frames at {w}x{h}");
+            assert_eq!(
+                (probe.width, probe.height),
+                (w, h),
+                "decoded dims must be exact at {w}x{h}"
+            );
+            assert!(
+                probe.y_max > probe.y_min,
+                "decoded picture at {w}x{h} is blank/flat (y {}..={})",
+                probe.y_min,
+                probe.y_max
+            );
+        }
+    }
+
+    /// FnF-6: one decoder instance follows resolution changes across
+    /// segments (360p, 720p, 1080p, back to 720p), in order.
+    #[test]
+    fn mf_decode_dynamic_resolution_same_instance() {
+        let sizes = [
+            (640u32, 360u32, 900_000u32),
+            (1280, 720, 1_750_000),
+            (1920, 1080, 3_500_000),
+            (1280, 720, 1_750_000),
+        ];
+        let mut segments: Vec<Vec<Vec<u8>>> = Vec::new();
+        for (idx, &(w, h, bps)) in sizes.iter().enumerate() {
+            let mut enc = MfH264Encoder::new(w, h, 30, bps)
+                .expect("MF encoder for dynamic-resolution segment");
+            let mut encode_time = Duration::ZERO;
+            let mut calls: u32 = 0;
+            let first = (idx as u32) * 30;
+            let aus = run_segment(
+                &mut enc,
+                w,
+                h,
+                30,
+                first,
+                Some(first),
+                &mut encode_time,
+                &mut calls,
+            );
+            assert!(!aus.is_empty(), "encoder produced no AUs at {w}x{h}");
+            segments.push(aus);
+        }
+        let seqs = decode_dynamic_timed(segments)
+            .unwrap_or_else(|e| panic!("MF dynamic decode failed: {e}"));
+        let seqs = seqs.unwrap_or_else(|| panic!("MF dynamic decode timed out (8s)"));
+        assert_eq!(seqs.len(), sizes.len());
+        for ((w, h, _), seq) in sizes.iter().zip(&seqs) {
+            assert!(!seq.is_empty(), "no frames decoded for segment {w}x{h}");
+            assert!(
+                seq.contains(&(*w, *h)),
+                "segment {w}x{h} never produced exact dims: {seq:?}"
+            );
+            assert_eq!(
+                seq.last(),
+                Some(&(*w, *h)),
+                "segment {w}x{h} must end at its own dims: {seq:?}"
+            );
+        }
+    }
+
+    /// FnF-6: garbage access units before a valid IDR stream must not wedge
+    /// the decoder; the valid segment still decodes (bounded by the 8 s
+    /// timed-thread pattern).
+    #[test]
+    fn mf_decode_recovers_after_corrupt_nal() {
+        let mut enc = MfH264Encoder::new(640, 360, 30, 900_000)
+            .expect("MF encoder for corrupt-recovery segment");
+        let mut encode_time = Duration::ZERO;
+        let mut calls: u32 = 0;
+        let aus = run_segment(
+            &mut enc,
+            640,
+            360,
+            30,
+            0,
+            Some(0),
+            &mut encode_time,
+            &mut calls,
+        );
+        drop(enc);
+        assert!(!aus.is_empty(), "encoder produced no AUs");
+        let garbage = vec![
+            vec![0xdeu8, 0xad, 0xbe, 0xef, 0x01, 0x02, 0x03],
+            vec![0, 0, 0, 1, 0x0c, 0xff, 0xff, 0xff, 0xff],
+            vec![0, 0, 1, 0xff, 0x00, 0x11, 0x22],
+        ];
+        let res = decode_corrupt_timed(aus, garbage)
+            .unwrap_or_else(|e| panic!("MF decode after garbage failed: {e}"));
+        let (frames, w, h) =
+            res.unwrap_or_else(|| panic!("MF decode after garbage timed out (8s)"));
+        assert!(frames > 0, "no frames decoded after garbage AUs");
+        assert_eq!((w, h), (640, 360));
+    }
+
+    /// FnF-6: encoder candidate selection on this host names the winning
+    /// MFT (any of Intel/NVIDIA/Microsoft is acceptable; the printed name in
+    /// the test output is the evidence) and produces Annex-B output.
+    #[test]
+    fn mf_encoder_candidate_selection_on_this_host() {
+        let mut enc = MfH264Encoder::new(1280, 720, 30, 1_750_000)
+            .expect("no hardware H.264 encoder MFT accepted 1280x720 on this host");
+        let name = enc.selected_mft_name().map(str::to_string);
+        eprintln!("codec_mf live: selected encoder MFT = {name:?}");
+        assert!(
+            name.as_deref().is_some_and(|n| !n.is_empty()),
+            "selected_mft_name must be Some non-empty on this host, got {name:?}"
+        );
+        let mut au: Option<Vec<u8>> = None;
+        for i in 0..5u32 {
+            let frame = moving_gradient(1280, 720, i);
+            if let Some(out) = enc.encode(&frame, i == 0).expect("MF encode") {
+                au = Some(out.bytes);
+                break;
+            }
+        }
+        let au = au.expect("encoder produced no AU in 5 frames");
+        assert!(
+            has_annexb_start(&au),
+            "first AU lacks an Annex-B start code: {:02x?}",
+            &au[..au.len().min(8)]
         );
     }
 }

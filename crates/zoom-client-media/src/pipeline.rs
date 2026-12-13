@@ -382,6 +382,14 @@ struct Counter {
     /// apart from load-driven skips -- and so a hidden slot that starts
     /// decoding again is obvious in the snapshot.
     hidden_decode_skipped: u64,
+    /// FnF-6 decode telemetry: calls into the decoder, summed and peak
+    /// decode time in ms, units the decoder refused, and the deepest video
+    /// backlog sampled at drain points. Accumulated in decode_video / step.
+    decode_calls: u64,
+    decode_ms_total: f64,
+    decode_ms_max: f64,
+    errors: u64,
+    backlog_max: usize,
 }
 
 /// What one pump produced. `frames` are the pictures decoded this step; the UI
@@ -450,6 +458,18 @@ pub struct SlotView {
     /// Of skipped, the units refused because this slot is Hidden: the
     /// pagination demotion's count, kept apart from load-driven skips.
     pub hidden_decode_skipped: u64,
+    /// FnF-6 decode telemetry: mean and peak decode ms over every decode
+    /// call this slot has made (0.0 before the first), units the decoder
+    /// refused, the backlog now and the deepest backlog sampled at drain
+    /// points, the resolved backend name ('none' until a decoder exists),
+    /// and the MF friendly name when one is in force.
+    pub decode_ms_avg: f32,
+    pub decode_ms_max: f32,
+    pub errors: u64,
+    pub backlog: usize,
+    pub backlog_max: usize,
+    pub backend: &'static str,
+    pub mft_name: Option<String>,
     /// The participant's audio path, `None` until its first packet arrives.
     pub audio: Option<AudioView>,
 }
@@ -739,6 +759,11 @@ impl Pipeline {
         // chain the budget deferred rather than broke; draining before this
         // step's arrivals preserves per-slot order (older queued units first).
         for slot in 0..self.video_backlog.len() {
+            // FnF-6: sample backlog depth at the drain point (before and after
+            // this slot's drain) so the peak is on record in SlotView.
+            self.counters[slot].backlog_max = self.counters[slot]
+                .backlog_max
+                .max(self.video_backlog[slot].len());
             while let Some(m) = self.video_backlog[slot].pop_front() {
                 if self.video_unit(m, true, &mut frames) {
                     continue;
@@ -747,6 +772,9 @@ impl Pipeline {
                 // the front, so this slot waits for the next step.
                 break;
             }
+            self.counters[slot].backlog_max = self.counters[slot]
+                .backlog_max
+                .max(self.video_backlog[slot].len());
         }
         for event in pump.events {
             match event {
@@ -777,6 +805,7 @@ impl Pipeline {
         // step. Counting steps rather than frames keeps it independent of the
         // publisher's frame rate.
         for (i, c) in self.counters.iter_mut().enumerate() {
+            c.backlog_max = c.backlog_max.max(self.video_backlog[i].len());
             // A Hidden slot holds its last picture by design, not by fault:
             // counting it frozen would report the pagination demotion as a
             // decode failure. Its ticks still reset.
@@ -918,16 +947,31 @@ impl Pipeline {
                             + device_ms,
                     }
                 });
+                let counter = &self.counters[i];
+                let decoder = self.video[i].as_ref();
                 SlotView {
                     label: slot.label.clone(),
                     priority: self.priorities[i],
                     action: self.policy.action(self.priorities[i]),
-                    offered: self.counters[i].offered,
-                    pictures: self.counters[i].pictures,
-                    skipped: self.counters[i].skipped,
-                    skipped_gops: self.counters[i].skipped_gops,
-                    frozen_frames: self.counters[i].frozen_frames,
-                    hidden_decode_skipped: self.counters[i].hidden_decode_skipped,
+                    offered: counter.offered,
+                    pictures: counter.pictures,
+                    skipped: counter.skipped,
+                    skipped_gops: counter.skipped_gops,
+                    frozen_frames: counter.frozen_frames,
+                    hidden_decode_skipped: counter.hidden_decode_skipped,
+                    decode_ms_avg: if counter.decode_calls > 0 {
+                        (counter.decode_ms_total / counter.decode_calls as f64) as f32
+                    } else {
+                        0.0
+                    },
+                    decode_ms_max: counter.decode_ms_max as f32,
+                    errors: counter.errors,
+                    backlog: self.video_backlog[i].len(),
+                    backlog_max: counter.backlog_max,
+                    backend: decoder
+                        .map(|d| d.resolved_backend().name())
+                        .unwrap_or("none"),
+                    mft_name: decoder.and_then(|d| d.selected_mft_name().map(str::to_string)),
                     audio,
                 }
             })
@@ -1097,6 +1141,7 @@ impl Pipeline {
                     let counts = &mut self.report.video[0];
                     counts.units += 1;
                     counts.errors += 1;
+                    self.counters[slot].errors += 1;
                     return;
                 }
             }
@@ -1106,6 +1151,15 @@ impl Pipeline {
         let started = Instant::now();
         let decoded = decoder.decode(&m.data);
         let decode_ms = started.elapsed().as_secs_f64() * 1000.0;
+        // FnF-6: per-slot decode telemetry (SlotView). Recorded for every
+        // attempt, picture or not; a refused unit also lands in errors so
+        // the per-slot line can attribute DecodeReport errors honestly.
+        self.counters[slot].decode_calls += 1;
+        self.counters[slot].decode_ms_total += decode_ms;
+        self.counters[slot].decode_ms_max = self.counters[slot].decode_ms_max.max(decode_ms);
+        if decoded.is_err() {
+            self.counters[slot].errors += 1;
+        }
         if let Some(frame) = self.report.record_video(path, decoded) {
             frames.push((slot, Arc::new(frame)));
             // Step 6D's publish stamp: this picture is the one `generation`

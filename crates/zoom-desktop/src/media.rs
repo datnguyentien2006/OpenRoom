@@ -3969,6 +3969,17 @@ fn run_inner(
     );
     let mut estimator = Estimator::new();
     let mut prev_stats: Option<Stats> = None;
+    // FnF-6 decode telemetry: a baseline separate from the estimator's
+    // prev_stats (updated on the >=10 s emit cadence, not per snapshot),
+    // the last backend/mft logged per slot, the previous snapshot's dims
+    // per slot, resolution-change counts in the current window, and the
+    // window clock. Reset/rebuild detection is by counter regression
+    // inside the snapshot gate, so no other site needs touching.
+    let mut prev_decode_stats: Option<Stats> = None;
+    let mut decode_last_backend: Vec<Option<(String, String)>> = Vec::new();
+    let mut decode_prev_dims: Vec<Option<(u32, u32)>> = Vec::new();
+    let mut decode_res_window: Vec<u64> = Vec::new();
+    let mut last_decode_log = Instant::now();
     let mut snapshot_count: u64 = 0;
     let mut last_sent_quality: Option<NetQuality> = None;
     let mut last_state_code: u8 = reconnect_state_code(sm.state());
@@ -4817,6 +4828,116 @@ fn run_inner(
                 .map(|slot| slot.hidden_decode_skipped)
                 .sum();
             tracing::debug!(report = %stats.report, pressure = stats.pressure, dims = %dims, hidden_slots = hidden_slots, hidden_decode_skipped = hidden_decode_skipped, "media snapshot");
+            // FnF-6 decode telemetry (additive): backend-selected once per
+            // slot on change, then a >=10 s line per slot with fresh
+            // pictures. Slot kind comes from the subscriber layout:
+            // cameras are 0..publishers.len() and screens follow (the same
+            // mapping Layout::screen_slot_for uses, media.rs publishers).
+            {
+                let dims_now: Vec<Option<(u32, u32)>> = match frames.lock() {
+                    Ok(f) => (0..stats.slots.len())
+                        .map(|i| {
+                            f.get(i)
+                                .and_then(|c| c.as_ref())
+                                .map(|(_, fr)| (fr.width, fr.height))
+                        })
+                        .collect(),
+                    Err(_) => vec![None; stats.slots.len()],
+                };
+                let nslots = stats.slots.len();
+                decode_last_backend.resize(nslots, None);
+                decode_res_window.resize(nslots, 0);
+                decode_prev_dims.resize(nslots, None);
+                // Pipeline rebuild detection: counters only ever grow within
+                // one pipeline, so any regression against the baseline (or a
+                // slot-count change) means a rebuilt pipeline re-baselined.
+                let mut decode_reset = false;
+                if let Some(base) = &prev_decode_stats
+                    && (base.slots.len() != nslots
+                        || stats.slots.iter().zip(&base.slots).any(|(c, p)| {
+                            c.pictures < p.pictures || c.offered < p.offered || c.errors < p.errors
+                        }))
+                {
+                    decode_reset = true;
+                }
+                if decode_reset {
+                    prev_decode_stats = Some(stats.clone());
+                    last_decode_log = now;
+                    decode_res_window.fill(0);
+                    decode_last_backend.fill(None);
+                } else {
+                    for i in 0..nslots {
+                        if let (Some(prev), Some(cur)) = (decode_prev_dims[i], dims_now[i])
+                            && prev != cur
+                        {
+                            decode_res_window[i] += 1;
+                        }
+                    }
+                }
+                for (i, slot) in stats.slots.iter().enumerate() {
+                    if slot.offered == 0 || slot.backend == "none" {
+                        continue;
+                    }
+                    let mft = slot.mft_name.as_deref().unwrap_or("-");
+                    let key = (slot.backend.to_string(), mft.to_string());
+                    if decode_last_backend[i].as_ref() != Some(&key) {
+                        tracing::info!(
+                            "video decode backend selected stream={} slot={} backend={} mft={}",
+                            if i < publishers.len() {
+                                "video"
+                            } else {
+                                "screen"
+                            },
+                            i,
+                            slot.backend,
+                            mft
+                        );
+                        decode_last_backend[i] = Some(key);
+                    }
+                }
+                if prev_decode_stats.is_none() {
+                    prev_decode_stats = Some(stats.clone());
+                    last_decode_log = now;
+                } else if !decode_reset
+                    && now.duration_since(last_decode_log) >= Duration::from_secs(10)
+                {
+                    if let Some(base) = &prev_decode_stats {
+                        for (i, slot) in stats.slots.iter().enumerate() {
+                            let Some(prev_slot) = base.slots.get(i) else {
+                                continue;
+                            };
+                            let frames_delta = slot.pictures.saturating_sub(prev_slot.pictures);
+                            if frames_delta == 0 {
+                                continue;
+                            }
+                            let (w, h) = dims_now[i].unwrap_or((0, 0));
+                            tracing::info!(
+                                "decode receive stream={} slot={} backend={} frames={} dropped={} decode_ms_avg={:.2} decode_ms_max={:.2} errors={} res_changes={} backlog={} w={} h={}",
+                                if i < publishers.len() {
+                                    "video"
+                                } else {
+                                    "screen"
+                                },
+                                i,
+                                slot.backend,
+                                frames_delta,
+                                slot.skipped.saturating_sub(prev_slot.skipped),
+                                slot.decode_ms_avg,
+                                slot.decode_ms_max,
+                                slot.errors.saturating_sub(prev_slot.errors),
+                                decode_res_window[i],
+                                slot.backlog,
+                                w,
+                                h
+                            );
+                        }
+                    }
+                    prev_decode_stats = Some(stats.clone());
+                    last_decode_log = now;
+                    decode_res_window.fill(0);
+                }
+                decode_prev_dims = dims_now;
+            }
             if events
                 .unbounded_send(Event::Snapshot(Box::new(stats)))
                 .is_err()
@@ -8249,6 +8370,13 @@ mod tests {
                     skipped_gops: 0,
                     frozen_frames: 0,
                     hidden_decode_skipped: 0,
+                    decode_ms_avg: 0.0,
+                    decode_ms_max: 0.0,
+                    errors: 0,
+                    backlog: 0,
+                    backlog_max: 0,
+                    backend: "none",
+                    mft_name: None,
                     audio: Some(audio),
                 }],
             }
