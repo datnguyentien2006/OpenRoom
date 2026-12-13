@@ -2332,13 +2332,13 @@ the mechanical SlotView literal fields
 (crates/zoom-desktop/src/probe.rs:1234).
 
 **Tests.** 6 new: mf_decode_exact_dims_at_360_720_1080 at
-crates/zoom-client-media/src/codec_mf.rs:2892,
+crates/zoom-client-media/src/codec_mf.rs:2897,
 mf_decode_dynamic_resolution_same_instance at
-crates/zoom-client-media/src/codec_mf.rs:2926,
+crates/zoom-client-media/src/codec_mf.rs:2931,
 mf_decode_recovers_after_corrupt_nal at
-crates/zoom-client-media/src/codec_mf.rs:2975,
+crates/zoom-client-media/src/codec_mf.rs:2980,
 mf_encoder_candidate_selection_on_this_host at
-crates/zoom-client-media/src/codec_mf.rs:3009 (asserts a Some
+crates/zoom-client-media/src/codec_mf.rs:3014 (asserts a Some
 non-empty selected name, Intel on this host per the printed name;
 no vendor asserted in code), hw_decode_off_selects_openh264_regardless_of_video_policy
 at crates/zoom-client-media/src/hw_codec.rs:1498,
@@ -2353,8 +2353,8 @@ early-return None toggle -> mf_decode_exact_dims_at_360_720_1080
 panicked at crates/zoom-client-media/src/codec_mf.rs:3024:13
 "assertion left == right failed: decoded dims must be exact at
 640x360 left: (640, 368) right: (640, 360)" NEG_RC=101; restored PASS
-rc=0 (final-tree assert at crates/zoom-client-media/src/codec_mf.rs:2909,
-message at crates/zoom-client-media/src/codec_mf.rs:2912). Unsafe
+rc=0 (final-tree assert at crates/zoom-client-media/src/codec_mf.rs:2914,
+message at crates/zoom-client-media/src/codec_mf.rs:2917). Unsafe
 recount measured vs cd65a0f: codec_mf.rs 95 -> 100 words (+5), all
 other changed files flat, repo 462/25 -> 467/25; new sites are the
 unlock step-wraps, the VT_UI4 tune retry and the aperture read block
