@@ -2175,3 +2175,89 @@ counters deliberately not used. Dual QA (zr-qa-code + zr-qa-audit)
 runs post-freeze before commit per qa-loop.md and both must PASS
 with 0 defects; verdicts are in the turn report, not claimed here.
 
+Operator update: checklist row 43 is now PASS (Operator Verified on
+222f518; per brief: rtt_ms=28.45, localized badge, Reconnecting
+precedence across Tier-2 Relay, ZR_NET_STATS=off plain-badge control).
+
+## W2-FnF-5 - F key fullscreen toggle during WGC share (2026-12-13)
+
+**Gap.** RECORDED-DEFECT honesty: NO FnF-5 requirement existed in docs
+before this pass (this ledger carried only "FnF-5..FnF-7 untouched"
+notes, and checklist row 35 F/Esc are keys in CHROME on the shared
+window, not zoom-desktop); the FnF-5 expectation was brief-supplied.
+Audit: .opencode/zr-cua-loop/wave2-fnf5/diag-wave2-fnf5.md. Receipt:
+docs/perf/raw/wave2-fnf5-wgc-share-2026-12-13.txt. Root cause (i)
+PROVEN: F was unbound (on_key_pressed had no Character arm; fullscreen
+toggled only via the Stage-bar button or Esc-exit). (iii) Esc/share
+already WORKS via the FnF-1 ladder (picker > ... > fullscreen-exit >
+NoOp; restore_windowed touches no share state; windowed Esc NoOp keeps
+the share). (v) No WGC stall path statically (capture dims from the
+WGC item id, encoder box from the source; the fullscreen arm touches
+flag/fit/set_mode only). (iv) External/OS fullscreen desync is latent,
+reachability unprovable statically: NO resync code this pass (one-press
+lag heals via Esc/button; the row 44 live probe decides any future
+unlock).
+
+**Fix.** crates/zoom-desktop/src/app.rs ONLY: pure
+fullscreen_toggle_action at crates/zoom-desktop/src/app.rs:2594
+(Meeting + live + no settings/devices/picker/panel/remove -> Toggle,
+else NoOp; fullscreen is not an input); is_fullscreen_toggle_key at
+crates/zoom-desktop/src/app.rs:2437 accepts "f"/"F"; the F arm at
+crates/zoom-desktop/src/app.rs:2402 sits before Space and requires NO
+ctrl/alt/meta (logo) - Shift is fine, Shift+F arrives as "F";
+auto-repeat is ignored in on_key at crates/zoom-desktop/src/app.rs:2355
+via the iced repeat flag (no debounce state); dispatch
+on_fullscreen_toggle_key at crates/zoom-desktop/src/app.rs:2624 reuses
+meeting::on_stage SetFullscreen(!window_fullscreen) at
+crates/zoom-desktop/src/app.rs:2641 (live guard + refit + window task),
+logging INFO "fullscreen toggled via key on={}" at
+crates/zoom-desktop/src/app.rs:2642 only on an actual toggle. Typing
+safety is a double layer: a focused text_input consumes the key before
+listen() per the subscription comment at
+crates/zoom-desktop/src/app.rs:1483, plus the helper panel guard; no
+focus-state signal exists in the app.
+
+**Matrix.** Presenting own share, windowed/fullscreen, no overlay:
+F toggles in/out, Esc exits fullscreen only or NoOps, share untouched
+throughout. Any overlay (picker/settings/devices/panel/remove): F is
+NoOp, Esc closes that one tier only (FnF-1). Viewing a remote share,
+fullscreen, no overlay: F toggles out, Esc exits fullscreen only,
+viewing untouched; windowed Esc is NoOp. No live session or non-Meeting
+screen: F NoOp. Ctrl/Alt/Meta+F: NoOp. Held F: first press only.
+
+**Tests.** 6 new fns: precedence table at
+crates/zoom-desktop/src/app.rs:4833; f/F cycle sync at
+crates/zoom-desktop/src/app.rs:4889; overlay + no-live refusals incl.
+panel Chat+People at crates/zoom-desktop/src/app.rs:4926;
+presenting+viewing share preservation through F+Esc at
+crates/zoom-desktop/src/app.rs:4993; ctrl/alt/logo refusal + x-refusal
++ Shift+F toggles at crates/zoom-desktop/src/app.rs:5085; auto-repeat
+via on_key at crates/zoom-desktop/src/app.rs:5130, the sixth new test fn. Evidence
+(primary-measured): MSVC targeted 18/18 (6 new + 12 escap-filter incl.
+link), WSL 18/18; FnF-1 12 untouched PASS; counts MSVC --list 447
+default / 448 full-feature, WSL default 444 (+6 vs FnF-4 441/442/438);
+fmt/clippy rc=0; unsafe 462/25 identical. Negative proof (verbatim):
+removing ONLY the helper !panel_open tier made
+f_key_is_refused_under_overlays_and_without_a_live_session panic at
+crates/zoom-desktop/src/app.rs:4961:9 "F toggled under the chat panel"
+NEG_RC=101 (final-tree press at crates/zoom-desktop/src/app.rs:4960,
+assert at crates/zoom-desktop/src/app.rs:4961); restored PASS rc=0,
+fmt --check rc=0. Locks: source diff app.rs ONLY;
+meeting.rs/screen.rs/media.rs/screen_wgc.rs/window_list/tile/grid/
+e2e.rs/i18n.rs diff 0; all FnF-5 locked paths DIFF_LINES=0 vs 222f518
+(primary verified).
+
+**UNVERIFIED.** Live Windows 11 physical WGC monitor/window share with
+F/Esc visual test (checklist row 44, added by this pass);
+focused-composer key consumption is iced listen() semantics asserted
+by in-repo comments, not unit-provable (panel guard is the proven
+layer); OS-external fullscreen exit/resync reachability (latent (iv));
+hold-F flap on the real host (repeat flag handled in code, live row
+checks); far-end frame continuity across toggles (row 35 class, live).
+FnF-6/FnF-7 untouched; no resync code (probe-gated); no F hint in the
+button label (deferred); meeting.rs/screen.rs/screen_wgc.rs untouched
+(no bug proven there). Dual QA (zr-qa-code + zr-qa-audit) runs
+post-freeze before commit per qa-loop.md; verdicts are in the turn
+report, not claimed here.
+
+
