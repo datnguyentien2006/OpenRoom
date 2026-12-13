@@ -1480,9 +1480,9 @@ pub fn subscription(app: &App) -> Subscription<Message> {
     if wants_frame_events(app) {
         subs.push(iced::window::frames().map(Message::Presented));
     }
-    // The keys the app handles: Esc and Tab, and Space for push-to-talk. The
-    // subscription only sees keys no widget consumed, so a focused text field's
-    // Space stays a space and never becomes a talk press.
+    // The keys the app handles: Esc, Tab, F for fullscreen, and Space for
+    // push-to-talk. The subscription only sees keys no widget consumed, so a
+    // focused text field's Space stays a space and never becomes a talk press.
     subs.push(iced::keyboard::listen().map(Message::Key));
     // Focus is what ends a held push-to-talk when the key-up lands elsewhere.
     // `window::events` is the only place a blur is observable.
@@ -2344,7 +2344,20 @@ fn on_media(app: &mut App, event: media::Event) -> Task<Message> {
 /// step (or leaves fullscreen), and a held Space is push-to-talk.
 fn on_key(app: &mut App, event: keyboard::Event) -> Task<Message> {
     match event {
-        keyboard::Event::KeyPressed { key, modifiers, .. } => on_key_pressed(app, key, modifiers),
+        keyboard::Event::KeyPressed {
+            key,
+            modifiers,
+            repeat,
+            ..
+        } => {
+            // A held F repeats KeyPressed; only the first press toggles, so
+            // holding it does not flap fullscreen on and off.
+            if repeat && is_fullscreen_toggle_key(&key) {
+                Task::none()
+            } else {
+                on_key_pressed(app, key, modifiers)
+            }
+        }
         // Push-to-talk is momentary: the release ends it. Every other key-up is
         // ignored, so the app stays out of the way of keys it does not own.
         keyboard::Event::KeyReleased { key, .. } => {
@@ -2359,7 +2372,7 @@ fn on_key(app: &mut App, event: keyboard::Event) -> Task<Message> {
 }
 
 /// The key-down half of [`on_key`]: Tab moves focus, Esc goes back,
-/// PageUp/PageDown turn the gallery page, Space talks.
+/// PageUp/PageDown turn the gallery page, F toggles fullscreen, Space talks.
 /// Split out so the modifier-sensitive branches sit in one place.
 fn on_key_pressed(app: &mut App, key: Key, modifiers: keyboard::Modifiers) -> Task<Message> {
     if key == Key::Named(Named::Tab) {
@@ -2381,6 +2394,17 @@ fn on_key_pressed(app: &mut App, key: Key, modifiers: keyboard::Modifiers) -> Ta
     }
     if key == Key::Named(Named::PageUp) {
         return on_gallery_page_key(app, -1);
+    }
+    // F toggles fullscreen in a live meeting with no overlay up. Character
+    // keys are modifier-sensitive: Ctrl+F, Alt+F and Meta+F are commands for
+    // something else (or nothing), never this toggle; Shift alone is fine,
+    // since Shift+F arrives as "F".
+    if is_fullscreen_toggle_key(&key)
+        && !modifiers.control()
+        && !modifiers.alt()
+        && !modifiers.logo()
+    {
+        return on_fullscreen_toggle_key(app);
     }
     if is_space(&key) {
         return on_ptt_press(app);
@@ -2406,6 +2430,12 @@ fn on_gallery_page_key(app: &mut App, delta: i32) -> Task<Message> {
         return Task::none();
     }
     meeting::on_gallery_page(app, delta)
+}
+
+/// Whether a key is the F that toggles fullscreen, in either case: an
+/// unshifted press arrives as "f" and Shift+F arrives as "F".
+fn is_fullscreen_toggle_key(key: &Key) -> bool {
+    matches!(key, Key::Character(text) if text.as_str() == "f" || text.as_str() == "F")
 }
 
 /// Whether a key is the space bar, which is the push-to-talk key. Windows and
@@ -2545,6 +2575,74 @@ fn escape_action(
         }
         Screen::Prejoin | Screen::Share => EscapeAction::GoBack,
         Screen::Welcome => EscapeAction::NoOp,
+    }
+}
+
+/// What the F key should do, decided without touching the app.
+///
+/// Unlike Escape — which closes one overlay per press — F behind any overlay
+/// is a no-op: toggling the window under a modal, a drawer, or a pending
+/// remove confirmation would be a surprise. The panel term is any face, not
+/// only Chat: the People drawer owns the keyboard too (its remove confirm).
+/// Fullscreen is deliberately not an input: F toggles it either way.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum FullscreenToggleAction {
+    Toggle,
+    NoOp,
+}
+
+fn fullscreen_toggle_action(
+    screen: Screen,
+    settings_open: bool,
+    devices_open: bool,
+    share_picker_open: bool,
+    panel_open: bool,
+    remove_pending: bool,
+    live_session: bool,
+) -> FullscreenToggleAction {
+    if matches!(screen, Screen::Meeting)
+        && live_session
+        && !settings_open
+        && !devices_open
+        && !share_picker_open
+        && !panel_open
+        && !remove_pending
+    {
+        FullscreenToggleAction::Toggle
+    } else {
+        FullscreenToggleAction::NoOp
+    }
+}
+
+/// Handle F: toggle fullscreen through the Stage's own setter, or do nothing.
+///
+/// The live-session term mirrors the guard in meeting::on_stage (the
+/// meeting-then-live presence check there), so the helper's answer and the
+/// setter's guard can never disagree. Toggling goes through on_stage itself
+/// — flag, refit, and window task in one place — and only an actual toggle
+/// is logged.
+fn on_fullscreen_toggle_key(app: &mut App) -> Task<Message> {
+    let live_session = app
+        .meeting
+        .as_ref()
+        .and_then(|meeting| meeting.live.as_ref())
+        .is_some();
+    match fullscreen_toggle_action(
+        app.screen,
+        app.settings_open,
+        app.devices_open,
+        app.share_picker_open,
+        app.panel.is_some(),
+        app.remove_pending.is_some(),
+        live_session,
+    ) {
+        FullscreenToggleAction::Toggle => {
+            let on = !app.window_fullscreen;
+            let task = meeting::on_stage(app, meeting::StageMsg::SetFullscreen(on));
+            tracing::info!("fullscreen toggled via key on={}", on);
+            task
+        }
+        FullscreenToggleAction::NoOp => Task::none(),
     }
 }
 
@@ -4729,6 +4827,331 @@ mod tests {
             act(Screen::Share, false, true, false, false, false, false),
             CloseDevices
         );
+    }
+
+    #[test]
+    fn fullscreen_toggle_action_precedence_table() {
+        // The whole gate, no app needed: a live meeting with nothing up
+        // toggles, and every overlay tier, every other screen, and a
+        // meeting with no live session refuse. The helper takes no
+        // fullscreen input, so the Toggle row holds in either window
+        // state by construction; the cycle test below drives both.
+        use FullscreenToggleAction::*;
+        let act = |screen, settings, devices, picker, panel, remove, live| {
+            fullscreen_toggle_action(screen, settings, devices, picker, panel, remove, live)
+        };
+        assert_eq!(
+            act(Screen::Meeting, false, false, false, false, false, true),
+            Toggle
+        );
+        // Each overlay alone refuses, live meeting notwithstanding.
+        assert_eq!(
+            act(Screen::Meeting, true, false, false, false, false, true),
+            NoOp
+        );
+        assert_eq!(
+            act(Screen::Meeting, false, true, false, false, false, true),
+            NoOp
+        );
+        assert_eq!(
+            act(Screen::Meeting, false, false, true, false, false, true),
+            NoOp
+        );
+        assert_eq!(
+            act(Screen::Meeting, false, false, false, true, false, true),
+            NoOp
+        );
+        assert_eq!(
+            act(Screen::Meeting, false, false, false, false, true, true),
+            NoOp
+        );
+        // No other screen toggles, and a meeting without a live session
+        // has no Stage to put fullscreen.
+        assert_eq!(
+            act(Screen::Welcome, false, false, false, false, false, true),
+            NoOp
+        );
+        assert_eq!(
+            act(Screen::Prejoin, false, false, false, false, false, true),
+            NoOp
+        );
+        assert_eq!(
+            act(Screen::Share, false, false, false, false, false, true),
+            NoOp
+        );
+        assert_eq!(
+            act(Screen::Meeting, false, false, false, false, false, false),
+            NoOp
+        );
+    }
+
+    #[test]
+    fn f_key_toggles_fullscreen_in_a_live_meeting_and_cycles_in_sync() {
+        // F is the keyboard twin of the Stage button: it must land on the
+        // same app flag meeting::on_stage sets, so the button, Esc, and
+        // every leave/failure path stay in sync with the window mode. The
+        // window task itself is unobservable in a unit test; the flag is
+        // the synced state.
+        let mut app = app_for_tests();
+        app.screen = Screen::Meeting;
+        let mut meeting = meeting_for_tests();
+        meeting.live = Some(live_for_tests());
+        app.meeting = Some(meeting);
+        let no_modifiers = keyboard::Modifiers::default();
+
+        let _ = on_key_pressed(&mut app, Key::Character("f".into()), no_modifiers);
+        assert!(
+            app.window_fullscreen,
+            "the first F did not enter fullscreen"
+        );
+        let _ = on_key_pressed(&mut app, Key::Character("f".into()), no_modifiers);
+        assert!(
+            !app.window_fullscreen,
+            "the second F did not leave fullscreen"
+        );
+        let _ = on_key_pressed(&mut app, Key::Character("f".into()), no_modifiers);
+        assert!(
+            app.window_fullscreen,
+            "the third F did not re-enter fullscreen"
+        );
+        // Uppercase F (how Shift+F arrives) toggles too.
+        let _ = on_key_pressed(&mut app, Key::Character("F".into()), no_modifiers);
+        assert!(
+            !app.window_fullscreen,
+            "uppercase F did not leave fullscreen"
+        );
+    }
+
+    #[test]
+    fn f_key_is_refused_under_overlays_and_without_a_live_session() {
+        // Behind any overlay F does nothing — the window must not toggle
+        // under a modal, a drawer, or a pending remove confirmation. The
+        // Chat panel refuses too, as the typing-safety pin: a typed f in
+        // the composer face never becomes a window toggle.
+        let mut app = app_for_tests();
+        app.screen = Screen::Meeting;
+        let mut meeting = meeting_for_tests();
+        meeting.live = Some(live_for_tests());
+        app.meeting = Some(meeting);
+        let no_modifiers = keyboard::Modifiers::default();
+        let press_f = |app: &mut App| {
+            let _ = on_key_pressed(app, Key::Character("f".into()), no_modifiers);
+        };
+
+        app.settings_open = true;
+        press_f(&mut app);
+        assert!(
+            !app.window_fullscreen,
+            "F toggled under the settings overlay"
+        );
+        app.settings_open = false;
+
+        app.devices_open = true;
+        press_f(&mut app);
+        assert!(!app.window_fullscreen, "F toggled under the device modal");
+        app.devices_open = false;
+
+        app.share_picker_open = true;
+        press_f(&mut app);
+        assert!(!app.window_fullscreen, "F toggled under the share picker");
+        app.share_picker_open = false;
+
+        app.panel = Some(PanelTab::Chat);
+        press_f(&mut app);
+        assert!(!app.window_fullscreen, "F toggled under the chat panel");
+        app.panel = Some(PanelTab::People);
+        press_f(&mut app);
+        assert!(!app.window_fullscreen, "F toggled under the people panel");
+        app.panel = None;
+
+        app.remove_pending = Some("peer-to-remove".to_string());
+        press_f(&mut app);
+        assert!(
+            !app.window_fullscreen,
+            "F toggled under a remove confirmation"
+        );
+        app.remove_pending = None;
+
+        // With nothing up, the same press toggles: the refusals above were
+        // the overlays, not a dead key.
+        press_f(&mut app);
+        assert!(
+            app.window_fullscreen,
+            "F did not toggle once the overlays cleared"
+        );
+
+        // A meeting with no live session (the synthetic grid) refuses too:
+        // there is no Stage for fullscreen to act on.
+        let mut app = app_for_tests();
+        app.screen = Screen::Meeting;
+        app.meeting = Some(meeting_for_tests());
+        let _ = on_key_pressed(&mut app, Key::Character("f".into()), no_modifiers);
+        assert!(!app.window_fullscreen, "F toggled without a live session");
+    }
+
+    #[test]
+    fn f_and_esc_preserve_the_active_share() {
+        // Toggling the window is not stopping the share: F goes through
+        // meeting::on_stage (flag, refit, window task) and Esc's
+        // ExitFullscreen through restore_windowed, and neither touches who
+        // is presenting or this client's own share reply. Checked for this
+        // client presenting (presenter "me", sharing) and for a remote
+        // presenter being viewed (presenter "other", not sharing).
+        use crate::media::ScreenReply;
+        let build = |presenter: &str, sharing: bool| -> App {
+            let mut app = app_for_tests();
+            app.screen = Screen::Meeting;
+            let mut meeting = meeting_for_tests();
+            let mut live = live_for_tests();
+            live.share.presenter = Some(presenter.to_string());
+            meeting.live = Some(live);
+            app.meeting = Some(meeting);
+            app.screen_share = Some(ScreenReply {
+                sharing,
+                claiming: false,
+                control: true,
+                error: None,
+                target_closed: false,
+            });
+            app
+        };
+
+        for (presenter, sharing) in [("me", true), ("other", false)] {
+            let expected_share = ScreenReply {
+                sharing,
+                claiming: false,
+                control: true,
+                error: None,
+                target_closed: false,
+            };
+            let mut app = build(presenter, sharing);
+
+            let _ = on_key_pressed(
+                &mut app,
+                Key::Character("f".into()),
+                keyboard::Modifiers::default(),
+            );
+            assert!(
+                app.window_fullscreen,
+                "F did not enter fullscreen while {} presents",
+                presenter
+            );
+            assert_eq!(
+                app.meeting
+                    .as_ref()
+                    .expect("meeting")
+                    .live
+                    .as_ref()
+                    .expect("live")
+                    .share
+                    .presenter,
+                Some(presenter.to_string()),
+                "F changed who is presenting"
+            );
+            assert_eq!(
+                app.screen_share,
+                Some(expected_share.clone()),
+                "F changed this client's share state"
+            );
+
+            let _ = on_escape(&mut app);
+            assert!(
+                !app.window_fullscreen,
+                "Esc did not leave fullscreen while {} presents",
+                presenter
+            );
+            assert_eq!(
+                app.meeting
+                    .as_ref()
+                    .expect("meeting")
+                    .live
+                    .as_ref()
+                    .expect("live")
+                    .share
+                    .presenter,
+                Some(presenter.to_string()),
+                "Esc changed who is presenting"
+            );
+            assert_eq!(
+                app.screen_share,
+                Some(expected_share),
+                "Esc changed this client's share state"
+            );
+            assert_eq!(app.screen, Screen::Meeting, "Esc left the meeting");
+        }
+    }
+
+    #[test]
+    fn f_key_with_ctrl_alt_or_logo_held_is_no_op_and_x_never_toggles() {
+        // Character keys are modifier-sensitive: Ctrl+F, Alt+F and Meta+F
+        // must not toggle (they belong to other commands or none), an
+        // unrelated character never toggles, and Shift alone still does —
+        // Shift+F arrives as uppercase "F" with SHIFT held.
+        let mut app = app_for_tests();
+        app.screen = Screen::Meeting;
+        let mut meeting = meeting_for_tests();
+        meeting.live = Some(live_for_tests());
+        app.meeting = Some(meeting);
+
+        for modifiers in [
+            keyboard::Modifiers::CTRL,
+            keyboard::Modifiers::ALT,
+            keyboard::Modifiers::LOGO,
+        ] {
+            let _ = on_key_pressed(&mut app, Key::Character("f".into()), modifiers);
+            assert!(!app.window_fullscreen, "a modified F toggled fullscreen");
+        }
+        let _ = on_key_pressed(
+            &mut app,
+            Key::Character("F".into()),
+            keyboard::Modifiers::CTRL,
+        );
+        assert!(
+            !app.window_fullscreen,
+            "Ctrl+uppercase F toggled fullscreen"
+        );
+
+        let _ = on_key_pressed(
+            &mut app,
+            Key::Character("x".into()),
+            keyboard::Modifiers::default(),
+        );
+        assert!(!app.window_fullscreen, "x toggled fullscreen");
+
+        let _ = on_key_pressed(
+            &mut app,
+            Key::Character("F".into()),
+            keyboard::Modifiers::SHIFT,
+        );
+        assert!(app.window_fullscreen, "Shift+F did not toggle fullscreen");
+    }
+
+    #[test]
+    fn f_key_auto_repeat_does_not_toggle() {
+        // Holding F repeats KeyPressed; only the first press toggles, or a
+        // held key would flap the window on and off. The repeat flag is
+        // read in on_key, before on_key_pressed is consulted.
+        let mut app = app_for_tests();
+        app.screen = Screen::Meeting;
+        let mut meeting = meeting_for_tests();
+        meeting.live = Some(live_for_tests());
+        app.meeting = Some(meeting);
+        let f_press = |repeat: bool| keyboard::Event::KeyPressed {
+            key: Key::Character("f".into()),
+            modified_key: Key::Character("f".into()),
+            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::KeyF),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::default(),
+            text: Some("f".into()),
+            repeat,
+        };
+
+        let _ = on_key(&mut app, f_press(true));
+        assert!(!app.window_fullscreen, "a repeated F toggled fullscreen");
+        let _ = on_key(&mut app, f_press(false));
+        assert!(app.window_fullscreen, "the first F press did not toggle");
+        let _ = on_key(&mut app, f_press(true));
+        assert!(app.window_fullscreen, "a repeated F toggled back");
     }
 
     #[test]
