@@ -337,7 +337,8 @@ keys! {
     // weak-connection detail line and the failed-reconnect banner's retry.
     // "{attempt}" and "{jitter}" are filled by i18n::fill.
     NetGood => "net.quality.good",
-    NetWeak => "net.quality.weak",
+    NetFair => "net.quality.fair",
+    NetPoor => "net.quality.poor",
     NetReconnecting => "net.quality.reconnecting",
     NetDisconnected => "net.quality.disconnected",
     NetRetry => "net.retry",
@@ -664,7 +665,8 @@ const EN: &[(&str, &str)] = &[
     ),
     ("settings.hwStatus", "Screen encode: {choice}"),
     ("net.quality.good", "Good connection"),
-    ("net.quality.weak", "Weak connection"),
+    ("net.quality.fair", "Fair connection"),
+    ("net.quality.poor", "Poor connection"),
     (
         "net.quality.reconnecting",
         "Reconnecting… (attempt {attempt})",
@@ -982,7 +984,8 @@ const VI: &[(&str, &str)] = &[
     ),
     ("settings.hwStatus", "Mã hóa màn hình: {choice}"),
     ("net.quality.good", "Kết nối tốt"),
-    ("net.quality.weak", "Kết nối yếu"),
+    ("net.quality.fair", "Kết nối khá"),
+    ("net.quality.poor", "Kết nối kém"),
     (
         "net.quality.reconnecting",
         "Đang kết nối lại… (lần {attempt})",

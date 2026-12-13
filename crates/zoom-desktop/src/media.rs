@@ -59,7 +59,7 @@ use zoom_client_media::publish::Sender as AudioSender;
 use zoom_client_media::screen_source::CaptureTarget;
 use zoom_client_media::seat::{Seat, SeatError};
 use zoom_client_media::send::{PacketSink, SendPath, VideoPacket};
-use zoom_client_media::session::{Signaller, Subscriber};
+use zoom_client_media::session::{Signaller, Subscriber, TransportStats};
 use zoom_client_media::synthetic_send::{Paced, ToneCapture, WavReplay};
 use zoom_proto::api::{JoinRoom, VideoKind};
 use zoom_proto::ws::{ChatLine, RosterEntry};
@@ -849,6 +849,19 @@ fn stale_rejoin_enabled() -> bool {
     )
 }
 
+/// Whether the transport-stats feeder polls the session caches, from
+/// the ZR_NET_STATS environment variable (FnF-4). On by default;
+/// off/none/0 reproduces the pre-FnF-4 behaviour exactly (legacy
+/// jitter/gap/error signals only, no RTT/loss inputs). Read per feeder
+/// tick, at one site.
+fn net_stats_enabled_from(value: Option<&str>) -> bool {
+    !matches!(value.map(str::trim), Some("off" | "none" | "0"))
+}
+
+fn net_stats_enabled() -> bool {
+    net_stats_enabled_from(std::env::var("ZR_NET_STATS").ok().as_deref())
+}
+
 /// Whether keyframe requests are honoured, from `ZR_PLI`.
 ///
 /// On by default. `ZR_PLI=off` is the negative control for keyframe recovery:
@@ -1319,6 +1332,10 @@ struct SendSetup {
     /// screen send loop reads it per frame and recreates its encoder when the
     /// choice changes.
     hw_policy: HwPolicyAtomic,
+    /// The publisher leg transport-stats cache, created once by the media
+    /// loop and shared into the send thread so stats events can write it
+    /// while the loop polls it at 1 Hz (FnF-4).
+    transport_stats: Arc<Mutex<TransportStats>>,
 }
 
 /// How many played blocks may wait for the send thread. Eight is 160 ms at the
@@ -1847,6 +1864,7 @@ fn send_worker(
         aec_enabled,
         ns_enabled,
         hw_policy,
+        transport_stats,
     } = setup;
 
     let BuiltPublisher {
@@ -1872,6 +1890,7 @@ fn send_worker(
         &ns_enabled,
         &hw_policy,
         &events,
+        &transport_stats,
     ) {
         Ok(built) => built,
         Err(e) => {
@@ -2431,6 +2450,7 @@ fn build_publisher(
     ns_enabled: &Arc<AtomicBool>,
     hw_policy: &HwPolicyAtomic,
     events: &UnboundedSender<Event>,
+    transport_stats: &Arc<Mutex<TransportStats>>,
 ) -> Result<BuiltPublisher, String> {
     let (capture, mic_effective): (Box<dyn AudioCapture>, DeviceSelection) = match mode {
         Publish::Tone => (Box::new(Paced::new(ToneCapture::a440())), mic_sel.clone()),
@@ -2510,7 +2530,7 @@ fn build_publisher(
     // screen's is taken out of the offer here because the runtime below owns
     // the factory, not the mask.
     let screen_pli = screen.as_ref().map(|offer| Arc::clone(&offer.pli));
-    let sender = match (video, screen_pli) {
+    let mut sender = match (video, screen_pli) {
         (Some(pli), Some(screen)) => {
             AudioSender::connect_with_video_and_screen(&signaller, Some(Arc::clone(pli)), screen)
         }
@@ -2521,6 +2541,9 @@ fn build_publisher(
         (None, None) => AudioSender::connect(&signaller),
     }
     .map_err(|e| e.to_string())?;
+    // FnF-4: the send session writes its transport stats into the media
+    // loop shared cache from the first stats event on.
+    sender.set_transport_stats_handle(Arc::clone(transport_stats));
     // The presenter slot is claimed over the same typed client the offer went
     // through, with a copy of the credential (the signaller above takes the
     // original): a claim is a blocking request and this is the thread that may
@@ -2726,9 +2749,15 @@ pub enum Event {
     Removed,
     /// The session ended cleanly (a leave, or the SFU dropped us).
     Ended,
-    /// W2-L16: the estimator's network quality changed. Emitted on
-    /// transitions only, from the 500ms snapshot cadence.
-    NetQuality(NetQuality),
+    /// W2-L16/FnF-4: the estimator network quality and latest transport
+    /// metrics. Emitted every estimator tick (1 Hz) so the chip metrics
+    /// refresh while the quality word stays the same; logs fire only on a
+    /// quality-word change.
+    NetQuality {
+        quality: NetQuality,
+        rtt_ms: Option<f32>,
+        loss_pct: Option<f32>,
+    },
     /// W2-L16: a reconnect attempt is in flight (or a new one was
     /// scheduled). Emitted when the attempt number changes.
     Reconnecting { attempt: u32 },
@@ -3162,6 +3191,9 @@ fn purge_camera_slots(
     }
 }
 
+/// An installed receive pipeline plus its transport-stats cache handle.
+type InstalledReceive = Result<(Pipeline, Arc<Mutex<TransportStats>>), (String, Http)>;
+
 /// Build the receive half: connect the subscriber to `publishers` (in roster
 /// order), wrap it in the pipeline and lay its slots out — rank the slots, size
 /// the frame buffer to the slot layout, and tell the UI the layout.
@@ -3180,7 +3212,7 @@ fn install_receive(
     recorder: Option<zoom_client_media::record::Recorder>,
     events: &UnboundedSender<Event>,
     frames: &Frames,
-) -> Result<Pipeline, (String, Http)> {
+) -> InstalledReceive {
     let subscriber = match Subscriber::connect_with_screen(publishers, &signaller) {
         Ok(subscriber) => subscriber,
         Err(e) => return Err((e.to_string(), signaller)),
@@ -3188,6 +3220,9 @@ fn install_receive(
     // The offer carries a `[Camera, Screen]` pair per publisher, so the slots
     // are twice the publishers: cameras first, then one screen each. The frame
     // buffer must match, or a screen's picture would land in a camera tile.
+    // Captured before Pipeline::new moves the subscriber: the shared
+    // transport-stats handle the media loop polls at the feeder (FnF-4).
+    let transport_handle = subscriber.transport_stats_handle();
     let slot_count = subscriber.slots().len();
     let mut pipeline = match Pipeline::new(subscriber, mix_rate, mix_channels, budget_cores()) {
         Ok(pipeline) => pipeline,
@@ -3226,7 +3261,7 @@ fn install_receive(
     } else {
         return Err(("the frame buffer was poisoned".to_string(), signaller));
     }
-    Ok(pipeline)
+    Ok((pipeline, transport_handle))
 }
 
 /// One estimator sample from two snapshots (W2-L16): the decode gaps and
@@ -3234,7 +3269,13 @@ fn install_receive(
 /// p95 across slots now. Pure, so the delta arithmetic is unit-testable
 /// without a pipeline; the loop keeps the previous Stats and calls this
 /// every second snapshot.
-fn quality_sample(prev: &Stats, cur: &Stats, connected: bool) -> NetSample {
+fn quality_sample(
+    prev: &Stats,
+    cur: &Stats,
+    connected: bool,
+    rtt_ms: Option<f32>,
+    loss_pct: Option<f32>,
+) -> NetSample {
     let jitter_p95_ms = cur
         .slots
         .iter()
@@ -3247,7 +3288,35 @@ fn quality_sample(prev: &Stats, cur: &Stats, connected: bool) -> NetSample {
         errors_delta: (cur.report.video_errors() + cur.report.audio_errors())
             .saturating_sub(prev.report.video_errors() + prev.report.audio_errors()),
         jitter_p95_ms,
+        rtt_ms,
+        loss_pct,
     }
+}
+
+/// Combine the subscriber and publisher transport caches into the two
+/// numbers the classifier and chip consume (FnF-4): the worst (max) RTT
+/// and the worst windowed loss percent across whichever legs have data.
+/// Fractions are converted here (x100) and sanitised: non-finite or
+/// out-of-range fractions and negative/non-finite RTTs are unknown, never
+/// evidence. Pure, so the combination policy is unit-testable.
+fn combined_transport_metrics(
+    subscriber: Option<&TransportStats>,
+    publisher: Option<&TransportStats>,
+) -> (Option<f32>, Option<f32>) {
+    let mut rtt_ms: Option<f32> = None;
+    let mut loss_pct: Option<f32> = None;
+    for leg in [subscriber, publisher].into_iter().flatten() {
+        if let Some(v) = leg.rtt_ms.filter(|v| v.is_finite() && *v >= 0.0) {
+            rtt_ms = Some(rtt_ms.map_or(v, |cur| cur.max(v)));
+        }
+        for fraction in [leg.ingress_loss_fraction, leg.egress_loss_fraction] {
+            if let Some(v) = fraction.filter(|v| v.is_finite()) {
+                let pct = v.clamp(0.0, 1.0) * 100.0;
+                loss_pct = Some(loss_pct.map_or(pct, |cur| cur.max(pct)));
+            }
+        }
+    }
+    (rtt_ms, loss_pct)
 }
 
 /// A small code for a reconnect state, for transition detection in the loop
@@ -3277,7 +3346,7 @@ fn rebuild_subscriber(
     frames: &Frames,
     last_stage_slot: Option<usize>,
     hidden_cameras: &[bool],
-) -> Result<Pipeline, String> {
+) -> Result<(Pipeline, Arc<Mutex<TransportStats>>), String> {
     let (token_plain, publishers, room, base) = sub_rebuild;
     if publishers.is_empty() {
         return Err("no publishers to subscribe to".to_string());
@@ -3290,7 +3359,7 @@ fn rebuild_subscriber(
         server: route(base),
         kind: OfferKind::Sub,
     };
-    let mut pipeline = install_receive(
+    let (mut pipeline, transport_handle) = install_receive(
         signaller,
         publishers,
         names,
@@ -3310,7 +3379,7 @@ fn rebuild_subscriber(
     if let Some(slot) = last_stage_slot {
         pipeline.request_keyframe(slot);
     }
-    Ok(pipeline)
+    Ok((pipeline, transport_handle))
 }
 
 /// Why a Tier-2 seat reopen stopped, kept apart so the caller can tell a
@@ -3733,6 +3802,14 @@ fn run_inner(
     // offer come up on that thread, and `start` waits for both so a failure is
     // still this meeting's to report. `None` when the meeting has no publisher
     // at all: an instrument run with no `ZR_PUBLISH` and nothing to share.
+    // FnF-4 transport-stats caches: the publisher cache is created once
+    // here and shared into every SendSetup (the initial start and any
+    // Tier-2 restart reuse the same Arc); the subscriber handle is
+    // captured at each install_receive. Both are polled by the feeder at
+    // 1 Hz. Declared here, before the first publisher start and first
+    // install, though the estimator itself is created further below.
+    let pub_stats: Arc<Mutex<TransportStats>> = Arc::new(Mutex::new(TransportStats::default()));
+    let mut sub_stats: Option<Arc<Mutex<TransportStats>>> = None;
     let mut publisher = match publish {
         None => None,
         Some(mode) => Some(AudioSend::start(
@@ -3756,6 +3833,7 @@ fn run_inner(
                 aec_enabled: Arc::clone(&aec_enabled),
                 ns_enabled: Arc::clone(&ns_enabled),
                 hw_policy: Arc::clone(&hw_policy),
+                transport_stats: Arc::clone(&pub_stats),
             },
             video_rx_slot.clone(),
         )?),
@@ -3805,7 +3883,10 @@ fn run_inner(
             events,
             frames,
         ) {
-            Ok(receive) => Some(receive),
+            Ok((receive, handle)) => {
+                sub_stats = Some(handle);
+                Some(receive)
+            }
             Err((message, _)) => return Err(message),
         }
     };
@@ -4207,6 +4288,10 @@ fn run_inner(
         {
             tracing::warn!("the audio send thread ended; scheduling a rebuild");
             publisher = None;
+            // FnF-4: a dead publisher leg has no live figures to show.
+            if let Ok(mut cache) = pub_stats.lock() {
+                *cache = TransportStats::default();
+            }
             // W2-L16: a dead publisher is a rebuild-all trigger (the seat
             // trigger's semantics: reopen what is dead, rebuild the
             // subscriber, restart the publisher), scheduled through the SM
@@ -4568,7 +4653,7 @@ fn run_inner(
                             events,
                             frames,
                         ) {
-                            Ok(receive) => {
+                            Ok((receive, handle)) => {
                                 tracing::info!(
                                     publishers = pubs.len(),
                                     "a participant joined; the receive pipeline is up"
@@ -4582,6 +4667,12 @@ fn run_inner(
                                     base_retained.clone(),
                                 ));
                                 pipeline = Some(receive);
+                                // FnF-4: fresh subscriber leg; restart the
+                                // estimator baselines alongside the handle.
+                                sub_stats = Some(handle);
+                                prev_stats = None;
+                                estimator.reset();
+                                last_sent_quality = None;
                                 // The Stage ranking and the share state are both
                                 // re-derived on the next share poll against the
                                 // new publisher list: that poll runs earlier in
@@ -4665,18 +4756,37 @@ fn run_inner(
             let stats = pipeline.stats();
             // W2-L16 estimator feed: every second snapshot, the deltas
             // against the previous one (plain counters only) drive the
-            // quality word; a change is emitted once as NetQuality.
+            // quality word. FnF-4: real transport metrics (publisher-leg
+            // RTT, windowed loss fractions) ride along every sample so
+            // the chip can show live numbers; the transition log fires
+            // only when the quality word changes.
             snapshot_count += 1;
             if snapshot_count.is_multiple_of(2)
                 && let Some(prev) = &prev_stats
             {
-                let sample = quality_sample(prev, &stats, last_step_connected);
+                let (rtt_ms, loss_pct) = if net_stats_enabled() {
+                    let sub_snap = sub_stats.as_ref().and_then(|h| h.lock().ok().map(|g| *g));
+                    let pub_snap = pub_stats.lock().ok().map(|g| *g);
+                    combined_transport_metrics(sub_snap.as_ref(), pub_snap.as_ref())
+                } else {
+                    (None, None)
+                };
+                let sample = quality_sample(prev, &stats, last_step_connected, rtt_ms, loss_pct);
                 let reconnecting = !matches!(sm.state(), ReconnectState::Connected);
                 let quality = estimator.sample(sample, reconnecting);
+                let _ = events.unbounded_send(Event::NetQuality {
+                    quality,
+                    rtt_ms,
+                    loss_pct,
+                });
                 if last_sent_quality != Some(quality) {
                     last_sent_quality = Some(quality);
-                    tracing::info!(quality = ?quality, "network_quality_changed");
-                    let _ = events.unbounded_send(Event::NetQuality(quality));
+                    tracing::info!(
+                        quality = ?quality,
+                        rtt_ms = %rtt_ms.map_or_else(|| "none".to_string(), |v| v.to_string()),
+                        loss_pct = %loss_pct.map_or_else(|| "none".to_string(), |v| v.to_string()),
+                        "network_quality_changed"
+                    );
                 }
             }
             prev_stats = Some(stats.clone());
@@ -4910,7 +5020,14 @@ fn run_inner(
                         last_stage_slot,
                         &hidden_cameras,
                     ) {
-                        Ok(rebuilt) => pipeline = Some(rebuilt),
+                        Ok((rebuilt, handle)) => {
+                            pipeline = Some(rebuilt);
+                            // FnF-4 (additive): fresh subscriber leg.
+                            sub_stats = Some(handle);
+                            prev_stats = None;
+                            estimator.reset();
+                            last_sent_quality = None;
+                        }
                         Err(e) => tier2_error = Some(e),
                     }
                 }
@@ -4949,6 +5066,7 @@ fn run_inner(
                         aec_enabled: Arc::clone(&aec_enabled),
                         ns_enabled: Arc::clone(&ns_enabled),
                         hw_policy: Arc::clone(&hw_policy),
+                        transport_stats: Arc::clone(&pub_stats),
                     };
                     match AudioSend::start(mode, setup, video_rx_slot.clone()) {
                         Ok(p) => {
@@ -5033,8 +5151,13 @@ fn run_inner(
                         _ => Err("no retained subscriber inputs".to_string()),
                     };
                     match result {
-                        Ok(rebuilt) => {
+                        Ok((rebuilt, handle)) => {
                             pipeline = Some(rebuilt);
+                            // FnF-4 (additive): fresh subscriber leg;
+                            // prev_stats is already reset just below.
+                            sub_stats = Some(handle);
+                            estimator.reset();
+                            last_sent_quality = None;
                             if last_state_code == 0 && reconnect_state_code(sm.state()) != 0 {
                                 tracing::info!("reconnect_succeeded");
                                 let _ = events.unbounded_send(Event::Reconnected);
@@ -8133,8 +8256,10 @@ mod tests {
 
         let prev = stats_with(5, 1, 2, 10.0);
         let cur = stats_with(7, 4, 2, 42.5);
-        let sample = quality_sample(&prev, &cur, true);
+        let sample = quality_sample(&prev, &cur, true, Some(33.0), Some(1.5));
         assert!(sample.connected, "the connected flag did not carry over");
+        assert_eq!(sample.rtt_ms, Some(33.0), "the RTT sample did not carry");
+        assert_eq!(sample.loss_pct, Some(1.5), "the loss sample did not carry");
         assert_eq!(sample.gaps_delta, 2, "gaps did not delta");
         assert_eq!(
             sample.errors_delta, 3,
@@ -8147,12 +8272,69 @@ mod tests {
 
         // Identical snapshots delta to zero, and a counter reset (a rebuilt
         // pipeline restarting its report) saturates instead of wrapping.
-        let steady = quality_sample(&cur, &cur, false);
+        let steady = quality_sample(&cur, &cur, false, None, None);
+        assert_eq!(steady.rtt_ms, None);
+        assert_eq!(steady.loss_pct, None);
         assert_eq!(steady.gaps_delta, 0);
         assert_eq!(steady.errors_delta, 0);
         assert!(!steady.connected);
-        let reset = quality_sample(&cur, &prev, true);
+        let reset = quality_sample(&cur, &prev, true, None, None);
         assert_eq!(reset.gaps_delta, 0, "a counter reset wrapped");
         assert_eq!(reset.errors_delta, 0, "a counter reset wrapped");
+    }
+
+    #[test]
+    fn combined_transport_metrics_takes_the_worst_leg_and_sanitises() {
+        let none = TransportStats::default();
+        assert_eq!(
+            combined_transport_metrics(Some(&none), Some(&none)),
+            (None, None)
+        );
+        let sub = TransportStats {
+            ingress_loss_fraction: Some(0.025),
+            ..Default::default()
+        };
+        let pub_ = TransportStats {
+            rtt_ms: Some(80.0),
+            egress_loss_fraction: Some(0.01),
+            ..Default::default()
+        };
+        let (rtt, loss) = combined_transport_metrics(Some(&sub), Some(&pub_));
+        assert_eq!(rtt, Some(80.0));
+        assert_eq!(loss, Some(2.5), "the worse (subscriber) loss fraction wins");
+        // Worst leg wins both axes independently.
+        let sub2 = TransportStats {
+            rtt_ms: Some(240.0),
+            ingress_loss_fraction: Some(0.09),
+            ..Default::default()
+        };
+        let (rtt, loss) = combined_transport_metrics(Some(&sub2), Some(&pub_));
+        assert_eq!(rtt, Some(240.0));
+        assert_eq!(loss, Some(9.0));
+        // Non-finite values and negative RTT are unknown, never evidence;
+        // a finite negative fraction clamps to zero percent.
+        let bad = TransportStats {
+            rtt_ms: Some(f32::NAN),
+            ingress_loss_fraction: Some(f32::INFINITY),
+            ..Default::default()
+        };
+        assert_eq!(combined_transport_metrics(Some(&bad), None), (None, None));
+        let neg = TransportStats {
+            rtt_ms: Some(-5.0),
+            egress_loss_fraction: Some(-0.5),
+            ..Default::default()
+        };
+        let (rtt, loss) = combined_transport_metrics(None, Some(&neg));
+        assert_eq!(rtt, None);
+        assert_eq!(loss, Some(0.0));
+    }
+
+    #[test]
+    fn net_stats_gate_parses_the_off_values() {
+        assert!(net_stats_enabled_from(None));
+        assert!(net_stats_enabled_from(Some("on")));
+        assert!(!net_stats_enabled_from(Some("off")));
+        assert!(!net_stats_enabled_from(Some("none")));
+        assert!(!net_stats_enabled_from(Some("0")));
     }
 }

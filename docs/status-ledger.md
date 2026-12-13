@@ -2083,3 +2083,95 @@ loop). Dual QA (zr-qa-code + zr-qa-audit) runs post-freeze before
 commit per qa-loop.md and both must PASS with 0 defects; verdicts
 are in the turn report, not claimed here.
 
+Operator update: checklist row 42 is now PASS (Operator Verified on
+c61c51b; Relay #1/#2).
+## W2-FnF-4 - Real WebRTC RTT + windowed loss into the net-quality chip (2026-12-13)
+
+**Gap.** The W2-L16 chip showed only the estimator word (Good/Weak/
+Reconnecting/Disconnected) from decode gaps, decode errors and audio
+jitter p95. No RTT or loss existed in the desktop: the subscriber had
+no stats accessor and str0m 0.15 exposes stats only as push events,
+so without capturing them inside the pump loops there was nothing to
+poll. Audit: .opencode/zr-cua-loop/wave2-fnf4/diag-wave2-fnf4.md.
+Receipt: perf/raw/wave2-fnf4-net-quality-2026-12-13.txt.
+
+**Fix.** Conditional unlock used in 2 client-media files only
+(additive stats only; primary verified): session.rs gains
+TransportStats (session.rs:210), the per-mid IngressMediaMap cache
+(session.rs:239), builder set_stats_interval(1s) (session.rs:318),
+PeerStats and MediaIngressStats arms in on_rtc (session.rs:585/600),
+and transport_stats_handle() (session.rs:429); publish.rs mirrors it
+with EgressMediaMap (publish.rs:115), transport_stats_handle()
+(publish.rs:305) and set_transport_stats_handle() (publish.rs:313).
+pipeline.rs is untouched: install_receive captures the handle before
+Pipeline::new moves the Subscriber (InstalledReceive alias
+media.rs:3203). Sources: RTT is publisher-leg only (PeerStats TWCC
+preferred, MediaEgressStats RR fallback; subscriber RTT is
+structurally None in str0m 0.15 — TWCC-tx empty on a recvonly leg,
+DLRR never answered, no ICE/STUN RTT exists); loss is
+already-windowed fractions max-combined (subscriber ingress TWCC
+with per-mid media-max fallback, publisher egress TWCC/RR), never
+packets_lost deltas (24-bit signed/clamp trap); jitter p95 stays the
+legacy axis. The feeder polls both caches at the existing 1 Hz
+snapshot tick (lock-copied briefly, never on the audio thread;
+combined_transport_metrics media.rs:3302), gated at one site by
+net_stats_enabled_from (media.rs:857; ZR_NET_STATS=off/none/0
+reproduces exact legacy behaviour), and emits Event::NetQuality
+{quality, rtt_ms, loss_pct} every sample (media.rs:2756; INFO
+network_quality_changed on transitions only). App stores net_rtt_ms
+(app.rs:191) and net_loss_pct (app.rs:194), cleared on Reconnected
+(app.rs:2082-2083) and leave. Estimator::reset() and prev_stats=None
+run at the install/Tier-1/Tier-2 rebuild sites. Weak splits into
+Fair/Poor (net_quality.rs:35; NetFair i18n.rs:340, NetPoor
+i18n.rs:341, NetWeak removed); the chip appends metrics_suffix
+(meeting.rs:389) to Good/Fair/Poor only — Reconnecting and
+Disconnected stay plain.
+
+**Thresholds.** Raw tier = worst axis: RTT <150 Good, [150,300)
+Fair, >=300 Poor; loss <2% Good, [2,5)% Fair, >=5% Poor; legacy
+gaps>=2 / errors>0 / jitter>=80 Poor, 1 gap or jitter [40,80) Fair,
+else Good. None metrics are neutral (exact legacy behaviour).
+Hysteresis: candidate + 3-streak — a single spike never flips, a
+candidate switch restarts the streak, direct Good-to-Poor is
+allowed; 3 consecutive mid samples now flip Good-to-Fair
+(intentional change). Reconnecting>Disconnected overrides
+unchanged, never stored. Formatter: loss <0.5% omitted, RTT in
+(0,0.5) ms reads <1 ms, None renders a plain word (never a fake 0).
+
+**Tests.** net_quality units 17 final vs 8 at HEAD (+9: boundary
+table, independent axes, non-finite-is-unknown, spike/alternation,
+sustained Fair/Poor, direct Good-to-Poor, candidate-switch, reset,
+formatter table; 8 legacy ported Weak-to-Poor); media +2 (combined
+test media.rs:8287, gate test media.rs:8333; quality_sample test
+media.rs:8204 extended); e2e +1 (network_quality_loopback_reports_
+real_rtt e2e.rs:1480: real zoomd, Tone + Synthetic host + raw guest
+seat for the deferred pipeline; first Some RTT <150 ms + Good
+within PATIENCE, loss <2 if Some — empirically proves the SFU
+TWCC/RR path); app chain extended in place (Poor + 420 ms + 7.5%
+fields at app.rs:5726-5734, Reconnected clears at app.rs:5779-5788;
+count 95 vs 95). Total +12 new test fns. Evidence
+(primary-measured): MSVC targeted units+e2e 28 PASS incl. loopback
+and e2e tier2 suite 7/7; regressions 23/23; WSL targeted 20/20;
+counts MSVC --list 441 default / 442 full-feature, WSL default 438
+(+12 vs FnF-3b 429/430/426); fmt/clippy rc=0; unsafe 462/25
+identical. Negative proof (production gate, no code edit):
+ZR_NET_STATS=off -> loopback panicked at e2e.rs:1531 "no real RTT
+sample within PATIENCE" NEG_RC=101 (20.58 s); restored PASS rc=0 in
+2.30 s. Locks: source diff session.rs, publish.rs, net_quality.rs,
+media.rs, app.rs, screens/meeting.rs, i18n.rs, e2e.rs; ALL other
+locked paths DIFF_LINES=0 vs c61c51b (primary verified; pipeline.rs,
+send.rs, codecs, video.rs, camera.rs, reconnect.rs untouched;
+media.rs Tier-2 additive handle/reset lines only).
+
+**UNVERIFIED.** Live Windows 11 visual badge + real
+degraded-network Relay — checklist row 43 (added by this pass);
+thread-level degraded injection NOT done (estimator + feeder-fn +
+app-chain piecewise proof; no production injection seam);
+subscriber-leg RTT structurally None (documented caveat); loopback
+loss Some-ness tolerated-None in the e2e assert (RTT is the
+load-bearing assert). FnF-5..FnF-7 untouched; DLRR/subscriber-RTT
+impossible in str0m 0.15 (dead source, documented); delta loss
+counters deliberately not used. Dual QA (zr-qa-code + zr-qa-audit)
+runs post-freeze before commit per qa-loop.md and both must PASS
+with 0 defects; verdicts are in the turn report, not claimed here.
+

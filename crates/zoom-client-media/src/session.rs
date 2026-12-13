@@ -27,6 +27,7 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::net::{SocketAddr, UdpSocket};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use str0m::change::{SdpAnswer, SdpPendingOffer};
@@ -199,6 +200,42 @@ pub struct Pump {
     pub alive: bool,
 }
 
+/// Cached transport statistics for one session leg, refreshed from str0m's
+/// stats events (about once a second) and shared through an `Arc` so the
+/// desktop feeder can poll it from the media loop while the pump thread owns
+/// the session. Legs stay separate here; the desktop combines them. Fields a
+/// leg structurally cannot produce stay `None` (a recvonly subscriber has no
+/// TWCC send register, so its `rtt_ms` is honestly absent).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct TransportStats {
+    pub rtt_ms: Option<f32>,
+    pub ingress_loss_fraction: Option<f32>,
+    pub egress_loss_fraction: Option<f32>,
+    pub packets_received: u64,
+    pub packets_sent: u64,
+    pub updated_at: Option<Instant>,
+}
+
+/// Sanitise a str0m RTT duration to milliseconds: only finite, non-negative
+/// values survive.
+pub(crate) fn sanitize_rtt_ms(rtt: Duration) -> Option<f32> {
+    let ms = rtt.as_secs_f32() * 1000.0;
+    if ms.is_finite() && ms >= 0.0 {
+        Some(ms)
+    } else {
+        None
+    }
+}
+
+/// Sanitise a loss fraction to the `0.0..=1.0` range: non-finite values
+/// become unknown rather than clamped into a false reading.
+pub(crate) fn sanitize_fraction(value: Option<f32>) -> Option<f32> {
+    value.filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 1.0))
+}
+
+/// Latest per-(mid, rid) ingress figures: (sanitised loss, cumulative packets).
+type IngressMediaMap = HashMap<(Mid, Option<String>), (Option<f32>, u64)>;
+
 /// A subscriber session. One per participant: it holds one UDP socket, one str0m
 /// instance and one slot per publisher it asked for.
 pub struct Subscriber {
@@ -215,6 +252,16 @@ pub struct Subscriber {
     connected: bool,
     /// When ICE last said `Disconnected`, if it has not recovered since.
     disconnected_at: Option<Instant>,
+    /// The shared transport-stats cache (see [`TransportStats`]). Written
+    /// only on stats events (~1/s), read by holding the handle.
+    transport: Arc<Mutex<TransportStats>>,
+    /// Latest peer-level ingress loss fraction, kept so the cached value can
+    /// fall back to the per-mid maximum when the peer figure is absent.
+    peer_ingress_loss: Option<f32>,
+    /// Latest per-(mid, rid) ingress figures: sanitised loss fraction and
+    /// cumulative packets. Aggregation state for the shared cache, not part
+    /// of it: the cache holds the recomputed maximum loss and packet sum.
+    ingress_media: IngressMediaMap,
 }
 
 impl Subscriber {
@@ -267,7 +314,9 @@ impl Subscriber {
         // packet on the wire.
         let advertise = SocketAddr::new(local_ip_for(signaller.server())?, bound.port());
 
-        let mut rtc = Rtc::builder().build();
+        let mut rtc = Rtc::builder()
+            .set_stats_interval(Some(Duration::from_secs(1)))
+            .build();
         let candidate = Candidate::host(advertise, "udp")
             .map_err(|e| SessionError::Candidate(format!("{e:?}")))?;
         rtc.add_local_candidate(candidate);
@@ -354,6 +403,9 @@ impl Subscriber {
             keyframe_due: vec![Instant::now(); if want_screen { 2 * n } else { n }],
             connected: false,
             disconnected_at: None,
+            transport: Arc::new(Mutex::new(TransportStats::default())),
+            peer_ingress_loss: None,
+            ingress_media: HashMap::new(),
         })
     }
 
@@ -369,6 +421,13 @@ impl Subscriber {
 
     pub fn is_connected(&self) -> bool {
         self.connected
+    }
+
+    /// A handle to the shared transport-stats cache. Clone it before the
+    /// subscriber moves into its pipeline; the cache keeps refreshing on
+    /// stats events for as long as the session pumps.
+    pub fn transport_stats_handle(&self) -> Arc<Mutex<TransportStats>> {
+        Arc::clone(&self.transport)
     }
 
     /// Receive, advance the clock, and collect what str0m produced.
@@ -517,6 +576,51 @@ impl Subscriber {
                 self.connected = true;
                 self.disconnected_at = None;
                 out.push(Event::Connected);
+                true
+            }
+            // Stats events (~1/s): fold the figures into the shared cache
+            // and hand nothing to the caller. The peer ingress fraction is
+            // preferred; the per-mid maximum is the fallback. A poisoned
+            // cache lock skips the write rather than ending the session.
+            RtcEvent::PeerStats(stats) => {
+                self.peer_ingress_loss = sanitize_fraction(stats.ingress_loss_fraction);
+                let media_max = self
+                    .ingress_media
+                    .values()
+                    .filter_map(|(loss, _)| *loss)
+                    .reduce(f32::max);
+                if let Ok(mut cache) = self.transport.lock() {
+                    cache.rtt_ms = stats.rtt.and_then(sanitize_rtt_ms);
+                    cache.ingress_loss_fraction = self.peer_ingress_loss.or(media_max);
+                    cache.egress_loss_fraction = sanitize_fraction(stats.egress_loss_fraction);
+                    cache.updated_at = Some(Instant::now());
+                }
+                true
+            }
+            RtcEvent::MediaIngressStats(stats) => {
+                let rid_key = stats.rid.as_ref().map(|rid| {
+                    let text: &str = rid;
+                    text.to_string()
+                });
+                self.ingress_media.insert(
+                    (stats.mid, rid_key),
+                    (sanitize_fraction(stats.loss), stats.packets),
+                );
+                let media_max = self
+                    .ingress_media
+                    .values()
+                    .filter_map(|(loss, _)| *loss)
+                    .reduce(f32::max);
+                let packets_received: u64 = self
+                    .ingress_media
+                    .values()
+                    .map(|(_, packets)| *packets)
+                    .sum();
+                if let Ok(mut cache) = self.transport.lock() {
+                    cache.ingress_loss_fraction = self.peer_ingress_loss.or(media_max);
+                    cache.packets_received = packets_received;
+                    cache.updated_at = Some(Instant::now());
+                }
                 true
             }
             _ => true,
