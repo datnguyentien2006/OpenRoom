@@ -2179,6 +2179,9 @@ Operator update: checklist row 43 is now PASS (Operator Verified on
 222f518; per brief: rtt_ms=28.45, localized badge, Reconnecting
 precedence across Tier-2 Relay, ZR_NET_STATS=off plain-badge control).
 
+FnF-4b (1 Hz raw RTT badge EWMA smoothing) deferred to FnF-7;
+net_quality.rs untouched this turn (see the W2-FnF-6 entry).
+
 ## W2-FnF-5 - F key fullscreen toggle during WGC share (2026-12-13)
 
 **Gap.** RECORDED-DEFECT honesty: NO FnF-5 requirement existed in docs
@@ -2259,5 +2262,125 @@ button label (deferred); meeting.rs/screen.rs/screen_wgc.rs untouched
 (no bug proven there). Dual QA (zr-qa-code + zr-qa-audit) runs
 post-freeze before commit per qa-loop.md; verdicts are in the turn
 report, not claimed here.
+
+Operator update: checklist row 44 is now PASS (Operator Verified on
+cd65a0f; brief-supplied operator details K1-K4: F/Esc + repeat guard +
+overlay suppression + WGC mf-hw 30fps dropped=0 + clean Alt+Tab probe).
+
+## W2-FnF-6 - NVIDIA MF encoder 0xC00D36B2 isolation, MF decode picturing, decode telemetry (2026-12-13)
+
+**Gap.** The NVIDIA H.264 encoder MFT was rejected at ActivateObject
+with 0xC00D36B2 on every attempt (clean fallthrough to Intel QSV, but
+the cause was unisolated and the unlock HRESULTs were discarded);
+MF decode (opt-in ZR_HW_DECODE=1) never pictured - the sync
+ProcessOutput blocked forever with no frame and no logged error; and
+the receive side had zero decode telemetry (no backend, no decode ms,
+no backlog at INFO). Audit:
+.opencode/zr-cua-loop/wave2-fnf6/diag-wave2-fnf6.md. Receipt:
+docs/perf/raw/wave2-fnf6-mf-decode-nvidia-mft-2026-12-13.txt.
+
+**Forensics.** Emission is step("ActivateObject") at
+crates/zoom-client-media/src/codec_mf.rs:720, printed by the candidate
+loop at `crates/zoom-client-media/src/codec_mf.rs:1464`. HARDWARE
+enumeration is proven present at
+crates/zoom-client-media/src/codec_mf.rs:278 and the COM apartment was
+already handled, so flags/COM are disproven. Both unlocks are now
+step()-wrapped (activate at crates/zoom-client-media/src/codec_mf.rs:712,
+transform at crates/zoom-client-media/src/codec_mf.rs:731) and on this
+host they SUCCEED (no failure logs) - yet activation still returns
+0xC00D36B2, including with a pre-created NVIDIA-adapter DXGI device
+manager tried during diagnosis (per-vendor cache, VendorId 0x10DE,
+created before the configure attempt for NVIDIA-named candidates; not
+retained in the final tree). Verdict: driver-level activation
+rejection in this hybrid process context (adapter probing inside
+NVIDIA MFT activation), NOT unlock/flags/COM.
+
+**Fix.** Encoder: step-named rejection with HRESULT, candidate cache
+at crates/zoom-client-media/src/codec_mf.rs:568 preventing retry
+storms, clean fallthrough to Intel QSV, selected friendly name stored
+(crates/zoom-client-media/src/codec_mf.rs:1494) and exposed at
+crates/zoom-client-media/src/codec_mf.rs:1503 (decoder twin at
+crates/zoom-client-media/src/codec_mf.rs:2153), printed with mft= at
+`crates/zoom-desktop/src/screen.rs:412`. Decoder (still opt-in
+ZR_HW_DECODE=1 at crates/zoom-client-media/src/hw_codec.rs:134):
+unlock + event-generator cast detection
+(crates/zoom-client-media/src/codec_mf.rs:1758,
+crates/zoom-client-media/src/codec_mf.rs:747), feeds-first sync pump
+with first-drain deferral (crates/zoom-client-media/src/codec_mf.rs:2349),
+unconditional BEGIN_STREAMING+START_OF_STREAM
+(crates/zoom-client-media/src/codec_mf.rs:801), preference-size output
+type kept (sizeless refused, crates/zoom-client-media/src/codec_mf.rs:1802)
+with post-SPS stream-change adopt
+(crates/zoom-client-media/src/codec_mf.rs:2285), display-aperture crop
+(crates/zoom-client-media/src/codec_mf.rs:1859, blob + packed-u64
+fallback, sane-checks else coded dims), AVLowLatencyMode=true before
+the output type (crates/zoom-client-media/src/codec_mf.rs:1810) with
+the VT_UI4 retry (crates/zoom-client-media/src/codec_mf.rs:880), and
+no SET_D3D_MANAGER attach for the decoder
+(crates/zoom-client-media/src/codec_mf.rs:1764). Telemetry: SlotView
+decode_ms_avg/max, errors, backlog/backlog_max, backend, mft_name
+(crates/zoom-client-media/src/pipeline.rs:466 through
+crates/zoom-client-media/src/pipeline.rs:472), Counter accumulation at
+the existing measure site (crates/zoom-client-media/src/pipeline.rs:1151),
+desktop emission on change at crates/zoom-desktop/src/media.rs:4885
+and ~10s at `crates/zoom-desktop/src/media.rs:4915` (exact strings:
+`video decode backend selected stream={} slot={} backend={} mft={}`
+and `decode receive stream={} slot={} backend={} frames={} dropped={} decode_ms_avg={:.2} decode_ms_max={:.2} errors={} res_changes={} backlog={} w={} h={}`). Pacing NOT changed
+(10ms budget at crates/zoom-client-media/src/pipeline.rs:121 + FIFO
+backlog 60 unchanged by design). probe.rs deviation disclosed: only
+the mechanical SlotView literal fields
+(crates/zoom-desktop/src/probe.rs:1234).
+
+**Tests.** 6 new: mf_decode_exact_dims_at_360_720_1080 at
+crates/zoom-client-media/src/codec_mf.rs:2892,
+mf_decode_dynamic_resolution_same_instance at
+crates/zoom-client-media/src/codec_mf.rs:2926,
+mf_decode_recovers_after_corrupt_nal at
+crates/zoom-client-media/src/codec_mf.rs:2975,
+mf_encoder_candidate_selection_on_this_host at
+crates/zoom-client-media/src/codec_mf.rs:3009 (asserts a Some
+non-empty selected name, Intel on this host per the printed name;
+no vendor asserted in code), hw_decode_off_selects_openh264_regardless_of_video_policy
+at crates/zoom-client-media/src/hw_codec.rs:1498,
+selected_mft_name_is_none_for_non_mf_inners at
+`crates/zoom-client-media/src/hw_codec.rs:1509`. Evidence
+(primary-measured): MSVC mf_ filter 7/7; desktop
+screen/quality_sample spot 27/27; WSL hw_codec+pipeline subset
+16/16; counts MSVC --list media ff 420 (414+6), desktop 447/448
+unchanged, WSL media default 407 (405+2), desktop WSL 444
+unchanged; WSL desktop quality_sample 1/1; fmt/clippy rc=0. Negative proof (verbatim): aperture
+early-return None toggle -> mf_decode_exact_dims_at_360_720_1080
+panicked at crates/zoom-client-media/src/codec_mf.rs:3024:13
+"assertion left == right failed: decoded dims must be exact at
+640x360 left: (640, 368) right: (640, 360)" NEG_RC=101; restored PASS
+rc=0 (final-tree assert at crates/zoom-client-media/src/codec_mf.rs:2909,
+message at crates/zoom-client-media/src/codec_mf.rs:2912). Unsafe
+recount measured vs cd65a0f: codec_mf.rs 95 -> 100 words (+5), all
+other changed files flat, repo 462/25 -> 467/25; new sites are the
+unlock step-wraps, the VT_UI4 tune retry and the aperture read block
+(each with SAFETY comment) plus the stream-change adopt re-probe.
+Benchmarks are debug-profile test figures only (mf_hw encode_ms_avg
+~11.7-13.1ms over 90 calls vs openh264 ~104-111ms over 60; no decode_ms
+numbers claimed from tests). Locks: codec_mf.rs, hw_codec.rs,
+pipeline.rs (telemetry fields only in effect), desktop media.rs
+(additive emission), screen.rs (log line), probe.rs (literal fix);
+session/publish untouched; all other locked paths DIFF_LINES=0 vs
+cd65a0f (primary verified).
+
+**UNVERIFIED.** Live Chrome share visual smoothness + decode receive
+INFO lines on the operator host (checklist row 45, added by this
+pass); MF decode DEFAULT remains opt-in ZR_HW_DECODE=1 (picturing
+proven in tests, production-default change deliberately deferred);
+pacing/budget unchanged pending telemetry data; NVIDIA activation on
+other driver versions; reorder-lag tail frames at stream end.
+Not-done: FnF-7 scope only - FnF-4b EWMA smoothing of the 1 Hz raw
+RTT badge is deferred to FnF-7 (pointer also in the FnF-4 section;
+net_quality.rs untouched); NVIDIA activation still rejected by the
+driver on this host (documented hardware proof, per-vendor manager
+experiment not retained); SPS-prepend NOT needed (encoder AUs carry
+SPS/PPS); triple-copy NV12 conversion left as follow-up; report.rs
+untouched by design. Dual QA (zr-qa-code + zr-qa-audit) runs
+post-freeze before commit per qa-loop.md; verdicts are in the turn
+report, none claimed here.
 
 

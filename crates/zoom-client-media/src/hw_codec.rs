@@ -400,9 +400,10 @@ fn try_mf_encoder(
     height: u32,
     fps: u32,
     bitrate_bps: u32,
-) -> Result<Box<dyn VideoEncoder>, EncodeError> {
+) -> Result<(Box<dyn VideoEncoder>, Option<String>), EncodeError> {
     let encoder = crate::codec_mf::MfH264Encoder::new(width, height, fps, bitrate_bps)?;
-    Ok(Box::new(encoder))
+    let mft_name = encoder.selected_mft_name().map(str::to_string);
+    Ok((Box::new(encoder), mft_name))
 }
 
 /// See the Windows variant: without `codec_mf` compiled in there is no
@@ -421,7 +422,7 @@ fn try_mf_encoder(
     _height: u32,
     _fps: u32,
     _bitrate_bps: u32,
-) -> Result<Box<dyn VideoEncoder>, EncodeError> {
+) -> Result<(Box<dyn VideoEncoder>, Option<String>), EncodeError> {
     Err(EncodeError::Unavailable(
         "the Media Foundation encoder is not compiled into this build".to_string(),
     ))
@@ -449,6 +450,7 @@ pub struct AutoH264Encoder {
     bitrate_bps: u32,
     warned: bool,
     join: AnnexBJoin,
+    mft_name: Option<String>,
 }
 
 impl AutoH264Encoder {
@@ -527,16 +529,20 @@ impl AutoH264Encoder {
         match selected {
             CodecBackend::MfHardware => {
                 match try_mf_encoder(content, width, height, fps, bitrate_bps) {
-                    Ok(inner) => Ok(Self::from_box(
-                        inner,
-                        CodecBackend::MfHardware,
-                        policy,
-                        width,
-                        height,
-                        fps,
-                        bitrate_bps,
-                        content,
-                    )),
+                    Ok((inner, mft_name)) => {
+                        let mut encoder = Self::from_box(
+                            inner,
+                            CodecBackend::MfHardware,
+                            policy,
+                            width,
+                            height,
+                            fps,
+                            bitrate_bps,
+                            content,
+                        );
+                        encoder.mft_name = mft_name;
+                        Ok(encoder)
+                    }
                     Err(e) if policy == HwPolicy::Auto => {
                         eprintln!("hw_codec: hardware encoder unavailable ({e}); using OpenH264");
                         Self::openh264(policy, content, width, height, fps, bitrate_bps)
@@ -599,6 +605,7 @@ impl AutoH264Encoder {
             bitrate_bps,
             warned: false,
             join: AnnexBJoin::new(),
+            mft_name: None,
         }
     }
 
@@ -606,6 +613,18 @@ impl AutoH264Encoder {
     /// fallback already swapped it to OpenH264).
     pub fn resolved_backend(&self) -> CodecBackend {
         self.backend
+    }
+
+    /// The friendly name of the Media Foundation encoder MFT behind this
+    /// encoder, when the MF backend is in force and the winning candidate
+    /// carried a name. `None` for OpenH264 (and after a runtime fallback
+    /// swapped the inner encoder to software).
+    pub fn selected_mft_name(&self) -> Option<&str> {
+        if self.backend == CodecBackend::MfHardware {
+            self.mft_name.as_deref()
+        } else {
+            None
+        }
     }
 }
 
@@ -652,6 +671,7 @@ impl VideoEncoder for AutoH264Encoder {
                 ) {
                     Ok(inner) => {
                         self.inner = inner;
+                        self.mft_name = None;
                         self.backend = CodecBackend::OpenH264;
                         // The old encoder's reference chain is gone with it:
                         // this picture must be an IDR the receiver can start
@@ -783,24 +803,24 @@ struct MfDecodeRequest {
     test
 ))]
 fn spawn_mf_decode_worker_with<D>(
-    make: impl FnOnce() -> Result<D, DecodeError> + Send + 'static,
-) -> Result<Sender<MfDecodeRequest>, DecodeError>
+    make: impl FnOnce() -> Result<(D, Option<String>), DecodeError> + Send + 'static,
+) -> Result<(Sender<MfDecodeRequest>, Option<String>), DecodeError>
 where
     D: VideoDecoder + 'static,
 {
     let (request_tx, request_rx) = mpsc::channel::<MfDecodeRequest>();
-    let (init_tx, init_rx) = mpsc::channel::<Result<(), DecodeError>>();
+    let (init_tx, init_rx) = mpsc::channel::<Result<Option<String>, DecodeError>>();
     std::thread::Builder::new()
         .name("hw-mf-decode".to_string())
         .spawn(move || {
-            let mut decoder = match make() {
-                Ok(decoder) => decoder,
+            let (mut decoder, mft_name) = match make() {
+                Ok(pair) => pair,
                 Err(e) => {
                     let _ = init_tx.send(Err(e));
                     return;
                 }
             };
-            if init_tx.send(Ok(())).is_err() {
+            if init_tx.send(Ok(mft_name)).is_err() {
                 return;
             }
             while let Ok(request) = request_rx.recv() {
@@ -810,7 +830,7 @@ where
         })
         .map_err(|e| DecodeError::Unavailable(format!("mf-hw decode worker spawn failed: {e}")))?;
     match init_rx.recv() {
-        Ok(result) => result.map(|()| request_tx),
+        Ok(result) => result.map(|mft_name| (request_tx, mft_name)),
         Err(_) => Err(DecodeError::Unavailable(
             "mf-hw decode worker exited during construction".to_string(),
         )),
@@ -827,11 +847,14 @@ where
         feature = "audio-device"
     )
 ))]
-fn spawn_mf_decode_worker() -> Result<Sender<MfDecodeRequest>, DecodeError> {
+fn spawn_mf_decode_worker() -> Result<(Sender<MfDecodeRequest>, Option<String>), DecodeError> {
     spawn_mf_decode_worker_with(|| {
-        Ok::<MfDecoderShim, DecodeError>(MfDecoderShim {
-            inner: crate::codec_mf::MfH264Decoder::new()?,
-        })
+        let decoder = crate::codec_mf::MfH264Decoder::new()?;
+        let mft_name = decoder.selected_mft_name().map(str::to_string);
+        Ok::<(MfDecoderShim, Option<String>), DecodeError>((
+            MfDecoderShim { inner: decoder },
+            mft_name,
+        ))
     })
 }
 
@@ -845,7 +868,7 @@ fn spawn_mf_decode_worker() -> Result<Sender<MfDecodeRequest>, DecodeError> {
         feature = "audio-device"
     )
 )))]
-fn spawn_mf_decode_worker() -> Result<Sender<MfDecodeRequest>, DecodeError> {
+fn spawn_mf_decode_worker() -> Result<(Sender<MfDecodeRequest>, Option<String>), DecodeError> {
     Err(DecodeError::Unavailable(
         "the Media Foundation decoder is not compiled into this build".to_string(),
     ))
@@ -863,6 +886,7 @@ pub struct AutoH264Decoder {
     warned: bool,
     mf_tx: Option<Sender<MfDecodeRequest>>,
     mf_dead: bool,
+    mft_name: Option<String>,
 }
 
 impl AutoH264Decoder {
@@ -884,12 +908,15 @@ impl AutoH264Decoder {
         let policy = hw_policy_from_env();
         if hw_decode {
             match spawn_mf_decode_worker() {
-                Ok(mf_tx) => {
+                Ok((mf_tx, mft_name)) => {
                     // The MF decoder lives in its worker thread; `inner` is
                     // the prebuilt OpenH264 fallback the slot swaps to if the
                     // worker errors, times out, or disconnects.
                     let inner = OpenH264Decoder::new()?;
-                    eprintln!("hw_codec: mf-hw decoder selected (ZR_HW_DECODE opt-in)");
+                    eprintln!(
+                        "hw_codec: mf-hw decoder selected (ZR_HW_DECODE opt-in) mft={}",
+                        mft_name.as_deref().unwrap_or("-")
+                    );
                     return Ok(Self {
                         inner: Box::new(inner),
                         backend: CodecBackend::MfHardware,
@@ -897,6 +924,7 @@ impl AutoH264Decoder {
                         warned: false,
                         mf_tx: Some(mf_tx),
                         mf_dead: false,
+                        mft_name,
                     });
                 }
                 Err(e) => {
@@ -928,6 +956,7 @@ impl AutoH264Decoder {
             warned: false,
             mf_tx: None,
             mf_dead: false,
+            mft_name: None,
         }
     }
 
@@ -935,6 +964,18 @@ impl AutoH264Decoder {
     /// fallback already swapped it to OpenH264).
     pub fn resolved_backend(&self) -> CodecBackend {
         self.backend
+    }
+
+    /// The friendly name of the Media Foundation decoder MFT behind this
+    /// slot, when the MF backend is in force and the winning candidate
+    /// carried a name. `None` for OpenH264 (and after a runtime fallback
+    /// or timeout swapped the slot to software).
+    pub fn selected_mft_name(&self) -> Option<&str> {
+        if self.backend == CodecBackend::MfHardware {
+            self.mft_name.as_deref()
+        } else {
+            None
+        }
     }
 }
 
@@ -975,6 +1016,7 @@ impl VideoDecoder for AutoH264Decoder {
                             self.warned = true;
                         }
                         self.mf_tx = None;
+                        self.mft_name = None;
                         self.backend = CodecBackend::OpenH264;
                         return Ok(None);
                     }
@@ -995,6 +1037,7 @@ impl VideoDecoder for AutoH264Decoder {
                 }
                 self.mf_tx = None;
                 self.mf_dead = true;
+                self.mft_name = None;
                 if self.policy == HwPolicy::HardwareOnly {
                     return Err(DecodeError::Unavailable(
                         "mf-hw decoder timed out".to_string(),
@@ -1017,6 +1060,7 @@ impl VideoDecoder for AutoH264Decoder {
                 match OpenH264Decoder::new() {
                     Ok(decoder) => {
                         self.inner = Box::new(decoder);
+                        self.mft_name = None;
                         self.backend = CodecBackend::OpenH264;
                         // This AU was fed to the dead decoder; report "no
                         // picture" and let the caller's PLI machinery ask
@@ -1402,10 +1446,14 @@ mod tests {
 
         let gate = Arc::new((Mutex::new(false), Condvar::new()));
         let worker_gate = Arc::clone(&gate);
-        let mf_tx = spawn_mf_decode_worker_with(move || {
-            Ok::<BlockingDecoder, DecodeError>(BlockingDecoder { gate: worker_gate })
+        let (mf_tx, mf_name) = spawn_mf_decode_worker_with(move || {
+            Ok::<(BlockingDecoder, Option<String>), DecodeError>((
+                BlockingDecoder { gate: worker_gate },
+                None,
+            ))
         })
         .expect("decode worker");
+        assert_eq!(mf_name, None);
         let mut decoder = AutoH264Decoder {
             inner: Box::new(OpenH264Decoder::new().expect("openh264 fallback")),
             backend: CodecBackend::MfHardware,
@@ -1413,6 +1461,7 @@ mod tests {
             warned: false,
             mf_tx: Some(mf_tx),
             mf_dead: false,
+            mft_name: None,
         };
         assert_eq!(decoder.path(), DecodePath::Hardware);
 
@@ -1443,6 +1492,36 @@ mod tests {
             released.notify_all();
         }
         drop(decoder);
+    }
+
+    #[test]
+    fn hw_decode_off_selects_openh264_regardless_of_video_policy() {
+        // FnF-6 policy gap: with ZR_HW_DECODE off, the decoder slot is
+        // OpenH264 even under a hardware-forced ZR_HW_VIDEO policy (the
+        // video policy governs fallback behaviour, never decode opt-in).
+        let decoder = AutoH264Decoder::new_with_policy(false).expect("openh264 decoder slot");
+        assert_eq!(decoder.resolved_backend(), CodecBackend::OpenH264);
+        assert_eq!(decoder.selected_mft_name(), None);
+        assert_eq!(decoder.path(), DecodePath::Software);
+    }
+
+    #[test]
+    fn selected_mft_name_is_none_for_non_mf_inners() {
+        // A fake MF-backend encoder and a real OpenH264 decoder carry no MF
+        // friendly name to report.
+        let encoder = AutoH264Encoder::from_box(
+            Box::new(FakeFailEncoder),
+            CodecBackend::MfHardware,
+            HwPolicy::Auto,
+            64,
+            48,
+            30,
+            200_000,
+            Content::Camera,
+        );
+        assert_eq!(encoder.selected_mft_name(), None);
+        let decoder = AutoH264Decoder::new_with_policy(false).expect("openh264 decoder slot");
+        assert_eq!(decoder.selected_mft_name(), None);
     }
 
     #[cfg(not(target_os = "linux"))]
