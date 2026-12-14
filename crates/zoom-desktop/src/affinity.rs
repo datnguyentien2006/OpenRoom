@@ -14,11 +14,69 @@
 //! handle that is not a Win32 one) the Stage falls back to a static status card
 //! rather than mirroring a display onto itself.
 
+/// Parse a `ZR_SHARE_EXCLUDE_SELF` value: whether this client's own window
+/// stays out of its own desktop capture while a share runs. Pure, beside the
+/// other env seams, so the gate is unit-tested without touching the process
+/// environment. Only the explicit off spellings (`0`, `false`, `off`, any
+/// case) disable it; unset, `1`, `true`, `on`, and anything else keep the
+/// shipped default of excluding the window.
+pub(crate) fn parse_share_exclude_self(value: Option<&str>) -> bool {
+    let Some(raw) = value else {
+        return true;
+    };
+    !matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "0" | "false" | "off"
+    )
+}
+
+/// Whether `ZR_SHARE_EXCLUDE_SELF` currently allows excluding this client's
+/// window from capture, read from the process environment (see
+/// [`parse_share_exclude_self`]).
+pub(crate) fn share_exclude_self_enabled() -> bool {
+    parse_share_exclude_self(std::env::var("ZR_SHARE_EXCLUDE_SELF").ok().as_deref())
+}
+
 /// Resolve this client's window and set its capture affinity, returning whether
 /// the window is now excluded from capture. On a build with no desktop capture
 /// there is nothing to exclude, so it reports `true` and issues no work.
 pub fn task(excluded: bool) -> iced::Task<bool> {
     imp::task(excluded)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_share_exclude_self;
+
+    #[test]
+    fn the_share_exclude_self_gate_defaults_on_and_only_explicit_off_disables() {
+        for value in [
+            None,
+            Some(""),
+            Some("1"),
+            Some("true"),
+            Some("on"),
+            Some("TRUE"),
+            Some(" On "),
+        ] {
+            assert!(
+                parse_share_exclude_self(value),
+                "{value:?} must keep the capture exclusion enabled"
+            );
+        }
+        for value in [
+            Some("0"),
+            Some("false"),
+            Some("off"),
+            Some("FALSE"),
+            Some(" Off "),
+        ] {
+            assert!(
+                !parse_share_exclude_self(value),
+                "{value:?} must disable the capture exclusion"
+            );
+        }
+    }
 }
 
 #[cfg(all(target_os = "windows", feature = "screen-wgc"))]
@@ -27,7 +85,7 @@ mod imp {
     use iced::window::raw_window_handle::RawWindowHandle;
     use windows_sys::Win32::Foundation::HWND;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
+        GetWindowDisplayAffinity, SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
     };
 
     pub(super) fn task(excluded: bool) -> Task<bool> {
@@ -55,17 +113,47 @@ mod imp {
     /// way.
     fn apply(window: &dyn iced::window::Window, excluded: bool) -> bool {
         let Ok(handle) = window.window_handle() else {
+            tracing::warn!(
+                wda_exclude = excluded,
+                "screen capture exclusion unavailable"
+            );
             return false;
         };
         let RawWindowHandle::Win32(win) = handle.as_raw() else {
+            tracing::warn!(
+                wda_exclude = excluded,
+                "screen capture exclusion unavailable"
+            );
             return false;
         };
         let hwnd = win.hwnd.get() as HWND;
+        let wanted = affinity(excluded);
         // SAFETY: `hwnd` is this process's own top-level window, taken from the
         // live handle iced just resolved on the window thread. The call only
         // reads the handle and sets a display-affinity attribute; it does not
         // transfer ownership or touch any other window.
-        unsafe { SetWindowDisplayAffinity(hwnd, affinity(excluded)) != 0 }
+        let applied = unsafe { SetWindowDisplayAffinity(hwnd, wanted) != 0 };
+        if !applied {
+            tracing::warn!(
+                wda_exclude = excluded,
+                "screen capture exclusion was refused by the platform"
+            );
+            return false;
+        }
+        let mut readback: u32 = u32::MAX;
+        // SAFETY: `readback` is a live local the call writes through the
+        // pointer, and `hwnd` is the same own window as above.
+        let read = unsafe { GetWindowDisplayAffinity(hwnd, &mut readback) != 0 };
+        if read && readback == wanted {
+            true
+        } else {
+            tracing::warn!(
+                wda_exclude = excluded,
+                readback = readback,
+                "screen capture exclusion readback did not match the requested affinity"
+            );
+            false
+        }
     }
 
     #[cfg(test)]

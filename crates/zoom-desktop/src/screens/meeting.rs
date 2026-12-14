@@ -29,6 +29,7 @@ use crate::app::{App, Message};
 use crate::i18n::{self, K, Lang};
 use crate::net;
 use crate::net_quality::{NetQuality, metrics_suffix};
+use crate::screen::CaptureHealth;
 use crate::screens::Meeting;
 use crate::screens::PanelTab;
 use crate::screens::STAGE_FIT;
@@ -66,6 +67,10 @@ const PAN_STEP: f32 = 120.0;
 /// bar's own space is what the pan controls are gated on: the picture's box is
 /// the Stage minus this row and the strip, and both are exact.
 const BAR_H: f32 = 28.0;
+
+/// The capture-health banner's height when it shows, so the Stage picture
+/// box shrinks by exactly the line the banner takes (see `share_stage`).
+const CAPTURE_BANNER_H: f32 = 36.0;
 
 /// The scale factor the view assumes when it decides whether a 1:1 picture is
 /// bigger than the Stage. iced hands the real factor to the shader and not to
@@ -145,6 +150,28 @@ pub fn stage_card(local: LocalShare) -> K {
         K::StageBlocked
     } else {
         K::StageWaiting
+    }
+}
+
+/// The capture-health banner sentence for this client's own window share,
+/// or `None` when no banner may show: only while sharing a window whose
+/// health is minimized or fully occluded. `Active` and `TargetClosed` never
+/// banner (a static slide must never warn, and a closed target has its own
+/// end-of-share sentence), and neither does a monitor share, which is never
+/// probed. Pure so the visibility table is testable without a session.
+pub fn capture_health_banner(
+    health: CaptureHealth,
+    sharing: bool,
+    window_target: bool,
+) -> Option<K> {
+    if !sharing || !window_target {
+        return None;
+    }
+    match health {
+        CaptureHealth::Minimized => Some(K::SharePausedMinimized),
+        CaptureHealth::OccludedBySelf => Some(K::SharePausedOccludedSelf),
+        CaptureHealth::OccludedByOther => Some(K::SharePausedOccludedOther),
+        CaptureHealth::Active | CaptureHealth::TargetClosed => None,
     }
 }
 
@@ -873,13 +900,27 @@ fn share_stage<'a>(
     // and moved in, so the set is owned by the widget rather than by a view local
     // that would drop before the element is drawn.
     let speaking = speaking_names(app, meeting);
+    // The capture-health banner, when this client's own window share is
+    // minimized or fully covered: the preview would otherwise freeze on its
+    // last frame and read as a still slide.
+    let banner = capture_health_banner(
+        app.capture_health,
+        local.sharing,
+        matches!(app.share_target, CaptureTarget::Window(_)),
+    );
+    let banner_exit_fullscreen = banner == Some(K::SharePausedOccludedSelf) && fullscreen;
 
     iced::widget::Responsive::new(move |avail| {
         // Every sibling here is a fixed height, so the picture's box follows
         // exactly: the bar, one column gap, and either the strip and its gap or
         // nothing in fullscreen.
         let below = if fullscreen { 0.0 } else { THUMB_H + size::S2 };
-        let stage_h = (avail.height - BAR_H - below - size::S2).max(1.0);
+        let banner_h = if banner.is_some() {
+            CAPTURE_BANNER_H + size::S2
+        } else {
+            0.0
+        };
+        let stage_h = (avail.height - BAR_H - banner_h - below - size::S2).max(1.0);
         let overflows = source.is_some_and(|(width, height)| {
             tile::one_to_one_overflows(width, height, avail.width.max(1.0), stage_h, PAN_SCALE)
         });
@@ -911,6 +952,38 @@ fn share_stage<'a>(
         .spacing(size::S2)
         .width(Length::Fill)
         .height(Length::Fill);
+
+        // The paused-share banner, between the picture and the camera strip:
+        // one compact line naming why the shared window stopped, with the
+        // way out when this client's own fullscreen Stage is what covers it.
+        // There is no unmaximize path in this app, so the button exists only
+        // in fullscreen, where it is the Stage bar's own exit-fullscreen press.
+        if let Some(key) = banner {
+            let mut line = row![
+                container(
+                    text(i18n::t(lang, key))
+                        .size(12)
+                        .color(color(tokens.text_muted))
+                )
+                .width(Length::Fill)
+            ]
+            .spacing(size::S2)
+            .align_y(Alignment::Center);
+            if banner_exit_fullscreen {
+                line = line.push(
+                    button(text(i18n::t(lang, K::SharePausedExitFullscreen)).size(12))
+                        .padding([size::S1, size::S3])
+                        .on_press(Message::Stage(StageMsg::SetFullscreen(false)))
+                        .style(move |_, status| style::segment(tokens, status, false)),
+                );
+            }
+            body = body.push(
+                container(line)
+                    .height(Length::Fixed(CAPTURE_BANNER_H))
+                    .padding([size::S1, size::S3])
+                    .style(move |_| style::inset(tokens)),
+            );
+        }
 
         // The cameras keep their place, so a share never hides the people: the
         // same decoded pictures at a fixed 16:9 thumbnail, the render governor's
@@ -2356,6 +2429,9 @@ fn share_picker<'a>(
             scrollable(list)
                 .height(Length::Fixed(320.0))
                 .width(Length::Fill),
+            text(i18n::t(lang, K::RoomSharePickerTip))
+                .size(11)
+                .color(color(tokens.text_muted)),
         ]
         .spacing(size::S2)
         .width(Length::Fill),
@@ -3262,6 +3338,44 @@ mod tests {
         // there was no fullscreen control at all.)
         assert_eq!(fullscreen_label(false), K::StageFullscreen);
         assert_eq!(fullscreen_label(true), K::StageWindowed);
+    }
+
+    #[test]
+    fn the_capture_health_banner_shows_only_for_an_occluded_window_share() {
+        // The paused states banner while sharing a window...
+        assert_eq!(
+            capture_health_banner(CaptureHealth::Minimized, true, true),
+            Some(K::SharePausedMinimized)
+        );
+        assert_eq!(
+            capture_health_banner(CaptureHealth::OccludedBySelf, true, true),
+            Some(K::SharePausedOccludedSelf)
+        );
+        assert_eq!(
+            capture_health_banner(CaptureHealth::OccludedByOther, true, true),
+            Some(K::SharePausedOccludedOther)
+        );
+        // ...and nothing else does: a visible (even static) window, a closed
+        // target, a monitor share, and a stopped share never warn.
+        for health in [CaptureHealth::Active, CaptureHealth::TargetClosed] {
+            assert_eq!(capture_health_banner(health, true, true), None);
+        }
+        for health in [
+            CaptureHealth::Minimized,
+            CaptureHealth::OccludedBySelf,
+            CaptureHealth::OccludedByOther,
+        ] {
+            assert_eq!(
+                capture_health_banner(health, true, false),
+                None,
+                "a monitor share must never banner"
+            );
+            assert_eq!(
+                capture_health_banner(health, false, true),
+                None,
+                "a stopped share must never banner"
+            );
+        }
     }
 
     #[test]

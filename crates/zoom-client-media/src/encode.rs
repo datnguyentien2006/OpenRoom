@@ -187,18 +187,42 @@ impl OpenH264Encoder {
     /// targeting `bitrate_bps`.
     ///
     /// Screen content is the camera's opposite: fields of razor-sharp text and
-    /// hard colour edges that OpenH264's camera profile softens. The knobs that
-    /// differ from the camera profile are:
+    /// hard colour edges that OpenH264's camera profile can soften. This
+    /// software profile nevertheless deliberately borrows the camera's usage
+    /// type, for a measured reason. On the synthetic worst case (1920x1080
+    /// random-block motion reduced to 720p, release MSVC, `encode()` only),
+    /// `ScreenContentRealTime` produced IDR spikes of 150-343 ms regardless of
+    /// complexity: the previous config (`High` at 720p and below, scene-change
+    /// detection on) averaged 11.8 ms but peaked at 170.8 ms with 15 IDRs in
+    /// 60 frames, `Low` still peaked at 150.3 ms, and turning scene detection
+    /// off under `ScreenContentRealTime` still peaked at 179 ms (the library
+    /// warns that scene detection must be on for that usage type, so that
+    /// variant was useless). `CameraVideoRealTime` at [`Complexity::Medium`]
+    /// with scene-change detection off measured avg 13.9 ms, max 42.8 ms and
+    /// a single IDR over the same run (that probe ran at the older 2..=6 thread clamp; shipped 2..=4 reruns: avg 14.8 ms, max 44.7-46.7 ms, still one IDR), so the knobs are:
     ///
-    /// - [`UsageType::ScreenContentRealTime`] tells OpenH264 the source is a
-    ///   screen, so it keeps edges instead of making the motion-optimised
-    ///   decisions a moving camera frame wants.
-    /// - the search effort is tiered by size: [`Complexity::High`] at 720p and
-    ///   below, [`Complexity::Medium`] above — the most thorough that still
-    ///   encodes a screen frame inside its 24 fps clock on the bench host (the
-    ///   2A-1c codec receipt holds the measured figures). Both spend more search
-    ///   than the camera's `Low`.
-    /// - `num_threads` is the machine's parallelism (2..=6): a 1080p screen
+    /// - [`UsageType::CameraVideoRealTime`] and [`Complexity::Medium`] at
+    ///   every screen tier — the measured winner above. `Medium` keeps more
+    ///   quality than the camera's `Low` (which peaked at 39.2 ms on the
+    ///   same probe) without the worst-case cost of `High`; the old
+    ///   tiered-`High` choice (35.68 dB on crisp text in the 2A-1c receipt,
+    ///   stills at 720p) no longer applies to the software screen path, whose
+    ///   binding constraint is worst-case motion latency, not still-text
+    ///   fidelity. The hardware (MF) screen path does not use this config and
+    ///   is unaffected.
+    /// - scene-change detection is **off**, as on the camera profile: under
+    ///   `ScreenContentRealTime` it had to stay on and still spiked, and the
+    ///   winning `CameraVideoRealTime` run had it off. Scene-cut freshness
+    ///   now comes from the PLI-forced IDR, the resize-forced IDR (a recreated
+    ///   encoder's first picture, and a raw source-size change), and the
+    ///   periodic intra-frame floor both profiles share.
+    /// - `adaptive_quantization` and `background_detection` are not set
+    ///   here: the statements that disabled them were silencing for
+    ///   `ScreenContentRealTime`, which turns those analyses off itself. The
+    ///   camera arm does not set them either, so under
+    ///   `CameraVideoRealTime` OpenH264's defaults (both on) are the camera
+    ///   precedent this arm now follows.
+    /// - `num_threads` is the machine's parallelism (2..=4): a 1080p screen
     ///   frame is worth splitting, but a share should not take the whole machine
     ///   from the call it is in.
     /// - frame skipping is **on** (`.skip_frames(true)`), a measured decision
@@ -211,9 +235,6 @@ impl OpenH264Encoder {
     ///   pictures than the skip ever drops. Bounded bitrate wins, for screen
     ///   motion content exactly as for a camera: the budget is spent on
     ///   pictures the encoder can afford, and the rest are skipped.
-    /// - scene-cut detection stays **on** (the camera turns it off): a window
-    ///   switch on a shared screen is a real scene cut whose IDR is worth
-    ///   sending, which is what OpenH264 recommends for screen content.
     ///
     /// `fps` and `bitrate_bps` are the tier's: pass [`SCREEN_FPS_DEFAULT`] (or a
     /// rate in [`SCREEN_FPS_MIN`]..=[`SCREEN_FPS_MAX`]) and one of
@@ -283,12 +304,12 @@ fn config(content: Content, width: u32, height: u32, fps: u32, bitrate_bps: u32)
         .profile(Profile::Baseline)
         .intra_frame_period(IntraFramePeriod::from_num_frames(fps.max(1) * 2));
     match content {
-        // The camera turns scene-cut IDRs off (see `new`). The screen leaves
-        // them on, which is what OpenH264 itself asks for on screen content: a
-        // window switch on a shared screen is a real scene cut and wants a
-        // fresh IDR, and the camera's reasons for disabling it — attributable
-        // PLI accounting and a per-frame cost model — are about motion, not a
-        // screen's discrete cuts.
+        // The screen arm deliberately uses the camera usage type (see
+        // `screen_encoder` for the measurement): `ScreenContentRealTime`
+        // spiked to 150-343 ms worst-case encodes whatever the complexity,
+        // while `CameraVideoRealTime` at `Medium` peaked at 42.8 ms on the
+        // same probe. Scene-cut freshness comes from PLI- and resize-forced
+        // IDRs, not the detector, which is off here as on the camera arm.
         Content::Camera => shared
             .usage_type(UsageType::CameraVideoRealTime)
             .complexity(Complexity::Low)
@@ -299,14 +320,14 @@ fn config(content: Content, width: u32, height: u32, fps: u32, bitrate_bps: u32)
             // ignores the target entirely. See `OpenH264Encoder::new`.
             .num_threads(1),
         Content::Screen => shared
-            .usage_type(UsageType::ScreenContentRealTime)
+            .usage_type(UsageType::CameraVideoRealTime)
             .complexity(screen_complexity(width, height))
-            .scene_change_detect(true)
-            // Two "screen content" analyses OpenH264 turns off by itself for
-            // this usage type — and warns about while doing it. Stated here so
-            // the intent is in the config and the decoder's stderr stays clean.
-            .adaptive_quantization(false)
-            .background_detection(false)
+            .scene_change_detect(false)
+            // `adaptive_quantization`/`background_detection` are deliberately
+            // unset, following the camera arm above: disabling them was
+            // silencing specific to `ScreenContentRealTime`, and under
+            // `CameraVideoRealTime` OpenH264's defaults apply as they do for
+            // the camera.
             // Frame skipping is on, as on the camera arm above. In
             // `RC_BITRATE_MODE` with the skip off OpenH264 ignores the target
             // bitrate entirely (the camera measurement in
@@ -320,37 +341,39 @@ fn config(content: Content, width: u32, height: u32, fps: u32, bitrate_bps: u32)
     }
 }
 
-/// The search effort for a screen layer: the most thorough that still encodes
-/// the picture inside a 24 fps budget on this machine.
+/// The search effort for a software screen layer: [`Complexity::Medium`] at
+/// every tier.
 ///
-/// `High` measures 35.68 dB on crisp text at 720p and still runs at more than
-/// twice real time (60.7 fps wall in the 2A-1c receipt), so the small tier takes
-/// it. The same search was not kept at 1080p: it left too little headroom under
-/// the 41.7 ms frame interval, and a live share must not fall behind its own
-/// frame clock, so the large tier stays on `Medium` (31.37 dB, 34.1 fps). The
-/// cutoff is 720p's pixel count.
-fn screen_complexity(width: u32, height: u32) -> Complexity {
-    let pixels = u64::from(width) * u64::from(height);
-    let (w, h) = SCREEN_720P;
-    if pixels <= u64::from(w) * u64::from(h) {
-        Complexity::High
-    } else {
-        Complexity::Medium
-    }
+/// This used to be tiered (`High` at 720p and below, `Medium` above, on the
+/// 2A-1c receipt's crisp-text figures: 35.68 dB at 720p, still above real
+/// time). That rationale no longer applies to the software screen path: on
+/// the worst-case random-block-motion probe the binding failure was latency
+/// spikes under `ScreenContentRealTime` at every complexity tried, and the
+/// winning configuration was `CameraVideoRealTime` at `Medium` (probe avg 13.9 ms at 2..=6 threads; shipped 2..=4 reruns avg 14.8,
+/// max 44.7-46.7 ms) — more quality than the camera's `Low`, without `High`'s
+/// cost. The hardware (MF) screen encoder does not consult this function and
+/// is unaffected.
+///
+/// The size parameters are retained deliberately: call sites and the pinned
+/// test state the tier they mean, and the test's point is precisely that the
+/// answer no longer varies with it. Keeping the function (rather than an
+/// inline literal in `config`) keeps that decision named and pinnable.
+fn screen_complexity(_width: u32, _height: u32) -> Complexity {
+    Complexity::Medium
 }
 
 /// The encode-thread count for a screen layer: the machine's parallelism,
-/// floored at two and capped at six.
+/// floored at two and capped at four.
 ///
-/// Two because a 1080p screen frame is worth splitting; six because the
-/// slice-parallel search still scales to there (four to six threads cut the
-/// 1080p encode by ~13% in the screen bench) and a screen-share sender should
-/// not take the whole machine from the call it is in.
+/// Two because a 1080p screen frame is worth splitting; four because a
+/// screen-share sender should not take the whole machine from the call it is
+/// in — capture and the BGRA-to-I420 conversion run alongside the encode on
+/// the same share.
 fn screen_threads() -> u16 {
     std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(2)
-        .clamp(2, 6) as u16
+        .clamp(2, 4) as u16
 }
 
 impl VideoEncoder for OpenH264Encoder {
@@ -626,11 +649,11 @@ mod tests {
                 "{w}x{h} at {bps} bps encoded no picture at all"
             );
             // 3x headroom over target: incompressible noise plus periodic
-            // and scene-change IDRs overshoot transiently even with the skip
-            // on (measured 2924 kbps against a 1750 kbps tier at 720p and
-            // 6422 kbps against 3000 kbps at 1080p). With the skip off this
-            // same 720p source spends 82478 kbps — the bound discriminates
-            // by an order of magnitude, not by a tuning margin.
+            // IDRs overshoot transiently even with the skip on. With the
+            // skip off this same source spends orders of magnitude more
+            // (the camera measurement in `OpenH264Encoder::new`) — the
+            // bound discriminates by an order of magnitude, not by a
+            // tuning margin.
             assert!(
                 kbps <= 3.0 * f64::from(bps) / 1000.0,
                 "{w}x{h} at {bps} bps spent {kbps:.0} kbps: unbounded, as with skip off"
@@ -638,14 +661,18 @@ mod tests {
         }
     }
 
-    /// 720p is the cutoff: at or below it the thorough search still clears real
-    /// time, above it the real-time one is kept.
+    /// The search effort no longer tracks the tier: every screen size takes
+    /// `Medium`. This pins an intentional spec change (see
+    /// `screen_complexity`): the old `High`-at-720p tiering was dropped when
+    /// worst-case-motion measurements showed `CameraVideoRealTime` +
+    /// `Medium` holding a ~45 ms ceiling (42.8 ms probe at 2..=6 threads, 44.7-46.7 ms shipped-config reruns) where `ScreenContentRealTime`
+    /// spiked past 150 ms at every complexity.
     #[test]
-    fn the_screen_search_effort_tracks_the_tier() {
-        assert!(matches!(screen_complexity(1280, 720), Complexity::High));
-        assert!(matches!(screen_complexity(854, 480), Complexity::High));
-        assert!(matches!(screen_complexity(1920, 1080), Complexity::Medium));
+    fn the_screen_search_effort_is_medium_at_every_tier() {
+        assert!(matches!(screen_complexity(854, 480), Complexity::Medium));
+        assert!(matches!(screen_complexity(1280, 720), Complexity::Medium));
         assert!(matches!(screen_complexity(1280, 722), Complexity::Medium));
+        assert!(matches!(screen_complexity(1920, 1080), Complexity::Medium));
     }
 
     #[test]

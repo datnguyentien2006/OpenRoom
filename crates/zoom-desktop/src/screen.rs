@@ -16,7 +16,7 @@
 //! this module owns what the screen's frames are and when the slot is held.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -32,35 +32,172 @@ use zoom_client_media::screen::fit_even;
 use zoom_client_media::screen_source::{CaptureTarget, ScreenSource};
 use zoom_client_media::send::{PacketSink, ScreenPacket};
 
-/// The 720p screen tier: the box every capture is fitted into, from the
-/// encoder's own tier constant. A 1080p (or larger) display is sent at 720p:
-/// at the share's frame rate the 720p encode fits its frame budget where the
-/// 1080p encode did not, and both tiers sit inside the SFU's per-share egress
-/// budget (zoom_media::sfu::Config::screen_bps), which is the relay's number
-/// and not this encoder's to spend.
+/// The 720p software screen tier: the ceiling box for a software (OpenH264)
+/// encode, from the encoder's own tier constant. A 1080p (or larger) display
+/// is sent at 720p on this tier; the 1080p box is reserved for a resolved
+/// hardware (MF) encode (see ScreenCeiling). Both tiers sit inside the
+/// SFU's per-share egress budget (zoom_media::sfu::Config::screen_bps),
+/// which is the relay's number and not this encoder's to spend.
 pub const SCREEN_WIDTH: u32 = zoom_client_media::encode::SCREEN_720P.0;
 /// See SCREEN_WIDTH.
 pub const SCREEN_HEIGHT: u32 = zoom_client_media::encode::SCREEN_720P.1;
 /// The share's frame rate: 30 fps, a literal here rather than the media
-/// crate's screen default. At the 720p box the encode fits the 33 ms frame
+/// crate's screen default. At the 720p software box (and at the 1080p
+/// hardware box, on the hardware encoder) the encode fits the 33 ms frame
 /// this rate allows; 24 fps left the share visibly choppy on full-motion
 /// content. The pacing interval derives from this constant.
 pub const SCREEN_FPS: u32 = 30;
 
-/// The encode size and bitrate tier for a source of `src_w`×`src_h`:
-/// the source fitted into the 720p box (never upscaled), with the 720p
-/// tier's bitrate at or below 720p's pixel count and the 1080p tier's above
-/// it. Pure, so the tier choice is pinned by a test rather than by a live
-/// share. The bitrates are the encoder's own tier constants, so the two
-/// cannot drift apart.
-fn encode_box(src_w: u32, src_h: u32) -> (u32, u32, u32) {
-    let (w, h) = fit_even(src_w, src_h, SCREEN_WIDTH, SCREEN_HEIGHT);
-    let bps = if u64::from(w) * u64::from(h) <= 1280 * 720 {
-        zoom_client_media::encode::SCREEN_720P_BPS
+/// Which family's ceiling a fitted screen box may reach, resolved from the
+/// encoder actually in force: a hardware (MF) encode may use the 1080p box,
+/// a software (OpenH264) encode is capped at the 720p box, where its encode
+/// fits the frame budget. `Hw1080p` is also the optimistic opening ceiling
+/// for the Auto/HardwareOnly policies, before any backend has resolved;
+/// the per-frame desired box re-derives the ceiling from the live encoder
+/// (see `desired_screen_ceiling` in the send loop), so an Auto fallback to
+/// OpenH264 steps the box down through the ordinary resize-recreate branch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScreenCeiling {
+    Hw1080p,
+    Sw720p,
+}
+
+impl ScreenCeiling {
+    /// The family's ceiling box, from the encoder crate's tier constants so
+    /// the two cannot drift apart.
+    fn box_max(self) -> (u32, u32) {
+        match self {
+            Self::Hw1080p => zoom_client_media::encode::SCREEN_1080P,
+            Self::Sw720p => (SCREEN_WIDTH, SCREEN_HEIGHT),
+        }
+    }
+
+    /// The family's tier bitrate at its ceiling box, the cap every
+    /// proportional bitrate under this ceiling is finally clamped to.
+    fn tier_bps(self) -> u32 {
+        match self {
+            Self::Hw1080p => zoom_client_media::encode::SCREEN_1080P_BPS,
+            Self::Sw720p => zoom_client_media::encode::SCREEN_720P_BPS,
+        }
+    }
+
+    /// The opening ceiling before any backend resolves: software-only is
+    /// capped at 720p at once; Auto/HardwareOnly optimistically open at
+    /// the 1080p hardware ceiling and step down if the encoder that
+    /// builds resolves to OpenH264 instead.
+    fn from_choice(choice: HwEncodeChoice) -> Self {
+        match choice {
+            HwEncodeChoice::Software => Self::Sw720p,
+            HwEncodeChoice::Auto | HwEncodeChoice::Hardware => Self::Hw1080p,
+        }
+    }
+
+    /// The ceiling for a resolved encoder backend name, as reported by
+    /// `VideoEncoder::backend` (`"mf-hw"` for Media Foundation hardware,
+    /// `"openh264"` for software): only the hardware family earns the
+    /// 1080p box, everything else stays at the software ceiling.
+    fn from_backend(backend: &str) -> Self {
+        if backend == "mf-hw" {
+            Self::Hw1080p
+        } else {
+            Self::Sw720p
+        }
+    }
+}
+
+/// The ceiling the next frame wants: the software ceiling when a step-down
+/// has latched (the over-budget guard, or an Auto fallback to OpenH264 that
+/// a resize recreate must not re-probe back to hardware), otherwise the
+/// live encoder's own family. Pure, so the latch matrix is pinned without
+/// a share.
+fn desired_screen_ceiling(backend: &str, latched_sw: bool) -> ScreenCeiling {
+    if latched_sw {
+        ScreenCeiling::Sw720p
     } else {
-        zoom_client_media::encode::SCREEN_1080P_BPS
+        ScreenCeiling::from_backend(backend)
+    }
+}
+
+/// The fit box for a ceiling under the `ZR_SCREEN_MAX_HEIGHT` cap: the
+/// family's box, lowered to the cap's height when the cap is below it
+/// (the cap can only lower a ceiling, never raise one: Sw stays at most
+/// 720p even under a 2160 cap). A lowered box keeps the 16:9 shape of the
+/// tier boxes — its width is the capped height times 16/9, floored to an
+/// even axis — so a 540 cap on either family is a 960x540 box; `fit_even`
+/// then preserves each source's own aspect inside it.
+fn ceiling_box(ceiling: ScreenCeiling, env_max_height: Option<u32>) -> (u32, u32) {
+    let (max_w, max_h) = ceiling.box_max();
+    let h = env_max_height.map_or(max_h, |env| max_h.min(env));
+    if h == max_h {
+        return (max_w, max_h);
+    }
+    let w = (((u64::from(h) * 16 / 9) as u32) & !1).max(2);
+    (w, h)
+}
+
+/// The lowest bitrate any fitted screen box is sent at, whatever its size:
+/// proportional bitrate would otherwise starve a small window share.
+const SCREEN_MIN_BPS: u32 = 300_000;
+
+/// One tier's bitrate for `pixels`, proportional to encoded pixel area
+/// within the tier (`tier_bps` at `tier_pixels`), floored at
+/// `SCREEN_MIN_BPS` and capped at the tier bitrate. Integer math: the
+/// products are bounded by the fitted box (at most 1920x1080 pixels), so
+/// u64 headroom is ample.
+fn proportional_bps(pixels: u64, tier_bps: u32, tier_pixels: u64) -> u32 {
+    let bps = u64::from(tier_bps).saturating_mul(pixels) / tier_pixels;
+    bps.clamp(u64::from(SCREEN_MIN_BPS), u64::from(tier_bps)) as u32
+}
+
+/// The bitrate for a fitted box of `pixels` under a ceiling family. The
+/// 720p tier curve (1,750,000 bps at 1280x720) governs boxes up to 720p —
+/// including a 720p picture fitted into the 1080p hardware box, which
+/// keeps the 720p tier's 1,750,000 — and the 1080p tier curve (3,000,000
+/// bps at 1920x1080) governs large hardware boxes. The hardware family
+/// takes the greater of its two curves (each capped at its tier bitrate,
+/// the result capped at the family tier), so the bitrate ladder is
+/// continuous and never drops as the picture grows past 720p; the
+/// software family, whose box never exceeds 720p, is the 720p curve
+/// alone.
+fn screen_bps_for(pixels: u64, ceiling: ScreenCeiling) -> u32 {
+    let (sw_w, sw_h) = zoom_client_media::encode::SCREEN_720P;
+    let sw = proportional_bps(
+        pixels,
+        zoom_client_media::encode::SCREEN_720P_BPS,
+        u64::from(sw_w) * u64::from(sw_h),
+    );
+    let bps = match ceiling {
+        ScreenCeiling::Sw720p => sw,
+        ScreenCeiling::Hw1080p => {
+            let (hw_w, hw_h) = zoom_client_media::encode::SCREEN_1080P;
+            sw.max(proportional_bps(
+                pixels,
+                zoom_client_media::encode::SCREEN_1080P_BPS,
+                u64::from(hw_w) * u64::from(hw_h),
+            ))
+        }
     };
-    (w, h, bps)
+    bps.min(ceiling.tier_bps())
+}
+
+/// The encode size and bitrate for a source of `src_w`×`src_h` under a
+/// ceiling family and an optional `ZR_SCREEN_MAX_HEIGHT` cap: the source
+/// fitted into the family's (possibly env-lowered) box, never upscaled —
+/// `fit_even` returns a source already inside the box at its own even
+/// size — with the bitrate proportional to the fitted pixel area (see
+/// `screen_bps_for`). Pure, so the ceiling/bitrate matrix is pinned by a
+/// test rather than by a live share. The env cap is a parameter (parsed
+/// once per share, see `parse_screen_max_height`) so this stays pure.
+fn encode_box_for(
+    src_w: u32,
+    src_h: u32,
+    ceiling: ScreenCeiling,
+    env_max_height: Option<u32>,
+) -> (u32, u32, u32) {
+    let (max_w, max_h) = ceiling_box(ceiling, env_max_height);
+    let (w, h) = fit_even(src_w, src_h, max_w, max_h);
+    let pixels = u64::from(w) * u64::from(h);
+    (w, h, screen_bps_for(pixels, ceiling))
 }
 
 /// How many encoded screen access units may wait for the send thread. Bounded:
@@ -84,6 +221,322 @@ pub enum ScreenEnd {
 pub enum ScreenMsg {
     Packet(ScreenPacket),
     End(ScreenEnd),
+    /// The shared window's capture health changed (see [`CaptureHealth`]).
+    /// Sent on a transition only, never per probe.
+    CaptureHealth(CaptureHealth),
+}
+
+/// Whether the window this client is sharing can actually be captured right
+/// now. Windows Graphics Capture keeps delivering the last frame of a window
+/// that is minimized or fully covered (browsers pause rendering entirely),
+/// so a frozen picture would otherwise read as a still slide. The capture
+/// thread probes a window share periodically (see `probe_window_capture_health`)
+/// and reports transitions; a monitor share is never probed and stays
+/// `Active`, so a static slide can never warn.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CaptureHealth {
+    /// The shared window is up and at least partly visible.
+    #[default]
+    Active,
+    /// The shared window is minimized.
+    Minimized,
+    /// This client's own windows alone (or jointly with others, where the
+    /// others alone would not suffice) fully cover the shared window.
+    OccludedBySelf,
+    /// Other applications' windows fully cover the shared window.
+    OccludedByOther,
+    /// The shared window no longer exists. The share's own closed-flow ends
+    /// the share; this variant exists for logging and completeness.
+    TargetClosed,
+}
+
+/// The process-wide latest [`CaptureHealth`], written by the capture thread
+/// on a transition and read by the UI thread on its tick — a display, not a
+/// signal, the same shape as the microphone meter the dock samples per tick.
+/// This slot is the bridge to the app, whose media thread owns the runtime
+/// that drains the capture thread's `CaptureHealth` messages.
+static CAPTURE_HEALTH: AtomicU8 = AtomicU8::new(0);
+
+fn health_code(health: CaptureHealth) -> u8 {
+    match health {
+        CaptureHealth::Active => 0,
+        CaptureHealth::Minimized => 1,
+        CaptureHealth::OccludedBySelf => 2,
+        CaptureHealth::OccludedByOther => 3,
+        CaptureHealth::TargetClosed => 4,
+    }
+}
+
+fn health_from_code(code: u8) -> CaptureHealth {
+    match code {
+        1 => CaptureHealth::Minimized,
+        2 => CaptureHealth::OccludedBySelf,
+        3 => CaptureHealth::OccludedByOther,
+        4 => CaptureHealth::TargetClosed,
+        _ => CaptureHealth::Active,
+    }
+}
+
+/// The latest capture health any running share reported.
+pub(crate) fn current_capture_health() -> CaptureHealth {
+    health_from_code(CAPTURE_HEALTH.load(Ordering::Relaxed))
+}
+
+/// Publish a capture-health transition to [`current_capture_health`].
+pub(crate) fn note_capture_health(health: CaptureHealth) {
+    CAPTURE_HEALTH.store(health_code(health), Ordering::Relaxed);
+}
+
+/// Back to `Active`: called when a share starts or stops, so one share's
+/// occlusion never warns over the next.
+pub(crate) fn reset_capture_health() {
+    note_capture_health(CaptureHealth::Active);
+}
+
+#[cfg(any(all(target_os = "windows", feature = "screen-wgc"), test))]
+/// An axis-aligned rectangle in screen coordinates: `x`/`y` the top-left
+/// corner (negative on monitors left of or above the primary), `w`/`h` the
+/// size. A non-positive size is an empty rectangle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rect {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
+#[cfg(any(all(target_os = "windows", feature = "screen-wgc"), test))]
+/// Whether `occluders` together fully cover `target`, exactly: every point
+/// of the target lies in at least one occluder, so even a 1 px peek of the
+/// target showing makes this `false`. Coordinate compression: clamp every
+/// occluder to the target, collect the sorted unique x/y edges of target
+/// and clamps, and require each resulting cell to lie in some clamp —
+/// exact for rectangles, with no sampling gap. An empty target (zero or
+/// negative size) is vacuously covered; occluders that miss the target or
+/// have no size contribute nothing. Pure, so the geometry is unit-tested
+/// without a window.
+pub fn is_rect_fully_covered(target: Rect, occluders: &[Rect]) -> bool {
+    if target.w <= 0 || target.h <= 0 {
+        return true;
+    }
+    let tx0 = i64::from(target.x);
+    let ty0 = i64::from(target.y);
+    let tx1 = tx0 + i64::from(target.w);
+    let ty1 = ty0 + i64::from(target.h);
+    let mut clamped: Vec<(i64, i64, i64, i64)> = Vec::new();
+    let mut xs = vec![tx0, tx1];
+    let mut ys = vec![ty0, ty1];
+    for occluder in occluders {
+        if occluder.w <= 0 || occluder.h <= 0 {
+            continue;
+        }
+        let ox0 = (i64::from(occluder.x)).max(tx0);
+        let oy0 = (i64::from(occluder.y)).max(ty0);
+        let ox1 = (i64::from(occluder.x) + i64::from(occluder.w)).min(tx1);
+        let oy1 = (i64::from(occluder.y) + i64::from(occluder.h)).min(ty1);
+        if ox0 >= ox1 || oy0 >= oy1 {
+            continue;
+        }
+        clamped.push((ox0, oy0, ox1, oy1));
+        xs.push(ox0);
+        xs.push(ox1);
+        ys.push(oy0);
+        ys.push(oy1);
+    }
+    if clamped.is_empty() {
+        return false;
+    }
+    xs.sort_unstable();
+    xs.dedup();
+    ys.sort_unstable();
+    ys.dedup();
+    for cells_x in xs.windows(2) {
+        for cells_y in ys.windows(2) {
+            let (cx0, cx1) = (cells_x[0], cells_x[1]);
+            let (cy0, cy1) = (cells_y[0], cells_y[1]);
+            let covered = clamped
+                .iter()
+                .any(|&(ox0, oy0, ox1, oy1)| ox0 <= cx0 && cx1 <= ox1 && oy0 <= cy0 && cy1 <= oy1);
+            if !covered {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+#[cfg(any(all(target_os = "windows", feature = "screen-wgc"), test))]
+/// The facts a saturation probe measured about the shared window, kept
+/// separate from [`classify_capture_health`] so the priority table is
+/// unit-tested without a window.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CaptureHealthFacts {
+    pub target_exists: bool,
+    pub target_iconic: bool,
+    /// This client's own windows alone fully cover the target.
+    pub self_rects_cover: bool,
+    /// Other applications' windows alone fully cover the target.
+    pub others_cover: bool,
+    /// All windows above the target together fully cover it.
+    pub all_cover: bool,
+}
+
+#[cfg(any(all(target_os = "windows", feature = "screen-wgc"), test))]
+/// Classify a probe's facts, in priority order: a gone target is closed; an
+/// iconic one is minimized; own windows covering it alone (or jointly,
+/// where the others alone would not cover it) occlude by self; any other
+/// full cover is by another window; anything partly showing — including a
+/// perfectly static, fully visible window — is `Active`.
+pub(crate) fn classify_capture_health(facts: CaptureHealthFacts) -> CaptureHealth {
+    if !facts.target_exists {
+        CaptureHealth::TargetClosed
+    } else if facts.target_iconic {
+        CaptureHealth::Minimized
+    } else if facts.self_rects_cover || (facts.all_cover && !facts.others_cover) {
+        CaptureHealth::OccludedBySelf
+    } else if facts.all_cover {
+        CaptureHealth::OccludedByOther
+    } else {
+        CaptureHealth::Active
+    }
+}
+
+/// Probe a share target's capture health. Only a window target can be
+/// minimized or occluded; a monitor share is never probed and stays
+/// `Active`, so a static slide never warns.
+fn probe_capture_health(target: CaptureTarget) -> CaptureHealth {
+    match target {
+        CaptureTarget::Window(hwnd) => probe_window_capture_health(hwnd),
+        _ => CaptureHealth::Active,
+    }
+}
+
+/// The Windows probe: classify `hwnd` against the windows above it in the
+/// z-order. Bounded (64 windows above at most); every failure path reads
+/// as `Active` rather than a false warning — the one exception is a target
+/// that `IsWindow` itself reports gone, which the classified facts name
+/// `TargetClosed` (the share's own closed-flow still ends the share).
+#[cfg(all(target_os = "windows", feature = "screen-wgc"))]
+fn probe_window_capture_health(hwnd_value: u64) -> CaptureHealth {
+    use windows_sys::Win32::Foundation::{HWND, RECT};
+    use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GW_HWNDPREV, GWL_EXSTYLE, GetWindow, GetWindowLongPtrW, GetWindowRect,
+        GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, WS_EX_LAYERED,
+    };
+
+    let hwnd: HWND = hwnd_value as HWND;
+    // SAFETY: `hwnd` is the picker/WGC handle value for the shared window;
+    // `IsWindow` only reads whether the handle still names a window.
+    let exists = unsafe { IsWindow(hwnd) != 0 };
+    if !exists {
+        return classify_capture_health(CaptureHealthFacts {
+            target_exists: false,
+            ..CaptureHealthFacts::default()
+        });
+    }
+    // SAFETY: same live-window handle as above; `IsIconic` only reads state.
+    if unsafe { IsIconic(hwnd) != 0 } {
+        return CaptureHealth::Minimized;
+    }
+    let mut raw = RECT::default();
+    // SAFETY: `raw` is a live local the call fills; `hwnd` is the live target.
+    if unsafe { GetWindowRect(hwnd, &mut raw) == 0 } {
+        return CaptureHealth::Active;
+    }
+    let target_rect = Rect {
+        x: raw.left,
+        y: raw.top,
+        w: raw.right - raw.left,
+        h: raw.bottom - raw.top,
+    };
+    let own_pid = std::process::id();
+    let mut self_rects: Vec<Rect> = Vec::new();
+    let mut other_rects: Vec<Rect> = Vec::new();
+    // SAFETY: `hwnd` is the live target; the chain walk below only reads
+    // handles back from `GetWindow` itself.
+    let mut above = unsafe { GetWindow(hwnd, GW_HWNDPREV) };
+    for _ in 0..64 {
+        if above.is_null() {
+            break;
+        }
+        let current = above;
+        // SAFETY: `current` is a handle `GetWindow` just returned; asking for
+        // its predecessor only reads the z-order chain.
+        above = unsafe { GetWindow(current, GW_HWNDPREV) };
+        if current == hwnd {
+            break;
+        }
+        // SAFETY: query-only calls on a `GetWindow`-returned handle: each
+        // reads visibility, iconic state, cloaking, style or rect without
+        // taking ownership of the window.
+        if unsafe { IsWindowVisible(current) == 0 } {
+            continue;
+        }
+        if unsafe { IsIconic(current) != 0 } {
+            continue;
+        }
+        let mut cloaked: u32 = 0;
+        let hr = unsafe {
+            DwmGetWindowAttribute(
+                current,
+                DWMWA_CLOAKED as u32,
+                &mut cloaked as *mut u32 as *mut std::ffi::c_void,
+                std::mem::size_of::<u32>() as u32,
+            )
+        };
+        if hr == 0 && cloaked != 0 {
+            continue;
+        }
+        // Layered windows are skipped entirely: a transparent overlay says
+        // nothing reliable about coverage, and guessing would warn falsely.
+        let ex_style = unsafe { GetWindowLongPtrW(current, GWL_EXSTYLE) };
+        if ex_style & (WS_EX_LAYERED as isize) != 0 {
+            continue;
+        }
+        let mut rect = RECT::default();
+        if unsafe { GetWindowRect(current, &mut rect) == 0 } {
+            continue;
+        }
+        let width = rect.right - rect.left;
+        let height = rect.bottom - rect.top;
+        if width < 8 || height < 8 {
+            continue;
+        }
+        let mut pid: u32 = 0;
+        // SAFETY: `pid` is a live local the call writes the owning process
+        // id into; `current` is a `GetWindow`-returned handle used query-only.
+        unsafe {
+            GetWindowThreadProcessId(current, &mut pid);
+        }
+        let rect = Rect {
+            x: rect.left,
+            y: rect.top,
+            w: width,
+            h: height,
+        };
+        if pid == own_pid {
+            self_rects.push(rect);
+        } else {
+            other_rects.push(rect);
+        }
+    }
+    let mut all_rects = self_rects.clone();
+    all_rects.extend_from_slice(&other_rects);
+    classify_capture_health(CaptureHealthFacts {
+        target_exists: true,
+        target_iconic: false,
+        self_rects_cover: is_rect_fully_covered(target_rect, &self_rects),
+        others_cover: is_rect_fully_covered(target_rect, &other_rects),
+        all_cover: is_rect_fully_covered(target_rect, &all_rects),
+    })
+}
+
+/// Without the Windows capture backend there is no window to probe, and a
+/// health report would only ever be a guess, so the stub stays `Active`.
+#[cfg(not(all(target_os = "windows", feature = "screen-wgc")))]
+fn probe_window_capture_health(_hwnd_value: u64) -> CaptureHealth {
+    CaptureHealth::Active
 }
 
 /// The newest frame this client is sharing, for the local Stage.
@@ -146,6 +599,28 @@ fn open_source(screen_set: bool) -> Option<OpenSource> {
     }
 }
 
+/// Parse a `ZR_SCREEN_MAX_HEIGHT` value: the height cap for the screen
+/// encode box. Pure, beside the `ZR_SCREEN` seam above, so the clamp is
+/// unit-tested without touching the process environment. Blank or
+/// non-numeric values are `None` (no cap; the backend family's own ceiling
+/// applies); a numeric value is clamped into 360..=2160, so `100` still
+/// caps (at 360) and `9999` caps at 2160 — where the family ceiling then
+/// wins, since the cap can only lower a box (see `ceiling_box`).
+fn parse_screen_max_height(value: Option<&str>) -> Option<u32> {
+    let raw = value?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    raw.parse::<u32>().ok().map(|h| h.clamp(360, 2160))
+}
+
+/// The `ZR_SCREEN_MAX_HEIGHT` cap for one share, read from the process
+/// environment: called once when the share's setup is built (beside the
+/// hardware-policy clone it travels with), never per frame.
+fn screen_max_height_from_env() -> Option<u32> {
+    parse_screen_max_height(std::env::var("ZR_SCREEN_MAX_HEIGHT").ok().as_deref())
+}
+
 /// What the screen thread needs at start-up.
 pub struct ScreenSetup {
     pub open: OpenSource,
@@ -170,6 +645,11 @@ pub struct ScreenSetup {
     /// this atomic at encoder-build time and recreates the encoder when it
     /// changes mid-share.
     pub hw_policy: HwPolicyAtomic,
+    /// The `ZR_SCREEN_MAX_HEIGHT` cap for this share, parsed once when the
+    /// setup was built (`parse_screen_max_height`): a further ceiling that
+    /// can only lower the backend family's box, never raise it. Threaded
+    /// into every `encode_box_for` call of the share.
+    pub env_max_height: Option<u32>,
 }
 
 /// A handle to the screen thread. Dropping it stops the thread and joins it,
@@ -237,8 +717,8 @@ fn closed_end(target: CaptureTarget, display_reason: &str) -> ScreenEnd {
     }
 }
 
-/// The screen thread: open the source, fit every frame into the 720p box, and
-/// encode at the share's rate.
+/// The screen thread: open the source, fit every frame into the ceiling
+/// box for the encoder in force, and encode at the share's rate.
 ///
 /// Opening and encoding happen here, and the frames cross a bounded channel.
 /// The pull is paced to a deadline one frame interval apart, not to a sleep
@@ -259,6 +739,7 @@ fn screen_worker(setup: ScreenSetup, stop: Arc<AtomicBool>) {
         tx,
         preview,
         hw_policy,
+        env_max_height,
     } = setup;
     let source = match open(target) {
         Ok(source) => source,
@@ -278,6 +759,7 @@ fn screen_worker(setup: ScreenSetup, stop: Arc<AtomicBool>) {
             preview: &preview,
             stop: &stop,
             hw_policy: &hw_policy,
+            env_max_height,
         },
     );
 }
@@ -295,6 +777,7 @@ struct SendLoop<'a> {
     preview: &'a PreviewSlot,
     stop: &'a AtomicBool,
     hw_policy: &'a HwPolicyAtomic,
+    env_max_height: Option<u32>,
 }
 
 /// Map the settings screen's encode choice onto the media crate's hardware
@@ -364,7 +847,8 @@ fn build_screen_encoder(
 }
 
 /// The capture-and-encode loop on the thread that opened `source`: fit every
-/// frame into the 720p box, encode it, and pace the pull at the share rate.
+/// frame into the ceiling box for the encoder in force, encode it, and pace
+/// the pull at the share rate.
 ///
 /// Generic over the capture source so a test double can drive the same loop
 /// (per-frame sizes, then a close) that production drives with a
@@ -382,6 +866,7 @@ fn screen_send_loop<S: Capture>(mut source: S, loop_args: SendLoop<'_>) {
         preview,
         stop,
         hw_policy,
+        env_max_height,
     } = loop_args;
     if !source.is_open() {
         // Opened and already closed: a window the user destroyed in that
@@ -394,20 +879,30 @@ fn screen_send_loop<S: Capture>(mut source: S, loop_args: SendLoop<'_>) {
         return;
     }
 
-    // The encode size is the source's own, fitted into the 720p box: a 4K,
-    // QHD or 1080p display is sent at 720p, a smaller one at its own size
-    // (never upscaled), with the bitrate tier following the fitted size (see
-    // `encode_box`). The target is given to the source as well, so a capture
-    // backend that can convert while the pixels are still BGRA averages the
-    // downscale instead of dropping pixels; a source that ignores it is
-    // scaled below.
-    let (src_w, src_h) = source.dimensions();
-    let (mut w, mut h, mut bps) = encode_box(src_w, src_h);
-    source.set_target_size(w, h);
-    // The choice the opening encoder was built under, resolved from the
+    // The choice the opening encoder is built under, resolved from the
     // shared atomic now: the per-frame policy check below compares against
-    // it, so a flip is noticed exactly when it is first observed.
+    // it, so a flip is noticed exactly when it is first observed. It also
+    // seeds the opening ceiling, optimistically hardware for Auto /
+    // HardwareOnly (no backend has resolved yet; the first frame's desired
+    // box re-derives the ceiling from the built encoder and steps down if
+    // it resolved to OpenH264), software for SoftwareOnly.
     let mut encoder_choice = choice_from_atomic(hw_policy);
+    // The encode size is the source's own, fitted into the ceiling box: a
+    // 4K, QHD or 1080p display is sent at 720p on the software ceiling and
+    // at 1080p on the hardware ceiling, a smaller one at its own size
+    // (never upscaled), with the bitrate proportional to the fitted size
+    // (see `encode_box_for`). The target is given to the source as well, so
+    // a capture backend that can convert while the pixels are still BGRA
+    // averages the downscale instead of dropping pixels; a source that
+    // ignores it is scaled below.
+    let (src_w, src_h) = source.dimensions();
+    let (mut w, mut h, mut bps) = encode_box_for(
+        src_w,
+        src_h,
+        ScreenCeiling::from_choice(encoder_choice),
+        env_max_height,
+    );
+    source.set_target_size(w, h);
     let (mut encoder, backend, mft_name) =
         match build_screen_encoder(hw_policy_for(encoder_choice), w, h, SCREEN_FPS, bps) {
             Ok(pair) => pair,
@@ -420,7 +915,12 @@ fn screen_send_loop<S: Capture>(mut source: S, loop_args: SendLoop<'_>) {
         };
     tracing::info!(backend = %backend, mft = %mft_name.as_deref().unwrap_or("-"), "screen encode backend selected");
 
-    let interval = Duration::from_secs_f64(1.0 / f64::from(SCREEN_FPS));
+    // The capture interval is governed (see `governed_interval_secs`): it
+    // starts at the base SCREEN_FPS cadence and is re-derived after every
+    // encode attempt from the encode-cost EMA declared with the loop's
+    // counters below; the pacer at the bottom of the loop consumes it.
+    let mut interval_secs = 1.0 / f64::from(SCREEN_FPS);
+    let mut interval = Duration::from_secs_f64(interval_secs);
     let started = Instant::now();
     let mut next = Instant::now();
     let mut index: u64 = 0;
@@ -438,7 +938,24 @@ fn screen_send_loop<S: Capture>(mut source: S, loop_args: SendLoop<'_>) {
     // the host cannot build warns once while the loop keeps retrying it per
     // frame behind the scenes.
     let mut policy_warned_for: Option<HwEncodeChoice> = None;
+    // Step-down state for the desired ceiling, living for this share
+    // session only. `backend_latched_sw` latches once an Auto/HardwareOnly
+    // encoder is observed resolved to software (built that way, or
+    // runtime-demoted inside AutoH264Encoder), so the resize recreate that
+    // steps the box down cannot re-probe hardware and bounce it back up;
+    // only an explicit policy flip clears it, re-probing on purpose.
+    // `guard_latched_sw` latches when the over-budget guard trips and is
+    // never cleared within the share. `over_budget_streak` counts
+    // consecutive over-budget encodes feeding the guard.
+    let mut backend_latched_sw = false;
+    let mut guard_latched_sw = false;
+    let mut over_budget_streak: u32 = 0;
     let mut last_log = Instant::now();
+    // Capture-health probe state (window shares only): when the target was
+    // last probed, and the health last reported, so a transition logs and
+    // sends exactly once instead of per probe.
+    let mut last_health_probe: Option<Instant> = None;
+    let mut capture_health = CaptureHealth::Active;
     // Window counters for the 10 s telemetry line. All of them reset when the
     // line is emitted; the one that is not a counter (encode_ms_last) also
     // resets, so a quiet window reports 0.00 rather than the last value of a
@@ -452,6 +969,13 @@ fn screen_send_loop<S: Capture>(mut source: S, loop_args: SendLoop<'_>) {
     let mut encode_calls: u64 = 0;
     let mut encode_ms_total = Duration::ZERO;
     let mut encode_ms_last: f64 = 0.0;
+    // Encode-cost EMA (alpha 0.2) feeding the interval governor, seeded by
+    // the first encode attempt rather than biased by a zero start. It tracks
+    // the sustained encode cost the governor thresholds on, where a single
+    // frame's cost would flap the cadence. Not reset with the window
+    // counters below: it is a loop-lifetime estimate, not a per-window one.
+    let mut encode_ema_ms: f64 = 0.0;
+    let mut encode_ema_seeded = false;
     let mut window_bytes: u64 = 0;
     let mut scaled: u64 = 0;
     let mut recreates: u64 = 0;
@@ -480,7 +1004,22 @@ fn screen_send_loop<S: Capture>(mut source: S, loop_args: SendLoop<'_>) {
                 // comparing the tuple is comparing the dims, with the tier
                 // kept alongside them. On failure the old encoder and size
                 // stay in force and this frame is encoded at the old size.
-                let (nw, nh, nbps) = encode_box(frame.width, frame.height);
+                //
+                // The desired ceiling follows the encoder currently in
+                // force, so an Auto encoder that resolved (or runtime-
+                // demoted) to OpenH264 steps the box down to the software
+                // ceiling here — through this same recreate branch — while
+                // a latched step-down (backend latch or over-budget guard)
+                // holds it at 720p even if a recreate re-resolves hardware.
+                if encoder_choice != HwEncodeChoice::Software && encoder.backend() != "mf-hw" {
+                    backend_latched_sw = true;
+                }
+                let desired_ceiling = desired_screen_ceiling(
+                    encoder.backend(),
+                    guard_latched_sw || backend_latched_sw,
+                );
+                let (nw, nh, nbps) =
+                    encode_box_for(frame.width, frame.height, desired_ceiling, env_max_height);
                 if (nw, nh, nbps) != (w, h, bps) {
                     let resized_choice = choice_from_atomic(hw_policy);
                     match build_screen_encoder(
@@ -491,6 +1030,13 @@ fn screen_send_loop<S: Capture>(mut source: S, loop_args: SendLoop<'_>) {
                         nbps,
                     ) {
                         Ok((new_encoder, _, _)) => {
+                            if resized_choice != encoder_choice {
+                                // A policy flip landing with this resize
+                                // re-probes the backend on purpose; the
+                                // backend latch re-arms on a later frame if
+                                // the new encoder still resolves software.
+                                backend_latched_sw = false;
+                            }
                             encoder = new_encoder;
                             encoder_choice = resized_choice;
                             source.set_target_size(nw, nh);
@@ -532,6 +1078,12 @@ fn screen_send_loop<S: Capture>(mut source: S, loop_args: SendLoop<'_>) {
                         Ok((new_encoder, new_backend, _)) => {
                             encoder = new_encoder;
                             encoder_choice = want_choice;
+                            // An explicit flip re-probes the backend on
+                            // purpose: clear the backend latch so the next
+                            // frame's desired box follows the new encoder.
+                            // The over-budget guard latch stays: it holds
+                            // for the rest of the share session.
+                            backend_latched_sw = false;
                             policy_warned_for = None;
                             encode_error_warned = false;
                             recreates += 1;
@@ -606,8 +1158,8 @@ fn screen_send_loop<S: Capture>(mut source: S, loop_args: SendLoop<'_>) {
                     false
                 };
                 // A change in the source's own size forces an IDR on this
-                // frame even when the fitted box is unchanged (a 1080p source
-                // into the 720p box): receivers get a fresh reference at the
+                // frame even when the fitted box is unchanged (a source that
+                // grew or shrank inside the same fitted box): receivers get a fresh reference at the
                 // resolution switch instead of a P-frame chain across it. When
                 // the box did change, the recreated encoder's first encode is
                 // that IDR already and this changes nothing.
@@ -618,6 +1170,38 @@ fn screen_send_loop<S: Capture>(mut source: S, loop_args: SendLoop<'_>) {
                 encode_ms_total += enc_ms;
                 encode_calls += 1;
                 encode_ms_last = enc_ms.as_secs_f64() * 1000.0;
+                // Governor: fold this attempt into the encode-cost EMA and
+                // re-derive the capture interval from it. Cadence only — the
+                // over-budget guard below still counts its own per-encode
+                // streak and latches the step-down exactly as before.
+                if encode_ema_seeded {
+                    encode_ema_ms += 0.2 * (encode_ms_last - encode_ema_ms);
+                } else {
+                    encode_ema_ms = encode_ms_last;
+                    encode_ema_seeded = true;
+                }
+                let governed_secs = governed_interval_secs(encode_ema_ms, interval_secs);
+                if governed_secs != interval_secs {
+                    interval_secs = governed_secs;
+                    interval = Duration::from_secs_f64(interval_secs);
+                    tracing::info!(
+                        encode_ema_ms = encode_ema_ms,
+                        interval_secs = interval_secs,
+                        "screen capture interval governed by encode cost"
+                    );
+                }
+                // The over-budget guard counts this encode against the
+                // frame budget (reset by any in-budget encode, in
+                // `next_over_budget_streak`); on the tripping encode from
+                // a box taller than 720p it latches the software ceiling
+                // for the rest of the share — the next frame's desired box
+                // above then recreates at 720p — and logs once. At or
+                // below 720p the guard is a no-op and logs nothing.
+                over_budget_streak = next_over_budget_streak(encode_ms_last, over_budget_streak);
+                if guard_should_step_down(encode_ms_last, over_budget_streak, h, guard_latched_sw) {
+                    guard_latched_sw = true;
+                    tracing::info!("screen encode over budget; stepping down to 720p");
+                }
                 match enc_result {
                     Ok(Some(encoded)) => {
                         encode_error_warned = false;
@@ -673,6 +1257,25 @@ fn screen_send_loop<S: Capture>(mut source: S, loop_args: SendLoop<'_>) {
                     )));
                     return;
                 }
+            }
+        }
+        // Capture health, window shares only, at most twice a second: a
+        // minimized or fully covered window keeps delivering its last frame,
+        // which would otherwise read as a still picture. The probe is bounded
+        // (see `probe_window_capture_health`) and runs only on a transition
+        // into a log line and a `CaptureHealth` message; a monitor share is
+        // never probed. `TargetClosed` is reported for logging only — the
+        // `is_open` flow above already ends such a share.
+        if matches!(target, CaptureTarget::Window(_))
+            && last_health_probe.is_none_or(|at| at.elapsed() >= Duration::from_millis(500))
+        {
+            last_health_probe = Some(Instant::now());
+            let health = probe_capture_health(target);
+            if health != capture_health {
+                capture_health = health;
+                note_capture_health(health);
+                tracing::info!("screen capture health changed state={:?}", health);
+                let _ = tx.try_send(ScreenMsg::CaptureHealth(health));
             }
         }
         // Pace to an absolute deadline. A slow encode or a stalled display that
@@ -753,6 +1356,45 @@ fn admit_screen_keyframe(last_forced: Option<Instant>, now: Instant) -> bool {
     }
 }
 
+/// Encode milliseconds above which one encode counts against the frame
+/// budget: at the share's 30 fps a frame interval is about 33 ms, and an
+/// encode slower than this, plus capture and pacing, cannot hold the rate.
+const SCREEN_ENCODE_BUDGET_MS: f64 = 26.0;
+/// Consecutive over-budget encodes that trip the step-down guard: thirty
+/// at 30 fps is about a second of sustained overload.
+const SCREEN_OVER_BUDGET_STREAK: u32 = 30;
+
+/// Whether the streak ending in this encode is over budget: this encode
+/// itself was slower than the budget and the consecutive over-budget
+/// streak has reached the trip count.
+fn over_budget(encode_ms_last: f64, streak: u32) -> bool {
+    encode_ms_last > SCREEN_ENCODE_BUDGET_MS && streak >= SCREEN_OVER_BUDGET_STREAK
+}
+
+/// The over-budget streak after one encode: incremented by each encode
+/// slower than the budget, reset to zero by any in-budget encode.
+fn next_over_budget_streak(encode_ms_last: f64, streak: u32) -> u32 {
+    if encode_ms_last > SCREEN_ENCODE_BUDGET_MS {
+        streak.saturating_add(1)
+    } else {
+        0
+    }
+}
+
+/// Whether the over-budget guard should latch its step-down after this
+/// encode: only on the tripping encode (never once latched, so the
+/// caller's single INFO line fires once), and only from a box taller than
+/// the 720p software ceiling — at or below it there is nothing to step
+/// down to, and the guard is a no-op.
+fn guard_should_step_down(
+    encode_ms_last: f64,
+    streak: u32,
+    current_height: u32,
+    already_latched: bool,
+) -> bool {
+    !already_latched && current_height > SCREEN_HEIGHT && over_budget(encode_ms_last, streak)
+}
+
 /// Where the pacer stands after one iteration: the deadline the next iteration
 /// paces from, and how long to wait for it.
 ///
@@ -769,6 +1411,36 @@ fn pace(next: Instant, now: Instant, interval: Duration) -> (Instant, Option<Dur
         (now, None)
     } else {
         (target, None)
+    }
+}
+
+/// The governed capture interval, in seconds (the reciprocal of the cadence
+/// in fps), derived from the sustained encode cost beside [`pace`] so it is
+/// unit-tested without a clock.
+///
+/// The encode-cost EMA selects a rung: above 28 ms the share steps down to
+/// 15 fps (`1/15`), above 20 ms to 20 fps (`1/20`), and below 12 ms it
+/// recovers to the base SCREEN_FPS cadence (`1/30`). Between 12 and 20 ms
+/// inclusive the current interval holds, whatever rung it is on — that hold
+/// band is the hysteresis: a cadence at 15 fps does not climb back to 20
+/// merely because the EMA eased to 19 ms, and a fast encode does not flap
+/// the rate on a single frame.
+///
+/// This governs cadence only. The over-budget guard is independent: it
+/// still counts consecutive encodes slower than its own 26 ms budget
+/// (`next_over_budget_streak`) and latches the 720p box step-down
+/// (`guard_should_step_down`) on that streak, so a slower cadence neither
+/// resets the streak nor stands the guard down — at 15 fps thirty
+/// over-budget encodes simply take longer in wall time to accumulate.
+fn governed_interval_secs(ema_ms: f64, current_secs: f64) -> f64 {
+    if ema_ms > 28.0 {
+        1.0 / 15.0
+    } else if ema_ms > 20.0 {
+        1.0 / 20.0
+    } else if ema_ms < 12.0 {
+        1.0 / f64::from(SCREEN_FPS)
+    } else {
+        current_secs
     }
 }
 
@@ -1044,12 +1716,17 @@ impl<F: Floor + Send + Sync + 'static> ScreenRuntime<F> {
             tx,
             preview: Arc::clone(&self.preview),
             hw_policy: Arc::clone(&self.hw_policy),
+            // Seeded once per share, beside the policy clone it travels
+            // with: mid-share changes to ZR_SCREEN_MAX_HEIGHT do not
+            // resize a running share.
+            env_max_height: screen_max_height_from_env(),
         };
         match ScreenSend::start(setup) {
             Ok(send) => {
                 self.send = Some(send);
                 self.rx = Some(rx);
                 self.phase = Phase::Sharing;
+                reset_capture_health();
                 tracing::info!("screen share started");
                 notify(ShareNotice::Started);
             }
@@ -1085,6 +1762,7 @@ impl<F: Floor + Send + Sync + 'static> ScreenRuntime<F> {
                 // The capture thread is joined (its handle dropped above), so no
                 // further frame can be written; clearing now cannot race it.
                 self.clear_preview();
+                reset_capture_health();
                 // Queued, not waited on: the send thread keeps its tick, and
                 // the release still lands after anything ahead of it.
                 let _ = self.floor_tx.send(FloorCmd::Release);
@@ -1099,6 +1777,7 @@ impl<F: Floor + Send + Sync + 'static> ScreenRuntime<F> {
                 self.phase = Phase::Idle;
                 self.claim = None;
                 self.clear_preview();
+                reset_capture_health();
                 let _ = self.floor_tx.send(FloorCmd::CancelClaim);
                 tracing::info!("screen share stopped while the claim was in flight");
                 notify(ShareNotice::Stopped);
@@ -1126,6 +1805,11 @@ impl<F: Floor + Send + Sync + 'static> ScreenRuntime<F> {
                         self.published += 1;
                     }
                 }
+                Some(ScreenMsg::CaptureHealth(health)) => {
+                    // A health transition, not a frame: publish it to the
+                    // process-wide slot the UI polls and keep draining.
+                    note_capture_health(health);
+                }
                 Some(ScreenMsg::End(ScreenEnd::Lost(reason))) => {
                     // A capture that died mid-share is not a user's stop: drop
                     // the source, give the floor back, and say why.
@@ -1133,6 +1817,7 @@ impl<F: Floor + Send + Sync + 'static> ScreenRuntime<F> {
                     self.send = None;
                     self.phase = Phase::Idle;
                     self.clear_preview();
+                    reset_capture_health();
                     let _ = self.floor_tx.send(FloorCmd::Release);
                     tracing::warn!(error = %reason, "screen share lost mid-share");
                     notify(ShareNotice::Failed(reason));
@@ -1146,6 +1831,7 @@ impl<F: Floor + Send + Sync + 'static> ScreenRuntime<F> {
                     self.send = None;
                     self.phase = Phase::Idle;
                     self.clear_preview();
+                    reset_capture_health();
                     let _ = self.floor_tx.send(FloorCmd::Release);
                     tracing::info!("screen share ended: the shared window closed");
                     notify(ShareNotice::TargetClosed);
@@ -2060,29 +2746,435 @@ mod tests {
     }
 
     #[test]
-    fn encode_box_fits_the_source_into_the_720p_box_by_tier() {
-        use zoom_client_media::encode::{SCREEN_720P_BPS, SCREEN_1080P_BPS};
-        // A 1080p source is sent at 720p on the 720p tier, and so is a larger
-        // 16:9 source: the box is the ceiling, never the source's own size.
-        assert_eq!(encode_box(1920, 1080), (1280, 720, SCREEN_720P_BPS));
-        assert_eq!(encode_box(2560, 1440), (1280, 720, SCREEN_720P_BPS));
-        // Inside the box the size is the source's own (never upscaled).
-        assert_eq!(encode_box(1280, 720), (1280, 720, SCREEN_720P_BPS));
-        assert_eq!(encode_box(640, 360), (640, 360, SCREEN_720P_BPS));
+    fn encode_box_for_fits_the_source_into_the_ceiling_box_by_tier() {
+        use ScreenCeiling::{Hw1080p, Sw720p};
+        // Hardware ceiling: a 1080p (or larger) source is sent at 1080p on
+        // the 1080p tier; a 720p source keeps the 720p tier's bitrate even
+        // inside the hardware box; smaller sources keep their own size
+        // (never upscaled) at the proportional bitrate.
+        assert_eq!(
+            encode_box_for(1920, 1080, Hw1080p, None),
+            (1920, 1080, 3_000_000)
+        );
+        assert_eq!(
+            encode_box_for(2560, 1440, Hw1080p, None),
+            (1920, 1080, 3_000_000)
+        );
+        assert_eq!(
+            encode_box_for(1280, 720, Hw1080p, None),
+            (1280, 720, 1_750_000)
+        );
+        // 640x360 is a quarter of 720p's pixels: the 720p curve gives
+        // 1,750,000 / 4 exactly.
+        assert_eq!(encode_box_for(640, 360, Hw1080p, None), (640, 360, 437_500));
+        // Software ceiling: the old fixed 720p box, now with the bitrate
+        // proportional below it.
+        assert_eq!(
+            encode_box_for(1920, 1080, Sw720p, None),
+            (1280, 720, 1_750_000)
+        );
+        assert_eq!(
+            encode_box_for(2560, 1440, Sw720p, None),
+            (1280, 720, 1_750_000)
+        );
+        assert_eq!(
+            encode_box_for(1280, 720, Sw720p, None),
+            (1280, 720, 1_750_000)
+        );
+        assert_eq!(encode_box_for(640, 360, Sw720p, None), (640, 360, 437_500));
         // Odd source dimensions come out even and inside the box, exactly as
-        // fit_even decides, on the tier their fitted pixel count falls in.
-        let (w, h, bps) = encode_box(1365, 767);
+        // fit_even decides, at the proportional bitrate of the fitted size:
+        // 1919x1079 floors to 1918x1078 under the hardware ceiling
+        // (3,000,000 * 1918*1078 / (1920*1080) by integer division), and
+        // 1365x767 fits the software box to 1280x718.
+        assert_eq!(
+            encode_box_for(1919, 1079, Hw1080p, None),
+            (1918, 1078, 2_991_325)
+        );
+        let (w, h, bps) = encode_box_for(1365, 767, Sw720p, None);
         assert_eq!((w, h), fit_even(1365, 767, SCREEN_WIDTH, SCREEN_HEIGHT));
+        assert_eq!((w, h, bps), (1280, 718, 1_745_138));
         assert!(
             w % 2 == 0 && h % 2 == 0 && w <= SCREEN_WIDTH && h <= SCREEN_HEIGHT,
             "the odd fit escaped the box or an axis: {w}x{h}"
         );
-        let tier = if u64::from(w) * u64::from(h) <= 1280 * 720 {
-            SCREEN_720P_BPS
-        } else {
-            SCREEN_1080P_BPS
+        // The proportional floor: a tiny box still gets the minimum bitrate.
+        assert_eq!(encode_box_for(320, 180, Hw1080p, None), (320, 180, 300_000));
+        assert_eq!(encode_box_for(320, 180, Sw720p, None), (320, 180, 300_000));
+    }
+
+    #[test]
+    fn the_env_height_cap_only_lowers_the_ceiling_box() {
+        use ScreenCeiling::{Hw1080p, Sw720p};
+        // A 540 cap lowers either family's box to the 960x540 16:9 box, at
+        // that box's proportional bitrate on both families.
+        assert_eq!(
+            encode_box_for(1920, 1080, Hw1080p, Some(540)),
+            (960, 540, 984_375)
+        );
+        assert_eq!(
+            encode_box_for(1920, 1080, Sw720p, Some(540)),
+            (960, 540, 984_375)
+        );
+        // A cap above the family ceiling never raises it: Sw stays at
+        // 720p under a 2160 cap, and Hw stays at its own 1080p.
+        assert_eq!(
+            encode_box_for(1920, 1080, Sw720p, Some(2160)),
+            (1280, 720, 1_750_000)
+        );
+        assert_eq!(
+            encode_box_for(1920, 1080, Hw1080p, Some(2160)),
+            (1920, 1080, 3_000_000)
+        );
+        // The 360 floor, through the parser, caps to a 640x360 box.
+        assert_eq!(parse_screen_max_height(Some("100")), Some(360));
+        assert_eq!(
+            encode_box_for(1920, 1080, Hw1080p, Some(360)),
+            (640, 360, 437_500)
+        );
+        assert_eq!(
+            encode_box_for(1920, 1080, Sw720p, Some(360)),
+            (640, 360, 437_500)
+        );
+        // Garbage parses to None, which is the backend family's default.
+        assert_eq!(
+            encode_box_for(
+                1920,
+                1080,
+                Hw1080p,
+                parse_screen_max_height(Some("garbage"))
+            ),
+            (1920, 1080, 3_000_000)
+        );
+    }
+
+    #[test]
+    fn parse_screen_max_height_clamps_numeric_and_ignores_garbage() {
+        assert_eq!(parse_screen_max_height(None), None);
+        assert_eq!(parse_screen_max_height(Some("")), None);
+        assert_eq!(parse_screen_max_height(Some("   ")), None);
+        assert_eq!(parse_screen_max_height(Some("garbage")), None);
+        assert_eq!(parse_screen_max_height(Some("12.5")), None);
+        assert_eq!(parse_screen_max_height(Some("-540")), None);
+        assert_eq!(parse_screen_max_height(Some("540")), Some(540));
+        assert_eq!(parse_screen_max_height(Some(" 720 ")), Some(720));
+        assert_eq!(parse_screen_max_height(Some("360")), Some(360));
+        assert_eq!(parse_screen_max_height(Some("2160")), Some(2160));
+        assert_eq!(
+            parse_screen_max_height(Some("100")),
+            Some(360),
+            "a below-range numeric clamps to the floor"
+        );
+        assert_eq!(parse_screen_max_height(Some("0")), Some(360));
+        assert_eq!(
+            parse_screen_max_height(Some("9999")),
+            Some(2160),
+            "an above-range numeric clamps to the cap"
+        );
+    }
+
+    fn rect(x: i32, y: i32, w: i32, h: i32) -> Rect {
+        Rect { x, y, w, h }
+    }
+
+    #[test]
+    fn a_rect_is_covered_by_itself_its_quadrants_and_larger_rects() {
+        let target = rect(0, 0, 100, 80);
+        assert!(is_rect_fully_covered(target, &[target]), "one exact cover");
+        assert!(
+            is_rect_fully_covered(
+                target,
+                &[
+                    rect(0, 0, 50, 40),
+                    rect(50, 0, 50, 40),
+                    rect(0, 40, 50, 40),
+                    rect(50, 40, 50, 40),
+                ]
+            ),
+            "four quadrants tile the target"
+        );
+        assert!(
+            is_rect_fully_covered(target, &[rect(-50, -50, 500, 500)]),
+            "an occluder larger than the target covers it"
+        );
+        // An L-shape union with the bottom-right quadrant missing leaves a
+        // notch: not covered.
+        assert!(
+            !is_rect_fully_covered(target, &[rect(0, 0, 100, 40), rect(0, 40, 50, 40)]),
+            "an L-shaped union with a notch must not cover"
+        );
+    }
+
+    #[test]
+    fn a_peek_of_one_pixel_and_disjoint_occluders_are_not_coverage() {
+        let target = rect(0, 0, 100, 80);
+        assert!(
+            !is_rect_fully_covered(target, &[rect(0, 0, 99, 80)]),
+            "a 1 px peek on the right is not covered"
+        );
+        assert!(
+            !is_rect_fully_covered(target, &[rect(0, 0, 100, 79)]),
+            "a 1 px peek at the bottom is not covered"
+        );
+        assert!(
+            !is_rect_fully_covered(target, &[rect(0, 0, 40, 80), rect(60, 0, 40, 80)]),
+            "disjoint occluders with a gap must not cover"
+        );
+        assert!(
+            !is_rect_fully_covered(target, &[]),
+            "no occluders never cover a real target"
+        );
+        assert!(
+            !is_rect_fully_covered(target, &[rect(500, 500, 10, 10)]),
+            "an occluder that misses the target contributes nothing"
+        );
+    }
+
+    #[test]
+    fn empty_targets_are_vacuously_covered_and_negative_coordinates_work() {
+        assert!(
+            is_rect_fully_covered(rect(0, 0, 0, 80), &[]),
+            "a zero-width target is vacuously covered"
+        );
+        assert!(
+            is_rect_fully_covered(rect(10, 10, -5, 80), &[]),
+            "a negative-width target is vacuously covered"
+        );
+        // Triple-monitor layout: the target sits at negative coordinates.
+        let target = rect(-1920, -100, 800, 600);
+        assert!(
+            is_rect_fully_covered(target, &[rect(-2000, -200, 1000, 800)]),
+            "a negative-coordinate target under a larger occluder is covered"
+        );
+        assert!(
+            !is_rect_fully_covered(target, &[rect(-1920, -100, 799, 600)]),
+            "the same target with a 1 px peek at negative coordinates is not"
+        );
+        // Overlapping (not merely tiling) occluders still cover.
+        assert!(
+            is_rect_fully_covered(
+                rect(0, 0, 100, 100),
+                &[rect(0, 0, 80, 100), rect(20, 0, 80, 100)]
+            ),
+            "overlapping occluders cover"
+        );
+    }
+
+    #[test]
+    fn the_capture_health_classifier_follows_its_priority_table() {
+        let facts = |target_exists, target_iconic, self_rects_cover, others_cover, all_cover| {
+            CaptureHealthFacts {
+                target_exists,
+                target_iconic,
+                self_rects_cover,
+                others_cover,
+                all_cover,
+            }
         };
-        assert_eq!(bps, tier, "the odd fit took the wrong bitrate tier");
+        // A static, fully visible window is Active: no cover at all.
+        assert_eq!(
+            classify_capture_health(facts(true, false, false, false, false)),
+            CaptureHealth::Active
+        );
+        assert_eq!(
+            classify_capture_health(facts(false, false, false, false, false)),
+            CaptureHealth::TargetClosed,
+            "a gone target is closed whatever else holds"
+        );
+        assert_eq!(
+            classify_capture_health(facts(false, true, true, true, true)),
+            CaptureHealth::TargetClosed,
+            "closed outranks minimized and covered"
+        );
+        assert_eq!(
+            classify_capture_health(facts(true, true, true, true, true)),
+            CaptureHealth::Minimized,
+            "iconic outranks covered"
+        );
+        assert_eq!(
+            classify_capture_health(facts(true, false, true, false, true)),
+            CaptureHealth::OccludedBySelf,
+            "self alone covers"
+        );
+        assert_eq!(
+            classify_capture_health(facts(true, false, true, true, true)),
+            CaptureHealth::OccludedBySelf,
+            "self alone still wins when others also cover"
+        );
+        assert_eq!(
+            classify_capture_health(facts(true, false, false, false, true)),
+            CaptureHealth::OccludedBySelf,
+            "joint cover where others alone fall short counts as by-self"
+        );
+        assert_eq!(
+            classify_capture_health(facts(true, false, false, true, true)),
+            CaptureHealth::OccludedByOther,
+            "others alone cover, self not needed"
+        );
+        assert_eq!(
+            classify_capture_health(facts(true, false, false, true, false)),
+            CaptureHealth::Active,
+            "inconsistent facts (others cover but all does not) stay Active"
+        );
+    }
+
+    #[test]
+    fn capture_health_codes_round_trip_and_unknown_codes_are_active() {
+        for health in [
+            CaptureHealth::Active,
+            CaptureHealth::Minimized,
+            CaptureHealth::OccludedBySelf,
+            CaptureHealth::OccludedByOther,
+            CaptureHealth::TargetClosed,
+        ] {
+            assert_eq!(health_from_code(health_code(health)), health);
+        }
+        assert_eq!(health_from_code(u8::MAX), CaptureHealth::Active);
+        assert_eq!(CaptureHealth::default(), CaptureHealth::Active);
+    }
+
+    #[test]
+    fn a_monitor_target_is_never_probed_into_a_warning() {
+        assert_eq!(
+            probe_capture_health(CaptureTarget::Primary),
+            CaptureHealth::Active
+        );
+        assert_eq!(
+            probe_capture_health(CaptureTarget::Monitor(1)),
+            CaptureHealth::Active
+        );
+    }
+
+    #[test]
+    fn screen_ceiling_follows_the_policy_then_the_resolved_backend() {
+        // The opening (pre-backend) ceiling is seeded from the policy:
+        // SoftwareOnly at once to 720p, Auto/HardwareOnly optimistic.
+        assert_eq!(
+            ScreenCeiling::from_choice(HwEncodeChoice::Software),
+            ScreenCeiling::Sw720p
+        );
+        assert_eq!(
+            ScreenCeiling::from_choice(HwEncodeChoice::Auto),
+            ScreenCeiling::Hw1080p
+        );
+        assert_eq!(
+            ScreenCeiling::from_choice(HwEncodeChoice::Hardware),
+            ScreenCeiling::Hw1080p
+        );
+        // Thereafter it follows the encoder's resolved backend name: only
+        // mf-hw earns the 1080p box.
+        assert_eq!(ScreenCeiling::from_backend("mf-hw"), ScreenCeiling::Hw1080p);
+        assert_eq!(
+            ScreenCeiling::from_backend("openh264"),
+            ScreenCeiling::Sw720p
+        );
+        assert_eq!(
+            ScreenCeiling::from_backend("vaapi"),
+            ScreenCeiling::Sw720p,
+            "an unknown backend must not earn the hardware box"
+        );
+        // A latched step-down wins over a hardware backend; unlatched, the
+        // backend alone decides.
+        assert_eq!(desired_screen_ceiling("mf-hw", true), ScreenCeiling::Sw720p);
+        assert_eq!(
+            desired_screen_ceiling("openh264", true),
+            ScreenCeiling::Sw720p
+        );
+        assert_eq!(
+            desired_screen_ceiling("mf-hw", false),
+            ScreenCeiling::Hw1080p
+        );
+        assert_eq!(
+            desired_screen_ceiling("openh264", false),
+            ScreenCeiling::Sw720p
+        );
+    }
+
+    #[test]
+    fn the_over_budget_guard_builds_resets_and_latches_only_above_720p() {
+        // The streak builds on consecutive over-budget encodes and trips
+        // at thirty of them.
+        let mut streak = 0;
+        for _ in 0..29 {
+            streak = next_over_budget_streak(30.0, streak);
+        }
+        assert_eq!(streak, 29);
+        assert!(
+            !over_budget(30.0, streak),
+            "29 consecutive over-budget encodes tripped the guard"
+        );
+        streak = next_over_budget_streak(30.0, streak);
+        assert_eq!(streak, 30);
+        assert!(
+            over_budget(30.0, streak),
+            "30 consecutive over-budget encodes did not trip the guard"
+        );
+        // Any in-budget encode resets it, and the budget edge is exclusive.
+        assert_eq!(next_over_budget_streak(10.0, streak), 0);
+        assert_eq!(
+            next_over_budget_streak(26.0, 5),
+            0,
+            "an encode exactly at budget is in budget"
+        );
+        assert_eq!(next_over_budget_streak(26.1, 5), 6);
+        assert!(!over_budget(26.0, 30));
+        assert!(
+            !over_budget(10.0, 30),
+            "a fast encode is never over budget, whatever the streak"
+        );
+        // Latch conditions: the tripping encode, from a box taller than
+        // 720p, not already latched. At or below 720p it is a no-op.
+        assert!(guard_should_step_down(30.0, 30, 1080, false));
+        assert!(!guard_should_step_down(30.0, 29, 1080, false));
+        assert!(
+            !guard_should_step_down(30.0, 30, 720, false),
+            "at 720p the guard is a no-op"
+        );
+        assert!(
+            !guard_should_step_down(30.0, 30, 540, false),
+            "below 720p the guard is a no-op"
+        );
+        assert!(
+            !guard_should_step_down(30.0, 30, 1080, true),
+            "already latched: no second step-down"
+        );
+    }
+
+    #[test]
+    fn the_governed_interval_steps_down_past_the_ema_thresholds() {
+        // Above 28 ms: the 15 fps rung. Exactly at 28 is not past it.
+        assert_eq!(governed_interval_secs(29.0, 1.0 / 30.0), 1.0 / 15.0);
+        assert_eq!(governed_interval_secs(28.1, 1.0 / 30.0), 1.0 / 15.0);
+        assert_eq!(governed_interval_secs(28.0, 1.0 / 30.0), 1.0 / 20.0);
+        // Above 20 ms: the 20 fps rung. Exactly at 20 is not past it and
+        // falls into the hold band below.
+        assert_eq!(governed_interval_secs(20.1, 1.0 / 30.0), 1.0 / 20.0);
+        assert_eq!(governed_interval_secs(20.0, 1.0 / 30.0), 1.0 / 30.0);
+        // From the 15 fps rung, cost easing back through the >20 band
+        // returns to 20 fps (and no further: see the hold test).
+        assert_eq!(governed_interval_secs(25.0, 1.0 / 15.0), 1.0 / 20.0);
+    }
+
+    #[test]
+    fn the_governed_interval_holds_in_the_band_and_recovers_below_it() {
+        // Between 12 and 20 ms inclusive the interval holds, on whichever
+        // rung the cadence currently sits: this band is the hysteresis that
+        // stops the rate flapping around a threshold.
+        for current in [1.0 / 15.0, 1.0 / 20.0, 1.0 / 30.0] {
+            assert_eq!(
+                governed_interval_secs(16.0, current),
+                current,
+                "the hold band moved a {current} s cadence"
+            );
+        }
+        // Both edges hold too: exactly 12 is not below the recovery
+        // threshold, and an arbitrary current cadence passes through
+        // verbatim rather than being snapped to a rung.
+        assert_eq!(governed_interval_secs(12.0, 1.0 / 20.0), 1.0 / 20.0);
+        assert_eq!(governed_interval_secs(12.0, 0.05), 0.05);
+        // Below 12 ms the cadence recovers to the base SCREEN_FPS rate.
+        assert_eq!(governed_interval_secs(11.9, 1.0 / 15.0), 1.0 / 30.0);
+        assert_eq!(governed_interval_secs(0.0, 1.0 / 20.0), 1.0 / 30.0);
     }
 
     #[test]
@@ -2222,6 +3314,7 @@ mod tests {
                     preview: &slot,
                     stop: &thread_stop,
                     hw_policy: &hw_policy,
+                    env_max_height: None,
                 },
             );
         });
@@ -2233,6 +3326,7 @@ mod tests {
         while !saw_end && Instant::now() < deadline {
             match rx.recv_timeout(Duration::from_millis(200)) {
                 Ok(ScreenMsg::Packet(packet)) => packets.push(packet),
+                Ok(ScreenMsg::CaptureHealth(_)) => {}
                 Ok(ScreenMsg::End(_)) => saw_end = true,
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => saw_end = true,
@@ -2434,6 +3528,7 @@ mod tests {
                     preview: &slot,
                     stop: &thread_stop,
                     hw_policy: &hw_policy,
+                    env_max_height: None,
                 },
             );
         });
@@ -2443,6 +3538,7 @@ mod tests {
         while !saw_end && Instant::now() < deadline {
             match rx.recv_timeout(Duration::from_millis(200)) {
                 Ok(ScreenMsg::Packet(packet)) => packets.push(packet),
+                Ok(ScreenMsg::CaptureHealth(_)) => {}
                 Ok(ScreenMsg::End(_)) => saw_end = true,
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => saw_end = true,
@@ -2610,6 +3706,7 @@ mod tests {
                     preview: &slot,
                     stop: &thread_stop,
                     hw_policy: &hw_policy,
+                    env_max_height: None,
                 },
             );
         });
@@ -2628,6 +3725,7 @@ mod tests {
                         flip_index = Some(packets.len());
                     }
                 }
+                Ok(ScreenMsg::CaptureHealth(_)) => {}
                 Ok(ScreenMsg::End(_)) => saw_end = true,
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => saw_end = true,

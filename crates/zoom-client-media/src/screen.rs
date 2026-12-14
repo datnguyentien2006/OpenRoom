@@ -261,7 +261,107 @@ pub fn packed_to_i420_fit(
     // where one division over the whole 2x2 footprint could differ by one.
     // The 2x2 groups tile the output — and so the source — without overlap,
     // so every source pixel is read once and no scratch image is allocated.
-    for by in 0..ch {
+    // Output-row bands: a tall output is split by chroma rows (each band
+    // starts on a whole 2x2 group, so bands never share a source pixel or an
+    // output sample) and converted on scoped threads; a small output stays
+    // on the calling thread and spawns nothing. The split is safe by
+    // construction — each plane is cut with `chunks_mut` into disjoint band
+    // slices and the source is shared read-only — so the output is
+    // byte-identical to the single-threaded walk either way.
+    let band = I420FitBand {
+        w,
+        h,
+        stride,
+        row_bytes,
+        ow,
+        oh,
+        cw,
+        b_off,
+        r_off,
+    };
+    let workers = if oh >= 360 {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .clamp(1, 4)
+    } else {
+        1
+    };
+    let bands = workers.min(ch);
+    if bands <= 1 {
+        fill_i420_fit_band(src, band, 0, &mut frame.y, &mut frame.u, &mut frame.v);
+    } else {
+        let band_by = ch.div_ceil(bands);
+        let y_bands: Vec<&mut [u8]> = frame.y.chunks_mut(band_by * 2 * ow).collect();
+        let u_bands: Vec<&mut [u8]> = frame.u.chunks_mut(band_by * cw).collect();
+        let v_bands: Vec<&mut [u8]> = frame.v.chunks_mut(band_by * cw).collect();
+        debug_assert_eq!(y_bands.len(), u_bands.len());
+        debug_assert_eq!(u_bands.len(), v_bands.len());
+        std::thread::scope(|scope| {
+            for (band_index, ((y_band, u_band), v_band)) in
+                y_bands.into_iter().zip(u_bands).zip(v_bands).enumerate()
+            {
+                let by_start = band_index * band_by;
+                let _ = scope.spawn(move || {
+                    fill_i420_fit_band(src, band, by_start, y_band, u_band, v_band);
+                });
+            }
+        });
+    }
+
+    Some(frame)
+}
+
+/// The geometry and channel offsets one [`packed_to_i420_fit`] band walks:
+/// source size and pitch, output size, chroma width, and the blue/red byte
+/// offsets `order` named. Bundled so the band worker stays readable instead
+/// of taking a dozen scalar parameters.
+#[derive(Clone, Copy)]
+struct I420FitBand {
+    w: usize,
+    h: usize,
+    stride: usize,
+    row_bytes: usize,
+    ow: usize,
+    oh: usize,
+    cw: usize,
+    b_off: usize,
+    r_off: usize,
+}
+
+/// Fill one band of output rows of [`packed_to_i420_fit`]: the chroma rows
+/// starting at `by_start`, into the band slices of the three planes.
+///
+/// The slices are local to the band — `y` holds two luma rows per chroma
+/// row (`band_ch * 2 * ow` bytes), `u`/`v` hold `band_ch * cw` — while
+/// every source coordinate is absolute, computed from `by_start` exactly as
+/// the unsplit walk computed it. That is what makes a banded conversion
+/// byte-identical to the single-threaded one: same blocks, same truncations,
+/// disjoint writes.
+fn fill_i420_fit_band(
+    src: &[u8],
+    band: I420FitBand,
+    by_start: usize,
+    y: &mut [u8],
+    u: &mut [u8],
+    v: &mut [u8],
+) {
+    let I420FitBand {
+        w,
+        h,
+        stride,
+        row_bytes,
+        ow,
+        oh,
+        cw,
+        b_off,
+        r_off,
+    } = band;
+    let band_ch = u.len() / cw;
+    debug_assert_eq!(v.len(), u.len());
+    debug_assert_eq!(y.len(), band_ch * 2 * ow);
+    for local_by in 0..band_ch {
+        let by = by_start + local_by;
         for bx in 0..cw {
             let (mut sum_b, mut sum_g, mut sum_r) = (0i32, 0i32, 0i32);
             for dy in 0..2 {
@@ -278,8 +378,8 @@ pub fn packed_to_i420_fit(
                     let x0 = ox * w / ow;
                     let x1 = ((ox + 1) * w / ow).clamp(x0 + 1, w);
                     let (mut block_b, mut block_g, mut block_r, mut n) = (0u64, 0u64, 0u64, 0u64);
-                    for y in y0..y1 {
-                        let row = &src[y * stride..y * stride + row_bytes];
+                    for sy in y0..y1 {
+                        let row = &src[sy * stride..sy * stride + row_bytes];
                         for px in row[x0 * 4..x1 * 4].as_chunks::<4>().0 {
                             block_b += u64::from(px[b_off]);
                             block_g += u64::from(px[1]);
@@ -290,7 +390,8 @@ pub fn packed_to_i420_fit(
                     let b = (block_b / n) as i32;
                     let g = (block_g / n) as i32;
                     let r = (block_r / n) as i32;
-                    frame.y[oy * ow + ox] = clamp8(((66 * r + 129 * g + 25 * b + 128) >> 8) + 16);
+                    y[(local_by * 2 + dy) * ow + ox] =
+                        clamp8(((66 * r + 129 * g + 25 * b + 128) >> 8) + 16);
                     sum_b += b;
                     sum_g += g;
                     sum_r += r;
@@ -299,12 +400,10 @@ pub fn packed_to_i420_fit(
             let b = sum_b / 4;
             let g = sum_g / 4;
             let r = sum_r / 4;
-            frame.u[by * cw + bx] = clamp8(((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128);
-            frame.v[by * cw + bx] = clamp8(((112 * r - 94 * g - 18 * b + 128) >> 8) + 128);
+            u[local_by * cw + bx] = clamp8(((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128);
+            v[local_by * cw + bx] = clamp8(((112 * r - 94 * g - 18 * b + 128) >> 8) + 128);
         }
     }
-
-    Some(frame)
 }
 
 /// Drain a frame producer to its newest item, dropping every intermediate
@@ -736,6 +835,66 @@ mod tests {
         let expected =
             reference_two_pass(&src, 8, 8, 32, 4, 4, PixelOrder::Rgb).expect("rgb reference");
         assert_eq!(fit, expected, "the rgb one-pass fit diverged");
+    }
+
+    /// A tall fit (output height at the 360-row parallel threshold) is
+    /// byte-identical to the two-pass reference: box-average into a scratch
+    /// image, then the plain converter. The exact 2x source makes every
+    /// output pixel the average of its 2x2 block, so the reference needs no
+    /// general block-edge maths; a band boundary that dropped, duplicated or
+    /// shifted rows would diverge here.
+    #[test]
+    fn a_tall_fit_matches_the_two_pass_reference() {
+        // Deterministic pseudo-random 1280x720 source, reduced to 640x360.
+        let (sw, sh, ow, oh) = (1280usize, 720usize, 640usize, 360usize);
+        let mut src = Vec::with_capacity(sw * sh * 4);
+        let mut s = 0x9e37_79b9_7f4a_7c15u64;
+        for _ in 0..sw * sh {
+            let mut px = [255u8; 4];
+            for slot in px.iter_mut().take(3) {
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                *slot = (s >> 32) as u8;
+            }
+            src.extend_from_slice(&px);
+        }
+        // The two-pass reference at exactly 2x: average each 2x2 block into
+        // the scratch image (BGRA order), then run the plain converter.
+        let mut reduced = vec![0u8; ow * oh * 4];
+        for oy in 0..oh {
+            for ox in 0..ow {
+                let (mut sum_b, mut sum_g, mut sum_r) = (0u32, 0u32, 0u32);
+                for dy in 0..2 {
+                    for dx in 0..2 {
+                        let p = ((oy * 2 + dy) * sw + (ox * 2 + dx)) * 4;
+                        sum_b += u32::from(src[p]);
+                        sum_g += u32::from(src[p + 1]);
+                        sum_r += u32::from(src[p + 2]);
+                    }
+                }
+                let out = (oy * ow + ox) * 4;
+                reduced[out] = (sum_b / 4) as u8;
+                reduced[out + 1] = (sum_g / 4) as u8;
+                reduced[out + 2] = (sum_r / 4) as u8;
+                reduced[out + 3] = 255;
+            }
+        }
+        let expected = bgra_to_i420(&reduced, ow as u32, oh as u32, (ow * 4) as u32)
+            .expect("the two-pass reference");
+        let fit = bgra_to_i420_fit(
+            &src,
+            sw as u32,
+            sh as u32,
+            (sw * 4) as u32,
+            ow as u32,
+            oh as u32,
+        )
+        .expect("the tall fit");
+        assert_eq!(
+            fit, expected,
+            "the tall (banded) fit diverged from the two-pass reference"
+        );
     }
 
     #[test]

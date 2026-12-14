@@ -80,6 +80,7 @@ screen-portal = ["zoom-client-media/screen-portal"]
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, optional = true, features = [
     "Win32_Foundation",
+    "Win32_Graphics_Dwm",
     "Win32_UI_WindowsAndMessaging",
 ] }
 
