@@ -28,6 +28,14 @@
 //!   disconnected sample), and `!connected` -> `NetQuality::Disconnected`.
 //!   Both apply immediately and clear on the first normal sample after the
 //!   condition ends.
+//!
+//! FnF-4b smooths only the **displayed** number, not the tier: the finite
+//! `rtt_ms` samples feed an EWMA ([`Estimator::RTT_EWMA_ALPHA`]) whose value
+//! the chip reads via [`Estimator::display_rtt_ms`], latched behind a
+//! [`Estimator::RTT_DISPLAY_DEADBAND_MS`] deadband so 1 Hz TWCC jitter does not
+//! make the readout jump (`28 -> 46 -> 73 -> 31 ms`) every second. Tier
+//! evaluation stays on the raw sample, so a real degradation is never hidden
+//! — the tier flips on the same raw thresholds and hysteresis as before.
 
 /// Stored (hysteresis) quality, plus the two immediate overrides.
 /// The stored state is only ever `Good`/`Fair`/`Poor`.
@@ -95,17 +103,35 @@ pub struct Estimator {
     state: NetQuality,
     candidate: NetQuality,
     streak: u8,
+    /// The smoothed display RTT (FnF-4b): an EWMA over the finite `rtt_ms`
+    /// samples. `None` until the first finite sample.
+    rtt_ewma: Option<f32>,
+    /// The latched value the chip shows — the EWMA, but only moved when it has
+    /// drifted at least [`Self::RTT_DISPLAY_DEADBAND_MS`] from the last shown
+    /// value, so per-second jitter does not make the readout jump.
+    rtt_shown: Option<f32>,
 }
 
 impl Estimator {
     /// Consecutive samples at one raw tier required to flip the state.
     const STREAK_TO_FLIP: u8 = 3;
 
+    /// Weight of the newest sample in the display-RTT EWMA (0.25..0.30 is the
+    /// useful band: fast enough to follow a real step, slow enough to hide the
+    /// 1 Hz TWCC jitter).
+    const RTT_EWMA_ALPHA: f32 = 0.3;
+
+    /// A displayed-RTT change smaller than this is held back, so the readout
+    /// settles instead of tracking every small wobble.
+    const RTT_DISPLAY_DEADBAND_MS: f32 = 3.0;
+
     pub fn new() -> Self {
         Self {
             state: NetQuality::Good,
             candidate: NetQuality::Good,
             streak: 0,
+            rtt_ewma: None,
+            rtt_shown: None,
         }
     }
 
@@ -124,6 +150,35 @@ impl Estimator {
         self.state
     }
 
+    /// The smoothed RTT the chip should show (FnF-4b). `None` until a finite,
+    /// positive `rtt_ms` has been folded in. This is a display value only — the
+    /// tier still reads the raw samples, so a real spike is never masked, only
+    /// the displayed number is calmed.
+    pub fn display_rtt_ms(&self) -> Option<f32> {
+        self.rtt_shown
+    }
+
+    /// Fold one sample's RTT into the display smoother. A non-finite or
+    /// non-positive value is not a round-trip measurement and leaves the
+    /// smoother untouched.
+    fn smooth_display_rtt(&mut self, rtt_ms: Option<f32>) {
+        let Some(v) = rtt_ms.filter(|v| v.is_finite() && *v > 0.0) else {
+            return;
+        };
+        // Seed from the first finite sample: the badge shows a real number at
+        // once rather than ramping up from zero.
+        self.rtt_ewma = Some(match self.rtt_ewma {
+            None => v,
+            Some(prev) => prev + Self::RTT_EWMA_ALPHA * (v - prev),
+        });
+        let smoothed = self.rtt_ewma.unwrap_or(v);
+        self.rtt_shown = Some(match self.rtt_shown {
+            None => smoothed,
+            Some(shown) if (smoothed - shown).abs() >= Self::RTT_DISPLAY_DEADBAND_MS => smoothed,
+            Some(shown) => shown,
+        });
+    }
+
     /// Fold one stats window in and return the quality to display.
     ///
     /// Precedence: `reconnecting` override first, then `!connected`
@@ -136,6 +191,9 @@ impl Estimator {
         if !s.connected {
             return NetQuality::Disconnected;
         }
+        // FnF-4b: the display smoother reads the same sample the tier does but
+        // never feeds the tier, which stays on the raw value.
+        self.smooth_display_rtt(s.rtt_ms);
         let raw = raw_tier(&s);
         if raw == self.state {
             self.candidate = self.state;
@@ -497,5 +555,110 @@ mod tests {
                 "rtt {rtt_ms:?} loss {loss_pct:?}"
             );
         }
+    }
+
+    #[test]
+    fn display_rtt_seeds_from_the_first_finite_sample() {
+        let mut est = Estimator::new();
+        assert_eq!(est.display_rtt_ms(), None);
+        // 35 ms shows as 35 ms at once — not a ramp up from zero or 30 % of it.
+        est.sample(with_rtt(Some(35.0)), false);
+        assert_eq!(est.display_rtt_ms(), Some(35.0));
+    }
+
+    #[test]
+    fn display_rtt_smooths_a_jittery_1hz_sequence_and_bounds_the_step() {
+        // A localhost TWCC sequence: raw values swing 45-55 ms per tick, which
+        // is what made the badge manic. The displayed value may never move more
+        // than 20 ms between ticks and settles near the mean.
+        let mut est = Estimator::new();
+        let seq = [28.0, 73.0, 18.0, 65.0, 31.0, 58.0];
+        let mut prev: Option<f32> = None;
+        for v in seq {
+            est.sample(with_rtt(Some(v)), false);
+            let shown = est
+                .display_rtt_ms()
+                .expect("every finite sample yields a display value");
+            assert!(shown.is_finite() && shown > 0.0, "shown {shown}");
+            if let Some(p) = prev {
+                assert!(
+                    (shown - p).abs() <= 20.0,
+                    "display jumped {} -> {} ms between ticks",
+                    p,
+                    shown
+                );
+            }
+            prev = Some(shown);
+        }
+        let mean = seq.iter().sum::<f32>() / seq.len() as f32;
+        let shown = est.display_rtt_ms().expect("a display value");
+        assert!(
+            (shown - mean).abs() < 15.0,
+            "smoothed {shown} should be near the mean {mean}"
+        );
+    }
+
+    #[test]
+    fn display_rtt_follows_a_sustained_degradation_and_tier_still_flips_poor() {
+        let mut est = Estimator::new();
+        est.sample(with_rtt(Some(30.0)), false);
+        assert_eq!(est.display_rtt_ms(), Some(30.0));
+        // The tier reads the raw sample (350 ms >= 300 -> Poor) and flips on the
+        // third; the display follows the sustained step upward.
+        assert_eq!(est.sample(with_rtt(Some(350.0)), false), NetQuality::Good);
+        assert_eq!(est.sample(with_rtt(Some(350.0)), false), NetQuality::Good);
+        assert_eq!(est.sample(with_rtt(Some(350.0)), false), NetQuality::Poor);
+        assert_eq!(est.quality(), NetQuality::Poor);
+        let shown = est.display_rtt_ms().expect("a display value");
+        assert!(
+            shown > 200.0,
+            "the display must follow a sustained spike, got {shown}"
+        );
+    }
+
+    #[test]
+    fn display_rtt_ignores_none_nan_and_nonpositive_samples() {
+        let mut est = Estimator::new();
+        for bad in [
+            None,
+            Some(f32::NAN),
+            Some(f32::INFINITY),
+            Some(-5.0),
+            Some(0.0),
+        ] {
+            est.sample(with_rtt(bad), false);
+            assert_eq!(est.display_rtt_ms(), None, "sample {bad:?}");
+        }
+        // A valid sample seeds it, and a later invalid one does not erase it.
+        est.sample(with_rtt(Some(42.0)), false);
+        assert_eq!(est.display_rtt_ms(), Some(42.0));
+        est.sample(with_rtt(Some(f32::NAN)), false);
+        assert_eq!(est.display_rtt_ms(), Some(42.0));
+        // reset() forgets the smoother along with the tier state.
+        est.reset();
+        assert_eq!(est.display_rtt_ms(), None);
+    }
+
+    #[test]
+    fn display_rtt_holds_a_sub_deadband_drift_until_it_matters() {
+        // The deadband is the whole difference between "an EWMA" and "an EWMA
+        // with a latch": without it the badge would follow every sub-3 ms
+        // wobble. Each step below moves the EWMA but stays under the deadband,
+        // so the displayed value must not move at all.
+        let mut est = Estimator::new();
+        est.sample(with_rtt(Some(100.0)), false);
+        assert_eq!(est.display_rtt_ms(), Some(100.0));
+        // EWMA walks 100.3 -> 100.51 -> 100.96; drift 0.3/0.51/0.96 < 3.0.
+        for v in [101.0, 101.0, 102.0] {
+            est.sample(with_rtt(Some(v)), false);
+            assert_eq!(est.display_rtt_ms(), Some(100.0), "sample {v}");
+        }
+        // One sample past the deadband (EWMA 103.67, drift 3.67) releases it.
+        est.sample(with_rtt(Some(110.0)), false);
+        let shown = est.display_rtt_ms().expect("a display value");
+        assert!(
+            (103.0..104.0).contains(&shown),
+            "the latch should release just past the deadband, got {shown}"
+        );
     }
 }

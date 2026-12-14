@@ -55,6 +55,13 @@ cpal = { workspace = true, optional = true }
 # the thread asks for itself, once; when the kernel refuses (the normal
 # unprivileged case) the refusal is reported and nothing else changes.
 libc = { version = "0.2", optional = true }
+# Structured logging. The desktop shell installs the `tracing` subscriber
+# (`zoom-desktop/src/logging.rs`), so the hardware-codec selection and one-shot
+# fallback lines are `info!`/`debug!` events rather than raw `eprintln!`:
+# filterable and redacted, quiet on stderr in a normal run, and visible under
+# `RUST_LOG=debug`. Already in the workspace lock via `zoom-desktop`, so this
+# adds no crate to `Cargo.lock`.
+tracing = { workspace = true }
 
 # The WebRTC stack, per platform. The same implementation of ICE/DTLS/SRTP as
 # the SFU, so both ends of one offer/answer are one codebase. The crypto

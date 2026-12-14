@@ -2122,7 +2122,7 @@ network_quality_changed on transitions only). App stores net_rtt_ms
 (app.rs:191) and net_loss_pct (app.rs:194), cleared on Reconnected
 (app.rs:2082-2083) and leave. Estimator::reset() and prev_stats=None
 run at the install/Tier-1/Tier-2 rebuild sites. Weak splits into
-Fair/Poor (net_quality.rs:35; NetFair i18n.rs:340, NetPoor
+Fair/Poor (net_quality.rs:43; NetFair i18n.rs:340, NetPoor
 i18n.rs:341, NetWeak removed); the chip appends metrics_suffix
 (meeting.rs:389) to Good/Fair/Poor only — Reconnecting and
 Disconnected stay plain.
@@ -2301,8 +2301,8 @@ storms, clean fallthrough to Intel QSV, selected friendly name stored
 (crates/zoom-client-media/src/codec_mf.rs:1494) and exposed at
 crates/zoom-client-media/src/codec_mf.rs:1503 (decoder twin at
 crates/zoom-client-media/src/codec_mf.rs:2153), printed with mft= at
-`crates/zoom-desktop/src/screen.rs:412`. Decoder (still opt-in
-ZR_HW_DECODE=1 at crates/zoom-client-media/src/hw_codec.rs:134):
+`crates/zoom-desktop/src/screen.rs:421`. Decoder (still opt-in
+ZR_HW_DECODE=1 at crates/zoom-client-media/src/hw_codec.rs:137):
 unlock + event-generator cast detection
 (crates/zoom-client-media/src/codec_mf.rs:1758,
 crates/zoom-client-media/src/codec_mf.rs:747), feeds-first sync pump
@@ -2322,8 +2322,8 @@ decode_ms_avg/max, errors, backlog/backlog_max, backend, mft_name
 (crates/zoom-client-media/src/pipeline.rs:466 through
 crates/zoom-client-media/src/pipeline.rs:472), Counter accumulation at
 the existing measure site (crates/zoom-client-media/src/pipeline.rs:1151),
-desktop emission on change at crates/zoom-desktop/src/media.rs:4885
-and ~10s at `crates/zoom-desktop/src/media.rs:4915` (exact strings:
+desktop emission on change at crates/zoom-desktop/src/media.rs:4888
+and ~10s at `crates/zoom-desktop/src/media.rs:4918` (exact strings:
 `video decode backend selected stream={} slot={} backend={} mft={}`
 and `decode receive stream={} slot={} backend={} frames={} dropped={} decode_ms_avg={:.2} decode_ms_max={:.2} errors={} res_changes={} backlog={} w={} h={}`). Pacing NOT changed
 (10ms budget at crates/zoom-client-media/src/pipeline.rs:121 + FIFO
@@ -2341,9 +2341,9 @@ mf_encoder_candidate_selection_on_this_host at
 crates/zoom-client-media/src/codec_mf.rs:3014 (asserts a Some
 non-empty selected name, Intel on this host per the printed name;
 no vendor asserted in code), hw_decode_off_selects_openh264_regardless_of_video_policy
-at crates/zoom-client-media/src/hw_codec.rs:1498,
+at crates/zoom-client-media/src/hw_codec.rs:1545,
 selected_mft_name_is_none_for_non_mf_inners at
-`crates/zoom-client-media/src/hw_codec.rs:1509`. Evidence
+`crates/zoom-client-media/src/hw_codec.rs:1556`. Evidence
 (primary-measured): MSVC mf_ filter 7/7; desktop
 screen/quality_sample spot 27/27; WSL hw_codec+pipeline subset
 16/16; counts MSVC --list media ff 420 (414+6), desktop 447/448
@@ -2382,5 +2382,121 @@ SPS/PPS); triple-copy NV12 conversion left as follow-up; report.rs
 untouched by design. Dual QA (zr-qa-code + zr-qa-audit) runs
 post-freeze before commit per qa-loop.md; verdicts are in the turn
 report, none claimed here.
+
+Operator update: checklist row 45 is now PASS (Operator Verified on
+94998ae).
+
+## W2-FnF-7 + FnF-4b - ZR_HW_VIDEO=0 beats ZR_HW_DECODE=1 in software fallback; MF logs to tracing; smoothed display RTT (2026-12-14)
+
+**Gap.** Two FnF follow-ups. FnF-7: a software-only run was not
+actually guaranteed - `ZR_HW_VIDEO=0` (`SoftwareOnly`) forced OpenH264 on
+the *encode* side, but the decoder registered the independent
+`ZR_HW_DECODE=1` opt-in, so a software-only run could still spawn the
+Media Foundation decode worker (`MFStartup` / `MFTEnumEx` / COM
+activation) and probe hardware; and the media crate narrated its
+fallbacks through raw `eprintln!` (8 in `hw_codec.rs`, 6 in
+`codec_mf.rs`) rather than the structured `tracing` log the desktop shell
+installs. FnF-4b: the header network chip displayed each raw 1 Hz TWCC
+RTT sample directly, so localhost jitter made the `ms` readout jump
+second to second (deferred from the W2-FnF-6 entry, which left
+`net_quality.rs` untouched). Receipt:
+`docs/perf/raw/wave2-fnf7-sw-fallback-rtt-smooth-2026-12-14.txt`.
+
+**Fix.** FnF-7: new pure gate `decode_mf_allowed(hw_decode, policy)` at
+`crates/zoom-client-media/src/hw_codec.rs:159` returns
+`hw_decode && policy != HwPolicy::SoftwareOnly`, so `ZR_HW_VIDEO=0`
+overrides `ZR_HW_DECODE=1`. `AutoH264Decoder::new_with_policy`
+(`crates/zoom-client-media/src/hw_codec.rs:934`) now delegates to the
+private `new_with_hw_policy` (`crates/zoom-client-media/src/hw_codec.rs:941`);
+its gate `let allowed = decode_mf_allowed(hw_decode, policy)` at
+`crates/zoom-client-media/src/hw_codec.rs:945` is false under
+`SoftwareOnly`, so the MF worker is never spawned and the slot is
+OpenH264, with one structured INFO line carrying `reason = "env_disabled"`
+at `crates/zoom-client-media/src/hw_codec.rs:947`. The encoder side
+already short-circuited on `SoftwareOnly` in `select_backend`
+(`crates/zoom-client-media/src/hw_codec.rs:180`) and now emits its own
+`reason = "env_disabled"` INFO at
+`crates/zoom-client-media/src/hw_codec.rs:578`; the screen-share planner's
+`SoftwareOnly` arm builds `OpenH264Encoder` directly and so never reaches that
+branch, so it names the same reason itself at
+`crates/zoom-desktop/src/screen.rs:346` (without that line a `ZR_HW_VIDEO=0`
+run was silent about encode). All 8 production
+`eprintln!` in `hw_codec.rs` became `tracing::info!` (10 INFO sites in the
+file: `crates/zoom-client-media/src/hw_codec.rs:562`, `:578`, `:685`,
+`:947`, `:959`, `:977`, `:1056`, `:1073`, `:1077`, `:1102` - the 8
+converted fallback lines plus the two new `reason = "env_disabled"` lines
+at `:578` and `:947`); all 6 production `eprintln!`
+in `codec_mf.rs` became `tracing::debug!` (per-candidate rejections at
+`crates/zoom-client-media/src/codec_mf.rs:716`, `:735`, `:887`, `:1464`,
+`:1521`, `:2094`); the 12 test-only `"codec_mf live:"` `eprintln!` inside
+`#[cfg(test)] mod tests` are unchanged. `Cargo.toml` gains
+`tracing = { workspace = true }`
+(`crates/zoom-client-media/Cargo.toml:64`; already in the workspace lock
+via `zoom-desktop`, so no new crate). FnF-4b: `Estimator` gains
+`rtt_ewma`/`rtt_shown` (`crates/zoom-desktop/src/net_quality.rs:108`,
+`:112`), consts `RTT_EWMA_ALPHA = 0.3` and `RTT_DISPLAY_DEADBAND_MS = 3.0`
+(`crates/zoom-desktop/src/net_quality.rs:122`, `:126`), a public getter
+`display_rtt_ms()` (`crates/zoom-desktop/src/net_quality.rs:157`) and a
+private `smooth_display_rtt()`
+(`crates/zoom-desktop/src/net_quality.rs:164`): the first finite positive
+sample seeds the EWMA directly (no ramp from zero), later finite samples
+fold via EWMA and the displayed value only moves once it drifts at least
+the deadband. Tier evaluation still reads the raw sample (`raw_tier`), so
+the 3-tick hysteresis and all raw thresholds are unchanged. The single
+emission site now feeds the chip the smoothed value at
+`crates/zoom-desktop/src/media.rs:4793` (the raw value still drives the
+tier and the change log). The changed `hw_codec.rs` lines above are this
+tree's lines, not `cd65a0f`'s.
+
+**Tests.** 3 new `hw_codec` units:
+`decode_mf_is_gated_by_both_the_optin_and_the_video_policy` at
+`crates/zoom-client-media/src/hw_codec.rs:1581`,
+`software_only_overrides_the_decode_optin_without_probing_mf` at
+`crates/zoom-client-media/src/hw_codec.rs:1593`,
+`software_only_screen_encoder_resolves_to_openh264` at
+`crates/zoom-client-media/src/hw_codec.rs:1606`; 5 new `net_quality`
+units: `display_rtt_seeds_from_the_first_finite_sample` at
+`crates/zoom-desktop/src/net_quality.rs:561`,
+`display_rtt_smooths_a_jittery_1hz_sequence_and_bounds_the_step` at
+`crates/zoom-desktop/src/net_quality.rs:570`,
+`display_rtt_follows_a_sustained_degradation_and_tier_still_flips_poor` at
+`crates/zoom-desktop/src/net_quality.rs:602`,
+`display_rtt_ignores_none_nan_and_nonpositive_samples` at
+`crates/zoom-desktop/src/net_quality.rs:620`, and
+`display_rtt_holds_a_sub_deadband_drift_until_it_matters` at
+`crates/zoom-desktop/src/net_quality.rs:643` (the one that would fail if the
+deadband latch were removed - the other four pass with a 0 ms deadband).
+Measured test counts, the
+two mandatory negative proofs (verbatim FAIL rc=101 -> restore PASS rc=0)
+and the Dual-QA verdicts are recorded verbatim in
+`docs/perf/raw/wave2-fnf7-sw-fallback-rtt-smooth-2026-12-14.txt` (same
+commit) and are not restated here.
+
+**Locks.** Zero new `unsafe`; the repo recount is unchanged at 467/25.
+Only these tracked paths changed: `crates/zoom-client-media/src/hw_codec.rs`,
+`crates/zoom-client-media/src/codec_mf.rs` (eprintln -> tracing only; the
+FnF-6 decode/stream-change/aperture logic untouched),
+`crates/zoom-client-media/Cargo.toml`, `crates/zoom-desktop/src/net_quality.rs`,
+`crates/zoom-desktop/src/media.rs` (the one emission site),
+`crates/zoom-desktop/src/screen.rs` (the `SoftwareOnly` arm's one INFO line),
+`Cargo.lock` (one edge: `zoom-client-media -> tracing`, already in the lock via
+`zoom-desktop`), plus docs.
+
+**UNVERIFIED.** Live `ZR_HW_VIDEO=0` and `ZR_HW_VIDEO=0 ZR_HW_DECODE=1`
+sessions on the operator's Windows 11 host, and the visual badge
+stability of the smoothed RTT, remain operator-verification items
+(checklist row 46). The two negative proofs and the exact counts live in
+`docs/perf/raw/wave2-fnf7-sw-fallback-rtt-smooth-2026-12-14.txt`. The
+read-only FnF-8 pre-diagnostic is
+`.opencode/zr-cua-loop/wave2-fnf8/diag-camera-outbound.md` (gitignored),
+and NO camera/SFU/web/video-send code changed this turn (the camera-capture
+layer's own MF session - `camera_mf` device enumeration and opening - is
+unrelated to the codec gate and is untouched). `docs/rust-inventory.md` stays
+at its W2-FnF-6 numbers and was NOT edited: its unsafe table still reads
+462/25 with `codec_mf.rs` at 95 words, while the recount carried since that
+turn is 467/25 with `codec_mf.rs` at 100, so that file is stale by this turn
+(and by the previous one) and is left for a dedicated inventory pass.
+Not-done: the FnF-8 camera-outbound findings are deliberately not fixed
+this turn - they are the next turn's scope.
 
 

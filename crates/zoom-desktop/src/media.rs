@@ -4787,7 +4787,10 @@ fn run_inner(
                 let quality = estimator.sample(sample, reconnecting);
                 let _ = events.unbounded_send(Event::NetQuality {
                     quality,
-                    rtt_ms,
+                    // FnF-4b: the chip shows the smoothed display RTT, not the
+                    // raw 1 Hz sample (which still drives the tier and the
+                    // change log below).
+                    rtt_ms: estimator.display_rtt_ms(),
                     loss_pct,
                 });
                 if last_sent_quality != Some(quality) {

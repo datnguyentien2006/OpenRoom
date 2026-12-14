@@ -713,7 +713,7 @@ fn activate_transform(activate: &IMFActivate, unlock: bool) -> WinResult<Activat
             activate.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1)
         })
     {
-        eprintln!("codec_mf: MF_TRANSFORM_ASYNC_UNLOCK on activate failed: {e}");
+        tracing::debug!("codec_mf: MF_TRANSFORM_ASYNC_UNLOCK on activate failed: {e}");
     }
     // SAFETY: ActivateObject creates the MFT instance for this activate; the
     // returned IMFTransform is owned by the caller.
@@ -732,7 +732,7 @@ fn activate_transform(activate: &IMFActivate, unlock: bool) -> WinResult<Activat
             unsafe { attrs.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1) },
         )
     {
-        eprintln!("codec_mf: MF_TRANSFORM_ASYNC_UNLOCK on transform failed: {e}");
+        tracing::debug!("codec_mf: MF_TRANSFORM_ASYNC_UNLOCK on transform failed: {e}");
     }
     let is_async = transform_is_async(&transform, activate);
     let mut event_sink: Option<IMFAsyncCallback> = None;
@@ -884,7 +884,7 @@ fn tune_codec_api_settings(codec_api: &ICodecAPI, settings: &[(&GUID, VARIANT)])
                 Err(e)
             };
             if let Err(e) = retry {
-                eprintln!("codec_mf: ICodecAPI SetValue failed: {e}");
+                tracing::debug!("codec_mf: ICodecAPI SetValue failed: {e}");
             }
         }
     }
@@ -1461,7 +1461,7 @@ impl MfH264Encoder {
                 Err(e) => {
                     record_encoder_candidate(name, width, height, fps, false);
                     last_err = format!("{name}: {e}");
-                    eprintln!("codec_mf: encoder candidate {name:?} rejected: {e}");
+                    tracing::debug!("codec_mf: encoder candidate {name:?} rejected: {e}");
                 }
             }
         }
@@ -1518,7 +1518,7 @@ impl MfH264Encoder {
         let value = variant_bool(true);
         // SAFETY: `value` is a live VT_BOOL VARIANT for the call duration.
         if let Err(e) = unsafe { api.SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &value) } {
-            eprintln!("codec_mf: AVEncVideoForceKeyFrame failed: {e}");
+            tracing::debug!("codec_mf: AVEncVideoForceKeyFrame failed: {e}");
         }
     }
 
@@ -2091,7 +2091,7 @@ impl MfH264Decoder {
                 }
                 Err(e) => {
                     last_err = format!("{name}: {e}");
-                    eprintln!("codec_mf: decoder candidate {name:?} rejected: {e}");
+                    tracing::debug!("codec_mf: decoder candidate {name:?} rejected: {e}");
                 }
             }
         }
