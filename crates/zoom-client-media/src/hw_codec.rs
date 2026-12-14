@@ -45,10 +45,13 @@
 //!
 //! # Logging
 //!
-//! This crate deliberately does not depend on `tracing` (the desktop shell
-//! owns the subscriber), so the one-shot fallback warnings here are single
-//! `eprintln!` lines, in the crate's existing convention — printed once per
-//! encoder/decoder instance, never per frame.
+//! Selection and one-shot fallback events are `tracing` events (the desktop
+//! shell installs the subscriber; see `zoom-desktop/src/logging.rs`). The
+//! final backend choice and any runtime fallback are `info!`; the per-candidate
+//! rejections inside [`crate::codec_mf`] are `debug!`. Nothing prints to stderr
+//! directly, so a normal run is quiet while `RUST_LOG=debug` still shows why a
+//! candidate was rejected. Each line fires once per encoder/decoder instance,
+//! never per frame.
 
 use std::sync::mpsc::{self, Sender};
 use std::time::Duration;
@@ -143,6 +146,18 @@ pub fn parse_hw_decode(value: Option<&str>) -> bool {
 pub fn hw_decode_enabled_env() -> bool {
     let value = std::env::var("ZR_HW_DECODE").ok();
     parse_hw_decode(value.as_deref())
+}
+
+/// Whether the decoder may attempt Media Foundation hardware decode, given the
+/// `ZR_HW_DECODE` opt-in bit and the `ZR_HW_VIDEO` policy.
+///
+/// `ZR_HW_VIDEO=0` ([`HwPolicy::SoftwareOnly`]) is the stronger switch: it
+/// beats `ZR_HW_DECODE=1`, so no Media Foundation **codec** probe happens on
+/// either side (no `MFStartup`, no MFT enumeration, no COM activation for the
+/// codec); the camera layer's own, unrelated MF session (`camera_mf`) still
+/// runs for device enumeration and opening. `Auto`/`HardwareOnly` keep the opt-in.
+pub fn decode_mf_allowed(hw_decode: bool, policy: HwPolicy) -> bool {
+    hw_decode && policy != HwPolicy::SoftwareOnly
 }
 
 /// The backend [`HwPolicy`] selects when a hardware encoder is (or is not)
@@ -544,7 +559,9 @@ impl AutoH264Encoder {
                         Ok(encoder)
                     }
                     Err(e) if policy == HwPolicy::Auto => {
-                        eprintln!("hw_codec: hardware encoder unavailable ({e}); using OpenH264");
+                        tracing::info!(
+                            "hw_codec: hardware encoder unavailable ({e}); using OpenH264"
+                        );
                         Self::openh264(policy, content, width, height, fps, bitrate_bps)
                     }
                     Err(e) => Err(e),
@@ -554,6 +571,15 @@ impl AutoH264Encoder {
             // exhaustive so a future verified VA-API path has one obvious
             // place to land.
             CodecBackend::Vaapi | CodecBackend::OpenH264 => {
+                // FnF-7 telemetry: the operator asked for software-only, so
+                // name that reason explicitly rather than letting the quiet
+                // OpenH264 selection look like an unremarked fallback.
+                if policy == HwPolicy::SoftwareOnly {
+                    tracing::info!(
+                        reason = "env_disabled",
+                        "hw_codec: video encode on OpenH264 (ZR_HW_VIDEO=0 disabled hardware)"
+                    );
+                }
                 Self::openh264(policy, content, width, height, fps, bitrate_bps)
             }
         }
@@ -656,7 +682,7 @@ impl VideoEncoder for AutoH264Encoder {
                     && self.policy != HwPolicy::HardwareOnly =>
             {
                 if !self.warned {
-                    eprintln!(
+                    tracing::info!(
                         "hw_codec: {} encoder failed ({e}); falling back to OpenH264",
                         self.backend.name()
                     );
@@ -899,21 +925,38 @@ impl AutoH264Decoder {
     }
 
     /// Build a decoder slot with an explicit hardware-decode decision,
-    /// bypassing `ZR_HW_DECODE`. The fallback semantics still follow the
-    /// `ZR_HW_VIDEO` policy read from the environment (`HardwareOnly`
-    /// propagates hardware failures instead of swapping to OpenH264), and
-    /// `hw_decode = false` is exactly the OpenH264 path [`Self::new`] takes
-    /// today.
+    /// bypassing `ZR_HW_DECODE`. The `ZR_HW_VIDEO` policy is still read from
+    /// the environment: `HardwareOnly` propagates hardware failures instead of
+    /// swapping to OpenH264, and `SoftwareOnly` overrides the opt-in so the
+    /// slot is OpenH264 with no Media Foundation probe (see
+    /// [`decode_mf_allowed`]). `hw_decode = false` is exactly the OpenH264
+    /// path [`Self::new`] takes today.
     pub fn new_with_policy(hw_decode: bool) -> Result<Self, DecodeError> {
-        let policy = hw_policy_from_env();
-        if hw_decode {
+        Self::new_with_hw_policy(hw_decode, hw_policy_from_env())
+    }
+
+    /// [`Self::new_with_policy`] with the policy passed in rather than read
+    /// from the environment, so the software-only override is unit-testable
+    /// without touching process-global environment state.
+    fn new_with_hw_policy(hw_decode: bool, policy: HwPolicy) -> Result<Self, DecodeError> {
+        // FnF-7: `ZR_HW_VIDEO=0` overrides `ZR_HW_DECODE=1` — software-only
+        // must never probe Media Foundation, for decode any more than for
+        // encode (see `decode_mf_allowed`).
+        let allowed = decode_mf_allowed(hw_decode, policy);
+        if hw_decode && !allowed {
+            tracing::info!(
+                reason = "env_disabled",
+                "hw_codec: hardware decode disabled by ZR_HW_VIDEO=0; using OpenH264"
+            );
+        }
+        if allowed {
             match spawn_mf_decode_worker() {
                 Ok((mf_tx, mft_name)) => {
                     // The MF decoder lives in its worker thread; `inner` is
                     // the prebuilt OpenH264 fallback the slot swaps to if the
                     // worker errors, times out, or disconnects.
                     let inner = OpenH264Decoder::new()?;
-                    eprintln!(
+                    tracing::info!(
                         "hw_codec: mf-hw decoder selected (ZR_HW_DECODE opt-in) mft={}",
                         mft_name.as_deref().unwrap_or("-")
                     );
@@ -931,7 +974,7 @@ impl AutoH264Decoder {
                     if policy == HwPolicy::HardwareOnly {
                         return Err(e);
                     }
-                    eprintln!("hw_codec: hardware decoder unavailable ({e}); using OpenH264");
+                    tracing::info!("hw_codec: hardware decoder unavailable ({e}); using OpenH264");
                 }
             }
         }
@@ -1010,7 +1053,7 @@ impl VideoDecoder for AutoH264Decoder {
                             return Err(e);
                         }
                         if !self.warned {
-                            eprintln!(
+                            tracing::info!(
                                 "hw_codec: mf-hw decoder failed ({e}); falling back to OpenH264"
                             );
                             self.warned = true;
@@ -1027,11 +1070,13 @@ impl VideoDecoder for AutoH264Decoder {
             if timed_out {
                 if !self.warned {
                     if self.policy == HwPolicy::HardwareOnly {
-                        eprintln!(
+                        tracing::info!(
                             "hw_codec: mf-hw decoder timed out; no fallback (hardware forced)"
                         );
                     } else {
-                        eprintln!("hw_codec: mf-hw decoder timed out; falling back to OpenH264");
+                        tracing::info!(
+                            "hw_codec: mf-hw decoder timed out; falling back to OpenH264"
+                        );
                     }
                     self.warned = true;
                 }
@@ -1054,7 +1099,9 @@ impl VideoDecoder for AutoH264Decoder {
                     && self.policy != HwPolicy::HardwareOnly =>
             {
                 if !self.warned {
-                    eprintln!("hw_codec: mf-hw decoder failed ({e}); falling back to OpenH264");
+                    tracing::info!(
+                        "hw_codec: mf-hw decoder failed ({e}); falling back to OpenH264"
+                    );
                     self.warned = true;
                 }
                 match OpenH264Decoder::new() {
@@ -1528,5 +1575,47 @@ mod tests {
     #[test]
     fn vaapi_probe_result_is_none_off_linux() {
         assert!(vaapi_probe_result().is_none());
+    }
+
+    #[test]
+    fn decode_mf_is_gated_by_both_the_optin_and_the_video_policy() {
+        // FnF-7: ZR_HW_VIDEO=0 (SoftwareOnly) beats ZR_HW_DECODE=1.
+        assert!(!decode_mf_allowed(true, HwPolicy::SoftwareOnly));
+        assert!(!decode_mf_allowed(false, HwPolicy::SoftwareOnly));
+        // Under Auto/HardwareOnly decode stays the opt-in it always was.
+        assert!(decode_mf_allowed(true, HwPolicy::Auto));
+        assert!(!decode_mf_allowed(false, HwPolicy::Auto));
+        assert!(decode_mf_allowed(true, HwPolicy::HardwareOnly));
+        assert!(!decode_mf_allowed(false, HwPolicy::HardwareOnly));
+    }
+
+    #[test]
+    fn software_only_overrides_the_decode_optin_without_probing_mf() {
+        // The decode opt-in is set, but the video policy is software-only: the
+        // slot resolves to OpenH264 and the MF worker is never spawned (the
+        // `if allowed` gate in `new_with_hw_policy` is false). Deterministic on
+        // both OSes, because nothing platform-specific is ever reached.
+        let decoder = AutoH264Decoder::new_with_hw_policy(true, HwPolicy::SoftwareOnly)
+            .expect("openh264 decoder slot");
+        assert_eq!(decoder.resolved_backend(), CodecBackend::OpenH264);
+        assert_eq!(decoder.selected_mft_name(), None);
+        assert_eq!(decoder.path(), DecodePath::Software);
+    }
+
+    #[test]
+    fn software_only_screen_encoder_resolves_to_openh264() {
+        // The encoder side already short-circuits on SoftwareOnly in
+        // `select_backend`; this pins the observable backend so the whole
+        // ZR_HW_VIDEO=0 matrix (encode + decode) is covered.
+        let encoder = AutoH264Encoder::screen_encoder_with_policy(
+            HwPolicy::SoftwareOnly,
+            320,
+            180,
+            30,
+            200_000,
+        )
+        .expect("openh264 screen encoder");
+        assert_eq!(encoder.resolved_backend(), CodecBackend::OpenH264);
+        assert_eq!(encoder.selected_mft_name(), None);
     }
 }

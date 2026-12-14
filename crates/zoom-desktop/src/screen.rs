@@ -337,6 +337,15 @@ fn build_screen_encoder(
     match policy {
         HwPolicy::SoftwareOnly => {
             let encoder = OpenH264Encoder::screen_encoder(width, height, fps, bitrate_bps)?;
+            // FnF-7: the operator asked for software-only, so name that reason
+            // explicitly on the screen slot too. Without this line the
+            // `ZR_HW_VIDEO=0` run was silent about encode, because this arm
+            // never reaches `AutoH264Encoder`'s own `reason = "env_disabled"`
+            // branch.
+            tracing::info!(
+                reason = "env_disabled",
+                "screen: video encode on OpenH264 (ZR_HW_VIDEO=0 disabled hardware)"
+            );
             Ok((Box::new(encoder), "openh264", None))
         }
         HwPolicy::Auto | HwPolicy::HardwareOnly => {

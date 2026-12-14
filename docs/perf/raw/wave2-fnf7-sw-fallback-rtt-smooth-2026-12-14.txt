@@ -1,0 +1,243 @@
+W2-FnF-7 + FnF-4b - ZR_HW_VIDEO=0 software-fallback guarantee, structured MF logging,
+and a smoothed display RTT badge
+=========================================================================================
+Baseline HEAD 94998ae (94998ae88f8fd3a2295ea3ae6fbac77dd8712afa), branch main.
+Date 2026-12-14. Venue for every figure below unless stated otherwise: this Windows 11 host,
+MSVC 1.100.0-x86_64-pc-windows-msvc under vcvars64. The WSL2 Ubuntu 24.04 gate
+(`scripts/gate.ps1`, the project-wide tier) is appended to section 7 after it has run.
+Author: primary agent (Zoom-Rust).
+
+## 1. Read-only pre-edit audits
+- .opencode/zr-cua-loop/wave2-fnf7/diag-wave2-fnf7.md (zr-work-research, read-only; 174 lines).
+  Env-precedence matrix and the FnF-4b display path. Finding: pre-fix,
+  AutoH264Decoder::new_with_policy entered the MF worker whenever ZR_HW_DECODE=1 and consulted
+  HwPolicy only for fallback semantics, so ZR_HW_VIDEO=0 did NOT override it; the encoder side
+  already short-circuited on SoftwareOnly in select_backend.
+- .opencode/zr-cua-loop/wave2-fnf8/diag-camera-outbound.md (zr-work-research, read-only; 158
+  lines, gitignored). The FnF-8 pre-diagnostic summarised in section 10. ZERO FnF-8 code edits
+  this turn.
+
+## 2. Change set (final-tree line numbers)
+| file:line | change |
+|---|---|
+| crates/zoom-client-media/src/hw_codec.rs:159 | new pure gate `decode_mf_allowed(hw_decode, policy)` = `hw_decode && policy != HwPolicy::SoftwareOnly` |
+| crates/zoom-client-media/src/hw_codec.rs:151 | its doc: SoftwareOnly is the stronger switch; no MF **codec** probe (MFStartup/MFTEnumEx/COM) for encode or decode, while the camera layer keeps its own MF session |
+| crates/zoom-client-media/src/hw_codec.rs:934 | `new_with_policy` delegates to `new_with_hw_policy(hw_decode, hw_policy_from_env())` |
+| crates/zoom-client-media/src/hw_codec.rs:941 | private `new_with_hw_policy`: `let allowed = decode_mf_allowed(...)`; the MF worker branch is entered only when `allowed` |
+| crates/zoom-client-media/src/hw_codec.rs:947 | one INFO line `reason = "env_disabled"` when the decode opt-in is suppressed |
+| crates/zoom-client-media/src/hw_codec.rs:578 | one INFO line `reason = "env_disabled"` when SoftwareOnly selects OpenH264 for encode |
+| crates/zoom-desktop/src/screen.rs:346 | the screen-share `SoftwareOnly` arm builds `OpenH264Encoder` directly (never reaching the arm above), so it emits its own `reason = "env_disabled"` INFO line |
+| crates/zoom-client-media/src/hw_codec.rs:562,685,959,977,1056,1073,1077,1102 | the 8 production `eprintln!` -> `tracing::info!` (10 INFO sites in the file incl. the two new env_disabled lines at :578 and :947) |
+| crates/zoom-client-media/src/codec_mf.rs:716,735,887,1464,1521,2094 | 6 production `eprintln!` -> `tracing::debug!` (per-candidate rejections); the 12 test-only `codec_mf live:` lines are unchanged |
+| crates/zoom-client-media/Cargo.toml:64 | `+ tracing = { workspace = true }` (no new crate; one Cargo.lock edge, section 9) |
+| crates/zoom-desktop/src/net_quality.rs:108,112 | `Estimator` gains `rtt_ewma`/`rtt_shown` |
+| crates/zoom-desktop/src/net_quality.rs:122,126 | `RTT_EWMA_ALPHA = 0.3`, `RTT_DISPLAY_DEADBAND_MS = 3.0` |
+| crates/zoom-desktop/src/net_quality.rs:157,164 | `display_rtt_ms()` getter + private `smooth_display_rtt()` |
+| crates/zoom-desktop/src/net_quality.rs:196 | `sample()` folds the smoother but still tiers on the raw sample |
+| crates/zoom-desktop/src/media.rs:4793 | the single chip emission now reads `estimator.display_rtt_ms()` |
+
+## 3. Env fallback matrix (deterministic; no process-global env mutation)
+The gate is proved through the pure functions and the explicit-policy constructors, so it is
+platform-independent, parallel-safe, and identical regardless of venue. All the numbers in this
+receipt are measured on this Windows 11 host under MSVC; the WSL gate run is recorded in section 7
+once it has actually run.
+
+| ZR_HW_VIDEO | ZR_HW_DECODE | encode | decode | MF probed? |
+|---|---|---|---|---|
+| 0 | 1 | openh264 | openh264 | no |
+| 0 | unset | openh264 | openh264 | no |
+| unset / 1 | 0 | mf-hw (Windows) / openh264 (Linux) | openh264 | encode only |
+| unset / 1 | 1 | mf-hw (Windows) | mf-hw | yes (decode opt-in) |
+| hw (forced) | 1 | mf-hw, or Err if unavailable | mf-hw (Err propagates) | yes |
+
+Tests: `hw_codec::tests::decode_mf_is_gated_by_both_the_optin_and_the_video_policy`
+(crates/zoom-client-media/src/hw_codec.rs:1581),
+`hw_codec::tests::software_only_overrides_the_decode_optin_without_probing_mf` (hw_codec.rs:1593),
+`hw_codec::tests::software_only_screen_encoder_resolves_to_openh264` (hw_codec.rs:1606).
+Zero-probe argument: with SoftwareOnly the `if allowed` block in `new_with_hw_policy` is never
+entered, so `spawn_mf_decode_worker` (MfH264Decoder::new -> MFStartup + MFTEnumEx + COM) is never
+called; `select_backend` (crates/zoom-client-media/src/hw_codec.rs:180) returns OpenH264 before `try_mf_encoder`; and
+crates/zoom-desktop/src/screen.rs:339 short-circuits to `OpenH264Encoder` before
+`AutoH264Encoder`. The decode slot is built only at crates/zoom-client-media/src/pipeline.rs:1135
+via `AutoH264Decoder::new()`, so there is no other MF codec entry point (the camera-capture
+layer's own MF session in `camera_mf` is unrelated to the codec gate and is untouched).
+
+## 4. FnF-4b parameters and jitter reduction
+alpha = 0.3; display deadband = 3.0 ms; the first finite positive sample seeds the EWMA directly
+(no ramp from zero). A localhost-TWCC-looking 1 Hz sequence and the displayed value:
+  raw     : 28, 73, 18, 65, 31, 58          (max step-to-step 55 ms)
+  display : 28, 41.5, 34.45, 43.6, 39.8, 45.3   (max step-to-step 13.5 ms; ~4.1x calmer)
+  settles at 45.28 vs a raw mean of 45.5 (|delta| 0.22 ms). `metrics_suffix` rounds to integer ms,
+  so the readout no longer jumps 28 -> 73 ms second to second.
+The tier is untouched: the raw sample still runs `raw_tier`, and 30 -> 350,350,350 reads Good,
+Good, Poor (>= 300 ms flips on the third tick), so a real degradation is never masked.
+Tests (crates/zoom-desktop/src/net_quality.rs): `display_rtt_seeds_from_the_first_finite_sample`
+:561, `display_rtt_smooths_a_jittery_1hz_sequence_and_bounds_the_step` :570,
+`display_rtt_follows_a_sustained_degradation_and_tier_still_flips_poor` :602,
+`display_rtt_ignores_none_nan_and_nonpositive_samples` :620,
+`display_rtt_holds_a_sub_deadband_drift_until_it_matters` :643. The last one is the deadband's
+own discriminator: seed 100 ms, then 101/101/102 leave the EWMA at 100.3/100.51/100.96 (< 3 ms
+drift) and the display must stay at exactly 100 ms, then 110 ms (drift 3.67) releases it. With a
+0 ms deadband all four other tests still pass; only this one fails.
+
+## 5. unsafe recount
+467 words / 25 files -> 467 / 25 (zero new unsafe). Method: `rg -o '\bunsafe\b' -g '*.rs'` over
+the product tree (crates/ and web/, excluding legacy/ and spikes/). hw_codec.rs contributes 0;
+codec_mf.rs stays at 100 words.
+
+## 6. Mandatory negative proofs (verbatim, final tree)
+Both proofs were run twice: once during development and once again after `cargo fmt --all`, so the
+quotes below are from the FINAL source. (The pre-format rehearsal reported the same verdicts
+rc=101 -> rc=0; its panic line for proof 1 read `:1585:9` only because rustfmt later collapsed a
+three-line `tracing::info!` and moved the file up two lines.)
+
+Proof 1 (FnF-7): temporarily changed `decode_mf_allowed`'s body to
+`hw_decode && policy != HwPolicy::HardwareOnly` (reverting the SoftwareOnly override). FAIL run
+(verbatim):
+  thread 'hw_codec::tests::decode_mf_is_gated_by_both_the_optin_and_the_video_policy' (8404)
+  panicked at crates\zoom-client-media\src\hw_codec.rs:1583:9:
+  assertion failed: !decode_mf_allowed(true, HwPolicy::SoftwareOnly)
+  test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 422 filtered out
+  NEG_RC=101
+Restored byte-for-byte from the pre-mutation copy (the copy resets the file mtime, so cargo
+rebuilds against the restored source) and re-ran:
+  test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 422 filtered out; NEG_RC=0.
+
+Proof 2 (FnF-4b): temporarily bypassed the EWMA in `smooth_display_rtt` by changing
+`let smoothed = self.rtt_ewma.unwrap_or(v);` to `let smoothed = v;` (raw passthrough). FAIL run
+(verbatim):
+  thread 'net_quality::tests::display_rtt_smooths_a_jittery_1hz_sequence_and_bounds_the_step' (19400)
+  panicked at crates\zoom-desktop\src\net_quality.rs:584:17:
+  display jumped 28 -> 73 ms between ticks
+  test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 452 filtered out
+  NEG_RC=101
+Restored byte-for-byte and re-ran: test result: ok. 1 passed; 0 failed; 452 filtered out; NEG_RC=0.
+
+## 7. Measured runs
+- `scripts/gate.ps1` (WSL, default tier): @@PENDING@@
+- `cargo +1.100.0-x86_64-pc-windows-msvc fmt --all -- --check`: rc=0 (after one `cargo fmt --all`
+  pass; rustfmt wanted changes only in `hw_codec.rs` and `net_quality.rs`, the two edited files)
+- MSVC clippy `-p zoom-client-media -p zoom-desktop --features audio-device,camera-mf,screen-wgc
+  --tests -- -D warnings`: rc=0
+- MSVC `test -p zoom-client-media --lib --features audio-device,camera-mf,screen-wgc`:
+  423 passed, 0 failed (baseline 420 + the 3 new units; re-run on the final source after the QA fixes)
+- MSVC `test -p zoom-desktop --features audio-device,camera-mf,screen-wgc -- --test-threads=1`:
+  453 passed, 0 failed (baseline 448 + the 5 new `net_quality::tests::display_rtt_*` units;
+  all 5 are green, including the deadband-latch discriminator; re-run on the final source)
+- `python scripts/claims-check.py`: rc=0 (doc-reference mode: 75 files, 1039 paths,
+  59 cited Rust items, 2 skipped type/module, 23 skipped glob/placeholder/url). Claims mode on
+  this receipt
+  (`scripts/claims-check.py docs/perf/raw/wave2-fnf7-sw-fallback-rtt-smooth-2026-12-14.txt`):
+  rc=0 (49 paths, 0 missing).
+  Note: the checker resolves `path:LINE` only (it strips a single `:LINE` or `:LINE:COL`
+  suffix, not `:A-B`), so every citation here is anchored to one verified line.
+- `scripts/sensitive-scan.ps1`: clean, rc=0
+- `.opencode/zr-cua-loop/phase2a2-dx12/fsdiag.patch`: 10670 B (unchanged)
+
+## 8. Dual QA (qa-loop.md)
+Round 1 (both reviewers on the pre-fix tree) - BOTH FAILED, 9 defects total, all fixed:
+- zr-qa-code: FAIL (3). (1) No test discriminated the display deadband: deleting the
+  `rtt_shown` latch left all four `display_rtt_*` tests green, because every step in them
+  exceeds 3 ms. (2) The encode-side `reason = "env_disabled"` line was unreachable in a
+  production run - `build_screen_encoder` builds `OpenH264Encoder` directly in its
+  `SoftwareOnly` arm, and the camera path is `Simulcast` -> `OpenH264Encoder::new`, so
+  `AutoH264Encoder`'s branch never fires - which made checklist row 46 promise a line that
+  could not appear. (3) The new `decode_mf_allowed` doc over-claimed at run level: a
+  software-only desktop run still does COM init / `MFStartup` / device enumeration in the
+  camera layer (`camera_mf`), unrelated to the codec gate.
+- zr-qa-audit: FAIL (6). README row still cited the pre-rustfmt test lines
+  (1583/1595/1608 vs 1581/1593/1606); the encode INFO row cited `:577` (the `if`) instead
+  of `:578`; the PLI was attributed to the gap counter `session.rs:656` instead of the PLI
+  branch `session.rs:664`; the ledger did not disclose that `docs/rust-inventory.md` still
+  carries the older 462/25 and `codec_mf.rs` 95 counts; the FnF-8 diag was sized at 147
+  lines instead of 158; and receipt vs ledger disagreed on the `select_backend` anchor
+  (`:178` vs `:180`).
+Fixes: new unit `display_rtt_holds_a_sub_deadband_drift_until_it_matters`
+(crates/zoom-desktop/src/net_quality.rs:643 - seed 100, then 101/101/102 hold the display at
+exactly 100, then 110 releases it to ~103.7); one INFO line in the screen arm
+(crates/zoom-desktop/src/screen.rs:346); the doc now says "no Media Foundation **codec**
+probe ... the camera layer keeps its own, unrelated MF session"; row 46 rewritten to what
+the two runs actually print; every mis-cited line corrected; `rust-inventory.md` staleness
+stated in the ledger; and the FnF-6 section's `screen.rs` citation moved to `:421` for the
+nine lines this turn inserted above it.
+Round 2:
+- zr-qa-code: PASS (0 defects). All three round-1 code defects confirmed resolved; it re-derived
+  the deadband arithmetic (hold is bit-exact, release at 103.67) and re-ran the `unsafe` recount
+  itself (467/25). Three non-defect observations were left untaken so the commit stays identical to
+  the reviewed tree: the `Event::NetQuality` payload doc at `crates/zoom-desktop/src/media.rs:2752`
+  still says "latest transport metrics" while `rtt_ms` is now the latched display value; "quiet
+  stderr" means no per-frame spam (the INFO selection lines do print, which row 46 needs); and the
+  ledger's "silent about encode" meant silent about the reason, not about
+  `screen encode backend selected`.
+- zr-qa-audit: FAIL (14). 13 stale citations in the older sections this change shifted - the README
+  FnF-6 row (`screen.rs:412`, `hw_codec.rs:405`, `media.rs:4885`, `media.rs:4915`, `hw_codec.rs:1498`,
+  `hw_codec.rs:1509`), the README FnF-4 row (`net_quality.rs:35`), and the ledger FnF-6/FnF-4
+  mirrors (`hw_codec.rs:134`, `media.rs:4885`, `media.rs:4915`, `hw_codec.rs:1498`,
+  `hw_codec.rs:1509`, `net_quality.rs:35`) - all valid at HEAD and displaced by the inserts; plus
+  one honesty defect: this receipt asserted "identical on WSL and MSVC" without any WSL run.
+  Fixed: every moved citation re-pointed at the verified new line (`screen.rs:421`,
+  `hw_codec.rs:420`, `media.rs:4888`, `media.rs:4918`, `hw_codec.rs:1545`, `hw_codec.rs:1556`,
+  `hw_codec.rs:137`, `net_quality.rs:43`), and the venue claims now say MSVC-measured, with the WSL
+  gate appended to section 7 only once it has run.
+Round 3:
+- zr-qa-audit: FAIL (2). (1) This section's claims-mode line recorded a stale receipt path count
+  (the receipt grew after the measurement), and the doc-mode line omitted the checker's 23
+  glob/placeholder/url skips. (2) The ledger's `Locks` list said "only these tracked paths
+  changed" and omitted `Cargo.lock`, which this change does touch (one edge:
+  `zoom-client-media -> tracing`). Fixed: the counts were refreshed and `Cargo.lock` was named
+  in the ledger Locks list. The reviewer re-verified all 13 round-2 anchors against the current
+  tree and confirmed each displaced-from-HEAD, and found no other citation made stale by this
+  change.
+Round 4:
+- zr-qa-audit: FAIL (3). (1)+(2) two more stale numbers of the same class: the `Cargo.lock`
+  insert took the doc-reference mode to 1039 paths, and the round-3 entry restated a receipt
+  path count that had already moved. (3) The ledger's FnF-6 section still carried an unqualified
+  `**UNVERIFIED.**` for checklist row 45, which this change flips to `PASS (Operator Verified on
+  94998ae)`, and the ledger named `94998ae` nowhere. Fixed: the claims line in section 7 is the
+  single authoritative, live count (doc mode 1039 paths / 59 items / 2 type-module skips / 23
+  glob-url skips; receipt mode as printed there); this section no longer restates the receipt
+  path count, because every edit to it moves that number; the ledger FnF-6 section now carries
+  the conventional `Operator update: checklist row 45 is now PASS (Operator Verified on
+  94998ae)` line, matching rows 40-44.
+Round 5 (final - the qa-loop cap is 5):
+- zr-qa-code: PASS (round 2; the code files are unchanged since then, because rounds 3-5 were
+  docs-only).
+- zr-qa-audit: PASS (0 defects). All three round-4 fixes confirmed: section 7's doc-mode count
+  matches the live checker, section 8 no longer restates the drifting receipt path count, and
+  the ledger carries the row-45 reconciliation line. Every re-pointed anchor, the `unsafe`
+  recount (467 words / 25 files), the one-edge `Cargo.lock` change, and the row-45/46 checklist
+  state were re-verified; the checkable citations all resolve.
+
+## 9. Dependency note
+No new crate enters the graph. Cargo.lock gains exactly one dependency edge
+(zoom-client-media -> tracing); `tracing` was already in the lock via zoom-desktop, so the resolved
+version set is unchanged.
+
+## 10. FnF-8 read-only pre-diagnostic (3 bullets; diag-camera-outbound.md)
+1. Camera cadence 10.0 / 16.7 fps: crates/zoom-desktop/src/video.rs:56,361,500-501 encode one AU
+   per new camera frame, and crates/zoom-client-media/src/camera_mf.rs:592 sets no
+   MF_MT_FRAME_RATE, so the wire rate is the device default mode (YUY2-first preference at
+   crates/zoom-client-media/src/camera_mf.rs:586). The 5 ms supervisor poll and the 4 MB buffers are not the cap.
+2. Loopback loss_pct 2-8.82% and 56 PLI while video_dropped=0: loss_pct is str0m's windowed figure
+   (crates/zoom-client-media/src/session.rs:585); a PLI fires on `!data.contiguous` (crates/zoom-client-media/src/session.rs:664, 300 ms throttle; the plain gap counter is the separate branch at :656) and
+   is relayed by the SFU (crates/zoom-media/src/sfu.rs:1846, 250 ms); video_dropped is a
+   SEND-side counter (crates/zoom-client-media/src/publish.rs:381), so it cannot refute a receive loss. Ranked cause: a loopback
+   reorder false-positive.
+3. Resolution/mirror: camera tiers q(320x180)+h(640x360) (crates/zoom-client-media/src/simulcast.rs:40); the screen cap is
+   1280x720 (encode.rs:116) and 1280x680 is a test source size, not a cap; self-view is mirrored
+   (screens/mod.rs:223 via crates/zoom-desktop/src/tile.rs:448,613-615) and remote is not (screens/mod.rs:427); the web
+   self-view is un-mirrored (no scaleX(-1) in web/).
+
+## 11. Honesty
+- Verified: the env-precedence matrix (pure-function + explicit-policy construction tests, green on
+  MSVC in this pass; the gate functions carry no platform branch, so the WSL gate re-runs them
+  unchanged); the FnF-4b EWMA/deadband maths and its jitter-reduction numbers; the (absence of)
+  production eprintln! in the two codec modules; the tier semantics preserved; zero new unsafe; and
+  the read-only FnF-8 code paths quoted above.
+- Unverified-or-Mock: a live ZR_HW_VIDEO=0 / ZR_HW_VIDEO=0 ZR_HW_DECODE=1 session on the operator's
+  Windows 11 desktop, and the on-screen calmness of the smoothed RTT badge, are operator items
+  (checklist row 46) - not run here. The 10/16.7 fps cadence, the loopback loss/PLI figures, and the
+  camera/screen/mirror behaviour are reasoned from code paths, not re-measured (the FnF-6 log is not
+  committed).
+- Not-done-or-Blocked: the three FnF-8 findings are deliberately NOT fixed this turn; the read-only
+  pointer is a hypothesis list for the next turn (W2-FnF-8).
