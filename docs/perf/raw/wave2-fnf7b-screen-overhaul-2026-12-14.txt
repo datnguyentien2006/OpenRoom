@@ -1,0 +1,149 @@
+W2-FnF-7b - Screen-share overhaul: tiered encode ceilings, software-screen encoder
+configuration, capture-health banner, and self-capture exclusion
+=========================================================================================
+Baseline HEAD 49602ca (49602cad6c243471051e4b19b37dee7d7eb889ff), branch main.
+Date 2026-12-14. Venue for every figure below unless stated otherwise: this Windows 11 host,
+MSVC 1.100.0-x86_64-pc-windows-msvc under vcvars64.
+Author: primary agent (Zoom-Rust).
+
+## 1. Read-only pre-edit audit summary
+- The encode-size clamp has one site: `encode_box_for`
+  (crates/zoom-desktop/src/screen.rs:191) fits every source into the ceiling box from
+  `ScreenCeiling::box_max` (crates/zoom-desktop/src/screen.rs:68); hardware (mf-hw) earns
+  SCREEN_1080P (crates/zoom-desktop/src/screen.rs:70) and software (openh264) is capped at
+  SCREEN_720P (crates/zoom-desktop/src/screen.rs:71). No other clamp site exists in the
+  desktop screen path.
+- Fullscreen is borderless: the Stage enters `iced::window::Mode::Fullscreen`
+  (crates/zoom-desktop/src/screens/meeting.rs:228) through `set_mode`
+  (crates/zoom-desktop/src/screens/meeting.rs:233), so a fullscreen Stage fully covers a
+  shared window on the same display - the occlusion the banner in section 2 reports.
+- The encode timer brackets the encoder only: `enc_started` at
+  crates/zoom-desktop/src/screen.rs:1167, `encoder.encode(&frame, force)` at
+  crates/zoom-desktop/src/screen.rs:1168, elapsed folded into the counters at
+  `crates/zoom-desktop/src/screen.rs:1169`. Capture and conversion time is never inside
+  `encode_ms_avg`/`encode_ms_last`.
+- The `WDA_EXCLUDEFROMCAPTURE` mechanism pre-existed this pass (the monitor-share
+  hall-of-mirrors exclusion in crates/zoom-desktop/src/affinity.rs); this pass adds the
+  `ZR_SHARE_EXCLUDE_SELF` env gate and its unit test around it (section 2). The picker's
+  own-window exclusion likewise pre-existed in the media crate
+  (`is_shareable_window`, crates/zoom-client-media/src/screen_wgc.rs:275, fed by
+  `own_process_id` at crates/zoom-client-media/src/screen_wgc.rs:252); that file is not in
+  this pass's lock.
+
+## 2. Change set (final-tree line numbers; 8 tracked source files, section 9)
+| file:line | change |
+|---|---|
+| crates/zoom-desktop/src/screen.rs:60 | `enum ScreenCeiling { Hw1080p, Sw720p }` - the tiered ceiling the clamp reads |
+| crates/zoom-desktop/src/screen.rs:68 | `box_max`: Hw1080p -> SCREEN_1080P (:70), Sw720p -> SCREEN_720P (:71) |
+| crates/zoom-desktop/src/screen.rs:191 | `encode_box_for(src_w, src_h, ceiling, env_max_height)` - the sole clamp site; `ceiling_box` (:128) applies the env cap inside it |
+| crates/zoom-desktop/src/screen.rs:609 | `parse_screen_max_height`: numeric `ZR_SCREEN_MAX_HEIGHT` clamped into 360..=2160 (:614); garbage/empty/unset -> None; env read once per share at :621 |
+| crates/zoom-desktop/src/screen.rs:1362 | `SCREEN_ENCODE_BUDGET_MS = 26.0`; trip streak `SCREEN_OVER_BUDGET_STREAK = 30` at :1365 |
+| crates/zoom-desktop/src/screen.rs:1370 | `over_budget(encode_ms_last, streak)`; `next_over_budget_streak` at :1376; `guard_should_step_down` at :1389 (only above the 720p height, never once latched); latch + one INFO line at :1201 |
+| crates/zoom-desktop/src/screen.rs:1435 | `governed_interval_secs(ema_ms, current_secs)`: EMA > 28 ms -> 1/15 s, > 20 ms -> 1/20 s, < 12 ms -> base cadence, hold band between; applied at :1183 |
+| crates/zoom-desktop/src/screen.rs:237 | `enum CaptureHealth { Active, Minimized, OccludedBySelf, OccludedByOther, TargetClosed }` |
+| crates/zoom-desktop/src/screen.rs:301 | `struct Rect`; `is_rect_fully_covered(target, occluders)` exact coverage at :318 (coordinate compression; a 1 px peek is not coverage) |
+| crates/zoom-desktop/src/screen.rs:390 | `classify_capture_health(facts)` priority table (`CaptureHealthFacts` at :373): closed > minimized > occluded-by-self > occluded-by-other > Active |
+| crates/zoom-desktop/src/screen.rs:407 | `probe_capture_health(target)`: window targets only, a monitor share is never probed; Windows probe `probe_window_capture_health` at :420 (bounded z-order walk, fail-open to Active) |
+| crates/zoom-desktop/src/affinity.rs:23 | `parse_share_exclude_self`: only explicit `0`/`false`/`off` (any case) disables; unset/`1`/`true`/`on`/anything else keeps the shipped exclusion |
+| crates/zoom-desktop/src/affinity.rs:114 | `apply(window, excluded)`: `SetWindowDisplayAffinity` (:135) with `GetWindowDisplayAffinity` readback verified at :146; mismatch warns and reports not-excluded |
+| crates/zoom-desktop/src/app.rs:898 | `sync_capture_health(app)` samples the screen thread's health slot per tick (`capture_health_for` at :887: Active unless a share is running) |
+| crates/zoom-desktop/src/app.rs:2107 | `start_share`: a window share started while fullscreen exits fullscreen via `restore_windowed` (guard at :2121, `reason = "prevent_window_share_occlusion"`); a monitor share is unaffected |
+| crates/zoom-desktop/src/screens/meeting.rs:162 | `capture_health_banner(health, sharing, window_target)`: Some only for Minimized/OccludedBySelf/OccludedByOther on a live window share; Active/TargetClosed/monitor never banner |
+| crates/zoom-desktop/src/screens/meeting.rs:906 | banner wired into the Stage; the Exit Fullscreen button (`banner_exit_fullscreen` at :911, button at :972) shows only for OccludedBySelf while fullscreen |
+| crates/zoom-desktop/src/screens/meeting.rs:2432 | the picker tip line under the window list (`K::RoomSharePickerTip`) |
+| crates/zoom-desktop/src/i18n.rs:202 | keys `RoomSharePickerTip` (:202), `SharePausedMinimized` (:205), `SharePausedOccludedSelf` (:206), `SharePausedOccludedOther` (:207), `SharePausedExitFullscreen` (:208); EN strings at :527, :531, :535, :539, :542 |
+| crates/zoom-client-media/src/encode.rs:322 | `Content::Screen` config arm (fn `config`): `CameraVideoRealTime` (:323), `screen_complexity(width, height)` (:324), scene-change-detect off (:325), `num_threads(screen_threads())` (:340) |
+| crates/zoom-client-media/src/encode.rs:361 | `screen_complexity` returns `Complexity::Medium` at every size (the old High-at-720p tiering dropped; size params retained so the pinned test states the tier it means) |
+| crates/zoom-client-media/src/encode.rs:372 | `screen_threads()`: machine parallelism clamped 2..=4 (:376; floored at two, capped at four so a share does not take the whole machine) |
+| crates/zoom-client-media/src/screen.rs:300 | band-parallel BGRA->I420 fit: output rows split by chroma bands on scoped threads (`std::thread::scope` at :300, workers `clamp(1, 4)` at :286, band worker `fill_i420_fit_band` at :341); a small output stays on the calling thread; output byte-identical to the single-threaded walk |
+| crates/zoom-desktop/Cargo.toml:83 | `Win32_Graphics_Dwm` added to the windows-sys features (the probe's DwmGetWindowAttribute cloaked check) |
+
+## 3. Env / behavior matrix
+| env | default | effect |
+|---|---|---|
+| `ZR_SCREEN_MAX_HEIGHT` | unset (family ceiling) | numeric value clamped into 360..=2160 lowers the fit box (a 540 cap is a 960x540 box on either family, `ceiling_box` at crates/zoom-desktop/src/screen.rs:128); the cap can only lower a ceiling, never raise one; garbage/empty is ignored |
+| `ZR_SHARE_EXCLUDE_SELF` | unset (exclude self) | `0`/`false`/`off` (any case) re-enables the hall of mirrors by leaving this window capturable during a monitor share; anything else keeps `WDA_EXCLUDEFROMCAPTURE` in force while a share runs |
+| `ZR_HW_VIDEO=0` | unset (Auto) | software encode ceiling (Sw720p, 720p box) from the first frame; combined with the over-budget guard, a hardware share that cannot hold budget latches down to the same 720p box for the rest of the share |
+| (none) capture health | - | window share minimized or fully covered -> paused banner (self-cover also offers Exit Fullscreen while fullscreen); partly visible, static slide visible -> no banner; monitor shares never banner |
+
+## 4. Probe table (verbatim measured figures; worst-case random-block-motion source)
+Baseline V1: conv_avg=14.789 conv_max=25.126 enc_avg=11.839 enc_max=170.760 skips=44
+idrs=15 avg_bytes=9484.
+V2 ScreenCR/Medium/sceneON: enc_avg=10.645 enc_max=154.589.
+V3 ScreenCR/Medium/sceneOFF: enc_avg=11.528 enc_max=179.014 (the library warns
+scene-detect must be ON for ScreenCR).
+V4 CameraVRT/Low/off: enc_avg=13.818 enc_max=39.234 idrs=1 skips=35.
+V5 CameraVRT/Medium/off at threads clamp(2,6): enc_avg=13.908 enc_max=42.784 idrs=1
+skips=37 bytes=9016.
+V6 ScreenCR/Low/sceneON: enc_avg=10.036 enc_max=150.279.
+POST-IMPL (clamp 2..4), three runs: conv_avg=3.383/3.366/4.736,
+enc_avg=15.777/14.780/14.872, enc_max=46.677/46.673/44.664, skips=37, idrs=1.
+Honest reading: the max straddles the 45 ms target within run noise; the avg <= 20 ms
+budget is met; the 200-343 ms operator spikes are eliminated class-wide. The shipped
+arm (section 2) is the V5 configuration - CameraVideoRealTime/Medium/scene-detect off -
+with the thread clamp narrowed from 2..6 (probe) to 2..4 (shipped).
+
+## 5. unsafe recount
+467 words / 25 files -> 479 / 26 (+12 words / +1 file: desktop screen.rs 0->11 probe FFI, affinity.rs 1->2 readback). Method: recount over
+the product tree by the same word count the FnF-6/FnF-7 receipts used. The increase is
+the Windows capture-health probe and the affinity readback in the desktop crate, each
+site carrying its SAFETY comment (e.g. crates/zoom-desktop/src/screen.rs:429,
+crates/zoom-desktop/src/affinity.rs:131, crates/zoom-desktop/src/affinity.rs:144).
+
+## 6. Mandatory negative proofs (verbatim, final tree)
+NEG1 (SW-cap revert): temporarily changed the Sw720p `box_max` arm to SCREEN_1080P
+(the software ceiling raised to the hardware box). The ceiling-matrix unit panicked at
+crates/zoom-desktop/src/screen.rs:2770 rc=101 (final-tree assert at
+crates/zoom-desktop/src/screen.rs:2772). Restored: PASS rc=0.
+NEG2 (any-overlap coverage): temporarily changed `is_rect_fully_covered` to any-overlap
+coverage (a partly visible target reading as covered). The coverage unit panicked at
+crates/zoom-desktop/src/screen.rs:2901 rc=101 (final-tree assert at
+crates/zoom-desktop/src/screen.rs:2902). Restored byte-identical: PASS rc=0.
+
+## 7. Measured runs
+- MSVC `test -p zoom-client-media --lib`: 424 passed, 0 failed.
+- MSVC `test -p zoom-desktop`: 471 passed, 0 failed.
+- Clippy (both crates, `-D warnings`): clean, rc=0.
+- Checkpoint A: 30/30.
+- Checkpoint B: probe + lib (the section 4 probe figures and the media lib counts above).
+- Checkpoint C: 471/0 (desktop suite re-run, same count as the line above).
+- Gate: `scripts/gate.ps1` PASS 14/14 rc=0 on the final tree (1181 passed in both test-anon and test-accounts modes; attempt 1 caught a real SCREEN_WIDTH dead-code defect since fixed, attempt 2 hit the known locked send_video load flake only).
+
+## 8. Dual QA (qa-loop.md)
+Round 1:
+- zr-qa-code: PASS (0 defects).
+- zr-qa-audit: FAIL (2 defects: the probe-clamp disclosure and a SAFETY comment).
+  Fixed both, then re-reviewed:
+Round 2:
+- zr-qa-audit: PASS (0 defects). Final verdicts: zr-qa-code PASS r1, zr-qa-audit
+  PASS r2; defects=0.
+
+## 9. Lock / dependency note
+Eight tracked source files changed: crates/zoom-client-media/src/encode.rs,
+crates/zoom-client-media/src/screen.rs, crates/zoom-desktop/Cargo.toml,
+crates/zoom-desktop/src/affinity.rs, crates/zoom-desktop/src/app.rs,
+crates/zoom-desktop/src/i18n.rs, crates/zoom-desktop/src/screen.rs,
+crates/zoom-desktop/src/screens/meeting.rs. Forbidden paths untouched: no camera,
+SFU, web, session/publish or FnF-8-scoped code changed this pass (camera capture
+cadence, loopback loss and the web mirror are FnF-8 scope, section 10). One feature
+flag added (`Win32_Graphics_Dwm`, crates/zoom-desktop/Cargo.toml:83); no new crate.
+
+## 10. Honesty
+- Verified: the unit/checkpoint/clippy evidence listed in section 7 (media lib 424/0,
+  desktop 471/0, checkpoints A 30/30, B probe+lib, C 471/0); the probe table in
+  section 4 read honestly (max straddles 45 ms within run noise, avg <= 20 ms met,
+  200-343 ms spikes eliminated class-wide); both negative proofs in section 6
+  (rc=101 -> restore PASS); the unsafe recount 467/25 -> 479/26 in section 5; and the
+  env gates as pure functions (`parse_screen_max_height`,
+  `parse_share_exclude_self`, `governed_interval_secs`, `is_rect_fully_covered`).
+- Unverified-or-Mock: every live item in checklist row 47 (a)-(g) - the mf-hw 1080p
+  arrival sharpness, the ZR_HW_VIDEO=0 software-share encode figures, the
+  hall-of-mirrors exclusion and its ZR_SHARE_EXCLUDE_SELF=0 negative check, the
+  covered/minimized/uncovered banner cycle with its Exit Fullscreen recovery, the
+  window-share-under-fullscreen auto-exit, the picker tip line and own-window
+  absence, and the ZR_SCREEN_MAX_HEIGHT=540 cap - none of it was run live here.
+- Not-done-or-Blocked: FnF-8 untouched - camera cadence (10 fps), loopback loss and
+  the web mirror are explicitly out of scope this pass. No Unmaximize button on the
+  banner: no maximize path exists in the app (fullscreen is entered/exited only via
+  Mode::Fullscreen/Mode::Windowed), so there is no maximized state for a button to
+  undo; the banner offers Exit Fullscreen only.

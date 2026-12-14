@@ -43,6 +43,7 @@ use crate::media;
 use crate::net;
 use crate::net_quality::NetQuality;
 use crate::probe::{Probe, Screen as ProbeScreen};
+use crate::screen::CaptureHealth;
 use crate::screens::{
     Live, Meeting, PanelTab, Prejoin, Screen, Share, meeting, prejoin, share, welcome,
 };
@@ -216,10 +217,23 @@ pub struct App {
     /// draws a static card in place of the live preview.
     pub capture_excluded: bool,
     /// The value the last [`crate::affinity`] task asked the window thread for.
-    /// A refusal clears `capture_excluded` but leaves this, so the next media
-    /// event does not re-issue the call (and re-show the preview the refusal was
-    /// meant to withdraw) until the share itself toggles.
+    /// A refusal clears `capture_excluded` and, once per share session, this
+    /// field too, so the next media event re-issues the call one time (see
+    /// `capture_exclusion_retried`); a second refusal leaves it latched.
     pub capture_exclusion_attempted: Option<bool>,
+    /// Whether the one retry after a refused exclusion has been spent for
+    /// the current share session. Reset when no share is running, so the
+    /// next session gets its own retry.
+    pub capture_exclusion_retried: bool,
+    /// Whether the gate-off (`ZR_SHARE_EXCLUDE_SELF=0`) one-shot `WDA_NONE`
+    /// task has been issued for the current share session. Reset alongside
+    /// `capture_exclusion_retried` when no share is running.
+    pub capture_exclusion_none_sent: bool,
+    /// The shared window's latest capture health, sampled from the screen
+    /// thread's slot on every tick and media event while a share runs
+    /// (a display, not a signal). `Active` whenever no share runs, and
+    /// always `Active` for a monitor share, which is never probed.
+    pub capture_health: CaptureHealth,
     /// The last device inventory the media thread reported, for the device
     /// modal's rows. Empty until the first `RefreshDevices` answer arrives.
     pub devices: DeviceInventory,
@@ -390,6 +404,9 @@ impl App {
             video_presented: None,
             capture_excluded: false,
             capture_exclusion_attempted: Some(false),
+            capture_exclusion_retried: false,
+            capture_exclusion_none_sent: false,
+            capture_health: CaptureHealth::Active,
             devices: DeviceInventory::default(),
             devices_open: false,
             settings: UserSettings::default(),
@@ -732,6 +749,7 @@ impl App {
         }
         self.meeting = None;
         self.screen_share = None;
+        self.capture_health = CaptureHealth::Active;
         self.share_audio = None;
         self.share_audio_enabled = false;
         self.share_picker_open = false;
@@ -812,26 +830,77 @@ fn restore_windowed(app: &mut App) -> Task<Message> {
     }
 }
 
+/// The exclusion a share in state `sharing` wants: excluded only while a
+/// share runs and the `ZR_SHARE_EXCLUDE_SELF` gate allows it. Pure so the
+/// gate matrix is pinned without a window.
+fn capture_exclusion_want(sharing: bool, enabled: bool) -> bool {
+    sharing && enabled
+}
+
 /// Keep this window's capture exclusion in step with the local share: excluded
 /// while a share runs, plain otherwise. A no-op unless the wanted state differs
 /// from the one the last task asked for, so a stream of `Screen` reports issues
 /// at most one window round-trip per transition. `capture_excluded` is set
 /// optimistically before the task is issued, so a running share never flashes
 /// the fallback card while the window thread answers;
-/// [`Message::CaptureExcluded`] refines it if the platform refused the call, and
-/// [`App::capture_exclusion_attempted`] keeps a refusal from being re-issued on
-/// every later event.
+/// [`Message::CaptureExcluded`] refines it if the platform refused the call.
+/// With the gate off the wanted state is forced to `false` (the window is
+/// never excluded), and the one `WDA_NONE` task a share start would
+/// otherwise issue is still sent once per session.
 fn sync_capture_exclusion(app: &mut App) -> Task<Message> {
-    let want = app
+    sync_capture_exclusion_gate(app, crate::affinity::share_exclude_self_enabled())
+}
+
+/// [`sync_capture_exclusion`] under an explicit gate value, so the gate-off
+/// arm is tested without mutating the process environment.
+fn sync_capture_exclusion_gate(app: &mut App, enabled: bool) -> Task<Message> {
+    let sharing = app
         .screen_share
         .as_ref()
         .is_some_and(|screen| screen.sharing);
+    if !sharing {
+        // No share running: the next session gets a fresh refusal retry and
+        // a fresh gate-off one-shot.
+        app.capture_exclusion_retried = false;
+        app.capture_exclusion_none_sent = false;
+    }
+    let want = capture_exclusion_want(sharing, enabled);
     if app.capture_exclusion_attempted == Some(want) {
+        if !enabled && sharing && !app.capture_exclusion_none_sent {
+            app.capture_exclusion_none_sent = true;
+            app.capture_excluded = false;
+            tracing::info!(wda_exclude = false, "screen capture exclusion updated");
+            return crate::affinity::task(false).map(Message::CaptureExcluded);
+        }
         return Task::none();
     }
     app.capture_exclusion_attempted = Some(want);
     app.capture_excluded = want;
+    tracing::info!(wda_exclude = want, "screen capture exclusion updated");
     crate::affinity::task(want).map(Message::CaptureExcluded)
+}
+
+/// The health the app shows for a share in state `sharing` when the screen
+/// thread last reported `reported`: the report while a share runs, `Active`
+/// otherwise, so a stopped share never warns. Pure so the rule is pinned
+/// without the shared slot.
+fn capture_health_for(sharing: bool, reported: CaptureHealth) -> CaptureHealth {
+    if sharing {
+        reported
+    } else {
+        CaptureHealth::Active
+    }
+}
+
+/// Sample the screen thread's capture-health slot into the model. A display,
+/// not a signal — the dock's microphone meter is sampled the same way on
+/// every tick — so no message has to carry it across the media thread.
+fn sync_capture_health(app: &mut App) {
+    let sharing = app
+        .screen_share
+        .as_ref()
+        .is_some_and(|screen| screen.sharing);
+    app.capture_health = capture_health_for(sharing, crate::screen::current_capture_health());
 }
 
 /// Every interaction the app understands. A screen returns one of these; it
@@ -1048,6 +1117,9 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
         Message::Media(event) => return on_media(app, event),
         Message::Lobby(event) => on_lobby(app, event),
         Message::Tick => {
+            // The capture health is a display too: sample the screen thread's
+            // slot once per frame-clock tick (`Active` unless a share runs).
+            sync_capture_health(app);
             // The dock's meter is a display, not a signal: sample the capture
             // level once per frame-clock tick. `dock_mic_level` refuses a level
             // the microphone is not sending, closing the mid-pass window the
@@ -1226,7 +1298,7 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
             if app.share_picker_open && share_can_start(app) {
                 app.share_target = target;
                 app.share_picker_open = false;
-                start_share(app);
+                return start_share(app);
             }
         }
         Message::CloseSharePicker => app.share_picker_open = false,
@@ -1270,11 +1342,23 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
             // Only a refusal matters: a success is already the optimistic state
             // `sync_capture_exclusion` set before it issued the task, and a
             // result that lands after the share stopped is harmless either way.
-            // The refusal drops the applied flag but not
-            // `capture_exclusion_attempted`, so the call is not re-issued on
-            // every later media event.
+            // The refusal drops the applied flag. While the share still wants
+            // exclusion it also clears `capture_exclusion_attempted` — once
+            // per share session (`capture_exclusion_retried`) — so the next
+            // media event re-issues the call a single time; a second refusal
+            // leaves the attempt latched and the Stage keeps its static card.
             if !applied {
                 app.capture_excluded = false;
+                let want = capture_exclusion_want(
+                    app.screen_share
+                        .as_ref()
+                        .is_some_and(|screen| screen.sharing),
+                    crate::affinity::share_exclude_self_enabled(),
+                );
+                if want && !app.capture_exclusion_retried {
+                    app.capture_exclusion_retried = true;
+                    app.capture_exclusion_attempted = None;
+                }
             }
         }
         Message::Stage(message) => return meeting::on_stage(app, message),
@@ -1691,6 +1775,7 @@ fn toggle_share(app: &mut App) {
             on: false,
             target: app.share_target,
         });
+        app.capture_health = CaptureHealth::Active;
         return;
     }
     // Idle: enumerate the displays and windows and open the picker. A press
@@ -2012,18 +2097,36 @@ fn share_audio_command(app: &App) -> Option<media::Command> {
 /// starting or live so a stale choice cannot queue a second start. The
 /// system-audio preference goes first, so the capture begins with the right
 /// audio side rather than being re-answered a moment later.
-fn start_share(app: &mut App) {
+///
+/// A window share started while this window is fullscreen would be covered
+/// by the Stage itself from its first frame, so that start also exits
+/// fullscreen through [`restore_windowed`] (a monitor share is unaffected:
+/// the Stage over one display cannot occlude a window on another, and a
+/// static slide must never be disturbed). The returned task is the restore,
+/// `Task::none()` on every other path.
+fn start_share(app: &mut App) -> Task<Message> {
     let Some(audio) = share_audio_command(app) else {
-        return;
+        return Task::none();
     };
     let Some(command) = share_start_command(app) else {
-        return;
+        return Task::none();
     };
     let Some(handle) = media_handle(app) else {
-        return;
+        return Task::none();
     };
     handle.send(audio);
     handle.send(command);
+    app.capture_health = CaptureHealth::Active;
+    crate::screen::reset_capture_health();
+    if matches!(app.share_target, CaptureTarget::Window(_)) && app.window_fullscreen {
+        tracing::info!(
+            reason = "prevent_window_share_occlusion",
+            target = ?app.share_target,
+            "exiting fullscreen before a window share"
+        );
+        return restore_windowed(app);
+    }
+    Task::none()
 }
 
 /// The grid keeps drawing through all three outcomes. A snapshot is stored for
@@ -2327,6 +2430,10 @@ fn on_media(app: &mut App, event: media::Event) -> Task<Message> {
             restore = restore_windowed(app);
         }
     }
+    // The capture health follows the share state the same way (sampled into
+    // the model here as well as on the tick, so a stop silences the banner
+    // on the reply that ends the share rather than a tick later).
+    sync_capture_health(app);
     // The local share's capture exclusion follows the reply that just landed:
     // applied when a share starts, cleared when it stops or the thread dies. A
     // no-op on every other event.
@@ -2977,6 +3084,9 @@ pub(crate) fn test_model(screen: Screen) -> App {
         video_presented: None,
         capture_excluded: false,
         capture_exclusion_attempted: Some(false),
+        capture_exclusion_retried: false,
+        capture_exclusion_none_sent: false,
+        capture_health: CaptureHealth::Active,
         devices: DeviceInventory::default(),
         devices_open: false,
         settings: UserSettings::default(),
@@ -3046,6 +3156,9 @@ mod tests {
             video_presented: None,
             capture_excluded: false,
             capture_exclusion_attempted: Some(false),
+            capture_exclusion_retried: false,
+            capture_exclusion_none_sent: false,
+            capture_health: CaptureHealth::Active,
             devices: DeviceInventory::default(),
             devices_open: false,
             settings: UserSettings::default(),
@@ -4540,13 +4653,134 @@ mod tests {
             "a refused exclusion stayed marked applied"
         );
 
-        // The refusal latches: a later media event does not re-issue the call, so
-        // the flag stays down and the Stage keeps the static card instead of
-        // flickering the unsafe preview back on every 500 ms Snapshot.
+        // One retry per share session (the intentional change from the old
+        // latch-forever): the refusal cleared the attempted marker, so the
+        // next media event re-issues the call and the optimistic flag comes
+        // back. A second refusal spends the retry and latches for the rest
+        // of this session, so the Stage keeps its static card instead of
+        // flickering the unsafe preview back on every later event.
+        let _ = update(&mut app, Message::Media(reply(true)));
+        assert!(
+            app.capture_excluded,
+            "the one retry after a refusal did not re-issue the exclusion"
+        );
+        let _ = update(&mut app, Message::CaptureExcluded(false));
+        assert!(!app.capture_excluded, "the retried refusal stayed applied");
         let _ = update(&mut app, Message::Media(reply(true)));
         assert!(
             !app.capture_excluded,
-            "a refused exclusion was re-applied on the next media event"
+            "a second refusal was retried again within the same share session"
+        );
+        // The next share session gets a fresh retry.
+        let _ = update(&mut app, Message::Media(reply(false)));
+        let _ = update(&mut app, Message::Media(reply(true)));
+        assert!(
+            app.capture_excluded,
+            "a new share session did not start excluded again"
+        );
+    }
+
+    #[test]
+    fn the_capture_exclusion_want_follows_sharing_and_the_gate() {
+        assert!(capture_exclusion_want(true, true));
+        assert!(
+            !capture_exclusion_want(true, false),
+            "gate off never excludes"
+        );
+        assert!(!capture_exclusion_want(false, true));
+        assert!(!capture_exclusion_want(false, false));
+    }
+
+    #[test]
+    fn a_gate_off_share_never_excludes_and_sends_one_none_task() {
+        use crate::media::ScreenReply;
+        let mut app = app_for_tests();
+        app.screen_share = Some(ScreenReply {
+            sharing: true,
+            claiming: false,
+            control: true,
+            error: None,
+            target_closed: false,
+        });
+        let _ = sync_capture_exclusion_gate(&mut app, false);
+        assert!(!app.capture_excluded, "gate off excluded the window");
+        assert!(
+            app.capture_exclusion_none_sent,
+            "the gate-off share did not send its one WDA_NONE task"
+        );
+        // The stop resets the one-shot (and the retry) for the next session.
+        app.screen_share = Some(ScreenReply {
+            sharing: false,
+            claiming: false,
+            control: true,
+            error: None,
+            target_closed: false,
+        });
+        let _ = sync_capture_exclusion_gate(&mut app, false);
+        assert!(
+            !app.capture_exclusion_none_sent,
+            "the stop kept the one-shot spent forever"
+        );
+    }
+
+    #[test]
+    fn capture_health_is_active_unless_a_share_is_running() {
+        assert_eq!(
+            capture_health_for(true, CaptureHealth::OccludedBySelf),
+            CaptureHealth::OccludedBySelf
+        );
+        assert_eq!(
+            capture_health_for(false, CaptureHealth::OccludedBySelf),
+            CaptureHealth::Active,
+            "a stopped share must never warn"
+        );
+        assert_eq!(
+            capture_health_for(true, CaptureHealth::Active),
+            CaptureHealth::Active
+        );
+    }
+
+    #[test]
+    fn starting_a_window_share_exits_fullscreen_but_a_monitor_share_does_not() {
+        use crate::media::ScreenReply;
+        // Window target: the fullscreen Stage would cover the shared window
+        // from its first frame, so the start gives the window back.
+        let mut app = app_for_tests();
+        let mut meeting = meeting_for_tests();
+        meeting.live = Some(live_for_tests());
+        app.meeting = Some(meeting);
+        app.share_picker_open = true;
+        app.window_fullscreen = true;
+        app.screen_share = Some(ScreenReply {
+            sharing: false,
+            claiming: false,
+            control: true,
+            error: None,
+            target_closed: false,
+        });
+        let _ = update(&mut app, Message::StartShare(CaptureTarget::Window(4242)));
+        assert!(
+            !app.window_fullscreen,
+            "a window share started over a fullscreen Stage"
+        );
+        // Monitor target: unaffected, fullscreen stays.
+        let mut app = app_for_tests();
+        let mut meeting = meeting_for_tests();
+        meeting.live = Some(live_for_tests());
+        app.meeting = Some(meeting);
+        app.share_picker_open = true;
+        app.window_fullscreen = true;
+        app.screen_share = Some(ScreenReply {
+            sharing: false,
+            claiming: false,
+            control: true,
+            error: None,
+            target_closed: false,
+        });
+        let _ = update(&mut app, Message::StartShare(CaptureTarget::Monitor(1)));
+        assert!(
+            app.window_fullscreen,
+            "a monitor share disturbed a fullscreen Stage"
         );
     }
 

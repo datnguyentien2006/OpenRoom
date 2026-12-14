@@ -198,6 +198,14 @@ keys! {
     RoomSharePickerCancel => "room.sharePickerCancel",
     RoomShareSharingTarget => "room.shareSharingTarget",
     RoomShareWindowClosed => "room.shareWindowClosed",
+    // The picker's browser-tab tip, under the list.
+    RoomSharePickerTip => "room.sharePickerTip",
+    // The Stage banner for a window share that cannot be captured right now:
+    // minimized, covered by this client, or covered by another window.
+    SharePausedMinimized => "room.sharePausedMinimized",
+    SharePausedOccludedSelf => "room.sharePausedOccludedSelf",
+    SharePausedOccludedOther => "room.sharePausedOccludedOther",
+    SharePausedExitFullscreen => "room.sharePausedExitFullscreen",
     // The system-audio side of a share: the picker's preference checkbox and
     // the dock cue's labels — on, off, and the failure the thread reports.
     RoomShareSystemAudio => "room.shareSystemAudio",
@@ -515,6 +523,23 @@ const EN: &[(&str, &str)] = &[
     ("room.sharePickerCancel", "Cancel"),
     ("room.shareSharingTarget", "Sharing: {name}"),
     ("room.shareWindowClosed", "The shared window was closed"),
+    (
+        "room.sharePickerTip",
+        "Tip: To share a single browser tab (e.g. YouTube) independently, drag it into its own window. Keep the shared window unminimized and not fully covered.",
+    ),
+    (
+        "room.sharePausedMinimized",
+        "Screen share paused — the shared window is minimized. Restore it to resume.",
+    ),
+    (
+        "room.sharePausedOccludedSelf",
+        "Screen share paused — Zoom Desktop is covering the shared window (browsers pause rendering when fully covered).",
+    ),
+    (
+        "room.sharePausedOccludedOther",
+        "Screen share paused — the shared window is completely covered by another window. Bring it partially into view to resume.",
+    ),
+    ("room.sharePausedExitFullscreen", "Exit Fullscreen"),
     ("room.shareSystemAudio", "Share system audio"),
     ("room.shareSystemAudioOn", "System audio: On"),
     ("room.shareSystemAudioOff", "System audio: Off"),
@@ -834,6 +859,23 @@ const VI: &[(&str, &str)] = &[
     ("room.sharePickerCancel", "Hủy"),
     ("room.shareSharingTarget", "Đang chia sẻ: {name}"),
     ("room.shareWindowClosed", "Cửa sổ được chia sẻ đã đóng"),
+    (
+        "room.sharePickerTip",
+        "Mẹo: Để chia sẻ một thẻ trình duyệt duy nhất (ví dụ YouTube) độc lập, hãy kéo thẻ đó vào cửa sổ riêng. Giữ cửa sổ được chia sẻ không bị thu nhỏ và không bị che hoàn toàn.",
+    ),
+    (
+        "room.sharePausedMinimized",
+        "Chia sẻ màn hình đang tạm dừng — cửa sổ được chia sẻ đang bị thu nhỏ. Hãy khôi phục cửa sổ để tiếp tục.",
+    ),
+    (
+        "room.sharePausedOccludedSelf",
+        "Chia sẻ màn hình đang tạm dừng — Zoom Desktop đang che cửa sổ được chia sẻ (trình duyệt tạm dừng hiển thị khi cửa sổ bị che hoàn toàn).",
+    ),
+    (
+        "room.sharePausedOccludedOther",
+        "Chia sẻ màn hình đang tạm dừng — cửa sổ được chia sẻ bị một cửa sổ khác che hoàn toàn. Hãy đưa một phần cửa sổ vào tầm nhìn để tiếp tục.",
+    ),
+    ("room.sharePausedExitFullscreen", "Thoát toàn màn hình"),
     ("room.shareSystemAudio", "Chia sẻ âm thanh hệ thống"),
     ("room.shareSystemAudioOn", "Âm thanh hệ thống: Bật"),
     ("room.shareSystemAudioOff", "Âm thanh hệ thống: Tắt"),
