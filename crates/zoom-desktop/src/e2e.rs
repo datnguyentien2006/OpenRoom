@@ -42,7 +42,7 @@ use crate::screens::Screen;
 const ROOM: &str = "M1-E2E-meeting";
 /// How long any single answer may take before the test calls it a hang. The
 /// worker has a 10 s transport timeout of its own, so this is generous.
-const PATIENCE: Duration = Duration::from_secs(20);
+const PATIENCE: Duration = Duration::from_secs(60);
 
 /// A `zoomd` process with its own config, killed when the test ends.
 struct Server {

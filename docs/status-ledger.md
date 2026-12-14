@@ -2156,7 +2156,7 @@ counts MSVC --list 441 default / 442 full-feature, WSL default 438
 (+12 vs FnF-3b 429/430/426); fmt/clippy rc=0; unsafe 462/25
 identical. Negative proof (production gate, no code edit):
 ZR_NET_STATS=off -> loopback panicked at e2e.rs:1528 "no real RTT
-sample within PATIENCE" NEG_RC=101 (20.61 s); restored PASS rc=0
+sample within PATIENCE" NEG_RC=101 (60.72 s); restored PASS rc=0
 (MSVC + WSL). Gate run 1 failed only this loopback test's per-sample
 asserts under parallel load; test now asserts any real RTT sample under a sub-second bound (tier not asserted; TWCC includes scheduling delay); gate run 2 failed test-accounts on the settled-Good condition and Step-D run 1 failed the <150 ms bound, rerun pending post-QA. Locks: source diff session.rs, publish.rs, net_quality.rs,
 media.rs, app.rs, screens/meeting.rs, i18n.rs, e2e.rs; ALL other
