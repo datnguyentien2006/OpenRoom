@@ -93,7 +93,10 @@ pub enum ProbeOutcome {
     /// or its identity no longer matches anything).
     TargetMissing,
     /// No tab strip could be found (the window is showing something
-    /// else, e.g. a settings page in place of the tab bar).
+    /// else, e.g. a settings page in place of the tab bar). The probe
+    /// only returns this when the window is verified fullscreen; a
+    /// missing strip in a non-fullscreen window is a
+    /// [`ProbeOutcome::TransientError`] instead.
     TabStripHidden,
     /// The browser window is minimized; say nothing until it returns.
     WindowMinimized,
@@ -101,6 +104,23 @@ pub enum ProbeOutcome {
     WindowGone,
     /// The probe itself failed (UIA error); change nothing.
     TransientError,
+}
+
+/// Whether window rect `win` covers monitor rect `mon` (both
+/// `(left, top, right, bottom)`), allowing a 2 px tolerance on every
+/// edge. Chromium fullscreen windows report a height one pixel short
+/// of the monitor (1080p vs 1079), which this tolerance absorbs; a
+/// maximized-but-not-fullscreen window (taskbar excluded, e.g. bottom
+/// at 1020 on a 1080p monitor) is well outside it. A zero-area or
+/// inverted monitor rect never counts as covered.
+#[cfg_attr(not(all(windows, feature = "screen-wgc")), allow(dead_code))] // the fullscreen guard in `imp` is its only production caller; unit tests exercise it on stub builds
+pub(crate) fn rect_covers_monitor(win: (i32, i32, i32, i32), mon: (i32, i32, i32, i32)) -> bool {
+    let mon_w = mon.2 - mon.0;
+    let mon_h = mon.3 - mon.1;
+    if mon_w <= 0 || mon_h <= 0 {
+        return false;
+    }
+    win.0 <= mon.0 + 2 && win.1 <= mon.1 + 2 && win.2 >= mon.2 - 2 && win.3 >= mon.3 - 2
 }
 
 /// The pure lock policy: absolute time in, verdict state out.
@@ -146,6 +166,34 @@ impl TabLockStateMachine {
         self.pending_since
     }
 
+    /// Whether the guard should probe on a fast periodic cadence:
+    /// every non-closed state except a stable `Active` with no
+    /// outstanding misses. `TabClosed` never probes fast (the guard
+    /// stops polling a closed lock entirely).
+    pub fn needs_fast_periodic_probe(&self) -> bool {
+        self.state != TabLockState::TabClosed
+            && (self.state != TabLockState::Active || self.consecutive_missing > 0)
+    }
+
+    /// How often the guard re-probes on its periodic cadence: 150 ms
+    /// while misses are outstanding, 500 ms in `PendingVerify` /
+    /// `PausedWrongTab`, and a 2000 ms heartbeat for a stable
+    /// `Active`. `TabClosed` also reports 2000 ms, harmlessly:
+    /// the guard's periodic gate excludes the closed state, so the
+    /// interval is never used there.
+    pub fn periodic_probe_interval(&self) -> Duration {
+        if self.state == TabLockState::TabClosed {
+            return Duration::from_millis(2000);
+        }
+        if self.consecutive_missing > 0 {
+            return Duration::from_millis(150);
+        }
+        if self.state != TabLockState::Active {
+            return Duration::from_millis(500);
+        }
+        Duration::from_millis(2000)
+    }
+
     /// The hot path saw a mismatch (selection epoch/title moved): move
     /// `Active` to `PendingVerify` and stamp it. A no-op in every other
     /// state — the guard mirrors the hot path's CAS, and a second
@@ -181,8 +229,12 @@ impl TabLockStateMachine {
     ///   about the locked tab), a paused lock stays paused.
     /// - `TargetSelected` → `Active`, misses reset.
     /// - `TargetUnselected` → `PausedWrongTab`, misses reset.
-    /// - `TargetMissing` → count it; the third consecutive miss at
-    ///   least 400 ms after the first closes the lock.
+    /// - `TargetMissing` → count it, fail-closed: an `Active` lock
+    ///   drops to `PendingVerify` on the first miss (miss #1) so the
+    ///   hot path stops trusting it while the guard re-probes at
+    ///   150 ms; a paused lock stays paused on early misses. The
+    ///   third consecutive miss at least 400 ms after the first
+    ///   closes the lock.
     pub fn on_probe(&mut self, outcome: ProbeOutcome, now: Instant) -> TabLockState {
         if self.state == TabLockState::TabClosed {
             return self.state;
@@ -229,6 +281,9 @@ impl TabLockStateMachine {
                 if missing_stale {
                     self.state = TabLockState::TabClosed;
                     self.pending_since = None;
+                } else if self.state == TabLockState::Active {
+                    self.state = TabLockState::PendingVerify;
+                    self.pending_since = Some(now);
                 }
             }
         }
@@ -427,6 +482,13 @@ impl TabLockShared {
         self.probe_needed.swap(false, Ordering::Acquire)
     }
 
+    /// Whether a probe is currently flagged, without taking the
+    /// flag: the guard's raced-probe check reads this after a probe
+    /// to tell "signalled during the probe" from "already consumed".
+    pub fn is_probe_needed(&self) -> bool {
+        self.probe_needed.load(Ordering::Acquire)
+    }
+
     /// The hot path's claim: `Active` → `PendingVerify`, returning
     /// whether this call made the transition. Only the winner signals
     /// a probe, so concurrent callers cannot stampede the guard.
@@ -471,6 +533,20 @@ impl TabLockShared {
         self.verified_epoch.store(epoch, Ordering::Release);
         self.state
             .store(TabLockState::Active.as_u8(), Ordering::Release);
+    }
+
+    /// Publish `PendingVerify` from `Active` only (the guard's
+    /// fail-closed mirror of a first miss): a CAS, never a blind
+    /// store, so a paused or closed lock is never dragged back to
+    /// pending. Unlike [`TabLockShared::begin_pending`] this does
+    /// not signal a probe — the guard is already probing.
+    pub fn note_pending(&self) {
+        let _ = self.state.compare_exchange(
+            TabLockState::Active.as_u8(),
+            TabLockState::PendingVerify.as_u8(),
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
     }
 
     /// Publish `PausedWrongTab` (a probe found another tab showing).
@@ -611,7 +687,10 @@ mod imp {
     use crate::window_tabs::{TabLockIdentity, TabLockMode, normalize_tab_name};
     use std::cell::Cell;
     use std::collections::VecDeque;
-    use windows::Win32::Foundation::HWND;
+    use windows::Win32::Foundation::{HWND, RECT};
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+    };
     use windows::Win32::System::Com::{
         CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
         CoUninitialize, SAFEARRAY,
@@ -629,8 +708,8 @@ mod imp {
         UIA_TabItemControlTypeId, UnhookWinEvent,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_SELECTION, GetWindowTextW, IsIconic, IsWindow,
-        WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
+        EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_SELECTION, GetWindowRect, GetWindowTextW, IsIconic,
+        IsWindow, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
     };
     use windows::core::{HRESULT, IUnknown};
 
@@ -899,6 +978,53 @@ mod imp {
         buffer[..(written as usize).min(buffer.len())].to_vec()
     }
 
+    /// Diagnostic side-channel from one probe: how many tab items the
+    /// strip walk actually saw, and whether the BFS that locates the
+    /// tab strip ran out of its node/deadline budget (in which case
+    /// an absent strip proves nothing and reads as transient). Early
+    /// returns before the walk carry the defaults.
+    #[derive(Clone, Copy, Debug, Default)]
+    #[allow(dead_code)] // budget_exhausted is part of the diagnostics the probe returns; the guard currently logs tab_items_seen
+    struct ProbeDiag {
+        tab_items_seen: usize,
+        budget_exhausted: bool,
+    }
+
+    /// Whether `window` covers its whole monitor: the window rect
+    /// against the nearest monitor's `rcMonitor`, with
+    /// [`rect_covers_monitor`]'s 2 px tolerance. Any failed query
+    /// reads as not fullscreen, so a missing tab strip then stays a
+    /// transient probe failure rather than a hidden-strip verdict.
+    fn is_window_fullscreen(window: HWND) -> bool {
+        let mut rect = RECT::default();
+        // SAFETY: `window` is the locked tab's handle, passed in by
+        // the caller, and `rect` is a live writable local the call
+        // fills; the query only reads the window.
+        if unsafe { GetWindowRect(window, &mut rect) }.is_err() {
+            return false;
+        }
+        // SAFETY: `window` is the same live handle as above;
+        // MonitorFromWindow only queries which monitor it overlaps
+        // (nearest wins outside every monitor), and the returned
+        // HMONITOR is a borrowed query result, never closed here.
+        let monitor = unsafe { MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST) };
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: `monitor` is the handle the call above returned
+        // and `info` is a live, correctly sized local the call
+        // fills; GetMonitorInfoW only reads monitor state.
+        if !unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
+            return false;
+        }
+        let mon = info.rcMonitor;
+        rect_covers_monitor(
+            (rect.left, rect.top, rect.right, rect.bottom),
+            (mon.left, mon.top, mon.right, mon.bottom),
+        )
+    }
+
     /// Probe the locked tab strip once and report what it shows. Every
     /// COM object here (root, cache request, condition, tab control,
     /// items, elements) is scoped inside this call and drops with it;
@@ -907,26 +1033,26 @@ mod imp {
         automation: &IUIAutomation,
         walker: &IUIAutomationTreeWalker,
         identity: &TabLockIdentity,
-    ) -> ProbeOutcome {
+    ) -> (ProbeOutcome, ProbeDiag) {
         let window = HWND(identity.hwnd as usize as *mut core::ffi::c_void);
         // SAFETY: `window` is the locked tab's handle; both calls only
         // read it, and a handle naming no window reports false.
         if !unsafe { IsWindow(Some(window)) }.as_bool() {
-            return ProbeOutcome::WindowGone;
+            return (ProbeOutcome::WindowGone, ProbeDiag::default());
         }
         if unsafe { IsIconic(window) }.as_bool() {
-            return ProbeOutcome::WindowMinimized;
+            return (ProbeOutcome::WindowMinimized, ProbeDiag::default());
         }
         // SAFETY: ElementFromHandle is the documented way to root a
         // UIA walk at a window handle.
         let root = match unsafe { automation.ElementFromHandle(window) } {
             Ok(root) => root,
-            Err(_) => return ProbeOutcome::TransientError,
+            Err(_) => return (ProbeOutcome::TransientError, ProbeDiag::default()),
         };
         // SAFETY: CreateCacheRequest on the live automation instance.
         let cache = match unsafe { automation.CreateCacheRequest() } {
             Ok(cache) => cache,
-            Err(_) => return ProbeOutcome::TransientError,
+            Err(_) => return (ProbeOutcome::TransientError, ProbeDiag::default()),
         };
         // SAFETY: AddProperty/AddPattern on the live cache request.
         // ControlType is cached too so CachedControlType can filter
@@ -938,11 +1064,11 @@ mod imp {
             UIA_ControlTypePropertyId,
         ] {
             if unsafe { cache.AddProperty(property) }.is_err() {
-                return ProbeOutcome::TransientError;
+                return (ProbeOutcome::TransientError, ProbeDiag::default());
             }
         }
         if unsafe { cache.AddPattern(UIA_SelectionItemPatternId) }.is_err() {
-            return ProbeOutcome::TransientError;
+            return (ProbeOutcome::TransientError, ProbeDiag::default());
         }
         // Bounded BFS for the TabControl, like `walk_tabs`: depth 14,
         // 600 nodes, 300 ms deadline, document/render-pane pruning.
@@ -950,9 +1076,11 @@ mod imp {
         let mut queue: VecDeque<(IUIAutomationElement, usize)> = VecDeque::new();
         queue.push_back((root, 0));
         let mut visited = 0usize;
+        let mut budget_exhausted = false;
         let mut tab_control: Option<IUIAutomationElement> = None;
         'locate: while let Some((element, depth)) = queue.pop_front() {
             if visited >= 600 || Instant::now() >= deadline {
+                budget_exhausted = true;
                 break;
             }
             visited += 1;
@@ -985,6 +1113,7 @@ mod imp {
             };
             loop {
                 if visited + queue.len() >= 600 || Instant::now() >= deadline {
+                    budget_exhausted = true;
                     break 'locate;
                 }
                 queue.push_back((child.clone(), depth + 1));
@@ -996,12 +1125,52 @@ mod imp {
             }
         }
         let Some(tab_control) = tab_control else {
-            return ProbeOutcome::TabStripHidden;
+            if budget_exhausted {
+                tracing::debug!(
+                    hwnd = format!("0x{:x}", identity.hwnd),
+                    "tab-lock probe BFS budget exhausted; treating as transient"
+                );
+                return (
+                    ProbeOutcome::TransientError,
+                    ProbeDiag {
+                        tab_items_seen: 0,
+                        budget_exhausted,
+                    },
+                );
+            }
+            if is_window_fullscreen(window) {
+                return (
+                    ProbeOutcome::TabStripHidden,
+                    ProbeDiag {
+                        tab_items_seen: 0,
+                        budget_exhausted,
+                    },
+                );
+            }
+            tracing::debug!(
+                hwnd = format!("0x{:x}", identity.hwnd),
+                "tab-lock probe found no tab strip in a non-fullscreen window; treating as transient"
+            );
+            return (
+                ProbeOutcome::TransientError,
+                ProbeDiag {
+                    tab_items_seen: 0,
+                    budget_exhausted,
+                },
+            );
         };
         // SAFETY: CreateTrueCondition on the live automation instance.
         let condition = match unsafe { automation.CreateTrueCondition() } {
             Ok(condition) => condition,
-            Err(_) => return ProbeOutcome::TransientError,
+            Err(_) => {
+                return (
+                    ProbeOutcome::TransientError,
+                    ProbeDiag {
+                        tab_items_seen: 0,
+                        budget_exhausted,
+                    },
+                );
+            }
         };
         // SAFETY: FindAllBuildCache on the live tab control with the
         // cache request above; Err is a transient probe failure.
@@ -1009,22 +1178,54 @@ mod imp {
             tab_control.FindAllBuildCache(TreeScope_Children, &condition, &cache)
         } {
             Ok(items) => items,
-            Err(_) => return ProbeOutcome::TransientError,
+            Err(_) => {
+                return (
+                    ProbeOutcome::TransientError,
+                    ProbeDiag {
+                        tab_items_seen: 0,
+                        budget_exhausted,
+                    },
+                );
+            }
         };
         // SAFETY: Length on the live element array.
         let length = match unsafe { items.Length() } {
             Ok(length) => length,
-            Err(_) => return ProbeOutcome::TransientError,
+            Err(_) => {
+                return (
+                    ProbeOutcome::TransientError,
+                    ProbeDiag {
+                        tab_items_seen: 0,
+                        budget_exhausted,
+                    },
+                );
+            }
         };
         if length <= 0 {
-            return ProbeOutcome::TabStripHidden;
+            let diag = ProbeDiag {
+                tab_items_seen: 0,
+                budget_exhausted,
+            };
+            return if is_window_fullscreen(window) {
+                (ProbeOutcome::TabStripHidden, diag)
+            } else {
+                (ProbeOutcome::TransientError, diag)
+            };
         }
         let mut tab_items_seen = 0usize;
         for index in 0..length {
             // SAFETY: GetElement on the live array within its Length.
             let element = match unsafe { items.GetElement(index) } {
                 Ok(element) => element,
-                Err(_) => return ProbeOutcome::TransientError,
+                Err(_) => {
+                    return (
+                        ProbeOutcome::TransientError,
+                        ProbeDiag {
+                            tab_items_seen,
+                            budget_exhausted,
+                        },
+                    );
+                }
             };
             // SAFETY: CachedControlType on the element the cache
             // request above built; CurrentControlType is the fallback
@@ -1034,7 +1235,15 @@ mod imp {
                 Ok(control) => control.0,
                 Err(_) => match unsafe { element.CurrentControlType() } {
                     Ok(control) => control.0,
-                    Err(_) => return ProbeOutcome::TransientError,
+                    Err(_) => {
+                        return (
+                            ProbeOutcome::TransientError,
+                            ProbeDiag {
+                                tab_items_seen,
+                                budget_exhausted,
+                            },
+                        );
+                    }
                 },
             };
             if control_type != UIA_TabItemControlTypeId.0 {
@@ -1065,16 +1274,30 @@ mod imp {
             }
             // The matching item: an unreadable selection state is a
             // transient failure (fail closed), never a guess.
-            return match cached_is_selected(&element) {
-                Some(true) => ProbeOutcome::TargetSelected,
-                Some(false) => ProbeOutcome::TargetUnselected,
-                None => ProbeOutcome::TransientError,
-            };
+            return (
+                match cached_is_selected(&element) {
+                    Some(true) => ProbeOutcome::TargetSelected,
+                    Some(false) => ProbeOutcome::TargetUnselected,
+                    None => ProbeOutcome::TransientError,
+                },
+                ProbeDiag {
+                    tab_items_seen,
+                    budget_exhausted,
+                },
+            );
         }
+        let diag = ProbeDiag {
+            tab_items_seen,
+            budget_exhausted,
+        };
         if tab_items_seen == 0 {
-            ProbeOutcome::TabStripHidden
+            if is_window_fullscreen(window) {
+                (ProbeOutcome::TabStripHidden, diag)
+            } else {
+                (ProbeOutcome::TransientError, diag)
+            }
         } else {
-            ProbeOutcome::TargetMissing
+            (ProbeOutcome::TargetMissing, diag)
         }
     }
 
@@ -1172,11 +1395,11 @@ mod imp {
                 machine.note_hotpath_pending(Instant::now());
             }
             let probe_needed = shared.take_probe_needed();
-            let periodic_due =
-                last_probe.is_some_and(|at| at.elapsed() >= Duration::from_millis(500));
             let need_probe = initial_probe
                 || probe_needed
-                || (machine.state() != TabLockState::Active && periodic_due);
+                || (machine.state() != TabLockState::TabClosed
+                    && last_probe
+                        .is_some_and(|at| at.elapsed() >= machine.periodic_probe_interval()));
             if need_probe {
                 // Coalesce a burst of signals: give hooks a 20 ms
                 // beat to settle, then probe once.
@@ -1187,9 +1410,37 @@ mod imp {
                         break;
                     }
                 }
-                let outcome = probe_once(&automation, &walker, &identity);
+                let epoch_before = shared.selection_epoch();
+                let title_before = read_window_title_utf16(identity.hwnd);
+                let (outcome, diag) = probe_once(&automation, &walker, &identity);
                 last_probe = Some(Instant::now());
                 initial_probe = false;
+                let epoch_after = shared.selection_epoch();
+                let title_after = read_window_title_utf16(identity.hwnd);
+                let raced = epoch_after != epoch_before
+                    || title_after != title_before
+                    || shared.is_probe_needed()
+                    || (machine.state() == TabLockState::Active
+                        && shared.state() == TabLockState::PendingVerify);
+                if raced
+                    && matches!(
+                        outcome,
+                        ProbeOutcome::TargetSelected | ProbeOutcome::TabStripHidden
+                    )
+                {
+                    if shared.state() == TabLockState::PendingVerify
+                        && machine.state() == TabLockState::Active
+                    {
+                        machine.note_hotpath_pending(Instant::now());
+                    }
+                    shared.signal_probe();
+                    tracing::debug!(
+                        reason = ?outcome,
+                        hwnd = format!("0x{:x}", identity.hwnd),
+                        "tab-lock probe raced with window/selection change; re-probing"
+                    );
+                    continue;
+                }
                 let from = machine.state();
                 let to = machine.on_probe(outcome, Instant::now());
                 match to {
@@ -1198,12 +1449,12 @@ mod imp {
                             || outcome == ProbeOutcome::TargetSelected
                             || outcome == ProbeOutcome::TabStripHidden
                         {
-                            shared.note_active(read_window_title_utf16(identity.hwnd));
+                            shared.note_active(title_before);
                         }
                     }
                     TabLockState::PausedWrongTab => shared.note_paused(),
                     TabLockState::TabClosed => shared.note_closed(),
-                    TabLockState::PendingVerify => {}
+                    TabLockState::PendingVerify => shared.note_pending(),
                 }
                 if to != from {
                     tracing::info!(
@@ -1214,8 +1465,26 @@ mod imp {
                         "tab-lock state changed"
                     );
                 }
+                if outcome == ProbeOutcome::TargetMissing {
+                    tracing::info!(
+                        consecutive_missing = machine.consecutive_missing_probes(),
+                        tab_items_seen = diag.tab_items_seen,
+                        state = %to.name(),
+                        hwnd = format!("0x{:x}", identity.hwnd),
+                        lock_mode = match identity.lock_mode {
+                            TabLockMode::RuntimeId => "runtime_id",
+                            TabLockMode::TitleFallback => "title_fallback",
+                        },
+                        "tab-lock probe: locked tab not found in strip"
+                    );
+                }
             } else {
-                wait_for_wake(shared.wake.raw_handle(), 175);
+                let wait_ms = if machine.consecutive_missing_probes() > 0 {
+                    150
+                } else {
+                    175
+                };
+                wait_for_wake(shared.wake.raw_handle(), wait_ms);
                 pump_messages();
             }
         }
@@ -1337,8 +1606,10 @@ mod tests {
         let mut machine = TabLockStateMachine::new();
         machine.on_probe(ProbeOutcome::TargetMissing, at(0));
         assert_eq!(machine.consecutive_missing_probes(), 1);
+        assert_eq!(machine.state(), TabLockState::PendingVerify);
         machine.on_probe(ProbeOutcome::TargetMissing, at(500));
         assert_eq!(machine.consecutive_missing_probes(), 2);
+        assert_eq!(machine.state(), TabLockState::PendingVerify);
         assert_ne!(machine.state(), TabLockState::TabClosed);
     }
 
@@ -1347,11 +1618,14 @@ mod tests {
         let mut machine = TabLockStateMachine::new();
         machine.on_probe(ProbeOutcome::TargetMissing, at(0));
         machine.on_probe(ProbeOutcome::TargetMissing, at(100));
+        assert_eq!(machine.state(), TabLockState::PendingVerify);
         machine.on_probe(ProbeOutcome::TargetSelected, at(150));
         assert_eq!(machine.consecutive_missing_probes(), 0);
+        assert_eq!(machine.state(), TabLockState::Active);
         machine.on_probe(ProbeOutcome::TargetMissing, at(1000));
         machine.on_probe(ProbeOutcome::TargetMissing, at(1100));
         assert_eq!(machine.consecutive_missing_probes(), 2);
+        assert_eq!(machine.state(), TabLockState::PendingVerify);
         assert_ne!(machine.state(), TabLockState::TabClosed);
     }
 
@@ -1373,6 +1647,7 @@ mod tests {
         machine.on_probe(ProbeOutcome::TargetMissing, at(100));
         machine.on_probe(ProbeOutcome::TargetMissing, at(200));
         assert_eq!(machine.consecutive_missing_probes(), 3);
+        assert_eq!(machine.state(), TabLockState::PendingVerify);
         assert_ne!(machine.state(), TabLockState::TabClosed);
         assert_eq!(
             machine.on_probe(ProbeOutcome::TargetMissing, at(450)),
@@ -1385,22 +1660,103 @@ mod tests {
         let mut machine = TabLockStateMachine::new();
         machine.on_probe(ProbeOutcome::TargetMissing, at(0));
         machine.on_probe(ProbeOutcome::TargetMissing, at(100));
+        // Fail-closed: the misses moved Active to PendingVerify, and
+        // a minimized window resets the counter without moving the
+        // state back to Active.
+        assert_eq!(machine.state(), TabLockState::PendingVerify);
         assert_eq!(
             machine.on_probe(ProbeOutcome::WindowMinimized, at(150)),
-            TabLockState::Active
+            TabLockState::PendingVerify
         );
         assert_eq!(machine.consecutive_missing_probes(), 0);
         machine.on_probe(ProbeOutcome::TargetMissing, at(1000));
         machine.on_probe(ProbeOutcome::TargetMissing, at(1100));
+        assert_eq!(machine.state(), TabLockState::PendingVerify);
         assert_ne!(machine.state(), TabLockState::TabClosed);
         for step in 0..5 {
             machine.on_probe(ProbeOutcome::WindowMinimized, at(1200 + step * 100));
         }
+        assert_eq!(machine.state(), TabLockState::PendingVerify);
+        assert_eq!(machine.consecutive_missing_probes(), 0);
         assert_ne!(machine.state(), TabLockState::TabClosed);
+        assert_eq!(
+            machine.on_probe(ProbeOutcome::TargetSelected, at(1800)),
+            TabLockState::Active
+        );
         let mut pending = TabLockStateMachine::new();
         pending.note_hotpath_pending(at(0));
         pending.on_probe(ProbeOutcome::WindowMinimized, at(10));
         assert_eq!(pending.state(), TabLockState::PendingVerify);
+    }
+
+    #[test]
+    fn target_missing_fails_closed_immediately_from_active() {
+        let mut machine = TabLockStateMachine::new();
+        assert_eq!(
+            machine.on_probe(ProbeOutcome::TargetMissing, at(0)),
+            TabLockState::PendingVerify
+        );
+        assert_eq!(machine.state(), TabLockState::PendingVerify);
+        assert_eq!(machine.consecutive_missing_probes(), 1);
+        assert_eq!(machine.pending_since(), Some(at(0)));
+        assert!(machine.needs_fast_periodic_probe());
+        assert_eq!(
+            machine.periodic_probe_interval(),
+            Duration::from_millis(150)
+        );
+        // A paused lock stays paused on an early miss.
+        let mut paused = TabLockStateMachine::new();
+        paused.on_probe(ProbeOutcome::TargetUnselected, at(0));
+        assert_eq!(
+            paused.on_probe(ProbeOutcome::TargetMissing, at(10)),
+            TabLockState::PausedWrongTab
+        );
+        assert_eq!(paused.consecutive_missing_probes(), 1);
+    }
+
+    #[test]
+    fn active_machine_still_has_heartbeat_interval_and_closed_stops_fast_probe() {
+        let active = TabLockStateMachine::new();
+        assert!(!active.needs_fast_periodic_probe());
+        assert_eq!(
+            active.periodic_probe_interval(),
+            Duration::from_millis(2000)
+        );
+
+        let mut paused = TabLockStateMachine::new();
+        paused.on_probe(ProbeOutcome::TargetUnselected, at(0));
+        assert_eq!(paused.state(), TabLockState::PausedWrongTab);
+        assert!(paused.needs_fast_periodic_probe());
+        assert_eq!(paused.periodic_probe_interval(), Duration::from_millis(500));
+        // An outstanding miss takes precedence over the paused cadence.
+        paused.on_probe(ProbeOutcome::TargetMissing, at(10));
+        assert_eq!(paused.state(), TabLockState::PausedWrongTab);
+        assert_eq!(paused.periodic_probe_interval(), Duration::from_millis(150));
+
+        let mut pending = TabLockStateMachine::new();
+        pending.note_hotpath_pending(at(0));
+        assert!(pending.needs_fast_periodic_probe());
+        assert_eq!(
+            pending.periodic_probe_interval(),
+            Duration::from_millis(500)
+        );
+
+        let mut missing = TabLockStateMachine::new();
+        missing.on_probe(ProbeOutcome::TargetMissing, at(0));
+        assert!(missing.needs_fast_periodic_probe());
+        assert_eq!(
+            missing.periodic_probe_interval(),
+            Duration::from_millis(150)
+        );
+
+        let mut closed = TabLockStateMachine::new();
+        closed.on_probe(ProbeOutcome::WindowGone, at(0));
+        assert_eq!(closed.state(), TabLockState::TabClosed);
+        assert!(!closed.needs_fast_periodic_probe());
+        assert_eq!(
+            closed.periodic_probe_interval(),
+            Duration::from_millis(2000)
+        );
     }
 
     #[test]
@@ -1505,6 +1861,33 @@ mod tests {
     }
 
     #[test]
+    fn note_pending_only_transitions_from_active() {
+        let shared = TabLockShared::new(0x10, vec![]);
+        shared.note_pending();
+        assert_eq!(shared.state(), TabLockState::PendingVerify);
+        assert!(
+            !shared.is_probe_needed(),
+            "note_pending must not signal a probe"
+        );
+        shared.note_pending();
+        assert_eq!(shared.state(), TabLockState::PendingVerify);
+        shared.signal_probe();
+        assert!(shared.is_probe_needed());
+        assert!(shared.take_probe_needed());
+        assert!(!shared.is_probe_needed());
+
+        let paused = TabLockShared::new(0x10, vec![]);
+        paused.note_paused();
+        paused.note_pending();
+        assert_eq!(paused.state(), TabLockState::PausedWrongTab);
+
+        let closed = TabLockShared::new(0x10, vec![]);
+        closed.note_closed();
+        closed.note_pending();
+        assert_eq!(closed.state(), TabLockState::TabClosed);
+    }
+
+    #[test]
     fn signal_and_take_probe_needed_hand_off_exactly_once() {
         let shared = TabLockShared::new(0x10, vec![]);
         assert!(!shared.take_probe_needed());
@@ -1525,6 +1908,22 @@ mod tests {
         shared.note_closed();
         assert!(shared.is_closed());
         assert_eq!(shared.state(), TabLockState::TabClosed);
+    }
+
+    #[test]
+    fn rect_covers_monitor_handles_exact_chromium_minus_one_and_normal_window() {
+        assert!(rect_covers_monitor((0, 0, 1920, 1080), (0, 0, 1920, 1080)));
+        assert!(rect_covers_monitor((0, 0, 1920, 1079), (0, 0, 1920, 1080)));
+        assert!(!rect_covers_monitor((0, 0, 1920, 1020), (0, 0, 1920, 1080)));
+        assert!(!rect_covers_monitor(
+            (100, 100, 800, 600),
+            (0, 0, 1920, 1080)
+        ));
+        assert!(!rect_covers_monitor((0, 0, 1920, 1080), (0, 0, 0, 0)));
+        assert!(rect_covers_monitor(
+            (-1920, 0, 0, 1079),
+            (-1920, 0, 0, 1080)
+        ));
     }
 
     #[test]
