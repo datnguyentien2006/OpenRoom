@@ -1138,7 +1138,14 @@ mod tests {
         // mix. The muted mic sends nothing on its own, so two packets can only
         // come from the loopback.
         let (mut producer, consumer) = LoopbackRing::new(4096).split();
-        producer.push(&vec![0.25f32; frame * 2]);
+        // A 440 Hz tone, not a DC constant: a real loopback signal. The Voip
+        // encoder's SILK high-pass legitimately removes DC (decoded peak
+        // 0.026 from a 0.25 DC seed), which says nothing about whether the
+        // payload carries audio; a tone keeps that proof honest.
+        let tone: Vec<f32> = (0..frame * 2)
+            .map(|i| 0.25 * (std::f32::consts::TAU * 440.0 * i as f32 / OPUS_RATE as f32).sin())
+            .collect();
+        producer.push(&tone);
         p.set_loopback(Some(LoopbackMix::new(consumer)));
         p.set_loopback_allowed(true);
 

@@ -70,12 +70,13 @@ use windows::Win32::Media::MediaFoundation::{
     IMFActivate, IMFAttributes, IMFMediaEvent, IMFMediaSource, IMFSample, IMFSourceReader,
     IMFSourceReaderCallback, IMFSourceReaderCallback_Impl, MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME,
     MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID,
-    MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK, MF_E_NOTACCEPTING, MF_MT_FRAME_SIZE,
-    MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_SOURCE_READER_ASYNC_CALLBACK,
-    MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, MF_SOURCE_READER_FIRST_VIDEO_STREAM,
-    MF_SOURCE_READERF_ENDOFSTREAM, MF_VERSION, MFCreateAttributes, MFCreateMediaType,
-    MFCreateSourceReaderFromMediaSource, MFEnumDeviceSources, MFMediaType_Video, MFShutdown,
-    MFStartup, MFVideoFormat_NV12, MFVideoFormat_YUY2,
+    MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK, MF_E_NOTACCEPTING,
+    MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE,
+    MF_SOURCE_READER_ASYNC_CALLBACK, MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING,
+    MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_SOURCE_READERF_ENDOFSTREAM, MF_VERSION,
+    MFCreateAttributes, MFCreateMediaType, MFCreateSourceReaderFromMediaSource,
+    MFEnumDeviceSources, MFMediaType_Video, MFShutdown, MFStartup, MFVideoFormat_NV12,
+    MFVideoFormat_YUY2,
 };
 use windows::Win32::System::Com::{
     COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
@@ -197,8 +198,8 @@ pub fn enumerate() -> Vec<(String, String, bool)> {
 /// The caller must hold an MF session open across both this call and the use of
 /// the returned `IMFActivate`s: they are MF objects, and `MFShutdown` (which a
 /// dropped [`MfSession`] performs) must not happen under them. The device array
-/// MF allocates is freed here; the activation objects are cloned into the vector
-/// and owned by the caller.
+/// MF allocates is freed here; the activation objects are moved out of it into
+/// the vector and owned by the caller.
 fn enumerate_activates() -> WinResult<Vec<IMFActivate>> {
     let enum_attrs = step("MFCreateAttributes", unsafe { new_attributes(1) })?;
     step("SetGUID", unsafe {
@@ -218,7 +219,13 @@ fn enumerate_activates() -> WinResult<Vec<IMFActivate>> {
     }
     let mut activates = Vec::with_capacity(count as usize);
     for index in 0..count as usize {
-        if let Some(activate) = unsafe { (*devices.add(index)).clone() } {
+        // SAFETY: MFEnumDeviceSources filled each of the `count` slots with
+        // an interface reference owned by that slot; moving it out with
+        // ptr::read exactly once transfers that reference to the vector.
+        // CoTaskMemFree below frees only the array memory, never the moved
+        // references, so nothing is cloned, leaked, or released twice.
+        let activate = unsafe { std::ptr::read(devices.add(index)) };
+        if let Some(activate) = activate {
             activates.push(activate);
         }
     }
@@ -254,20 +261,24 @@ struct ComApartment {
 impl ComApartment {
     fn init() -> WinResult<Self> {
         // `CoInitializeEx` returns a bare `HRESULT` rather than a `Result`,
-        // because `S_FALSE` (already initialized) is meaningful: it means this
-        // call did not increment the apartment count, so it must not be
-        // balanced by a `CoUninitialize`.
+        // because RPC_E_CHANGED_MODE (already initialized in another mode) is
+        // usable-but-not-ours, distinct from both success codes.
         let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
         if hr == HRESULT(0x8001_0106u32 as i32) {
             // RPC_E_CHANGED_MODE: COM is already up on this thread in another
-            // mode. Usable; not ours to uninitialize.
+            // mode. Usable; this call did not increment the count, so it must
+            // not be balanced by a CoUninitialize.
+            tracing::warn!(
+                "camera_mf: COM already initialized in another mode (RPC_E_CHANGED_MODE); using the existing apartment"
+            );
             return Ok(Self { uninit: false });
         }
         hr.ok()?;
-        // S_OK (0) means we initialized it; S_FALSE (1) means it was already up.
-        Ok(Self {
-            uninit: hr == HRESULT(0),
-        })
+        // Both S_OK and S_FALSE are successes that increment this thread's
+        // COM reference count (S_FALSE only means the apartment already
+        // existed in this mode), so both must be balanced by exactly one
+        // CoUninitialize from this guard's Drop.
+        Ok(Self { uninit: true })
     }
 }
 
@@ -321,6 +332,24 @@ struct Geometry {
     width: u32,
     height: u32,
     format: MfFormat,
+    /// The settled media type's default stride (bytes per row). Always
+    /// positive: open rejects a negative (bottom-up) stride outright.
+    stride: i32,
+}
+
+impl Geometry {
+    /// The stride to hand a converter: the negotiated stride when positive,
+    /// else the tightly packed row width for the format.
+    fn stride_u32(&self) -> u32 {
+        if self.stride > 0 {
+            self.stride as u32
+        } else {
+            match self.format {
+                MfFormat::Nv12 => self.width,
+                MfFormat::Yuy2 => self.width.saturating_mul(2),
+            }
+        }
+    }
 }
 
 /// What the callback fills and the pull drains.
@@ -388,12 +417,18 @@ impl Shared {
             // slice before the unlock below, so it never outlives the lock.
             let bytes = unsafe { std::slice::from_raw_parts(ptr, cur_len as usize) };
             match geometry.format {
-                MfFormat::Yuy2 => packed_yuyv_to_i420(bytes, geometry.width, geometry.height),
-                // MF's NV12 buffer is tightly packed for the negotiated size, so
-                // the luma stride is the width. Unproven on hardware.
-                MfFormat::Nv12 => {
-                    nv12_to_i420(bytes, geometry.width, geometry.height, geometry.width)
-                }
+                MfFormat::Yuy2 => packed_yuyv_to_i420(
+                    bytes,
+                    geometry.width,
+                    geometry.height,
+                    geometry.stride_u32(),
+                ),
+                MfFormat::Nv12 => nv12_to_i420(
+                    bytes,
+                    geometry.width,
+                    geometry.height,
+                    geometry.stride_u32(),
+                ),
             }
         };
         unsafe {
@@ -432,10 +467,14 @@ impl IMFSourceReaderCallback_Impl for SampleSink_Impl {
         if self.shared.flush_pending.load(Ordering::Acquire) {
             return Ok(());
         }
-        // The request is answered, so the next pull may arm another one.
-        self.shared.pending.store(false, Ordering::Release);
+        // `pending` is cleared LAST, at the very end of every non-flush
+        // path: a pull that sees pending == false is then guaranteed to
+        // also see the failed flag or the published frame this callback
+        // sets, never a window where the request looks answered but its
+        // outcome is not yet visible.
         if hrstatus.is_err() || flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
             self.shared.failed.store(true, Ordering::Release);
+            self.shared.pending.store(false, Ordering::Release);
             return Ok(());
         }
         // The asynchronous callback also fires for a stream tick, whose sample
@@ -443,6 +482,7 @@ impl IMFSourceReaderCallback_Impl for SampleSink_Impl {
         if let Some(sample) = sample.cloned() {
             self.shared.publish(&sample);
         }
+        self.shared.pending.store(false, Ordering::Release);
         Ok(())
     }
 
@@ -621,7 +661,30 @@ impl MfCamera {
             media_type.GetUINT64(&MF_MT_FRAME_SIZE)
         })?;
         let (out_w, out_h) = ((packed >> 32) as u32, packed as u32);
-        let (out_w, out_h) = (out_w.max(2), out_h.max(2));
+        // I420 needs even dimensions of at least 2x2. Anything else is a
+        // format this adapter refuses, never a clamped size reported as a
+        // successful open (the old max(2) clamp invented geometry).
+        if out_w < 2 || out_h < 2 || out_w % 2 != 0 || out_h % 2 != 0 {
+            return Err(no_usable_format());
+        }
+        // The settled type's default stride, bit-cast from the unsigned
+        // attribute read. Absent or zero falls back to the tightly packed
+        // row width for the format. A NEGATIVE stride means a bottom-up
+        // image: rather than publish scrambled rows (no row-flip is
+        // attempted here), the open is refused cleanly as no usable format.
+        let stride_raw = unsafe { media_type.GetUINT32(&MF_MT_DEFAULT_STRIDE) }.unwrap_or(0);
+        let stride_signed = stride_raw as i32;
+        if stride_signed < 0 {
+            return Err(no_usable_format());
+        }
+        let stride = if stride_signed == 0 {
+            match format {
+                MfFormat::Nv12 => i32::try_from(out_w).unwrap_or(i32::MAX),
+                MfFormat::Yuy2 => i32::try_from(out_w.saturating_mul(2)).unwrap_or(i32::MAX),
+            }
+        } else {
+            stride_signed
+        };
 
         // Publish the geometry before arming the first read, so the first
         // callback that lands always finds it.
@@ -629,6 +692,7 @@ impl MfCamera {
             width: out_w,
             height: out_h,
             format,
+            stride,
         });
 
         let camera = Self {

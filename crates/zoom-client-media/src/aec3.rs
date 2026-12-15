@@ -150,11 +150,25 @@ impl EchoCanceller for Aec3Canceller {
 
             let cap_src: [&[f32]; 1] = [&self.cap_in[..]];
             let mut cap_dst: [&mut [f32]; 1] = [&mut self.cap_out[..]];
-            let _ = self.apm.process_capture_f32(&cap_src, &mut cap_dst);
+            // Re-assert the configured delay immediately before every capture
+            // block, so it cannot be lost between blocks. A clamped value
+            // returns Err(StreamParameterClamped); processing still proceeds,
+            // so the result is not actionable here (as in set_delay).
+            let _ = self
+                .apm
+                .set_stream_delay_ms(frames_to_ms(self.delay_frames));
+            let captured = self.apm.process_capture_f32(&cap_src, &mut cap_dst);
 
             // Only the valid length is written back; a partial block's padding
-            // never reaches the caller.
-            mic[i..i + valid].copy_from_slice(&self.cap_out[..valid]);
+            // never reaches the caller. On a capture error, do not copy
+            // cap_out (stale or partial): leave the sanitized microphone
+            // slice intact by copying the sanitized cap_in back, so the
+            // caller always sees finite samples.
+            if captured.is_ok() {
+                mic[i..i + valid].copy_from_slice(&self.cap_out[..valid]);
+            } else {
+                mic[i..i + valid].copy_from_slice(&self.cap_in[..valid]);
+            }
             i += valid;
         }
     }
@@ -341,5 +355,73 @@ mod tests {
             "a non-finite sample survived sanitization: {:?}",
             mic.iter().find(|s| !s.is_finite())
         );
+    }
+
+    /// Multi-block processing: 100 ms in one process call is ten 10 ms
+    /// blocks. On echo-only input a working AEC3 drives the output toward
+    /// silence, so suppression below the microphone level (not a residual
+    /// RMS floor) is the cleanliness signal on that segment; a near-end
+    /// tone over the same echo must instead survive. Both segments stay
+    /// finite, and the configured delay survives every block (process
+    /// re-asserts it before each capture block).
+    #[test]
+    fn aec3_multi_block_process_is_clean_and_keeps_delay() {
+        let n = 4_800usize;
+        let far = noise(n, 0x5eed_1234_5678_9abc, 0.3);
+        let path = EchoPath {
+            delay: 2_880,
+            gain: 0.5,
+            tail: vec![1.0],
+            noise: 0.002,
+        };
+        let rms = |x: &[f32]| {
+            let p: f64 = x.iter().map(|&s| f64::from(s) * f64::from(s)).sum();
+            (p / x.len() as f64).sqrt()
+        };
+
+        // Echo-only segment: the output collapses well below the microphone.
+        let mic = path.render(&far, 7);
+        let mut out = mic.clone();
+        let mut c = Aec3Canceller::new(path.delay);
+        c.process(&mut out, &far);
+
+        assert_eq!(out.len(), n);
+        assert!(
+            out.iter().all(|s| s.is_finite()),
+            "multi-block output went non-finite"
+        );
+        let (rms_in, rms_out) = (rms(&mic), rms(&out));
+        assert!(
+            rms_out < rms_in * 0.25,
+            "echo-only multi-block output not suppressed: in {rms_in:.4}, out {rms_out:.4}"
+        );
+        assert_eq!(c.delay_frames(), path.delay, "delay changed across blocks");
+
+        // Near-end segment: a tone over the same echo is not gated away.
+        let two_pi = std::f32::consts::TAU;
+        let mut mic_tone = mic.clone();
+        for (t, s) in mic_tone.iter_mut().enumerate() {
+            *s += 0.1 * (two_pi * 200.0 * t as f32 / RATE as f32).sin();
+        }
+        let mut out_tone = mic_tone.clone();
+        let mut c2 = Aec3Canceller::new(path.delay);
+        c2.process(&mut out_tone, &far);
+
+        assert!(
+            out_tone.iter().all(|s| s.is_finite()),
+            "tone segment went non-finite"
+        );
+        let rms_tone = rms(&out_tone);
+        assert!(
+            rms_tone > 0.02 && rms_tone < 1.0,
+            "near-end tone rms {rms_tone:.4} is gated away or out of unit scale"
+        );
+        assert_eq!(c2.delay_frames(), path.delay, "delay changed across blocks");
+        if let Some(ms) = c2.estimated_delay_ms() {
+            assert!(
+                ms.is_finite() && (0.0..=500.0).contains(&ms),
+                "internal delay estimate {ms} ms outside sonora range"
+            );
+        }
     }
 }

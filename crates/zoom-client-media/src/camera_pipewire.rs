@@ -60,7 +60,7 @@
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_int, c_void};
 use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use crate::capture::{Capture, Switchable};
@@ -106,6 +106,7 @@ mod abi {
     pub const PW_STREAM_FLAG_MAP_BUFFERS: c_int = 1 << 2;
     pub const PW_STREAM_STATE_STREAMING: c_int = 3;
     pub const PW_STREAM_STATE_ERROR: c_int = -1;
+    pub const PW_STREAM_STATE_UNCONNECTED: c_int = 0;
 
     /// The stream-events block this file fills. It matches `PW_VERSION_STREAM_EVENTS`
     /// in PipeWire 0.3.85; the library reads only fields up to the version it knows,
@@ -207,6 +208,10 @@ type PwStreamDestroyFn = unsafe extern "C" fn(*mut c_void);
 type PwStreamDequeueFn = unsafe extern "C" fn(*mut c_void) -> *mut PwBuffer;
 type PwStreamQueueFn = unsafe extern "C" fn(*mut c_void, *mut PwBuffer) -> c_int;
 type PwStreamSetActiveFn = unsafe extern "C" fn(*mut c_void, bool) -> c_int;
+// `pw_properties_new` is variadic: (key, value, ...) pairs terminated by NULL.
+type PwPropertiesNewFn = unsafe extern "C" fn(*const c_char, ...) -> *mut c_void;
+type PwPropertiesSetFn = unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char) -> c_int;
+type PwPropertiesFreeFn = unsafe extern "C" fn(*mut c_void);
 
 /// The client library, loaded once and kept for the process's life.
 ///
@@ -215,6 +220,7 @@ type PwStreamSetActiveFn = unsafe extern "C" fn(*mut c_void, bool) -> c_int;
 /// is never `dlclose`d: `pw_init` has process-global state, so a later camera must
 /// not find a torn-down library. The leak is one `dlopen` refcount for the life
 /// of the process, which is the intended lifetime here.
+#[allow(dead_code)] // properties_free is resolved for completeness; the keep-alive ownership policy in make_stream_properties deliberately never calls it yet
 struct Lib {
     _handle: usize,
     pw_init: PwInitFn,
@@ -233,6 +239,11 @@ struct Lib {
     stream_dequeue: PwStreamDequeueFn,
     stream_queue: PwStreamQueueFn,
     stream_set_active: PwStreamSetActiveFn,
+    // Optional: resolved without requiring them, so a library lacking the
+    // properties API still opens a stream with null properties as before.
+    properties_new: Option<PwPropertiesNewFn>,
+    properties_set: Option<PwPropertiesSetFn>,
+    properties_free: Option<PwPropertiesFreeFn>,
 }
 
 /// Resolve one symbol to a function pointer, or `None` if the library lacks it.
@@ -267,6 +278,9 @@ impl Lib {
                 stream_dequeue: sym(handle, "pw_stream_dequeue_buffer")?,
                 stream_queue: sym(handle, "pw_stream_queue_buffer")?,
                 stream_set_active: sym(handle, "pw_stream_set_active")?,
+                properties_new: sym(handle, "pw_properties_new"),
+                properties_set: sym(handle, "pw_properties_set"),
+                properties_free: sym(handle, "pw_properties_free"),
             })
         }
     }
@@ -455,8 +469,10 @@ fn prop(key: u32, value: Vec<u8>) -> Vec<u8> {
 /// The `SPA_PARAM_EnumFormat` pod asking for raw video, `I420` or `NV12`, around
 /// `width`×`height` at 30 fps.
 ///
-/// `I420` is requested first (no CPU conversion) and `NV12` second (one shared
-/// conversion); both reduce to I420 through [`crate::camera`]. The size is a range
+/// `I420` is requested first (no CPU conversion), also listed as the first
+/// alternative, and `NV12` second (one shared conversion): three entries
+/// (default, alt0, alt1) per the SPA choice-enum convention. Both reduce to
+/// I420 through [`crate::camera`]. The size is a range
 /// with `width`×`height` as the default so the server fixes to it when it can and
 /// to its nearest supported mode otherwise, rather than refusing the stream.
 fn format_pod(width: u32, height: u32) -> Vec<u8> {
@@ -464,7 +480,10 @@ fn format_pod(width: u32, height: u32) -> Vec<u8> {
         SPA_CHOICE_Enum,
         SPA_TYPE_Id,
         SPA_VIDEO_FORMAT_I420.to_le_bytes().to_vec(),
-        &[SPA_VIDEO_FORMAT_NV12.to_le_bytes().to_vec()],
+        &[
+            SPA_VIDEO_FORMAT_I420.to_le_bytes().to_vec(),
+            SPA_VIDEO_FORMAT_NV12.to_le_bytes().to_vec(),
+        ],
     );
     let size = choice_pod(
         SPA_CHOICE_Range,
@@ -633,8 +652,178 @@ impl Shared {
     }
 }
 
-/// Convert one dequeued plane into an I420 frame, or `None` if the format is one
-/// this build does not read or the buffer is short.
+/// Reclaim the Arc<Shared> clone leaked into the C userdata pointer by
+/// Arc::into_raw in open_default.
+///
+/// SAFETY (caller): must be called exactly once per into_raw, and only
+/// after the thread loop has been stopped and destroyed and the stream
+/// destroyed, so no callback can still borrow the Shared. The success
+/// path calls it from Drop; the open error paths call it after their
+/// loop teardown, never before.
+unsafe fn reclaim_shared(data: *mut c_void) {
+    if !data.is_null() {
+        // SAFETY: paired with the into_raw above per the caller contract.
+        drop(unsafe { Arc::from_raw(data as *const Shared) });
+    }
+}
+
+/// Create the stream properties (media type/category/role), or null when the
+/// properties symbols are unavailable (the pre-existing null-properties
+/// behaviour, which pw_stream_new_simple accepts).
+///
+/// Ownership after a successful call is deliberately not resolved here:
+/// whether pw_stream_new_simple copies the properties or takes ownership
+/// of them is not certain from the headers available in this build, so the
+/// caller keeps the pointer alive in the camera struct and never frees it
+/// (freeing after a stream-side destroy would double-free if ownership was
+/// transferred; not freeing leaks one small object if it was copied). That
+/// leak-safe choice is the documented policy for this pointer.
+fn make_stream_properties(lib: &Lib) -> *mut c_void {
+    let (Some(new_fn), Some(set_fn)) = (lib.properties_new, lib.properties_set) else {
+        return std::ptr::null_mut();
+    };
+    // SAFETY: pw_properties_new takes (key, value) vararg pairs terminated
+    // by NULL; an immediately-null pair creates an empty property set.
+    let props = unsafe { new_fn(std::ptr::null(), std::ptr::null::<c_char>()) };
+    if props.is_null() {
+        return props;
+    }
+    for (key, value) in [
+        (c"media.type".as_ptr(), c"Video".as_ptr()),
+        (c"media.category".as_ptr(), c"Capture".as_ptr()),
+        (c"media.role".as_ptr(), c"Camera".as_ptr()),
+    ] {
+        // SAFETY: props is a live property set owned by this call until it
+        // is handed to the stream; the key/value strings are static literals.
+        if unsafe { set_fn(props, key, value) } < 0 {
+            tracing::warn!("camera_pipewire: pw_properties_set failed for a stream property");
+        }
+    }
+    props
+}
+
+/// Copy a strided plane into tight rows of dst, or None when any row
+/// would read past src (checked per row, so a final row short of full
+/// padding is still accepted when its samples fit).
+fn copy_plane_rows(
+    dst: &mut [u8],
+    src: &[u8],
+    dst_width: usize,
+    rows: usize,
+    src_stride: usize,
+) -> Option<()> {
+    if dst_width == 0 || src_stride < dst_width || dst.len() < dst_width.checked_mul(rows)? {
+        return None;
+    }
+    for row in 0..rows {
+        let start = row.checked_mul(src_stride)?;
+        let end = start.checked_add(dst_width)?;
+        if end > src.len() {
+            return None;
+        }
+        dst[row * dst_width..(row + 1) * dst_width].copy_from_slice(&src[start..end]);
+    }
+    Some(())
+}
+
+/// Build an I420 frame from three separately described planes (PipeWire
+/// n_datas >= 3), each with its own stride. Pure over byte slices so it is
+/// testable without a daemon; None on odd geometry or a short plane.
+#[allow(clippy::too_many_arguments)]
+fn i420_from_planes(
+    y: &[u8],
+    u: &[u8],
+    v: &[u8],
+    width: u32,
+    height: u32,
+    y_stride: u32,
+    u_stride: u32,
+    v_stride: u32,
+) -> Option<YuvFrame> {
+    if width == 0 || height == 0 || !width.is_multiple_of(2) || !height.is_multiple_of(2) {
+        return None;
+    }
+    let (w, h) = (width as usize, height as usize);
+    let (cw, ch) = (w / 2, h / 2);
+    let mut frame = YuvFrame::pooled(width, height);
+    copy_plane_rows(&mut frame.y, y, w, h, y_stride as usize)?;
+    copy_plane_rows(&mut frame.u, u, cw, ch, u_stride as usize)?;
+    copy_plane_rows(&mut frame.v, v, cw, ch, v_stride as usize)?;
+    Some(frame)
+}
+
+/// Build an I420 frame from separate luma and interleaved-UV planes
+/// (PipeWire NV12 with n_datas >= 2), each with its own stride.
+fn nv12_from_planes(
+    y: &[u8],
+    uv: &[u8],
+    width: u32,
+    height: u32,
+    y_stride: u32,
+    uv_stride: u32,
+) -> Option<YuvFrame> {
+    if width == 0 || height == 0 || !width.is_multiple_of(2) || !height.is_multiple_of(2) {
+        return None;
+    }
+    let (w, h) = (width as usize, height as usize);
+    let (cw, ch) = (w / 2, h / 2);
+    let uv_stride = uv_stride as usize;
+    if uv_stride < w {
+        return None;
+    }
+    let mut frame = YuvFrame::pooled(width, height);
+    copy_plane_rows(&mut frame.y, y, w, h, y_stride as usize)?;
+    for row in 0..ch {
+        let start = row.checked_mul(uv_stride)?;
+        let end = start.checked_add(w)?;
+        if end > uv.len() {
+            return None;
+        }
+        let src_row = &uv[start..end];
+        for pair in 0..cw {
+            frame.u[row * cw + pair] = src_row[pair * 2];
+            frame.v[row * cw + pair] = src_row[pair * 2 + 1];
+        }
+    }
+    Some(frame)
+}
+
+/// One plane of a dequeued buffer as a bounded slice plus its stride.
+///
+/// SAFETY (caller): datas must point to at least index + 1 valid SpaData
+/// entries for as long as the returned slice is used (in on_process that
+/// is until the buffer is queued back), and each entry's data/chunk must
+/// follow the SPA contract the existing single-plane path already relied
+/// on. The offset-modulo-maxsize and size-clamp guards are the same ones
+/// that path used, applied per plane here.
+unsafe fn plane_slice<'a>(
+    datas: *const SpaData,
+    index: usize,
+    fallback_stride: u32,
+) -> Option<(&'a [u8], u32)> {
+    if datas.is_null() {
+        return None;
+    }
+    let plane = unsafe { &*datas.add(index) };
+    let chunk = plane.chunk;
+    if chunk.is_null() || plane.data.is_null() || plane.maxsize == 0 {
+        return None;
+    }
+    let max = plane.maxsize as usize;
+    let offset = (unsafe { (*chunk).offset } as usize) % max;
+    let len = (unsafe { (*chunk).size } as usize).min(max - offset);
+    let stride_raw = unsafe { (*chunk).stride };
+    let stride = if stride_raw > 0 {
+        stride_raw as u32
+    } else {
+        fallback_stride
+    };
+    let bytes = unsafe { std::slice::from_raw_parts((plane.data as *const u8).add(offset), len) };
+    Some((bytes, stride))
+}
+
+/// Convert one contiguous dequeued buffer into an I420 frame, or None if
+/// the format is one this build does not read or the buffer is short.
 fn convert(format: u32, bytes: &[u8], width: u32, height: u32, stride: u32) -> Option<YuvFrame> {
     match format {
         SPA_VIDEO_FORMAT_I420 => crate::camera::planar_yuv420_to_i420(bytes, width, height, stride),
@@ -657,7 +846,7 @@ unsafe extern "C" fn on_state_changed(
         PW_STREAM_STATE_STREAMING => {
             shared.open.store(true, Ordering::Release);
         }
-        PW_STREAM_STATE_ERROR => {
+        PW_STREAM_STATE_ERROR | PW_STREAM_STATE_UNCONNECTED => {
             shared.open.store(false, Ordering::Release);
         }
         _ => {}
@@ -692,38 +881,45 @@ unsafe extern "C" fn on_process(data: *mut c_void) {
     if buffer.is_null() {
         return;
     }
+    // Convert before queueing the buffer back: the slices borrow the
+    // dequeued buffer, and the pooled frame copies out of them. A plane
+    // whose chunk is null or out of bounds skips the frame (no panic);
+    // the buffer is still queued back below.
+    let mut frame: Option<YuvFrame> = None;
     if let Some(format) = shared.format.lock().ok().and_then(|f| *f) {
         let spa_buffer = unsafe { (*buffer).buffer };
-        if !spa_buffer.is_null() && unsafe { (*spa_buffer).n_datas } >= 1 {
-            let plane = unsafe { &*(*spa_buffer).datas };
-            let chunk = plane.chunk;
-            if !chunk.is_null() && !plane.data.is_null() {
-                // `spa_chunk`'s contract: the offset is taken modulo the data's
-                // `maxsize` and the size is clamped to what is left, so a driver
-                // that reports a chunk past the mapped region cannot build a
-                // slice that runs off it.
-                let max = plane.maxsize as usize;
-                if max > 0 {
-                    let offset = (unsafe { (*chunk).offset } as usize) % max;
-                    let len = (unsafe { (*chunk).size } as usize).min(max - offset);
-                    let stride_raw = unsafe { (*chunk).stride };
-                    let bytes = unsafe {
-                        std::slice::from_raw_parts((plane.data as *const u8).add(offset), len)
-                    };
-                    let stride = if stride_raw > 0 {
-                        stride_raw as u32
-                    } else {
-                        format.width
-                    };
-                    if let Some(frame) =
-                        convert(format.format, bytes, format.width, format.height, stride)
-                        && let Ok(mut slot) = shared.frame.lock()
-                    {
-                        *slot = Some(frame);
+        if !spa_buffer.is_null() {
+            let n_datas = unsafe { (*spa_buffer).n_datas };
+            let datas = unsafe { (*spa_buffer).datas };
+            if !datas.is_null() {
+                // SAFETY: datas holds n_datas entries while this buffer is
+                // dequeued (until the queue call below), which is the
+                // caller contract of plane_slice for every index used.
+                if format.format == SPA_VIDEO_FORMAT_I420 && n_datas >= 3 {
+                    let y = unsafe { plane_slice(datas, 0, format.width) };
+                    let u = unsafe { plane_slice(datas, 1, format.width / 2) };
+                    let v = unsafe { plane_slice(datas, 2, format.width / 2) };
+                    if let (Some((y, ys)), Some((u, us)), Some((v, vs))) = (y, u, v) {
+                        frame = i420_from_planes(y, u, v, format.width, format.height, ys, us, vs);
                     }
+                } else if format.format == SPA_VIDEO_FORMAT_NV12 && n_datas >= 2 {
+                    let y = unsafe { plane_slice(datas, 0, format.width) };
+                    let uv = unsafe { plane_slice(datas, 1, format.width) };
+                    if let (Some((y, ys)), Some((uv, uvs))) = (y, uv) {
+                        frame = nv12_from_planes(y, uv, format.width, format.height, ys, uvs);
+                    }
+                } else if n_datas >= 1
+                    && let Some((bytes, stride)) = unsafe { plane_slice(datas, 0, format.width) }
+                {
+                    frame = convert(format.format, bytes, format.width, format.height, stride);
                 }
             }
         }
+    }
+    if let Some(frame) = frame
+        && let Ok(mut slot) = shared.frame.lock()
+    {
+        *slot = Some(frame);
     }
     let _ = unsafe { (lib.stream_queue)(stream, buffer) };
 }
@@ -748,11 +944,15 @@ pub struct PipeWireCamera {
     lib: &'static Lib,
     thread_loop: *mut c_void,
     stream: *mut c_void,
-    shared: Box<Shared>,
+    shared: Arc<Shared>,
     width: u32,
     height: u32,
     /// The format pod, kept alive while the stream is connected.
     _pod: Vec<u8>,
+    /// Stream properties handed to pw_stream_new_simple, kept alive (and
+    /// deliberately never freed: see make_stream_properties for the
+    /// ownership uncertainty this avoids double-freeing on).
+    _stream_properties: *mut c_void,
     enabled: bool,
 }
 
@@ -774,18 +974,21 @@ impl PipeWireCamera {
             return Err("pw_thread_loop_start failed".into());
         }
 
-        let shared = Box::new(Shared::new());
-        let data = &*shared as *const Shared as *mut c_void;
+        let shared = Arc::new(Shared::new());
+        // The clone leaked into the C userdata is reclaimed exactly once:
+        // by Drop after the loop is stopped and destroyed, or by the open
+        // error paths below after their loop teardown (reclaim_shared).
+        let data = Arc::into_raw(Arc::clone(&shared)) as *mut c_void;
         let loop_ = unsafe { (lib.thread_loop_get_loop)(thread_loop) };
         // `pw_stream_new_simple` (it builds the context and connects the core)
         // and `pw_stream_connect` both touch objects owned by the loop, and the
         // loop already runs on its own thread, so both are made under the loop
         // lock. The lock is recursive, and it is released before the failure
         // paths below call `pw_thread_loop_stop` (which must be lock-free).
+        let properties = make_stream_properties(lib);
         let stream = unsafe {
             (lib.thread_loop_lock)(thread_loop);
-            let stream =
-                (lib.stream_new_simple)(loop_, name.as_ptr(), std::ptr::null_mut(), &EVENTS, data);
+            let stream = (lib.stream_new_simple)(loop_, name.as_ptr(), properties, &EVENTS, data);
             if !stream.is_null() {
                 shared.stream.store(stream, Ordering::Release);
             }
@@ -796,6 +999,11 @@ impl PipeWireCamera {
             unsafe {
                 (lib.thread_loop_stop)(thread_loop);
                 (lib.thread_loop_destroy)(thread_loop);
+                // No callback can borrow Shared now (loop stopped and
+                // destroyed, no stream was created): reclaim the into_raw
+                // clone exactly once. The properties pointer is not freed
+                // (see make_stream_properties); it leaks on this path.
+                reclaim_shared(data);
             }
             return Err("pw_stream_new_simple failed".into());
         }
@@ -804,6 +1012,10 @@ impl PipeWireCamera {
         let flags = PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS;
         let rc = unsafe {
             (lib.thread_loop_lock)(thread_loop);
+            // Mark open BEFORE connect, while holding the loop lock: an
+            // ERROR callback delivered immediately after connect must be
+            // able to overwrite this with false, never the other way round.
+            shared.open.store(true, Ordering::Release);
             let rc = (lib.stream_connect)(
                 stream,
                 PW_DIRECTION_INPUT,
@@ -827,15 +1039,19 @@ impl PipeWireCamera {
                 (lib.thread_loop_unlock)(thread_loop);
                 (lib.thread_loop_stop)(thread_loop);
                 (lib.thread_loop_destroy)(thread_loop);
+                // Exactly-once reclaim of the into_raw clone (see the
+                // stream-null path); properties are not freed here either.
+                reclaim_shared(data);
             }
             return Err(format!("pw_stream_connect failed: {rc}"));
         }
 
-        // The stream is ours from here: `is_open` reports that we hold it, the
+        // The stream is ours from here: is_open reports that we hold it, the
         // way the V4L2 and MF cameras report their open handle, so the
-        // supervisor does not read the async `CONNECTING -> STREAMING` window as
-        // a device that closed itself. A later `STREAM_STATE_ERROR` clears it.
-        shared.open.store(true, Ordering::Release);
+        // supervisor does not read the async CONNECTING -> STREAMING window as
+        // a device that closed itself. A later STREAM_STATE_ERROR clears it.
+        // (open was already set true before pw_stream_connect, above, so an
+        // immediate ERROR callback is never overwritten back to true.)
         Ok(Self {
             lib,
             thread_loop,
@@ -844,6 +1060,7 @@ impl PipeWireCamera {
             width,
             height,
             _pod: pod,
+            _stream_properties: properties,
             enabled: true,
         })
     }
@@ -922,6 +1139,11 @@ impl Drop for PipeWireCamera {
             }
             self.shared.open.store(false, Ordering::Release);
         }
+        // The loop thread has been stopped and destroyed and the stream
+        // destroyed, so no callback can borrow Shared: reclaim the clone
+        // leaked into the C userdata exactly once here. The Arc field
+        // itself drops (and frees) after this body.
+        unsafe { reclaim_shared(Arc::as_ptr(&self.shared) as *mut c_void) };
     }
 }
 
@@ -957,6 +1179,18 @@ mod tests {
         assert_eq!(u32_at(&pod, 16), Some(SPA_FORMAT_mediaType));
         assert_eq!(u32_at(&pod, 20), Some(0));
         assert_eq!(value_id(&pod[24..]), Some(SPA_MEDIA_TYPE_video));
+        // The format property (third property, at offset 64) is a Choice of
+        // Ids with THREE entries: default I420, then alt I420, then alt NV12.
+        // Choice body at 80: type, flags, child.size, child.type, values.
+        assert_eq!(u32_at(&pod, 64), Some(SPA_FORMAT_VIDEO_format));
+        assert_eq!(u32_at(&pod, 76), Some(SPA_TYPE_Choice));
+        assert_eq!(u32_at(&pod, 80), Some(SPA_CHOICE_Enum));
+        assert_eq!(u32_at(&pod, 84), Some(0));
+        assert_eq!(u32_at(&pod, 88), Some(4)); // child.size: one Id body
+        assert_eq!(u32_at(&pod, 92), Some(SPA_TYPE_Id)); // child.type
+        assert_eq!(u32_at(&pod, 96), Some(SPA_VIDEO_FORMAT_I420)); // default
+        assert_eq!(u32_at(&pod, 100), Some(SPA_VIDEO_FORMAT_I420)); // alt0
+        assert_eq!(u32_at(&pod, 104), Some(SPA_VIDEO_FORMAT_NV12)); // alt1
     }
 
     /// A parsed `EnumFormat` pod reads back the media that was written.
@@ -977,6 +1211,13 @@ mod tests {
         assert_eq!(
             (got.width, got.height, got.format),
             (1280, 720, SPA_VIDEO_FORMAT_NV12)
+        );
+        // The builder's own EnumFormat pod also round-trips: its Choice
+        // default is I420 at the requested size (the 3-entry layout above).
+        let built = parse_format(&format_pod(640, 360)).expect("built format parses");
+        assert_eq!(
+            (built.width, built.height, built.format),
+            (640, 360, SPA_VIDEO_FORMAT_I420)
         );
     }
 
@@ -1049,6 +1290,35 @@ mod tests {
     fn probing_without_pipewire_is_false_not_a_panic() {
         let _ = available();
         let _ = enumerate();
+    }
+
+    #[test]
+    fn i420_from_planes_copies_each_plane_with_its_own_stride() {
+        // 4x2: Y stride 6, U/V planes are 2x1 with stride 3.
+        let y = [1u8, 2, 3, 4, 99, 99, 5, 6, 7, 8, 99, 99];
+        let u = [10u8, 20, 99];
+        let v = [30u8, 40, 99];
+        let f = i420_from_planes(&y, &u, &v, 4, 2, 6, 3, 3).expect("i420 planes");
+        assert_eq!(f.y, vec![1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(f.u, vec![10, 20]);
+        assert_eq!(f.v, vec![30, 40]);
+        // A short plane and odd geometry are dropped frames, not panics.
+        assert!(i420_from_planes(&y, &[10], &v, 4, 2, 6, 3, 3).is_none());
+        assert!(i420_from_planes(&y, &u, &v, 3, 2, 6, 3, 3).is_none());
+        assert!(i420_from_planes(&y, &u, &v, 4, 2, 3, 3, 3).is_none());
+    }
+
+    #[test]
+    fn nv12_from_planes_deinterleaves_with_separate_strides() {
+        // 4x2: Y stride 6, UV one row of (U,V) pairs at stride 6.
+        let y = [1u8, 2, 3, 4, 99, 99, 5, 6, 7, 8, 99, 99];
+        let uv = [10u8, 30, 20, 40, 99, 99];
+        let f = nv12_from_planes(&y, &uv, 4, 2, 6, 6).expect("nv12 planes");
+        assert_eq!(f.y, vec![1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(f.u, vec![10, 20]);
+        assert_eq!(f.v, vec![30, 40]);
+        assert!(nv12_from_planes(&y, &[10, 30], 4, 2, 6, 6).is_none());
+        assert!(nv12_from_planes(&y, &uv, 4, 3, 6, 6).is_none());
     }
 
     /// A specific pick is refused here with a sentence, so the caller falls back

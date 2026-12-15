@@ -118,6 +118,22 @@ pub enum CopyKind {
     Passcode,
 }
 
+/// Which chat lines have already been folded into the transcript, for
+/// unread counting. The three states are the point: an empty first
+/// snapshot must not read as 'nothing seen yet, count the join history',
+/// because the next snapshot's lines are then the first real news.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum ChatSeen {
+    /// No snapshot for this meeting yet: the first one is history, not unread.
+    #[default]
+    Uninitialized,
+    /// The first snapshot(s) carried no chat at all: every line in the next
+    /// snapshot is fresh.
+    Empty,
+    /// The id of the last line already folded in.
+    LastId(String),
+}
+
 /// The whole application state.
 pub struct App {
     pub lang: Lang,
@@ -165,6 +181,16 @@ pub struct App {
     pub share_tabs: Vec<BrowserTabInfo>,
     /// Whether a browser-tab scan is in flight for the open picker.
     pub share_tabs_loading: bool,
+    /// Generation of the latest browser-tab scan. A scan stamps its reply
+    /// with the generation it was spawned under; a reply whose generation
+    /// no longer matches (the picker closed, or a newer scan superseded
+    /// it) is dropped instead of landing over a closed or refreshed picker.
+    pub share_tabs_gen: u64,
+    /// Monotonic sequence of join/create requests sent to the net worker.
+    /// Each request stamps its reply with the sequence it was sent under;
+    /// a reply whose sequence no longer matches is a late answer to an
+    /// abandoned request and is ignored.
+    pub join_seq: u64,
     pub phase: JoinPhase,
     pub notice: Option<Notice>,
     /// The copy button whose label is currently "Copied", and the clock that
@@ -253,6 +279,16 @@ pub struct App {
     /// spent by the CaptureExcluded reply that finally sends SetScreen.
     /// None whenever no start is pending.
     pub pending_capture_target: Option<CaptureTarget>,
+    /// Monotonic counter of share starts. Every start takes the next id;
+    /// every cancel, stop, leave and terminal Screen reply bumps it past
+    /// the id it ends, so an id is never reused within a process.
+    pub share_start_id: u64,
+    /// The id of the share start currently in flight (its
+    /// SelfMaximized / foreground / affinity chain, and then its claim),
+    /// or None when no start is in flight. Chain replies carry an id and
+    /// are honoured only while it equals this field: a stale BeginCapture
+    /// from a previous room can never auto-share in the next one.
+    pub active_share_start_id: Option<u64>,
     /// The last device inventory the media thread reported, for the device
     /// modal's rows. Empty until the first `RefreshDevices` answer arrives.
     pub devices: DeviceInventory,
@@ -265,6 +301,17 @@ pub struct App {
     /// atomics on the media handle are what a meeting actually runs, seeded
     /// from the environment-resolved values of these at meeting start.
     pub settings: UserSettings,
+    /// In-session settings toggles, recorded by the settings overlay.
+    /// Without these, a lobby toggle made while ZR_AEC / ZR_NS /
+    /// ZR_HW_VIDEO is set would snap straight back: the accessors resolve
+    /// env over file, so the press would appear to do nothing until the
+    /// next launch. An in-session toggle wins for this process (and seeds
+    /// the next meeting's media atomics); at the next launch the override
+    /// is gone and the environment re-wins over the persisted choice, as
+    /// the settings overlay's env notes already say.
+    pub aec_session_override: Option<bool>,
+    pub ns_session_override: Option<bool>,
+    pub hw_session_override: Option<HwEncodeChoice>,
     /// Where the settings file lives. Resolved once in App::new (see
     /// crate::settings::resolve_settings_path) and kept so every persist
     /// writes the same file the load read.
@@ -334,7 +381,7 @@ pub struct App {
     /// The id of the last chat line folded into `chat`, so the next snapshot can
     /// tell which lines are new without the vector's length (which the ring
     /// buffer can shrink) deciding it.
-    chat_seen: Option<String>,
+    chat_seen: ChatSeen,
     /// Whether the room is locked, from the seat's `room_locked` frame through
     /// [`media::Event::Room`]. Room-wide, so every participant shows the badge
     /// and a moderator's control names the state the server confirmed.
@@ -409,6 +456,8 @@ impl App {
             share_picker_open: false,
             share_tabs: Vec::new(),
             share_tabs_loading: false,
+            share_tabs_gen: 0,
+            join_seq: 0,
             phase: JoinPhase::Idle,
             notice: boot_notice,
             copy: None,
@@ -430,9 +479,14 @@ impl App {
             capture_exclusion_none_sent: false,
             share_capture_intent: false,
             pending_capture_target: None,
+            share_start_id: 0,
+            active_share_start_id: None,
             devices: DeviceInventory::default(),
             devices_open: false,
             settings: UserSettings::default(),
+            aec_session_override: None,
+            ns_session_override: None,
+            hw_session_override: None,
             settings_path: PathBuf::new(),
             settings_open: false,
             mic_device: DeviceSelection::Default,
@@ -452,7 +506,7 @@ impl App {
             panel: None,
             chat_unread: 0,
             chat_input: String::new(),
-            chat_seen: None,
+            chat_seen: ChatSeen::Uninitialized,
             room_locked: false,
             remove_pending: None,
             moderation_notice: None,
@@ -513,6 +567,9 @@ impl App {
                 .aec_enabled()
                 .load(std::sync::atomic::Ordering::Relaxed);
         }
+        if let Some(on) = self.aec_session_override {
+            return on;
+        }
         media::resolve_aec_enabled(
             std::env::var("ZR_AEC").ok().as_deref(),
             self.settings.aec3_enabled,
@@ -525,6 +582,9 @@ impl App {
             return handle
                 .ns_enabled()
                 .load(std::sync::atomic::Ordering::Relaxed);
+        }
+        if let Some(on) = self.ns_session_override {
+            return on;
         }
         media::resolve_ns_enabled(
             std::env::var("ZR_NS").ok().as_deref(),
@@ -539,6 +599,9 @@ impl App {
     pub fn hw_encode(&self) -> HwEncodeChoice {
         if let Some(handle) = media_handle(self) {
             return crate::settings::choice_from_atomic(&handle.hw_policy());
+        }
+        if let Some(choice) = self.hw_session_override {
+            return choice;
         }
         crate::settings::resolve_hw_choice(
             std::env::var("ZR_HW_VIDEO").ok().as_deref(),
@@ -641,6 +704,12 @@ impl App {
         // drawer, no hand up, and no unread.
         clear_presence(self);
         self.panel = None;
+        self.settings_open = false;
+        self.devices_open = false;
+        self.device_notice = None;
+        self.share = None;
+        self.copy = None;
+        close_share_picker(self);
         let preview = self.lobby.take();
         let live = lobby::handoff(
             preview
@@ -669,8 +738,10 @@ impl App {
         // nlms); when it is off the meeting reads as the headset-only opt-out
         // the warning exists for.
         let aec_env = std::env::var("ZR_AEC").ok();
-        let aec_seed = if media::resolve_aec_enabled(aec_env.as_deref(), self.settings.aec3_enabled)
-        {
+        let aec_effective = self.aec_session_override.unwrap_or_else(|| {
+            media::resolve_aec_enabled(aec_env.as_deref(), self.settings.aec3_enabled)
+        });
+        let aec_seed = if aec_effective {
             let choice = media::aec_choice(aec_env.as_deref());
             if choice.cancels_echo() {
                 choice
@@ -711,18 +782,24 @@ impl App {
         // resolved values (environment over persisted choice, per key): the
         // wrappers and the screen encoder read those atomics from here on,
         // and the settings overlay writes them in session.
-        let aec = media::resolve_aec_enabled(
-            std::env::var("ZR_AEC").ok().as_deref(),
-            self.settings.aec3_enabled,
-        );
-        let ns = media::resolve_ns_enabled(
-            std::env::var("ZR_NS").ok().as_deref(),
-            self.settings.rnnoise_enabled,
-        );
-        let hw = crate::settings::hw_policy_atomic(crate::settings::resolve_hw_choice(
-            std::env::var("ZR_HW_VIDEO").ok().as_deref(),
-            self.settings.hw_video_policy,
-        ));
+        let aec = self.aec_session_override.unwrap_or_else(|| {
+            media::resolve_aec_enabled(
+                std::env::var("ZR_AEC").ok().as_deref(),
+                self.settings.aec3_enabled,
+            )
+        });
+        let ns = self.ns_session_override.unwrap_or_else(|| {
+            media::resolve_ns_enabled(
+                std::env::var("ZR_NS").ok().as_deref(),
+                self.settings.rnnoise_enabled,
+            )
+        });
+        let hw = crate::settings::hw_policy_atomic(self.hw_session_override.unwrap_or_else(|| {
+            crate::settings::resolve_hw_choice(
+                std::env::var("ZR_HW_VIDEO").ok().as_deref(),
+                self.settings.hw_video_policy,
+            )
+        }));
         let handle = media::Handle::start_with_policies(
             media::Start {
                 base: self.server.clone(),
@@ -770,50 +847,25 @@ impl App {
                 live.handle.send(media::Command::Stop);
             }
         }
+        // The shared teardown: share state, presence, PTT, overlays, the
+        // reconnect chip and the signal guard all belong to the meeting
+        // just left. The grid was closed above and closes again inside
+        // (idempotently) before the meeting is dropped.
+        teardown_meeting_state(self, true);
         self.meeting = None;
-        self.screen_share = None;
-        self.share_capture_intent = false;
-        self.pending_capture_target = None;
-        close_share_picker(self);
-        self.share_audio = None;
-        self.share_audio_enabled = false;
-        self.devices_open = false;
-        self.settings_open = false;
-        self.device_notice = None;
         // A lobby preview could only still be up if the screen changed without a
         // stop; release its devices before the next meeting reaches for them.
         stop_lobby(self);
-        // The picks belong to the meeting just left; the next media thread
-        // starts on the OS default, so the modal must not tick a stale row.
-        self.mic_device = DeviceSelection::Default;
-        self.speaker_device = DeviceSelection::Default;
-        self.camera_device = DeviceSelection::Default;
+        // Restore the saved device picks for the next meeting: leaving
+        // must not forget what the user chose, so the modal and the next
+        // media thread reopen on the persisted selections.
+        self.mic_device = selection_from_stored(self.settings.microphone.as_deref());
+        self.speaker_device = selection_from_stored(self.settings.speaker.as_deref());
+        self.camera_device = selection_from_stored(self.settings.camera.as_deref());
         self.screen = Screen::Welcome;
         self.phase = JoinPhase::Idle;
         self.notice = None;
         self.copy = None;
-        // The media thread was told to stop above and closes its camera on its
-        // own; forget the handle so a later Ctrl-C does not send a second stop.
-        crate::signal::clear();
-        // The acknowledgement is about the meeting just left; the next one warns
-        // again until it is acknowledged again.
-        self.headphones_ack = false;
-        // Push-to-talk is about the meeting just left, and the meter's level is
-        // this meeting's; the next one starts idle and silent.
-        self.ptt_active = false;
-        self.ptt_restore = None;
-        self.mic_level = 0.0;
-        // The reconnect chip belonged to the meeting just left; the next
-        // meeting starts on a good-connection assumption.
-        self.net_quality = NetQuality::Good;
-        self.net_rtt_ms = None;
-        self.net_loss_pct = None;
-        self.reconnect_attempt = None;
-        self.reconnect_failed = false;
-        self.net_jitter_p95_ms = 0.0;
-        // The room's presence belonged to the meeting just left.
-        clear_presence(self);
-        self.panel = None;
         // A Stage that took the window fullscreen must give it back, and the
         // window's capture exclusion goes with the share that set it.
         let capture = sync_capture_exclusion(self);
@@ -838,6 +890,84 @@ fn selection_from_stored(id: Option<&str>) -> DeviceSelection {
         Some(id) if !id.is_empty() => DeviceSelection::Specific(DeviceId::new(id.to_string())),
         _ => DeviceSelection::Default,
     }
+}
+
+/// Advance the join sequence, invalidating every reply still in flight.
+/// Called when a request is sent (the reply is stamped with the new
+/// value) and whenever the user abandons a join (PrejoinBack, Esc,
+/// ShareDone), so a late answer can never yank the user out of the
+/// screen they moved to.
+fn bump_join_seq(app: &mut App) {
+    app.join_seq = app.join_seq.wrapping_add(1);
+    if app.join_seq == 0 {
+        app.join_seq = 1;
+    }
+}
+
+/// Take the next share-start id and mark it in flight. Ids are the
+/// identity of one start attempt: the SelfMaximized, foreground and
+/// affinity replies of a start all carry its id, and only the id that
+/// is current is honoured.
+fn allocate_share_start(app: &mut App) -> u64 {
+    app.share_start_id = app.share_start_id.wrapping_add(1);
+    if app.share_start_id == 0 {
+        app.share_start_id = 1;
+    }
+    app.active_share_start_id = Some(app.share_start_id);
+    app.share_start_id
+}
+
+/// End any in-flight share start: clear the active id and bump the
+/// counter past it, so a late chain reply carrying the old id can never
+/// match a future start either.
+fn invalidate_share_start(app: &mut App) {
+    app.active_share_start_id = None;
+    app.share_start_id = app.share_start_id.wrapping_add(1);
+    if app.share_start_id == 0 {
+        app.share_start_id = 1;
+    }
+}
+
+/// Whether a chain reply's id is the start currently in flight.
+fn share_start_is_current(app: &App, id: u64) -> bool {
+    app.active_share_start_id == Some(id)
+}
+
+/// The one meeting-teardown state reset, shared by leave_meeting,
+/// Event::Removed, Event::Failed and Event::Ended. It resets state only;
+/// each call site keeps its own screen, phase and notice afterwards.
+/// `close_grid` is true exactly where the call site drops the meeting
+/// (leave, removed): the grid's frame clock and frames go with it. On
+/// the failure/end paths the meeting stays on screen over the synthetic
+/// grid, so its ticker and frames must survive — closing them there
+/// would leave the retained grid with no frames to tick.
+fn teardown_meeting_state(app: &mut App, close_grid: bool) {
+    if close_grid && let Some(meeting) = &mut app.meeting {
+        meeting.grid.close();
+    }
+    app.ptt_active = false;
+    app.ptt_restore = None;
+    app.mic_level = 0.0;
+    app.settings_open = false;
+    close_share_picker(app);
+    crate::signal::clear();
+    app.headphones_ack = false;
+    app.screen_share = None;
+    app.share_audio = None;
+    app.share_audio_enabled = false;
+    invalidate_share_start(app);
+    app.share_capture_intent = false;
+    app.pending_capture_target = None;
+    app.devices_open = false;
+    app.device_notice = None;
+    app.net_quality = NetQuality::Good;
+    app.net_rtt_ms = None;
+    app.net_loss_pct = None;
+    app.reconnect_attempt = None;
+    app.reconnect_failed = false;
+    app.net_jitter_p95_ms = 0.0;
+    clear_presence(app);
+    app.panel = None;
 }
 
 /// The task that gives the window back from fullscreen, clearing the app's
@@ -878,6 +1008,16 @@ fn sync_capture_exclusion(app: &mut App) -> Task<Message> {
 /// [`sync_capture_exclusion`] under an explicit gate value, so the gate-off
 /// arm is tested without mutating the process environment.
 fn sync_capture_exclusion_gate(app: &mut App, enabled: bool) -> Task<Message> {
+    sync_capture_exclusion_gate_inner(app, enabled).unwrap_or_else(Task::none)
+}
+
+/// The gate's work, as an Option: Some(task) when a window round-trip was
+/// issued, None when the wanted state was already the applied one and no
+/// task was sent. begin_capture needs the distinction: a share start whose
+/// sync comes back None has its exclusion already in force, and must
+/// dispatch SetScreen at once instead of waiting forever on a
+/// CaptureExcluded reply that will never arrive.
+fn sync_capture_exclusion_gate_inner(app: &mut App, enabled: bool) -> Option<Task<Message>> {
     // The want follows the capture intent (set at BeginCapture, before the
     // capture opens), not the media thread's last reply: a claiming reply
     // between the SetScreen command and the first frame must not flicker
@@ -891,17 +1031,23 @@ fn sync_capture_exclusion_gate(app: &mut App, enabled: bool) -> Task<Message> {
         app.capture_exclusion_none_sent = false;
     }
     let want = capture_exclusion_want(intent, enabled);
+    // Replies carry the in-flight start id (or, with none in flight, the
+    // last issued id, which no current-start check will match).
+    let msg_id = app.active_share_start_id.unwrap_or(app.share_start_id);
     if app.capture_exclusion_attempted == Some(want) {
         if !enabled && intent && !app.capture_exclusion_none_sent {
             app.capture_exclusion_none_sent = true;
             app.capture_excluded = false;
-            return crate::affinity::task(false).map(Message::CaptureExcluded);
+            return Some(
+                crate::affinity::task(false)
+                    .map(move |applied| Message::CaptureExcluded(msg_id, applied)),
+            );
         }
-        return Task::none();
+        return None;
     }
     app.capture_exclusion_attempted = Some(want);
     app.capture_excluded = want;
-    crate::affinity::task(want).map(Message::CaptureExcluded)
+    Some(crate::affinity::task(want).map(move |applied| Message::CaptureExcluded(msg_id, applied)))
 }
 
 /// Every interaction the app understands. A screen returns one of these; it
@@ -999,14 +1145,14 @@ pub enum Message {
     RefreshShareTargets,
     /// A background browser-tab scan finished: replace the picker's tab
     /// rows and clear its loading line.
-    ShareTabsReady(Vec<BrowserTabInfo>),
+    ShareTabsReady(u64, Vec<BrowserTabInfo>),
     /// This window's maximized state, queried before a window/tab share
     /// starts: the reply the restore chain branches on.
-    SelfMaximized(bool),
+    SelfMaximized(u64, bool),
     /// The restore and foreground chain finished: begin the capture on
     /// this target now. The optional outcome is a browser tab's activation
     /// verdict (the method that worked, or the error), logged on the reply.
-    BeginCapture(CaptureTarget, Option<Result<&'static str, String>>),
+    BeginCapture(u64, CaptureTarget, Option<Result<&'static str, String>>),
     /// The meeting header's device control: open the modal (re-enumerating the
     /// machine's microphones, speakers and cameras) or close it.
     ToggleDevices,
@@ -1050,7 +1196,7 @@ pub enum Message {
     /// ([`crate::affinity`]). `false` means the platform refused it, so the
     /// Stage shows a static card instead of a live preview that would mirror
     /// the captured display into itself.
-    CaptureExcluded(bool),
+    CaptureExcluded(u64, bool),
     /// Open the in-meeting side drawer on a tab, or close it when that tab is
     /// already showing (the dock toggle's own two-state press). Opening Chat
     /// clears its unread count.
@@ -1241,6 +1387,8 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
             app.screen = Screen::Welcome;
             app.phase = JoinPhase::Idle;
             app.notice = None;
+            app.copy = None;
+            bump_join_seq(app);
         }
 
         Message::PrejoinMic(on) => {
@@ -1257,6 +1405,7 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
         }
         Message::PrejoinJoin => join_now(app),
         Message::PrejoinBack => {
+            bump_join_seq(app);
             stop_lobby(app);
             app.screen = Screen::Welcome;
             app.notice = None;
@@ -1319,13 +1468,15 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
             close_share_picker(app);
         }
         Message::RefreshShareTargets => return refresh_share_targets(app),
-        Message::ShareTabsReady(tabs) => {
-            app.share_tabs = tabs;
-            app.share_tabs_loading = false;
+        Message::ShareTabsReady(tabs_gen, tabs) => {
+            if tabs_gen == app.share_tabs_gen {
+                app.share_tabs = tabs;
+                app.share_tabs_loading = false;
+            }
         }
-        Message::SelfMaximized(maximized) => return on_self_maximized(app, maximized),
-        Message::BeginCapture(target, activation) => {
-            return begin_capture(app, target, activation);
+        Message::SelfMaximized(id, maximized) => return on_self_maximized(app, id, maximized),
+        Message::BeginCapture(id, target, activation) => {
+            return begin_capture(app, id, target, activation);
         }
         Message::ToggleDevices => toggle_devices(app),
         Message::CloseDevices => app.devices_open = false,
@@ -1349,41 +1500,48 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
         Message::TabReturnAttempted => return Task::none(),
         Message::DismissModeration => app.moderation_notice = None,
         Message::AckHeadphones => app.headphones_ack = true,
-        Message::CaptureExcluded(applied) => {
-            // Only a refusal matters: a success is already the optimistic state
-            // `sync_capture_exclusion` set before it issued the task, and a
-            // result that lands after the share stopped is harmless either way.
-            // The refusal drops the applied flag. While the share still wants
-            // exclusion it also clears `capture_exclusion_attempted` — once
-            // per share session (`capture_exclusion_retried`) — so the next
-            // media event re-issues the call a single time; a second refusal
-            // leaves the attempt latched and the Stage keeps its static card.
-            if !applied {
-                app.capture_excluded = false;
-                let want = capture_exclusion_want(
-                    app.share_capture_intent,
-                    crate::affinity::share_exclude_self_enabled(),
-                );
-                if want && !app.capture_exclusion_retried {
-                    app.capture_exclusion_retried = true;
-                    app.capture_exclusion_attempted = None;
+        Message::CaptureExcluded(id, applied) => {
+            // A reply for a start that is no longer in flight (left,
+            // stopped, or superseded) is dropped whole: it must neither
+            // spend another start's pending capture nor flip its refusal
+            // retry state.
+            if share_start_is_current(app, id) {
+                // Only a refusal matters: a success is already the optimistic state
+                // `sync_capture_exclusion` set before it issued the task, and a
+                // result that lands after the share stopped is harmless either way.
+                // The refusal drops the applied flag. While the share still wants
+                // exclusion it also clears `capture_exclusion_attempted` — once
+                // per share session (`capture_exclusion_retried`) — so the next
+                // media event re-issues the call a single time; a second refusal
+                // leaves the attempt latched and the Stage keeps its static card.
+                if !applied {
+                    app.capture_excluded = false;
+                    let want = capture_exclusion_want(
+                        app.share_capture_intent,
+                        crate::affinity::share_exclude_self_enabled(),
+                    );
+                    if want && !app.capture_exclusion_retried {
+                        app.capture_exclusion_retried = true;
+                        app.capture_exclusion_attempted = None;
+                    }
+                }
+                // The affinity reply a share start was waiting on: the window
+                // exclusion is applied (or refused) BEFORE the capture opens,
+                // so the SetScreen command goes out only now, never before it.
+                // A stop, leave or error between BeginCapture and this reply
+                // clears the intent and the pending target, and the send is
+                // dropped with them.
+                if let Some(target) = app.pending_capture_target.take()
+                    && app.share_capture_intent
+                    && target == app.share_target
+                    && share_can_start(app)
+                    && let Some(handle) = media_handle(app)
+                {
+                    handle.send(media::Command::SetScreen { on: true, target });
                 }
             }
-            // The affinity reply a share start was waiting on: the window
-            // exclusion is applied (or refused) BEFORE the capture opens,
-            // so the SetScreen command goes out only now, never before it.
-            // A stop, leave or error between BeginCapture and this reply
-            // clears the intent and the pending target, and the send is
-            // dropped with them.
-            if let Some(target) = app.pending_capture_target.take()
-                && app.share_capture_intent
-                && target == app.share_target
-                && share_can_start(app)
-                && let Some(handle) = media_handle(app)
-            {
-                handle.send(media::Command::SetScreen { on: true, target });
-            }
         }
+
         Message::Stage(message) => return meeting::on_stage(app, message),
         Message::GalleryPageDelta(delta) => return meeting::on_gallery_page(app, delta),
         Message::ToggleStats => app.show_stats = !app.show_stats,
@@ -1611,6 +1769,16 @@ pub fn subscription(app: &App) -> Subscription<Message> {
 // -- the update branches ------------------------------------------------------
 
 fn on_net(app: &mut App, event: net::Event) {
+    // A create/join reply stamped with a sequence that is no longer
+    // current answers a request the user abandoned (back, Esc, done):
+    // drop it whole, whatever it carries. A late Ok must not yank the
+    // user out of Welcome or another room; a late Err must not force
+    // the pre-join screen and clear the lobby.
+    if let net::Event::Created(seq, _) | net::Event::Joined(seq, _) = &event
+        && *seq != app.join_seq
+    {
+        return;
+    }
     match event {
         net::Event::Mode(result) => match result {
             Ok(mode) => app.mode = ModeState::Ready(mode),
@@ -1619,7 +1787,7 @@ fn on_net(app: &mut App, event: net::Event) {
                 app.notice = Some(notice_for_api(app.lang, &error));
             }
         },
-        net::Event::Created(result) => match result {
+        net::Event::Created(_, result) => match result {
             Ok(issued) => {
                 let name = app.form.name.trim().to_string();
                 app.phase = JoinPhase::Seated(seat(&issued, Role::Host, &name));
@@ -1632,7 +1800,7 @@ fn on_net(app: &mut App, event: net::Event) {
                 app.screen = Screen::Welcome;
             }
         },
-        net::Event::Joined(result) => match result {
+        net::Event::Joined(_, result) => match result {
             Ok(issued) => {
                 let name = app.form.name.trim().to_string();
                 app.phase = JoinPhase::Seated(seat(&issued, Role::Guest, &name));
@@ -1763,7 +1931,7 @@ fn clear_presence(app: &mut App) {
     app.server_hand = false;
     app.chat_unread = 0;
     app.chat_input.clear();
-    app.chat_seen = None;
+    app.chat_seen = ChatSeen::Uninitialized;
     app.room_locked = false;
     app.remove_pending = None;
     app.moderation_notice = None;
@@ -1775,6 +1943,7 @@ fn clear_presence(app: &mut App) {
 fn close_share_picker(app: &mut App) {
     app.share_picker_open = false;
     app.share_tabs_loading = false;
+    app.share_tabs_gen = app.share_tabs_gen.wrapping_add(1);
 }
 
 /// The screen-share control: stop a live share at once, or - when idle -
@@ -1820,6 +1989,7 @@ fn toggle_share(app: &mut App) -> Task<Message> {
         });
         app.share_capture_intent = false;
         app.pending_capture_target = None;
+        invalidate_share_start(app);
         return Task::none();
     }
     // Idle: enumerate the displays and windows and open the picker. A press
@@ -1845,10 +2015,16 @@ fn toggle_share(app: &mut App) -> Task<Message> {
 /// browser-tab scan is spawned for the new window list.
 fn refresh_share_targets(app: &mut App) -> Task<Message> {
     app.share_targets = zoom_client_media::screen_source::ScreenSource::targets();
-    if !app
-        .share_targets
-        .iter()
-        .any(|(target, _)| target == &app.share_target)
+    // While a start is in flight the chosen target is load-bearing: the
+    // affinity reply compares the pending target against it before
+    // sending SetScreen, so a refresh that re-picked a different row
+    // would swallow the start. Keep the choice until the start lands.
+    if app.pending_capture_target.is_none()
+        && app.active_share_start_id.is_none()
+        && !app
+            .share_targets
+            .iter()
+            .any(|(target, _)| target == &app.share_target)
     {
         app.share_target = app
             .share_targets
@@ -1887,6 +2063,8 @@ fn spawn_share_tab_scan(app: &mut App) -> Task<Message> {
         })
         .collect();
     app.share_tabs_loading = true;
+    app.share_tabs_gen = app.share_tabs_gen.wrapping_add(1);
+    let tabs_gen = app.share_tabs_gen;
     Task::perform(
         async move {
             let (tx, rx) = iced::futures::channel::oneshot::channel();
@@ -1896,7 +2074,7 @@ fn spawn_share_tab_scan(app: &mut App) -> Task<Message> {
             });
             rx.await.unwrap_or_default()
         },
-        Message::ShareTabsReady,
+        move |tabs| Message::ShareTabsReady(tabs_gen, tabs),
     )
 }
 
@@ -2069,6 +2247,7 @@ fn persist_settings(app: &App) {
 /// when that is what this meeting opened with).
 fn set_aec(app: &mut App, on: bool) {
     app.settings.aec3_enabled = on;
+    app.aec_session_override = Some(on);
     persist_settings(app);
     if let Some(handle) = media_handle(app) {
         handle.set_aec_enabled(on);
@@ -2098,6 +2277,7 @@ fn set_aec(app: &mut App, on: bool) {
 /// The settings overlay's NS checkbox, applied like the AEC one.
 fn set_ns(app: &mut App, on: bool) {
     app.settings.rnnoise_enabled = on;
+    app.ns_session_override = Some(on);
     persist_settings(app);
     if let Some(handle) = media_handle(app) {
         handle.set_ns_enabled(on);
@@ -2118,6 +2298,7 @@ fn set_ns(app: &mut App, on: bool) {
 /// persisted here for the next launch, where ZR_HW_VIDEO re-wins if set.
 fn set_hw_encode(app: &mut App, choice: HwEncodeChoice) {
     app.settings.hw_video_policy = choice;
+    app.hw_session_override = Some(choice);
     persist_settings(app);
     if let Some(handle) = media_handle(app) {
         handle.set_hw_encode(choice);
@@ -2223,11 +2404,17 @@ fn start_share(app: &mut App) -> Task<Message> {
             }
             // Record the in-flight start: the SelfMaximized reply reads
             // the target from here, and BeginCapture re-records it before
-            // the affinity reply spends it on the SetScreen send.
+            // the affinity reply spends it on the SetScreen send. The id
+            // stamps every reply of this chain; leave/stop between steps
+            // invalidates it and the rest of the chain is dropped.
+            let id = allocate_share_start(app);
             app.pending_capture_target = Some(target);
-            self_maximized_task()
+            self_maximized_task(id)
         }
-        _ => begin_capture(app, target, None),
+        _ => {
+            let id = allocate_share_start(app);
+            begin_capture(app, id, target, None)
+        }
     }
 }
 
@@ -2241,9 +2428,13 @@ fn start_share(app: &mut App) -> Task<Message> {
 /// start any more (the meeting left, the thread gone).
 fn begin_capture(
     app: &mut App,
+    id: u64,
     target: CaptureTarget,
     activation: Option<Result<&'static str, String>>,
 ) -> Task<Message> {
+    if !share_start_is_current(app, id) {
+        return Task::none();
+    }
     if let (
         CaptureTarget::BrowserTab {
             browser_name,
@@ -2274,11 +2465,18 @@ fn begin_capture(
     let Some(audio) = share_audio_command(app) else {
         app.pending_capture_target = None;
         app.share_capture_intent = false;
+        invalidate_share_start(app);
         return Task::none();
     };
+    // Record the target before building SetScreen from it: building the
+    // command from a stale share_target while pending the chosen one
+    // would let the affinity reply's target == share_target check
+    // swallow the send.
+    app.share_target = target.clone();
     let Some(command) = share_start_command(app) else {
         app.pending_capture_target = None;
         app.share_capture_intent = false;
+        invalidate_share_start(app);
         return Task::none();
     };
     let media::Command::SetScreen {
@@ -2288,18 +2486,37 @@ fn begin_capture(
     else {
         app.pending_capture_target = None;
         app.share_capture_intent = false;
+        invalidate_share_start(app);
         return Task::none();
     };
     let Some(handle) = media_handle(app) else {
         app.pending_capture_target = None;
         app.share_capture_intent = false;
+        invalidate_share_start(app);
         return Task::none();
     };
     handle.send(audio);
-    app.share_target = target;
     app.pending_capture_target = Some(start_target);
     app.share_capture_intent = true;
-    sync_capture_exclusion(app)
+    match sync_capture_exclusion_gate_inner(app, crate::affinity::share_exclude_self_enabled()) {
+        Some(task) => task,
+        None => {
+            // The wanted exclusion is already applied (or the gate-off
+            // one-shot already spent): no CaptureExcluded reply will ever
+            // arrive, so dispatch SetScreen directly instead of leaving
+            // the pending capture hanging.
+            if let Some(pending) = app.pending_capture_target.take()
+                && pending == app.share_target
+                && share_can_start(app)
+            {
+                handle.send(media::Command::SetScreen {
+                    on: true,
+                    target: pending,
+                });
+            }
+            Task::none()
+        }
+    }
 }
 
 /// Whether a share start actually restored this window from
@@ -2318,7 +2535,10 @@ fn auto_restore_logged_at_info(was_fullscreen: bool, was_maximized: bool) -> boo
 /// to the runtime. (A then continuation would never fire here: then
 /// only runs on a task Output, and the window effect tasks that make up
 /// the batch produce none.)
-fn on_self_maximized(app: &mut App, maximized: bool) -> Task<Message> {
+fn on_self_maximized(app: &mut App, id: u64, maximized: bool) -> Task<Message> {
+    if !share_start_is_current(app, id) {
+        return Task::none();
+    }
     app.window_maximized = maximized;
     let Some(target) = app.pending_capture_target.clone() else {
         return Task::none();
@@ -2351,7 +2571,7 @@ fn on_self_maximized(app: &mut App, maximized: bool) -> Task<Message> {
     } else {
         Task::none()
     };
-    Task::batch([restore, unmaximize]).chain(foreground_task(target))
+    Task::batch([restore, unmaximize]).chain(foreground_task(target, id))
 }
 
 /// Bring the shared window to the front (and, for a tab share, activate
@@ -2364,7 +2584,7 @@ fn on_self_maximized(app: &mut App, maximized: bool) -> Task<Message> {
 /// the fallback then, and always). activate_browser_tab's pick order
 /// (runtime id, then index, then title) makes the title only the last
 /// resort, when the runtime id is empty and the index no longer matches.
-fn foreground_task(target: CaptureTarget) -> Task<Message> {
+fn foreground_task(target: CaptureTarget, id: u64) -> Task<Message> {
     let hwnd = match &target {
         CaptureTarget::Window { hwnd, .. } | CaptureTarget::BrowserTab { hwnd, .. } => *hwnd,
         _ => return Task::none(),
@@ -2396,7 +2616,7 @@ fn foreground_task(target: CaptureTarget) -> Task<Message> {
             });
             rx.await.unwrap_or(None)
         },
-        move |outcome| Message::BeginCapture(target.clone(), outcome),
+        move |outcome| Message::BeginCapture(id, target.clone(), outcome),
     )
 }
 
@@ -2451,12 +2671,12 @@ fn return_to_shared_tab_task(app: &App) -> Task<Message> {
 /// window/tab share start. Off the Windows capture build there is no
 /// maximized state to restore, so the reply is simply false.
 #[cfg(all(target_os = "windows", feature = "screen-wgc"))]
-fn self_maximized_task() -> Task<Message> {
+fn self_maximized_task(share_id: u64) -> Task<Message> {
     use iced::window::raw_window_handle::RawWindowHandle;
     use windows_sys::Win32::Foundation::HWND;
     use windows_sys::Win32::UI::WindowsAndMessaging::IsZoomed;
 
-    iced::window::latest().then(|id| match id {
+    iced::window::latest().then(move |id| match id {
         Some(id) => iced::window::run(id, |window| {
             let Ok(handle) = window.window_handle() else {
                 return false;
@@ -2470,14 +2690,14 @@ fn self_maximized_task() -> Task<Message> {
             // thread; IsZoomed only reads whether it is maximized.
             unsafe { IsZoomed(hwnd) != 0 }
         })
-        .map(Message::SelfMaximized),
-        None => Task::done(Message::SelfMaximized(false)),
+        .map(move |maximized| Message::SelfMaximized(share_id, maximized)),
+        None => Task::done(Message::SelfMaximized(share_id, false)),
     })
 }
 
 #[cfg(not(all(target_os = "windows", feature = "screen-wgc")))]
-fn self_maximized_task() -> Task<Message> {
-    Task::done(Message::SelfMaximized(false))
+fn self_maximized_task(share_id: u64) -> Task<Message> {
+    Task::done(Message::SelfMaximized(share_id, false))
 }
 
 /// The grid keeps drawing through all three outcomes. A snapshot is stored for
@@ -2491,6 +2711,26 @@ fn on_media(app: &mut App, event: media::Event) -> Task<Message> {
     // window fullscreen; the restore task is built here and returned to the
     // caller, the same one `leave_meeting` builds.
     let mut restore = Task::none();
+    // Late events for a meeting that is already gone must not mutate the
+    // welcome state: a queued ShareAudio/Room/chip/DeviceNotice/Failed
+    // landing after leave would otherwise resurrect share, presence or
+    // notice state over the welcome screen. The trailing sync below is
+    // not needed for them either — leave already issued it — so an
+    // ignored event is a plain Task::none().
+    if app.meeting.is_none()
+        && matches!(
+            event,
+            media::Event::ShareAudio(_)
+                | media::Event::Room(_)
+                | media::Event::NetQuality { .. }
+                | media::Event::Reconnecting { .. }
+                | media::Event::ReconnectFailed { .. }
+                | media::Event::DeviceNotice { .. }
+                | media::Event::Failed(_)
+        )
+    {
+        return Task::none();
+    }
     match event {
         media::Event::Snapshot(stats) => {
             // The probe reads every snapshot, so a measurement run's window
@@ -2544,6 +2784,8 @@ fn on_media(app: &mut App, event: media::Event) -> Task<Message> {
             participant_id,
             token,
         } => {
+            app.hand_raised = false;
+            app.server_hand = false;
             // Tier-2 minted a fresh credential: follow it, or every later
             // self-row, presenter check and moderation call keeps the stale
             // seat. A re-join is a guest seat, the join path's own word.
@@ -2583,15 +2825,28 @@ fn on_media(app: &mut App, event: media::Event) -> Task<Message> {
             {
                 close_share_picker(app);
             }
-            // A reply that is neither sharing nor claiming is the share's
-            // end (stopped, failed to open, or the target closed by its
-            // owner): the capture intent ends with it, so the trailing
-            // exclusion sync below clears the window's exclusion instead
-            // of re-asserting it. A claiming reply keeps the intent, which
-            // is what stops the exclusion flickering off mid-start.
-            if (!reply.sharing && !reply.claiming) || reply.error.is_some() || reply.target_closed {
+            // A terminal reply (error, target closed, tab closed) ends the
+            // capture intent with it, so the trailing exclusion sync below
+            // clears the window's exclusion instead of re-asserting it. A
+            // claiming reply keeps the intent, which is what stops the
+            // exclusion flickering off mid-start.
+            //
+            // One exception: while a start is still in flight before
+            // SetScreen has been dispatched (a pending target is recorded
+            // and the affinity reply has not spent it), a plain idle
+            // reply — neither sharing nor claiming, no error, nothing
+            // closed — is an unrelated report (the pre-start idle state
+            // queued ahead of the chain), not this start's end. It must
+            // not wipe the pending target and cancel the start; a
+            // terminal reply still does.
+            let terminal = reply.error.is_some() || reply.target_closed || reply.tab_closed;
+            let ended = !reply.sharing && !reply.claiming;
+            let in_flight_before_dispatch =
+                app.pending_capture_target.is_some() && app.active_share_start_id.is_some();
+            if terminal || (ended && !in_flight_before_dispatch) {
                 app.share_capture_intent = false;
                 app.pending_capture_target = None;
+                invalidate_share_start(app);
             }
             // The share belongs to this meeting: a report that arrives after the
             // user left has no meeting to land in, and must not leave a control
@@ -2600,6 +2855,7 @@ fn on_media(app: &mut App, event: media::Event) -> Task<Message> {
                 app.screen_share = Some(reply);
             }
         }
+
         media::Event::ShareAudio(reply) => {
             // The system-audio side of this client's own share, reported the
             // way the share itself is: the dock's cue follows this rather than
@@ -2680,16 +2936,20 @@ fn on_media(app: &mut App, event: media::Event) -> Task<Message> {
             // Lines that arrived from others while Chat was closed are unread.
             // The anchor is the last line already folded in, not the vector
             // length: the ring buffer can drop the head, which would make a
-            // length delta lie. A first snapshot (the join's history) is not
-            // unread, so a `None` anchor counts nothing.
+            // length delta lie. The first snapshot (the join's history) is not
+            // unread. If that first snapshot was empty, the lines in the next
+            // one are the first real news, so every remote line counts.
             let fresh: &[zoom_proto::ws::ChatLine] = match &app.chat_seen {
-                Some(id) => match room.chat.iter().position(|line| &line.msg_id == id) {
-                    Some(pos) => &room.chat[pos + 1..],
-                    // The anchor aged out of the ring: count nothing rather
-                    // than billing the whole tail as new.
-                    None => &[],
-                },
-                None => &[],
+                ChatSeen::Uninitialized => &[],
+                ChatSeen::Empty => &room.chat[..],
+                ChatSeen::LastId(id) => {
+                    match room.chat.iter().position(|line| &line.msg_id == id) {
+                        Some(pos) => &room.chat[pos + 1..],
+                        // The anchor aged out of the ring: count nothing rather
+                        // than billing the whole tail as new.
+                        None => &[],
+                    }
+                }
             };
             if app.panel != Some(PanelTab::Chat) {
                 let unread = fresh
@@ -2698,7 +2958,10 @@ fn on_media(app: &mut App, event: media::Event) -> Task<Message> {
                     .count();
                 app.chat_unread = app.chat_unread.saturating_add(unread);
             }
-            app.chat_seen = room.chat.last().map(|line| line.msg_id.clone());
+            app.chat_seen = match room.chat.last() {
+                Some(line) => ChatSeen::LastId(line.msg_id.clone()),
+                None => ChatSeen::Empty,
+            };
             app.roster = room.roster;
             app.chat = room.chat;
             app.room_locked = room.locked;
@@ -2710,41 +2973,39 @@ fn on_media(app: &mut App, event: media::Event) -> Task<Message> {
                 app.hand_raised = room.my_hand;
             }
         }
+
         media::Event::Failed(message) => {
-            tracing::warn!(error = %message, "the media session reported a failure");
-            if let Some(meeting) = &mut app.meeting {
-                meeting.live = None;
-                // The publisher died with the media thread, so there is no
-                // microphone to control: leaving the reply in place would show a
-                // button that sends a command nothing reads.
-                meeting.mic = None;
-                // The camera's supervisor died with the same thread; its control
-                // goes with it, for the same reason.
-                meeting.camera = None;
+            // Guarded like Ended/Removed: a failure for a session that is
+            // not live (already ended, or never started) must not overwrite
+            // whatever the user has moved on to. The window restore below
+            // runs either way, mirroring Removed/Ended.
+            if app
+                .meeting
+                .as_ref()
+                .is_some_and(|meeting| meeting.live.is_some())
+            {
+                tracing::warn!(error = %message, "the media session reported a failure");
+                if let Some(meeting) = &mut app.meeting {
+                    meeting.live = None;
+                    // The publisher died with the media thread, so there is no
+                    // microphone to control: leaving the reply in place would show a
+                    // button that sends a command nothing reads.
+                    meeting.mic = None;
+                    // The camera's supervisor died with the same thread; its control
+                    // goes with it, for the same reason.
+                    meeting.camera = None;
+                }
+                teardown_meeting_state(app, false);
+                app.notice = Some(Notice {
+                    heading: i18n::t(app.lang, K::ErrMedia).to_string(),
+                    detail: Some(message),
+                    retryable: false,
+                });
             }
-            // The share lived on that thread too, so its control goes with the
-            // thread rather than staying as a button nothing reads.
-            app.screen_share = None;
-            app.share_capture_intent = false;
-            app.pending_capture_target = None;
-            app.share_audio = None;
-            app.share_audio_enabled = false;
-            // The device modal lived on the same meeting; close it so it does
-            // not linger over a dead meeting whose controls no longer read.
-            app.devices_open = false;
-            app.device_notice = None;
-            // The room's presence died with the thread; the drawer would show a
-            // stale roster over a meeting that is over.
-            clear_presence(app);
-            app.panel = None;
-            app.notice = Some(Notice {
-                heading: i18n::t(app.lang, K::ErrMedia).to_string(),
-                detail: Some(message),
-                retryable: false,
-            });
             // The dropped session may have held the window fullscreen.
             restore = restore_windowed(app);
         }
+
         media::Event::Removed => {
             tracing::warn!("this participant was removed from the room");
             // A host removed this member: the session is over as a removal and
@@ -2755,15 +3016,7 @@ fn on_media(app: &mut App, event: media::Event) -> Task<Message> {
                 .as_mut()
                 .is_some_and(|meeting| meeting.live.take().is_some());
             if was_live {
-                app.screen_share = None;
-                app.share_capture_intent = false;
-                app.pending_capture_target = None;
-                app.share_audio = None;
-                app.share_audio_enabled = false;
-                app.devices_open = false;
-                app.device_notice = None;
-                clear_presence(app);
-                app.panel = None;
+                teardown_meeting_state(app, true);
                 app.meeting = None;
                 app.screen = Screen::Welcome;
                 app.phase = JoinPhase::Idle;
@@ -2775,23 +3028,19 @@ fn on_media(app: &mut App, event: media::Event) -> Task<Message> {
             }
             restore = restore_windowed(app);
         }
+
         media::Event::Ended => {
-            if let Some(meeting) = &mut app.meeting
-                && meeting.live.take().is_some()
+            if app
+                .meeting
+                .as_ref()
+                .is_some_and(|meeting| meeting.live.is_some())
             {
-                meeting.mic = None;
-                meeting.camera = None;
-                app.screen_share = None;
-                app.share_capture_intent = false;
-                app.pending_capture_target = None;
-                app.share_audio = None;
-                app.share_audio_enabled = false;
-                // The modal lived on that meeting; close it with the thread.
-                app.devices_open = false;
-                app.device_notice = None;
-                // The room's presence is over with the session.
-                clear_presence(app);
-                app.panel = None;
+                if let Some(meeting) = &mut app.meeting {
+                    meeting.live = None;
+                    meeting.mic = None;
+                    meeting.camera = None;
+                }
+                teardown_meeting_state(app, false);
                 app.notice = Some(Notice {
                     heading: i18n::t(app.lang, K::ErrMedia).to_string(),
                     detail: Some(i18n::t(app.lang, K::ErrMediaEnded).to_string()),
@@ -2802,6 +3051,7 @@ fn on_media(app: &mut App, event: media::Event) -> Task<Message> {
             restore = restore_windowed(app);
         }
     }
+
     // The local share's capture exclusion follows the intent the reply just
     // landed under: applied before the capture opens (BeginCapture),
     // cleared when the share stops or the thread dies. A no-op on every
@@ -2882,7 +3132,9 @@ fn on_key_pressed(app: &mut App, key: Key, modifiers: keyboard::Modifiers) -> Ta
     {
         return on_fullscreen_toggle_key(app);
     }
-    if is_space(&key) {
+    // Space talks only unmodified: Ctrl/Alt/Logo+Space are other
+    // commands (or none), never a talk press.
+    if is_space(&key) && !modifiers.control() && !modifiers.alt() && !modifiers.logo() {
         return on_ptt_press(app);
     }
     Task::none()
@@ -2896,7 +3148,7 @@ fn on_key_pressed(app: &mut App, key: Key, modifiers: keyboard::Modifiers) -> Ta
 /// states. (A focused text field also consumes the key before the
 /// subscription sees it; these guards state the intent regardless.)
 fn on_gallery_page_key(app: &mut App, delta: i32) -> Task<Message> {
-    if app.settings_open || app.devices_open || app.panel.is_some() {
+    if app.settings_open || app.devices_open || app.panel.is_some() || app.share_picker_open {
         return Task::none();
     }
     let Some(meeting) = &app.meeting else {
@@ -2945,6 +3197,10 @@ fn on_ptt_press(app: &mut App) -> Task<Message> {
     // While the settings overlay is up, Space works its controls rather than
     // talks, for the same reason.
     if app.settings_open {
+        return Task::none();
+    }
+    // While the share picker is up, Space belongs to the picker, not the mic.
+    if app.share_picker_open {
         return Task::none();
     }
     // The chat composer is a text field on the chat face: Space there is a
@@ -3165,8 +3421,12 @@ fn on_escape(app: &mut App) -> Task<Message> {
                     app.share = None;
                     app.screen = Screen::Welcome;
                     app.phase = JoinPhase::Idle;
+                    app.copy = None;
+                    app.notice = None;
+                    bump_join_seq(app);
                 }
                 Screen::Prejoin => {
+                    bump_join_seq(app);
                     stop_lobby(app);
                     app.screen = Screen::Welcome;
                     app.notice = None;
@@ -3192,6 +3452,8 @@ fn create(app: &mut App) {
             return;
         }
     };
+    bump_join_seq(app);
+    let seq = app.join_seq;
     let Some(handle) = &app.net else {
         app.notice = Some(offline_notice(app.lang));
         return;
@@ -3200,12 +3462,15 @@ fn create(app: &mut App) {
     app.phase = JoinPhase::Joining {
         room_id: room.clone(),
     };
-    handle.send(net::Command::Create(CreateRoom {
-        room_id: room,
-        display_name: name,
-        passcode,
-        mute_mode: None,
-    }));
+    handle.send(net::Command::Create(
+        seq,
+        CreateRoom {
+            room_id: room,
+            display_name: name,
+            passcode,
+            mute_mode: None,
+        },
+    ));
 }
 
 /// The welcome screen's join button: validate, then go to pre-join. The
@@ -3242,6 +3507,8 @@ fn join_now(app: &mut App) {
     if app.phase.is_busy() {
         return;
     }
+    bump_join_seq(app);
+    let seq = app.join_seq;
     let Some(handle) = &app.net else {
         app.notice = Some(offline_notice(app.lang));
         return;
@@ -3251,6 +3518,7 @@ fn join_now(app: &mut App) {
         room_id: app.prejoin.room.clone(),
     };
     handle.send(net::Command::Join {
+        seq,
         room_id: app.prejoin.room.clone(),
         body: JoinRoom {
             display_name: app.form.name.trim().to_string(),
@@ -3309,6 +3577,26 @@ fn validate(app: &App, joining: bool) -> Result<(String, String, String), Notice
 
 /// The banner for a room ID the form refuses, in the app's language.
 fn room_notice(lang: Lang, error: RoomIdError, rules: &RoomIdRules) -> Notice {
+    // The length heading carries its numbers, filled in here: the raw
+    // template's {min}/{max} placeholders must never reach the screen,
+    // and the sentence is named once, in the heading, with no detail
+    // repeating it.
+    if matches!(
+        error,
+        RoomIdError::TooShort { .. } | RoomIdError::TooLong { .. }
+    ) {
+        return Notice {
+            heading: i18n::fill(
+                i18n::t(lang, K::ErrRoomIdLen),
+                &[
+                    ("min", rules.min_len.to_string()),
+                    ("max", rules.max_len.to_string()),
+                ],
+            ),
+            detail: None,
+            retryable: false,
+        };
+    }
     let heading = match error {
         RoomIdError::Empty => K::ErrRoomRequired,
         RoomIdError::TooShort { .. } | RoomIdError::TooLong { .. } => K::ErrRoomIdLen,
@@ -3316,20 +3604,9 @@ fn room_notice(lang: Lang, error: RoomIdError, rules: &RoomIdRules) -> Notice {
         RoomIdError::BidiControl => K::ErrRoomIdBidi,
         RoomIdError::NeedsAllClasses => K::ErrRoomIdClasses,
     };
-    // The length sentence carries the numbers; the others do not.
-    let detail = match error {
-        RoomIdError::TooShort { .. } | RoomIdError::TooLong { .. } => Some(i18n::fill(
-            i18n::t(lang, K::ErrRoomIdLen),
-            &[
-                ("min", rules.min_len.to_string()),
-                ("max", rules.max_len.to_string()),
-            ],
-        )),
-        _ => None,
-    };
     Notice {
         heading: i18n::t(lang, heading).to_string(),
-        detail,
+        detail: None,
         retryable: false,
     }
 }
@@ -3439,6 +3716,8 @@ pub(crate) fn test_model(screen: Screen) -> App {
         share_picker_open: false,
         share_tabs: Vec::new(),
         share_tabs_loading: false,
+        share_tabs_gen: 0,
+        join_seq: 0,
         phase: JoinPhase::Idle,
         notice: None,
         copy: None,
@@ -3460,9 +3739,14 @@ pub(crate) fn test_model(screen: Screen) -> App {
         capture_exclusion_none_sent: false,
         share_capture_intent: false,
         pending_capture_target: None,
+        share_start_id: 0,
+        active_share_start_id: None,
         devices: DeviceInventory::default(),
         devices_open: false,
         settings: UserSettings::default(),
+        aec_session_override: None,
+        ns_session_override: None,
+        hw_session_override: None,
         settings_path: PathBuf::new(),
         settings_open: false,
         mic_device: DeviceSelection::Default,
@@ -3482,7 +3766,7 @@ pub(crate) fn test_model(screen: Screen) -> App {
         panel: None,
         chat_unread: 0,
         chat_input: String::new(),
-        chat_seen: None,
+        chat_seen: ChatSeen::Uninitialized,
         room_locked: false,
         remove_pending: None,
         moderation_notice: None,
@@ -3515,6 +3799,8 @@ mod tests {
             share_picker_open: false,
             share_tabs: Vec::new(),
             share_tabs_loading: false,
+            share_tabs_gen: 0,
+            join_seq: 0,
             phase: JoinPhase::Idle,
             notice: None,
             copy: None,
@@ -3536,9 +3822,14 @@ mod tests {
             capture_exclusion_none_sent: false,
             share_capture_intent: false,
             pending_capture_target: None,
+            share_start_id: 0,
+            active_share_start_id: None,
             devices: DeviceInventory::default(),
             devices_open: false,
             settings: UserSettings::default(),
+            aec_session_override: None,
+            ns_session_override: None,
+            hw_session_override: None,
             settings_path: PathBuf::new(),
             settings_open: false,
             mic_device: DeviceSelection::Default,
@@ -3558,7 +3849,7 @@ mod tests {
             panel: None,
             chat_unread: 0,
             chat_input: String::new(),
-            chat_seen: None,
+            chat_seen: ChatSeen::Uninitialized,
             room_locked: false,
             remove_pending: None,
             moderation_notice: None,
@@ -3862,10 +4153,14 @@ mod tests {
         app.form.name = "An".into();
         app.form.join_room = "ab".into(); // under the 4-char default
         let notice = validate(&app, true).unwrap_err();
+        // The length numbers live in the filled heading (no raw {min}/{max}
+        // placeholders) and there is no duplicated detail sentence.
         assert!(
-            notice.detail.is_some(),
-            "the length sentence carries numbers"
+            notice.heading.contains('4') && !notice.heading.contains('{'),
+            "the heading carries the filled length: {}",
+            notice.heading
         );
+        assert!(notice.detail.is_none(), "no duplicated detail sentence");
     }
 
     #[test]
@@ -3979,8 +4274,14 @@ mod tests {
             sent(&app)
         );
 
-        let _ = update(&mut app, Message::SelfMaximized(false));
-        let _ = update(&mut app, Message::BeginCapture(chosen.clone(), None));
+        let share_id = app
+            .active_share_start_id
+            .expect("the window start is in flight");
+        let _ = update(&mut app, Message::SelfMaximized(share_id, false));
+        let _ = update(
+            &mut app,
+            Message::BeginCapture(share_id, chosen.clone(), None),
+        );
         assert!(
             app.share_capture_intent,
             "BeginCapture did not set the intent"
@@ -3993,7 +4294,7 @@ mod tests {
             sent(&app)
         );
 
-        let _ = update(&mut app, Message::CaptureExcluded(true));
+        let _ = update(&mut app, Message::CaptureExcluded(share_id, true));
         assert_eq!(
             app.pending_capture_target, None,
             "the reply did not spend the pending start"
@@ -4065,7 +4366,10 @@ mod tests {
             sent(&app)
         );
 
-        let _ = update(&mut app, Message::SelfMaximized(false));
+        let share_id = app
+            .active_share_start_id
+            .expect("the tab start is in flight");
+        let _ = update(&mut app, Message::SelfMaximized(share_id, false));
         assert!(
             sent(&app)
                 .iter()
@@ -4076,7 +4380,7 @@ mod tests {
 
         let _ = update(
             &mut app,
-            Message::BeginCapture(chosen.clone(), Some(Ok("selection"))),
+            Message::BeginCapture(share_id, chosen.clone(), Some(Ok("selection"))),
         );
         assert!(
             app.share_capture_intent,
@@ -4090,7 +4394,7 @@ mod tests {
             sent(&app)
         );
 
-        let _ = update(&mut app, Message::CaptureExcluded(true));
+        let _ = update(&mut app, Message::CaptureExcluded(share_id, true));
         assert_eq!(
             app.pending_capture_target, None,
             "the reply did not spend the pending start"
@@ -4667,6 +4971,7 @@ mod tests {
         // same row works again — so this is a report, not a reset.
         use zoom_client_media::device_select::DeviceId;
         let mut app = app_for_tests();
+        app.meeting = Some(meeting_for_tests());
         let sel = DeviceSelection::Specific(DeviceId::new("cam-gone"));
         app.camera_device = sel.clone();
 
@@ -4696,6 +5001,7 @@ mod tests {
         // selection in force, and the screen commits it.
         use zoom_client_media::device_select::DeviceId;
         let mut app = app_for_tests();
+        app.meeting = Some(meeting_for_tests());
         app.mic_device = DeviceSelection::Specific(DeviceId::new("mic-gone"));
 
         let _ = on_media(
@@ -4725,6 +5031,7 @@ mod tests {
         // open. Reverting the `DeviceKind::Speaker` arm must fail here.
         use zoom_client_media::device_select::DeviceId;
         let mut app = app_for_tests();
+        app.meeting = Some(meeting_for_tests());
         app.speaker_device = DeviceSelection::Specific(DeviceId::new("spk-gone"));
 
         let _ = on_media(
@@ -5242,7 +5549,10 @@ mod tests {
             "SetScreen went out before the affinity reply: {:?}",
             sent(&app)
         );
-        let _ = update(&mut app, Message::CaptureExcluded(true));
+        let share_id = app
+            .active_share_start_id
+            .expect("the share start is in flight");
+        let _ = update(&mut app, Message::CaptureExcluded(share_id, true));
         assert!(
             sent(&app).iter().any(|command| matches!(
                 command,
@@ -5268,7 +5578,7 @@ mod tests {
         // A refusal the window thread reports drops the flag the optimistic
         // state had set, so the Stage stops drawing a preview it cannot make
         // safe.
-        let _ = update(&mut app, Message::CaptureExcluded(false));
+        let _ = update(&mut app, Message::CaptureExcluded(share_id, false));
         assert!(
             !app.capture_excluded,
             "a refused exclusion stayed marked applied"
@@ -5285,7 +5595,7 @@ mod tests {
             app.capture_excluded,
             "the one retry after a refusal did not re-issue the exclusion"
         );
-        let _ = update(&mut app, Message::CaptureExcluded(false));
+        let _ = update(&mut app, Message::CaptureExcluded(share_id, false));
         assert!(!app.capture_excluded, "the retried refusal stayed applied");
         let _ = update(&mut app, Message::Media(reply(true, false)));
         assert!(
@@ -5394,7 +5704,10 @@ mod tests {
         );
         // The reply drives the restore: fullscreen is exited and the
         // maximized state is spent on un-maximizing, in the same step.
-        let _ = update(&mut app, Message::SelfMaximized(true));
+        let share_id = app
+            .active_share_start_id
+            .expect("the window start is in flight");
+        let _ = update(&mut app, Message::SelfMaximized(share_id, true));
         assert!(
             !app.window_fullscreen,
             "a window share started over a fullscreen Stage"
@@ -6673,10 +6986,35 @@ mod tests {
 
     #[test]
     fn the_room_length_notice_carries_the_numbers_it_names() {
-        let notice = room_notice(Lang::Vi, RoomIdError::TooShort { min: 4 }, &DEFAULT_RULES);
-        let detail = notice.detail.unwrap();
-        assert!(detail.contains('4'), "{detail}");
-        assert!(!detail.contains('{'), "{detail}");
+        // Both length failures name the numbers in the heading itself,
+        // filled in — never a raw {min}/{max} template — and carry no
+        // duplicated detail sentence.
+        for error in [
+            RoomIdError::TooShort { min: 4 },
+            RoomIdError::TooLong { max: 64 },
+        ] {
+            let notice = room_notice(Lang::Vi, error, &DEFAULT_RULES);
+            assert!(
+                notice.heading.contains('4'),
+                "heading without the min: {}",
+                notice.heading
+            );
+            assert!(
+                notice.heading.contains("64"),
+                "heading without the max: {}",
+                notice.heading
+            );
+            assert!(
+                !notice.heading.contains('{'),
+                "heading shows a raw placeholder: {}",
+                notice.heading
+            );
+            assert!(
+                notice.detail.is_none(),
+                "the length sentence was duplicated into the detail: {:?}",
+                notice.detail
+            );
+        }
     }
 
     #[test]
@@ -7093,5 +7431,681 @@ mod tests {
         // Stale metrics do not survive a reconnect.
         assert_eq!(app.net_rtt_ms, None);
         assert_eq!(app.net_loss_pct, None);
+    }
+
+    #[test]
+    fn sync_none_still_dispatches_setscreen() {
+        // The deadlock: with the wanted exclusion already applied, sync
+        // issues no affinity task, so no CaptureExcluded reply will ever
+        // arrive to spend the pending capture. The start must dispatch
+        // SetScreen directly instead of hanging.
+        use crate::media::{Command, ScreenReply};
+
+        let mut app = app_for_tests();
+        let mut meeting = meeting_for_tests();
+        meeting.live = Some(live_for_tests());
+        app.meeting = Some(meeting);
+        app.screen_share = Some(ScreenReply {
+            sharing: false,
+            claiming: false,
+            control: true,
+            error: None,
+            target_closed: false,
+            tab_paused: false,
+            tab_closed: false,
+        });
+        app.share_picker_open = true;
+        app.capture_exclusion_attempted = Some(true);
+        app.capture_excluded = true;
+
+        let _ = update(&mut app, Message::StartShare(CaptureTarget::Monitor(1)));
+        assert_eq!(
+            app.pending_capture_target, None,
+            "the pending capture hung on a sync that issued no task"
+        );
+        assert!(
+            live_commands(&app).iter().any(|command| matches!(
+                command,
+                Command::SetScreen {
+                    on: true,
+                    target: CaptureTarget::Monitor(1)
+                }
+            )),
+            "sync None swallowed the SetScreen dispatch: {:?}",
+            live_commands(&app)
+        );
+    }
+
+    #[test]
+    fn an_unrelated_idle_screen_reply_does_not_cancel_an_in_flight_start_but_tab_closed_does() {
+        use crate::media::ScreenReply;
+
+        let mut app = app_for_tests();
+        let mut meeting = meeting_for_tests();
+        meeting.live = Some(live_for_tests());
+        app.meeting = Some(meeting);
+        app.share_capture_intent = true;
+        app.pending_capture_target = Some(CaptureTarget::Monitor(1));
+        app.active_share_start_id = Some(7);
+        app.share_start_id = 7;
+        let reply = |tab_closed: bool| {
+            media::Event::Screen(ScreenReply {
+                sharing: false,
+                claiming: false,
+                control: true,
+                error: None,
+                target_closed: false,
+                tab_paused: false,
+                tab_closed,
+            })
+        };
+
+        // A plain idle report queued ahead of the chain must not wipe the
+        // in-flight start.
+        let _ = update(&mut app, Message::Media(reply(false)));
+        assert!(
+            app.share_capture_intent,
+            "an unrelated idle reply cancelled the intent"
+        );
+        assert_eq!(app.pending_capture_target, Some(CaptureTarget::Monitor(1)));
+        assert_eq!(app.active_share_start_id, Some(7));
+
+        // A tab-closed report is terminal for the start even mid-flight.
+        let _ = update(&mut app, Message::Media(reply(true)));
+        assert!(!app.share_capture_intent, "tab_closed left the intent set");
+        assert_eq!(app.pending_capture_target, None);
+        assert_eq!(
+            app.active_share_start_id, None,
+            "tab_closed left the start in flight"
+        );
+    }
+
+    #[test]
+    fn a_stale_begin_capture_from_a_previous_room_is_ignored() {
+        use crate::media::ScreenReply;
+
+        let idle_reply = || ScreenReply {
+            sharing: false,
+            claiming: false,
+            control: true,
+            error: None,
+            target_closed: false,
+            tab_paused: false,
+            tab_closed: false,
+        };
+        let mut app = app_for_tests();
+        let mut meeting = meeting_for_tests();
+        meeting.live = Some(live_for_tests());
+        app.meeting = Some(meeting);
+        app.screen_share = Some(idle_reply());
+        app.share_picker_open = true;
+        let chosen = CaptureTarget::Window {
+            hwnd: 4242,
+            process_name: "chrome.exe".to_string(),
+            class_name: "Chrome_WidgetWin_1".to_string(),
+            minimized: false,
+            width: 1280,
+            height: 720,
+        };
+        let _ = update(&mut app, Message::StartShare(chosen.clone()));
+        let stale_id = app
+            .active_share_start_id
+            .expect("the Room A start is in flight");
+        assert_eq!(app.pending_capture_target, Some(chosen.clone()));
+
+        let _ = app.leave_meeting();
+        // Room B: a fresh live meeting, idle share, no start in flight.
+        let mut meeting_b = meeting_for_tests();
+        meeting_b.live = Some(live_for_tests());
+        app.meeting = Some(meeting_b);
+        app.screen = Screen::Meeting;
+        app.screen_share = Some(idle_reply());
+
+        let _ = update(
+            &mut app,
+            Message::BeginCapture(stale_id, chosen.clone(), None),
+        );
+        assert!(
+            !app.share_capture_intent,
+            "the stale BeginCapture set the capture intent in Room B"
+        );
+        assert!(
+            live_commands(&app).is_empty(),
+            "the stale BeginCapture dispatched in Room B: {:?}",
+            live_commands(&app)
+        );
+    }
+
+    #[test]
+    fn refresh_share_targets_mid_start_does_not_swallow_setscreen() {
+        use crate::media::{Command, ScreenReply};
+
+        let mut app = app_for_tests();
+        let mut meeting = meeting_for_tests();
+        meeting.live = Some(live_for_tests());
+        app.meeting = Some(meeting);
+        app.screen_share = Some(ScreenReply {
+            sharing: false,
+            claiming: false,
+            control: true,
+            error: None,
+            target_closed: false,
+            tab_paused: false,
+            tab_closed: false,
+        });
+        app.share_picker_open = true;
+        let chosen = CaptureTarget::Window {
+            hwnd: 4242,
+            process_name: "chrome.exe".to_string(),
+            class_name: "Chrome_WidgetWin_1".to_string(),
+            minimized: false,
+            width: 1280,
+            height: 720,
+        };
+        let _ = update(&mut app, Message::StartShare(chosen.clone()));
+        let share_id = app.active_share_start_id.expect("the start is in flight");
+        assert_eq!(app.pending_capture_target, Some(chosen.clone()));
+
+        // A refresh whose enumeration no longer lists the chosen window
+        // must not re-pick the target under the in-flight start: the
+        // affinity reply compares pending against share_target, and a
+        // re-pick would swallow SetScreen.
+        app.share_targets = vec![(
+            CaptureTarget::Monitor(1),
+            TargetLabel::Monitor {
+                number: 1,
+                size: Some((1920, 1080)),
+                primary: true,
+            },
+        )];
+        let _ = update(&mut app, Message::RefreshShareTargets);
+        assert_eq!(
+            app.share_target, chosen,
+            "refresh re-picked the target mid-start"
+        );
+        assert_eq!(app.pending_capture_target, Some(chosen.clone()));
+
+        let _ = update(&mut app, Message::SelfMaximized(share_id, false));
+        let _ = update(
+            &mut app,
+            Message::BeginCapture(share_id, chosen.clone(), None),
+        );
+        let _ = update(&mut app, Message::CaptureExcluded(share_id, true));
+        assert!(
+            matches!(
+                live_commands(&app).as_slice(),
+                [
+                    Command::SetShareAudio(false),
+                    Command::SetScreen { on: true, target }
+                ] if *target == chosen
+            ),
+            "the refreshed start did not dispatch SetScreen on the chosen window: {:?}",
+            live_commands(&app)
+        );
+    }
+
+    #[test]
+    fn a_late_joined_reply_after_leaving_prejoin_is_ignored() {
+        let issued = Issued {
+            room_id: "hop-1".into(),
+            participant_id: "p-1".into(),
+            token: "tok_late".into(),
+            has_passcode: false,
+        };
+
+        // Late Ok: must not yank the user out of Welcome into a meeting.
+        let mut app = app_for_tests();
+        app.screen = Screen::Prejoin;
+        app.join_seq = 1;
+        let _ = update(&mut app, Message::PrejoinBack);
+        assert_eq!(
+            app.join_seq, 2,
+            "PrejoinBack did not advance the join sequence"
+        );
+        let _ = update(
+            &mut app,
+            Message::Net(net::Event::Joined(1, Ok(issued.clone()))),
+        );
+        assert_eq!(
+            app.screen,
+            Screen::Welcome,
+            "a late Joined(Ok) left Welcome"
+        );
+        assert!(
+            matches!(app.phase, JoinPhase::Idle),
+            "a late Joined(Ok) seated the client"
+        );
+        assert!(app.meeting.is_none(), "a late Joined(Ok) opened a meeting");
+
+        // Late Err: must not force the pre-join screen or a notice.
+        let mut app = app_for_tests();
+        app.screen = Screen::Prejoin;
+        app.join_seq = 1;
+        let _ = update(&mut app, Message::PrejoinBack);
+        let _ = update(
+            &mut app,
+            Message::Net(net::Event::Joined(
+                1,
+                Err(zoom_client_core::http::ApiError::Decode(
+                    "late refusal".into(),
+                )),
+            )),
+        );
+        assert_eq!(
+            app.screen,
+            Screen::Welcome,
+            "a late Joined(Err) forced the pre-join screen"
+        );
+        assert!(app.notice.is_none(), "a late Joined(Err) raised a notice");
+        assert!(matches!(app.phase, JoinPhase::Idle));
+    }
+
+    #[test]
+    fn an_empty_first_room_snapshot_makes_the_next_remote_line_unread() {
+        let mut app = app_for_tests();
+        app.screen = Screen::Meeting;
+        app.meeting = Some(meeting_for_tests());
+        let room = |chat: Vec<zoom_proto::ws::ChatLine>| media::RoomState {
+            me: "me".into(),
+            roster: Vec::new(),
+            chat,
+            my_hand: false,
+            locked: false,
+        };
+
+        let _ = update(
+            &mut app,
+            Message::Media(media::Event::Room(room(Vec::new()))),
+        );
+        assert_eq!(app.chat_seen, ChatSeen::Empty);
+        assert_eq!(app.chat_unread, 0);
+
+        let _ = update(
+            &mut app,
+            Message::Media(media::Event::Room(room(vec![chat_line("1", "bob", "hi")]))),
+        );
+        assert_eq!(
+            app.chat_unread, 1,
+            "the first real line after an empty history was not unread"
+        );
+        assert_eq!(app.chat_seen, ChatSeen::LastId("1".to_string()));
+    }
+
+    #[test]
+    fn leaving_a_meeting_preserves_the_saved_devices() {
+        use zoom_client_media::device_select::DeviceId;
+
+        let mut app = app_for_tests();
+        app.screen = Screen::Meeting;
+        app.meeting = Some(seated_meeting_for_tests());
+        app.settings.microphone = Some("mic-saved".into());
+        app.settings.speaker = Some("spk-saved".into());
+        app.settings.camera = Some("cam-saved".into());
+        app.mic_device = DeviceSelection::Default;
+        app.speaker_device = DeviceSelection::Default;
+        app.camera_device = DeviceSelection::Default;
+
+        let _ = app.leave_meeting();
+        assert_eq!(
+            app.mic_device,
+            DeviceSelection::Specific(DeviceId::new("mic-saved"))
+        );
+        assert_eq!(
+            app.speaker_device,
+            DeviceSelection::Specific(DeviceId::new("spk-saved"))
+        );
+        assert_eq!(
+            app.camera_device,
+            DeviceSelection::Specific(DeviceId::new("cam-saved"))
+        );
+    }
+
+    #[test]
+    fn a_removal_resets_push_to_talk_overlays_and_net_stats() {
+        use crate::media::MicReply;
+
+        let mut app = app_for_tests();
+        app.screen = Screen::Meeting;
+        let mut meeting = seated_meeting_for_tests();
+        meeting.mic = Some(MicReply {
+            sending: false,
+            control_enabled: true,
+        });
+        app.meeting = Some(meeting);
+        let _ = on_ptt_press(&mut app);
+        assert!(app.ptt_active, "setup: push-to-talk did not engage");
+        app.settings_open = true;
+        app.devices_open = true;
+        app.share_picker_open = true;
+        app.device_notice = Some((DeviceKind::Camera, FallbackReason::Lost));
+        app.headphones_ack = true;
+        app.mic_level = 0.5;
+        app.hand_raised = true;
+        app.server_hand = true;
+        app.net_quality = NetQuality::Poor;
+        app.net_rtt_ms = Some(420.0);
+        app.net_loss_pct = Some(7.5);
+        app.reconnect_attempt = Some(2);
+        app.reconnect_failed = true;
+        app.net_jitter_p95_ms = 9.0;
+        app.screen_share = Some(crate::media::ScreenReply {
+            sharing: false,
+            claiming: false,
+            control: true,
+            error: None,
+            target_closed: false,
+            tab_paused: false,
+            tab_closed: false,
+        });
+
+        let _ = update(&mut app, Message::Media(media::Event::Removed));
+        assert!(!app.ptt_active, "a removal left push-to-talk held");
+        assert_eq!(app.ptt_restore, None);
+        assert_eq!(app.mic_level, 0.0);
+        assert!(!app.settings_open, "a removal left settings open");
+        assert!(!app.devices_open, "a removal left the device modal open");
+        assert!(
+            !app.share_picker_open,
+            "a removal left the share picker open"
+        );
+        assert!(app.device_notice.is_none());
+        assert!(!app.headphones_ack);
+        assert!(!app.hand_raised && !app.server_hand);
+        assert_eq!(app.net_quality, NetQuality::Good);
+        assert_eq!(app.net_rtt_ms, None);
+        assert_eq!(app.net_loss_pct, None);
+        assert_eq!(app.reconnect_attempt, None);
+        assert!(!app.reconnect_failed);
+        assert_eq!(app.net_jitter_p95_ms, 0.0);
+        assert!(
+            app.screen_share.is_none(),
+            "a removal left a share control behind"
+        );
+        assert_eq!(app.active_share_start_id, None);
+        assert_eq!(app.pending_capture_target, None);
+        assert!(!app.share_capture_intent);
+        assert_eq!(app.screen, Screen::Welcome);
+        assert!(app.meeting.is_none());
+    }
+
+    #[test]
+    fn late_media_events_after_leaving_do_not_mutate_the_welcome_state() {
+        let mut app = app_for_tests();
+        app.screen = Screen::Meeting;
+        app.meeting = Some(seated_meeting_for_tests());
+        let _ = app.leave_meeting();
+        assert_eq!(app.screen, Screen::Welcome);
+        assert!(app.notice.is_none());
+
+        let _ = update(
+            &mut app,
+            Message::Media(media::Event::ShareAudio(crate::media::ShareAudioReply {
+                available: true,
+                active: true,
+                error: None,
+            })),
+        );
+        assert!(
+            app.share_audio.is_none(),
+            "a late ShareAudio landed on Welcome"
+        );
+
+        let _ = update(
+            &mut app,
+            Message::Media(media::Event::Room(media::RoomState {
+                me: "me".into(),
+                roster: vec![roster_entry("bob", "Bob", "guest")],
+                chat: vec![chat_line("1", "bob", "hi")],
+                my_hand: true,
+                locked: true,
+            })),
+        );
+        assert!(app.roster.is_empty(), "a late Room landed on Welcome");
+        assert!(app.chat.is_empty());
+        assert!(!app.hand_raised && !app.room_locked);
+        assert_eq!(app.chat_unread, 0);
+
+        let _ = update(
+            &mut app,
+            Message::Media(media::Event::Failed("late failure".into())),
+        );
+        assert_eq!(app.screen, Screen::Welcome, "a late Failed left Welcome");
+        assert!(
+            app.notice.is_none(),
+            "a late Failed raised a notice on Welcome"
+        );
+        assert!(matches!(app.phase, JoinPhase::Idle));
+    }
+
+    #[test]
+    fn entering_a_meeting_clears_share_copy_and_overlays() {
+        let mut app = app_for_tests();
+        app.share = Some(Share {
+            room: "hop-1".into(),
+            passcode: String::new(),
+            link: "http://localhost/#join=hop-1".into(),
+            qr: None,
+        });
+        app.copy = Some((CopyKind::Link, Delay::start(Duration::from_secs(2))));
+        app.settings_open = true;
+        app.devices_open = true;
+        app.device_notice = Some((DeviceKind::Camera, FallbackReason::Lost));
+
+        app.enter_meeting("An", true, true);
+        assert!(app.share.is_none(), "the share screen state outlived entry");
+        assert!(app.copy.is_none(), "a stale Copied label outlived entry");
+        assert!(!app.settings_open, "settings outlived entry");
+        assert!(!app.devices_open, "the device modal outlived entry");
+        assert!(
+            app.device_notice.is_none(),
+            "a device notice outlived entry"
+        );
+        assert_eq!(app.screen, Screen::Meeting);
+        assert!(app.meeting.is_some());
+    }
+
+    #[test]
+    fn modified_space_never_starts_push_to_talk() {
+        use crate::media::MicReply;
+
+        let mut app = app_for_tests();
+        let mut meeting = meeting_for_tests();
+        meeting.live = Some(live_for_tests());
+        meeting.mic = Some(MicReply {
+            sending: false,
+            control_enabled: true,
+        });
+        app.meeting = Some(meeting);
+
+        for modifiers in [
+            keyboard::Modifiers::ALT,
+            keyboard::Modifiers::CTRL,
+            keyboard::Modifiers::LOGO,
+        ] {
+            let _ = on_key_pressed(&mut app, Key::Named(Named::Space), modifiers);
+            assert!(!app.ptt_active, "a modified Space talked");
+        }
+        assert!(
+            live_commands(&app).is_empty(),
+            "a modified Space sent a command"
+        );
+
+        // Positive control: the plain press still talks.
+        let _ = on_key_pressed(
+            &mut app,
+            Key::Named(Named::Space),
+            keyboard::Modifiers::default(),
+        );
+        assert!(app.ptt_active, "plain Space stopped talking");
+    }
+
+    #[test]
+    fn push_to_talk_and_gallery_keys_are_refused_while_the_share_picker_is_open() {
+        use crate::media::MicReply;
+
+        let mut app = app_for_tests();
+        let mut meeting = meeting_for_tests();
+        let mut live = live_for_tests();
+        live.layout.publishers = (0..25).map(|i| format!("p{i}")).collect();
+        live.gallery_page_size = 9;
+        meeting.live = Some(live);
+        meeting.mic = Some(MicReply {
+            sending: false,
+            control_enabled: true,
+        });
+        app.meeting = Some(meeting);
+        app.share_picker_open = true;
+
+        let _ = on_ptt_press(&mut app);
+        assert!(
+            !app.ptt_active,
+            "Space talked while the share picker was up"
+        );
+        let _ = on_key_pressed(
+            &mut app,
+            Key::Named(Named::PageDown),
+            keyboard::Modifiers::default(),
+        );
+        let page = app
+            .meeting
+            .as_ref()
+            .expect("meeting")
+            .live
+            .as_ref()
+            .expect("live")
+            .gallery_page;
+        assert_eq!(
+            page, 0,
+            "PageDown turned the gallery while the share picker was up"
+        );
+        assert!(
+            live_commands(&app).is_empty(),
+            "a refused key sent a command"
+        );
+
+        // Positive controls with the picker closed.
+        app.share_picker_open = false;
+        let _ = on_ptt_press(&mut app);
+        assert!(
+            app.ptt_active,
+            "Space stopped talking once the picker closed"
+        );
+        let _ = on_ptt_release(&mut app);
+        let _ = on_key_pressed(
+            &mut app,
+            Key::Named(Named::PageDown),
+            keyboard::Modifiers::default(),
+        );
+        let page = app
+            .meeting
+            .as_ref()
+            .expect("meeting")
+            .live
+            .as_ref()
+            .expect("live")
+            .gallery_page;
+        assert_eq!(page, 1, "PageDown stopped turning once the picker closed");
+    }
+
+    #[test]
+    fn a_stale_share_tabs_reply_is_rejected() {
+        let tab = BrowserTabInfo {
+            hwnd: 1,
+            browser_name: "Chrome".to_string(),
+            window_title: "Window".to_string(),
+            tab_title: "Tab".to_string(),
+            tab_index: 0,
+            runtime_id: Vec::new(),
+            is_active: true,
+        };
+        let mut app = app_for_tests();
+        app.share_tabs_loading = true;
+        let current_gen = app.share_tabs_gen;
+
+        let _ = update(
+            &mut app,
+            Message::ShareTabsReady(current_gen + 99, vec![tab.clone()]),
+        );
+        assert!(app.share_tabs.is_empty(), "a stale tabs reply landed");
+        assert!(
+            app.share_tabs_loading,
+            "a stale tabs reply cleared the loading line"
+        );
+
+        let _ = update(&mut app, Message::ShareTabsReady(current_gen, vec![tab]));
+        assert_eq!(
+            app.share_tabs.len(),
+            1,
+            "the current tabs reply did not land"
+        );
+        assert!(!app.share_tabs_loading);
+    }
+
+    #[test]
+    fn a_reseat_clears_the_hand() {
+        let mut app = app_for_tests();
+        app.phase = JoinPhase::Seated(seat(
+            &Issued {
+                room_id: "hop-1".into(),
+                participant_id: "me".into(),
+                token: "tok_secret".into(),
+                has_passcode: false,
+            },
+            Role::Host,
+            "An",
+        ));
+        app.hand_raised = true;
+        app.server_hand = true;
+
+        let _ = on_media(
+            &mut app,
+            media::Event::Reseated {
+                participant_id: "me-2".into(),
+                token: "tok_fresh".into(),
+            },
+        );
+        assert!(!app.hand_raised, "a reseat left the hand up");
+        assert!(!app.server_hand, "a reseat left the server hand up");
+    }
+
+    #[test]
+    fn an_in_session_toggle_wins_over_the_file_choice() {
+        // The lobby snap-back: with no live handle the accessors resolve
+        // env over file, so a toggle recorded only in the file would
+        // reappear unchanged. The session override is checked first.
+        let mut app = app_for_tests();
+        app.settings.aec3_enabled = true;
+        app.aec_session_override = Some(false);
+        assert!(
+            !app.aec_enabled(),
+            "AEC read the file over the session toggle"
+        );
+
+        app.settings.rnnoise_enabled = true;
+        app.ns_session_override = Some(false);
+        assert!(
+            !app.ns_enabled(),
+            "NS read the file over the session toggle"
+        );
+
+        app.settings.hw_video_policy = HwEncodeChoice::Hardware;
+        app.hw_session_override = Some(HwEncodeChoice::Software);
+        assert_eq!(app.hw_encode(), HwEncodeChoice::Software);
+
+        // And the settings press records the override it persists.
+        let path = std::env::temp_dir().join(format!(
+            "zr-settings-override-test-{}-{}.json",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_file(&path);
+        app.settings_path = path.clone();
+        let _ = update(&mut app, Message::SetAec(true));
+        assert_eq!(app.aec_session_override, Some(true));
+        assert!(app.aec_enabled());
+        let _ = std::fs::remove_file(&path);
     }
 }

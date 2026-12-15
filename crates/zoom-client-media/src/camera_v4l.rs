@@ -39,6 +39,8 @@
 use std::ffi::c_void;
 use std::io;
 use std::mem::size_of;
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::unix::io::FromRawFd;
 use std::time::Duration;
 
 use crate::camera::{packed_yuyv_to_i420, planar_yuv420_to_i420};
@@ -441,6 +443,39 @@ pub fn classify_dequeue(errno: i32) -> Dequeue {
     }
 }
 
+/// True when an `S_FMT` failure means this pixel format is not offered
+/// (`EINVAL`/`ENOTSUP`): the caller tries the next preferred format instead of
+/// aborting the whole open.
+fn format_is_unsupported(errno: Option<i32>) -> bool {
+    matches!(errno, Some(e) if e == libc::EINVAL || e == libc::ENOTSUP)
+}
+
+/// True when `seq` repeats the last handed-out sequence. Sequence 0 is never
+/// a duplicate: some drivers always report 0, and treating that as a repeat
+/// would drop every frame after the first.
+fn is_duplicate_sequence(last: Option<u32>, seq: u32) -> bool {
+    seq != 0 && last == Some(seq)
+}
+
+/// How many mapped bytes a dequeued buffer claims to hold, clamped to the
+/// mapping so a bogus `bytesused` cannot slice past it.
+fn buffer_used_len(bytesused: u32, buffer_len: usize) -> usize {
+    (bytesused as usize).min(buffer_len)
+}
+
+/// The stride to assume when the driver reports `bytesperline == 0`: planar
+/// and semi-planar formats pack rows at `width`, but packed YUYV packs
+/// `width * 2` bytes per row (its converter refuses anything smaller, so
+/// the planar fallback would open `open` yet convert `None` forever).
+/// `None` only when the packed row width overflows `u32`.
+fn fallback_stride(pixelformat: u32, width: u32) -> Option<u32> {
+    if pixelformat == PIX_FMT_YUYV {
+        width.checked_mul(2)
+    } else {
+        Some(width)
+    }
+}
+
 // -- the device ---------------------------------------------------------------
 
 /// One mapped capture buffer: a pointer and the length it was mapped for.
@@ -449,9 +484,39 @@ struct Mapped {
     len: usize,
 }
 
+/// RAII guard for the buffers `prepare` maps one by one: dropping it unmaps
+/// everything mapped so far, so every early error path in the mapping loop
+/// (QUERYBUF failure, zero length, mmap or QBUF failure) releases them.
+/// Transferred ownership disarms it: on success the buffers move into the
+/// camera, whose `Drop` unmaps them exactly once.
+struct BufferGuard {
+    buffers: Vec<Mapped>,
+    armed: bool,
+}
+
+impl BufferGuard {
+    fn new(capacity: usize) -> Self {
+        Self {
+            buffers: Vec::with_capacity(capacity),
+            armed: true,
+        }
+    }
+}
+
+impl Drop for BufferGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            unmap(&self.buffers);
+        }
+    }
+}
+
 /// A Linux camera, open and streaming.
 pub struct V4l2Camera {
-    fd: libc::c_int,
+    /// The single owner of the device fd: it closes exactly once when this
+    /// camera drops, on every path (the RAII transfer in `prepare` removed
+    /// the old manual close that could run twice after a streaming failure).
+    fd: OwnedFd,
     fourcc: u32,
     width: u32,
     height: u32,
@@ -460,6 +525,9 @@ pub struct V4l2Camera {
     buffers: Vec<Mapped>,
     open: bool,
     streaming: bool,
+    /// Set when streaming stopped (`STREAMOFF` dequeues every buffer): the
+    /// next enable must re-queue all mapped buffers before `STREAMON`.
+    needs_requeue: bool,
     /// The sequence number of the last frame handed out, so a re-queue cannot
     /// show the same frame twice.
     last_seq: Option<u32>,
@@ -476,24 +544,32 @@ impl V4l2Camera {
     pub fn open(path: &str, width: u32, height: u32) -> Result<Self, CameraError> {
         let cpath = std::ffi::CString::new(path)
             .map_err(|_| CameraError::BadGeometry(format!("path has a NUL: {path:?}")))?;
-        let fd = unsafe { libc::open(cpath.as_ptr(), libc::O_RDWR | libc::O_NONBLOCK) };
-        if fd < 0 {
+        let raw = unsafe { libc::open(cpath.as_ptr(), libc::O_RDWR | libc::O_NONBLOCK) };
+        if raw < 0 {
             return Err(CameraError::Open(io::Error::last_os_error()));
         }
-        // From here on a failure must close the fd, so the work is done in a
-        // helper and the fd closed on the error path.
-        match Self::prepare(fd, width, height) {
-            Ok(cam) => Ok(cam),
-            Err(e) => {
-                unsafe { libc::close(fd) };
-                Err(e)
-            }
-        }
+        // SAFETY: `raw` is a fresh fd from the successful open above, owned
+        // by nobody yet; wrapping it makes `prepare` (and then the camera)
+        // its single owner, so every failure path closes it exactly once.
+        let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+        Self::prepare(fd, width, height)
     }
 
-    /// `/dev/video0`, the first capture device.
+    /// The first enumerated capture device that opens, in enumeration order.
     pub fn first(width: u32, height: u32) -> Result<Self, CameraError> {
-        Self::open("/dev/video0", width, height)
+        let mut last_err: Option<CameraError> = None;
+        for (path, _label, _is_default) in enumerate() {
+            match Self::open(&path, width, height) {
+                Ok(camera) => return Ok(camera),
+                Err(e) => last_err = Some(e),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| {
+            CameraError::Open(io::Error::new(
+                io::ErrorKind::NotFound,
+                "no V4L2 capture device found (scanned /dev/video0 to /dev/video31)",
+            ))
+        }))
     }
 
     /// Open the capture node at `path`, the id [`enumerate`] returned.
@@ -505,10 +581,10 @@ impl V4l2Camera {
         Self::open(path, width, height)
     }
 
-    fn prepare(fd: libc::c_int, width: u32, height: u32) -> Result<Self, CameraError> {
+    fn prepare(fd: OwnedFd, width: u32, height: u32) -> Result<Self, CameraError> {
         // Capability: the node must be able to capture and to stream.
         let mut cap: V4l2Capability = unsafe { std::mem::zeroed() };
-        ioctl(fd, VIDIOC_QUERYCAP, &mut cap).map_err(|source| CameraError::Ioctl {
+        ioctl(fd.as_raw_fd(), VIDIOC_QUERYCAP, &mut cap).map_err(|source| CameraError::Ioctl {
             what: "VIDIOC_QUERYCAP",
             source,
         })?;
@@ -531,7 +607,7 @@ impl V4l2Camera {
         // requested size.
         let mut chosen = None;
         for fourcc in PREFERRED_FORMATS {
-            let modes = enumerate_modes(fd, fourcc);
+            let modes = enumerate_modes(fd.as_raw_fd(), fourcc);
             let (want_w, want_h) = match choose_mode(&modes, width, height) {
                 Some(best) => (modes[best].width, modes[best].height),
                 None => (width, height),
@@ -548,10 +624,19 @@ impl V4l2Camera {
                 },
                 _tail: [0; 19],
             };
-            ioctl(fd, VIDIOC_S_FMT, &mut fmt).map_err(|source| CameraError::Ioctl {
-                what: "VIDIOC_S_FMT",
-                source,
-            })?;
+            // A format the driver does not offer (`EINVAL`/`ENOTSUP`) is a
+            // refusal of this candidate only: try the next preferred format
+            // instead of aborting the open. Other failures still abort.
+            match ioctl(fd.as_raw_fd(), VIDIOC_S_FMT, &mut fmt) {
+                Ok(()) => {}
+                Err(source) if format_is_unsupported(source.raw_os_error()) => continue,
+                Err(source) => {
+                    return Err(CameraError::Ioctl {
+                        what: "VIDIOC_S_FMT",
+                        source,
+                    });
+                }
+            }
             // The driver reports what it actually accepted; a substitution is
             // a refusal of the requested format.
             if fmt.pix.pixelformat == fourcc {
@@ -573,7 +658,15 @@ impl V4l2Camera {
             )));
         }
         let stride = if pix.bytesperline == 0 {
-            pix.width
+            match fallback_stride(pix.pixelformat, pix.width) {
+                Some(stride) => stride,
+                None => {
+                    return Err(CameraError::BadGeometry(format!(
+                        "packed row width overflows u32 for width {}",
+                        pix.width
+                    )));
+                }
+            }
         } else {
             pix.bytesperline
         };
@@ -586,7 +679,7 @@ impl V4l2Camera {
             capabilities: 0,
             reserved: [0; 4],
         };
-        ioctl(fd, VIDIOC_REQBUFS, &mut req).map_err(|source| CameraError::Ioctl {
+        ioctl(fd.as_raw_fd(), VIDIOC_REQBUFS, &mut req).map_err(|source| CameraError::Ioctl {
             what: "VIDIOC_REQBUFS",
             source,
         })?;
@@ -594,13 +687,17 @@ impl V4l2Camera {
             return Err(CameraError::BadGeometry("driver granted 0 buffers".into()));
         }
 
-        // Map each, then queue each.
-        let mut buffers = Vec::with_capacity(req.count as usize);
+        // Map each, then queue each. The guard unmaps whatever is already
+        // mapped on every early error below (QUERYBUF, zero length, mmap,
+        // QBUF), and is disarmed when the buffers move into the camera.
+        let mut guard = BufferGuard::new(req.count as usize);
         for index in 0..req.count {
             let mut buf = new_buffer(index);
-            ioctl(fd, VIDIOC_QUERYBUF, &mut buf).map_err(|source| CameraError::Ioctl {
-                what: "VIDIOC_QUERYBUF",
-                source,
+            ioctl(fd.as_raw_fd(), VIDIOC_QUERYBUF, &mut buf).map_err(|source| {
+                CameraError::Ioctl {
+                    what: "VIDIOC_QUERYBUF",
+                    source,
+                }
             })?;
             let length = buf.length as usize;
             if length == 0 {
@@ -615,29 +712,29 @@ impl V4l2Camera {
                     length,
                     libc::PROT_READ | libc::PROT_WRITE,
                     libc::MAP_SHARED,
-                    fd,
+                    fd.as_raw_fd(),
                     offset,
                 )
             };
             if ptr == libc::MAP_FAILED {
                 let e = io::Error::last_os_error();
-                unmap(&buffers);
                 return Err(CameraError::Ioctl {
                     what: "mmap",
                     source: e,
                 });
             }
-            buffers.push(Mapped { ptr, len: length });
+            guard.buffers.push(Mapped { ptr, len: length });
 
             let mut q = new_buffer(index);
-            if let Err(source) = ioctl(fd, VIDIOC_QBUF, &mut q) {
-                unmap(&buffers);
+            if let Err(source) = ioctl(fd.as_raw_fd(), VIDIOC_QBUF, &mut q) {
                 return Err(CameraError::Ioctl {
                     what: "VIDIOC_QBUF",
                     source,
                 });
             }
         }
+        let buffers = std::mem::take(&mut guard.buffers);
+        guard.armed = false;
 
         let mut cam = Self {
             fd,
@@ -648,6 +745,7 @@ impl V4l2Camera {
             buffers,
             open: true,
             streaming: false,
+            needs_requeue: false,
             last_seq: None,
         };
         cam.start_streaming()?;
@@ -659,9 +757,11 @@ impl V4l2Camera {
             return Ok(());
         }
         let mut ty = BUF_TYPE_VIDEO_CAPTURE as libc::c_int;
-        ioctl(self.fd, VIDIOC_STREAMON, &mut ty).map_err(|source| CameraError::Ioctl {
-            what: "VIDIOC_STREAMON",
-            source,
+        ioctl(self.fd.as_raw_fd(), VIDIOC_STREAMON, &mut ty).map_err(|source| {
+            CameraError::Ioctl {
+                what: "VIDIOC_STREAMON",
+                source,
+            }
         })?;
         self.streaming = true;
         Ok(())
@@ -670,8 +770,12 @@ impl V4l2Camera {
     fn stop_streaming(&mut self) {
         if self.streaming {
             let mut ty = BUF_TYPE_VIDEO_CAPTURE as libc::c_int;
-            let _ = ioctl(self.fd, VIDIOC_STREAMOFF, &mut ty);
+            if let Err(e) = ioctl(self.fd.as_raw_fd(), VIDIOC_STREAMOFF, &mut ty) {
+                tracing::warn!("camera_v4l: VIDIOC_STREAMOFF failed: {e}");
+            }
             self.streaming = false;
+            // STREAMOFF dequeues every buffer; re-enabling must re-queue them.
+            self.needs_requeue = true;
         }
     }
 
@@ -683,13 +787,14 @@ impl V4l2Camera {
 
     /// Turn one dequeued buffer into an I420 frame, or `None` if it is short.
     fn convert(&self, buf: &V4l2Buffer) -> Option<YuvFrame> {
-        let bytes = self.buffer_bytes(buf.index)?;
+        let all = self.buffer_bytes(buf.index)?;
+        let bytes = &all[..buffer_used_len(buf.bytesused, all.len())];
         match self.fourcc {
             PIX_FMT_YUV420 => planar_yuv420_to_i420(bytes, self.width, self.height, self.stride),
             PIX_FMT_NV12 => {
                 crate::camera::nv12_to_i420(bytes, self.width, self.height, self.stride)
             }
-            PIX_FMT_YUYV => packed_yuyv_to_i420(bytes, self.width, self.height),
+            PIX_FMT_YUYV => packed_yuyv_to_i420(bytes, self.width, self.height, self.stride),
             _ => None,
         }
     }
@@ -713,13 +818,16 @@ pub fn enumerate() -> Vec<(String, String, bool)> {
         let Ok(cpath) = std::ffi::CString::new(path.as_str()) else {
             continue;
         };
-        let fd = unsafe { libc::open(cpath.as_ptr(), libc::O_RDWR | libc::O_NONBLOCK) };
-        if fd < 0 {
+        let raw = unsafe { libc::open(cpath.as_ptr(), libc::O_RDWR | libc::O_NONBLOCK) };
+        if raw < 0 {
             continue;
         }
+        // SAFETY: fresh fd from the open above; this loop iteration is its
+        // only owner and it closes on drop at the explicit drop below.
+        let fd = unsafe { OwnedFd::from_raw_fd(raw) };
         let mut cap: V4l2Capability = unsafe { std::mem::zeroed() };
-        let queried = ioctl(fd, VIDIOC_QUERYCAP, &mut cap).is_ok();
-        unsafe { libc::close(fd) };
+        let queried = ioctl(fd.as_raw_fd(), VIDIOC_QUERYCAP, &mut cap).is_ok();
+        drop(fd);
         if !queried {
             continue;
         }
@@ -840,7 +948,7 @@ impl Capture for V4l2Camera {
         let mut buf = new_buffer(0);
         let mut retries = 0;
         loop {
-            match ioctl(self.fd, VIDIOC_DQBUF, &mut buf) {
+            match ioctl(self.fd.as_raw_fd(), VIDIOC_DQBUF, &mut buf) {
                 Ok(()) => break,
                 Err(e) => match classify_dequeue(e.raw_os_error().unwrap_or(0)) {
                     Dequeue::Empty => return None,
@@ -863,10 +971,12 @@ impl Capture for V4l2Camera {
                 },
             }
         }
-        if self.last_seq == Some(buf.sequence) {
+        if is_duplicate_sequence(self.last_seq, buf.sequence) {
             // Already handed out; still re-queue, but do not show it twice.
             let mut q = new_buffer(buf.index);
-            let _ = ioctl(self.fd, VIDIOC_QBUF, &mut q);
+            if let Err(e) = ioctl(self.fd.as_raw_fd(), VIDIOC_QBUF, &mut q) {
+                tracing::warn!("camera_v4l: VIDIOC_QBUF (duplicate frame) failed: {e}");
+            }
             return None;
         }
         self.last_seq = Some(buf.sequence);
@@ -875,7 +985,9 @@ impl Capture for V4l2Camera {
 
         // Re-queue whatever happened: the driver owns the buffer again.
         let mut q = new_buffer(buf.index);
-        let _ = ioctl(self.fd, VIDIOC_QBUF, &mut q);
+        if let Err(e) = ioctl(self.fd.as_raw_fd(), VIDIOC_QBUF, &mut q) {
+            tracing::warn!("camera_v4l: VIDIOC_QBUF failed: {e}");
+        }
         frame
     }
 
@@ -896,7 +1008,24 @@ impl Switchable for V4l2Camera {
             return;
         }
         if enabled {
-            let _ = self.start_streaming();
+            if !self.streaming {
+                // STREAMOFF dequeued every buffer: re-queue all of them
+                // before STREAMON, or the driver has nothing to fill.
+                if self.needs_requeue {
+                    for index in 0..self.buffers.len() {
+                        let mut q = new_buffer(index as u32);
+                        if let Err(e) = ioctl(self.fd.as_raw_fd(), VIDIOC_QBUF, &mut q) {
+                            tracing::warn!(
+                                "camera_v4l: VIDIOC_QBUF (re-enable buffer {index}) failed: {e}"
+                            );
+                        }
+                    }
+                    self.needs_requeue = false;
+                }
+                if let Err(e) = self.start_streaming() {
+                    tracing::warn!("camera_v4l: VIDIOC_STREAMON (re-enable) failed: {e}");
+                }
+            }
         } else {
             self.stop_streaming();
             self.last_seq = None;
@@ -909,10 +1038,8 @@ impl Drop for V4l2Camera {
         self.stop_streaming();
         unmap(&self.buffers);
         self.buffers.clear();
-        if self.fd >= 0 {
-            unsafe { libc::close(self.fd) };
-            self.fd = -1;
-        }
+        // The OwnedFd field closes the device exactly once as this struct's
+        // fields drop after this body; no manual close here.
         self.open = false;
     }
 }
@@ -1039,6 +1166,47 @@ mod tests {
             },
         ];
         assert_eq!(choose_mode(&modes, 640, 360), Some(1));
+    }
+
+    #[test]
+    fn a_zero_sequence_is_never_a_duplicate() {
+        // Drivers that always report sequence 0 must not drop every frame
+        // after the first; a genuine repeat of a nonzero sequence is skipped.
+        assert!(!is_duplicate_sequence(Some(0), 0));
+        assert!(!is_duplicate_sequence(None, 0));
+        assert!(!is_duplicate_sequence(Some(7), 0));
+        assert!(is_duplicate_sequence(Some(7), 7));
+        assert!(!is_duplicate_sequence(Some(7), 8));
+        assert!(!is_duplicate_sequence(None, 7));
+    }
+
+    #[test]
+    fn einval_and_enotsup_mean_the_format_is_not_offered() {
+        assert!(format_is_unsupported(Some(libc::EINVAL)));
+        assert!(format_is_unsupported(Some(libc::ENOTSUP)));
+        assert!(!format_is_unsupported(Some(libc::EBUSY)));
+        assert!(!format_is_unsupported(Some(libc::EIO)));
+        assert!(!format_is_unsupported(None));
+    }
+
+    #[test]
+    fn the_used_length_is_clamped_to_the_mapping() {
+        assert_eq!(buffer_used_len(4, 16), 4);
+        assert_eq!(buffer_used_len(16, 16), 16);
+        assert_eq!(buffer_used_len(64, 16), 16);
+        assert_eq!(buffer_used_len(0, 16), 0);
+    }
+
+    #[test]
+    fn the_zero_bytesperline_fallback_is_packed_width_for_yuyv() {
+        // Planar/semi-planar rows pack at width; packed YUYV at width*2,
+        // and its converter refuses any smaller stride outright.
+        assert_eq!(fallback_stride(PIX_FMT_YUYV, 640), Some(1280));
+        assert_eq!(fallback_stride(PIX_FMT_YUV420, 640), Some(640));
+        assert_eq!(fallback_stride(PIX_FMT_NV12, 640), Some(640));
+        // A width whose packed row would overflow is refused, not wrapped.
+        assert_eq!(fallback_stride(PIX_FMT_YUYV, u32::MAX), None);
+        assert_eq!(fallback_stride(PIX_FMT_YUYV, u32::MAX / 2 + 1), None);
     }
 
     #[test]
