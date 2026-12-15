@@ -4059,7 +4059,7 @@ fn run_inner(
             }
             Ok(Command::SetScreen { on, target }) => {
                 if on {
-                    last_share_target = target;
+                    last_share_target = target.clone();
                 }
                 if let Some(p) = &publisher {
                     p.set_screen(on, target);
@@ -5221,7 +5221,7 @@ fn run_inner(
                     && screen_offer_retained.is_some()
                     && let Some(p) = &publisher
                 {
-                    p.set_screen(true, last_share_target);
+                    p.set_screen(true, last_share_target.clone());
                 }
                 match tier2_error {
                     None => {

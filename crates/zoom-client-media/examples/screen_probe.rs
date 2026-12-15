@@ -64,7 +64,16 @@ mod real {
                 }
             };
             match parse_handle(&raw) {
-                Some(handle) => target = CaptureTarget::Window(handle),
+                Some(handle) => {
+                    target = CaptureTarget::Window {
+                        hwnd: handle,
+                        process_name: String::new(),
+                        class_name: String::new(),
+                        minimized: false,
+                        width: 0,
+                        height: 0,
+                    }
+                }
                 None => {
                     eprintln!(
                         "screen_probe: --window needs an HWND (decimal or 0x-prefixed), got {raw:?}"

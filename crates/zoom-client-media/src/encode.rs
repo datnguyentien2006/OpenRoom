@@ -86,8 +86,13 @@ pub trait VideoEncoder {
     /// frame-skip, which it uses to hold a bitrate target under heavy motion.
     /// That is not a failure: the layer simply sends nothing this frame, and the
     /// receiver's reference chain is unaffected because no delta was produced.
-    /// Both profiles rely on it (see [`OpenH264Encoder::new`]): in
+    /// The camera profile relies on it (see [`OpenH264Encoder::new`]): in
     /// `RC_BITRATE_MODE` it is the only lever that holds a bitrate target.
+    /// The screen profile relies on it too (see
+    /// [`OpenH264Encoder::screen_encoder`]): both profiles hold their
+    /// bitrate tiers by dropping pictures under load, with the desktop
+    /// governor's pacing as an additional, smoother bound on the screen
+    /// path.
     fn encode(
         &mut self,
         frame: &YuvFrame,
@@ -130,6 +135,18 @@ pub const SCREEN_1080P_BPS: u32 = 3_000_000;
 pub const SCREEN_1080P_CAP_BPS: u32 = 4_000_000;
 /// Target bitrate for the 720p screen tier, in bits per second.
 pub const SCREEN_720P_BPS: u32 = 1_750_000;
+/// Target bitrate for the 720p screen tier when the **software** (OpenH264)
+/// encoder encodes it, in bits per second.
+///
+/// The software tier is higher than the hardware tier ([`SCREEN_720P_BPS`,
+/// 1.75 Mbps, which the MF hardware path stays on): at 1.75 Mbps the
+/// software profile's rate-control frame skipping visibly stutters on
+/// motion (the W2-FnF-7c operator logs), so the software tier buys
+/// headroom — 2.5 Mbps is the tier the caller's software/hardware switch
+/// selects. (Skipping-off was trialled for this in FnF-7c and reverted:
+/// see `screen_encoder`.) The desktop's tier switch is what picks between
+/// the two; this constant only names the software number.
+pub const SCREEN_720P_SW_BPS: u32 = 2_500_000;
 
 /// The software H.264 encoder: Cisco's OpenH264, the same library the decoder
 /// uses, so a loopback encodes and decodes with one implementation.
@@ -225,20 +242,22 @@ impl OpenH264Encoder {
     /// - `num_threads` is the machine's parallelism (2..=4): a 1080p screen
     ///   frame is worth splitting, but a share should not take the whole machine
     ///   from the call it is in.
-    /// - frame skipping is **on** (`.skip_frames(true)`), a measured decision
-    ///   inherited from the camera profile (see [`OpenH264Encoder::new`]): in
-    ///   `RC_BITRATE_MODE` with the skip off OpenH264 ignores the target bitrate
-    ///   entirely — the camera measurement in this file runs a full-motion
-    ///   source at 3990 kbps against a 180 kbps target. A dropped picture is a
-    ///   brief stall, but an unbounded stream stalls everyone: it congests the
-    ///   shared socket and the SFU, and the resulting loss costs far more
-    ///   pictures than the skip ever drops. Bounded bitrate wins, for screen
-    ///   motion content exactly as for a camera: the budget is spent on
-    ///   pictures the encoder can afford, and the rest are skipped.
+    /// - frame skipping is **on** (`.skip_frames(true)`), as on the camera
+    ///   profile. W2-FnF-7c trialled the opposite on operator direction:
+    ///   worst-case block motion then dropped nothing but spent ~6.2 Mbps
+    ///   on synthetic content, and the KPI gate's noise content spent
+    ///   63.6x the tier (111365 kbps against 1750) — with the skip off,
+    ///   `RC_BITRATE_MODE` does not bound spend at all, so the standing
+    ///   `screen_720p_bitrate_cap_ratio` KPI (<= 3x tier) forbids it. The
+    ///   skip stays on; smoothness comes from the higher software tier
+    ///   ([`SCREEN_720P_SW_BPS`]) and the desktop governor's pacing,
+    ///   which bounds the *rate* at which pictures are submitted rather
+    ///   than letting rate control drop them silently.
     ///
     /// `fps` and `bitrate_bps` are the tier's: pass [`SCREEN_FPS_DEFAULT`] (or a
     /// rate in [`SCREEN_FPS_MIN`]..=[`SCREEN_FPS_MAX`]) and one of
-    /// [`SCREEN_1080P_BPS`] / [`SCREEN_720P_BPS`]. The picture must already be
+    /// [`SCREEN_1080P_BPS`] / [`SCREEN_720P_BPS`] (hardware tier) or
+    /// [`SCREEN_720P_SW_BPS`] (software 720p tier). The picture must already be
     /// the tier size — this encoder never downscales, and an odd or empty size
     /// is refused with [`EncodeError::Shape`].
     pub fn screen_encoder(
@@ -328,14 +347,15 @@ fn config(content: Content, width: u32, height: u32, fps: u32, bitrate_bps: u32)
             // silencing specific to `ScreenContentRealTime`, and under
             // `CameraVideoRealTime` OpenH264's defaults apply as they do for
             // the camera.
-            // Frame skipping is on, as on the camera arm above. In
-            // `RC_BITRATE_MODE` with the skip off OpenH264 ignores the target
-            // bitrate entirely (the camera measurement in
-            // `OpenH264Encoder::new`: 3990 kbps against a 180 kbps target), so
-            // a full-motion screen — a video window, a scrolling page — would
-            // stream at many multiples of its tier on the shared socket. A
-            // skipped picture is a brief stall; an unbounded stream stalls
-            // everyone downstream of it. The bounded bitrate wins.
+            // Frame skipping is ON, as on the camera arm. W2-FnF-7c
+            // measured the opposite choice first: with the skip off a
+            // worst-case block-motion probe drops nothing but spends
+            // ~6.2 Mbps content-driven, and the KPI gate's noise content
+            // spent 63.6x the tier (111365 kbps vs 1750) — skip-off
+            // `RC_BITRATE_MODE` does not bound spend at all, which the
+            // standing `screen_720p_bitrate_cap_ratio` KPI (<=3x) forbids.
+            // Smoothness instead comes from the higher SW tier
+            // (`SCREEN_720P_SW_BPS`) plus the desktop pacing governor.
             .skip_frames(true)
             .num_threads(screen_threads()),
     }
@@ -611,6 +631,10 @@ mod tests {
     /// aggregate bytes stay bounded — flipping the skip back off fails it by
     /// an order of magnitude, which is the point: it has to be a decision,
     /// not a default that drifts.
+    ///
+    /// W2-FnF-7c note: trialling skip-off for this arm was measured and
+    /// reverted — the KPI gate's noise content spent 63.6x tier with the
+    /// skip off (see `screen_encoder`), so this bound stands as shipped.
     #[test]
     fn the_screen_profile_bounds_its_bitrate_on_full_motion() {
         // A field that changes everywhere every frame: the worst case for a

@@ -22,8 +22,10 @@ pub const TITLE_MAX: usize = 90;
 pub struct WindowFacts {
     /// `IsWindowVisible`: the window and its ancestors are shown.
     pub visible: bool,
-    /// `IsIconic`: the window is minimized.
-    pub iconic: bool,
+    /// `IsIconic`: the window is minimized. A minimized window is still
+    /// shareable (the picker tags it Minimized), so this is metadata for
+    /// the picker, not a rejection.
+    pub is_minimized: bool,
     /// The window's width in pixels (its extended frame bounds when DWM knows
     /// them, otherwise `GetWindowRect`).
     pub width: i32,
@@ -47,6 +49,35 @@ pub struct WindowFacts {
     /// This client's own process id, so the picker cannot offer the client's own
     /// window and let it capture itself.
     pub own_process_id: u32,
+    /// The owning process's executable file name, lowercased (`chrome.exe`),
+    /// or `""` when the backend could not learn it. Metadata for the picker
+    /// (a browser badge looks this up), never a rejection rule.
+    pub process_name: String,
+    /// The window's Win32 class name (`Chrome_WidgetWin_1`), or `""` when
+    /// unreadable. Metadata for the picker, never a rejection rule.
+    pub class_name: String,
+}
+
+/// The first rule that keeps a window out of the picker, named so an
+/// enumeration can count rejections by rule instead of only knowing the
+/// kept total. [`is_shareable_window`] is exactly `rejection_rule(..).is_none()`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RejectionRule {
+    /// Hidden (`!visible`).
+    Hidden,
+    /// A zero-area or one-pixel helper on a window that is not minimized
+    /// (`!is_minimized && (width <= 1 || height <= 1)`).
+    ZeroArea,
+    /// A DWM-cloaked UWP or shell window (`cloaked`).
+    Cloaked,
+    /// A tool/overlay window (`tool_window` without `app_window`).
+    ToolWindow,
+    /// An owned popup or dialog (`owned`).
+    Owned,
+    /// An empty or whitespace-only title.
+    EmptyTitle,
+    /// This client's own window (`process_id == own_process_id`).
+    OwnProcess,
 }
 
 /// Whether a share picker may offer this window.
@@ -55,43 +86,56 @@ pub struct WindowFacts {
 /// hidden surface, or the sharing client's own window:
 ///
 /// - hidden (`!visible`),
-/// - minimized (`iconic`),
-/// - a zero-area or one-pixel helper (`width <= 1 || height <= 1`),
+/// - a zero-area or one-pixel helper (`width <= 1 || height <= 1`) — but
+///   only when the window is not minimized: a minimized window's rect is
+///   typically zero-area or offscreen, and it is kept (tagged Minimized by
+///   the picker) because WGC captures it again once restored,
 /// - a DWM-cloaked UWP or shell window (`cloaked`),
 /// - a tool/overlay window (`tool_window` without `app_window`),
 /// - an owned popup or dialog (`owned`),
 /// - an empty or whitespace-only title,
 /// - this client's own window (`process_id == own_process_id`).
+///
+/// Minimized (`is_minimized`) is deliberately not a rejection: the old
+/// iconic exclusion hid every minimized app from the picker even though
+/// restoring it resumes frames (the WGC leaf already skips zero-size frames
+/// while keeping the share open).
 pub fn is_shareable_window(facts: &WindowFacts) -> bool {
+    rejection_rule(facts).is_none()
+}
+
+/// The first rule in [`is_shareable_window`]'s order that `facts` trips, or
+/// `None` when the window may be offered. The order is the doc order above,
+/// so a counter over this names the primary reason a window was kept out.
+pub fn rejection_rule(facts: &WindowFacts) -> Option<RejectionRule> {
     if !facts.visible {
-        return false;
+        return Some(RejectionRule::Hidden);
     }
-    if facts.iconic {
-        return false;
-    }
-    if facts.width <= 1 || facts.height <= 1 {
-        return false;
+    // Zero-area excludes only a window that is not minimized: a minimized
+    // window is kept with its (possibly 0/offscreen) rect, tagged Minimized.
+    if !facts.is_minimized && (facts.width <= 1 || facts.height <= 1) {
+        return Some(RejectionRule::ZeroArea);
     }
     if facts.cloaked {
-        return false;
+        return Some(RejectionRule::Cloaked);
     }
     // A tool window is offered only when it also claims a taskbar button: an
     // `APPWINDOW` tool window is one the user treats as a real window.
     if facts.tool_window && !facts.app_window {
-        return false;
+        return Some(RejectionRule::ToolWindow);
     }
     // An owned window is a popup or a dialog riding on another window, not a
     // top-level application window the taskbar shows.
     if facts.owned {
-        return false;
+        return Some(RejectionRule::Owned);
     }
     if facts.title.trim().is_empty() {
-        return false;
+        return Some(RejectionRule::EmptyTitle);
     }
     if facts.process_id == facts.own_process_id {
-        return false;
+        return Some(RejectionRule::OwnProcess);
     }
-    true
+    None
 }
 
 /// A window title cut to one line of at most `max` characters, or `None` when
@@ -123,7 +167,7 @@ mod tests {
     fn shareable() -> WindowFacts {
         WindowFacts {
             visible: true,
-            iconic: false,
+            is_minimized: false,
             width: 1280,
             height: 720,
             cloaked: false,
@@ -133,6 +177,8 @@ mod tests {
             title: "ZoomShareTarget".to_string(),
             process_id: 4242,
             own_process_id: 1000,
+            process_name: "chrome.exe".to_string(),
+            class_name: "Chrome_WidgetWin_1".to_string(),
         }
     }
 
@@ -148,15 +194,63 @@ mod tests {
         assert!(!is_shareable_window(&facts));
     }
 
+    // Intentional spec change (W2-FnF-7c): minimized windows are offered
+    // (tagged Minimized by the picker) instead of excluded — WGC resumes
+    // frames on restore, and the leaf already skips zero-size frames while
+    // the share stays open.
     #[test]
-    fn a_minimized_window_is_rejected() {
+    fn a_minimized_window_is_now_shareable() {
         let mut facts = shareable();
-        facts.iconic = true;
-        assert!(!is_shareable_window(&facts));
+        facts.is_minimized = true;
+        assert!(is_shareable_window(&facts));
+        assert_eq!(rejection_rule(&facts), None);
     }
 
     #[test]
-    fn a_zero_or_one_pixel_window_is_rejected() {
+    fn a_zero_area_minimized_window_is_kept_with_its_rect() {
+        // A minimized window's rect is typically 0x0/offscreen: kept as-is.
+        for (w, h) in [(0, 0), (1, 1), (0, 720), (1280, 0), (-32000, 0)] {
+            let mut facts = shareable();
+            facts.is_minimized = true;
+            facts.width = w;
+            facts.height = h;
+            assert!(
+                is_shareable_window(&facts),
+                "minimized {w}x{h} was rejected on size"
+            );
+        }
+    }
+
+    #[test]
+    fn metadata_defaults_are_empty_and_not_minimized() {
+        let facts = WindowFacts::default();
+        assert_eq!(facts.process_name, "");
+        assert_eq!(facts.class_name, "");
+        assert!(!facts.is_minimized);
+        assert_eq!((facts.width, facts.height), (0, 0));
+    }
+
+    #[test]
+    fn rejection_rule_names_the_first_failed_guard() {
+        let mut facts = shareable();
+        facts.visible = false;
+        assert_eq!(rejection_rule(&facts), Some(RejectionRule::Hidden));
+        let mut facts = shareable();
+        facts.width = 0;
+        assert_eq!(rejection_rule(&facts), Some(RejectionRule::ZeroArea));
+        // Minimized skips the zero-area guard entirely.
+        facts.is_minimized = true;
+        assert_eq!(rejection_rule(&facts), None);
+        let mut facts = shareable();
+        facts.cloaked = true;
+        assert_eq!(rejection_rule(&facts), Some(RejectionRule::Cloaked));
+        let mut facts = shareable();
+        facts.process_id = facts.own_process_id;
+        assert_eq!(rejection_rule(&facts), Some(RejectionRule::OwnProcess));
+    }
+
+    #[test]
+    fn a_zero_or_one_pixel_visible_window_is_rejected() {
         for (w, h) in [(0, 720), (1280, 0), (1, 720), (1280, 1)] {
             let mut facts = shareable();
             facts.width = w;
