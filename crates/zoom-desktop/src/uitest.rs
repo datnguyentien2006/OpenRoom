@@ -1219,6 +1219,8 @@ fn the_share_control_starts_a_share_and_the_running_share_offers_to_stop() {
         control: true,
         error: None,
         target_closed: false,
+        tab_paused: false,
+        tab_closed: false,
     });
     {
         let mut ui = simulator(app::view(&app));
@@ -1244,6 +1246,8 @@ fn the_share_control_starts_a_share_and_the_running_share_offers_to_stop() {
         control: true,
         error: None,
         target_closed: false,
+        tab_paused: false,
+        tab_closed: false,
     });
     let mut ui = simulator(app::view(&app));
     assert!(
@@ -1275,6 +1279,8 @@ fn a_claim_in_flight_disables_the_share_control_and_refuses_a_second_press() {
         control: true,
         error: None,
         target_closed: false,
+        tab_paused: false,
+        tab_closed: false,
     });
     let mut ui = simulator(app::view(&app));
     assert!(
@@ -1308,6 +1314,8 @@ fn a_publishing_meeting_with_no_screen_source_draws_a_disabled_control_that_says
         control: false,
         error: None,
         target_closed: false,
+        tab_paused: false,
+        tab_closed: false,
     });
     let mut ui = simulator(app::view(&app));
     assert!(
@@ -1344,6 +1352,8 @@ fn a_share_failure_shows_one_dismissible_line_and_clears() {
         control: true,
         error: Some(REASON.to_string()),
         target_closed: false,
+        tab_paused: false,
+        tab_closed: false,
     });
     {
         let mut ui = simulator(app::view(&app));
@@ -1392,6 +1402,8 @@ fn a_multi_line_share_reason_is_folded_to_one_line() {
         control: true,
         error: Some("first line\nsecond line".to_string()),
         target_closed: false,
+        tab_paused: false,
+        tab_closed: false,
     });
     let mut ui = simulator(app::view(&app));
     let folded = i18n::fill(
@@ -1434,6 +1446,8 @@ fn a_remote_presenter_this_client_cannot_see_is_named_on_the_dock() {
         control: true,
         error: None,
         target_closed: false,
+        tab_paused: false,
+        tab_closed: false,
     });
     {
         let mut ui = simulator(app::view(&app));
@@ -1560,6 +1574,8 @@ fn the_dock_stays_in_bounds_with_no_overlapping_controls_at_the_shipped_window_s
         control: true,
         error: Some("the display is busy".to_string()),
         target_closed: false,
+        tab_paused: false,
+        tab_closed: false,
     });
     // The picker is no longer part of the dock (it is an overlay), so the dock's
     // own width is what this measures: a name, a share failure line, the echo
@@ -1624,6 +1640,8 @@ fn the_share_button_always_opens_the_picker() {
         control: true,
         error: None,
         target_closed: false,
+        tab_paused: false,
+        tab_closed: false,
     });
     app.share_targets = vec![(
         CaptureTarget::Primary,
@@ -1715,6 +1733,8 @@ fn the_picker_lists_screens_and_windows_and_starts_the_chosen_window() {
         control: true,
         error: None,
         target_closed: false,
+        tab_paused: false,
+        tab_closed: false,
     });
     app.share_targets = vec![
         (
@@ -2015,6 +2035,8 @@ fn a_closed_window_share_returns_to_the_gallery_with_one_notice() {
         control: true,
         error: None,
         target_closed: false,
+        tab_paused: false,
+        tab_closed: false,
     });
     assert!(
         app.meeting
@@ -2041,6 +2063,8 @@ fn a_closed_window_share_returns_to_the_gallery_with_one_notice() {
         control: true,
         error: None,
         target_closed: true,
+        tab_paused: false,
+        tab_closed: false,
     });
 
     let mut ui = simulator(app::view(&app));
@@ -2087,6 +2111,8 @@ fn a_local_share_is_drawn_only_when_the_window_is_excluded() {
         control: true,
         error: None,
         target_closed: false,
+        tab_paused: false,
+        tab_closed: false,
     });
 
     // Not excluded: the preview is withheld, and the Stage says why.
@@ -2568,6 +2594,8 @@ fn the_picker_offers_a_system_audio_checkbox_that_sets_the_preference() {
         control: true,
         error: None,
         target_closed: false,
+        tab_paused: false,
+        tab_closed: false,
     });
     app.share_targets = vec![(
         CaptureTarget::Primary,
@@ -2675,6 +2703,8 @@ fn a_live_share_draws_a_system_audio_cue_that_toggles_the_preference() {
         control: true,
         error: None,
         target_closed: false,
+        tab_paused: false,
+        tab_closed: false,
     });
     app.share_audio = Some(ShareAudioReply {
         available: true,
@@ -2756,6 +2786,8 @@ fn starting_a_share_tells_the_thread_the_system_audio_preference_first() {
         control: true,
         error: None,
         target_closed: false,
+        tab_paused: false,
+        tab_closed: false,
     });
     app.share_picker_open = true;
 

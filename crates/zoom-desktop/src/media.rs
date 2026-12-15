@@ -680,6 +680,15 @@ pub struct ScreenReply {
     /// the send thread reports it so the dock can name the cause without
     /// painting a failure. Mutually exclusive with `error`.
     pub target_closed: bool,
+    /// True while a browser-tab share is paused because another tab is
+    /// showing: the share is still up (sharing stays true), but no live
+    /// frames go out. Mutually exclusive with tab_closed and with
+    /// target_closed.
+    pub tab_paused: bool,
+    /// True exactly when a live browser-tab share ended because its tab was
+    /// closed. Like target_closed it is neither the user's stop nor an
+    /// error. Mutually exclusive with tab_paused and with target_closed.
+    pub tab_closed: bool,
 }
 
 /// This client's own system-audio share, as the send thread last reported it.
@@ -1973,6 +1982,8 @@ fn report_screen(notice: &ShareNotice, events: &UnboundedSender<Event>) {
             control: true,
             error: None,
             target_closed: false,
+            tab_paused: false,
+            tab_closed: false,
         },
         ShareNotice::Stopped => ScreenReply {
             sharing: false,
@@ -1980,6 +1991,8 @@ fn report_screen(notice: &ShareNotice, events: &UnboundedSender<Event>) {
             control: true,
             error: None,
             target_closed: false,
+            tab_paused: false,
+            tab_closed: false,
         },
         // A live window share whose window closed: not the user's stop and not
         // an error, so it is reported as its own end and the dock names it.
@@ -1989,6 +2002,37 @@ fn report_screen(notice: &ShareNotice, events: &UnboundedSender<Event>) {
             control: true,
             error: None,
             target_closed: true,
+            tab_paused: false,
+            tab_closed: false,
+        },
+        // A tab share switched away from its tab: still sharing, but paused,
+        // so the dock offers Return to shared tab instead of live frames.
+        ShareNotice::TabPaused => ScreenReply {
+            sharing: true,
+            claiming: false,
+            control: true,
+            error: None,
+            target_closed: false,
+            tab_paused: true,
+            tab_closed: false,
+        },
+        ShareNotice::TabResumed => ScreenReply {
+            sharing: true,
+            claiming: false,
+            control: true,
+            error: None,
+            target_closed: false,
+            tab_paused: false,
+            tab_closed: false,
+        },
+        ShareNotice::TabClosed => ScreenReply {
+            sharing: false,
+            claiming: false,
+            control: true,
+            error: None,
+            target_closed: false,
+            tab_paused: false,
+            tab_closed: true,
         },
         ShareNotice::Failed(reason) => ScreenReply {
             sharing: false,
@@ -1996,6 +2040,8 @@ fn report_screen(notice: &ShareNotice, events: &UnboundedSender<Event>) {
             control: true,
             error: Some(reason.clone()),
             target_closed: false,
+            tab_paused: false,
+            tab_closed: false,
         },
     };
     let _ = events.unbounded_send(Event::Screen(reply));
@@ -2128,6 +2174,8 @@ fn share_claiming() -> ScreenReply {
         control: true,
         error: None,
         target_closed: false,
+        tab_paused: false,
+        tab_closed: false,
     }
 }
 
@@ -2144,6 +2192,8 @@ pub(crate) fn initial_screen_reply(has_screen_offer: bool) -> ScreenReply {
         control: has_screen_offer,
         error: None,
         target_closed: false,
+        tab_paused: false,
+        tab_closed: false,
     }
 }
 
@@ -2213,6 +2263,8 @@ fn apply_share<F: Floor + Send + Sync + 'static>(
                 control: false,
                 error: Some("this meeting has no screen share to start".to_string()),
                 target_closed: false,
+                tab_paused: false,
+                tab_closed: false,
             }));
         }
     }
@@ -6307,6 +6359,8 @@ mod tests {
                 control: true,
                 error: None,
                 target_closed: false,
+                tab_paused: false,
+                tab_closed: false,
             }
         );
         // No screen source (a build that cannot capture, or no publisher):
@@ -6320,6 +6374,8 @@ mod tests {
                 control: false,
                 error: None,
                 target_closed: false,
+                tab_paused: false,
+                tab_closed: false,
             }
         );
     }
@@ -6646,13 +6702,16 @@ mod tests {
         report_screen(&ShareNotice::Stopped, &tx);
         report_screen(&ShareNotice::Failed("the floor refused".to_string()), &tx);
         report_screen(&ShareNotice::TargetClosed, &tx);
+        report_screen(&ShareNotice::TabPaused, &tx);
+        report_screen(&ShareNotice::TabResumed, &tx);
+        report_screen(&ShareNotice::TabClosed, &tx);
         let mut states = Vec::new();
         while let Ok(event) = rx.try_recv() {
             if let Event::Screen(reply) = event {
                 states.push(reply);
             }
         }
-        assert_eq!(states.len(), 4, "one reply per notice");
+        assert_eq!(states.len(), 7, "one reply per notice");
         assert!(
             states[0].sharing && !states[0].claiming && states[0].error.is_none(),
             "Started is sharing, not claiming, with no error"
@@ -6673,8 +6732,40 @@ mod tests {
             !states[3].sharing
                 && !states[3].claiming
                 && states[3].error.is_none()
-                && states[3].target_closed,
+                && states[3].target_closed
+                && !states[3].tab_paused
+                && !states[3].tab_closed,
             "TargetClosed must say so without an error"
+        );
+        // A paused tab is still a live share, paused and offering its tab back.
+        assert!(
+            states[4].sharing
+                && !states[4].claiming
+                && states[4].control
+                && states[4].error.is_none()
+                && !states[4].target_closed
+                && states[4].tab_paused
+                && !states[4].tab_closed,
+            "TabPaused must stay sharing with tab_paused set: {:?}",
+            states[4]
+        );
+        assert!(
+            states[5].sharing
+                && !states[5].tab_paused
+                && !states[5].tab_closed
+                && states[5].error.is_none(),
+            "TabResumed must resume the live share: {:?}",
+            states[5]
+        );
+        assert!(
+            !states[6].sharing
+                && !states[6].claiming
+                && states[6].error.is_none()
+                && !states[6].target_closed
+                && !states[6].tab_paused
+                && states[6].tab_closed,
+            "TabClosed must say so without an error: {:?}",
+            states[6]
         );
     }
 

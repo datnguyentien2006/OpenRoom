@@ -184,6 +184,222 @@ pub fn activate_browser_tab(
     }
 }
 
+/// How a locked tab is recognised again after it stops being the active one.
+///
+/// A runtime id is the strong identity (it names one tab element, not a
+/// title two tabs can share); a normalized title is the fallback for when
+/// enumeration could not read one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TabLockMode {
+    /// Match by the tab element's UIA runtime id.
+    RuntimeId,
+    /// Match by normalized tab title ([`normalize_tab_name`]).
+    TitleFallback,
+}
+
+/// The identity a tab lock guards: one tab of one browser window.
+///
+/// Built once from the enumeration row ([`BrowserTabInfo`]) plus the
+/// window's pid, then handed to the lock ([`crate::tab_lock`]) and to
+/// [`reactivate_locked_tab`]. `runtime_id` is `Some` exactly in
+/// [`TabLockMode::RuntimeId`] mode; `normalized_tab_name` is the title
+/// fallback's comparison form, computed once here so a re-walk compares
+/// like with like.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TabLockIdentity {
+    pub hwnd: u64,
+    pub pid: u32,
+    pub browser_name: String,
+    pub runtime_id: Option<Vec<i32>>,
+    pub lock_mode: TabLockMode,
+    pub initial_tab_name: String,
+    pub normalized_tab_name: String,
+}
+
+impl TabLockIdentity {
+    /// Build an identity from an enumeration row. A non-empty
+    /// `runtime_id` selects [`TabLockMode::RuntimeId`] (stored as
+    /// `Some`); an empty one selects [`TabLockMode::TitleFallback`].
+    pub fn new(
+        hwnd: u64,
+        pid: u32,
+        browser_name: &str,
+        tab_title: &str,
+        runtime_id: Vec<i32>,
+    ) -> Self {
+        let (runtime_id, lock_mode) = if runtime_id.is_empty() {
+            (None, TabLockMode::TitleFallback)
+        } else {
+            (Some(runtime_id), TabLockMode::RuntimeId)
+        };
+        Self {
+            hwnd,
+            pid,
+            browser_name: browser_name.to_string(),
+            runtime_id,
+            lock_mode,
+            initial_tab_name: tab_title.to_string(),
+            normalized_tab_name: normalize_tab_name(tab_title),
+        }
+    }
+}
+
+/// A tab title with Chromium's trailing dynamic annotations stripped.
+///
+/// Browsers append state to the tab title — " - Audio playing", " - Audio
+/// muted", Vietnamese " - Phát âm thanh" / " - Đã tắt tiếng", and memory
+/// reports like " - Memory usage - 123 MB" / " - High memory usage - 2048
+/// MB". A lock comparing titles across time must not see those as a
+/// different tab, so this repeatedly strips a trailing annotation
+/// (case-insensitively) until none remains, then trims whitespace and any
+/// dangling " -" remnant. A title that merely contains "Memory" mid-string
+/// is untouched: the memory form only strips when the string ends with
+/// "… - NNN MB" after the memory phrase.
+pub fn normalize_tab_name(name: &str) -> String {
+    let mut result = name.trim().to_string();
+    loop {
+        // Lowercase with a per-char offset map: lowercasing can
+        // change byte lengths (U+212A KELVIN SIGN -> 'k', 3 -> 1
+        // byte), so cuts found in the lowercase copy must be
+        // translated back to `result` offsets — applying them
+        // directly would eat real characters.
+        let mut lower = String::with_capacity(result.len());
+        let mut lower_starts: Vec<usize> = Vec::new();
+        let mut orig_starts: Vec<usize> = Vec::new();
+        for (orig_pos, ch) in result.char_indices() {
+            lower_starts.push(lower.len());
+            orig_starts.push(orig_pos);
+            lower.extend(ch.to_lowercase());
+        }
+        let result_len = result.len();
+        let orig_at = |lower_pos: usize| -> usize {
+            match lower_starts.binary_search(&lower_pos) {
+                Ok(i) => orig_starts[i],
+                // End of string, or inside one char's lowercase
+                // expansion: the containing char's original offset
+                // (end when past the last char).
+                Err(i) if i >= orig_starts.len() => result_len,
+                Err(i) => orig_starts[i],
+            }
+        };
+        let mut stripped = false;
+        for phrase in [" - memory usage - ", " - high memory usage - "] {
+            if let Some(pos) = lower.rfind(phrase) {
+                let tail = lower[pos + phrase.len()..].trim_end();
+                if tail.ends_with("mb") {
+                    result.truncate(orig_at(pos));
+                    stripped = true;
+                    break;
+                }
+            }
+        }
+        if stripped {
+            result = result.trim_end().to_string();
+            continue;
+        }
+        for suffix in [
+            " - audio playing",
+            " - audio muted",
+            " - phát âm thanh",
+            " - đã tắt tiếng",
+        ] {
+            if lower.ends_with(suffix) {
+                result.truncate(orig_at(lower.len() - suffix.len()));
+                stripped = true;
+                break;
+            }
+        }
+        if stripped {
+            result = result.trim_end().to_string();
+            continue;
+        }
+        break;
+    }
+    loop {
+        let trimmed = result.trim_end();
+        match trimmed.strip_suffix('-') {
+            Some(without_dash) => result = without_dash.trim_end().to_string(),
+            None => {
+                result = trimmed.to_string();
+                break;
+            }
+        }
+    }
+    result.trim().to_string()
+}
+
+/// Parse a `ZR_TAB_LOCK` value: whether the tab lock is on. Pure, beside
+/// the other env seams, so the gate is unit-tested without touching the
+/// process environment. Only the explicit off spellings (`0`, `false`,
+/// `no`, `off`, any case, padded) disable it; unset, empty, `1`, `true`,
+/// `yes`, `on`, and anything else keep the shipped default of enabled.
+pub fn parse_tab_lock_enabled(value: Option<&str>) -> bool {
+    let Some(raw) = value else {
+        return true;
+    };
+    !matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "0" | "false" | "no" | "off"
+    )
+}
+
+/// Whether the tab lock is currently enabled, read from the process
+/// environment (see [`parse_tab_lock_enabled`]).
+pub fn tab_lock_enabled_from_env() -> bool {
+    parse_tab_lock_enabled(std::env::var("ZR_TAB_LOCK").ok().as_deref())
+}
+
+/// The process that owns `hwnd` (`GetWindowThreadProcessId`), or 0 when
+/// the handle names no window or this build has no Win32 backend. The tab
+/// lock scopes its WinEvent hooks to this pid.
+pub fn pid_for_hwnd(hwnd: u64) -> u32 {
+    #[cfg(all(windows, feature = "screen-wgc"))]
+    {
+        imp::pid_for_hwnd(hwnd)
+    }
+    #[cfg(not(all(windows, feature = "screen-wgc")))]
+    {
+        let _ = hwnd;
+        0
+    }
+}
+
+/// The window's verified title as raw UTF-16 (no NUL): poll
+/// `GetWindowTextW` every 10-15 ms until two consecutive reads agree or
+/// ~120 ms elapse, then return the last read. The settle absorbs a title
+/// the browser is still rewriting at share-open time, so the lock's
+/// verified title is the stable one. Off the real build this is empty.
+pub fn settle_verified_title(hwnd: u64) -> Vec<u16> {
+    #[cfg(all(windows, feature = "screen-wgc"))]
+    {
+        imp::settle_verified_title(hwnd)
+    }
+    #[cfg(not(all(windows, feature = "screen-wgc")))]
+    {
+        let _ = hwnd;
+        Vec::new()
+    }
+}
+
+/// Re-select the locked tab in its window (the recovery verb): re-walk
+/// the window's tabs, pick by runtime id in [`TabLockMode::RuntimeId`]
+/// mode or by normalized title otherwise, ask it to `Select()` (Invoke
+/// fallback), then bring the window to the front (see
+/// [`bring_window_to_front`]). Returns whether the tab was selected and
+/// the window raised. Synchronous — call from a background thread only,
+/// never the UI thread (it opens COM and walks UIA). Off the real build
+/// this is `false`.
+pub fn reactivate_locked_tab(identity: &TabLockIdentity) -> bool {
+    #[cfg(all(windows, feature = "screen-wgc"))]
+    {
+        imp::reactivate_locked_tab(identity)
+    }
+    #[cfg(not(all(windows, feature = "screen-wgc")))]
+    {
+        let _ = identity;
+        false
+    }
+}
 /// Bring a window to the front: restore it when minimized, raise it above
 /// its peers and put it in the foreground. Synchronous, like
 /// activate_browser_tab — call it from a background thread, never the
@@ -381,6 +597,43 @@ mod imp {
         values
     }
 
+    /// Ask a tab element to become the active tab: SelectionItem
+    /// `Select()` first, Invoke pattern `Invoke()` second. Returns
+    /// `"selection"` or `"invoke"` naming the pattern that worked, or
+    /// `None` when neither did. [`activate`] reports that name to its
+    /// caller; [`reactivate_locked_tab`](super::reactivate_locked_tab)'s
+    /// body only needs the verdict, through [`select_element`].
+    fn select_element_kind(element: &IUIAutomationElement) -> Option<&'static str> {
+        // SelectionItem first: it is the tab strip's own verb.
+        // SAFETY: GetCurrentPatternAs with the documented pattern id.
+        let selection = unsafe {
+            element.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(
+                UIA_SelectionItemPatternId,
+            )
+        };
+        if let Ok(pattern) = selection {
+            // SAFETY: Select() on the live SelectionItem pattern above.
+            if unsafe { pattern.Select() }.is_ok() {
+                return Some("selection");
+            }
+        }
+        // SAFETY: GetCurrentPatternAs with the documented pattern id.
+        let invoke = unsafe {
+            element.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
+        };
+        if let Ok(pattern) = invoke {
+            // SAFETY: Invoke() on the live Invoke pattern above.
+            if unsafe { pattern.Invoke() }.is_ok() {
+                return Some("invoke");
+            }
+        }
+        None
+    }
+
+    /// Whether [`select_element_kind`] selected the tab (either pattern).
+    fn select_element(element: &IUIAutomationElement) -> bool {
+        select_element_kind(element).is_some()
+    }
     /// Walk one browser window's control view (BFS) collecting its tabs.
     ///
     /// See the module doc for the pruning and budgets. The deadline and node
@@ -539,33 +792,13 @@ mod imp {
             ));
         };
         let element = tabs[pos].element.clone();
-        // SelectionItem first: it is the tab strip's own verb.
-        // SAFETY: GetCurrentPatternAs with the documented pattern id.
-        let selection = unsafe {
-            element.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(
-                UIA_SelectionItemPatternId,
-            )
-        };
-        if let Ok(pattern) = selection {
-            // SAFETY: Select() on the live SelectionItem pattern above.
-            if unsafe { pattern.Select() }.is_ok() {
-                return Ok("selection");
-            }
+        match select_element_kind(&element) {
+            Some(kind) => Ok(kind),
+            None => Err(format!(
+                "tab {tab_title:?} in window {hwnd:#x} exposes neither a working \
+                 SelectionItem nor Invoke pattern"
+            )),
         }
-        // SAFETY: GetCurrentPatternAs with the documented pattern id.
-        let invoke = unsafe {
-            element.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
-        };
-        if let Ok(pattern) = invoke {
-            // SAFETY: Invoke() on the live Invoke pattern above.
-            if unsafe { pattern.Invoke() }.is_ok() {
-                return Ok("invoke");
-            }
-        }
-        Err(format!(
-            "tab {tab_title:?} in window {hwnd:#x} exposes neither a working \
-             SelectionItem nor Invoke pattern"
-        ))
     }
 
     /// bring_window_to_front's body, on the caller's (background) thread.
@@ -589,6 +822,83 @@ mod imp {
         // SAFETY: putting the caller's picked window in the foreground;
         // the BOOL reply is advisory only.
         let _ = unsafe { SetForegroundWindow(window) };
+    }
+    /// [`super::pid_for_hwnd`]'s body, on the caller's thread.
+    pub(super) fn pid_for_hwnd(hwnd: u64) -> u32 {
+        use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+
+        let window = HWND(hwnd as usize as *mut core::ffi::c_void);
+        let mut process_id: u32 = 0;
+        // SAFETY: `window` is the caller's handle and `process_id` is a
+        // live out-parameter; a handle naming no window leaves it 0.
+        unsafe { GetWindowThreadProcessId(window, Some(&mut process_id)) };
+        process_id
+    }
+
+    /// [`super::settle_verified_title`]'s body, on the caller's thread.
+    pub(super) fn settle_verified_title(hwnd: u64) -> Vec<u16> {
+        use windows::Win32::UI::WindowsAndMessaging::GetWindowTextW;
+
+        let window = HWND(hwnd as usize as *mut core::ffi::c_void);
+        let started = Instant::now();
+        let mut previous: Option<Vec<u16>> = None;
+        loop {
+            let mut buffer = [0u16; 512];
+            // SAFETY: `window` is the caller's handle and `buffer` is a
+            // writable 512-unit array the call fills (NUL-terminated);
+            // the return is the character count written.
+            let written = unsafe { GetWindowTextW(window, &mut buffer) };
+            let count = if written <= 0 {
+                0
+            } else {
+                (written as usize).min(buffer.len())
+            };
+            let current = buffer[..count].to_vec();
+            if previous.as_deref() == Some(current.as_slice()) {
+                return current;
+            }
+            previous = Some(current);
+            if started.elapsed() >= Duration::from_millis(120) {
+                return previous.unwrap_or_default();
+            }
+            std::thread::sleep(Duration::from_millis(12));
+        }
+    }
+
+    /// [`super::reactivate_locked_tab`]'s body, on the caller's
+    /// (background) thread.
+    pub(super) fn reactivate_locked_tab(identity: &TabLockIdentity) -> bool {
+        let Ok(_com) = ComApartment::init() else {
+            return false;
+        };
+        let automation = match automation() {
+            Ok(automation) => automation,
+            Err(_) => return false,
+        };
+        // SAFETY: ControlViewWalker on the live automation instance.
+        let walker = match unsafe { automation.ControlViewWalker() } {
+            Ok(walker) => walker,
+            Err(_) => return false,
+        };
+        let deadline = Instant::now() + ACTIVATE_BUDGET;
+        let tabs = walk_tabs(&automation, &walker, identity.hwnd, deadline);
+        let found = tabs.iter().find(|tab| match identity.lock_mode {
+            TabLockMode::RuntimeId => identity
+                .runtime_id
+                .as_ref()
+                .is_some_and(|want| !want.is_empty() && tab.runtime_id == *want),
+            TabLockMode::TitleFallback => {
+                normalize_tab_name(&tab.title) == identity.normalized_tab_name
+            }
+        });
+        let Some(tab) = found else {
+            return false;
+        };
+        if !select_element(&tab.element) {
+            return false;
+        }
+        bring_to_front(identity.hwnd);
+        true
     }
 }
 
@@ -678,6 +988,96 @@ mod tests {
         assert_eq!(pick_tab(&tabs, &[], 7, "Nope"), None);
     }
 
+    #[test]
+    fn normalize_tab_name_strips_chromium_annotations() {
+        assert_eq!(normalize_tab_name("Docs - Memory usage - 123 MB"), "Docs");
+        assert_eq!(
+            normalize_tab_name("Sheet - High memory usage - 2048 MB"),
+            "Sheet"
+        );
+        assert_eq!(normalize_tab_name("Song - Audio playing"), "Song");
+        assert_eq!(normalize_tab_name("Song - Audio muted"), "Song");
+        assert_eq!(normalize_tab_name("Video - Phát âm thanh"), "Video");
+        assert_eq!(normalize_tab_name("Cuộc họp - Đã tắt tiếng"), "Cuộc họp");
+        assert_eq!(
+            normalize_tab_name("Tabs - Memory usage - 10 MB - Audio playing"),
+            "Tabs"
+        );
+        assert_eq!(normalize_tab_name("Weekly notes"), "Weekly notes");
+        assert_eq!(
+            normalize_tab_name("The Memory usage guide"),
+            "The Memory usage guide"
+        );
+        assert_eq!(
+            normalize_tab_name("Memory lane to Oxford"),
+            "Memory lane to Oxford"
+        );
+    }
+
+    #[test]
+    fn tab_lock_identity_picks_its_mode_from_the_runtime_id() {
+        let by_runtime =
+            TabLockIdentity::new(0x10, 7, "Chrome", "Inbox - Audio playing", vec![1, 2]);
+        assert_eq!(by_runtime.lock_mode, TabLockMode::RuntimeId);
+        assert_eq!(by_runtime.runtime_id, Some(vec![1, 2]));
+        assert_eq!(by_runtime.normalized_tab_name, "Inbox");
+        assert_eq!(by_runtime.initial_tab_name, "Inbox - Audio playing");
+        assert_eq!(by_runtime.hwnd, 0x10);
+        assert_eq!(by_runtime.pid, 7);
+        assert_eq!(by_runtime.browser_name, "Chrome");
+        let by_title = TabLockIdentity::new(0x20, 8, "Brave", "Docs - Memory usage - 9 MB", vec![]);
+        assert_eq!(by_title.lock_mode, TabLockMode::TitleFallback);
+        assert_eq!(by_title.runtime_id, None);
+        assert_eq!(by_title.normalized_tab_name, "Docs");
+    }
+
+    #[test]
+    fn normalize_keeps_a_kelvin_sign_title_whole_when_stripping_suffixes() {
+        // U+212A KELVIN SIGN lowercases to 'k' (3 bytes -> 1): cuts
+        // computed in the lowercase copy must not eat real characters.
+        assert_eq!(
+            normalize_tab_name("\u{212A}TV - Audio playing"),
+            "\u{212A}TV"
+        );
+        assert_eq!(
+            normalize_tab_name("\u{212A}TV - Memory usage - 332 MB"),
+            "\u{212A}TV"
+        );
+        assert_eq!(normalize_tab_name("\u{212A}"), "\u{212A}");
+    }
+
+    #[test]
+    fn parse_tab_lock_enabled_defaults_on_and_only_explicit_off_disables() {
+        for value in [
+            None,
+            Some(""),
+            Some("1"),
+            Some("true"),
+            Some("yes"),
+            Some("on"),
+            Some("TRUE"),
+            Some(" On "),
+            Some("banana"),
+        ] {
+            assert!(
+                parse_tab_lock_enabled(value),
+                "{value:?} must keep the tab lock enabled"
+            );
+        }
+        for value in [
+            Some("0"),
+            Some("false"),
+            Some("no"),
+            Some("off"),
+            Some("FALSE"),
+            Some(" Off "),
+        ] {
+            assert!(
+                !parse_tab_lock_enabled(value),
+                "{value:?} must disable the tab lock"
+            );
+        }
+    }
     #[cfg(not(all(windows, feature = "screen-wgc")))]
     #[test]
     fn off_the_real_walk_enumerate_and_activate_are_stubs() {
@@ -692,6 +1092,10 @@ mod tests {
             "the stub must not invent tabs"
         );
         assert!(activate_browser_tab(0x1234, &[1], 0, "Inbox").is_err());
+        let identity = TabLockIdentity::new(0x1234, 42, "Chrome", "Inbox", vec![1]);
+        assert!(!reactivate_locked_tab(&identity));
+        assert_eq!(pid_for_hwnd(0x1234), 0);
+        assert!(settle_verified_title(0x1234).is_empty());
         // The foreground helper is a no-op off the real build, never a panic.
         bring_window_to_front(0x1234);
     }

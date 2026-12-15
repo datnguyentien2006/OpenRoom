@@ -1,0 +1,195 @@
+W2-FnF-7d - Zero-leak browser tab-lock / privacy pause + log cleanup
+======================================================================
+Baseline HEAD af8afdc (W2-FnF-7c close), branch main.
+Date 2026-12-15. This pass is uncommitted on top of that baseline (section 8).
+Author: primary agent (Zoom-Rust), docs close-out by Track B worker.
+
+## 1. Problem / root causes
+- WGC captures the browser HWND, not the tab: a same-window tab switch leaks the
+  new tab's pixels into an established browser-tab share. FnF-7c shares the window
+  and activates the picked tab at start, but nothing held the share to that tab
+  afterwards.
+- No durable tab identity lock existed: tab identity rode the capture target only
+  to activation; there was no guard that could tell which tab the window is
+  showing at any later moment.
+- The affinity log field name `wda_exclude` meant OS-support, not active
+  exclusion: a reader could not tell from the line whether this window really
+  was excluded from capture.
+- The share-start `auto-restored` INFO fired unconditionally, including when
+  this window was already normal and nothing had been restored.
+
+## 2. Fix map (final-tree line numbers)
+| file:line | change |
+|---|---|
+| crates/zoom-client-media/src/tab_lock.rs:116 | `TabLockStateMachine` - pure probe-verdict state machine (Active / PendingVerify / PausedWrongTab / TabClosed); `on_probe` matrix documented at :171-:185 (WindowGone closes; TargetUnselected pauses; third consecutive TargetMissing at least 400 ms after the first closes; TabStripHidden resumes any state but PausedWrongTab) |
+| crates/zoom-client-media/src/tab_lock.rs:341 | `TabLockShared` - lock-free shared snapshot (state / selection epoch / verified title + version / probe-needed / shutdown) the hot path reads without locking |
+| crates/zoom-client-media/src/tab_lock.rs:559 | `start_tab_lock(identity, verified_title_utf16)`: INFO `tab-lock initialized` at :567 (lock_mode, hwnd, pid, browser), spawns the `zr-tab-lock-guard` thread on the screen-wgc build, returns shared + guard |
+| crates/zoom-client-media/src/tab_lock.rs:643 | direct kernel32 `CreateEventW` extern declaration (deviation (i), section 5) |
+| crates/zoom-client-media/src/tab_lock.rs:677 | guard thread COM init `CoInitializeEx(COINIT_MULTITHREADED)` (MTA; S_FALSE / RPC_E_CHANGED_MODE usable, not ours to uninitialize) |
+| crates/zoom-client-media/src/tab_lock.rs:778 | `MsgWaitForMultipleObjectsEx` pump on the wake event + QS_ALLINPUT queue (section 4) |
+| crates/zoom-client-media/src/tab_lock.rs:927 | probe cache request: Name + SelectionItemIsSelected + RuntimeId + ControlType properties and the SelectionItem pattern (:934-:946) |
+| crates/zoom-client-media/src/tab_lock.rs:1009 | `FindAllBuildCache(Children, true-condition, cache)` on the located TabControl (:1006-:1009); matching by cached RuntimeId (live SAFEARRAY copy+destroy reader at :810) or normalized cached Name (:1040-:1065), selection read from the cached pattern (:860) |
+| crates/zoom-client-media/src/tab_lock.rs:1086 | `run_guard`: `SetWinEventHook` pid-scoped at :1126 (EVENT_OBJECT_SELECTION) and :1145 (EVENT_OBJECT_NAMECHANGE), out-of-context with skip-own-process; machine mirrors to shared on transitions / TargetSelected / TabStripHidden verdicts only (`note_active` call at :1201) (deviation (iii)) |
+| crates/zoom-client-media/src/window_tabs.rs:193 | `TabLockMode` (RuntimeId / TitleFallback); `TabLockIdentity` at :209 (`new` at :223: non-empty runtime id selects RuntimeId, else TitleFallback) |
+| crates/zoom-client-media/src/window_tabs.rs:258 | `normalize_tab_name`: strips Chromium annotation suffixes (memory / audio-playing / muted, EN and VI forms); Kelvin-sign regression pinned at :1035 |
+| crates/zoom-client-media/src/window_tabs.rs:336 | `parse_tab_lock_enabled`: off only on `0` / `false` / `no` / `off` (any case, padded); unset/empty/`1`/`true`/`yes`/`on` and anything else stay enabled. `tab_lock_enabled_from_env` at :348 reads `ZR_TAB_LOCK` |
+| crates/zoom-client-media/src/window_tabs.rs:372 | `settle_verified_title(hwnd)`: polls the window title until two consecutive reads agree (~120 ms bound) so the lock starts from the showing tab's settled title |
+| crates/zoom-client-media/src/window_tabs.rs:392 | `reactivate_locked_tab(identity)`: re-selects the locked tab for the dock Return action (runtime id, then normalized title at :886-:891) |
+| crates/zoom-desktop/src/screen.rs:380 | `classify_capture_health`: paused branch at :385 - `tab_paused` outranks covered-by-others (paused before OccludedBySelf / OccludedByOther) |
+| crates/zoom-desktop/src/screen.rs:880 | `tab_gate_decision(state, epoch_mismatch, title_mismatch)` - pure hot-path gate matrix (Active+clean encodes; Active+mismatch / PendingVerify holds; PausedWrongTab drops live; TabClosed ends) |
+| crates/zoom-desktop/src/screen.rs:1008 | gate armed only for `CaptureTarget::BrowserTab` with `tab_lock_enabled_from_env()` on (`start_tab_lock` at :1018); Window/Monitor never build one |
+| crates/zoom-desktop/src/screen.rs:1265 | gate consulted before any encode; held frames are never sent and never become the last valid frame; pending signals a probe (250 ms throttle at :1296) |
+| crates/zoom-desktop/src/screen.rs:1713 | `TAB_LOCK_KEEPALIVE` = 850 ms: while paused, re-encode the last verified frame on the keepalive cadence and on PLI through the same keyframe debounce as live (:1312-:1411) |
+| crates/zoom-desktop/src/screen.rs:1594 | `screen send` telemetry gains trailing `tab_lock_drops={}` (value at :1611) (deviation (iv)) |
+| crates/zoom-desktop/src/media.rs:687 | `ScreenReply.tab_paused` / `.tab_closed` at :691 (mutually exclusive, share stays up while paused); `report_screen` maps the 7 notices at :1977 |
+| crates/zoom-desktop/src/screen.rs:2000 | `tab_pause_notice` edges: entering PausedWrongTab raises `ShareNotice::TabPaused`, return to Active raises TabResumed |
+| crates/zoom-desktop/src/screens/meeting.rs:1703 | dock sentence while paused (still sharing, offers the way back); `share_status_action` at :2222: paused -> Return to shared tab (:2226-:2227), tab_closed -> Dismiss (:2233) |
+| crates/zoom-desktop/src/app.rs:2408 | `tab_lock_identity_for(&target)`: identity only from a BrowserTab target (Window/Monitor/Primary return None), pinned at :3587 |
+| crates/zoom-desktop/src/app.rs:2338 | auto-restore INFO gated on actual restore: `auto_restore_logged_at_info(was_fullscreen, was_maximized)` at :2309; INFO only when either was in force, debug otherwise (the same line text at :2344) |
+| crates/zoom-desktop/src/affinity.rs:56 | `exclude_active_for(actual)` pure predicate (`actual == 0x11`, const at :47); INFO readback at :187 now logs `exclude_active={} wda_supported={}` - the old `wda_exclude` name is gone |
+| crates/zoom-desktop/src/uitest.rs:1222 | 16 `ScreenReply` literals gained `tab_paused: false` / `tab_closed: false` fields (deviation (vi), primary mechanical) |
+
+## 3. Env / behavior matrix
+| env | default | effect |
+|---|---|---|
+| `ZR_TAB_LOCK` | unset (on) | `0` / `false` / `no` / `off` (any case, padded) disable the lock; unset, empty, `1`, `true`, `yes`, `on` and anything else keep it on (`parse_tab_lock_enabled` at crates/zoom-client-media/src/window_tabs.rs:336). BrowserTab shares only |
+| `ZR_SHARE_EXCLUDE_SELF` | unset (exclude self) | unchanged from FnF-7b/7c; with `0` the affinity INFO now reads `exclude_active=false wda_supported=true` (section 2) |
+| (none) Window / Monitor shares | - | unchanged: the tab-lock never engages, no guard thread, no gate |
+
+## 4. Design notes
+- Guard thread: dedicated `zr-tab-lock-guard` thread, COM MTA via
+  `CoInitializeEx(COINIT_MULTITHREADED)` (crates/zoom-client-media/src/tab_lock.rs:677),
+  `SetWinEventHook` scoped to the browser pid (EVENT_OBJECT_SELECTION at :1126,
+  EVENT_OBJECT_NAMECHANGE at :1145, out-of-context + skip-own-process), and a
+  `MsgWaitForMultipleObjectsEx` pump (:778) that waits on the wake event and the
+  thread queue together, so hook delivery and probe scheduling share one wait.
+- Probe: cache-request probe (deviation (ii)): the TabControl is located by a
+  bounded BFS (depth 14, 600 nodes, 300 ms deadline at :947-:954, document and
+  render-widget subtrees pruned as in `walk_tabs`), then
+  `FindAllBuildCache(Children, true-condition, cache)` (:1009) materializes the
+  strip with cached Name, cached ControlType and the cached SelectionItem
+  pattern. The locked tab is matched by cached RuntimeId in RuntimeId mode
+  (read live per TabItem through the existing SAFEARRAY copy+destroy reader at
+  :810) or by normalized cached Name in TitleFallback mode (:1055-:1065); an
+  unreadable selection state is TransientError, never a guess (fail closed).
+- Pure machine matrix: `TabLockStateMachine::on_probe`
+  (crates/zoom-client-media/src/tab_lock.rs:186) folds one verdict at a time;
+  WindowGone -> TabClosed (terminal-checked first, no outcome leaves it),
+  WindowMinimized resets the miss counter with the state unchanged,
+  TransientError changes nothing, TabStripHidden resets misses and resumes any
+  state but PausedWrongTab, TargetSelected -> Active, TargetUnselected ->
+  PausedWrongTab, TargetMissing counts and the third consecutive miss at least
+  400 ms after the first closes the lock. The hot path's own mismatch only ever
+  moves Active -> PendingVerify (`note_hotpath_pending` at :153).
+- Hot-path gate fail-closed: `tab_gate_decision`
+  (crates/zoom-desktop/src/screen.rs:880) encodes live only in Active with both
+  witnesses (selection epoch, verified title) agreeing; every other verdict
+  holds the frame. Held frames never send and never become the last valid
+  frame (:1265-:1413), so a switch can at worst freeze on the last verified
+  frame, never leak the new tab.
+- Keepalive 850 ms + PLI debounce: while paused the send loop re-encodes the
+  last verified frame every `TAB_LOCK_KEEPALIVE` (850 ms,
+  crates/zoom-desktop/src/screen.rs:1713) and answers PLI through the same
+  `admit_screen_keyframe` debounce as the live path; a size mismatch skips the
+  tick whole and the PLI bit stays unread (:1312-:1411).
+- Health priority: `classify_capture_health`
+  (crates/zoom-desktop/src/screen.rs:380) ranks TargetClosed, Minimized, then
+  PausedWrongTab (the paused branch at :385), ahead of OccludedBySelf /
+  OccludedByOther, so a paused tab reports paused even while fully covered.
+- Log fixes: affinity INFO (crates/zoom-desktop/src/affinity.rs:187) splits the
+  old `wda_exclude` into `exclude_active` (readback == 0x11 via
+  `exclude_active_for` at :56) and `wda_supported` (the set call applied); the
+  auto-restored INFO fires only when fullscreen or maximized was actually in
+  force (`auto_restore_logged_at_info` at crates/zoom-desktop/src/app.rs:2309),
+  debug otherwise; `tab-lock initialized` logs once per lock at
+  (`crates/zoom-client-media/src/tab_lock.rs:567`),
+
+## 5. Measured history / deviations
+- Measured history (FnF-7c, unchanged and still shipped): skip-on t1750
+  avg14.11 max44.47 skips58 kbps2047; t2500 avg17.38 max45.58 skips44 kbps2585.
+  The skip-off trial (avg37.15/36.65 max45.36/44.70 skips0 kbps6169/6205) remains
+  MEASURED HISTORY superseded-by-KPI - not shipped (FnF-7c receipt section 4).
+- Deviation (i): `CreateEventW` via a direct kernel32 extern declaration
+  (crates/zoom-client-media/src/tab_lock.rs:643) because the windows crate gates
+  it behind Win32_Security, not enabled for zoom-client-media; a Cargo feature
+  swap is left to primary discretion - as shipped it is the extern.
+- Deviation (ii): the probe cache request also caches ControlType; the
+  TabControl is located by bounded BFS, then `FindAllBuildCache(Children,
+  true-condition, cache)` on it with cached Name + cached SelectionItem
+  pattern; the RuntimeId is read live per TabItem via the existing SAFEARRAY
+  copy+destroy reader (section 4).
+- Deviation (iii): `note_active` mirrors to the shared snapshot on transitions /
+  TargetSelected / TabStripHidden verdicts only
+  (crates/zoom-client-media/src/tab_lock.rs:1201) - a steady Active does
+  not re-mirror on every probe.
+- Deviation (iv): paused-branch keepalive/PLI encodes do not fold the governor
+  EMA or the encode_ms counters; telemetry gains the trailing
+  `tab_lock_drops` field instead (crates/zoom-desktop/src/screen.rs:1594).
+- Deviation (v): examples/screen_probe.rs pre-existing borrow-of-moved-target
+  compile bug (present at af8afdc, untouched by FnF-7d feature work) fixed with
+  one `.clone()` drive-by so `--all-targets` clippy is clean.
+- Deviation (vi): uitest.rs 16 ScreenReply literals gained tab_paused/tab_closed
+  false fields (primary mechanical; first literal at
+  crates/zoom-desktop/src/uitest.rs:1222).
+
+## 6. Mandatory negative proofs (verbatim, final tree)
+NEG1 (paused branch disabled): with the classifier's paused branch disabled
+(`false && facts.tab_paused` in place of the branch at
+crates/zoom-desktop/src/screen.rs:385), the classifier test fails rc=101 -
+`paused outranks covered by others` left OccludedByOther against right
+PausedWrongTab. Restored byte-identical (hash match) -> PASS.
+NEG2 (tab-lock "0" spelling removed): with the `"0"` spelling removed from
+`parse_tab_lock_enabled` (crates/zoom-client-media/src/window_tabs.rs:336),
+the parse test fails rc=101. Restored byte-identical (hash match) -> PASS.
+Honest note: the first restore re-run hit a stale test binary via preserved
+mtime; after touch it passed 6/0.
+
+## 7. Measured runs
+- Media lib (features audio-device,camera-mf,screen-wgc, MSVC): 454 passed,
+  0 failed.
+- Desktop (--test-threads=1): 480 passed, 0 failed.
+- Gate: `scripts/gate.ps1` PASS 14/14 rc=0 on the final tree (1222 passed in both test-anon and test-accounts modes, kpi rc=0; attempt 1 caught stub dead-code (`bump_selection_epoch`) in the WSL clippy steps, attempt 2 the affinity fmt reflow, attempt 3 PASS).
+- Stub builds: media tab_lock 22/0 + window_tabs 7/0 (default-features);
+  desktop no-feature check rc=0.
+- `cargo fmt` rc=0; clippy `--all-targets` both crates rc=0.
+- Gate: NOT run yet (no full-gate PASS claim is made here - the gate runs after
+  these docs and the primary appends its line).
+
+## 8. Docs / locks changed
+- unsafe recount: 514/27 (FnF-7c close, af8afdc) -> 569/28 (FnF-7d); the new
+  file is crates/zoom-client-media/src/tab_lock.rs. Method: the same
+  whole-word recount over the product tree the FnF-7c receipt used.
+- Forbidden paths (camera_mf.rs, simulcast.rs, zoom-media/, session.rs,
+  pipeline.rs, hw_codec.rs, net_quality.rs, web/) DIFF_LINES=0 vs af8afdc.
+- Docs: this receipt, the ledger FnF-7d entry in docs/status-ledger.md, the
+  FnF-7d paragraph + row in docs/perf/raw/README.md, checklist row 48 in
+  docs/desktop-manual-checklist.md.
+- QA: code r1 FAIL (6 defects: wake-handle ownership major + paused-PLI
+  pending, probe rect-fail pause loss, picker-close tab_closed omission,
+  normalize lowercase-offset, missing auto-restore predicate test) -> fixes ->
+  code r2 PASS; audit r1 PASS, audit r2 PASS (unsafe recount reproduced).
+  defects=0 both.
+
+## 9. Honesty
+- Verified (headless): machine matrix + shared atomics, normalize EN/VI +
+  Kelvin regression, env parse table, gate decision matrix, classify priority
+  incl rect-fail pause retention, tab_pause_notice edges, report_screen
+  mapping 7 replies, dock actions (paused -> Return, tab_closed -> Dismiss),
+  identity-for-target, affinity exclude_active_for + imp 0x11 equality,
+  auto-restore predicate truth table, NEG1/NEG2 (section 6); the measured runs
+  in section 7 (media 454/0, desktop 480/0, stub builds, fmt rc=0, clippy
+  rc=0); the unsafe recount 514/27 -> 569/28 and forbidden-paths DIFF_LINES=0
+  in section 8; every final-tree file:line in section 2.
+- Unverified (operator live, checklist row 48): TH1 sequence on real
+  Chrome/Brave (switch tab in same window -> remote freezes on last verified
+  frame, never shows new tab; paused dock notice + Return-to-shared-tab
+  reactivates; in-tab navigation keeps streaming; YouTube F fullscreen and
+  Chrome F11 keep streaming; closing shared tab ends share cleanly TabClosed +
+  WDA restored), TH2 Window-share tab-switch follows + app-switch stays
+  window-locked, TH3 Monitor unchanged, log lines at INFO
+  (exclude_active/wda_supported fields; no auto-restored INFO when window was
+  normal), tab-lock init log line, 1080p HW / 720p SW visual check in isolated
+  no-occlusion Chrome - none of it was run live here.
+- Not-done: FnF-8 untouched (camera fps, loopback loss/PLI, web mirror); no
+  SendInput tear-off, no CDP/extension (explicit non-goals); Tab-Lock never
+  engages for Window/Monitor.

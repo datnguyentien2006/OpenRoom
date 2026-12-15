@@ -969,6 +969,12 @@ pub enum Message {
     /// The dock's dismissal of the share status line, the way a notice's
     /// close works: the sentence clears without waiting for the next report.
     DismissShareError,
+    /// The dock's Return-to-shared-tab action on a paused tab share: bring
+    /// the shared tab back to the front in its browser window.
+    ReturnToSharedTab,
+    /// The return-to-shared-tab attempt finished (its outcome was logged on
+    /// the worker thread); there is nothing for the model to change.
+    TabReturnAttempted,
     /// Dismiss the meeting's moderation-refusal line: the sentence clears so a
     /// later refusal is a fresh statement, not the same stale one.
     DismissModeration,
@@ -1336,8 +1342,11 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
             if let Some(screen) = app.screen_share.as_mut() {
                 screen.error = None;
                 screen.target_closed = false;
+                screen.tab_closed = false;
             }
         }
+        Message::ReturnToSharedTab => return return_to_shared_tab_task(app),
+        Message::TabReturnAttempted => return Task::none(),
         Message::DismissModeration => app.moderation_notice = None,
         Message::AckHeadphones => app.headphones_ack = true,
         Message::CaptureExcluded(applied) => {
@@ -2293,6 +2302,14 @@ fn begin_capture(
     sync_capture_exclusion(app)
 }
 
+/// Whether a share start actually restored this window from
+/// fullscreen or OS-maximized — the only case the restore is worth
+/// an INFO line (see `on_self_maximized`). Pure, beside
+/// `affinity::exclude_active_for`, so the gate is pinned by a test.
+fn auto_restore_logged_at_info(was_fullscreen: bool, was_maximized: bool) -> bool {
+    was_fullscreen || was_maximized
+}
+
 /// The SelfMaximized reply: this window's maximized state, asked by
 /// start_share before a window/tab capture. Record it, give the window
 /// back (exit fullscreen, un-maximize) when either is in force, and only
@@ -2313,11 +2330,20 @@ fn on_self_maximized(app: &mut App, maximized: bool) -> Task<Message> {
         return Task::none();
     }
     let was_fullscreen = app.window_fullscreen;
-    tracing::info!(
-        was_fullscreen = was_fullscreen,
-        was_maximized = app.window_maximized,
-        "auto-restored self window before share"
-    );
+    let was_maximized = app.window_maximized;
+    if auto_restore_logged_at_info(was_fullscreen, was_maximized) {
+        tracing::info!(
+            was_fullscreen = was_fullscreen,
+            was_maximized = was_maximized,
+            "auto-restored self window before share"
+        );
+    } else {
+        tracing::debug!(
+            was_fullscreen = was_fullscreen,
+            was_maximized = was_maximized,
+            "auto-restored self window before share"
+        );
+    }
     let restore = restore_windowed(app);
     let unmaximize = if maximized {
         app.window_maximized = false;
@@ -2374,6 +2400,53 @@ fn foreground_task(target: CaptureTarget) -> Task<Message> {
     )
 }
 
+/// The tab-lock identity for a share target: only a browser tab carries one,
+/// built from the target the picker chose (its runtime id from enumeration,
+/// so a non-empty id locks by runtime id and an empty one falls back to the
+/// tab title). Pure apart from the pid lookup, so the mapping is unit-tested
+/// without a window.
+fn tab_lock_identity_for(
+    target: &CaptureTarget,
+) -> Option<zoom_client_media::window_tabs::TabLockIdentity> {
+    match target {
+        CaptureTarget::BrowserTab {
+            hwnd,
+            browser_name,
+            tab_title,
+            runtime_id,
+            ..
+        } => Some(zoom_client_media::window_tabs::TabLockIdentity::new(
+            *hwnd,
+            zoom_client_media::window_tabs::pid_for_hwnd(*hwnd),
+            browser_name,
+            tab_title,
+            runtime_id.clone(),
+        )),
+        _ => None,
+    }
+}
+
+/// Return-to-shared-tab: reactivate the paused share's tab in its browser
+/// on a background thread, mirroring foreground_task's oneshot shape. The
+/// attempt's outcome is logged where it happens; the reply message only
+/// proves the attempt finished.
+fn return_to_shared_tab_task(app: &App) -> Task<Message> {
+    let Some(identity) = tab_lock_identity_for(&app.share_target) else {
+        return Task::none();
+    };
+    Task::perform(
+        async move {
+            let (tx, rx) = iced::futures::channel::oneshot::channel();
+            std::thread::spawn(move || {
+                let ok = zoom_client_media::window_tabs::reactivate_locked_tab(&identity);
+                tracing::info!(ok = ok, "return to shared tab requested");
+                let _ = tx.send(ok);
+            });
+            rx.await.unwrap_or(false)
+        },
+        move |_outcome| Message::TabReturnAttempted,
+    )
+}
 /// Ask the window thread whether this window is maximized, for the
 /// window/tab share start. Off the Windows capture build there is no
 /// maximized state to restore, so the reply is simply false.
@@ -2502,7 +2575,12 @@ fn on_media(app: &mut App, event: media::Event) -> Task<Message> {
             // choice is pending: the picker's row was taken (or the share died
             // on its own), so close it rather than leave a stale panel over the
             // live share.
-            if reply.sharing || reply.claiming || reply.error.is_some() || reply.target_closed {
+            if reply.sharing
+                || reply.claiming
+                || reply.error.is_some()
+                || reply.target_closed
+                || reply.tab_closed
+            {
                 close_share_picker(app);
             }
             // A reply that is neither sharing nor claiming is the share's
@@ -3498,6 +3576,49 @@ mod tests {
     }
 
     #[test]
+    fn the_auto_restore_info_gate_only_fires_for_a_real_restore() {
+        assert!(auto_restore_logged_at_info(true, false));
+        assert!(auto_restore_logged_at_info(false, true));
+        assert!(auto_restore_logged_at_info(true, true));
+        assert!(!auto_restore_logged_at_info(false, false));
+    }
+
+    #[test]
+    fn tab_lock_identity_comes_only_from_a_browser_tab_target() {
+        use zoom_client_media::window_tabs::TabLockMode;
+        let tab = CaptureTarget::BrowserTab {
+            hwnd: 0x1234,
+            browser_name: "Chrome".to_string(),
+            window_title: "Inbox - Gmail".to_string(),
+            tab_title: "Inbox (2)".to_string(),
+            tab_index: 1,
+            runtime_id: vec![4, 5, 6],
+        };
+        let identity = tab_lock_identity_for(&tab).expect("a tab target carries an identity");
+        assert_eq!(identity.runtime_id, Some(vec![4, 5, 6]));
+        assert_eq!(identity.lock_mode, TabLockMode::RuntimeId);
+        let mut untracked = tab.clone();
+        if let CaptureTarget::BrowserTab { runtime_id, .. } = &mut untracked {
+            runtime_id.clear();
+        }
+        let fallback = tab_lock_identity_for(&untracked).expect("a tab target carries an identity");
+        assert_eq!(fallback.runtime_id, None);
+        assert_eq!(fallback.lock_mode, TabLockMode::TitleFallback);
+        assert!(tab_lock_identity_for(&CaptureTarget::Primary).is_none());
+        assert!(tab_lock_identity_for(&CaptureTarget::Monitor(1)).is_none());
+        assert!(
+            tab_lock_identity_for(&CaptureTarget::Window {
+                hwnd: 7,
+                process_name: "chrome.exe".to_string(),
+                class_name: "Chrome_WidgetWin_1".to_string(),
+                minimized: false,
+                width: 0,
+                height: 0,
+            })
+            .is_none()
+        );
+    }
+    #[test]
     fn the_pre_join_screen_opens_the_lobby_and_back_releases_it() {
         let mut app = to_prejoin_for_test();
         assert_eq!(app.screen, Screen::Prejoin);
@@ -3775,6 +3896,8 @@ mod tests {
             control: true,
             error: None,
             target_closed: false,
+            tab_paused: false,
+            tab_closed: false,
         });
 
         let _ = update(&mut app, Message::ToggleShare);
@@ -3819,6 +3942,8 @@ mod tests {
             control: true,
             error: None,
             target_closed: false,
+            tab_paused: false,
+            tab_closed: false,
         });
 
         let chosen = CaptureTarget::Window {
@@ -3908,6 +4033,8 @@ mod tests {
             control: true,
             error: None,
             target_closed: false,
+            tab_paused: false,
+            tab_closed: false,
         });
 
         let chosen = CaptureTarget::BrowserTab {
@@ -4729,6 +4856,8 @@ mod tests {
             control: true,
             error: None,
             target_closed: false,
+            tab_paused: false,
+            tab_closed: false,
         });
         let _ = update(&mut app, Message::ToggleShare);
         assert!(app.share_picker_open);
@@ -5073,6 +5202,8 @@ mod tests {
             control: true,
             error: None,
             target_closed: false,
+            tab_paused: false,
+            tab_closed: false,
         });
         let reply = |sharing: bool, claiming: bool| {
             media::Event::Screen(media::ScreenReply {
@@ -5081,6 +5212,8 @@ mod tests {
                 control: true,
                 error: None,
                 target_closed: false,
+                tab_paused: false,
+                tab_closed: false,
             })
         };
         let sent = |app: &App| {
@@ -5198,6 +5331,8 @@ mod tests {
             control: true,
             error: None,
             target_closed: false,
+            tab_paused: false,
+            tab_closed: false,
         });
         app.share_capture_intent = true;
         let _ = sync_capture_exclusion_gate(&mut app, false);
@@ -5213,6 +5348,8 @@ mod tests {
             control: true,
             error: None,
             target_closed: false,
+            tab_paused: false,
+            tab_closed: false,
         });
         app.share_capture_intent = false;
         let _ = sync_capture_exclusion_gate(&mut app, false);
@@ -5239,6 +5376,8 @@ mod tests {
             control: true,
             error: None,
             target_closed: false,
+            tab_paused: false,
+            tab_closed: false,
         });
         let window_target = CaptureTarget::Window {
             hwnd: 4242,
@@ -5277,6 +5416,8 @@ mod tests {
             control: true,
             error: None,
             target_closed: false,
+            tab_paused: false,
+            tab_closed: false,
         });
         let _ = update(&mut app, Message::StartShare(CaptureTarget::Monitor(1)));
         assert!(
@@ -5751,6 +5892,8 @@ mod tests {
                 control: true,
                 error: None,
                 target_closed: false,
+                tab_paused: false,
+                tab_closed: false,
             });
             app
         };
@@ -5762,6 +5905,8 @@ mod tests {
                 control: true,
                 error: None,
                 target_closed: false,
+                tab_paused: false,
+                tab_closed: false,
             };
             let mut app = build(presenter, sharing);
 

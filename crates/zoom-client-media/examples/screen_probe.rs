@@ -88,7 +88,7 @@ mod real {
         let frames: u32 = argv.first().and_then(|a| a.parse().ok()).unwrap_or(60);
         let dump = argv.get(1).cloned();
 
-        let mut screen = match WgcScreen::open_target(target) {
+        let mut screen = match WgcScreen::open_target(target.clone()) {
             Ok(screen) => screen,
             Err(e) => {
                 eprintln!("screen_probe: could not open {target}: {e}");

@@ -198,6 +198,9 @@ keys! {
     RoomSharePickerCancel => "room.sharePickerCancel",
     RoomShareSharingTarget => "room.shareSharingTarget",
     RoomShareWindowClosed => "room.shareWindowClosed",
+    RoomShareTabClosed => "room.shareTabClosed",
+    RoomShareTabPaused => "room.shareTabPaused",
+    RoomShareReturnToTab => "room.shareReturnToTab",
     // The picker's browser-tab section: its heading, the loading line, the
     // note that names what choosing a tab does, and the two row pills (the
     // tab the browser shows now, and a minimized window).
@@ -523,6 +526,12 @@ const EN: &[(&str, &str)] = &[
     ("room.sharePickerCancel", "Cancel"),
     ("room.shareSharingTarget", "Sharing: {name}"),
     ("room.shareWindowClosed", "The shared window was closed"),
+    ("room.shareTabClosed", "The shared tab was closed"),
+    (
+        "room.shareTabPaused",
+        "Sharing paused — switched to another tab",
+    ),
+    ("room.shareReturnToTab", "Return to shared tab"),
     ("room.sharePickerTabs", "Browser Tabs"),
     ("room.sharePickerTabsLoading", "Loading browser tabs…"),
     (
@@ -850,6 +859,12 @@ const VI: &[(&str, &str)] = &[
     ("room.sharePickerCancel", "Hủy"),
     ("room.shareSharingTarget", "Đang chia sẻ: {name}"),
     ("room.shareWindowClosed", "Cửa sổ được chia sẻ đã đóng"),
+    ("room.shareTabClosed", "Tab đang chia sẻ đã đóng"),
+    (
+        "room.shareTabPaused",
+        "Tạm dừng chia sẻ — bạn đang ở tab khác",
+    ),
+    ("room.shareReturnToTab", "Quay lại tab đang chia sẻ"),
     ("room.sharePickerTabs", "Thẻ trình duyệt"),
     ("room.sharePickerTabsLoading", "Đang tải thẻ trình duyệt…"),
     (
