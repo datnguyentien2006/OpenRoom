@@ -1,0 +1,203 @@
+W2 dot3 Row50 fixes - silent-exit trace, MF first-frame transient, str0m clock prime
+================================================================================
+Baseline HEAD 5e85539, branch main. Date 2026-12-15. This pass is uncommitted
+on top of that baseline (7 files, section 1). Dual QA PASS: code r2 PASS,
+audit r3 PASS (section 5).
+Author: primary agent (Zoom-Rust), docs close-out by Track B worker.
+
+## 1. Scope (7 files, exact)
+- crates/zoom-client-media/src/codec_mf.rs
+- crates/zoom-client-media/src/session.rs
+- crates/zoom-client-media/src/publish.rs
+- crates/zoom-media/src/sfu.rs
+- crates/zoom-desktop/src/app.rs
+- crates/zoom-desktop/src/logging.rs
+- crates/zoom-desktop/src/main.rs
+hw_codec.rs DIFF_LINES=0 vs 5e85539 (verified: no diff lines).
+
+## 2. Fix map by track (final-tree line numbers)
+
+### Track A - s5-opus20 silent exit (desktop observability)
+Evidence (Row50): server-s5.log shows a clean signalling drop at
+13:43:12.6Z ("dropping on request" Pub+Sub), 0.7 s after the last desktop
+log line, with healthy frames and 0 panics. The process ended silently
+with no shutdown or panic trace, so a graceful close and an abrupt end
+are indistinguishable on this evidence alone; the Row50 report records
+the exit as unexplained. This pass does NOT assert that the close arm
+ran in that incident - it makes the next such exit attributable.
+- Panic hook: logging::init at crates/zoom-desktop/src/logging.rs:52
+  installs the hook via install_panic_hook at :105 (exactly once,
+  Once-guarded; the previous hook is taken at :107 and chained, so the
+  default handler still runs). The hook body is only the pure formatters
+  panic_payload at :125 and format_panic at :137 (payload, thread name,
+  and file:line:column location when present), so nothing in it can
+  panic while a panic is in flight.
+- Close arm: the Message::CloseRequested arm now logs at entry -
+  tracing::info!("window close requested; leaving meeting and exiting")
+  at crates/zoom-desktop/src/app.rs:1559, before any teardown, so the
+  close is on record even if a later step faults. Behaviour is otherwise
+  unchanged.
+- Post-run() line: main matches on the iced application run() result
+  (call at crates/zoom-desktop/src/main.rs:188) after the loop ends, in
+  the match at :202 - INFO at :203 on Ok(()), ERROR at :204 on Err. A
+  panic on the run() thread unwinds past this line, so the hook above is
+  the trace for that path; a panic on another thread (e.g. the media
+  worker) unwinds only that thread and run() can still return here, and
+  the hook's line is what distinguishes that case.
+- Accepted gap: the hook install wiring itself is not unit-tested - it
+  is process-global and Once-installed (comment at
+  crates/zoom-desktop/src/logging.rs:580). The pure helpers are pinned
+  (section 3) and the close-arm capture test proves the subscriber path
+  the hook logs through.
+- Negative proof (primary executed): disabling the INFO line made the
+  close-arm capture test FAIL; restored byte-identical (SHA-256
+  identical) -> PASS.
+
+### Track B - MF codec (NVIDIA rejection stays shipped; first-frame transient bounded)
+B1 NVIDIA ActivateObject: MF_E_INVALIDREQUEST (0xC00D36B2) at
+ActivateObject is the FnF-6-proven driver-level rejection on this host:
+the unlock succeeds and the NVIDIA-adapter device is proven
+insufficient/removed, so the candidate cache falls through cleanly to
+Intel QSV (one rejection per HW encoder selection in row50; two in the long-lived s6 process after an OpenH264 fallback forced a second selection). Shipped behaviour is
+unchanged; the only edit here is cosmetic hex-dedupe in step at
+crates/zoom-client-media/src/codec_mf.rs:276 - the error is rebuilt with
+e.message() at :282 instead of the Display form, which appends the hex
+code a second time (comment at :277).
+B2 first-frame E_UNEXPECTED: E_UNEXPECTED (0x8000FFFF, const at
+crates/zoom-client-media/src/codec_mf.rs:140) on an async MFT's first
+feed is classified as a startup transient alongside MF_E_NOTACCEPTING
+(0xC00D36B5) by is_transient_feed_refusal at :148 (MF_E_NOTACCEPTING ||
+E_UNEXPECTED). A transient refusal restores the sample (and its token
+where one was taken) and retries token-free/optimistically within the
+same pump, bounded by ASYNC_DEADLINE at :117, instead of failing the
+call or dropping the frame. The decoder mirrors this through
+try_feed_head at :2744: async pumps pass allow_startup_transient=true
+(arm at :2755), so the same first-feed race is retried there too.
+- Bound (CODE-QA r1 major): TRANSIENT_EXPIRY_LIMIT = 3 at :159.
+  next_transient_strikes at :166 counts consecutive pumps that expire
+  on E_UNEXPECTED with no progress; at the limit the encoder pump
+  escalates to Err at :2010, so the Auto wrapper's software fallback
+  engages (the Err arm at crates/zoom-client-media/src/hw_codec.rs:680)
+  instead of dropping every frame as Ok(None) forever. Plain
+  MF_E_NOTACCEPTING expiries never strike (normal NeedInput
+  backpressure, Ok(None) semantics preserved). The decoder's bound is
+  its 90-sample input queue: at 90 queued samples decode_nv12 returns
+  Err at crates/zoom-client-media/src/codec_mf.rs:2851, which likewise
+  triggers the Auto swap.
+- pump_sync unchanged, deliberately: sync MFTs have no async startup
+  race and row50's E_UNEXPECTED was the async QSV screen encoder
+  (rationale comment at crates/zoom-client-media/src/codec_mf.rs:1805,
+  pump_sync at :1809), so the sync pump keeps propagating every refusal
+  except NEED_MORE_INPUT.
+
+### Track C - str0m clock prime (server + client)
+Root cause: a fresh Rtc::new leaves str0m's last_now at
+already_happened() (the BEGINNING prime, now minus 3600 s). That
+synthetic origin is fed to dimpl's sctp.init/Random::new at
+accept/connect, while dimpl's own BEGINNING was primed later, so each
+join steps backwards once: "Time went backwards" (94x across the row50
+server logs, clustered at joins; the counter saturates at zero on this
+std, so no panic - a warn per join, not a crash).
+- Server: build_rtc at crates/zoom-media/src/sfu.rs:990 primes the new
+  Rtc immediately after build - Input::Timeout(prime) fed at :1031,
+  where prime is monotonic_next(self.last_now, Instant::now()) at
+  :1030 - and a refusal is warned and continued (a failed prime must
+  not drop the peer; the next tick re-primes). monotonic_next at :651
+  is the pure clamp (later stamp wins, regressions return the previous
+  stamp).
+- Client: the session.rs connect path primes right after build at
+  crates/zoom-client-media/src/session.rs:335 and publish.rs at
+  crates/zoom-client-media/src/publish.rs:230, each propagating a
+  refusal as SessionError::Clock (variant at
+  crates/zoom-client-media/src/session.rs:101) instead of handing the
+  caller a session str0m has already refused on its first input.
+- Defensive clamp: poll_all at crates/zoom-media/src/sfu.rs:1654 ticks
+  every session through monotonic_next(self.last_now, ...) at :1663
+  and stores the result back, so no stale caller stamp can step a
+  session clock backwards. Accepted wiring gap (honest): the sfu test
+  comment at crates/zoom-media/src/sfu.rs:3894 records that the anchor
+  test pins the build_rtc prime via poll_output directly, never
+  poll_all - the clamp wiring itself is not pinned by a test (see
+  section 6).
+
+### Cross-track
+No cascade found between the three defects: the server clock warns did
+not cause the client exit (graceful signalling drop proven in Track A
+evidence); the MF first-frame drop self-recovered in the same instance
+(Track B); and the client exit is unrelated to either.
+
+## 3. Tests (measured runs; pre-gate)
+- Layering: 4/4 PASS.
+- WSL zoom-media: monotonic + anchor tests 2/2 PASS
+  (monotonic_next_passes_in_order_stamps_and_clamps_regressions at
+  crates/zoom-media/src/sfu.rs:3902,
+  an_accepted_session_timeout_is_anchored_at_a_real_now at :3929).
+- Desktop logging panic tests 3/3 PASS
+  (a_panic_with_a_location_names_payload_thread_and_place at
+  crates/zoom-desktop/src/logging.rs:591,
+  a_panic_without_a_location_still_names_payload_and_thread at :604,
+  a_non_string_panic_payload_reads_as_the_sentinel at :610) plus the
+  close-arm capture test 1/1 PASS
+  (a_window_close_request_leaves_the_meeting_and_returns_to_welcome at
+  crates/zoom-desktop/src/app.rs:7365; the test now asserts the entry
+  INFO line reaches a subscriber, so deleting it fails). Negative
+  proof: INFO line disabled -> close-arm test FAIL -> restored
+  SHA-256 identical -> PASS (primary executed).
+- Client-media session: 6/6 PASS.
+- MSVC: transient classification + strikes tests PASS
+  (transient_feed_refusal_classifies_startup_codes_only at
+  crates/zoom-client-media/src/codec_mf.rs:3102 - extended with the
+  0xC00D36B2 negative at :3114 so MF_E_INVALIDREQUEST stays distinct
+  from MF_E_NOTACCEPTING - and
+  transient_strikes_reset_increment_and_preserve at :3120).
+- MSVC desktop --tests check PASS.
+- Clippy -D warnings PASS (pre-round-2-fix gate run, superseded - no
+  full-gate claim is made on the final tree yet; the primary re-runs
+  the gate after these docs).
+- New/extended tests (8): logging 3 (above), app close-arm 1
+  (extended), sfu 2 (above), codec transient classification 1
+  (extended w/ 0xC00D36B2 negative) + strikes 1.
+- Gate: `scripts/gate.ps1` PASS 14/14 rc=0 on the final tree (1271 passed in both
+  test-anon and test-accounts modes, kpi rc=0, attempt 1; an earlier pre-round-2 gate
+  run at 1271 was superseded by the QA strike-counter fix and re-run here).
+
+## 4. Locks
+- unsafe recount: 598/28 (5e85539) -> 599/28 (+1 word / 0 files net;
+  the one new unsafe is the codec_mf optimistic-retry block).
+- crates/zoom-client-media/src/hw_codec.rs DIFF_LINES=0 vs 5e85539.
+  Forbidden paths DIFF_LINES=0. Whole diff is the 7 files in section 1.
+
+## 5. QA
+- zr-qa-code r1 FAIL (1 major: unbounded-transient fallback defeat -
+  a wedged MFT dropping Ok(None) forever would never engage the Auto
+  software fallback; + 1 minor: close-arm test pin) -> fixes
+  (TRANSIENT_EXPIRY_LIMIT bound; close-arm capture assert) ->
+  zr-qa-code r2 PASS.
+- zr-qa-audit r1 FAIL (6 minor: Row50 wording x4, monotonic rationale,
+  stale SessionError clause, main panic scope, 36B2 pin, pin gaps) ->
+  fixes -> zr-qa-audit r2 FAIL (1 minor: sfu note overclaim) -> fix
+  (accepted-gap comment at crates/zoom-media/src/sfu.rs:3894) ->
+  zr-qa-audit r3 PASS. defects=0 final.
+
+## 6. Honesty
+- Verified headless: layering 4/4; WSL zoom-media monotonic + anchor
+  2/2; desktop logging panic x3 + close-arm capture 1/1 (+ negative
+  proof FAIL -> restored SHA-256 identical); client-media session 6/6;
+  MSVC transient classification + strikes PASS; MSVC desktop --tests
+  check PASS; clippy -D warnings PASS (pre-round-2-fix gate run,
+  superseded); unsafe recount 598/28 -> 599/28; hw_codec.rs
+  DIFF_LINES=0; every final-tree file:line in section 2.
+- Unverified live (checklist row 51): (a) live server no-warn
+  confirmation over a full join cycle (zoomd + desktop session);
+  (b) MF camera/screen first-frame on QSV without the E_UNEXPECTED
+  warn (needs a live share start); (c) NVIDIA candidate still rejects
+  cleanly to QSV (expected, by design); (d) a clean window close now
+  produces the INFO entry + exit lines live; (e) the media-worker
+  panic hook line live - owner-verifiable only via a deliberate
+  fault-injection build; do not induce a panic in the prod path.
+- Not-done: FnF-8 untouched; the live Row50 re-run (row50-run-2) as a
+  regression soak; the hook-install and poll_all clamp wiring unit
+  tests (accepted gaps, Tracks A and C). The _audit_dot3 bundle in the
+  worktree root is the user's untracked snapshot (the sensitive-scan
+  sole hit; it must leave the worktree before any push - NOT deleted
+  by us).

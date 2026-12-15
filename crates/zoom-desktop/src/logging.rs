@@ -20,12 +20,18 @@
 //! backend logs every generated shader at `info`, and `wgpu_core`'s per-frame
 //! device chatter is a debug aid - hundreds of lines that bury the capture and
 //! render lines a defect is read from.
+//!
+//! [`init`] also installs a panic hook that writes every panic to this same
+//! subscriber as one `error` line before the previously installed hook runs,
+//! so a panic on the main thread or a media-worker thread is visible in the
+//! log file too, not only on the stderr the default hook writes (Row50
+//! s5-opus20: a silent exit must say whether it was a panic).
 
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Mutex, Once};
 
 use tracing::level_filters::LevelFilter;
 use tracing::{Event, Subscriber};
@@ -41,9 +47,15 @@ const MAX_BYTES: u64 = 8 * 1024 * 1024;
 /// Rotated files kept beside the current one (`…log.1` … `…log.N`).
 const KEEP: usize = 3;
 
-/// Install the process's subscriber. Idempotent: a second call is a no-op, so a
-/// test that sets one up first is not overwritten.
+/// Install the process's subscriber, and the panic hook. Idempotent: a second
+/// call is a no-op, so a test that sets one up first is not overwritten.
 pub fn init() {
+    // First, and independent of the subscriber below: `try_init` may find a
+    // subscriber already installed (a second `init`, or one a test set up),
+    // but the panic hook is still installed exactly once either way, so
+    // panics reach whatever subscriber is in effect.
+    install_panic_hook();
+
     // The filter is derived rather than read straight from the environment:
     // the shader compilers are quieted unless the operator named them (see
     // `directives`). A malformed value falls back to `info` instead of
@@ -70,6 +82,64 @@ pub fn init() {
         Err(_) => {
             let _ = registry.try_init();
         }
+    }
+}
+
+/// Guards the panic hook so [`init`] can be called more than once without
+/// stacking hooks (a stacked hook would chain into itself and log twice).
+static PANIC_HOOK: Once = Once::new();
+
+/// Install the process-wide panic hook, exactly once.
+///
+/// Row50 s5-opus20 ended silently with no shutdown/panic trace, so a
+/// graceful close and an abrupt end were indistinguishable after the fact:
+/// the close path logged nothing, and a panic would have logged nothing to
+/// the file either (the default hook writes only to stderr). The hook is process-global, so it covers
+/// every thread, including the media worker, and it runs before unwinding.
+/// It emits one `tracing::error!` line through `init`'s subscriber - the
+/// stderr layer and the file layer, whose [`SinkWriter`] flushes on drop -
+/// so the line reaches both destinations before the previously installed
+/// hook (and its stderr output) continues. Installation is independent of
+/// the subscriber: `try_init` in [`init`] may find one already installed,
+/// but the hook is installed regardless, once.
+fn install_panic_hook() {
+    PANIC_HOOK.call_once(|| {
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            // Nothing here may panic: this runs inside an in-flight panic, so
+            // an `unwrap`/`expect` would abort instead of unwinding. Every
+            // step below is an infallible string operation or an `Option`
+            // fallback.
+            let thread = std::thread::current();
+            let thread_name = thread.name().unwrap_or("<unnamed>");
+            let location = info.location().map(|l| (l.file(), l.line(), l.column()));
+            let line = format_panic(&panic_payload(info.payload()), thread_name, location);
+            tracing::error!("{line}");
+            previous(info);
+        }));
+    });
+}
+
+/// The panic payload as text: the `&str`/`String` a `panic!("…")` carries, or
+/// a sentinel for any other payload shape, which has no readable form.
+fn panic_payload(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(message) = payload.downcast_ref::<&str>() {
+        (*message).to_string()
+    } else if let Some(message) = payload.downcast_ref::<String>() {
+        message.clone()
+    } else {
+        "<non-string panic payload>".to_string()
+    }
+}
+
+/// One panic as one log line: payload, thread, and location when the panic
+/// carried one. Pure, so the shape is pinned by tests without panicking.
+fn format_panic(payload: &str, thread: &str, location: Option<(&str, u32, u32)>) -> String {
+    match location {
+        Some((file, line, column)) => {
+            format!("panic on thread '{thread}' at {file}:{line}:{column}: {payload}")
+        }
+        None => format!("panic on thread '{thread}': {payload}"),
     }
 }
 
@@ -503,6 +573,53 @@ mod tests {
         assert_eq!(
             directives(Some("debug,wgpu_core=off"), None),
             "debug,wgpu_core=off,wgpu_hal=warn"
+        );
+    }
+
+    // Accepted gap (AUDIT FINDING 6): the pure format/payload helpers are
+    // pinned by the tests below, but `install_panic_hook`'s wiring itself is
+    // not exercised by unit tests. The hook is process-global and installed
+    // once via `Once`; installing it inside the test harness would perturb
+    // every other test's panic handling, and std offers no scoped/non-global
+    // panic-hook mechanism to install it under `with_default` +
+    // `catch_unwind` instead. Mitigation: the close-arm capture test in
+    // `app::tests` proves the subscriber path this hook logs through (a real
+    // `tracing` event reaches an in-memory sink), and the hook body itself
+    // is only these pure helpers plus chaining to the previous hook.
+
+    #[test]
+    fn a_panic_with_a_location_names_payload_thread_and_place() {
+        let line = format_panic(
+            "index out of bounds",
+            "media-worker",
+            Some(("src/media.rs", 42, 7)),
+        );
+        assert_eq!(
+            line,
+            "panic on thread 'media-worker' at src/media.rs:42:7: index out of bounds"
+        );
+    }
+
+    #[test]
+    fn a_panic_without_a_location_still_names_payload_and_thread() {
+        let line = format_panic("boom", "<unnamed>", None);
+        assert_eq!(line, "panic on thread '<unnamed>': boom");
+    }
+
+    #[test]
+    fn a_non_string_panic_payload_reads_as_the_sentinel() {
+        // The hook downcasts the payload before formatting; pin both readable
+        // shapes and the sentinel here, where no panic has to be caught.
+        let borrowed: Box<dyn std::any::Any + Send> = Box::new("boom");
+        assert_eq!(panic_payload(&*borrowed), "boom");
+        let owned: Box<dyn std::any::Any + Send> = Box::new(String::from("owned boom"));
+        assert_eq!(panic_payload(&*owned), "owned boom");
+        let other: Box<dyn std::any::Any + Send> = Box::new(42_u32);
+        assert_eq!(panic_payload(&*other), "<non-string panic payload>");
+        // And the sentinel flows through the formatter in the same shape.
+        assert_eq!(
+            format_panic(&panic_payload(&*other), "main", None),
+            "panic on thread 'main': <non-string panic payload>"
         );
     }
 

@@ -640,6 +640,18 @@ fn is_bad_datagram(e: &str0m::error::RtcError) -> bool {
     matches!(e, RtcError::Packet(..) | RtcError::Dtls(..))
 }
 
+/// The next stamp to hand str0m: never earlier than the last one this Sfu
+/// handed out. Defensive only: both call sites pass a fresh
+/// Instant::now() (poll_all itself takes no caller stamp), and Instant
+/// is monotonic, so under today's callers this is a no-op. It exists so
+/// a FUTURE caller feeding a snapshot stamp taken earlier cannot regress
+/// str0m time per-Sfu: str0m (and dimpl, its SCTP stack, with its own
+/// separately primed clock origin) treats a backwards step as
+/// 'Time went backwards'.
+fn monotonic_next(prev: Instant, now: Instant) -> Instant {
+    now.max(prev)
+}
+
 #[derive(Serialize, Clone, Default)]
 pub struct PubStat {
     pub id: u64,
@@ -859,6 +871,10 @@ pub struct Sfu {
     bwe_events_total: u64,
     epoch: u64,
     next_rank: Instant,
+    /// The latest instant this Sfu has handed to str0m (see
+    /// monotonic_next); poll_all clamps its tick against it so a stale
+    /// caller snapshot cannot move any session's clock backwards.
+    last_now: Instant,
     /// Loop instrumentation: how often the media thread cycles, how long the
     /// poll sweep takes, and how often the receive batch hit its cap.
     loop_iters: u64,
@@ -931,6 +947,7 @@ impl Sfu {
             bwe_events_total: 0,
             epoch: 0,
             next_rank: Instant::now(),
+            last_now: Instant::now(),
             loop_iters: 0,
             poll_ns_total: 0,
             full_batches: 0,
@@ -994,7 +1011,29 @@ impl Sfu {
             // Only the sending side needs an estimate.
             cfg = cfg.enable_bwe(Some(Bitrate::mbps(100)));
         }
-        cfg.build()
+        let mut rtc = cfg.build();
+        // Prime str0m's clock with a real Timeout before anything can call
+        // accept_offer on this Rtc. WHY: Rtc::new leaves
+        // last_now = already_happened() (str0m's BEGINNING origin: the
+        // first-ever prime instant minus 3600s) with need_init_time set;
+        // the first handle_input(Timeout(_)) runs init_time (str0m 0.15
+        // lib.rs:1780-1791), anchoring the Instant->unix conversion at that
+        // real now. Without the prime, accept_offer initializes SCTP with
+        // sctp.init(last_now = already_happened) while dimpl has already
+        // primed its OWN separate BEGINNING later, so
+        // already_happened_S < beginning_D and every join logged dimpl's
+        // 'Time went backwards' once (94x across the row50 server logs,
+        // clustered at joins). A failed prime is warned, not swallowed:
+        // accept_offer surfaces any real problem next. The stamp is
+        // clamped against this Sfu's last handed-out instant like every
+        // other tick it feeds str0m (see monotonic_next).
+        let prime = monotonic_next(self.last_now, Instant::now());
+        if let Err(e) = rtc.handle_input(Input::Timeout(prime)) {
+            tracing::warn!(
+                "sfu: priming str0m clock at build failed (continuing to accept): {e:?}"
+            );
+        }
+        rtc
     }
 
     /// A camera-only accept: the shape every caller used before screen share.
@@ -1613,7 +1652,16 @@ impl Sfu {
     /// Drive every session forward, then fan out whatever arrived. Returns the
     /// instant str0m next needs attention.
     pub fn poll_all(&mut self) -> Instant {
-        let now = Instant::now();
+        // Single choke point for the Timeout tick every session is driven
+        // with (sweep below): clamp against the last stamp this Sfu handed
+        // str0m (see monotonic_next). Defensive only — poll_all takes no
+        // caller stamp and passes a fresh Instant::now(), so the clamp is
+        // a no-op under a monotonic Instant today; it exists so a future
+        // snapshot-fed caller cannot regress str0m time. The media loop's
+        // own Instant::now() at the call site only times the pass
+        // (note_loop); it never reaches str0m.
+        let now = monotonic_next(self.last_now, Instant::now());
+        self.last_now = now;
         self.refresh_pub_ids();
         // Publishers marked dirty here leave the request on their next poll in
         // this same pass.
@@ -3840,6 +3888,67 @@ mod tests {
             layer(&sfu),
             Layer::High,
             "the presenter's cameras stayed low after its share ended"
+        );
+    }
+
+    // Accepted gaps: this pins the pure helper only. The poll_all clamp
+    // wiring (fresh stamp in, last_now stored back, tick fed to sweep) is
+    // NOT pinned by an_accepted_session_timeout_is_anchored_at_a_real_now
+    // below -- that test drives poll_output directly and pins the
+    // build_rtc prime, never poll_all. The clamp is a defensive no-op
+    // under a monotonic Instant (both sites pass fresh now()), so the
+    // wiring gap is accepted rather than papered over.
+    #[test]
+    fn monotonic_next_passes_in_order_stamps_and_clamps_regressions() {
+        let t0 = Instant::now();
+        let t1 = t0 + Duration::from_millis(5);
+        assert_eq!(
+            monotonic_next(t0, t1),
+            t1,
+            "an in-order stamp passes through"
+        );
+        assert_eq!(
+            monotonic_next(t1, t0),
+            t1,
+            "a regressed stamp returns the previous"
+        );
+        assert_eq!(monotonic_next(t0, t0), t0, "equal stamps pass through");
+    }
+
+    /// Regression (Track C): a freshly accepted session's first
+    /// Output::Timeout must be anchored at a real now. build_rtc primes
+    /// the Rtc with a real Timeout before accept_offer, so str0m's
+    /// last_now is that prime. Unprimed, Rtc::new leaves
+    /// last_now = already_happened() (str0m BEGINNING: the first-ever
+    /// prime minus 3600s) and the reported timeout is minutes-to-an-hour
+    /// old, so this assertion fails by construction on the unprimed code.
+    /// Existing tests that drive poll_all after accept keep working: the
+    /// prime is a Timeout feed like any other, and feeding again is
+    /// idempotent.
+    #[test]
+    fn an_accepted_session_timeout_is_anchored_at_a_real_now() {
+        let mut sfu = new_sfu();
+        accept_pub(&mut sfu, "primed");
+        let client = sfu
+            .clients
+            .iter_mut()
+            .find(|c| c.label == "primed")
+            .expect("publisher");
+        let mut timeout = None;
+        for _ in 0..128 {
+            match client.rtc.poll_output() {
+                Ok(Output::Timeout(t)) => {
+                    timeout = Some(t);
+                    break;
+                }
+                Ok(_) => continue,
+                Err(e) => panic!("poll_output after accept failed: {e:?}"),
+            }
+        }
+        let t = timeout.expect("accepted session never reported a timeout");
+        assert!(
+            t > Instant::now() - Duration::from_secs(2),
+            "first timeout {t:?} is anchored at the already_happened origin, not the build-time prime"
         );
     }
 }

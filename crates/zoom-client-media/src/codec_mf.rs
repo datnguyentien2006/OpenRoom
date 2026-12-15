@@ -133,6 +133,46 @@ const RPC_E_CHANGED_MODE: HRESULT = HRESULT(0x8001_0106u32 as i32);
 /// `E_FAIL` — one of the codes a stream-change retry may answer with.
 const E_FAIL: HRESULT = HRESULT(0x8000_4005u32 as i32);
 
+/// E_UNEXPECTED — an async MFT's startup transient on its first
+/// ProcessInput after BEGIN_STREAMING/START_OF_STREAM (observed live on
+/// the Intel QSV screen encoder: one refusal at encoder creation, then
+/// self-recovery). See is_transient_feed_refusal.
+const E_UNEXPECTED: HRESULT = HRESULT(0x8000_FFFFu32 as i32);
+
+/// Whether a ProcessInput refusal is a transient feed refusal the caller
+/// should retry within the same pump (bounded by ASYNC_DEADLINE, sample
+/// kept) instead of failing the call: MF_E_NOTACCEPTING (the documented
+/// wait-for-NeedInput refusal) and E_UNEXPECTED (the async-startup race
+/// above). Everything else — E_FAIL, MF_E_TRANSFORM_NEED_MORE_INPUT,
+/// stream-change and negotiation errors — keeps its existing propagation.
+fn is_transient_feed_refusal(code: HRESULT) -> bool {
+    code == MF_E_NOTACCEPTING || code == E_UNEXPECTED
+}
+
+/// Consecutive async encoder pumps that saw E_UNEXPECTED without any
+/// progress before pump_async escalates to Err (see
+/// next_transient_strikes). Three bounds a wedged MFT (E_UNEXPECTED on
+/// every ProcessInput) to three encode calls before the Auto wrapper's
+/// software fallback engages on Err, instead of dropping frames as
+/// Ok(None) forever. A healthy startup transient (observed once, row50)
+/// strikes briefly and resets on the first progress.
+const TRANSIENT_EXPIRY_LIMIT: u32 = 3;
+
+/// Strike count after one async encoder pump: any progress resets to 0; a
+/// pump that saw E_UNEXPECTED and made no progress increments by 1;
+/// anything else (plain MF_E_NOTACCEPTING backpressure, or neither)
+/// leaves the count unchanged. The bound is over consecutive pumps, not
+/// wall time.
+fn next_transient_strikes(prev: u32, saw_unexpected: bool, progressed: bool) -> u32 {
+    if progressed {
+        0
+    } else if saw_unexpected {
+        prev.saturating_add(1)
+    } else {
+        prev
+    }
+}
+
 /// A thread's COM apartment, held for as long as a codec needs it.
 ///
 /// `MFStartup` requires COM to be up. If the thread already initialized it in
@@ -234,7 +274,12 @@ fn shared_session() -> WinResult<Arc<SessionInner>> {
 
 /// Run one fallible MF/COM step, labelling the error with the call's name.
 fn step<T>(what: &str, r: WinResult<T>) -> WinResult<T> {
-    r.map_err(|e| windows::core::Error::new(e.code(), format!("{what}: {e}")))
+    // e.message(), not the Display form: Error's Display already appends
+    // the hex code in parens and the wrapping Error::new appends it
+    // again, which printed every stepped failure's hex code twice (the
+    // NVIDIA candidate rejection at ActivateObject, 0xC00D36B2 twice,
+    // row50).
+    r.map_err(|e| windows::core::Error::new(e.code(), format!("{what}: {}", e.message())))
 }
 
 fn enc_unavailable(e: &windows::core::Error) -> EncodeError {
@@ -1520,6 +1565,11 @@ pub struct MfH264Encoder {
     /// cannot-progress code: the current pump exits at once instead of
     /// waiting out the async deadline. Reset at every pump start.
     stream_change_exhausted: bool,
+    /// Consecutive async pumps that expired on E_UNEXPECTED with no
+    /// progress (see next_transient_strikes / TRANSIENT_EXPIRY_LIMIT).
+    /// Reset by any progress; plain NOTACCEPTING expiries leave it
+    /// unchanged.
+    transient_expiries: u32,
     sps: Vec<u8>,
     pps: Vec<u8>,
     selected_name: Option<String>,
@@ -1636,6 +1686,7 @@ impl MfH264Encoder {
             pending: VecDeque::new(),
             force_next: false,
             stream_change_exhausted: false,
+            transient_expiries: 0,
             sps: Vec::new(),
             pps: Vec::new(),
             selected_name: chosen_name,
@@ -1751,6 +1802,10 @@ impl MfH264Encoder {
         }
     }
 
+    // Sync MFTs have no async startup race, and there is no live evidence
+    // of a sync first-feed E_UNEXPECTED (row50's was the async QSV screen
+    // encoder), so the sync pump keeps propagating every refusal except
+    // NEED_MORE_INPUT, unchanged.
     fn pump_sync(&mut self, sample: &IMFSample) -> Result<Option<EncodedFrame>, EncodeError> {
         self.stream_change_exhausted = false;
         // SAFETY: ProcessInput on a live transform with a live sample.
@@ -1776,15 +1831,43 @@ impl MfH264Encoder {
         // MF_E_NOTACCEPTING means wait for the event like everyone else. A
         // successful optimistic feed consumes one need_input token if any
         // has accumulated (never below zero).
+        // A transient refusal (is_transient_feed_refusal) restores the
+        // sample instead of failing the call: MF_E_NOTACCEPTING waits for
+        // the event like everyone else, and E_UNEXPECTED is the async
+        // startup race (QSV right after BEGIN_STREAMING/START_OF_STREAM,
+        // before its worker accepts input — row50 screen encode: one
+        // refusal 106ms after selection, then ~29fps self-recovery). An
+        // E_UNEXPECTED refusal also arms optimistic_pending below: QSV was
+        // observed never firing NeedInput, so the retry must be token-free
+        // within this call or the frame is lost. The retry is bounded
+        // across calls by the strike counter at pump exit: a persistent
+        // E_UNEXPECTED escalates to Err instead of dropping forever.
+        let mut optimistic_pending = false;
+        // Strike accounting inputs for this call (see pump exit):
+        // saw_unexpected is set only by an E_UNEXPECTED classification
+        // (never plain NOTACCEPTING); progressed by any successful feed
+        // here or a drain into pending below.
+        let mut saw_unexpected = false;
+        let mut progressed = false;
+        let mut last_unexpected: Option<windows::core::Error> = None;
         if let Some(s) = input.take() {
             // SAFETY: the sample is the locally built input sample for this
             // call and the transform is exclusively owned (&mut self) for the
             // call duration; ProcessInput borrows both only for the call.
             match unsafe { self.transform.ProcessInput(0, &s, 0) } {
                 Ok(()) => {
+                    progressed = true;
                     let _ = saturating_dec_token(&self.need_input);
                 }
                 Err(e) if e.code() == MF_E_NOTACCEPTING => input = Some(s),
+                // Guard order: NOTACCEPTING handled above, so a transient
+                // refusal here is E_UNEXPECTED specifically.
+                Err(e) if is_transient_feed_refusal(e.code()) => {
+                    input = Some(s);
+                    optimistic_pending = true;
+                    saw_unexpected = true;
+                    last_unexpected = Some(e);
+                }
                 Err(e) => {
                     return Err(enc_unavailable(&e));
                 }
@@ -1799,35 +1882,95 @@ impl MfH264Encoder {
         // must not starve the drain behind the need branch. The mark
         // resets after a successful feed or a drain, so the next round
         // retries the feed (post-drain acceptance is the usual shape).
+        // A transient refusal in either feed branch (NOTACCEPTING or the
+        // E_UNEXPECTED startup race) restores its sample (and token, in
+        // the need branch) and marks feed_refused for this round; the
+        // optimistic_pending retry is the one exception to the
+        // feed_refused gate, because its MFT may never fire the token or
+        // the drain that would clear the gate.
         let mut feed_refused = false;
         while Instant::now() < deadline {
             if !self.pending.is_empty() || self.stream_change_exhausted {
                 break;
             }
             let mut fed = false;
-            // Peek first: the token is consumed only when a sample is
-            // actually being submitted, and never touched while input is
-            // None (tokens wait for the next call instead of being
-            // discarded).
-            if !feed_refused
+            if optimistic_pending
+                && input.is_some()
+                && let Some(s) = input.take()
+            {
+                // Token-free optimistic retry (see the optimistic feed
+                // above): no NeedInput may ever fire for this MFT, so the
+                // pending sample is re-offered each round until the
+                // deadline, bypassing the feed_refused gate. Each refusal
+                // still falls through to the drain/sleep below, so retries
+                // run at the loop's sleep cadence, never a tight spin. A
+                // NOTACCEPTING answer is a classification change — the MFT
+                // is now using the normal wait-for-NeedInput contract —
+                // so the flag clears and the token-gated branch below owns
+                // the sample from here.
+                // SAFETY: same contract as the optimistic feed above.
+                match unsafe { self.transform.ProcessInput(0, &s, 0) } {
+                    Ok(()) => {
+                        fed = true;
+                        feed_refused = false;
+                        optimistic_pending = false;
+                        progressed = true;
+                        // Consume a token best-effort, like a successful
+                        // optimistic feed (never below zero).
+                        let _ = saturating_dec_token(&self.need_input);
+                    }
+                    Err(e) if e.code() == MF_E_NOTACCEPTING => {
+                        input = Some(s);
+                        feed_refused = true;
+                        optimistic_pending = false;
+                    }
+                    Err(e) if is_transient_feed_refusal(e.code()) => {
+                        input = Some(s);
+                        feed_refused = true;
+                        saw_unexpected = true;
+                        last_unexpected = Some(e);
+                    }
+                    Err(e) => {
+                        return Err(enc_unavailable(&e));
+                    }
+                }
+            } else if !feed_refused
                 && input.is_some()
                 && self.need_input.load(Ordering::Acquire) > 0
                 && saturating_dec_token(&self.need_input)
                 && let Some(s) = input.take()
             {
-                // SAFETY: ProcessInput only after METransformNeedInput,
-                // on the caller's thread (never from the callback); the
-                // sample is the locally built input for this call and the
+                // Peek first (above): the token is consumed only when a
+                // sample is actually being submitted. SAFETY:
+                // ProcessInput only after METransformNeedInput, on the
+                // caller's thread (never from the callback); the sample
+                // is the locally built input for this call and the
                 // transform is exclusively owned (&mut self).
                 match unsafe { self.transform.ProcessInput(0, &s, 0) } {
                     Ok(()) => {
                         fed = true;
                         feed_refused = false;
+                        optimistic_pending = false;
+                        progressed = true;
                     }
                     Err(e) if e.code() == MF_E_NOTACCEPTING => {
                         input = Some(s);
                         restore_token(&self.need_input);
                         feed_refused = true;
+                    }
+                    Err(e) if is_transient_feed_refusal(e.code()) => {
+                        // E_UNEXPECTED past a real NeedInput token: the
+                        // startup race again. Restore sample AND token,
+                        // and arm the token-free retry — feed_refused
+                        // alone would block re-feeding until a drain that
+                        // may never come (nothing fed yet, no output
+                        // pending).
+                        input = Some(s);
+                        restore_token(&self.need_input);
+                        feed_refused = true;
+                        optimistic_pending = true;
+                        saw_unexpected = true;
+                        last_unexpected = Some(e);
                     }
                     Err(e) => {
                         return Err(enc_unavailable(&e));
@@ -1847,6 +1990,33 @@ impl MfH264Encoder {
             } else {
                 std::thread::sleep(Duration::from_millis(1));
             }
+        }
+        // Strike accounting (see next_transient_strikes): progress this
+        // call (a successful feed, or output drained into pending) resets
+        // the count to 0; an E_UNEXPECTED expiry with no progress
+        // increments it; a plain MF_E_NOTACCEPTING expiry leaves it
+        // unchanged (waiting for NeedInput is normal backpressure, not
+        // wedge evidence, so it preserves the existing Ok(None) drop
+        // semantics). At TRANSIENT_EXPIRY_LIMIT consecutive strikes the
+        // pump escalates to Err carrying the retained refusal: without
+        // this bound a wedged MFT would drop every frame as Ok(None)
+        // forever and the Auto wrapper's Err-triggered software fallback
+        // would never engage. Healthy warm-up is safe: the row50 startup
+        // transient struck once, and the first feed/drain progress resets
+        // the count — the bound is over consecutive pumps, not total.
+        let progressed = progressed || !self.pending.is_empty();
+        let strikes = next_transient_strikes(self.transient_expiries, saw_unexpected, progressed);
+        self.transient_expiries = strikes;
+        if strikes >= TRANSIENT_EXPIRY_LIMIT
+            && let Some(e) = last_unexpected
+        {
+            return Err(enc_unavailable(&windows::core::Error::new(
+                e.code(),
+                format!(
+                    "E_UNEXPECTED async transient persisted without progress for {strikes} consecutive pumps: {}",
+                    e.message()
+                ),
+            )));
         }
         Ok(self.pending.pop_front())
     }
@@ -1948,7 +2118,9 @@ fn i420_to_nv12_into(frame: &YuvFrame, out: &mut Vec<u8>) {
 enum FeedHead {
     /// The queued sample was accepted and popped.
     Fed,
-    /// The MFT refused it with MF_E_NOTACCEPTING; the sample stays queued.
+    /// The MFT refused it with MF_E_NOTACCEPTING (or, on async pumps, the
+    /// E_UNEXPECTED startup transient — see try_feed_head); the sample
+    /// stays queued.
     NotAccepting,
     /// The input queue was empty; nothing was submitted.
     Empty,
@@ -2561,7 +2733,15 @@ impl MfH264Decoder {
         }
     }
 
-    fn try_feed_head(&mut self) -> Result<FeedHead, DecodeError> {
+    // allow_startup_transient: async pumps pass true so the E_UNEXPECTED
+    // startup race classifies as NotAccepting (sample stays queued, retry
+    // next round/call) exactly like the encoder's async pump; the sync
+    // pump passes false and keeps propagating, like the encoder's sync
+    // pump (no evidence of a sync first-feed E_UNEXPECTED). The decoder
+    // needs no strike counter like the encoder's: its samples stay queued
+    // and decode_nv12 bounds that queue (90 samples -> Err), which is its
+    // escalation path if a wedged MFT never accepts input.
+    fn try_feed_head(&mut self, allow_startup_transient: bool) -> Result<FeedHead, DecodeError> {
         if let Some(sample) = self.input_queue.front() {
             // SAFETY: ProcessInput on a live transform with a live sample;
             // the sample stays queued unless the MFT accepted it.
@@ -2572,6 +2752,9 @@ impl MfH264Decoder {
                     Ok(FeedHead::Fed)
                 }
                 Err(e) if e.code() == MF_E_NOTACCEPTING => Ok(FeedHead::NotAccepting),
+                Err(e) if allow_startup_transient && is_transient_feed_refusal(e.code()) => {
+                    Ok(FeedHead::NotAccepting)
+                }
                 Err(e) => Err(dec_unavailable(&e)),
             }
         } else {
@@ -2586,7 +2769,7 @@ impl MfH264Decoder {
         // be drained dry between feeds (NOTACCEPTING leaves the rest queued
         // for the next call instead of dropping them).
         while !self.input_queue.is_empty() {
-            match self.try_feed_head()? {
+            match self.try_feed_head(false)? {
                 FeedHead::Fed => {}
                 FeedHead::NotAccepting | FeedHead::Empty => break,
             }
@@ -2618,7 +2801,7 @@ impl MfH264Decoder {
         // Optimistic first feed (see the encoder pump): some async MFTs
         // accept input before any NeedInput event is observed. A successful
         // optimistic feed consumes one need_input token if any accumulated.
-        match self.try_feed_head()? {
+        match self.try_feed_head(true)? {
             FeedHead::Fed => {
                 let _ = saturating_dec_token(&self.need_input);
             }
@@ -2638,7 +2821,7 @@ impl MfH264Decoder {
             if saturating_dec_token(&self.have_output) {
                 self.drain_one()?;
             } else if !self.input_queue.is_empty() && saturating_dec_token(&self.need_input) {
-                match self.try_feed_head()? {
+                match self.try_feed_head(true)? {
                     FeedHead::Fed => {}
                     FeedHead::NotAccepting | FeedHead::Empty => {
                         restore_token(&self.need_input);
@@ -2910,6 +3093,44 @@ mod tests {
         }
         assert_eq!(taken, 1000);
         assert_eq!(shared.load(Ordering::Acquire), 0);
+    }
+
+    // Accepted gap: injecting a live E_UNEXPECTED needs a hardware MFT.
+    // The mf_hw_* MSVC tests below cover the pumps live on the bench host;
+    // the classification and strike helpers are pinned purely here.
+    #[test]
+    fn transient_feed_refusal_classifies_startup_codes_only() {
+        assert!(
+            is_transient_feed_refusal(MF_E_NOTACCEPTING),
+            "MF_E_NOTACCEPTING (0xC00D36B5)"
+        );
+        assert!(
+            is_transient_feed_refusal(HRESULT(0x8000_FFFFu32 as i32)),
+            "E_UNEXPECTED (0x8000FFFF)"
+        );
+        assert!(!is_transient_feed_refusal(E_FAIL));
+        assert!(!is_transient_feed_refusal(MF_E_TRANSFORM_NEED_MORE_INPUT));
+        assert!(
+            !is_transient_feed_refusal(HRESULT(0xC00D_36B2u32 as i32)),
+            "MF_E_INVALIDREQUEST (0xC00D36B2) stays distinct from MF_E_NOTACCEPTING (0xC00D36B5)"
+        );
+    }
+
+    #[test]
+    fn transient_strikes_reset_increment_and_preserve() {
+        assert_eq!(TRANSIENT_EXPIRY_LIMIT, 3);
+        // Any progress resets, even if E_UNEXPECTED was also seen this pump.
+        assert_eq!(next_transient_strikes(2, true, true), 0);
+        assert_eq!(next_transient_strikes(2, false, true), 0);
+        // Unexpected-only expiry increments by one, up to the limit.
+        assert_eq!(next_transient_strikes(0, true, false), 1);
+        assert_eq!(next_transient_strikes(1, true, false), 2);
+        let at_limit = next_transient_strikes(2, true, false);
+        assert_eq!(at_limit, TRANSIENT_EXPIRY_LIMIT);
+        assert!(at_limit >= TRANSIENT_EXPIRY_LIMIT);
+        // Plain NOTACCEPTING expiry (neither flag) leaves the count intact.
+        assert_eq!(next_transient_strikes(2, false, false), 2);
+        assert_eq!(next_transient_strikes(0, false, false), 0);
     }
 
     #[test]
