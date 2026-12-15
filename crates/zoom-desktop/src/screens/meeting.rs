@@ -1689,6 +1689,24 @@ fn dock<'a>(
             action.clone(),
             false,
         )),
+        // A browser-tab share that ended because its tab closed: like the
+        // closed window above, the share is over but nothing failed.
+        Some(screen) if screen.tab_closed => Some(dock_status_line(
+            tokens,
+            lang,
+            i18n::t(lang, K::RoomShareTabClosed).to_string(),
+            action.clone(),
+            false,
+        )),
+        // A tab share switched away from its tab: still sharing, but paused,
+        // and its sentence offers the way back to the shared tab.
+        Some(screen) if screen.tab_paused => Some(dock_status_line(
+            tokens,
+            lang,
+            i18n::t(lang, K::RoomShareTabPaused).to_string(),
+            action.clone(),
+            false,
+        )),
         // The status is an indicator only: the dock's share control, right of
         // it, is the single Stop action. An action button here too is what made
         // two "Stop sharing" buttons sit on the bar at once. The sentence names
@@ -2196,16 +2214,23 @@ fn chat_line_row<'a>(tokens: Tokens, line: &'a zoom_proto::ws::ChatLine) -> Elem
 }
 
 /// The action a share-status sentence offers, from this client's own share
-/// reply. Only a failure is dismissible there; a live share's sentence is a
+/// reply. A failure (or a closed window/tab) is dismissible there; a paused
+/// tab share offers Return to shared tab; a live share's sentence is a
 /// status, and its one action is the dock's share control to its right (the
-/// single "Dừng chia sẻ"). A stop button on the sentence too is the duplicate
-/// pair the operator saw. Pure so the rule is a value a test can pin.
+/// single stop). A stop button on the sentence too is the duplicate pair the
+/// operator saw. Pure so the rule is a value a test can pin.
 fn share_status_action(screen: Option<&crate::media::ScreenReply>) -> Option<(K, Message)> {
     match screen {
-        // A failure and a closed window both leave a sentence that will not
-        // clear on its own, so both offer Dismiss. A live share's sentence is a
-        // status, and its one action is the dock's share control to its right.
-        Some(reply) if reply.error.is_some() || reply.target_closed => {
+        // A paused tab share is still live, and its sentence offers the way
+        // back to the shared tab rather than a duplicate stop.
+        Some(reply) if reply.tab_paused => {
+            Some((K::RoomShareReturnToTab, Message::ReturnToSharedTab))
+        }
+        // A failure, a closed window and a closed tab all leave a sentence
+        // that will not clear on its own, so all offer Dismiss. A live
+        // share's sentence is a status, and its one action is the dock's
+        // share control to its right.
+        Some(reply) if reply.error.is_some() || reply.target_closed || reply.tab_closed => {
             Some((K::CommonDismiss, Message::DismissShareError))
         }
         _ => None,
@@ -3200,6 +3225,8 @@ mod tests {
             control: true,
             error: None,
             target_closed: false,
+            tab_paused: false,
+            tab_closed: false,
         };
         assert!(
             share_status_action(Some(&sharing)).is_none(),
@@ -3211,10 +3238,47 @@ mod tests {
             control: true,
             error: Some("boom".into()),
             target_closed: false,
+            tab_paused: false,
+            tab_closed: false,
         };
         assert!(
             share_status_action(Some(&failed)).is_some(),
             "a failed share offered no dismiss"
+        );
+        // A paused tab share keeps its live sentence's replacement and offers
+        // the way back to its tab, not Dismiss and not a second stop.
+        let paused = crate::media::ScreenReply {
+            sharing: true,
+            claiming: false,
+            control: true,
+            error: None,
+            target_closed: false,
+            tab_paused: true,
+            tab_closed: false,
+        };
+        assert!(
+            matches!(
+                share_status_action(Some(&paused)),
+                Some((K::RoomShareReturnToTab, Message::ReturnToSharedTab))
+            ),
+            "a paused tab share must offer Return to shared tab"
+        );
+        // A closed tab joins the closed window: Dismiss, no error.
+        let tab_closed = crate::media::ScreenReply {
+            sharing: false,
+            claiming: false,
+            control: true,
+            error: None,
+            target_closed: false,
+            tab_paused: false,
+            tab_closed: true,
+        };
+        assert!(
+            matches!(
+                share_status_action(Some(&tab_closed)),
+                Some((K::CommonDismiss, Message::DismissShareError))
+            ),
+            "a closed tab must offer Dismiss"
         );
         assert!(share_status_action(None).is_none());
     }

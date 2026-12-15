@@ -37,6 +37,26 @@ pub(crate) fn share_exclude_self_enabled() -> bool {
     parse_share_exclude_self(std::env::var("ZR_SHARE_EXCLUDE_SELF").ok().as_deref())
 }
 
+/// WDA_EXCLUDEFROMCAPTURE's numeric value, ungated so the pure
+/// exclude_active_for predicate below stays testable on every build; the
+/// windows imp asserts this equals the windows-sys constant it actually passes.
+#[cfg_attr(
+    not(all(target_os = "windows", feature = "screen-wgc")),
+    allow(dead_code)
+)] // the windows imp is its only production caller; unit tests exercise it on every build
+const WDA_EXCLUDE_VALUE: u32 = 0x11;
+
+/// Whether a GetWindowDisplayAffinity readback means the window really is
+/// excluded from capture. Pure, so the log's exclude_active field is a value
+/// a test can pin without a window.
+#[cfg_attr(
+    not(all(target_os = "windows", feature = "screen-wgc")),
+    allow(dead_code)
+)] // the windows imp is its only production caller; unit tests exercise it on every build
+pub(crate) fn exclude_active_for(actual: u32) -> bool {
+    actual == WDA_EXCLUDE_VALUE
+}
+
 /// Resolve this client's window and set its capture affinity, returning whether
 /// the window is now excluded from capture. On a build with no desktop capture
 /// there is nothing to exclude, so it reports `true` and issues no work.
@@ -46,7 +66,7 @@ pub fn task(excluded: bool) -> iced::Task<bool> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_share_exclude_self;
+    use super::{exclude_active_for, parse_share_exclude_self};
 
     #[test]
     fn the_share_exclude_self_gate_defaults_on_and_only_explicit_off_disables() {
@@ -76,6 +96,17 @@ mod tests {
                 "{value:?} must disable the capture exclusion"
             );
         }
+    }
+
+    #[test]
+    fn exclude_active_for_names_only_the_exclude_value() {
+        assert!(exclude_active_for(0x11), "WDA_EXCLUDEFROMCAPTURE is active");
+        assert!(!exclude_active_for(0x0), "WDA_NONE is not exclude-active");
+        assert!(!exclude_active_for(0x1), "only the exclude value is active");
+        assert!(
+            !exclude_active_for(u32::MAX),
+            "a failed readback sentinel is not exclude-active"
+        );
     }
 }
 
@@ -118,14 +149,14 @@ mod imp {
     fn apply(window: &dyn iced::window::Window, excluded: bool) -> bool {
         let Ok(handle) = window.window_handle() else {
             tracing::warn!(
-                wda_exclude = excluded,
+                exclude_requested = excluded,
                 "screen capture exclusion unavailable"
             );
             return false;
         };
         let RawWindowHandle::Win32(win) = handle.as_raw() else {
             tracing::warn!(
-                wda_exclude = excluded,
+                exclude_requested = excluded,
                 "screen capture exclusion unavailable"
             );
             return false;
@@ -140,7 +171,7 @@ mod imp {
         let applied = unsafe { SetWindowDisplayAffinity(hwnd, wanted) != 0 };
         if !applied {
             tracing::warn!(
-                wda_exclude = excluded,
+                exclude_requested = excluded,
                 "screen capture exclusion was refused by the platform"
             );
             return false;
@@ -153,18 +184,19 @@ mod imp {
         let visible = unsafe { IsWindowVisible(hwnd) != 0 };
         let ok = applied && read && readback == wanted;
         tracing::info!(
-            "window display affinity hwnd=0x{:x} visible={} requested=0x{:x} actual=0x{:x} wda_exclude={}",
+            "window display affinity hwnd=0x{:x} visible={} requested=0x{:x} actual=0x{:x} exclude_active={} wda_supported={}",
             hwnd_value,
             visible,
             wanted,
             readback,
-            ok
+            super::exclude_active_for(readback),
+            applied
         );
         if ok {
             true
         } else {
             tracing::warn!(
-                wda_exclude = excluded,
+                exclude_requested = excluded,
                 readback = readback,
                 "screen capture exclusion readback did not match the requested affinity"
             );
@@ -180,6 +212,11 @@ mod imp {
         fn the_affinity_follows_the_share() {
             assert_eq!(affinity(true), WDA_EXCLUDEFROMCAPTURE);
             assert_eq!(affinity(false), WDA_NONE);
+            assert_eq!(
+                super::super::WDA_EXCLUDE_VALUE,
+                WDA_EXCLUDEFROMCAPTURE,
+                "the ungated predicate value must match the windows-sys constant"
+            );
         }
     }
 }

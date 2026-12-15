@@ -31,6 +31,10 @@ use zoom_client_media::scale::scaled_to;
 use zoom_client_media::screen::fit_even;
 use zoom_client_media::screen_source::{CaptureTarget, ScreenSource};
 use zoom_client_media::send::{PacketSink, ScreenPacket};
+use zoom_client_media::tab_lock::{TabLockGuard, TabLockShared, TabLockState, start_tab_lock};
+use zoom_client_media::window_tabs::{
+    TabLockIdentity, pid_for_hwnd, settle_verified_title, tab_lock_enabled_from_env,
+};
 
 /// The 720p software screen tier: the ceiling box for a software (OpenH264)
 /// encode, from the encoder's own tier constant. A 1080p (or larger) display
@@ -220,6 +224,9 @@ pub enum ScreenEnd {
     /// A window share ended because its window was closed. No payload: the
     /// dock has one sentence for it, and it is not an error.
     TargetClosed,
+    /// A browser-tab share ended because its tab was closed. No payload: the
+    /// dock names it, and it is not an error.
+    TabClosed,
 }
 
 /// What the screen thread sends the send thread: an encoded access unit, or the
@@ -259,6 +266,10 @@ pub enum CaptureHealth {
     /// The shared window no longer exists. The share's own closed-flow ends
     /// the share; this variant exists for logging and completeness.
     TargetClosed,
+    /// The shared browser tab is no longer the showing tab: the tab-lock
+    /// holds the share paused (last verified frame only) until the user
+    /// returns to the tab or the share ends.
+    PausedWrongTab,
 }
 
 #[cfg(any(all(target_os = "windows", feature = "screen-wgc"), test))]
@@ -351,11 +362,14 @@ pub struct CaptureHealthFacts {
     pub others_cover: bool,
     /// All windows above the target together fully cover it.
     pub all_cover: bool,
+    /// The tab-lock reports the shared tab is no longer the showing tab.
+    pub tab_paused: bool,
 }
 
 #[cfg(any(all(target_os = "windows", feature = "screen-wgc"), test))]
 /// Classify a probe's facts, in priority order: a gone target is closed; an
-/// iconic one is minimized; own windows covering it alone (or jointly,
+/// iconic one is minimized; a tab-lock-paused tab is paused; own windows
+/// covering it alone (or jointly,
 /// where the others alone would not cover it) occlude by self; any other
 /// full cover is by another window; anything partly showing — including a
 /// perfectly static, fully visible window — is `Active`.
@@ -368,6 +382,8 @@ pub(crate) fn classify_capture_health(facts: CaptureHealthFacts) -> CaptureHealt
         CaptureHealth::TargetClosed
     } else if facts.target_iconic {
         CaptureHealth::Minimized
+    } else if facts.tab_paused {
+        CaptureHealth::PausedWrongTab
     } else if facts.self_rects_cover || (facts.all_cover && !facts.others_cover) {
         CaptureHealth::OccludedBySelf
     } else if facts.all_cover {
@@ -381,10 +397,10 @@ pub(crate) fn classify_capture_health(facts: CaptureHealthFacts) -> CaptureHealt
 /// (a window or a browser tab in one) can be
 /// minimized or occluded; a monitor share is never probed and stays
 /// `Active`, so a static slide never warns.
-fn probe_capture_health(target: CaptureTarget) -> CaptureHealth {
+fn probe_capture_health(target: CaptureTarget, tab_paused: bool) -> CaptureHealth {
     match target {
-        CaptureTarget::Window { hwnd, .. } => probe_window_capture_health(hwnd),
-        CaptureTarget::BrowserTab { hwnd, .. } => probe_window_capture_health(hwnd),
+        CaptureTarget::Window { hwnd, .. } => probe_window_capture_health(hwnd, tab_paused),
+        CaptureTarget::BrowserTab { hwnd, .. } => probe_window_capture_health(hwnd, tab_paused),
         _ => CaptureHealth::Active,
     }
 }
@@ -395,7 +411,7 @@ fn probe_capture_health(target: CaptureTarget) -> CaptureHealth {
 /// that `IsWindow` itself reports gone, which the classified facts name
 /// `TargetClosed` (the share's own closed-flow still ends the share).
 #[cfg(all(target_os = "windows", feature = "screen-wgc"))]
-fn probe_window_capture_health(hwnd_value: u64) -> CaptureHealth {
+fn probe_window_capture_health(hwnd_value: u64, tab_paused: bool) -> CaptureHealth {
     use windows_sys::Win32::Foundation::{HWND, RECT};
     use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -420,7 +436,14 @@ fn probe_window_capture_health(hwnd_value: u64) -> CaptureHealth {
     let mut raw = RECT::default();
     // SAFETY: `raw` is a live local the call fills; `hwnd` is the live target.
     if unsafe { GetWindowRect(hwnd, &mut raw) == 0 } {
-        return CaptureHealth::Active;
+        // A failed rect read says nothing about the tab lock: keep a
+        // known pause (priority below Closed/Minimized, handled above)
+        // rather than falsely reporting the share resumed.
+        return if tab_paused {
+            CaptureHealth::PausedWrongTab
+        } else {
+            CaptureHealth::Active
+        };
     }
     let target_rect = Rect {
         x: raw.left,
@@ -507,14 +530,20 @@ fn probe_window_capture_health(hwnd_value: u64) -> CaptureHealth {
         self_rects_cover: is_rect_fully_covered(target_rect, &self_rects),
         others_cover: is_rect_fully_covered(target_rect, &other_rects),
         all_cover: is_rect_fully_covered(target_rect, &all_rects),
+        tab_paused,
     })
 }
 
-/// Without the Windows capture backend there is no window to probe, and a
-/// health report would only ever be a guess, so the stub stays `Active`.
+/// Without the Windows capture backend there is no window to probe, so
+/// occlusion stays `Active`; a tab-lock pause is still reported, as it
+/// needs no window read.
 #[cfg(not(all(target_os = "windows", feature = "screen-wgc")))]
-fn probe_window_capture_health(_hwnd_value: u64) -> CaptureHealth {
-    CaptureHealth::Active
+fn probe_window_capture_health(_hwnd_value: u64, tab_paused: bool) -> CaptureHealth {
+    if tab_paused {
+        CaptureHealth::PausedWrongTab
+    } else {
+        CaptureHealth::Active
+    }
 }
 
 /// The newest frame this client is sharing, for the local Stage.
@@ -827,6 +856,73 @@ fn build_screen_encoder(
     }
 }
 
+/// The tab-lock guard handle the send loop owns: the shared probe state and
+/// the guard that stops it on drop.
+type TabLockSharedHandle = (Arc<TabLockShared>, TabLockGuard);
+
+/// What the tab-lock gate does with one captured frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TabGateHit {
+    /// Encode live, as a share with no gate does.
+    Encode,
+    /// Hold this frame while the showing tab is being verified.
+    DropPending,
+    /// Hold live frames while another tab shows; keepalive only.
+    DropPaused,
+    /// The locked tab is closed: end the share as TabClosed.
+    EndTabClosed,
+}
+
+/// The gate decision for one frame, from the tab-lock state and the two
+/// mismatch witnesses. Closed and paused are the state's own word; pending
+/// holds; active encodes only when neither witness disagrees with the
+/// verified snapshot. Pure, so the matrix is unit-tested without a share.
+fn tab_gate_decision(
+    state: TabLockState,
+    epoch_mismatch: bool,
+    title_mismatch: bool,
+) -> TabGateHit {
+    match state {
+        TabLockState::TabClosed => TabGateHit::EndTabClosed,
+        TabLockState::PausedWrongTab => TabGateHit::DropPaused,
+        TabLockState::PendingVerify => TabGateHit::DropPending,
+        TabLockState::Active => {
+            if epoch_mismatch || title_mismatch {
+                TabGateHit::DropPending
+            } else {
+                TabGateHit::Encode
+            }
+        }
+    }
+}
+
+/// Read a window title into a buffer as UTF-16, returning the length
+/// written (0 when the read fails or there is no backend).
+#[cfg(all(target_os = "windows", feature = "screen-wgc"))]
+fn read_window_title_utf16(hwnd: u64, buf: &mut [u16]) -> usize {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowTextW;
+    if buf.is_empty() {
+        return 0;
+    }
+    // SAFETY: buf is a live, writable slice of buf.len() u16s for the call,
+    // and hwnd is the shared tab's window handle value from enumeration;
+    // GetWindowTextW writes at most buf.len() code units and takes no
+    // ownership of the handle.
+    let written = unsafe { GetWindowTextW(hwnd as HWND, buf.as_mut_ptr(), buf.len() as i32) };
+    if written < 0 {
+        0
+    } else {
+        (written as usize).min(buf.len())
+    }
+}
+
+/// Without the Windows capture backend there is no title to read, so the
+/// title witness never disagrees (length 0).
+#[cfg(not(all(target_os = "windows", feature = "screen-wgc")))]
+fn read_window_title_utf16(_hwnd: u64, _buf: &mut [u16]) -> usize {
+    0
+}
 /// The capture-and-encode loop on the thread that opened `source`: fit every
 /// frame into the ceiling box for the encoder in force, encode it, and pace
 /// the pull at the share rate.
@@ -895,6 +991,43 @@ fn screen_send_loop<S: Capture>(mut source: S, loop_args: SendLoop<'_>) {
             }
         };
     tracing::info!(backend = %backend, mft = %mft_name.as_deref().unwrap_or("-"), "screen encode backend selected");
+
+    // Tab-lock gate (browser-tab shares only, env-gated in the media crate):
+    // the guard lives in this function's scope, so its Drop joins the guard
+    // thread on every exit path below (disconnected, tab-closed end,
+    // source-closed end, stop). Window and monitor shares never build one
+    // and run the loop exactly as before.
+    let mut tab_lock: Option<TabLockSharedHandle> = None;
+    if let CaptureTarget::BrowserTab {
+        hwnd,
+        browser_name,
+        tab_title,
+        runtime_id,
+        ..
+    } = &target
+        && tab_lock_enabled_from_env()
+    {
+        let identity = TabLockIdentity::new(
+            *hwnd,
+            pid_for_hwnd(*hwnd),
+            browser_name,
+            tab_title,
+            runtime_id.clone(),
+        );
+        let verified = settle_verified_title(*hwnd);
+        tab_lock = Some(start_tab_lock(identity, verified));
+    }
+    // Gate state: the last frame encoded live (the keepalive source while
+    // paused), the verified-title snapshot cache (version seeded to force
+    // the first snapshot), and the pending/keepalive rate-limit stamps.
+    let mut last_valid_frame: Option<Arc<YuvFrame>> = None;
+    let mut verified_title_cache: Vec<u16> = Vec::new();
+    let mut verified_title_version: u64 = u64::MAX;
+    let mut pending_seen_at: Option<Instant> = None;
+    let mut last_pending_signal: Option<Instant> = None;
+    let mut last_pending_warn: Option<Instant> = None;
+    let mut last_keepalive_at: Option<Instant> = None;
+    let mut tab_lock_drops: u64 = 0;
 
     // The capture interval is governed by the ScreenGovernor declared
     // here: it starts at the base SCREEN_FPS cadence and is re-derived
@@ -1123,110 +1256,275 @@ fn screen_send_loop<S: Capture>(mut source: S, loop_args: SendLoop<'_>) {
                         frame: Arc::clone(&frame),
                     });
                 }
-                // A keyframe request is a bit, not a call: read and clear it, so
-                // one PLI produces one IDR and a storm cannot stack them. The
-                // debounce admits at most one PLI-forced IDR per interval; a
-                // request inside the window stays pending (and counts as
-                // suppressed for this frame) instead of being lost, so a
-                // genuine recovery still lands once the window opens.
-                let now = Instant::now();
-                let fresh = take_keyframe_request(pli, honour_pli);
-                if fresh {
-                    pli_wanted += 1;
-                }
-                let wanted = fresh || pending_force;
-                let force = if wanted && admit_screen_keyframe(last_forced, now) {
-                    last_forced = Some(now);
-                    pending_force = false;
-                    pli_keyframes += 1;
-                    true
-                } else {
-                    if fresh {
-                        pli_suppressed += 1;
-                    }
-                    pending_force = wanted;
-                    false
-                };
-                // A change in the source's own size forces an IDR on this
-                // frame even when the fitted box is unchanged (a source that
-                // grew or shrank inside the same fitted box): receivers get a fresh reference at the
-                // resolution switch instead of a P-frame chain across it. When
-                // the box did change, the recreated encoder's first encode is
-                // that IDR already and this changes nothing.
-                let force = force || raw_changed;
-                let enc_started = Instant::now();
-                let enc_result = encoder.encode(&frame, force);
-                let enc_ms = enc_started.elapsed();
-                encode_ms_total += enc_ms;
-                encode_calls += 1;
-                encode_ms_last = enc_ms.as_secs_f64() * 1000.0;
-                // Governor: fold this attempt into the ScreenGovernor,
-                // which steps the cadence only on sustained encode cost
-                // past its minimum dwell. Cadence only — the over-budget
-                // guard below still counts its own per-encode streak and
-                // latches the step-down exactly as before, and a governor
-                // change here never resets that streak. The clock is the
-                // loop start (started): monotonic seconds from share start.
-                if let Some(new_fps) =
-                    governor.on_encode(encode_ms_last, started.elapsed().as_secs_f64())
-                {
-                    interval_secs = governor.interval_secs();
-                    interval = Duration::from_secs_f64(interval_secs);
-                    tracing::info!(
-                        encode_ema_ms = governor.ema_ms.unwrap_or(0.0),
-                        fps = new_fps,
-                        interval_secs = interval_secs,
-                        "screen capture interval governed by encode cost"
+                // Tab-lock gate: decide this frame's fate before any encode.
+                // Only a browser-tab share with the env gate on has a lock;
+                // every other share decides Encode and runs as before. Held
+                // frames fall through to pacing and telemetry below; they are
+                // never sent and never become the last valid frame.
+                let mut gate_was_active = false;
+                let gate_decision = if let Some((shared, _guard)) = tab_lock.as_ref() {
+                    let _ = shared.snapshot_verified_title(
+                        &mut verified_title_cache,
+                        &mut verified_title_version,
                     );
+                    let tab_hwnd = match &target {
+                        CaptureTarget::BrowserTab { hwnd, .. } => *hwnd,
+                        _ => 0,
+                    };
+                    let mut title_buf = [0u16; 512];
+                    let title_len = read_window_title_utf16(tab_hwnd, &mut title_buf);
+                    let title_mismatch =
+                        title_len > 0 && title_buf[..title_len] != verified_title_cache[..];
+                    let epoch_mismatch = shared.selection_epoch() != shared.verified_epoch();
+                    let gate_state = shared.state();
+                    gate_was_active = gate_state == TabLockState::Active;
+                    tab_gate_decision(gate_state, epoch_mismatch, title_mismatch)
+                } else {
+                    TabGateHit::Encode
+                };
+                if gate_decision == TabGateHit::EndTabClosed {
+                    let _ = tx.send(ScreenMsg::End(ScreenEnd::TabClosed));
+                    return;
                 }
-                // The over-budget guard counts this encode against the
-                // frame budget (reset by any in-budget encode, in
-                // `next_over_budget_streak`); on the tripping encode from
-                // a box taller than 720p it latches the software ceiling
-                // for the rest of the share — the next frame's desired box
-                // above then recreates at 720p — and logs once. At or
-                // below 720p the guard is a no-op and logs nothing.
-                over_budget_streak = next_over_budget_streak(encode_ms_last, over_budget_streak);
-                if guard_should_step_down(encode_ms_last, over_budget_streak, h, guard_latched_sw) {
-                    guard_latched_sw = true;
-                    tracing::info!("screen encode over budget; stepping down to 720p");
-                }
-                match enc_result {
-                    Ok(Some(encoded)) => {
-                        encode_error_warned = false;
-                        encoded_frames += 1;
-                        window_bytes += encoded.bytes.len() as u64;
-                        let packet = ScreenPacket {
-                            bytes: encoded.bytes,
-                            // The access unit's time is when it was captured, not
-                            // the index times the intended interval and not the
-                            // moment its encode finished.
-                            rtp_ms: base_ms + captured.as_millis() as u64,
-                            keyframe: encoded.keyframe,
-                        };
-                        match tx.try_send(ScreenMsg::Packet(packet)) {
-                            Ok(()) => {}
-                            // The send thread dropped the queue: the share is over,
-                            // so this thread ends and releases the capture.
-                            Err(TrySendError::Disconnected(_)) => return,
-                            // Drop the newest rather than block the capture on a
-                            // sender that is behind; the next frame repairs it.
-                            Err(TrySendError::Full(_)) => {
-                                queue_full_drops += 1;
+                if gate_decision == TabGateHit::DropPending {
+                    let now_gate = Instant::now();
+                    if gate_was_active && let Some((shared, _guard)) = tab_lock.as_ref() {
+                        let _ = shared.begin_pending();
+                    }
+                    let pending_since = *pending_seen_at.get_or_insert(now_gate);
+                    if last_pending_signal
+                        .is_none_or(|at| now_gate.duration_since(at) >= Duration::from_millis(250))
+                    {
+                        if let Some((shared, _guard)) = tab_lock.as_ref() {
+                            shared.signal_probe();
+                        }
+                        last_pending_signal = Some(now_gate);
+                    }
+                    if now_gate.duration_since(pending_since) >= Duration::from_millis(1500)
+                        && last_pending_warn
+                            .is_none_or(|at| now_gate.duration_since(at) >= Duration::from_secs(5))
+                    {
+                        tracing::warn!(
+                            "tab-lock pending verification >1500ms; holding frames (privacy)"
+                        );
+                        last_pending_warn = Some(now_gate);
+                    }
+                    tab_lock_drops += 1;
+                } else if gate_decision == TabGateHit::DropPaused {
+                    // Paused: no live encode. Re-encode the last verified
+                    // frame on PLI (debounced like live) and on the keepalive
+                    // cadence, so receivers hold a picture that is still the
+                    // shared tab's. A size mismatch skips this tick whole:
+                    // the encoder cannot take the stale box, and the PLI bit
+                    // stays unread for a tick whose box matches again.
+                    if let Some(valid) = last_valid_frame.clone() {
+                        if (valid.width, valid.height) == (w, h) {
+                            let now_i = Instant::now();
+                            let fresh_pli = take_keyframe_request(pli, honour_pli);
+                            if fresh_pli {
+                                pli_wanted += 1;
+                            }
+                            let want_force = fresh_pli || pending_force;
+                            let pli_force = want_force && admit_screen_keyframe(last_forced, now_i);
+                            if pli_force {
+                                last_forced = Some(now_i);
+                                pending_force = false;
+                                pli_keyframes += 1;
+                                match encoder.encode(&valid, true) {
+                                    Ok(Some(encoded)) => {
+                                        encode_error_warned = false;
+                                        encoded_frames += 1;
+                                        window_bytes += encoded.bytes.len() as u64;
+                                        let packet = ScreenPacket {
+                                            bytes: encoded.bytes,
+                                            rtp_ms: base_ms + started.elapsed().as_millis() as u64,
+                                            keyframe: encoded.keyframe,
+                                        };
+                                        match tx.try_send(ScreenMsg::Packet(packet)) {
+                                            Ok(()) => {}
+                                            Err(TrySendError::Disconnected(_)) => return,
+                                            Err(TrySendError::Full(_)) => {
+                                                queue_full_drops += 1;
+                                            }
+                                        }
+                                    }
+                                    Ok(None) => {
+                                        encode_error_warned = false;
+                                        encode_skipped_rc += 1;
+                                    }
+                                    Err(e) => {
+                                        encode_errors += 1;
+                                        if !encode_error_warned {
+                                            tracing::warn!(error = %e, "screen encode failed; dropping the frame");
+                                            encode_error_warned = true;
+                                        }
+                                    }
+                                }
+                                last_keepalive_at = Some(now_i);
+                            } else {
+                                if fresh_pli {
+                                    pli_suppressed += 1;
+                                }
+                                pending_force = want_force;
+                            }
+                            let due = last_keepalive_at
+                                .is_none_or(|at| now_i.duration_since(at) >= TAB_LOCK_KEEPALIVE);
+                            if !pli_force && due {
+                                match encoder.encode(&valid, false) {
+                                    Ok(Some(encoded)) => {
+                                        encode_error_warned = false;
+                                        encoded_frames += 1;
+                                        window_bytes += encoded.bytes.len() as u64;
+                                        let packet = ScreenPacket {
+                                            bytes: encoded.bytes,
+                                            rtp_ms: base_ms + started.elapsed().as_millis() as u64,
+                                            keyframe: encoded.keyframe,
+                                        };
+                                        match tx.try_send(ScreenMsg::Packet(packet)) {
+                                            Ok(()) => {}
+                                            Err(TrySendError::Disconnected(_)) => return,
+                                            Err(TrySendError::Full(_)) => {
+                                                queue_full_drops += 1;
+                                            }
+                                        }
+                                    }
+                                    Ok(None) => {
+                                        encode_error_warned = false;
+                                        encode_skipped_rc += 1;
+                                    }
+                                    Err(e) => {
+                                        encode_errors += 1;
+                                        if !encode_error_warned {
+                                            tracing::warn!(error = %e, "screen encode failed; dropping the frame");
+                                            encode_error_warned = true;
+                                        }
+                                    }
+                                }
+                                last_keepalive_at = Some(now_i);
                             }
                         }
+                    } else if take_keyframe_request(pli, honour_pli) {
+                        // No verified frame exists yet: the PLI is consumed
+                        // and there is nothing to send in answer to it.
+                        pli_wanted += 1;
                     }
-                    Ok(None) => {
-                        // The rate controller skipped this picture: no access
-                        // unit goes on the wire for it.
-                        encode_error_warned = false;
-                        encode_skipped_rc += 1;
+                    tab_lock_drops += 1;
+                } else {
+                    if tab_lock.is_some() {
+                        last_valid_frame = Some(Arc::clone(&frame));
+                        pending_seen_at = None;
                     }
-                    Err(e) => {
-                        encode_errors += 1;
-                        if !encode_error_warned {
-                            tracing::warn!(error = %e, "screen encode failed; dropping the frame");
-                            encode_error_warned = true;
+                    // A keyframe request is a bit, not a call: read and clear it, so
+                    // one PLI produces one IDR and a storm cannot stack them. The
+                    // debounce admits at most one PLI-forced IDR per interval; a
+                    // request inside the window stays pending (and counts as
+                    // suppressed for this frame) instead of being lost, so a
+                    // genuine recovery still lands once the window opens.
+                    let now = Instant::now();
+                    let fresh = take_keyframe_request(pli, honour_pli);
+                    if fresh {
+                        pli_wanted += 1;
+                    }
+                    let wanted = fresh || pending_force;
+                    let force = if wanted && admit_screen_keyframe(last_forced, now) {
+                        last_forced = Some(now);
+                        pending_force = false;
+                        pli_keyframes += 1;
+                        true
+                    } else {
+                        if fresh {
+                            pli_suppressed += 1;
+                        }
+                        pending_force = wanted;
+                        false
+                    };
+                    // A change in the source's own size forces an IDR on this
+                    // frame even when the fitted box is unchanged (a source that
+                    // grew or shrank inside the same fitted box): receivers get a fresh reference at the
+                    // resolution switch instead of a P-frame chain across it. When
+                    // the box did change, the recreated encoder's first encode is
+                    // that IDR already and this changes nothing.
+                    let force = force || raw_changed;
+                    let enc_started = Instant::now();
+                    let enc_result = encoder.encode(&frame, force);
+                    let enc_ms = enc_started.elapsed();
+                    encode_ms_total += enc_ms;
+                    encode_calls += 1;
+                    encode_ms_last = enc_ms.as_secs_f64() * 1000.0;
+                    // Governor: fold this attempt into the ScreenGovernor,
+                    // which steps the cadence only on sustained encode cost
+                    // past its minimum dwell. Cadence only — the over-budget
+                    // guard below still counts its own per-encode streak and
+                    // latches the step-down exactly as before, and a governor
+                    // change here never resets that streak. The clock is the
+                    // loop start (started): monotonic seconds from share start.
+                    if let Some(new_fps) =
+                        governor.on_encode(encode_ms_last, started.elapsed().as_secs_f64())
+                    {
+                        interval_secs = governor.interval_secs();
+                        interval = Duration::from_secs_f64(interval_secs);
+                        tracing::info!(
+                            encode_ema_ms = governor.ema_ms.unwrap_or(0.0),
+                            fps = new_fps,
+                            interval_secs = interval_secs,
+                            "screen capture interval governed by encode cost"
+                        );
+                    }
+                    // The over-budget guard counts this encode against the
+                    // frame budget (reset by any in-budget encode, in
+                    // `next_over_budget_streak`); on the tripping encode from
+                    // a box taller than 720p it latches the software ceiling
+                    // for the rest of the share — the next frame's desired box
+                    // above then recreates at 720p — and logs once. At or
+                    // below 720p the guard is a no-op and logs nothing.
+                    over_budget_streak =
+                        next_over_budget_streak(encode_ms_last, over_budget_streak);
+                    if guard_should_step_down(
+                        encode_ms_last,
+                        over_budget_streak,
+                        h,
+                        guard_latched_sw,
+                    ) {
+                        guard_latched_sw = true;
+                        tracing::info!("screen encode over budget; stepping down to 720p");
+                    }
+                    match enc_result {
+                        Ok(Some(encoded)) => {
+                            encode_error_warned = false;
+                            encoded_frames += 1;
+                            window_bytes += encoded.bytes.len() as u64;
+                            let packet = ScreenPacket {
+                                bytes: encoded.bytes,
+                                // The access unit's time is when it was captured, not
+                                // the index times the intended interval and not the
+                                // moment its encode finished.
+                                rtp_ms: base_ms + captured.as_millis() as u64,
+                                keyframe: encoded.keyframe,
+                            };
+                            match tx.try_send(ScreenMsg::Packet(packet)) {
+                                Ok(()) => {}
+                                // The send thread dropped the queue: the share is over,
+                                // so this thread ends and releases the capture.
+                                Err(TrySendError::Disconnected(_)) => return,
+                                // Drop the newest rather than block the capture on a
+                                // sender that is behind; the next frame repairs it.
+                                Err(TrySendError::Full(_)) => {
+                                    queue_full_drops += 1;
+                                }
+                            }
+                        }
+                        Ok(None) => {
+                            // The rate controller skipped this picture: no access
+                            // unit goes on the wire for it.
+                            encode_error_warned = false;
+                            encode_skipped_rc += 1;
+                        }
+                        Err(e) => {
+                            encode_errors += 1;
+                            if !encode_error_warned {
+                                tracing::warn!(error = %e, "screen encode failed; dropping the frame");
+                                encode_error_warned = true;
+                            }
                         }
                     }
                 }
@@ -1261,7 +1559,11 @@ fn screen_send_loop<S: Capture>(mut source: S, loop_args: SendLoop<'_>) {
         ) && last_health_probe.is_none_or(|at| at.elapsed() >= Duration::from_millis(500))
         {
             last_health_probe = Some(Instant::now());
-            let health = probe_capture_health(target.clone());
+            let tab_paused_flag = tab_lock
+                .as_ref()
+                .map(|(shared, _guard)| shared.is_paused())
+                .unwrap_or(false);
+            let health = probe_capture_health(target.clone(), tab_paused_flag);
             if health != capture_health {
                 capture_health = health;
                 tracing::info!("screen capture health changed state={:?}", health);
@@ -1289,7 +1591,7 @@ fn screen_send_loop<S: Capture>(mut source: S, loop_args: SendLoop<'_>) {
                 0.0
             };
             tracing::info!(
-                "screen send wgc_frames={} wgc_none={} encoded_frames={} dropped={} encode_ms_avg={:.2} encode_ms_last={:.2} kbps_avg={} w={} h={} scaled={} recreates={} pli_keyframes={} pli_wanted={} pli_suppressed={} encode_errors={} backend={}",
+                "screen send wgc_frames={} wgc_none={} encoded_frames={} dropped={} encode_ms_avg={:.2} encode_ms_last={:.2} kbps_avg={} w={} h={} scaled={} recreates={} pli_keyframes={} pli_wanted={} pli_suppressed={} encode_errors={} backend={} tab_lock_drops={}",
                 wgc_frames,
                 wgc_none,
                 encoded_frames,
@@ -1305,7 +1607,8 @@ fn screen_send_loop<S: Capture>(mut source: S, loop_args: SendLoop<'_>) {
                 pli_wanted,
                 pli_suppressed,
                 encode_errors,
-                encoder.backend()
+                encoder.backend(),
+                tab_lock_drops
             );
             wgc_frames = 0;
             wgc_none = 0;
@@ -1322,6 +1625,7 @@ fn screen_send_loop<S: Capture>(mut source: S, loop_args: SendLoop<'_>) {
             pli_wanted = 0;
             pli_suppressed = 0;
             pli_keyframes = 0;
+            tab_lock_drops = 0;
             last_log = Instant::now();
         }
         if let Some(wait) = wait {
@@ -1403,6 +1707,10 @@ fn pace(next: Instant, now: Instant, interval: Duration) -> (Instant, Option<Dur
         (target, None)
     }
 }
+
+/// How often the paused tab-lock re-encodes the last verified frame so
+/// receivers keep a live picture instead of a frozen one.
+const TAB_LOCK_KEEPALIVE: Duration = Duration::from_millis(850);
 
 /// EMA weight for one encode-cost sample in the capture governor below.
 const GOVERNOR_ALPHA: f64 = 0.15;
@@ -1605,6 +1913,14 @@ pub enum ShareNotice {
     /// A live window share ended because its window was closed. Not a user's
     /// stop and not a failure, so it has its own notice and its own sentence.
     TargetClosed,
+    /// A live browser-tab share ended because its tab was closed. Not a
+    /// user's stop and not a failure, so it has its own notice and sentence.
+    TabClosed,
+    /// The shared tab stopped showing: the share stays up, paused, until
+    /// the user returns to the tab.
+    TabPaused,
+    /// The shared tab is showing again after a pause: live frames resume.
+    TabResumed,
     /// The share could not start, or died mid-share. The sentence is for the
     /// user.
     Failed(String),
@@ -1674,6 +1990,18 @@ fn floor_worker<F: Floor>(floor: Arc<F>, commands: Receiver<FloorCmd>) {
     }
 }
 
+/// The notice a capture-health transition owes the dock for the tab-lock,
+/// given the paused state already reported. Only the two edges speak:
+/// entering PausedWrongTab pauses, and returning to Active (from paused)
+/// resumes; every other health, and a repeated edge, is silent. Pure, so
+/// the edge table is unit-tested without a runtime.
+fn tab_pause_notice(prev_paused: bool, health: CaptureHealth) -> Option<(bool, ShareNotice)> {
+    match (prev_paused, health) {
+        (false, CaptureHealth::PausedWrongTab) => Some((true, ShareNotice::TabPaused)),
+        (true, CaptureHealth::Active) => Some((false, ShareNotice::TabResumed)),
+        _ => None,
+    }
+}
 /// The screen-share state machine and the encode thread it owns.
 ///
 /// One instance lives on the send thread. It is the single owner of the share:
@@ -1717,6 +2045,9 @@ pub struct ScreenRuntime<F: Floor> {
     send: Option<ScreenSend>,
     rx: Option<Receiver<ScreenMsg>>,
     published: u64,
+    /// Whether the tab-lock currently holds this share paused (the dock was
+    /// told, and has not yet been told it resumed).
+    tab_paused: bool,
     /// The screen encoder's hardware policy, shared with the settings
     /// screen through the media handle. Test builds pass a Software atomic
     /// (see build_screen_encoder), so the runtime tests never depend on
@@ -1761,6 +2092,7 @@ impl<F: Floor + Send + Sync + 'static> ScreenRuntime<F> {
             send: None,
             rx: None,
             published: 0,
+            tab_paused: false,
             hw_policy,
         }
     }
@@ -1904,6 +2236,7 @@ impl<F: Floor + Send + Sync + 'static> ScreenRuntime<F> {
                 // Queued, not waited on: the send thread keeps its tick, and
                 // the release still lands after anything ahead of it.
                 let _ = self.floor_tx.send(FloorCmd::Release);
+                self.tab_paused = false;
                 tracing::info!("screen share stopped");
                 notify(ShareNotice::Stopped);
             }
@@ -1942,10 +2275,15 @@ impl<F: Floor + Send + Sync + 'static> ScreenRuntime<F> {
                         self.published += 1;
                     }
                 }
-                Some(ScreenMsg::CaptureHealth(_health)) => {
-                    // A health transition, not a frame: the capture thread
-                    // already logged it and the UI keeps no copy, so there
-                    // is nothing to do but keep draining.
+                Some(ScreenMsg::CaptureHealth(health)) => {
+                    // A health transition, not a frame. Only the tab-lock
+                    // edges become notices (paused, then resumed); every
+                    // other health is logged by the capture thread and the
+                    // UI keeps no copy, so there is nothing else to do.
+                    if let Some((paused, notice)) = tab_pause_notice(self.tab_paused, health) {
+                        self.tab_paused = paused;
+                        notify(notice);
+                    }
                 }
                 Some(ScreenMsg::End(ScreenEnd::Lost(reason))) => {
                     // A capture that died mid-share is not a user's stop: drop
@@ -1956,6 +2294,7 @@ impl<F: Floor + Send + Sync + 'static> ScreenRuntime<F> {
                     self.clear_preview();
                     let _ = self.floor_tx.send(FloorCmd::Release);
                     tracing::warn!(error = %reason, "screen share lost mid-share");
+                    self.tab_paused = false;
                     notify(ShareNotice::Failed(reason));
                     break;
                 }
@@ -1969,7 +2308,22 @@ impl<F: Floor + Send + Sync + 'static> ScreenRuntime<F> {
                     self.clear_preview();
                     let _ = self.floor_tx.send(FloorCmd::Release);
                     tracing::info!("screen share ended: the shared window closed");
+                    self.tab_paused = false;
                     notify(ShareNotice::TargetClosed);
+                    break;
+                }
+                Some(ScreenMsg::End(ScreenEnd::TabClosed)) => {
+                    // The same teardown as a closed window, but the tab the
+                    // share was locked to was closed: report it as its own
+                    // end so the dock names the tab without an error.
+                    self.rx = None;
+                    self.send = None;
+                    self.phase = Phase::Idle;
+                    self.clear_preview();
+                    let _ = self.floor_tx.send(FloorCmd::Release);
+                    tracing::info!("screen share ended: the shared tab was closed");
+                    self.tab_paused = false;
+                    notify(ShareNotice::TabClosed);
                     break;
                 }
                 None => break,
@@ -2373,6 +2727,32 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_tab_closed_end_tears_down_as_tab_closed_not_a_failure() {
+        // The TabClosed twin of the closed-window drain, driven straight
+        // into the queue the capture thread would write to: no source needs
+        // to close for the drain arm to be pinned.
+        let mut runtime = ScreenRuntime::new(
+            FakeFloor::new(),
+            Arc::new(AtomicU64::new(0)),
+            true,
+            true,
+            fault(2),
+            preview(),
+            crate::settings::hw_policy_atomic(crate::settings::HwEncodeChoice::Software),
+        );
+        let (tx, rx) = std::sync::mpsc::sync_channel(SCREEN_QUEUE_CAP);
+        tx.send(ScreenMsg::End(ScreenEnd::TabClosed)).unwrap();
+        runtime.rx = Some(rx);
+        runtime.phase = Phase::Sharing;
+        runtime.tab_paused = true;
+        let mut sink = CountingSink::default();
+        let mut notices = Vec::new();
+        runtime.drain(&mut sink, &mut |n| notices.push(n));
+        assert!(!runtime.is_sharing(), "a closed tab left the share up");
+        assert!(!runtime.tab_paused, "a closed tab left the pause latched");
+        assert_eq!(notices, vec![ShareNotice::TabClosed]);
+    }
     #[test]
     fn a_window_closed_as_it_opens_ends_target_closed_not_a_failure() {
         // The same window closure, one instant earlier: the source is closed
@@ -3122,6 +3502,7 @@ mod tests {
             CaptureHealthFacts {
                 target_exists,
                 target_iconic,
+                tab_paused: false,
                 self_rects_cover,
                 others_cover,
                 all_cover,
@@ -3146,6 +3527,39 @@ mod tests {
             classify_capture_health(facts(true, true, true, true, true)),
             CaptureHealth::Minimized,
             "iconic outranks covered"
+        );
+        // The tab-lock pause ranks below closed and minimized, above covered.
+        assert_eq!(
+            classify_capture_health(CaptureHealthFacts {
+                tab_paused: true,
+                ..facts(true, false, false, true, true)
+            }),
+            CaptureHealth::PausedWrongTab,
+            "paused outranks covered by others"
+        );
+        assert_eq!(
+            classify_capture_health(CaptureHealthFacts {
+                tab_paused: true,
+                ..facts(true, true, true, true, true)
+            }),
+            CaptureHealth::Minimized,
+            "iconic outranks paused"
+        );
+        assert_eq!(
+            classify_capture_health(CaptureHealthFacts {
+                tab_paused: true,
+                ..facts(false, false, false, false, false)
+            }),
+            CaptureHealth::TargetClosed,
+            "a gone target outranks paused"
+        );
+        assert_eq!(
+            classify_capture_health(CaptureHealthFacts {
+                tab_paused: true,
+                ..facts(true, false, false, false, false)
+            }),
+            CaptureHealth::PausedWrongTab,
+            "paused alone is paused"
         );
         assert_eq!(
             classify_capture_health(facts(true, false, true, false, true)),
@@ -3177,13 +3591,102 @@ mod tests {
     #[test]
     fn a_monitor_target_is_never_probed_into_a_warning() {
         assert_eq!(
-            probe_capture_health(CaptureTarget::Primary),
+            probe_capture_health(CaptureTarget::Primary, false),
             CaptureHealth::Active
         );
         assert_eq!(
-            probe_capture_health(CaptureTarget::Monitor(1)),
+            probe_capture_health(CaptureTarget::Monitor(1), false),
             CaptureHealth::Active
         );
+        // A monitor (or primary) target carries no tab-lock, so even a paused
+        // flag handed to the probe cannot warn on it.
+        assert_eq!(
+            probe_capture_health(CaptureTarget::Primary, true),
+            CaptureHealth::Active
+        );
+        assert_eq!(
+            probe_capture_health(CaptureTarget::Monitor(1), true),
+            CaptureHealth::Active
+        );
+    }
+
+    #[test]
+    fn tab_pause_notice_speaks_only_on_the_two_edges() {
+        assert_eq!(
+            tab_pause_notice(false, CaptureHealth::PausedWrongTab),
+            Some((true, ShareNotice::TabPaused)),
+            "entering the pause notifies once"
+        );
+        assert_eq!(
+            tab_pause_notice(true, CaptureHealth::Active),
+            Some((false, ShareNotice::TabResumed)),
+            "returning to active resumes once"
+        );
+        // Every other (previous, health) pair is silent: a repeated edge, a
+        // non-tab health, and leaving paused for anything but Active.
+        let silent: [(bool, CaptureHealth); 10] = [
+            (false, CaptureHealth::Active),
+            (false, CaptureHealth::Minimized),
+            (false, CaptureHealth::OccludedBySelf),
+            (false, CaptureHealth::OccludedByOther),
+            (false, CaptureHealth::TargetClosed),
+            (true, CaptureHealth::PausedWrongTab),
+            (true, CaptureHealth::Minimized),
+            (true, CaptureHealth::OccludedBySelf),
+            (true, CaptureHealth::OccludedByOther),
+            (true, CaptureHealth::TargetClosed),
+        ];
+        for (prev, health) in silent {
+            assert_eq!(
+                tab_pause_notice(prev, health),
+                None,
+                "prev={prev} health={health:?} must stay silent"
+            );
+        }
+    }
+
+    #[test]
+    fn the_tab_gate_decision_follows_its_matrix() {
+        // Active encodes only when neither witness disagrees.
+        assert_eq!(
+            tab_gate_decision(TabLockState::Active, false, false),
+            TabGateHit::Encode
+        );
+        assert_eq!(
+            tab_gate_decision(TabLockState::Active, true, false),
+            TabGateHit::DropPending,
+            "an epoch mismatch holds the frame for verification"
+        );
+        assert_eq!(
+            tab_gate_decision(TabLockState::Active, false, true),
+            TabGateHit::DropPending,
+            "a title mismatch holds the frame for verification"
+        );
+        assert_eq!(
+            tab_gate_decision(TabLockState::Active, true, true),
+            TabGateHit::DropPending
+        );
+        // Pending holds whatever the witnesses say.
+        for (epoch, title) in [(false, false), (true, false), (false, true), (true, true)] {
+            assert_eq!(
+                tab_gate_decision(TabLockState::PendingVerify, epoch, title),
+                TabGateHit::DropPending,
+                "pending holds (epoch={epoch}, title={title})"
+            );
+        }
+        // Paused and closed are the state's own word, witnesses aside.
+        for (epoch, title) in [(false, false), (true, true)] {
+            assert_eq!(
+                tab_gate_decision(TabLockState::PausedWrongTab, epoch, title),
+                TabGateHit::DropPaused,
+                "paused holds live frames (epoch={epoch}, title={title})"
+            );
+            assert_eq!(
+                tab_gate_decision(TabLockState::TabClosed, epoch, title),
+                TabGateHit::EndTabClosed,
+                "closed ends the share (epoch={epoch}, title={title})"
+            );
+        }
     }
 
     #[test]
