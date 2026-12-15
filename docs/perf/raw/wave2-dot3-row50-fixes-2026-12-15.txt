@@ -201,3 +201,97 @@ evidence); the MF first-frame drop self-recovered in the same instance
   worktree root is the user's untracked snapshot (the sensitive-scan
   sole hit; it must leave the worktree before any push - NOT deleted
   by us).
+
+## 7. Row 51 live verification (2026-12-16, row51-run-1) - PARTIAL: Gate B2 FAIL
+Live run against frozen binaries at HEAD
+283ec0cc9266a9a4b5049a6ee4081c10bc611600 (counts independently recounted
+by the primary from the row51-run-1 logs; evidence under
+.opencode/zr-cua-loop/row51-run-1/):
+- Binaries: zoomd 10639872B sha256
+  9FD1B4C8C2BBCFEF8B8D3390E34C330BD9079D579520BB6619BE591C098A38E7;
+  zoom-desktop 20125696B sha256
+  58ED35D79D4CA6463D74FE0969FEBAA27DD3260C6C191568D294775276C26603;
+  --version both 283ec0c; hashes unchanged post-run.
+- Venue: scripts\e2e.ps1 -NativeServer -Serve (WSL zoomd absent probe,
+  Row50 mirror deviation recorded);
+  RUST_LOG=info,zoom_client_media=debug,zoom_media_client=debug,zoom_desktop=debug.
+
+Gate C (server clock prime) PASS: `Time went backwards` 0 in
+server-s2.log + server-s5-opus20.log; panics 0, SessionError/Clock 0,
+ERROR-level 0 in all logs. Positive: Pub Completed s2=3 (clients 1/3/5
+at 23:15:52.751622Z / 23:17:24.293326Z / 23:23:41.091789Z), publisher
+media added s2=9; s5 Pub Completed=2 (23:27:30.158045Z /
+23:28:42.532551Z), media added=5. (ANSI stripped counts.)
+
+Gate B1 (NVIDIA candidate rejection) PASS: rejection lines are
+single-hex (duplicate-hex lines 0; e.g.
+.opencode/zr-cua-loop/row51-run-1/s2-2-desktop-b.log:427-:428
+"...rejected: ActivateObject: The request is invalid in the current
+state. (0xC00D36B2)"), 2 rejections per s2 desktop log = 2 encoder
+selections, QSV selected once per log (B
+.opencode/zr-cua-loop/row51-run-1/s2-2-desktop-b.log:432 at
+23:18:21.486216Z, 400.911ms from rejection; A
+.opencode/zr-cua-loop/row51-run-1/s2-2-desktop-a.log:1665, 204.029ms;
+B-rejoin .opencode/zr-cua-loop/row51-run-1/s2-2-desktop-b-rejoin.log:382,
+213.109ms). Steady screen frames flowed (backend=openh264 after the
+B2 fallback, encode_errors=0) - sustained-on-HW is adjudicated under
+Gate B2, not here.
+
+Gate B2 (MF first-frame transient) FAIL: `0x8000FFFF` at WARN/ERROR
+= 0 and `screen encode failed` WARN = 0, BUT total `0x8000FFFF` = 2
+per s2 desktop log (6 total), ALL of them INFO `mf-hw encoder failed
+(no encoder: mf: Catastrophic failure (0x8000FFFF)); falling back to
+OpenH264` (e.g.
+.opencode/zr-cua-loop/row51-run-1/s2-2-desktop-b.log:434 at
+23:18:21.575318Z, 89.102ms after QSV selection; A 70.921ms, B-rejoin
+70.864ms). SW fallback count = 6 (2/log) vs required 0; steady
+backend=mf-hw screen-send lines = 0 (all steady sends
+backend=openh264, encode_errors=0). QSV decode selected = 0 (all
+decode backend=openh264 in this run - ZR_HW_DECODE was not set,
+decode policy default; decode is not claimed either way).
+Mechanism (analysis, NOT a proven trigger): retrying the SAME first
+sample within the pump cannot succeed (Row50 pre-fix discarded frame
+1 and frame 2 succeeded on MF; post-fix strike escalation after 3
+no-progress pumps discards the encoder to SW), and a second encoder
+selection ~180ms later repeats the cycle. The follow-up fix was NOT
+applied in this verification mission (binary freeze); it needs a
+separate diagnosed fix mission (e.g. warm-up grace before strikes
+count, or drop-first-sample semantics) plus live re-verification.
+
+Gate A (silent-exit attribution) PASS: s5 sustained publishing
+23:28:42.525075Z -> close 23:30:48.873345Z (126.3s), liveness 16/16
+alive, opus20 frame_samples=960 encode_errors=0
+(.opencode/zr-cua-loop/row51-run-1/s5-opus20-desktop.log:514, :932,
+:996). Close chain order in ALL FOUR desktop logs: `window close
+requested` INFO (crates/zoom-desktop/src/app.rs:1559) -> server
+`dropping on request` (s2 B 23:22:18.324908Z vs close
+23:22:18.197304Z; B-rejoin 23:25:10.718954Z vs 23:25:10.554831Z; A
+23:25:33.028643Z vs 23:25:32.678869Z; s5 23:30:48.909146Z vs
+23:30:48.873345Z) -> `iced application exited (normal termination)`
+INFO (crates/zoom-desktop/src/main.rs:203); exit codes 0/0/0/0
+(.exitcode.txt files); zero premature exits/panics.
+
+Sweep: WARN total 10 across 6 logs (fontdb x4,
+COM-already-initialized x4, server [tls] x2), ERROR 0, panic 0.
+Anomalies noted, none gate-scored: camera Paused (device held by
+peer) in B/B-rejoin/S5 lobby lines, decode errors= nonzero intervals
+with dropped=0, A share claim rejected while B presenting
+(single-presenter policy).
+
+Boundaries (verbatim honesty): panic-hook firing and forced 3-strike
+wedged-MFT escalation remain unit-tested only (not fault-injected
+live); QSV decode not exercised this run (ZR_HW_DECODE unset).
+
+Teardown: 0 zoom procs, ports free Win+WSL, fsdiag 10670 intact, git
+clean except this docs commit-to-be; _audit_dot3 quarantined by the
+primary's move to %TEMP%\zoom-dot3\quarantine_audit_dot3_row51\ (4
+files preserved), sensitive-scan rc=0 after quarantine (primary
+Phase 0).
+
+Overall verdict: PARTIAL (Gates A/B1/C PASS, Gate B2 FAIL). Row 51
+remains UNVERIFIED - this addendum records a live failure, it does
+not close the row. gate.ps1 was run at the 283ec0c code state in the
+prior mission; this addendum is a live-verification record, not a
+gate claim. The follow-up B2 fix + live re-verification is separate
+work; the new doc commit for this addendum must contain ONLY docs
+(zero .rs).
