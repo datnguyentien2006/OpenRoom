@@ -220,6 +220,15 @@ impl Sender {
         let mut rtc = Rtc::builder()
             .set_stats_interval(Some(Duration::from_secs(1)))
             .build();
+        // Clock prime, mirroring session.rs connect_inner: a fresh Rtc's
+        // last_now is str0m's synthetic already_happened() (its beginning
+        // of time minus an hour), which the SCTP layer (dimpl, with its
+        // own later-primed beginning) converts during accept_answer's
+        // init -- the row50 `Time went backwards` warn. Feeding one real
+        // Timeout first anchors last_now at wall-clock now; a refusal is
+        // propagated like the candidate error below.
+        rtc.handle_input(Input::Timeout(Instant::now()))
+            .map_err(|e| SessionError::Clock(format!("{e:?}")))?;
         let candidate = Candidate::host(advertise, "udp")
             .map_err(|e| SessionError::Candidate(format!("{e:?}")))?;
         rtc.add_local_candidate(candidate);

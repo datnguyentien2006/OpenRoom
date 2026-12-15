@@ -96,6 +96,9 @@ pub enum SessionError {
     Socket(std::io::Error),
     /// str0m refused our own candidate (a bad local address).
     Candidate(String),
+    /// str0m refused the initial clock-prime Timeout fed right after
+    /// build (see connect_inner).
+    Clock(String),
     /// No participants were asked for; there is nothing to offer.
     NoPublishers,
     /// The SDP library produced an offer with no media in it.
@@ -113,6 +116,7 @@ impl fmt::Display for SessionError {
         match self {
             Self::Socket(e) => write!(f, "media socket: {e}"),
             Self::Candidate(e) => write!(f, "local candidate: {e}"),
+            Self::Clock(e) => write!(f, "cannot prime the media clock: {e}"),
             Self::NoPublishers => write!(f, "nobody to subscribe to"),
             Self::NoChanges => write!(f, "the offer contains no media"),
             Self::Encode(e) => write!(f, "cannot encode the offer: {e}"),
@@ -317,6 +321,19 @@ impl Subscriber {
         let mut rtc = Rtc::builder()
             .set_stats_interval(Some(Duration::from_secs(1)))
             .build();
+        // Prime str0m's clock with a real Timeout before the candidate or
+        // any SDP connect/init can race ahead of the pump's first tick
+        // (pump feeds Timeout(now) too, but connect_inner reaches
+        // accept_answer first). Rtc::new leaves last_now at str0m's
+        // already_happened() BEGINNING origin; the first Timeout runs
+        // init_time and anchors it at this real now, so SCTP/dimpl init
+        // during connect never sees a backwards step. Defensive mirror
+        // of the SFU's build-time prime. A refusal here is propagated
+        // like the candidate error below rather than warned and
+        // continued: continuing would hand the caller a session str0m
+        // has already refused on its first input.
+        rtc.handle_input(Input::Timeout(Instant::now()))
+            .map_err(|e| SessionError::Clock(format!("{e:?}")))?;
         let candidate = Candidate::host(advertise, "udp")
             .map_err(|e| SessionError::Candidate(format!("{e:?}")))?;
         rtc.add_local_candidate(candidate);

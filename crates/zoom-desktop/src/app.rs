@@ -1550,6 +1550,13 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
         // takes the process down, so a window close does not outrun the device
         // (F8's window-close arm).
         Message::CloseRequested => {
+            // Row50 s5-opus20 ended silently with no shutdown/panic trace,
+            // so a graceful close and an abrupt end were indistinguishable
+            // (`leave_meeting`, which logs nothing, shares this arm's exit
+            // path). Log at entry, before any teardown, so the close is on
+            // record even if a later step faults; behaviour is otherwise
+            // unchanged.
+            tracing::info!("window close requested; leaving meeting and exiting");
             crate::signal::stop_meeting();
             let _ = app.leave_meeting();
             return iced::exit();
@@ -7351,6 +7358,70 @@ mod tests {
         assert!(
             app.chat_input.is_empty(),
             "the composer outlived the meeting"
+        );
+    }
+
+    #[test]
+    fn a_window_close_request_leaves_the_meeting_and_returns_to_welcome() {
+        // Row50 s5-opus20 ended silently with no shutdown/panic trace, so a
+        // graceful close and an abrupt end were indistinguishable. This arm
+        // now logs its entry before it tears down; assert that line reaches
+        // a subscriber (deleting it must fail this test) as well as the
+        // leave path's effects on `App` state. The `iced::exit()` task it
+        // returns is not run here: the meeting is gone and the screen is
+        // back at Welcome. The capture scope covers only the `update` call,
+        // so parallel tests' logging is unaffected.
+        //
+        // The in-memory sink mirrors the Buf-style MakeWriter pattern in
+        // `logging::tests` (that one is a local to its own test, so it is
+        // copied here rather than shared).
+        #[derive(Clone, Default)]
+        struct Buf(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Buf {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Buf {
+            type Writer = Buf;
+            fn make_writer(&'a self) -> Buf {
+                self.clone()
+            }
+        }
+
+        use tracing_subscriber::layer::SubscriberExt;
+        let sink = Buf::default();
+        let subscriber = tracing_subscriber::registry().with(
+            tracing_subscriber::fmt::layer()
+                .with_ansi(false)
+                .with_writer(sink.clone()),
+        );
+
+        let mut app = app_for_tests();
+        app.screen = Screen::Meeting;
+        app.meeting = Some(meeting_for_tests());
+
+        tracing::subscriber::with_default(subscriber, || {
+            let _ = update(&mut app, Message::CloseRequested);
+        });
+
+        let logged = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
+        assert!(
+            logged.contains("window close requested"),
+            "the close arm's entry line must reach the subscriber: {logged}"
+        );
+        assert!(
+            app.meeting.is_none(),
+            "the meeting outlived the window close"
+        );
+        assert_eq!(app.screen, Screen::Welcome);
+        assert!(
+            matches!(app.phase, JoinPhase::Idle),
+            "the join phase outlived the window close"
         );
     }
 

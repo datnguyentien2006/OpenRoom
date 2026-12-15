@@ -170,7 +170,7 @@ fn main() -> iced::Result {
     // before the media thread that it stops can exist.
     signal::install_exit_guard();
 
-    iced::application(move || App::new(process_start), app::update, app::view)
+    let result = iced::application(move || App::new(process_start), app::update, app::view)
         .title(|state: &App| state.title())
         .theme(|state: &App| state.theme())
         .subscription(app::subscription)
@@ -185,5 +185,23 @@ fn main() -> iced::Result {
         // on the way out rather than being skipped by iced's default immediate
         // exit. `exit_on_close_request(false)` hands the request to `update`.
         .exit_on_close_request(false)
-        .run()
+        .run();
+    // Row50 s5-opus20 ended silently with no shutdown/panic trace - the
+    // process simply stopped logging. Reaching here means iced's loop has
+    // ended (the `CloseRequested` arm in `app::update` asked it to exit, or
+    // iced finished on its own), so say so: paired with that arm's entry
+    // line it records a graceful exit, and an `Err` is the one place an
+    // iced startup/loop failure is reported instead of vanishing into the
+    // return value below. `run()` returns `iced::Result` (iced 0.14:
+    // `Result<(), Error>`, `Error` via `thiserror`), verified in the
+    // vendored source. A panic on the thread running `run()` unwinds past
+    // this line, so the panic hook `logging::init` installs is the trace for
+    // that path; a panic on another thread (e.g. the media worker) unwinds
+    // only that thread and `run()` can still return here - the hook's line
+    // is what distinguishes that case.
+    match &result {
+        Ok(()) => tracing::info!("iced application exited (normal termination)"),
+        Err(error) => tracing::error!(error = %error, "iced application exited with an error"),
+    }
+    result
 }
