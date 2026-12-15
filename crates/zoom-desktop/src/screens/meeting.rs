@@ -23,13 +23,13 @@ use iced::{Alignment, Element, Length, Task};
 use zoom_client_core::join::Role;
 use zoom_client_media::device_select::{DeviceInfo, DeviceKind, DeviceSelection, FallbackReason};
 use zoom_client_media::screen_source::{CaptureTarget, TargetLabel};
+use zoom_client_media::window_tabs::BrowserTabInfo;
 use zoom_proto::api::SharePolicy;
 
 use crate::app::{App, Message};
 use crate::i18n::{self, K, Lang};
 use crate::net;
 use crate::net_quality::{NetQuality, metrics_suffix};
-use crate::screen::CaptureHealth;
 use crate::screens::Meeting;
 use crate::screens::PanelTab;
 use crate::screens::STAGE_FIT;
@@ -67,10 +67,6 @@ const PAN_STEP: f32 = 120.0;
 /// bar's own space is what the pan controls are gated on: the picture's box is
 /// the Stage minus this row and the strip, and both are exact.
 const BAR_H: f32 = 28.0;
-
-/// The capture-health banner's height when it shows, so the Stage picture
-/// box shrinks by exactly the line the banner takes (see `share_stage`).
-const CAPTURE_BANNER_H: f32 = 36.0;
 
 /// The scale factor the view assumes when it decides whether a 1:1 picture is
 /// bigger than the Stage. iced hands the real factor to the shader and not to
@@ -150,28 +146,6 @@ pub fn stage_card(local: LocalShare) -> K {
         K::StageBlocked
     } else {
         K::StageWaiting
-    }
-}
-
-/// The capture-health banner sentence for this client's own window share,
-/// or `None` when no banner may show: only while sharing a window whose
-/// health is minimized or fully occluded. `Active` and `TargetClosed` never
-/// banner (a static slide must never warn, and a closed target has its own
-/// end-of-share sentence), and neither does a monitor share, which is never
-/// probed. Pure so the visibility table is testable without a session.
-pub fn capture_health_banner(
-    health: CaptureHealth,
-    sharing: bool,
-    window_target: bool,
-) -> Option<K> {
-    if !sharing || !window_target {
-        return None;
-    }
-    match health {
-        CaptureHealth::Minimized => Some(K::SharePausedMinimized),
-        CaptureHealth::OccludedBySelf => Some(K::SharePausedOccludedSelf),
-        CaptureHealth::OccludedByOther => Some(K::SharePausedOccludedOther),
-        CaptureHealth::Active | CaptureHealth::TargetClosed => None,
     }
 }
 
@@ -732,7 +706,7 @@ pub fn view<'a>(app: &'a App, tokens: Tokens) -> Element<'a, Message> {
             app.screen_share.as_ref(),
             app.share_audio.as_ref(),
             &app.share_targets,
-            app.share_target,
+            &app.share_target,
         )
     ]
     .spacing(size::S4)
@@ -804,6 +778,8 @@ pub fn view<'a>(app: &'a App, tokens: Tokens) -> Element<'a, Message> {
                         app.share_audio_enabled,
                         audio_available,
                         &app.share_targets,
+                        &app.share_tabs,
+                        app.share_tabs_loading,
                     ))
                     .into()
             }
@@ -900,27 +876,12 @@ fn share_stage<'a>(
     // and moved in, so the set is owned by the widget rather than by a view local
     // that would drop before the element is drawn.
     let speaking = speaking_names(app, meeting);
-    // The capture-health banner, when this client's own window share is
-    // minimized or fully covered: the preview would otherwise freeze on its
-    // last frame and read as a still slide.
-    let banner = capture_health_banner(
-        app.capture_health,
-        local.sharing,
-        matches!(app.share_target, CaptureTarget::Window(_)),
-    );
-    let banner_exit_fullscreen = banner == Some(K::SharePausedOccludedSelf) && fullscreen;
-
     iced::widget::Responsive::new(move |avail| {
         // Every sibling here is a fixed height, so the picture's box follows
         // exactly: the bar, one column gap, and either the strip and its gap or
         // nothing in fullscreen.
         let below = if fullscreen { 0.0 } else { THUMB_H + size::S2 };
-        let banner_h = if banner.is_some() {
-            CAPTURE_BANNER_H + size::S2
-        } else {
-            0.0
-        };
-        let stage_h = (avail.height - BAR_H - banner_h - below - size::S2).max(1.0);
+        let stage_h = (avail.height - BAR_H - below - size::S2).max(1.0);
         let overflows = source.is_some_and(|(width, height)| {
             tile::one_to_one_overflows(width, height, avail.width.max(1.0), stage_h, PAN_SCALE)
         });
@@ -952,38 +913,6 @@ fn share_stage<'a>(
         .spacing(size::S2)
         .width(Length::Fill)
         .height(Length::Fill);
-
-        // The paused-share banner, between the picture and the camera strip:
-        // one compact line naming why the shared window stopped, with the
-        // way out when this client's own fullscreen Stage is what covers it.
-        // There is no unmaximize path in this app, so the button exists only
-        // in fullscreen, where it is the Stage bar's own exit-fullscreen press.
-        if let Some(key) = banner {
-            let mut line = row![
-                container(
-                    text(i18n::t(lang, key))
-                        .size(12)
-                        .color(color(tokens.text_muted))
-                )
-                .width(Length::Fill)
-            ]
-            .spacing(size::S2)
-            .align_y(Alignment::Center);
-            if banner_exit_fullscreen {
-                line = line.push(
-                    button(text(i18n::t(lang, K::SharePausedExitFullscreen)).size(12))
-                        .padding([size::S1, size::S3])
-                        .on_press(Message::Stage(StageMsg::SetFullscreen(false)))
-                        .style(move |_, status| style::segment(tokens, status, false)),
-                );
-            }
-            body = body.push(
-                container(line)
-                    .height(Length::Fixed(CAPTURE_BANNER_H))
-                    .padding([size::S1, size::S3])
-                    .style(move |_| style::inset(tokens)),
-            );
-        }
 
         // The cameras keep their place, so a share never hides the people: the
         // same decoded pictures at a fixed 16:9 thumbnail, the render governor's
@@ -1164,6 +1093,11 @@ fn grid_stage<'a>(tokens: Tokens, app: &'a App, meeting: &'a Meeting) -> Element
         })
     });
     let lang = app.lang;
+    // The grid's own fullscreen toggle mirrors the Stage bar's: same label,
+    // same message, same live-session guard (the synthetic budget grid has
+    // no live session to put fullscreen, exactly as on_stage refuses it).
+    let fullscreen = app.window_fullscreen;
+    let has_live = meeting.live.is_some();
     // The names to ring as the active speaker, computed once and moved into the
     // layout closure: a roster the media thread just published, plus this
     // client's own optimistic flag from the meter.
@@ -1174,7 +1108,12 @@ fn grid_stage<'a>(tokens: Tokens, app: &'a App, meeting: &'a Meeting) -> Element
         // the grid is the fixed five-wide budget table, so 25 tiles stay 5×5.
         let cols = gallery_columns(tiles.len());
         let rows_n = tiles.len().div_ceil(cols).max(1);
-        let cell = grid_cell(avail, cols, rows_n);
+        // The fullscreen row under the canvas takes its height off the
+        // space the cells are sized from, so a cell never overflows the
+        // canvas it is drawn in.
+        let bottom_h = if has_live { BAR_H + size::S2 } else { 0.0 };
+        let cell_avail = iced::Size::new(avail.width, (avail.height - bottom_h).max(1.0));
+        let cell = grid_cell(cell_avail, cols, rows_n);
         let mut rows = column![].spacing(GRID_GUTTER);
 
         let mut slot = 0;
@@ -1209,14 +1148,26 @@ fn grid_stage<'a>(tokens: Tokens, app: &'a App, meeting: &'a Meeting) -> Element
             .style(move |_| style::stage(tokens))
             .into();
 
-        match pager_dims {
-            Some((page, pages)) => column![canvas, gallery_pager(tokens, lang, page, pages)]
-                .spacing(size::S2)
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .into(),
-            None => canvas,
+        let mut body = column![canvas]
+            .spacing(size::S2)
+            .width(Length::Fill)
+            .height(Length::Fill);
+        if let Some((page, pages)) = pager_dims {
+            body = body.push(gallery_pager(tokens, lang, page, pages));
         }
+        if has_live {
+            body = body.push(
+                container(
+                    button(text(i18n::t(lang, fullscreen_label(fullscreen))).size(12))
+                        .padding([size::S1, size::S3])
+                        .on_press(Message::Stage(StageMsg::SetFullscreen(!fullscreen)))
+                        .style(move |_, status| style::segment(tokens, status, fullscreen)),
+                )
+                .width(Length::Fill)
+                .align_x(iced::alignment::Horizontal::Right),
+            );
+        }
+        body.into()
     })
     .into()
 }
@@ -1527,7 +1478,12 @@ fn target_label(lang: Lang, label: &TargetLabel) -> String {
                 name
             }
         }
-        TargetLabel::Window { title } => window_title(title),
+        TargetLabel::Window { title, .. } => window_title(title),
+        TargetLabel::BrowserTab {
+            browser_name,
+            tab_title,
+            ..
+        } => format!("[{browser_name}] {}", window_title(tab_title)),
     }
 }
 
@@ -1584,7 +1540,7 @@ fn dock<'a>(
     // (`app.share_audio`), drawn beside the name while the share is live.
     share_audio: Option<&'a crate::media::ShareAudioReply>,
     share_targets: &'a [(CaptureTarget, TargetLabel)],
-    share_target: CaptureTarget,
+    share_target: &'a CaptureTarget,
 ) -> Element<'a, Message> {
     let mic = match meeting.mic {
         Some(mic) => {
@@ -1741,7 +1697,7 @@ fn dock<'a>(
         Some(screen) if screen.sharing => {
             let sentence = share_targets
                 .iter()
-                .find(|(target, _)| *target == share_target)
+                .find(|(target, _)| target == share_target)
                 .map(|(_, label)| {
                     i18n::fill(
                         i18n::t(lang, K::RoomShareSharingTarget),
@@ -2315,8 +2271,8 @@ fn dock_status_line<'a>(
     line.into()
 }
 
-/// The always-open target picker: a panel over the meeting listing the screens
-/// and windows a share can capture, with Refresh and Cancel. It is drawn while
+/// The always-open target picker: a panel over the meeting listing the screens,
+/// browser tabs and windows a share can capture, with Refresh and Cancel. It is drawn while
 /// `app.share_picker_open`, so pressing Share always offers a choice — a laptop
 /// with one monitor gets the picker, never a silent auto-start. Selecting a row
 /// starts that exact target.
@@ -2334,6 +2290,8 @@ fn share_picker<'a>(
     // thread can drive the enabled and unavailable branches.
     audio_available: bool,
     targets: &'a [(CaptureTarget, TargetLabel)],
+    tabs: &'a [BrowserTabInfo],
+    tabs_loading: bool,
 ) -> Element<'a, Message> {
     let header = row![
         text(i18n::t(lang, K::RoomSharePickerTitle)).size(14),
@@ -2370,11 +2328,56 @@ fn share_picker<'a>(
         ) {
             list = list.push(share_picker_row(
                 index,
-                *target,
+                target.clone(),
                 target_label(lang, label),
+                Vec::new(),
                 tokens,
             ));
         }
+    }
+    // The browser-tab section, between the screens and the windows: the
+    // heading and its note always draw (so the feature is discoverable even
+    // with no browser open), the loading line while the scan runs, and one
+    // row per tab in enumeration order. Choosing a row activates that tab
+    // in its window and shares the window (see app::start_share).
+    list = list.push(
+        text(i18n::t(lang, K::RoomSharePickerTabs))
+            .size(11)
+            .color(color(tokens.text_muted)),
+    );
+    list = list.push(
+        text(i18n::t(lang, K::RoomSharePickerTabsNote))
+            .size(11)
+            .color(color(tokens.text_muted)),
+    );
+    if tabs_loading {
+        list = list.push(
+            text(i18n::t(lang, K::RoomSharePickerTabsLoading))
+                .size(11)
+                .color(color(tokens.text_muted)),
+        );
+    }
+    for (tab_index, tab) in tabs.iter().enumerate() {
+        let target = CaptureTarget::BrowserTab {
+            hwnd: tab.hwnd,
+            browser_name: tab.browser_name.clone(),
+            window_title: tab.window_title.clone(),
+            tab_title: tab.tab_title.clone(),
+            tab_index: tab.tab_index,
+            runtime_id: tab.runtime_id.clone(),
+        };
+        let pills: Vec<String> = if tab.is_active {
+            vec![i18n::t(lang, K::RoomSharePickerTabActive).to_string()]
+        } else {
+            Vec::new()
+        };
+        list = list.push(share_picker_tab_row(
+            tab_index,
+            target,
+            format!("[{}] {}", tab.browser_name, window_title(&tab.tab_title)),
+            pills,
+            tokens,
+        ));
     }
     list = list.push(
         text(i18n::t(lang, K::RoomSharePickerWindows))
@@ -2383,12 +2386,25 @@ fn share_picker<'a>(
     );
     let mut windows = 0usize;
     for (index, (target, label)) in targets.iter().enumerate() {
-        if matches!(label, TargetLabel::Window { .. }) {
+        if let TargetLabel::Window {
+            process_name,
+            minimized,
+            ..
+        } = label
+        {
             windows += 1;
+            let mut pills = Vec::new();
+            if !process_name.is_empty() {
+                pills.push(process_name.clone());
+            }
+            if *minimized {
+                pills.push(i18n::t(lang, K::RoomSharePickerMinimized).to_string());
+            }
             list = list.push(share_picker_row(
                 index,
-                *target,
+                target.clone(),
                 target_label(lang, label),
+                pills,
                 tokens,
             ));
         }
@@ -2429,9 +2445,6 @@ fn share_picker<'a>(
             scrollable(list)
                 .height(Length::Fixed(320.0))
                 .width(Length::Fill),
-            text(i18n::t(lang, K::RoomSharePickerTip))
-                .size(11)
-                .color(color(tokens.text_muted)),
         ]
         .spacing(size::S2)
         .width(Length::Fill),
@@ -2450,29 +2463,70 @@ fn share_picker<'a>(
 }
 
 /// One picker row: a full-width, left-aligned button that starts a share on the
-/// target it names. The `container` carries the row's `Id` (iced buttons have
-/// none) so a test can read the row's real rectangle and click it.
+/// target it names, with any badge pills (a window's process name, a
+/// minimized tag, a tab's active tag) trailing the label. The container
+/// carries the row's Id (iced buttons have none) so a test can read the
+/// row's real rectangle and click it.
 fn share_picker_row<'a>(
     index: usize,
     target: CaptureTarget,
     label: String,
+    pills: Vec<String>,
     tokens: Tokens,
 ) -> Element<'a, Message> {
+    share_picker_row_with_id(share_picker_row_id(index), target, label, pills, tokens)
+}
+
+/// One browser-tab picker row, keyed in the tab list's own index space (see
+/// share_picker_tab_row_id) because a tab is not a share_targets row.
+fn share_picker_tab_row<'a>(
+    index: usize,
+    target: CaptureTarget,
+    label: String,
+    pills: Vec<String>,
+    tokens: Tokens,
+) -> Element<'a, Message> {
+    share_picker_row_with_id(share_picker_tab_row_id(index), target, label, pills, tokens)
+}
+
+fn share_picker_row_with_id<'a>(
+    id: iced::widget::Id,
+    target: CaptureTarget,
+    label: String,
+    pills: Vec<String>,
+    tokens: Tokens,
+) -> Element<'a, Message> {
+    let mut line = row![
+        text(label)
+            .size(13)
+            .width(Length::Fill)
+            .align_x(Alignment::Start)
+    ]
+    .spacing(size::S2)
+    .align_y(Alignment::Center);
+    for pill in pills {
+        line = line.push(picker_pill(tokens, pill));
+    }
     container(
-        button(
-            text(label)
-                .size(13)
-                .width(Length::Fill)
-                .align_x(Alignment::Start),
-        )
-        .width(Length::Fill)
-        .padding([size::S1, size::S2])
-        .on_press(Message::StartShare(target))
-        .style(move |_, status| style::outlined(tokens, status)),
+        button(line)
+            .width(Length::Fill)
+            .padding([size::S1, size::S2])
+            .on_press(Message::StartShare(target))
+            .style(move |_, status| style::outlined(tokens, status)),
     )
     .width(Length::Fill)
-    .id(share_picker_row_id(index))
+    .id(id)
     .into()
+}
+
+/// A small tag trailing a picker row's label: muted ink on the inset card,
+/// so a process name or a state word reads as a badge on the row rather
+/// than as part of the window's title.
+fn picker_pill<'a>(tokens: Tokens, label: String) -> Element<'a, Message> {
+    container(text(label).size(10).color(color(tokens.text_muted)))
+        .padding([size::S1, size::S2])
+        .style(move |_| style::inset(tokens))
+        .into()
 }
 
 /// The `widget::Id` of the dock bar. A test measures the whole control strip so
@@ -2578,6 +2632,12 @@ pub(crate) fn share_picker_id() -> iced::widget::Id {
 /// test can click the exact row it draws.
 pub(crate) fn share_picker_row_id(index: usize) -> iced::widget::Id {
     iced::widget::Id::from(format!("meeting-share-picker-row-{index}"))
+}
+
+/// The widget::Id of one browser-tab picker row, by its index in the
+/// enumerated tab list, so a test can click the exact tab row it draws.
+pub(crate) fn share_picker_tab_row_id(index: usize) -> iced::widget::Id {
+    iced::widget::Id::from(format!("meeting-share-picker-tab-row-{index}"))
 }
 
 /// The `widget::Id` of the picker's Refresh action.
@@ -3023,6 +3083,8 @@ mod tests {
         // the same in both — but it must never fall through to a display word.
         let window = TargetLabel::Window {
             title: "ZoomShareTarget".to_string(),
+            process_name: "chrome.exe".to_string(),
+            minimized: false,
         };
         assert_eq!(target_label(Lang::En, &window), "ZoomShareTarget");
         assert_eq!(target_label(Lang::Vi, &window), "ZoomShareTarget");
@@ -3030,6 +3092,18 @@ mod tests {
             target_label(Lang::Vi, &window),
             i18n::t(Lang::Vi, K::RoomShareDisplayWhole)
         );
+
+        // A browser-tab row is its browser and its tab title, in brackets:
+        // the window title stays out of the row because the tab is the
+        // thing being shared.
+        let tab = TargetLabel::BrowserTab {
+            browser_name: "Chrome".to_string(),
+            window_title: "Inbox - Gmail".to_string(),
+            tab_title: "Inbox (2)".to_string(),
+            is_active: true,
+        };
+        assert_eq!(target_label(Lang::En, &tab), "[Chrome] Inbox (2)");
+        assert_eq!(target_label(Lang::Vi, &tab), "[Chrome] Inbox (2)");
     }
 
     #[test]
@@ -3338,44 +3412,6 @@ mod tests {
         // there was no fullscreen control at all.)
         assert_eq!(fullscreen_label(false), K::StageFullscreen);
         assert_eq!(fullscreen_label(true), K::StageWindowed);
-    }
-
-    #[test]
-    fn the_capture_health_banner_shows_only_for_an_occluded_window_share() {
-        // The paused states banner while sharing a window...
-        assert_eq!(
-            capture_health_banner(CaptureHealth::Minimized, true, true),
-            Some(K::SharePausedMinimized)
-        );
-        assert_eq!(
-            capture_health_banner(CaptureHealth::OccludedBySelf, true, true),
-            Some(K::SharePausedOccludedSelf)
-        );
-        assert_eq!(
-            capture_health_banner(CaptureHealth::OccludedByOther, true, true),
-            Some(K::SharePausedOccludedOther)
-        );
-        // ...and nothing else does: a visible (even static) window, a closed
-        // target, a monitor share, and a stopped share never warn.
-        for health in [CaptureHealth::Active, CaptureHealth::TargetClosed] {
-            assert_eq!(capture_health_banner(health, true, true), None);
-        }
-        for health in [
-            CaptureHealth::Minimized,
-            CaptureHealth::OccludedBySelf,
-            CaptureHealth::OccludedByOther,
-        ] {
-            assert_eq!(
-                capture_health_banner(health, true, false),
-                None,
-                "a monitor share must never banner"
-            );
-            assert_eq!(
-                capture_health_banner(health, false, true),
-                None,
-                "a stopped share must never banner"
-            );
-        }
     }
 
     #[test]

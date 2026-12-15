@@ -81,7 +81,7 @@ impl ScreenBackend {
 ///
 /// The default is the primary display, so a share started without a choice (a
 /// measurement run, a test seam) behaves exactly as before the picker existed.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub enum CaptureTarget {
     #[default]
     Primary,
@@ -90,11 +90,40 @@ pub enum CaptureTarget {
     /// picker in [`ScreenSource::targets`] hands back this same index.
     Monitor(u32),
     /// A top-level application window, by its stable native handle (the Win32
-    /// `HWND` widened to `u64`). A window capture carries no hall of mirrors:
-    /// Windows Graphics Capture reads that window's own surface, so the sharing
-    /// client's Stage is never inside the picture. The handle is the identity a
-    /// refreshed picker and a live share agree on.
-    Window(u64),
+    /// `HWND` widened to `u64`), with the facts the picker rows it by. A window
+    /// capture carries no hall of mirrors: Windows Graphics Capture reads that
+    /// window's own surface, so the sharing client's Stage is never inside the
+    /// picture. The handle is the identity a refreshed picker and a live share
+    /// agree on; the metadata (`process_name`/`class_name`/`minimized`/
+    /// `width`/`height`, straight from `window_list::WindowFacts`) is what the
+    /// picker badges the row with — a minimized window is kept and tagged
+    /// Minimized, its rect reported as-is (often 0/offscreen).
+    Window {
+        hwnd: u64,
+        process_name: String,
+        class_name: String,
+        minimized: bool,
+        width: i32,
+        height: i32,
+    },
+    /// One tab inside a browser window: the same window capture as
+    /// [`Window`](CaptureTarget::Window) over its `hwnd`, after the caller
+    /// activated the tab ([`crate::window_tabs::activate_browser_tab`]). The
+    /// names are the picker's label and the log's; the capture itself needs
+    /// only the handle. `is_active` is unknown at capture-open time and lives
+    /// on the label side only. tab_index/runtime_id are the tab's identity
+    /// from enumeration (crate::window_tabs::BrowserTabInfo), carried
+    /// end-to-end so activation matches by runtime id first, then index,
+    /// then title - two tabs sharing a title cannot be confused. An empty
+    /// runtime_id means the id could not be read at enumeration.
+    BrowserTab {
+        hwnd: u64,
+        browser_name: String,
+        window_title: String,
+        tab_title: String,
+        tab_index: usize,
+        runtime_id: Vec<i32>,
+    },
 }
 
 impl std::fmt::Display for CaptureTarget {
@@ -102,7 +131,10 @@ impl std::fmt::Display for CaptureTarget {
         match self {
             CaptureTarget::Primary => f.write_str("Primary display"),
             CaptureTarget::Monitor(index) => write!(f, "Display {index}"),
-            CaptureTarget::Window(handle) => write!(f, "Window {handle:#x}"),
+            CaptureTarget::Window { hwnd, .. } => write!(f, "Window {hwnd:#x}"),
+            CaptureTarget::BrowserTab {
+                hwnd, tab_title, ..
+            } => write!(f, "Browser tab {tab_title} ({hwnd:#x})"),
         }
     }
 }
@@ -122,8 +154,24 @@ pub enum TargetLabel {
     },
     /// One shareable top-level window, named by its title. The title is already
     /// cut to one line by the backend; the dock draws it as the picker row and
-    /// in the active-share status.
-    Window { title: String },
+    /// in the active-share status. `process_name` (lowercase exe, `""` when
+    /// unknown) and `minimized` are the picker's badges: a minimized row is
+    /// offered and tagged Minimized rather than hidden.
+    Window {
+        title: String,
+        process_name: String,
+        minimized: bool,
+    },
+    /// One browser tab inside a browser window, named by its browser, its
+    /// window and its own tab title. `is_active` is the tab the browser shows
+    /// now; it is not known when a capture opens by title alone, so a label
+    /// built at open time carries `false`.
+    BrowserTab {
+        browser_name: String,
+        window_title: String,
+        tab_title: String,
+        is_active: bool,
+    },
     /// The single row a build with no capture backend offers: the whole screen.
     WholeScreen,
 }
@@ -291,10 +339,11 @@ impl ScreenSource {
         }
         #[cfg(all(target_os = "windows", feature = "screen-wgc"))]
         {
+            let label = target.to_string();
             crate::screen_wgc::WgcScreen::open_target(target)
                 .map(ScreenSource::Wgc)
                 .map_err(|e| {
-                    format!("opening {target} through Windows Graphics Capture failed: {e}")
+                    format!("opening {label} through Windows Graphics Capture failed: {e}")
                 })
         }
         #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "screen-portal"))]
@@ -654,7 +703,7 @@ mod tests {
         // No duplicate handles: a picker that drew the same display twice would
         // let the user "choose" one thing along two rows.
         let unique: std::collections::HashSet<CaptureTarget> =
-            found.iter().map(|(target, _)| *target).collect();
+            found.iter().map(|(target, _)| target.clone()).collect();
         assert_eq!(unique.len(), found.len(), "two rows name one target");
         // Every row is labelled with a target the dock can name: a whole-screen
         // row, a monitor row whose number is its 1-based position, or a window
@@ -666,9 +715,50 @@ mod tests {
                 .all(|(index, (_, label))| match label {
                     TargetLabel::WholeScreen => true,
                     TargetLabel::Monitor { number, .. } => *number == index as u32 + 1,
-                    TargetLabel::Window { title } => !title.trim().is_empty(),
+                    TargetLabel::Window { title, .. } => !title.trim().is_empty(),
+                    TargetLabel::BrowserTab { tab_title, .. } => !tab_title.trim().is_empty(),
                 }),
             "a picker row carries no usable label"
+        );
+    }
+
+    #[test]
+    fn window_and_browser_tab_targets_carry_their_metadata() {
+        let window = CaptureTarget::Window {
+            hwnd: 0x1234,
+            process_name: "chrome.exe".to_string(),
+            class_name: "Chrome_WidgetWin_1".to_string(),
+            minimized: true,
+            width: 0,
+            height: 0,
+        };
+        // A minimized window target keeps its (degenerate) rect as-is.
+        assert_eq!(window.to_string(), "Window 0x1234");
+        assert_ne!(window, CaptureTarget::default());
+        let tab = CaptureTarget::BrowserTab {
+            hwnd: 0x1234,
+            browser_name: "Chrome".to_string(),
+            window_title: "Inbox - Gmail".to_string(),
+            tab_title: "Inbox (2)".to_string(),
+            tab_index: 2,
+            runtime_id: vec![1, 2, 3],
+        };
+        assert_eq!(tab.to_string(), "Browser tab Inbox (2) (0x1234)");
+        // The label side carries is_active=false at open-by-type time.
+        let label = TargetLabel::BrowserTab {
+            browser_name: "Chrome".to_string(),
+            window_title: "Inbox - Gmail".to_string(),
+            tab_title: "Inbox (2)".to_string(),
+            is_active: false,
+        };
+        assert_eq!(
+            label,
+            TargetLabel::BrowserTab {
+                browser_name: "Chrome".to_string(),
+                window_title: "Inbox - Gmail".to_string(),
+                tab_title: "Inbox (2)".to_string(),
+                is_active: false,
+            }
         );
     }
 

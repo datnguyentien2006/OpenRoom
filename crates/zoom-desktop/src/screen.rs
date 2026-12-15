@@ -16,7 +16,7 @@
 //! this module owns what the screen's frames are and when the slot is held.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -77,7 +77,7 @@ impl ScreenCeiling {
     fn tier_bps(self) -> u32 {
         match self {
             Self::Hw1080p => zoom_client_media::encode::SCREEN_1080P_BPS,
-            Self::Sw720p => zoom_client_media::encode::SCREEN_720P_BPS,
+            Self::Sw720p => zoom_client_media::encode::SCREEN_720P_SW_BPS,
         }
     }
 
@@ -149,28 +149,35 @@ fn proportional_bps(pixels: u64, tier_bps: u32, tier_pixels: u64) -> u32 {
     bps.clamp(u64::from(SCREEN_MIN_BPS), u64::from(tier_bps)) as u32
 }
 
-/// The bitrate for a fitted box of `pixels` under a ceiling family. The
-/// 720p tier curve (1,750,000 bps at 1280x720) governs boxes up to 720p —
-/// including a 720p picture fitted into the 1080p hardware box, which
-/// keeps the 720p tier's 1,750,000 — and the 1080p tier curve (3,000,000
-/// bps at 1920x1080) governs large hardware boxes. The hardware family
-/// takes the greater of its two curves (each capped at its tier bitrate,
-/// the result capped at the family tier), so the bitrate ladder is
-/// continuous and never drops as the picture grows past 720p; the
-/// software family, whose box never exceeds 720p, is the 720p curve
-/// alone.
+/// The bitrate for a fitted box of pixels under a ceiling family. The
+/// software family uses its own curve (SCREEN_720P_SW_BPS, 2,500,000 bps
+/// at 1280x720) alone: its box never exceeds 720p, and the software
+/// encoder needs the higher tier bitrate at that box. The hardware
+/// envelope is unchanged: the 720p hardware tier curve (SCREEN_720P_BPS,
+/// 1,750,000 bps at 1280x720) governs boxes up to 720p (including a 720p
+/// picture fitted into the 1080p hardware box, which keeps that curve's
+/// bitrate) and the 1080p tier curve (3,000,000 bps at 1920x1080)
+/// governs large hardware boxes, the family taking the greater of the
+/// two curves (each capped at its tier bitrate, the result capped at
+/// the family tier), so the hardware ladder is continuous and never
+/// drops as the picture grows past 720p.
 fn screen_bps_for(pixels: u64, ceiling: ScreenCeiling) -> u32 {
     let (sw_w, sw_h) = zoom_client_media::encode::SCREEN_720P;
-    let sw = proportional_bps(
-        pixels,
-        zoom_client_media::encode::SCREEN_720P_BPS,
-        u64::from(sw_w) * u64::from(sw_h),
-    );
+    let sw_pixels = u64::from(sw_w) * u64::from(sw_h);
     let bps = match ceiling {
-        ScreenCeiling::Sw720p => sw,
+        ScreenCeiling::Sw720p => proportional_bps(
+            pixels,
+            zoom_client_media::encode::SCREEN_720P_SW_BPS,
+            sw_pixels,
+        ),
         ScreenCeiling::Hw1080p => {
             let (hw_w, hw_h) = zoom_client_media::encode::SCREEN_1080P;
-            sw.max(proportional_bps(
+            proportional_bps(
+                pixels,
+                zoom_client_media::encode::SCREEN_720P_BPS,
+                sw_pixels,
+            )
+            .max(proportional_bps(
                 pixels,
                 zoom_client_media::encode::SCREEN_1080P_BPS,
                 u64::from(hw_w) * u64::from(hw_h),
@@ -234,6 +241,10 @@ pub enum ScreenMsg {
 /// and reports transitions; a monitor share is never probed and stays
 /// `Active`, so a static slide can never warn.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(
+    not(all(target_os = "windows", feature = "screen-wgc")),
+    allow(dead_code)
+)] // constructed only by the cfg-gated Win32 probe; unit tests exercise them on every build
 pub enum CaptureHealth {
     /// The shared window is up and at least partly visible.
     #[default]
@@ -248,49 +259,6 @@ pub enum CaptureHealth {
     /// The shared window no longer exists. The share's own closed-flow ends
     /// the share; this variant exists for logging and completeness.
     TargetClosed,
-}
-
-/// The process-wide latest [`CaptureHealth`], written by the capture thread
-/// on a transition and read by the UI thread on its tick — a display, not a
-/// signal, the same shape as the microphone meter the dock samples per tick.
-/// This slot is the bridge to the app, whose media thread owns the runtime
-/// that drains the capture thread's `CaptureHealth` messages.
-static CAPTURE_HEALTH: AtomicU8 = AtomicU8::new(0);
-
-fn health_code(health: CaptureHealth) -> u8 {
-    match health {
-        CaptureHealth::Active => 0,
-        CaptureHealth::Minimized => 1,
-        CaptureHealth::OccludedBySelf => 2,
-        CaptureHealth::OccludedByOther => 3,
-        CaptureHealth::TargetClosed => 4,
-    }
-}
-
-fn health_from_code(code: u8) -> CaptureHealth {
-    match code {
-        1 => CaptureHealth::Minimized,
-        2 => CaptureHealth::OccludedBySelf,
-        3 => CaptureHealth::OccludedByOther,
-        4 => CaptureHealth::TargetClosed,
-        _ => CaptureHealth::Active,
-    }
-}
-
-/// The latest capture health any running share reported.
-pub(crate) fn current_capture_health() -> CaptureHealth {
-    health_from_code(CAPTURE_HEALTH.load(Ordering::Relaxed))
-}
-
-/// Publish a capture-health transition to [`current_capture_health`].
-pub(crate) fn note_capture_health(health: CaptureHealth) {
-    CAPTURE_HEALTH.store(health_code(health), Ordering::Relaxed);
-}
-
-/// Back to `Active`: called when a share starts or stops, so one share's
-/// occlusion never warns over the next.
-pub(crate) fn reset_capture_health() {
-    note_capture_health(CaptureHealth::Active);
 }
 
 #[cfg(any(all(target_os = "windows", feature = "screen-wgc"), test))]
@@ -370,6 +338,10 @@ pub fn is_rect_fully_covered(target: Rect, occluders: &[Rect]) -> bool {
 /// separate from [`classify_capture_health`] so the priority table is
 /// unit-tested without a window.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(
+    not(all(target_os = "windows", feature = "screen-wgc")),
+    allow(dead_code)
+)] // constructed only by the cfg-gated Win32 probe; unit tests exercise them on every build
 pub struct CaptureHealthFacts {
     pub target_exists: bool,
     pub target_iconic: bool,
@@ -387,6 +359,10 @@ pub struct CaptureHealthFacts {
 /// where the others alone would not cover it) occlude by self; any other
 /// full cover is by another window; anything partly showing — including a
 /// perfectly static, fully visible window — is `Active`.
+#[cfg_attr(
+    not(all(target_os = "windows", feature = "screen-wgc")),
+    allow(dead_code)
+)] // constructed only by the cfg-gated Win32 probe; unit tests exercise them on every build
 pub(crate) fn classify_capture_health(facts: CaptureHealthFacts) -> CaptureHealth {
     if !facts.target_exists {
         CaptureHealth::TargetClosed
@@ -401,12 +377,14 @@ pub(crate) fn classify_capture_health(facts: CaptureHealthFacts) -> CaptureHealt
     }
 }
 
-/// Probe a share target's capture health. Only a window target can be
+/// Probe a share target's capture health. Only a window-backed target
+/// (a window or a browser tab in one) can be
 /// minimized or occluded; a monitor share is never probed and stays
 /// `Active`, so a static slide never warns.
 fn probe_capture_health(target: CaptureTarget) -> CaptureHealth {
     match target {
-        CaptureTarget::Window(hwnd) => probe_window_capture_health(hwnd),
+        CaptureTarget::Window { hwnd, .. } => probe_window_capture_health(hwnd),
+        CaptureTarget::BrowserTab { hwnd, .. } => probe_window_capture_health(hwnd),
         _ => CaptureHealth::Active,
     }
 }
@@ -710,7 +688,10 @@ fn take_keyframe_request(pli: &AtomicU64, honour_pli: bool) -> bool {
 /// which is the user's own act and carries no error; a display share ends for a
 /// reason of its own, which the caller supplies as the sentence to show.
 fn closed_end(target: CaptureTarget, display_reason: &str) -> ScreenEnd {
-    if matches!(target, CaptureTarget::Window(_)) {
+    if matches!(
+        target,
+        CaptureTarget::Window { .. } | CaptureTarget::BrowserTab { .. }
+    ) {
         ScreenEnd::TargetClosed
     } else {
         ScreenEnd::Lost(display_reason.to_string())
@@ -741,7 +722,7 @@ fn screen_worker(setup: ScreenSetup, stop: Arc<AtomicBool>) {
         hw_policy,
         env_max_height,
     } = setup;
-    let source = match open(target) {
+    let source = match open(target.clone()) {
         Ok(source) => source,
         Err(e) => {
             let _ = tx.send(ScreenMsg::End(ScreenEnd::Lost(e)));
@@ -915,11 +896,14 @@ fn screen_send_loop<S: Capture>(mut source: S, loop_args: SendLoop<'_>) {
         };
     tracing::info!(backend = %backend, mft = %mft_name.as_deref().unwrap_or("-"), "screen encode backend selected");
 
-    // The capture interval is governed (see `governed_interval_secs`): it
-    // starts at the base SCREEN_FPS cadence and is re-derived after every
-    // encode attempt from the encode-cost EMA declared with the loop's
-    // counters below; the pacer at the bottom of the loop consumes it.
-    let mut interval_secs = 1.0 / f64::from(SCREEN_FPS);
+    // The capture interval is governed by the ScreenGovernor declared
+    // here: it starts at the base SCREEN_FPS cadence and is re-derived
+    // after every encode attempt by the governor call below; the pacer
+    // at the bottom of the loop consumes it. The governor lives for the
+    // whole loop, is not reset with the window counters below, and is
+    // reset only where the encoder is rebuilt.
+    let mut governor = ScreenGovernor::new();
+    let mut interval_secs = governor.interval_secs();
     let mut interval = Duration::from_secs_f64(interval_secs);
     let started = Instant::now();
     let mut next = Instant::now();
@@ -969,13 +953,6 @@ fn screen_send_loop<S: Capture>(mut source: S, loop_args: SendLoop<'_>) {
     let mut encode_calls: u64 = 0;
     let mut encode_ms_total = Duration::ZERO;
     let mut encode_ms_last: f64 = 0.0;
-    // Encode-cost EMA (alpha 0.2) feeding the interval governor, seeded by
-    // the first encode attempt rather than biased by a zero start. It tracks
-    // the sustained encode cost the governor thresholds on, where a single
-    // frame's cost would flap the cadence. Not reset with the window
-    // counters below: it is a loop-lifetime estimate, not a per-window one.
-    let mut encode_ema_ms: f64 = 0.0;
-    let mut encode_ema_seeded = false;
     let mut window_bytes: u64 = 0;
     let mut scaled: u64 = 0;
     let mut recreates: u64 = 0;
@@ -1043,6 +1020,14 @@ fn screen_send_loop<S: Capture>(mut source: S, loop_args: SendLoop<'_>) {
                             w = nw;
                             h = nh;
                             bps = nbps;
+                            // A rebuilt encoder re-learns its encode cost
+                            // from warm-up (its first encode is an IDR),
+                            // so the governor resets and the cadence
+                            // returns to the base rung until the new
+                            // encoder's cost has been re-measured.
+                            governor.reset();
+                            interval_secs = governor.interval_secs();
+                            interval = Duration::from_secs_f64(interval_secs);
                             recreates += 1;
                             encode_error_warned = false;
                             last_forced = Some(Instant::now());
@@ -1084,6 +1069,11 @@ fn screen_send_loop<S: Capture>(mut source: S, loop_args: SendLoop<'_>) {
                             // The over-budget guard latch stays: it holds
                             // for the rest of the share session.
                             backend_latched_sw = false;
+                            // As on a resize rebuild, the new encoder
+                            // re-learns its encode cost from warm-up.
+                            governor.reset();
+                            interval_secs = governor.interval_secs();
+                            interval = Duration::from_secs_f64(interval_secs);
                             policy_warned_for = None;
                             encode_error_warned = false;
                             recreates += 1;
@@ -1170,22 +1160,21 @@ fn screen_send_loop<S: Capture>(mut source: S, loop_args: SendLoop<'_>) {
                 encode_ms_total += enc_ms;
                 encode_calls += 1;
                 encode_ms_last = enc_ms.as_secs_f64() * 1000.0;
-                // Governor: fold this attempt into the encode-cost EMA and
-                // re-derive the capture interval from it. Cadence only — the
-                // over-budget guard below still counts its own per-encode
-                // streak and latches the step-down exactly as before.
-                if encode_ema_seeded {
-                    encode_ema_ms += 0.2 * (encode_ms_last - encode_ema_ms);
-                } else {
-                    encode_ema_ms = encode_ms_last;
-                    encode_ema_seeded = true;
-                }
-                let governed_secs = governed_interval_secs(encode_ema_ms, interval_secs);
-                if governed_secs != interval_secs {
-                    interval_secs = governed_secs;
+                // Governor: fold this attempt into the ScreenGovernor,
+                // which steps the cadence only on sustained encode cost
+                // past its minimum dwell. Cadence only — the over-budget
+                // guard below still counts its own per-encode streak and
+                // latches the step-down exactly as before, and a governor
+                // change here never resets that streak. The clock is the
+                // loop start (started): monotonic seconds from share start.
+                if let Some(new_fps) =
+                    governor.on_encode(encode_ms_last, started.elapsed().as_secs_f64())
+                {
+                    interval_secs = governor.interval_secs();
                     interval = Duration::from_secs_f64(interval_secs);
                     tracing::info!(
-                        encode_ema_ms = encode_ema_ms,
+                        encode_ema_ms = governor.ema_ms.unwrap_or(0.0),
+                        fps = new_fps,
                         interval_secs = interval_secs,
                         "screen capture interval governed by encode cost"
                     );
@@ -1259,21 +1248,22 @@ fn screen_send_loop<S: Capture>(mut source: S, loop_args: SendLoop<'_>) {
                 }
             }
         }
-        // Capture health, window shares only, at most twice a second: a
+        // Capture health, window-backed shares only, at most twice a second: a
         // minimized or fully covered window keeps delivering its last frame,
         // which would otherwise read as a still picture. The probe is bounded
         // (see `probe_window_capture_health`) and runs only on a transition
         // into a log line and a `CaptureHealth` message; a monitor share is
         // never probed. `TargetClosed` is reported for logging only — the
         // `is_open` flow above already ends such a share.
-        if matches!(target, CaptureTarget::Window(_))
-            && last_health_probe.is_none_or(|at| at.elapsed() >= Duration::from_millis(500))
+        if matches!(
+            target,
+            CaptureTarget::Window { .. } | CaptureTarget::BrowserTab { .. }
+        ) && last_health_probe.is_none_or(|at| at.elapsed() >= Duration::from_millis(500))
         {
             last_health_probe = Some(Instant::now());
-            let health = probe_capture_health(target);
+            let health = probe_capture_health(target.clone());
             if health != capture_health {
                 capture_health = health;
-                note_capture_health(health);
                 tracing::info!("screen capture health changed state={:?}", health);
                 let _ = tx.try_send(ScreenMsg::CaptureHealth(health));
             }
@@ -1414,33 +1404,183 @@ fn pace(next: Instant, now: Instant, interval: Duration) -> (Instant, Option<Dur
     }
 }
 
-/// The governed capture interval, in seconds (the reciprocal of the cadence
-/// in fps), derived from the sustained encode cost beside [`pace`] so it is
-/// unit-tested without a clock.
+/// EMA weight for one encode-cost sample in the capture governor below.
+const GOVERNOR_ALPHA: f64 = 0.15;
+/// Encode attempts excluded from the governor EMA at stream start (and
+/// after an encoder rebuild): the first encodes of a fresh encoder are
+/// IDRs whose cost says nothing about the steady state, and the EMA is
+/// seeded by the first sample after them instead.
+const WARMUP_FRAMES: u32 = 3;
+/// Minimum seconds between two governor cadence changes. The sustained
+/// timers below keep counting while this dwell runs, so a genuine
+/// overload demotes the moment the dwell expires rather than a full
+/// sustained window after it.
+const MIN_DWELL_SECS: f64 = 2.5;
+/// Seconds the EMA must stay strictly above its down threshold before
+/// the governor steps down one rung (30 to 20 fps, or 20 to 15 fps).
+const GOVERNOR_DOWN_SUSTAINED_SECS: f64 = 1.5;
+/// Seconds the EMA must stay strictly below its up threshold before the
+/// governor steps up one rung (15 to 20 fps, or 20 to 30 fps).
+const GOVERNOR_UP_SUSTAINED_SECS: f64 = 3.0;
+/// An EMA above this at 30 fps wants the 20 fps rung.
+const GOVERNOR_30_TO_20_EMA_MS: f64 = 27.0;
+/// An EMA above this at 20 fps wants the 15 fps rung.
+const GOVERNOR_20_TO_15_EMA_MS: f64 = 42.0;
+/// An EMA below this at 15 fps wants the 20 fps rung.
+const GOVERNOR_15_TO_20_EMA_MS: f64 = 30.0;
+/// An EMA below this at 20 fps wants the 30 fps rung.
+const GOVERNOR_20_TO_30_EMA_MS: f64 = 19.0;
+/// The largest single-frame cost, in ms, the governor EMA ever sees: an
+/// IDR spike is clamped to this before blending, so one slow frame cannot
+/// whipsaw the cadence on its own.
+const GOVERNOR_MAX_COST_MS: f64 = 50.0;
+
+/// The capture cadence governor: a pure, time-driven state machine over
+/// one rung at a time (30, 20 or 15 fps), fed encode costs and a monotonic
+/// share clock by the send loop and unit-tested without a clock or a
+/// share. It sits beside pace, which consumes the interval it selects.
 ///
-/// The encode-cost EMA selects a rung: above 28 ms the share steps down to
-/// 15 fps (`1/15`), above 20 ms to 20 fps (`1/20`), and below 12 ms it
-/// recovers to the base SCREEN_FPS cadence (`1/30`). Between 12 and 20 ms
-/// inclusive the current interval holds, whatever rung it is on — that hold
-/// band is the hysteresis: a cadence at 15 fps does not climb back to 20
-/// merely because the EMA eased to 19 ms, and a fast encode does not flap
-/// the rate on a single frame.
+/// One encode is folded in per on_encode call. The first WARMUP_FRAMES
+/// samples are excluded entirely — the EMA stays None through warm-up and
+/// is seeded by the first sample after it — so a fresh encoder's IDR
+/// costs never demote the cadence. Every later sample is clamped to
+/// GOVERNOR_MAX_COST_MS and blended into the EMA with GOVERNOR_ALPHA,
+/// seeding the EMA with the clamped cost when it is still None. A sample
+/// whose cost is non-finite or negative is ignored entirely: no EMA
+/// update, no warm-up step and no timer change.
+///
+/// Transitions are then evaluated from the current rung and the EMA: at
+/// 30 fps an EMA above GOVERNOR_30_TO_20_EMA_MS sustained for
+/// GOVERNOR_DOWN_SUSTAINED_SECS steps down to 20; at 20 fps an EMA above
+/// GOVERNOR_20_TO_15_EMA_MS sustained as long steps down to 15; at 15 fps
+/// an EMA below GOVERNOR_15_TO_20_EMA_MS sustained for
+/// GOVERNOR_UP_SUSTAINED_SECS steps up to 20; at 20 fps an EMA below
+/// GOVERNOR_20_TO_30_EMA_MS sustained as long steps up to 30. The
+/// over_since and under_since stamps record when the current rung's
+/// condition first became true and clear the moment it is false, so the
+/// sustained window is continuous. A change fires only when its sustained
+/// window has elapsed and at least MIN_DWELL_SECS has passed since the
+/// previous change, and it moves exactly one rung, stamps the change and
+/// clears both timers; the timers keep counting during the dwell, so a
+/// sustained overload that is already ripe when the dwell expires demotes
+/// at once instead of waiting out a fresh window. last_change_secs starts
+/// one dwell before the share clock (which starts at zero), so the first
+/// change is governed by its sustained window alone.
 ///
 /// This governs cadence only. The over-budget guard is independent: it
 /// still counts consecutive encodes slower than its own 26 ms budget
-/// (`next_over_budget_streak`) and latches the 720p box step-down
-/// (`guard_should_step_down`) on that streak, so a slower cadence neither
+/// (next_over_budget_streak) and latches the 720p box step-down
+/// (guard_should_step_down) on that streak, so a slower cadence neither
 /// resets the streak nor stands the guard down — at 15 fps thirty
 /// over-budget encodes simply take longer in wall time to accumulate.
-fn governed_interval_secs(ema_ms: f64, current_secs: f64) -> f64 {
-    if ema_ms > 28.0 {
-        1.0 / 15.0
-    } else if ema_ms > 20.0 {
-        1.0 / 20.0
-    } else if ema_ms < 12.0 {
-        1.0 / f64::from(SCREEN_FPS)
-    } else {
-        current_secs
+/// A governor change therefore never touches the guard streak.
+struct ScreenGovernor {
+    ema_ms: Option<f64>,
+    fps: u32,
+    warmup_left: u32,
+    last_change_secs: f64,
+    over_since: Option<f64>,
+    under_since: Option<f64>,
+}
+
+impl ScreenGovernor {
+    fn new() -> Self {
+        Self {
+            ema_ms: None,
+            fps: SCREEN_FPS,
+            warmup_left: WARMUP_FRAMES,
+            last_change_secs: -MIN_DWELL_SECS,
+            over_since: None,
+            under_since: None,
+        }
+    }
+
+    /// Back to fresh: top rung, warm-up re-armed and both sustained
+    /// timers cleared. The send loop calls this where it rebuilds the
+    /// encoder (resize or policy flip), so the new encoder's costs are
+    /// re-learned instead of inheriting the old box's estimate.
+    fn reset(&mut self) {
+        *self = Self::new();
+    }
+
+    /// The capture interval this rung paces at, in seconds.
+    fn interval_secs(&self) -> f64 {
+        1.0 / f64::from(self.fps)
+    }
+
+    /// Fold one encode attempt into the governor at share-clock
+    /// now_secs, returning the new cadence when this sample completes a
+    /// transition (see the type doc) and None otherwise.
+    fn on_encode(&mut self, cost_ms: f64, now_secs: f64) -> Option<u32> {
+        if !cost_ms.is_finite() || cost_ms < 0.0 || !now_secs.is_finite() {
+            return None;
+        }
+        if self.warmup_left > 0 {
+            self.warmup_left -= 1;
+            return None;
+        }
+        let clamped = cost_ms.min(GOVERNOR_MAX_COST_MS);
+        let ema = match self.ema_ms {
+            Some(ema) => ema + GOVERNOR_ALPHA * (clamped - ema),
+            None => clamped,
+        };
+        self.ema_ms = Some(ema);
+        let (over, under) = match self.fps {
+            30 => (ema > GOVERNOR_30_TO_20_EMA_MS, false),
+            20 => (
+                ema > GOVERNOR_20_TO_15_EMA_MS,
+                ema < GOVERNOR_20_TO_30_EMA_MS,
+            ),
+            15 => (false, ema < GOVERNOR_15_TO_20_EMA_MS),
+            _ => (false, false),
+        };
+        if over {
+            if self.over_since.is_none() {
+                self.over_since = Some(now_secs);
+            }
+        } else {
+            self.over_since = None;
+        }
+        if under {
+            if self.under_since.is_none() {
+                self.under_since = Some(now_secs);
+            }
+        } else {
+            self.under_since = None;
+        }
+        let dwell_done = now_secs - self.last_change_secs >= MIN_DWELL_SECS;
+        if !dwell_done {
+            return None;
+        }
+        let sustained_over = over
+            && self
+                .over_since
+                .is_some_and(|since| now_secs - since >= GOVERNOR_DOWN_SUSTAINED_SECS);
+        let sustained_under = under
+            && self
+                .under_since
+                .is_some_and(|since| now_secs - since >= GOVERNOR_UP_SUSTAINED_SECS);
+        let next = if sustained_over {
+            match self.fps {
+                30 => Some(20),
+                20 => Some(15),
+                _ => None,
+            }
+        } else if sustained_under {
+            match self.fps {
+                15 => Some(20),
+                20 => Some(30),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let next = next?;
+        self.fps = next;
+        self.last_change_secs = now_secs;
+        self.over_since = None;
+        self.under_since = None;
+        Some(next)
     }
 }
 
@@ -1709,7 +1849,7 @@ impl<F: Floor + Send + Sync + 'static> ScreenRuntime<F> {
         let (tx, rx) = mpsc::sync_channel::<ScreenMsg>(SCREEN_QUEUE_CAP);
         let setup = ScreenSetup {
             open: Arc::clone(&self.open),
-            target: self.pending,
+            target: self.pending.clone(),
             pli: Arc::clone(&self.pli),
             honour_pli: self.honour_pli,
             base_ms: self.started.elapsed().as_millis() as u64,
@@ -1726,7 +1866,6 @@ impl<F: Floor + Send + Sync + 'static> ScreenRuntime<F> {
                 self.send = Some(send);
                 self.rx = Some(rx);
                 self.phase = Phase::Sharing;
-                reset_capture_health();
                 tracing::info!("screen share started");
                 notify(ShareNotice::Started);
             }
@@ -1762,7 +1901,6 @@ impl<F: Floor + Send + Sync + 'static> ScreenRuntime<F> {
                 // The capture thread is joined (its handle dropped above), so no
                 // further frame can be written; clearing now cannot race it.
                 self.clear_preview();
-                reset_capture_health();
                 // Queued, not waited on: the send thread keeps its tick, and
                 // the release still lands after anything ahead of it.
                 let _ = self.floor_tx.send(FloorCmd::Release);
@@ -1777,7 +1915,6 @@ impl<F: Floor + Send + Sync + 'static> ScreenRuntime<F> {
                 self.phase = Phase::Idle;
                 self.claim = None;
                 self.clear_preview();
-                reset_capture_health();
                 let _ = self.floor_tx.send(FloorCmd::CancelClaim);
                 tracing::info!("screen share stopped while the claim was in flight");
                 notify(ShareNotice::Stopped);
@@ -1805,10 +1942,10 @@ impl<F: Floor + Send + Sync + 'static> ScreenRuntime<F> {
                         self.published += 1;
                     }
                 }
-                Some(ScreenMsg::CaptureHealth(health)) => {
-                    // A health transition, not a frame: publish it to the
-                    // process-wide slot the UI polls and keep draining.
-                    note_capture_health(health);
+                Some(ScreenMsg::CaptureHealth(_health)) => {
+                    // A health transition, not a frame: the capture thread
+                    // already logged it and the UI keeps no copy, so there
+                    // is nothing to do but keep draining.
                 }
                 Some(ScreenMsg::End(ScreenEnd::Lost(reason))) => {
                     // A capture that died mid-share is not a user's stop: drop
@@ -1817,7 +1954,6 @@ impl<F: Floor + Send + Sync + 'static> ScreenRuntime<F> {
                     self.send = None;
                     self.phase = Phase::Idle;
                     self.clear_preview();
-                    reset_capture_health();
                     let _ = self.floor_tx.send(FloorCmd::Release);
                     tracing::warn!(error = %reason, "screen share lost mid-share");
                     notify(ShareNotice::Failed(reason));
@@ -1831,7 +1967,6 @@ impl<F: Floor + Send + Sync + 'static> ScreenRuntime<F> {
                     self.send = None;
                     self.phase = Phase::Idle;
                     self.clear_preview();
-                    reset_capture_health();
                     let _ = self.floor_tx.send(FloorCmd::Release);
                     tracing::info!("screen share ended: the shared window closed");
                     notify(ShareNotice::TargetClosed);
@@ -2197,7 +2332,17 @@ mod tests {
         );
         let mut ignored = Vec::new();
         // The window target is what makes the end a closure rather than a loss.
-        runtime.start(CaptureTarget::Window(42), &mut |n| ignored.push(n));
+        runtime.start(
+            CaptureTarget::Window {
+                hwnd: 42,
+                process_name: String::new(),
+                class_name: String::new(),
+                minimized: false,
+                width: 0,
+                height: 0,
+            },
+            &mut |n| ignored.push(n),
+        );
         settle(&mut runtime, &mut ignored);
         assert!(
             runtime.is_sharing(),
@@ -2245,7 +2390,17 @@ mod tests {
             crate::settings::hw_policy_atomic(crate::settings::HwEncodeChoice::Software),
         );
         let mut ignored = Vec::new();
-        runtime.start(CaptureTarget::Window(7), &mut |n| ignored.push(n));
+        runtime.start(
+            CaptureTarget::Window {
+                hwnd: 7,
+                process_name: String::new(),
+                class_name: String::new(),
+                minimized: false,
+                width: 0,
+                height: 0,
+            },
+            &mut |n| ignored.push(n),
+        );
         settle(&mut runtime, &mut ignored);
         let mut sink = CountingSink::default();
         let notices = drain_until_done(&mut runtime, &mut sink);
@@ -2592,14 +2747,14 @@ mod tests {
                 crate::settings::hw_policy_atomic(crate::settings::HwEncodeChoice::Software),
             );
             let mut notices = Vec::new();
-            runtime.start(target, &mut |n| notices.push(n));
+            runtime.start(target.clone(), &mut |n| notices.push(n));
             settle(&mut runtime, &mut notices);
             wait_for_opens(&seen, 1);
             assert_eq!(
                 seen.lock()
                     .expect("the open recorder is not poisoned")
                     .as_slice(),
-                &[target],
+                std::slice::from_ref(&target),
                 "the runtime did not pass {target:?} to the open factory"
             );
             runtime.stop(&mut |n| notices.push(n));
@@ -2637,7 +2792,7 @@ mod tests {
         );
         let mut notices = Vec::new();
         for target in [CaptureTarget::Primary, CaptureTarget::Monitor(1)] {
-            runtime.start(target, &mut |n| notices.push(n));
+            runtime.start(target.clone(), &mut |n| notices.push(n));
             settle(&mut runtime, &mut notices);
             assert!(runtime.is_sharing(), "the {target:?} share did not start");
             runtime.stop(&mut |n| notices.push(n));
@@ -2767,21 +2922,21 @@ mod tests {
         // 640x360 is a quarter of 720p's pixels: the 720p curve gives
         // 1,750,000 / 4 exactly.
         assert_eq!(encode_box_for(640, 360, Hw1080p, None), (640, 360, 437_500));
-        // Software ceiling: the old fixed 720p box, now with the bitrate
-        // proportional below it.
+        // Software ceiling: the same 720p box on the software tier curve
+        // (2,500,000 bps at 720p), proportional below it.
         assert_eq!(
             encode_box_for(1920, 1080, Sw720p, None),
-            (1280, 720, 1_750_000)
+            (1280, 720, 2_500_000)
         );
         assert_eq!(
             encode_box_for(2560, 1440, Sw720p, None),
-            (1280, 720, 1_750_000)
+            (1280, 720, 2_500_000)
         );
         assert_eq!(
             encode_box_for(1280, 720, Sw720p, None),
-            (1280, 720, 1_750_000)
+            (1280, 720, 2_500_000)
         );
-        assert_eq!(encode_box_for(640, 360, Sw720p, None), (640, 360, 437_500));
+        assert_eq!(encode_box_for(640, 360, Sw720p, None), (640, 360, 625_000));
         // Odd source dimensions come out even and inside the box, exactly as
         // fit_even decides, at the proportional bitrate of the fitted size:
         // 1919x1079 floors to 1918x1078 under the hardware ceiling
@@ -2793,7 +2948,7 @@ mod tests {
         );
         let (w, h, bps) = encode_box_for(1365, 767, Sw720p, None);
         assert_eq!((w, h), fit_even(1365, 767, SCREEN_WIDTH, SCREEN_HEIGHT));
-        assert_eq!((w, h, bps), (1280, 718, 1_745_138));
+        assert_eq!((w, h, bps), (1280, 718, 2_493_055));
         assert!(
             w % 2 == 0 && h % 2 == 0 && w <= SCREEN_WIDTH && h <= SCREEN_HEIGHT,
             "the odd fit escaped the box or an axis: {w}x{h}"
@@ -2807,20 +2962,21 @@ mod tests {
     fn the_env_height_cap_only_lowers_the_ceiling_box() {
         use ScreenCeiling::{Hw1080p, Sw720p};
         // A 540 cap lowers either family's box to the 960x540 16:9 box, at
-        // that box's proportional bitrate on both families.
+        // each family's proportional bitrate: the hardware envelope gives
+        // 984,375 there, the software curve 1,406,250.
         assert_eq!(
             encode_box_for(1920, 1080, Hw1080p, Some(540)),
             (960, 540, 984_375)
         );
         assert_eq!(
             encode_box_for(1920, 1080, Sw720p, Some(540)),
-            (960, 540, 984_375)
+            (960, 540, 1_406_250)
         );
         // A cap above the family ceiling never raises it: Sw stays at
         // 720p under a 2160 cap, and Hw stays at its own 1080p.
         assert_eq!(
             encode_box_for(1920, 1080, Sw720p, Some(2160)),
-            (1280, 720, 1_750_000)
+            (1280, 720, 2_500_000)
         );
         assert_eq!(
             encode_box_for(1920, 1080, Hw1080p, Some(2160)),
@@ -2834,7 +2990,7 @@ mod tests {
         );
         assert_eq!(
             encode_box_for(1920, 1080, Sw720p, Some(360)),
-            (640, 360, 437_500)
+            (640, 360, 625_000)
         );
         // Garbage parses to None, which is the backend family's default.
         assert_eq!(
@@ -3019,21 +3175,6 @@ mod tests {
     }
 
     #[test]
-    fn capture_health_codes_round_trip_and_unknown_codes_are_active() {
-        for health in [
-            CaptureHealth::Active,
-            CaptureHealth::Minimized,
-            CaptureHealth::OccludedBySelf,
-            CaptureHealth::OccludedByOther,
-            CaptureHealth::TargetClosed,
-        ] {
-            assert_eq!(health_from_code(health_code(health)), health);
-        }
-        assert_eq!(health_from_code(u8::MAX), CaptureHealth::Active);
-        assert_eq!(CaptureHealth::default(), CaptureHealth::Active);
-    }
-
-    #[test]
     fn a_monitor_target_is_never_probed_into_a_warning() {
         assert_eq!(
             probe_capture_health(CaptureTarget::Primary),
@@ -3141,40 +3282,223 @@ mod tests {
     }
 
     #[test]
-    fn the_governed_interval_steps_down_past_the_ema_thresholds() {
-        // Above 28 ms: the 15 fps rung. Exactly at 28 is not past it.
-        assert_eq!(governed_interval_secs(29.0, 1.0 / 30.0), 1.0 / 15.0);
-        assert_eq!(governed_interval_secs(28.1, 1.0 / 30.0), 1.0 / 15.0);
-        assert_eq!(governed_interval_secs(28.0, 1.0 / 30.0), 1.0 / 20.0);
-        // Above 20 ms: the 20 fps rung. Exactly at 20 is not past it and
-        // falls into the hold band below.
-        assert_eq!(governed_interval_secs(20.1, 1.0 / 30.0), 1.0 / 20.0);
-        assert_eq!(governed_interval_secs(20.0, 1.0 / 30.0), 1.0 / 30.0);
-        // From the 15 fps rung, cost easing back through the >20 band
-        // returns to 20 fps (and no further: see the hold test).
-        assert_eq!(governed_interval_secs(25.0, 1.0 / 15.0), 1.0 / 20.0);
+    fn governor_warmup_excludes_cold_start_costs_and_seeds_from_the_fourth_sample() {
+        // Intentional spec change from the old interval ladder: the
+        // first three encodes are warm-up. Their costs (here a cold
+        // start spike that would clamp to 50 ms each) are excluded
+        // entirely, the EMA stays unseeded through them, and the first
+        // sample after warm-up seeds it.
+        let mut governor = ScreenGovernor::new();
+        for (index, cost) in [120.0, 90.0, 63.0].into_iter().enumerate() {
+            let now = index as f64 * 0.25;
+            assert_eq!(governor.on_encode(cost, now), None);
+            assert_eq!(governor.ema_ms, None, "warm-up seeded the EMA");
+        }
+        assert_eq!(governor.warmup_left, 0);
+        assert_eq!(governor.on_encode(10.0, 0.75), None);
+        assert_eq!(governor.ema_ms, Some(10.0));
+        // Steady 10 ms encodes from here: the EMA never moves, so the
+        // warm-up spike above can never demote the share later.
+        for step in 1..100 {
+            let now = 0.75 + step as f64 * 0.25;
+            assert_eq!(governor.on_encode(10.0, now), None);
+        }
+        assert_eq!(governor.fps, 30);
+        assert_eq!(governor.ema_ms, Some(10.0));
+        assert_eq!(governor.interval_secs(), 1.0 / 30.0);
     }
 
     #[test]
-    fn the_governed_interval_holds_in_the_band_and_recovers_below_it() {
-        // Between 12 and 20 ms inclusive the interval holds, on whichever
-        // rung the cadence currently sits: this band is the hysteresis that
-        // stops the rate flapping around a threshold.
-        for current in [1.0 / 15.0, 1.0 / 20.0, 1.0 / 30.0] {
-            assert_eq!(
-                governed_interval_secs(16.0, current),
-                current,
-                "the hold band moved a {current} s cadence"
+    fn governor_demotes_one_rung_at_a_time_on_sustained_overload_and_dwell() {
+        // Intentional spec change from the old interval ladder: a move on
+        // encode cost now needs a sustained EMA breach plus the minimum
+        // dwell, and moves exactly one rung. Warm-up at 10 ms, then
+        // 45 ms from the seeding sample (t = 0.75) onward: the EMA is
+        // seeded at 45 and stays there, already past both down
+        // thresholds. The first change needs 1.5 s of that sustained
+        // condition, so it lands at 0.75 + 1.5 = 2.25, to 20 fps (never
+        // before). The next sample (2.5) opens the 20-to-15 window,
+        // ripe at 4.0, but the minimum dwell from the 2.25 change holds
+        // it to 2.25 + 2.5 = 4.75 — and because the sustained timer kept
+        // counting during the dwell, it fires at 4.75 rather than 1.5 s
+        // after the dwell expires.
+        let mut governor = ScreenGovernor::new();
+        for index in 0..3 {
+            assert_eq!(governor.on_encode(10.0, index as f64 * 0.25), None);
+        }
+        let mut changes: Vec<(f64, u32)> = Vec::new();
+        for step in 0..24 {
+            let now = 0.75 + step as f64 * 0.25;
+            if let Some(fps) = governor.on_encode(45.0, now) {
+                changes.push((now, fps));
+            }
+        }
+        assert_eq!(changes.as_slice(), &[(2.25, 20), (4.75, 15)]);
+        assert_eq!(governor.fps, 15);
+        assert_eq!(governor.ema_ms, Some(45.0));
+        assert_eq!(governor.interval_secs(), 1.0 / 15.0);
+    }
+
+    #[test]
+    fn governor_holds_the_middle_rung_under_noisy_threshold_costs() {
+        // Noisy costs alternating 27 and 29 ms frame to frame for a
+        // simulated 20 s: the EMA settles just past the 30-to-20
+        // threshold (27) and far from both 20-fps thresholds (42 down,
+        // 19 up). The EMA first exceeds 27 at t = 1.0 (seeded at
+        // exactly 27 by the t = 0.75 sample) and never returns to it,
+        // so exactly one demotion lands, at 1.0 + 1.5 = 2.5, and the
+        // cadence then holds at 20 instead of flapping.
+        let mut governor = ScreenGovernor::new();
+        let mut changes: Vec<(f64, u32)> = Vec::new();
+        for step in 0..=80 {
+            let now = step as f64 * 0.25;
+            let cost = match step {
+                0..=2 => 10.0,
+                _ if step % 2 == 1 => 27.0,
+                _ => 29.0,
+            };
+            if let Some(fps) = governor.on_encode(cost, now) {
+                changes.push((now, fps));
+            }
+        }
+        assert_eq!(changes.as_slice(), &[(2.5, 20)]);
+        assert!(changes.len() <= 2, "noisy costs flapped the cadence");
+        for window in changes.windows(2) {
+            assert!(
+                window[1].0 - window[0].0 >= MIN_DWELL_SECS,
+                "two changes landed inside one dwell window"
             );
         }
-        // Both edges hold too: exactly 12 is not below the recovery
-        // threshold, and an arbitrary current cadence passes through
-        // verbatim rather than being snapped to a rung.
-        assert_eq!(governed_interval_secs(12.0, 1.0 / 20.0), 1.0 / 20.0);
-        assert_eq!(governed_interval_secs(12.0, 0.05), 0.05);
-        // Below 12 ms the cadence recovers to the base SCREEN_FPS rate.
-        assert_eq!(governed_interval_secs(11.9, 1.0 / 15.0), 1.0 / 30.0);
-        assert_eq!(governed_interval_secs(0.0, 1.0 / 20.0), 1.0 / 30.0);
+        assert_eq!(governor.fps, 20);
+        let ema = governor.ema_ms.expect("the EMA never seeded");
+        assert!(
+            ema > 27.0 && ema < 29.0,
+            "the EMA left its noisy band: {ema}"
+        );
+    }
+
+    #[test]
+    fn governor_recovers_one_rung_at_a_time_on_sustained_underload() {
+        // Reach the 15 fps rung the overload way (see the demotion
+        // test: changes at 2.25 and 4.75), then feed 15 ms costs from
+        // t = 5.0. The EMA decays from 45 as 15 + 30 * 0.85^n and first
+        // falls below the 15-to-20 threshold (30) at t = 6.0 (28.31;
+        // the sample before is 30.66), so the step up lands at
+        // 6.0 + 3.0 = 9.0. That change clears the timers even though
+        // the EMA is already below the 20-to-30 threshold (19): the
+        // next window only opens at the next sample (9.25) and lands
+        // at 12.25, so recovery is one rung per sustained window and
+        // never jumps straight back to 30.
+        let mut governor = ScreenGovernor::new();
+        for index in 0..3 {
+            assert_eq!(governor.on_encode(10.0, index as f64 * 0.25), None);
+        }
+        let mut changes: Vec<(f64, u32)> = Vec::new();
+        for step in 0..17 {
+            let now = 0.75 + step as f64 * 0.25;
+            if let Some(fps) = governor.on_encode(45.0, now) {
+                changes.push((now, fps));
+            }
+        }
+        assert_eq!(changes.as_slice(), &[(2.25, 20), (4.75, 15)]);
+        changes.clear();
+        for step in 0..30 {
+            let now = 5.0 + step as f64 * 0.25;
+            if let Some(fps) = governor.on_encode(15.0, now) {
+                changes.push((now, fps));
+            }
+        }
+        assert_eq!(changes.as_slice(), &[(9.0, 20), (12.25, 30)]);
+        assert_eq!(governor.fps, 30);
+    }
+
+    #[test]
+    fn governor_clamps_a_single_spike_before_it_reaches_the_ema() {
+        let mut governor = ScreenGovernor::new();
+        for index in 0..3 {
+            assert_eq!(governor.on_encode(10.0, index as f64 * 0.25), None);
+        }
+        assert_eq!(governor.on_encode(10.0, 0.75), None);
+        assert_eq!(governor.ema_ms, Some(10.0));
+        // One 300 ms frame blends as its clamped 50 ms cost: the EMA
+        // moves by exactly 0.15 * (50 - 10), not 0.15 * (300 - 10), and
+        // a single spike opens no sustained window.
+        assert_eq!(governor.on_encode(300.0, 1.0), None);
+        assert_eq!(governor.ema_ms, Some(16.0));
+        assert_eq!(governor.over_since, None);
+        assert_eq!(governor.fps, 30);
+    }
+
+    #[test]
+    fn governor_ignores_non_finite_and_negative_costs_entirely() {
+        let mut governor = ScreenGovernor::new();
+        for (step, bad) in [f64::NAN, -3.0, f64::INFINITY, f64::NEG_INFINITY]
+            .into_iter()
+            .enumerate()
+        {
+            assert_eq!(governor.on_encode(bad, step as f64), None);
+        }
+        assert_eq!(
+            governor.warmup_left, WARMUP_FRAMES,
+            "a bad sample consumed warm-up"
+        );
+        assert_eq!(governor.ema_ms, None);
+        for index in 0..3 {
+            assert_eq!(governor.on_encode(10.0, 10.0 + index as f64 * 0.25), None);
+        }
+        assert_eq!(governor.on_encode(45.0, 10.75), None);
+        assert_eq!(governor.ema_ms, Some(45.0));
+        assert_eq!(governor.over_since, Some(10.75));
+        // Bad samples far in the future must not update the EMA, move
+        // either timer, or fire the (long since ripe) transition.
+        for (step, bad) in [f64::NAN, -1.0, f64::INFINITY, f64::NEG_INFINITY]
+            .into_iter()
+            .enumerate()
+        {
+            let now = 100.0 + step as f64;
+            assert_eq!(governor.on_encode(bad, now), None);
+            assert_eq!(governor.ema_ms, Some(45.0));
+            assert_eq!(governor.over_since, Some(10.75));
+            assert_eq!(governor.under_since, None);
+            assert_eq!(governor.fps, 30);
+            assert_eq!(governor.last_change_secs, -MIN_DWELL_SECS);
+        }
+    }
+
+    #[test]
+    fn governor_reset_restores_warmup_and_the_top_rung() {
+        let mut governor = ScreenGovernor::new();
+        for index in 0..3 {
+            assert_eq!(governor.on_encode(10.0, index as f64 * 0.25), None);
+        }
+        // Drive to the 15 fps rung (changes at 2.25 and 4.75, as in
+        // the demotion test), then reset as an encoder rebuild does.
+        let mut changes: Vec<(f64, u32)> = Vec::new();
+        for step in 0..17 {
+            let now = 0.75 + step as f64 * 0.25;
+            if let Some(fps) = governor.on_encode(45.0, now) {
+                changes.push((now, fps));
+            }
+        }
+        assert_eq!(changes.as_slice(), &[(2.25, 20), (4.75, 15)]);
+        assert_eq!(governor.fps, 15);
+        governor.reset();
+        assert_eq!(governor.fps, SCREEN_FPS);
+        assert_eq!(governor.ema_ms, None);
+        assert_eq!(governor.warmup_left, WARMUP_FRAMES);
+        assert_eq!(governor.over_since, None);
+        assert_eq!(governor.under_since, None);
+        assert_eq!(governor.last_change_secs, -MIN_DWELL_SECS);
+        assert_eq!(governor.interval_secs(), 1.0 / f64::from(SCREEN_FPS));
+        // Warm-up really is re-armed: the spikes a rebuilt encoder
+        // opens with are excluded again and the EMA re-seeds from the
+        // first sample after them.
+        for (index, cost) in [120.0, 90.0, 63.0].into_iter().enumerate() {
+            assert_eq!(governor.on_encode(cost, 5.0 + index as f64 * 0.25), None);
+            assert_eq!(governor.ema_ms, None);
+        }
+        assert_eq!(governor.on_encode(10.0, 5.75), None);
+        assert_eq!(governor.ema_ms, Some(10.0));
     }
 
     #[test]

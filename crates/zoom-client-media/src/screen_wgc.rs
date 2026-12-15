@@ -72,7 +72,7 @@ use windows::Graphics::Capture::{
 };
 use windows::Graphics::DirectX::Direct3D11::{IDirect3DDevice, IDirect3DSurface};
 use windows::Graphics::DirectX::DirectXPixelFormat;
-use windows::Win32::Foundation::{HMODULE, HWND, LPARAM, POINT, RECT, TRUE};
+use windows::Win32::Foundation::{CloseHandle, HMODULE, HWND, LPARAM, POINT, RECT, TRUE};
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_11_0,
 };
@@ -93,13 +93,16 @@ use windows::Win32::Graphics::Gdi::{
     MonitorFromPoint,
 };
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
+use windows::Win32::System::Threading::{
+    OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+};
 use windows::Win32::System::WinRT::Direct3D11::{
     CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
 };
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 use windows::Win32::System::WinRT::RoGetActivationFactory;
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GW_OWNER, GWL_EXSTYLE, GetWindow, GetWindowLongPtrW, GetWindowRect,
+    EnumWindows, GW_OWNER, GWL_EXSTYLE, GetClassNameW, GetWindow, GetWindowLongPtrW, GetWindowRect,
     GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
     WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
 };
@@ -109,7 +112,7 @@ use crate::capture::Capture;
 use crate::frame::YuvFrame;
 use crate::screen::{bgra_to_i420, bgra_to_i420_fit, drain_to_latest};
 use crate::screen_source::{CaptureTarget, TargetLabel};
-use crate::window_list::{TITLE_MAX, WindowFacts, clean_title, is_shareable_window};
+use crate::window_list::{RejectionRule, TITLE_MAX, WindowFacts, clean_title, rejection_rule};
 
 /// A named failure for the cases the API reports as a bare E_FAIL.
 fn fail(message: &str) -> windows::core::Error {
@@ -144,19 +147,75 @@ pub fn display_targets() -> Vec<(CaptureTarget, TargetLabel)> {
         .collect()
 }
 
+/// How many enumerated windows each rejection rule kept out, for one
+/// enumeration's log line. Counted in [`window_targets`] from
+/// [`rejection_rule`] — the same first-failed-guard order
+/// `is_shareable_window` decides by — so the counts and the filter cannot
+/// drift apart.
+#[derive(Default)]
+struct RejectionCounts {
+    hidden: usize,
+    zero_area: usize,
+    cloaked: usize,
+    tool_window: usize,
+    owned: usize,
+    empty_title: usize,
+    own_process: usize,
+    invalid: usize,
+}
+
+impl RejectionCounts {
+    fn add(&mut self, rule: RejectionRule) {
+        match rule {
+            RejectionRule::Hidden => self.hidden += 1,
+            RejectionRule::ZeroArea => self.zero_area += 1,
+            RejectionRule::Cloaked => self.cloaked += 1,
+            RejectionRule::ToolWindow => self.tool_window += 1,
+            RejectionRule::Owned => self.owned += 1,
+            RejectionRule::EmptyTitle => self.empty_title += 1,
+            RejectionRule::OwnProcess => self.own_process += 1,
+        }
+    }
+}
+
 /// The shareable top-level application windows, as picker rows.
 ///
 /// `EnumWindows` visits windows in Z-order (the most recently used first), and
-/// each handle is filtered by [`is_shareable_window`] from its own Win32 facts:
-/// hidden, minimized, zero-area, DWM-cloaked, tool, owned, untitled and
-/// this-client's-own windows are all excluded. The row's handle is the same
+/// each handle is filtered by `is_shareable_window` from its own Win32 facts:
+/// hidden, zero-area (unless minimized), DWM-cloaked, tool, owned, untitled and
+/// this-client's-own windows are excluded; a minimized window is kept with its
+/// rect as-is and tagged Minimized by its label. The row's handle is the same
 /// `HWND` [`WgcScreen::open_target`] resolves through `CreateForWindow`, so the
-/// window a picker shows is the one a share captures.
+/// window a picker shows is the one a share captures. Once per enumeration
+/// this logs the kept count and the rejection counts by rule at INFO, so a
+/// window missing from the picker can be attributed to a rule from the log.
 pub fn window_targets() -> Vec<(CaptureTarget, TargetLabel)> {
-    enumerate_windows()
-        .into_iter()
-        .filter_map(window_row)
-        .collect()
+    let mut rows = Vec::new();
+    let mut rejected = RejectionCounts::default();
+    for window in enumerate_windows() {
+        if window.is_invalid() {
+            rejected.invalid += 1;
+            continue;
+        }
+        let facts = window_facts(window);
+        match rejection_rule(&facts) {
+            Some(rule) => rejected.add(rule),
+            None => rows.push(window_row(window, &facts)),
+        }
+    }
+    tracing::info!(
+        "enumerated share sources windows_kept={} rejected{{hidden:{}, zero_area:{}, cloaked:{}, tool_window:{}, owned:{}, empty_title:{}, own_process:{}, invalid:{}}}",
+        rows.len(),
+        rejected.hidden,
+        rejected.zero_area,
+        rejected.cloaked,
+        rejected.tool_window,
+        rejected.owned,
+        rejected.empty_title,
+        rejected.own_process,
+        rejected.invalid
+    );
+    rows
 }
 
 /// Every row a share picker shows: the displays first (primary first), then the
@@ -236,7 +295,9 @@ fn window_facts(window: HWND) -> WindowFacts {
 
     WindowFacts {
         visible: unsafe { IsWindowVisible(window) }.as_bool(),
-        iconic: unsafe { IsIconic(window) }.as_bool(),
+        // A minimized window's rect above is reported as-is (typically
+        // tiny/offscreen); the picker tags it Minimized from this flag.
+        is_minimized: unsafe { IsIconic(window) }.as_bool(),
         width,
         height,
         // A failed read is treated as not-cloaked: the other guards still
@@ -250,7 +311,58 @@ fn window_facts(window: HWND) -> WindowFacts {
         title: clean_title(&window_title(window), TITLE_MAX).unwrap_or_default(),
         process_id,
         own_process_id: std::process::id(),
+        process_name: process_name_for(process_id),
+        class_name: class_name_for(window),
     }
+}
+
+/// The owning process's executable file name, lowercased, extracted from its
+/// full image path — or `""` when the process cannot be opened or queried
+/// (an elevated or protected process, a process that exited mid-enumeration).
+/// Failure is not fatal: the metadata only badges the picker row.
+fn process_name_for(process_id: u32) -> String {
+    if process_id == 0 {
+        return String::new();
+    }
+    // SAFETY: OpenProcess with PROCESS_QUERY_LIMITED_INFORMATION on a live
+    // pid from GetWindowThreadProcessId; the returned HANDLE is owned here
+    // and closed below on every path past the open.
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, process_id) };
+    let Ok(handle) = handle else {
+        return String::new();
+    };
+    let mut buffer = vec![0u16; 1024];
+    let mut size = buffer.len() as u32;
+    // SAFETY: `handle` is the open process above, `buffer` is a writable
+    // 1024-unit PWSTR, and `size` in/out is its capacity then the written
+    // character count (excluding the NUL) on success.
+    let queried = unsafe {
+        QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_WIN32,
+            windows::core::PWSTR(buffer.as_mut_ptr()),
+            &mut size,
+        )
+    };
+    let _ = unsafe { CloseHandle(handle) };
+    if queried.is_err() {
+        return String::new();
+    }
+    let path = String::from_utf16_lossy(&buffer[..(size as usize).min(buffer.len())]);
+    let file_name = path.rsplit(['\\', '/']).next().unwrap_or("");
+    file_name.to_ascii_lowercase()
+}
+
+/// A window's Win32 class name, or `""` when it cannot be read.
+fn class_name_for(window: HWND) -> String {
+    let mut buffer = [0u16; 256];
+    // SAFETY: `window` is a live enumerated handle and `buffer` is a writable
+    // UTF-16 array the call fills; the return is the character count written.
+    let written = unsafe { GetClassNameW(window, &mut buffer) };
+    if written <= 0 {
+        return String::new();
+    }
+    String::from_utf16_lossy(&buffer[..(written as usize).min(buffer.len())])
 }
 
 /// A window's own title, or the empty string when it has none.
@@ -266,19 +378,26 @@ fn window_title(window: HWND) -> String {
     String::from_utf16_lossy(&buffer[..written.min(buffer.len())])
 }
 
-/// A picker row for `window`, or `None` when [`is_shareable_window`] refuses it.
-fn window_row(window: HWND) -> Option<(CaptureTarget, TargetLabel)> {
-    if window.is_invalid() {
-        return None;
-    }
-    let facts = window_facts(window);
-    if !is_shareable_window(&facts) {
-        return None;
-    }
-    Some((
-        CaptureTarget::Window(window.0 as usize as u64),
-        TargetLabel::Window { title: facts.title },
-    ))
+/// A picker row for a window whose facts already passed
+/// `is_shareable_window`: the target carries the facts as metadata, the
+/// label carries the badge subset (`process_name`, `minimized`) beside the
+/// title.
+fn window_row(window: HWND, facts: &WindowFacts) -> (CaptureTarget, TargetLabel) {
+    (
+        CaptureTarget::Window {
+            hwnd: window.0 as usize as u64,
+            process_name: facts.process_name.clone(),
+            class_name: facts.class_name.clone(),
+            minimized: facts.is_minimized,
+            width: facts.width,
+            height: facts.height,
+        },
+        TargetLabel::Window {
+            title: facts.title.clone(),
+            process_name: facts.process_name.clone(),
+            minimized: facts.is_minimized,
+        },
+    )
 }
 
 /// `MONITORINFOF_PRIMARY` from WinUser.h, the bit `GetMonitorInfoW` sets on the
@@ -539,17 +658,10 @@ impl WgcScreen {
                 }
                 unsafe { interop.CreateForMonitor(monitor) }?
             }
-            CaptureTarget::Window(handle) => {
-                // The handle is the `HWND` the picker row carried; a window
-                // closed between the picker and this call is refused rather
-                // than silently swapped for another target.
-                let window = HWND(handle as usize as *mut std::ffi::c_void);
-                if window.is_invalid() {
-                    return Err(fail("the chosen window is no longer open"));
-                }
-                unsafe { interop.CreateForWindow(window) }
-                    .map_err(|_| fail("the chosen window is no longer open"))?
-            }
+            CaptureTarget::Window { hwnd, .. } => Self::item_for_window(&interop, hwnd)?,
+            // A browser tab captures its window (the caller activated the tab
+            // first); the item is the window's, exactly as the Window arm.
+            CaptureTarget::BrowserTab { hwnd, .. } => Self::item_for_window(&interop, hwnd)?,
         };
 
         let size = item.Size()?;
@@ -604,6 +716,25 @@ impl WgcScreen {
             last_convert: Duration::ZERO,
             _com: com,
         })
+    }
+
+    /// The capture item for a top-level window handle (`CreateForWindow`), shared
+    /// by the Window and BrowserTab arms: a tab share captures its window's
+    /// surface. The handle is the `HWND` the picker row carried; a window
+    /// closed between the picker and this call is refused rather than silently
+    /// swapped for another target.
+    fn item_for_window(
+        interop: &IGraphicsCaptureItemInterop,
+        handle: u64,
+    ) -> WinResult<GraphicsCaptureItem> {
+        let window = HWND(handle as usize as *mut std::ffi::c_void);
+        if window.is_invalid() {
+            return Err(fail("the chosen window is no longer open"));
+        }
+        // SAFETY: `interop` is the live activation factory `open_target`
+        // resolved, and `window` is the picker's handle checked above.
+        unsafe { interop.CreateForWindow(window) }
+            .map_err(|_| fail("the chosen window is no longer open"))
     }
 
     /// Create a D3D11 device and its immediate context, asking for BGRA support

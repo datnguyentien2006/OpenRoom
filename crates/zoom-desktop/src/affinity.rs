@@ -85,17 +85,21 @@ mod imp {
     use iced::window::raw_window_handle::RawWindowHandle;
     use windows_sys::Win32::Foundation::HWND;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetWindowDisplayAffinity, SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
+        GetWindowDisplayAffinity, IsWindowVisible, SetWindowDisplayAffinity,
+        WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
     };
 
     pub(super) fn task(excluded: bool) -> Task<bool> {
-        // `latest` always names a window on this build; there is no desktop app
-        // without one. The `run` task only resolves if the window is still alive
-        // when it is processed, so a window torn down in between leaves the task
-        // silent -- the caller's optimistic state stands, which is the same
-        // outcome as a successful call.
-        iced::window::latest()
-            .and_then(move |id| iced::window::run(id, move |window| apply(window, excluded)))
+        // latest names this app's window; a missing id means there is no
+        // window to exclude, and the caller still gets its reply (false)
+        // instead of silence, so a share start waiting on the reply is
+        // never stranded. The run task only resolves if the window is
+        // still alive when it is processed, so a window torn down in
+        // between leaves the task silent -- the app is closing anyway.
+        iced::window::latest().then(move |id| match id {
+            Some(id) => iced::window::run(id, move |window| apply(window, excluded)),
+            None => Task::done(false),
+        })
     }
 
     /// The display affinity a share wants: excluded from capture while one runs,
@@ -126,7 +130,8 @@ mod imp {
             );
             return false;
         };
-        let hwnd = win.hwnd.get() as HWND;
+        let hwnd_value = win.hwnd.get();
+        let hwnd = hwnd_value as HWND;
         let wanted = affinity(excluded);
         // SAFETY: `hwnd` is this process's own top-level window, taken from the
         // live handle iced just resolved on the window thread. The call only
@@ -144,7 +149,18 @@ mod imp {
         // SAFETY: `readback` is a live local the call writes through the
         // pointer, and `hwnd` is the same own window as above.
         let read = unsafe { GetWindowDisplayAffinity(hwnd, &mut readback) != 0 };
-        if read && readback == wanted {
+        // SAFETY: same own window as above; IsWindowVisible only reads state.
+        let visible = unsafe { IsWindowVisible(hwnd) != 0 };
+        let ok = applied && read && readback == wanted;
+        tracing::info!(
+            "window display affinity hwnd=0x{:x} visible={} requested=0x{:x} actual=0x{:x} wda_exclude={}",
+            hwnd_value,
+            visible,
+            wanted,
+            readback,
+            ok
+        );
+        if ok {
             true
         } else {
             tracing::warn!(

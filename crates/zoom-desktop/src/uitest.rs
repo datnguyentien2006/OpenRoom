@@ -1669,6 +1669,7 @@ fn the_share_button_always_opens_the_picker() {
     for text in [
         i18n::t(Lang::Vi, K::RoomSharePickerTitle),
         i18n::t(Lang::Vi, K::RoomSharePickerScreens),
+        i18n::t(Lang::Vi, K::RoomSharePickerTabs),
         i18n::t(Lang::Vi, K::RoomSharePickerWindows),
         i18n::t(Lang::Vi, K::RoomSharePickerRefresh),
         i18n::t(Lang::Vi, K::RoomSharePickerCancel),
@@ -1697,7 +1698,14 @@ fn the_picker_lists_screens_and_windows_and_starts_the_chosen_window() {
     use crate::media::ScreenReply;
     use zoom_client_media::screen_source::{CaptureTarget, TargetLabel};
 
-    let window_target = CaptureTarget::Window(0x1234);
+    let window_target = CaptureTarget::Window {
+        hwnd: 0x1234,
+        process_name: "chrome.exe".to_string(),
+        class_name: "Chrome_WidgetWin_1".to_string(),
+        minimized: true,
+        width: 1280,
+        height: 720,
+    };
     let window_title = "ZoomShareTarget";
     let mut app = app::test_model(Screen::Meeting);
     app.meeting = Some(plain_meeting());
@@ -1718,12 +1726,23 @@ fn the_picker_lists_screens_and_windows_and_starts_the_chosen_window() {
             },
         ),
         (
-            window_target,
+            window_target.clone(),
             TargetLabel::Window {
                 title: window_title.to_string(),
+                process_name: "chrome.exe".to_string(),
+                minimized: true,
             },
         ),
     ];
+    app.share_tabs = vec![zoom_client_media::window_tabs::BrowserTabInfo {
+        hwnd: 0x1234,
+        browser_name: "Chrome".to_string(),
+        window_title: "Inbox - Gmail".to_string(),
+        tab_title: "Inbox (2)".to_string(),
+        tab_index: 0,
+        runtime_id: vec![1, 2, 3],
+        is_active: true,
+    }];
     app.share_picker_open = true;
 
     let window = iced::Rectangle {
@@ -1749,6 +1768,26 @@ fn the_picker_lists_screens_and_windows_and_starts_the_chosen_window() {
             title.is_within(&window),
             "the window title is outside the 980x640 window: {title:?}"
         );
+        // The window row badges its process name and (being minimized) its
+        // Minimized pill, and the browser-tabs section heads the tab row.
+        assert!(
+            ui.find("chrome.exe").is_ok(),
+            "the window row drew no process-name badge"
+        );
+        assert!(
+            ui.find(i18n::t(Lang::Vi, K::RoomSharePickerMinimized))
+                .is_ok(),
+            "the minimized window row drew no Minimized pill"
+        );
+        assert!(
+            ui.find(i18n::t(Lang::Vi, K::RoomSharePickerTabs)).is_ok(),
+            "the picker drew no browser-tabs section"
+        );
+        assert!(
+            ui.find(i18n::t(Lang::Vi, K::RoomSharePickerTabActive))
+                .is_ok(),
+            "the active tab row drew no Active pill"
+        );
         // Row 1 is the window (row 0 is the monitor), by its index in `targets`.
         ui.click(crate::screens::meeting::share_picker_row_id(1))
             .expect("the window row was not clickable");
@@ -1759,6 +1798,36 @@ fn the_picker_lists_screens_and_windows_and_starts_the_chosen_window() {
                 [app::Message::StartShare(target)] if *target == window_target
             ),
             "the window row must emit StartShare(window): {messages:?}"
+        );
+    }
+
+    // The tab row: clicking it starts a share on that tab, named as a
+    // browser-tab target carrying the tab's own facts.
+    {
+        let mut ui = iced_test::Simulator::with_size(
+            iced_test::core::Settings::default(),
+            (980.0_f32, 640.0_f32),
+            app::view(&app),
+        );
+        ui.find("[Chrome] Inbox (2)")
+            .expect("the picker did not list the browser tab");
+        ui.click(crate::screens::meeting::share_picker_tab_row_id(0))
+            .expect("the browser-tab row was not clickable");
+        let messages: Vec<app::Message> = ui.into_messages().collect();
+        let tab_target = CaptureTarget::BrowserTab {
+            hwnd: 0x1234,
+            browser_name: "Chrome".to_string(),
+            window_title: "Inbox - Gmail".to_string(),
+            tab_title: "Inbox (2)".to_string(),
+            tab_index: 0,
+            runtime_id: vec![1, 2, 3],
+        };
+        assert!(
+            matches!(
+                messages.as_slice(),
+                [app::Message::StartShare(target)] if *target == tab_target
+            ),
+            "the tab row named the wrong tab: {messages:?}"
         );
     }
 
@@ -2690,8 +2759,21 @@ fn starting_a_share_tells_the_thread_the_system_audio_preference_first() {
     });
     app.share_picker_open = true;
 
-    let chosen = CaptureTarget::Window(0x4321);
-    let _ = app::update(&mut app, app::Message::StartShare(chosen));
+    let chosen = CaptureTarget::Window {
+        hwnd: 0x4321,
+        process_name: String::new(),
+        class_name: String::new(),
+        minimized: false,
+        width: 0,
+        height: 0,
+    };
+    // A window start is a chain: drive the replies the runtime delivers
+    // (maximized query, foreground hand-over, affinity reply) and only
+    // then is anything dispatched, audio preference still first.
+    let _ = app::update(&mut app, app::Message::StartShare(chosen.clone()));
+    let _ = app::update(&mut app, app::Message::SelfMaximized(false));
+    let _ = app::update(&mut app, app::Message::BeginCapture(chosen.clone(), None));
+    let _ = app::update(&mut app, app::Message::CaptureExcluded(true));
 
     let sent = app
         .meeting

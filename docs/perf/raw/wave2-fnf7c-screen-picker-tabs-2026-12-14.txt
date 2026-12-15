@@ -1,0 +1,182 @@
+W2-FnF-7c - Screen picker completion, browser-tab shares, share-start auto-restore,
+WDA readback, software-skip trial reverted on KPI evidence, and a dwell-bound screen governor
+=========================================================================================
+Baseline HEAD 38e4b0678d22d121aa11409a8cdf8c0d252bcbe0 (38e4b06, W2-FnF-7b), branch main.
+Date 2026-12-14. This pass is uncommitted on top of that baseline (15 files, section 9).
+Author: primary agent (Zoom-Rust).
+
+## 1. Read-only pre-edit audit summary
+- (a) Picker misses windows: the `window_list` filter rejected minimized
+  (iconic/zero-area) and cloaked windows, and enumeration logged zero rejections, so a
+  window the operator could see had no attributable reason in the log. The enumeration
+  itself was not truncating the list.
+- (b) Shared window frozen under this client's own Stage: maximized state was untracked
+  (pre-fix audit lines crates/zoom-desktop/src/app.rs:183 and :824); the start path
+  auto-exited fullscreen only, so an OS-maximized Stage covered the shared window from
+  its first frame (the OccludedBySelf freeze; Chromium stopped rendering).
+- (c) Monitor-share self-exclusion unreliable: `SetWindowDisplayAffinity` was logged
+  optimistically and a silent task-drop latch (pre-fix audit
+  crates/zoom-desktop/src/affinity.rs:91, crates/zoom-desktop/src/app.rs:877) left
+  the exclusion off with no readback and no transient reset.
+- (d) Software share drops: `skip_frames(true)` at crates/zoom-client-media/src/encode.rs:339
+  (pre-fix audit line) let rate control drop surplus pictures as `Ok(None)`.
+- (e) Governor flip-flops: alpha 0.2 cold-seeded by the first IDR (pre-fix audit
+  crates/zoom-desktop/src/screen.rs:1178) with no minimum dwell (pre-fix :1435),
+  so cold-start costs demoted the cadence and changes fired back-to-back.
+
+## 2. Change set (final-tree line numbers; 15 tracked source files, section 9)
+| file:line | change |
+|---|---|
+| crates/zoom-client-media/src/window_list.rs:65 | `enum RejectionRule` - the named first-failed-guard reasons a window is kept out of the picker |
+| crates/zoom-client-media/src/window_list.rs:103 | `is_shareable_window(facts)` is exactly `rejection_rule(..).is_none()` |
+| crates/zoom-client-media/src/window_list.rs:110 | `rejection_rule(facts)`: hidden, zero-area, cloaked, tool, owned, empty-title, own-process, in first-failed order |
+| crates/zoom-client-media/src/window_list.rs:116 | the zero-area guard requires `!facts.is_minimized`: a minimized window is kept (tagged Minimized by the picker), its rect reported as-is |
+| crates/zoom-client-media/src/window_list.rs:234 | test `rejection_rule_names_the_first_failed_guard` pins the rule order |
+| crates/zoom-client-media/src/screen_wgc.rs:156 | `struct RejectionCounts` - per-enumeration rejection tallies by rule |
+| crates/zoom-client-media/src/screen_wgc.rs:192 | `window_targets()`: filters via `rejection_rule`, counts every rejection |
+| crates/zoom-client-media/src/screen_wgc.rs:206 | one INFO line per enumeration (`enumerated share sources windows_kept={} rejected{hidden:{}, zero_area:{}, cloaked:{}, tool_window:{}, owned:{}, empty_title:{}, own_process:{}, invalid:{}}` at :207) |
+| crates/zoom-client-media/src/screen_wgc.rs:314 | each kept row's `process_name` resolved by `process_name_for(process_id)` |
+| crates/zoom-client-media/src/screen_wgc.rs:323 | `process_name_for`: the owning process's executable file name, lowercased, `""` when unqueryable |
+| crates/zoom-client-media/src/window_tabs.rs:39 | `struct BrowserTabInfo` (new module): hwnd, browser_name, window_title, tab_title, tab_index, runtime_id, is_active |
+| crates/zoom-client-media/src/window_tabs.rs:71 | `browser_name_for(process_name, class_name)`: exe table (Chrome/Brave/Edge/Vivaldi/Opera/Arc/Chromium/Firefox/Zen/LibreWolf/Waterfox), class fallback only for an unknown process |
+| crates/zoom-client-media/src/window_tabs.rs:109 | `pick_tab`: match order runtime id, then tab index, then title (an empty wanted runtime id never matches by identity) |
+| crates/zoom-client-media/src/window_tabs.rs:138 | `enumerate_browser_tabs(windows)`: one worker thread, budgets checked between nodes; stub off the real build |
+| crates/zoom-client-media/src/window_tabs.rs:169 | `activate_browser_tab(hwnd, runtime_id, tab_index, tab_title)`: SelectionItem Select, then Invoke |
+| crates/zoom-client-media/src/window_tabs.rs:191 | `bring_window_to_front(hwnd)`: restore-if-minimized, raise, foreground |
+| crates/zoom-client-media/src/window_tabs.rs:210 | budgets: `MAX_DEPTH` 14 (:210), `MAX_NODES_PER_WINDOW` 600 (:212), per-window 200 ms (:214), total 600 ms (:216), activation 1000 ms (:218); document/render-widget subtrees pruned |
+| crates/zoom-client-media/src/screen_source.rs:85 | `enum CaptureTarget`; the `BrowserTab` variant at :119 carries hwnd, browser_name, window_title, `tab_title` (:123), `tab_index` (:124), `runtime_id` (:125) end to end |
+| crates/zoom-client-media/src/screen_source.rs:169 | `TargetLabel::BrowserTab` (browser_name, window_title, tab_title, is_active) - the picker row's label |
+| crates/zoom-desktop/src/screens/meeting.rs:2284 | `share_picker(...)`: Screens section (:2320), Browser Tabs section (:2344; note :2349, loading line :2355, Active pill :2369-:2370, tab target built at :2361), Windows section (:2383; Minimized pill :2400-:2401); tab rows via `share_picker_tab_row` at :2482 |
+| crates/zoom-desktop/src/app.rs:2208 | `start_share`: a Window/BrowserTab target records `pending_capture_target` and asks `self_maximized_task`; a monitor target goes straight to `begin_capture` |
+| crates/zoom-desktop/src/app.rs:2233 | `begin_capture(app, target, activation)`: audio first, capture intent set (field `share_capture_intent` at :250, set true at :2292), exclusion issued before `SetScreen` is sent |
+| crates/zoom-desktop/src/app.rs:2304 | `on_self_maximized`: records `window_maximized` (field at :195), `restore_windowed` (:848) exits fullscreen and un-maximizes, then `.chain(foreground_task(target))` at :2328 |
+| crates/zoom-desktop/src/app.rs:2341 | `foreground_task`: on a background thread, `bring_window_to_front` (:2359) then `activate_browser_tab` with the carried runtime id/index/title (:2362), then `BeginCapture` |
+| crates/zoom-desktop/src/app.rs:2381 | `self_maximized_task` (Windows + screen-wgc): `IsZoomed` on this window via the window thread; the off-build stub at :2406 replies false |
+| crates/zoom-desktop/src/affinity.rs:92 | the exclusion task resolves `iced::window::latest().then(...)` at :99 - a missing window still replies false instead of stranding a start |
+| crates/zoom-desktop/src/affinity.rs:118 | `apply`: `SetWindowDisplayAffinity` at :140 refused -> warn + false; `GetWindowDisplayAffinity` readback at :151 verified against the request |
+| crates/zoom-desktop/src/affinity.rs:155 | INFO readback line at :155-:156: `window display affinity hwnd=0x{:x} visible={} requested=0x{:x} actual=0x{:x} wda_exclude={}` - real readback (wda_exclude=true reads actual=0x11), never optimistic |
+| crates/zoom-desktop/src/screen.rs:1396 | `GOVERNOR_ALPHA = 0.15`; `WARMUP_FRAMES = 3` at :1401 (first encodes excluded, EMA seeded after); `MIN_DWELL_SECS = 2.5` at :1406 |
+| crates/zoom-desktop/src/screen.rs:1465 | `struct ScreenGovernor` (rungs 30/20/15 fps, one rung at a time); `on_encode` at :1502, dwell gate at :1539 |
+| crates/zoom-desktop/src/screen.rs:3273 | governor tests (7): warmup/seed :3273, demote+dwell :3300, noisy-hold :3331, recover :3369, spike-clamp :3404, non-finite-ignore :3421, reset :3457 |
+| crates/zoom-client-media/src/encode.rs:149 | `SCREEN_720P_SW_BPS = 2_500_000` - the software 720p screen tier (fewer RC skips than the 1.75M tier) |
+| crates/zoom-client-media/src/encode.rs:341 | `Content::Screen` config arm (fn `config`); RETURNS to `.skip_frames(true)` at :359 - the FnF-7c skip-off trial is reverted on KPI evidence (sections 4/6), reversal documented at the arm (:350-:358) and in the `screen_encoder` doc (:245-:255, fn at :263) |
+| crates/zoom-client-media/src/encode.rs:639 | test `the_screen_profile_bounds_its_bitrate_on_full_motion` restored to HEAD form (noise content, ≤3× tier asserts at :681); the FnF-7c `never_skips` rewrite is reverted |
+
+## 3. Env / behavior matrix
+| env | default | effect |
+|---|---|---|
+| `ZR_HW_VIDEO=0` | unset (Auto) | software screen tier (720p box, `SCREEN_720P_SW_BPS` = 2_500_000), frame skipping ON (returned after the KPI-reverted skip-off trial, section 4); RC skips may still occur on extreme synthetic motion, and cadence pacing is the desktop governor's smooth submission pacing (section 2) |
+| `ZR_SHARE_EXCLUDE_SELF` | unset (exclude self) | `0`/`false`/`off` (any case) leaves this window capturable during a monitor share - the negative check: mirrors return (FnF-7b gate, unchanged) |
+| `ZR_SCREEN_MAX_HEIGHT` | unset (family ceiling) | numeric value clamped into 360..=2160 lowers the fit box (FnF-7b behaviour, unchanged) |
+| (none) picker | - | Screens, Browser Tabs, Windows sections; minimized windows kept and pill-tagged; a tab pick activates that tab in its window (runtime id, then index, then title) and shares the window |
+
+## 4. Probe table (verbatim measured figures; synthetic 32px-block worst case, 90 frames)
+skip-on t1750: avg14.11 max44.47 skips58 kbps2047.
+skip-on t2500: avg17.38 max45.58 skips44 kbps2585.
+skip-off (MEASURED HISTORY, superseded-by-KPI - not shipped): avg37.15/36.65 max45.36/44.70 skips0 kbps6169/6205.
+Honest reading (corrected): skip-off gave 0 skips at ~6.2 Mbps content-driven on these
+worst-case blocks, and skip-on at the SW tier 2.5M gave kbps 2585 with 44/90 RC skips
+on synthetic blocks (real content far gentler) - but the skip-off figures are superseded
+as a shipped claim by the KPI gate: gate attempt 1 on the skip-off build FAILED rc=1,
+KPI probe `kpi_screen_720p_bitrate_cap_ratio` ratio 63.6373 (111365.4 kbps vs 1750 kbps
+tier) at `kpi_gate.rs:291`. The KPI test's own comment (FIX-L8) already documented
+"skip-off ran at tens of megabits, so <=3x is the hard ceiling". Skip-OFF
+`RC_BITRATE_MODE` does not bound spend; the standing KPI contract forbids it. Resolution
+shipped: the screen arm RETURNS to `.skip_frames(true)` (encode.rs:359, reversal documented
+at the arm :350-:358 and in the `screen_encoder` doc :245-:255); the SW tier stays
+`SCREEN_720P_SW_BPS` = 2_500_000 (fewer skips than 1.75M) and the desktop governor paces
+submission smoothly. KPI re-measured with skip restored: ratio 2.2872 (4002.6 kbps vs
+1750 tier) PASS.
+
+## 5. unsafe recount
+479 words / 26 files -> 514 / 27 (+35 words / +1 file net; the fifteenth file is the new
+window_tabs.rs, which carries 29 unsafe words by whole-word count in the final tree;
+screen_wgc.rs +4, affinity.rs +1, app.rs +1 - the window_tabs bulk is the UIA walk and
+the bring-to-front/activation FFI, each site carrying its SAFETY comment). Method: the
+same whole-word recount over the product tree the FnF-6/FnF-7/FnF-7b receipts used.
+
+## 6. Mandatory negative proofs (verbatim, final tree)
+NEG1 (dwell removed): with the minimum dwell set to 0, the governor demotion test counts
+its second change at 4.0 s instead of the dwell-bound 4.75 s: FAIL at
+crates/zoom-desktop/src/screen.rs:3324 rc=101, `[(2.25,20),(4.0,15)]` against the
+expected `[(2.25,20),(4.75,15)]`. Restored identical: PASS rc=0.
+NEG2 SUPERSEDED (skip=true breaks never_skips test at encode.rs:681): that record is
+replaced by the KPI-gate evidence - gate attempt 1 on the skip-off build FAILED rc=1,
+KPI probe `kpi_screen_720p_bitrate_cap_ratio` ratio 63.6373 (111365.4 kbps vs 1750 kbps
+tier) at `kpi_gate.rs:291` -> skip-off reverted (`.skip_frames(true)` restored at
+encode.rs:359; bitrate test restored to HEAD form) -> KPI re-measured PASS ratio 2.2872
+(4002.6 kbps vs 1750 tier). The never_skips rewrite and its :681 count assert are reverted,
+not shipped.
+
+## 7. Measured runs
+- `test -p zoom-desktop`: 474 passed, 0 failed.
+- Gate: `scripts/gate.ps1` PASS 14/14 rc=0 on the final tree (1192 passed in both test-anon and test-accounts modes, kpi rc=0; attempt 1 caught the skip-off KPI ratio 63.6373 and stub dead-code, attempt 2 the send_video load flake, attempt 3 PASS).
+- Media: the encode test restored to HEAD form (`the_screen_profile_bounds_its_bitrate_on_full_motion`,
+  noise content, <=3x tier asserts at crates/zoom-client-media/src/encode.rs:681) PASS targeted;
+  KPI re-measured with skip restored: `kpi_screen_720p_bitrate_cap_ratio` ratio 2.2872
+  (4002.6 kbps vs 1750 tier) PASS - gate attempt 1 on the skip-off build had FAILED rc=1 at
+  ratio 63.6373 (section 6), the full media suite runs at the gate (no full-gate PASS claim is
+  made here - the gate runs after these docs and the primary appends its line). Desktop 474/0
+  unchanged; media encode test counts as before (HEAD form restored).
+- `window_tabs` units: 3 passed, 0 failed (the ungated units at
+  crates/zoom-client-media/src/window_tabs.rs:599, :632 and :656; the off-build stub test
+  at :682 is cfg'd out on the screen-wgc build).
+- Governor units: 7 tests (crates/zoom-desktop/src/screen.rs:3273, :3300, :3331, :3369,
+  :3404, :3421, :3457), inside the desktop 474/0 above.
+
+## 8. Dual QA (qa-loop.md)
+Round 1:
+- zr-qa-code: FAIL (3 defects). Fixed, then re-reviewed:
+- zr-qa-audit: FAIL (1 minor defect: a SAFETY comment). Fixed, then re-reviewed:
+Round 2:
+- zr-qa-code: PASS (0 defects).
+- zr-qa-audit: PASS (0 defects). Final verdicts: zr-qa-code PASS r2, zr-qa-audit
+  PASS r2; defects=0.
+
+## 9. Lock / dependency note
+Fifteen files changed: crates/zoom-client-media/Cargo.toml,
+crates/zoom-client-media/examples/screen_probe.rs,
+crates/zoom-client-media/src/encode.rs, crates/zoom-client-media/src/lib.rs,
+crates/zoom-client-media/src/screen_source.rs,
+crates/zoom-client-media/src/screen_wgc.rs,
+crates/zoom-client-media/src/window_list.rs,
+crates/zoom-client-media/src/window_tabs.rs (new),
+crates/zoom-desktop/src/affinity.rs, crates/zoom-desktop/src/app.rs,
+crates/zoom-desktop/src/i18n.rs, crates/zoom-desktop/src/media.rs,
+crates/zoom-desktop/src/screen.rs, crates/zoom-desktop/src/screens/meeting.rs,
+crates/zoom-desktop/src/uitest.rs. Disclosed deviation: media.rs carries exactly 2
+mechanical `.clone()` lines (the two `last_share_target` clones the new `BrowserTab`
+target shape forced) and nothing else. Correction note (skip-off reversal): within the
+already-counted encode.rs (no new file), the screen arm returns to `.skip_frames(true)`
+and the bitrate test is restored to HEAD form - the FnF-7c `never_skips` rewrite is
+reverted; unsafe counts unchanged by this correction (514/27, section 5). Forbidden paths DIFF_LINES=0;
+crates/zoom-client-media/src/hw_codec.rs untouched; no camera, SFU, web, session/publish
+or FnF-8-scoped code changed this pass (camera fps, loopback loss and the web mirror are
+FnF-8 scope, section 10). No new crate.
+
+## 10. Honesty
+- Verified: the probe figures in section 4 (skip-on t1750/t2500 as shipped; skip-off kept
+  only as MEASURED HISTORY superseded-by-KPI: 0 skips at ~6.2 Mbps content-driven on
+  worst-case blocks, ~37 ms synthetic average - not a shipped claim); the KPI-gate evidence
+  in sections 4/6 (gate attempt 1 on the skip-off build FAILED rc=1, ratio 63.6373 at
+  `kpi_gate.rs:291` -> revert to `.skip_frames(true)` -> KPI re-measured PASS ratio 2.2872);
+  the measured runs in section 7 (desktop 474/0 unchanged, media bitrate test restored to
+  HEAD form PASS targeted, window_tabs 3/0, governor 7 tests); NEG1 in section 6 (rc=101 ->
+  restore PASS, restored identical) and the superseded NEG2 record replaced by the KPI
+  evidence; the unsafe recount 479/26 -> 514/27 in section 5 (unchanged by this correction);
+  and every final-tree file:line in section 2.
+- Unverified-or-Mock: every live item in checklist row 47 (a)-(f) - the full Windows
+  list at 5+ apps including minimized/background windows, the UIA tab walk on real
+  Brave/Chrome/Edge/Firefox browsers (every tab listed with its Active pill,
+  duplicate-title tabs activating the clicked one), share-start auto-restore from OS
+  Maximized and from fullscreen with the shared window brought to front, live WDA
+  invisibility of this window in a monitor capture, live `ZR_HW_VIDEO=0` YouTube
+  smoothness (smooth playback, dropped near-0 on real motion at the 2.5M SW tier - RC skips
+  may still occur on extreme synthetic motion; governor transitions rare/slow, no flip-flops), and the
+  `ZR_SCREEN_MAX_HEIGHT` / `ZR_SHARE_EXCLUDE_SELF=0` negative checks - none of it was
+  run live here. The FnF-7b occlusion-banner check is removed from row 47 by operator
+  ruling (banner clutter), replaced by the auto-restore + bring-to-front chain.
+- Not-done-or-Blocked: FnF-8 untouched - camera fps, loopback loss and the web mirror
+  are explicitly out of scope this pass. Deviation: skip-off reverted on the KPI contract
+  (gate attempt 1 ratio 63.6373 rc=1 -> `.skip_frames(true)` restored, SW tier 2.5M +
+  governor; KPI re-measured PASS 2.2872) - skip-off is not shipped.

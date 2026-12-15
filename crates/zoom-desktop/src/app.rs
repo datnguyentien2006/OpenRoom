@@ -34,6 +34,7 @@ use zoom_client_media::device_select::{
     DeviceId, DeviceInventory, DeviceKind, DeviceSelection, FallbackReason,
 };
 use zoom_client_media::screen_source::{CaptureTarget, TargetLabel};
+use zoom_client_media::window_tabs::BrowserTabInfo;
 use zoom_proto::api::{CreateRoom, Issued, JoinRoom, Mode, RoomIdRules};
 
 use crate::grid::Fps;
@@ -43,7 +44,6 @@ use crate::media;
 use crate::net;
 use crate::net_quality::NetQuality;
 use crate::probe::{Probe, Screen as ProbeScreen};
-use crate::screen::CaptureHealth;
 use crate::screens::{
     Live, Meeting, PanelTab, Prejoin, Screen, Share, meeting, prejoin, share, welcome,
 };
@@ -158,6 +158,13 @@ pub struct App {
     /// opens it, so a laptop with one monitor still gets a choice rather than a
     /// silent auto-start; choosing a row (or Cancel) closes it.
     pub share_picker_open: bool,
+    /// The open browser tabs of the picker, from the background scan the
+    /// picker fires when it opens or refreshes. Empty until the scan lands
+    /// (and on a build with no tab enumeration), so the picker's tab
+    /// section simply shows its heading and note.
+    pub share_tabs: Vec<BrowserTabInfo>,
+    /// Whether a browser-tab scan is in flight for the open picker.
+    pub share_tabs_loading: bool,
     pub phase: JoinPhase,
     pub notice: Option<Notice>,
     /// The copy button whose label is currently "Copied", and the clock that
@@ -181,6 +188,11 @@ pub struct App {
     /// back rather than leaving the next Stage reading `false` over a
     /// still-fullscreen window.
     pub window_fullscreen: bool,
+    /// Whether this client's own window is maximized, as last reported by
+    /// the SelfMaximized query a window/tab share start makes. A share
+    /// start reads it to un-maximize the window before capturing, so the
+    /// shared window is not covered by this Stage.
+    pub window_maximized: bool,
     /// The network quality the media thread's estimator last reported
     /// (W2-L16), for the meeting header's chip. App-level rather than on
     /// the Live session (screens/mod.rs is outside this change's file
@@ -229,11 +241,18 @@ pub struct App {
     /// task has been issued for the current share session. Reset alongside
     /// `capture_exclusion_retried` when no share is running.
     pub capture_exclusion_none_sent: bool,
-    /// The shared window's latest capture health, sampled from the screen
-    /// thread's slot on every tick and media event while a share runs
-    /// (a display, not a signal). `Active` whenever no share runs, and
-    /// always `Active` for a monitor share, which is never probed.
-    pub capture_health: CaptureHealth,
+    /// Whether a local share capture is wanted right now: set when a share
+    /// start issues (BeginCapture, before the capture opens) and cleared
+    /// on every explicit stop, leave and error-end path. The capture
+    /// exclusion follows this intent rather than the media thread's last
+    /// reply, so the claiming replies between the command and the first
+    /// frame cannot flicker the exclusion off mid-start.
+    pub share_capture_intent: bool,
+    /// The target whose share start is in flight: recorded when the picker
+    /// row is chosen, carried through the restore/foreground chain, and
+    /// spent by the CaptureExcluded reply that finally sends SetScreen.
+    /// None whenever no start is pending.
+    pub pending_capture_target: Option<CaptureTarget>,
     /// The last device inventory the media thread reported, for the device
     /// modal's rows. Empty until the first `RefreshDevices` answer arrives.
     pub devices: DeviceInventory,
@@ -388,6 +407,8 @@ impl App {
             share_targets: zoom_client_media::screen_source::ScreenSource::targets(),
             share_target: CaptureTarget::Primary,
             share_picker_open: false,
+            share_tabs: Vec::new(),
+            share_tabs_loading: false,
             phase: JoinPhase::Idle,
             notice: boot_notice,
             copy: None,
@@ -395,6 +416,7 @@ impl App {
             headphones_ack: false,
             show_stats: false,
             window_fullscreen: false,
+            window_maximized: false,
             net_quality: NetQuality::Good,
             net_rtt_ms: None,
             net_loss_pct: None,
@@ -406,7 +428,8 @@ impl App {
             capture_exclusion_attempted: Some(false),
             capture_exclusion_retried: false,
             capture_exclusion_none_sent: false,
-            capture_health: CaptureHealth::Active,
+            share_capture_intent: false,
+            pending_capture_target: None,
             devices: DeviceInventory::default(),
             devices_open: false,
             settings: UserSettings::default(),
@@ -749,10 +772,11 @@ impl App {
         }
         self.meeting = None;
         self.screen_share = None;
-        self.capture_health = CaptureHealth::Active;
+        self.share_capture_intent = false;
+        self.pending_capture_target = None;
+        close_share_picker(self);
         self.share_audio = None;
         self.share_audio_enabled = false;
-        self.share_picker_open = false;
         self.devices_open = false;
         self.settings_open = false;
         self.device_notice = None;
@@ -830,11 +854,11 @@ fn restore_windowed(app: &mut App) -> Task<Message> {
     }
 }
 
-/// The exclusion a share in state `sharing` wants: excluded only while a
-/// share runs and the `ZR_SHARE_EXCLUDE_SELF` gate allows it. Pure so the
-/// gate matrix is pinned without a window.
-fn capture_exclusion_want(sharing: bool, enabled: bool) -> bool {
-    sharing && enabled
+/// The exclusion a share in state `intent` wants: excluded only while a
+/// share capture is wanted and the `ZR_SHARE_EXCLUDE_SELF` gate allows it.
+/// Pure so the gate matrix is pinned without a window.
+fn capture_exclusion_want(intent: bool, enabled: bool) -> bool {
+    intent && enabled
 }
 
 /// Keep this window's capture exclusion in step with the local share: excluded
@@ -854,53 +878,30 @@ fn sync_capture_exclusion(app: &mut App) -> Task<Message> {
 /// [`sync_capture_exclusion`] under an explicit gate value, so the gate-off
 /// arm is tested without mutating the process environment.
 fn sync_capture_exclusion_gate(app: &mut App, enabled: bool) -> Task<Message> {
-    let sharing = app
-        .screen_share
-        .as_ref()
-        .is_some_and(|screen| screen.sharing);
-    if !sharing {
-        // No share running: the next session gets a fresh refusal retry and
+    // The want follows the capture intent (set at BeginCapture, before the
+    // capture opens), not the media thread's last reply: a claiming reply
+    // between the SetScreen command and the first frame must not flicker
+    // the exclusion off and on. Logging happens only in affinity::apply,
+    // after the platform call and its readback.
+    let intent = app.share_capture_intent;
+    if !intent {
+        // No share wanted: the next session gets a fresh refusal retry and
         // a fresh gate-off one-shot.
         app.capture_exclusion_retried = false;
         app.capture_exclusion_none_sent = false;
     }
-    let want = capture_exclusion_want(sharing, enabled);
+    let want = capture_exclusion_want(intent, enabled);
     if app.capture_exclusion_attempted == Some(want) {
-        if !enabled && sharing && !app.capture_exclusion_none_sent {
+        if !enabled && intent && !app.capture_exclusion_none_sent {
             app.capture_exclusion_none_sent = true;
             app.capture_excluded = false;
-            tracing::info!(wda_exclude = false, "screen capture exclusion updated");
             return crate::affinity::task(false).map(Message::CaptureExcluded);
         }
         return Task::none();
     }
     app.capture_exclusion_attempted = Some(want);
     app.capture_excluded = want;
-    tracing::info!(wda_exclude = want, "screen capture exclusion updated");
     crate::affinity::task(want).map(Message::CaptureExcluded)
-}
-
-/// The health the app shows for a share in state `sharing` when the screen
-/// thread last reported `reported`: the report while a share runs, `Active`
-/// otherwise, so a stopped share never warns. Pure so the rule is pinned
-/// without the shared slot.
-fn capture_health_for(sharing: bool, reported: CaptureHealth) -> CaptureHealth {
-    if sharing {
-        reported
-    } else {
-        CaptureHealth::Active
-    }
-}
-
-/// Sample the screen thread's capture-health slot into the model. A display,
-/// not a signal — the dock's microphone meter is sampled the same way on
-/// every tick — so no message has to carry it across the media thread.
-fn sync_capture_health(app: &mut App) {
-    let sharing = app
-        .screen_share
-        .as_ref()
-        .is_some_and(|screen| screen.sharing);
-    app.capture_health = capture_health_for(sharing, crate::screen::current_capture_health());
 }
 
 /// Every interaction the app understands. A screen returns one of these; it
@@ -990,6 +991,16 @@ pub enum Message {
     /// The picker's Refresh: re-enumerate the displays and windows, keeping the
     /// current choice when it still exists.
     RefreshShareTargets,
+    /// A background browser-tab scan finished: replace the picker's tab
+    /// rows and clear its loading line.
+    ShareTabsReady(Vec<BrowserTabInfo>),
+    /// This window's maximized state, queried before a window/tab share
+    /// starts: the reply the restore chain branches on.
+    SelfMaximized(bool),
+    /// The restore and foreground chain finished: begin the capture on
+    /// this target now. The optional outcome is a browser tab's activation
+    /// verdict (the method that worked, or the error), logged on the reply.
+    BeginCapture(CaptureTarget, Option<Result<&'static str, String>>),
     /// The meeting header's device control: open the modal (re-enumerating the
     /// machine's microphones, speakers and cameras) or close it.
     ToggleDevices,
@@ -1117,9 +1128,6 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
         Message::Media(event) => return on_media(app, event),
         Message::Lobby(event) => on_lobby(app, event),
         Message::Tick => {
-            // The capture health is a display too: sample the screen thread's
-            // slot once per frame-clock tick (`Active` unless a share runs).
-            sync_capture_health(app);
             // The dock's meter is a display, not a signal: sample the capture
             // level once per frame-clock tick. `dock_mic_level` refuses a level
             // the microphone is not sending, closing the mid-pass window the
@@ -1289,7 +1297,7 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
         Message::ToggleHand => toggle_hand(app),
         Message::ChatInput(value) => app.chat_input = value,
         Message::ChatSubmit => submit_chat(app),
-        Message::ToggleShare => toggle_share(app),
+        Message::ToggleShare => return toggle_share(app),
         Message::SetShareAudio(on) => app.share_audio_enabled = on,
         Message::ToggleShareAudio => return toggle_share_audio(app),
         Message::StartShare(target) => {
@@ -1297,27 +1305,21 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
             // meeting can back a share; a stale message lands harmlessly.
             if app.share_picker_open && share_can_start(app) {
                 app.share_target = target;
-                app.share_picker_open = false;
+                close_share_picker(app);
                 return start_share(app);
             }
         }
-        Message::CloseSharePicker => app.share_picker_open = false,
-        Message::RefreshShareTargets => {
-            app.share_targets = zoom_client_media::screen_source::ScreenSource::targets();
-            // Keep the current choice when it survived the refresh; otherwise
-            // fall back to the first row (the primary display), or the default
-            // when the host offered nothing.
-            if !app
-                .share_targets
-                .iter()
-                .any(|(target, _)| *target == app.share_target)
-            {
-                app.share_target = app
-                    .share_targets
-                    .first()
-                    .map(|(target, _)| *target)
-                    .unwrap_or(CaptureTarget::Primary);
-            }
+        Message::CloseSharePicker => {
+            close_share_picker(app);
+        }
+        Message::RefreshShareTargets => return refresh_share_targets(app),
+        Message::ShareTabsReady(tabs) => {
+            app.share_tabs = tabs;
+            app.share_tabs_loading = false;
+        }
+        Message::SelfMaximized(maximized) => return on_self_maximized(app, maximized),
+        Message::BeginCapture(target, activation) => {
+            return begin_capture(app, target, activation);
         }
         Message::ToggleDevices => toggle_devices(app),
         Message::CloseDevices => app.devices_open = false,
@@ -1350,15 +1352,27 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
             if !applied {
                 app.capture_excluded = false;
                 let want = capture_exclusion_want(
-                    app.screen_share
-                        .as_ref()
-                        .is_some_and(|screen| screen.sharing),
+                    app.share_capture_intent,
                     crate::affinity::share_exclude_self_enabled(),
                 );
                 if want && !app.capture_exclusion_retried {
                     app.capture_exclusion_retried = true;
                     app.capture_exclusion_attempted = None;
                 }
+            }
+            // The affinity reply a share start was waiting on: the window
+            // exclusion is applied (or refused) BEFORE the capture opens,
+            // so the SetScreen command goes out only now, never before it.
+            // A stop, leave or error between BeginCapture and this reply
+            // clears the intent and the pending target, and the send is
+            // dropped with them.
+            if let Some(target) = app.pending_capture_target.take()
+                && app.share_capture_intent
+                && target == app.share_target
+                && share_can_start(app)
+                && let Some(handle) = media_handle(app)
+            {
+                handle.send(media::Command::SetScreen { on: true, target });
             }
         }
         Message::Stage(message) => return meeting::on_stage(app, message),
@@ -1746,6 +1760,14 @@ fn clear_presence(app: &mut App) {
     app.moderation_notice = None;
 }
 
+/// Close the share picker and forget any tab scan still in flight for it:
+/// a late ShareTabsReady landing after the close clears no loading line
+/// over a closed panel.
+fn close_share_picker(app: &mut App) {
+    app.share_picker_open = false;
+    app.share_tabs_loading = false;
+}
+
 /// The screen-share control: stop a live share at once, or - when idle -
 /// enumerate the displays and windows and open the picker, so a press never
 /// auto-starts the one display a laptop happens to have. A chosen row is what
@@ -1757,26 +1779,39 @@ fn clear_presence(app: &mut App) {
 /// last report, so a double press cannot land twice in one direction; the thread
 /// answers with an `Event::Screen` either way, which is what keeps the label and
 /// the capture from disagreeing.
-fn toggle_share(app: &mut App) {
-    let Some(meeting) = &app.meeting else { return };
-    let Some(live) = &meeting.live else { return };
+fn toggle_share(app: &mut App) -> Task<Message> {
+    let Some(meeting) = &app.meeting else {
+        return Task::none();
+    };
+    let Some(live) = &meeting.live else {
+        return Task::none();
+    };
     let Some(screen) = app.screen_share.as_ref() else {
-        return;
+        return Task::none();
     };
     // A claim in flight is already the command this press would send; a second
     // one would queue behind the first and cannot cancel it, so the press is
     // refused until the thread answers (the dock disables the button too).
     if !screen.control || screen.claiming {
-        return;
+        return Task::none();
     }
-    // A live share's press is the stop, exactly as before.
+    // A share start already in flight (its restore/foreground chain or its
+    // affinity reply is outstanding) is the command this press would send
+    // again; refuse it the same way until the thread answers.
+    if app.pending_capture_target.is_some() {
+        return Task::none();
+    }
+    // A live share's press is the stop, exactly as before. The capture
+    // intent ends here, so the exclusion sync that follows the reply
+    // clears the window's exclusion instead of re-asserting it.
     if screen.sharing {
         live.handle.send(media::Command::SetScreen {
             on: false,
-            target: app.share_target,
+            target: app.share_target.clone(),
         });
-        app.capture_health = CaptureHealth::Active;
-        return;
+        app.share_capture_intent = false;
+        app.pending_capture_target = None;
+        return Task::none();
     }
     // Idle: enumerate the displays and windows and open the picker. A press
     // never auto-starts the one display a laptop happens to have, so a share
@@ -1789,6 +1824,71 @@ fn toggle_share(app: &mut App) {
     app.devices_open = false;
     app.settings_open = false;
     let _ = on_ptt_release(app);
+    // The browser-tab scan runs beside the enumeration just done: the
+    // picker opens at once and its tab section fills in when the scan
+    // lands (ShareTabsReady), rather than blocking the press on a walk.
+    spawn_share_tab_scan(app)
+}
+
+/// Re-enumerate the picker's targets for its Refresh: the displays and
+/// windows are re-read synchronously (the call the picker open already
+/// makes), the current choice is kept when it survived, and a fresh
+/// browser-tab scan is spawned for the new window list.
+fn refresh_share_targets(app: &mut App) -> Task<Message> {
+    app.share_targets = zoom_client_media::screen_source::ScreenSource::targets();
+    if !app
+        .share_targets
+        .iter()
+        .any(|(target, _)| target == &app.share_target)
+    {
+        app.share_target = app
+            .share_targets
+            .first()
+            .map(|(target, _)| target.clone())
+            .unwrap_or(CaptureTarget::Primary);
+    }
+    spawn_share_tab_scan(app)
+}
+
+/// Spawn the picker's browser-tab scan for the windows just enumerated.
+/// The UIA walk blocks its caller, so it runs on its own thread behind a
+/// oneshot: the UI thread only ever awaits the channel. The scan's input
+/// is each window row's (hwnd, title, process_name, class_name) facts;
+/// the media side filters out every non-browser window before walking.
+fn spawn_share_tab_scan(app: &mut App) -> Task<Message> {
+    let meta: Vec<(u64, String, String, String)> = app
+        .share_targets
+        .iter()
+        .filter_map(|(target, label)| match (target, label) {
+            (
+                CaptureTarget::Window {
+                    hwnd,
+                    process_name,
+                    class_name,
+                    ..
+                },
+                TargetLabel::Window { title, .. },
+            ) => Some((
+                *hwnd,
+                title.clone(),
+                process_name.clone(),
+                class_name.clone(),
+            )),
+            _ => None,
+        })
+        .collect();
+    app.share_tabs_loading = true;
+    Task::perform(
+        async move {
+            let (tx, rx) = iced::futures::channel::oneshot::channel();
+            std::thread::spawn(move || {
+                let tabs = zoom_client_media::window_tabs::enumerate_browser_tabs(&meta);
+                let _ = tx.send(tabs);
+            });
+            rx.await.unwrap_or_default()
+        },
+        Message::ShareTabsReady,
+    )
 }
 
 /// The system-audio side of the dock's share cue: flip the preference and, with
@@ -1910,7 +2010,7 @@ fn toggle_devices(app: &mut App) {
     if !has_device_target(app) {
         return;
     }
-    app.share_picker_open = false;
+    close_share_picker(app);
     // The settings overlay is the other modal: opening this one closes it,
     // exactly as opening it closes this one (see toggle_settings).
     app.settings_open = false;
@@ -1934,7 +2034,7 @@ fn toggle_settings(app: &mut App) {
         return;
     }
     app.devices_open = false;
-    app.share_picker_open = false;
+    close_share_picker(app);
     let _ = on_ptt_release(app);
     app.settings_open = true;
 }
@@ -2079,7 +2179,7 @@ fn share_can_start(app: &App) -> bool {
 fn share_start_command(app: &App) -> Option<media::Command> {
     share_can_start(app).then_some(media::Command::SetScreen {
         on: true,
-        target: app.share_target,
+        target: app.share_target.clone(),
     })
 }
 
@@ -2092,41 +2192,219 @@ fn share_audio_command(app: &App) -> Option<media::Command> {
     Some(media::Command::SetShareAudio(app.share_audio_enabled))
 }
 
-/// Start a share on the chosen target. The media thread owns the claim and the
-/// capture; this only sends the command, and is a no-op when a share is already
-/// starting or live so a stale choice cannot queue a second start. The
-/// system-audio preference goes first, so the capture begins with the right
-/// audio side rather than being re-answered a moment later.
+/// Start a share on the chosen target. The picker row is already recorded
+/// and the picker closed by the StartShare arm; this only sequences the
+/// start, and is a no-op when a share is already starting or live so a
+/// stale choice cannot queue a second start.
 ///
-/// A window share started while this window is fullscreen would be covered
-/// by the Stage itself from its first frame, so that start also exits
-/// fullscreen through [`restore_windowed`] (a monitor share is unaffected:
-/// the Stage over one display cannot occlude a window on another, and a
-/// static slide must never be disturbed). The returned task is the restore,
-/// `Task::none()` on every other path.
+/// A monitor (or whole-screen) target goes straight to begin_capture: no
+/// window of this client covers another display, and there is nothing to
+/// bring to the front. A window or browser-tab target first asks whether
+/// this window is maximized (SelfMaximized): a fullscreen or maximized
+/// Stage would cover the shared window from its first frame, so the reply
+/// handler restores the window, and only then does the foreground chain
+/// raise the shared window (and, for a tab share, activate its tab in it)
+/// and hand over to begin_capture.
 fn start_share(app: &mut App) -> Task<Message> {
+    let target = app.share_target.clone();
+    match target {
+        CaptureTarget::Window { .. } | CaptureTarget::BrowserTab { .. } => {
+            if share_audio_command(app).is_none() || !share_can_start(app) {
+                return Task::none();
+            }
+            // Record the in-flight start: the SelfMaximized reply reads
+            // the target from here, and BeginCapture re-records it before
+            // the affinity reply spends it on the SetScreen send.
+            app.pending_capture_target = Some(target);
+            self_maximized_task()
+        }
+        _ => begin_capture(app, target, None),
+    }
+}
+
+/// Begin the capture on target, at the end of every start path: the
+/// system-audio preference goes first (so the capture begins with the
+/// right audio side), then the capture intent is set and the window's
+/// capture exclusion is issued. The SetScreen command itself is held
+/// until the affinity task replies (CaptureExcluded), so the exclusion
+/// is applied before the capture opens rather than after its first
+/// frames. A no-op that clears the pending start when no share may
+/// start any more (the meeting left, the thread gone).
+fn begin_capture(
+    app: &mut App,
+    target: CaptureTarget,
+    activation: Option<Result<&'static str, String>>,
+) -> Task<Message> {
+    if let (
+        CaptureTarget::BrowserTab {
+            browser_name,
+            tab_title,
+            ..
+        },
+        Some(outcome),
+    ) = (&target, &activation)
+    {
+        match outcome {
+            Ok(method) => tracing::info!(
+                browser = %browser_name,
+                tab = %tab_title,
+                method = %method,
+                ok = true,
+                "browser tab activation"
+            ),
+            Err(error) => tracing::info!(
+                browser = %browser_name,
+                tab = %tab_title,
+                method = "none",
+                ok = false,
+                error = %error,
+                "browser tab activation"
+            ),
+        }
+    }
     let Some(audio) = share_audio_command(app) else {
+        app.pending_capture_target = None;
+        app.share_capture_intent = false;
         return Task::none();
     };
     let Some(command) = share_start_command(app) else {
+        app.pending_capture_target = None;
+        app.share_capture_intent = false;
+        return Task::none();
+    };
+    let media::Command::SetScreen {
+        target: start_target,
+        ..
+    } = command
+    else {
+        app.pending_capture_target = None;
+        app.share_capture_intent = false;
         return Task::none();
     };
     let Some(handle) = media_handle(app) else {
+        app.pending_capture_target = None;
+        app.share_capture_intent = false;
         return Task::none();
     };
     handle.send(audio);
-    handle.send(command);
-    app.capture_health = CaptureHealth::Active;
-    crate::screen::reset_capture_health();
-    if matches!(app.share_target, CaptureTarget::Window(_)) && app.window_fullscreen {
-        tracing::info!(
-            reason = "prevent_window_share_occlusion",
-            target = ?app.share_target,
-            "exiting fullscreen before a window share"
-        );
-        return restore_windowed(app);
+    app.share_target = target;
+    app.pending_capture_target = Some(start_target);
+    app.share_capture_intent = true;
+    sync_capture_exclusion(app)
+}
+
+/// The SelfMaximized reply: this window's maximized state, asked by
+/// start_share before a window/tab capture. Record it, give the window
+/// back (exit fullscreen, un-maximize) when either is in force, and only
+/// then run the foreground chain — the batch is chained, not mapped, so
+/// the chain's stream starts after every restore action has been handed
+/// to the runtime. (A then continuation would never fire here: then
+/// only runs on a task Output, and the window effect tasks that make up
+/// the batch produce none.)
+fn on_self_maximized(app: &mut App, maximized: bool) -> Task<Message> {
+    app.window_maximized = maximized;
+    let Some(target) = app.pending_capture_target.clone() else {
+        return Task::none();
+    };
+    if !matches!(
+        target,
+        CaptureTarget::Window { .. } | CaptureTarget::BrowserTab { .. }
+    ) {
+        return Task::none();
     }
-    Task::none()
+    let was_fullscreen = app.window_fullscreen;
+    tracing::info!(
+        was_fullscreen = was_fullscreen,
+        was_maximized = app.window_maximized,
+        "auto-restored self window before share"
+    );
+    let restore = restore_windowed(app);
+    let unmaximize = if maximized {
+        app.window_maximized = false;
+        iced::window::latest().and_then(|id| iced::window::maximize::<Message>(id, false))
+    } else {
+        Task::none()
+    };
+    Task::batch([restore, unmaximize]).chain(foreground_task(target))
+}
+
+/// Bring the shared window to the front (and, for a tab share, activate
+/// its tab in it) on a background thread, then hand over to begin_capture
+/// with the activation verdict. The tab's identity (runtime id, index,
+/// title) is carried on the target itself from enumeration, so activation
+/// uses it directly: no re-derivation from share_tabs by title, which
+/// could pick a same-titled tab and goes stale if the scan is refreshed
+/// or emptied between the pick and this chain (the carried fields are
+/// the fallback then, and always). activate_browser_tab's pick order
+/// (runtime id, then index, then title) makes the title only the last
+/// resort, when the runtime id is empty and the index no longer matches.
+fn foreground_task(target: CaptureTarget) -> Task<Message> {
+    let hwnd = match &target {
+        CaptureTarget::Window { hwnd, .. } | CaptureTarget::BrowserTab { hwnd, .. } => *hwnd,
+        _ => return Task::none(),
+    };
+    let tab_activation: Option<(Vec<i32>, usize, String)> = match &target {
+        CaptureTarget::BrowserTab {
+            runtime_id,
+            tab_index,
+            tab_title,
+            ..
+        } => Some((runtime_id.clone(), *tab_index, tab_title.clone())),
+        _ => None,
+    };
+    Task::perform(
+        async move {
+            let (tx, rx) = iced::futures::channel::oneshot::channel();
+            std::thread::spawn(move || {
+                zoom_client_media::window_tabs::bring_window_to_front(hwnd);
+                let outcome = tab_activation.map(|(runtime_id, tab_index, tab_title)| {
+                    std::thread::sleep(Duration::from_millis(40));
+                    zoom_client_media::window_tabs::activate_browser_tab(
+                        hwnd,
+                        &runtime_id,
+                        tab_index,
+                        &tab_title,
+                    )
+                });
+                let _ = tx.send(outcome);
+            });
+            rx.await.unwrap_or(None)
+        },
+        move |outcome| Message::BeginCapture(target.clone(), outcome),
+    )
+}
+
+/// Ask the window thread whether this window is maximized, for the
+/// window/tab share start. Off the Windows capture build there is no
+/// maximized state to restore, so the reply is simply false.
+#[cfg(all(target_os = "windows", feature = "screen-wgc"))]
+fn self_maximized_task() -> Task<Message> {
+    use iced::window::raw_window_handle::RawWindowHandle;
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::IsZoomed;
+
+    iced::window::latest().then(|id| match id {
+        Some(id) => iced::window::run(id, |window| {
+            let Ok(handle) = window.window_handle() else {
+                return false;
+            };
+            let RawWindowHandle::Win32(win) = handle.as_raw() else {
+                return false;
+            };
+            let hwnd = win.hwnd.get() as HWND;
+            // SAFETY: hwnd is this process's own top-level window, taken
+            // from the live handle iced just resolved on the window
+            // thread; IsZoomed only reads whether it is maximized.
+            unsafe { IsZoomed(hwnd) != 0 }
+        })
+        .map(Message::SelfMaximized),
+        None => Task::done(Message::SelfMaximized(false)),
+    })
+}
+
+#[cfg(not(all(target_os = "windows", feature = "screen-wgc")))]
+fn self_maximized_task() -> Task<Message> {
+    Task::done(Message::SelfMaximized(false))
 }
 
 /// The grid keeps drawing through all three outcomes. A snapshot is stored for
@@ -2225,7 +2503,17 @@ fn on_media(app: &mut App, event: media::Event) -> Task<Message> {
             // on its own), so close it rather than leave a stale panel over the
             // live share.
             if reply.sharing || reply.claiming || reply.error.is_some() || reply.target_closed {
-                app.share_picker_open = false;
+                close_share_picker(app);
+            }
+            // A reply that is neither sharing nor claiming is the share's
+            // end (stopped, failed to open, or the target closed by its
+            // owner): the capture intent ends with it, so the trailing
+            // exclusion sync below clears the window's exclusion instead
+            // of re-asserting it. A claiming reply keeps the intent, which
+            // is what stops the exclusion flickering off mid-start.
+            if (!reply.sharing && !reply.claiming) || reply.error.is_some() || reply.target_closed {
+                app.share_capture_intent = false;
+                app.pending_capture_target = None;
             }
             // The share belongs to this meeting: a report that arrives after the
             // user left has no meeting to land in, and must not leave a control
@@ -2359,6 +2647,8 @@ fn on_media(app: &mut App, event: media::Event) -> Task<Message> {
             // The share lived on that thread too, so its control goes with the
             // thread rather than staying as a button nothing reads.
             app.screen_share = None;
+            app.share_capture_intent = false;
+            app.pending_capture_target = None;
             app.share_audio = None;
             app.share_audio_enabled = false;
             // The device modal lived on the same meeting; close it so it does
@@ -2388,6 +2678,8 @@ fn on_media(app: &mut App, event: media::Event) -> Task<Message> {
                 .is_some_and(|meeting| meeting.live.take().is_some());
             if was_live {
                 app.screen_share = None;
+                app.share_capture_intent = false;
+                app.pending_capture_target = None;
                 app.share_audio = None;
                 app.share_audio_enabled = false;
                 app.devices_open = false;
@@ -2412,6 +2704,8 @@ fn on_media(app: &mut App, event: media::Event) -> Task<Message> {
                 meeting.mic = None;
                 meeting.camera = None;
                 app.screen_share = None;
+                app.share_capture_intent = false;
+                app.pending_capture_target = None;
                 app.share_audio = None;
                 app.share_audio_enabled = false;
                 // The modal lived on that meeting; close it with the thread.
@@ -2430,13 +2724,10 @@ fn on_media(app: &mut App, event: media::Event) -> Task<Message> {
             restore = restore_windowed(app);
         }
     }
-    // The capture health follows the share state the same way (sampled into
-    // the model here as well as on the tick, so a stop silences the banner
-    // on the reply that ends the share rather than a tick later).
-    sync_capture_health(app);
-    // The local share's capture exclusion follows the reply that just landed:
-    // applied when a share starts, cleared when it stops or the thread dies. A
-    // no-op on every other event.
+    // The local share's capture exclusion follows the intent the reply just
+    // landed under: applied before the capture opens (BeginCapture),
+    // cleared when the share stops or the thread dies. A no-op on every
+    // other event, and the one retry after a refusal re-issues from here.
     Task::batch([restore, sync_capture_exclusion(app)])
 }
 
@@ -2779,7 +3070,7 @@ fn on_escape(app: &mut App) -> Task<Message> {
             Task::none()
         }
         EscapeAction::CloseSharePicker => {
-            app.share_picker_open = false;
+            close_share_picker(app);
             Task::none()
         }
         EscapeAction::DisarmRemove => {
@@ -3068,6 +3359,8 @@ pub(crate) fn test_model(screen: Screen) -> App {
         share_targets: Vec::new(),
         share_target: CaptureTarget::Primary,
         share_picker_open: false,
+        share_tabs: Vec::new(),
+        share_tabs_loading: false,
         phase: JoinPhase::Idle,
         notice: None,
         copy: None,
@@ -3075,6 +3368,7 @@ pub(crate) fn test_model(screen: Screen) -> App {
         headphones_ack: false,
         show_stats: false,
         window_fullscreen: false,
+        window_maximized: false,
         net_quality: NetQuality::Good,
         net_rtt_ms: None,
         net_loss_pct: None,
@@ -3086,7 +3380,8 @@ pub(crate) fn test_model(screen: Screen) -> App {
         capture_exclusion_attempted: Some(false),
         capture_exclusion_retried: false,
         capture_exclusion_none_sent: false,
-        capture_health: CaptureHealth::Active,
+        share_capture_intent: false,
+        pending_capture_target: None,
         devices: DeviceInventory::default(),
         devices_open: false,
         settings: UserSettings::default(),
@@ -3140,6 +3435,8 @@ mod tests {
             share_targets: Vec::new(),
             share_target: CaptureTarget::Primary,
             share_picker_open: false,
+            share_tabs: Vec::new(),
+            share_tabs_loading: false,
             phase: JoinPhase::Idle,
             notice: None,
             copy: None,
@@ -3147,6 +3444,7 @@ mod tests {
             headphones_ack: false,
             show_stats: false,
             window_fullscreen: false,
+            window_maximized: false,
             net_quality: NetQuality::Good,
             net_rtt_ms: None,
             net_loss_pct: None,
@@ -3158,7 +3456,8 @@ mod tests {
             capture_exclusion_attempted: Some(false),
             capture_exclusion_retried: false,
             capture_exclusion_none_sent: false,
-            capture_health: CaptureHealth::Active,
+            share_capture_intent: false,
+            pending_capture_target: None,
             devices: DeviceInventory::default(),
             devices_open: false,
             settings: UserSettings::default(),
@@ -3522,25 +3821,163 @@ mod tests {
             target_closed: false,
         });
 
-        let chosen = CaptureTarget::Window(4242);
-        let _ = update(&mut app, Message::StartShare(chosen));
-
+        let chosen = CaptureTarget::Window {
+            hwnd: 4242,
+            process_name: "chrome.exe".to_string(),
+            class_name: "Chrome_WidgetWin_1".to_string(),
+            minimized: false,
+            width: 1280,
+            height: 720,
+        };
+        // The window start is a chain, not a dispatch: StartShare records
+        // the target and asks after the maximized state, SelfMaximized
+        // runs the restore and foreground steps, and only BeginCapture
+        // (then its affinity reply) actually sends. Drive each reply the
+        // runtime would deliver and pin what is (not yet) sent at each.
+        let sent = |app: &App| {
+            app.meeting
+                .as_ref()
+                .and_then(|meeting| meeting.live.as_ref())
+                .expect("the live meeting")
+                .handle
+                .sent_commands()
+        };
+        let _ = update(&mut app, Message::StartShare(chosen.clone()));
         assert!(!app.share_picker_open, "starting a share closes the picker");
         assert_eq!(app.share_target, chosen);
-
-        let sent = app
-            .meeting
-            .as_ref()
-            .and_then(|meeting| meeting.live.as_ref())
-            .expect("the live meeting")
-            .handle
-            .sent_commands();
+        assert_eq!(app.pending_capture_target, Some(chosen.clone()));
         assert!(
-            sent.iter().any(|command| matches!(
-                command,
-                Command::SetScreen { on: true, target } if *target == chosen
-            )),
-            "no SetScreen on the chosen window was dispatched: {sent:?}"
+            sent(&app)
+                .iter()
+                .all(|command| !matches!(command, Command::SetScreen { on: true, .. })),
+            "SetScreen went out before the restore/foreground chain: {:?}",
+            sent(&app)
+        );
+
+        let _ = update(&mut app, Message::SelfMaximized(false));
+        let _ = update(&mut app, Message::BeginCapture(chosen.clone(), None));
+        assert!(
+            app.share_capture_intent,
+            "BeginCapture did not set the intent"
+        );
+        assert!(
+            sent(&app)
+                .iter()
+                .all(|command| !matches!(command, Command::SetScreen { on: true, .. })),
+            "SetScreen went out before the affinity reply: {:?}",
+            sent(&app)
+        );
+
+        let _ = update(&mut app, Message::CaptureExcluded(true));
+        assert_eq!(
+            app.pending_capture_target, None,
+            "the reply did not spend the pending start"
+        );
+        assert!(
+            matches!(
+                sent(&app).as_slice(),
+                [
+                    Command::SetShareAudio(false),
+                    Command::SetScreen { on: true, target }
+                ] if *target == chosen
+            ),
+            "the affinity reply did not dispatch SetScreen on the chosen window: {:?}",
+            sent(&app)
+        );
+    }
+
+    #[test]
+    fn a_chosen_browser_tab_row_dispatches_a_share_on_that_exact_tab() {
+        // The tab twin of the window chain above: StartShare records the
+        // BrowserTab target (its identity - runtime id and index - carried
+        // on the target itself), SelfMaximized runs the restore/foreground
+        // steps, and only BeginCapture (then its affinity reply) sends.
+        // Deleting a step, or reverting the target to Primary/a window,
+        // fails here; the exact SetScreen target also pins the carried
+        // tab_index/runtime_id through the whole chain.
+        use crate::media::{Command, ScreenReply};
+
+        let mut app = app_for_tests();
+        let mut meeting = meeting_for_tests();
+        meeting.live = Some(live_for_tests());
+        app.meeting = Some(meeting);
+        app.share_picker_open = true;
+        app.screen_share = Some(ScreenReply {
+            sharing: false,
+            claiming: false,
+            control: true,
+            error: None,
+            target_closed: false,
+        });
+
+        let chosen = CaptureTarget::BrowserTab {
+            hwnd: 0x1234,
+            browser_name: "Chrome".to_string(),
+            window_title: "Inbox - Gmail".to_string(),
+            tab_title: "Inbox (2)".to_string(),
+            tab_index: 1,
+            runtime_id: vec![4, 5, 6],
+        };
+        let sent = |app: &App| {
+            app.meeting
+                .as_ref()
+                .and_then(|meeting| meeting.live.as_ref())
+                .expect("the live meeting")
+                .handle
+                .sent_commands()
+        };
+        let _ = update(&mut app, Message::StartShare(chosen.clone()));
+        assert!(!app.share_picker_open, "starting a share closes the picker");
+        assert_eq!(app.share_target, chosen);
+        assert_eq!(app.pending_capture_target, Some(chosen.clone()));
+        assert!(
+            sent(&app)
+                .iter()
+                .all(|command| !matches!(command, Command::SetScreen { on: true, .. })),
+            "SetScreen went out before the restore/foreground chain: {:?}",
+            sent(&app)
+        );
+
+        let _ = update(&mut app, Message::SelfMaximized(false));
+        assert!(
+            sent(&app)
+                .iter()
+                .all(|command| !matches!(command, Command::SetScreen { on: true, .. })),
+            "SetScreen went out after SelfMaximized, before BeginCapture: {:?}",
+            sent(&app)
+        );
+
+        let _ = update(
+            &mut app,
+            Message::BeginCapture(chosen.clone(), Some(Ok("selection"))),
+        );
+        assert!(
+            app.share_capture_intent,
+            "BeginCapture did not set the intent"
+        );
+        assert!(
+            sent(&app)
+                .iter()
+                .all(|command| !matches!(command, Command::SetScreen { on: true, .. })),
+            "SetScreen went out before the affinity reply: {:?}",
+            sent(&app)
+        );
+
+        let _ = update(&mut app, Message::CaptureExcluded(true));
+        assert_eq!(
+            app.pending_capture_target, None,
+            "the reply did not spend the pending start"
+        );
+        assert!(
+            matches!(
+                sent(&app).as_slice(),
+                [
+                    Command::SetShareAudio(false),
+                    Command::SetScreen { on: true, target }
+                ] if *target == chosen
+            ),
+            "the affinity reply did not dispatch SetScreen on the chosen tab: {:?}",
+            sent(&app)
         );
     }
 
@@ -4614,39 +5051,90 @@ mod tests {
 
     #[test]
     fn the_capture_exclusion_follows_the_local_share() {
-        // Fix 3: the window is excluded from desktop capture exactly while a
-        // local share runs, so the captured display cannot contain the Stage
-        // mirroring itself. A stop clears it; a platform refusal drops the
-        // optimistic flag so the Stage draws the static card rather than a
-        // recursive preview.
+        // Fix 3, in intent form: the window is excluded from desktop
+        // capture from BeginCapture (before the capture opens) until the
+        // share ends, so the captured display cannot contain the Stage
+        // mirroring itself. The media thread's replies only drive the
+        // trailing sync: a claiming reply (not yet sharing) must NOT
+        // flicker the exclusion off, which is the transient reset the
+        // intent exists to prevent. A stop clears it; a platform refusal
+        // drops the optimistic flag so the Stage draws the static card
+        // rather than a recursive preview.
+        use crate::media::{Command, ScreenReply};
+
         let mut app = app_for_tests();
         app.screen = Screen::Meeting;
-        app.meeting = Some(meeting_for_tests());
-        let reply = |sharing: bool| {
+        let mut meeting = meeting_for_tests();
+        meeting.live = Some(live_for_tests());
+        app.meeting = Some(meeting);
+        app.screen_share = Some(ScreenReply {
+            sharing: false,
+            claiming: false,
+            control: true,
+            error: None,
+            target_closed: false,
+        });
+        let reply = |sharing: bool, claiming: bool| {
             media::Event::Screen(media::ScreenReply {
                 sharing,
-                claiming: false,
+                claiming,
                 control: true,
                 error: None,
                 target_closed: false,
             })
         };
-        let _ = update(&mut app, Message::Media(reply(true)));
+        let sent = |app: &App| {
+            app.meeting
+                .as_ref()
+                .and_then(|meeting| meeting.live.as_ref())
+                .expect("the live meeting")
+                .handle
+                .sent_commands()
+        };
+
+        // The monitor start reaches BeginCapture at once: the intent is
+        // set and the exclusion pre-issued optimistically, but SetScreen
+        // waits for the affinity reply.
+        app.share_picker_open = true;
+        let _ = update(&mut app, Message::StartShare(CaptureTarget::Monitor(1)));
+        assert!(app.share_capture_intent, "the start did not set the intent");
         assert!(
             app.capture_excluded,
-            "a running share did not exclude the window from capture"
+            "the start did not pre-issue the exclusion"
         );
-        let _ = update(&mut app, Message::Media(reply(false)));
         assert!(
-            !app.capture_excluded,
-            "a stopped share left the window excluded"
+            sent(&app)
+                .iter()
+                .all(|command| !matches!(command, Command::SetScreen { on: true, .. })),
+            "SetScreen went out before the affinity reply: {:?}",
+            sent(&app)
         );
+        let _ = update(&mut app, Message::CaptureExcluded(true));
+        assert!(
+            sent(&app).iter().any(|command| matches!(
+                command,
+                Command::SetScreen {
+                    on: true,
+                    target: CaptureTarget::Monitor(1)
+                }
+            )),
+            "the affinity reply did not dispatch SetScreen: {:?}",
+            sent(&app)
+        );
+
+        // The claiming reply: still not sharing, but the intent holds, so
+        // the trailing sync must not clear the exclusion mid-start.
+        let _ = update(&mut app, Message::Media(reply(false, true)));
+        assert!(
+            app.share_capture_intent && app.capture_excluded,
+            "the claiming reply flickered the exclusion off"
+        );
+        let _ = update(&mut app, Message::Media(reply(true, false)));
+        assert!(app.capture_excluded, "a running share lost its exclusion");
 
         // A refusal the window thread reports drops the flag the optimistic
         // state had set, so the Stage stops drawing a preview it cannot make
         // safe.
-        let _ = update(&mut app, Message::Media(reply(true)));
-        assert!(app.capture_excluded);
         let _ = update(&mut app, Message::CaptureExcluded(false));
         assert!(
             !app.capture_excluded,
@@ -4659,23 +5147,32 @@ mod tests {
         // back. A second refusal spends the retry and latches for the rest
         // of this session, so the Stage keeps its static card instead of
         // flickering the unsafe preview back on every later event.
-        let _ = update(&mut app, Message::Media(reply(true)));
+        let _ = update(&mut app, Message::Media(reply(true, false)));
         assert!(
             app.capture_excluded,
             "the one retry after a refusal did not re-issue the exclusion"
         );
         let _ = update(&mut app, Message::CaptureExcluded(false));
         assert!(!app.capture_excluded, "the retried refusal stayed applied");
-        let _ = update(&mut app, Message::Media(reply(true)));
+        let _ = update(&mut app, Message::Media(reply(true, false)));
         assert!(
             !app.capture_excluded,
             "a second refusal was retried again within the same share session"
         );
-        // The next share session gets a fresh retry.
-        let _ = update(&mut app, Message::Media(reply(false)));
-        let _ = update(&mut app, Message::Media(reply(true)));
+
+        // The stop reply ends the intent with the share, and the trailing
+        // sync clears the exclusion.
+        let _ = update(&mut app, Message::Media(reply(false, false)));
         assert!(
-            app.capture_excluded,
+            !app.share_capture_intent && !app.capture_excluded,
+            "a stopped share left the intent or the exclusion behind"
+        );
+
+        // The next share session gets a fresh retry (and a fresh pre-issue).
+        app.share_picker_open = true;
+        let _ = update(&mut app, Message::StartShare(CaptureTarget::Monitor(1)));
+        assert!(
+            app.share_capture_intent && app.capture_excluded,
             "a new share session did not start excluded again"
         );
     }
@@ -4702,6 +5199,7 @@ mod tests {
             error: None,
             target_closed: false,
         });
+        app.share_capture_intent = true;
         let _ = sync_capture_exclusion_gate(&mut app, false);
         assert!(!app.capture_excluded, "gate off excluded the window");
         assert!(
@@ -4716,27 +5214,11 @@ mod tests {
             error: None,
             target_closed: false,
         });
+        app.share_capture_intent = false;
         let _ = sync_capture_exclusion_gate(&mut app, false);
         assert!(
             !app.capture_exclusion_none_sent,
             "the stop kept the one-shot spent forever"
-        );
-    }
-
-    #[test]
-    fn capture_health_is_active_unless_a_share_is_running() {
-        assert_eq!(
-            capture_health_for(true, CaptureHealth::OccludedBySelf),
-            CaptureHealth::OccludedBySelf
-        );
-        assert_eq!(
-            capture_health_for(false, CaptureHealth::OccludedBySelf),
-            CaptureHealth::Active,
-            "a stopped share must never warn"
-        );
-        assert_eq!(
-            capture_health_for(true, CaptureHealth::Active),
-            CaptureHealth::Active
         );
     }
 
@@ -4758,10 +5240,29 @@ mod tests {
             error: None,
             target_closed: false,
         });
-        let _ = update(&mut app, Message::StartShare(CaptureTarget::Window(4242)));
+        let window_target = CaptureTarget::Window {
+            hwnd: 4242,
+            process_name: "chrome.exe".to_string(),
+            class_name: "Chrome_WidgetWin_1".to_string(),
+            minimized: false,
+            width: 1280,
+            height: 720,
+        };
+        let _ = update(&mut app, Message::StartShare(window_target));
+        assert!(
+            app.window_fullscreen,
+            "the fullscreen Stage was given back before the maximized reply"
+        );
+        // The reply drives the restore: fullscreen is exited and the
+        // maximized state is spent on un-maximizing, in the same step.
+        let _ = update(&mut app, Message::SelfMaximized(true));
         assert!(
             !app.window_fullscreen,
             "a window share started over a fullscreen Stage"
+        );
+        assert!(
+            !app.window_maximized,
+            "a maximized window stayed maximized into a window share"
         );
         // Monitor target: unaffected, fullscreen stays.
         let mut app = app_for_tests();
@@ -4781,6 +5282,10 @@ mod tests {
         assert!(
             app.window_fullscreen,
             "a monitor share disturbed a fullscreen Stage"
+        );
+        assert!(
+            app.share_capture_intent,
+            "a monitor share did not set the capture intent at its start"
         );
     }
 
