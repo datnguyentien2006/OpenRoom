@@ -56,7 +56,10 @@ pub fn apply_default_backend() {
     };
     // SAFETY: this runs from `main` before iced, before any media thread, and
     // before the first task; no other thread can be reading the environment
-    // concurrently. The write is what every later `from_env` read depends on.
+    // concurrently. `logging::init()` runs before it in `main` but spawns no
+    // threads (its file sink is a synchronous writer), so the main thread is
+    // still the only thread. The write is what every later `from_env` read
+    // depends on.
     unsafe { std::env::set_var("WGPU_BACKEND", backend) };
     tracing::info!(
         backend,

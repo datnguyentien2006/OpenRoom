@@ -127,8 +127,12 @@ impl EchoCanceller for NoCanceller {
 /// instant the near end speaks, without waiting for an average to move. A
 /// normalization floor keeps a quiet reference from blowing the step size up.
 ///
-/// The first [`WARMUP_SAMPLES`] are unconditional, so the filter converges and
-/// the floor settles on a far-end-only opening before the detector may freeze.
+/// Adaptation is unconditional until the detector arms: at warm-up expiry, or
+/// earlier once SETTLE_SAMPLES live far-end samples have settled the residual
+/// floor, whichever comes first. Warm-up is spent only on samples carrying
+/// far-end energy, so initial silence cannot burn it; the settle arm exists
+/// so a misaligned filter cannot adapt unboundedly -- learning a large
+/// spurious filter during a long warm-up -- before double-talk arrives.
 #[derive(Clone, Debug)]
 pub struct Nlms {
     delay: usize,
@@ -159,12 +163,32 @@ pub struct Nlms {
     /// Total samples on which adaptation was frozen by the double-talk detector.
     /// A diagnostic for the measurement, not an input.
     frozen: u64,
+    /// Live far-end samples so far: samples on which the floor was updated
+    /// with active reference energy. Counts only in the non-freezing branch,
+    /// so frozen samples never inflate it. Reset by a significant realign.
+    live_active: u64,
+    /// Whether the double-talk detector has armed on floor-settle evidence
+    /// (see SETTLE_SAMPLES), even though warm-up may not have expired yet.
+    /// Latched once set; reset by a significant realign.
+    detector_armed: bool,
 }
 
 /// Samples of unconditional adaptation at startup — 0.5 s at 48 kHz — so the
 /// filter converges and the residual floor settles on a far-end-only opening
 /// before the detector may freeze.
 pub const WARMUP_SAMPLES: usize = 24_000;
+
+/// Live far-end samples (see live_active) after which the residual floor is
+/// taken as settled and the double-talk detector arms even if warm-up has not
+/// expired yet -- half the warm-up. The floor EMA (alpha 0.002, about a
+/// 500-sample time constant) has then had roughly 24 time constants of live
+/// samples to settle, and the filter has had 0.25 s of live far-end
+/// adaptation. Arming here bounds the damage a misaligned filter can do
+/// while adapting unconditionally on echo alone: its taps are uncorrelated
+/// with the true echo, so every unfrozen sample is a random-walk step with
+/// no restoring force, and a long warm-up can leave a large spurious filter
+/// in place before double-talk ever arrives.
+pub const SETTLE_SAMPLES: usize = WARMUP_SAMPLES / 2;
 
 /// Samples of hangover after a double-talk detection — 100 ms at 48 kHz — during
 /// which adaptation stays frozen even if the instantaneous error briefly drops
@@ -190,6 +214,8 @@ impl Nlms {
             warmup_left: WARMUP_SAMPLES,
             hold: 0,
             frozen: 0,
+            live_active: 0,
+            detector_armed: false,
         }
     }
 
@@ -229,13 +255,36 @@ impl Nlms {
     ///
     /// The send path's [`DelayEstimator`] is the live source of this number; the
     /// experimental `Nlms` is the only canceller that uses it. The history keeps
-    /// what it has and refills at the new index, so a moved delay costs a short
-    /// re-convergence rather than a reset.
+    /// what it has and refills at the new index. A shift beyond the tap span
+    /// cannot be absorbed that way: the filter, double-talk hold and residual
+    /// floor reset and the full warm-up re-arms, so it reconverges at the new
+    /// alignment instead of cancelling the wrong samples.
     pub fn realign(&mut self, delay_frames: usize) {
         let delay = delay_frames.min(48_000);
         if delay != self.delay {
+            // A shift beyond the tap span cannot be absorbed by the existing
+            // filter: its taps were learned for the old alignment and would
+            // cancel the wrong samples at the new one. Reset the filter, the
+            // double-talk state and the residual floor, and re-arm the full
+            // warm-up so it reconverges unconditionally at the new delay.
+            // A shift within the tap span keeps the filter (see the doc above).
+            let significant = delay.abs_diff(self.delay) > self.w.len();
             self.delay = delay;
             self.hist.reserve(self.delay + self.w.len() + 8);
+            if significant {
+                self.w.fill(0.0);
+                self.hold = 0;
+                self.floor = 0.0;
+                self.warmup_left = WARMUP_SAMPLES;
+                self.live_active = 0;
+                self.detector_armed = false;
+            }
+        }
+        // Keep only the newest samples the new alignment can address, so a
+        // shrunk delay does not leave stale history beyond the new window.
+        let keep = self.delay + self.w.len() + 1;
+        while self.hist.len() > keep {
+            self.hist.pop_back();
         }
     }
 }
@@ -259,9 +308,18 @@ impl EchoCanceller for Nlms {
         let keep = self.delay + taps + 1;
         let a = self.alpha;
         for i in 0..n {
+            // Sanitize before anything touches the filter: a non-finite
+            // reference sample becomes silence, so NaN/Inf can never enter
+            // hist, power, the floor or w (where it would poison every later
+            // output sample).
+            let r = if reference[i].is_finite() {
+                reference[i]
+            } else {
+                0.0
+            };
             // The current reference sample enters the history at the front.
-            self.hist.push_front(reference[i]);
-            if self.hist.len() > keep {
+            self.hist.push_front(r);
+            while self.hist.len() > keep {
                 self.hist.pop_back();
             }
 
@@ -280,7 +338,7 @@ impl EchoCanceller for Nlms {
                 y += self.w[j] * v;
             }
 
-            let m = mic[i];
+            let m = if mic[i].is_finite() { mic[i] } else { 0.0 };
             let e = m - y;
             let e2 = e * e;
 
@@ -292,18 +350,51 @@ impl EchoCanceller for Nlms {
             // near end. The floor is updated only on live samples, so when the
             // near end stops the floor is still the far-end residual.
             let detected = e2 > self.double_talk_ratio * self.floor + self.eps;
-            let freezing = self.warmup_left == 0 && (detected || self.hold > 0);
+            // Armed at warm-up expiry, or earlier on settle evidence (see the
+            // live_active count in the else branch below): once enough live
+            // far-end samples have settled the floor, the detector may freeze
+            // even while warm-up remains, so a misaligned filter cannot keep
+            // random-walking on echo alone until double-talk arrives.
+            let freezing =
+                (self.warmup_left == 0 || self.detector_armed) && (detected || self.hold > 0);
             if freezing {
                 if detected {
                     self.hold = HOLD_SAMPLES;
                 } else {
                     self.hold -= 1;
                 }
+                // Slow ceiling recovery, so a pure-echo path change cannot
+                // freeze adaptation forever: while frozen, the floor leaks
+                // upward toward the observed error at 1e-6 per sample (about
+                // a 21 s time constant at 48 kHz, far slower than syllable
+                // scale, so ordinary double-talk stays frozen). Sustained
+                // echo well above the old floor eventually raises the
+                // threshold past e2, the detector releases, and the normal
+                // floor update takes over. Gated on active reference energy:
+                // with a silent far end there is no echo to relearn, and
+                // leaking toward near-end-only error would blind the detector.
+                if power > self.min_power && e2 > self.floor {
+                    self.floor = (1.0 - 1e-6) * self.floor + 1e-6 * e2;
+                }
                 self.frozen += 1;
             } else {
                 self.floor = (1.0 - a) * self.floor + a * e2;
-                if self.warmup_left > 0 {
-                    self.warmup_left -= 1;
+                // Warm-up is spent only on samples carrying far-end energy.
+                // Burning it in initial silence would leave the detector armed
+                // against the first real echo, whose error then reads as
+                // double-talk against a silent floor and freezes adaptation.
+                // The same condition counts live samples for the settle arm:
+                // enough of them mean the floor above was updated on live
+                // far-end and has settled, so freezing is safe from here on
+                // even if warm-up has not expired (see SETTLE_SAMPLES).
+                if power > self.min_power {
+                    self.live_active += 1;
+                    if self.live_active >= SETTLE_SAMPLES as u64 {
+                        self.detector_armed = true;
+                    }
+                    if self.warmup_left > 0 {
+                        self.warmup_left -= 1;
+                    }
                 }
             }
 
@@ -452,8 +543,20 @@ impl DelayEstimator {
         let n = reference.len().min(capture.len());
         let d = self.decim as f32;
         for i in 0..n {
-            self.ref_acc += reference[i];
-            self.mic_acc += capture[i];
+            // Sanitize before accumulating: one NaN would poison the EMA
+            // correlation state for every later block.
+            let r = if reference[i].is_finite() {
+                reference[i]
+            } else {
+                0.0
+            };
+            let m = if capture[i].is_finite() {
+                capture[i]
+            } else {
+                0.0
+            };
+            self.ref_acc += r;
+            self.mic_acc += m;
             self.acc_n += 1;
             if self.acc_n == self.decim {
                 let r = self.ref_acc / d;
@@ -464,11 +567,17 @@ impl DelayEstimator {
                 self.step(r, m);
             }
         }
+        // Peak search once per pushed block, not per decimated sample (see
+        // refresh_peak).
+        self.refresh_peak();
     }
 
-    /// One decimated sample: correlate the reference history against `m`, then
-    /// re-find the peak.
+    /// One decimated sample: correlate the reference history against the
+    /// capture sample. The peak is re-found once per push() block, in
+    /// refresh_peak, not here.
     fn step(&mut self, r: f32, m: f32) {
+        let r = if r.is_finite() { r } else { 0.0 };
+        let m = if m.is_finite() { m } else { 0.0 };
         self.hist.push_front(r);
         let keep = self.max / self.decim + 1;
         while self.hist.len() > keep {
@@ -482,17 +591,24 @@ impl DelayEstimator {
             self.corr[j] = (1.0 - a) * self.corr[j] + a * r * m;
             self.pow[j] = (1.0 - a) * self.pow[j] + a * r * r;
         }
+    }
 
-        // The normalized score is in [-1, 1] by Cauchy-Schwarz, so a quiet lag
-        // cannot manufacture a peak out of nothing.
+    /// Re-find the peak lag from the EMA state. Run once per push() block
+    /// (block rate), not per decimated sample: the search is O(lags) with a
+    /// sqrt per lag, and the EMA state moves negligibly between decimated
+    /// samples, so searching per sample at 6 kHz bought nothing. The
+    /// normalized score is in [-1, 1] by Cauchy-Schwarz and its magnitude is
+    /// compared, so a phase-inverted echo path (true-lag correlation near
+    /// -1) still locks instead of losing to noise lags.
+    fn refresh_peak(&mut self) {
         let mic = self.mic_pow.max(1e-12);
         let mut best_j = 0usize;
-        let mut best_score = f32::MIN;
+        let mut best_score = -1.0f32;
         for j in 0..self.lags {
             let denom = (self.pow[j] * mic).sqrt().max(1e-12);
-            let score = self.corr[j] / denom;
-            if score > best_score {
-                best_score = score;
+            let mag = (self.corr[j] / denom).abs();
+            if mag > best_score {
+                best_score = mag;
                 best_j = j;
             }
         }
@@ -914,6 +1030,16 @@ mod tests {
         );
     }
 
+    /// Run an NLMS canceller over a whole buffer in 20 ms blocks.
+    fn run_blocks(c: &mut Nlms, out: &mut [f32], reference: &[f32]) {
+        let mut i = 0;
+        while i < out.len() {
+            let j = (i + BLOCK).min(out.len());
+            c.process(&mut out[i..j], &reference[i..j]);
+            i = j;
+        }
+    }
+
     /// Push `ref`/`cap` to an estimator in 20 ms blocks, then read the delay.
     fn estimate(est: &mut DelayEstimator, reference: &[f32], capture: &[f32]) -> Option<usize> {
         let mut i = 0;
@@ -995,6 +1121,123 @@ mod tests {
         assert!(
             got.is_none(),
             "a silent far end produced a delay: {got:?} (peak {})",
+            est.peak()
+        );
+    }
+
+    #[test]
+    fn warmup_is_not_burned_by_initial_silence() {
+        // 1 s of silence (twice the warm-up), then 3 s of far-end plus echo.
+        // If warm-up burned in silence, the detector would read the first real
+        // echo as double-talk against a silent floor and stay frozen.
+        let silence = RATE;
+        let active = RATE * 3;
+        let n = silence + active;
+        let mut reference = vec![0.0f32; n];
+        reference[silence..].copy_from_slice(&speech_like(active, 7));
+        let mut path = EchoPath::room(4_800, 0.5);
+        path.noise = 0.002;
+        let echo = path.render(&reference, 1);
+        let mut out = echo.clone();
+        let mut c = candidate(path.delay);
+        run_blocks(&mut c, &mut out, &reference);
+        let start = n - RATE;
+        let erle = erle_db(&echo[start..], &out[start..]);
+        assert!(
+            erle >= 20.0,
+            "after initial silence ERLE {erle:.1} dB did not converge"
+        );
+    }
+
+    #[test]
+    fn a_large_realign_resets_and_reconverges() {
+        let n = RATE * 5;
+        let switch = RATE * 3;
+        let reference = speech_like(n, 7);
+        let (d1, d2) = (9_600usize, 4_800usize);
+        let mut p1 = EchoPath::room(d1, 0.5);
+        p1.noise = 0.002;
+        let mut p2 = EchoPath::room(d2, 0.5);
+        p2.noise = 0.002;
+        let echo1 = p1.render(&reference, 1);
+        let echo2 = p2.render(&reference, 1);
+        let mut mic = echo1.clone();
+        mic[switch..].copy_from_slice(&echo2[switch..]);
+        let mut out = mic.clone();
+        let mut c = candidate(d1);
+        run_blocks(&mut c, &mut out[..switch], &reference[..switch]);
+        c.realign(d2);
+        // The shift exceeds the tap span: filter, hold and floor reset, the
+        // full warm-up re-arms, and history fits the new window.
+        assert!(c.w.iter().all(|&v| v == 0.0), "weights not reset");
+        assert_eq!(c.hold, 0);
+        assert_eq!(c.floor, 0.0);
+        assert_eq!(c.warmup_left, WARMUP_SAMPLES);
+        assert_eq!(c.live_active, 0, "settle count not reset by realign");
+        assert!(!c.detector_armed, "detector not disarmed by realign");
+        assert!(
+            c.hist.len() <= d2 + TAPS + 1,
+            "hist {} exceeds keep {}",
+            c.hist.len(),
+            d2 + TAPS + 1
+        );
+        run_blocks(&mut c, &mut out[switch..], &reference[switch..]);
+        let start = n - RATE;
+        let erle = erle_db(&echo2[start..], &out[start..]);
+        assert!(
+            erle >= 20.0,
+            "after realign ERLE {erle:.1} dB did not reconverge"
+        );
+    }
+
+    #[test]
+    fn non_finite_input_is_sanitized_before_the_filter() {
+        let n = RATE / 2;
+        let mut reference = speech_like(n, 7);
+        let mut mic = speech_like(n, 99);
+        for i in (0..n).step_by(3) {
+            reference[i] = f32::NAN;
+        }
+        for i in (0..n).step_by(5) {
+            mic[i] = f32::INFINITY;
+        }
+        for i in (0..n).step_by(7) {
+            mic[i] = f32::NEG_INFINITY;
+        }
+        let mut out = mic.clone();
+        let mut c = candidate(4_800);
+        run_blocks(&mut c, &mut out, &reference);
+        assert!(
+            out.iter().all(|s| s.is_finite()),
+            "a non-finite sample reached the output"
+        );
+        assert!(
+            c.w.iter().all(|v| v.is_finite()),
+            "a non-finite weight reached the filter"
+        );
+        assert!(c.floor.is_finite(), "the residual floor went non-finite");
+
+        let mut est = DelayEstimator::new(0, RATE / 2);
+        est.push(&reference, &mic);
+        assert!(est.peak().is_finite(), "the estimator peak went non-finite");
+    }
+
+    #[test]
+    fn the_estimator_finds_a_phase_inverted_echo() {
+        let delay = RATE * 120 / 1000;
+        let n = RATE * 3;
+        let reference = speech_like(n, 11);
+        let mut capture = vec![0.0f32; n];
+        for t in delay..n {
+            capture[t] = -0.8 * reference[t - delay];
+        }
+        let mut est = DelayEstimator::new(0, RATE / 2);
+        let got = estimate(&mut est, &reference, &capture)
+            .unwrap_or_else(|| panic!("no delay found (peak {})", est.peak()));
+        assert_eq!(got, delay, "phase-inverted echo locked the wrong lag");
+        assert!(
+            est.peak() > 0.5,
+            "phase-inverted peak {} is not a magnitude near 1",
             est.peak()
         );
     }

@@ -117,9 +117,20 @@ fn default_source() -> Source {
     }
 }
 
-/// Whether a real camera backend was compiled into this binary.
+/// Whether a real camera backend was compiled into this binary. This must
+/// match the cfg attributes on enumerate and real_device exactly — a bare
+/// feature check would claim a backend on a target the gated arms do not
+/// cover (a non-x86_64 Linux build carrying camera-v4l, for instance),
+/// where enumeration is empty and the factory only errors.
 fn real_available() -> bool {
-    cfg!(any(feature = "camera-v4l", feature = "camera-mf"))
+    cfg!(any(
+        all(
+            target_os = "linux",
+            target_arch = "x86_64",
+            feature = "camera-v4l"
+        ),
+        all(target_os = "windows", feature = "camera-mf")
+    ))
 }
 
 /// The factory the supervisor's worker thread calls to open (or reopen) the
@@ -201,15 +212,24 @@ fn real_device(target: Arc<Mutex<DeviceSelection>>) -> OpenDevice {
     use zoom_client_media::camera_mf::MfCamera;
     Box::new(move || {
         let sel = target.lock().map(|t| t.clone()).unwrap_or_default();
-        let opened = match sel.id() {
-            Some(id) => MfCamera::open_selected(id, WIDTH, HEIGHT),
-            None => MfCamera::first(WIDTH, HEIGHT),
-        };
-        match opened {
-            Ok(c) => Ok(Box::new(c) as Box<dyn Capture>),
-            Err(e) => match sel.id().is_some().then(|| MfCamera::first(WIDTH, HEIGHT)) {
-                Some(Ok(c)) => Ok(Box::new(c) as Box<dyn Capture>),
-                _ => Err(format!("media foundation camera: {e}")),
+        match sel.id() {
+            Some(id) => match MfCamera::open_selected(id, WIDTH, HEIGHT) {
+                Ok(c) => Ok(Box::new(c) as Box<dyn Capture>),
+                Err(e) => {
+                    tracing::warn!(
+                        device = %id,
+                        error = %e,
+                        "the selected camera failed to open; falling back to the first device"
+                    );
+                    match MfCamera::first(WIDTH, HEIGHT) {
+                        Ok(c) => Ok(Box::new(c) as Box<dyn Capture>),
+                        Err(_) => Err(format!("media foundation camera: {e}")),
+                    }
+                }
+            },
+            None => match MfCamera::first(WIDTH, HEIGHT) {
+                Ok(c) => Ok(Box::new(c) as Box<dyn Capture>),
+                Err(e) => Err(format!("media foundation camera: {e}")),
             },
         }
     })
@@ -297,13 +317,25 @@ impl Camera {
         match source {
             Source::None => None,
             Source::Real => {
-                let target = Arc::new(Mutex::new(sel.clone()));
-                Some(Self::build(
-                    real_device(Arc::clone(&target)),
-                    Params::default(),
-                    enabled,
-                    Some(target),
-                ))
+                if real_available() {
+                    let target = Arc::new(Mutex::new(sel.clone()));
+                    Some(Self::build(
+                        real_device(Arc::clone(&target)),
+                        Params::default(),
+                        enabled,
+                        Some(target),
+                    ))
+                } else {
+                    // No backend compiled for this target: build the camera
+                    // with no pick target, so switch reports false instead
+                    // of pretending a retarget landed on the stub factory
+                    // that only errors.
+                    Some(Self::with_factory(
+                        real_device(Arc::new(Mutex::new(sel.clone()))),
+                        Params::default(),
+                        enabled,
+                    ))
+                }
             }
             other => Some(Self::with_factory(
                 open_device(other),
@@ -478,6 +510,29 @@ mod tests {
         assert_eq!(source_of(Some("nonsense")), default_source());
         assert_eq!(source_of(Some("")), default_source());
         assert_eq!(source_of(None), default_source());
+    }
+
+    #[test]
+    fn a_real_source_is_switchable_exactly_when_a_backend_is_compiled() {
+        // switch returning true promises a retarget the next open will
+        // honour. On a build with no backend for this target the factory is
+        // a stub that only errors, so the promise must not be made.
+        use zoom_client_media::device_select::DeviceId;
+        if let Some(mut cam) = Camera::start_selected(Source::Real, true, &DeviceSelection::Default)
+        {
+            let sel = DeviceSelection::Specific(DeviceId::new("cam-x"));
+            assert_eq!(
+                cam.switch(&sel),
+                real_available(),
+                "switchability must match the compiled backend"
+            );
+            let _ = cam.shutdown(SHUTDOWN_BOUND);
+        } else {
+            assert!(
+                !real_available(),
+                "start_selected(Real) returned None although a backend is compiled"
+            );
+        }
     }
 
     #[test]

@@ -155,8 +155,18 @@ pub fn open_selected(
                 Ok(camera) => Ok(Box::new(camera) as Box<dyn Capture>),
                 // PipeWire claimed a camera and would not open it: fall through
                 // to V4L2 rather than fail, the same recovery the desktop applies
-                // to a specific pick that has gone away.
-                Err(_) => v4l2_open(sel, width, height),
+                // to a specific pick that has gone away. When the fallback also
+                // fails, both messages are reported instead of discarding the
+                // PipeWire one.
+                Err(pw) => match v4l2_open(sel, width, height) {
+                    Ok(camera) => {
+                        tracing::debug!(
+                            "camera_backend: PipeWire open failed ({pw}); V4L2 fallback succeeded"
+                        );
+                        Ok(camera)
+                    }
+                    Err(v4l) => Err(combine_open_errors(&pw, &v4l)),
+                },
             }
         }
         // Unreachable without the feature, but `BackendChoice` must still be
@@ -168,6 +178,12 @@ pub fn open_selected(
             Err("no Linux camera backend is available (no PipeWire, no /dev/video*)".into())
         }
     }
+}
+
+/// The combined sentence when both backends refuse an open: neither
+/// backend's reason is discarded.
+fn combine_open_errors(pipewire: &str, v4l2: &str) -> String {
+    format!("pipewire: {pipewire}; v4l2: {v4l2}")
 }
 
 /// Open a V4L2 camera for `sel`, mirroring the desktop's Linux `real_device`: a
@@ -230,6 +246,12 @@ mod tests {
             v4l2_nodes: 0,
         };
         assert_eq!(choose_backend(av), BackendChoice::Unavailable);
+    }
+
+    #[test]
+    fn a_combined_open_error_keeps_both_messages() {
+        let msg = combine_open_errors("no daemon", "device busy");
+        assert_eq!(msg, "pipewire: no daemon; v4l2: device busy");
     }
 
     /// The three names a log line or a banner depends on.

@@ -60,17 +60,24 @@ fn is_virtual(name: &str) -> bool {
         .any(|known| token.eq_ignore_ascii_case(known))
 }
 
-/// Whether the name contains `.monitor` anywhere, case-insensitively. A
-/// PulseAudio/PipeWire monitor source is a card's own playback looped back into
-/// a capture stream, so it is never a microphone whatever else its name says.
-fn is_monitor(name: &str) -> bool {
-    const NEEDLE: &[u8] = b".monitor";
-    name.as_bytes().windows(NEEDLE.len()).any(|window| {
+/// Whether `name` contains `needle` (already lowercase) anywhere,
+/// case-insensitively, over an ASCII byte window -- no allocation.
+fn contains_ascii_ci(name: &str, needle: &[u8]) -> bool {
+    name.as_bytes().windows(needle.len()).any(|window| {
         window
             .iter()
-            .zip(NEEDLE)
+            .zip(needle)
             .all(|(a, b)| a.to_ascii_lowercase() == *b)
     })
+}
+
+/// Whether the name is a monitor source, case-insensitively: either the
+/// `.monitor` suffix form or the human label form ("Monitor of Built-in
+/// Audio", as PulseAudio/PipeWire present it). A monitor source is a card's
+/// own playback looped back into a capture stream, so it is never a
+/// microphone whatever else its name says. Inputs only: see name_is_usable.
+fn is_monitor(name: &str) -> bool {
+    contains_ascii_ci(name, b".monitor") || contains_ascii_ci(name, b"monitor of ")
 }
 
 /// Whether one name — a label or an id — passes the rules for the given
@@ -79,13 +86,26 @@ fn name_is_usable(name: &str, input: bool) -> bool {
     if is_virtual(name) {
         return false;
     }
-    if !input {
-        return true;
-    }
-    // The input-only exclusions: S/PDIF and surround outputs are real devices,
-    // but they are playback-only and wrong as a mic, and a monitor is a loopback
-    // of our own speaker.
     let token = plugin_token(name);
+    if !input {
+        // dsnoop is ALSA's capture-sharing plugin; it is never a playback
+        // device, so as an output it can only be a mislabelled capture row.
+        return !token.eq_ignore_ascii_case("dsnoop");
+    }
+    // Playback-only plugin tokens offered as microphones: dmix is the
+    // userspace mixing output plugin, and front/rear/center_lfe/side are
+    // output channel configurations, not capture devices. Exact token
+    // match (the part before the first colon or dot), case-insensitive.
+    const INPUT_ONLY_TOKENS: [&str; 5] = ["dmix", "front", "rear", "center_lfe", "side"];
+    if INPUT_ONLY_TOKENS
+        .iter()
+        .any(|known| token.eq_ignore_ascii_case(known))
+    {
+        return false;
+    }
+    // The remaining input-only exclusions: S/PDIF and surround outputs are
+    // real devices, but they are playback-only and wrong as a mic, and a
+    // monitor is a loopback of our own speaker.
     if token
         .get(..8)
         .is_some_and(|head| head.eq_ignore_ascii_case("surround"))
@@ -195,16 +215,72 @@ mod tests {
     }
 
     #[test]
+    fn input_rejects_playback_only_plugin_tokens() {
+        for token in ["dmix", "front", "rear", "center_lfe", "side"] {
+            assert!(
+                !is_usable_input("card-1", token),
+                "bare {token} kept as a mic"
+            );
+            let named = format!("{token}:CARD=x");
+            assert!(!is_usable_input("card-1", &named), "{named} kept as a mic");
+            assert!(
+                !is_usable_input(&named, "Built-in Mic"),
+                "{named} id kept as a mic"
+            );
+        }
+        assert!(!is_usable_input("card-1", "DMIX:CARD=x"));
+        assert!(!is_usable_input("card-1", "Front:CARD=x"));
+    }
+
+    #[test]
+    fn dsnoop_is_a_capture_plugin_rejected_only_as_an_output() {
+        assert!(is_usable_input("dsnoop:CARD=Generic,DEV=0", "dsnoop"));
+        assert!(!is_usable_output("card-1", "dsnoop"));
+        assert!(!is_usable_output(
+            "dsnoop:CARD=Generic,DEV=0",
+            "Built-in Audio"
+        ));
+        assert!(!is_usable_output("card-1", "DSNOOP:CARD=x"));
+        // The playback-only input tokens remain valid outputs.
+        for name in ["front:CARD=x", "dmix:CARD=x"] {
+            assert!(
+                is_usable_output("card-1", name),
+                "{name} dropped as a speaker"
+            );
+        }
+    }
+
+    #[test]
+    fn input_rejects_monitor_of_labels() {
+        assert!(!is_usable_input(
+            "hw:CARD=Generic,DEV=0",
+            "Monitor of Built-in Audio Analog Stereo"
+        ));
+        assert!(!is_usable_input(
+            "Monitor of Built-in Audio Analog Stereo",
+            "Built-in Mic"
+        ));
+        assert!(!is_usable_input(
+            "hw:CARD=X",
+            "PipeWire monitor of Built-in Audio"
+        ));
+        // Inputs only, as with .monitor: the same words label nothing on
+        // the playback side.
+        assert!(is_usable_output(
+            "hw:CARD=X",
+            "Monitor of Built-in Audio Analog Stereo"
+        ));
+    }
+
+    #[test]
     fn input_keeps_real_devices_and_generic_endpoints() {
         for (id, label) in [
             ("default", "default"),
             ("pipewire", "pipewire"),
             ("pulse", "pulse"),
             ("hw:CARD=Generic,DEV=0", "Built-in Audio Analog Stereo"),
-            ("front:CARD=Generic", "Front output"),
             ("sysdefault:CARD=Generic", "sysdefault"),
             ("plughw:CARD=USB,DEV=0", "USB Audio"),
-            ("dmix:CARD=Generic,DEV=0", "dmix"),
             ("dsnoop:CARD=Generic,DEV=0", "dsnoop"),
             ("CARD=Generic", "Generic"),
             ("alsa_input.usb-046d_0825-00.analog-mono", "USB Mic"),

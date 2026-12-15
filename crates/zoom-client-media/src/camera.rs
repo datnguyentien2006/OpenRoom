@@ -30,9 +30,13 @@ pub fn planar_yuv420_to_i420(src: &[u8], width: u32, height: u32, stride: u32) -
     let (cw, ch) = (w / 2, h / 2);
     let stride = (stride.max(width)) as usize;
     let cstride = stride / 2;
-    let y_len = stride * h;
-    let c_len = cstride * ch;
-    if src.len() < y_len + 2 * c_len {
+    // Checked plane sizes: a hostile geometry from a bogus device mode must
+    // yield None, never wrap into a short length check and then index out
+    // of bounds.
+    let y_len = stride.checked_mul(h)?;
+    let c_len = cstride.checked_mul(ch)?;
+    let total = y_len.checked_add(c_len.checked_mul(2)?)?;
+    if src.len() < total {
         return None;
     }
     // The planes come from the recycle pool and are filled in place, so a
@@ -40,12 +44,13 @@ pub fn planar_yuv420_to_i420(src: &[u8], width: u32, height: u32, stride: u32) -
     // `Vec`s every frame.
     let mut frame = YuvFrame::pooled(width, height);
     for row in 0..h {
-        frame.y[row * w..(row + 1) * w].copy_from_slice(&src[row * stride..row * stride + w]);
+        let off = row.checked_mul(stride)?;
+        frame.y[row * w..(row + 1) * w].copy_from_slice(&src[off..off + w]);
     }
     for row in 0..ch {
-        let off = y_len + row * cstride;
+        let off = y_len.checked_add(row.checked_mul(cstride)?)?;
         frame.u[row * cw..(row + 1) * cw].copy_from_slice(&src[off..off + cw]);
-        let voff = y_len + c_len + row * cstride;
+        let voff = y_len.checked_add(c_len.checked_add(row.checked_mul(cstride)?)?)?;
         frame.v[row * cw..(row + 1) * cw].copy_from_slice(&src[voff..voff + cw]);
     }
     Some(frame)
@@ -59,21 +64,32 @@ pub fn planar_yuv420_to_i420(src: &[u8], width: u32, height: u32, stride: u32) -
 /// the block's (a later write wins), which is the usual cheap conversion and
 /// loses nothing a viewer notices. Both backends ask for this format because it
 /// is what many UVC webcams produce natively. Returns `None` if `src` is short
-/// or the size is odd.
-pub fn packed_yuyv_to_i420(src: &[u8], width: u32, height: u32) -> Option<YuvFrame> {
+/// or the size is odd. Rows are read at the caller-supplied byte stride:
+/// a driver may pad each row past the packed width, and a stride below the
+/// packed row width is refused. Pass the packed row width (width * 2) for
+/// a tightly packed buffer.
+pub fn packed_yuyv_to_i420(src: &[u8], width: u32, height: u32, stride: u32) -> Option<YuvFrame> {
     let (w, h) = (width as usize, height as usize);
     if w % 2 != 0 || h % 2 != 0 || w == 0 || h == 0 {
         return None;
     }
     let cw = w / 2;
-    let row_len = w * 2;
-    if src.len() < row_len * h {
+    // The packed row is width * 2 bytes; the supplied stride must cover it
+    // (checked, so a near-u32::MAX width is refused rather than wrapping).
+    let packed_row = width.checked_mul(2)?;
+    if stride < packed_row {
+        return None;
+    }
+    let row_len = stride as usize;
+    let total = row_len.checked_mul(h)?;
+    if src.len() < total {
         return None;
     }
     // Pooled planes, written in place: see `planar_yuv420_to_i420`.
     let mut frame = YuvFrame::pooled(width, height);
     for row in 0..h {
-        let srow = &src[row * row_len..row * row_len + row_len];
+        let off = row.checked_mul(row_len)?;
+        let srow = &src[off..off + row_len];
         let yrow = row * w;
         for pair in 0..cw {
             let s = pair * 4;
@@ -97,18 +113,22 @@ pub fn nv12_to_i420(src: &[u8], width: u32, height: u32, stride: u32) -> Option<
     }
     let (cw, ch) = (w / 2, h / 2);
     let stride = (stride.max(width)) as usize;
-    let y_len = stride * h;
+    // Checked plane sizes, as in planar_yuv420_to_i420: overflow is None.
+    let y_len = stride.checked_mul(h)?;
     // The UV plane is interleaved and shares the luma stride.
-    if src.len() < y_len + stride * ch {
+    let uv_len = stride.checked_mul(ch)?;
+    let total = y_len.checked_add(uv_len)?;
+    if src.len() < total {
         return None;
     }
     // Pooled planes, written in place: see `planar_yuv420_to_i420`.
     let mut frame = YuvFrame::pooled(width, height);
     for row in 0..h {
-        frame.y[row * w..(row + 1) * w].copy_from_slice(&src[row * stride..row * stride + w]);
+        let off = row.checked_mul(stride)?;
+        frame.y[row * w..(row + 1) * w].copy_from_slice(&src[off..off + w]);
     }
     for row in 0..ch {
-        let off = y_len + row * stride;
+        let off = y_len.checked_add(row.checked_mul(stride)?)?;
         for pair in 0..cw {
             frame.u[row * cw + pair] = src[off + pair * 2];
             frame.v[row * cw + pair] = src[off + pair * 2 + 1];
@@ -149,7 +169,7 @@ mod tests {
     fn a_yuyv_pair_becomes_two_luma_and_one_chroma() {
         // One 2x2 block: two YUYV pairs. Row 1's chroma is taken as the block's.
         let src = [10u8, 20, 30, 40, 50, 60, 70, 80];
-        let f = packed_yuyv_to_i420(&src, 2, 2).expect("yuyv frame");
+        let f = packed_yuyv_to_i420(&src, 2, 2, 4).expect("yuyv frame");
         assert_eq!(f.y, vec![10, 30, 50, 70]);
         assert_eq!(f.u, vec![60]);
         assert_eq!(f.v, vec![80]);
@@ -157,7 +177,7 @@ mod tests {
 
     #[test]
     fn an_odd_yuyv_size_is_refused() {
-        assert!(packed_yuyv_to_i420(&[0u8; 8], 3, 2).is_none());
+        assert!(packed_yuyv_to_i420(&[0u8; 8], 3, 2, 6).is_none());
     }
 
     #[test]
@@ -172,5 +192,29 @@ mod tests {
         // UV plane bytes 8..12 → U = 8,10 ; V = 9,11
         assert_eq!(f.u, vec![8, 10]);
         assert_eq!(f.v, vec![9, 11]);
+    }
+
+    #[test]
+    fn a_padded_yuyv_stride_is_honoured() {
+        // 2x2 packed rows are 4 bytes; stride 6 pads each row with 2 bytes.
+        let src = [10u8, 20, 30, 40, 99, 99, 50, 60, 70, 80, 99, 99];
+        let f = packed_yuyv_to_i420(&src, 2, 2, 6).expect("padded yuyv frame");
+        assert_eq!(f.y, vec![10, 30, 50, 70]);
+        assert_eq!(f.u, vec![60]);
+        assert_eq!(f.v, vec![80]);
+    }
+
+    #[test]
+    fn a_yuyv_stride_below_the_packed_row_is_refused() {
+        assert!(packed_yuyv_to_i420(&[0u8; 8], 2, 2, 3).is_none());
+        assert!(packed_yuyv_to_i420(&[0u8; 8], 2, 2, 0).is_none());
+    }
+
+    #[test]
+    fn overflowing_geometry_is_none_not_a_panic() {
+        const HUGE: u32 = u32::MAX - 1;
+        assert!(planar_yuv420_to_i420(&[], HUGE, HUGE, HUGE).is_none());
+        assert!(nv12_to_i420(&[], HUGE, HUGE, HUGE).is_none());
+        assert!(packed_yuyv_to_i420(&[], HUGE, HUGE, u32::MAX).is_none());
     }
 }

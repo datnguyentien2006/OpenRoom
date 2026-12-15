@@ -49,6 +49,12 @@ struct Server {
     child: Child,
     base: String,
     dir: PathBuf,
+    stderr: Arc<Mutex<String>>,
+    /// Handle to the stderr drain thread. Stored (not detached) so the
+    /// early-exit and teardown paths can join it after the child is gone
+    /// and read the complete captured stderr; never joined while the
+    /// child is still running, when the drain is blocked on the open pipe.
+    stderr_thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Server {
@@ -75,11 +81,11 @@ impl Server {
         std::fs::write(&cfg_path, config).expect("write the e2e config");
 
         let binary = zoomd_binary();
-        let child = Process::new(&binary)
+        let mut child = Process::new(&binary)
             .arg(&cfg_path)
             .current_dir(&dir)
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
             .unwrap_or_else(|e| {
                 panic!(
@@ -88,21 +94,98 @@ impl Server {
                 )
             });
 
+        // Drain stderr on its own thread into a bounded buffer: piped but
+        // unread, a chatty zoomd would block on a full pipe and never
+        // listen, and discarded (Stdio::null) its early-exit reason would
+        // be lost. The drain keeps reading past the cap and discards, so
+        // the pipe never backs up either. The handle is kept in the Server
+        // and joined once the child has exited (see join_stderr_drain), so
+        // an early-exit panic carries the final pipe bytes instead of
+        // racing the drain thread.
+        let captured = Arc::new(Mutex::new(String::new()));
+        let mut stderr_thread = None;
+        if let Some(mut pipe) = child.stderr.take() {
+            let sink = Arc::clone(&captured);
+            stderr_thread = Some(std::thread::spawn(move || {
+                use std::io::Read as _;
+                let mut buf = [0u8; 4096];
+                loop {
+                    match pipe.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if let Ok(mut text) = sink.lock()
+                                && text.len() < 64 * 1024
+                            {
+                                let take = n.min(64 * 1024 - text.len());
+                                text.push_str(&String::from_utf8_lossy(&buf[..take]));
+                            }
+                        }
+                    }
+                }
+            }));
+        }
+
         let base = format!("http://127.0.0.1:{http}");
-        let server = Self { child, base, dir };
+        let mut server = Self {
+            child,
+            base,
+            dir,
+            stderr: captured,
+            stderr_thread,
+        };
         server.wait_until_listening(http);
         server
     }
 
-    fn wait_until_listening(&self, port: u16) {
+    fn captured_stderr(&self) -> String {
+        self.stderr
+            .lock()
+            .map(|text| text.clone())
+            .unwrap_or_default()
+    }
+
+    /// Join the stderr drain thread, if it is still held. Callers invoke
+    /// this only once the child has exited (try_wait reported a status,
+    /// or Drop killed and waited it): with the child's stderr fd closed
+    /// the pipe is at EOF and the drain finishes, so the join cannot
+    /// hang. It must never be called while the child is running — the
+    /// success path of wait_until_listening returns with the pipe open
+    /// and the handle stays in the Server until Drop. A drain thread
+    /// that panicked joins as Err and is ignored.
+    fn join_stderr_drain(&mut self) {
+        if let Some(handle) = self.stderr_thread.take() {
+            let _ = handle.join();
+        }
+    }
+
+    fn wait_until_listening(&mut self, port: u16) {
         let deadline = Instant::now() + Duration::from_secs(20);
         while Instant::now() < deadline {
             if TcpStream::connect(("127.0.0.1", port)).is_ok() {
                 return;
             }
+            // Fail fast on an early exit, with the child's own stderr,
+            // instead of sleeping out the deadline: a bind failure (the
+            // residual free-port race below) or a bad config is visible
+            // in the first poll tick that follows the exit.
+            if let Some(status) = self.child.try_wait().expect("polling the zoomd child") {
+                // The child has exited, so joining the drain cannot hang
+                // (pipe at EOF) and guarantees the panic below carries the
+                // final stderr bytes, not whatever the drain had read by
+                // the last poll. Joining first also avoids lock contention
+                // with captured_stderr's mutex.
+                self.join_stderr_drain();
+                panic!(
+                    "zoomd exited early with {status} before listening on 127.0.0.1:{port}\nstderr:\n{}",
+                    self.captured_stderr()
+                );
+            }
             std::thread::sleep(Duration::from_millis(50));
         }
-        panic!("zoomd did not listen on 127.0.0.1:{port} within 20 s");
+        panic!(
+            "zoomd did not listen on 127.0.0.1:{port} within 20 s\nstderr:\n{}",
+            self.captured_stderr()
+        );
     }
 }
 
@@ -110,6 +193,12 @@ impl Drop for Server {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+        // The child is dead and reaped, so its end of the stderr pipe is
+        // closed and joining the drain thread terminates at EOF instead
+        // of hanging. (On the early-exit panic path the handle was
+        // already taken and joined in wait_until_listening, making this
+        // a no-op.)
+        self.join_stderr_drain();
         let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
@@ -168,6 +257,13 @@ fn zoomd_binary() -> PathBuf {
     );
 }
 
+/// A port the OS just had free. Residual race, accepted: the listener is
+/// dropped before zoomd binds, so another process could claim the port in
+/// between and zoomd would fail to listen. Retrying the whole launch on a
+/// bind failure would complicate Server::start for a window of
+/// milliseconds on a loopback test host; instead the failure is fast and
+/// legible — wait_until_listening polls try_wait and reports zoomd's
+/// stderr — rather than a 20 s hang.
 fn free_tcp_port() -> u16 {
     TcpListener::bind("127.0.0.1:0")
         .expect("a free TCP port")
@@ -176,6 +272,8 @@ fn free_tcp_port() -> u16 {
         .port()
 }
 
+/// The UDP twin of free_tcp_port, with the same residual race and the
+/// same fail-fast reporting.
 fn free_udp_port() -> u16 {
     UdpSocket::bind("127.0.0.1:0")
         .expect("a free UDP port")
@@ -221,15 +319,18 @@ fn a_host_creates_a_room_and_a_guest_joins_it() {
     assert!(mode.room_id.min_len >= 4, "the room rules did not arrive");
 
     // 2. The host creates the room the welcome form collected.
-    host.send(Command::Create(CreateRoom {
-        room_id: ROOM.to_string(),
-        display_name: "Host".to_string(),
-        passcode: String::new(),
-        mute_mode: None,
-    }));
+    host.send(Command::Create(
+        1,
+        CreateRoom {
+            room_id: ROOM.to_string(),
+            display_name: "Host".to_string(),
+            passcode: String::new(),
+            mute_mode: None,
+        },
+    ));
     let issued = match answer(&mut host_events, "the created room") {
-        Event::Created(Ok(issued)) => issued,
-        Event::Created(Err(error)) => panic!("POST /api/rooms failed: {error}"),
+        Event::Created(_, Ok(issued)) => issued,
+        Event::Created(_, Err(error)) => panic!("POST /api/rooms failed: {error}"),
         other => panic!("the worker answered the wrong call: {other:?}"),
     };
     assert_eq!(issued.room_id, ROOM);
@@ -241,6 +342,7 @@ fn a_host_creates_a_room_and_a_guest_joins_it() {
     let guest = Handle::spawn(&server.base).expect("the guest's worker starts");
     let mut guest_events = guest.take_events().expect("the guest owns its stream");
     guest.send(Command::Join {
+        seq: 1,
         room_id: ROOM.to_string(),
         body: JoinRoom {
             display_name: "Guest".to_string(),
@@ -249,8 +351,8 @@ fn a_host_creates_a_room_and_a_guest_joins_it() {
         },
     });
     let joined = match answer(&mut guest_events, "the joined room") {
-        Event::Joined(Ok(issued)) => issued,
-        Event::Joined(Err(error)) => panic!("POST /api/rooms/{ROOM}/join failed: {error}"),
+        Event::Joined(_, Ok(issued)) => issued,
+        Event::Joined(_, Err(error)) => panic!("POST /api/rooms/{ROOM}/join failed: {error}"),
         other => panic!("the worker answered the wrong call: {other:?}"),
     };
     assert_eq!(joined.room_id, ROOM);
@@ -267,7 +369,11 @@ fn a_host_creates_a_room_and_a_guest_joins_it() {
     //    with the real room code and an invitation link carrying it.
     let mut model = app::test_model(Screen::Welcome);
     model.form.name = "Host".to_string();
-    let _ = app::update(&mut model, Message::Net(Event::Created(Ok(issued.clone()))));
+    let seq = model.join_seq;
+    let _ = app::update(
+        &mut model,
+        Message::Net(Event::Created(seq, Ok(issued.clone()))),
+    );
     assert_eq!(
         model.screen,
         Screen::Share,
@@ -284,14 +390,18 @@ fn a_host_creates_a_room_and_a_guest_joins_it() {
     // A refused join stays a refusal with the server's own sentence, which is
     // what the pre-join form shows. The wrong passcode is the cheapest way to
     // ask the server to say no.
-    host.send(Command::Create(CreateRoom {
-        room_id: "M1-E2E-locked".to_string(),
-        display_name: "Host".to_string(),
-        passcode: "s3cret".to_string(),
-        mute_mode: None,
-    }));
+    host.send(Command::Create(
+        1,
+        CreateRoom {
+            room_id: "M1-E2E-locked".to_string(),
+            display_name: "Host".to_string(),
+            passcode: "s3cret".to_string(),
+            mute_mode: None,
+        },
+    ));
     let _ = answer(&mut host_events, "the locked room");
     guest.send(Command::Join {
+        seq: 1,
         room_id: "M1-E2E-locked".to_string(),
         body: JoinRoom {
             display_name: "Guest".to_string(),
@@ -300,7 +410,7 @@ fn a_host_creates_a_room_and_a_guest_joins_it() {
         },
     });
     match answer(&mut guest_events, "the refused join") {
-        Event::Joined(Err(_)) => {}
+        Event::Joined(_, Err(_)) => {}
         other => panic!("a wrong passcode was answered with {other:?}"),
     }
 }
@@ -316,15 +426,18 @@ fn a_host_alone_in_its_own_room_enters_without_a_failure() {
 
     let host = Handle::spawn(&server.base).expect("the host's worker starts");
     let mut host_net = host.take_events().expect("the host owns its stream");
-    host.send(Command::Create(CreateRoom {
-        room_id: "M1-E2E-solo".to_string(),
-        display_name: "Host".to_string(),
-        passcode: String::new(),
-        mute_mode: None,
-    }));
+    host.send(Command::Create(
+        1,
+        CreateRoom {
+            room_id: "M1-E2E-solo".to_string(),
+            display_name: "Host".to_string(),
+            passcode: String::new(),
+            mute_mode: None,
+        },
+    ));
     let issued = match answer(&mut host_net, "the created room") {
-        Event::Created(Ok(issued)) => issued,
-        Event::Created(Err(error)) => panic!("POST /api/rooms failed: {error}"),
+        Event::Created(_, Ok(issued)) => issued,
+        Event::Created(_, Err(error)) => panic!("POST /api/rooms failed: {error}"),
         other => panic!("the worker answered the wrong call: {other:?}"),
     };
 
@@ -386,6 +499,7 @@ fn a_host_alone_in_its_own_room_enters_without_a_failure() {
     let guest = Handle::spawn(&server.base).expect("the guest's worker starts");
     let mut guest_events = guest.take_events().expect("the guest owns its stream");
     guest.send(Command::Join {
+        seq: 1,
         room_id: issued.room_id.clone(),
         body: JoinRoom {
             display_name: "Guest".to_string(),
@@ -394,8 +508,8 @@ fn a_host_alone_in_its_own_room_enters_without_a_failure() {
         },
     });
     let joined = match answer(&mut guest_events, "the guest's join") {
-        Event::Joined(Ok(joined)) => joined,
-        Event::Joined(Err(error)) => panic!("the guest could not join the host's room: {error}"),
+        Event::Joined(_, Ok(joined)) => joined,
+        Event::Joined(_, Err(error)) => panic!("the guest could not join the host's room: {error}"),
         other => panic!("the guest's worker answered the wrong call: {other:?}"),
     };
     // `POST /join` mints the ticket; the seat is the socket that puts the guest in
@@ -452,15 +566,18 @@ fn a_camera_less_host_reports_its_camera_off_to_the_room() {
 
     let host = Handle::spawn(&server.base).expect("the host's worker starts");
     let mut host_net = host.take_events().expect("the host owns its stream");
-    host.send(Command::Create(CreateRoom {
-        room_id: "M1-E2E-camoff".to_string(),
-        display_name: "Host".to_string(),
-        passcode: String::new(),
-        mute_mode: None,
-    }));
+    host.send(Command::Create(
+        1,
+        CreateRoom {
+            room_id: "M1-E2E-camoff".to_string(),
+            display_name: "Host".to_string(),
+            passcode: String::new(),
+            mute_mode: None,
+        },
+    ));
     let issued = match answer(&mut host_net, "the created room") {
-        Event::Created(Ok(issued)) => issued,
-        Event::Created(Err(error)) => panic!("POST /api/rooms failed: {error}"),
+        Event::Created(_, Ok(issued)) => issued,
+        Event::Created(_, Err(error)) => panic!("POST /api/rooms failed: {error}"),
         other => panic!("the worker answered the wrong call: {other:?}"),
     };
 

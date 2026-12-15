@@ -175,6 +175,11 @@ pub struct OpusPure {
     inner: Pure,
     sample_rate: u32,
     channels: u16,
+    /// Frames per channel of the last successful non-empty packet, so PLC
+    /// (an empty packet) asks for exactly one packet of this stream's own
+    /// size (a 10 ms stream conceals 480, a 20 ms stream 960) instead of
+    /// always the 20 ms default. Starts, and resets, at CONCEAL_FRAMES.
+    last_frame_size: usize,
 }
 
 impl OpusPure {
@@ -185,6 +190,7 @@ impl OpusPure {
             inner,
             sample_rate,
             channels,
+            last_frame_size: CONCEAL_FRAMES,
         })
     }
 }
@@ -218,20 +224,31 @@ impl AudioDecoder for OpusPure {
         // asking for the ceiling would synthesise 120 ms for a 20 ms hole.
         let want = MAX_FRAME_SAMPLES * self.channels as usize;
         let frame_size = if packet.is_empty() {
-            CONCEAL_FRAMES
+            self.last_frame_size
         } else {
             MAX_FRAME_SAMPLES
         };
         out.samples.resize(want, 0.0);
-        let frames = self
-            .inner
-            .decode(packet, frame_size, &mut out.samples)
-            .map_err(|e| match e {
-                // A channel or rate mismatch is a construction fault on our
-                // side, not a bad packet; everything else is the wire.
-                PureError::InvalidArgument(m) => AudioError::Shape(m.to_string()),
-                other => AudioError::Packet(other.to_string()),
-            })?;
+        let frames = match self.inner.decode(packet, frame_size, &mut out.samples) {
+            Ok(frames) => frames,
+            Err(e) => {
+                // A rejected packet leaves no samples behind: a caller
+                // reusing this buffer must never read the resized garbage
+                // as audio.
+                out.samples.clear();
+                return Err(match e {
+                    // A channel or rate mismatch is a construction fault on
+                    // our side, not a bad packet; everything else is the wire.
+                    PureError::InvalidArgument(m) => AudioError::Shape(m.to_string()),
+                    other => AudioError::Packet(other.to_string()),
+                });
+            }
+        };
+        // The codec returns frames per channel (see the truncate below), so
+        // a successful real packet sizes the next concealment.
+        if !packet.is_empty() && frames > 0 {
+            self.last_frame_size = frames;
+        }
         out.samples.truncate(frames * self.channels as usize);
         Ok(frames)
     }
@@ -239,6 +256,7 @@ impl AudioDecoder for OpusPure {
     fn reset(&mut self) -> Result<(), AudioError> {
         self.inner = Pure::new(self.sample_rate as i32, self.channels as usize)
             .map_err(|e| AudioError::Unavailable(e.to_string()))?;
+        self.last_frame_size = CONCEAL_FRAMES;
         Ok(())
     }
 }
@@ -335,7 +353,16 @@ impl OpusPureEncoder {
     /// type and are re-read every packet, so they can be changed later by
     /// rebuilding — there is nothing to flush.
     pub fn new(sample_rate: u32, channels: u16, config: EncodeConfig) -> Result<Self, AudioError> {
-        let mut inner = PureEncoder::new(sample_rate as i32, channels as usize, Application::Audio)
+        // The legal Opus frame sizes at 48 kHz (2.5 ms to 60 ms). Anything
+        // else would only fail later, per packet in encode, after the send
+        // path had already framed to it; refuse it at construction.
+        if !matches!(config.frame_samples, 120 | 240 | 480 | 960 | 1920 | 2880) {
+            return Err(AudioError::Unavailable(format!(
+                "invalid frame_samples {}: a 48 kHz Opus frame is 120, 240, 480, 960, 1920 or 2880 samples",
+                config.frame_samples
+            )));
+        }
+        let mut inner = PureEncoder::new(sample_rate as i32, channels as usize, Application::Voip)
             .map_err(|e| AudioError::Unavailable(e.to_string()))?;
         apply(&mut inner, config);
         Ok(Self {
@@ -352,6 +379,22 @@ fn apply(enc: &mut PureEncoder, config: EncodeConfig) {
     enc.bitrate_bps = config.bitrate_bps;
     enc.use_dtx = config.dtx;
     enc.use_inband_fec = config.fec;
+    // In-band FEC in opus-pure 0.2.3 (inspected in the cargo-registry source:
+    // encoder.rs decide_fec, config.rs Application): decide_fec returns
+    // false when packet_loss_perc == 0, regardless of use_inband_fec or
+    // Application, and FEC only exists in SILK/hybrid packets, never
+    // CeltOnly. The encoder also defaults packet_loss_perc to 0, so
+    // use_inband_fec alone previously coded no redundant copy at all.
+    // Pairing the flag with a nonzero expected-loss estimate (10 percent,
+    // the value opus-pure's own multistream example uses) lets decide_fec
+    // spend bits on LBRR when the rate affords it. The Voip application in
+    // new()/reset() completes this: its mode threshold is 8000 bit/s higher
+    // and its default voice estimate is 115 against Audio's 48
+    // (compute_mode_threshold / compute_voice_est), so at voice bitrates
+    // speech stays SILK/hybrid -- where FEC exists -- instead of crossing
+    // into CeltOnly. Audio does not gate decide_fec directly; the
+    // packet-loss gate above was the unconditional suppressor.
+    enc.packet_loss_perc = if config.fec { 10 } else { 0 };
 }
 
 impl AudioEncoder for OpusPureEncoder {
@@ -392,6 +435,18 @@ impl AudioEncoder for OpusPureEncoder {
 
     fn config(&self) -> EncodeConfig {
         self.config
+    }
+
+    fn reset(&mut self) -> Result<(), AudioError> {
+        let mut inner = PureEncoder::new(
+            self.sample_rate as i32,
+            self.channels as usize,
+            Application::Voip,
+        )
+        .map_err(|e| AudioError::Unavailable(e.to_string()))?;
+        apply(&mut inner, self.config);
+        self.inner = inner;
+        Ok(())
     }
 }
 
@@ -634,6 +689,99 @@ mod tests {
         match encoder.encode(&frame, &mut small) {
             Err(AudioError::Shape(_)) => {}
             other => panic!("undersized packet buffer accepted: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn reset_rebuilds_an_encoder_identical_to_a_fresh_one() {
+        let mut encoder =
+            OpusPureEncoder::new(OPUS_RATE, 1, EncodeConfig::default()).expect("encoder");
+        let mut packet = vec![0u8; MAX_PACKET_BYTES];
+        // Pollute the codec state with a different signal over several frames.
+        let junk = tone(880.0, ENCODE_FRAME_SAMPLES * 3);
+        for frame in junk.as_chunks::<ENCODE_FRAME_SAMPLES>().0 {
+            encoder.encode(frame, &mut packet).expect("encode");
+        }
+        encoder.reset().expect("reset");
+
+        let pcm = tone(440.0, ENCODE_FRAME_SAMPLES * 3);
+        let mut after_reset = Vec::new();
+        for frame in pcm.as_chunks::<ENCODE_FRAME_SAMPLES>().0 {
+            let n = encoder.encode(frame, &mut packet).expect("encode");
+            after_reset.push(packet[..n].to_vec());
+        }
+
+        let mut fresh =
+            OpusPureEncoder::new(OPUS_RATE, 1, EncodeConfig::default()).expect("fresh encoder");
+        let mut fresh_packets = Vec::new();
+        for frame in pcm.as_chunks::<ENCODE_FRAME_SAMPLES>().0 {
+            let n = fresh.encode(frame, &mut packet).expect("encode");
+            fresh_packets.push(packet[..n].to_vec());
+        }
+        assert_eq!(after_reset, fresh_packets);
+    }
+
+    #[test]
+    fn concealment_after_a_10ms_packet_conceals_10ms_not_20ms() {
+        let config = EncodeConfig {
+            frame_samples: 480,
+            ..EncodeConfig::default()
+        };
+        let mut encoder = OpusPureEncoder::new(OPUS_RATE, 1, config).expect("encoder");
+        let pcm = tone(440.0, 480);
+        let mut packet = vec![0u8; MAX_PACKET_BYTES];
+        let n = encoder.encode(&pcm, &mut packet).expect("encode");
+
+        let mut decoder = OpusPure::new(OPUS_RATE, 1).expect("decoder");
+        let mut out = Pcm::new(OPUS_RATE, 1);
+        assert_eq!(decoder.decode(&packet[..n], &mut out).expect("decode"), 480);
+        assert_eq!(
+            decoder.decode(&[], &mut out).expect("concealment"),
+            480,
+            "PLC after a 10 ms packet must ask for 10 ms"
+        );
+        assert_eq!(out.frames(), 480);
+    }
+
+    #[test]
+    fn a_corrupt_packet_leaves_the_output_buffer_empty() {
+        let packets = encode_tone(440.0, 960);
+        let mut decoder = OpusPure::new(OPUS_RATE, 1).expect("decoder");
+        let mut pcm = Pcm::new(OPUS_RATE, 1);
+        decoder.decode(&packets[0], &mut pcm).expect("first packet");
+        assert!(!pcm.samples.is_empty());
+
+        let junk = vec![0xffu8; 200];
+        match decoder.decode(&junk, &mut pcm) {
+            Err(AudioError::Packet(_)) => {}
+            other => panic!("garbage decoded: {other:?}"),
+        }
+        assert!(
+            pcm.samples.is_empty(),
+            "corrupt packet left {} samples behind",
+            pcm.samples.len()
+        );
+    }
+
+    #[test]
+    fn impossible_frame_samples_is_refused_at_construction() {
+        for frame_samples in [0usize, 500] {
+            let config = EncodeConfig {
+                frame_samples,
+                ..EncodeConfig::default()
+            };
+            match OpusPureEncoder::new(OPUS_RATE, 1, config) {
+                Err(AudioError::Unavailable(_)) => {}
+                Err(e) => panic!("frame_samples {frame_samples} gave {e}"),
+                Ok(_) => panic!("frame_samples {frame_samples} accepted"),
+            }
+        }
+        for frame_samples in [120usize, 240, 480, 960, 1920, 2880] {
+            let config = EncodeConfig {
+                frame_samples,
+                ..EncodeConfig::default()
+            };
+            OpusPureEncoder::new(OPUS_RATE, 1, config).expect("legal frame size");
         }
     }
 }

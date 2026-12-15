@@ -2803,9 +2803,15 @@ fn starting_a_share_tells_the_thread_the_system_audio_preference_first() {
     // (maximized query, foreground hand-over, affinity reply) and only
     // then is anything dispatched, audio preference still first.
     let _ = app::update(&mut app, app::Message::StartShare(chosen.clone()));
-    let _ = app::update(&mut app, app::Message::SelfMaximized(false));
-    let _ = app::update(&mut app, app::Message::BeginCapture(chosen.clone(), None));
-    let _ = app::update(&mut app, app::Message::CaptureExcluded(true));
+    let share_id = app
+        .active_share_start_id
+        .expect("the share start is in flight");
+    let _ = app::update(&mut app, app::Message::SelfMaximized(share_id, false));
+    let _ = app::update(
+        &mut app,
+        app::Message::BeginCapture(share_id, chosen.clone(), None),
+    );
+    let _ = app::update(&mut app, app::Message::CaptureExcluded(share_id, true));
 
     let sent = app
         .meeting

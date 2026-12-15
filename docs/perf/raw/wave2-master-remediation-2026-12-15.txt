@@ -1,0 +1,359 @@
+W2 master audit remediation - audio, camera, MF codec and desktop state machines
+================================================================================
+Baseline HEAD b205a8b, branch main. Date 2026-12-15. This pass is uncommitted
+on top of that baseline (19 files, section 1). Dual QA PASS r2/r2 (section 5).
+Author: primary agent (Zoom-Rust), docs close-out by Track B worker.
+
+## 1. Scope (19 files, exact)
+- crates/zoom-client-media/Cargo.toml
+- crates/zoom-client-media/src/aec.rs
+- crates/zoom-client-media/src/aec3.rs
+- crates/zoom-client-media/src/audio.rs
+- crates/zoom-client-media/src/audio_linux.rs
+- crates/zoom-client-media/src/camera.rs
+- crates/zoom-client-media/src/camera_backend.rs
+- crates/zoom-client-media/src/camera_mf.rs
+- crates/zoom-client-media/src/camera_pipewire.rs
+- crates/zoom-client-media/src/camera_supervisor.rs
+- crates/zoom-client-media/src/camera_v4l.rs
+- crates/zoom-client-media/src/codec_mf.rs
+- crates/zoom-client-media/src/send.rs
+- crates/zoom-desktop/src/app.rs
+- crates/zoom-desktop/src/camera.rs
+- crates/zoom-desktop/src/e2e.rs
+- crates/zoom-desktop/src/gpu.rs
+- crates/zoom-desktop/src/net.rs
+- crates/zoom-desktop/src/uitest.rs
+hw_codec.rs DIFF_LINES=0 vs b205a8b (verified: no diff lines).
+
+## 2. Fix map by phase (final-tree line numbers)
+
+### Phase 1 - audio
+1.1 AEC NLMS hardening (crates/zoom-client-media/src/aec.rs):
+- SETTLE_SAMPLES at :191 (half the warm-up): warm-up is spent only on
+  live far-end samples, and once enough of them settle the residual
+  floor the double-talk detector arms early, so a misaligned filter
+  cannot random-walk unboundedly on echo alone before double-talk.
+- realign at :262: a shift beyond the tap span resets the filter,
+  double-talk hold and residual floor and re-arms the full warm-up,
+  instead of cancelling the wrong samples at the old alignment.
+- Non-finite input is sanitized before the filter in process at :305
+  (comment at :311) and before the estimator EMA accumulates in push
+  at :542 (comment at :546), so one NaN/Inf cannot poison the filter.
+- refresh_peak at :603: peak search runs once per pushed block, not
+  per decimated sample, and compares score magnitude, so a
+  phase-inverted echo path still locks.
+1.2 AEC3 (crates/zoom-client-media/src/aec3.rs): set_delay at :114 is
+re-asserted before every capture block in process, and a capture error
+copies the sanitized microphone slice back instead of a stale cap_out.
+Pinned by aec3_multi_block_process_is_clean_and_keeps_delay at :368.
+1.3 Opus audio (crates/zoom-client-media/src/audio.rs) - premise
+correction on FEC: in opus-pure 0.2.3, decide_fec returns false when
+packet_loss_perc == 0 regardless of use_inband_fec or Application, and
+the encoder defaults packet_loss_perc to 0, so use_inband_fec alone
+previously coded no redundant copy at all. The root cause was
+packet_loss_perc=0, not the Application choice. apply at :378 now sets
+use_inband_fec at :381 and packet_loss_perc = 10 when fec is on at :397.
+The Voip switch (PureEncoder::new at :365, reset at :440) is secondary:
+its mode threshold is 8000 bit/s higher and its default voice estimate
+is 115 against Audio's 48, so speech stays SILK/hybrid - where FEC
+exists - instead of crossing into CeltOnly. Audio does not gate
+decide_fec. reset at :440 rebuilds the encoder identical to a fresh
+one. The decoder sizes PLC from the last successful packet
+(last_frame_size init at :193), so a 10 ms stream conceals 10 ms, not
+the 20 ms default. A corrupt packet leaves the output buffer empty,
+and impossible frame_samples values are refused at construction
+(matches! guard at :361; legal 48 kHz sizes only).
+1.4 Linux audio device names (crates/zoom-client-media/src/audio_linux.rs):
+contains_ascii_ci at :65 and is_monitor at :79 reject monitor sources
+(.monitor suffix or the "Monitor of ..." label form - a card's own
+playback looped into capture) as microphones. Playback-only plugin
+tokens (dmix, front/rear/center_lfe/side channel configs) are rejected
+as inputs by exact token; dsnoop (ALSA capture-sharing) is rejected
+only as an output; S/PDIF and surround playback-only devices stay
+excluded as mics.
+1.5 Send loopback test seed (crates/zoom-client-media/src/send.rs) -
+premise correction, test-only: the muted-mic loopback proof seeded a
+0.25 DC constant, which the VoIP encoder's SILK high-pass legitimately
+removes (decoded peak 0.026), so the payload proof failed on the seed,
+not on the send path. The seed is now a 440 Hz tone at :1146 in
+a_muted_mic_sends_the_shared_loopback_and_nothing_without_it at :1117.
+
+### Phase 2 - camera
+2.1 Strided packed YUYV (crates/zoom-client-media/src/camera.rs):
+packed_yuyv_to_i420 at :71 honours a caller-supplied row stride (a
+driver may pad each row past the packed width), refuses a stride below
+the packed row width (width * 2 bytes, checked), and overflowing
+geometry returns None instead of wrapping.
+2.2 Backend open errors + MF stride (camera_backend.rs, camera_mf.rs):
+combine_open_errors at crates/zoom-client-media/src/camera_backend.rs:185
+keeps both the PipeWire and V4L2 messages when both backends refuse an
+open, instead of discarding one reason. MF stride_u32 at
+crates/zoom-client-media/src/camera_mf.rs:343 hands converters the
+positive negotiated stride or the tightly packed fallback; a NEGATIVE
+(bottom-up) stride is rejected at open at :677 with no_usable_format -
+no row-flip is attempted, so such a camera fails to open cleanly
+rather than publishing scrambled rows (expected live behaviour is
+checklist row 50).
+2.3 PipeWire (crates/zoom-client-media/src/camera_pipewire.rs):
+multi-plane delivery is converted per plane before the buffer is
+queued back - plane_slice at :808 (bounded slice + own stride per
+SpaData entry), copy_plane_rows at :717, i420_from_planes at :742
+(n_datas >= 3) and nv12_from_planes at :766 (n_datas >= 2, deinterleaved
+UV). Stream properties are built by make_stream_properties at :681
+(media type/category/role, optional symbols with a null-properties
+fallback) and the pointer is kept alive in the struct and deliberately
+never freed: whether pw_stream_new_simple copies the properties or
+takes ownership of them is not certain from the headers in this build,
+so keeping it alive leaks one small object if it was copied, while
+freeing it could double-free if ownership was transferred.
+reclaim_shared at :663 reclaims the Arc<Shared> clone leaked into the
+C userdata exactly once, after loop/stream teardown.
+2.4 V4L2 (crates/zoom-client-media/src/camera_v4l.rs): the device fd is
+owned by a single OwnedFd field at :519 (from_raw_fd at :554), so it
+closes exactly once on Drop on every path. BufferGuard at :492 is the
+RAII unmap guard for prepare at :584: every early error in the mapping
+loop unmaps what was mapped so far, and success disarms it as the
+buffers move into the camera. format_is_unsupported at :449
+(EINVAL/ENOTSUP means this format is not offered - try the next
+preferred format instead of aborting the open), is_duplicate_sequence
+at :456 (sequence 0 is never a duplicate, so drivers that always
+report 0 do not drop every frame after the first), buffer_used_len at
+:462 (bytesused clamped to the mapping), and fallback_stride at :471
+(zero bytesperline packs planar at width but packed YUYV at width*2;
+the planar fallback for YUYV was the QA r1 major - see section 5).
+STREAMOFF dequeues every buffer, so re-enabling re-queues all mapped
+buffers before STREAMON.
+2.5 Camera supervisor (crates/zoom-client-media/src/camera_supervisor.rs):
+sleep/wake is edge-detected - wake_snapshot at :266 and wake_requested
+at :281 compare against the baseline taken at sleep entry plus a wake
+generation bumped by notify_wake at :316 (store first, then notify),
+so the steady enabled=true level never wakes a sleep by itself (no
+busy-spin in Off). pending_wake_request at :293 is checked at sleep
+entry and again under the wake lock in sleep_sliced at :355, so a
+stop/reset_backoff/device_change requested while the worker was inside
+open() still returns the following backoff sleep at once instead of
+being folded into that sleep's baseline. Documented exception:
+enabled is a level, not a one-shot, and is deliberately not in the
+pending set - an enabled-only change landing before a baseline is
+folded in and observed at the next loop top (set_enabled(true) is
+exempt in practice because it also sets the reset_backoff one-shot).
+clear_frame at :248 (via set_state at :252) clears the retained frame
+before Off/Lost/Paused is published, so no state meaning "no usable
+picture" ever carries a stale frame. FinishedGuard at :615 sets the
+finished flag on panic unwind, so a panicking open() still lets
+shutdown() report Closed. Budget exhaustion parks straight in Paused
+without one last unused backoff sleep.
+
+### Phase 3 - MF codec and desktop state machines
+3.1 MF pump tokens and feed ordering (crates/zoom-client-media/src/codec_mf.rs):
+saturating_dec_token at :419 consumes an event token with a CAS loop
+that saturates at zero (concurrent sink increments are never lost and
+the counter never underflows); restore_token at :439 gives the token
+back when the MFT refuses a submission with MF_E_NOTACCEPTING, keeping
+sample and token for the next attempt. try_feed_head at :2564 is the
+decoder's single submission attempt. The encoder pump at :1766 feeds
+first, then drains, in the same iteration when a feed is refused, so
+an MFT that refuses input until drained cannot starve the drain (the
+QA r1 encoder pump-ordering minor; see section 5).
+3.2 MF stream-change, teardown and device manager (codec_mf.rs):
+drain_one at :1720 (encoder) and :2473 (decoder) retries ProcessOutput
+exactly ONCE after a stream change; when that retry answers a
+cannot-progress code (NEED_MORE_INPUT / NOTACCEPTING / E_FAIL - the QSV
+shape after a renegotiation) it sets stream_change_exhausted (encoder
+field at :1522, decoder at :2257) so the calling pump exits at once
+instead of waiting out the async deadline, and the next pump starts
+fresh. sever_sink at :486 serializes against the sink re-arming
+BeginGetEvent (arm_lock first, then the slot locks, at :487), and
+flush_and_shutdown at :446 runs COMMAND_FLUSH then IMFShutdown before
+the sink is severed in the Drop paths, so an in-flight completion
+cannot re-arm onto a dying transform. try_create_device at :712 tries
+D3D11 VIDEO_SUPPORT first, then BGRA_SUPPORT; create_dxgi_manager at
+:709 turns on multithread protection best-effort (the
+Win32_Graphics_Direct3D10 feature at
+crates/zoom-client-media/Cargo.toml:95). attach_dxgi_manager at :804 is
+called on the encoder path at :1370 and a refusal is non-fatal (debug
+log, CPU-memory path continues). Premise correction/deviation: the
+decoder setup has NO attach_dxgi_manager call (comment at :1982 - the
+MS decoder pictures without one in this process, observed live, and
+attaching the shared pair changed nothing); it was left unchanged,
+with the shared pair still kept in the setup for device lifetime.
+3.3 Join sequence (crates/zoom-desktop/src/app.rs, net.rs):
+bump_join_seq at crates/zoom-desktop/src/app.rs:900 advances a
+monotonic join sequence whenever a request is sent or abandoned;
+Command::Create(u64, CreateRoom) at crates/zoom-desktop/src/net.rs:36
+and Join { seq, .. } at :39 echo it back as Event::Created/Joined(seq,
+..) (echo at crates/zoom-desktop/src/net.rs:200). A reply whose
+sequence is no longer current is dropped whole: a late Ok must not
+yank the user out of Welcome, a late Err must not force the pre-join
+screen.
+3.4 Share-start identity (app.rs): allocate_share_start at :911 takes
+the next id and marks it in flight; invalidate_share_start at :923
+bumps past it on every cancel/stop/leave/terminal reply;
+share_start_is_current at :932 is the only honour check for the chain
+(on_self_maximized at :2538, foreground_task at :2587). A stale
+BeginCapture from a previous room can never auto-share in the next
+one, and a plain idle Screen reply queued ahead of the chain does not
+cancel an in-flight start (a tab_closed report does). The gate's work
+is an Option - sync_capture_exclusion_gate_inner at :1020 returns None
+when the wanted exclusion is already applied, and begin_capture then
+dispatches SetScreen at once instead of waiting forever for a
+CaptureExcluded reply that will never arrive. A target refresh
+mid-start keeps the chosen pending target, because the affinity reply
+compares it against share_target before sending.
+3.5 Meeting teardown (app.rs): teardown_meeting_state at :944 is the
+one state reset shared by leave_meeting, Event::Removed, Event::Failed
+and Event::Ended. close_grid is conditional and load-bearing: it is
+true only where the call site drops the meeting (leave at
+crates/zoom-desktop/src/app.rs:854, removed at :3019), and false on the
+failure/end paths (calls at :2998, :3043)
+where the meeting stays on screen over the synthetic grid - closing
+the grid there would leave the retained grid with no frames to tick,
+because Grid::tick at crates/zoom-desktop/src/grid.rs:359 indexes
+frames[i]. The same pass guards late media events after leaving (a
+queued ShareAudio/Room/chip/DeviceNotice/Failed landing after leave
+must not resurrect welcome-screen state), resets PTT/overlays/net
+stats + saved devices on removal/leave, and fixes chat unread counting
+for an empty first snapshot (the next snapshot's lines are the first
+real news; the first non-empty snapshot is history, not unread).
+3.6 Session env overrides (app.rs): aec/ns/hw session-override fields
+at :312 record in-session settings toggles, and the accessors
+(aec_enabled at :564, ns_enabled at :580, hw_encode at :599) resolve
+session override first - without them a lobby toggle made while
+ZR_AEC / ZR_NS / ZR_HW_VIDEO is set would snap straight back in this
+process, because env resolves over the persisted file choice. At the
+next launch the override is gone and the environment re-wins.
+Follow-up flagged, not done: the env-note wording in
+crates/zoom-desktop/src/screens/settings.rs:121 (hw_env_override_active
+note) was not changed in this pass.
+3.7 GPU env-write premise, checked and left unmoved (gpu.rs, main.rs):
+apply_default_backend at crates/zoom-desktop/src/gpu.rs:52 writes
+WGPU_BACKEND from main before any media thread exists. logging::init()
+at crates/zoom-desktop/src/main.rs:150 runs before it (call at :157)
+but spawns no threads - its file sink is a synchronous writer
+(gpu.rs:59) - so the main thread is still the only thread and the
+unsafe set_var remains race-free. Already safe; no move was made, only
+the SAFETY comment was expanded.
+3.8 Desktop e2e harness + mechanical contracts (e2e.rs, uitest.rs,
+app.rs, camera.rs): the harness drains zoomd stderr on its own thread
+into a bounded buffer (captured_stderr at
+crates/zoom-desktop/src/e2e.rs:140; piped-but-unread a chatty zoomd
+would block on a full pipe, discarded stderr would lose the
+early-exit reason). join_stderr_drain at :155 joins the drain ONLY
+after the child has exited (the QA r1 e2e stderr-join minor, section
+5), so an early-exit panic carries the final pipe bytes;
+wait_until_listening at :161 fails fast on an early exit with that
+stderr instead of sleeping out the deadline. Premise correction /
+not-done: free_tcp_port at :267 (and its UDP twin) residuals are
+documented at :260 - the just-freed port can be claimed by another
+process before zoomd binds (TOCTOU); this is documented, NOT fixed,
+and a retry-launch was deliberately not implemented (the failure is
+fast and legible instead). The uitest share sequence was updated to
+the share-id Message shapes (active_share_start_id at
+crates/zoom-desktop/src/uitest.rs:2807; mechanical, no new test). The
+room-id length notice now carries its filled numbers in the heading
+with no duplicated detail sentence (room_notice at
+crates/zoom-desktop/src/app.rs:3579).
+
+## 3. Tests (measured runs; no gate claim)
+- WSL media lib: full lib run pre-fix 499 passed / 1 failed (the send
+  loopback DC seed of 1.5 above; seed changed to a 440 Hz tone,
+  standalone PASS). Targeted post-fix runs
+  (camera_v4l + camera_supervisor + a_muted_mic): 37/37 PASS.
+- Desktop WSL: 481 passed pre-fix (the join_card test at
+  crates/zoom-desktop/src/app.rs:4151 was updated to the
+  filled-heading contract). e2e: 10/10 PASS with zoomd built.
+- MSVC check media PASS; desktop --tests PASS; clippy --tests
+  -D warnings PASS; cargo check --workspace --all-targets (WSL) PASS;
+  cargo fmt --check PASS.
+- New tests (44, verified against the diff): aec 4
+  (warmup_is_not_burned_by_initial_silence,
+  a_large_realign_resets_and_reconverges,
+  non_finite_input_is_sanitized_before_the_filter,
+  the_estimator_finds_a_phase_inverted_echo); aec3 1
+  (aec3_multi_block_process_is_clean_and_keeps_delay); audio 4
+  (reset_rebuilds_an_encoder_identical_to_a_fresh_one,
+  concealment_after_a_10ms_packet_conceals_10ms_not_20ms,
+  a_corrupt_packet_leaves_the_output_buffer_empty,
+  impossible_frame_samples_is_refused_at_construction); audio_linux 3
+  (input_rejects_playback_only_plugin_tokens,
+  dsnoop_is_a_capture_plugin_rejected_only_as_an_output,
+  input_rejects_monitor_of_labels); camera 3
+  (a_padded_yuyv_stride_is_honoured,
+  a_yuyv_stride_below_the_packed_row_is_refused,
+  overflowing_geometry_is_none_not_a_panic); backend 1
+  (a_combined_open_error_keeps_both_messages); pipewire 2 new plane
+  tests (i420_from_planes_copies_each_plane_with_its_own_stride,
+  nv12_from_planes_deinterleaves_with_separate_strides; the SPA pod
+  choice layout tests were updated to the 3-entry choice);
+  supervisor 5 (a_long_backoff_wakes_promptly_on_reopen_and_on_off,
+  a_reopen_requested_during_open_is_not_delayed_by_the_following_backoff,
+  turning_off_clears_the_retained_frame,
+  the_final_attempt_parks_in_paused_without_a_last_backoff_sleep,
+  a_panicking_open_lets_shutdown_complete_as_closed); v4l 4
+  (a_zero_sequence_is_never_a_duplicate,
+  einval_and_enotsup_mean_the_format_is_not_offered,
+  the_used_length_is_clamped_to_the_mapping,
+  the_zero_bytesperline_fallback_is_packed_width_for_yuyv); codec 1
+  (saturating_dec_token_never_underflows); desktop app 15
+  (sync_none_still_dispatches_setscreen,
+  an_unrelated_idle_screen_reply_does_not_cancel_an_in_flight_start_but_tab_closed_does,
+  a_stale_begin_capture_from_a_previous_room_is_ignored,
+  refresh_share_targets_mid_start_does_not_swallow_setscreen,
+  a_late_joined_reply_after_leaving_prejoin_is_ignored,
+  an_empty_first_room_snapshot_makes_the_next_remote_line_unread,
+  leaving_a_meeting_preserves_the_saved_devices,
+  a_removal_resets_push_to_talk_overlays_and_net_stats,
+  late_media_events_after_leaving_do_not_mutate_the_welcome_state,
+  entering_a_meeting_clears_share_copy_and_overlays,
+  modified_space_never_starts_push_to_talk,
+  push_to_talk_and_gallery_keys_are_refused_while_the_share_picker_is_open,
+  a_stale_share_tabs_reply_is_rejected, a_reseat_clears_the_hand,
+  an_in_session_toggle_wins_over_the_file_choice); desktop camera 1
+  (a_real_source_is_switchable_exactly_when_a_backend_is_compiled).
+  camera_mf adds no new test (stride rejection is ioctl/driver-gated).
+- Gate: `scripts/gate.ps1` PASS 14/14 rc=0 on the final tree (1265 passed in both
+  test-anon and test-accounts modes, kpi rc=0; attempt 1 failed only on 11
+  camera_pipewire clippy lints in Linux-cfg code (fixed), attempt 2 only on a
+  send_video timing flake under gate load (passes standalone), attempt 3 PASS).
+
+## 4. Locks
+- unsafe recount: 578/28 (b205a8b) -> 598/28 (+20 words / 0 files net).
+  Per-file delta (whole-word recount over the diff, reproduced):
+  camera_pipewire.rs +16, codec_mf.rs +4, camera_mf.rs +1,
+  camera_v4l.rs -1; all other touched files net 0.
+- Forbidden paths DIFF_LINES=0 vs b205a8b: hw_codec.rs verified above.
+  No web/, server/SFU, session/publish or FnF-8-scoped file is in the
+  19-file list in section 1.
+
+## 5. QA
+- zr-qa-code r1 FAIL (1 major: v4l YUYV zero-bytesperline stride
+  fallback used the planar width, so a YUYV open would convert None
+  forever - fixed in fallback_stride at
+  crates/zoom-client-media/src/camera_v4l.rs:471; 2 minor: encoder pump
+  ordering, e2e stderr join) -> fixes -> zr-qa-code r2 PASS.
+- zr-qa-audit r1 FAIL (2 minor: supervisor wake/doc) -> fixes ->
+  zr-qa-audit r2 PASS. defects=0 both.
+
+## 6. Honesty
+- Verified headless: every measured run in section 3 (WSL media full
+  lib pre-fix 499/1 with the DC-seed diagnosis and the 440 Hz standalone
+  PASS; targeted post-fix 37/37; desktop WSL 481 pre-fix; e2e 10/10
+  with zoomd built; MSVC media check, desktop --tests, clippy --tests
+  -D warnings, cargo check --workspace --all-targets (WSL), fmt
+  --check all PASS); the 44 new tests listed in section 3; the unsafe
+  recount delta in section 4 reproduced by whole-word diff recount;
+  every final-tree file:line in section 2.
+- Unverified live (checklist row 50): real MF camera (stride handling
+  incl. padded and negative-stride drivers, OnReadSample race under
+  hardware); HW encoder/decoder pump token behaviour on QSV/NVENC/AMF
+  (STREAM_CHANGE retry, arm_lock/sever, flush/shutdown under real async
+  MFTs); PipeWire camera auto-connect properties and multi-plane
+  delivery on a real WirePlumber daemon; V4L2 real-device streaming
+  (the OwnedFd/BufferGuard/re-queue paths are ioctl-level untested
+  without hardware); AEC/AEC3 on real acoustic paths (headless
+  synthetic only); desktop share-start/join-seq/chat state machines
+  under live server timing.
+- Not-done: FnF-8 untouched; screens/settings.rs env-note wording
+  follow-up (3.6); e2e free-port retry-launch (3.8, documented TOCTOU,
+  not implemented); decoder attach_dxgi_manager left unchanged (3.2).

@@ -29,10 +29,17 @@ use zoom_proto::api::{CreateRoom, Issued, JoinRoom, Mode, SharePolicy};
 pub enum Command {
     /// `GET /api/mode`, at boot and on "try again".
     Mode,
-    /// `POST /api/rooms` — the welcome screen's create button.
-    Create(CreateRoom),
+    /// `POST /api/rooms` — the welcome screen's create button. The `u64` is
+    /// the app's join sequence for this request, echoed on the answer so a
+    /// reply to a request the user has since abandoned can be recognised
+    /// and dropped.
+    Create(u64, CreateRoom),
     /// `POST /api/rooms/{id}/join`.
-    Join { room_id: String, body: JoinRoom },
+    Join {
+        seq: u64,
+        room_id: String,
+        body: JoinRoom,
+    },
     /// A host/co-host moderation call. The credential is carried as a
     /// [`Secret`], so the derived `Debug` on this enum redacts it instead of
     /// printing the bytes.
@@ -74,8 +81,8 @@ pub enum ModAction {
 #[derive(Clone, Debug)]
 pub enum Event {
     Mode(Result<Mode, ApiError>),
-    Created(Result<Issued, ApiError>),
-    Joined(Result<Issued, ApiError>),
+    Created(u64, Result<Issued, ApiError>),
+    Joined(u64, Result<Issued, ApiError>),
     /// A moderation call's answer. A success needs no UI of its own, because the
     /// room fans the resulting state change back out; a refusal is shown to the
     /// moderator as one line on the meeting screen.
@@ -190,8 +197,8 @@ fn run(
     while let Ok(command) = commands.recv() {
         let event = match command {
             Command::Mode => Event::Mode(api.mode()),
-            Command::Create(request) => Event::Created(api.create(&request)),
-            Command::Join { room_id, body } => Event::Joined(api.join(&room_id, &body)),
+            Command::Create(seq, request) => Event::Created(seq, api.create(&request)),
+            Command::Join { seq, room_id, body } => Event::Joined(seq, api.join(&room_id, &body)),
             Command::Moderate {
                 room_id,
                 token: credential,

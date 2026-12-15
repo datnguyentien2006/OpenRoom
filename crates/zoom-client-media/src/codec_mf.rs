@@ -67,32 +67,36 @@
 
 use std::collections::VecDeque;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HMODULE, VARIANT_FALSE, VARIANT_TRUE};
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
-use windows::Win32::Graphics::Direct3D11::{D3D11_SDK_VERSION, D3D11CreateDevice, ID3D11Device};
+use windows::Win32::Graphics::Direct3D10::ID3D10Multithread;
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_FLAG, D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+    D3D11_SDK_VERSION, D3D11CreateDevice, ID3D11Device,
+};
 use windows::Win32::Graphics::Dxgi::IDXGIAdapter;
 use windows::Win32::Media::MediaFoundation::{
     CODECAPI_AVEncCommonLowLatency, CODECAPI_AVEncCommonRateControlMode,
     CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncVideoForceKeyFrame,
     CODECAPI_AVLowLatencyMode, ICodecAPI, IMFActivate, IMFAsyncCallback, IMFAsyncCallback_Impl,
     IMFAsyncResult, IMFAttributes, IMFCollection, IMFDXGIDeviceManager, IMFMediaEventGenerator,
-    IMFMediaType, IMFSample, IMFTransform, METransformHaveOutput, METransformNeedInput,
-    MF_E_NOTACCEPTING, MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE,
-    MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
-    MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_MPEG2_PROFILE,
-    MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK,
-    MF_VERSION, MFCreateCollection, MFCreateDXGIDeviceManager, MFCreateMediaType,
+    IMFMediaType, IMFSample, IMFShutdown, IMFTransform, METransformHaveOutput,
+    METransformNeedInput, MF_E_NOTACCEPTING, MF_E_TRANSFORM_NEED_MORE_INPUT,
+    MF_E_TRANSFORM_STREAM_CHANGE, MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE,
+    MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MINIMUM_DISPLAY_APERTURE,
+    MF_MT_MPEG2_PROFILE, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_TRANSFORM_ASYNC,
+    MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION, MFCreateDXGIDeviceManager, MFCreateMediaType,
     MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video, MFShutdown, MFStartup,
     MFT_CATEGORY_VIDEO_DECODER, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_HARDWARE,
-    MFT_ENUM_FLAG_SORTANDFILTER, MFT_FRIENDLY_NAME_Attribute, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
-    MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER,
-    MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoFormat_H264,
-    MFVideoFormat_NV12, eAVEncCommonRateControlMode_CBR, eAVEncH264VProfile_Base,
-    eAVEncH264VProfile_Main,
+    MFT_ENUM_FLAG_SORTANDFILTER, MFT_FRIENDLY_NAME_Attribute, MFT_MESSAGE_COMMAND_FLUSH,
+    MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
+    MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
+    MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoFormat_H264, MFVideoFormat_NV12,
+    eAVEncCommonRateControlMode_CBR, eAVEncH264VProfile_Base, eAVEncH264VProfile_Main,
 };
 use windows::Win32::System::Com::{
     COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
@@ -126,13 +130,16 @@ const DECODER_TICK_100NS: i64 = 333_333;
 /// `RPC_E_CHANGED_MODE` — COM already initialized on this thread in another mode.
 const RPC_E_CHANGED_MODE: HRESULT = HRESULT(0x8001_0106u32 as i32);
 
+/// `E_FAIL` — one of the codes a stream-change retry may answer with.
+const E_FAIL: HRESULT = HRESULT(0x8000_4005u32 as i32);
+
 /// A thread's COM apartment, held for as long as a codec needs it.
 ///
 /// `MFStartup` requires COM to be up. If the thread already initialized it in
 /// another mode, `CoInitializeEx` returns `RPC_E_CHANGED_MODE`; that is usable
 /// and must **not** be balanced by a `CoUninitialize`, so the flag records it.
-/// `S_FALSE` (already initialized by us in the same mode) likewise does not
-/// increment the count and must not be balanced.
+/// Both success codes (`S_OK`, and `S_FALSE` when the apartment already existed
+/// in this mode) increment the thread's COM count and must be balanced.
 struct ComApartment {
     uninit: bool,
 }
@@ -144,12 +151,14 @@ impl ComApartment {
         // success-shaped codes handled below.
         let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
         if hr == RPC_E_CHANGED_MODE {
+            tracing::warn!(
+                "codec_mf: COM already initialized in another mode (RPC_E_CHANGED_MODE); using the existing apartment"
+            );
             return Ok(Self { uninit: false });
         }
         hr.ok()?;
-        Ok(Self {
-            uninit: hr == HRESULT(0),
-        })
+        // S_OK and S_FALSE both incremented the count (see the struct doc).
+        Ok(Self { uninit: true })
     }
 }
 
@@ -403,6 +412,55 @@ fn transform_is_async(transform: &IMFTransform, activate: &IMFActivate) -> bool 
         .unwrap_or(false)
 }
 
+/// Consume one event token from `counter`, saturating at zero: returns true
+/// when a token was taken, false when the counter was already empty (the
+/// counter never wraps below zero). CAS loop so concurrent event producers
+/// (the sink increments) and this consumer cannot lose an increment.
+fn saturating_dec_token(counter: &AtomicUsize) -> bool {
+    let mut current = counter.load(Ordering::Acquire);
+    loop {
+        if current == 0 {
+            return false;
+        }
+        match counter.compare_exchange_weak(
+            current,
+            current - 1,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => return true,
+            Err(actual) => current = actual,
+        }
+    }
+}
+
+/// Give a token back (a submission the MFT refused with MF_E_NOTACCEPTING
+/// keeps its sample and its token for the next attempt).
+fn restore_token(counter: &AtomicUsize) {
+    counter.fetch_add(1, Ordering::Release);
+}
+
+/// Best-effort teardown flush + shutdown for a transform being dropped:
+/// COMMAND_FLUSH first, then IMFShutdown when the transform offers it.
+/// Every failure is a debug log; this never panics and never fails the Drop.
+fn flush_and_shutdown(transform: &IMFTransform, kind: &str) {
+    if let Err(e) = step("ProcessMessage(COMMAND_FLUSH)", unsafe {
+        transform.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0)
+    }) {
+        tracing::debug!("codec_mf: {kind} COMMAND_FLUSH on drop failed (best effort): {e}");
+    }
+    match transform.cast::<IMFShutdown>() {
+        Ok(shutdown) => {
+            if let Err(e) = unsafe { shutdown.Shutdown() } {
+                tracing::debug!("codec_mf: {kind} IMFShutdown on drop failed (best effort): {e}");
+            }
+        }
+        Err(e) => {
+            tracing::debug!("codec_mf: {kind} offers no IMFShutdown on drop (best effort): {e}");
+        }
+    }
+}
+
 /// A configured transform plus the capabilities read back from it, before the
 /// codec guards are attached. Constructed once per successful candidate.
 struct TransformSetup {
@@ -410,8 +468,8 @@ struct TransformSetup {
     event_gen: Option<IMFMediaEventGenerator>,
     event_sink: Option<IMFAsyncCallback>,
     sink_state: Option<Arc<SinkState>>,
-    need_input: Arc<AtomicBool>,
-    have_output: Arc<AtomicBool>,
+    need_input: Arc<AtomicUsize>,
+    have_output: Arc<AtomicUsize>,
     codec_api: Option<ICodecAPI>,
     is_async: bool,
     provides_samples: bool,
@@ -426,6 +484,12 @@ struct TransformSetup {
 /// so a rejected candidate can never leak its transform via the cycle
 /// SinkState -> generator (transform) / self_cb (sink) -> Arc<SinkState>.
 fn sever_sink(state: &SinkState) {
+    // Lock ordering (everywhere): arm_lock first, then the slot locks. The
+    // sink's Invoke takes arm_lock before re-checking alive and re-arming,
+    // so once sever holds arm_lock no new BeginGetEvent can be issued, and
+    // once sever has run an Invoke that was mid-EndGetEvent sees alive=false
+    // under the same lock and does not re-arm.
+    let _arm_guard = state.arm_lock.lock().unwrap_or_else(|e| e.into_inner());
     state.alive.store(false, Ordering::SeqCst);
     if let Ok(mut generator) = state.generator.lock() {
         *generator = None;
@@ -464,8 +528,11 @@ impl Drop for SinkSever {
 struct SinkState {
     generator: Mutex<Option<IMFMediaEventGenerator>>,
     self_cb: Mutex<Option<IMFAsyncCallback>>,
-    need_input: Arc<AtomicBool>,
-    have_output: Arc<AtomicBool>,
+    /// Serializes sever_sink against the sink re-arming BeginGetEvent (see
+    /// sever_sink for the lock ordering).
+    arm_lock: Mutex<()>,
+    need_input: Arc<AtomicUsize>,
+    have_output: Arc<AtomicUsize>,
     /// Cleared by the codec Drop impl before field teardown so an armed
     /// callback can never re-arm after shutdown began.
     alive: AtomicBool,
@@ -492,26 +559,35 @@ impl IMFAsyncCallback_Impl for EventSink_Impl {
                 && let Ok(ty) = unsafe { event.GetType() }
             {
                 if ty == METransformNeedInput.0 as u32 {
-                    self.state.need_input.store(true, Ordering::Release);
+                    self.state.need_input.fetch_add(1, Ordering::Release);
                 } else if ty == METransformHaveOutput.0 as u32 {
-                    self.state.have_output.store(true, Ordering::Release);
+                    self.state.have_output.fetch_add(1, Ordering::Release);
                 }
             }
-            let cb = self
+            // Re-arm only while the owning codec is alive, serialized by
+            // arm_lock against sever_sink (lock ordering: arm_lock before
+            // the slot locks, as in sever_sink): acquire the arm lock,
+            // re-check alive, and issue BeginGetEvent WHILE HOLDING it, so
+            // a sever that starts after this point waits for this arm to
+            // land and then clears the slots, while a sever that already
+            // ran leaves alive=false and no arm is issued at all.
+            let _arm_guard = self
                 .state
-                .self_cb
+                .arm_lock
                 .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone();
-            // Re-arm only while the owning codec is alive: after its Drop
-            // cleared the slots (and shutdown began) a late Invoke must not
-            // arm a new request on a dying generator.
-            if self.state.alive.load(Ordering::SeqCst)
-                && let Some(cb) = cb
-            {
-                // SAFETY: re-arm the next async notification; the sink and
-                // generator are owned by the transform setup for its life.
-                let _ = unsafe { evgen.BeginGetEvent(&cb, None::<&IUnknown>) };
+                .unwrap_or_else(|e| e.into_inner());
+            if self.state.alive.load(Ordering::SeqCst) {
+                let cb = self
+                    .state
+                    .self_cb
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                if let Some(cb) = cb {
+                    // SAFETY: re-arm the next async notification; the sink and
+                    // generator are owned by the transform setup for its life.
+                    let _ = unsafe { evgen.BeginGetEvent(&cb, None::<&IUnknown>) };
+                }
             }
         }
         Ok(())
@@ -631,28 +707,77 @@ fn record_encoder_candidate(name: &str, width: u32, height: u32, fps: u32, good:
 /// through it. Called only by `shared_dxgi_manager` on a cache miss; the
 /// returned pair becomes the process-wide master's clones.
 fn create_dxgi_manager() -> WinResult<(ID3D11Device, IMFDXGIDeviceManager)> {
-    let mut device: Option<ID3D11Device> = None;
-    // SAFETY: null adapter selects the default renderer; out-params are live
-    // locals that outlive the call.
-    step("D3D11CreateDevice", unsafe {
-        D3D11CreateDevice(
-            None::<&IDXGIAdapter>,
-            D3D_DRIVER_TYPE_HARDWARE,
-            HMODULE::default(),
-            windows::Win32::Graphics::Direct3D11::D3D11_CREATE_DEVICE_FLAG(0),
-            None,
-            D3D11_SDK_VERSION,
-            Some(&mut device),
-            None,
-            None,
-        )
-    })?;
-    let device = device.ok_or_else(|| {
+    // One attempt at `flags`; Ok(None) is a device-less success (treated as
+    // failure by the caller below), Err carries D3D11CreateDevice's HRESULT.
+    fn try_create_device(flags: D3D11_CREATE_DEVICE_FLAG) -> WinResult<Option<ID3D11Device>> {
+        let mut device: Option<ID3D11Device> = None;
+        // SAFETY: null adapter selects the default renderer; out-params are
+        // live locals that outlive the call.
+        step("D3D11CreateDevice", unsafe {
+            D3D11CreateDevice(
+                None::<&IDXGIAdapter>,
+                D3D_DRIVER_TYPE_HARDWARE,
+                HMODULE::default(),
+                flags,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                None,
+            )
+        })?;
+        Ok(device)
+    }
+    fn no_device() -> windows::core::Error {
         windows::core::Error::new(
             HRESULT(0x8000_4005u32 as i32),
             "D3D11CreateDevice returned no device",
         )
-    })?;
+    }
+    // VIDEO_SUPPORT is what hardware MFTs want; hosts without WDDM video
+    // support refuse the whole device creation for it, so retry with
+    // BGRA_SUPPORT only before giving up on the manager entirely.
+    let device = match try_create_device(
+        D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+    ) {
+        Ok(Some(device)) => device,
+        Ok(None) => {
+            tracing::debug!(
+                "codec_mf: D3D11CreateDevice with VIDEO_SUPPORT returned no device; retrying with BGRA_SUPPORT only"
+            );
+            match try_create_device(D3D11_CREATE_DEVICE_BGRA_SUPPORT) {
+                Ok(Some(device)) => device,
+                _ => return Err(no_device()),
+            }
+        }
+        Err(first) => {
+            tracing::debug!(
+                "codec_mf: D3D11CreateDevice with VIDEO_SUPPORT failed ({first}); retrying with BGRA_SUPPORT only"
+            );
+            match try_create_device(D3D11_CREATE_DEVICE_BGRA_SUPPORT) {
+                Ok(Some(device)) => device,
+                Ok(None) => return Err(no_device()),
+                Err(_) => return Err(first),
+            }
+        }
+    };
+    // Multithread protection: the shared device is used by transforms on
+    // their owners' threads, so turn D3D11 internal locking on when the
+    // device offers it. Best-effort only: a failed cast or call leaves the
+    // device usable for the (single-threaded pump) callers here, so it is
+    // logged and creation continues rather than failing the manager.
+    match device.cast::<ID3D10Multithread>() {
+        Ok(multithread) => {
+            // Returns the PREVIOUS protection state as BOOL, not a Result:
+            // there is no failure value to check, the call either locks the
+            // device or it does not (and a false return only means it ended
+            // the call protected, having started unprotected).
+            let _was_protected = unsafe { multithread.SetMultithreadProtected(true) };
+        }
+        Err(e) => {
+            tracing::warn!("codec_mf: device offers no ID3D10Multithread (continuing): {e}");
+        }
+    }
     let mut token: u32 = 0;
     let mut manager: Option<IMFDXGIDeviceManager> = None;
     // SAFETY: out-params are live locals; MFCreateDXGIDeviceManager fills them.
@@ -689,8 +814,8 @@ type ActivatedTransform = (
     Option<IMFMediaEventGenerator>,
     Option<IMFAsyncCallback>,
     Option<Arc<SinkState>>,
-    Arc<AtomicBool>,
-    Arc<AtomicBool>,
+    Arc<AtomicUsize>,
+    Arc<AtomicUsize>,
     bool,
     bool,
     u32,
@@ -737,8 +862,8 @@ fn activate_transform(activate: &IMFActivate, unlock: bool) -> WinResult<Activat
     let is_async = transform_is_async(&transform, activate);
     let mut event_sink: Option<IMFAsyncCallback> = None;
     let mut sink_state: Option<Arc<SinkState>> = None;
-    let mut need_input = Arc::new(AtomicBool::new(false));
-    let mut have_output = Arc::new(AtomicBool::new(false));
+    let mut need_input = Arc::new(AtomicUsize::new(0));
+    let mut have_output = Arc::new(AtomicUsize::new(0));
     let event_gen = if is_async {
         // SAFETY: IMFTransform does not inherit IMFMediaEventGenerator in its
         // vtable, so the event generator is a separate QueryInterface on the
@@ -747,11 +872,12 @@ fn activate_transform(activate: &IMFActivate, unlock: bool) -> WinResult<Activat
             "cast IMFMediaEventGenerator",
             transform.cast::<IMFMediaEventGenerator>(),
         )?;
-        need_input = Arc::new(AtomicBool::new(false));
-        have_output = Arc::new(AtomicBool::new(false));
+        need_input = Arc::new(AtomicUsize::new(0));
+        have_output = Arc::new(AtomicUsize::new(0));
         let state = Arc::new(SinkState {
             generator: Mutex::new(Some(evgen.clone())),
             self_cb: Mutex::new(None),
+            arm_lock: Mutex::new(()),
             need_input: Arc::clone(&need_input),
             have_output: Arc::clone(&have_output),
             alive: AtomicBool::new(true),
@@ -1025,16 +1151,15 @@ fn process_output_once(
         step("AddBuffer(output)", unsafe { sample.AddBuffer(&buffer) })?;
         Some(sample)
     };
-    // Async MFTs may require a non-null events collection to deposit their
-    // events into during ProcessOutput; provide a fresh one per call.
-    // SAFETY: MFCreateCollection returns a fresh empty collection (or an
-    // error, mapped to None) that this call owns and drops before returning.
-    let events_in: Option<IMFCollection> = unsafe { MFCreateCollection().ok() };
+    // pEvents is an OUT-only slot: the MFT deposits an events collection
+    // there when it has events to report. Initialize it to None (no input
+    // collection is supplied; MFCreateCollection is not called) and move
+    // whatever the MFT deposited back out below.
     let mut out_buf = MFT_OUTPUT_DATA_BUFFER {
         dwStreamID: 0,
         pSample: std::mem::ManuallyDrop::new(provided),
         dwStatus: 0,
-        pEvents: std::mem::ManuallyDrop::new(events_in),
+        pEvents: std::mem::ManuallyDrop::new(None),
     };
     let mut status: u32 = 0;
     // SAFETY: `out_buf` is a valid stack MFT_OUTPUT_DATA_BUFFER for the call;
@@ -1239,7 +1364,14 @@ fn configure_encoder_attempt(
         armed: sink_state.is_some(),
     };
     let (d3d_device, dxgi_manager) = shared_dxgi_manager()?;
-    attach_dxgi_manager(&transform, &dxgi_manager)?;
+    // Non-fatal: an MFT that refuses SET_D3D_MANAGER can still run the
+    // CPU-memory sample path this codec uses, so log and continue with the
+    // manager fields populated exactly as a successful attach leaves them.
+    if let Err(e) = attach_dxgi_manager(&transform, &dxgi_manager) {
+        tracing::debug!(
+            "codec_mf: SET_D3D_MANAGER attach failed (continuing with CPU-memory path): {e}"
+        );
+    }
     // CodecAPI tuning BEFORE type negotiation: QSV reads rate-control /
     // low-latency settings when the output type is set, so setting them
     // afterwards (the previous order) left the pipeline deep and silent.
@@ -1260,11 +1392,21 @@ fn configure_encoder_attempt(
                     break;
                 }
             };
+            // Only an H.264 output type is this encoder's output; any other
+            // subtype in the enumeration is skipped, never set.
+            let subtype = unsafe { out_type.GetGUID(&MF_MT_SUBTYPE) };
+            match subtype {
+                Ok(guid) if guid == MFVideoFormat_H264 => {}
+                _ => continue,
+            }
             for profile in [eAVEncH264VProfile_Main, eAVEncH264VProfile_Base] {
                 let _ = unsafe { out_type.SetUINT64(&MF_MT_FRAME_SIZE, size) };
                 let _ = unsafe { out_type.SetUINT64(&MF_MT_FRAME_RATE, rate) };
                 let _ = unsafe { out_type.SetUINT32(&MF_MT_AVG_BITRATE, bitrate_bps) };
                 let _ = unsafe { out_type.SetUINT32(&MF_MT_MPEG2_PROFILE, profile.0 as u32) };
+                if let Err(e) = unsafe { out_type.SetUINT32(&MF_MT_INTERLACE_MODE, 2) } {
+                    tracing::debug!("codec_mf: SetUINT32(MF_MT_INTERLACE_MODE out) failed: {e}");
+                }
                 match unsafe { transform.SetOutputType(0, &out_type, 0) } {
                     Ok(()) => return Ok(()),
                     Err(err) => last_err = Some(err),
@@ -1357,8 +1499,8 @@ pub struct MfH264Encoder {
     event_gen: Option<IMFMediaEventGenerator>,
     _event_sink: Option<IMFAsyncCallback>,
     sink_state: Option<Arc<SinkState>>,
-    need_input: Arc<AtomicBool>,
-    have_output: Arc<AtomicBool>,
+    need_input: Arc<AtomicUsize>,
+    have_output: Arc<AtomicUsize>,
     codec_api: Option<ICodecAPI>,
     _d3d_device: Option<ID3D11Device>,
     _dxgi_manager: Option<IMFDXGIDeviceManager>,
@@ -1374,6 +1516,10 @@ pub struct MfH264Encoder {
     scratch_nv12: Vec<u8>,
     pending: VecDeque<EncodedFrame>,
     force_next: bool,
+    /// Set by drain_one when a stream-change retry also failed with a
+    /// cannot-progress code: the current pump exits at once instead of
+    /// waiting out the async deadline. Reset at every pump start.
+    stream_change_exhausted: bool,
     sps: Vec<u8>,
     pps: Vec<u8>,
     selected_name: Option<String>,
@@ -1489,6 +1635,7 @@ impl MfH264Encoder {
             scratch_nv12: Vec::new(),
             pending: VecDeque::new(),
             force_next: false,
+            stream_change_exhausted: false,
             sps: Vec::new(),
             pps: Vec::new(),
             selected_name: chosen_name,
@@ -1563,31 +1710,49 @@ impl MfH264Encoder {
     }
 
     /// Drain one sample into `pending`, normalized. Returns whether a frame
-    /// was produced. A stream change renegotiates the output type and stops
-    /// draining for this call (an immediate retry answers E_FAIL on QSV; the
-    /// next fed frame produces output in the new format).
+    /// was produced. A stream change renegotiates the output type
+    /// (refresh_out_info) and retries ProcessOutput ONCE within this call.
+    /// When that retry answers a cannot-progress code (NEED_MORE_INPUT,
+    /// NOTACCEPTING, or E_FAIL -- the QSV shape after a renegotiation) the
+    /// stream_change_exhausted flag is set so the calling pump exits at once
+    /// instead of sleeping to its deadline; the next pump starts fresh.
+    /// Any other retry error propagates as a plain drain error.
     fn drain_one(&mut self) -> Result<bool, EncodeError> {
-        match process_output_once(&self.transform, self.provides_samples, self.out_cb_size, 0) {
-            Ok(Some(bytes)) if !bytes.is_empty() => {
-                let frame = normalize_access_unit(&bytes, &mut self.sps, &mut self.pps);
-                self.pending.push_back(frame);
-                Ok(true)
+        let mut retried_stream_change = false;
+        loop {
+            match process_output_once(&self.transform, self.provides_samples, self.out_cb_size, 0) {
+                Ok(Some(bytes)) if !bytes.is_empty() => {
+                    let frame = normalize_access_unit(&bytes, &mut self.sps, &mut self.pps);
+                    self.pending.push_back(frame);
+                    return Ok(true);
+                }
+                Ok(_) => return Ok(false),
+                Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE && !retried_stream_change => {
+                    self.refresh_out_info();
+                    retried_stream_change = true;
+                }
+                Err(e)
+                    if retried_stream_change
+                        && (e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT
+                            || e.code() == MF_E_NOTACCEPTING
+                            || e.code() == E_FAIL) =>
+                {
+                    self.stream_change_exhausted = true;
+                    return Ok(false);
+                }
+                Err(e)
+                    if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT
+                        || e.code() == MF_E_NOTACCEPTING =>
+                {
+                    return Ok(false);
+                }
+                Err(e) => return Err(enc_unavailable(&e)),
             }
-            Ok(_) => Ok(false),
-            Err(e)
-                if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT || e.code() == MF_E_NOTACCEPTING =>
-            {
-                Ok(false)
-            }
-            Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
-                self.refresh_out_info();
-                Ok(false)
-            }
-            Err(e) => Err(enc_unavailable(&e)),
         }
     }
 
     fn pump_sync(&mut self, sample: &IMFSample) -> Result<Option<EncodedFrame>, EncodeError> {
+        self.stream_change_exhausted = false;
         // SAFETY: ProcessInput on a live transform with a live sample.
         match unsafe { self.transform.ProcessInput(0, sample, 0) } {
             Ok(()) => {}
@@ -1602,44 +1767,83 @@ impl MfH264Encoder {
         if self.event_gen.is_none() {
             return self.pump_sync(&sample);
         }
+        self.stream_change_exhausted = false;
         let mut input: Option<IMFSample> = Some(sample);
         let deadline = Instant::now() + ASYNC_DEADLINE;
         // Optimistic first feed: some async MFTs (Intel QSV observed live)
         // never raise METransformNeedInput to a BeginGetEvent callback, but
         // accept input and then produce output pollably. Feed once up front;
-        // MF_E_NOTACCEPTING means wait for the event like everyone else.
+        // MF_E_NOTACCEPTING means wait for the event like everyone else. A
+        // successful optimistic feed consumes one need_input token if any
+        // has accumulated (never below zero).
         if let Some(s) = input.take() {
             // SAFETY: the sample is the locally built input sample for this
             // call and the transform is exclusively owned (&mut self) for the
             // call duration; ProcessInput borrows both only for the call.
             match unsafe { self.transform.ProcessInput(0, &s, 0) } {
-                Ok(()) => {}
+                Ok(()) => {
+                    let _ = saturating_dec_token(&self.need_input);
+                }
                 Err(e) if e.code() == MF_E_NOTACCEPTING => input = Some(s),
                 Err(e) => {
                     return Err(enc_unavailable(&e));
                 }
             }
         }
+        // Feed first when possible, then drain: when both tokens are
+        // pending, draining first could return a frame while this call's
+        // sample sits unfed in `input` and is dropped at the return below.
+        // A feed the MFT refuses (NOTACCEPTING) restores its token, marks
+        // feed_refused for this round, and falls through to the drain in
+        // the SAME iteration -- an MFT that refuses input until drained
+        // must not starve the drain behind the need branch. The mark
+        // resets after a successful feed or a drain, so the next round
+        // retries the feed (post-drain acceptance is the usual shape).
+        let mut feed_refused = false;
         while Instant::now() < deadline {
-            if !self.pending.is_empty() {
+            if !self.pending.is_empty() || self.stream_change_exhausted {
                 break;
             }
-            if self.need_input.swap(false, Ordering::AcqRel) {
-                if let Some(s) = input.take() {
-                    // SAFETY: ProcessInput only after METransformNeedInput,
-                    // on the caller's thread (never from the callback); the
-                    // sample is the locally built input for this call and the
-                    // transform is exclusively owned (&mut self).
-                    match unsafe { self.transform.ProcessInput(0, &s, 0) } {
-                        Ok(()) => {}
-                        Err(e) if e.code() == MF_E_NOTACCEPTING => input = Some(s),
-                        Err(e) => {
-                            return Err(enc_unavailable(&e));
-                        }
+            let mut fed = false;
+            // Peek first: the token is consumed only when a sample is
+            // actually being submitted, and never touched while input is
+            // None (tokens wait for the next call instead of being
+            // discarded).
+            if !feed_refused
+                && input.is_some()
+                && self.need_input.load(Ordering::Acquire) > 0
+                && saturating_dec_token(&self.need_input)
+                && let Some(s) = input.take()
+            {
+                // SAFETY: ProcessInput only after METransformNeedInput,
+                // on the caller's thread (never from the callback); the
+                // sample is the locally built input for this call and the
+                // transform is exclusively owned (&mut self).
+                match unsafe { self.transform.ProcessInput(0, &s, 0) } {
+                    Ok(()) => {
+                        fed = true;
+                        feed_refused = false;
+                    }
+                    Err(e) if e.code() == MF_E_NOTACCEPTING => {
+                        input = Some(s);
+                        restore_token(&self.need_input);
+                        feed_refused = true;
+                    }
+                    Err(e) => {
+                        return Err(enc_unavailable(&e));
                     }
                 }
-            } else if self.have_output.swap(false, Ordering::AcqRel) {
+            }
+            if fed {
+                continue;
+            }
+            // Drain fall-through (feed refused this round, or nothing
+            // feedable pending): have_output is consumed once per drain
+            // attempt, before it -- a drain that produces nothing still
+            // spends its token (the MFT re-fires HaveOutput for more).
+            if saturating_dec_token(&self.have_output) {
                 self.drain_one()?;
+                feed_refused = false;
             } else {
                 std::thread::sleep(Duration::from_millis(1));
             }
@@ -1654,6 +1858,10 @@ impl Drop for MfH264Encoder {
         // re-arming and drop the state's generator/callback slots so the
         // MFT's own references and ours release in order, never after
         // MFShutdown/CoUninitialize.
+        // Flush and shut the transform down BEFORE severing the sink, so an
+        // in-flight async completion cannot re-arm onto a dying generator
+        // after the flush (best-effort; see flush_and_shutdown).
+        flush_and_shutdown(&self.transform, "encoder");
         if let Some(state) = &self.sink_state {
             sever_sink(state);
         }
@@ -1735,6 +1943,16 @@ fn i420_to_nv12_into(frame: &YuvFrame, out: &mut Vec<u8>) {
 // ---------------------------------------------------------------------------
 // Decoder
 // ---------------------------------------------------------------------------
+
+/// Outcome of one try_feed_head submission attempt.
+enum FeedHead {
+    /// The queued sample was accepted and popped.
+    Fed,
+    /// The MFT refused it with MF_E_NOTACCEPTING; the sample stays queued.
+    NotAccepting,
+    /// The input queue was empty; nothing was submitted.
+    Empty,
+}
 
 /// Configure one enumerated decoder candidate: a size-less H.264 input, then an
 /// NV12 output type probed from GetOutputAvailableType (falling back to a
@@ -2015,8 +2233,8 @@ pub struct MfH264Decoder {
     event_gen: Option<IMFMediaEventGenerator>,
     _event_sink: Option<IMFAsyncCallback>,
     sink_state: Option<Arc<SinkState>>,
-    need_input: Arc<AtomicBool>,
-    have_output: Arc<AtomicBool>,
+    need_input: Arc<AtomicUsize>,
+    have_output: Arc<AtomicUsize>,
     _d3d_device: Option<ID3D11Device>,
     _dxgi_manager: Option<IMFDXGIDeviceManager>,
     provides_samples: bool,
@@ -2035,6 +2253,8 @@ pub struct MfH264Decoder {
     fed_total: u64,
     pending: VecDeque<Nv12Frame>,
     input_queue: VecDeque<IMFSample>,
+    /// Decoder twin of the encoder flag (see MfH264Encoder).
+    stream_change_exhausted: bool,
     _session: Arc<SessionInner>,
     _com: ComApartment,
 }
@@ -2136,6 +2356,7 @@ impl MfH264Decoder {
             fed_total: 0,
             pending: VecDeque::new(),
             input_queue: VecDeque::new(),
+            stream_change_exhausted: false,
             _session: session,
             _com: com,
         };
@@ -2245,8 +2466,10 @@ impl MfH264Decoder {
 
     /// Drain one picture into `pending`. Returns whether a frame was
     /// produced. A stream change refreshes the output geometry and retries
-    /// `ProcessOutput` exactly once within this call; a second stream
-    /// change stops draining here.
+    /// `ProcessOutput` exactly once within this call; when that retry
+    /// answers NEED_MORE_INPUT/NOTACCEPTING/E_FAIL the
+    /// stream_change_exhausted flag is set so the calling pump exits at
+    /// once, and any other retry error propagates.
     fn drain_one(&mut self) -> Result<bool, DecodeError> {
         let mut retried_stream_change = false;
         loop {
@@ -2276,12 +2499,21 @@ impl MfH264Decoder {
                 }
                 Ok(_) => return Ok(false),
                 Err(e)
+                    if retried_stream_change
+                        && (e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT
+                            || e.code() == MF_E_NOTACCEPTING
+                            || e.code() == E_FAIL) =>
+                {
+                    self.stream_change_exhausted = true;
+                    return Ok(false);
+                }
+                Err(e)
                     if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT
                         || e.code() == MF_E_NOTACCEPTING =>
                 {
                     return Ok(false);
                 }
-                Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
+                Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE && !retried_stream_change => {
                     // Adopt the MFT's post-SPS output type: re-probe the
                     // available types now that the stream size is known
                     // and set the matching NV12 one (the configure-time
@@ -2320,9 +2552,8 @@ impl MfH264Decoder {
                     })
                     .map_err(|e| dec_unavailable(&e))?;
                     self.refresh_output()?;
-                    if retried_stream_change {
-                        return Ok(false);
-                    }
+                    // Retry ProcessOutput exactly once (the loop continues);
+                    // a second stream change propagates via the Err arm.
                     retried_stream_change = true;
                 }
                 Err(e) => return Err(dec_unavailable(&e)),
@@ -2330,7 +2561,7 @@ impl MfH264Decoder {
         }
     }
 
-    fn try_feed_head(&mut self) -> Result<(), DecodeError> {
+    fn try_feed_head(&mut self) -> Result<FeedHead, DecodeError> {
         if let Some(sample) = self.input_queue.front() {
             // SAFETY: ProcessInput on a live transform with a live sample;
             // the sample stays queued unless the MFT accepted it.
@@ -2338,24 +2569,26 @@ impl MfH264Decoder {
                 Ok(()) => {
                     self.input_queue.pop_front();
                     self.fed_total = self.fed_total.saturating_add(1);
+                    Ok(FeedHead::Fed)
                 }
-                Err(e) if e.code() == MF_E_NOTACCEPTING => {}
-                Err(e) => return Err(dec_unavailable(&e)),
+                Err(e) if e.code() == MF_E_NOTACCEPTING => Ok(FeedHead::NotAccepting),
+                Err(e) => Err(dec_unavailable(&e)),
             }
+        } else {
+            Ok(FeedHead::Empty)
         }
-        Ok(())
     }
 
     fn pump_sync(&mut self) -> Result<Option<Nv12Frame>, DecodeError> {
+        self.stream_change_exhausted = false;
         // Feed every queued sample the MFT will take before draining: a
         // decoder that needs several AUs before its first output must not
         // be drained dry between feeds (NOTACCEPTING leaves the rest queued
         // for the next call instead of dropping them).
         while !self.input_queue.is_empty() {
-            let before = self.input_queue.len();
-            self.try_feed_head()?;
-            if self.input_queue.len() == before {
-                break;
+            match self.try_feed_head()? {
+                FeedHead::Fed => {}
+                FeedHead::NotAccepting | FeedHead::Empty => break,
             }
         }
         // The sync decoder blocks inside ProcessOutput until it can
@@ -2381,18 +2614,37 @@ impl MfH264Decoder {
         if self.event_gen.is_none() {
             return self.pump_sync();
         }
+        self.stream_change_exhausted = false;
         // Optimistic first feed (see the encoder pump): some async MFTs
-        // accept input before any NeedInput event is observed.
-        self.try_feed_head()?;
+        // accept input before any NeedInput event is observed. A successful
+        // optimistic feed consumes one need_input token if any accumulated.
+        match self.try_feed_head()? {
+            FeedHead::Fed => {
+                let _ = saturating_dec_token(&self.need_input);
+            }
+            FeedHead::NotAccepting | FeedHead::Empty => {}
+        }
         let deadline = Instant::now() + ASYNC_DEADLINE;
         while Instant::now() < deadline {
-            if !self.pending.is_empty() {
+            if !self.pending.is_empty() || self.stream_change_exhausted {
                 break;
             }
-            if self.need_input.swap(false, Ordering::AcqRel) {
-                self.try_feed_head()?;
-            } else if self.have_output.swap(false, Ordering::AcqRel) {
+            // have_output first, consumed once per drain attempt before it;
+            // need_input is consumed only when a queued sample is actually
+            // being submitted (the non-empty check short-circuits before
+            // the token is touched, so tokens are never discarded while
+            // the queue is empty). On NOTACCEPTING the sample stays queued
+            // and its token is restored for the next attempt.
+            if saturating_dec_token(&self.have_output) {
                 self.drain_one()?;
+            } else if !self.input_queue.is_empty() && saturating_dec_token(&self.need_input) {
+                match self.try_feed_head()? {
+                    FeedHead::Fed => {}
+                    FeedHead::NotAccepting | FeedHead::Empty => {
+                        restore_token(&self.need_input);
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                }
             } else {
                 std::thread::sleep(Duration::from_millis(1));
             }
@@ -2434,7 +2686,8 @@ impl MfH264Decoder {
 
 impl Drop for MfH264Decoder {
     fn drop(&mut self) {
-        // Same sink-cycle break as the encoder (see its Drop impl).
+        // Same flush-then-sever teardown as the encoder (see its Drop impl).
+        flush_and_shutdown(&self.transform, "decoder");
         if let Some(state) = &self.sink_state {
             sever_sink(state);
         }
@@ -2613,6 +2866,52 @@ mod tests {
     /// segment boundary cannot mix geometries through the pending queue —
     /// the size-less output type still exercises the stream-change refresh
     /// on each segment's first frame).
+    #[test]
+    fn saturating_dec_token_never_underflows() {
+        let counter = AtomicUsize::new(0);
+        assert!(
+            !saturating_dec_token(&counter),
+            "an empty counter fabricates a token"
+        );
+        assert_eq!(counter.load(Ordering::Acquire), 0);
+        counter.store(2, Ordering::SeqCst);
+        assert!(saturating_dec_token(&counter));
+        assert_eq!(counter.load(Ordering::Acquire), 1);
+        assert!(saturating_dec_token(&counter));
+        assert_eq!(counter.load(Ordering::Acquire), 0);
+        assert!(!saturating_dec_token(&counter));
+        assert_eq!(
+            counter.load(Ordering::Acquire),
+            0,
+            "the counter wrapped below zero"
+        );
+        // Restore + consume round-trips back to the same count.
+        restore_token(&counter);
+        assert!(saturating_dec_token(&counter));
+        assert_eq!(counter.load(Ordering::Acquire), 0);
+        // Concurrent producers: every increment is accountable to exactly
+        // one successful decrement after the producers join.
+        let shared = Arc::new(AtomicUsize::new(0));
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let shared = Arc::clone(&shared);
+            handles.push(std::thread::spawn(move || {
+                for _ in 0..250 {
+                    shared.fetch_add(1, Ordering::Release);
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().expect("producer thread");
+        }
+        let mut taken = 0usize;
+        while saturating_dec_token(&shared) {
+            taken += 1;
+        }
+        assert_eq!(taken, 1000);
+        assert_eq!(shared.load(Ordering::Acquire), 0);
+    }
+
     #[test]
     fn mf_hw_roundtrip_proves_encoder_and_both_decoders() {
         let test_start = Instant::now();

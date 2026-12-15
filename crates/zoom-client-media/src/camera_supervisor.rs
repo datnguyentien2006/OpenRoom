@@ -201,6 +201,16 @@ struct Shared {
     frame: Mutex<Option<Arc<YuvFrame>>>,
     finished: Mutex<bool>,
     finished_cv: Condvar,
+    /// Sleep/wake for the worker: `sleep_sliced` waits on this condvar and
+    /// wakes immediately when stop/enabled/reset_backoff/device_change are
+    /// mutated by another thread (see notify_wake). A separate condvar from
+    /// finished_cv so a backoff wake never disturbs shutdown waiting.
+    wake: Mutex<()>,
+    wake_cv: Condvar,
+    /// Bumped by every notify_wake: lets a sleeper tell a fresh mutation
+    /// from the level of the flags (enabled=true is the normal level, not a
+    /// wake request, and checking levels alone would busy-spin in Off).
+    wake_gen: AtomicU64,
     params: Params,
 }
 
@@ -224,6 +234,9 @@ impl Shared {
             frame: Mutex::new(None),
             finished: Mutex::new(false),
             finished_cv: Condvar::new(),
+            wake: Mutex::new(()),
+            wake_cv: Condvar::new(),
+            wake_gen: AtomicU64::new(0),
             params,
         }
     }
@@ -232,8 +245,78 @@ impl Shared {
         CameraState::from_u8(self.state.load(Ordering::Acquire))
     }
 
+    fn clear_frame(&self) {
+        *self.frame.lock().expect("frame mutex") = None;
+    }
+
     fn set_state(&self, s: CameraState) {
+        // A retained frame must not outlive the states that mean "no usable
+        // picture": clear it before publishing Off/Lost/Paused, so a reader
+        // that sees one of those states never also sees the stale frame.
+        if matches!(
+            s,
+            CameraState::Off | CameraState::Lost | CameraState::Paused
+        ) {
+            self.clear_frame();
+        }
         self.state.store(s as u8, Ordering::Release);
+    }
+
+    /// Snapshot of the four flags a backoff/poll sleep cares about.
+    fn wake_snapshot(&self) -> [bool; 4] {
+        [
+            self.stop.load(Ordering::Acquire),
+            self.enabled.load(Ordering::Acquire),
+            self.reset_backoff.load(Ordering::Acquire),
+            self.device_change.load(Ordering::Acquire),
+        ]
+    }
+
+    /// True when any of the four flags changed (or a wake was notified)
+    /// since the snapshot/generation a sleep started from. Comparing
+    /// against the baseline taken at sleep entry is what makes this an
+    /// edge test: enabled=true is the steady level while running and
+    /// paused, enabled=false is the steady level while off, and neither
+    /// may wake a sleep by itself or the poll sleeps would busy-spin.
+    fn wake_requested(&self, baseline: [bool; 4], generation: u64) -> bool {
+        self.wake_gen.load(Ordering::Acquire) != generation || self.wake_snapshot() != baseline
+    }
+
+    /// A stop, or a one-shot flag (reset_backoff/device_change) the worker
+    /// loop-top has not consumed yet, is already pending. Checked at
+    /// sleep entry and again under the wake lock in sleep_sliced, so a
+    /// request that landed while the worker was busy elsewhere (e.g.
+    /// inside open(), before any baseline snapshot) still returns the
+    /// sleep at once instead of being folded into that baseline and
+    /// sleeping a full backoff. `enabled` is deliberately not in this
+    /// set: it is a level, and the Off branch sleeps with it steady-low.
+    fn pending_wake_request(&self) -> bool {
+        self.stop.load(Ordering::Acquire)
+            || self.reset_backoff.load(Ordering::Acquire)
+            || self.device_change.load(Ordering::Acquire)
+    }
+
+    /// Wake a worker sleeping in sleep_sliced. Callers store their atomic
+    /// FIRST, then call this: the store bumps the generation, then the wake
+    /// mutex is taken and notified. Exactly what this guarantees:
+    /// - a mutation that lands WHILE the worker sleeps wakes it promptly
+    ///   (the snapshot/generation change is seen on recheck); and
+    /// - a stop/reset_backoff/device_change already pending when a
+    ///   sleep is entered (pending_wake_request, rechecked under the
+    ///   wake lock) makes that sleep return at once, for the loop-top
+    ///   to consume.
+    ///
+    /// NOT guaranteed: an enabled-only change (a level, not a one-shot)
+    /// landing before a sleep's baseline snapshot is folded into that
+    /// baseline, so that sleep runs to its deadline/next wake and the
+    /// change is observed at the next loop top -- at most one poll
+    /// interval for poll sleeps, up to the remaining backoff for a
+    /// backoff sleep entered afterwards. set_enabled(true) is exempt in
+    /// practice: it also sets the one-shot reset_backoff.
+    fn notify_wake(&self) {
+        self.wake_gen.fetch_add(1, Ordering::AcqRel);
+        let _guard = self.wake.lock().unwrap_or_else(|e| e.into_inner());
+        self.wake_cv.notify_all();
     }
 
     fn counters(&self) -> Counters {
@@ -263,20 +346,45 @@ impl Shared {
         *self.last_error.lock().expect("last_error mutex") = None;
     }
 
-    /// Sleep for `total`, waking early if a stop is requested so a shutdown is
-    /// not delayed by a long backoff.
+    /// Sleep for `total` on the wake condvar. Returns early when a flag
+    /// mutates during the sleep, or at once when stop/reset_backoff/
+    /// device_change is already pending at entry (see notify_wake for
+    /// the exact guarantee, including the enabled-level exception).
+    /// Elapsed time is accounted against a deadline, so spurious wakeups
+    /// (or a notify that changed nothing) do not shorten the total sleep.
     fn sleep_sliced(&self, total: Duration) {
         if total.is_zero() {
             thread::yield_now();
             return;
         }
-        let step = Duration::from_millis(1).min(total);
+        // Pending one-shot/stop at entry (e.g. requested during open(),
+        // before this snapshot): return now and let the loop-top consume
+        // it, rather than folding it into the baseline and sleeping the
+        // full duration. The under-lock recheck below closes the window
+        // between this load and the snapshot: a store-then-notify
+        // producer either lands before that recheck (seen there) or
+        // blocks on the wake lock until this thread is actually waiting
+        // (and its notify then wakes it).
+        if self.pending_wake_request() {
+            return;
+        }
+        let baseline = self.wake_snapshot();
+        let generation = self.wake_gen.load(Ordering::Acquire);
+        if self.wake_requested(baseline, generation) {
+            return;
+        }
         let deadline = Instant::now() + total;
-        while !self.stop.load(Ordering::Acquire) {
-            if Instant::now() >= deadline {
+        let mut guard = self.wake.lock().unwrap_or_else(|e| e.into_inner());
+        while !self.wake_requested(baseline, generation) && !self.pending_wake_request() {
+            let now = Instant::now();
+            if now >= deadline {
                 break;
             }
-            thread::sleep(step.min(deadline.saturating_duration_since(Instant::now())));
+            let (next, _) = self
+                .wake_cv
+                .wait_timeout(guard, deadline - now)
+                .unwrap_or_else(|e| e.into_inner());
+            guard = next;
         }
     }
 }
@@ -309,6 +417,7 @@ impl CameraSupervisor {
     pub fn with_params_and_state(open: OpenDevice, params: Params, enabled: bool) -> Self {
         let shared = Arc::new(Shared::new(params));
         shared.enabled.store(enabled, Ordering::Release);
+        shared.notify_wake();
         if !enabled {
             // With no device yet and the worker about to start, the honest state
             // is already Off rather than the `Opening` a fresh `Shared` holds.
@@ -347,6 +456,7 @@ impl CameraSupervisor {
             // frame actually flows (the `clear_last_error` before `Running`).
             self.shared.reset_backoff.store(true, Ordering::Release);
         }
+        self.shared.notify_wake();
     }
 
     /// Ask the worker to release the device it holds and open a fresh one,
@@ -360,6 +470,7 @@ impl CameraSupervisor {
     /// retarget is a fresh start rather than a retry the budget refuses.
     pub fn request_reopen(&self) {
         self.shared.device_change.store(true, Ordering::Release);
+        self.shared.notify_wake();
     }
 
     /// Whether the camera is currently asked to be on.
@@ -404,6 +515,7 @@ impl CameraSupervisor {
     /// device was still held.
     pub fn shutdown_timeout(&mut self, timeout: Duration) -> Shutdown {
         self.shared.stop.store(true, Ordering::Release);
+        self.shared.notify_wake();
         let deadline = Instant::now() + timeout;
         let mut finished = self.shared.finished.lock().expect("finished mutex");
         while !*finished {
@@ -443,6 +555,7 @@ impl Drop for CameraSupervisor {
         // it if it has already finished. A worker that is mid-pull will observe
         // the stop flag and close the device on its own, then the thread ends.
         self.shared.stop.store(true, Ordering::Release);
+        self.shared.notify_wake();
         if let Some(h) = self.worker.take()
             && self.shared.is_finished()
         {
@@ -494,8 +607,25 @@ impl FrameReader {
     }
 }
 
+/// Panic backstop for the finished flag: if the state machine unwinds
+/// through a panicking open() (or any other panic), shutdown() still wakes
+/// and reports `Closed` instead of waiting out its timeout. The normal
+/// end-of-run set below is kept too; both are idempotent (setting true and
+/// notifying again after the first notify is harmless).
+struct FinishedGuard(Arc<Shared>);
+
+impl Drop for FinishedGuard {
+    fn drop(&mut self) {
+        let mut finished = self.0.finished.lock().unwrap_or_else(|e| e.into_inner());
+        *finished = true;
+        drop(finished);
+        self.0.finished_cv.notify_all();
+    }
+}
+
 /// The worker: the state machine that owns the device.
 fn run(shared: Arc<Shared>, mut open: OpenDevice) {
+    let _finished_guard = FinishedGuard(Arc::clone(&shared));
     let start = Instant::now();
     let mut device: Option<Box<dyn Capture>> = None;
     let mut backoff = shared.params.backoff_base;
@@ -568,9 +698,16 @@ fn run(shared: Arc<Shared>, mut open: OpenDevice) {
                     shared.set_last_error(msg);
                     shared.retries.fetch_add(1, Ordering::Relaxed);
                     attempts += 1;
-                    shared.set_state(CameraState::Retrying);
-                    shared.sleep_sliced(backoff);
-                    backoff = (backoff * 2).min(shared.params.backoff_max);
+                    if attempts >= shared.params.max_attempts {
+                        // Budget exhausted: park straight in Paused (the
+                        // frame clear rides along in set_state) instead of
+                        // sleeping one more backoff nobody will use.
+                        shared.set_state(CameraState::Paused);
+                    } else {
+                        shared.set_state(CameraState::Retrying);
+                        shared.sleep_sliced(backoff);
+                        backoff = (backoff * 2).min(shared.params.backoff_max);
+                    }
                     continue;
                 }
             }
@@ -602,11 +739,17 @@ fn run(shared: Arc<Shared>, mut open: OpenDevice) {
             }
             shared.lost.fetch_add(1, Ordering::Relaxed);
             shared.set_last_error(LOST_REASON.to_string());
-            shared.set_state(CameraState::Lost);
             shared.retries.fetch_add(1, Ordering::Relaxed);
             attempts += 1;
-            shared.sleep_sliced(backoff);
-            backoff = (backoff * 2).min(shared.params.backoff_max);
+            if attempts >= shared.params.max_attempts {
+                // As on the open-failure path: straight to Paused (frame
+                // cleared by set_state), no wasted final backoff sleep.
+                shared.set_state(CameraState::Paused);
+            } else {
+                shared.set_state(CameraState::Lost);
+                shared.sleep_sliced(backoff);
+                backoff = (backoff * 2).min(shared.params.backoff_max);
+            }
             continue;
         }
 
@@ -636,6 +779,8 @@ fn run(shared: Arc<Shared>, mut open: OpenDevice) {
         shared.drops.fetch_add(1, Ordering::Relaxed);
     }
     shared.set_state(CameraState::Stopped);
+    // The FinishedGuard at the top of run() repeats this on drop (its real
+    // job is the panic path); setting/notifying twice is idempotent.
     *shared.finished.lock().expect("finished mutex") = true;
     shared.finished_cv.notify_all();
 }
@@ -1257,6 +1402,192 @@ mod tests {
             "a recovered camera still reports an error"
         );
         assert_eq!(sup.shutdown(), Shutdown::Closed);
+    }
+
+    #[test]
+    fn a_long_backoff_wakes_promptly_on_reopen_and_on_off() {
+        // A multi-second backoff must not delay a retarget or an off: both
+        // wake the condvar sleep at once. The bound is 2 s (generous for a
+        // loaded CI host) against a 5 s backoff, which still proves the
+        // wake happened instead of the sleep running out.
+        let long_backoff = Params {
+            backoff_base: Duration::from_secs(5),
+            backoff_max: Duration::from_secs(5),
+            max_attempts: 100,
+            shutdown_timeout: Duration::from_secs(1),
+            ..fast()
+        };
+        let factory: OpenDevice = Box::new(|| Err("no camera".to_string()));
+        let mut sup = CameraSupervisor::with_params(factory, long_backoff);
+        assert!(
+            wait_until(Duration::from_millis(500), || sup.counters().retries >= 1),
+            "never entered backoff: {:?}",
+            sup.counters()
+        );
+        let before = sup.counters().retries;
+        let t0 = Instant::now();
+        sup.request_reopen();
+        assert!(
+            wait_until(Duration::from_secs(2), || sup.counters().retries > before),
+            "request_reopen did not wake the backoff promptly"
+        );
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "reopen wake took {:?}",
+            t0.elapsed()
+        );
+        assert_eq!(sup.shutdown(), Shutdown::Closed);
+
+        let factory: OpenDevice = Box::new(|| Err("no camera".to_string()));
+        let mut sup = CameraSupervisor::with_params(factory, long_backoff);
+        assert!(wait_until(Duration::from_millis(500), || sup
+            .counters()
+            .retries
+            >= 1));
+        let t0 = Instant::now();
+        sup.set_enabled(false);
+        assert!(
+            wait_until(Duration::from_secs(2), || sup.state() == CameraState::Off),
+            "set_enabled(false) did not wake the backoff promptly: {:?}",
+            sup.state()
+        );
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "off wake took {:?}",
+            t0.elapsed()
+        );
+        assert_eq!(sup.shutdown(), Shutdown::Closed);
+    }
+
+    #[test]
+    fn a_reopen_requested_during_open_is_not_delayed_by_the_following_backoff() {
+        // The pre-baseline race: request_reopen() lands while the worker is
+        // inside open(), so its generation bump precedes any sleep baseline.
+        // The following backoff sleep must still return at once (pending
+        // one-shot check) and the reopen must happen well under the 5 s
+        // backoff (2 s generous bound), which the unfixed baseline-folding
+        // sleep would miss by the full backoff.
+        let events = Arc::new(Events::default());
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let factory: OpenDevice = {
+            let events = Arc::clone(&events);
+            let release = Arc::clone(&release);
+            Box::new(move || {
+                let first = events.opens.fetch_add(1, Ordering::Relaxed) == 0;
+                if first {
+                    let _ = entered_tx.send(());
+                    let (lock, cv) = &*release;
+                    let mut released = lock.lock().expect("release gate");
+                    while !*released {
+                        released = cv.wait(released).expect("release gate wait");
+                    }
+                }
+                Err("no camera".to_string())
+            })
+        };
+        let params = Params {
+            backoff_base: Duration::from_secs(5),
+            backoff_max: Duration::from_secs(5),
+            max_attempts: 100,
+            shutdown_timeout: Duration::from_secs(1),
+            ..fast()
+        };
+        let mut sup = CameraSupervisor::with_params(factory, params);
+        entered_rx
+            .recv_timeout(Duration::from_millis(500))
+            .expect("worker never entered open");
+        sup.request_reopen();
+        let t0 = Instant::now();
+        *release.0.lock().expect("release gate") = true;
+        release.1.notify_all();
+        assert!(
+            wait_until(Duration::from_secs(2), || events
+                .opens
+                .load(Ordering::Relaxed)
+                >= 2),
+            "reopen was delayed by the backoff: opens {}, retries {:?}",
+            events.opens.load(Ordering::Relaxed),
+            sup.counters()
+        );
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "reopen after release took {:?}",
+            t0.elapsed()
+        );
+        assert_eq!(sup.shutdown(), Shutdown::Closed);
+    }
+
+    #[test]
+    fn turning_off_clears_the_retained_frame() {
+        let events = Arc::new(Events::default());
+        let mut sup = CameraSupervisor::with_params(scripted(&events, Script::Healthy), fast());
+        assert!(wait_until(Duration::from_millis(500), || sup
+            .latest()
+            .is_some()));
+        sup.set_enabled(false);
+        assert!(wait_until(Duration::from_millis(500), || sup.state()
+            == CameraState::Off));
+        assert!(
+            sup.latest().is_none(),
+            "a retained frame survived camera off"
+        );
+        assert_eq!(sup.shutdown(), Shutdown::Closed);
+    }
+
+    #[test]
+    fn the_final_attempt_parks_in_paused_without_a_last_backoff_sleep() {
+        // Budget of 2 with an 800 ms base: with the fix Paused lands after
+        // the first backoff (~800 ms); sleeping once more (doubled to
+        // 1.6 s) would push it past 2.4 s. The 1.4 s bound keeps >500 ms
+        // of slack for a loaded host while still catching the extra sleep.
+        let factory: OpenDevice = Box::new(|| Err("no camera".to_string()));
+        let params = Params {
+            backoff_base: Duration::from_millis(800),
+            backoff_max: Duration::from_secs(5),
+            max_attempts: 2,
+            ..fast()
+        };
+        let mut sup = CameraSupervisor::with_params(factory, params);
+        let t0 = Instant::now();
+        assert!(
+            wait_until(Duration::from_secs(3), || sup.state()
+                == CameraState::Paused),
+            "never paused: {:?}",
+            sup.counters()
+        );
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(1400),
+            "Paused took {elapsed:?}: a redundant final backoff was slept"
+        );
+        assert!(
+            sup.counters().retries >= 2,
+            "budget not spent: {:?}",
+            sup.counters()
+        );
+        assert_eq!(sup.shutdown(), Shutdown::Closed);
+    }
+
+    #[test]
+    fn a_panicking_open_lets_shutdown_complete_as_closed() {
+        // The FinishedGuard must set the finished flag on unwind: a panic
+        // unwinding through open() still lets shutdown() see the
+        // worker finish and report Closed, promptly, not TimedOut.
+        let factory: OpenDevice = Box::new(|| panic!("open exploded"));
+        let params = Params {
+            shutdown_timeout: Duration::from_secs(5),
+            ..fast()
+        };
+        let mut sup = CameraSupervisor::with_params(factory, params);
+        let t0 = Instant::now();
+        let outcome = sup.shutdown();
+        assert_eq!(outcome, Shutdown::Closed);
+        assert!(
+            t0.elapsed() < Duration::from_secs(5),
+            "shutdown after the panic took {:?}",
+            t0.elapsed()
+        );
     }
 
     #[test]
