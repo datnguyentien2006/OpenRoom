@@ -48,11 +48,21 @@
 //! size is seen twice in a row the pool is `Recreate`d at it and the next
 //! frame is converted there — a lone sighting is a resize in flight, not a
 //! settled size, and recreating on it would churn the pool through every
-//! intermediate size of a drag. Three consecutive failed recreates close
-//! the share (`open = false`) instead of retrying forever on a frozen
-//! picture. A window's `Closed`
-//! event flips an atomic that `is_open` folds in, so a window the user closes
-//! ends the share on the capture thread's next pull instead of hanging.
+//! intermediate size of a drag. Three consecutive failed pool recreates
+//! schedule a full re-attach instead of closing the share: the capture is
+//! torn down and rebuilt ([`crate::wgc_reattach`] carries the retry budget),
+//! and only a budget exhausted over both attempts and wall-clock time closes
+//! the share.
+//!
+//! A capture item that closes mid-share — the ALT+TAB fullscreen drop is the
+//! common case — flips an atomic the next pull turns into that same
+//! re-attach, rather than ending the share on the spot. `is_open` no longer
+//! folds the closed flag in: a genuinely closed window is the one zero-delay
+//! end (`IsWindow`), and every other death gets the re-attach budget first.
+//! A minimized window is the exception that burns no budget: while it is
+//! iconified the pull answers `None` and the budget state is cleared, so
+//! restoring it resumes on a fresh ladder — dropping the capture only if its
+//! own `Closed` flag fired.
 //!
 //! # Verification
 //!
@@ -64,7 +74,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use windows::Foundation::TypedEventHandler;
 use windows::Graphics::Capture::{
@@ -103,15 +113,16 @@ use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemIntero
 use windows::Win32::System::WinRT::RoGetActivationFactory;
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GW_OWNER, GWL_EXSTYLE, GetClassNameW, GetWindow, GetWindowLongPtrW, GetWindowRect,
-    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
-    WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
+    IsWindowVisible, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
 };
 use windows::core::{BOOL, HRESULT, HSTRING, IInspectable, Interface, Result as WinResult};
 
 use crate::capture::Capture;
 use crate::frame::YuvFrame;
-use crate::screen::{bgra_to_i420, bgra_to_i420_fit, drain_to_latest};
+use crate::screen::{bgra_to_i420_fit, drain_to_latest};
 use crate::screen_source::{CaptureTarget, TargetLabel};
+use crate::wgc_reattach::{reattach_backoff, reattach_exhausted};
 use crate::window_list::{RejectionRule, TITLE_MAX, WindowFacts, clean_title, rejection_rule};
 
 /// A named failure for the cases the API reports as a bare E_FAIL.
@@ -542,36 +553,87 @@ struct Staging {
     format: i32,
 }
 
+/// One live capture: the item, its free-threaded pool and the session pulling
+/// from it, plus the `Closed` flag that item's handler sets.
+///
+/// Extracted from `WgcScreen` so a re-attach can drop and rebuild exactly this
+/// bundle — handler detached, session and pool closed — without touching the
+/// device, the staging texture or the caller's target size. Dropping it is the
+/// teardown the old `WgcScreen::drop` did for the whole share.
+struct ActiveCapture {
+    pool: Direct3D11CaptureFramePool,
+    /// The item whose `Closed` event signals mid-share death. Kept so the
+    /// handler can be removed on drop, and so a monitor/window closed
+    /// mid-share is observable.
+    item: GraphicsCaptureItem,
+    /// The token `GraphicsCaptureItem::Closed` returned, for `RemoveClosed`.
+    closed_token: i64,
+    /// Set from the item's `Closed` event: the system retired the item (the
+    /// ALT+TAB fullscreen drop) or the window went away. `frame` turns this
+    /// into a re-attach; it no longer ends the share on its own.
+    closed: Arc<AtomicBool>,
+    session: GraphicsCaptureSession,
+    /// The frame size the pool currently delivers. A frame of another size is
+    /// the signal to `Recreate` the pool before converting.
+    pool_size: (i32, i32),
+}
+
+impl Drop for ActiveCapture {
+    fn drop(&mut self) {
+        // Detach the closed handler before tearing the item down, then end
+        // capture before the pool goes away. All best effort on the way out;
+        // a failure here has no caller to report to.
+        let _ = self.item.RemoveClosed(self.closed_token);
+        let _ = self.session.Close();
+        let _ = self.pool.Close();
+    }
+}
+
 /// A display (whichever [`WgcScreen::open_target`] opened), producing frames.
 pub struct WgcScreen {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
-    pool: Direct3D11CaptureFramePool,
+    /// The live capture bundle, if one is built. `None` between a death and
+    /// its re-attach (or while a budget wait is counting down), and the
+    /// re-attach gate in `frame` is what rebuilds it.
+    // Boxed: the capture's WinRT handles are large, and an inline Option
+    // pushed `WgcScreen` past clippy's large-enum-variant threshold in
+    // `ScreenSource::Wgc`.
+    capture: Option<Box<ActiveCapture>>,
+    /// The target this share opened, kept so a re-attach rebuilds the same
+    /// monitor or window that died rather than whatever is primary now.
+    // Boxed with the capture: `CaptureTarget`'s BrowserTab variant is
+    // over 100 bytes of strings/vec, and inline it kept `WgcScreen`
+    // past clippy's large-enum-variant threshold in `ScreenSource::Wgc`.
+    capture_target: Box<CaptureTarget>,
+    /// A re-attach is owed: the pool recreates or the readbacks failed three
+    /// (resp. five) times in a row, so the next pull rebuilds the capture
+    /// even if its item never reported `Closed`.
+    needs_reattach: bool,
+    /// Re-attach attempts made in the current death episode. Reset on a
+    /// successful re-attach and while the target window is minimized.
+    reattach_attempts: u32,
+    /// When the current death episode's first re-attach failed; the budget's
+    /// wall-clock half measures from here.
+    reattach_started_at: Option<Instant>,
+    /// The earliest instant the next re-attach attempt may run. `frame` never
+    /// sleeps: a pull before this instant simply answers `None`.
+    next_reattach_at: Option<Instant>,
+    /// Consecutive readback failures. Reset by a successful frame; at five
+    /// the capture is dropped and a re-attach scheduled.
+    readback_failures: u32,
     /// The WinRT device the pool was created with. `Recreate` needs it again
     /// when a window (or a display whose mode changed) changes size mid-share.
     winrt_device: IDirect3DDevice,
-    /// The item whose `Closed` event ends the share. Kept so the handler can be
-    /// removed on drop, and so a monitor/window closed mid-share is observable.
-    item: GraphicsCaptureItem,
-    /// The token `GraphicsCaptureItem::Closed` returned, for `RemoveClosed`.
-    closed_token: i64,
-    /// Set from the item's `Closed` event: the window was closed (or the system
-    /// retired the item). `is_open` folds it in, so the capture thread ends the
-    /// share on its next pull instead of waiting forever on a dead item.
-    closed: Arc<AtomicBool>,
-    /// The frame size the pool currently delivers. A frame of another size is
-    /// the signal to `Recreate` the pool before converting.
-    pool_size: (i32, i32),
     /// A mismatched size seen once and not yet acted on: the resize
     /// coalescing half of `frame`'s resize handling. A second consecutive
     /// frame at this size is the settled size worth recreating the pool for;
     /// a frame back at `pool_size` clears it.
     pending_size: Option<(u32, u32)>,
     /// Consecutive failed pool recreates for a settled new size. Reset by a
-    /// successful recreate; at three the share closes (`open = false`) rather
-    /// than retrying a recreation the compositor keeps refusing.
+    /// successful recreate or a successful re-attach; at three the capture is
+    /// dropped and a full re-attach scheduled instead of closing the share.
     recreate_failures: u32,
-    session: GraphicsCaptureSession,
     staging: Option<Staging>,
     width: u32,
     height: u32,
@@ -628,6 +690,57 @@ impl WgcScreen {
         let inspectable = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi) }?;
         let winrt_device: IDirect3DDevice = inspectable.cast()?;
 
+        let capture = Self::build_capture(&winrt_device, &target)?;
+        let (width, height) = capture.pool_size;
+
+        Ok(Self {
+            device,
+            context,
+            capture: Some(Box::new(capture)),
+            capture_target: Box::new(target),
+            needs_reattach: false,
+            reattach_attempts: 0,
+            reattach_started_at: None,
+            next_reattach_at: None,
+            readback_failures: 0,
+            winrt_device,
+            pending_size: None,
+            recreate_failures: 0,
+            staging: None,
+            width: width as u32,
+            height: height as u32,
+            target: None,
+            open: true,
+            last_copy: Duration::ZERO,
+            last_convert: Duration::ZERO,
+            _com: com,
+        })
+    }
+
+    /// The window handle behind a Window/BrowserTab target, if this share has
+    /// one. Monitors have no HWND to poll, so they answer `None` and their
+    /// deaths are only ever the `Closed` flag and the re-attach budget.
+    fn target_hwnd(&self) -> Option<HWND> {
+        match &*self.capture_target {
+            CaptureTarget::Window { hwnd, .. } | CaptureTarget::BrowserTab { hwnd, .. } => {
+                Some(HWND(*hwnd as usize as *mut std::ffi::c_void))
+            }
+            _ => None,
+        }
+    }
+
+    /// Build the whole live capture for `target` against `winrt_device`: the
+    /// item (monitor by handle, window by `CreateForWindow`), a free-threaded
+    /// pool at the item's size, a session, its `Closed` handler, and
+    /// `StartCapture`.
+    ///
+    /// Shared by `open_target` (the first build, whose errors propagate
+    /// unchanged) and `try_reattach` (the rebuild after a mid-share death), so
+    /// the two paths can never drift into creating subtly different captures.
+    fn build_capture(
+        winrt_device: &IDirect3DDevice,
+        target: &CaptureTarget,
+    ) -> WinResult<ActiveCapture> {
         let interop: IGraphicsCaptureItemInterop = unsafe {
             RoGetActivationFactory(&HSTRING::from(
                 "Windows.Graphics.Capture.GraphicsCaptureItem",
@@ -651,17 +764,17 @@ impl WgcScreen {
                 // back names the monitor that opens here.
                 let monitors = ordered_monitors();
                 let monitor = *monitors
-                    .get(index as usize)
+                    .get(*index as usize)
                     .ok_or_else(|| fail("the chosen display is no longer attached"))?;
                 if monitor.is_invalid() {
                     return Err(fail("the requested monitor was not found"));
                 }
                 unsafe { interop.CreateForMonitor(monitor) }?
             }
-            CaptureTarget::Window { hwnd, .. } => Self::item_for_window(&interop, hwnd)?,
+            CaptureTarget::Window { hwnd, .. } => Self::item_for_window(&interop, *hwnd)?,
             // A browser tab captures its window (the caller activated the tab
             // first); the item is the window's, exactly as the Window arm.
-            CaptureTarget::BrowserTab { hwnd, .. } => Self::item_for_window(&interop, hwnd)?,
+            CaptureTarget::BrowserTab { hwnd, .. } => Self::item_for_window(&interop, *hwnd)?,
         };
 
         let size = item.Size()?;
@@ -672,7 +785,7 @@ impl WgcScreen {
         // Two buffers is the minimum and enough: the pull closes each frame
         // before asking for the next.
         let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
-            &winrt_device,
+            winrt_device,
             DirectXPixelFormat::B8G8R8A8UIntNormalized,
             2,
             size,
@@ -682,12 +795,23 @@ impl WgcScreen {
         // The item's `Closed` event is the one signal a window share cannot
         // poll for: a closed window delivers no frame and no error, so without
         // this the capture thread would sit on a dead item until the user
-        // pressed Stop. The flag is read by `is_open`, which the capture thread
-        // already checks on every empty pull.
+        // pressed Stop. The flag is read by `frame`'s re-attach gate on every
+        // pull; the handler also names the target it was built for, so a death
+        // in the log says which share died.
         let closed = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&closed);
+        let closed_hwnd: u64 = match target {
+            CaptureTarget::Window { hwnd, .. } | CaptureTarget::BrowserTab { hwnd, .. } => *hwnd,
+            _ => 0,
+        };
+        let closed_target = format!("{target:?}");
         let handler =
             TypedEventHandler::<GraphicsCaptureItem, IInspectable>::new(move |_sender, _args| {
+                tracing::warn!(
+                    hwnd = format!("0x{:x}", closed_hwnd),
+                    target = %closed_target,
+                    "wgc capture item closed"
+                );
                 flag.store(true, Ordering::Release);
                 Ok(())
             });
@@ -695,27 +819,69 @@ impl WgcScreen {
 
         session.StartCapture()?;
 
-        Ok(Self {
-            device,
-            context,
+        Ok(ActiveCapture {
             pool,
-            winrt_device,
             item,
             closed_token,
             closed,
-            pool_size: (size.Width, size.Height),
-            pending_size: None,
-            recreate_failures: 0,
             session,
-            staging: None,
-            width: size.Width as u32,
-            height: size.Height as u32,
-            target: None,
-            open: true,
-            last_copy: Duration::ZERO,
-            last_convert: Duration::ZERO,
-            _com: com,
+            pool_size: (size.Width, size.Height),
         })
+    }
+
+    /// Rebuild the capture after a mid-share death (the item closed, the pool
+    /// would not recreate, or the readbacks failed five times in a row).
+    ///
+    /// The dead capture goes first, so a build failure leaves `capture: None`
+    /// for the next attempt rather than a half-dead pool. If the D3D11 device
+    /// itself was removed (the driver reset behind an ALT+TAB), the device and
+    /// its WinRT projection are recreated too and the staging texture dropped
+    /// with the old device. On success every failure counter and the caller's
+    /// size target reset — the rebuilt capture is a fresh share at its native
+    /// size — and the attempt count that recovery took is logged.
+    fn try_reattach(&mut self) -> WinResult<()> {
+        self.capture = None;
+
+        // SAFETY: `self.device` is a live (if possibly removed) D3D11 device
+        // this share owns; the query only reports its removal reason. In
+        // windows 0.62 the probe is `Result<()>`: `Err` is exactly a reason
+        // other than S_OK.
+        let removed = unsafe { self.device.GetDeviceRemovedReason() }.is_err();
+        if removed {
+            let (device, context) = Self::create_device(D3D_DRIVER_TYPE_HARDWARE)
+                .or_else(|_| Self::create_device(D3D_DRIVER_TYPE_WARP))?;
+            let dxgi: IDXGIDevice = device.cast()?;
+            // SAFETY: `dxgi` is the just-created live device's DXGI
+            // interface; the projection only QIs it into WinRT form.
+            let inspectable = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi) }?;
+            let winrt_device: IDirect3DDevice = inspectable.cast()?;
+            self.device = device;
+            self.context = context;
+            self.winrt_device = winrt_device;
+            self.staging = None;
+        }
+
+        let new_capture = Self::build_capture(&self.winrt_device, &self.capture_target)?;
+        let (width, height) = new_capture.pool_size;
+        let attempts = self.reattach_attempts;
+        self.capture = Some(Box::new(new_capture));
+        self.needs_reattach = false;
+        self.reattach_attempts = 0;
+        self.reattach_started_at = None;
+        self.next_reattach_at = None;
+        self.recreate_failures = 0;
+        self.readback_failures = 0;
+        self.pending_size = None;
+        self.target = None;
+        self.width = width as u32;
+        self.height = height as u32;
+        tracing::info!(
+            attempts = attempts,
+            width = width,
+            height = height,
+            "wgc capture recovered via re-attach"
+        );
+        Ok(())
     }
 
     /// The capture item for a top-level window handle (`CreateForWindow`), shared
@@ -811,8 +977,8 @@ impl WgcScreen {
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         unsafe { texture.GetDesc(&mut desc) };
         let (width, height) = (desc.Width, desc.Height);
-        if width == 0 || height == 0 {
-            return Err(fail("the captured frame has no pixels"));
+        if width < 2 || height < 2 {
+            return Err(fail("the captured frame is degenerate"));
         }
         // The pool is created for BGRA8, so a different format means the
         // compositor ignored the request; converting it as if it were BGRA
@@ -867,7 +1033,18 @@ impl WgcScreen {
                             (height & !1).max(2),
                         )
                     }),
-                None => bgra_to_i420(bytes, width, height, mapped.RowPitch),
+                // No caller target: floor the native size to even through the
+                // fit conversion instead of `bgra_to_i420`, which refuses an
+                // odd axis outright — a 1920x1079 window is a real frame, not
+                // an error, and I420 simply cannot hold the odd row/column.
+                None => bgra_to_i420_fit(
+                    bytes,
+                    width,
+                    height,
+                    mapped.RowPitch,
+                    (width & !1).max(2),
+                    (height & !1).max(2),
+                ),
             }
         };
         self.last_convert = convert_started.elapsed();
@@ -892,9 +1069,114 @@ impl WgcScreen {
 
 impl Capture for WgcScreen {
     fn frame(&mut self, _now: Duration) -> Option<YuvFrame> {
+        // Genuine window death latches HERE, before the is_open early
+        // return: is_open() reports a destroyed window as closed without
+        // the power to latch it (it borrows &self), and an unlatched death
+        // would let a recycled HWND value be re-attached by mistake on
+        // the next pull. Guarded by `self.open` so the log fires once.
+        if self.open
+            && let Some(hwnd) = self.target_hwnd()
+            // SAFETY: `hwnd` is the handle this share opened and still
+            // names as its target; the query only inspects the window.
+            && !unsafe { IsWindow(Some(hwnd)) }.as_bool()
+        {
+            tracing::info!(
+                reason = "hwnd_destroyed",
+                hwnd = format!("0x{:x}", hwnd.0 as usize),
+                "wgc target window closed"
+            );
+            self.capture = None;
+            self.open = false;
+            return None;
+        }
         if !self.is_open() {
             return None;
         }
+
+        // The re-attach gate: a capture whose item closed (the ALT+TAB
+        // fullscreen drop), a capture already dropped for a scheduled
+        // re-attach, or a share owing one for repeated pool/readback
+        // failures all enter here. Nothing sleeps: the backoff below answers
+        // `None` until the next attempt is due, and the caller keeps pulling
+        // on its own cadence.
+        let dead = self
+            .capture
+            .as_ref()
+            .is_none_or(|capture| capture.closed.load(Ordering::Acquire))
+            || self.needs_reattach;
+        if dead {
+            if let Some(hwnd) = self.target_hwnd() {
+                // SAFETY: `hwnd` is the handle this share opened and still
+                // names as its target; both queries only inspect the window,
+                // they do not dereference the handle.
+                if !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+                    tracing::info!(
+                        reason = "hwnd_destroyed",
+                        hwnd = format!("0x{:x}", hwnd.0 as usize),
+                        "wgc target window closed"
+                    );
+                    self.capture = None;
+                    self.open = false;
+                    return None;
+                }
+                // SAFETY: same inspected handle as above.
+                if unsafe { IsIconic(hwnd) }.as_bool() {
+                    // Minimized windows deliver nothing and often report a
+                    // zero content size, but the capture itself may still be
+                    // valid on restore — drop it only if its own `Closed`
+                    // flag fired, and burn none of the re-attach budget while
+                    // iconified. `needs_reattach` itself is left as-is: a
+                    // share that owed a re-attach when minimized still owes
+                    // it on restore, just on a fresh ladder.
+                    if self
+                        .capture
+                        .as_ref()
+                        .is_some_and(|capture| capture.closed.load(Ordering::Acquire))
+                    {
+                        self.capture = None;
+                    }
+                    self.reattach_attempts = 0;
+                    self.reattach_started_at = None;
+                    self.next_reattach_at = None;
+                    return None;
+                }
+            }
+            if self
+                .next_reattach_at
+                .is_some_and(|when| Instant::now() < when)
+            {
+                return None;
+            }
+            match self.try_reattach() {
+                // Recovered: answer `None` this tick and let the next pull
+                // take the first frame from the fresh pool.
+                Ok(()) => return None,
+                Err(err) => {
+                    let started_at = *self.reattach_started_at.get_or_insert_with(Instant::now);
+                    self.reattach_attempts += 1;
+                    let attempts = self.reattach_attempts;
+                    self.next_reattach_at = Some(Instant::now() + reattach_backoff(attempts));
+                    tracing::warn!(
+                        attempt = attempts,
+                        error = %err,
+                        "wgc re-attach attempt failed"
+                    );
+                    if reattach_exhausted(attempts, started_at.elapsed()) {
+                        tracing::warn!(
+                            reason = "wgc_reattach_exhausted",
+                            attempts = attempts,
+                            "wgc re-attach exhausted; closing share"
+                        );
+                        self.open = false;
+                    }
+                    return None;
+                }
+            }
+        }
+
+        // Copy the pool size out first so the pool borrow ends before
+        // `readback(&mut self)` below.
+        let pool_size = self.capture.as_ref()?.pool_size;
         // TryGetNextFrame is the non-blocking pull: Err here is "nothing new
         // this tick", which the trait defines as None, not a device failure.
         // Drain to the newest queued frame before converting anything: while
@@ -903,7 +1185,10 @@ impl Capture for WgcScreen {
         // converting. The drain stops at the first Err (mapped to None); the
         // intermediates are dropped, and dropping a WGC frame closes it,
         // returning its buffer to the pool.
-        let frame = drain_to_latest(|| self.pool.TryGetNextFrame().ok())?;
+        let frame = {
+            let capture = self.capture.as_ref()?;
+            drain_to_latest(|| capture.pool.TryGetNextFrame().ok())?
+        };
 
         // A window (or a display whose mode changed) can change size mid-share.
         // The pool was created for the old size, so a frame of another size is
@@ -914,14 +1199,15 @@ impl Capture for WgcScreen {
         let (width, height) = content
             .map(|size| (size.Width, size.Height))
             .unwrap_or((0, 0));
-        if width <= 0 || height <= 0 {
-            // A minimized window reports a zero content size. Skip the frame,
-            // closing it so the pool can reuse the buffer, and keep the share
-            // open: restoring the window resumes frames.
+        if width < 2 || height < 2 {
+            // A minimized window reports a zero (or otherwise degenerate)
+            // content size. Skip the frame, closing it so the pool can reuse
+            // the buffer, and keep the share open: restoring the window
+            // resumes frames.
             let _ = frame.Close();
             return None;
         }
-        if (width, height) != self.pool_size {
+        if (width, height) != pool_size {
             let _ = frame.Close();
             let size = (width as u32, height as u32);
             if self.pending_size == Some(size) {
@@ -930,20 +1216,25 @@ impl Capture for WgcScreen {
                 // `pending_size` below — recreating on every intermediate
                 // size of a resize drag would churn the pool and drop every
                 // frame the drag produces.
-                if self
-                    .pool
-                    .Recreate(
-                        &self.winrt_device,
-                        DirectXPixelFormat::B8G8R8A8UIntNormalized,
-                        2,
-                        windows::Graphics::SizeInt32 {
-                            Width: width,
-                            Height: height,
-                        },
-                    )
-                    .is_ok()
-                {
-                    self.pool_size = (width, height);
+                let recreated = match self.capture.as_mut() {
+                    Some(capture) => capture
+                        .pool
+                        .Recreate(
+                            &self.winrt_device,
+                            DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                            2,
+                            windows::Graphics::SizeInt32 {
+                                Width: width,
+                                Height: height,
+                            },
+                        )
+                        .is_ok(),
+                    None => false,
+                };
+                if recreated {
+                    if let Some(capture) = self.capture.as_mut() {
+                        capture.pool_size = (width, height);
+                    }
                     // Report the new size to a caller that never set an explicit
                     // target, so `dimensions` describes the frames actually
                     // delivered rather than the window's size at open.
@@ -958,14 +1249,20 @@ impl Capture for WgcScreen {
                     self.recreate_failures = 0;
                 } else {
                     // Require a fresh pair of sightings for the next attempt,
-                    // and give up after three failures in a row: closing the
-                    // share (`open = false`) ends it as lost on the caller's
-                    // next check instead of freezing on a stale picture while
-                    // the pool refuses every recreate.
+                    // and after three failures in a row drop the capture and
+                    // schedule a full re-attach: rebuilding the item/pool from
+                    // scratch succeeds where recreating this pool keeps being
+                    // refused, and a share that cannot recover still ends via
+                    // the re-attach budget rather than freezing here.
                     self.recreate_failures += 1;
                     self.pending_size = None;
                     if self.recreate_failures >= 3 {
-                        self.open = false;
+                        tracing::warn!(
+                            recreate_failures = self.recreate_failures,
+                            "wgc pool recreate failed 3 times; scheduling re-attach"
+                        );
+                        self.needs_reattach = true;
+                        self.capture = None;
                     }
                 }
             } else {
@@ -983,9 +1280,28 @@ impl Capture for WgcScreen {
         // is a pool that goes quiet after two frames.
         let _ = frame.Close();
         match converted {
-            Ok(frame) => Some(frame),
-            Err(_) => {
-                self.open = false;
+            Ok(frame) => {
+                self.readback_failures = 0;
+                Some(frame)
+            }
+            Err(err) => {
+                // One bad readback (a texture mid-teardown behind an
+                // ALT+TAB) is noise; five in a row is a capture that is not
+                // coming back as-is, so rebuild it through the re-attach gate
+                // instead of ending the share on the first failure.
+                self.readback_failures += 1;
+                tracing::warn!(
+                    consecutive = self.readback_failures,
+                    error = %err,
+                    "wgc frame readback failed"
+                );
+                if self.readback_failures >= 5 {
+                    tracing::warn!(
+                        "wgc consecutive readback failures reached threshold; scheduling re-attach"
+                    );
+                    self.needs_reattach = true;
+                    self.capture = None;
+                }
                 None
             }
         }
@@ -1003,20 +1319,24 @@ impl Capture for WgcScreen {
     }
 
     fn is_open(&self) -> bool {
-        // A closed item (a window the user closed, or a display the system
-        // retired) ends the share even though the pool has not errored: the
-        // event is the only signal a window share gets.
-        self.open && !self.closed.load(Ordering::Acquire)
-    }
-}
-
-impl Drop for WgcScreen {
-    fn drop(&mut self) {
-        // Detach the closed handler before tearing the item down, then end
-        // capture before the pool and the device go away. All best effort on
-        // the way out; a failure here has no caller to report to.
-        let _ = self.item.RemoveClosed(self.closed_token);
-        let _ = self.session.Close();
-        let _ = self.pool.Close();
+        if !self.open {
+            return false;
+        }
+        if let Some(hwnd) = self.target_hwnd() {
+            // SAFETY: `hwnd` is the handle this share opened; `IsWindow` only
+            // inspects it. A destroyed window is the one death with no
+            // re-attach — there is nothing left to rebuild a capture against,
+            // so the share ends here at zero delay instead of burning its
+            // budget on a handle that will never come back.
+            if !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+                return false;
+            }
+        }
+        // The capture item's `Closed` flag deliberately does not fold in any
+        // more: most mid-share deaths (the ALT+TAB fullscreen drop above all)
+        // are recoverable, and `frame`'s re-attach gate owns that recovery on
+        // its backoff budget. Folding the flag in here would end the share on
+        // the first tick of a death the rebuild would have survived.
+        true
     }
 }

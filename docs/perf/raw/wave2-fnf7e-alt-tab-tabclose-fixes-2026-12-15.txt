@@ -1,0 +1,163 @@
+W2-FnF-7e - ALT+TAB transitions never drop the share + tab-close ends cleanly
+==============================================================================
+Baseline HEAD 163c543 (W2-FnF-7d close), branch main.
+Date 2026-12-15. This pass is uncommitted on top of that baseline (section 6).
+Author: primary agent (Zoom-Rust), docs close-out by Track B worker.
+
+## 1. Root causes
+Bug 1 (WGC capture drops the share on ALT+TAB fullscreen transitions):
+- A pool recreate at a settled new size cleared the caller's target, and the
+  next frame converted at the native size with the plain converter: an odd
+  axis (1920x1079) made it return None, readback returned Err, and the share
+  latched open=false - a live fullscreen toggle ended the share.
+- A single readback Err killed the share: one texture mid-teardown behind an
+  ALT+TAB counted the same as a capture that was never coming back.
+- A spurious Item.Closed, or three failed pool recreates in a row, killed
+  live windows outright instead of rebuilding the capture the share already
+  knew how to build at open.
+- None of it was logged: there was no line naming why a share died.
+
+Bug 2 (tab-lock leaks on switch and never ends on tab close):
+- TargetMissing #1 and #2 left the lock Active (the leak), and the periodic
+  probe gate required state != Active, so with the state still Active the
+  third miss that closes the lock was never probed (deadlock by gating).
+- A stale TargetSelected verdict raced with a concurrent selection change
+  (TOCTOU): the guard confirmed Active with the post-probe window title,
+  poisoning verified_title with a title the probe never verified.
+- BFS budget exhaustion while locating the tab strip returned
+  TabStripHidden, which resumes any state but PausedWrongTab (fail-open):
+  an unmeasured strip read as a hidden strip.
+- A missing tab strip in a non-fullscreen window also returned
+  TabStripHidden (fail-open): only a real fullscreen window hides its strip.
+
+## 2. Fix map (final-tree line numbers)
+| file:line | change |
+|---|---|
+| crates/zoom-client-media/src/screen_wgc.rs:563 | ActiveCapture - the live item/pool/session bundle plus its Closed flag (:574), extracted so a re-attach drops and rebuilds exactly this without touching the device or the caller's target; Drop at :581 detaches the handler first (RemoveClosed at :586) |
+| crates/zoom-client-media/src/screen_wgc.rs:593 | WgcScreen: capture boxed at :602 and capture_target boxed at :608 (clippy large_enum_variant note, section 6); needs_reattach at :612, readback_failures at :624, recreate_failures at :636 |
+| crates/zoom-client-media/src/screen_wgc.rs:723 | target_hwnd: the Window/BrowserTab handle behind the target; monitors answer None |
+| crates/zoom-client-media/src/screen_wgc.rs:740 | build_capture shared by open and re-attach; the Closed handler at :801-:818 sets the flag and logs WARN wgc capture item closed at :810-:813 (hwnd, target) |
+| crates/zoom-client-media/src/screen_wgc.rs:842 | try_reattach: drops the dead capture, probes GetDeviceRemovedReason at :849 (Err is a removed device in windows 0.62, deviation (i)), recreates the D3D11 device stack when removed (SAFETY on CreateDirect3D11DeviceFromDXGIDevice at :854-:856), rebuilds via build_capture at :864, resets every failure counter, and logs INFO wgc capture recovered via re-attach at :878-:882 naming the attempt count |
+| crates/zoom-client-media/src/screen_wgc.rs:1025 | readback conversion: a set target that the frame cannot satisfy falls back to a floored fit (:1025-:1035); no target converts through bgra_to_i420_fit floored to even at :1040-:1047 instead of bgra_to_i420, which refuses an odd axis (defined at crates/zoom-client-media/src/screen.rs:195) |
+| crates/zoom-client-media/src/screen_wgc.rs:1071 | frame: entry destroyed-latch before the is_open early return (:1077-:1091, reason=hwnd_destroyed at :1084) so a destroyed window latches closed and its handle can never be recycled into a re-attach; retained destroyed branch inside the gate (:1112-:1121) as defense-in-depth (deviation (ii)) |
+| crates/zoom-client-media/src/screen_wgc.rs:1102 | re-attach gate (closed flag or needs_reattach owed): destroyed ends the share; iconic drops a Closed-flagged capture and burns no budget (:1123-:1142); backoff answers None until due, no sleep (:1144-:1149); try_reattach at :1150, failure warns with the attempt count (:1159-:1163), exhaustion closes (:1164-:1171) |
+| crates/zoom-client-media/src/screen_wgc.rs:1202 | degenerate-size guard: width or height under 2 skips the frame and keeps the share open |
+| crates/zoom-client-media/src/screen_wgc.rs:1259 | three consecutive failed pool recreates drop the capture and set needs_reattach (:1259-:1266) with a warn naming the count |
+| crates/zoom-client-media/src/screen_wgc.rs:1298 | five consecutive readback failures drop the capture and set needs_reattach (:1298-:1304); one bad readback only warns (:1293-:1297) |
+| crates/zoom-client-media/src/screen_wgc.rs:1321 | is_open semantics: a destroyed window reads closed at zero delay (:1331-:1333); the Closed flag deliberately does not fold in (:1335-:1340), because the re-attach gate owns that recovery on its budget |
+| crates/zoom-client-media/src/wgc_reattach.rs:26 | reattach_backoff: pure ladder 50/100/200/300 ms then a 500 ms cap (attempt 0 counts as the first) |
+| crates/zoom-client-media/src/wgc_reattach.rs:40 | reattach_exhausted: both halves must be spent - attempts >= 12 AND elapsed >= 4 s (:41) |
+| crates/zoom-client-media/src/wgc_reattach.rs:70 | odd-dimension pin: bgra_to_i420 returns None at 1920x1079 (:74) while the fit conversion floored to even succeeds at 1920x1078 (:75-:77) |
+| crates/zoom-client-media/src/lib.rs:307 | pub mod wgc_reattach (the single added line) |
+| crates/zoom-client-media/src/tab_lock.rs:117 | rect_covers_monitor: window rect covers the monitor rect within a 2 px tolerance (Chromium fullscreen reports 1080p as 1079); a zero-area monitor never counts |
+| crates/zoom-client-media/src/tab_lock.rs:173 | needs_fast_periodic_probe: every non-closed state except a stable Active with no outstanding misses; TabClosed never probes fast |
+| crates/zoom-client-media/src/tab_lock.rs:184 | periodic_probe_interval: 150 ms while misses are outstanding (:189), 500 ms in PendingVerify / PausedWrongTab (:192), 2000 ms heartbeat for a stable Active (:194); TabClosed checks first and also reports 2000 ms (deviation (iii)) |
+| crates/zoom-client-media/src/tab_lock.rs:272 | fail-closed miss arm: the third consecutive miss at least 400 ms after the first closes (:277-:283); a first miss from Active drops to PendingVerify (:284-:286) instead of staying Active |
+| crates/zoom-client-media/src/tab_lock.rs:488 | is_probe_needed: the flag the raced-probe check reads after a probe |
+| crates/zoom-client-media/src/tab_lock.rs:543 | note_pending: CAS Active to PendingVerify only, never a blind store, and signals no probe (the guard is already probing) |
+| crates/zoom-client-media/src/tab_lock.rs:987 | ProbeDiag (tab_items_seen at :989, budget_exhausted at :990; allow(dead_code) on the struct, deviation (iv)) |
+| crates/zoom-client-media/src/tab_lock.rs:998 | is_window_fullscreen: window rect against the nearest monitor rcMonitor via rect_covers_monitor; any failed query reads not-fullscreen |
+| crates/zoom-client-media/src/tab_lock.rs:1079 | BFS budget flag: exhaustion sets budget_exhausted (:1082-:1083, :1115-:1116) and returns TransientError with a debug log (:1128-:1139), never TabStripHidden |
+| crates/zoom-client-media/src/tab_lock.rs:1141 | fullscreen-gated TabStripHidden: a missing strip reads TabStripHidden only when is_window_fullscreen (:1141-:1148; empty strip at :1209-:1213; no items at :1294-:1298); non-fullscreen stays TransientError (:1150-:1160) |
+| crates/zoom-client-media/src/tab_lock.rs:1309 | run_guard: periodic gating requires state != TabClosed (:1400-:1402); the wait after an idle round is clamped to 150 ms with misses outstanding, 175 ms otherwise (:1482-:1487) |
+| crates/zoom-client-media/src/tab_lock.rs:1413 | race elimination: epoch_before and title_before are read before probe_once (:1413-:1415); a raced positive verdict (epoch/title moved, probe signalled, or shared PendingVerify over machine Active at :1420-:1424) re-signals and continues without confirming (:1425-:1443); a clean confirmation publishes note_active(title_before) - the pre-probe title, never the post-probe one (:1452); PendingVerify mirrors through note_pending (:1457) |
+| crates/zoom-client-media/src/tab_lock.rs:1468 | TargetMissing INFO log: consecutive_missing, tab_items_seen, state, hwnd and lock_mode (:1468-:1479) |
+
+Pure-helper note: wgc_reattach carries no Win32, so the backoff ladder, the
+exhaustion boundary and the odd-dimension conversion are unit-tested on any
+platform (crates/zoom-client-media/src/wgc_reattach.rs:26, :40, :70). The
+boxed capture and capture_target (crates/zoom-client-media/src/screen_wgc.rs:602,
+:608) keep WgcScreen under clippy large_enum_variant threshold in
+ScreenSource::Wgc without touching ScreenSource itself (section 6).
+
+## 3. Caller compatibility (desktop untouched, read-only verified)
+- frame() answering None with is_open() still true keeps the share alive: the
+  desktop pull loop (crates/zoom-desktop/src/screen.rs:1096) only ends the
+  share through its is_open check (crates/zoom-desktop/src/screen.rs:1540),
+  so a re-attach in progress freezes the presenter on the last frame instead
+  of ending or restarting the share. No desktop change was needed.
+- PendingVerify drops silently: tab_gate_decision maps it to DropPending
+  (crates/zoom-desktop/src/screen.rs:880, arm at :888), consulted at :1281;
+  the drop signals a probe and stamps the pending episode (:1289-:1302) with
+  no banner, so a first miss costs frames, never a notice.
+- TabClosed ends cleanly: the gate maps it to EndTabClosed
+  (crates/zoom-desktop/src/screen.rs:886) and the loop sends the end and
+  returns (:1285-:1287). Desktop files are untouched by this pass.
+
+## 4. Measured runs
+- Media lib (features audio-device,camera-mf,screen-wgc, MSVC): 461 passed,
+  0 failed.
+- Stub builds (default-features): tab_lock 26/0 + wgc_reattach 3/0.
+- cargo fmt rc=0; clippy --all-targets -D warnings rc=0 under both the
+  default-features and the full-feature (audio-device,camera-mf,screen-wgc)
+  sets.
+- Gate: `scripts/gate.ps1` PASS 14/14 rc=0 on the final tree (1229 passed in both
+  test-anon and test-accounts modes, kpi rc=0; attempt 1 failed only on an unrelated
+  receive-path load flake in the audio-device step (`hidden_slots...`: offer SDP
+  repeats mid "a1h"; passes standalone), attempt 2 PASS).
+
+## 5. Mandatory negative proofs (verbatim, final tree)
+NEG1 (fail-closed arm disabled): with the fail-closed arm disabled by
+turning the Active check into a never-true condition
+(false && state==Active at crates/zoom-client-media/src/tab_lock.rs:284),
+the target_missing_fails_closed test fails rc=101. Restored byte-identical
+(hash match) -> PASS.
+NEG2 (exhaustion threshold raised): with the reattach_exhausted attempt
+threshold in crates/zoom-client-media/src/wgc_reattach.rs:41 raised from
+12 to 99, the wgc_reattach tests fail rc=101. Restored byte-identical
+(hash match) -> PASS.
+
+## 6. Docs / locks changed
+- unsafe recount: 569/28 (FnF-7d close, 163c543) -> 578/28 (FnF-7e); the
+  new file is crates/zoom-client-media/src/wgc_reattach.rs. Method: the same
+  whole-word recount over the product tree the FnF-7d receipt used.
+- Forbidden paths DIFF_LINES=0 vs 163c543 (hw_codec.rs, desktop files,
+  camera_mf, simulcast, zoom-media, session, pipeline, net_quality, web,
+  Cargo.toml all untouched - the diff is exactly lib.rs +1 mod line,
+  screen_wgc.rs, tab_lock.rs, NEW wgc_reattach.rs: 4 files). Clippy note:
+  features clippy initially failed large_enum_variant (ScreenSource::Wgc
+  variant >=320B after the refactor); capture AND capture_target are boxed
+  inside WgcScreen (screen_wgc.rs:602, :608), ScreenSource untouched.
+- Docs: this receipt, the ledger FnF-7e entry in docs/status-ledger.md, the
+  FnF-7e paragraph + row in docs/perf/raw/README.md, checklist row 49 in
+  docs/desktop-manual-checklist.md.
+- QA: code r1 FAIL (2 defects: destroyed-latch unreachable because the
+  is_open early-return pre-empted it - HWND-recycle risk, major; missing
+  SAFETY comment on CreateDirect3D11DeviceFromDXGIDevice in try_reattach,
+  minor) -> entry-latch fix before is_open + SAFETY -> code r2 PASS; audit
+  r1 PASS (unsafe recount reproduced); defects=0.
+
+## 7. Honesty
+- Verified (headless): machine fail-closed matrix + cadence helpers,
+  note_pending CAS, rect_covers_monitor cases, reattach backoff/exhausted
+  boundaries, odd-dim fit 1920x1079 -> 1920x1078 with bgra_to_i420 None
+  (crates/zoom-client-media/src/wgc_reattach.rs:70), NEG1/NEG2 (section 5),
+  caller invariants by code inspection (section 3); the measured runs in
+  section 4 (media 461/0, stub builds tab_lock 26/0 + wgc_reattach 3/0,
+  fmt rc=0, clippy rc=0 both feature sets); the unsafe recount 569/28 ->
+  578/28 and forbidden-paths DIFF_LINES=0 in section 6; every final-tree
+  file:line in section 2.
+- Unverified (operator live, checklist row 49): ALT+TAB fullscreen
+  transitions HW+SW x10 never drop; spurious-close recovery logs; odd-height
+  frames stream; Ctrl+W tab-close ends within ~0.5-0.8 s with 0 leaked
+  frames (second-client view); immediate Ctrl+W without fullscreen; genuine
+  Alt+F4/X close stops promptly with reason=hwnd_destroyed - none of it was
+  run live here.
+- Not-done: FnF-8 untouched (camera fps, loopback loss/PLI, web mirror);
+  desktop/hw_codec untouched per spec guardrails.
+- Deviation (i): GetDeviceRemovedReason in windows 0.62 returns Result<()>
+  (Err is a reason other than S_OK), not HRESULT
+  (crates/zoom-client-media/src/screen_wgc.rs:849).
+- Deviation (ii): frame() entry destroyed-latch plus the retained gate
+  destroyed branch as defense-in-depth (reachable if the window dies
+  mid-pull between the two queries)
+  (crates/zoom-client-media/src/screen_wgc.rs:1077,
+  crates/zoom-client-media/src/screen_wgc.rs:1112).
+- Deviation (iii): periodic_probe_interval checks TabClosed first (2000 ms;
+  the guard never polls when Closed, though a signalled probe on a closed
+  lock still runs one no-op roundtrip)
+  (crates/zoom-client-media/src/tab_lock.rs:184,
+  crates/zoom-client-media/src/tab_lock.rs:1400).
+- Deviation (iv): ProbeDiag.budget_exhausted carries construction-side
+  only (allow(dead_code) on the struct)
+  (crates/zoom-client-media/src/tab_lock.rs:987).

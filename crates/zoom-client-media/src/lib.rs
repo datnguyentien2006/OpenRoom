@@ -304,6 +304,7 @@ pub mod synthetic;
 pub mod synthetic_send;
 pub mod tab_lock;
 mod trace;
+pub mod wgc_reattach;
 pub mod window_list;
 pub mod window_tabs;
 
