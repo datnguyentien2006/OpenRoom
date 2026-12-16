@@ -552,9 +552,14 @@ mod config_tests {
         assert_eq!(cfg.meetings.join_attempts_per_address_per_minute, Some(600));
         assert_eq!(cfg.meetings.room_creations_per_minute, Some(10));
 
-        // The shipped plans: the anonymous default is 20 seats and unlimited
-        // duration, and the large-meeting add-on is 100 seats with a 30-hour
-        // cap. The numbers are the example's, not the code's.
+        // The shipped session TTL is 30 hours, so an accounts session never
+        // expires before the longest (free-plan) meeting cap below; the
+        // session cookie's Max-Age follows this TTL.
+        assert_eq!(cfg.auth.session_ttl_secs, 108_000);
+
+        // The shipped plans: the anonymous default is 50 seats with a
+        // 30-hour cap, and the large-meeting add-on is 100 seats with the
+        // same 30-hour cap. The numbers are the example's, not the code's.
         assert_eq!(cfg.entitlements.default_plan, "free");
         let plan = |id: &str| {
             cfg.entitlements
@@ -563,8 +568,8 @@ mod config_tests {
                 .find(|p| p.id == id)
                 .unwrap_or_else(|| panic!("plan {id} must be configured"))
         };
-        assert_eq!(plan("free").max_room_participants, 20);
-        assert_eq!(plan("free").max_meeting_duration_secs, 0);
+        assert_eq!(plan("free").max_room_participants, 50);
+        assert_eq!(plan("free").max_meeting_duration_secs, 108_000);
         assert_eq!(plan("large-meeting-100").max_room_participants, 100);
         assert_eq!(plan("large-meeting-100").max_meeting_duration_secs, 108_000);
     }

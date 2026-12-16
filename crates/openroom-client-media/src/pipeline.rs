@@ -1359,11 +1359,33 @@ impl AudioStream {
                 let plc = missing.min(MAX_PLC_PACKETS);
                 let step = u64::from(RATE) / 50; // one 20 ms packet
                 let mut time = oldest.rtp.saturating_sub(missing as u64 * step);
-                for _ in 0..plc {
-                    // The empty packet is the codec's own concealment: it
-                    // extrapolates from the history before the hole.
-                    self.decode_and_queue(next, time, oldest_arrival, &[], report, rec);
-                    time += step;
+                if missing == 1 {
+                    // Single-packet loss (Phase 2 FEC recovery): `first` is
+                    // the next received packet and is already stored in
+                    // `pending`; it may carry an in-band FEC copy of exactly
+                    // the lost frame (`next`). Recover it with `decode_fec`
+                    // from the decoder state directly after the last good
+                    // packet, before concealment is considered; the drain
+                    // below then decodes `first` for its own frame. Only a
+                    // single-packet hole qualifies: LBRR recovers solely the
+                    // packet immediately before `first`, and attempting it
+                    // after PLC-synthesised slots would run from extrapolated
+                    // state. Multi-packet holes keep the bounded PLC loop.
+                    // The clone is loss-path only: `decode_fec_and_queue`
+                    // needs `&mut self` while `first` stays in `pending`.
+                    let fec_packet = self
+                        .pending
+                        .get(&first)
+                        .map(|p| p.data.clone())
+                        .unwrap_or_default();
+                    self.decode_fec_and_queue(next, time, oldest_arrival, &fec_packet, report, rec);
+                } else {
+                    for _ in 0..plc {
+                        // The empty packet is the codec's own concealment: it
+                        // extrapolates from the history before the hole.
+                        self.decode_and_queue(next, time, oldest_arrival, &[], report, rec);
+                        time += step;
+                    }
                 }
                 self.plc_bursts += 1;
                 // Only the first few slots are synthesised. The cursor jumps to
@@ -1412,6 +1434,44 @@ impl AudioStream {
             // Into the jitter buffer, not the mixer: the mixer is fed one block
             // per device block by `mix_block`, and a packet pushed here would be
             // audio with no clock.
+            self.jitter.push(seq, rtp, arrival, &self.pcm.samples);
+        }
+    }
+
+    /// Recover one lost frame from the next packet's in-band FEC and queue
+    /// it (Phase 2). `packet` is the first received packet after the loss
+    /// (`pending[first]` in the caller), never the lost packet itself.
+    /// The codec falls back to concealment inside `decode_fec` when the
+    /// packet carries no redundant copy, so an `Ok` here may be a
+    /// recovered frame or a concealed one; only an outright decode
+    /// error falls back to the explicit empty-packet PLC below (and is
+    /// counted in `plc_frames`). A frame queued here is counted by the
+    /// report (through `record_audio`) but in neither `packets` (it was
+    /// not received) nor `plc_frames` (on the recovered path it was not
+    /// synthesised from an empty packet).
+    fn decode_fec_and_queue(
+        &mut self,
+        seq: u64,
+        rtp: u64,
+        arrival: Duration,
+        packet: &[u8],
+        report: &mut DecodeReport,
+        rec: Option<&Recorder>,
+    ) {
+        let path = self.decoder.path();
+        let mut plc = false;
+        let mut decoded = self.decoder.decode_fec(packet, &mut self.pcm);
+        if decoded.is_err() {
+            plc = true;
+            decoded = self.decoder.decode(&[], &mut self.pcm);
+        }
+        if report.record_audio(path, decoded).is_some() {
+            if plc {
+                self.plc_frames += self.pcm.samples.len() as u64;
+            }
+            if let Some(r) = rec {
+                r.tap_decode(&self.pcm.samples, self.pcm.sample_rate, self.pcm.channels);
+            }
             self.jitter.push(seq, rtp, arrival, &self.pcm.samples);
         }
     }
@@ -2315,5 +2375,76 @@ mod tests {
             assert!(stream.jitter.depth() <= cfg.max_depth_frames);
         }
         assert!(stream.packets > 0, "the fuzz never decoded a packet");
+    }
+
+    /// Phase 2 FEC recovery in the loss path: one dropped packet in an
+    /// otherwise clean stream must be repaired from the next packet's
+    /// in-band FEC copy, not by empty-packet concealment. The wiring is
+    /// observable in the counters: every received packet decoded exactly
+    /// once (19), no PLC frame synthesised for the hole, one repair
+    /// burst, and the recovered frame queued in the jitter buffer.
+    #[test]
+    fn a_single_packet_loss_is_recovered_via_fec_not_plc() {
+        use crate::audio::{AudioEncoder as _, EncodeConfig, OpusPureEncoder};
+
+        // Twenty frames of a changing speech-like tone, encoded with the
+        // product default (FEC on), so packet 11 carries a copy of 10.
+        let mut encoder =
+            OpusPureEncoder::new(OPUS_RATE, 1, EncodeConfig::default()).expect("encoder");
+        let mut packet_buf = vec![0u8; crate::audio::MAX_PACKET_BYTES];
+        let mut packets: Vec<Vec<u8>> = Vec::new();
+        let mut phase = 0.0f32;
+        for frame in 0..20u32 {
+            let mut pcm = vec![0.0f32; 960];
+            for s in pcm.iter_mut() {
+                phase +=
+                    2.0 * std::f32::consts::PI * (180.0 + 10.0 * frame as f32) / OPUS_RATE as f32;
+                *s = 0.3 * phase.sin() + 0.1 * (2.0 * phase).sin();
+            }
+            let n = encoder.encode(&pcm, &mut packet_buf).expect("encode");
+            assert!(n > 0, "frame {frame} encoded to nothing");
+            packets.push(packet_buf[..n].to_vec());
+        }
+
+        let mut stream = AudioStream {
+            decoder: OpusPure::new(OPUS_RATE, 1).expect("decoder"),
+            pcm: Pcm::new(OPUS_RATE, 1),
+            pending: BTreeMap::new(),
+            next_seq: None,
+            last_rtp: None,
+            newest_arrival: Duration::ZERO,
+            jitter: JitterBuffer::new(JitterConfig::lan()),
+            packets: 0,
+            plc_frames: 0,
+            plc_bursts: 0,
+            resets: 0,
+            duplicates: 0,
+            reorder_flushes: 0,
+        };
+        let mut report = DecodeReport::default();
+        for seq in 0..20u64 {
+            if seq == 10 {
+                continue; // the single loss
+            }
+            let arrival = Duration::from_millis(seq * 20 + 12);
+            stream.accept(
+                seq,
+                seq * 960,
+                arrival,
+                &packets[seq as usize],
+                &mut report,
+                None,
+            );
+        }
+        assert_eq!(stream.packets, 19, "every received packet decoded once");
+        assert_eq!(
+            stream.plc_frames, 0,
+            "the single-packet hole was concealed instead of FEC-recovered"
+        );
+        assert_eq!(stream.plc_bursts, 1, "exactly one loss burst");
+        assert!(
+            stream.jitter.depth() > 0,
+            "the recovered frame was not queued for play-out"
+        );
     }
 }

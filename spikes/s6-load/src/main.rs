@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 use leg::{Leg, h264_frame, opus_frame};
 use serde_json::{Value, json};
 use str0m::media::MediaKind;
-use zoom_media::sfu::{Config, MediaHandle, Role, spawn};
+use openroom_media::sfu::{Config, MediaHandle, Role, spawn};
 
 #[derive(Clone)]
 struct Cfg {
@@ -195,7 +195,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         peers: 20,
         seconds: 30,
         fps: 30,
-        // The product's nominal layer rates (zoom_media::sfu::Config defaults):
+        // The product's nominal layer rates (openroom_media::sfu::Config defaults):
         // `q` is what a thumbnail costs, `h` what a promoted tile costs.
         low_bps: 250_000,
         high_bps: 700_000,
@@ -1225,7 +1225,7 @@ fn pin_current(cpus: &[usize]) -> std::io::Result<()> {
     set_affinity(0, cpus)
 }
 
-/// Pin the SFU's media thread by TID. The name is set by `zoom_media` when
+/// Pin the SFU's media thread by TID. The name is set by `openroom_media` when
 /// it spawns the thread; poll briefly in case we beat it to `comm`.
 fn pin_media_thread(cpu: usize) -> std::io::Result<()> {
     for _ in 0..200 {

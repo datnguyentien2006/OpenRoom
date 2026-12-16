@@ -78,9 +78,12 @@ impl ScreenCeiling {
 
     /// The family's tier bitrate at its ceiling box, the cap every
     /// proportional bitrate under this ceiling is finally clamped to.
+    /// The hardware clamp is the named 1080p cap (`SCREEN_1080P_CAP_BPS`):
+    /// Phase 2 promotes the true 1920x1080 hardware box to that 4 Mbps
+    /// cap, which is also the tier curve's anchor (`SCREEN_1080P_BPS`).
     fn tier_bps(self) -> u32 {
         match self {
-            Self::Hw1080p => openroom_client_media::encode::SCREEN_1080P_BPS,
+            Self::Hw1080p => openroom_client_media::encode::SCREEN_1080P_CAP_BPS,
             Self::Sw720p => openroom_client_media::encode::SCREEN_720P_SW_BPS,
         }
     }
@@ -157,14 +160,16 @@ fn proportional_bps(pixels: u64, tier_bps: u32, tier_pixels: u64) -> u32 {
 /// software family uses its own curve (SCREEN_720P_SW_BPS, 2,500,000 bps
 /// at 1280x720) alone: its box never exceeds 720p, and the software
 /// encoder needs the higher tier bitrate at that box. The hardware
-/// envelope is unchanged: the 720p hardware tier curve (SCREEN_720P_BPS,
-/// 1,750,000 bps at 1280x720) governs boxes up to 720p (including a 720p
-/// picture fitted into the 1080p hardware box, which keeps that curve's
-/// bitrate) and the 1080p tier curve (3,000,000 bps at 1920x1080)
-/// governs large hardware boxes, the family taking the greater of the
-/// two curves (each capped at its tier bitrate, the result capped at
-/// the family tier), so the hardware ladder is continuous and never
-/// drops as the picture grows past 720p.
+/// envelope takes the greater of two curves (each capped at its tier
+/// bitrate, the result capped at the family tier at the 4 Mbps cap), so
+/// the hardware ladder is continuous and never drops as the picture
+/// grows: the 720p hardware tier curve (SCREEN_720P_BPS, 1,750,000 bps
+/// at 1280x720) and the 1080p tier curve (SCREEN_1080P_BPS, Phase 2:
+/// 4,000,000 bps at 1920x1080). At the 4 Mbps anchor the 1080p curve's
+/// slope (4,000,000 / 1920x1080 per pixel) exceeds the 720p curve's, so
+/// it governs throughout above the floor; the 720p curve remains the
+/// continuity guard, and a 720p picture in the hardware box now reads
+/// 1,777,777 bps from the 1080p curve instead of exactly 1,750,000.
 fn screen_bps_for(pixels: u64, ceiling: ScreenCeiling) -> u32 {
     let (sw_w, sw_h) = openroom_client_media::encode::SCREEN_720P;
     let sw_pixels = u64::from(sw_w) * u64::from(sw_h);
@@ -3282,27 +3287,45 @@ mod tests {
     }
 
     #[test]
-    fn encode_box_for_fits_the_source_into_the_ceiling_box_by_tier() {
-        use ScreenCeiling::{Hw1080p, Sw720p};
-        // Hardware ceiling: a 1080p (or larger) source is sent at 1080p on
-        // the 1080p tier; a 720p source keeps the 720p tier's bitrate even
-        // inside the hardware box; smaller sources keep their own size
-        // (never upscaled) at the proportional bitrate.
+    fn the_hw_1080p_tier_is_pinned_at_4mbps() {
+        use ScreenCeiling::Hw1080p;
+        // Phase 2: the true 1920x1080 hardware box is 4 Mbps end to end -
+        // tier curve anchor, family cap, proportional bitrate and box.
+        assert_eq!(
+            openroom_client_media::encode::SCREEN_1080P_CAP_BPS,
+            4_000_000
+        );
+        assert_eq!(Hw1080p.tier_bps(), 4_000_000);
+        assert_eq!(screen_bps_for(1920 * 1080, Hw1080p), 4_000_000);
         assert_eq!(
             encode_box_for(1920, 1080, Hw1080p, None),
-            (1920, 1080, 3_000_000)
+            (1920, 1080, 4_000_000)
+        );
+    }
+
+    #[test]
+    fn encode_box_for_fits_the_source_into_the_ceiling_box_by_tier() {
+        use ScreenCeiling::{Hw1080p, Sw720p};
+        // Hardware ceiling (Phase 2): a 1080p (or larger) source is sent
+        // at 1080p on the 4 Mbps tier; a 720p source inside the hardware
+        // box reads the 1080p curve's proportional bitrate (1,777,777);
+        // smaller sources keep their own size (never upscaled) at the
+        // proportional bitrate.
+        assert_eq!(
+            encode_box_for(1920, 1080, Hw1080p, None),
+            (1920, 1080, 4_000_000)
         );
         assert_eq!(
             encode_box_for(2560, 1440, Hw1080p, None),
-            (1920, 1080, 3_000_000)
+            (1920, 1080, 4_000_000)
         );
         assert_eq!(
             encode_box_for(1280, 720, Hw1080p, None),
-            (1280, 720, 1_750_000)
+            (1280, 720, 1_777_777)
         );
-        // 640x360 is a quarter of 720p's pixels: the 720p curve gives
-        // 1,750,000 / 4 exactly.
-        assert_eq!(encode_box_for(640, 360, Hw1080p, None), (640, 360, 437_500));
+        // 640x360 is 1/9 of 1080p's pixels: the 1080p curve gives
+        // floor(4,000,000 / 9) = 444,444.
+        assert_eq!(encode_box_for(640, 360, Hw1080p, None), (640, 360, 444_444));
         // Software ceiling: the same 720p box on the software tier curve
         // (2,500,000 bps at 720p), proportional below it.
         assert_eq!(
@@ -3321,11 +3344,11 @@ mod tests {
         // Odd source dimensions come out even and inside the box, exactly as
         // fit_even decides, at the proportional bitrate of the fitted size:
         // 1919x1079 floors to 1918x1078 under the hardware ceiling
-        // (3,000,000 * 1918*1078 / (1920*1080) by integer division), and
+        // (4,000,000 * 1918*1078 / (1920*1080) by integer division), and
         // 1365x767 fits the software box to 1280x718.
         assert_eq!(
             encode_box_for(1919, 1079, Hw1080p, None),
-            (1918, 1078, 2_991_325)
+            (1918, 1078, 3_988_433)
         );
         let (w, h, bps) = encode_box_for(1365, 767, Sw720p, None);
         assert_eq!((w, h), fit_even(1365, 767, SCREEN_WIDTH, SCREEN_HEIGHT));
@@ -3344,10 +3367,11 @@ mod tests {
         use ScreenCeiling::{Hw1080p, Sw720p};
         // A 540 cap lowers either family's box to the 960x540 16:9 box, at
         // each family's proportional bitrate: the hardware envelope gives
-        // 984,375 there, the software curve 1,406,250.
+        // 1,000,000 there (1080p curve: quarter of the pixels at 4 Mbps),
+        // the software curve 1,406,250.
         assert_eq!(
             encode_box_for(1920, 1080, Hw1080p, Some(540)),
-            (960, 540, 984_375)
+            (960, 540, 1_000_000)
         );
         assert_eq!(
             encode_box_for(1920, 1080, Sw720p, Some(540)),
@@ -3361,13 +3385,13 @@ mod tests {
         );
         assert_eq!(
             encode_box_for(1920, 1080, Hw1080p, Some(2160)),
-            (1920, 1080, 3_000_000)
+            (1920, 1080, 4_000_000)
         );
         // The 360 floor, through the parser, caps to a 640x360 box.
         assert_eq!(parse_screen_max_height(Some("100")), Some(360));
         assert_eq!(
             encode_box_for(1920, 1080, Hw1080p, Some(360)),
-            (640, 360, 437_500)
+            (640, 360, 444_444)
         );
         assert_eq!(
             encode_box_for(1920, 1080, Sw720p, Some(360)),
@@ -3381,7 +3405,7 @@ mod tests {
                 Hw1080p,
                 parse_screen_max_height(Some("garbage"))
             ),
-            (1920, 1080, 3_000_000)
+            (1920, 1080, 4_000_000)
         );
     }
 

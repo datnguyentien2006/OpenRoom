@@ -54,6 +54,21 @@ impl Suppressor for NoSuppressor {
     fn process(&mut self, _frame: &mut [f32]) {}
 }
 
+/// Default wet fraction for [`RnnoiseSuppressor`]: 0.8 of the model's
+/// per-block gain, 0.2 of unity gain (see the blend note in `process`).
+///
+/// The blend is applied in the gain domain, not samplewise: the model's
+/// output frame is delayed one frame (480 samples) relative to its input
+/// — measured, corr 0.98 at lag 480 — so a waveform mix combs against the
+/// dry signal (a 150 Hz fundamental sits half a period out per frame and
+/// cancels). Deriving a broadband gain per block from the wet/dry RMS
+/// ratio and applying it to the dry signal keeps the model's suppression
+/// decision (gaps fall, speech passes at ~unity gain) with no comb and
+/// no extra latency. At the default, a fully suppressed gap (wet gain
+/// near 0) still falls by about -14 dB, and speech (wet gain near 1)
+/// is untouched.
+pub const RNNOISE_WET_DEFAULT: f32 = 0.8;
+
 /// The RNNoise suppressor: the pure-Rust port of Xiph's RNNoise.
 ///
 /// [`DenoiseState`] is a recurrent model that processes **480-sample** frames
@@ -64,6 +79,13 @@ impl Suppressor for NoSuppressor {
 /// allocates — the send path calls it on the media thread.
 pub struct RnnoiseSuppressor {
     state: Box<DenoiseState<'static>>,
+    /// Previous block's dry samples (zero-padded to a full model frame):
+    /// the block the model's current output actually denoises.
+    prev_dry: [f32; DenoiseState::FRAME_SIZE],
+    /// Wet (denoised) fraction of the output mix, `0.0..=1.0`; see
+    /// [`RNNOISE_WET_DEFAULT`]. Applied after the model's first (discarded)
+    /// frame, so the priming pass-through is unaffected.
+    wet: f32,
     /// Input to one `process_frame`, scaled to the i16 range the model expects.
     /// Fixed size, reused every block.
     input: [f32; DenoiseState::FRAME_SIZE],
@@ -80,10 +102,25 @@ impl RnnoiseSuppressor {
     pub fn new() -> Self {
         Self {
             state: DenoiseState::new(),
+            prev_dry: [0.0; DenoiseState::FRAME_SIZE],
+            wet: RNNOISE_WET_DEFAULT,
             input: [0.0; DenoiseState::FRAME_SIZE],
             output: [0.0; DenoiseState::FRAME_SIZE],
             primed: false,
         }
+    }
+
+    /// Set the wet fraction (clamped to `0.0..=1.0`); `1.0` is the model's
+    /// full output, `0.0` is a stateful pass-through that still tracks the
+    /// model. The default is [`RNNOISE_WET_DEFAULT`].
+    pub fn with_wet(mut self, wet: f32) -> Self {
+        self.wet = wet.clamp(0.0, 1.0);
+        self
+    }
+
+    /// The wet fraction currently mixed.
+    pub fn wet(&self) -> f32 {
+        self.wet
     }
 }
 
@@ -116,14 +153,42 @@ impl Suppressor for RnnoiseSuppressor {
 
             self.state.process_frame(&mut self.output, &self.input);
 
-            // The model's first output frame contains fade-in artifacts (its docs
-            // say to discard it), so the first block keeps its input; every later
-            // block is the denoised output.
+            // The model's output for a block emerges one block later (its
+            // inherent 480-sample delay, measured corr 0.98 at lag 480), so
+            // the gain pairing must cross blocks: output[k] is the denoised
+            // version of the PREVIOUS block, held in prev_dry. When primed,
+            // this chunk becomes prev_dry scaled by output[k]'s wet/dry RMS
+            // gain over prev_dry, mixed toward unity by the wet fraction -
+            // each block is scaled by its own model's gain, aligned, so a
+            // speech onset after a suppressed gap keeps its level instead
+            // of inheriting the gap gain. The first block passes through
+            // (the model's fade-in frame is discarded, as before). The
+            // emitted stream is the input delayed one block: the same
+            // delay full-wet model output always carried, now made
+            // explicit instead of misaligned.
+            let mut dry_piece = [0.0f32; DenoiseState::FRAME_SIZE];
+            dry_piece[..n].copy_from_slice(chunk);
             if self.primed {
+                let wet = f64::from(self.wet);
+                let mut dry_ss = 0.0f64;
+                let mut wet_ss = 0.0f64;
+                for i in 0..n {
+                    let d = f64::from(self.prev_dry[i]);
+                    let w = f64::from((self.output[i] / 32768.0).clamp(-1.0, 1.0));
+                    dry_ss += d * d;
+                    wet_ss += w * w;
+                }
+                let wet_gain = if dry_ss > 1e-12 {
+                    (wet_ss / dry_ss).sqrt()
+                } else {
+                    1.0
+                };
+                let gain = ((1.0 - wet) + wet * wet_gain).clamp(0.0, 1.25) as f32;
                 for (i, s) in chunk.iter_mut().enumerate() {
-                    *s = (self.output[i] / 32768.0).clamp(-1.0, 1.0);
+                    *s = (self.prev_dry[i] * gain).clamp(-1.0, 1.0);
                 }
             }
+            self.prev_dry = dry_piece;
             self.primed = true;
         }
     }
@@ -132,6 +197,7 @@ impl Suppressor for RnnoiseSuppressor {
         // A fresh `DenoiseState` is the only way to clear the recurrent model's
         // history; re-creating it is cheaper than threading a reset through it.
         self.state = DenoiseState::new();
+        self.prev_dry.fill(0.0);
         self.primed = false;
     }
 }
@@ -219,8 +285,13 @@ mod tests {
             let speech_db =
                 20.0 * (rms(&signal[speech.clone()]) / rms(&input[speech]).max(1e-12)).log10();
             let gap_db = 20.0 * (rms(&signal[gap.clone()]) / rms(&input[gap]).max(1e-12)).log10();
+            // With the default 0.8 gain-domain blend the unity fraction (0.2) floors
+            // the gap attenuation near -14 dB even if the model gain were
+            // silent, so the bar is -8 dB (was -15 dB at full wet): still a
+            // clear suppression of the between-phrase hiss, now bounded by
+            // the blend rather than by the model alone.
             assert!(
-                gap_db <= -15.0,
+                gap_db <= -8.0,
                 "second {sec}: the noise gap fell only {gap_db:.1} dB"
             );
             assert!(
@@ -273,5 +344,100 @@ mod tests {
         assert_eq!(NoSuppressor.name(), "off");
         assert_eq!(RnnoiseSuppressor::new().name(), "rnnoise");
         assert_eq!(RnnoiseSuppressor::default().name(), "rnnoise");
+    }
+
+    #[test]
+    fn the_default_wet_fraction_is_point_eight_and_clamped() {
+        assert_eq!(RNNOISE_WET_DEFAULT, 0.8);
+        assert_eq!(RnnoiseSuppressor::new().wet(), 0.8);
+        assert_eq!(RnnoiseSuppressor::new().with_wet(1.0).wet(), 1.0);
+        assert_eq!(RnnoiseSuppressor::new().with_wet(2.0).wet(), 1.0);
+        assert_eq!(RnnoiseSuppressor::new().with_wet(-1.0).wet(), 0.0);
+    }
+
+    fn run(suppressor: &mut RnnoiseSuppressor, signal: &[f32]) -> Vec<f32> {
+        let mut out = signal.to_vec();
+        for chunk in out.chunks_mut(960) {
+            suppressor.process(chunk);
+        }
+        out
+    }
+
+    #[test]
+    fn the_blend_attenuates_gaps_vs_dry_but_less_than_full_wet() {
+        // Speech-and-noise fixture: in the between-phrase gaps the blended
+        // output must sit well below the dry input (the model's gain is
+        // applied), above the full-wet output (the unity-gain fraction is
+        // really mixed in), and the full-wet run must suppress below both.
+        let rate = 48_000usize;
+        let input = speech_and_noise(0x5DEE_CE66_D1CE_4E5B);
+        let blended = run(&mut RnnoiseSuppressor::new(), &input);
+        let full = run(&mut RnnoiseSuppressor::new().with_wet(1.0), &input);
+        let mut gap_in = Vec::new();
+        let mut gap_blend = Vec::new();
+        let mut gap_full = Vec::new();
+        for sec in 1..4 {
+            let a = sec * rate + rate * 6 / 10;
+            gap_in.extend_from_slice(&input[a..a + rate * 4 / 10]);
+            gap_blend.extend_from_slice(&blended[a..a + rate * 4 / 10]);
+            gap_full.extend_from_slice(&full[a..a + rate * 4 / 10]);
+        }
+        let in_rms = rms(&gap_in);
+        let blend_ratio = rms(&gap_blend) / in_rms;
+        let full_ratio = rms(&gap_full) / in_rms;
+        assert!(
+            blend_ratio < 0.6,
+            "blended gap ratio {blend_ratio:.3} is not attenuated vs dry"
+        );
+        assert!(
+            blend_ratio > full_ratio + 0.05,
+            "blended gap ratio {blend_ratio:.3} reached the full-wet floor {full_ratio:.3}; the unity mix is missing"
+        );
+        assert!(
+            full_ratio < 0.4,
+            "full-wet gap ratio {full_ratio:.3} did not suppress as the model promises"
+        );
+    }
+
+    #[test]
+    fn the_blend_preserves_speech_level() {
+        // Speech-plus-noise: the blended speech level stays within 3 dB of
+        // the dry level (the model's gain on voiced material is near unity,
+        // and the blend only pulls it closer), while the full-wet run is
+        // allowed its wider swing.
+        let rate = 48_000usize;
+        let input = speech_and_noise(0x5DEE_CE66_D1CE_4E5B);
+        let blended = run(&mut RnnoiseSuppressor::new(), &input);
+        let mut speech_in: Vec<f32> = Vec::new();
+        let mut speech_blend: Vec<f32> = Vec::new();
+        for sec in 1..4 {
+            let a = sec * rate;
+            let seg = a..a + rate * 6 / 10;
+            speech_in.extend_from_slice(&input[seg.clone()]);
+            speech_blend.extend_from_slice(&blended[seg]);
+        }
+        let level_db = 20.0 * (rms(&speech_blend) / rms(&speech_in).max(1e-12)).log10();
+        assert!(
+            level_db.abs() <= 3.0,
+            "blended speech level moved {level_db:+.1} dB from dry"
+        );
+    }
+
+    #[test]
+    fn the_blend_keeps_the_first_speech_block_after_a_gap_at_level() {
+        // The gain pairing crosses blocks (output[k] denoises dry[k-1]):
+        // the first post-gap speech block must be scaled by its OWN model
+        // gain (near unity for voiced material), not by the preceding
+        // gap's suppressed gain. The emitted stream is delayed one block,
+        // so the aligned pair is output[48480..48960] vs input[48000..].
+        let input = speech_and_noise(0x5DEE_CE66_D1CE_4E5B);
+        let blended = run(&mut RnnoiseSuppressor::new(), &input);
+        let out_rms = rms(&blended[48_480..48_960]);
+        let in_rms = rms(&input[48_000..48_480]);
+        let db = 20.0 * (out_rms / in_rms.max(1e-12)).log10();
+        assert!(
+            db > -6.0,
+            "first post-gap speech block moved {db:+.1} dB (onset chop)"
+        );
     }
 }

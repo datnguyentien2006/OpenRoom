@@ -10,7 +10,7 @@ publish = false
 [workspace]
 
 [dependencies]
-zoom-media = { path = "../../crates/zoom-media" }
+openroom-media = { path = "../../crates/openroom-media" }
 str0m = { version = "0.15", default-features = false, features = ["openssl"] }
 socket2 = "0.5"
 serde_json = "1"
@@ -18,7 +18,7 @@ tokio = { version = "1", features = ["rt", "sync"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # Plain-HTTP JSON to the product's signalling API, for the mode that publishes
-# into a running zoomd instead of an in-process SFU.
+# into a running openroomd instead of an in-process SFU.
 ureq = { version = "2", features = ["json"] }
 # The room socket. `join` only mints a ticket; the seat exists once the socket
 # upgrade redeems it, and an offer from an unseated credential is a 403.

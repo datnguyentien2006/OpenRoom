@@ -246,7 +246,7 @@ cert = "$cert"
 key = "$key"
 
 [auth]
-session_ttl_secs = 86400
+session_ttl_secs = 108000
 password_min_len = 8
 password_max_len = 128
 user_id_min_len = 3
@@ -258,9 +258,9 @@ grants = {}
 
 [[entitlements.plans]]
 id = "free"
-max_room_participants = 20
+max_room_participants = 50
 max_live_rooms_per_user = 2
-max_meeting_duration_secs = 0
+max_meeting_duration_secs = 108000
 
 [meetings]
 tick_period_secs = 30

@@ -316,7 +316,7 @@ S6 also says where the single thread ends. It drove the shipped SFU with
 *(median of three 60 s runs per point; the 20-participant point also held
 0.23 cores for a 30-minute soak with zero gaps.)*
 
-One thread carries the shipped 20-person meeting with roughly **4× headroom**,
+One thread carries a 20-person meeting with roughly **4× headroom**,
 and carries two of them; a 100-person room needs the sharded design before the
 egress bill is even reachable.
 
@@ -339,18 +339,18 @@ plan fixes the seat cap at creation (`max_room_participants`); it is never
 recomputed, and a joiner's own plan has no say in admission — `Room::join`
 takes no limits at all, so no adapter can leak them back in
 ([ADR-0015](adr/0015-meeting-capacity-fixed-at-creation.md)). The shipped
-default plan opens a 20-person meeting and a host holding the large-meeting
+default plan opens a 50-person meeting and a host holding the large-meeting
 add-on opens a 100-person one. An add-on is a grant naming another configured
 plan (`grants = { "alice" = "large-meeting-100" }`), not a code path: the
-shipped default is 20 and the code knows neither number. Host transfer does not
+shipped default is 50 and the code knows neither number. Host transfer does not
 change the cap — the room keeps the size it was opened with. Tests: a host's
 room refuses the seat past its cap even to a member of a larger plan, a
 larger-plan host's room admits it, a small-plan guest joins a large room while
 seats remain, and a transfer leaves the cap alone.
 
 **A meeting's deadline comes from the creator's plan.** The shipped default
-plan sets `max_meeting_duration_secs = 0`, so a default meeting has no time
-limit; the large-meeting plan sets 30 hours. When the plan sets a duration the
+plan sets `max_meeting_duration_secs = 108000` (30 hours), and so does the large-meeting
+plan; 0 would mean no time limit. When the plan sets a duration the
 deadline is fixed at creation and never recomputed, so a plan change
 mid-meeting cannot retroactively shorten or extend it. A ticker (`[meetings]
 tick_period_secs`) warns the room once (`expiry_warning_secs`), then ends it; the

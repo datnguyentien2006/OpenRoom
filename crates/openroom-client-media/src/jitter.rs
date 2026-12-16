@@ -829,15 +829,53 @@ impl JitterBuffer {
 struct SenderRef {
     /// Play-out instant in the estimate's own monotonic scale.
     ntp: Duration,
-    /// The RTP timestamp valid at that instant.
+    /// The RTP timestamp valid at that instant, as reported. Thirty-two bits
+    /// long, so it wraps: after 2^32 ticks — 24.85 h at the audio rate,
+    /// 13.25 h at the video rate, both inside a 30-hour meeting.
     rtp: u32,
+    /// `rtp` extended past that wrap into a monotonic i64 tick count.
+    /// `base` extrapolates with this, not the raw u32, so a report
+    /// pair straddling the wrap yields the same base instead of a base
+    /// jumped by a whole wrap period.
+    extended_rtp: i64,
     rate: u32,
 }
 
 impl SenderRef {
+    /// The first report seen for a stream: its raw timestamp is (so far) the
+    /// whole of its extended one.
+    fn first(ntp: Duration, rtp: u32, rate: u32) -> Self {
+        Self {
+            ntp,
+            rtp,
+            extended_rtp: rtp as i64,
+            rate,
+        }
+    }
+
+    /// The report after `self`, for the same stream: extend the previous
+    /// tick count by the signed wrapping step to the new raw timestamp.
+    ///
+    /// The step is `(rtp as i64).wrapping_sub(previous as i64)` reinterpreted
+    /// in 32 bits (`as i32`, then widened): the low 32 bits are the u32
+    /// wrapping difference, and reading them as signed turns a step across
+    /// `u32::MAX -> 0` into the small positive step it is, where the naive
+    /// difference of the raw values is a jump of -2^32. Sender reports
+    /// arrive seconds apart — far inside half a wrap — so the signed step
+    /// is unambiguous.
+    fn following(&self, ntp: Duration, rtp: u32) -> Self {
+        let step = (rtp as i64).wrapping_sub(self.rtp as i64) as i32 as i64;
+        Self {
+            ntp,
+            rtp,
+            extended_rtp: self.extended_rtp.wrapping_add(step),
+            rate: self.rate,
+        }
+    }
+
     /// The instant RTP timestamp zero would have been sent, on the NTP scale.
     fn base(&self) -> f64 {
-        self.ntp.as_secs_f64() - f64::from(self.rtp) / f64::from(self.rate)
+        self.ntp.as_secs_f64() - self.extended_rtp as f64 / f64::from(self.rate)
     }
 }
 
@@ -853,21 +891,21 @@ pub struct LipSync {
 impl LipSync {
     /// Fold in an audio sender report: the instant `ntp` names RTP `rtp`.
     pub fn audio_report(&mut self, ntp: Duration, rtp: u32) {
-        self.audio = Some(SenderRef {
-            ntp,
-            rtp,
-            rate: RATE,
-        });
+        let next = match self.audio {
+            Some(prev) => prev.following(ntp, rtp),
+            None => SenderRef::first(ntp, rtp, RATE),
+        };
+        self.audio = Some(next);
         self.recompute();
     }
 
     /// Fold in a video sender report: the instant `ntp` names RTP `rtp`.
     pub fn video_report(&mut self, ntp: Duration, rtp: u32) {
-        self.video = Some(SenderRef {
-            ntp,
-            rtp,
-            rate: 90_000,
-        });
+        let next = match self.video {
+            Some(prev) => prev.following(ntp, rtp),
+            None => SenderRef::first(ntp, rtp, 90_000),
+        };
+        self.video = Some(next);
         self.recompute();
     }
 
@@ -1334,6 +1372,43 @@ mod tests {
         s.audio_report(Duration::from_secs(100), 48_000 - 1_920); // 40 ms less
         let skew = s.skew_ms().unwrap();
         assert!((skew - 40.0).abs() < 0.1, "skew was {skew}");
+    }
+
+    #[test]
+    fn sender_reports_crossing_the_u32_rtp_wrap_extend_monotonically() {
+        // 2^32 ticks is 24.85 h at the audio rate (13.25 h at video) — inside
+        // a 30-hour meeting. A report 20 ms before the wrap (`u32::MAX - 959`
+        // is 960 ticks short of zero) followed 40 ms later by the wrapped
+        // timestamp 960 must extend forwards by 1920 ticks, not jump back
+        // by ~2^32, and the extrapolated base must not move.
+        let near_wrap = u32::MAX - 959;
+        let first = SenderRef::first(Duration::from_secs(100), near_wrap, RATE);
+        let crossed = first.following(Duration::from_millis(100_040), 960);
+        assert_eq!(crossed.extended_rtp - first.extended_rtp, 1_920);
+        assert!(
+            crossed.extended_rtp > first.extended_rtp,
+            "the extension went backwards across the wrap"
+        );
+        assert!(
+            (crossed.base() - first.base()).abs() < 1e-6,
+            "the base jumped across the wrap: {} -> {}",
+            first.base(),
+            crossed.base()
+        );
+
+        // The public path agrees: the audio report crossing the wrap leaves
+        // the measured skew where it was, instead of shifting it by a wrap
+        // period (24.85 h in milliseconds).
+        let mut s = LipSync::default();
+        s.audio_report(Duration::from_secs(100), near_wrap);
+        s.video_report(Duration::from_secs(100), 90_000);
+        let before = s.skew_ms().unwrap();
+        s.audio_report(Duration::from_millis(100_040), 960);
+        let after = s.skew_ms().unwrap();
+        assert!(
+            (after - before).abs() < 1e-3,
+            "the skew jumped across the wrap: {before} -> {after} ms"
+        );
     }
 
     /// The acceptance test the operator asked for: a simulated three hours with
