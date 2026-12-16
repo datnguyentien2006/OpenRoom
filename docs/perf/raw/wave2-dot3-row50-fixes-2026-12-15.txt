@@ -295,3 +295,131 @@ prior mission; this addendum is a live-verification record, not a
 gate claim. The follow-up B2 fix + live re-verification is separate
 work; the new doc commit for this addendum must contain ONLY docs
 (zero .rs).
+
+## 8. Row 51 run-2 live verification (2026-12-16, row51-run-2) - PARTIAL: B2 PASS, Gate A FAIL (Desktop A 0xC0000374)
+Live run against binaries built from code commit
+d0dd6fb2cd9a73ed7b78ae0929520661442c2239 (the codec_mf
+drain-transient fix; gate PASS 14/14, 1271/1271, attempt 1 on the
+final tree - a code-commit fact, not a Row 51 closure claim).
+QA for the d0dd6fb B2 fix delta was single-round: code PASS + audit
+PASS. (The code r1 FAIL -> r2 PASS and audit r1 6 minor -> r2 1 minor
+-> r3 PASS history belongs to the 283ec0c wave recorded in sections
+1-6 above, not to this fix.) Counts below were independently
+recounted by the primary from the row51-run-2 logs; evidence under
+.opencode/zr-cua-loop/row51-run-2/.
+- Binaries: zoomd 10639872B sha256
+  FAC422739599BCCFB696FEA472C25D1941CFBD0C506A3DA21AB82857A04C5EE6;
+  zoom-desktop 20126208B sha256
+  9F6B7E266D12945A500B7964ACE328BEF9F39F3983F30EEC6DE4A825DEFE45EC;
+  both --version git d0dd6fb2; verified at run start and end.
+
+B2 root cause (proven) and fix: the encoder drain_one STREAM_CHANGE
+retry's E_UNEXPECTED propagated as Err at the codec_mf pump,
+bypassing the feed-side transient classification - the 71-89ms
+run-1 timing excludes 3-strike expiry, so this path, not the strike
+counter, discarded the encoder. Row50 retained the encoder under
+HardwareOnly and recovered on frame 2; Row51's Auto policy fell back
+to SW instead. Fix in d0dd6fb (final-tree lines): encoder drain_one
+now returns the raw Error at
+crates/zoom-client-media/src/codec_mf.rs:1799; the async pump catches
+it via is_transient_drain_unexpected at :160 (E_UNEXPECTED only,
+catch arm at :2027, drain_unexpected set at :2039);
+pump_progressed at :197 keeps strike accounting honest - a wedged
+MFT that feeds but never drains still strikes and escalates at
+TRANSIENT_EXPIRY_LIMIT 3 (:171, progressed computed at :2070,
+escalation at :2073). The decoder mirrors via its drain_unexpected
+flag (field at :2501, arm at :2813, async catch at :2915; sync drain
+unchanged, note at :2854). Zero new log lines. Negative proof
+executed: reverting pump_progressed -> rc101 -> hash-identical
+restore -> PASS.
+
+Gate B2 (MF first-frame transient) PASS (run-2): `0x8000FFFF`
+ERROR/WARN/INFO = 0 and TOTAL including DEBUG = 0 in A/B/B-rejoin;
+`falling back to OpenH264` = 0; `screen encode failed` = 0. Steady
+backend=mf-hw screen sends: A=26 lines 00:32:50.615740Z ->
+00:37:01.022993Z, B=7 (00:38:31.530780Z -> 00:39:31.628693Z),
+B-rejoin=6 (00:40:59.497054Z -> 00:41:49.602670Z), all
+encode_errors=0 w=1920 h=1080. Example verbatim lines (driver-quoted
+timestamps/counts; lines are wrapped in the raw logs):
+.opencode/zr-cua-loop/row51-run-2/s2-2-desktop-b.log:1997
+(00:38:31.530780Z) and :2064 (00:38:41.562664Z). Decode (run-2 only,
+ZR_HW_DECODE=1): B mf-hw decoder selected x2 at 00:34:12.011727Z /
+00:34:15.736270Z; decode-receive screen mf-hw x18, last
+00:37:13.011938Z, errors=0. A decode = 0 lines (presenter);
+B-rejoin decode = 0 lines (alone) - stated exactly, no decode claim
+for A or B-rejoin.
+
+Gate B1 (NVIDIA candidate rejection) PASS: single-hex rejections
+A=1 (.opencode/zr-cua-loop/row51-run-2/s2-2-desktop-a.log:182-:183,
+00:32:40.229232Z), B=1
+(.opencode/zr-cua-loop/row51-run-2/s2-2-desktop-b.log:1927-:1928,
+00:38:21.315825Z), B-rejoin=1
+(.opencode/zr-cua-loop/row51-run-2/s2-2-desktop-b-rejoin.log:180-:181,
+00:40:49.255839Z); duplicate-hex lines 0; QSV selected latencies
+361.524 / 190.447 / 220.418ms.
+
+Gate C (server clock prime) PASS: `Time went backwards` 0 in both
+server logs; Pub Completed s2=3 (00:32:17.029073Z /
+00:34:09.820716Z / 00:40:25.242059Z) media added 9; s5=2
+(00:49:29.089885Z / 00:50:24.284631Z) media added 5; panics 0,
+ERROR 0, SessionError 0.
+
+Gate A (silent-exit attribution) FAIL - Desktop A defect, B /
+B-rejoin / S5 chains intact: close chain in order (`window close
+requested` INFO at crates/zoom-desktop/src/app.rs:1559 -> server
+`dropping on request` -> `iced application exited (normal
+termination)` INFO at crates/zoom-desktop/src/main.rs:203), exit
+codes 0/0/0 with timestamps - B 00:39:37.258123Z ->
+00:39:37.573510Z -> 00:39:37.603150Z; B-rejoin 00:41:54.928960Z ->
+00:41:55.456189Z -> 00:41:55.484492Z; S5 00:52:01.116282Z ->
+00:52:01.551856Z -> 00:52:01.600610Z. S5 sustained publishing
+00:50:24.284631Z -> close 00:52:01.116282Z (96.8s), liveness 16/16,
+opus20 frame_samples=960 encode_errors=0 (lines at 00:51:24.278304Z
++ close-flush 00:52:01.384735Z).
+Desktop A: abrupt termination 2026-12-16T00:37:18Z, exit -1073740940
+(0xC0000374 STATUS_HEAP_CORRUPTION); NO `window close requested`
+line, NO iced-exited line, NO panic/ERROR. Last A log lines:
+audio-send 00:37:18.107187Z (ANOMALOUS: period_frames=96
+period_ms=2.0 dev_delay_measured=true vs all other lines
+480/10.0/false) + media snapshot 00:37:18.116618Z. Server: screen
+gate sharing=false 00:37:18.221539Z + `dropping on request`
+client=1/2 at 00:37:18.221946Z / 00:37:18.222337Z; wrapper exit
+meta 00:37:18.2756400Z. The driver had NOT initiated a close (dock
+clicks 00:35:29Z / 00:36:22Z + mic diagnostic 00:37:08Z foreground
+produced no A-log reaction; a background click at 00:37:37Z found
+the window already closed; A was WDA-excluded under capture, so
+driver screenshots showed covering-window pixels). Root cause is
+NOT proven from these logs (no stack/dump captured; the
+audio-backend disruption immediately precedes death but causation
+is unestablished, and driver pixel clicks on a WDA-excluded window
+are a possible confound, recorded honestly). Per the mission
+binary-freeze + at-most-one-iteration rule NO fix was attempted (no
+clean secondary cause exposed). Row 51 remains UNVERIFIED; the next
+step would be a diagnosed mission with WER dump capture
+(row51-run-3).
+
+Sweep: WARN total 10 (fontdb x4, COM-already-initialized x4, server
+[tls] x2); ERROR 0; panic 0; timeout 0; `fallback` word 0 in app
+logs; `0x8000FFFF` 0. Anomalies noted verbatim: camera Paused
+contention in B/B-rejoin/S5; A share claim rejected while B
+presenting = single-presenter policy; decode errors= nonzero
+intervals with dropped=0 in run-1 style - for run-2, B decode
+errors=0 in the quoted mf-hw lines.
+
+Deviations recorded: server first launch tool-timeout relaunch
+(00:27:44Z killed, retry 00:30:00Z, healthz 00:30:04Z); Chrome#1
+permission refusal -> Chrome#2 fake-media WebHost (companion only,
+desktop evidence unaffected); cua close_window tool unavailable ->
+UIA Close button fallback.
+
+Boundaries: panic-hook firing + forced wedged-MFT escalation remain
+unit-tested only (not fault-injected live); the B2 wedged bound was
+exercised only via unit tests (a live wedged MFT was not induced).
+
+Teardown: 0 procs, ports free, fsdiag 10670 intact, hashes
+unchanged, git clean pre-docs.
+
+Overall verdict: PARTIAL (B1/B2/C PASS, A FAIL). Row 51 remains
+UNVERIFIED. This docs commit is to be created by the primary
+(no docs commit hash is claimed here); this
+addendum is a live-verification record.
