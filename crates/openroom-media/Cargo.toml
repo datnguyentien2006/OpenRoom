@@ -30,6 +30,7 @@ publish = false
 # `aws-lc-sys` compiles from source with cmake and a C toolchain (the host's
 # Visual Studio Build Tools provide one) - but it links statically, so the native
 # `openroomd.exe` still needs no OpenSSL headers or DLL.
+openroom-proto = { workspace = true }
 tokio = { workspace = true }
 serde = { workspace = true }
 tracing = { workspace = true }

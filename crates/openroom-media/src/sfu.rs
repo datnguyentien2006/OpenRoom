@@ -21,8 +21,13 @@ use std::time::{Duration, Instant};
 // str0m itself on its dependency list.
 pub use str0m::change::{SdpAnswer, SdpOffer};
 
+use openroom_proto::datachannel::{
+    DataChannelKind, DataChannelMsg, ReactionRateLimiter, encode_reaction_broadcast,
+    sender_id_for_participant,
+};
 use serde::Serialize;
 use str0m::bwe::{Bitrate, BweKind};
+use str0m::channel::ChannelId;
 use str0m::format::CodecExtra;
 use str0m::media::{KeyframeRequestKind, MediaData, MediaTime, Mid, Rid};
 use str0m::net::{Protocol, Receive};
@@ -226,6 +231,10 @@ struct Sweep {
     /// Subscriber keyframe requests to relay upstream: the publisher, which of
     /// its streams (camera with a rid, or screen with none).
     kf_relay: Vec<(u64, VideoKind, Option<Rid>)>,
+    /// Data-channel payloads to handle after the client loop (fan-out needs
+    /// `&mut self`, which the per-client borrow in `sweep` cannot give):
+    /// sender client id, sender label, sender room, channel kind, payload.
+    dc_inbox: Vec<(u64, String, String, DataChannelKind, Vec<u8>)>,
     dg_out: u64,
     b_out: u64,
     drops: u64,
@@ -240,9 +249,9 @@ struct Sweep {
 }
 
 impl Sweep {
-    /// Fold another pass's counters into this one. `inbox` and `kf_relay` have
-    /// already been consumed by [`Sfu::forward_all`], so only counters and the
-    /// residence samples merge.
+    /// Fold another pass's counters into this one. `inbox`, `kf_relay` and
+    /// `dc_inbox` have already been consumed by [`Sfu::forward_all`], so only
+    /// counters and the residence samples merge.
     fn absorb(&mut self, other: Sweep) {
         self.dg_out += other.dg_out;
         self.b_out += other.b_out;
@@ -451,6 +460,11 @@ fn offer_mids(sdp: &str) -> Result<(Vec<Mid>, Vec<Mid>), String> {
     let mut seen: HashSet<Mid> = HashSet::new();
     let mut sections = 0usize;
     let mut kind = None;
+    // Inside an `m=application` section (`true`): data channels live there,
+    // not media, so its mid is skipped entirely below rather than bucketed
+    // into the previous section's kind (which would mis-bind a subscriber's
+    // positional routes by one slot).
+    let mut in_application = false;
     for line in sdp.lines() {
         if line.len() > MAX_SDP_LINE {
             return Err(format!(
@@ -466,7 +480,22 @@ fn offer_mids(sdp: &str) -> Result<(Vec<Mid>, Vec<Mid>), String> {
                 ));
             }
             kind = Some(line.starts_with("m=video"));
+            in_application = false;
+        } else if line.starts_with("m=application") {
+            // Counted against the same section cap (an offer cannot smuggle
+            // unbounded sections past it), but neither bucketed nor an error:
+            // the application section is where an offer's data channels sit.
+            sections += 1;
+            if sections > MAX_MEDIA_SECTIONS {
+                return Err(format!(
+                    "offer SDP has more than {MAX_MEDIA_SECTIONS} media sections"
+                ));
+            }
+            in_application = true;
         } else if let Some(value) = line.strip_prefix("a=mid:") {
+            if in_application {
+                continue;
+            }
             if value.is_empty() {
                 return Err("offer SDP has an empty a=mid".to_string());
             }
@@ -492,12 +521,95 @@ fn offer_mids(sdp: &str) -> Result<(Vec<Mid>, Vec<Mid>), String> {
     Ok((video, audio))
 }
 
+/// The data channels this session has open, by kind. The `ChannelId`s are
+/// str0m's per-session handles, learned from `Event::ChannelOpen` and
+/// forgotten on `Event::ChannelClose`; a kind whose channel the peer never
+/// opened (or has closed) is `None`, and fan-out simply has nowhere to
+/// write for it. One slot per kind: a second channel with the same label
+/// replaces the first, which is the newest declaration of the same role in
+/// the room.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SfuChannels {
+    /// The `or-rt` channel (unordered, at most once).
+    pub rt: Option<ChannelId>,
+    /// The `or-rel` channel (ordered, reliable): reactions ride here.
+    pub rel: Option<ChannelId>,
+    /// The `or-files` channel (ordered, reliable).
+    pub files: Option<ChannelId>,
+}
+
+impl SfuChannels {
+    /// The open channel of `kind`, if the peer opened one.
+    pub fn get(&self, kind: DataChannelKind) -> Option<ChannelId> {
+        match kind {
+            DataChannelKind::Realtime => self.rt,
+            DataChannelKind::Reliable => self.rel,
+            DataChannelKind::Files => self.files,
+        }
+    }
+
+    /// Record `id` as the open channel of `kind`, replacing any previous.
+    pub fn set(&mut self, kind: DataChannelKind, id: ChannelId) {
+        match kind {
+            DataChannelKind::Realtime => self.rt = Some(id),
+            DataChannelKind::Reliable => self.rel = Some(id),
+            DataChannelKind::Files => self.files = Some(id),
+        }
+    }
+
+    /// Forget `id`, if it is the channel recorded for its kind. Closing an
+    /// unknown id is a no-op (it may be a channel this SFU never learned
+    /// the label of).
+    pub fn clear(&mut self, id: ChannelId) {
+        if self.rt == Some(id) {
+            self.rt = None;
+        }
+        if self.rel == Some(id) {
+            self.rel = None;
+        }
+        if self.files == Some(id) {
+            self.files = None;
+        }
+    }
+
+    /// The kind whose slot holds `id`, if this session recorded it.
+    pub fn kind_for(&self, id: ChannelId) -> Option<DataChannelKind> {
+        if self.rt == Some(id) {
+            Some(DataChannelKind::Realtime)
+        } else if self.rel == Some(id) {
+            Some(DataChannelKind::Reliable)
+        } else if self.files == Some(id) {
+            Some(DataChannelKind::Files)
+        } else {
+            None
+        }
+    }
+}
+
+/// Buffered-amount high-water mark for reliable-channel fan-out, in bytes:
+/// past 2 MiB queued on a target's `or-rel` channel the SFU stops writing
+/// reactions to it and marks the session `needs_resync` instead of
+/// unboundedly buffering behind a peer that is not draining.
+const RELIABLE_HIGH_WATER: usize = 2 * 1024 * 1024;
+
 pub struct Client {
     pub id: u64,
     pub label: String,
     pub role: Role,
     pub rtc: Rtc,
     pub connected: bool,
+    /// The room this session was accepted into, from the offer handler's
+    /// room id. Reaction fan-out never crosses a room boundary, so this is
+    /// the tag that decides it. Empty for the legacy accept paths that
+    /// carry no room.
+    pub room: String,
+    /// This session's open data channels, by kind (see [`SfuChannels`]).
+    pub channels: SfuChannels,
+    /// Set when a reliable-channel write was skipped for backpressure;
+    /// cleared on the next successful write to that session. The client is
+    /// expected to resync (Turn 2+); until then its overlay may be missing
+    /// the reactions that were skipped.
+    pub needs_resync: bool,
 
     // Publisher side.
     pub pub_camera: Option<Mid>,
@@ -766,6 +878,14 @@ pub struct Stats {
     /// Screen access units dropped because the publisher was not the room's
     /// authorized presenter. Nobody is authorized by default.
     pub screen_gated_drops: u64,
+    /// Data-channel payloads dropped for exceeding their channel kind's
+    /// inbound payload bound, before decode.
+    pub reaction_dropped_oversize: u64,
+    /// Reaction sends dropped by the per-sender rate limiter.
+    pub reaction_dropped_ratelimit: u64,
+    /// Reaction broadcasts skipped for one target because its reliable
+    /// channel was past the buffered-amount high-water mark.
+    pub dc_dropped_backpressure: u64,
     pub policy_ticks: u64,
     pub switches_total: u64,
     pub degrade_transitions: u64,
@@ -830,6 +950,28 @@ fn pct_us(sorted_ns: &[u64], p: f64) -> f64 {
     }
     let rank = ((sorted_ns.len() as f64 - 1.0) * p).round() as usize;
     sorted_ns[rank.min(sorted_ns.len() - 1)] as f64 / 1000.0
+}
+
+/// Which of a participant's legs a data-channel fan-out writes to: among the
+/// legs with the reliable channel open, the subscriber leg wins over the
+/// publisher leg (the browser's receive path is the intended target; the
+/// publisher leg is the fallback for a participant with no subscriber leg),
+/// and the first leg of the winning role in client order. `None` when no leg
+/// has the channel open. `legs` yields `(client index, role, has reliable
+/// channel)`; the returned value is the winning client index.
+fn preferred_leg(legs: impl Iterator<Item = (usize, Role, bool)>) -> Option<usize> {
+    let mut sub: Option<usize> = None;
+    let mut publisher: Option<usize> = None;
+    for (idx, role, has_reliable) in legs {
+        if !has_reliable {
+            continue;
+        }
+        match role {
+            Role::Sub => sub = sub.or(Some(idx)),
+            Role::Pub => publisher = publisher.or(Some(idx)),
+        }
+    }
+    sub.or(publisher)
 }
 
 pub struct Sfu {
@@ -908,6 +1050,27 @@ pub struct Sfu {
     /// authorized by default.
     screen_allowed: HashSet<String>,
     screen_gated_drops: u64,
+    /// Per-participant reaction rate limiters, keyed by label. An entry is
+    /// created by a sender's first reaction and removed when its last
+    /// session is reaped (see `reap`), so the map holds at most one entry
+    /// per live participant.
+    reaction_limiters: HashMap<String, ReactionRateLimiter>,
+    /// Monotonic counter stamped into every reaction broadcast, wrapping
+    /// at `u32::MAX`. It is one global counter, not one per room: within
+    /// any single room the broadcasts a receiver sees are a strictly
+    /// increasing subsequence of it, which is the per-room sequencing
+    /// receivers rely on (duplicate/overtaken detection). A receiver in
+    /// two rooms would see one interleaved sequence; it follows one room.
+    reaction_seq: u32,
+    /// Data-channel payloads dropped for exceeding their kind's inbound
+    /// bound (plain fields: the single media thread owns `Sfu`, matching
+    /// the other counters here).
+    reaction_dropped_oversize: u64,
+    /// Reaction sends dropped by [`ReactionRateLimiter`].
+    reaction_dropped_ratelimit: u64,
+    /// Broadcasts skipped for a backpressured target (see
+    /// `RELIABLE_HIGH_WATER`).
+    dc_dropped_backpressure: u64,
 }
 
 impl Sfu {
@@ -965,6 +1128,11 @@ impl Sfu {
             video_disabled: HashSet::new(),
             screen_allowed: HashSet::new(),
             screen_gated_drops: 0,
+            reaction_limiters: HashMap::new(),
+            reaction_seq: 0,
+            reaction_dropped_oversize: 0,
+            reaction_dropped_ratelimit: 0,
+            dc_dropped_backpressure: 0,
         }
     }
 
@@ -1038,7 +1206,10 @@ impl Sfu {
 
     /// A camera-only accept: the shape every caller used before screen share.
     /// The general exchange is [`Self::accept_offer_kinds`], which this passes
-    /// an empty `video_kinds` to.
+    /// an empty `video_kinds` to and the empty room to: a session accepted
+    /// this way shares reaction fan-out only with other room-less sessions,
+    /// which is to say it has nowhere to fan out to. Callers that know the
+    /// participant's room (the HTTP offer handler) use the general form.
     pub fn accept_offer(
         &mut self,
         offer: SdpOffer,
@@ -1046,7 +1217,7 @@ impl Sfu {
         label: String,
         wanted: Vec<String>,
     ) -> Result<(u64, SdpAnswer), String> {
-        self.accept_offer_kinds(offer, role, label, wanted, &[])
+        self.accept_offer_kinds(offer, role, label, wanted, &[], "")
     }
 
     pub fn accept_offer_kinds(
@@ -1056,6 +1227,7 @@ impl Sfu {
         label: String,
         wanted: Vec<String>,
         video_kinds: &[VideoKind],
+        room: &str,
     ) -> Result<(u64, SdpAnswer), String> {
         // A subscriber's routes are bound from its offer's own m-line order, so
         // the offer and the wanted list have to agree. The answer carries the
@@ -1201,6 +1373,9 @@ impl Sfu {
             role,
             rtc,
             connected: false,
+            room: room.to_string(),
+            channels: SfuChannels::default(),
+            needs_resync: false,
             pub_camera: None,
             pub_screen: None,
             pub_audio: None,
@@ -1682,7 +1857,7 @@ impl Sfu {
                 deadline = pass_deadline;
             }
             let drained = s.inbox.is_empty();
-            self.forward_all(&mut s);
+            self.forward_all(&mut s, now);
             total.absorb(s);
             if drained {
                 break;
@@ -1706,6 +1881,10 @@ impl Sfu {
         // publisher after the client loop (self.pli needs &mut self): the
         // publisher id, which of its streams, and the camera rid (or `None`).
         let mut kf_relay: Vec<(u64, VideoKind, Option<Rid>)> = Vec::new();
+        // Data-channel payloads are handled after this loop (fan-out needs
+        // `&mut self`, which the per-client borrow above cannot give), the
+        // same split `inbox` and `kf_relay` already make.
+        let mut dc_inbox: Vec<(u64, String, String, DataChannelKind, Vec<u8>)> = Vec::new();
         let sock = self.socket.clone();
         let cap_bps = self.cfg.cap_bps;
         let cfg = &self.cfg;
@@ -1970,6 +2149,52 @@ impl Sfu {
                                     c.disconnected_at = Some(Instant::now());
                                 }
                             }
+                            Event::ChannelOpen(id, dc_label) => {
+                                match DataChannelKind::from_label(&dc_label) {
+                                    Some(dc_kind) => {
+                                        c.channels.set(dc_kind, id);
+                                        tracing::info!(
+                                            client = c.id,
+                                            participant = %c.label,
+                                            dc_label = %dc_label,
+                                            kind = ?dc_kind,
+                                            "datachannel open label={dc_label} client={}",
+                                            c.id
+                                        );
+                                    }
+                                    None => {
+                                        tracing::debug!(
+                                            client = c.id,
+                                            participant = %c.label,
+                                            dc_label = %dc_label,
+                                            "datachannel open with unknown label, ignoring"
+                                        );
+                                    }
+                                }
+                            }
+                            Event::ChannelClose(id) => {
+                                c.channels.clear(id);
+                                tracing::debug!(
+                                    client = c.id,
+                                    participant = %c.label,
+                                    "datachannel close"
+                                );
+                            }
+                            Event::ChannelData(cd) => match c.channels.kind_for(cd.id) {
+                                Some(dc_kind) => dc_inbox.push((
+                                    c.id,
+                                    c.label.clone(),
+                                    c.room.clone(),
+                                    dc_kind,
+                                    cd.data,
+                                )),
+                                None => tracing::debug!(
+                                    client = c.id,
+                                    participant = %c.label,
+                                    bytes = cd.data.len(),
+                                    "datachannel data on an unregistered channel, dropping"
+                                ),
+                            },
                             _ => {}
                         },
                         Err(e) => {
@@ -2019,6 +2244,7 @@ impl Sfu {
             Sweep {
                 inbox,
                 kf_relay,
+                dc_inbox,
                 dg_out,
                 b_out,
                 drops,
@@ -2036,11 +2262,12 @@ impl Sfu {
     }
 
     /// Forward every access unit a sweep collected: audio first, then the
-    /// keyframe requests it surfaced. Audio first so a pass that carries both
-    /// does not let a burst of video push audio behind it in the subscriber's
-    /// send queue. `inbox` holds one entry per access unit, so the sort is
-    /// cheap, and it is stable so each publisher's own order is kept.
-    fn forward_all(&mut self, s: &mut Sweep) {
+    /// keyframe requests it surfaced, then the data-channel payloads.
+    /// Audio first so a pass that carries both does not let a burst of
+    /// video push audio behind it in the subscriber's send queue. `inbox`
+    /// holds one entry per access unit, so the sort is cheap, and it is
+    /// stable so each publisher's own order is kept.
+    fn forward_all(&mut self, s: &mut Sweep, now: Instant) {
         let pub_audio: HashMap<u64, Mid> = self
             .clients
             .iter()
@@ -2058,6 +2285,202 @@ impl Sfu {
         for (pub_id, kind, rid) in s.kf_relay.drain(..) {
             if pub_id != 0 && self.pli(pub_id, kind, rid) {
                 self.keyframe_relayed += 1;
+            }
+        }
+        // Data-channel payloads the sweep collected, handled on the poll
+        // stamp's clock (milliseconds since this SFU started) so the
+        // per-sender limiters see the same monotonic time the media path
+        // does.
+        if !s.dc_inbox.is_empty() {
+            let now_ms = now.saturating_duration_since(self.started).as_millis() as u64;
+            for (sender_client, label, room, kind, data) in s.dc_inbox.drain(..) {
+                self.handle_data_channel(sender_client, &label, &room, kind, &data, now_ms);
+            }
+        }
+    }
+
+    /// Handle one inbound data-channel payload from `label` in `room`.
+    ///
+    /// Oversize payloads are dropped before decode (counted on
+    /// `reaction_dropped_oversize`, the one oversize counter, whatever the
+    /// kind: the bound is per kind, the drop is the same). Decode failures
+    /// are debug-logged and dropped — a malformed payload costs the
+    /// payload, never the session, the same rule the media path follows
+    /// for a malformed access unit.
+    ///
+    /// A reaction send is rate-limited per sender label, stamped with the
+    /// next global sequence and the canonical sender id, encoded once and
+    /// fanned out to each distinct participant label in the sender's room
+    /// — the sender included, via the same rule, so every overlay (the
+    /// sender's own included) is driven by the one broadcast. Per target
+    /// the subscriber leg's reliable channel is preferred, else the
+    /// publisher leg's; a target whose reliable channel is past the
+    /// buffered-amount high-water mark is skipped, counted and marked
+    /// `needs_resync` (logged only on that transition). A broadcast a
+    /// client sends itself is dropped: the SFU is the only broadcaster,
+    /// and relaying a spoofed one would let any participant forge another's
+    /// reactions. A resync request is a logged stub until the resync
+    /// state exists (Turn 2+).
+    fn handle_data_channel(
+        &mut self,
+        sender_client: u64,
+        label: &str,
+        room: &str,
+        kind: DataChannelKind,
+        data: &[u8],
+        now_ms: u64,
+    ) {
+        if data.len() > kind.max_inbound_payload() {
+            self.reaction_dropped_oversize += 1;
+            tracing::debug!(
+                client = sender_client,
+                participant = %label,
+                channel_kind = ?kind,
+                bytes = data.len(),
+                max = kind.max_inbound_payload(),
+                "datachannel payload oversize, dropping"
+            );
+            return;
+        }
+        let msg = match openroom_proto::datachannel::decode(kind, data) {
+            Ok(msg) => msg,
+            Err(e) => {
+                tracing::debug!(
+                    client = sender_client,
+                    participant = %label,
+                    channel_kind = ?kind,
+                    bytes = data.len(),
+                    error = ?e,
+                    "datachannel decode failed, dropping"
+                );
+                return;
+            }
+        };
+        match msg {
+            DataChannelMsg::ReactionSend { kind: reaction } => {
+                let allowed = self
+                    .reaction_limiters
+                    .entry(label.to_string())
+                    .or_default()
+                    .allow(now_ms);
+                if !allowed {
+                    self.reaction_dropped_ratelimit += 1;
+                    tracing::debug!(
+                        client = sender_client,
+                        participant = %label,
+                        "reaction rate limited, dropping"
+                    );
+                    return;
+                }
+                self.reaction_seq = self.reaction_seq.wrapping_add(1);
+                let seq = self.reaction_seq;
+                let sender_id = sender_id_for_participant(label);
+                let bytes = encode_reaction_broadcast(reaction, sender_id, seq);
+                // Distinct participant labels in the sender's room, in
+                // client order, the sender's own label among them.
+                let mut labels: Vec<String> = Vec::new();
+                for c in &self.clients {
+                    if c.room == room && !labels.contains(&c.label) {
+                        labels.push(c.label.clone());
+                    }
+                }
+                // One target per label: the subscriber leg with an open
+                // reliable channel, else the publisher leg with one. A
+                // participant with neither receives nothing (and is not a
+                // backpressure drop: there was nowhere to write).
+                let mut plan: Vec<(usize, ChannelId)> = Vec::new();
+                for target in &labels {
+                    let legs = self
+                        .clients
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, c)| &c.label == target)
+                        .map(|(i, c)| (i, c.role, c.channels.rel.is_some()));
+                    if let Some(idx) = preferred_leg(legs)
+                        && let Some(channel_id) = self.clients[idx].channels.rel
+                    {
+                        plan.push((idx, channel_id));
+                    }
+                }
+                let mut backpressured = 0u64;
+                for (idx, channel_id) in plan {
+                    let mut dropped = false;
+                    {
+                        let target_client = &mut self.clients[idx];
+                        match target_client.rtc.channel(channel_id) {
+                            Some(mut channel) => {
+                                // The handle borrows the client's rtc, so
+                                // everything it decides is settled (and the
+                                // handle dropped) before the client's own
+                                // fields are touched below.
+                                let buffered = channel.buffered_amount();
+                                let write_result = if buffered > RELIABLE_HIGH_WATER {
+                                    None
+                                } else {
+                                    Some(channel.write(true, &bytes))
+                                };
+                                let _ = channel;
+                                if buffered > RELIABLE_HIGH_WATER {
+                                    if !target_client.needs_resync {
+                                        tracing::debug!(
+                                            client = target_client.id,
+                                            participant = %target_client.label,
+                                            buffered,
+                                            "datachannel backpressure: marking needs_resync"
+                                        );
+                                    }
+                                    target_client.needs_resync = true;
+                                    dropped = true;
+                                } else {
+                                    match write_result {
+                                        Some(Ok(_)) => {
+                                            target_client.needs_resync = false;
+                                            // Due next pass, so the queued SCTP
+                                            // data is transmitted promptly.
+                                            target_client.dirty = true;
+                                        }
+                                        Some(Err(e)) => {
+                                            tracing::debug!(
+                                                client = target_client.id,
+                                                participant = %target_client.label,
+                                                error = ?e,
+                                                "datachannel broadcast write failed"
+                                            );
+                                        }
+                                        None => {}
+                                    }
+                                }
+                            }
+                            None => {
+                                tracing::debug!(
+                                    client = target_client.id,
+                                    participant = %target_client.label,
+                                    "datachannel broadcast: channel handle unavailable, skipping"
+                                );
+                            }
+                        }
+                    }
+                    if dropped {
+                        backpressured += 1;
+                    }
+                }
+                self.dc_dropped_backpressure += backpressured;
+            }
+            DataChannelMsg::ReactionBroadcast { .. } => {
+                tracing::debug!(
+                    client = sender_client,
+                    participant = %label,
+                    channel_kind = ?kind,
+                    "inbound reaction broadcast from a client ignored (the SFU is the only broadcaster)"
+                );
+            }
+            DataChannelMsg::ResyncRequest => {
+                tracing::debug!(
+                    client = sender_client,
+                    participant = %label,
+                    channel_kind = ?kind,
+                    "datachannel resync request (stub: no resync state to send yet)"
+                );
             }
         }
     }
@@ -2552,11 +2975,27 @@ impl Sfu {
                 );
             }
         }
+        let dead_labels: Vec<String> = self
+            .clients
+            .iter()
+            .filter(|c| !c.rtc.is_alive())
+            .map(|c| c.label.clone())
+            .collect();
         self.clients.retain(|c| c.rtc.is_alive());
         if !dead.is_empty() {
             self.sessions_closed += dead.len() as u64;
             for c in self.clients.iter_mut().filter(|c| c.role == Role::Sub) {
                 c.routes.retain(|r| !dead.contains(&r.pub_id));
+            }
+        }
+        // A participant whose last session just left takes its reaction
+        // limiter with it: a rejoin starts from a full burst, and the map
+        // cannot grow by one entry per departed label forever. (`drop_label`
+        // only disconnects; this reap — reached on the next poll after the
+        // teardown — is the removal.)
+        for label in dead_labels {
+            if !self.clients.iter().any(|c| c.label == label) {
+                self.reaction_limiters.remove(&label);
             }
         }
         self.dirty_map = true;
@@ -2593,6 +3032,9 @@ impl Sfu {
             video_no_rid: self.video_no_rid,
             muted_audio_drops: self.muted_audio_drops,
             screen_gated_drops: self.screen_gated_drops,
+            reaction_dropped_oversize: self.reaction_dropped_oversize,
+            reaction_dropped_ratelimit: self.reaction_dropped_ratelimit,
+            dc_dropped_backpressure: self.dc_dropped_backpressure,
             budget_kbps: self.cfg.budget_bps / 1000,
             screen_kbps: self.cfg.screen_bps / 1000,
             loop_iters: self.loop_iters,
@@ -2801,6 +3243,10 @@ pub enum MediaJob {
         /// The kind of each of the offer's `m=video` sections, in the offer's
         /// own order. Empty means the camera-only shape.
         video_kinds: Vec<VideoKind>,
+        /// The room the session belongs to (the offer handler's room id).
+        /// Data-channel fan-out is scoped to it. Empty on the legacy
+        /// accept paths.
+        room: String,
         reply: tokio::sync::oneshot::Sender<Result<SdpAnswer, String>>,
     },
     /// Disconnect every session carrying `label` (a participant left the
@@ -2854,12 +3300,14 @@ impl MediaHandle {
         label: String,
         wanted: Vec<String>,
     ) -> Result<SdpAnswer, String> {
-        self.accept_kinds(offer, role, label, wanted, Vec::new())
+        self.accept_kinds(offer, role, label, wanted, Vec::new(), "")
             .await
     }
 
     /// The same exchange as [`Self::accept`], carrying the offer's `m=video`
-    /// kinds so the SFU can bind a screen m-line to its own route slot.
+    /// kinds so the SFU can bind a screen m-line to its own route slot, and
+    /// the participant's `room` so data-channel fan-out can be scoped to
+    /// it (a reaction never crosses a room boundary).
     pub async fn accept_kinds(
         &self,
         offer: SdpOffer,
@@ -2867,6 +3315,7 @@ impl MediaHandle {
         label: String,
         wanted: Vec<String>,
         video_kinds: Vec<VideoKind>,
+        room: &str,
     ) -> Result<SdpAnswer, String> {
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.jobs
@@ -2876,6 +3325,7 @@ impl MediaHandle {
                 label,
                 wanted,
                 video_kinds,
+                room: room.to_string(),
                 reply: tx,
             })
             .map_err(|_| "media thread gone".to_string())?;
@@ -2916,6 +3366,9 @@ impl MediaHandle {
                 label,
                 wanted,
                 video_kinds,
+                // The blocking legacy shape carries no room: room-scoped
+                // fan-out applies only to sessions accepted with one.
+                room: String::new(),
                 reply: tx,
             })
             .map_err(|_| "media thread gone".to_string())?;
@@ -3065,10 +3518,11 @@ fn media_loop(
                     label,
                     wanted,
                     video_kinds,
+                    room,
                     reply,
                 } => {
                     let res = sfu
-                        .accept_offer_kinds(offer, role, label, wanted, &video_kinds)
+                        .accept_offer_kinds(offer, role, label, wanted, &video_kinds, &room)
                         .map(|(_, answer)| answer);
                     if let Err(e) = &res {
                         tracing::warn!("accept_offer failed: {e}");
@@ -3348,6 +3802,35 @@ mod tests {
         .0
     }
 
+    /// The fan-out leg preference: a subscriber leg with the reliable channel
+    /// open beats a publisher leg, a publisher leg is the fallback, and no
+    /// open reliable channel means nowhere to write. The integration test
+    /// covers the wire; this pins the rule itself without a network.
+    #[test]
+    fn fanout_prefers_the_subscriber_leg_then_the_publisher_leg() {
+        let legs = |v: &[(usize, Role, bool)]| preferred_leg(v.iter().copied());
+        // Both legs open: the subscriber leg wins.
+        assert_eq!(legs(&[(0, Role::Pub, true), (1, Role::Sub, true)]), Some(1));
+        // Subscriber leg without the channel: the publisher leg is used.
+        assert_eq!(
+            legs(&[(0, Role::Pub, true), (1, Role::Sub, false)]),
+            Some(0)
+        );
+        // Neither open: nothing to write to.
+        assert_eq!(legs(&[(0, Role::Pub, false), (1, Role::Sub, false)]), None);
+        // The first leg of the winning role, in client order.
+        assert_eq!(
+            legs(&[
+                (0, Role::Sub, false),
+                (1, Role::Sub, true),
+                (2, Role::Pub, true)
+            ]),
+            Some(1)
+        );
+        assert_eq!(legs(&[(0, Role::Pub, true), (1, Role::Pub, true)]), Some(0));
+        assert_eq!(legs(&[]), None);
+    }
+
     // --- the parser ---------------------------------------------------------
 
     /// Video and audio are split by kind and kept in file order, and the
@@ -3368,6 +3851,30 @@ mod tests {
         let (video, audio) = offer_mids(sdp).expect("well-formed");
         let names = |mids: &[Mid]| mids.iter().map(|m| m.to_string()).collect::<Vec<_>>();
         assert_eq!(names(&video), vec!["aaa", "bbb"]);
+        assert_eq!(names(&audio), vec!["ccc"]);
+    }
+
+    /// An offer's data channels sit in an `m=application` section. Its mid
+    /// is skipped entirely: not bucketed into the previous section's kind
+    /// (which would shift every later positional binding by one), and not
+    /// an error. The media mids around it keep their own sections' kinds.
+    #[test]
+    fn offer_mids_skips_the_application_section() {
+        let sdp = "m=video 9 UDP/TLS/RTP/SAVPF 96\r\n\
+                   a=mid:aaa\r\n\
+                   m=application 9 DTLS/SCTP 5000\r\n\
+                   a=mid:data\r\n\
+                   m=audio 9 UDP/TLS/RTP/SAVPF 111\r\n\
+                   a=mid:ccc\r\n\
+                   m=video 9 UDP/TLS/RTP/SAVPF 96\r\n\
+                   a=mid:bbb\r\n";
+        let (video, audio) = offer_mids(sdp).expect("an application section was refused");
+        let names = |mids: &[Mid]| mids.iter().map(|m| m.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            names(&video),
+            vec!["aaa", "bbb"],
+            "the application mid landed in the video bucket"
+        );
         assert_eq!(names(&audio), vec!["ccc"]);
     }
 
@@ -3629,6 +4136,7 @@ mod tests {
             "s".to_string(),
             vec!["p1".to_string()],
             &kinds,
+            "",
         )
         .expect("screen-shape subscriber accepted");
         sfu.refresh_pub_ids();
@@ -3716,6 +4224,7 @@ mod tests {
             "s".to_string(),
             vec!["p1".to_string(), "p2".to_string()],
             &kinds,
+            "",
         )
         .expect("screen-shape subscriber accepted");
         sfu.refresh_pub_ids();
@@ -3802,6 +4311,7 @@ mod tests {
             "p1".to_string(),
             Vec::new(),
             &[VideoKind::Camera, VideoKind::Screen],
+            "",
         )
         .expect("presenter accepted");
         accept_pub(&mut sfu, "p2");
@@ -3814,6 +4324,7 @@ mod tests {
             "p1".to_string(),
             vec!["p2".to_string()],
             &[VideoKind::Camera, VideoKind::Screen],
+            "",
         )
         .expect("the presenter's subscriber accepted");
         sfu.refresh_pub_ids();

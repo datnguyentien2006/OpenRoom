@@ -146,7 +146,14 @@ impl Peer {
         let (offer, pending) = change.apply().expect("offer changes");
 
         let answer = handle
-            .accept_kinds(offer, role, label.to_string(), wanted, video_kinds)
+            .accept_kinds(
+                offer,
+                role,
+                label.to_string(),
+                wanted,
+                video_kinds,
+                "testroom",
+            )
             .await
             .expect("sfu accepted the offer");
         rtc.sdp_api()

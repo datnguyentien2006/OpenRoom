@@ -47,7 +47,17 @@ export const ICONS = {
     '<path d="M9 11.6V6.8a1.4 1.4 0 012.8 0v3.9"/><path d="M11.8 10.7V5.4a1.4 1.4 0 012.8 0v5.3"/><path d="M14.6 10.7V7.2a1.4 1.4 0 012.8 0v7c0 3.1-2.4 5.4-5.5 5.4a5 5 0 01-3.7-1.7l-3-3.3a1.5 1.5 0 012.2-2l1 1.1"/>',
   reaction:
     '<circle cx="12" cy="12" r="8.5"/><path d="M8.5 14.4a4.6 4.6 0 007 0"/><circle cx="9" cy="10" r="0.9" fill="currentColor"/><circle cx="15" cy="10" r="0.9" fill="currentColor"/>',
-  poll: '<path d="M5 20.5V11"/><path d="M12 20.5V5"/><path d="M19 20.5v-6"/><path d="M3 20.5h18"/>',
+  // Reactions (Wave 4): filled gesture glyphs. The svg sets fill="none" for the
+  // stroke set, so each filled shape carries its own fill="currentColor"
+  // (stroke="none"), and CSS colours the whole glyph per gesture.
+  reactionThumbsUp:
+    '<path fill="currentColor" stroke="none" d="M8.2 10.9c1.7-2.2 2.3-4.3 2.5-6.5.2-1.7 2.9-1.5 2.7.3l-.5 3.6h5.3c2.1 0 3.1 1.5 2.7 3.2l-1.4 6.5c-.3 1.4-1.5 2.4-2.9 2.4H8.2zM3.2 9.6h3.6v10.8H3.2z"/>',
+  reactionClap:
+    '<rect x="5.2" y="9" width="5.6" height="10.6" rx="2.8" fill="currentColor" stroke="none"/><rect x="13.2" y="9" width="5.6" height="10.6" rx="2.8" fill="currentColor" stroke="none"/><path d="M8.2 6.6a5.4 5.4 0 017.6 0"/><path d="M6.2 4.2a8.2 8.2 0 0111.6 0"/>',
+  reactionHeart:
+    '<path fill="currentColor" stroke="none" d="M12 20.8c-6.1-5-8.6-8.3-8.6-11.5 0-3.1 2.4-5.4 5.4-5.4 1.5 0 2.6.7 3.2 1.7.6-1 1.7-1.7 3.2-1.7 3 0 5.4 2.3 5.4 5.4 0 3.2-2.5 6.5-8.6 11.5z"/>',
+  reactionLaugh:
+    '<circle cx="12" cy="12" r="8.6" fill="currentColor" stroke="none"/><circle cx="9" cy="9.6" r="1.15" fill="#1F2937" stroke="none"/><circle cx="15" cy="9.6" r="1.15" fill="#1F2937" stroke="none"/><path d="M7.6 13.4a5 5 0 008.8 0" fill="none" stroke="#1F2937" stroke-width="1.7"/>',  poll: '<path d="M5 20.5V11"/><path d="M12 20.5V5"/><path d="M19 20.5v-6"/><path d="M3 20.5h18"/>',
   whiteboard:
     '<rect x="3" y="4" width="18" height="13" rx="2"/><path d="M12 17v3.5"/><path d="M8.5 20.5h7"/><path d="M7.5 12.2l3-3 2.5 2.5 3.5-3.6"/>',
   shield:

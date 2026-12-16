@@ -16,17 +16,20 @@
 //! a share never hides the people.
 
 use iced::widget::{
-    Stack, button, checkbox, column, container, row, scrollable, shader, text, text_input,
+    Stack, button, canvas, checkbox, column, container, row, scrollable, shader, text, text_input,
 };
 use iced::{Alignment, Element, Length, Task};
 
 use openroom_client_core::join::Role;
+use openroom_client_core::reactions::ReactionOverlayState;
 use openroom_client_media::device_select::{
     DeviceInfo, DeviceKind, DeviceSelection, FallbackReason,
 };
 use openroom_client_media::screen_source::{CaptureTarget, TargetLabel};
 use openroom_client_media::window_tabs::BrowserTabInfo;
 use openroom_proto::api::SharePolicy;
+use openroom_proto::datachannel::ReactionKind;
+use std::collections::HashMap;
 
 use crate::app::{App, Message};
 use crate::i18n::{self, K, Lang};
@@ -694,10 +697,17 @@ pub fn view<'a>(app: &'a App, tokens: Tokens) -> Element<'a, Message> {
         }
     }
 
-    let main: Element<'a, Message> = column![
-        head,
-        stage(tokens, lang, app, meeting, false, local),
-        dock(
+    let mut room = column![head, stage(tokens, lang, app, meeting, false, local),]
+        .spacing(size::S4)
+        .width(Length::Fill)
+        .height(Length::Fill);
+    // The overflow lane sits between the stage and the dock: reactions from
+    // senders with no anchored tile read above the controls, never over them.
+    if let Some(lane) = reaction_lane(tokens, app) {
+        room = room.push(lane);
+    }
+    let main: Element<'a, Message> = room
+        .push(dock(
             tokens,
             lang,
             meeting,
@@ -705,16 +715,13 @@ pub fn view<'a>(app: &'a App, tokens: Tokens) -> Element<'a, Message> {
             app.mic_level,
             app.ptt_active,
             app.hand_raised,
+            app.reactions_picker_open,
             app.screen_share.as_ref(),
             app.share_audio.as_ref(),
             &app.share_targets,
             &app.share_target,
-        )
-    ]
-    .spacing(size::S4)
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .into();
+        ))
+        .into();
 
     // A notice the meeting owns — a media failure, a removal, a session that
     // ended — is drawn at the top of the room. The welcome and pre-join screens
@@ -763,6 +770,13 @@ pub fn view<'a>(app: &'a App, tokens: Tokens) -> Element<'a, Message> {
         Stack::new()
             .push(body)
             .push(device_picker(tokens, lang, app))
+            .into()
+    } else if app.reactions_picker_open {
+        // The reaction pill, over the room like the share picker: one overlay
+        // at a time, so this branch and the picker's are mutually exclusive.
+        Stack::new()
+            .push(body)
+            .push(reaction_picker_overlay(tokens, lang))
             .into()
     } else {
         match app.screen_share.as_ref() {
@@ -878,6 +892,7 @@ fn share_stage<'a>(
     // and moved in, so the set is owned by the widget rather than by a view local
     // that would drop before the element is drawn.
     let speaking = speaking_names(app, meeting);
+    let reaction_badges = reaction_badges_by_participant(app);
     iced::widget::Responsive::new(move |avail| {
         // Every sibling here is a fixed height, so the picture's box follows
         // exactly: the bar, one column gap, and either the strip and its gap or
@@ -930,8 +945,12 @@ fn share_stage<'a>(
                 .height(Length::Fixed(THUMB_H));
             for named in meeting.camera_tiles().into_iter().take(MAX_THUMBS) {
                 let is_speaking = speaking.contains(named.name.trim());
+                let reactions = reaction_badges
+                    .get(&named.participant_id)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
                 strip = strip.push(
-                    container(labelled_tile(tokens, named))
+                    container(labelled_tile(tokens, named, reactions))
                         .width(Length::Fixed(THUMB_W))
                         .height(Length::Fixed(THUMB_H))
                         .padding(CARD_INSET)
@@ -1104,6 +1123,7 @@ fn grid_stage<'a>(tokens: Tokens, app: &'a App, meeting: &'a Meeting) -> Element
     // layout closure: a roster the media thread just published, plus this
     // client's own optimistic flag from the meter.
     let speaking = speaking_names(app, meeting);
+    let reaction_badges = reaction_badges_by_participant(app);
     iced::widget::Responsive::new(move |avail| {
         // One column per card up to a full row: two people are two equal cards
         // side by side, not two tiles at the left of a five-wide row. Past a row
@@ -1123,12 +1143,29 @@ fn grid_stage<'a>(tokens: Tokens, app: &'a App, meeting: &'a Meeting) -> Element
             let mut line = row![].spacing(GRID_GUTTER);
             for tile in chunk {
                 let is_speaking = speaking.contains(gallery_tile_name(tile));
+                // Only a decoded Picture tile anchors badges; a placeholder
+                // card has no picture corner to draw on, so its sender's
+                // reactions ride the overflow lane instead.
+                let participant = match tile {
+                    GalleryTile::Picture(named) => named.participant_id.clone(),
+                    GalleryTile::Placeholder(card) => card.participant_id.clone(),
+                };
+                let anchored = matches!(tile, GalleryTile::Picture(_));
+                let reactions: &[(ReactionKind, f32)] = if anchored {
+                    reaction_badges
+                        .get(&participant)
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[])
+                } else {
+                    &[]
+                };
                 line = line.push(grid_cell_widget(
                     tokens,
                     tile.clone(),
                     cell,
                     slot,
                     is_speaking,
+                    reactions,
                 ));
                 slot += 1;
             }
@@ -1318,9 +1355,10 @@ fn grid_cell_widget<'a>(
     cell: iced::Size,
     slot: usize,
     speaking: bool,
+    reactions: &[(ReactionKind, f32)],
 ) -> Element<'a, Message> {
     let (content, absent): (Element<'a, Message>, bool) = match tile {
-        GalleryTile::Picture(named) => (labelled_tile(tokens, named), false),
+        GalleryTile::Picture(named) => (labelled_tile(tokens, named, reactions), false),
         GalleryTile::Placeholder(card) => (placeholder_card(&card), true),
     };
     container(content)
@@ -1347,6 +1385,62 @@ fn grid_cell_widget<'a>(
         .into()
 }
 
+/// The reaction badges for a participant: their live reactions, each with its
+/// own phase (age over the overlay's TTL) for the rise-and-fade. Grouped once
+/// per view so every tile reads the same snapshot, pruned by the app's clock.
+fn reaction_badges_by_participant(app: &App) -> HashMap<String, Vec<(ReactionKind, f32)>> {
+    let now = crate::app::reaction_now_ms();
+    let ttl = ReactionOverlayState::TTL_MS as f32;
+    let mut by: HashMap<String, Vec<(ReactionKind, f32)>> = HashMap::new();
+    for reaction in app.reaction_overlay.active() {
+        let age = now.saturating_sub(reaction.born_ms) as f32;
+        by.entry(reaction.participant_id.clone())
+            .or_default()
+            .push((reaction.kind, (age / ttl).clamp(0.0, 1.0)));
+    }
+    by
+}
+
+/// The badge column drawn over a tile's bottom-right corner: at most
+/// [`REACTION_BADGES_PER_TILE`] gestures, newest last, each rising and fading
+/// with its own phase.
+const REACTION_BADGES_PER_TILE: usize = 3;
+
+fn reaction_badge_layer<'a>(
+    tokens: Tokens,
+    badges: &[(ReactionKind, f32)],
+) -> Option<Element<'a, Message>> {
+    if badges.is_empty() {
+        return None;
+    }
+    let shown = &badges[badges.len().saturating_sub(REACTION_BADGES_PER_TILE)..];
+    let mut stack = column![].spacing(size::S1).align_x(Alignment::End);
+    for &(kind, phase) in shown {
+        // The badge rises as it fades: phase 0 sits on the corner, phase 1 has
+        // climbed past the tile edge (clipped by the stack) at low alpha.
+        let rise = phase * 26.0;
+        stack = stack.push(
+            container(reaction_icon(kind, 16.0, 1.0 - phase))
+                .padding(iced::Padding {
+                    top: size::S1,
+                    right: size::S1,
+                    bottom: rise,
+                    left: size::S1,
+                })
+                .style(move |_| style::badge(tokens)),
+        );
+    }
+    Some(
+        container(stack)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .padding(size::S2)
+            .align_x(iced::alignment::Horizontal::Right)
+            .align_y(iced::alignment::Vertical::Bottom)
+            .into(),
+    )
+}
+
 /// A decoded picture with its participant's name pinned bottom-left. The label is
 /// drawn over the video, so a tile identifies its participant even when the frame
 /// is solid black. An empty name (the synthetic budget grid) draws no label: there
@@ -1354,12 +1448,19 @@ fn grid_cell_widget<'a>(
 ///
 /// The stack clips: a display name long enough to outrun a thumbnail is cut at the
 /// tile's edge instead of spilling over the neighbouring cell.
-fn labelled_tile<'a>(tokens: Tokens, named: tile::NamedTile) -> Element<'a, Message> {
+fn labelled_tile<'a>(
+    tokens: Tokens,
+    named: tile::NamedTile,
+    reactions: &[(ReactionKind, f32)],
+) -> Element<'a, Message> {
     let mut stack = Stack::new()
         .width(Length::Fill)
         .height(Length::Fill)
         .clip(true)
         .push(shader(named.tile).width(Length::Fill).height(Length::Fill));
+    if let Some(badges) = reaction_badge_layer(tokens, reactions) {
+        stack = stack.push(badges);
+    }
     if !named.name.is_empty() {
         stack = stack.push(
             container(name_pill(tokens, &named.name))
@@ -1380,6 +1481,173 @@ fn name_pill<'a>(tokens: Tokens, name: &str) -> Element<'a, Message> {
     container(text(one_line(name)).size(11).color(iced::Color::WHITE))
         .padding([size::S1, size::S2])
         .style(move |_| style::name_pill(tokens))
+        .into()
+}
+
+/// One reaction gesture drawn as filled vector art.
+///
+/// The workspace's iced has no `svg` feature, so an icon here is a small
+/// `canvas` program: bezier/ellipse paths in a 24-unit design box, scaled into
+/// the widget's bounds. Shapes are filled (not emoji text, not inline SVG), so
+/// they render identically on every platform with no font or asset.
+struct ReactionIcon {
+    kind: ReactionKind,
+    /// The design box's side in logical pixels; the widget is sized to it.
+    size: f32,
+    /// Overall opacity, `0.0..=1.0`: a badge fades with its age.
+    alpha: f32,
+}
+
+impl ReactionIcon {
+    fn new(kind: ReactionKind, size: f32) -> Self {
+        Self {
+            kind,
+            size,
+            alpha: 1.0,
+        }
+    }
+
+    fn with_alpha(mut self, alpha: f32) -> Self {
+        self.alpha = alpha.clamp(0.0, 1.0);
+        self
+    }
+}
+
+/// The gesture's colour, at `alpha`: the product's reaction palette (amber
+/// thumbs, sky clap, red heart, yellow laugh).
+fn reaction_color(kind: ReactionKind, alpha: f32) -> iced::Color {
+    let (r, g, b) = match kind {
+        ReactionKind::ThumbsUp => (1.0, 0.690, 0.125),
+        ReactionKind::Clap => (0.220, 0.741, 0.973),
+        ReactionKind::Heart => (0.957, 0.247, 0.369),
+        ReactionKind::Laugh => (0.980, 0.800, 0.082),
+    };
+    iced::Color::from_rgba(r, g, b, alpha.clamp(0.0, 1.0))
+}
+
+/// The dark ink the laugh's eyes and mouth use over its yellow face.
+fn reaction_ink(alpha: f32) -> iced::Color {
+    iced::Color::from_rgba(0.122, 0.161, 0.216, alpha.clamp(0.0, 1.0))
+}
+
+impl<Message> canvas::Program<Message> for ReactionIcon {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &(),
+        renderer: &iced::Renderer,
+        _theme: &iced::Theme,
+        bounds: iced::Rectangle,
+        _cursor: iced::mouse::Cursor,
+    ) -> Vec<canvas::Geometry> {
+        let mut frame = canvas::Frame::new(renderer, bounds.size());
+        let side = self.size.min(bounds.width).min(bounds.height).max(1.0);
+        let k = side / 24.0;
+        let ox = (bounds.width - side) / 2.0;
+        let oy = (bounds.height - side) / 2.0;
+        // The design box is 24 × 24; `pt` maps it into this widget's bounds.
+        let pt = move |x: f32, y: f32| iced::Point::new(ox + x * k, oy + y * k);
+        let alpha = self.alpha;
+        let pi = std::f32::consts::PI;
+
+        match self.kind {
+            ReactionKind::Heart => {
+                let heart = canvas::Path::new(|p| {
+                    p.move_to(pt(12.0, 20.8));
+                    p.bezier_curve_to(pt(5.9, 15.8), pt(3.4, 12.5), pt(3.4, 9.3));
+                    p.bezier_curve_to(pt(3.4, 6.2), pt(5.8, 3.9), pt(8.8, 3.9));
+                    p.bezier_curve_to(pt(10.3, 3.9), pt(11.4, 4.6), pt(12.0, 5.6));
+                    p.bezier_curve_to(pt(12.6, 4.6), pt(13.7, 3.9), pt(15.2, 3.9));
+                    p.bezier_curve_to(pt(18.2, 3.9), pt(20.6, 6.2), pt(20.6, 9.3));
+                    p.bezier_curve_to(pt(20.6, 12.5), pt(18.1, 15.8), pt(12.0, 20.8));
+                    p.close();
+                });
+                frame.fill(&heart, reaction_color(ReactionKind::Heart, alpha));
+            }
+            ReactionKind::Laugh => {
+                let face = canvas::Path::circle(pt(12.0, 12.0), 8.6 * k);
+                frame.fill(&face, reaction_color(ReactionKind::Laugh, alpha));
+                let ink = reaction_ink(alpha);
+                for cx in [9.0, 15.0] {
+                    let eye = canvas::Path::circle(pt(cx, 9.6), 1.15 * k);
+                    frame.fill(&eye, ink);
+                }
+                let mouth = canvas::Path::new(|p| {
+                    p.ellipse(canvas::path::arc::Elliptical {
+                        center: pt(12.0, 12.6),
+                        radii: iced::Vector::new(4.6 * k, 4.2 * k),
+                        rotation: iced::Radians(0.0),
+                        start_angle: iced::Radians(0.15 * pi),
+                        end_angle: iced::Radians(0.85 * pi),
+                    });
+                });
+                frame.stroke(
+                    &mouth,
+                    canvas::Stroke::default()
+                        .with_color(ink)
+                        .with_width(1.7 * k),
+                );
+            }
+            ReactionKind::ThumbsUp => {
+                let amber = reaction_color(ReactionKind::ThumbsUp, alpha);
+                let thumb = canvas::Path::new(|p| {
+                    p.move_to(pt(8.2, 10.9));
+                    p.bezier_curve_to(pt(9.9, 8.7), pt(10.5, 6.6), pt(10.7, 4.4));
+                    p.bezier_curve_to(pt(10.9, 2.7), pt(13.6, 2.9), pt(13.4, 4.7));
+                    p.line_to(pt(12.9, 8.3));
+                    p.line_to(pt(18.2, 8.3));
+                    p.bezier_curve_to(pt(20.3, 8.3), pt(21.3, 9.8), pt(20.9, 11.5));
+                    p.line_to(pt(19.5, 18.0));
+                    p.bezier_curve_to(pt(19.2, 19.4), pt(18.0, 20.4), pt(16.6, 20.4));
+                    p.line_to(pt(8.2, 20.4));
+                    p.close();
+                });
+                frame.fill(&thumb, amber);
+                let cuff =
+                    canvas::Path::rectangle(pt(3.2, 9.6), iced::Size::new(3.6 * k, 10.8 * k));
+                frame.fill(&cuff, amber);
+            }
+            ReactionKind::Clap => {
+                let sky = reaction_color(ReactionKind::Clap, alpha);
+                for x in [5.2, 13.2] {
+                    let mitten = canvas::Path::new(|p| {
+                        p.rounded_rectangle(
+                            pt(x, 9.0),
+                            iced::Size::new(5.6 * k, 10.6 * k),
+                            iced::border::Radius::from(2.8 * k),
+                        )
+                    });
+                    frame.fill(&mitten, sky);
+                }
+                for radius in [2.6f32, 4.2, 5.8] {
+                    let accent = canvas::Path::new(|p| {
+                        p.arc(canvas::path::Arc {
+                            center: pt(12.0, 8.8),
+                            radius: radius * k,
+                            start_angle: iced::Radians(1.15 * pi),
+                            end_angle: iced::Radians(1.85 * pi),
+                        });
+                    });
+                    frame.stroke(
+                        &accent,
+                        canvas::Stroke::default()
+                            .with_color(sky)
+                            .with_width(1.1 * k),
+                    );
+                }
+            }
+        }
+
+        vec![frame.into_geometry()]
+    }
+}
+
+/// A gesture as a sized canvas widget.
+fn reaction_icon<'a>(kind: ReactionKind, size: f32, alpha: f32) -> Element<'a, Message> {
+    canvas::Canvas::new(ReactionIcon::new(kind, size).with_alpha(alpha))
+        .width(Length::Fixed(size))
+        .height(Length::Fixed(size))
         .into()
 }
 
@@ -1489,6 +1757,120 @@ fn target_label(lang: Lang, label: &TargetLabel) -> String {
     }
 }
 
+/// The `widget::Id` of the floating reaction picker, so a UI test can find it.
+pub(crate) fn reaction_picker_id() -> iced::widget::Id {
+    iced::widget::Id::from("reaction-picker")
+}
+
+/// The `widget::Id` of one gesture's button inside the picker (`reaction-1`
+/// .. `reaction-4`, in the proto's own numbering), so a test presses the
+/// gesture by name rather than by position.
+pub(crate) fn reaction_button_id(kind: ReactionKind) -> iced::widget::Id {
+    iced::widget::Id::from(format!("reaction-{}", kind.to_u8()))
+}
+
+/// The floating reaction picker: one pill per gesture, drawn over the meeting
+/// near the dock (the same Stack-over-body shape the share picker uses, at the
+/// bottom instead of centred). A press sends the gesture and closes the
+/// picker; the SFU's broadcast is what draws the badge, so the picker makes
+/// no local claim about delivery.
+fn reaction_picker_overlay<'a>(tokens: Tokens, lang: Lang) -> Element<'a, Message> {
+    let mut gestures = row![].spacing(size::S2).align_y(Alignment::Center);
+    for (kind, key) in [
+        (ReactionKind::ThumbsUp, K::ReactionThumbsUp),
+        (ReactionKind::Clap, K::ReactionClap),
+        (ReactionKind::Heart, K::ReactionHeart),
+        (ReactionKind::Laugh, K::ReactionLaugh),
+    ] {
+        gestures = gestures.push(
+            container(
+                button(
+                    column![
+                        reaction_icon(kind, 24.0, 1.0),
+                        text(i18n::t(lang, key))
+                            .size(9)
+                            .color(color(tokens.text_muted)),
+                    ]
+                    .spacing(size::S1)
+                    .align_x(Alignment::Center),
+                )
+                .padding([size::S1, size::S2])
+                .on_press(Message::SendReaction(kind))
+                .style(move |_, status| style::segment(tokens, status, false)),
+            )
+            .id(reaction_button_id(kind)),
+        );
+    }
+    let card = container(
+        column![
+            text(i18n::t(lang, K::RoomReactions))
+                .size(12)
+                .color(color(tokens.text_muted)),
+            gestures,
+        ]
+        .spacing(size::S2),
+    )
+    .padding(size::S3)
+    .style(move |_| style::card(tokens))
+    .id(reaction_picker_id());
+    container(card)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .padding(size::S6)
+        .align_x(iced::alignment::Horizontal::Center)
+        .align_y(iced::alignment::Vertical::Bottom)
+        .into()
+}
+
+/// The overflow lane: reactions from senders with no decoded tile on screen
+/// (and from placeholder cards), listed above the dock. Latest four, each with
+/// the sender's roster name and its gesture. `None` when every live reaction
+/// is anchored on a tile or nothing is live.
+fn reaction_lane<'a>(tokens: Tokens, app: &'a App) -> Option<Element<'a, Message>> {
+    let meeting = app.meeting.as_ref()?;
+    // Only a decoded Picture tile anchors a badge (see grid_stage); a
+    // placeholder card has no picture corner, so its sender rides here too.
+    let cells = meeting.tiles();
+    let visible: Vec<&str> = cells
+        .iter()
+        .filter_map(|cell| match cell {
+            GalleryTile::Picture(named) if !named.participant_id.is_empty() => {
+                Some(named.participant_id.as_str())
+            }
+            _ => None,
+        })
+        .collect();
+    let (_, overflow) = app.reaction_overlay.partition(&visible);
+    if overflow.is_empty() {
+        return None;
+    }
+    // The overlay keeps arrival order and caps itself at
+    // MAX_ACTIVE_REACTIONS; the lane shows the latest four of the overflow.
+    let latest = &overflow[overflow.len().saturating_sub(4)..];
+    let mut lane = column![].spacing(size::S1).align_x(Alignment::Start);
+    for reaction in latest.iter().copied() {
+        let name = app
+            .roster
+            .iter()
+            .find(|entry| entry.participant_id == reaction.participant_id)
+            .map(|entry| entry.name.clone())
+            .unwrap_or_else(|| reaction.participant_id.clone());
+        lane = lane.push(
+            container(
+                row![
+                    reaction_icon(reaction.kind, 14.0, 0.9),
+                    text(one_line(&name)).size(11)
+                ]
+                .spacing(size::S1)
+                .align_y(Alignment::Center),
+            )
+            .padding([size::S1, size::S2])
+            .style(move |_| style::badge(tokens)),
+        );
+    }
+    Some(lane.into())
+}
+
 /// The dock microphone level bar: a fixed track with a fill proportional to the
 /// live capture level. The number comes from the media handle's lock-free slot,
 /// so a redraw is the only cost of drawing it. The fill takes an id of its own
@@ -1537,6 +1919,9 @@ fn dock<'a>(
     ptt_active: bool,
     // This client's own hand, optimistic on the model (`app.hand_raised`).
     hand_raised: bool,
+    // Whether the reaction picker is open (`app.reactions_picker_open`), so
+    // the control reads pressed while its pill is up.
+    reactions_open: bool,
     screen: Option<&'a crate::media::ScreenReply>,
     // The system-audio side of this client's own share, from the media thread
     // (`app.share_audio`), drawn beside the name while the share is live.
@@ -1631,6 +2016,19 @@ fn dock<'a>(
                 .style(move |_, status| style::dock_button(tokens, status, hand_raised)),
         )
         .id(dock_control_id("hand"))
+    });
+    // The Reactions control: present once a live room exists (a socket to
+    // send on), like the hand beside it. It toggles the picker pill; the
+    // gesture press inside sends. Text-labelled like every dock control, so
+    // the icon-only circles' naming habit carries over.
+    let reactions = meeting.live.as_ref().map(|_| {
+        container(
+            button(text(i18n::t(lang, K::RoomReactions)).size(14))
+                .padding([size::S2, size::S6])
+                .on_press(Message::ToggleReactions)
+                .style(move |_, status| style::dock_button(tokens, status, reactions_open)),
+        )
+        .id(dock_control_id("reactions"))
     });
     // The screen-share control, the third of the dock's publisher switches.
     // Present whenever the media thread reports a share state: pressable when a
@@ -1833,7 +2231,7 @@ fn dock<'a>(
         None
     };
 
-    let controls = row![mic, cam, hand, share, leave]
+    let controls = row![mic, cam, hand, reactions, share, leave]
         .spacing(size::S2)
         .align_y(Alignment::Center);
 
@@ -2930,6 +3328,31 @@ fn device_notice_text(lang: Lang, kind: DeviceKind, reason: FallbackReason) -> S
 mod tests {
     use super::*;
     use crate::grid::{Grid, TILE_H, TILE_W, TILES};
+    #[test]
+    fn reaction_badges_phase_follows_age() {
+        // A fresh badge starts at phase ~0 for its sender, grouped under the
+        // participant id the broadcast was attributed to; a stale one climbs
+        // towards 1 as it ages (the rise-and-fade input).
+        let mut app = crate::app::test_model(crate::screens::Screen::Meeting);
+        let now = crate::app::reaction_now_ms();
+        app.reaction_overlay.add("p1", ReactionKind::Heart, 1, now);
+        let grouped = reaction_badges_by_participant(&app);
+        let badges = grouped.get("p1").expect("one sender");
+        assert_eq!(badges.len(), 1);
+        assert_eq!(badges[0].0, ReactionKind::Heart);
+        assert!(
+            badges[0].1 < 0.05,
+            "a fresh badge starts near 0: {}",
+            badges[0].1
+        );
+
+        // The same sender's older reaction reads a larger phase.
+        app.reaction_overlay.add("p1", ReactionKind::Clap, 2, now);
+        let aged = reaction_badges_by_participant(&app);
+        let badges = aged.get("p1").expect("one sender");
+        assert_eq!(badges.len(), 2);
+        assert!(badges[1].1 >= badges[0].1);
+    }
 
     /// A live session backed by a throwaway media handle pointed at an
     /// unreachable base: the thread reports `Failed` and exits, but `Live` is

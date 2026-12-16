@@ -30,6 +30,16 @@ declare global {
       /** The screen-share state the room view is painting (server-driven). */
       share: () => { presenterId: string | null; sharePolicy: "all" | "host_only"; sharing: boolean };
       capture: () => { error: string | null; video: boolean; audio: boolean };
+      /**
+       * The three data channels' live state on each connection, by contract
+       * label. `absent` means the channel does not exist on that leg.
+       */
+      channels: () => ReturnType<typeof media.dataChannelStates>;
+      /**
+       * The reaction broadcasts this page accepted (validated on the way in),
+       * newest last: the E2E proof that a gesture crossed the wire.
+       */
+      reactions: () => ReturnType<typeof media.receivedReactions>;
       /** The applied screen-share sender parameters (null when not sharing). */
       screenSend: () => ReturnType<typeof media.screenSendInfo>;
       /** The adaptive screen tier and the scale it is currently applied at. */
@@ -181,6 +191,10 @@ export function installHook(): void {
       video: (media.getLocalStream()?.getVideoTracks().length ?? 0) > 0,
       audio: (media.getLocalStream()?.getAudioTracks().length ?? 0) > 0,
     }),
+
+    channels: () => media.dataChannelStates(),
+
+    reactions: () => media.receivedReactions(),
 
     screenSend: () => media.screenSendInfo(),
 

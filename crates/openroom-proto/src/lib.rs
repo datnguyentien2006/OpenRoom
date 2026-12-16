@@ -22,6 +22,7 @@
 //!   silently ignored event.
 
 pub mod api;
+pub mod datachannel;
 pub mod ws;
 
 /// Unix seconds, as the wire carries them. A newtype would add nothing a client
