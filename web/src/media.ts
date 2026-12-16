@@ -93,11 +93,12 @@ let rebuildQueue: Promise<void> = Promise.resolve();
 
 The three channels the proto contract names - `or-rt` (unordered, at most
 once), `or-rel` (ordered, reliable; reactions ride here) and `or-files` -
-are created on both the publisher and the subscriber connection before the
-SDP exchange, and wired the moment they exist. Labels, ordering and the
-backpressure ceilings come from the same contract the Rust clients use
-(`openroom_proto::datachannel`); only the labels appear here because a
-browser channel is configured by dictionary, not by a shared type. */
+are created on the publisher connection before the SDP exchange, and wired
+the moment they exist. The subscriber offers none: the application m-line is
+the publisher's, so nothing receives data on the other connection. Labels,
+ordering and the backpressure ceilings come from the same contract the Rust
+clients use (`openroom_proto::datachannel`); only the labels appear here
+because a browser channel is configured by dictionary, not by a shared type. */
 
 const CHANNEL_LABELS = ["or-rt", "or-rel", "or-files"] as const;
 type ChannelLabel = (typeof CHANNEL_LABELS)[number];
@@ -115,7 +116,14 @@ const CHANNEL_HIGH_WATER: Record<ChannelLabel, number> = {
 const channelOptions = (label: ChannelLabel): RTCDataChannelInit =>
   label === "or-rt" ? { ordered: false, maxRetransmits: 0 } : { ordered: true };
 
+/** The publisher's channels, by contract label: the only leg with a data section. */
 let pubChannels = new Map<ChannelLabel, RTCDataChannel>();
+/**
+ * The subscriber's channels: deliberately never populated, because the
+ * subscriber offers no application m-line. Kept (and reported by
+ * `subChannelCount`) so the E2E check of "no subscriber channels" is a real
+ * observation: re-adding subscriber wiring would fill this map and fail it.
+ */
 let subChannels = new Map<ChannelLabel, RTCDataChannel>();
 /**
  * The broadcasts this page accepted, newest last, capped like the wire's own
@@ -274,7 +282,7 @@ function queueSubRebuild<T>(task: () => Promise<T>): Promise<T> {
   return run;
 }
 
-/** Create the three channels on `pc` and wire them at once. */
+/** Create the three channels on the publisher connection and wire them at once. */
 function wireDataChannels(
   pc: RTCPeerConnection,
   channels: Map<ChannelLabel, RTCDataChannel>,
@@ -341,11 +349,11 @@ function onChannelMessage(label: ChannelLabel, data: unknown): void {
   events?.onReaction?.({ kind, senderId, seq });
 }
 
-/** The open channel for `label`, preferring the publisher leg: this client's
- * own sends go out on its publisher session, and the subscriber leg is only a
- * fallback (a subscribe-only meeting has no publisher at all). */
+/** The open channel for `label` on the publisher leg: the only leg that
+ * negotiates data channels (the subscriber offers none), so this client's
+ * sends always go out on its publisher session. */
 function openChannel(label: ChannelLabel): RTCDataChannel | null {
-  const channel = pubChannels.get(label) ?? subChannels.get(label);
+  const channel = pubChannels.get(label);
   return channel && channel.readyState === "open" ? channel : null;
 }
 
@@ -368,8 +376,21 @@ export function sendReaction(kind: 1 | 2 | 3 | 4): boolean {
   return writeChannel("or-rel", new Uint8Array([1, 0x10, kind]));
 }
 
-/** The data channels' live state per connection, for the E2E hook. */
-export function dataChannelStates(): { pub: ChannelState[]; sub: ChannelState[] } {
+/**
+ * How many data channels the subscriber connection negotiated.
+ *
+ * Zero by design: the subscriber offers no application m-line, so the SFU has
+ * nothing to open a channel on. Read from the (never populated) subscriber map
+ * rather than hard-coded, so re-adding subscriber wiring trips this instead of
+ * passing silently.
+ */
+export function subChannelCount(): number {
+  return subChannels.size;
+}
+
+/** The data channels' live state, for the E2E hook: the publisher's channels
+ * by label, and the subscriber's count (always 0, see `subChannelCount`). */
+export function dataChannelStates(): { pub: ChannelState[]; sub: number } {
   const states = (channels: Map<ChannelLabel, RTCDataChannel>): ChannelState[] =>
     CHANNEL_LABELS.map((label) => {
       const channel = channels.get(label);
@@ -377,7 +398,7 @@ export function dataChannelStates(): { pub: ChannelState[]; sub: ChannelState[] 
         ? { label, readyState: channel.readyState, bufferedAmount: channel.bufferedAmount }
         : { label, readyState: "absent", bufferedAmount: 0 };
     });
-  return { pub: states(pubChannels), sub: states(subChannels) };
+  return { pub: states(pubChannels), sub: subChannelCount() };
 }
 
 /** The reaction broadcasts this page accepted, for the E2E hook. */
@@ -740,10 +761,9 @@ async function buildSubscriber(
   }
 
   const pc = new RTCPeerConnection({ iceServers: [] });
-  // Channels before the offer, exactly as on the publisher: the application
-  // m-line is negotiated in it, and a server-created channel is adopted by
-  // the ondatachannel handler wireDataChannels installs.
-  wireDataChannels(pc, subChannels);
+  // No data channels here: the application m-line belongs to the publisher
+  // (see the data-channel block above), so this offer carries none and
+  // nothing adopts a server-created channel on this leg.
   // The transceiver object is the mapping key: `ontrack` hands back the very
   // transceiver `addTransceiver` returned, so a table from it to
   // {participant index, camera|screen} replaces the old `floor(mid/2)`

@@ -90,7 +90,8 @@ export type Zr = {
   speaking: (on: boolean) => void;
   share: () => { presenterId: string | null; sharePolicy: "all" | "host_only"; sharing: boolean };
   capture: () => { error: string | null; video: boolean; audio: boolean };
-  channels: () => { pub: ChanState[]; sub: ChanState[] };
+  channels: () => { pub: ChanState[]; sub: number };
+  subChannelCount: () => number;
   reactions: () => Array<{ kind: number; senderId: string; seq: number; at: number }>;
   screenSend: () => ScreenSend | null;
   screenTier: () => TierInfo;
@@ -283,11 +284,17 @@ export type ChanState = {
   bufferedAmount: number;
 };
 
-/** The data channels' live state on this page's publisher and subscriber legs. */
+/** The data channels' live state: the publisher's channels and the
+ * subscriber's count (0 - it offers no data section). */
 export async function chanState(
   page: Page,
-): Promise<{ pub: ChanState[]; sub: ChanState[] }> {
+): Promise<{ pub: ChanState[]; sub: number }> {
   return page.evaluate(() => window.__or.channels());
+}
+
+/** How many data channels the subscriber connection negotiated (always 0). */
+export async function subChannelCount(page: Page): Promise<number> {
+  return page.evaluate(() => window.__or.subChannelCount());
 }
 
 /** The reaction broadcasts this page accepted, newest last. */

@@ -25,6 +25,11 @@
 //!   on this session's own thread; it is folded into a shared two-bit mask that
 //!   the video encoder thread reads and clears. The transport never reaches into
 //!   a codec, and a PLI storm cannot block the pump.
+//!
+//! A publisher with nothing to send still exists: [`Sender::connect_data_only`]
+//! offers no media m-lines at all, only the application m-line its three data
+//! channels ride. That is the leg a meeting keeps open for reactions when there
+//! is no microphone, camera or screen to publish.
 
 use std::collections::HashMap;
 use std::net::{SocketAddr, UdpSocket};
@@ -124,13 +129,16 @@ fn media_clock(rtp_ms: u64) -> MediaTime {
 /// Latest per-(mid, rid) egress figures: (sanitised loss, packets, RTT ms).
 type EgressMediaMap = HashMap<(Mid, Option<String>), (Option<f32>, u64, Option<f32>)>;
 
-/// A publisher session: one UDP socket, one str0m instance, one audio track and,
-/// when the meeting sends video, one simulcast video track.
+/// A publisher session: one UDP socket, one str0m instance, one audio track
+/// (absent on a data-only sender), and, when the meeting sends video, one
+/// simulcast video track.
 pub struct Sender {
     rtc: Rtc,
     socket: UdpSocket,
     local: SocketAddr,
-    audio: Mid,
+    /// The audio m-line, or `None` on a data-only sender: a publisher that
+    /// offers only the application m-line and its data channels.
+    audio: Option<Mid>,
     video: Option<VideoTrack>,
     /// The screen-share m-line, when this publisher offers one. A screen share
     /// is a single encode (no simulcast layers), so it is one track with one
@@ -191,7 +199,24 @@ impl Sender {
     /// (`OfferBody::kind = "pub"`); the server ignores the wanted list for a
     /// publisher, so none is passed.
     pub fn connect<S: Signaller + ?Sized>(signaller: &S) -> Result<Self, SessionError> {
-        Self::offer(signaller, None, None)
+        Self::offer(signaller, None, None, true)
+    }
+
+    /// Offer the three data channels and nothing else: one application
+    /// m-line, no audio or video section.
+    ///
+    /// This is the publisher leg a meeting keeps when there is nothing to
+    /// send but the room's data channels are still wanted (reactions, and the
+    /// rest of the reliable traffic). The offer is a complete WebRTC offer on
+    /// its own: str0m creates the application section from the channels, and
+    /// the SFU accepts it like any other publisher's. Writes that need a media
+    /// m-line ([`Self::write_audio`] and the video writes) refuse and count
+    /// instead of pretending to send.
+    ///
+    /// The app's [`Signaller`] must post this as a *publisher* offer
+    /// (`OfferBody::kind = "pub"`), exactly like [`Self::connect`].
+    pub fn connect_data_only<S: Signaller + ?Sized>(signaller: &S) -> Result<Self, SessionError> {
+        Self::offer(signaller, None, None, false)
     }
 
     /// Offer the audio m-line *and* a simulcast camera video m-line (`q`/`h`),
@@ -206,7 +231,7 @@ impl Sender {
         signaller: &S,
         pli: Arc<AtomicU64>,
     ) -> Result<Self, SessionError> {
-        Self::offer(signaller, Some(pli), None)
+        Self::offer(signaller, Some(pli), None, true)
     }
 
     /// Offer the audio m-line, an optional simulcast camera m-line, and a
@@ -223,13 +248,14 @@ impl Sender {
         camera: Option<Arc<AtomicU64>>,
         screen: Arc<AtomicU64>,
     ) -> Result<Self, SessionError> {
-        Self::offer(signaller, camera, Some(screen))
+        Self::offer(signaller, camera, Some(screen), true)
     }
 
     fn offer<S: Signaller + ?Sized>(
         signaller: &S,
         camera: Option<Arc<AtomicU64>>,
         screen: Option<Arc<AtomicU64>>,
+        with_audio: bool,
     ) -> Result<Self, SessionError> {
         let socket = bind_socket()?;
         let bound = socket.local_addr().map_err(SessionError::Socket)?;
@@ -253,8 +279,11 @@ impl Sender {
 
         let mut change = rtc.sdp_api();
         // One audio m-line: the same `m=audio ... sendonly` the web client
-        // offers, so the SFU needs no special case for the native sender.
-        let audio = change.add_media(MediaKind::Audio, Direction::SendOnly, None, None, None);
+        // offers, so the SFU needs no special case for the native sender. A
+        // data-only sender offers none: the application section below is then
+        // the whole session, which is a valid offer on its own.
+        let audio = with_audio
+            .then(|| change.add_media(MediaKind::Audio, Direction::SendOnly, None, None, None));
         // The video m-lines, in the order the SFU reads `video_kinds`: the
         // camera first, then the screen. The camera carries two send layers
         // whose RIDs the SFU's layer policy parses (`q` low, `h` high, ADR-0009);
@@ -367,13 +396,20 @@ impl Sender {
     /// writing for an arbitrary span: the timestamp must jump by the real gap,
     /// not by one 20 ms packet, or the receiver sees a discontinuity.
     pub fn write_audio(&mut self, packet: &[u8], rtp_ms: u64) -> bool {
+        // A data-only sender has no audio m-line: the write is refused and
+        // counted, never pretended sent (the same rule `write_video` follows
+        // without a video m-line).
+        let Some(audio) = self.audio else {
+            self.stats.audio_dropped += 1;
+            return false;
+        };
         let time = media_clock(rtp_ms);
 
         if !self.connected {
             self.stats.audio_dropped_preconnect += 1;
             return false;
         }
-        let Some(writer) = self.rtc.writer(self.audio) else {
+        let Some(writer) = self.rtc.writer(audio) else {
             self.stats.audio_dropped += 1;
             return false;
         };
@@ -927,6 +963,23 @@ mod tests {
         // Three channels multiplex over one application m-line: exactly one
         // such section, whatever the media shape beside it.
         assert_eq!(sdp.matches("m=application ").count(), 1, "{sdp}");
+    }
+
+    #[test]
+    fn a_data_only_offer_carries_only_the_application_section() {
+        // The always-up publisher leg a meeting opens when it has nothing to
+        // send: no media m-line at all, so nothing can be bound to a route,
+        // and exactly one application section for the three channels.
+        let capture = Capture::default();
+        let _ = Sender::connect_data_only(&capture);
+        let (sdp, kinds) = offered(&capture);
+        assert!(
+            kinds.is_empty(),
+            "a data-only offer tagged video: {kinds:?}"
+        );
+        assert_eq!(sdp.matches("m=application ").count(), 1, "{sdp}");
+        assert_eq!(sdp.matches("m=audio ").count(), 0, "{sdp}");
+        assert_eq!(sdp.matches("m=video ").count(), 0, "{sdp}");
     }
     /// The video clock is elapsed time, not a count of frames.
     ///

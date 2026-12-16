@@ -1,7 +1,8 @@
-// Gate 4 - reactions (Wave 4): the data channels open on both legs, one
-// gesture crosses the SFU, is attributed by its sender's FNV id, draws on the
-// sender's tile and expires; a rapid burst stays bounded by the server's
-// per-sender limiter. No sleeps: every wait is a poll of observable state.
+// Gate 4 - reactions (Wave 4): the data channels open on the publisher leg
+// (the subscriber negotiates none), one gesture crosses the SFU, is attributed
+// by its sender's FNV id, draws on the sender's tile and expires; a rapid burst
+// stays bounded by the server's per-sender limiter. No sleeps: every wait is a
+// poll of observable state.
 
 import { test, expect } from "@playwright/test";
 import * as h from "./helpers";
@@ -20,23 +21,23 @@ test.describe.serial("reactions", () => {
     await fixture?.close();
   });
 
-  test("the three data channels open on both legs", async () => {
+  test("the three data channels open on the publisher leg and none on the subscriber", async () => {
     const { alice, bob } = fixture.pair;
-    // Both ends create all three channels before the exchange; or-rel is the
-    // one reactions ride, so its open on alice's publisher leg and bob's
-    // subscriber leg is the proof the SCTP association came up end to end.
-    await h.poll(
-      () => h.chanState(alice),
-      (s) => s.pub.find((c) => c.label === "or-rel")?.readyState === "open",
-      15_000,
-      "alice: publisher or-rel open",
-    );
-    await h.poll(
-      () => h.chanState(bob),
-      (s) => s.sub.find((c) => c.label === "or-rel")?.readyState === "open",
-      15_000,
-      "bob: subscriber or-rel open",
-    );
+    // The application m-line lives on the publisher connection only, so both
+    // ends must open all three channels there - or-rel is the one reactions
+    // ride - while the subscriber negotiates none at all.
+    for (const [who, page] of [
+      ["alice", alice],
+      ["bob", bob],
+    ] as const) {
+      await h.poll(
+        () => h.chanState(page),
+        (s) => s.pub.length === 3 && s.pub.every((c) => c.readyState === "open"),
+        15_000,
+        `${who}: publisher channels open`,
+      );
+      expect(await h.subChannelCount(page), `${who}: subscriber channels`).toBe(0);
+    }
   });
 
   test("a heart crosses the room, is attributed, and expires", async () => {

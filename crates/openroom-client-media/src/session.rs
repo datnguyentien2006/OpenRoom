@@ -23,6 +23,11 @@
 //! What it does not do: send. The publisher session is the other half of M2/M3
 //! and its own module, because a sender has policy (layers, bitrate, keyframes)
 //! that a receiver does not.
+//!
+//! Data channels belong to the publisher too: this session offers none, so the
+//! answer it gets carries no application m-line and nothing here handles channel
+//! events. The room's reactions (and the rest of the reliable traffic) ride the
+//! publisher's three channels ([\`crate::publish::Sender\`]).
 
 use std::collections::HashMap;
 use std::fmt;
@@ -30,11 +35,9 @@ use std::net::{SocketAddr, UdpSocket};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use openroom_proto::datachannel::{
-    DataChannelKind, DataChannelMsg, ReactionKind, decode, encode_reaction_send,
-};
+use openroom_proto::datachannel::{DataChannelKind, DataChannelMsg, ReactionKind, decode};
 use str0m::change::{SdpAnswer, SdpPendingOffer};
-use str0m::channel::{ChannelConfig, ChannelId, Reliability};
+use str0m::channel::{ChannelConfig, Reliability};
 use str0m::media::{Direction, KeyframeRequestKind, MediaKind, MediaTime, Mid};
 use str0m::net::{Protocol, Receive};
 use str0m::{Candidate, Event as RtcEvent, Input, Output, Rtc};
@@ -44,7 +47,7 @@ use str0m::{Candidate, Event as RtcEvent, Input, Output, Rtc};
 // the seam one type rather than two `openroom_proto` paths that could drift.
 pub use openroom_proto::api::VideoKind;
 
-/// Every data-channel kind a session offers, in offer order. The three
+/// Every data-channel kind a publisher session offers, in offer order. The three
 /// channels ride one SCTP association (one application m-line); their labels
 /// and shapes come from the proto contract ([`DataChannelKind`]), never
 /// re-typed here, so client and SFU cannot drift into two vocabularies for
@@ -91,15 +94,13 @@ pub(crate) fn channel_config(kind: DataChannelKind) -> ChannelConfig {
     }
 }
 
-/// One data-channel happening, shared by both session halves.
+/// One data-channel happening, raised by the publisher session.
 ///
 /// The publisher surfaces these through its pump events
-/// ([`crate::publish::Event::Channel`]); the subscriber pushes them into a
-/// shared inbox (see [`Subscriber::channel_events_handle`]) because the
-/// receive pipeline owns the subscriber and drains its media events itself —
-/// a new subscriber event variant would not reach the desktop through the
-/// pipeline, while the inbox is read by the media loop that owns the
-/// pipeline. One enum so both legs report the same facts.
+/// ([`crate::publish::Event::Channel`]) and through
+/// [`crate::publish::Sender::take_channel_events`]. The subscriber offers no
+/// data channels at all (see the module docs), so the publisher is the only
+/// session that produces them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChannelEvent {
     /// A channel opened (locally created before the offer, or remote-created
@@ -366,16 +367,6 @@ pub struct Subscriber {
     /// cumulative packets. Aggregation state for the shared cache, not part
     /// of it: the cache holds the recomputed maximum loss and packet sum.
     ingress_media: IngressMediaMap,
-    /// Data channels: the offered id per kind, and the live id -> kind map
-    /// (an open replaces the offered id, so a remote-created channel under a
-    /// known label routes data the same way a locally created one does).
-    dc_offered: HashMap<DataChannelKind, ChannelId>,
-    dc_by_id: HashMap<ChannelId, DataChannelKind>,
-    /// Data-channel happenings waiting for the owner that pumps this
-    /// subscriber through a pipeline (see [`ChannelEvent`]). Shared so the
-    /// handle can be taken before the pipeline moves the subscriber, the
-    /// same shape as the transport-stats cache.
-    dc_inbox: Arc<Mutex<Vec<ChannelEvent>>>,
 }
 
 impl Subscriber {
@@ -473,16 +464,6 @@ impl Subscriber {
         for _ in publishers {
             audio.push(change.add_media(MediaKind::Audio, Direction::RecvOnly, None, None, None));
         }
-        // The three data channels, offered beside the media m-lines: the
-        // first creates the one application m-line, the rest multiplex over
-        // it. A media-only peer (or an older SFU answer without the
-        // application section) simply never opens them; nothing here waits
-        // on that.
-        let mut dc_offered: HashMap<DataChannelKind, ChannelId> = HashMap::new();
-        for kind in DATA_CHANNEL_KINDS {
-            let id = change.add_channel_with_config(channel_config(kind));
-            dc_offered.insert(kind, id);
-        }
         let (offer, pending) = change.apply().ok_or(SessionError::NoChanges)?;
         // One tag per `m=video` section, in the offer's own order: a `Camera`
         // each, or `[Camera, Screen]` per participant. The SFU reads this list
@@ -543,9 +524,6 @@ impl Subscriber {
             transport: Arc::new(Mutex::new(TransportStats::default())),
             peer_ingress_loss: None,
             ingress_media: HashMap::new(),
-            dc_by_id: dc_offered.iter().map(|(&kind, &id)| (id, kind)).collect(),
-            dc_offered,
-            dc_inbox: Arc::new(Mutex::new(Vec::new())),
         })
     }
 
@@ -568,85 +546,6 @@ impl Subscriber {
     /// stats events for as long as the session pumps.
     pub fn transport_stats_handle(&self) -> Arc<Mutex<TransportStats>> {
         Arc::clone(&self.transport)
-    }
-
-    /// A handle to the shared data-channel inbox (see [`ChannelEvent`]).
-    /// Clone it before the subscriber moves into its pipeline; the inbox
-    /// keeps filling on channel events for as long as the session pumps,
-    /// and is drained by whoever holds the handle.
-    pub fn channel_events_handle(&self) -> Arc<Mutex<Vec<ChannelEvent>>> {
-        Arc::clone(&self.dc_inbox)
-    }
-
-    /// Drain the data-channel inbox. For a subscriber pumped directly (no
-    /// pipeline): the pipeline owner reads the shared handle instead.
-    pub fn take_channel_events(&self) -> Vec<ChannelEvent> {
-        match self.dc_inbox.lock() {
-            Ok(mut inbox) => std::mem::take(&mut *inbox),
-            Err(_) => Vec::new(),
-        }
-    }
-
-    fn push_channel_event(&self, event: ChannelEvent) {
-        if let Ok(mut inbox) = self.dc_inbox.lock() {
-            inbox.push(event);
-        }
-    }
-
-    /// Write one binary payload on `kind`'s channel. False when the channel
-    /// is not open, when its buffered amount is past the kind's high-water
-    /// ceiling ([`channel_high_water`]), or when str0m refuses the write —
-    /// a dropped write is reported, never pretended sent. The caller owns
-    /// the payload shape (see `openroom_proto::datachannel` encoders).
-    pub fn write_data(&mut self, kind: DataChannelKind, payload: &[u8]) -> bool {
-        let Some(&id) = self.dc_offered.get(&kind) else {
-            return false;
-        };
-        let Some(mut channel) = self.rtc.channel(id) else {
-            return false;
-        };
-        if channel.buffered_amount() > channel_high_water(kind) {
-            return false;
-        }
-        channel.write(true, payload).is_ok()
-    }
-
-    /// Send this participant's reaction: the proto send payload on the
-    /// reliable channel. False exactly when [`Self::write_data`] refuses.
-    pub fn send_reaction(&mut self, kind: ReactionKind) -> bool {
-        self.write_data(DataChannelKind::Reliable, &encode_reaction_send(kind))
-    }
-
-    /// A channel opened: map its label, remember the live id (replacing the
-    /// offered one when they differ), and report the open.
-    fn on_channel_open(&mut self, id: ChannelId, label: String) {
-        let Some(kind) = DataChannelKind::from_label(&label) else {
-            return;
-        };
-        if let Some(old) = self.dc_offered.insert(kind, id) {
-            self.dc_by_id.remove(&old);
-        }
-        self.dc_by_id.insert(id, kind);
-        self.push_channel_event(ChannelEvent::Open { kind });
-    }
-
-    fn on_channel_close(&mut self, id: ChannelId) {
-        let Some(kind) = self.dc_by_id.remove(&id) else {
-            return;
-        };
-        if self.dc_offered.get(&kind) == Some(&id) {
-            self.dc_offered.remove(&kind);
-        }
-        self.push_channel_event(ChannelEvent::Close { kind });
-    }
-
-    fn on_channel_data(&self, data: str0m::channel::ChannelData) {
-        let Some(&kind) = self.dc_by_id.get(&data.id) else {
-            return;
-        };
-        if let Some(event) = channel_event_for(kind, &data.data) {
-            self.push_channel_event(event);
-        }
     }
 
     /// Receive, advance the clock, and collect what str0m produced.
@@ -840,18 +739,6 @@ impl Subscriber {
                     cache.packets_received = packets_received;
                     cache.updated_at = Some(Instant::now());
                 }
-                true
-            }
-            RtcEvent::ChannelOpen(id, label) => {
-                self.on_channel_open(id, label);
-                true
-            }
-            RtcEvent::ChannelData(data) => {
-                self.on_channel_data(data);
-                true
-            }
-            RtcEvent::ChannelClose(id) => {
-                self.on_channel_close(id);
                 true
             }
             _ => true,
@@ -1100,7 +987,7 @@ mod tests {
 
     #[test]
     fn inbound_validation_caps_size_before_decode_and_drops_non_broadcasts() {
-        use openroom_proto::datachannel::encode_reaction_broadcast;
+        use openroom_proto::datachannel::{encode_reaction_broadcast, encode_reaction_send};
         // A broadcast round-trips to its event.
         let payload = encode_reaction_broadcast(ReactionKind::Heart, 42, 7);
         assert_eq!(
@@ -1150,5 +1037,49 @@ mod tests {
         assert_eq!(camera_mline(1, true), 2);
         assert_eq!(camera_mline(1, false), 1);
         assert_eq!(screen_mline(1), 3);
+    }
+
+    /// A signaller that keeps the SDP it was handed and then refuses the
+    /// answer: the offer is built before the exchange, so its shape is
+    /// assertable without a peer.
+    #[derive(Default)]
+    struct Capture(Arc<Mutex<Vec<String>>>);
+
+    impl Signaller for Capture {
+        fn offer(
+            &self,
+            sdp: serde_json::Value,
+            _wanted: &[String],
+            _video_kinds: &[VideoKind],
+        ) -> Result<serde_json::Value, String> {
+            // The SDP travels as one JSON string, so the text is unwrapped
+            // before it is stored: asserting on lines needs the real newlines.
+            let text = sdp
+                .get("sdp")
+                .and_then(|v| v.as_str())
+                .or_else(|| sdp.as_str())
+                .map(str::to_string)
+                .unwrap_or_else(|| sdp.to_string());
+            self.0.lock().unwrap().push(text);
+            Err("the test never answers".to_string())
+        }
+    }
+
+    #[test]
+    fn a_subscriber_offer_carries_no_data_channels() {
+        // The application m-line belongs to the publisher (see the module
+        // docs): a subscriber that offered one would negotiate a second SCTP
+        // association with no handler behind it. The SDP is what the server
+        // reads, so the SDP is what is asserted on.
+        let capture = Capture::default();
+        let err = Subscriber::connect(&["p1".to_string()], &capture)
+            .err()
+            .expect("the capture refuses the answer");
+        assert!(matches!(err, SessionError::Signalling(_)), "{err}");
+        let sdp = capture.0.lock().unwrap()[0].clone();
+        assert!(
+            !sdp.contains("m=application"),
+            "the subscriber offered a data section: {sdp}"
+        );
     }
 }

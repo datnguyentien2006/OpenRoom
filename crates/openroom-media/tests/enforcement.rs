@@ -537,10 +537,24 @@ async fn connect_dc_retrying(
     room: &str,
     dc_kinds: &[DataChannelKind],
 ) -> Peer {
+    connect_dc_retrying_role(handle, label_base, Role::Pub, Vec::new(), room, dc_kinds).await
+}
+
+/// [`connect_dc_retrying`] for either role and a wanted list: the same
+/// fresh-session retry against the pre-existing handshake flake, for the
+/// tests that need a subscriber carrying data channels.
+async fn connect_dc_retrying_role(
+    handle: &MediaHandle,
+    label_base: &str,
+    role: Role,
+    wanted: Vec<String>,
+    room: &str,
+    dc_kinds: &[DataChannelKind],
+) -> Peer {
     const ATTEMPTS: usize = 4;
     for attempt in 1..=ATTEMPTS {
         let label = label_base;
-        let mut peer = Peer::connect_dc(handle, label, Role::Pub, vec![], room, dc_kinds).await;
+        let mut peer = Peer::connect_dc(handle, label, role, wanted.clone(), room, dc_kinds).await;
         let until = Instant::now() + Duration::from_secs(10);
         while Instant::now() < until && !peer.connected {
             let _ = peer.pump();
@@ -1634,13 +1648,12 @@ async fn a_camera_pli_is_gated_while_the_room_reports_the_camera_off() {
 /// receives nothing, because fan-out is scoped by the room tag, not by
 /// media routes.
 ///
-/// Every peer is a publisher holding a reliable channel, which is the
-/// documented fallback target when a participant has no subscriber leg;
-/// which leg is preferred is pinned without a network by
-/// `fanout_prefers_the_subscriber_leg_then_the_publisher_leg` in
-/// `sfu.rs`. A subscriber peer that also opens data channels did not
-/// reach DTLS-connected in this harness, so it is not used here: the
-/// room-scoping assertion does not depend on which leg receives.
+/// Every peer is a publisher holding a reliable channel, which is the only
+/// leg the fan-out writes; the target rule is pinned without a network by
+/// `fanout_targets_only_the_first_publisher_leg` in `sfu.rs`. A
+/// subscriber that also opens data channels is exercised separately
+/// (`unexpected_sub_channel_is_ignored_safely`): the room-scoping
+/// assertion here does not depend on it.
 #[tokio::test(flavor = "multi_thread")]
 async fn three_channels_open_and_reaction_broadcasts_to_room_only() {
     str0m::crypto::from_feature_flags().install_process_default();
@@ -1891,5 +1904,410 @@ async fn oversize_and_wrong_channel_rejected() {
         handle.stats().publishers,
         2,
         "a rejected payload reaped a publisher session"
+    );
+}
+
+/// Data channels are a publisher-leg facility: two publishers open all
+/// three channels, and a subscriber in the same room opens none. The
+/// subscriber has real media routes, so the reaction fan-out does consider
+/// it - and finds no publisher leg to write to. A reaction from publisher a
+/// still reaches both publisher legs (the sender's own included).
+#[tokio::test(flavor = "multi_thread")]
+async fn pub_only_datachannels_and_sub_has_zero_channels() {
+    str0m::crypto::from_feature_flags().install_process_default();
+    let (handle, _port) = spawn_sfu();
+    let all = [
+        DataChannelKind::Realtime,
+        DataChannelKind::Reliable,
+        DataChannelKind::Files,
+    ];
+    const ROOM: &str = "pub-only-room";
+
+    let mut peers = vec![
+        connect_dc_retrying(&handle, "a", ROOM, &all).await,
+        connect_dc_retrying(&handle, "b", ROOM, &all).await,
+        // The product's subscriber shape: media m-lines for two publishers,
+        // in the same room, with no data channels of its own.
+        Peer::connect_inner(
+            &handle,
+            "c",
+            Role::Sub,
+            vec!["a".into(), "b".into()],
+            false,
+            2,
+            ROOM,
+            &[],
+        )
+        .await,
+    ];
+    wait_connected(&mut peers, Duration::from_secs(20));
+    wait_dc_open(
+        &mut peers[..2],
+        &["or-rt", "or-rel", "or-files"],
+        Duration::from_secs(20),
+    );
+
+    assert_eq!(
+        peers[0].channels.len(),
+        3,
+        "publisher a did not open all three channels: {:?}",
+        peers[0].channels
+    );
+    assert_eq!(
+        peers[1].channels.len(),
+        3,
+        "publisher b did not open all three channels: {:?}",
+        peers[1].channels
+    );
+    assert!(
+        peers[2].channels.is_empty(),
+        "the subscriber peer has data channels it never asked for: {:?}",
+        peers[2].channels
+    );
+
+    assert!(
+        peers[0].send_dc("or-rel", &encode_reaction_send(ReactionKind::Heart)),
+        "a could not write its reaction on or-rel"
+    );
+    pump_dc_for(&mut peers, Instant::now() + Duration::from_millis(1200));
+
+    let expected = DataChannelMsg::ReactionBroadcast {
+        kind: ReactionKind::Heart,
+        sender_id: sender_id_for_participant("a"),
+        seq: 1,
+    };
+    for (i, name) in [(0usize, "a"), (1, "b")] {
+        let got = peers[i].dc_broadcasts();
+        assert_eq!(got.len(), 1, "{name} received {got:?}");
+        assert_eq!(got[0], expected);
+    }
+    assert!(
+        peers[2].received_dcs.is_empty(),
+        "the subscriber received a data-channel broadcast: {:?}",
+        peers[2].received_dcs
+    );
+}
+
+/// A roster change rebuilds a subscriber's session (the Sub leg is dropped
+/// and a fresh one connects under the same label) and the publisher's data
+/// channels are untouched: no ChannelClose reaches it, its channel set is
+/// identical, and its reaction still broadcasts afterwards.
+///
+/// "Time went backwards" is a server-side str0m clock property that a
+/// client-side test cannot observe; what is asserted here is that the
+/// rebuild completes with the publisher's session intact, which is the
+/// client-visible half of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn roster_change_sub_rebuild_preserves_pub_datachannels() {
+    str0m::crypto::from_feature_flags().install_process_default();
+    let (handle, _port) = spawn_sfu();
+    let all = [
+        DataChannelKind::Realtime,
+        DataChannelKind::Reliable,
+        DataChannelKind::Files,
+    ];
+    const ROOM: &str = "rebuild-room";
+
+    let mut peers = vec![
+        connect_dc_retrying(&handle, "a", ROOM, &all).await,
+        Peer::connect_inner(
+            &handle,
+            "b",
+            Role::Sub,
+            vec!["a".into()],
+            false,
+            1,
+            ROOM,
+            &[],
+        )
+        .await,
+    ];
+    wait_connected(&mut peers, Duration::from_secs(20));
+    wait_dc_open(
+        &mut peers[..1],
+        &["or-rt", "or-rel", "or-files"],
+        Duration::from_secs(20),
+    );
+
+    let before: Vec<(ChannelId, String)> = peers[0].channels.clone();
+    assert_eq!(
+        before.len(),
+        3,
+        "publisher a did not open all three channels: {before:?}"
+    );
+
+    // The roster change: b's subscriber leg is dropped, then a fresh one
+    // connects under the same label.
+    handle.drop_role("b", Role::Sub);
+    pump_dc_for(&mut peers, Instant::now() + Duration::from_millis(400));
+
+    let mut rebuilt = Peer::connect_inner(
+        &handle,
+        "b",
+        Role::Sub,
+        vec!["a".into()],
+        false,
+        1,
+        ROOM,
+        &[],
+    )
+    .await;
+    let until = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < until && !rebuilt.connected {
+        let _ = rebuilt.pump();
+        for p in peers.iter_mut() {
+            let _ = p.pump();
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(rebuilt.connected, "the rebuilt subscriber never connected");
+    assert!(
+        rebuilt.channels.is_empty(),
+        "the rebuilt subscriber has data channels it never asked for"
+    );
+
+    pump_dc_for(&mut peers, Instant::now() + Duration::from_millis(300));
+    assert_eq!(
+        peers[0].channels, before,
+        "the publisher's data channels changed across the subscriber rebuild (a ChannelClose reached it)"
+    );
+
+    assert!(
+        peers[0].send_dc("or-rel", &encode_reaction_send(ReactionKind::Clap)),
+        "the publisher could not write after the rebuild"
+    );
+    pump_dc_for(&mut peers, Instant::now() + Duration::from_millis(1200));
+    assert_eq!(
+        peers[0].dc_broadcasts().len(),
+        1,
+        "the publisher no longer receives its own broadcast after the rebuild: {:?}",
+        peers[0].received_dcs
+    );
+}
+
+/// A subscriber that opens a data channel anyway - a client shape the
+/// product never sends - is ignored safely. The channel may open on the
+/// subscriber's own str0m session, but the SFU neither registers nor routes
+/// it: a reaction sent on it produces no broadcast anywhere, and the
+/// publisher's own reaction still works afterwards (the positive control).
+#[tokio::test(flavor = "multi_thread")]
+async fn unexpected_sub_channel_is_ignored_safely() {
+    str0m::crypto::from_feature_flags().install_process_default();
+    let (handle, _port) = spawn_sfu();
+    const ROOM: &str = "sub-dc-room";
+
+    let mut peers = vec![
+        connect_dc_retrying(&handle, "a", ROOM, &[DataChannelKind::Reliable]).await,
+        connect_dc_retrying_role(
+            &handle,
+            "c",
+            Role::Sub,
+            vec!["a".into()],
+            ROOM,
+            &[DataChannelKind::Reliable],
+        )
+        .await,
+    ];
+    wait_connected(&mut peers, Duration::from_secs(20));
+    wait_dc_open(&mut peers, &["or-rel"], Duration::from_secs(20));
+
+    // The channel is open on c's own session...
+    assert!(
+        peers[1].dc_is_open("or-rel"),
+        "the subscriber's channel never opened on its own session"
+    );
+    // ...but the SFU did not register it, so its payload goes nowhere.
+    assert!(
+        peers[1].send_dc("or-rel", &encode_reaction_send(ReactionKind::Heart)),
+        "c could not write on its own open channel"
+    );
+    pump_dc_for(&mut peers, Instant::now() + Duration::from_millis(1200));
+    assert!(
+        peers[0].dc_broadcasts().is_empty(),
+        "the publisher received a broadcast from a subscriber's channel: {:?}",
+        peers[0].received_dcs
+    );
+    assert!(
+        peers[1].dc_broadcasts().is_empty(),
+        "the subscriber received a broadcast for its own unregistered channel: {:?}",
+        peers[1].received_dcs
+    );
+
+    // Positive control: the publisher's own channel still works, and the
+    // subscriber's open-but-unregistered channel still receives nothing
+    // (the fan-out writes publisher legs only).
+    assert!(
+        peers[0].send_dc("or-rel", &encode_reaction_send(ReactionKind::Clap)),
+        "the publisher could not write its reaction"
+    );
+    pump_dc_for(&mut peers, Instant::now() + Duration::from_millis(1200));
+    assert_eq!(
+        peers[0].dc_broadcasts().len(),
+        1,
+        "the publisher's own reaction did not broadcast: {:?}",
+        peers[0].received_dcs
+    );
+    assert!(
+        peers[1].dc_broadcasts().is_empty(),
+        "the subscriber's open channel received a broadcast: {:?}",
+        peers[1].received_dcs
+    );
+}
+
+/// Fifty seated publishers in one room, each firing ten reaction sends as
+/// fast as the harness can write them (all writes first, then pump). The
+/// per-sender limiter (burst 3, then one per 500 ms) bounds what peer0
+/// receives and what the SFU refuses:
+///
+/// * every sender's burst of 3 is delivered: at least 150 broadcasts;
+/// * the refusals are the remaining 350 minus at most one refill per sender
+///   per 500 ms elapsed, so `dropped >= 350 - 50 * (elapsed/500)`.
+///
+/// Elapsed spans the write and drain phases, so the exact 150/350 branch is
+/// only reachable on a machine that finishes the whole storm inside 500 ms;
+/// it is asserted when it is, not assumed.
+#[tokio::test(flavor = "multi_thread")]
+async fn fifty_peer_reaction_storm_rate_limited_over_pub_only() {
+    str0m::crypto::from_feature_flags().install_process_default();
+    let (handle, _port) = spawn_sfu();
+    const PEERS: usize = 50;
+    const SENDS_EACH: u8 = 10;
+
+    let mut peers: Vec<Peer> = Vec::with_capacity(PEERS);
+    for i in 0..PEERS {
+        // Connect with every seated peer pumped throughout the handshake:
+        // 50 sequential connects take long enough that an unpumped early
+        // session drifts to Disconnected (ICE consent) before the storm, and
+        // a dead seat's sends never reach the SFU. Same fresh-session retry
+        // as connect_dc_retrying, but the already-seated peers stay pumped
+        // while the new handshake runs.
+        let label = format!("seat{i}");
+        let mut connected = false;
+        for attempt in 1..=4 {
+            let mut peer = Peer::connect_dc(
+                &handle,
+                &label,
+                Role::Pub,
+                Vec::new(),
+                "storm-room-50",
+                &[DataChannelKind::Reliable],
+            )
+            .await;
+            let until = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < until && !peer.connected {
+                let _ = peer.pump();
+                for seated in peers.iter_mut() {
+                    let _ = seated.pump();
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            if peer.connected {
+                if attempt > 1 {
+                    eprintln!("{label}: connected on attempt {attempt}/4");
+                }
+                peers.push(peer);
+                connected = true;
+                break;
+            }
+            eprintln!(
+                "{label}: attempt {attempt}/4 stalled (ice {:?}); retrying with a fresh session",
+                peer.ice_state
+            );
+        }
+        assert!(connected, "{label}: no session connected in 4 attempts");
+    }
+    wait_dc_open(&mut peers, &["or-rel"], Duration::from_secs(30));
+
+    let storm_start = Instant::now();
+    for round in 0..SENDS_EACH {
+        let kind = ReactionKind::from_u8(1 + round % 4).expect("a round kind");
+        let payload = encode_reaction_send(kind);
+        for p in peers.iter_mut() {
+            assert!(
+                p.send_dc("or-rel", &payload),
+                "storm peer {} could not write round {round}",
+                p.label
+            );
+        }
+    }
+    // Pump until the SFU has accounted for every send - admitted broadcasts
+    // reaching peer0 plus limiter drops - instead of a fixed window: 500
+    // sends fanning out to 50 legs take longer than any fixed slice in a
+    // debug build, and cutting the pump early undercounts both sides (the
+    // first Turn 1.5 run stopped at 1.5 s with most sends still in flight).
+    let total_sent = PEERS as u64 * SENDS_EACH as u64;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let (received, dropped) = loop {
+        pump_dc_for(&mut peers, Instant::now() + Duration::from_millis(100));
+        let received = peers[0].dc_broadcasts().len() as u64;
+        let dropped = handle.stats().reaction_dropped_ratelimit;
+        if received + dropped >= total_sent || Instant::now() >= deadline {
+            break (received, dropped);
+        }
+    };
+    let elapsed = storm_start.elapsed();
+    let stats = handle.stats();
+    // Integer division matches the limiter's own whole-token accrual
+    // (2 millitokens per ms = one token per 500 ms per sender): over the
+    // measured window each sender admits at most its burst of 3 plus one
+    // refilled token per whole 500 ms.
+    let allowance = PEERS as u64 * (elapsed.as_millis() as u64 / 500);
+    eprintln!(
+        "50-peer reaction storm: peer0 received {received} broadcasts, SFU dropped {dropped} rate-limited sends in {elapsed:?} (sent {total_sent}, refill allowance {allowance})"
+    );
+
+    assert!(
+        received >= 150,
+        "only {received} broadcasts reached peer0; every sender's burst of 3 should have (50 x 3 = 150)"
+    );
+    assert_eq!(
+        received + dropped,
+        total_sent,
+        "the SFU accounted for {} of {total_sent} sends (peer0 connected: {})",
+        received + dropped,
+        peers[0].connected
+    );
+    assert!(
+        received <= 150 + allowance,
+        "peer0 received {received} broadcasts, more than the burst plus refills the limiter allows in {elapsed:?} (150 + {allowance})"
+    );
+    assert!(
+        dropped >= 350u64.saturating_sub(allowance),
+        "the SFU dropped only {dropped} sends; with {allowance} refills allowed by {elapsed:?} it should have dropped at least {}",
+        350u64.saturating_sub(allowance)
+    );
+    if elapsed < Duration::from_millis(500) {
+        assert_eq!(
+            received, 150,
+            "no refill inside 500 ms, so exactly the burst"
+        );
+        assert_eq!(
+            dropped, 350,
+            "no refill inside 500 ms, so exactly the excess"
+        );
+    }
+    // The fan-out itself never hit backpressure: the payloads are tiny
+    // against the 2 MiB reliable high-water mark.
+    assert_eq!(
+        stats.dc_dropped_backpressure, 0,
+        "the storm backpressured the fan-out"
+    );
+
+    // The limiter refills: after 600 ms peer0 has a token again, and its send
+    // is admitted and received.
+    let before = received;
+    pump_dc_for(&mut peers, Instant::now() + Duration::from_millis(600));
+    assert!(
+        peers[0].send_dc("or-rel", &encode_reaction_send(ReactionKind::ThumbsUp)),
+        "peer0 could not write after the storm"
+    );
+    let refill_deadline = Instant::now() + Duration::from_secs(10);
+    while peers[0].dc_broadcasts().len() as u64 <= before && Instant::now() < refill_deadline {
+        pump_dc_for(&mut peers, Instant::now() + Duration::from_millis(100));
+    }
+    let after = peers[0].dc_broadcasts().len() as u64;
+    assert!(
+        after > before,
+        "the refilled token was not admitted: peer0 received no new broadcast ({before} -> {after})"
     );
 }
