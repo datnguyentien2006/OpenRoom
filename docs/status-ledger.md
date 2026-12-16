@@ -2831,3 +2831,19 @@ re-measured PASS 2.2872) - skip-off is not shipped.
 **Gate C.** PASS: `Time went backwards` 0 in both server logs; Pub Completed s2=3 media added 9, s5=2 media added 5; panics 0, ERROR 0, SessionError 0.
 
 **Gate A.** FAIL: B/B-rejoin/S5 close chains intact in order (`window close requested` at `crates/zoom-desktop/src/app.rs:1559` -> server `dropping on request` -> `iced application exited (normal termination)` at `crates/zoom-desktop/src/main.rs:203`), exits 0/0/0; S5 sustained 96.8s, liveness 16/16, opus20 frame_samples=960 encode_errors=0. Desktop A abrupt exit -1073740940 (0xC0000374 STATUS_HEAP_CORRUPTION) at 00:37:18Z with NO close chain, NO panic/ERROR, anomalous last audio line (period_frames=96 period_ms=2.0 dev_delay_measured=true vs 480/10.0/false elsewhere); root cause NOT proven from logs (no dump captured, causation unestablished, WDA-excluded driver-click confound recorded honestly); NO fix attempted per binary-freeze + at-most-one-iteration rule; next step would be a diagnosed mission with WER dump capture (row51-run-3). Sweep: WARN 10, ERROR 0, panic 0, timeout 0. Row 51 remains UNVERIFIED.
+
+## W2 dot3 Row50 fixes - Row 51 closure addendum (row51-run-3 + supplement-b, 2026-12-16)
+
+**Status: VERIFIED - all 5 gates PASS on run-3 + supplement (same frozen `d0dd6fb` binaries, hashes start+end unchanged).** Row 51 is closed behaviorally: Gate A, Gate A-Stress, Gate B1, Gate B2 and Gate C all PASS live, with the run-2 Desktop A heap-corruption mechanism explicitly UNPROVEN (see boundary below). Full counts: section 9 of `docs/perf/raw/wave2-dot3-row50-fixes-2026-12-15.txt`; evidence under `.opencode/zr-cua-loop/row51-run-3` (supplement-b inside it). No docs commit hash is claimed here (the primary creates it after audit).
+
+**Gate A.** PASS: exits A/B/B-rejoin/S5 all 0; close chains verbatim order x4 (`window close requested` at `crates/zoom-desktop/src/app.rs:1559` -> `dropping on request` at `crates/zoom-http/src/ws.rs:347` break -> drop at :392 -> `iced application exited (normal termination)` at `crates/zoom-desktop/src/main.rs:203`); S5 publishing 02:43:04.847166Z -> close 02:44:30.663432Z with liveness 13/13 (run-2 opus times not reused for run-3).
+
+**Gate A-Stress.** PASS: exact run-2 trigger recipe fired on sharing A (clicks (748,958)/(708,958)/(222,960), verified Alt->Default mic switch, Stop/Start x2) - A survived, heartbeats pf480 continuing, >12s audio gaps only at intentional stops, dumps 0 throughout; two repro attempts NOT-REPRODUCED before that.
+
+**Gate B2.** PASS (Auto: ZR_HW_VIDEO unset, ZR_HW_DECODE=1): `0x8000FFFF` total 0 all logs, fallback 0; steady mf-hw sends A=62, B-rejoin=9, supp-B=8 (B=0 sends, never presented; B decode x98, supp A2 decode x9, errors=0).
+
+**Gate B1.** PASS: single-hex rejections A/B-rejoin/supp-B (<=1 per selection, duplicate-hex 0), QSV latencies 269.808/263.457/281.88ms.
+
+**Gate C.** PASS: `Time went backwards` 0 both server logs; Pub Completed s2 x3 media x9, s5 x2 media x5; panics/ERROR/SessionError 0. Sweep WARN 10, ERROR 0, panic 0.
+
+**Boundary.** The run-2 Desktop A `0xC0000374` mechanism remains UNPROVEN (no dump retained either repro attempt; audio trace at `crates/zoom-client-media/src/device.rs:1571`/`:1581` shows a backend-reported flip with no app-level reopen/error, causation not established; static audit found no proven culprit in our unsafe code - Ring :456, callback :1554, MF guard `crates/zoom-client-media/src/codec_mf.rs:1112`). No Track A code fix was made (binary freeze, no proven cause). VERIFIED here is behavioral closure on run-3 evidence, not a root-cause claim for the run-2 abort.
